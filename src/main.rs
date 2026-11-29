@@ -1,10 +1,14 @@
 mod client;
 mod gui;
 mod host;
+mod hosting;
+mod library;
 mod media;
 mod net;
+mod player;
 mod profile;
 mod proto;
+mod settings;
 mod tailnet;
 
 use std::net::SocketAddr;
@@ -30,8 +34,10 @@ enum Command {
     Gui,
     /// Let your other devices see and control this computer.
     Host {
-        #[arg(long, default_value_t = proto::DEFAULT_PORT)]
-        port: u16,
+        #[arg(long, value_parser = clap::value_parser!(u16).range(1..))]
+        port: Option<u16>,
+        #[arg(long, hide = true)]
+        managed: bool,
         /// Use this GStreamer encoder instead of picking one, e.g. x264enc.
         #[arg(long)]
         encoder: Option<String>,
@@ -56,6 +62,24 @@ enum Command {
         #[arg(long, default_value_t = proto::DEFAULT_PORT)]
         port: u16,
     },
+    /// Install a per-user copy and enable hosting at X11 sign-in.
+    #[cfg(target_os = "linux")]
+    Install,
+    /// Stop hosting and remove the per-user installation and startup entry.
+    #[cfg(target_os = "linux")]
+    Uninstall,
+    #[cfg(target_os = "linux")]
+    #[command(hide = true)]
+    BackgroundHost {
+        #[arg(long)]
+        login: bool,
+    },
+    #[command(hide = true)]
+    Play {
+        device: String,
+        port: u16,
+        path: String,
+    },
     /// Show what this computer can do: Tailscale state, encoders and decoders.
     Check,
 }
@@ -73,8 +97,29 @@ fn main() {
 fn run(cli: Cli) -> Result<()> {
     match cli.command.unwrap_or(Command::Gui) {
         Command::Gui => gui::run(),
-        Command::Host { port, encoder } => {
-            tokio::runtime::Runtime::new()?.block_on(host::run(host::Options { port, encoder }))
+        Command::Host {
+            port,
+            encoder,
+            managed,
+        } => {
+            let settings = settings::Settings::read()?;
+            let port = port.unwrap_or(settings.port);
+            let encoder = encoder.or_else(|| {
+                (!settings.encoder.trim().is_empty()).then(|| settings.encoder.trim().to_string())
+            });
+            if managed {
+                log::debug!("starting managed host");
+            }
+            host_runtime()?.block_on(host::run(host::Options { port, encoder }))
+        }
+        #[cfg(target_os = "linux")]
+        Command::Install => host_runtime()?.block_on(hosting::install()),
+        #[cfg(target_os = "linux")]
+        Command::Uninstall => host_runtime()?.block_on(hosting::uninstall()),
+        #[cfg(target_os = "linux")]
+        Command::BackgroundHost { login } => host_runtime()?.block_on(hosting::supervise(login)),
+        Command::Play { device, port, path } => {
+            player::run(device, port, serde_json::from_str(&path)?)
         }
         Command::Connect {
             device,
@@ -92,6 +137,13 @@ fn run(cli: Cli) -> Result<()> {
         Command::Devices { port } => tokio::runtime::Runtime::new()?.block_on(devices(port)),
         Command::Check => check(),
     }
+}
+
+fn host_runtime() -> std::io::Result<tokio::runtime::Runtime> {
+    tokio::runtime::Builder::new_multi_thread()
+        .worker_threads(2)
+        .enable_all()
+        .build()
 }
 
 async fn devices(port: u16) -> Result<()> {
@@ -181,19 +233,18 @@ fn check() -> Result<()> {
         ),
         Err(e) => println!("Tailscale: {e:#}"),
     }
-    media::init()?;
-    let list = |v: Vec<&str>| {
-        if v.is_empty() {
-            "none found".to_string()
-        } else {
-            v.join(", ")
-        }
-    };
-    println!("H.264 encoders: {}", list(media::encoder_candidates()));
-    println!("H.264 decoders: {}", list(media::decoder_candidates()));
+    let capabilities = media::Capabilities::detect()?;
+    println!(
+        "H.264 encoders: {}",
+        media::format_candidates(&capabilities.encoders)
+    );
+    println!(
+        "H.264 decoders: {}",
+        media::format_candidates(&capabilities.decoders)
+    );
     println!(
         "Desktop audio capture: {}",
-        if media::host_audio(Profile::Work).is_some() {
+        if capabilities.desktop_audio {
             "supported"
         } else {
             "not on this OS yet"

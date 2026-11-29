@@ -2782,15 +2782,19 @@ dependencies = [
  "gstreamer",
  "gstreamer-app",
  "gstreamer-video",
+ "libc",
  "log",
  "postcard",
  "quinn",
  "rcgen",
+ "ron",
  "rustls",
  "serde",
  "serde_json",
+ "tempfile",
  "tokio",
  "winit",
+ "x11rb",
 ]
 
 [[package]]

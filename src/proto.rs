@@ -16,7 +16,7 @@ use winit::keyboard::KeyCode;
 
 use crate::profile::Profile;
 
-/// Bumped whenever the wire format changes. Both sides must match.
+/// Desktop protocol version. New library requests use appended variants.
 pub const VERSION: u32 = 1;
 pub const ALPN: &[u8] = b"ord/1";
 pub const DEFAULT_PORT: u16 = 47820;
@@ -37,6 +37,7 @@ pub enum Request {
     Session {
         profile: Profile,
     },
+    Library(LibraryRequest),
 }
 
 #[derive(Debug, Serialize, Deserialize)]
@@ -44,7 +45,62 @@ pub enum Reply {
     Info(HostInfo),
     Accepted(Session),
     Refused(String),
+    Library(LibraryReply),
 }
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct MediaPath {
+    pub library: u64,
+    pub parts: Vec<String>,
+}
+
+#[derive(Debug, Serialize, Deserialize)]
+pub enum LibraryRequest {
+    Roots,
+    Browse {
+        path: MediaPath,
+        after: Option<String>,
+    },
+    Open {
+        path: MediaPath,
+        start_ms: Option<u64>,
+    },
+}
+
+#[derive(Debug, Serialize, Deserialize)]
+pub enum LibraryReply {
+    Roots(Vec<LibraryRoot>),
+    Entries {
+        entries: Vec<MediaEntry>,
+        more: bool,
+    },
+    Original {
+        bytes: u64,
+    },
+    Transcoded {
+        duration_ms: Option<u64>,
+    },
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct LibraryRoot {
+    pub id: u64,
+    pub name: String,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct MediaEntry {
+    pub name: String,
+    pub directory: bool,
+}
+
+#[derive(Debug, Serialize, Deserialize)]
+pub struct FileRead {
+    pub offset: u64,
+    pub bytes: u32,
+}
+
+pub const FILE_CHUNK: u32 = 512 * 1024;
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct HostInfo {
@@ -149,6 +205,9 @@ pub fn decode_audio(b: &[u8]) -> Option<(u64, &[u8])> {
 
 pub async fn write_msg<T: Serialize>(send: &mut quinn::SendStream, msg: &T) -> Result<()> {
     let body = postcard::to_stdvec(msg)?;
+    if body.len() > MAX_MESSAGE {
+        bail!("message too large ({} bytes)", body.len());
+    }
     let mut buf = Vec::with_capacity(4 + body.len());
     buf.extend_from_slice(&(body.len() as u32).to_le_bytes());
     buf.extend_from_slice(&body);
@@ -178,6 +237,34 @@ pub async fn read_msg<T: DeserializeOwned>(recv: &mut quinn::RecvStream) -> Resu
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn desktop_profile_wire_values_are_unchanged() {
+        for (value, profile) in [Profile::Work, Profile::Game, Profile::Video]
+            .into_iter()
+            .enumerate()
+        {
+            let hello = Hello {
+                version: VERSION,
+                request: Request::Session { profile },
+            };
+            assert_eq!(postcard::to_stdvec(&hello).unwrap(), [1, 1, value as u8]);
+        }
+        let hello = Hello {
+            version: VERSION,
+            request: Request::Library(LibraryRequest::Roots),
+        };
+        assert_eq!(postcard::to_stdvec(&hello).unwrap(), [1, 2, 0]);
+        assert_eq!(Profile::Work.client_request(), Profile::Game);
+        assert_eq!(Profile::Game.client_request(), Profile::Game);
+        for profile in [Profile::Work, Profile::Game] {
+            assert_eq!(profile.fps(), 60);
+            assert_eq!(profile.bitrate_kbps(), 30_000);
+            assert_eq!(profile.audio_bitrate(), 128_000);
+            assert_eq!(profile.max_send_age_ms(), 80);
+            assert_eq!(profile.playout_delay_ms(), 0);
+        }
+    }
 
     #[test]
     fn video_header_roundtrip() {

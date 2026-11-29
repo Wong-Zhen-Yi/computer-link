@@ -1,12 +1,9 @@
-//! The launcher window: host this computer, browse your devices, start sessions.
-//!
-//! Hosting and each remote session run as child `ord` processes. A process can
-//! only own one windowing event loop, and keeping sessions separate means one
-//! crashing never takes the launcher (or other sessions) down with it.
+//! Launcher and device browser. Each outgoing session runs in its own process.
 
 use std::collections::VecDeque;
 use std::io::{BufRead, BufReader, Read};
 use std::net::SocketAddr;
+use std::path::PathBuf;
 use std::process::{Child, Command, Stdio};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
@@ -14,9 +11,11 @@ use std::time::{Duration, Instant};
 use anyhow::{Context, Result};
 use eframe::egui::{self, Color32, RichText};
 
-use crate::profile::Profile;
+use crate::hosting;
+use crate::proto::{LibraryReply, LibraryRequest, MediaPath};
+use crate::settings::{APP_ID, Settings};
 use crate::tailnet::{self, Node, Path};
-use crate::{client, media, net, proto};
+use crate::{client, library, media, net, proto};
 
 const REFRESH_EVERY: Duration = Duration::from_secs(15);
 const LOG_LINES: usize = 500;
@@ -25,7 +24,7 @@ pub fn run() -> Result<()> {
     let options = eframe::NativeOptions {
         viewport: egui::ViewportBuilder::default()
             .with_title("Open Remote Desktop")
-            .with_app_id("open-remote-desktop")
+            .with_app_id(APP_ID)
             .with_inner_size([820.0, 640.0])
             .with_min_inner_size([560.0, 420.0]),
         ..Default::default()
@@ -69,6 +68,7 @@ struct Tailnet {
     me: Option<Node>,
     error: Option<String>,
     devices: Vec<Device>,
+    port: Option<u16>,
     refreshing: bool,
 }
 
@@ -92,17 +92,18 @@ impl Proc {
     fn spawn(
         args: &[String],
         label: String,
+        debug_logs: bool,
         log: Log,
         ctx: egui::Context,
         interpret: fn(&mut Status, &str),
     ) -> Result<Self> {
         let exe = std::env::current_exe().context("cannot find the ord program")?;
-        let mut child = Command::new(exe)
+        let mut command = Command::new(exe);
+        if debug_logs {
+            command.env("RUST_LOG", "ord=debug");
+        }
+        let mut child = command
             .args(args)
-            .env(
-                "RUST_LOG",
-                std::env::var("RUST_LOG").unwrap_or_else(|_| "ord=info".into()),
-            )
             .stdin(Stdio::null())
             .stdout(Stdio::piped())
             .stderr(Stdio::piped())
@@ -209,22 +210,6 @@ fn split_log_line(line: &str) -> (&str, &str) {
     ("", line)
 }
 
-fn interpret_host(s: &mut Status, msg: &str) {
-    if msg.starts_with("Hosting ") || msg.ends_with(" disconnected") {
-        s.text = "Waiting for one of your devices".into();
-    } else if let Some((who, rest)) = msg.split_once(" connected, ") {
-        let device = who.split(" (").next().unwrap_or(who);
-        s.text = format!(
-            "{device} is connected ({})",
-            rest.trim_end_matches(" profile")
-        );
-    } else if let Some(rest) = msg.strip_prefix("streaming ") {
-        s.stats = rest.to_string();
-    } else if msg.starts_with("refused ") {
-        s.stats = msg.to_string();
-    }
-}
-
 fn interpret_session(s: &mut Status, msg: &str) {
     if msg.starts_with("connected to ") {
         s.text = "Connected".into();
@@ -240,27 +225,80 @@ fn interpret_session(s: &mut Status, msg: &str) {
 
 struct Session {
     device: String,
-    profile: Profile,
+    mode: &'static str,
     proc: Proc,
+}
+
+#[derive(Default)]
+struct Browser {
+    device: String,
+    target: String,
+    port: u16,
+    roots: Vec<proto::LibraryRoot>,
+    path: Option<MediaPath>,
+    entries: Vec<proto::MediaEntry>,
+    more: bool,
+    pending: Option<tokio::sync::oneshot::Receiver<Result<LibraryReply>>>,
+    error: Option<String>,
+}
+
+impl Browser {
+    fn open(&mut self, rt: &tokio::runtime::Runtime, port: u16, request: LibraryRequest) {
+        self.error = None;
+        self.more = false;
+        match &request {
+            LibraryRequest::Roots => {
+                self.target = self.device.trim().into();
+                self.port = port;
+                self.roots.clear();
+                self.path = None;
+                self.entries.clear();
+            }
+            LibraryRequest::Browse { path, after } => {
+                self.path = Some(path.clone());
+                if after.is_none() {
+                    self.entries.clear();
+                }
+            }
+            LibraryRequest::Open { .. } => return,
+        }
+        let target = self.target.clone();
+        let port = self.port;
+        let (ready, pending) = tokio::sync::oneshot::channel();
+        self.pending = Some(pending);
+        rt.spawn(async move {
+            let _ = ready.send(library::browse(target, port, request).await);
+        });
+    }
 }
 
 struct Gui {
     rt: tokio::runtime::Runtime,
     tailnet: Arc<Mutex<Tailnet>>,
     last_refresh: Option<Instant>,
-    profile: Profile,
+    video_tab: bool,
+    browser: Browser,
     view_only: bool,
     address: String,
-    encoders: Vec<String>,
-    encoder: String,
-    host: Option<Proc>,
+    settings: Settings,
+    library_folder: String,
+    remote_port: u16,
+    capabilities: Result<media::Capabilities>,
+    decoder: String,
+    host: hosting::State,
+    registration: String,
+    #[cfg(target_os = "linux")]
+    host_job: Option<tokio::sync::oneshot::Receiver<Result<()>>>,
+    #[cfg(target_os = "linux")]
+    host_poll: Option<tokio::sync::oneshot::Receiver<Result<hosting::State>>>,
+    #[cfg(target_os = "linux")]
+    last_host_poll: Option<Instant>,
     sessions: Vec<Session>,
     log: Log,
     show_log: bool,
+    debug_logs: bool,
     notice: Option<String>,
 }
-
-const AUTO: &str = "Automatic";
 
 impl Gui {
     fn new(cc: &eframe::CreationContext<'_>) -> Result<Self> {
@@ -269,53 +307,73 @@ impl Gui {
         style.spacing.button_padding = egui::vec2(10.0, 5.0);
         cc.egui_ctx.set_global_style(style);
 
-        let encoders = match media::init() {
-            Ok(()) => media::encoder_candidates()
-                .into_iter()
-                .map(String::from)
-                .collect(),
-            Err(_) => Vec::new(),
-        };
         let stored = |key: &str| cc.storage.and_then(|s| s.get_string(key));
-        let profile = match stored("profile").as_deref() {
-            Some("game") => Profile::Game,
-            Some("video") => Profile::Video,
-            _ => Profile::Work,
+        let stored_port = |key| {
+            stored(key)
+                .and_then(|value| value.parse::<u16>().ok())
+                .filter(|&port| port != 0)
+                .unwrap_or(proto::DEFAULT_PORT)
         };
-        let encoder = stored("encoder")
-            .filter(|e| encoders.contains(e))
-            .unwrap_or_else(|| AUTO.into());
-
-        let gui = Self {
+        let (settings, notice) = match Settings::read() {
+            Ok(settings) => (settings, None),
+            Err(e) => (Settings::default(), Some(format!("{e:#}"))),
+        };
+        Ok(Self {
             rt: tokio::runtime::Runtime::new()?,
             tailnet: Arc::default(),
             last_refresh: None,
-            profile,
+            video_tab: false,
+            browser: Browser::default(),
             view_only: stored("view_only").as_deref() == Some("true"),
             address: String::new(),
-            encoders,
-            encoder,
-            host: None,
+            settings,
+            library_folder: String::new(),
+            remote_port: stored_port("remote_port"),
+            capabilities: media::Capabilities::detect(),
+            decoder: stored("decoder").unwrap_or_default(),
+            host: hosting::State::Stopped,
+            registration: String::new(),
+            #[cfg(target_os = "linux")]
+            host_job: None,
+            #[cfg(target_os = "linux")]
+            host_poll: None,
+            #[cfg(target_os = "linux")]
+            last_host_poll: None,
             sessions: Vec::new(),
             log: Arc::default(),
             show_log: false,
-            notice: None,
-        };
-        gui.refresh(cc.egui_ctx.clone());
-        Ok(gui)
+            debug_logs: stored("debug_logs").as_deref() == Some("true"),
+            notice,
+        })
     }
 
     /// Reloads the device list from Tailscale and asks each online device
     /// whether it is hosting.
-    fn refresh(&self, ctx: egui::Context) {
+    fn refresh(&mut self, ctx: egui::Context, force: bool) {
         let state = self.tailnet.clone();
+        let port = self.remote_port;
         {
             let mut s = state.lock().unwrap();
             if s.refreshing {
                 return;
             }
+            if s.port != Some(port) {
+                s.port = Some(port);
+                for device in &mut s.devices {
+                    if device.node.online {
+                        device.app = AppState::Checking;
+                    }
+                }
+            } else if !force
+                && self
+                    .last_refresh
+                    .is_some_and(|t| t.elapsed() < REFRESH_EVERY)
+            {
+                return;
+            }
             s.refreshing = true;
         }
+        self.last_refresh = Some(Instant::now());
         self.rt.spawn(async move {
             let status = tokio::task::spawn_blocking(tailnet::status).await;
             let status = match status {
@@ -372,7 +430,7 @@ impl Gui {
                 .map(|(name, ip)| {
                     let endpoint = endpoint.clone();
                     tokio::spawn(async move {
-                        let addr = SocketAddr::new(ip, proto::DEFAULT_PORT);
+                        let addr = SocketAddr::new(ip, port);
                         let app = match tokio::time::timeout(
                             Duration::from_secs(3),
                             client::probe(&endpoint, addr),
@@ -415,24 +473,106 @@ impl Gui {
         }
     }
 
-    fn start_host(&mut self, ctx: &egui::Context) {
-        let mut args = vec!["host".to_string()];
-        if self.encoder != AUTO {
-            args.extend(["--encoder".into(), self.encoder.clone()]);
-        }
-        match Proc::spawn(
-            &args,
-            "host".into(),
-            self.log.clone(),
-            ctx.clone(),
-            interpret_host,
-        ) {
-            Ok(p) => {
-                p.status.lock().unwrap().text = "Starting…".into();
-                self.host = Some(p);
+    fn save_host_settings(&mut self, previous: Settings) {
+        let edit = &self.settings;
+        match Settings::update(|settings| {
+            if edit.port != previous.port {
+                settings.port = edit.port;
             }
-            Err(e) => self.notice = Some(format!("{e:#}")),
+            if edit.encoder != previous.encoder {
+                settings.encoder.clone_from(&edit.encoder);
+            }
+            settings.libraries.retain(|folder| {
+                edit.libraries.contains(folder) || !previous.libraries.contains(folder)
+            });
+            for folder in &edit.libraries {
+                if !previous.libraries.contains(folder) && !settings.libraries.contains(folder) {
+                    anyhow::ensure!(
+                        settings.libraries.len() < library::MAX_ROOTS,
+                        "the library list is full"
+                    );
+                    settings.libraries.push(folder.clone());
+                }
+            }
+            Ok(())
+        }) {
+            Ok(settings) => self.settings = settings,
+            Err(e) => {
+                self.settings = previous;
+                self.notice = Some(format!("{e:#}"));
+            }
         }
+    }
+
+    #[cfg(target_os = "linux")]
+    fn host_action(
+        &mut self,
+        ctx: &egui::Context,
+        action: impl Future<Output = Result<()>> + Send + 'static,
+    ) {
+        let (done, job) = tokio::sync::oneshot::channel();
+        self.host_job = Some(job);
+        let ctx = ctx.clone();
+        self.rt.spawn(async move {
+            let _ = done.send(action.await);
+            ctx.request_repaint();
+        });
+    }
+
+    #[cfg(target_os = "linux")]
+    fn poll_host(&mut self, ctx: &egui::Context) {
+        use tokio::sync::oneshot::error::TryRecvError;
+
+        if let Some(job) = &mut self.host_job {
+            match job.try_recv() {
+                Err(TryRecvError::Empty) => return,
+                result => {
+                    self.host_job = None;
+                    self.host_poll = None;
+                    match result {
+                        Ok(Ok(())) => {}
+                        Ok(Err(e)) => self.notice = Some(format!("{e:#}")),
+                        Err(e) => self.notice = Some(e.to_string()),
+                    }
+                    self.last_host_poll = None;
+                }
+            }
+        }
+        if let Some(poll) = &mut self.host_poll {
+            match poll.try_recv() {
+                Err(TryRecvError::Empty) => return,
+                result => {
+                    self.host_poll = None;
+                    self.host = match result {
+                        Ok(Ok(state)) => state,
+                        Ok(Err(e)) => hosting::State::Blocked(format!("{e:#}")),
+                        Err(e) => hosting::State::Blocked(e.to_string()),
+                    };
+                }
+            }
+        }
+        if self
+            .last_host_poll
+            .is_some_and(|t| t.elapsed() < Duration::from_secs(1))
+        {
+            return;
+        }
+        self.last_host_poll = Some(Instant::now());
+        // The control poll runs outside the UI thread.
+        let (ready, poll) = tokio::sync::oneshot::channel();
+        self.host_poll = Some(poll);
+        let ctx = ctx.clone();
+        self.rt.spawn(async move {
+            let _ = ready.send(hosting::status().await);
+            ctx.request_repaint();
+        });
+        if let Ok(settings) = Settings::read() {
+            self.settings.autostart = settings.autostart;
+        }
+        self.registration = match hosting::startup_status(&self.settings) {
+            Ok(text) => text.into(),
+            Err(e) => e.to_string(),
+        };
     }
 
     fn connect(&mut self, ctx: &egui::Context, target: String, label: String) {
@@ -440,23 +580,54 @@ impl Gui {
             "connect".to_string(),
             target,
             "--profile".into(),
-            self.profile.to_string(),
+            "game".into(),
+            "--port".into(),
+            self.remote_port.to_string(),
         ];
+        let decoder = self.decoder.trim();
+        if !decoder.is_empty() {
+            args.push(format!("--decoder={decoder}"));
+        }
         if self.view_only {
             args.push("--view-only".into());
         }
+        self.open_process(&args, label, "Work / Game", "Connecting…", ctx);
+    }
+
+    fn play(&mut self, target: String, port: u16, path: MediaPath, ctx: &egui::Context) {
+        let label = path.parts.last().cloned().unwrap_or_else(|| "Video".into());
+        let path = match serde_json::to_string(&path) {
+            Ok(path) => path,
+            Err(e) => {
+                self.notice = Some(e.to_string());
+                return;
+            }
+        };
+        let args = ["play".to_string(), target, port.to_string(), path];
+        self.open_process(&args, label, "Video", "Player opened", ctx);
+    }
+
+    fn open_process(
+        &mut self,
+        args: &[String],
+        label: String,
+        mode: &'static str,
+        status: &str,
+        ctx: &egui::Context,
+    ) {
         match Proc::spawn(
-            &args,
+            args,
             label.clone(),
+            self.debug_logs,
             self.log.clone(),
             ctx.clone(),
             interpret_session,
         ) {
             Ok(p) => {
-                p.status.lock().unwrap().text = "Connecting…".into();
+                p.status.lock().unwrap().text = status.into();
                 self.sessions.push(Session {
                     device: label,
-                    profile: self.profile,
+                    mode,
                     proc: p,
                 });
             }
@@ -498,22 +669,60 @@ fn card<R>(ui: &mut egui::Ui, title: &str, add: impl FnOnce(&mut egui::Ui) -> R)
         .inner
 }
 
+fn port_setting(ui: &mut egui::Ui, label: &str, port: &mut u16) {
+    let label = ui.label(label);
+    ui.add(
+        egui::DragValue::new(port)
+            .range(1..=u16::MAX)
+            .update_while_editing(false),
+    )
+    .labelled_by(label.id);
+}
+
+fn codec_setting(ui: &mut egui::Ui, label: &str, value: &mut String, candidates: &[&str]) {
+    let label = ui.label(label);
+    egui::ComboBox::from_id_salt(label.id)
+        .selected_text(if value.is_empty() {
+            "Automatic"
+        } else {
+            value.as_str()
+        })
+        .close_behavior(egui::PopupCloseBehavior::CloseOnClickOutside)
+        .show_ui(ui, |ui| {
+            if ui.selectable_label(value.is_empty(), "Automatic").clicked() {
+                value.clear();
+                ui.close();
+            }
+            for &candidate in candidates {
+                if ui.selectable_label(value == candidate, candidate).clicked() {
+                    *value = candidate.into();
+                    ui.close();
+                }
+            }
+            ui.separator();
+            let edit = ui.label("Custom GStreamer element");
+            let edit = ui.text_edit_singleline(value).labelled_by(edit.id);
+            if edit.lost_focus() && ui.input(|i| i.key_pressed(egui::Key::Enter)) {
+                ui.close();
+            }
+        })
+        .response
+        .labelled_by(label.id);
+}
+
 impl eframe::App for Gui {
     fn save(&mut self, storage: &mut dyn eframe::Storage) {
-        storage.set_string("profile", self.profile.to_string());
         storage.set_string("view_only", self.view_only.to_string());
-        storage.set_string("encoder", self.encoder.clone());
+        storage.set_string("remote_port", self.remote_port.to_string());
+        storage.set_string("decoder", self.decoder.clone());
+        storage.set_string("debug_logs", self.debug_logs.to_string());
     }
 
     fn ui(&mut self, ui: &mut egui::Ui, _frame: &mut eframe::Frame) {
         let ctx = ui.ctx().clone();
-        if self
-            .last_refresh
-            .is_none_or(|t| t.elapsed() > REFRESH_EVERY)
-        {
-            self.last_refresh = Some(Instant::now());
-            self.refresh(ctx.clone());
-        }
+        self.refresh(ctx.clone(), false);
+        #[cfg(target_os = "linux")]
+        self.poll_host(&ctx);
         // Keep child-process state and timers current even when idle.
         ctx.request_repaint_after(Duration::from_secs(1));
 
@@ -524,9 +733,10 @@ impl eframe::App for Gui {
                 t.error.clone(),
                 t.devices.clone(),
                 t.refreshing,
+                t.port,
             )
         };
-        let (me, ts_error, devices, refreshing) = tailnet;
+        let (me, ts_error, devices, refreshing, probe_port) = tailnet;
 
         egui::Panel::top("header").show(ui, |ui| {
             ui.add_space(6.0);
@@ -572,6 +782,7 @@ impl eframe::App for Gui {
                 }
             });
             if self.show_log {
+                ui.checkbox(&mut self.debug_logs, "Debug logs for new sessions");
                 egui::ScrollArea::vertical()
                     .max_height(160.0)
                     .stick_to_bottom(true)
@@ -586,18 +797,23 @@ impl eframe::App for Gui {
 
         egui::CentralPanel::default().show(ui, |ui| {
             egui::ScrollArea::vertical().show(ui, |ui| {
-                self.host_card(ui, &ctx);
+                self.host_card(ui);
                 ui.add_space(8.0);
                 self.sessions_card(ui);
-                self.devices_card(ui, &ctx, &devices, refreshing);
+                ui.horizontal(|ui| {
+                    ui.selectable_value(&mut self.video_tab, false, "Work / Game");
+                    ui.selectable_value(&mut self.video_tab, true, "Video");
+                });
+                if self.video_tab {
+                    self.video_card(ui, &ctx, &devices);
+                } else {
+                    self.devices_card(ui, &ctx, &devices, refreshing, probe_port);
+                }
             });
         });
     }
 
     fn on_exit(&mut self, _gl: Option<&eframe::glow::Context>) {
-        if let Some(h) = &mut self.host {
-            h.stop();
-        }
         for s in &mut self.sessions {
             s.proc.stop();
         }
@@ -607,70 +823,340 @@ impl eframe::App for Gui {
 }
 
 impl Gui {
-    fn host_card(&mut self, ui: &mut egui::Ui, ctx: &egui::Context) {
-        let hosting = self.host.as_mut().is_some_and(Proc::running);
+    fn host_card(&mut self, ui: &mut egui::Ui) {
+        let hosting = self.host.active();
+        #[cfg(target_os = "linux")]
+        let changing = self.host_job.is_some();
+        #[cfg(not(target_os = "linux"))]
+        let changing = false;
         card(ui, "This computer", |ui| {
             ui.horizontal(|ui| {
-                let (color, text, detail) = match &self.host {
-                    Some(h) if hosting => {
-                        let s = h.status();
-                        let color = if s.text.contains(" is connected") {
-                            green(ui)
-                        } else {
-                            amber(ui)
-                        };
-                        (color, s.text, s.stats)
+                let (text, detail, color) = match &self.host {
+                    hosting::State::Stopped => {
+                        ("Hosting stopped", "", ui.visuals().weak_text_color())
                     }
-                    Some(h) => (
-                        ui.visuals().error_fg_color,
-                        "Hosting stopped".to_string(),
-                        h.exited.clone().unwrap_or_default(),
-                    ),
-                    None => (
-                        ui.visuals().weak_text_color(),
-                        "Not hosting".to_string(),
-                        String::new(),
-                    ),
+                    hosting::State::Starting => ("Starting host…", "", amber(ui)),
+                    hosting::State::Waiting(why) => {
+                        ("Waiting for Tailscale", why.as_str(), amber(ui))
+                    }
+                    hosting::State::Ready(addr) => {
+                        ("Ready for connections", addr.as_str(), green(ui))
+                    }
+                    hosting::State::Busy(who) => {
+                        ("Desktop session in progress", who.as_str(), green(ui))
+                    }
+                    hosting::State::Blocked(why) => {
+                        ("Hosting blocked", why.as_str(), ui.visuals().error_fg_color)
+                    }
                 };
                 dot(ui, color);
                 ui.vertical(|ui| {
                     ui.label(RichText::new(text).strong());
-                    let hint = if detail.is_empty() && !hosting {
-                        "Start hosting to let your other devices see and control this screen."
-                            .to_string()
-                    } else {
-                        detail
-                    };
-                    ui.label(RichText::new(hint).small().weak());
-                });
-                ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                    if hosting {
-                        if ui.button("Stop hosting").clicked() {
-                            if let Some(h) = &mut self.host {
-                                h.stop();
-                            }
-                            self.host = None;
-                        }
-                    } else if ui.button(RichText::new("Start hosting").strong()).clicked() {
-                        self.start_host(ctx);
+                    if !detail.is_empty() {
+                        ui.label(RichText::new(detail).small().weak());
                     }
-                    ui.add_enabled_ui(!hosting, |ui| {
-                        egui::ComboBox::from_id_salt("encoder")
-                            .selected_text(&self.encoder)
-                            .show_ui(ui, |ui| {
-                                ui.selectable_value(&mut self.encoder, AUTO.to_string(), AUTO);
-                                for e in &self.encoders {
-                                    ui.selectable_value(&mut self.encoder, e.clone(), e);
-                                }
-                            })
-                            .response
-                            .on_hover_text(
-                                "Video encoder. Automatic tries hardware encoders first.",
-                            );
+                });
+                #[cfg(target_os = "linux")]
+                ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                    let action = if hosting {
+                        "Stop hosting"
+                    } else {
+                        "Start hosting"
+                    };
+                    if ui
+                        .add_enabled(!changing, egui::Button::new(action))
+                        .clicked()
+                    {
+                        if hosting {
+                            self.host_action(ui.ctx(), hosting::stop());
+                        } else {
+                            self.host_action(ui.ctx(), hosting::start());
+                        }
+                    }
+                });
+            });
+            #[cfg(target_os = "linux")]
+            ui.horizontal(|ui| {
+                let mut enabled = self.settings.autostart && self.registration == "Enabled";
+                if ui
+                    .add_enabled(
+                        !changing,
+                        egui::Checkbox::new(&mut enabled, "Host at sign-in"),
+                    )
+                    .changed()
+                {
+                    self.host_action(ui.ctx(), hosting::set_autostart(enabled));
+                }
+                ui.label(RichText::new(&self.registration).small().weak());
+            });
+            #[cfg(not(target_os = "linux"))]
+            ui.label("Run ord host to host in the foreground.");
+            ui.add_enabled_ui(!hosting && !changing, |ui| {
+                let previous = self.settings.clone();
+                ui.horizontal_wrapped(|ui| {
+                    port_setting(ui, "Host port", &mut self.settings.port);
+                    let encoders = self.capabilities.as_ref().map_or(&[][..], |c| &c.encoders);
+                    codec_setting(ui, "Encoder", &mut self.settings.encoder, encoders);
+                });
+                if self.settings.port != previous.port || self.settings.encoder != previous.encoder
+                {
+                    self.save_host_settings(previous);
+                }
+            });
+            ui.add_enabled_ui(!changing, |ui| {
+                ui.collapsing("Shared video folders", |ui| {
+                    let mut remove = None;
+                    for (index, folder) in self.settings.libraries.iter().enumerate() {
+                        ui.horizontal(|ui| {
+                            ui.label(folder.display().to_string());
+                            if ui.small_button("Remove").clicked() {
+                                remove = Some(index);
+                            }
+                        });
+                    }
+                    if let Some(index) = remove {
+                        let previous = self.settings.clone();
+                        self.settings.libraries.remove(index);
+                        self.save_host_settings(previous);
+                    }
+                    ui.horizontal(|ui| {
+                        ui.add(
+                            egui::TextEdit::singleline(&mut self.library_folder)
+                                .hint_text("Absolute folder path")
+                                .desired_width(240.0),
+                        );
+                        if ui
+                            .add_enabled(
+                                !self.library_folder.trim().is_empty()
+                                    && self.settings.libraries.len() < library::MAX_ROOTS,
+                                egui::Button::new("Share folder"),
+                            )
+                            .clicked()
+                        {
+                            self.add_library();
+                        }
                     });
                 });
             });
+            ui.collapsing("Diagnostics", |ui| match &self.capabilities {
+                Ok(c) => {
+                    ui.label(format!(
+                        "H.264 encoders: {}",
+                        media::format_candidates(&c.encoders)
+                    ));
+                    ui.label(format!(
+                        "H.264 decoders: {}",
+                        media::format_candidates(&c.decoders)
+                    ));
+                    ui.label(if c.desktop_audio {
+                        "Desktop audio capture is supported on this OS"
+                    } else {
+                        "Desktop audio capture is unavailable on this OS"
+                    });
+                }
+                Err(e) => {
+                    ui.colored_label(ui.visuals().error_fg_color, format!("{e:#}"));
+                }
+            });
         });
+    }
+
+    fn add_library(&mut self) {
+        let path = PathBuf::from(self.library_folder.trim());
+        if !path.is_absolute() {
+            self.notice = Some("Enter an absolute folder path.".into());
+            return;
+        }
+        match path.canonicalize() {
+            Ok(path) if path.is_dir() => {
+                if !self.settings.libraries.contains(&path) {
+                    let previous = self.settings.clone();
+                    self.settings.libraries.push(path);
+                    self.save_host_settings(previous);
+                }
+                self.library_folder.clear();
+            }
+            _ => self.notice = Some("The folder is unavailable.".into()),
+        }
+    }
+
+    fn video_card(&mut self, ui: &mut egui::Ui, ctx: &egui::Context, devices: &[Device]) {
+        let mut play = None;
+        card(ui, "Video libraries", |ui| {
+            ui.horizontal_wrapped(|ui| {
+                port_setting(ui, "Remote port", &mut self.remote_port);
+                let browser = &mut self.browser;
+                let available = devices
+                    .iter()
+                    .filter(|d| matches!(d.app, AppState::Ready | AppState::Busy));
+                egui::ComboBox::from_id_salt("video_device")
+                    .selected_text(if browser.device.is_empty() {
+                        "Choose a device"
+                    } else {
+                        &browser.device
+                    })
+                    .show_ui(ui, |ui| {
+                        for device in available {
+                            let name = device.node.short_name();
+                            ui.selectable_value(&mut browser.device, name.to_string(), name);
+                        }
+                    });
+                ui.add(
+                    egui::TextEdit::singleline(&mut browser.device)
+                        .hint_text("Tailscale name or IP")
+                        .desired_width(160.0),
+                );
+                if ui
+                    .add_enabled(
+                        !browser.device.trim().is_empty(),
+                        egui::Button::new("Browse"),
+                    )
+                    .clicked()
+                {
+                    browser.open(&self.rt, self.remote_port, LibraryRequest::Roots);
+                }
+            });
+            if let Some(pending) = &mut self.browser.pending {
+                match pending.try_recv() {
+                    Ok(result) => {
+                        self.browser.pending = None;
+                        match result {
+                            Ok(LibraryReply::Roots(roots)) => self.browser.roots = roots,
+                            Ok(LibraryReply::Entries { entries, more }) => {
+                                self.browser.entries.extend(entries);
+                                self.browser.more = more;
+                            }
+                            Ok(_) => {
+                                self.browser.error =
+                                    Some("Unexpected reply from the media host.".into())
+                            }
+                            Err(e) => self.browser.error = Some(format!("{e:#}")),
+                        }
+                    }
+                    Err(tokio::sync::oneshot::error::TryRecvError::Empty) => {
+                        ui.spinner();
+                    }
+                    Err(e) => {
+                        self.browser.pending = None;
+                        self.browser.error = Some(e.to_string());
+                    }
+                }
+            }
+            let browser = &mut self.browser;
+            if let Some(error) = &browser.error {
+                ui.colored_label(ui.visuals().error_fg_color, error);
+            }
+            if browser.pending.is_some() {
+                return;
+            }
+            if let Some(path) = browser.path.clone() {
+                ui.horizontal(|ui| {
+                    if ui.button("Back").clicked() {
+                        let mut parent = path.clone();
+                        if parent.parts.pop().is_some() {
+                            browser.open(
+                                &self.rt,
+                                self.remote_port,
+                                LibraryRequest::Browse {
+                                    path: parent,
+                                    after: None,
+                                },
+                            );
+                        } else {
+                            browser.open(&self.rt, self.remote_port, LibraryRequest::Roots);
+                        }
+                    }
+                    let root = browser
+                        .roots
+                        .iter()
+                        .find(|r| r.id == path.library)
+                        .map_or("Library", |root| root.name.as_str());
+                    ui.label(
+                        std::iter::once(root)
+                            .chain(path.parts.iter().map(String::as_str))
+                            .collect::<Vec<_>>()
+                            .join(" / "),
+                    );
+                });
+                if browser.pending.is_some() {
+                    return;
+                }
+                egui::ScrollArea::vertical()
+                    .id_salt("titles")
+                    .max_height(420.0)
+                    .show(ui, |ui| {
+                        let mut folder = None;
+                        for entry in &browser.entries {
+                            ui.horizontal(|ui| {
+                                if entry.directory {
+                                    if ui.button(&entry.name).clicked() {
+                                        folder = Some(entry.name.clone());
+                                    }
+                                } else {
+                                    ui.label(&entry.name);
+                                    if ui.small_button("Play").clicked() {
+                                        let mut title = path.clone();
+                                        title.parts.push(entry.name.clone());
+                                        play = Some((browser.target.clone(), browser.port, title));
+                                    }
+                                }
+                            });
+                        }
+                        if let Some(name) = folder {
+                            let mut child = path.clone();
+                            child.parts.push(name);
+                            browser.open(
+                                &self.rt,
+                                self.remote_port,
+                                LibraryRequest::Browse {
+                                    path: child,
+                                    after: None,
+                                },
+                            );
+                        }
+                    });
+                if browser.more && ui.button("Show more").clicked() {
+                    let after = browser.entries.last().map(|entry| entry.name.clone());
+                    browser.open(
+                        &self.rt,
+                        self.remote_port,
+                        LibraryRequest::Browse { path, after },
+                    );
+                } else if browser.entries.is_empty()
+                    && browser.error.is_none()
+                    && browser.pending.is_none()
+                {
+                    ui.label("No videos in this folder.");
+                }
+            } else {
+                let mut selected = None;
+                for root in &browser.roots {
+                    if ui.button(&root.name).clicked() {
+                        selected = Some(root.id);
+                    }
+                }
+                if let Some(library) = selected {
+                    browser.open(
+                        &self.rt,
+                        self.remote_port,
+                        LibraryRequest::Browse {
+                            path: MediaPath {
+                                library,
+                                parts: Vec::new(),
+                            },
+                            after: None,
+                        },
+                    );
+                }
+                if !browser.target.is_empty() && browser.error.is_none() && browser.roots.is_empty()
+                {
+                    ui.label("This device has no shared video folders.");
+                }
+            }
+        });
+        if let Some((target, port, path)) = play {
+            self.play(target, port, path, ctx);
+        }
     }
 
     fn sessions_card(&mut self, ui: &mut egui::Ui) {
@@ -679,6 +1165,15 @@ impl Gui {
         }
         let mut dismiss = None;
         card(ui, "Sessions", |ui| {
+            if self
+                .sessions
+                .iter()
+                .any(|session| session.mode == "Work / Game")
+            {
+                ui.label(RichText::new(
+                    "Ctrl+Alt+G captures or releases the mouse, Ctrl+Alt+F toggles fullscreen, Ctrl+Alt+Q disconnects.",
+                ).small().weak());
+            }
             for (i, s) in self.sessions.iter_mut().enumerate() {
                 let running = s.proc.running();
                 let status = s.proc.status();
@@ -696,7 +1191,7 @@ impl Gui {
                             (Some(why), false) => why.clone(),
                             _ => status.text.clone(),
                         };
-                        ui.label(RichText::new(format!("{} · {}", s.device, s.profile)).strong());
+                        ui.label(RichText::new(format!("{} · {}", s.device, s.mode)).strong());
                         ui.label(RichText::new(state).small());
                         if running && !status.stats.is_empty() {
                             ui.label(RichText::new(&status.stats).small().weak());
@@ -726,6 +1221,7 @@ impl Gui {
         ctx: &egui::Context,
         devices: &[Device],
         refreshing: bool,
+        probe_port: Option<u16>,
     ) {
         ui.horizontal(|ui| {
             ui.label(RichText::new("Your devices").strong().size(15.0));
@@ -734,8 +1230,7 @@ impl Gui {
                     .add_enabled(!refreshing, egui::Button::new("Refresh"))
                     .clicked()
                 {
-                    self.last_refresh = Some(Instant::now());
-                    self.refresh(ctx.clone());
+                    self.refresh(ctx.clone(), true);
                 }
                 if refreshing {
                     ui.spinner();
@@ -745,22 +1240,13 @@ impl Gui {
         egui::Frame::group(ui.style()).inner_margin(12.0).corner_radius(8.0).show(ui, |ui| {
             ui.set_width(ui.available_width());
             ui.horizontal_wrapped(|ui| {
-                ui.label("Connect as");
-                for (p, hint) in [
-                    (Profile::Work, "30 fps, sharp text, light on bandwidth"),
-                    (Profile::Game, "60 fps, lowest delay, captures the mouse on click"),
-                    (Profile::Video, "60 fps, smooth playback with a short buffer"),
-                ] {
-                    let name = match p {
-                        Profile::Work => "Work",
-                        Profile::Game => "Game",
-                        Profile::Video => "Video",
-                    };
-                    ui.selectable_value(&mut self.profile, p, name).on_hover_text(hint);
-                }
-                ui.separator();
                 ui.checkbox(&mut self.view_only, "View only")
                     .on_hover_text("Watch without sending keyboard or mouse input");
+            });
+            ui.horizontal_wrapped(|ui| {
+                port_setting(ui, "Remote port", &mut self.remote_port);
+                let decoders = self.capabilities.as_ref().map_or(&[][..], |c| &c.decoders);
+                codec_setting(ui, "Decoder", &mut self.decoder, decoders);
             });
             ui.separator();
 
@@ -789,7 +1275,12 @@ impl Gui {
                         } else {
                             ui.label(RichText::new("Offline").weak());
                         }
-                        let (text, ready) = match &d.app {
+                        let app = if n.online && probe_port != Some(self.remote_port) {
+                            &AppState::Checking
+                        } else {
+                            &d.app
+                        };
+                        let (text, ready) = match app {
                             AppState::Checking => ("Checking…".to_string(), false),
                             AppState::Ready => ("Hosting".to_string(), true),
                             AppState::Busy => ("In a session".to_string(), false),
@@ -799,13 +1290,13 @@ impl Gui {
                         };
                         let label = if ready { RichText::new(text).color(green(ui)) } else { RichText::new(text).weak() };
                         let resp = ui.label(label);
-                        if let AppState::Refused(why) = &d.app {
+                        if let AppState::Refused(why) = app {
                             resp.on_hover_text(why);
                         }
                         let hint = if ready {
                             "Open a session"
                         } else {
-                            "Start hosting on that device first"
+                            "Start hosting on that device and check the remote port"
                         };
                         if !n.online {
                             ui.label("");
@@ -855,14 +1346,5 @@ mod tests {
             ("ERROR", "bad")
         );
         assert_eq!(split_log_line("plain"), ("", "plain"));
-    }
-
-    #[test]
-    fn host_status() {
-        let mut s = Status::default();
-        interpret_host(&mut s, "room-pc (me@example.com) connected, game profile");
-        assert_eq!(s.text, "room-pc is connected (game)");
-        interpret_host(&mut s, "room-pc disconnected");
-        assert_eq!(s.text, "Waiting for one of your devices");
     }
 }

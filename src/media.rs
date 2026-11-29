@@ -6,7 +6,6 @@
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::thread::JoinHandle;
-use std::time::Duration;
 
 use anyhow::{Context, Result, anyhow};
 use gstreamer as gst;
@@ -16,6 +15,31 @@ use crate::profile::Profile;
 
 pub fn init() -> Result<()> {
     gst::init().context("could not start GStreamer; is it installed?")
+}
+
+pub struct Capabilities {
+    pub encoders: Vec<&'static str>,
+    pub decoders: Vec<&'static str>,
+    pub desktop_audio: bool,
+}
+
+impl Capabilities {
+    pub fn detect() -> Result<Self> {
+        init()?;
+        Ok(Self {
+            encoders: encoder_candidates(),
+            decoders: decoder_candidates(),
+            desktop_audio: host_audio(Profile::Work).is_some(),
+        })
+    }
+}
+
+pub fn format_candidates(candidates: &[&str]) -> String {
+    if candidates.is_empty() {
+        "none found".to_string()
+    } else {
+        candidates.join(", ")
+    }
 }
 
 pub fn available(factory: &str) -> bool {
@@ -127,7 +151,7 @@ pub fn host_video(encoder: &str, profile: Profile) -> String {
 pub fn configure_encoder(enc: &gst::Element, factory: &str, profile: Profile) {
     let kbps = profile.bitrate_kbps();
     let fps = profile.fps();
-    let game = profile == Profile::Game;
+    let game = profile != Profile::Video;
     let kbps_s = kbps.to_string();
     // Room for roughly two frames limits bitrate spikes, which become delay.
     let vbv = (kbps * 2 / fps).to_string();
@@ -333,7 +357,10 @@ impl Pipe {
                     gst::MessageView::Warning(w) => {
                         log::debug!("{label} pipeline warning: {}", w.error())
                     }
-                    gst::MessageView::Eos(_) => break,
+                    gst::MessageView::Eos(_) => {
+                        on_error("pipeline ended".into());
+                        break;
+                    }
                     _ => {}
                 }
             }
@@ -354,5 +381,3 @@ impl Drop for Pipe {
         }
     }
 }
-
-pub const START_TIMEOUT: Duration = Duration::from_secs(5);

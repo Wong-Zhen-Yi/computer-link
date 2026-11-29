@@ -4,26 +4,23 @@ use serde::{Deserialize, Serialize};
 /// and the client tunes playback to match.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, clap::ValueEnum)]
 pub enum Profile {
-    /// Sharp text and modest bandwidth.
+    /// Shared Work / Game preset.
     Work,
-    /// Lowest delay and a captured mouse.
+    /// Alias for the shared Work / Game preset.
     Game,
     /// Smooth playback: frames are held briefly so they show at an even pace.
+    #[value(hide = true)]
     Video,
 }
 
 impl Profile {
     pub fn fps(self) -> u32 {
-        match self {
-            Profile::Work => 30,
-            Profile::Game | Profile::Video => 60,
-        }
+        60
     }
 
     pub fn bitrate_kbps(self) -> u32 {
         match self {
-            Profile::Work => 12_000,
-            Profile::Game => 30_000,
+            Profile::Work | Profile::Game => 30_000,
             Profile::Video => 20_000,
         }
     }
@@ -32,8 +29,7 @@ impl Profile {
     /// encoder is asked for a fresh keyframe, so delay can't pile up.
     pub fn max_send_age_ms(self) -> u64 {
         match self {
-            Profile::Game => 80,
-            Profile::Work => 250,
+            Profile::Work | Profile::Game => 80,
             Profile::Video => 400,
         }
     }
@@ -48,14 +44,14 @@ impl Profile {
     }
 
     pub fn audio_bitrate(self) -> u32 {
-        match self {
-            Profile::Work => 64_000,
-            Profile::Game | Profile::Video => 128_000,
-        }
+        128_000
     }
 
-    pub fn captures_mouse(self) -> bool {
-        self == Profile::Game
+    pub fn client_request(self) -> Self {
+        match self {
+            Self::Work | Self::Game => Self::Game,
+            Self::Video => Self::Video,
+        }
     }
 }
 

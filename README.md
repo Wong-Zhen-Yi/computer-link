@@ -3,8 +3,8 @@
 Remote desktop between your own computers on one Tailscale tailnet, for work,
 gaming and watching video. One program, `ord`, acts as host or client.
 
-Status: working on Linux (X11) as host and client. Windows and macOS code paths
-are written but have not been built or tested yet. See [docs/design.md](docs/design.md).
+Linux X11 is the implementation target for background hosting and Video. The
+Windows and macOS desktop hosts are experimental. See [docs/design.md](docs/design.md).
 
 ## How it works
 
@@ -16,36 +16,46 @@ are written but have not been built or tested yet. See [docs/design.md](docs/des
   connecting device belongs to. Only untagged devices signed in as the same
   Tailscale user get in. There are no passwords or pairing codes.
 
+## Install on Linux X11
+
+After building, run `./target/release/ord install` from your X11 session. The
+installer prints the stable path to your per-user copy of ORD. Run that copy
+without arguments to open the launcher.
+
+The installer registers the background host with XDG Autostart, starts it in an
+active X11 session, and retains your saved port, encoder and startup preference
+when rerun. Start Tailscale on both devices and sign in to both with the same
+Tailscale user. `ord uninstall` stops the installed host and removes the
+executable and startup entry. It keeps your preferences and shared-folder
+settings. The background host log is in
+`${XDG_DATA_HOME:-$HOME/.local/share}/open-remote-desktop/host.log`.
+
 ## Use
 
-Run `ord` with no arguments to open the app window:
+- **This computer** shows host status and the **Host at sign-in** setting.
+  **Stop hosting** ends incoming desktop sessions and file playback for the
+  current login. **Start hosting** resumes it. Closing the launcher leaves the
+  background host running.
+- **Work / Game** opens a desktop session. You can choose a decoder or turn on
+  **View only**. The mouse starts uncaptured.
+- **Video** browses and plays files from a device even while its desktop is in
+  use. On the host, open **Shared video folders** and add an absolute path for
+  each library. On the client, choose a device and click **Browse**. Open a
+  title to play it, pause, or seek. ORD streams the original when the client
+  can decode it and uses FFmpeg on the host as a fallback.
+- **Sessions** shows outgoing sessions and desktop streaming stats. **Activity**
+  shows session logs.
 
-- **This computer:** Start or stop hosting, pick an encoder, and see who is
-  connected.
-- **Your devices:** every device signed in to your tailnet, its network path
-  (direct or relayed), and whether it's hosting. Pick Work, Game or Video, then
-  Connect. Devices are checked again every 15 seconds.
-- **Sessions:** each open session with live frame rate, bitrate and delay, and
-  a Disconnect button.
-- **Activity:** the log from hosting and every session.
+Both ports default to 47820. Set the client remote port to match the host port.
+The launcher refreshes devices every 15 seconds.
 
-Hosting and each session run as separate `ord` processes started by the window.
-Closing the window stops them.
-
-The same features are available from the command line. On the computer you
-want to control:
-
-```sh
-ord host
-```
-
-On the computer you're sitting at:
+Run `ord host` to host in the foreground using the saved port and encoder. To
+find a device and open a session, run these commands from the client.
 
 ```sh
-ord devices                          # your devices and which ones are hosting
-ord connect room-pc                  # work profile (default)
-ord connect room-pc --profile game   # lowest delay, captures the mouse on click
-ord connect room-pc --profile video  # smooth playback, ~120 ms buffer
+ord devices
+ord connect room-pc
+ord connect room-pc --profile game
 ```
 
 `ord check` shows the encoders and decoders found on this computer.
@@ -60,11 +70,9 @@ The client prints frame rate, bitrate, round-trip time and frame jitter every
 five seconds, and warns if Tailscale is relaying traffic instead of connecting
 directly (relayed traffic adds delay, which matters most for gaming).
 
-| Profile | Frame rate | Video bitrate | Playback |
-| --- | --- | --- | --- |
-| work | 30 | 12 Mbit/s | immediate |
-| game | 60 | 30 Mbit/s | immediate, mouse captured |
-| video | 60 | 20 Mbit/s | 120 ms buffer, even pacing |
+Both `--profile work` and `--profile game` select the same preset. It captures
+at up to 60 fps, targets 30 Mbit/s for H.264 and 128 kbit/s for Opus, drops
+frames older than 80 ms before sending, and plays immediately on the client.
 
 Options: `--port` on every command, `ord host --encoder x264enc` and
 `ord connect --decoder avdec_h264` to force an element, `ord connect --view-only`
@@ -84,8 +92,10 @@ sudo apt install libgstreamer1.0-dev libgstreamer-plugins-base1.0-dev \
 cargo build --release
 ```
 
-The host must run inside an X11 desktop session. Wayland is not supported yet.
-NVIDIA hardware encoding comes from `gstreamer1.0-plugins-bad` with the
+The background desktop host uses a signed-in X11 desktop session. Video libraries
+use Linux 5.6 or newer for safe file access. Install FFmpeg with the `fd:` input
+protocol and the `libx264` encoder on the host to enable transcoding. FFmpeg 8
+works with this setup. NVIDIA hardware encoding comes from `gstreamer1.0-plugins-bad` with the
 proprietary driver.
 
 **Windows** (untested): install the GStreamer MSVC 64-bit runtime and
@@ -103,3 +113,19 @@ permission. Desktop audio capture is not implemented on macOS yet.
 ```sh
 cargo test
 ```
+
+To exercise the desktop and Video transports end to end, generate a ten-second
+test clip and share its folder on a test host with FFmpeg installed.
+
+```sh
+gst-launch-1.0 -q videotestsrc num-buffers=240 \
+  ! video/x-raw,width=320,height=180,framerate=24/1 \
+  ! x264enc speed-preset=ultrafast key-int-max=24 ! h264parse ! mp4mux \
+  ! filesink location=test.mp4
+ORD_SMOKE_ADDR=100.x.y.z:47820 cargo test video_and_desktop -- --ignored
+```
+
+Place the fixture in the first shared library. Run
+`video_with_unavailable_desktop` as the test filter to verify that the same
+media plays while a host without an accessible X11 display refuses desktop
+requests.

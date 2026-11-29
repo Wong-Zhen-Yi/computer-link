@@ -16,6 +16,8 @@ use serde::Deserialize;
 pub struct Node {
     #[serde(default)]
     pub host_name: String,
+    #[serde(rename = "ID", default)]
+    pub id: String,
     #[serde(rename = "DNSName", default)]
     pub dns_name: String,
     #[serde(rename = "OS", default)]
@@ -151,6 +153,16 @@ pub struct Peer {
 }
 
 fn tailscale_bin() -> &'static str {
+    #[cfg(target_os = "linux")]
+    for path in [
+        "/usr/bin/tailscale",
+        "/usr/local/bin/tailscale",
+        "/snap/bin/tailscale",
+    ] {
+        if std::path::Path::new(path).is_file() {
+            return path;
+        }
+    }
     #[cfg(target_os = "macos")]
     {
         const APP: &str = "/Applications/Tailscale.app/Contents/MacOS/Tailscale";
@@ -176,9 +188,37 @@ fn run(args: &[&str]) -> Result<Vec<u8>> {
     Ok(out.stdout)
 }
 
+async fn run_bounded(args: &[&str]) -> Result<Vec<u8>> {
+    let child = tokio::process::Command::new(tailscale_bin())
+        .args(args)
+        .kill_on_drop(true)
+        .output();
+    let out = tokio::time::timeout(std::time::Duration::from_secs(3), child)
+        .await
+        .context("Tailscale did not respond")?
+        .context("could not run the Tailscale CLI")?;
+    if !out.status.success() {
+        bail!(
+            "tailscale {}: {}",
+            args.join(" "),
+            String::from_utf8_lossy(&out.stderr).trim()
+        );
+    }
+    Ok(out.stdout)
+}
+
 pub fn status() -> Result<Status> {
-    let mut status: Status = serde_json::from_slice(&run(&["status", "--json"])?)
-        .context("unexpected `tailscale status` output")?;
+    parse_status(&run(&["status", "--json"])?)
+}
+
+pub async fn local_status() -> Result<Node> {
+    let status = parse_status(&run_bounded(&["status", "--json", "--peers=false"]).await?)?;
+    Ok(status.self_node)
+}
+
+fn parse_status(raw: &[u8]) -> Result<Status> {
+    let mut status: Status =
+        serde_json::from_slice(raw).context("unexpected `tailscale status` output")?;
     status.self_node.is_self = true;
     if status.backend_state != "Running" {
         bail!(
@@ -191,8 +231,8 @@ pub fn status() -> Result<Status> {
 
 /// Accepts `ip` only if Tailscale says it belongs to an untagged device signed
 /// in as `owner`. Any lookup failure refuses the connection.
-pub fn authorize(ip: IpAddr, owner: u64) -> Result<Peer> {
-    let raw = run(&["whois", "--json", &ip.to_string()])?;
+pub async fn authorize(ip: IpAddr, owner: u64) -> Result<Peer> {
+    let raw = run_bounded(&["whois", "--json", &ip.to_string()]).await?;
     let who: WhoIs = serde_json::from_slice(&raw).context("unexpected `tailscale whois` output")?;
     if who.node.tags.as_ref().is_some_and(|t| !t.is_empty()) {
         bail!(
@@ -224,6 +264,72 @@ pub fn is_tailnet_ip(ip: IpAddr) -> bool {
             let s = v6.segments();
             s[0] == 0xfd7a && s[1] == 0x115c && s[2] == 0xa1e0
         }
+    }
+}
+
+/// The local IPv4 address list can change before the next Tailscale poll.
+#[cfg(target_os = "linux")]
+pub struct AddressChanges(tokio::io::unix::AsyncFd<std::os::fd::OwnedFd>);
+
+#[cfg(target_os = "linux")]
+impl AddressChanges {
+    pub fn subscribe() -> std::io::Result<Self> {
+        use std::os::fd::{AsRawFd, FromRawFd, OwnedFd};
+
+        // SAFETY: socket and bind use a fully initialized netlink address;
+        // only a successful socket descriptor is transferred to OwnedFd.
+        let socket = unsafe {
+            let fd = libc::socket(
+                libc::AF_NETLINK,
+                libc::SOCK_RAW | libc::SOCK_CLOEXEC | libc::SOCK_NONBLOCK,
+                libc::NETLINK_ROUTE,
+            );
+            if fd < 0 {
+                return Err(std::io::Error::last_os_error());
+            }
+            let socket = OwnedFd::from_raw_fd(fd);
+            let mut address: libc::sockaddr_nl = std::mem::zeroed();
+            address.nl_family = libc::AF_NETLINK as _;
+            address.nl_groups = libc::RTMGRP_IPV4_IFADDR as _;
+            if libc::bind(
+                socket.as_raw_fd(),
+                (&raw const address).cast(),
+                std::mem::size_of_val(&address) as _,
+            ) < 0
+            {
+                return Err(std::io::Error::last_os_error());
+            }
+            socket
+        };
+        // SAFETY: OwnedFd keeps the same nonblocking socket open for the
+        // lifetime of its registration.
+        let registration = unsafe {
+            tokio::io::unix::AsyncFd::register_with_interest(socket, tokio::io::Interest::READABLE)
+        };
+        Ok(Self(registration.map_err(|e| e.into_parts().1)?))
+    }
+
+    pub async fn changed(&self) -> std::io::Result<()> {
+        use std::os::fd::AsRawFd;
+
+        self.0
+            .async_io(tokio::io::Interest::READABLE, |fd| {
+                let mut message = [0u8; 4096];
+                // SAFETY: recv writes at most message.len() bytes into a live buffer.
+                let len = unsafe {
+                    libc::recv(
+                        fd.as_raw_fd(),
+                        message.as_mut_ptr().cast(),
+                        message.len(),
+                        0,
+                    )
+                };
+                if len < 0 {
+                    return Err(std::io::Error::last_os_error());
+                }
+                Ok(())
+            })
+            .await
     }
 }
 

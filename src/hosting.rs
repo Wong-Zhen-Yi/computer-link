@@ -1,0 +1,612 @@
+//! Host status and shutdown shared by foreground and managed hosts.
+
+use serde::{Deserialize, Serialize};
+
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub enum State {
+    #[default]
+    Stopped,
+    Starting,
+    Waiting(String),
+    Ready(String),
+    Busy(String),
+    Blocked(String),
+}
+
+impl State {
+    pub fn active(&self) -> bool {
+        !matches!(self, Self::Stopped)
+    }
+}
+
+pub async fn shutdown_signal() {
+    #[cfg(unix)]
+    {
+        use tokio::signal::unix::{SignalKind, signal};
+        if let Ok(mut term) = signal(SignalKind::terminate()) {
+            tokio::select! {
+                _ = term.recv() => {},
+                _ = tokio::signal::ctrl_c() => {},
+            }
+            return;
+        }
+    }
+    let _ = tokio::signal::ctrl_c().await;
+}
+
+#[cfg(target_os = "linux")]
+pub use linux::*;
+
+#[cfg(target_os = "linux")]
+mod linux {
+    use std::fs::{self, File, OpenOptions, TryLockError};
+    use std::io;
+    use std::os::unix::fs::{DirBuilderExt, MetadataExt, PermissionsExt};
+    use std::os::unix::process::CommandExt;
+    use std::path::{Path, PathBuf};
+    use std::process::{Command, Stdio};
+    use std::time::Duration;
+
+    use anyhow::{Context, Result, ensure};
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+    use tokio::net::{UnixListener, UnixStream};
+    use tokio::sync::{oneshot, watch};
+
+    use super::{State, shutdown_signal};
+    use crate::settings::{Settings, atomic_write, data_dir};
+
+    const HANDOFF: Duration = Duration::from_secs(3);
+    const ENTRY: &str = "open-remote-desktop-host.desktop";
+
+    fn private_directory(dir: &Path, meta: &fs::Metadata) -> Result<()> {
+        ensure!(
+            meta.is_dir() && meta.uid() == uid() && meta.mode() & 0o077 == 0,
+            "{} must be a private directory owned by your account",
+            dir.display()
+        );
+        Ok(())
+    }
+
+    fn runtime_dir() -> Result<PathBuf> {
+        let system = PathBuf::from(format!("/run/user/{}", uid()));
+        let root = std::env::var_os("XDG_RUNTIME_DIR")
+            .map(PathBuf::from)
+            .filter(|p| p.is_absolute())
+            .or_else(|| system.is_dir().then_some(system));
+        let dir = if let Some(root) = root {
+            private_directory(&root, &fs::symlink_metadata(&root)?)?;
+            root.join("ord")
+        } else {
+            PathBuf::from(format!("/tmp/ord-{}", uid()))
+        };
+        if let Err(e) = fs::DirBuilder::new()
+            .recursive(true)
+            .mode(0o700)
+            .create(&dir)
+        {
+            return Err(e).context("could not create ORD's local control directory");
+        }
+        private_directory(&dir, &fs::symlink_metadata(&dir)?)?;
+        Ok(dir)
+    }
+
+    fn uid() -> u32 {
+        // SAFETY: geteuid takes no arguments and has no caller preconditions.
+        unsafe { libc::geteuid() }
+    }
+
+    fn register_path() -> Result<PathBuf> {
+        let config = std::env::var_os("XDG_CONFIG_HOME")
+            .map(PathBuf::from)
+            .filter(|p| p.is_absolute())
+            .or_else(|| std::env::home_dir().map(|home| home.join(".config")))
+            .context("could not find the XDG configuration folder")?;
+        Ok(config.join("autostart").join(ENTRY))
+    }
+
+    fn binary_path() -> Result<PathBuf> {
+        Ok(data_dir()?.join("bin/ord"))
+    }
+
+    fn blocked_by_desktop(entry: &str) -> bool {
+        let desktop = std::env::var("XDG_CURRENT_DESKTOP").unwrap_or_default();
+        let applies = |list: &str| {
+            list.split(';')
+                .any(|name| !name.is_empty() && desktop.split(':').any(|d| d == name))
+        };
+        entry
+            .lines()
+            .filter_map(|line| line.trim().split_once('='))
+            .any(|(key, value)| match (key, value) {
+                ("Hidden", "true")
+                | ("X-GNOME-Autostart-enabled", "false")
+                | ("X-XFCE-Autostart-enabled", "false") => true,
+                ("OnlyShowIn", names) if !desktop.is_empty() => !applies(names),
+                ("NotShowIn", names) => applies(names),
+                _ => false,
+            })
+    }
+
+    pub fn startup_status(settings: &Settings) -> Result<&'static str> {
+        if !settings.autostart {
+            return Ok("Off");
+        }
+        match fs::read_to_string(register_path()?) {
+            Ok(entry) if blocked_by_desktop(&entry) => Ok("Disabled in desktop startup settings"),
+            Ok(_) if std::env::var("XDG_SESSION_TYPE").as_deref() == Ok("wayland") => {
+                Ok("Requires a Linux X11 desktop session")
+            }
+            Ok(_) if binary_path()?.is_file() => Ok("Enabled"),
+            Ok(_) => Ok("Installed executable is missing"),
+            Err(e) if e.kind() == io::ErrorKind::NotFound => {
+                Ok("Run ord install to register startup")
+            }
+            Err(e) => Err(e.into()),
+        }
+    }
+
+    fn register(exe: &Path) -> Result<()> {
+        let exe = exe
+            .to_str()
+            .context("installation path must be valid UTF-8")?;
+        ensure!(
+            !exe.contains(['\n', '\r']),
+            "invalid startup executable path"
+        );
+        let escaped = exe
+            .replace('\\', "\\\\\\\\")
+            .replace('"', "\\\\\"")
+            .replace('`', "\\\\`")
+            .replace('$', "\\\\$")
+            .replace('%', "%%");
+        let body = format!(
+            "[Desktop Entry]\nType=Application\nName=Open Remote Desktop Host\nExec=\"{escaped}\" background-host --login\nTerminal=false\n"
+        );
+        atomic_write(&register_path()?, |file| {
+            std::io::Write::write_all(file, body.as_bytes())?;
+            Ok(())
+        })
+    }
+
+    fn remove_registration() -> Result<()> {
+        match fs::remove_file(register_path()?) {
+            Err(e) if e.kind() == io::ErrorKind::NotFound => Ok(()),
+            r => Ok(r?),
+        }
+    }
+
+    fn graphical_session() -> bool {
+        std::env::var_os("DISPLAY").is_some()
+            && match std::env::var("XDG_SESSION_TYPE").as_deref() {
+                Ok("x11") => true,
+                Ok("wayland") => false,
+                _ => std::env::var_os("WAYLAND_DISPLAY").is_none(),
+            }
+    }
+
+    pub async fn install() -> Result<()> {
+        let settings = Settings::update(|_| Ok(()))?;
+        let exe = binary_path()?;
+        atomic_write(&exe, |out| {
+            io::copy(&mut File::open(std::env::current_exe()?)?, out)?;
+            out.set_permissions(fs::Permissions::from_mode(0o755))?;
+            Ok(())
+        })?;
+        if settings.autostart {
+            if !register_path()?.try_exists()? {
+                register(&exe)?;
+            }
+            if graphical_session() && startup_status(&settings)? == "Enabled" {
+                launch(&exe, true).await?;
+            }
+        }
+        println!("ORD installed at {}", exe.display());
+        Ok(())
+    }
+
+    pub async fn uninstall() -> Result<()> {
+        remove_registration()?;
+        stop().await?;
+        match fs::remove_file(binary_path()?) {
+            Err(e) if e.kind() == io::ErrorKind::NotFound => Ok(()),
+            r => Ok(r?),
+        }
+    }
+
+    pub async fn set_autostart(enabled: bool) -> Result<()> {
+        if enabled {
+            let exe = binary_path()?;
+            ensure!(
+                exe.is_file(),
+                "run `ord install` to register hosting at sign-in"
+            );
+            if !register_path()?.try_exists()? {
+                register(&exe)?;
+            }
+            Settings::update(|settings| {
+                settings.autostart = true;
+                ensure!(
+                    startup_status(settings)? != "Disabled in desktop startup settings",
+                    "enable ORD in the desktop startup settings first"
+                );
+                Ok(())
+            })?;
+            if graphical_session() {
+                start().await?;
+            }
+        } else {
+            Settings::update(|settings| {
+                settings.autostart = false;
+                Ok(())
+            })?;
+            remove_registration()?;
+            stop().await?;
+        }
+        Ok(())
+    }
+
+    fn lock(dir: &Path, name: &str) -> Result<Option<File>> {
+        let file = OpenOptions::new()
+            .read(true)
+            .write(true)
+            .create(true)
+            .truncate(false)
+            .open(dir.join(name))?;
+        match file.try_lock() {
+            Ok(()) => Ok(Some(file)),
+            Err(TryLockError::WouldBlock) => Ok(None),
+            Err(TryLockError::Error(e)) => Err(e.into()),
+        }
+    }
+
+    pub struct Control {
+        _lock: File,
+        listener: UnixListener,
+        path: PathBuf,
+    }
+
+    impl Control {
+        pub fn bind(name: &str) -> Result<Option<Self>> {
+            let dir = runtime_dir()?;
+            let Some(lock) = lock(&dir, &format!("{name}.lock"))? else {
+                return Ok(None);
+            };
+            let path = dir.join(format!("{name}.sock"));
+            match fs::remove_file(&path) {
+                Ok(()) => {}
+                Err(e) if e.kind() == io::ErrorKind::NotFound => {}
+                Err(e) => return Err(e.into()),
+            }
+            let listener =
+                UnixListener::bind(&path).context("could not open local host control")?;
+            Ok(Some(Self {
+                _lock: lock,
+                listener,
+                path,
+            }))
+        }
+
+        pub async fn serve(&self, state: watch::Receiver<State>, stop: oneshot::Sender<()>) {
+            while let Ok((mut peer, _)) = self.listener.accept().await {
+                if !peer.peer_cred().is_ok_and(|c| c.uid() == uid()) {
+                    continue;
+                }
+                let request =
+                    tokio::time::timeout(Duration::from_millis(300), peer.read_u8()).await;
+                let current = state.borrow().clone();
+                if matches!(request, Ok(Ok(b'Q'))) {
+                    let _ = stop.send(());
+                    return;
+                }
+                if matches!(request, Ok(Ok(b'S')))
+                    && let Ok(data) = serde_json::to_vec(&current)
+                {
+                    let _ = tokio::time::timeout(Duration::from_millis(300), peer.write_all(&data))
+                        .await;
+                }
+            }
+        }
+    }
+
+    impl Drop for Control {
+        fn drop(&mut self) {
+            let _ = fs::remove_file(&self.path);
+        }
+    }
+
+    async fn request(socket: &Path, op: u8) -> Result<Option<State>> {
+        tokio::time::timeout(HANDOFF, async {
+            let mut socket = match UnixStream::connect(socket).await {
+                Ok(s) => s,
+                Err(e)
+                    if matches!(
+                        e.kind(),
+                        io::ErrorKind::NotFound | io::ErrorKind::ConnectionRefused
+                    ) =>
+                {
+                    return Ok(None);
+                }
+                Err(e) => return Err(e.into()),
+            };
+            ensure!(
+                socket.peer_cred()?.uid() == uid(),
+                "unexpected local control socket owner"
+            );
+            socket.write_u8(op).await?;
+            let mut data = Vec::new();
+            socket.take(4096).read_to_end(&mut data).await?;
+            if op == b'Q' {
+                Ok(Some(State::Stopped))
+            } else {
+                Ok(Some(serde_json::from_slice(&data)?))
+            }
+        })
+        .await
+        .context("local host control did not respond")?
+    }
+
+    pub async fn status() -> Result<State> {
+        let dir = runtime_dir()?;
+        if let Some(status) = request(&dir.join("host.sock"), b'S').await? {
+            return Ok(status);
+        }
+        if let Some(status) = request(&dir.join("supervisor.sock"), b'S').await? {
+            return Ok(status);
+        }
+        if lock(&dir, "supervisor.lock")?.is_none() || lock(&dir, "host.lock")?.is_none() {
+            return Ok(State::Starting);
+        }
+        Ok(State::Stopped)
+    }
+
+    pub async fn stop() -> Result<()> {
+        let dir = runtime_dir()?;
+        // Also stop supervision if the worker is between restarts.
+        fs::write(dir.join("stop"), b"")?;
+        fs::write(
+            dir.join("login"),
+            login_id().unwrap_or_default().to_string_lossy().as_bytes(),
+        )?;
+        let supervisor = request(&dir.join("supervisor.sock"), b'Q').await?;
+        if supervisor.is_none() {
+            let _ = request(&dir.join("host.sock"), b'Q').await?;
+        }
+        tokio::time::timeout(Duration::from_secs(8), async {
+            loop {
+                let host = lock(&dir, "host.lock")?;
+                let supervisor = lock(&dir, "supervisor.lock")?;
+                if host.is_some() && supervisor.is_some() {
+                    return Ok::<_, anyhow::Error>(());
+                }
+                tokio::time::sleep(Duration::from_millis(100)).await;
+            }
+        })
+        .await
+        .context("host is still shutting down")??;
+        Ok(())
+    }
+
+    pub async fn start() -> Result<()> {
+        let exe = binary_path()?;
+        let exe = if exe.is_file() {
+            exe
+        } else {
+            std::env::current_exe()?
+        };
+        launch(&exe, false).await
+    }
+
+    async fn launch(exe: &Path, automatic: bool) -> Result<()> {
+        ensure!(
+            graphical_session(),
+            "background hosting requires a Linux X11 desktop session"
+        );
+        let dir = runtime_dir()?;
+        if status().await?.active() || (automatic && stopped_this_login(&dir)) {
+            return Ok(());
+        }
+        let mut command = Command::new(exe);
+        command.arg("background-host");
+        if automatic {
+            command.arg("--login");
+        }
+        command
+            .stdin(Stdio::null())
+            .stdout(Stdio::null())
+            .stderr(Stdio::null());
+        // SAFETY: setsid in the child is async-signal-safe after fork.
+        unsafe {
+            command.pre_exec(|| {
+                if libc::setsid() == -1 {
+                    return Err(io::Error::last_os_error());
+                }
+                Ok(())
+            });
+        }
+        let mut child = command
+            .spawn()
+            .context("could not start the background host")?;
+        // Reap if the launcher outlives the supervisor.
+        std::thread::spawn(move || {
+            let _ = child.wait();
+        });
+        tokio::time::timeout(HANDOFF, async {
+            loop {
+                if status().await?.active() {
+                    return Ok::<_, anyhow::Error>(());
+                }
+                tokio::time::sleep(Duration::from_millis(75)).await;
+            }
+        })
+        .await
+        .with_context(|| format!("host did not start in {}", dir.display()))??;
+        Ok(())
+    }
+
+    fn login_id() -> Option<std::ffi::OsString> {
+        std::env::var_os("XDG_SESSION_ID").or_else(|| std::env::var_os("XDG_SESSION_COOKIE"))
+    }
+
+    async fn login_ended() {
+        if let Some(id) = std::env::var_os("XDG_SESSION_ID") {
+            loop {
+                tokio::time::sleep(Duration::from_secs(10)).await;
+                let query = tokio::process::Command::new("loginctl")
+                    .arg("show-session")
+                    .arg(&id)
+                    .args(["--property=State", "--value"])
+                    .kill_on_drop(true)
+                    .output();
+                match tokio::time::timeout(Duration::from_secs(2), query).await {
+                    Ok(Ok(out))
+                        if out.stdout.starts_with(b"closing")
+                            || (!out.status.success()
+                                && String::from_utf8_lossy(&out.stderr).contains("No session")) =>
+                    {
+                        return;
+                    }
+                    Ok(Ok(out)) if out.status.success() => {}
+                    _ => break,
+                }
+            }
+        }
+        // On desktops without logind, the X connection closes when the display
+        // manager resets or shuts down the X server.
+        let (ended, wait) = oneshot::channel();
+        std::thread::spawn(move || {
+            use x11rb::connection::Connection;
+
+            loop {
+                if let Ok((x11, _)) = x11rb::connect(None) {
+                    while x11.wait_for_event().is_ok() {}
+                    let _ = ended.send(());
+                    return;
+                }
+                if ended.is_closed() {
+                    return;
+                }
+                std::thread::sleep(Duration::from_secs(10));
+            }
+        });
+        let _ = wait.await;
+    }
+
+    fn stopped_this_login(dir: &Path) -> bool {
+        dir.join("stop").exists()
+            && fs::read_to_string(dir.join("login")).unwrap_or_default()
+                == login_id().unwrap_or_default().to_string_lossy()
+    }
+
+    fn host_log() -> Result<File> {
+        use std::os::unix::fs::OpenOptionsExt;
+
+        let path = data_dir()?.join("host.log");
+        if fs::metadata(&path).is_ok_and(|meta| meta.len() > 1024 * 1024) {
+            fs::rename(&path, path.with_extension("log.1"))?;
+        }
+        Ok(OpenOptions::new()
+            .mode(0o600)
+            .create(true)
+            .append(true)
+            .open(path)?)
+    }
+
+    pub async fn supervise(login: bool) -> Result<()> {
+        if !graphical_session() || (login && startup_status(&Settings::read()?)? != "Enabled") {
+            return Ok(());
+        }
+        let dir = runtime_dir()?;
+        let Some(control) = Control::bind("supervisor")? else {
+            return Ok(());
+        };
+        let stopped = dir.join("stop");
+        // Autostart can run again during a desktop session. Only a new sign-in
+        // or an explicit Start should clear a stop for the current login.
+        let current_login = login_id();
+        if login && current_login.is_some() && stopped_this_login(&dir) {
+            return Ok(());
+        }
+        match fs::remove_file(&stopped) {
+            Ok(()) => {}
+            Err(e) if e.kind() == io::ErrorKind::NotFound => {}
+            Err(e) => return Err(e.into()),
+        }
+        fs::write(
+            dir.join("login"),
+            current_login
+                .unwrap_or_default()
+                .to_string_lossy()
+                .as_bytes(),
+        )?;
+        let (state, reader) = watch::channel(State::Starting);
+        let (stop, _) = oneshot::channel();
+        let shutdown = async {
+            tokio::select! {
+                _ = shutdown_signal() => {},
+                _ = login_ended() => {},
+                _ = control.serve(reader, stop) => {},
+            }
+        };
+        tokio::pin!(shutdown);
+        let mut delay = Duration::from_secs(1);
+        let exe = std::env::current_exe()?;
+        loop {
+            if stopped.exists() {
+                return Ok(());
+            }
+            state.send_replace(State::Starting);
+            let began = tokio::time::Instant::now();
+            let mut command = tokio::process::Command::new(&exe);
+            command.arg("host").arg("--managed").kill_on_drop(true);
+            match host_log() {
+                Ok(log) => {
+                    command.stderr(Stdio::from(log));
+                }
+                Err(e) => log::warn!("could not open the host log: {e:#}"),
+            }
+            // SAFETY: prctl and getppid are async-signal-safe on Linux. The
+            // parent check covers a supervisor exit before prctl took effect.
+            let parent = std::process::id();
+            unsafe {
+                command.pre_exec(move || {
+                    if libc::prctl(libc::PR_SET_PDEATHSIG, libc::SIGTERM) == -1 {
+                        return Err(io::Error::last_os_error());
+                    }
+                    if libc::getppid() as u32 != parent {
+                        return Err(io::Error::other("host supervisor exited"));
+                    }
+                    Ok(())
+                });
+            }
+            let mut child = command.spawn().context("could not start managed host")?;
+            let exit = tokio::select! {
+                exit = child.wait() => exit?,
+                _ = &mut shutdown => {
+                    if let Some(pid) = child.id() {
+                        // SAFETY: this PID belongs to the unreaped child.
+                        unsafe { libc::kill(pid as i32, libc::SIGTERM); }
+                    }
+                    if tokio::time::timeout(Duration::from_secs(5), child.wait()).await.is_err() {
+                        child.kill().await?;
+                    }
+                    return Ok(());
+                }
+            };
+            if stopped.exists() || (exit.success() && lock(&dir, "host.lock")?.is_none()) {
+                return Ok(());
+            }
+            if began.elapsed() >= Duration::from_secs(60) {
+                delay = Duration::from_secs(1);
+            }
+            state.send_replace(State::Blocked(format!(
+                "Host exited ({exit}). Retrying in {} s. See host.log for details.",
+                delay.as_secs()
+            )));
+            tokio::select! {
+                _ = tokio::time::sleep(delay) => {},
+                _ = &mut shutdown => return Ok(()),
+            }
+            delay = (delay * 2).min(Duration::from_secs(30));
+        }
+    }
+}

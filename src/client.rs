@@ -116,7 +116,7 @@ pub fn run(opts: Options) -> Result<()> {
     }
 }
 
-fn resolve(device: &str, port: u16) -> Result<(SocketAddr, Option<tailnet::Node>)> {
+pub(crate) fn resolve(device: &str, port: u16) -> Result<(SocketAddr, Option<tailnet::Node>)> {
     if let Ok(ip) = device.parse::<IpAddr>() {
         if !tailnet::is_tailnet_ip(ip) {
             bail!("{ip} is not a Tailscale address; only devices on your tailnet can be reached");
@@ -140,7 +140,10 @@ fn resolve(device: &str, port: u16) -> Result<(SocketAddr, Option<tailnet::Node>
     Ok((SocketAddr::new(ip, port), Some(node)))
 }
 
-async fn open(endpoint: &quinn::Endpoint, addr: SocketAddr) -> Result<quinn::Connection> {
+pub(crate) async fn open(
+    endpoint: &quinn::Endpoint,
+    addr: SocketAddr,
+) -> Result<quinn::Connection> {
     let connecting = endpoint.connect(addr, "ord")?;
     match tokio::time::timeout(Duration::from_secs(5), connecting).await {
         Err(_) => bail!("no answer from {addr}; is `ord host` running there?"),
@@ -166,7 +169,9 @@ async fn connect(
         &mut send,
         &Hello {
             version: proto::VERSION,
-            request: Request::Session { profile },
+            request: Request::Session {
+                profile: profile.client_request(),
+            },
         },
     )
     .await?;
@@ -520,13 +525,6 @@ impl ApplicationHandler<UserEvent> for App {
             }
             WindowEvent::MouseInput { state, button, .. } => {
                 let down = state == ElementState::Pressed;
-                if down
-                    && !self.captured
-                    && !self.view_only
-                    && self.session.profile.captures_mouse()
-                {
-                    self.set_captured(true);
-                }
                 let button = match button {
                     winit::event::MouseButton::Left => MouseButton::Left,
                     winit::event::MouseButton::Right => MouseButton::Right,

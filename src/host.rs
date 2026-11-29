@@ -2,7 +2,7 @@
 
 use std::collections::HashSet;
 use std::net::{IpAddr, SocketAddr};
-use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
@@ -12,79 +12,217 @@ use enigo::{Axis, Coordinate, Direction, Enigo, Keyboard, Mouse};
 use gstreamer as gst;
 use gstreamer::prelude::*;
 use gstreamer_app::{AppSink, AppSinkCallbacks};
-use tokio::sync::mpsc;
+use tokio::sync::{Semaphore, mpsc, oneshot, watch};
+use tokio::task::JoinSet;
 
 use crate::media::{self, Pipe};
 use crate::profile::Profile;
 use crate::proto::{
     self, ClientControl, Hello, HostInfo, Input, MouseButton, Reply, Request, VideoHeader,
 };
-use crate::{net, tailnet};
+use crate::{hosting, library, net, tailnet};
 
 pub struct Options {
     pub port: u16,
     pub encoder: Option<String>,
 }
 
+const START_BUDGET: Duration = Duration::from_secs(12);
+const REFRESH: Duration = Duration::from_secs(10);
+
 pub async fn run(opts: Options) -> Result<()> {
-    media::init()?;
-    let status = tokio::task::spawn_blocking(tailnet::status).await??;
-    let me = status.self_node.clone();
+    let (state, reader) = watch::channel(hosting::State::Starting);
+    let (stop, stopped) = oneshot::channel();
+    #[cfg(target_os = "linux")]
+    let control = match hosting::Control::bind("host")? {
+        Some(control) => control,
+        None => {
+            log::info!("ORD is already hosting ({:?})", hosting::status().await?);
+            return Ok(());
+        }
+    };
+    #[cfg(target_os = "linux")]
+    let control_task = tokio::select! {
+        result = listen(opts, state, stopped) => result,
+        _ = async {
+            control.serve(reader, stop).await;
+            // Keep the control lock until the listener has drained its workers.
+            std::future::pending::<()>().await;
+        } => unreachable!(),
+    };
+    #[cfg(not(target_os = "linux"))]
+    let control_task = {
+        let _keep_open = (reader, stop);
+        listen(opts, state, stopped).await
+    };
+    control_task
+}
+
+async fn listen(
+    opts: Options,
+    state: watch::Sender<hosting::State>,
+    stopped: oneshot::Receiver<()>,
+) -> Result<()> {
+    let shutdown = async {
+        tokio::select! { _ = hosting::shutdown_signal() => {}, _ = stopped => {} }
+    };
+    tokio::pin!(shutdown);
+    let mut backoff = Duration::from_secs(1);
+    loop {
+        let identity = tokio::select! {
+            _ = &mut shutdown => break,
+            result = identity(opts.port) => result,
+        };
+        let identity = match identity {
+            Ok(identity) => identity,
+            Err(e) => {
+                publish(&state, hosting::State::Waiting(format!("{e:#}")));
+                tokio::select! {
+                    _ = &mut shutdown => break,
+                    _ = tokio::time::sleep(backoff) => {},
+                }
+                backoff = (backoff * 2).min(Duration::from_secs(30));
+                continue;
+            }
+        };
+        let endpoint = match net::server(identity.listen) {
+            Ok(endpoint) => endpoint,
+            Err(e) => {
+                publish(&state, hosting::State::Blocked(format!("{e:#}")));
+                tokio::select! {
+                    _ = &mut shutdown => break,
+                    _ = tokio::time::sleep(backoff) => {},
+                }
+                backoff = (backoff * 2).min(Duration::from_secs(30));
+                continue;
+            }
+        };
+        backoff = Duration::from_secs(1);
+        let shared = Arc::new(Shared {
+            owner: identity.owner,
+            name: identity.name.clone(),
+            address: identity.listen,
+            busy: AtomicBool::new(false),
+            encoder: opts.encoder.clone(),
+            state: state.clone(),
+        });
+        shared.ready();
+        let mut workers = JoinSet::new();
+        let handshake_slots = Arc::new(Semaphore::new(8));
+        let mut monitor = Box::pin(wait_for_change(&identity));
+        let stopping = loop {
+            tokio::select! {
+                _ = &mut shutdown => break true,
+                _ = &mut monitor => break false,
+                incoming = endpoint.accept() => {
+                    let Some(incoming) = incoming else { break false; };
+                    let Ok(slot) = handshake_slots.clone().try_acquire_owned() else {
+                        incoming.refuse();
+                        continue;
+                    };
+                    if workers.len() >= 32 {
+                        incoming.refuse();
+                        continue;
+                    }
+                    let shared = shared.clone();
+                    workers.spawn(async move {
+                        if let Err(e) = handle(incoming, shared, slot).await {
+                            log::debug!("connection ended: {e:#}");
+                        }
+                    });
+                }
+                result = workers.join_next(), if !workers.is_empty() => {
+                    if let Some(Err(e)) = result {
+                        log::error!("host worker failed: {e}");
+                    }
+                }
+            }
+        };
+        endpoint.close(
+            0u32.into(),
+            if stopping {
+                b"host stopped"
+            } else {
+                b"Tailscale changed"
+            },
+        );
+        while let Some(result) = workers.join_next().await {
+            if let Err(e) = result {
+                log::error!("host worker failed: {e}");
+            }
+        }
+        if stopping {
+            break;
+        }
+    }
+    publish(&state, hosting::State::Stopped);
+    Ok(())
+}
+
+#[derive(PartialEq, Eq)]
+struct Identity {
+    owner: u64,
+    node: String,
+    name: String,
+    listen: SocketAddr,
+}
+
+async fn identity(port: u16) -> Result<Identity> {
+    let me = tailnet::local_status().await?;
     let ip = me
         .ipv4()
+        .filter(|ip| tailnet::is_tailnet_ip(*ip))
         .context("this computer has no Tailscale IPv4 address")?;
-    let endpoint = net::server(SocketAddr::new(ip, opts.port))?;
-
-    let encoders = match &opts.encoder {
-        Some(e) if media::available(e) => vec![e.clone()],
-        Some(e) => bail!("GStreamer element `{e}` is not installed"),
-        None => media::encoder_candidates()
-            .into_iter()
-            .map(String::from)
-            .collect(),
-    };
-    if encoders.is_empty() {
-        bail!("no H.264 encoder found; install GStreamer's plugins (see README)");
+    if me.user_id == 0 || me.tags.as_ref().is_some_and(|t| !t.is_empty()) {
+        bail!("sign in to Tailscale as a user on an untagged device");
     }
-
-    let shared = Arc::new(Shared {
+    Ok(Identity {
         owner: me.user_id,
         name: me.short_name().to_string(),
-        busy: AtomicBool::new(false),
-        encoders,
-    });
-    log::info!(
-        "Hosting {} at {ip}:{}. Only your own Tailscale devices can connect. Encoders to try: {}",
-        shared.name,
-        opts.port,
-        shared.encoders.join(", ")
-    );
+        node: me.id,
+        listen: SocketAddr::new(ip, port),
+    })
+}
 
+async fn wait_for_change(current: &Identity) {
+    #[cfg(target_os = "linux")]
+    let mut addresses = tailnet::AddressChanges::subscribe().ok();
     loop {
-        let incoming = tokio::select! {
-            incoming = endpoint.accept() => incoming,
-            _ = tokio::signal::ctrl_c() => None,
-        };
-        let Some(incoming) = incoming else { break };
-        let shared = shared.clone();
-        tokio::spawn(async move {
-            if let Err(e) = handle(incoming, shared).await {
-                log::warn!("connection ended: {e:#}");
+        #[cfg(target_os = "linux")]
+        if let Some(watcher) = &addresses {
+            if let Ok(Err(_)) = tokio::time::timeout(REFRESH, watcher.changed()).await {
+                addresses = None;
             }
-        });
+        } else {
+            tokio::time::sleep(REFRESH).await;
+        }
+        #[cfg(not(target_os = "linux"))]
+        tokio::time::sleep(REFRESH).await;
+        match identity(current.listen.port()).await {
+            Ok(next) if &next == current => {}
+            _ => return,
+        }
     }
-    // Tell any connected client right away instead of letting it time out.
-    endpoint.close(0u32.into(), b"host stopped");
-    let _ = tokio::time::timeout(Duration::from_secs(1), endpoint.wait_idle()).await;
-    log::info!("stopped hosting");
-    Ok(())
+}
+
+fn publish(state: &watch::Sender<hosting::State>, next: hosting::State) {
+    state.send_if_modified(|current| {
+        if *current == next {
+            return false;
+        }
+        log::info!("{next:?}");
+        *current = next;
+        true
+    });
 }
 
 struct Shared {
     owner: u64,
     name: String,
+    address: SocketAddr,
     busy: AtomicBool,
-    encoders: Vec<String>,
+    encoder: Option<String>,
+    state: watch::Sender<hosting::State>,
 }
 
 impl Shared {
@@ -95,67 +233,92 @@ impl Shared {
             busy: self.busy.load(Ordering::Relaxed),
         }
     }
-}
 
-struct BusyGuard<'a>(&'a AtomicBool);
-impl Drop for BusyGuard<'_> {
-    fn drop(&mut self) {
-        self.0.store(false, Ordering::Relaxed);
+    fn ready(&self) {
+        publish(&self.state, hosting::State::Ready(self.address.to_string()));
     }
 }
 
-async fn handle(incoming: quinn::Incoming, shared: Arc<Shared>) -> Result<()> {
+struct BusyGuard<'a>(&'a Shared);
+impl Drop for BusyGuard<'_> {
+    fn drop(&mut self) {
+        self.0.ready();
+        self.0.busy.store(false, Ordering::Release);
+    }
+}
+
+async fn handle(
+    incoming: quinn::Incoming,
+    shared: Arc<Shared>,
+    slot: tokio::sync::OwnedSemaphorePermit,
+) -> Result<()> {
     let ip: IpAddr = incoming.remote_address().ip().to_canonical();
-    // Identity is checked before the QUIC handshake, so devices that aren't
-    // yours never get past the first packet.
-    let owner = shared.owner;
-    let peer = match tokio::task::spawn_blocking(move || tailnet::authorize(ip, owner)).await? {
+    if !tailnet::is_tailnet_ip(ip) {
+        incoming.refuse();
+        return Ok(());
+    }
+    let peer = match tailnet::authorize(ip, shared.owner).await {
         Ok(peer) => peer,
         Err(e) => {
-            log::warn!("refused {ip}: {e:#}");
+            log::debug!("refused {ip}: {e:#}");
             incoming.refuse();
             return Ok(());
         }
     };
-    let conn = incoming.await?;
-    let (mut send, mut recv) = conn.accept_bi().await?;
-    let hello: Hello = proto::read_msg(&mut recv)
-        .await?
-        .context("client sent no hello")?;
+    let (conn, mut send, recv, hello) = tokio::time::timeout(Duration::from_secs(5), async {
+        let conn = incoming.await?;
+        let (send, mut recv) = conn.accept_bi().await?;
+        let hello: Hello = proto::read_msg(&mut recv)
+            .await?
+            .context("client sent no hello")?;
+        anyhow::Ok((conn, send, recv, hello))
+    })
+    .await
+    .context("handshake or hello timed out")??;
+    drop(slot);
     if hello.version != proto::VERSION {
-        let why = format!(
-            "version mismatch: host speaks {}, client {}",
-            proto::VERSION,
-            hello.version
-        );
-        proto::write_msg(&mut send, &Reply::Refused(why.clone())).await?;
-        bail!(why);
+        return reply(
+            &mut send,
+            Reply::Refused(format!(
+                "version mismatch: host speaks {}, client {}",
+                proto::VERSION,
+                hello.version
+            )),
+        )
+        .await;
     }
     match hello.request {
-        Request::Probe => {
-            proto::write_msg(&mut send, &Reply::Info(shared.info())).await?;
-            let _ = send.finish();
-            let _ = tokio::time::timeout(Duration::from_secs(3), conn.closed()).await;
-            Ok(())
-        }
+        Request::Probe => reply(&mut send, Reply::Info(shared.info())).await,
         Request::Session { profile } => {
             if shared.busy.swap(true, Ordering::AcqRel) {
-                proto::write_msg(&mut send, &Reply::Refused("already in a session".into())).await?;
-                let _ = send.finish();
-                let _ = tokio::time::timeout(Duration::from_secs(3), conn.closed()).await;
-                return Ok(());
+                return reply(&mut send, Reply::Refused("already in a session".into())).await;
             }
-            let _busy = BusyGuard(&shared.busy);
-            log::info!(
-                "{} ({}) connected, {profile} profile",
-                peer.device,
-                peer.login
-            );
+            let _busy = BusyGuard(&shared);
+            publish(&shared.state, hosting::State::Busy(peer.device.clone()));
+            log::info!("{} ({}) requested {profile}", peer.device, peer.login);
             let result = session(&conn, send, recv, profile, &shared).await;
-            log::info!("{} disconnected", peer.device);
+            match &result {
+                Ok(()) => conn.close(0u32.into(), b"desktop session ended"),
+                Err(e) => {
+                    let reason = format!("{e:#}");
+                    log::warn!("desktop session ended: {reason}");
+                    conn.close(1u32.into(), reason.as_bytes());
+                }
+            }
             result
         }
+        Request::Library(request) => library::serve(conn, send, recv, request).await,
     }
+}
+
+async fn reply(send: &mut quinn::SendStream, reply: Reply) -> Result<()> {
+    tokio::time::timeout(Duration::from_secs(2), async {
+        proto::write_msg(send, &reply).await?;
+        send.finish()?;
+        let _ = send.stopped().await;
+        anyhow::Ok(())
+    })
+    .await?
 }
 
 struct Frame {
@@ -199,19 +362,42 @@ struct Video {
     encoder: String,
     width: u32,
     height: u32,
+    errors: mpsc::UnboundedReceiver<String>,
 }
 
 /// Tries each encoder in turn until one actually produces a frame.
 fn start_video(
-    encoders: &[String],
+    encoder: Option<String>,
     profile: Profile,
     clock: Instant,
     frames: mpsc::Sender<Frame>,
-    failed: mpsc::UnboundedSender<String>,
+    cancelled: &AtomicBool,
 ) -> Result<Video> {
-    let mut last = anyhow!("no encoders to try");
-    for enc in encoders {
-        match try_video(enc, profile, clock, frames.clone(), failed.clone()) {
+    media::init()?;
+    let encoders: Vec<String> = match encoder {
+        Some(e) if media::available(&e) => vec![e],
+        Some(e) => bail!("GStreamer encoder {e} is not installed"),
+        None => media::encoder_candidates()
+            .into_iter()
+            .map(String::from)
+            .collect(),
+    };
+    if encoders.is_empty() {
+        bail!("no H.264 encoder found; install the GStreamer plugins listed in the README");
+    }
+    let deadline = clock + START_BUDGET - Duration::from_millis(750);
+    let mut last = anyhow!("no encoder could be started within the startup budget");
+    for (i, enc) in encoders.iter().enumerate() {
+        if cancelled.load(Ordering::Acquire) {
+            bail!("session ended during startup");
+        }
+        let remaining = deadline.saturating_duration_since(Instant::now());
+        if remaining.is_zero() {
+            break;
+        }
+        // Leave time for each fallback, including x264, even when a GPU encoder stalls.
+        let budget = (remaining / (encoders.len() - i) as u32).min(Duration::from_secs(4));
+        match try_video(enc, profile, clock, frames.clone(), budget, cancelled) {
             Ok(video) => return Ok(video),
             Err(e) => {
                 log::warn!("encoder {enc} did not work: {e:#}");
@@ -219,7 +405,9 @@ fn start_video(
             }
         }
     }
-    Err(last.context("could not start screen capture with any encoder"))
+    Err(last.context(
+        "could not capture the signed-in desktop; check screen access and encoder availability",
+    ))
 }
 
 fn try_video(
@@ -227,8 +415,10 @@ fn try_video(
     profile: Profile,
     clock: Instant,
     frames: mpsc::Sender<Frame>,
-    failed: mpsc::UnboundedSender<String>,
+    budget: Duration,
+    cancelled: &AtomicBool,
 ) -> Result<Video> {
+    let deadline = Instant::now() + budget;
     let mut pipe = Pipe::parse(&media::host_video(encoder, profile))?;
     media::configure_encoder(&pipe.get("enc")?, encoder, profile);
     let sink = pipe
@@ -277,31 +467,42 @@ fn try_video(
             .build(),
     );
 
-    let started = Arc::new(AtomicBool::new(false));
-    let started_cb = started.clone();
+    // Give each attempt its own error channel until it has produced a frame.
+    let (error_tx, mut error_rx) = mpsc::unbounded_channel();
     pipe.start("video", move |e| {
-        if started_cb.load(Ordering::Acquire) {
-            let _ = failed.send(e);
-        } else {
-            let _ = ready_tx.try_send(Err(e));
-        }
+        let _ = error_tx.send(e);
     })?;
-    let (width, height) = match ready_rx.recv_timeout(media::START_TIMEOUT) {
-        Ok(Ok(size)) => size,
-        Ok(Err(e)) => bail!(e),
-        Err(_) => bail!("no picture within {:?}", media::START_TIMEOUT),
+    let (width, height) = loop {
+        if cancelled.load(Ordering::Acquire) {
+            bail!("session ended during startup");
+        }
+        if let Ok(e) = error_rx.try_recv() {
+            bail!(e);
+        }
+        let remaining = deadline.saturating_duration_since(Instant::now());
+        if remaining.is_zero() {
+            bail!("no picture within {budget:?}");
+        }
+        if let Ok(size) = ready_rx.recv_timeout(remaining.min(Duration::from_millis(50))) {
+            break size.map_err(anyhow::Error::msg)?;
+        }
     };
-    started.store(true, Ordering::Release);
     Ok(Video {
         _pipe: pipe,
         gate,
         encoder: encoder.to_string(),
         width,
         height,
+        errors: error_rx,
     })
 }
 
-fn start_audio(profile: Profile, clock: Instant, conn: quinn::Connection) -> Option<Pipe> {
+fn start_audio(
+    profile: Profile,
+    clock: Instant,
+    conn: quinn::Connection,
+    failed: mpsc::UnboundedSender<String>,
+) -> Option<Pipe> {
     let desc = media::host_audio(profile)?;
     let result = (|| -> Result<Pipe> {
         let mut pipe = Pipe::parse(&desc)?;
@@ -309,12 +510,18 @@ fn start_audio(profile: Profile, clock: Instant, conn: quinn::Connection) -> Opt
             .get("sink")?
             .downcast::<AppSink>()
             .map_err(|_| anyhow!("sink is not an appsink"))?;
+        let (ready, first_sample) = std::sync::mpsc::sync_channel(1);
+        let started = AtomicBool::new(false);
+        let first = ready.clone();
         sink.set_callbacks(
             AppSinkCallbacks::builder()
                 .new_sample(move |sink| {
                     let sample = sink.pull_sample().map_err(|_| gst::FlowError::Eos)?;
                     let buffer = sample.buffer().ok_or(gst::FlowError::Error)?;
                     let map = buffer.map_readable().map_err(|_| gst::FlowError::Error)?;
+                    if !started.swap(true, Ordering::Relaxed) {
+                        let _ = first.try_send(Ok(()));
+                    }
                     let ts = clock.elapsed().as_micros() as u64;
                     // Lost audio packets are concealed by the decoder, so
                     // unreliable datagrams are the right fit.
@@ -323,8 +530,16 @@ fn start_audio(profile: Profile, clock: Instant, conn: quinn::Connection) -> Opt
                 })
                 .build(),
         );
-        pipe.start("audio", |e| log::warn!("audio stopped: {e}"))?;
-        Ok(pipe)
+        pipe.start("audio", move |e| {
+            let _ = ready.try_send(Err(e.clone()));
+            let _ = failed.send(e);
+        })?;
+        let remaining = (clock + START_BUDGET).saturating_duration_since(Instant::now());
+        match first_sample.recv_timeout(remaining.min(Duration::from_millis(500))) {
+            Ok(Ok(())) => Ok(pipe),
+            Ok(Err(e)) => bail!(e),
+            Err(_) => bail!("desktop audio capture did not produce a sample"),
+        }
     })();
     match result {
         Ok(pipe) => Some(pipe),
@@ -344,142 +559,196 @@ async fn session(
 ) -> Result<()> {
     let clock = Instant::now();
     let (frames_tx, mut frames_rx) = mpsc::channel::<Frame>(4);
-    let (failed_tx, mut failed_rx) = mpsc::unbounded_channel::<String>();
+    let (audio_failed, mut audio_errors) = mpsc::unbounded_channel::<String>();
+    let cancelled = Arc::new(AtomicBool::new(false));
+    let encoder = shared.encoder.clone();
+    let mut startup = tokio::task::spawn_blocking({
+        let cancelled = cancelled.clone();
+        let conn = conn.clone();
+        move || {
+            let video = start_video(encoder, profile, clock, frames_tx, &cancelled)?;
+            if cancelled.load(Ordering::Acquire) {
+                bail!("session ended during startup");
+            }
+            let audio = start_audio(profile, clock, conn, audio_failed);
+            Ok::<_, anyhow::Error>((video, audio))
+        }
+    });
+    let deadline = tokio::time::Instant::from_std(clock + START_BUDGET);
+    let result = tokio::select! {
+        result = &mut startup => result.context("desktop startup worker failed")?,
+        _ = conn.closed() => {
+            cancelled.store(true, Ordering::Release);
+            drop(startup.await);
+            return Ok(());
+        }
+        _ = tokio::time::sleep_until(deadline) => {
+            cancelled.store(true, Ordering::Release);
+            let result = reply(&mut ctl_send, Reply::Refused(
+                "desktop startup timed out; check screen access and the configured encoder".into()
+            )).await;
+            drop(startup.await);
+            return result;
+        }
+    };
+    let (mut video, audio) = match result {
+        Ok(media) => media,
+        Err(e) => return reply(&mut ctl_send, Reply::Refused(format!("{e:#}"))).await,
+    };
 
-    let encoders = shared.encoders.clone();
-    let video = tokio::task::spawn_blocking(move || {
-        start_video(&encoders, profile, clock, frames_tx, failed_tx)
+    let screen = (video.width, video.height);
+    let (input_tx, input_rx) = mpsc::channel::<Input>(128);
+    let (ready, input_ready) = oneshot::channel();
+    let injector = std::thread::spawn({
+        let cancelled = cancelled.clone();
+        move || inject(input_rx, screen, ready, cancelled)
+    });
+    let result = async {
+        let input_ready = tokio::select! {
+            result = tokio::time::timeout_at(deadline, input_ready) => result,
+            _ = conn.closed() => return Ok(()),
+        };
+        let issue = match input_ready {
+            Ok(Ok(Ok(()))) => None,
+            Ok(Ok(Err(e))) => Some(e),
+            _ => Some("keyboard and mouse initialization timed out".into()),
+        };
+        if let Some(issue) = issue {
+            return reply(&mut ctl_send, Reply::Refused(issue)).await;
+        }
+        let fps = profile.fps();
+        log::info!(
+            "streaming {}x{} at up to {fps} fps with {}",
+            video.width,
+            video.height,
+            video.encoder
+        );
+        let accepted = Reply::Accepted(proto::Session {
+            host: shared.info(),
+            profile,
+            width: video.width,
+            height: video.height,
+            fps,
+            encoder: video.encoder.clone(),
+            audio: audio.is_some(),
+        });
+        tokio::time::timeout_at(
+            deadline + Duration::from_secs(1),
+            proto::write_msg(&mut ctl_send, &accepted),
+        )
+        .await??;
+
+        let max_age = Duration::from_millis(profile.max_send_age_ms());
+        let gate = video.gate.clone();
+        let writer = async {
+            let mut out = conn.open_uni().await?;
+            let mut skipping = false;
+            while let Some(frame) = frames_rx.recv().await {
+                let age = clock
+                    .elapsed()
+                    .saturating_sub(Duration::from_micros(frame.timestamp_us));
+                if age > max_age || (skipping && !frame.keyframe) {
+                    skipping = true;
+                    gate.request();
+                    continue;
+                }
+                skipping = false;
+                let header = VideoHeader {
+                    len: frame.data.len() as u32,
+                    timestamp_us: frame.timestamp_us,
+                    keyframe: frame.keyframe,
+                };
+                out.write_all(&header.encode()).await?;
+                out.write_all(&frame.data).await?;
+            }
+            anyhow::Ok(())
+        };
+
+        let control = async {
+            while let Some(msg) = proto::read_msg::<ClientControl>(&mut ctl_recv).await? {
+                match msg {
+                    ClientControl::RequestKeyframe => video.gate.request(),
+                }
+            }
+            // The client closed its control stream; keep the session going.
+            std::future::pending::<()>().await;
+            anyhow::Ok(())
+        };
+
+        let input = async {
+            let mut recv = conn.accept_uni().await?;
+            while let Some(msg) = proto::read_msg::<Input>(&mut recv).await? {
+                if input_tx.send(msg).await.is_err() {
+                    bail!("input injection stopped");
+                }
+            }
+            anyhow::Ok(())
+        };
+
+        let result = tokio::select! {
+            reason = conn.closed() => {
+                log::debug!("connection closed: {reason}");
+                Ok(())
+            }
+            r = writer => r.context("sending video"),
+            r = control => r.context("control stream"),
+            r = input => r.context("receiving input"),
+            Some(e) = video.errors.recv() => Err(anyhow!("video stopped: {e}")),
+            Some(e) = audio_errors.recv(), if audio.is_some() => Err(anyhow!("audio stopped: {e}")),
+        };
+        // A client hanging up shows up first as a failed read on some stream.
+        match (result, conn.close_reason()) {
+            (Err(_), Some(quinn::ConnectionError::ApplicationClosed(_))) => Ok(()),
+            (r, _) => r,
+        }
+    }
+    .await;
+    cancelled.store(true, Ordering::Release);
+    drop(input_tx);
+    tokio::task::spawn_blocking(move || {
+        drop(audio);
+        drop(video);
+        let _ = injector.join();
     })
     .await?;
-    let video = match video {
-        Ok(v) => v,
-        Err(e) => {
-            let _ = proto::write_msg(&mut ctl_send, &Reply::Refused(format!("{e:#}"))).await;
-            return Err(e);
-        }
-    };
-    let audio = start_audio(profile, clock, conn.clone());
-    let fps = profile.fps();
-    log::info!(
-        "streaming {}x{} at up to {fps} fps with {}",
-        video.width,
-        video.height,
-        video.encoder
-    );
-
-    let reply = Reply::Accepted(proto::Session {
-        host: shared.info(),
-        profile,
-        width: video.width,
-        height: video.height,
-        fps,
-        encoder: video.encoder.clone(),
-        audio: audio.is_some(),
-    });
-    proto::write_msg(&mut ctl_send, &reply).await?;
-
-    let screen = Arc::new((AtomicU32::new(video.width), AtomicU32::new(video.height)));
-    let (input_tx, input_rx) = std::sync::mpsc::channel::<Input>();
-    let injector = std::thread::spawn({
-        let screen = screen.clone();
-        move || inject(input_rx, screen)
-    });
-
-    let max_age = Duration::from_millis(profile.max_send_age_ms());
-    let gate = video.gate.clone();
-    let writer = async {
-        let mut out = conn.open_uni().await?;
-        let mut skipping = false;
-        while let Some(frame) = frames_rx.recv().await {
-            let age = clock
-                .elapsed()
-                .saturating_sub(Duration::from_micros(frame.timestamp_us));
-            if !frame.keyframe && (skipping || age > max_age) {
-                skipping = true;
-                gate.request();
-                continue;
-            }
-            skipping = false;
-            let header = VideoHeader {
-                len: frame.data.len() as u32,
-                timestamp_us: frame.timestamp_us,
-                keyframe: frame.keyframe,
-            };
-            out.write_all(&header.encode()).await?;
-            out.write_all(&frame.data).await?;
-        }
-        anyhow::Ok(())
-    };
-
-    let control = async {
-        while let Some(msg) = proto::read_msg::<ClientControl>(&mut ctl_recv).await? {
-            match msg {
-                ClientControl::RequestKeyframe => video.gate.request(),
-            }
-        }
-        // The client closed its control stream; keep the session going.
-        std::future::pending::<()>().await;
-        anyhow::Ok(())
-    };
-
-    let input = async {
-        let mut recv = conn.accept_uni().await?;
-        while let Some(msg) = proto::read_msg::<Input>(&mut recv).await? {
-            if input_tx.send(msg).is_err() {
-                bail!("input injection stopped");
-            }
-        }
-        anyhow::Ok(())
-    };
-
-    let result = tokio::select! {
-        reason = conn.closed() => {
-            log::debug!("connection closed: {reason}");
-            Ok(())
-        }
-        r = writer => r.context("sending video"),
-        r = control => r.context("control stream"),
-        r = input => r.context("receiving input"),
-        Some(e) = failed_rx.recv() => {
-            conn.close(1u32.into(), b"host video stopped");
-            Err(anyhow!("video stopped: {e}"))
-        }
-    };
-    // A client hanging up shows up first as a failed read on some stream.
-    let result = match (result, conn.close_reason()) {
-        (Err(_), Some(quinn::ConnectionError::ApplicationClosed(_))) => Ok(()),
-        (r, _) => r,
-    };
-    drop(input_tx);
-    drop(audio);
-    drop(video);
-    let _ = tokio::task::spawn_blocking(move || injector.join()).await;
     result
 }
 
 /// Replays the client's keyboard and mouse on this computer.
-fn inject(rx: std::sync::mpsc::Receiver<Input>, screen: Arc<(AtomicU32, AtomicU32)>) {
+fn inject(
+    mut rx: mpsc::Receiver<Input>,
+    screen: (u32, u32),
+    ready: oneshot::Sender<Result<(), String>>,
+    cancelled: Arc<AtomicBool>,
+) {
     let settings = enigo::Settings {
         linux_delay: 0,
         ..Default::default()
     };
     let mut enigo = match Enigo::new(&settings) {
-        Ok(e) => e,
+        Ok(enigo) => enigo,
         Err(e) => {
-            log::error!("cannot control this computer's keyboard and mouse: {e}");
-            for _ in rx {}
+            let _ = ready.send(Err(format!(
+                "cannot control the desktop's keyboard and mouse; check input permissions: {e}"
+            )));
             return;
         }
     };
+    if ready.send(Ok(())).is_err() {
+        return;
+    }
     let mut keys: HashSet<u16> = HashSet::new();
     let mut buttons: HashSet<MouseButton> = HashSet::new();
 
-    for msg in rx {
+    while let Some(msg) = rx.blocking_recv() {
+        if cancelled.load(Ordering::Acquire) {
+            break;
+        }
         log::trace!("input {msg:?}");
         let result = match msg {
             Input::MouseAbs { x, y } => {
-                let w = screen.0.load(Ordering::Relaxed).max(1) as f32;
-                let h = screen.1.load(Ordering::Relaxed).max(1) as f32;
+                let w = screen.0.max(1) as f32;
+                let h = screen.1.max(1) as f32;
                 let px = (x.clamp(0.0, 1.0) * (w - 1.0)).round() as i32;
                 let py = (y.clamp(0.0, 1.0) * (h - 1.0)).round() as i32;
                 enigo.move_mouse(px, py, Coordinate::Abs)
