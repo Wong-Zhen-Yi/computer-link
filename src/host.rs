@@ -20,12 +20,11 @@ use crate::profile::Profile;
 use crate::proto::{
     self, ClientControl, Hello, HostInfo, Input, MouseButton, Reply, Request, VideoHeader,
 };
-use crate::{ethernet, hosting, library, net, tailnet};
+use crate::{hosting, lan, library, net, tailnet};
 
 pub struct Options {
     pub port: u16,
     pub encoder: Option<String>,
-    pub ethernet: Option<Ipv4Addr>,
 }
 
 const START_BUDGET: Duration = Duration::from_secs(12);
@@ -38,9 +37,6 @@ pub async fn run(opts: Options) -> Result<()> {
     let control = match hosting::Control::bind("host")? {
         Some(control) => control,
         None => {
-            if opts.ethernet.is_some() {
-                bail!("stop the running ORD host before starting the Ethernet host");
-            }
             log::info!("ORD is already hosting ({:?})", hosting::status().await?);
             return Ok(());
         }
@@ -89,8 +85,10 @@ async fn listen(
                 continue;
             }
         };
-        let endpoint = match net::server(identity.listen, false) {
-            Ok((endpoint, _)) => endpoint,
+        // Listen on every IPv4 address so viewers on the LAN can skip Tailscale.
+        let bind = SocketAddr::from((Ipv4Addr::UNSPECIFIED, opts.port));
+        let (endpoint, certificate) = match net::server(bind) {
+            Ok(server) => server,
             Err(e) => {
                 publish(&state, hosting::State::Blocked(format!("{e:#}")));
                 tokio::select! {
@@ -101,21 +99,6 @@ async fn listen(
                 continue;
             }
         };
-        let (wired_endpoint, ethernet) = if let Some(ip) = opts.ethernet {
-            let addr = SocketAddr::from((ip, opts.port));
-            let (endpoint, cert) = net::server(addr, true)?;
-            log::info!("direct Ethernet listener on {addr}");
-            (
-                Some(endpoint),
-                Some(Ethernet {
-                    ip,
-                    certificate: cert.to_vec(),
-                    tickets: Default::default(),
-                }),
-            )
-        } else {
-            (None, None)
-        };
         backoff = Duration::from_secs(1);
         let shared = Arc::new(Shared {
             owner: identity.owner,
@@ -124,7 +107,8 @@ async fn listen(
             busy: AtomicBool::new(false),
             encoder: opts.encoder.clone(),
             state: state.clone(),
-            ethernet,
+            certificate: certificate.to_vec(),
+            tickets: Default::default(),
         });
         shared.ready();
         let mut workers = JoinSet::new();
@@ -134,7 +118,7 @@ async fn listen(
             tokio::select! {
                 _ = &mut shutdown => break true,
                 _ = &mut monitor => break false,
-                (incoming, wired) = accept(&endpoint, wired_endpoint.as_ref()) => {
+                incoming = endpoint.accept() => {
                     let Some(incoming) = incoming else { break false; };
                     let Ok(slot) = handshake_slots.clone().try_acquire_owned() else {
                         incoming.refuse();
@@ -146,7 +130,7 @@ async fn listen(
                     }
                     let shared = shared.clone();
                     workers.spawn(async move {
-                        if let Err(e) = handle(incoming, shared, slot, wired).await {
+                        if let Err(e) = handle(incoming, shared, slot).await {
                             log::debug!("connection ended: {e:#}");
                         }
                     });
@@ -163,9 +147,7 @@ async fn listen(
         } else {
             b"Tailscale changed"
         };
-        for endpoint in std::iter::once(&endpoint).chain(wired_endpoint.as_ref()) {
-            endpoint.close(0u32.into(), reason);
-        }
+        endpoint.close(0u32.into(), reason);
         while let Some(result) = workers.join_next().await {
             if let Err(e) = result {
                 log::error!("host worker failed: {e}");
@@ -177,19 +159,6 @@ async fn listen(
     }
     publish(&state, hosting::State::Stopped);
     Ok(())
-}
-
-async fn accept(
-    tailnet: &quinn::Endpoint,
-    wired: Option<&quinn::Endpoint>,
-) -> (Option<quinn::Incoming>, bool) {
-    match wired {
-        Some(wired) => tokio::select! {
-            incoming = tailnet.accept() => (incoming, false),
-            incoming = wired.accept() => (incoming, true),
-        },
-        None => (tailnet.accept().await, false),
-    }
 }
 
 #[derive(PartialEq, Eq)]
@@ -256,13 +225,9 @@ struct Shared {
     busy: AtomicBool,
     encoder: Option<String>,
     state: watch::Sender<hosting::State>,
-    ethernet: Option<Ethernet>,
-}
-
-struct Ethernet {
-    ip: Ipv4Addr,
+    /// Sent to authorized viewers so they can verify the host on the LAN.
     certificate: Vec<u8>,
-    tickets: ethernet::Tickets,
+    tickets: lan::Tickets,
 }
 
 impl Shared {
@@ -291,14 +256,10 @@ async fn handle(
     incoming: quinn::Incoming,
     shared: Arc<Shared>,
     slot: tokio::sync::OwnedSemaphorePermit,
-    wired: bool,
 ) -> Result<()> {
     let ip: IpAddr = incoming.remote_address().ip().to_canonical();
-    let peer = if wired {
-        if !matches!(ip, IpAddr::V4(ip) if ethernet::is_link_local(ip)) {
-            incoming.refuse();
-            return Ok(());
-        }
+    // LAN viewers carry no identity; they must redeem a ticket issued over Tailscale.
+    let peer = if matches!(ip, IpAddr::V4(ip) if lan::is_lan(ip)) {
         None
     } else {
         if !tailnet::is_tailnet_ip(ip) {
@@ -341,19 +302,26 @@ async fn handle(
         (Some(_), Request::Library(request)) => {
             return library::serve(conn, send, recv, request).await;
         }
-        (Some(peer), Request::EthernetPair) => {
-            let response = match &shared.ethernet {
-                Some(ethernet) => match ethernet.tickets.issue(peer.device) {
-                    Ok(ticket) => Reply::EthernetPair(proto::EthernetPair {
-                        ip: ethernet.ip,
-                        certificate: ethernet.certificate.clone(),
+        (Some(_), Request::EthernetPair) => {
+            return reply(
+                &mut send,
+                Reply::Refused("update ORD on this device to connect over the LAN".into()),
+            )
+            .await;
+        }
+        (Some(peer), Request::LanPair) => {
+            let addresses: Vec<Ipv4Addr> = lan::addresses().into_iter().map(|a| a.1).collect();
+            let response = if addresses.is_empty() {
+                Reply::Refused("the host has no LAN address".into())
+            } else {
+                match shared.tickets.issue(peer.device) {
+                    Ok(ticket) => Reply::LanPair(proto::LanPair {
+                        addresses,
+                        certificate: shared.certificate.clone(),
                         ticket,
                     }),
                     Err(e) => Reply::Refused(e.to_string()),
-                },
-                None => Reply::Refused(
-                    "start the host with --ethernet to use a wired connection".into(),
-                ),
+                }
             };
             return reply(&mut send, response).await;
         }
@@ -361,25 +329,21 @@ async fn handle(
             log::debug!("{} signed in as {}", peer.device, peer.login);
             (profile, peer.device)
         }
-        (None, Request::EthernetSession { profile, ticket }) => {
-            let device = shared
-                .ethernet
-                .as_ref()
-                .and_then(|ethernet| ethernet.tickets.redeem(ticket));
-            let Some(device) = device else {
+        (None, Request::LanSession { profile, ticket }) => {
+            let Some(device) = shared.tickets.redeem(ticket) else {
                 return reply(
                     &mut send,
-                    Reply::Refused("Ethernet pairing expired or is invalid".into()),
+                    Reply::Refused("LAN pairing expired or is invalid".into()),
                 )
                 .await;
             };
-            log::info!("{device} paired over Ethernet from {ip}");
+            log::info!("{device} connected over the LAN from {ip}");
             (profile, device)
         }
         _ => {
             return reply(
                 &mut send,
-                Reply::Refused("pair over Tailscale before starting an Ethernet session".into()),
+                Reply::Refused("pair over Tailscale before starting a LAN session".into()),
             )
             .await;
         }

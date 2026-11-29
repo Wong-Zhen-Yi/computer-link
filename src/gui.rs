@@ -12,6 +12,7 @@ use anyhow::{Context, Result};
 use eframe::egui::{self, Color32, RichText};
 
 use crate::hosting;
+use crate::lan::Route;
 use crate::proto::{LibraryReply, LibraryRequest, MediaPath};
 use crate::settings::{APP_ID, Settings};
 use crate::tailnet::{self, Node, Path};
@@ -267,6 +268,8 @@ fn interpret_session(s: &mut Status, msg: &str) {
         s.text = format!("Ended: {reason}");
     } else if msg.starts_with("Tailscale is relaying") {
         s.text = "Connected through a Tailscale relay (slower)".into();
+    } else if msg.starts_with("LAN unavailable") {
+        s.text = "No shared LAN, trying Tailscale…".into();
     }
 }
 
@@ -328,6 +331,7 @@ struct Gui {
     video_tab: bool,
     browser: Browser,
     view_only: bool,
+    route: Route,
     address: String,
     settings: Settings,
     library_folder: String,
@@ -377,6 +381,10 @@ impl Gui {
             video_tab: false,
             browser: Browser::default(),
             view_only: stored("view_only").as_deref() == Some("true"),
+            route: stored("route")
+                .as_deref()
+                .and_then(Route::from_arg)
+                .unwrap_or_default(),
             address: String::new(),
             settings,
             library_folder: String::new(),
@@ -656,6 +664,7 @@ impl Gui {
         if self.view_only {
             args.push("--view-only".into());
         }
+        args.push(format!("--via={}", self.route.as_arg()));
         self.open_process(&args, label, "Work / Game", "Connecting…", ctx);
     }
 
@@ -816,6 +825,7 @@ impl eframe::App for Gui {
             return;
         }
         storage.set_string("view_only", self.view_only.to_string());
+        storage.set_string("route", self.route.as_arg().into());
         storage.set_string("remote_port", self.remote_port.to_string());
         storage.set_string("decoder", self.decoder.clone());
         storage.set_string("debug_logs", self.debug_logs.to_string());
@@ -1345,6 +1355,24 @@ impl Gui {
             ui.horizontal_wrapped(|ui| {
                 ui.checkbox(&mut self.view_only, "View only")
                     .on_hover_text("Watch without sending keyboard or mouse input");
+            });
+            ui.horizontal_wrapped(|ui| {
+                ui.label("Connect over");
+                for route in Route::ALL {
+                    let (label, hint) = match route {
+                        Route::Auto => (
+                            "Auto",
+                            "Stream over your LAN when both devices are on it, otherwise over Tailscale",
+                        ),
+                        Route::Lan => (
+                            "LAN only",
+                            "Stream over your LAN. Fails instead of using Tailscale",
+                        ),
+                        Route::Tailscale => ("Tailscale only", "Always stream through Tailscale"),
+                    };
+                    ui.selectable_value(&mut self.route, route, label)
+                        .on_hover_text(hint);
+                }
             });
             ui.horizontal_wrapped(|ui| {
                 port_setting(ui, "Remote port", &mut self.remote_port);

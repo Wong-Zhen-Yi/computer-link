@@ -200,6 +200,7 @@ pub async fn run(options: Options) -> Result<()> {
     #[cfg(target_os = "linux")]
     os::kernel(&mut setup);
     tailscale(&mut setup).await;
+    lan(&mut setup);
     #[cfg(target_os = "linux")]
     os::finish(&mut setup, options.chrome_user_data_dir).await?;
     #[cfg(windows)]
@@ -228,6 +229,24 @@ pub async fn run(options: Options) -> Result<()> {
 pub use linux::uninstall;
 #[cfg(windows)]
 pub use windows::uninstall;
+
+fn lan(setup: &mut Setup) {
+    const NAME: &str = "LAN addresses";
+    let addresses = crate::lan::addresses();
+    if addresses.is_empty() {
+        setup.report(
+            Mark::Note,
+            NAME,
+            "none. Sessions will stream over Tailscale",
+        );
+        return;
+    }
+    let list: Vec<String> = addresses
+        .iter()
+        .map(|(name, ip, prefix)| format!("{ip}/{prefix} on {name}"))
+        .collect();
+    setup.report(Mark::Note, NAME, list.join(", "));
+}
 
 // ---- GStreamer ----
 
@@ -532,7 +551,6 @@ fn chrome_steps(setup: &Setup) {
 #[cfg(target_os = "linux")]
 mod linux {
     use std::fs;
-    use std::net::Ipv4Addr;
     use std::path::{Path, PathBuf};
     use std::process::Command;
 
@@ -697,7 +715,6 @@ mod linux {
             &Registration::new(chrome_user_data_dir)?,
             &hosting::binary_path()?,
         )?;
-        ethernet(setup);
         Ok(())
     }
 
@@ -848,55 +865,6 @@ mod linux {
         setup.report(Mark::Ready, NAME, registration.location());
         super::chrome_steps(setup);
         Ok(())
-    }
-
-    fn ethernet(setup: &mut Setup) {
-        const NAME: &str = "Direct Ethernet";
-        let addresses = link_local_addresses();
-        if addresses.is_empty() {
-            setup.report(
-                Mark::Note,
-                NAME,
-                "no 169.254.x.x address. Only needed for a direct cable",
-            );
-            return;
-        }
-        let list: Vec<String> = addresses
-            .iter()
-            .map(|(name, ip)| format!("{ip} on {name}"))
-            .collect();
-        setup.report(Mark::Note, NAME, list.join(", "));
-    }
-
-    fn link_local_addresses() -> Vec<(String, Ipv4Addr)> {
-        let mut found = Vec::new();
-        let mut list: *mut libc::ifaddrs = std::ptr::null_mut();
-        // SAFETY: getifaddrs fills `list`, which is freed below.
-        if unsafe { libc::getifaddrs(&mut list) } != 0 {
-            return found;
-        }
-        let mut entry = list;
-        while !entry.is_null() {
-            // SAFETY: entries stay valid until freeifaddrs.
-            let ifa = unsafe { &*entry };
-            entry = ifa.ifa_next;
-            if ifa.ifa_addr.is_null()
-                || unsafe { (*ifa.ifa_addr).sa_family } != libc::AF_INET as libc::sa_family_t
-            {
-                continue;
-            }
-            // SAFETY: AF_INET addresses are sockaddr_in.
-            let addr = unsafe { &*(ifa.ifa_addr as *const libc::sockaddr_in) };
-            let ip = Ipv4Addr::from(u32::from_be(addr.sin_addr.s_addr));
-            if crate::ethernet::is_link_local(ip) {
-                // SAFETY: ifa_name is a NUL-terminated string.
-                let name = unsafe { std::ffi::CStr::from_ptr(ifa.ifa_name) };
-                found.push((name.to_string_lossy().into_owned(), ip));
-            }
-        }
-        // SAFETY: `list` came from getifaddrs.
-        unsafe { libc::freeifaddrs(list) };
-        found
     }
 
     pub async fn uninstall(chrome_user_data_dir: Option<PathBuf>) -> Result<()> {
@@ -1173,6 +1141,7 @@ mod windows {
             let rule = rule.to_lowercase();
             rule.contains(&exe.display().to_string().to_lowercase())
                 && rule.contains(&port.to_string())
+                && rule.contains("localsubnet")
         })
     }
 
@@ -1199,7 +1168,7 @@ mod windows {
 
     fn firewall(setup: &mut Setup, port: u16, exe: &Path) {
         const NAME: &str = "Firewall";
-        let ready = format!("allows UDP {port} from Tailscale and direct Ethernet");
+        let ready = format!("allows UDP {port} from Tailscale and the LAN");
         if rule_matches(port, exe) {
             setup.report(Mark::Ready, NAME, &ready);
             return;
@@ -1214,7 +1183,7 @@ mod windows {
             "netsh advfirewall firewall delete rule name=\"{RULE}\" >nul & \
              netsh advfirewall firewall add rule name=\"{RULE}\" dir=in action=allow \
              program=\"{exe}\" protocol=UDP localport={port} \
-             remoteip=100.64.0.0/10,169.254.0.0/16,fd7a:115c:a1e0::/48 profile=any"
+             remoteip=100.64.0.0/10,fd7a:115c:a1e0::/48,169.254.0.0/16,LocalSubnet profile=any"
         );
         let fix = elevated(
             "Add the firewall rule? Windows will ask for administrator permission.",

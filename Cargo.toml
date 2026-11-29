@@ -26,6 +26,7 @@ ron = "0.12.3"
 tempfile = "3.27.0"
 tokio = { version = "1.54.1", features = ["full"] }
 winit = { version = "0.30.13", features = ["serde"] }
+if-addrs = { version = "0.15", features = ["link-local"] }
 
 [target.'cfg(target_os = "linux")'.dependencies]
 libc = "0.2.191"

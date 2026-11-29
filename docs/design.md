@@ -3,7 +3,7 @@
 ## Goal
 
 A remote desktop app for work, gaming and video watching between my own devices
-over Tailscale or a direct Ethernet cable. Hosts: Linux, Windows and macOS. A
+over Tailscale or the LAN. Hosts: Linux, Windows and macOS. A
 fresh codebase with its own streaming pipeline, built on standard libraries.
 
 Out of scope: connections over the public internet, our own relay or NAT
@@ -34,7 +34,7 @@ input tests. Not yet tested between two machines.
 | `src/gui.rs` | Launcher, host controls, device list and library browser |
 | `src/hosting.rs`, `src/settings.rs` | Background host supervision, local control, startup registration and shared settings |
 | `src/tailnet.rs`, `src/net.rs` | Tailscale identity and QUIC transport |
-| `src/ethernet.rs` | Ethernet addresses and one-time session tickets |
+| `src/lan.rs` | LAN addresses, connection routes and one-time session tickets |
 | `src/proto.rs`, `src/profile.rs` | Wire framing and desktop presets |
 | `src/media.rs`, `src/host.rs`, `src/client.rs` | Desktop capture, audio, input and playback |
 | `src/library.rs`, `src/player.rs` | Media listing, original file streaming, FFmpeg transcoding and playback |
@@ -66,12 +66,15 @@ fallback shares the startup deadline so the host can reply within the client's
 
 ## Connection
 
-- Tailscale hosts authorize the connecting device using the local Tailscale
-  service. An Ethernet-enabled host also listens on an explicit IPv4 link-local
-  address. It shares that address, its TLS certificate, and a short-lived
-  single-use ticket with an authorized viewer over Tailscale. The viewer binds
-  to its chosen Ethernet address, verifies the host's certificate, and redeems
-  the ticket on the wired connection before the host starts the desktop session.
+- The host listens on every IPv4 address. It authorizes connections from
+  Tailscale addresses using the local Tailscale service. A connection from a
+  private or link-local address must redeem a ticket: an authorized viewer
+  first asks over Tailscale (`LanPair`) and receives the host's LAN addresses,
+  its TLS certificate and a short-lived single-use ticket. The viewer binds to
+  each of its own addresses that shares a subnet with the host, verifies the
+  host's certificate, and redeems the ticket (`LanSession`) on the first LAN
+  connection that answers. Other addresses are refused. In `auto` mode the
+  viewer falls back to an ordinary Tailscale session when no LAN path works.
 - The client opens a control stream and sends `Hello` with the profile. The host
   starts capture, then replies with the screen size, encoder and whether audio
   is on.

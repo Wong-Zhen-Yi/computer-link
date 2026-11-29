@@ -1,7 +1,6 @@
 # Open Remote Desktop 2
 
-Remote desktop between your own computers over Tailscale or a direct Ethernet
-cable, for work, gaming and watching video. One program, `ord`, acts as host or
+Remote desktop between your own computers over Tailscale or your LAN, for work, gaming and watching video. One program, `ord`, acts as host or
 client.
 
 Linux X11 is the implementation target for background hosting and Video. The
@@ -13,9 +12,10 @@ Windows and macOS desktop hosts are experimental. See [docs/design.md](docs/desi
   H.264 (NVENC, VA-API, Quick Sync, AMF, Media Foundation or VideoToolbox when
   available, x264 otherwise) and audio as Opus.
 - Video, audio and input travel over one QUIC connection on UDP port 47820.
-- By default, the host listens on its Tailscale address. Only untagged devices
-  signed in as the same Tailscale user get in. Direct Ethernet mode pairs over Tailscale and carries the
-  desktop session on the wired link.
+- Only untagged devices signed in as the same Tailscale user get in. Devices
+  always pair over Tailscale. When both are on the same LAN, the desktop
+  session then streams directly over the LAN, skipping Tailscale. See
+  [LAN sessions](#lan-sessions).
 
 ## Set up
 
@@ -29,13 +29,13 @@ or `FAIL` (ORD needs it).
 | GStreamer plugins for hosting, viewing and Video | Installs missing plugins with `apt-get` on Debian and Ubuntu, or `winget` on Windows |
 | FFmpeg with libx264, for Video transcoding | Installs FFmpeg with `apt-get` or `winget` |
 | Tailscale | Installs it, starts its service and signs in |
-| Firewall | Allows UDP 47820 on Tailscale in ufw, or adds a Windows Firewall rule for `ord.exe` that accepts Tailscale and direct Ethernet addresses |
+| Firewall | Allows UDP 47820 on Tailscale in ufw, or adds a Windows Firewall rule for `ord.exe` that accepts Tailscale and local subnet addresses |
 | ORD install (Linux) | Installs a per-user copy, the `ord` terminal command and hosting at X11 sign-in |
 | Background host (Linux) | Reports its state. After an update, offers to restart it on the new version |
 | Chrome companion | Registers the Chrome extension's companion when Chrome is installed |
 | ORD on Path (Windows) | Adds the folder holding `ord.exe` to your user Path so `ord` works in a new terminal |
 | GStreamer on Path (Windows) | Adds GStreamer to your Windows Path so Chrome and shortcuts can start ORD |
-| Desktop session, kernel, encoders, decoders, Ethernet addresses | Reports what it finds |
+| Desktop session, kernel, encoders, decoders, LAN addresses | Reports what it finds |
 
 ORD's own per-user files are set up without asking. Before any system change,
 such as installing a package, `ord config` shows the command and asks first. Use
@@ -84,7 +84,9 @@ continues.
   current login. **Start hosting** resumes it. Closing the launcher leaves the
   background host running.
 - **Work / Game** opens a desktop session. You can choose a decoder or turn on
-  **View only**. The mouse starts uncaptured.
+  **View only**. **Connect over** picks **Auto** (the default: LAN when
+  possible, otherwise Tailscale), **LAN only** or **Tailscale only**. The
+  mouse starts uncaptured.
 - **Video** browses and plays files from a device even while its desktop is in
   use. On the host, open **Shared video folders** and add an absolute path for
   each library. On the client, choose a device and click **Browse**. Open a
@@ -125,36 +127,35 @@ Options: `--port` on every command, `ord host --encoder x264enc` and
 `ord connect --decoder avdec_h264` to force an element, `ord connect --view-only`
 to watch without sending input. `RUST_LOG=ord=debug` shows more detail.
 
-## Direct Ethernet desktop session
+## LAN sessions
 
-Use the updated ORD build on both computers and sign them into Tailscale with
-the same account. Connect them by cable and find each Ethernet adapter's IPv4
-address beginning with `169.254.`. On Windows, run `ipconfig` in PowerShell.
-On Linux, run `ip -br -4 address`. These addresses are usually assigned
-automatically when the cable has no DHCP server. If necessary, assign each
-end a distinct address in `169.254.1.0` through `169.254.254.255` with a `/16`
-mask and an empty gateway.
-
-Start the host from the signed-in Windows desktop session. Replace the
-example IP with the host's Ethernet address.
-
-```powershell
-.\ord.exe host --ethernet 169.254.13.203
-```
-
-On Linux, use the host's Tailscale device name and your local Ethernet IP.
+A desktop session pairs over Tailscale, then streams over the LAN when the host
+has an address on the same subnet as the viewer. This skips Tailscale's
+WireGuard tunnel and its smaller packets (the session stays encrypted by QUIC),
+and works on home Wi-Fi, a wired network, or a
+direct Ethernet cable between the two computers (their automatic `169.254.x.x`
+addresses count as a LAN).
 
 ```sh
-ord connect room-pc --ethernet 169.254.219.214
+ord connect room-pc                 # LAN if possible, otherwise Tailscale
+ord connect room-pc --via lan       # LAN or fail
+ord connect room-pc --via tailscale # Tailscale only
 ```
 
-ORD authenticates the viewer via Tailscale, then opens the desktop session
-directly on the cable. Pairing requires no codes or certificate exchange by
-hand. The client logs the Ethernet addresses and the session's QUIC round-trip
-time. If Windows Firewall blocks the wired connection, allow inbound UDP 47820
-for ORD on the Ethernet adapter, scoped to the viewer's Ethernet IP. Use
-`--port` on both commands for a different port. For a Linux host, click
-**Stop hosting** in the launcher before starting the host with `--ethernet`.
+The launcher's **Connect over** buttons set the same choice, and Chrome
+sessions use the launcher's last choice. The connected line in **Sessions**
+shows whether the session uses the LAN or Tailscale.
+
+The host listens on UDP 47820 on all its IPv4 addresses. A connection from a
+LAN address is accepted only with a single-use ticket that expires after 20
+seconds. The host gives the ticket, its LAN addresses and its TLS certificate
+to an authorized viewer over Tailscale, and the viewer checks that certificate
+on the LAN connection. Other devices on the LAN cannot start a session.
+
+Both computers need this ORD build. The host's firewall must let UDP 47820 in
+from the LAN. On Windows, run `ord config` again to update ORD's rule. With ufw
+on Linux, allow the port from your LAN, for example
+`sudo ufw allow from 192.168.1.0/24 to any port 47820 proto udp`.
 
 ## Chrome extension on Linux and Windows
 

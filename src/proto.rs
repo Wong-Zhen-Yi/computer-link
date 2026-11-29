@@ -40,11 +40,15 @@ pub enum Request {
         profile: Profile,
     },
     Library(LibraryRequest),
+    /// Replaced by `LanPair`. Kept so later variants keep their wire tags.
     EthernetPair,
-    EthernetSession {
+    /// Redeems a `LanPair` ticket on the direct LAN connection.
+    LanSession {
         profile: Profile,
-        ticket: EthernetTicket,
+        ticket: LanTicket,
     },
+    /// Asks, over Tailscale, for a ticket to start a session on the LAN.
+    LanPair,
 }
 
 #[derive(Debug, Serialize, Deserialize)]
@@ -53,16 +57,26 @@ pub enum Reply {
     Accepted(Session),
     Refused(String),
     Library(LibraryReply),
+    /// Replaced by `LanPair`. Kept so later variants keep their wire tags.
     EthernetPair(EthernetPair),
+    LanPair(LanPair),
 }
 
-pub type EthernetTicket = [u8; 32];
+pub type LanTicket = [u8; 32];
 
 #[derive(Debug, Serialize, Deserialize)]
 pub struct EthernetPair {
     pub ip: Ipv4Addr,
     pub certificate: Vec<u8>,
-    pub ticket: EthernetTicket,
+    pub ticket: LanTicket,
+}
+
+/// The host's LAN addresses and certificate, and a single-use ticket.
+#[derive(Debug, Serialize, Deserialize)]
+pub struct LanPair {
+    pub addresses: Vec<Ipv4Addr>,
+    pub certificate: Vec<u8>,
+    pub ticket: LanTicket,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]

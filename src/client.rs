@@ -19,11 +19,12 @@ use winit::keyboard::{KeyCode, ModifiersState, PhysicalKey};
 use winit::raw_window_handle::{HasWindowHandle, RawWindowHandle};
 use winit::window::{CursorGrabMode, Fullscreen, Window, WindowId};
 
+use crate::lan::{self, Route};
 use crate::media::{self, Pipe};
+use crate::net;
 use crate::profile::Profile;
 use crate::proto::{self, Hello, Input, MouseButton, Reply, Request, Session, VideoHeader};
 use crate::tailnet::{self, Path};
-use crate::{ethernet, net};
 
 pub struct Options {
     pub device: String,
@@ -31,7 +32,7 @@ pub struct Options {
     pub profile: Profile,
     pub decoder: Option<String>,
     pub view_only: bool,
-    pub ethernet: Option<Ipv4Addr>,
+    pub route: Route,
 }
 
 pub fn run(opts: Options) -> Result<()> {
@@ -69,10 +70,10 @@ pub fn run(opts: Options) -> Result<()> {
         }
     }
 
-    let (conn, session, control) =
-        rt.block_on(connect(addr, opts.profile.client_request(), opts.ethernet))?;
+    let (conn, session, control, via) =
+        rt.block_on(connect(addr, opts.profile.client_request(), opts.route))?;
     log::info!(
-        "connected to {} ({}): {}x{} at {} fps, {} profile, encoder {}, audio {}, decoder {decoder}",
+        "connected to {} ({}) over {via}: {}x{} at {} fps, {} profile, encoder {}, audio {}, decoder {decoder}",
         session.host.name,
         session.host.os,
         session.width,
@@ -162,7 +163,7 @@ pub(crate) async fn open(
                     "{addr} refused the connection; both devices must be signed in to Tailscale as the same user"
                 );
             }
-            bail!("{addr} refused the Ethernet connection");
+            bail!("{addr} refused the LAN connection");
         }
         Ok(r) => Ok(r?),
     }
@@ -171,31 +172,27 @@ pub(crate) async fn open(
 async fn connect(
     addr: SocketAddr,
     profile: Profile,
-    ethernet_ip: Option<Ipv4Addr>,
-) -> Result<(quinn::Connection, Session, quinn::SendStream)> {
+    route: Route,
+) -> Result<(quinn::Connection, Session, quinn::SendStream, &'static str)> {
     let tailnet = net::client()?;
-    let (conn, request) = if let Some(ip) = ethernet_ip {
-        let pair = pair_ethernet(&tailnet, addr).await?;
-        anyhow::ensure!(
-            ethernet::is_link_local(pair.ip) && pair.ip != ip,
-            "the host advertised an invalid Ethernet address ({})",
-            pair.ip
-        );
-        let wired = net::ethernet_client(SocketAddr::from((ip, 0)), pair.certificate)?;
-        let wired_addr = SocketAddr::from((pair.ip, addr.port()));
-        let conn = open(&wired, wired_addr)
-            .await
-            .context("could not open the direct Ethernet path")?;
-        log::info!("direct Ethernet path from {ip} to {wired_addr}");
-        (
-            conn,
-            Request::EthernetSession {
-                profile,
-                ticket: pair.ticket,
-            },
-        )
-    } else {
-        (open(&tailnet, addr).await?, Request::Session { profile })
+    let lan = match route {
+        Route::Tailscale => None,
+        Route::Lan => Some(open_lan(&tailnet, addr).await?),
+        Route::Auto => match open_lan(&tailnet, addr).await {
+            Ok(lan) => Some(lan),
+            Err(e) => {
+                log::info!("LAN unavailable, using Tailscale: {e:#}");
+                None
+            }
+        },
+    };
+    let (conn, request, via) = match lan {
+        Some((conn, ticket)) => (conn, Request::LanSession { profile, ticket }, "LAN"),
+        None => (
+            open(&tailnet, addr).await?,
+            Request::Session { profile },
+            "Tailscale",
+        ),
     };
     let (mut send, mut recv) = conn.open_bi().await?;
     proto::write_msg(
@@ -210,38 +207,83 @@ async fn connect(
         .await
         .context("the host did not start streaming in time")??;
     match reply {
-        Some(Reply::Accepted(session)) => Ok((conn, session, send)),
+        Some(Reply::Accepted(session)) => Ok((conn, session, send, via)),
         Some(Reply::Refused(why)) => bail!("the host refused: {why}"),
         _ => bail!("unexpected reply from the host"),
     }
 }
 
-async fn pair_ethernet(
-    endpoint: &quinn::Endpoint,
+/// Pairs over Tailscale, then opens a connection to the host on a shared LAN.
+async fn open_lan(
+    tailnet: &quinn::Endpoint,
     addr: SocketAddr,
-) -> Result<proto::EthernetPair> {
+) -> Result<(quinn::Connection, proto::LanTicket)> {
+    let local: Vec<(Ipv4Addr, u8)> = lan::addresses()
+        .into_iter()
+        .map(|(_, ip, p)| (ip, p))
+        .collect();
+    anyhow::ensure!(!local.is_empty(), "this computer has no LAN address");
+    let pair = pair_lan(tailnet, addr).await?;
+    let routes = lan::routes(&local, &pair.addresses);
+    anyhow::ensure!(
+        !routes.is_empty(),
+        "no shared LAN: the host is on {}",
+        pair.addresses
+            .iter()
+            .map(|a| a.to_string())
+            .collect::<Vec<_>>()
+            .join(", ")
+    );
+
+    // Try every shared subnet at once and keep the first that answers.
+    let mut attempts = tokio::task::JoinSet::new();
+    for (mine, theirs) in routes {
+        let certificate = pair.certificate.clone();
+        let remote = SocketAddr::from((theirs, addr.port()));
+        attempts.spawn(async move {
+            let endpoint = net::lan_client(SocketAddr::from((mine, 0)), certificate)?;
+            let connecting = endpoint.connect(remote, net::CERT_NAME)?;
+            let conn = tokio::time::timeout(Duration::from_secs(2), connecting)
+                .await
+                .map_err(|_| anyhow!("no answer from {remote}"))??;
+            log::info!("direct LAN path from {mine} to {remote}");
+            anyhow::Ok(conn)
+        });
+    }
+    let mut last = anyhow!("no LAN route");
+    while let Some(result) = attempts.join_next().await {
+        match result? {
+            Ok(conn) => return Ok((conn, pair.ticket)),
+            Err(e) => last = e,
+        }
+    }
+    Err(last
+        .context("could not reach the host on the LAN; check its firewall allows UDP on the LAN"))
+}
+
+async fn pair_lan(endpoint: &quinn::Endpoint, addr: SocketAddr) -> Result<proto::LanPair> {
     let conn = open(endpoint, addr)
         .await
-        .context("Ethernet pairing over Tailscale failed")?;
+        .context("LAN pairing over Tailscale failed")?;
     let (mut send, mut recv) = conn.open_bi().await?;
     proto::write_msg(
         &mut send,
         &Hello {
             version: proto::VERSION,
-            request: Request::EthernetPair,
+            request: Request::LanPair,
         },
     )
     .await?;
     let response =
         tokio::time::timeout(Duration::from_secs(5), proto::read_msg::<Reply>(&mut recv))
             .await
-            .context("the host did not answer Ethernet pairing")?
-            .context("Ethernet pairing failed; check that the host runs the updated ORD build")?;
-    conn.close(0u32.into(), b"Ethernet pairing done");
+            .context("the host did not answer LAN pairing")?
+            .context("LAN pairing failed; update ORD on the host")?;
+    conn.close(0u32.into(), b"LAN pairing done");
     match response {
-        Some(Reply::EthernetPair(pair)) => Ok(pair),
+        Some(Reply::LanPair(pair)) => Ok(pair),
         Some(Reply::Refused(reason)) => bail!("{reason}"),
-        _ => bail!("the host does not support Ethernet pairing; update ORD on the host"),
+        _ => bail!("the host does not support LAN sessions; update ORD on the host"),
     }
 }
 
