@@ -121,13 +121,17 @@ and use the connection independently of the desktop session slot.
 
 ## Access control
 
-- The host listens only on its Tailscale IPv4 address.
-- Before the QUIC handshake, the host runs `tailscale whois` on the source
-  address and refuses the connection unless the device is untagged and signed
-  in as the host's own user.
+- The host listens on every IPv4 address. Connections from LAN addresses need
+  a ticket issued over Tailscale (see Connection). Other non-Tailscale
+  addresses are refused.
+- Before the QUIC handshake on a Tailscale address, the host runs `tailscale
+  whois` on the source address and refuses the connection unless the device is
+  untagged and signed in as the host's own user.
 - The client connects only to Tailscale addresses (100.64.0.0/10,
   fd7a:115c:a1e0::/48) and accepts the host's self-signed certificate.
   WireGuard authenticates both ends, so TLS here only carries QUIC.
+  On a LAN path the client instead pins the certificate it received over
+  Tailscale.
 
 ## Next steps
 
