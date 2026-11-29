@@ -20,7 +20,7 @@ if not "%errorlevel%"=="0" goto :install_gstreamer
 "%ord%" config
 set "result=%errorlevel%"
 echo.
-if "%result%"=="0" echo Setup finished. You can close this window.
+if "%result%"=="0" echo Setup finished. Open a new Command Prompt and run ord to open ORD.
 if not "%result%"=="0" echo Fix the items marked FAIL above, then double-click this file again.
 pause
 exit /b %result%

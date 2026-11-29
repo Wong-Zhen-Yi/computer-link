@@ -985,6 +985,7 @@ mod windows {
 
     pub fn finish(setup: &mut Setup) -> Result<()> {
         let exe = std::env::current_exe()?;
+        ord_path(setup, &exe)?;
         gstreamer_path(setup)?;
         firewall(setup, Settings::read()?.port, &exe);
         chrome(setup, &Registration::new()?, &exe)?;
@@ -1056,19 +1057,53 @@ mod windows {
 
     fn gstreamer_path(setup: &mut Setup) -> Result<()> {
         const NAME: &str = "GStreamer on Path";
-        let Some(dir) = gstreamer_dir() else {
-            setup.report(Mark::Ready, NAME, "found next to ord.exe");
+        match gstreamer_dir() {
+            Some(dir) => on_path(
+                setup,
+                NAME,
+                &dir,
+                "so Chrome and shortcuts can't start ORD",
+                "Reopen Chrome to use it",
+            ),
+            None => {
+                setup.report(Mark::Ready, NAME, "found next to ord.exe");
+                Ok(())
+            }
+        }
+    }
+
+    /// Puts ord.exe's folder on the Path so `ord` works in a new terminal.
+    fn ord_path(setup: &mut Setup, exe: &Path) -> Result<()> {
+        let Some(dir) = exe.parent() else {
             return Ok(());
         };
+        on_path(
+            setup,
+            "ORD on Path",
+            dir,
+            "so `ord` doesn't work in a terminal",
+            "Open a new terminal to run `ord`",
+        )
+    }
+
+    /// Checks that `dir` is on the saved Path, and offers to add it to the
+    /// user Path.
+    fn on_path(
+        setup: &mut Setup,
+        name: &'static str,
+        dir: &Path,
+        why: &str,
+        after: &str,
+    ) -> Result<()> {
         let shown = dir.display().to_string();
         if saved_path().contains(&normalize(&shown)) {
-            setup.report(Mark::Ready, NAME, &shown);
+            setup.report(Mark::Ready, name, &shown);
             return Ok(());
         }
         setup.report(
             Mark::Problem,
-            NAME,
-            format!("{shown} is not on your Windows Path, so Chrome and shortcuts can't start ORD"),
+            name,
+            format!("{shown} is not on your Windows Path, {why}"),
         );
         if setup.confirm(
             "Add it to your Windows Path?",
@@ -1084,7 +1119,7 @@ mod windows {
                 .create("Environment")
                 .and_then(|key| key.set_expand_string("Path", &updated))?;
             broadcast_environment_change();
-            setup.fixed(NAME, format!("{shown}. Reopen Chrome to use it"));
+            setup.fixed(name, format!("{shown}. {after}"));
         }
         Ok(())
     }

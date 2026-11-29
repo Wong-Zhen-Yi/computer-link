@@ -33,6 +33,7 @@ or `FAIL` (ORD needs it).
 | ORD install (Linux) | Installs a per-user copy, the `ord` terminal command and hosting at X11 sign-in |
 | Background host (Linux) | Reports its state. After an update, offers to restart it on the new version |
 | Chrome companion | Registers the Chrome extension's companion when Chrome is installed |
+| ORD on Path (Windows) | Adds the folder holding `ord.exe` to your user Path so `ord` works in a new terminal |
 | GStreamer on Path (Windows) | Adds GStreamer to your Windows Path so Chrome and shortcuts can start ORD |
 | Desktop session, kernel, encoders, decoders, Ethernet addresses | Reports what it finds |
 
@@ -60,8 +61,10 @@ double-click the setup file. It also finds `target\release\ord.exe` if you
 built ORD from source. If GStreamer is missing, ORD cannot start, so the setup
 file offers to install it with `winget` first, then runs `ord config`. Use the
 same Windows account you use for Chrome. Windows asks for administrator
-permission only to add the firewall rule. Keep `ord.exe` in place after setup.
-If you move it, run the setup file again. `.\ord.exe uninstall` removes the
+permission only to add the firewall rule. Setup adds the folder holding
+`ord.exe` to your user Path, so open a new Command Prompt or PowerShell window
+and run `ord` to open the launcher. Keep `ord.exe` in place after setup. If you
+move it, run the setup file again. `.\ord.exe uninstall` removes the
 Chrome companion and offers to remove the firewall rule.
 
 ## Use
