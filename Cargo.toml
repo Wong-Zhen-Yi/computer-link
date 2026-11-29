@@ -27,6 +27,10 @@ tempfile = "3.27.0"
 tokio = { version = "1.54.1", features = ["full"] }
 winit = { version = "0.30.13", features = ["serde"] }
 if-addrs = { version = "0.15", features = ["link-local"] }
+tokio-rustls = { version = "0.26.6", default-features = false, features = ["ring", "logging", "tls12"] }
+tokio-tungstenite = { version = "0.30.0", default-features = false, features = ["handshake"] }
+futures-util = { version = "0.3.34", default-features = false, features = ["sink", "std"] }
+qrcode = { version = "0.15.0", default-features = false }
 
 [target.'cfg(target_os = "linux")'.dependencies]
 libc = "0.2.191"

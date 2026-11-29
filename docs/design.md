@@ -7,7 +7,9 @@ over Tailscale or the LAN. Hosts: Linux, Windows and macOS. A
 fresh codebase with its own streaming pipeline, built on standard libraries.
 
 Out of scope: connections over the public internet, our own relay or NAT
-traversal, support sessions for other people, mobile and browser clients.
+traversal, support sessions for other people, native mobile apps and phone or
+tablet hosts. Phones and tablets use the web app the host serves (see Phone web
+app).
 
 ## Status
 
@@ -21,6 +23,7 @@ traversal, support sessions for other people, mobile and browser clients.
 | 6. Clipboard, file transfer, controllers, Wayland | File transfer (viewer to host) done on Linux; the rest not started |
 | App window (launcher GUI) | Done on Linux X11 |
 | Background hosting and Video | Implemented for Linux X11, with two-device verification pending |
+| Phone web app and QR pairing | Code written and unit-tested; not yet tried on a phone |
 
 Tested on one Linux machine (Ryzen 5 5600, RTX 3060, XFCE on X11), connecting
 to itself through its Tailscale address, with the host on a virtual display for
@@ -32,6 +35,7 @@ input tests. Not yet tested between two machines.
 | --- | --- |
 | `src/main.rs` | Launcher and CLI commands |
 | `src/launcher.rs`, `src/terminal.rs` | Single-instance launcher, `ord restart`, and adding the `ord` terminal command when the launcher opens |
+| `src/update.rs`, `build.rs` | Updating from GitHub before a plain `ord` opens the launcher, and `ord update` |
 | `src/gui.rs` | Launcher, host controls, device list and library browser |
 | `src/hosting.rs`, `src/settings.rs` | Background host supervision, local control, startup registration and shared settings |
 | `src/tailnet.rs`, `src/net.rs` | Tailscale identity and QUIC transport |
@@ -40,6 +44,7 @@ input tests. Not yet tested between two machines.
 | `src/media.rs`, `src/host.rs`, `src/client.rs` | Desktop capture, audio, input and playback |
 | `src/library.rs`, `src/player.rs` | Media listing, original file streaming, FFmpeg transcoding and playback |
 | `src/transfer.rs` | Sending files to a host's Downloads folder (`ord send`, drops on the session window or launcher) |
+| `src/web.rs`, `web/` | Phone web app: HTTPS and WebSocket server on the Tailscale address, and the page itself (embedded in the binary) |
 
 ## Stack
 
@@ -51,6 +56,7 @@ input tests. Not yet tested between two machines.
 | Launcher | `eframe`/`egui` (glow renderer); runs outgoing sessions as child processes |
 | Input injection | `enigo` (XTEST, `SendInput`, `CGEvent`) |
 | Discovery | `tailscale status`, then a probe of the app's port |
+| Phone app | `tokio-rustls` with a `tailscale cert` certificate, a hand-written HTTP/1.1 reader, `tokio-tungstenite`; WebCodecs and Web Audio in the page; `qrcode` in the launcher |
 
 Per-platform pipelines (`src/media.rs`):
 
@@ -130,6 +136,54 @@ systems it links `~/.local/bin/ord` to the running program, relinks a dangling
 link after ORD moves, and adds `~/.local/bin` to the shell's login profile
 unless the profile already mentions it.
 
+## Updates
+
+`build.rs` records the commit (`ORD_COMMIT`) and the main checkout
+(`ORD_REPO`, from `git rev-parse --git-common-dir`, so a build in a linked
+worktree still points at the user's clone) and adds the short commit to
+`ord --version`. It reruns only when `HEAD` or the branch ref changes, so
+local edits don't trigger a rebuild.
+
+A plain `ord` in a terminal runs `update::on_launch` before `launcher::open`.
+`ord update` runs the same steps without the launcher. The steps:
+
+1. Skip everything without a terminal on stdin and stdout, with
+   `--skip-checks` or `ORD_SKIP_CHECKS`, or when a launcher is already open.
+   Take `update.lock` in the data directory so two runs don't build at once.
+2. `git fetch origin master` in `ORD_REPO`, with `GIT_TERMINAL_PROMPT=0` and
+   a 20 s limit. Build only when the running commit is an ancestor of
+   `origin/master`. A build with unpushed or unknown commits is left alone.
+   `update.json` remembers a commit that failed to build, and a plain `ord`
+   doesn't retry it.
+3. Build the commit in a detached worktree, `target/update/src`, with
+   `CARGO_TARGET_DIR=target/update/build`, and read the binary's path from
+   cargo's JSON messages. The user's checkout gets only the fetch: its
+   branch, index and uncommitted files aren't touched, which keeps
+   work-in-progress out of the installed program. The separate target
+   directory is also never locked by a running ORD, which matters on
+   Windows. A worktree already at the commit is left as it is, so an
+   unchanged commit costs only cargo's freshness check.
+4. Check again that no launcher is open, because an open launcher starts its
+   sessions from its own program path. Linux would find that file deleted,
+   and Windows would start the new file under the old launcher. Then replace
+   the running program and, on Linux, the per-user copy. Unix renames a copy
+   over the old file. Windows renames the running `ord.exe` to `ord.exe.old`
+   (or `.old-N` while an old copy still runs) and deletes those copies on a
+   later update. The path stays the same, so the firewall rule, Path entry
+   and Chrome registration still apply.
+5. Start the new program with the same arguments and `ORD_UPDATED_FROM` set
+   (`exec` on Unix, wait-and-exit on Windows). It skips the update, then runs
+   `config::check_dependencies`: the GStreamer, FFmpeg, Tailscale and Linux
+   session and kernel checks from `ord config`, in check-only mode, printing
+   only warnings and problems. Then it opens the launcher detached from the
+   terminal, as described above. On Windows the waiting old process exits
+   as soon as the launcher is ready.
+
+Updates never restart hosting. The Linux background host keeps its old file
+open and runs the previous version until the user stops and starts it, and
+the update says so when it is active. Errors are printed and the launcher
+opens anyway. Only a failure to start the new program stops `ord`.
+
 ## File transfer
 
 Each file uses its own bidirectional QUIC stream, opened by the viewer. The
@@ -154,6 +208,48 @@ valid on Windows, trailing dots and Windows device names are replaced. A
 stream that stops early or carries extra bytes is refused, and its temporary
 file is deleted. Either side gives up after 30 seconds without progress.
 
+## Phone web app
+
+Phones and tablets can't host and get no native app. Device lists (launcher,
+`ord devices`, the Chrome extension and the phone app) leave out Tailscale
+nodes whose OS is Android, iOS or tvOS (`Node::can_host`).
+
+- **Serving.** Next to the QUIC endpoint, each listener generation runs a
+  `web::Listener` on TCP at the same port, bound to the Tailscale IPv4 address
+  only. It asks `tailscale cert` for the MagicDNS name's certificate (saved
+  under `<data dir>/phone/`, private on Unix), retries every 5 minutes on
+  failure and re-reads it every 12 hours. Until then it accepts nothing. A
+  browser needs a real certificate for a secure context, which WebCodecs and
+  the wake lock require.
+- **Status.** The listener writes `<data dir>/phone.json` (`url`, `ready`,
+  `problem`), and the host removes it when it stops. The launcher's pairing
+  window and `ord config` read it, so no control-socket change was needed.
+- **Pairing.** The launcher's QR code holds `https://<dns>:<port>/?paired`. The
+  page notes the pairing and drops the query. Pairing adds no secret: the
+  phone's Tailscale identity is the credential, as for desktop clients.
+- **HTTP.** One connection serves several GET requests (keep-alive, 30 s idle).
+  The `Host` header must be the MagicDNS name. Responses carry a strict CSP.
+  `/api/devices` lists this host and the other hostable devices, probing each
+  over QUIC with a 2-second limit.
+- **Session.** `/ws` upgrades to a WebSocket after checking `Origin` against
+  the page's own origin. It then claims the session slot and starts a
+  `host::Desktop` with the hidden `Phone` profile (12 Mbit/s, frames older than
+  150 ms dropped). `Desktop` holds capture, audio and the injector, and serves
+  QUIC and WebSocket sessions alike. Host to phone: a JSON `accepted`,
+  `refused` or `ended` message, then binary packets `[kind][timestamp u64
+  LE][keyframe][payload]`, where kind 1 is an Annex B H.264 access unit and
+  kind 2 an Opus packet. Phone to host: JSON commands (`move`, `button`,
+  `scroll`, `key` with a `KeyboardEvent.code`, `text`, `release`, `keyframe`).
+  Text from on-screen keyboards is typed with `enigo.text` (`host::Action::Text`).
+  Nothing about the phone session travels over QUIC, so `proto::VERSION` is
+  unchanged.
+- **Page.** WebCodecs decodes video, with the codec string taken from the SPS.
+  It skips to the next keyframe when the decode queue passes three frames.
+  Opus goes through `AudioDecoder` into Web Audio with a ~40 ms cushion. Touch
+  gestures follow Chrome Remote Desktop's trackpad and touch modes. On-screen
+  keyboard input is the difference between successive values of a hidden text
+  field, which also covers autocorrect.
+
 ## Media libraries
 
 Video uses additional QUIC message variants. The background host reads directory
@@ -171,6 +267,10 @@ and use the connection independently of the desktop session slot.
 - Before the QUIC handshake on a Tailscale address, the host runs `tailscale
   whois` on the source address and refuses the connection unless the device is
   untagged and signed in as the host's own user.
+- The phone web app listens on TCP only on the host's Tailscale address and
+  runs the same `tailscale whois` check on every TCP connection before TLS.
+  Its WebSocket also requires the page's own `Origin`, so another site open on
+  an authorized phone can't reach the desktop.
 - The client connects only to Tailscale addresses (100.64.0.0/10,
   fd7a:115c:a1e0::/48) and accepts the host's self-signed certificate.
   WireGuard authenticates both ends, so TLS here only carries QUIC.

@@ -31,7 +31,7 @@ pub struct Options {
 }
 
 #[derive(Clone, Copy, PartialEq)]
-enum Mark {
+pub(crate) enum Mark {
     Ready,
     Note,
     /// Something optional is missing.
@@ -40,10 +40,25 @@ enum Mark {
     Problem,
 }
 
+/// Prints one result line in the `ord config` format.
+pub(crate) fn line(mark: Mark, name: &str, detail: impl Display) {
+    let tag = match mark {
+        Mark::Ready => " ok ",
+        Mark::Note => "    ",
+        Mark::Warning => "warn",
+        Mark::Problem => "FAIL",
+    };
+    println!("[{tag}] {name:<18} {detail}");
+}
+
 struct Setup {
     check_only: bool,
     yes: bool,
     interactive: bool,
+    /// Print only what needs attention, with the advice that follows it.
+    quiet: bool,
+    /// Whether the last reported item was printed.
+    shown: bool,
     problems: Vec<&'static str>,
     warnings: Vec<&'static str>,
 }
@@ -54,19 +69,18 @@ impl Setup {
             check_only,
             yes,
             interactive: io::stdin().is_terminal() && io::stdout().is_terminal(),
+            quiet: false,
+            shown: true,
             problems: Vec::new(),
             warnings: Vec::new(),
         }
     }
 
     fn report(&mut self, mark: Mark, name: &'static str, detail: impl Display) {
-        let tag = match mark {
-            Mark::Ready => " ok ",
-            Mark::Note => "    ",
-            Mark::Warning => "warn",
-            Mark::Problem => "FAIL",
-        };
-        println!("[{tag}] {name:<18} {detail}");
+        self.shown = !self.quiet || matches!(mark, Mark::Warning | Mark::Problem);
+        if self.shown {
+            line(mark, name, detail);
+        }
         match mark {
             Mark::Problem => self.problems.push(name),
             Mark::Warning => self.warnings.push(name),
@@ -82,7 +96,9 @@ impl Setup {
     }
 
     fn say(&self, text: impl Display) {
-        println!("       {text}");
+        if self.shown {
+            println!("       {text}");
+        }
     }
 
     /// Whether ORD may set up its own per-user files.
@@ -201,6 +217,7 @@ pub async fn run(options: Options) -> Result<()> {
     os::kernel(&mut setup);
     tailscale(&mut setup).await;
     lan(&mut setup);
+    phone(&mut setup);
     #[cfg(target_os = "linux")]
     os::finish(&mut setup, options.chrome_user_data_dir).await?;
     #[cfg(windows)]
@@ -225,10 +242,61 @@ pub async fn run(options: Options) -> Result<()> {
     Ok(())
 }
 
+/// The dependency checks a plain `ord` runs before it opens the launcher:
+/// GStreamer, FFmpeg and Tailscale, plus the desktop session and kernel on
+/// Linux. Changes nothing and prints only what needs attention.
+pub async fn check_dependencies() {
+    const NAME: &str = "Dependencies";
+    let mut setup = Setup::new(true, false);
+    setup.quiet = true;
+    #[cfg(target_os = "linux")]
+    os::session(&mut setup);
+    match media::init() {
+        Ok(()) => gstreamer(&mut setup),
+        Err(e) => setup.report(Mark::Problem, "GStreamer", format!("{e:#}")),
+    }
+    ffmpeg(&mut setup);
+    #[cfg(target_os = "linux")]
+    os::kernel(&mut setup);
+    tailscale(&mut setup).await;
+    if setup.problems.is_empty() && setup.warnings.is_empty() {
+        line(
+            Mark::Ready,
+            NAME,
+            "GStreamer, FFmpeg and Tailscale are ready",
+        );
+    } else if setup.problems.is_empty() {
+        println!("       Run `ord config` to set up the optional parts.");
+    } else {
+        println!("       Run `ord config` to set up what is missing.");
+    }
+}
+
 #[cfg(target_os = "linux")]
 pub use linux::uninstall;
 #[cfg(windows)]
 pub use windows::{add_to_path, uninstall};
+
+/// The phone web app, as the running host last reported it.
+fn phone(setup: &mut Setup) {
+    const NAME: &str = "Phone access";
+    match crate::web::read_status() {
+        Some(status) if status.ready => setup.report(Mark::Ready, NAME, status.url),
+        Some(crate::web::Status {
+            problem: Some(why), ..
+        }) => setup.report(Mark::Warning, NAME, why),
+        Some(_) => setup.report(
+            Mark::Note,
+            NAME,
+            "getting an HTTPS certificate from Tailscale",
+        ),
+        None => setup.report(
+            Mark::Note,
+            NAME,
+            "starts with the host. Pair from This computer in the launcher",
+        ),
+    }
+}
 
 fn lan(setup: &mut Setup) {
     const NAME: &str = "LAN addresses";
@@ -491,7 +559,7 @@ async fn tailscale(setup: &mut Setup) {
 // ---- Helpers ----
 
 /// Finds `name` on PATH, as Command::new would.
-fn find_program(name: &str) -> Option<PathBuf> {
+pub(crate) fn find_program(name: &str) -> Option<PathBuf> {
     let file = if cfg!(windows) && Path::new(name).extension().is_none() {
         format!("{name}.exe")
     } else {
@@ -726,47 +794,56 @@ mod linux {
             setup.report(Mark::Ready, NAME, "ufw is off");
             return;
         }
-        let rule = format!("{port}/udp on tailscale0");
         // Reading ufw's rules needs root. Don't prompt for a password just to look.
         let rules = super::output("sudo", &["-n", "ufw", "status"]);
-        if rules.as_ref().is_some_and(|rules| rules.contains(&rule)) {
-            setup.report(
-                Mark::Ready,
-                NAME,
-                format!("ufw allows UDP {port} on Tailscale"),
+        // UDP carries desktop sessions; TCP serves the phone web app.
+        for (proto, label, what) in [
+            ("udp", "UDP", "Open Remote Desktop"),
+            ("tcp", "TCP", "Open Remote Desktop phone app"),
+        ] {
+            let allowed = rules.as_ref().is_some_and(|rules| {
+                rules.contains(&format!("{port}/{proto} on tailscale0"))
+                    || rules.contains(&format!("{port} on tailscale0"))
+            });
+            let ready = format!("ufw allows {label} {port} on Tailscale");
+            if allowed {
+                setup.report(Mark::Ready, NAME, ready);
+                continue;
+            }
+            let (mark, problem) = match rules {
+                Some(_) => (
+                    Mark::Problem,
+                    format!("ufw blocks {label} {port} on Tailscale"),
+                ),
+                None => (
+                    Mark::Warning,
+                    format!("ufw is on. Make sure it allows {label} {port} on Tailscale"),
+                ),
+            };
+            setup.report(mark, NAME, problem);
+            let port = port.to_string();
+            let fix = Fix::new(
+                format!("Allow {label} {port} on Tailscale in ufw?"),
+                "sudo",
+                &[
+                    "ufw",
+                    "allow",
+                    "in",
+                    "on",
+                    "tailscale0",
+                    "to",
+                    "any",
+                    "port",
+                    &port,
+                    "proto",
+                    proto,
+                    "comment",
+                    what,
+                ],
             );
-            return;
-        }
-        let (mark, problem) = match rules {
-            Some(_) => (Mark::Problem, format!("ufw blocks UDP {port} on Tailscale")),
-            None => (
-                Mark::Warning,
-                format!("ufw is on. Make sure it allows UDP {port} on Tailscale"),
-            ),
-        };
-        setup.report(mark, NAME, problem);
-        let port = port.to_string();
-        let fix = Fix::new(
-            format!("Allow UDP {port} on Tailscale in ufw?"),
-            "sudo",
-            &[
-                "ufw",
-                "allow",
-                "in",
-                "on",
-                "tailscale0",
-                "to",
-                "any",
-                "port",
-                &port,
-                "proto",
-                "udp",
-                "comment",
-                "Open Remote Desktop",
-            ],
-        );
-        if setup.offer(&fix) {
-            setup.fixed(NAME, format!("ufw allows UDP {port} on Tailscale"));
+            if setup.offer(&fix) {
+                setup.fixed(NAME, ready);
+            }
         }
     }
 
@@ -892,6 +969,7 @@ mod windows {
     pub const HARDWARE_HINT: &str =
         "No hardware encoder found. Update your graphics driver to use the GPU encoder.";
     const RULE: &str = "Open Remote Desktop";
+    const PHONE_RULE: &str = "Open Remote Desktop phone app";
     const SYSTEM_ENVIRONMENT: &str =
         r"SYSTEM\CurrentControlSet\Control\Session Manager\Environment";
 
@@ -1142,6 +1220,23 @@ mod windows {
     }
 
     fn rule_matches(port: u16, exe: &Path) -> bool {
+        show_rule(RULE).is_some_and(|rule| {
+            rule.contains(&exe.display().to_string().to_lowercase())
+                && rule.contains(&port.to_string())
+                && rule.contains("localsubnet")
+        })
+    }
+
+    /// The phone web app's rule: TCP from Tailscale only.
+    fn phone_rule_matches(port: u16, exe: &Path) -> bool {
+        show_rule(PHONE_RULE).is_some_and(|rule| {
+            rule.contains(&exe.display().to_string().to_lowercase())
+                && rule.contains(&port.to_string())
+                && rule.contains("tcp")
+        })
+    }
+
+    fn show_rule(name: &str) -> Option<String> {
         super::output(
             "netsh",
             &[
@@ -1149,16 +1244,11 @@ mod windows {
                 "firewall",
                 "show",
                 "rule",
-                &format!("name={RULE}"),
+                &format!("name={name}"),
                 "verbose",
             ],
         )
-        .is_some_and(|rule| {
-            let rule = rule.to_lowercase();
-            rule.contains(&exe.display().to_string().to_lowercase())
-                && rule.contains(&port.to_string())
-                && rule.contains("localsubnet")
-        })
+        .map(|rule| rule.to_lowercase())
     }
 
     /// Runs `line` in an elevated Command Prompt after Windows asks for permission.
@@ -1184,27 +1274,47 @@ mod windows {
 
     fn firewall(setup: &mut Setup, port: u16, exe: &Path) {
         const NAME: &str = "Firewall";
-        let ready = format!("allows UDP {port} from Tailscale and the LAN");
-        if rule_matches(port, exe) {
+        let ready = format!(
+            "allows UDP {port} from Tailscale and the LAN, and TCP {port} (phone app) from Tailscale"
+        );
+        let desktop = rule_matches(port, exe);
+        let phone = phone_rule_matches(port, exe);
+        if desktop && phone {
             setup.report(Mark::Ready, NAME, &ready);
             return;
         }
+        let missing = match (desktop, phone) {
+            (false, false) => format!("UDP {port} or TCP {port}"),
+            (false, true) => format!("UDP {port}"),
+            _ => format!("TCP {port} (phone app)"),
+        };
         setup.report(
             Mark::Problem,
             NAME,
-            format!("no Windows Firewall rule lets other devices reach UDP {port}"),
+            format!("no Windows Firewall rule lets other devices reach {missing}"),
         );
         let exe = exe.display();
-        let line = format!(
-            "netsh advfirewall firewall delete rule name=\"{RULE}\" >nul & \
-             netsh advfirewall firewall add rule name=\"{RULE}\" dir=in action=allow \
-             program=\"{exe}\" protocol=UDP localport={port} \
-             remoteip=100.64.0.0/10,fd7a:115c:a1e0::/48,169.254.0.0/16,LocalSubnet profile=any"
-        );
+        let mut lines = Vec::new();
+        if !desktop {
+            lines.push(format!(
+                "netsh advfirewall firewall delete rule name=\"{RULE}\" >nul & \
+                 netsh advfirewall firewall add rule name=\"{RULE}\" dir=in action=allow \
+                 program=\"{exe}\" protocol=UDP localport={port} \
+                 remoteip=100.64.0.0/10,fd7a:115c:a1e0::/48,169.254.0.0/16,LocalSubnet profile=any"
+            ));
+        }
+        if !phone {
+            lines.push(format!(
+                "netsh advfirewall firewall delete rule name=\"{PHONE_RULE}\" >nul & \
+                 netsh advfirewall firewall add rule name=\"{PHONE_RULE}\" dir=in action=allow \
+                 program=\"{exe}\" protocol=TCP localport={port} \
+                 remoteip=100.64.0.0/10,fd7a:115c:a1e0::/48 profile=any"
+            ));
+        }
         let fix = elevated(
-            "Add the firewall rule? Windows will ask for administrator permission.",
-            &format!("allow inbound UDP {port} for {exe} as an administrator"),
-            &line,
+            "Add the firewall rules? Windows will ask for administrator permission.",
+            &format!("allow inbound {missing} for {exe} as an administrator"),
+            &lines.join(" & "),
         );
         if setup.offer(&fix) {
             setup.fixed(NAME, ready);
@@ -1240,15 +1350,19 @@ mod windows {
         Registration::new()?.uninstall()?;
         println!("Removed the Chrome companion. Remove the extension in chrome://extensions.");
         let port = Settings::read()?.port;
-        if rule_matches(port, &std::env::current_exe()?) {
+        let exe = std::env::current_exe()?;
+        if rule_matches(port, &exe) || phone_rule_matches(port, &exe) {
             let setup = Setup::new(false, false);
             let fix = elevated(
-                "Remove ORD's firewall rule? Windows will ask for administrator permission.",
-                "remove the Open Remote Desktop firewall rule as an administrator",
-                &format!("netsh advfirewall firewall delete rule name=\"{RULE}\""),
+                "Remove ORD's firewall rules? Windows will ask for administrator permission.",
+                "remove the Open Remote Desktop firewall rules as an administrator",
+                &format!(
+                    "netsh advfirewall firewall delete rule name=\"{RULE}\" & \
+                     netsh advfirewall firewall delete rule name=\"{PHONE_RULE}\""
+                ),
             );
             if setup.offer(&fix) {
-                println!("Removed the firewall rule.");
+                println!("Removed the firewall rules.");
             }
         }
         Ok(())

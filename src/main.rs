@@ -17,6 +17,8 @@ mod settings;
 mod tailnet;
 mod terminal;
 mod transfer;
+mod update;
+mod web;
 
 use std::net::SocketAddr;
 use std::time::Duration;
@@ -32,10 +34,15 @@ use profile::Profile;
 const CREATE_NO_WINDOW: u32 = 0x08000000;
 
 /// Remote desktop for your own devices over Tailscale or your LAN.
-/// Run without a command to open the app window.
+/// Run without a command to update ORD, check its dependencies and open the
+/// app window.
 #[derive(Parser)]
-#[command(version)]
+#[command(version = env!("ORD_VERSION"))]
 struct Cli {
+    /// Open the app window without checking for updates and dependencies
+    /// first. Setting ORD_SKIP_CHECKS=1 does the same.
+    #[arg(long)]
+    skip_checks: bool,
     #[command(subcommand)]
     command: Option<Command>,
 }
@@ -53,6 +60,9 @@ enum Command {
     },
     /// Close and reopen the ORD launcher.
     Restart,
+    /// Build and install the newest ORD from GitHub, without opening the
+    /// app window.
+    Update,
     /// Let your other devices see and control this computer.
     Host {
         #[arg(long, value_parser = clap::value_parser!(u16).range(1..))]
@@ -175,16 +185,17 @@ fn run(cli: Cli) -> Result<()> {
         println!();
         return Ok(());
     }
-    match cli.command.unwrap_or(Command::Gui {
-        ready_file: None,
-        foreground: false,
-    }) {
+    let Some(command) = cli.command else {
+        return open_from_terminal(cli.skip_checks);
+    };
+    match command {
         Command::Gui {
             ready_file: None,
             foreground: false,
         } if launcher::in_terminal() => launcher::open_detached(),
         Command::Gui { ready_file, .. } => launcher::open(ready_file),
         Command::Restart => launcher::restart(),
+        Command::Update => update::now(),
         Command::Host {
             port,
             encoder,
@@ -264,6 +275,22 @@ fn run(cli: Cli) -> Result<()> {
     }
 }
 
+/// A plain `ord`: updates ORD and checks its dependencies when run in a
+/// terminal, then opens the launcher, detached from a terminal. When an
+/// update was installed, the new version opens the launcher instead.
+fn open_from_terminal(skip_checks: bool) -> Result<()> {
+    if !skip_checks && let Some(exe) = update::on_launch() {
+        // This program's file was replaced, so it can't open a working
+        // launcher itself.
+        return update::relaunch(&exe);
+    }
+    if launcher::in_terminal() {
+        launcher::open_detached()
+    } else {
+        launcher::open(None)
+    }
+}
+
 fn host_runtime() -> std::io::Result<tokio::runtime::Runtime> {
     tokio::runtime::Builder::new_multi_thread()
         .worker_threads(2)
@@ -273,7 +300,7 @@ fn host_runtime() -> std::io::Result<tokio::runtime::Runtime> {
 
 async fn devices(port: u16) -> Result<()> {
     let status = tailnet::status().await?;
-    let mut peers: Vec<_> = status.owned_peers().cloned().collect();
+    let mut peers: Vec<_> = status.hosts().cloned().collect();
     peers.sort_by(|a, b| {
         b.online
             .cmp(&a.online)

@@ -16,7 +16,7 @@ use crate::lan::Route;
 use crate::proto::{LibraryReply, LibraryRequest, MediaPath};
 use crate::settings::{APP_ID, Settings};
 use crate::tailnet::{self, Node, Path};
-use crate::{client, launcher, library, media, net, proto};
+use crate::{client, launcher, library, media, net, proto, web};
 
 const REFRESH_EVERY: Duration = Duration::from_secs(15);
 const LOG_LINES: usize = 500;
@@ -366,6 +366,11 @@ struct Gui {
     debug_logs: bool,
     save_preferences: bool,
     notice: Option<String>,
+    /// Whether the phone pairing window is open.
+    pairing: bool,
+    /// Phone access as the host last reported it.
+    phone: Option<web::Status>,
+    phone_read: Option<Instant>,
 }
 
 impl Gui {
@@ -421,6 +426,9 @@ impl Gui {
             debug_logs: stored("debug_logs").as_deref() == Some("true"),
             save_preferences: true,
             notice,
+            pairing: false,
+            phone: None,
+            phone_read: None,
         })
     }
 
@@ -472,7 +480,7 @@ impl Gui {
             };
             let me = status.self_node.clone();
             let mut devices: Vec<Device> = status
-                .owned_peers()
+                .hosts()
                 .map(|p| Device {
                     node: p.clone(),
                     app: if p.online {
@@ -777,6 +785,34 @@ fn card<R>(ui: &mut egui::Ui, title: &str, add: impl FnOnce(&mut egui::Ui) -> R)
         .inner
 }
 
+/// Draws `text` as a QR code, with the quiet zone scanners need around it.
+fn qr_code(ui: &mut egui::Ui, text: &str, size: f32) {
+    let Ok(code) = qrcode::QrCode::new(text.as_bytes()) else {
+        ui.label("This address is too long for a QR code.");
+        return;
+    };
+    let modules = code.width();
+    const QUIET: usize = 4;
+    let total = modules + 2 * QUIET;
+    let cell = (size / total as f32).floor().max(1.0);
+    let side = cell * total as f32;
+    let (rect, _) = ui.allocate_exact_size(egui::vec2(side, side), egui::Sense::hover());
+    let painter = ui.painter_at(rect);
+    painter.rect_filled(rect, 4.0, Color32::WHITE);
+    for (i, color) in code.to_colors().into_iter().enumerate() {
+        if color != qrcode::Color::Dark {
+            continue;
+        }
+        let (x, y) = ((i % modules + QUIET) as f32, (i / modules + QUIET) as f32);
+        let min = rect.min + egui::vec2(x * cell, y * cell);
+        painter.rect_filled(
+            egui::Rect::from_min_size(min, egui::vec2(cell, cell)),
+            0.0,
+            Color32::BLACK,
+        );
+    }
+}
+
 fn port_setting(ui: &mut egui::Ui, label: &str, port: &mut u16) {
     let label = ui.label(label);
     ui.add(
@@ -978,6 +1014,9 @@ impl eframe::App for Gui {
                 }
             });
         });
+        if self.pairing {
+            self.pairing_window(&ctx, me.as_ref());
+        }
     }
 
     fn on_exit(&mut self, _gl: Option<&eframe::glow::Context>) {
@@ -1069,6 +1108,23 @@ impl Gui {
                 {
                     self.save_host_settings(previous);
                 }
+            });
+            ui.horizontal_wrapped(|ui| {
+                if ui
+                    .button("Pair a phone or tablet")
+                    .on_hover_text(
+                        "Show a QR code that opens ORD in Chrome on your phone or tablet",
+                    )
+                    .clicked()
+                {
+                    self.pairing = true;
+                    self.phone_read = None;
+                }
+                ui.label(
+                    RichText::new("Phones and tablets connect from Chrome; they can't host.")
+                        .small()
+                        .weak(),
+                );
             });
             ui.add_enabled_ui(!changing, |ui| {
                 ui.collapsing("Shared video folders", |ui| {
@@ -1181,6 +1237,96 @@ impl Gui {
                 }
             });
         });
+    }
+
+    /// A QR code a phone or tablet scans to open the phone web app in Chrome.
+    fn pairing_window(&mut self, ctx: &egui::Context, me: Option<&Node>) {
+        if self
+            .phone_read
+            .is_none_or(|t| t.elapsed() > Duration::from_secs(2))
+        {
+            self.phone = web::read_status();
+            self.phone_read = Some(Instant::now());
+        }
+        let status = self.phone.clone();
+        let url = status
+            .as_ref()
+            .map(|s| s.url.clone())
+            .filter(|url| !url.is_empty())
+            .or_else(|| {
+                me.map(Node::dns)
+                    .filter(|dns| !dns.is_empty())
+                    .map(|dns| web::url(dns, self.settings.port))
+            });
+        let hosting = !cfg!(target_os = "linux") || self.host.active();
+        let mut open = true;
+        egui::Window::new("Pair a phone or tablet")
+            .open(&mut open)
+            .collapsible(false)
+            .resizable(false)
+            .default_width(380.0)
+            .anchor(egui::Align2::CENTER_CENTER, egui::Vec2::ZERO)
+            .show(ctx, |ui| {
+                let (text, color) = match &status {
+                    _ if !hosting => (
+                        "Start hosting first. This computer serves the phone app.".to_string(),
+                        amber(ui),
+                    ),
+                    Some(s) if s.ready => (
+                        "Ready. Scan the code with your phone's camera.".to_string(),
+                        green(ui),
+                    ),
+                    Some(web::Status {
+                        problem: Some(why), ..
+                    }) => (
+                        format!("Phone access is off: {why}"),
+                        ui.visuals().error_fg_color,
+                    ),
+                    Some(_) => (
+                        "Getting an HTTPS certificate from Tailscale…".to_string(),
+                        amber(ui),
+                    ),
+                    None => (
+                        "Waiting for the host. Restart hosting if this doesn't change.".to_string(),
+                        amber(ui),
+                    ),
+                };
+                ui.horizontal(|ui| {
+                    dot(ui, color);
+                    ui.add(egui::Label::new(RichText::new(text).strong()).wrap());
+                });
+                let Some(url) = url else {
+                    ui.label("Turn on MagicDNS in the Tailscale admin console to get a link.");
+                    return;
+                };
+                let link = format!("{url}?paired");
+                ui.vertical_centered(|ui| qr_code(ui, &link, 232.0));
+                ui.horizontal(|ui| {
+                    ui.label(RichText::new(&url).monospace());
+                    if ui.small_button("Copy").clicked() {
+                        ui.ctx().copy_text(url.clone());
+                    }
+                });
+                ui.separator();
+                for step in [
+                    "1. Install Tailscale on the phone or tablet and sign in with this account.",
+                    "2. Scan the code and open the link in Chrome.",
+                    "3. Add ORD to the Home screen from Chrome's menu to open it like an app.",
+                ] {
+                    ui.add(egui::Label::new(step).wrap());
+                }
+                ui.label(
+                    RichText::new(
+                        "The page lists the computers you can connect to. Phones and tablets \
+                         can't host, so they never appear under Your devices.",
+                    )
+                    .small()
+                    .weak(),
+                );
+            });
+        if !open {
+            self.pairing = false;
+        }
     }
 
     fn add_library(&mut self) {
@@ -1589,7 +1735,7 @@ impl Gui {
 
             ui.label(RichText::new("Drop files on this window to send them to a device.").small().weak());
             if devices.is_empty() {
-                ui.label(RichText::new("No other devices signed in to your tailnet yet.").weak());
+                ui.label(RichText::new("No other computers signed in to your tailnet yet. Phones and tablets pair from This computer.").weak());
             } else {
                 let mut connect_to = None;
                 egui::Grid::new("devices").num_columns(5).striped(true).spacing([16.0, 10.0]).show(ui, |ui| {

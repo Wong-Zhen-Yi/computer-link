@@ -1,0 +1,167 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover, interactive-widget=resizes-content">
+  <meta name="theme-color" content="#111418">
+  <meta name="color-scheme" content="dark light">
+  <meta name="mobile-web-app-capable" content="yes">
+  <meta name="apple-mobile-web-app-capable" content="yes">
+  <meta name="apple-mobile-web-app-status-bar-style" content="black-translucent">
+  <meta name="apple-mobile-web-app-title" content="ORD">
+  <title>Open Remote Desktop</title>
+  <link rel="manifest" href="/manifest.webmanifest">
+  <link rel="icon" href="/icon.png">
+  <link rel="apple-touch-icon" href="/icon.png">
+  <link rel="stylesheet" href="/app.css">
+  <script src="/app.js" defer></script>
+</head>
+<body>
+  <main id="home">
+    <header class="topbar">
+      <img src="/icon.png" width="36" height="36" alt="">
+      <div>
+        <h1>Open Remote Desktop</h1>
+        <p id="host-line" class="weak">Your devices on Tailscale</p>
+      </div>
+    </header>
+
+    <p id="notice" class="notice" role="status" hidden></p>
+
+    <section aria-labelledby="devices-title">
+      <div class="section-heading">
+        <h2 id="devices-title">Your computers</h2>
+        <button id="refresh" type="button" class="ghost">Refresh</button>
+      </div>
+      <ul id="devices" class="devices" aria-labelledby="devices-title">
+        <li class="device placeholder">Finding your computers…</li>
+      </ul>
+      <p class="weak small">Phones and tablets aren't listed, because they can't host.</p>
+    </section>
+
+    <section aria-labelledby="settings-title">
+      <h2 id="settings-title">Session settings</h2>
+      <div class="settings">
+        <fieldset class="segmented">
+          <legend>Touch input</legend>
+          <label><input type="radio" name="mode" value="trackpad" checked> Trackpad</label>
+          <label><input type="radio" name="mode" value="touch"> Touch</label>
+        </fieldset>
+        <label class="toggle"><input id="set-audio" type="checkbox" checked> Play sound</label>
+        <label class="toggle"><input id="set-view-only" type="checkbox"> View only</label>
+        <label class="toggle"><input id="set-stats" type="checkbox"> Show connection stats</label>
+        <label class="toggle"><input id="set-awake" type="checkbox" checked> Keep this screen on</label>
+      </div>
+    </section>
+
+    <section id="install" class="install" hidden>
+      <h2>Add ORD to your Home screen</h2>
+      <p id="install-text" class="weak">Open it like an app, full screen, without the address bar.</p>
+      <button id="install-button" type="button" hidden>Add to Home screen</button>
+    </section>
+  </main>
+
+  <div id="session" hidden>
+    <canvas id="screen" aria-label="Remote desktop"></canvas>
+    <div id="status-overlay" class="overlay" hidden>
+      <div class="overlay-card">
+        <div id="spinner" class="spinner" aria-hidden="true"></div>
+        <p id="status-text" role="status">Connecting…</p>
+        <div class="overlay-actions">
+          <button id="retry" type="button" hidden>Reconnect</button>
+          <button id="leave" type="button" class="ghost">Back to devices</button>
+        </div>
+      </div>
+    </div>
+    <div id="stats" class="stats" hidden></div>
+    <div id="toast" class="toast" role="status" hidden></div>
+
+    <button id="menu-button" class="fab" type="button" aria-label="Open the session menu" aria-expanded="false">
+      <span aria-hidden="true">☰</span>
+    </button>
+
+    <div id="keys" class="keys" hidden role="toolbar" aria-label="Extra keys">
+      <button type="button" data-mod="ControlLeft">Ctrl</button>
+      <button type="button" data-mod="AltLeft">Alt</button>
+      <button type="button" data-mod="ShiftLeft">Shift</button>
+      <button type="button" data-mod="MetaLeft" aria-label="Windows or Super key">⊞</button>
+      <button type="button" data-key="Escape">Esc</button>
+      <button type="button" data-key="Tab">Tab</button>
+      <button type="button" data-key="ArrowLeft" aria-label="Left arrow">←</button>
+      <button type="button" data-key="ArrowUp" aria-label="Up arrow">↑</button>
+      <button type="button" data-key="ArrowDown" aria-label="Down arrow">↓</button>
+      <button type="button" data-key="ArrowRight" aria-label="Right arrow">→</button>
+      <button type="button" data-key="Home">Home</button>
+      <button type="button" data-key="End">End</button>
+      <button type="button" data-key="PageUp">PgUp</button>
+      <button type="button" data-key="PageDown">PgDn</button>
+      <button type="button" data-key="Delete">Del</button>
+      <button type="button" data-key="Insert">Ins</button>
+      <button type="button" data-key="PrintScreen">PrtSc</button>
+      <button type="button" data-key="F1">F1</button>
+      <button type="button" data-key="F2">F2</button>
+      <button type="button" data-key="F3">F3</button>
+      <button type="button" data-key="F4">F4</button>
+      <button type="button" data-key="F5">F5</button>
+      <button type="button" data-key="F6">F6</button>
+      <button type="button" data-key="F7">F7</button>
+      <button type="button" data-key="F8">F8</button>
+      <button type="button" data-key="F9">F9</button>
+      <button type="button" data-key="F10">F10</button>
+      <button type="button" data-key="F11">F11</button>
+      <button type="button" data-key="F12">F12</button>
+    </div>
+
+    <div id="menu" class="sheet" hidden role="dialog" aria-label="Session menu">
+      <div class="sheet-grid">
+        <button id="act-keyboard" type="button"><span aria-hidden="true">⌨</span>Keyboard</button>
+        <button id="act-mode" type="button"><span aria-hidden="true">☝</span><b id="mode-label">Trackpad</b></button>
+        <button id="act-keys" type="button"><span aria-hidden="true">⇥</span>Extra keys</button>
+        <button id="act-fit" type="button"><span aria-hidden="true">⤢</span>Fit screen</button>
+        <button id="act-cad" type="button"><span aria-hidden="true">⎋</span>Ctrl+Alt+Del</button>
+        <button id="act-fullscreen" type="button"><span aria-hidden="true">⛶</span>Full screen</button>
+        <button id="act-help" type="button"><span aria-hidden="true">?</span>Gestures</button>
+        <button id="act-disconnect" type="button" class="danger"><span aria-hidden="true">⏻</span>Disconnect</button>
+      </div>
+      <label class="toggle"><input id="act-view-only" type="checkbox"> View only</label>
+    </div>
+
+    <div id="help" class="sheet help" hidden role="dialog" aria-labelledby="help-title">
+      <h2 id="help-title">Gestures</h2>
+      <div id="help-trackpad">
+        <h3>Trackpad mode</h3>
+        <ul>
+          <li><b>Drag one finger</b> to move the pointer</li>
+          <li><b>Tap</b> to click, <b>double-tap and hold</b> to drag</li>
+          <li><b>Two-finger tap</b> to right-click, <b>three-finger tap</b> to middle-click</li>
+          <li><b>Drag two fingers</b> to scroll, <b>pinch</b> to zoom</li>
+        </ul>
+      </div>
+      <div id="help-touch">
+        <h3>Touch mode</h3>
+        <ul>
+          <li><b>Tap</b> where you want to click, <b>drag</b> to drag</li>
+          <li><b>Touch and hold</b> to right-click</li>
+          <li><b>Drag two fingers</b> to scroll, or to move around when zoomed in</li>
+          <li><b>Pinch</b> to zoom</li>
+        </ul>
+      </div>
+      <p class="weak small">Tap ☰ for the keyboard, extra keys and more. Tap a modifier such as Ctrl once for the next key, or twice to keep it held.</p>
+      <button id="help-close" type="button">Got it</button>
+    </div>
+
+    <textarea id="typing" class="typing" autocomplete="off" autocorrect="off" autocapitalize="off"
+      spellcheck="false" enterkeyhint="send" aria-label="Type on the remote computer"></textarea>
+  </div>
+
+  <template id="device-template">
+    <li class="device">
+      <div class="device-details">
+        <strong class="device-name"></strong>
+        <span class="device-state"><span class="dot"></span><span class="device-text"></span></span>
+      </div>
+      <button class="device-action" type="button"></button>
+    </li>
+  </template>
+</body>
+</html>

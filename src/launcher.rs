@@ -133,6 +133,11 @@ pub fn open_detached() -> Result<()> {
     start_detached(&dir, "opened")
 }
 
+/// Whether a launcher is open for this login.
+pub fn is_open() -> Result<bool> {
+    held_elsewhere(&lock_file(&data_dir()?, INSTANCE)?)
+}
+
 /// Closes the open launcher, then starts a new one detached from this terminal.
 pub fn restart() -> Result<()> {
     crate::gui::check_display()?;

@@ -16,6 +16,9 @@ Windows and macOS desktop hosts are experimental. See [docs/design.md](docs/desi
   always pair over Tailscale. When both are on the same LAN, the desktop
   session then streams directly over the LAN, skipping Tailscale. See
   [LAN sessions](#lan-sessions).
+- Phones and tablets have no ORD app and can't host. They open a web page that
+  the host serves, in Chrome, after scanning a QR code. See
+  [Phones and tablets](#phones-and-tablets).
 
 ## Set up
 
@@ -29,7 +32,8 @@ or `FAIL` (ORD needs it).
 | GStreamer plugins for hosting, viewing and Video | Installs missing plugins with `apt-get` on Debian and Ubuntu, or `winget` on Windows |
 | FFmpeg with libx264, for Video transcoding | Installs FFmpeg with `apt-get` or `winget` |
 | Tailscale | Installs it, starts its service and signs in |
-| Firewall | Allows UDP 47820 on Tailscale in ufw, or adds a Windows Firewall rule for `ord.exe` that accepts Tailscale and local subnet addresses |
+| Firewall | Allows UDP 47820 (desktop sessions) and TCP 47820 (the phone app) on Tailscale in ufw. On Windows, adds a UDP rule for `ord.exe` that accepts Tailscale and local subnet addresses, and a TCP rule that accepts Tailscale only |
+| Phone access | Reports whether the host is serving the phone app, or why not |
 | ORD install (Linux) | Installs a per-user copy, the `ord` terminal command and hosting at X11 sign-in |
 | Background host (Linux) | Reports its state. After an update, offers to restart it on the new version |
 | Chrome companion | Registers the Chrome extension's companion when Chrome is installed |
@@ -67,6 +71,47 @@ and run `ord` to open the launcher. Keep `ord.exe` in place after setup. If you
 move it, run the setup file again. `.\ord.exe uninstall` removes the
 Chrome companion and offers to remove the firewall rule.
 
+## Updates
+
+When you built ORD from a git clone, typing `ord` in a terminal checks for a
+newer version and missing dependencies before it opens the launcher:
+
+```
+Checking for updates and dependencies. To skip this, run `ord --skip-checks` or set ORD_SKIP_CHECKS=1.
+[    ] ORD update         2 new commits on origin/master (8ec327c to b3994d5). Building it
+[ ok ] ORD update         installed b3994d5 at C:\...\target\release\ord.exe
+[ ok ] ORD update         updated from 8ec327c to b3994d5
+[ ok ] Dependencies       GStreamer, FFmpeg and Tailscale are ready
+```
+
+1. It fetches `master` from GitHub in the clone ORD was built from. Your
+   clone gets nothing but the fetch. Its branch, files and uncommitted changes
+   stay as they are.
+2. When `origin/master` has commits that the running build doesn't, it builds
+   that commit in a separate worktree, `target/update/src`, with its own build
+   folder, `target/update/build`. The first build takes several minutes and
+   later ones are incremental. The cargo output shows in the terminal. A build
+   that fails isn't retried on each launch. Run `ord update` to retry it.
+3. It replaces the program you ran, and on Linux the per-user copy that
+   `~/.local/bin/ord` and background hosting use, then opens the new version.
+   On Windows the old `ord.exe` is renamed to `ord.exe.old` and deleted by a
+   later update.
+4. It runs the GStreamer, FFmpeg and Tailscale checks from `ord config --check`
+   and prints only what needs attention. Run `ord config` to fix it.
+
+Updates never restart hosting. On Linux the background host keeps running the
+previous version until you click **Stop hosting**, then **Start hosting**. If
+the launcher is already open, `ord` only brings it forward. Close it to update.
+A build that ends while the launcher is open installs the next time you run
+`ord`. A build with commits that aren't on `origin/master` is left alone.
+
+`ord update` checks, builds and installs without opening the launcher, and
+works without a graphical session. Checks are skipped without a terminal,
+for example when you double-click ORD, and with `ord --skip-checks` or
+`ORD_SKIP_CHECKS=1`. Without a git clone, `git` or `cargo`, there is nothing
+to update from. `ord update` says which one is missing. To reclaim the space,
+delete `target/update` and run `git worktree prune`.
+
 ## Use
 
 Only one launcher opens per login. Opening ORD again brings the open launcher
@@ -99,7 +144,10 @@ continues.
 - **This computer** shows host status and the **Host at sign-in** setting.
   **Stop hosting** ends incoming desktop sessions and file playback for the
   current login. **Start hosting** resumes it. Closing the launcher leaves the
-  background host running.
+  background host running. **Pair a phone or tablet** shows the QR code for
+  [the phone app](#phones-and-tablets).
+- **Your devices** lists the computers on your Tailscale account. Phones and
+  tablets aren't listed, because they can't host.
 - **Work / Game** opens a desktop session. You can choose a decoder or turn on
   **View only**. **Connect over** picks **Auto** (the default: LAN when
   possible, otherwise Tailscale), **LAN only** or **Tailscale only**. The
@@ -195,6 +243,75 @@ Both computers need this ORD build. The host's firewall must let UDP 47820 in
 from the LAN. On Windows, run `ord config` again to update ORD's rule. With ufw
 on Linux, allow the port from your LAN, for example
 `sudo ufw allow from 192.168.1.0/24 to any port 47820 proto udp`.
+
+## Phones and tablets
+
+There is no ORD app for Android, iPhone or iPad, and phones and tablets can't
+host. Instead, each host serves a small web app that you open in Chrome on the
+phone or tablet.
+
+1. Install Tailscale on the phone and sign in with the same account as your
+   computers.
+2. On the computer you want to use, open the launcher and click **This
+   computer → Pair a phone or tablet**.
+3. Scan the QR code with the phone's camera and open the link in Chrome.
+4. In Chrome's menu, choose **Add to Home screen** (on iPhone and iPad: **Share
+   → Add to Home Screen**). ORD then opens full screen, like an app.
+
+The page lists your computers. **Connect** opens a session with the computer
+that served the page. For another computer, it opens that computer's own copy
+of the page, so phone access must be working there too.
+
+The phone app follows Chrome Remote Desktop's mobile controls:
+
+| | Trackpad mode (default) | Touch mode |
+| --- | --- | --- |
+| Move the pointer | Drag one finger | Tap or drag where you want it |
+| Click | Tap | Tap |
+| Right-click | Two-finger tap | Touch and hold, or two-finger tap |
+| Middle-click | Three-finger tap | Three-finger tap |
+| Drag | Double-tap and hold, then drag | Drag |
+| Scroll | Drag two fingers | Drag two fingers (moves around when zoomed in) |
+| Zoom | Pinch | Pinch |
+
+The **☰** button opens the session menu: on-screen keyboard, trackpad or touch
+mode, extra keys, fit to screen, Ctrl+Alt+Del, full screen, gesture help, view
+only and disconnect. Swipe up with three fingers to open the keyboard, and down
+to close it. The extra keys bar adds Esc, Tab, arrows, Home/End, Page Up/Down,
+Delete, Print Screen and F1–F12. Tap Ctrl, Alt, Shift or ⊞ once to apply it to
+the next key or click, or twice to keep it on. Hold an extra key to repeat it.
+A hardware keyboard or mouse connected to a tablet works too.
+
+The screen stays on during a session. Leaving Chrome releases any held keys,
+and the session ends after two minutes in the background. A dropped connection
+reconnects up to three times. The phone app streams at 12 Mbit/s with sound.
+Turn off sound, turn on view only or show connection stats on the device list
+page. The Android back button closes the menu, then disconnects.
+
+**Requirements.** The page needs a real HTTPS certificate, which Tailscale
+issues:
+
+- Turn on **MagicDNS** and **HTTPS Certificates** on the DNS page of the
+  Tailscale admin console.
+- On Linux, let your user ask Tailscale for certificates:
+  `sudo tailscale set --operator=$USER`.
+- Use a recent Chrome. On iPhone and iPad, Chrome needs iOS 16.4 or newer to
+  decode the video; sound needs a newer iOS release.
+
+Certificates from Let's Encrypt are published in public Certificate
+Transparency logs, so the host's MagicDNS name (such as
+`room-pc.tail1234.ts.net`) becomes public. Its addresses and services stay
+private to your tailnet.
+
+The host listens on TCP 47820 on its Tailscale address only, with the
+certificate for its MagicDNS name (for example
+`https://room-pc.tail1234.ts.net:47820/`). Only untagged devices signed in as
+your Tailscale user get past the TCP connection, the same check as desktop
+sessions, and the session socket accepts only the page's own origin. The phone
+app takes the same single session slot as a desktop client. The pairing window
+and `ord config --check` show why phone access is unavailable if the
+certificate can't be issued. The certificate and key are kept in ORD's data
+folder under `phone/`.
 
 ## Chrome extension on Linux and Windows
 

@@ -285,7 +285,7 @@ fn devices() -> Result<Vec<Device>> {
         "could not identify your Tailscale account"
     );
     let mut devices: Vec<_> = status
-        .owned_peers()
+        .hosts()
         .filter_map(|node| {
             let std::net::IpAddr::V4(address) = node.ipv4()? else {
                 return None;

@@ -56,6 +56,19 @@ impl Node {
         self.tailscale_ips.iter().copied().find(IpAddr::is_ipv4)
     }
 
+    /// Phones and tablets can't run ORD as a host. They connect through the
+    /// phone web app instead, so device lists leave them out.
+    pub fn can_host(&self) -> bool {
+        !["android", "ios", "ipados", "tvos"]
+            .iter()
+            .any(|os| self.os.eq_ignore_ascii_case(os))
+    }
+
+    /// The MagicDNS name without the trailing dot, e.g. `room-pc.tail1234.ts.net`.
+    pub fn dns(&self) -> &str {
+        self.dns_name.trim_end_matches('.')
+    }
+
     pub fn path(&self) -> Path {
         if !self.cur_addr.is_empty() {
             Path::Direct(self.cur_addr.clone())
@@ -104,6 +117,11 @@ impl Status {
         self.peers().filter(|p| {
             p.user_id == self.self_node.user_id && p.tags.as_ref().is_none_or(|t| t.is_empty())
         })
+    }
+
+    /// Your own devices that could host ORD: no phones or tablets.
+    pub fn hosts(&self) -> impl Iterator<Item = &Node> {
+        self.owned_peers().filter(|p| p.can_host())
     }
 
     /// Finds a peer by tailnet address, MagicDNS name or host name.
@@ -193,11 +211,15 @@ pub fn tailscale_bin() -> PathBuf {
 }
 
 async fn run_bounded(args: &[&str]) -> Result<Vec<u8>> {
+    run_for(args, std::time::Duration::from_secs(3)).await
+}
+
+async fn run_for(args: &[&str], limit: std::time::Duration) -> Result<Vec<u8>> {
     let mut command = tokio::process::Command::new(tailscale_bin());
     #[cfg(windows)]
     command.creation_flags(crate::CREATE_NO_WINDOW);
     let child = command.args(args).kill_on_drop(true).output();
-    let out = tokio::time::timeout(std::time::Duration::from_secs(3), child)
+    let out = tokio::time::timeout(limit, child)
         .await
         .context("Tailscale did not respond")?
         .context("could not run Tailscale. Make sure Tailscale is installed on this computer")?;
@@ -268,6 +290,29 @@ pub async fn authorize(ip: IpAddr, owner: u64) -> Result<Peer> {
         device: who.node.computed_name,
         login: who.user_profile.login_name,
     })
+}
+
+/// Asks Tailscale for this device's HTTPS certificate (from Let's Encrypt) and
+/// writes it to `cert` and `key`. Tailscale reuses a cached certificate until
+/// it is close to expiring, so calling this again is cheap.
+pub async fn cert(domain: &str, cert: &std::path::Path, key: &std::path::Path) -> Result<()> {
+    let cert = cert
+        .to_str()
+        .context("certificate path must be valid UTF-8")?;
+    let key = key.to_str().context("key path must be valid UTF-8")?;
+    let args = ["cert", "--cert-file", cert, "--key-file", key, domain];
+    run_for(&args, std::time::Duration::from_secs(120))
+        .await
+        .map(drop)
+        .map_err(|e| {
+            let text = format!("{e:#}").to_ascii_lowercase();
+            let hint = if text.contains("access denied") {
+                "let ORD request certificates by running `sudo tailscale set --operator=$USER`"
+            } else {
+                "turn on MagicDNS and HTTPS Certificates on the DNS page of the Tailscale admin console"
+            };
+            e.context(format!("could not get an HTTPS certificate from Tailscale; {hint}"))
+        })
 }
 
 /// Tailscale's address ranges: 100.64.0.0/10 and fd7a:115c:a1e0::/48.
@@ -376,5 +421,21 @@ mod tests {
         assert!(s.find("ROOM-PC.tail.ts.net.").is_some());
         assert!(s.find("100.84.147.92").is_some());
         assert!(s.find("nobody").is_none());
+        assert_eq!(pc.dns(), "room-pc.tail.ts.net");
+    }
+
+    #[test]
+    fn phones_and_tablets_are_not_hosts() {
+        let json = r#"{"BackendState":"Running","Self":{"HostName":"me","UserID":7,"TailscaleIPs":["100.86.235.83"]},
+            "Peer":{
+              "a":{"HostName":"pc","OS":"windows","UserID":7,"TailscaleIPs":["100.84.147.92"]},
+              "b":{"HostName":"pixel","OS":"android","UserID":7,"TailscaleIPs":["100.84.147.93"]},
+              "c":{"HostName":"ipad","OS":"iOS","UserID":7,"TailscaleIPs":["100.84.147.94"]},
+              "d":{"HostName":"mac","OS":"macOS","UserID":7,"TailscaleIPs":["100.84.147.95"]}}}"#;
+        let s: Status = serde_json::from_str(json).unwrap();
+        let mut hosts: Vec<_> = s.hosts().map(|n| n.host_name.as_str()).collect();
+        hosts.sort();
+        assert_eq!(hosts, ["mac", "pc"]);
+        assert_eq!(s.owned_peers().count(), 4);
     }
 }
