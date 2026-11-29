@@ -2,7 +2,8 @@
 //!
 //! Streams, all opened per connection:
 //! - control (bidirectional, client opens): `Hello` then `Reply`, then
-//!   `ClientControl` messages.
+//!   `ClientControl` messages. An optional `HostControl` offer and client
+//!   opt-in can switch this stream to bidirectional clipboard text.
 //! - video (unidirectional, host opens): `VideoHeader` + H.264 access unit,
 //!   repeated.
 //! - input (unidirectional, client opens): `Input` messages.
@@ -165,6 +166,12 @@ pub enum UploadReply {
 #[derive(Debug, Serialize, Deserialize)]
 pub enum ClientControl {
     RequestKeyframe,
+    EnableClipboard,
+}
+
+#[derive(Debug, Serialize, Deserialize)]
+pub enum HostControl {
+    ClipboardAvailable,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]

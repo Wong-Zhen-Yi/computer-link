@@ -207,6 +207,13 @@ cl connect room-pc --profile game
 
 `cl config --check` shows the encoders and decoders found on this computer.
 
+### Clipboard sync
+
+In an interactive desktop session, copy text on either computer and paste it
+on the other. Sync starts with the next copy after connecting and works over
+both LAN and Tailscale when both ends support it. It shares plain text up to
+63 KiB. View-only sessions and the phone web app keep their clipboards separate.
+
 ### File transfer
 
 ```sh

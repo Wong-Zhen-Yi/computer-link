@@ -20,7 +20,7 @@ app).
 | 3. Sound and desktop presets | Done on Linux |
 | 4. Windows host and client | Code written, never built or run |
 | 5. macOS host and client | Code written, never built or run; no desktop audio |
-| 6. Clipboard, file transfer, controllers, Wayland | File transfer (viewer to host) done on Linux; the rest not started |
+| 6. Clipboard, file transfer, controllers, Wayland | Desktop text clipboard sync and viewer-to-host file transfer implemented. Controllers and Wayland pending |
 | App window (launcher GUI) | Done on Linux X11 |
 | Background hosting | Implemented for Linux X11, with two-device verification pending |
 | Videos (browser media library) | Ported from Open Video Stream; tested end to end against FFmpeg on Linux, not yet in a browser over Tailscale |
@@ -45,6 +45,7 @@ input tests. Not yet tested between two machines.
 | `src/lan.rs` | LAN addresses, connection routes and one-time session tickets |
 | `src/proto.rs`, `src/profile.rs` | Wire framing and desktop presets |
 | `src/media.rs`, `src/host.rs`, `src/client.rs` | Desktop capture, audio, input and playback |
+| `src/clipboard.rs` | Plain-text clipboard polling and exchange for native desktop sessions |
 | `src/videos/` | Videos: library database and scanner (`db.rs`, `scan.rs`, `parse.rs`), playback decisions and delivery (`media.rs`, `ffmpeg.rs`), the JSON API (`api.rs`), request and response types (`http.rs`) and settings (`config.rs`) |
 | `src/transfer.rs` | Sending files to a host's received-files folder or a folder the sender picks, over the LAN or Tailscale (`cl send`, drops on the session window or launcher), and listing a host's folders |
 | `src/mcp.rs`, `src/agents.rs` | `cl mcp`, the MCP server for coding agents (JSON-RPC over stdio: devices, file sending, sessions, launcher), and registering it with Claude Code and Codex from `cl config` |
@@ -91,6 +92,11 @@ fallback shares the startup deadline so the host can reply within the client's
 - The client opens a control stream and sends `Hello` with the profile. The host
   starts capture, then replies with the screen size, encoder and whether audio
   is on.
+- After accepting the session, the host offers clipboard sync on the control
+  stream. An interactive viewer that supports it opts in and both sides exchange
+  length-prefixed plain text on that stream. Each side takes a local baseline
+  before publishing changes. The host orders concurrent updates. Older builds
+  can still connect using the original handshake.
 - Video goes over one reliable QUIC stream, one length-prefixed H.264 access
   unit per frame. The design originally planned datagrams for video; a reliable
   stream avoids having to build loss recovery for multi-packet frames.
@@ -389,7 +395,7 @@ See the [automatic background hosting spec and acceptance checks](always-on-host
    window for the game profile.
 4. Hide the local cursor in work mode and draw only the host's, or the reverse,
    to avoid two pointers.
-5. Clipboard sync, multi-monitor selection, controllers, Wayland portal capture.
+5. Multi-monitor selection, controllers, Wayland portal capture.
 6. File transfer from host to viewer, and sending folders.
 
 ## Known limits

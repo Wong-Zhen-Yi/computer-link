@@ -21,7 +21,7 @@ use crate::proto::{
     self, ClientControl, Hello, HostInfo, Input, MouseButton, Reply, Request, VideoHeader,
 };
 use crate::videos::Videos;
-use crate::{hosting, lan, net, tailnet, transfer, web};
+use crate::{clipboard, hosting, lan, net, tailnet, transfer, web};
 
 pub struct Options {
     pub port: u16,
@@ -978,9 +978,25 @@ async fn session(
         };
 
         let control = async {
+            // An older viewer drops the reply half once it has read Accepted.
+            let _ = proto::write_msg(&mut ctl_send, &proto::HostControl::ClipboardAvailable).await;
             while let Some(msg) = proto::read_msg::<ClientControl>(&mut ctl_recv).await? {
                 match msg {
                     ClientControl::RequestKeyframe => gate.request(),
+                    ClientControl::EnableClipboard => {
+                        let result = match clipboard::Sync::start(clipboard::Side::Host) {
+                            Ok(mut clipboard) => {
+                                clipboard.exchange(&mut ctl_send, &mut ctl_recv).await
+                            }
+                            Err(e) => Err(e.into()),
+                        };
+                        if let Err(e) = result {
+                            log::debug!("clipboard sync ended: {e:#}");
+                        }
+                        let _ = ctl_send.finish();
+                        let _ = ctl_recv.stop(0u32.into());
+                        break;
+                    }
                 }
             }
             // The client closed its control stream; keep the session going.

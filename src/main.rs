@@ -2,6 +2,7 @@ mod agents;
 #[cfg(any(target_os = "linux", windows))]
 mod chrome;
 mod client;
+mod clipboard;
 mod config;
 mod gui;
 mod host;
@@ -87,7 +88,7 @@ enum Command {
         /// Use this GStreamer decoder instead of picking one, e.g. avdec_h264.
         #[arg(long)]
         decoder: Option<String>,
-        /// Watch only: send no keyboard or mouse input.
+        /// Watch without keyboard input, mouse input or clipboard sync.
         #[arg(long)]
         view_only: bool,
         /// How to reach the host: over a shared LAN when possible (auto), the

@@ -25,7 +25,7 @@ use crate::media::{self, Pipe};
 use crate::profile::Profile;
 use crate::proto::{self, Hello, Input, MouseButton, Reply, Request, Session, VideoHeader};
 use crate::tailnet::{self, Path};
-use crate::{net, transfer};
+use crate::{clipboard, net, transfer};
 
 pub struct Options {
     pub device: String,
@@ -71,7 +71,7 @@ pub fn run(opts: Options) -> Result<()> {
         }
     }
 
-    let (conn, session, control, via) =
+    let (conn, session, (mut send, mut recv), via) =
         rt.block_on(connect(addr, opts.profile.client_request(), opts.route))?;
     log::info!(
         "connected to {} ({}) over {via}: {}x{} at {} fps, {} profile, encoder {}, audio {}, decoder {decoder}",
@@ -90,6 +90,25 @@ pub fn run(opts: Options) -> Result<()> {
          Drop files on the window to send them to the host's received-files folder"
     );
 
+    if !opts.view_only {
+        rt.spawn(async move {
+            let result = async {
+                if let Some(proto::HostControl::ClipboardAvailable) =
+                    proto::read_msg(&mut recv).await?
+                {
+                    let mut clipboard = clipboard::Sync::start(clipboard::Side::Viewer)?;
+                    proto::write_msg(&mut send, &proto::ClientControl::EnableClipboard).await?;
+                    clipboard.exchange(&mut send, &mut recv).await?;
+                }
+                anyhow::Ok(())
+            }
+            .await;
+            if let Err(e) = result {
+                log::debug!("clipboard sync ended: {e:#}");
+            }
+        });
+    }
+
     let proxy = event_loop.create_proxy();
     rt.spawn(async move {
         if tokio::signal::ctrl_c().await.is_ok() {
@@ -100,7 +119,6 @@ pub fn run(opts: Options) -> Result<()> {
     let mut app = App {
         rt,
         conn,
-        _control: control,
         session,
         decoder,
         proxy: event_loop.create_proxy(),
@@ -180,7 +198,12 @@ async fn connect(
     addr: SocketAddr,
     profile: Profile,
     route: Route,
-) -> Result<(quinn::Connection, Session, quinn::SendStream, &'static str)> {
+) -> Result<(
+    quinn::Connection,
+    Session,
+    (quinn::SendStream, quinn::RecvStream),
+    &'static str,
+)> {
     let tailnet = net::client()?;
     let lan = match route {
         Route::Tailscale => None,
@@ -214,7 +237,7 @@ async fn connect(
         .await
         .context("the host did not start streaming in time")??;
     match reply {
-        Some(Reply::Accepted(session)) => Ok((conn, session, send, via)),
+        Some(Reply::Accepted(session)) => Ok((conn, session, (send, recv), via)),
         Some(Reply::Refused(why)) => bail!("the host refused: {why}"),
         _ => bail!("unexpected reply from the host"),
     }
@@ -480,7 +503,6 @@ fn read_commands(proxy: EventLoopProxy<UserEvent>) {
 struct App {
     rt: tokio::runtime::Runtime,
     conn: quinn::Connection,
-    _control: quinn::SendStream,
     session: Session,
     decoder: String,
     proxy: EventLoopProxy<UserEvent>,
