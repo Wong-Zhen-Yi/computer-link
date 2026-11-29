@@ -1,4 +1,4 @@
-#[cfg(target_os = "linux")]
+#[cfg(any(target_os = "linux", windows))]
 mod chrome;
 mod client;
 mod gui;
@@ -17,9 +17,14 @@ use std::net::SocketAddr;
 use std::time::Duration;
 
 use anyhow::Result;
+#[cfg(target_os = "linux")]
+use clap::CommandFactory;
 use clap::{Parser, Subcommand};
 
 use profile::Profile;
+
+#[cfg(windows)]
+const CREATE_NO_WINDOW: u32 = 0x08000000;
 
 /// Remote desktop for your own devices on one Tailscale tailnet.
 /// Run without a command to open the app window.
@@ -50,7 +55,7 @@ enum Command {
         device: String,
         #[arg(long, value_enum, default_value_t = Profile::Work)]
         profile: Profile,
-        #[arg(long, default_value_t = proto::DEFAULT_PORT)]
+        #[arg(long, default_value_t = proto::DEFAULT_PORT, value_parser = clap::value_parser!(u16).range(1..))]
         port: u16,
         /// Use this GStreamer decoder instead of picking one, e.g. avdec_h264.
         #[arg(long)]
@@ -61,7 +66,7 @@ enum Command {
     },
     /// List your Tailscale devices and which ones are hosting.
     Devices {
-        #[arg(long, default_value_t = proto::DEFAULT_PORT)]
+        #[arg(long, default_value_t = proto::DEFAULT_PORT, value_parser = clap::value_parser!(u16).range(1..))]
         port: u16,
     },
     /// Install a per-user copy and enable hosting at X11 sign-in.
@@ -71,9 +76,10 @@ enum Command {
     #[cfg(target_os = "linux")]
     Uninstall,
     /// Register the ORD companion for the Chrome extension on this computer.
-    #[cfg(target_os = "linux")]
+    #[cfg(any(target_os = "linux", windows))]
     Chrome {
         /// Chrome user data directory (the parent of the browser profiles).
+        #[cfg(target_os = "linux")]
         #[arg(long)]
         user_data_dir: Option<std::path::PathBuf>,
         #[command(subcommand)]
@@ -82,7 +88,7 @@ enum Command {
     #[cfg(target_os = "linux")]
     #[command(hide = true)]
     ChromeNative { origin: String },
-    #[cfg(target_os = "linux")]
+    #[cfg(any(target_os = "linux", windows))]
     #[command(hide = true)]
     ChromeLaunch {
         address: std::net::Ipv4Addr,
@@ -112,13 +118,32 @@ fn main() {
     env_logger::Builder::from_env(env_logger::Env::default().default_filter_or("ord=info"))
         .format_target(false)
         .init();
-    if let Err(e) = run(Cli::parse()) {
+    if let Err(e) = entry() {
         log::error!("{e:#}");
         std::process::exit(1);
     }
 }
 
+fn entry() -> Result<()> {
+    #[cfg(windows)]
+    if let Some(origin) = std::env::args_os().nth(1)
+        && let Some(origin) = origin
+            .to_str()
+            .filter(|s| s.starts_with("chrome-extension://"))
+    {
+        return chrome::run(origin);
+    }
+    run(Cli::parse())
+}
+
 fn run(cli: Cli) -> Result<()> {
+    #[cfg(target_os = "linux")]
+    if cli.command.is_none() && !gui::display_configured() {
+        eprintln!("No graphical session found. These ORD commands are available in this terminal.");
+        Cli::command().print_help()?;
+        println!();
+        return Ok(());
+    }
     match cli.command.unwrap_or(Command::Gui) {
         Command::Gui => gui::run(None),
         Command::Host {
@@ -145,9 +170,11 @@ fn run(cli: Cli) -> Result<()> {
             user_data_dir,
             action,
         } => chrome::setup(user_data_dir, action),
+        #[cfg(windows)]
+        Command::Chrome { action } => chrome::setup(action),
         #[cfg(target_os = "linux")]
         Command::ChromeNative { origin } => chrome::run(&origin),
-        #[cfg(target_os = "linux")]
+        #[cfg(any(target_os = "linux", windows))]
         Command::ChromeLaunch {
             address,
             port,
@@ -178,7 +205,7 @@ fn run(cli: Cli) -> Result<()> {
             view_only,
         }),
         Command::Devices { port } => tokio::runtime::Runtime::new()?.block_on(devices(port)),
-        Command::Check => check(),
+        Command::Check => host_runtime()?.block_on(check()),
     }
 }
 
@@ -190,7 +217,7 @@ fn host_runtime() -> std::io::Result<tokio::runtime::Runtime> {
 }
 
 async fn devices(port: u16) -> Result<()> {
-    let status = tokio::task::spawn_blocking(tailnet::status).await??;
+    let status = tailnet::status().await?;
     let mut peers: Vec<_> = status.owned_peers().cloned().collect();
     peers.sort_by(|a, b| {
         b.online
@@ -259,8 +286,8 @@ where
     out
 }
 
-fn check() -> Result<()> {
-    match tailnet::status() {
+async fn check() -> Result<()> {
+    match tailnet::status().await {
         Ok(s) => println!(
             "Tailscale: connected as {} ({})",
             s.self_node.short_name(),

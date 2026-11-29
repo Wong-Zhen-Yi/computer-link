@@ -1,11 +1,17 @@
-//! Linux companion for the unpacked Chrome extension.
+//! Native messaging companion for the unpacked Chrome extension.
 
 use std::fs;
 use std::io::{self, Read, Write};
 use std::net::Ipv4Addr;
 use std::num::NonZeroU16;
+#[cfg(target_os = "linux")]
 use std::os::unix::fs::PermissionsExt;
+#[cfg(target_os = "linux")]
 use std::os::unix::process::CommandExt;
+#[cfg(windows)]
+use std::os::windows::process::CommandExt;
+use std::path::Path;
+#[cfg(target_os = "linux")]
 use std::path::PathBuf;
 use std::process::{Command, Stdio};
 
@@ -27,6 +33,7 @@ pub enum InstallAction {
     Uninstall,
 }
 
+#[cfg(target_os = "linux")]
 pub fn setup(user_data_dir: Option<PathBuf>, action: InstallAction) -> Result<()> {
     let root = match user_data_dir {
         Some(dir) => std::path::absolute(dir)?,
@@ -39,38 +46,18 @@ pub fn setup(user_data_dir: Option<PathBuf>, action: InstallAction) -> Result<()
         InstallAction::Install => {
             let exe = std::env::current_exe()?;
             let exe = exe.to_str().context("ORD path must be valid UTF-8")?;
-            let path = wrapper
-                .to_str()
-                .context("Chrome path must be valid UTF-8")?;
             let quoted_exe = exe.replace('\'', "'\"'\"'");
             settings::atomic_write(&wrapper, |file| {
                 writeln!(file, "#!/bin/sh\nexec '{quoted_exe}' chrome-native \"$1\"")?;
                 file.set_permissions(fs::Permissions::from_mode(0o700))?;
                 Ok(())
             })?;
-            settings::atomic_write(&manifest, |file| {
-                serde_json::to_writer_pretty(
-                    file,
-                    &serde_json::json!({
-                        "name": HOST,
-                        "description": "Open Remote Desktop companion",
-                        "path": path,
-                        "type": "stdio",
-                        "allowed_origins": [ORIGIN],
-                    }),
-                )?;
-                Ok(())
-            })?;
+            write_manifest(&manifest, &wrapper)?;
             println!("ORD companion registered at {}", manifest.display());
         }
         InstallAction::Uninstall => {
             for path in [&manifest, &wrapper] {
-                match fs::remove_file(path) {
-                    Err(e) if e.kind() == io::ErrorKind::NotFound => {}
-                    result => {
-                        result.with_context(|| format!("could not remove {}", path.display()))?
-                    }
-                }
+                remove_file(path)?;
             }
             println!("ORD companion removed from {}", root.display());
         }
@@ -78,6 +65,66 @@ pub fn setup(user_data_dir: Option<PathBuf>, action: InstallAction) -> Result<()
     Ok(())
 }
 
+#[cfg(windows)]
+pub fn setup(action: InstallAction) -> Result<()> {
+    use windows_registry::CURRENT_USER;
+
+    let key = format!(r"Software\Google\Chrome\NativeMessagingHosts\{HOST}");
+    let manifest = settings::data_dir()?
+        .join("chrome")
+        .join(format!("{HOST}.json"));
+    match action {
+        InstallAction::Install => {
+            let path = manifest
+                .to_str()
+                .context("Chrome manifest path must be valid UTF-8")?;
+            write_manifest(&manifest, &std::env::current_exe()?)?;
+            CURRENT_USER
+                .create(&key)
+                .and_then(|registry| registry.set_string("", path))
+                .context("could not register ORD with Chrome for this Windows account")?;
+            println!("ORD companion registered with Chrome.");
+        }
+        InstallAction::Uninstall => {
+            match CURRENT_USER.remove_tree(&key) {
+                // HRESULT_FROM_WIN32(ERROR_FILE_NOT_FOUND)
+                Err(e) if e.code().0 as u32 == 0x80070002 => {}
+                result => result.context("could not remove ORD's Chrome registration")?,
+            }
+            remove_file(&manifest)?;
+            println!("ORD companion removed from Chrome.");
+        }
+    }
+    Ok(())
+}
+
+fn write_manifest(manifest: &Path, executable: &Path) -> Result<()> {
+    let executable = executable
+        .to_str()
+        .context("Chrome companion path must be valid UTF-8")?;
+    settings::atomic_write(manifest, |file| {
+        serde_json::to_writer_pretty(
+            file,
+            &serde_json::json!({
+                "name": HOST,
+                "description": "Open Remote Desktop companion",
+                "path": executable,
+                "type": "stdio",
+                "allowed_origins": [ORIGIN],
+            }),
+        )?;
+        Ok(())
+    })
+}
+
+fn remove_file(path: &Path) -> Result<()> {
+    match fs::remove_file(path) {
+        Err(e) if e.kind() == io::ErrorKind::NotFound => Ok(()),
+        result => result.with_context(|| format!("could not remove {}", path.display())),
+    }
+}
+
+#[cfg(target_os = "linux")]
 fn chrome_data_dir() -> Result<PathBuf> {
     if let Some(dir) = absolute_env("CHROME_USER_DATA_DIR") {
         return Ok(dir);
@@ -89,6 +136,7 @@ fn chrome_data_dir() -> Result<PathBuf> {
     Ok(config.join("google-chrome"))
 }
 
+#[cfg(target_os = "linux")]
 fn absolute_env(key: &str) -> Option<PathBuf> {
     std::env::var_os(key)
         .map(PathBuf::from)
@@ -173,7 +221,7 @@ fn handle(request: Request) -> Result<Reply> {
 }
 
 fn devices() -> Result<Vec<Device>> {
-    let status = host_runtime()?.block_on(tailnet::status_bounded())?;
+    let status = host_runtime()?.block_on(tailnet::status())?;
     ensure!(
         status.self_node.user_id != 0,
         "could not identify your Tailscale account"
@@ -218,9 +266,13 @@ fn launch_session(address: Ipv4Addr, port: NonZeroU16, option: Option<&str>) -> 
 }
 
 fn launch(args: &[String]) -> Result<Reply> {
-    Command::new(std::env::current_exe()?)
+    let mut command = Command::new(std::env::current_exe()?);
+    #[cfg(target_os = "linux")]
+    command.process_group(0);
+    #[cfg(windows)]
+    command.creation_flags(crate::CREATE_NO_WINDOW);
+    command
         .args(args)
-        .process_group(0)
         .stdin(Stdio::null())
         .stdout(Stdio::null())
         .stderr(Stdio::null())

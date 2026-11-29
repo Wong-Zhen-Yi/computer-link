@@ -86,8 +86,7 @@ impl Player {
         let (device, port, path) = (self.device.clone(), self.port, self.path.clone());
         self.rt.spawn(async move {
             let loading = async {
-                let (addr, _) =
-                    tokio::task::spawn_blocking(move || client::resolve(&device, port)).await??;
+                let (addr, _) = client::resolve(&device, port).await?;
                 let endpoint = net::client()?;
                 let (conn, send, recv, reply) = library::open(
                     &endpoint,

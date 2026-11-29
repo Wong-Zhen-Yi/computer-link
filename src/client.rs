@@ -34,6 +34,16 @@ pub struct Options {
 }
 
 pub fn run(opts: Options) -> Result<()> {
+    let mut builder = EventLoop::<UserEvent>::with_user_event();
+    #[cfg(all(unix, not(target_os = "macos")))]
+    {
+        // GStreamer draws into the window through X11, so use XWayland on Wayland.
+        use winit::platform::x11::EventLoopBuilderExtX11;
+        builder.with_x11();
+    }
+    let event_loop = builder.build().context(
+        "a desktop connection needs a graphical session. Run `ord connect` from your desktop",
+    )?;
     media::init()?;
     let decoder = match &opts.decoder {
         Some(d) if media::available(d) => d.clone(),
@@ -44,7 +54,8 @@ pub fn run(opts: Options) -> Result<()> {
             .to_string(),
     };
 
-    let (addr, node) = resolve(&opts.device, opts.port)?;
+    let rt = tokio::runtime::Runtime::new()?;
+    let (addr, node) = rt.block_on(resolve(&opts.device, opts.port))?;
     if let Some(node) = node.as_ref().filter(|n| !n.is_self) {
         match node.path() {
             Path::Relay(region) => log::warn!(
@@ -57,7 +68,6 @@ pub fn run(opts: Options) -> Result<()> {
         }
     }
 
-    let rt = tokio::runtime::Runtime::new()?;
     let (conn, session, control) = rt.block_on(async {
         let endpoint = net::client()?;
         connect(&endpoint, addr, opts.profile).await
@@ -77,14 +87,6 @@ pub fn run(opts: Options) -> Result<()> {
         "Ctrl+Alt+G captures or releases the mouse, Ctrl+Alt+F toggles fullscreen, Ctrl+Alt+Q disconnects"
     );
 
-    let mut builder = EventLoop::<UserEvent>::with_user_event();
-    #[cfg(all(unix, not(target_os = "macos")))]
-    {
-        // GStreamer draws into the window through X11, so use XWayland on Wayland.
-        use winit::platform::x11::EventLoopBuilderExtX11;
-        builder.with_x11();
-    }
-    let event_loop = builder.build()?;
     let proxy = event_loop.create_proxy();
     rt.spawn(async move {
         if tokio::signal::ctrl_c().await.is_ok() {
@@ -116,15 +118,21 @@ pub fn run(opts: Options) -> Result<()> {
     }
 }
 
-pub(crate) fn resolve(device: &str, port: u16) -> Result<(SocketAddr, Option<tailnet::Node>)> {
+pub(crate) async fn resolve(
+    device: &str,
+    port: u16,
+) -> Result<(SocketAddr, Option<tailnet::Node>)> {
     if let Ok(ip) = device.parse::<IpAddr>() {
         if !tailnet::is_tailnet_ip(ip) {
             bail!("{ip} is not a Tailscale address; only devices on your tailnet can be reached");
         }
-        let node = tailnet::status().ok().and_then(|s| s.by_ip(ip).cloned());
+        let node = tailnet::status()
+            .await
+            .ok()
+            .and_then(|s| s.by_ip(ip).cloned());
         return Ok((SocketAddr::new(ip, port), node));
     }
-    let status = tailnet::status()?;
+    let status = tailnet::status().await?;
     let node = status
         .find(device)
         .with_context(|| {

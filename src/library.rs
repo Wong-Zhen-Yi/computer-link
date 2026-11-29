@@ -59,7 +59,7 @@ pub async fn open(
 }
 
 pub async fn browse(device: String, port: u16, request: LibraryRequest) -> Result<LibraryReply> {
-    let (addr, _) = tokio::task::spawn_blocking(move || client::resolve(&device, port)).await??;
+    let (addr, _) = client::resolve(&device, port).await?;
     let endpoint = net::client()?;
     let (conn, _, _, reply) = open(&endpoint, addr, request).await?;
     conn.close(0u32.into(), b"listing received");

@@ -41,7 +41,7 @@ pub use linux::*;
 mod linux {
     use std::fs::{self, File, OpenOptions, TryLockError};
     use std::io;
-    use std::os::unix::fs::{DirBuilderExt, MetadataExt, PermissionsExt};
+    use std::os::unix::fs::{DirBuilderExt, MetadataExt, PermissionsExt, symlink};
     use std::os::unix::process::CommandExt;
     use std::path::{Path, PathBuf};
     use std::process::{Command, Stdio};
@@ -106,6 +106,37 @@ mod linux {
 
     fn binary_path() -> Result<PathBuf> {
         Ok(data_dir()?.join("bin/ord"))
+    }
+
+    fn command_path() -> Result<PathBuf> {
+        let home = std::env::home_dir().context("could not find your home directory")?;
+        Ok(home.join(".local/bin/ord"))
+    }
+
+    fn install_command(link: &Path, exe: &Path, source: &Path) -> Result<bool> {
+        let bin = link.parent().context("missing command directory")?;
+        fs::create_dir_all(bin)?;
+        match symlink(exe, link) {
+            Ok(()) => return Ok(true),
+            Err(e) if e.kind() == io::ErrorKind::AlreadyExists => {}
+            Err(e) => return Err(e.into()),
+        }
+
+        let Ok(target) = fs::read_link(link) else {
+            return Ok(false);
+        };
+        if target == exe {
+            return Ok(true);
+        }
+        // Migrate an existing shortcut to the build this installer is running from.
+        if !fs::canonicalize(link).is_ok_and(|target| target == source) {
+            return Ok(false);
+        }
+        let temp = tempfile::tempdir_in(bin)?;
+        let replacement = temp.path().join("ord");
+        symlink(exe, &replacement)?;
+        fs::rename(replacement, link)?;
+        Ok(true)
     }
 
     fn blocked_by_desktop(entry: &str) -> bool {
@@ -187,11 +218,30 @@ mod linux {
     pub async fn install() -> Result<()> {
         let settings = Settings::update(|_| Ok(()))?;
         let exe = binary_path()?;
+        let source = std::env::current_exe()?;
         atomic_write(&exe, |out| {
-            io::copy(&mut File::open(std::env::current_exe()?)?, out)?;
+            io::copy(&mut File::open(&source)?, out)?;
             out.set_permissions(fs::Permissions::from_mode(0o755))?;
             Ok(())
         })?;
+        let link = command_path()?;
+        println!("ORD installed at {}", exe.display());
+        if install_command(&link, &exe, &source)
+            .with_context(|| format!("could not set up {}", link.display()))?
+        {
+            println!("Terminal command installed at {}", link.display());
+            if !std::env::var_os("PATH").is_some_and(|path| {
+                std::env::split_paths(&path).any(|dir| Some(dir.as_path()) == link.parent())
+            }) {
+                println!("Open a new terminal. If ord is still unavailable, run:");
+                println!(r#"  export PATH="$HOME/.local/bin:$PATH""#);
+            }
+        } else {
+            eprintln!(
+                "{} already exists. Use the installed path shown above.",
+                link.display()
+            );
+        }
         if settings.autostart {
             if !register_path()?.try_exists()? {
                 register(&exe)?;
@@ -200,14 +250,21 @@ mod linux {
                 launch(&exe, true).await?;
             }
         }
-        println!("ORD installed at {}", exe.display());
         Ok(())
     }
 
     pub async fn uninstall() -> Result<()> {
         remove_registration()?;
         stop().await?;
-        match fs::remove_file(binary_path()?) {
+        let exe = binary_path()?;
+        let link = command_path()?;
+        if fs::read_link(&link).is_ok_and(|target| target == exe) {
+            match fs::remove_file(&link) {
+                Err(e) if e.kind() == io::ErrorKind::NotFound => {}
+                result => result.with_context(|| format!("could not remove {}", link.display()))?,
+            }
+        }
+        match fs::remove_file(exe) {
             Err(e) if e.kind() == io::ErrorKind::NotFound => Ok(()),
             r => Ok(r?),
         }

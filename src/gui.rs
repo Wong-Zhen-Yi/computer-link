@@ -27,7 +27,19 @@ pub struct Launch {
     pub view_only: bool,
 }
 
+#[cfg(target_os = "linux")]
+pub fn display_configured() -> bool {
+    ["DISPLAY", "WAYLAND_DISPLAY", "WAYLAND_SOCKET"]
+        .iter()
+        .any(|name| std::env::var_os(name).is_some_and(|value| !value.is_empty()))
+}
+
 pub fn run(launch: Option<Launch>) -> Result<()> {
+    #[cfg(target_os = "linux")]
+    anyhow::ensure!(
+        display_configured(),
+        "the ORD window needs a graphical session. Run it from your desktop, or use `ord --help` for terminal commands"
+    );
     let options = eframe::NativeOptions {
         viewport: egui::ViewportBuilder::default()
             .with_title("Open Remote Desktop")
@@ -113,6 +125,11 @@ impl Proc {
     ) -> Result<Self> {
         let exe = std::env::current_exe().context("cannot find the ord program")?;
         let mut command = Command::new(exe);
+        #[cfg(windows)]
+        {
+            use std::os::windows::process::CommandExt;
+            command.creation_flags(crate::CREATE_NO_WINDOW);
+        }
         if debug_logs {
             command.env("RUST_LOG", "ord=debug");
         }
@@ -300,6 +317,7 @@ struct Gui {
     capabilities: Result<media::Capabilities>,
     decoder: String,
     host: hosting::State,
+    #[cfg(target_os = "linux")]
     registration: String,
     #[cfg(target_os = "linux")]
     host_job: Option<tokio::sync::oneshot::Receiver<Result<()>>>,
@@ -347,6 +365,7 @@ impl Gui {
             capabilities: media::Capabilities::detect(),
             decoder: stored("decoder").unwrap_or_default(),
             host: hosting::State::Stopped,
+            #[cfg(target_os = "linux")]
             registration: String::new(),
             #[cfg(target_os = "linux")]
             host_job: None,
@@ -405,11 +424,9 @@ impl Gui {
         }
         self.last_refresh = Some(Instant::now());
         self.rt.spawn(async move {
-            let status = tokio::task::spawn_blocking(tailnet::status).await;
-            let status = match status {
-                Ok(Ok(s)) => s,
-                Ok(Err(e)) => return finish(&state, &ctx, |t| t.error = Some(format!("{e:#}"))),
-                Err(e) => return finish(&state, &ctx, |t| t.error = Some(e.to_string())),
+            let status = match tailnet::status().await {
+                Ok(status) => status,
+                Err(e) => return finish(&state, &ctx, |t| t.error = Some(format!("{e:#}"))),
             };
             let me = status.self_node.clone();
             let mut devices: Vec<Device> = status

@@ -18,9 +18,12 @@ Windows and macOS desktop hosts are experimental. See [docs/design.md](docs/desi
 
 ## Install on Linux X11
 
-After building, run `./target/release/ord install` from your X11 session. The
-installer prints the stable path to your per-user copy of ORD. Run that copy
-without arguments to open the launcher.
+After building, run `./target/release/ord install` from your X11 session. It
+installs a per-user copy and adds an `ord` shortcut in `~/.local/bin`.
+Open a new terminal and run `ord` to open the launcher. If the terminal still
+cannot find it, run `~/.local/bin/ord` or add that directory to your shell's
+`PATH`. In a terminal without a graphical session, `ord` shows the available
+commands. `ord devices` and `ord check` work without a window.
 
 The installer registers the background host with XDG Autostart, starts it in an
 active X11 session, and retains your saved port, encoder and startup preference
@@ -78,24 +81,24 @@ Options: `--port` on every command, `ord host --encoder x264enc` and
 `ord connect --decoder avdec_h264` to force an element, `ord connect --view-only`
 to watch without sending input. `RUST_LOG=ord=debug` shows more detail.
 
-## Chrome extension on Linux
+## Chrome extension on Linux and Windows
 
 The [Chrome extension](chrome-extension/) lists your Tailscale devices and opens
 desktop sessions and shared Video libraries in the native ORD app. Chrome and
 ORD run on the client computer. Start ORD hosting on the remote computer and
 sign in to Tailscale with the same user on both.
 
-1. Build ORD and register its per-user Chrome companion.
-
-   ```sh
-   cargo build --release
-   ./target/release/ord chrome install
-   ```
-
-   The registration uses the executable at that path. If you use a copy
-   installed by `ord install`, run `chrome install` with that copy.
-2. Open `chrome://extensions`, enable **Developer mode**, and click **Load
-   unpacked**. Select the repository's `chrome-extension` folder.
+1. Set up ORD on the computer running Chrome.
+   - **Windows** — Extract the ORD folder. Put the updated `ord.exe` next
+     to [**Setup ORD for Chrome.cmd**](Setup%20ORD%20for%20Chrome.cmd) and
+     double-click the setup file. It also finds `target\release\ord.exe` if
+     you built ORD from source. Use the same Windows account you use for
+     Chrome. Administrator access is unnecessary.
+   - **Linux** — Run `ord chrome install` after installing ORD. If your shell
+     cannot find `ord`, run `~/.local/bin/ord chrome install`.
+2. On `chrome://extensions`, enable **Developer mode**, then click **Load
+   unpacked** and select the `chrome-extension` folder. Windows setup opens
+   this page for you.
 3. Open **Open Remote Desktop** from Chrome's Extensions menu. Choose
    **Connect** for a desktop session or **Video** to browse shared folders on
    the selected device. Use **View only** to watch a desktop without sending
@@ -105,11 +108,20 @@ The extension talks to ORD through Chrome's native messaging API. It requests
 native messaging and local storage permissions. Chrome stores the remote port
 and view-only setting locally. Device status in the popup comes from Tailscale.
 
-If Chrome uses a custom user data directory, pass
+Keep the ORD executable and extension folder in place after setup. If you
+move either one, rerun the companion setup or load the extension from its
+new location, respectively.
+
+If Windows reports a missing DLL, install the 64-bit MSVC GStreamer runtime,
+add its `bin` folder to your Windows `Path`, and reopen Chrome before trying
+setup again. [GStreamer setup for Windows](https://gstreamer.freedesktop.org/documentation/installing/on-windows.html)
+
+On Linux, if Chrome uses a custom user data directory, pass
 `ord chrome --user-data-dir /path/to/user-data install`. Find it in
 `chrome://version` as the parent directory of **Profile Path**.
-To remove the companion, run `ord chrome uninstall` with the same directory
-option if used, then remove the extension from Chrome.
+To remove the companion, run `ord chrome uninstall` on Linux or
+`.\ord.exe chrome uninstall` in Windows PowerShell, then remove the extension
+from Chrome. On Linux use the same directory option if you set one at install.
 
 ## Build
 

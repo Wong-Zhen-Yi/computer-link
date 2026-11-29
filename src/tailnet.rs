@@ -6,7 +6,7 @@
 
 use std::collections::HashMap;
 use std::net::IpAddr;
-use std::process::Command;
+use std::path::PathBuf;
 
 use anyhow::{Context, Result, bail};
 use serde::Deserialize;
@@ -158,7 +158,7 @@ pub struct Peer {
     pub login: String,
 }
 
-fn tailscale_bin() -> &'static str {
+fn tailscale_bin() -> PathBuf {
     #[cfg(target_os = "linux")]
     for path in [
         "/usr/bin/tailscale",
@@ -166,43 +166,41 @@ fn tailscale_bin() -> &'static str {
         "/snap/bin/tailscale",
     ] {
         if std::path::Path::new(path).is_file() {
-            return path;
+            return path.into();
         }
     }
     #[cfg(target_os = "macos")]
     {
         const APP: &str = "/Applications/Tailscale.app/Contents/MacOS/Tailscale";
         if std::path::Path::new(APP).exists() {
-            return APP;
+            return APP.into();
         }
     }
-    "tailscale"
-}
-
-fn run(args: &[&str]) -> Result<Vec<u8>> {
-    let out = Command::new(tailscale_bin())
-        .args(args)
-        .output()
-        .context("could not run the `tailscale` command; is Tailscale installed?")?;
-    if !out.status.success() {
-        bail!(
-            "`tailscale {}` failed: {}",
-            args.join(" "),
-            String::from_utf8_lossy(&out.stderr).trim()
-        );
+    #[cfg(windows)]
+    {
+        for root in ["ProgramW6432", "ProgramFiles", "ProgramFiles(x86)"] {
+            if let Some(root) = std::env::var_os(root) {
+                let exe = PathBuf::from(root).join("Tailscale/tailscale.exe");
+                if exe.is_absolute() && exe.is_file() {
+                    return exe;
+                }
+            }
+        }
+        return "tailscale.exe".into();
     }
-    Ok(out.stdout)
+    #[cfg(not(windows))]
+    "tailscale".into()
 }
 
 async fn run_bounded(args: &[&str]) -> Result<Vec<u8>> {
-    let child = tokio::process::Command::new(tailscale_bin())
-        .args(args)
-        .kill_on_drop(true)
-        .output();
+    let mut command = tokio::process::Command::new(tailscale_bin());
+    #[cfg(windows)]
+    command.creation_flags(crate::CREATE_NO_WINDOW);
+    let child = command.args(args).kill_on_drop(true).output();
     let out = tokio::time::timeout(std::time::Duration::from_secs(3), child)
         .await
         .context("Tailscale did not respond")?
-        .context("could not run the Tailscale CLI")?;
+        .context("could not run Tailscale. Make sure Tailscale is installed on this computer")?;
     if !out.status.success() {
         bail!(
             "tailscale {}: {}",
@@ -213,12 +211,7 @@ async fn run_bounded(args: &[&str]) -> Result<Vec<u8>> {
     Ok(out.stdout)
 }
 
-pub fn status() -> Result<Status> {
-    parse_status(&run(&["status", "--json"])?)
-}
-
-#[cfg(target_os = "linux")]
-pub async fn status_bounded() -> Result<Status> {
+pub async fn status() -> Result<Status> {
     parse_status(&run_bounded(&["status", "--json"]).await?)
 }
 
