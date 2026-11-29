@@ -20,7 +20,7 @@ use crate::profile::Profile;
 use crate::proto::{
     self, ClientControl, Hello, HostInfo, Input, MouseButton, Reply, Request, VideoHeader,
 };
-use crate::{hosting, lan, library, net, tailnet};
+use crate::{hosting, lan, library, net, tailnet, transfer};
 
 pub struct Options {
     pub port: u16,
@@ -302,6 +302,21 @@ async fn handle(
         (Some(_), Request::Library(request)) => {
             return library::serve(conn, send, recv, request).await;
         }
+        (Some(peer), Request::Files) => {
+            let response = match transfer::folder() {
+                Ok(folder) => Reply::Files {
+                    host: shared.name.clone(),
+                    folder: folder.display().to_string(),
+                },
+                Err(e) => Reply::Refused(format!("{e:#}")),
+            };
+            let accepted = matches!(response, Reply::Files { .. });
+            reply(&mut send, response).await?;
+            if accepted {
+                transfer::receive_all(conn, peer.device).await;
+            }
+            return Ok(());
+        }
         (Some(_), Request::EthernetPair) => {
             return reply(
                 &mut send,
@@ -353,8 +368,8 @@ async fn handle(
     }
     let _busy = BusyGuard(&shared);
     log::info!("{device} requested {profile}");
-    publish(&shared.state, hosting::State::Busy(device));
-    let result = session(&conn, send, recv, profile, &shared).await;
+    publish(&shared.state, hosting::State::Busy(device.clone()));
+    let result = session(&conn, send, recv, profile, &shared, device).await;
     match &result {
         Ok(()) => conn.close(0u32.into(), b"desktop session ended"),
         Err(e) => {
@@ -611,6 +626,7 @@ async fn session(
     mut ctl_recv: quinn::RecvStream,
     profile: Profile,
     shared: &Shared,
+    device: String,
 ) -> Result<()> {
     let clock = Instant::now();
     let (frames_tx, mut frames_rx) = mpsc::channel::<Frame>(4);
@@ -748,6 +764,8 @@ async fn session(
             r = writer => r.context("sending video"),
             r = control => r.context("control stream"),
             r = input => r.context("receiving input"),
+            // Files dropped on the viewer's window. Returns once the connection closes.
+            () = transfer::receive_all(conn.clone(), device) => Ok(()),
             Some(e) = video.errors.recv() => Err(anyhow!("video stopped: {e}")),
             Some(e) = audio_errors.recv(), if audio.is_some() => Err(anyhow!("audio stopped: {e}")),
         };

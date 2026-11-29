@@ -19,6 +19,8 @@ pub struct Settings {
     pub encoder: String,
     pub autostart: bool,
     pub libraries: Vec<PathBuf>,
+    /// Where files sent to this computer are saved. `None` means Downloads.
+    pub received: Option<PathBuf>,
 }
 
 impl Default for Settings {
@@ -28,6 +30,7 @@ impl Default for Settings {
             encoder: String::new(),
             autostart: true,
             libraries: Vec::new(),
+            received: None,
         }
     }
 }

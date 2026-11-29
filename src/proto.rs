@@ -6,6 +6,8 @@
 //! - video (unidirectional, host opens): `VideoHeader` + H.264 access unit,
 //!   repeated.
 //! - input (unidirectional, client opens): `Input` messages.
+//! - files (bidirectional, client opens one per file): `Upload`, the file's
+//!   bytes, then `UploadReply` from the host.
 //!
 //! Audio travels as QUIC datagrams: an 8-byte timestamp followed by one Opus
 //! packet.
@@ -49,6 +51,8 @@ pub enum Request {
     },
     /// Asks, over Tailscale, for a ticket to start a session on the LAN.
     LanPair,
+    /// Opens a connection for sending files to the host (see `Upload`).
+    Files,
 }
 
 #[derive(Debug, Serialize, Deserialize)]
@@ -60,6 +64,11 @@ pub enum Reply {
     /// Replaced by `LanPair`. Kept so later variants keep their wire tags.
     EthernetPair(EthernetPair),
     LanPair(LanPair),
+    /// Accepts a `Files` connection: the host's name and where files are saved.
+    Files {
+        host: String,
+        folder: String,
+    },
 }
 
 pub type LanTicket = [u8; 32];
@@ -149,6 +158,24 @@ pub struct Session {
     pub fps: u32,
     pub encoder: String,
     pub audio: bool,
+}
+
+/// Starts each file stream: a bidirectional stream the client opens on a
+/// `Files` or desktop session connection. Exactly `bytes` raw bytes follow,
+/// then the client finishes the stream and the host answers `UploadReply`.
+#[derive(Debug, Serialize, Deserialize)]
+pub struct Upload {
+    pub name: String,
+    pub bytes: u64,
+}
+
+#[derive(Debug, Serialize, Deserialize)]
+pub enum UploadReply {
+    /// Saved under this name, which differs when a file already had the name.
+    Saved {
+        name: String,
+    },
+    Failed(String),
 }
 
 #[derive(Debug, Serialize, Deserialize)]
@@ -286,6 +313,11 @@ mod tests {
             request: Request::Library(LibraryRequest::Roots),
         };
         assert_eq!(postcard::to_stdvec(&hello).unwrap(), [1, 2, 0]);
+        let hello = Hello {
+            version: VERSION,
+            request: Request::Files,
+        };
+        assert_eq!(postcard::to_stdvec(&hello).unwrap(), [1, 6]);
         assert_eq!(Profile::Work.client_request(), Profile::Game);
         assert_eq!(Profile::Game.client_request(), Profile::Game);
         for profile in [Profile::Work, Profile::Game] {

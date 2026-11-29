@@ -15,6 +15,8 @@ mod profile;
 mod proto;
 mod settings;
 mod tailnet;
+mod terminal;
+mod transfer;
 
 use std::net::SocketAddr;
 use std::time::Duration;
@@ -45,6 +47,9 @@ enum Command {
         /// Created once the launcher is open. Used by `ord restart`.
         #[arg(long, hide = true)]
         ready_file: Option<std::path::PathBuf>,
+        /// Keep the launcher attached to this terminal and print its log here.
+        #[arg(long)]
+        foreground: bool,
     },
     /// Close and reopen the ORD launcher.
     Restart,
@@ -76,6 +81,16 @@ enum Command {
         /// LAN only, or Tailscale only. Devices always pair over Tailscale.
         #[arg(long, value_enum, default_value_t = lan::Route::Auto)]
         via: lan::Route,
+    },
+    /// Send files to another computer's Downloads folder over Tailscale.
+    Send {
+        /// Tailscale device name or IP.
+        device: String,
+        /// Files to send. Folders aren't supported; archive them first.
+        #[arg(required = true)]
+        files: Vec<std::path::PathBuf>,
+        #[arg(long, default_value_t = proto::DEFAULT_PORT, value_parser = clap::value_parser!(u16).range(1..))]
+        port: u16,
     },
     /// List your Tailscale devices and which ones are hosting.
     Devices {
@@ -160,8 +175,15 @@ fn run(cli: Cli) -> Result<()> {
         println!();
         return Ok(());
     }
-    match cli.command.unwrap_or(Command::Gui { ready_file: None }) {
-        Command::Gui { ready_file } => launcher::open(ready_file),
+    match cli.command.unwrap_or(Command::Gui {
+        ready_file: None,
+        foreground: false,
+    }) {
+        Command::Gui {
+            ready_file: None,
+            foreground: false,
+        } if launcher::in_terminal() => launcher::open_detached(),
+        Command::Gui { ready_file, .. } => launcher::open(ready_file),
         Command::Restart => launcher::restart(),
         Command::Host {
             port,
@@ -233,6 +255,11 @@ fn run(cli: Cli) -> Result<()> {
             view_only,
             route: via,
         }),
+        Command::Send {
+            device,
+            files,
+            port,
+        } => transfer::run(device, port, files),
         Command::Devices { port } => tokio::runtime::Runtime::new()?.block_on(devices(port)),
     }
 }

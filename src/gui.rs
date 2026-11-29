@@ -128,6 +128,8 @@ struct Status {
     text: String,
     /// The latest stats line from a session.
     stats: String,
+    /// The latest file transfer line.
+    files: String,
     error: Option<String>,
 }
 
@@ -270,6 +272,14 @@ fn interpret_session(s: &mut Status, msg: &str) {
         s.text = "Connected through a Tailscale relay (slower)".into();
     } else if msg.starts_with("LAN unavailable") {
         s.text = "No shared LAN, trying Tailscale…".into();
+    } else if let Some(rest) = msg.strip_prefix("sending to ") {
+        s.text = "Sending files".into();
+        s.stats = format!("to {rest}");
+    } else if msg.starts_with("sending ")
+        || msg.starts_with("sent ")
+        || msg.starts_with("could not send ")
+    {
+        s.files = msg.to_string();
     }
 }
 
@@ -335,6 +345,7 @@ struct Gui {
     address: String,
     settings: Settings,
     library_folder: String,
+    received_folder: String,
     remote_port: u16,
     capabilities: Result<media::Capabilities>,
     decoder: String,
@@ -348,6 +359,8 @@ struct Gui {
     #[cfg(target_os = "linux")]
     last_host_poll: Option<Instant>,
     sessions: Vec<Session>,
+    /// Files dropped on the launcher, waiting for a device to send them to.
+    outgoing: Vec<PathBuf>,
     log: Log,
     show_log: bool,
     debug_logs: bool,
@@ -388,6 +401,7 @@ impl Gui {
             address: String::new(),
             settings,
             library_folder: String::new(),
+            received_folder: String::new(),
             remote_port: stored_port("remote_port"),
             capabilities: media::Capabilities::detect(),
             decoder: stored("decoder").unwrap_or_default(),
@@ -401,6 +415,7 @@ impl Gui {
             #[cfg(target_os = "linux")]
             last_host_poll: None,
             sessions: Vec::new(),
+            outgoing: Vec::new(),
             log: Arc::default(),
             show_log: false,
             debug_logs: stored("debug_logs").as_deref() == Some("true"),
@@ -555,6 +570,9 @@ impl Gui {
             if edit.encoder != previous.encoder {
                 settings.encoder.clone_from(&edit.encoder);
             }
+            if edit.received != previous.received {
+                settings.received.clone_from(&edit.received);
+            }
             settings.libraries.retain(|folder| {
                 edit.libraries.contains(folder) || !previous.libraries.contains(folder)
             });
@@ -666,6 +684,22 @@ impl Gui {
         }
         args.push(format!("--via={}", self.route.as_arg()));
         self.open_process(&args, label, "Work / Game", "Connecting…", ctx);
+    }
+
+    fn send_files(&mut self, ctx: &egui::Context, target: String, label: String) {
+        let mut args = vec![
+            "send".to_string(),
+            target,
+            "--port".into(),
+            self.remote_port.to_string(),
+            "--".into(),
+        ];
+        args.extend(
+            self.outgoing
+                .drain(..)
+                .map(|p| p.to_string_lossy().into_owned()),
+        );
+        self.open_process(&args, label, "Files", "Connecting…", ctx);
     }
 
     fn play(&mut self, target: String, port: u16, path: MediaPath, ctx: &egui::Context) {
@@ -908,8 +942,28 @@ impl eframe::App for Gui {
             }
         });
 
+        for file in ctx.input(|i| i.raw.dropped_files.clone()) {
+            let path = file.path().to_path_buf();
+            if path.is_dir() {
+                self.notice = Some(format!(
+                    "{} is a folder; only files can be sent",
+                    path.display()
+                ));
+            } else if !self.outgoing.contains(&path) {
+                self.outgoing.push(path);
+            }
+        }
+        let hovering = ctx.input(|i| !i.raw.hovered_files.is_empty());
+
         egui::CentralPanel::default().show(ui, |ui| {
             egui::ScrollArea::vertical().show(ui, |ui| {
+                if hovering {
+                    card(ui, "Send files", |ui| {
+                        ui.label("Drop to choose a device to send them to.");
+                    });
+                    ui.add_space(8.0);
+                }
+                self.files_card(ui, &ctx, &devices);
                 self.host_card(ui);
                 ui.add_space(8.0);
                 self.sessions_card(ui);
@@ -1051,6 +1105,61 @@ impl Gui {
                     });
                 });
             });
+            ui.add_enabled_ui(!changing, |ui| {
+                ui.collapsing("Received files", |ui| {
+                    ui.label(
+                        RichText::new(
+                            "Files your other devices send to this computer are saved here.",
+                        )
+                        .small()
+                        .weak(),
+                    );
+                    let mut change = None;
+                    match &self.settings.received {
+                        Some(folder) => {
+                            ui.add(egui::Label::new(folder.display().to_string()).wrap());
+                            ui.horizontal(|ui| {
+                                if !folder.is_dir() {
+                                    ui.label(
+                                        RichText::new("Unavailable")
+                                            .color(ui.visuals().error_fg_color),
+                                    );
+                                }
+                                if ui.small_button("Use Downloads").clicked() {
+                                    change = Some(None);
+                                }
+                            });
+                        }
+                        None => {
+                            let downloads = crate::transfer::downloads()
+                                .map(|d| d.display().to_string())
+                                .unwrap_or_else(|e| e.to_string());
+                            ui.add(egui::Label::new(format!("Downloads: {downloads}")).wrap());
+                        }
+                    }
+                    ui.horizontal(|ui| {
+                        let edit = ui.add(
+                            egui::TextEdit::singleline(&mut self.received_folder)
+                                .hint_text("Absolute folder path")
+                                .desired_width(240.0),
+                        );
+                        let enter =
+                            edit.lost_focus() && ui.input(|i| i.key_pressed(egui::Key::Enter));
+                        let path = self.received_folder.trim();
+                        if (ui
+                            .add_enabled(!path.is_empty(), egui::Button::new("Use folder"))
+                            .clicked()
+                            || enter)
+                            && !path.is_empty()
+                        {
+                            change = Some(Some(PathBuf::from(path)));
+                        }
+                    });
+                    if let Some(folder) = change {
+                        self.set_received(folder);
+                    }
+                });
+            });
             ui.collapsing("Diagnostics", |ui| match &self.capabilities {
                 Ok(c) => {
                     ui.label(format!(
@@ -1091,6 +1200,30 @@ impl Gui {
             }
             _ => self.notice = Some("The folder is unavailable.".into()),
         }
+    }
+
+    /// Saves `folder` as where received files go, or Downloads for `None`.
+    fn set_received(&mut self, folder: Option<PathBuf>) {
+        let folder = match folder {
+            None => None,
+            Some(path) if !path.is_absolute() => {
+                self.notice = Some("Enter an absolute folder path.".into());
+                return;
+            }
+            Some(path) => match path.canonicalize() {
+                Ok(path) if path.is_dir() => Some(path),
+                _ => {
+                    self.notice = Some("The folder is unavailable.".into());
+                    return;
+                }
+            },
+        };
+        if folder != self.settings.received {
+            let previous = self.settings.clone();
+            self.settings.received = folder;
+            self.save_host_settings(previous);
+        }
+        self.received_folder.clear();
     }
 
     fn video_card(&mut self, ui: &mut egui::Ui, ctx: &egui::Context, devices: &[Device]) {
@@ -1272,6 +1405,75 @@ impl Gui {
         }
     }
 
+    /// Files dropped on the launcher and the devices that can receive them.
+    fn files_card(&mut self, ui: &mut egui::Ui, ctx: &egui::Context, devices: &[Device]) {
+        if self.outgoing.is_empty() {
+            return;
+        }
+        let mut send_to = None;
+        let mut clear = false;
+        card(ui, "Send files", |ui| {
+            let mut remove = None;
+            for (i, path) in self.outgoing.iter().enumerate() {
+                ui.horizontal(|ui| {
+                    let name = path
+                        .file_name()
+                        .map(|n| n.to_string_lossy().into_owned())
+                        .unwrap_or_else(|| path.display().to_string());
+                    let size = std::fs::metadata(path)
+                        .map(|m| crate::transfer::size(m.len()))
+                        .unwrap_or_default();
+                    ui.label(name).on_hover_text(path.display().to_string());
+                    ui.label(RichText::new(size).small().weak());
+                    if ui.small_button("Remove").clicked() {
+                        remove = Some(i);
+                    }
+                });
+            }
+            if let Some(i) = remove {
+                self.outgoing.remove(i);
+            }
+            ui.label(
+                RichText::new(
+                    "Saved in the other computer's Downloads folder. Existing files are kept.",
+                )
+                .small()
+                .weak(),
+            );
+            ui.horizontal_wrapped(|ui| {
+                ui.label("Send to");
+                let mut any = false;
+                for d in devices {
+                    if matches!(d.app, AppState::Ready | AppState::Busy) {
+                        any = true;
+                        let name = d.node.short_name();
+                        if ui.button(name).clicked() {
+                            send_to = Some((name.to_string(), name.to_string()));
+                        }
+                    }
+                }
+                let target = self.address.trim().to_string();
+                if !target.is_empty() && ui.button(&target).clicked() {
+                    send_to = Some((target.clone(), target));
+                }
+                if !any && self.address.trim().is_empty() {
+                    ui.label(
+                        RichText::new("no device is hosting; enter one under Other address").weak(),
+                    );
+                }
+                if ui.button("Cancel").clicked() {
+                    clear = true;
+                }
+            });
+        });
+        ui.add_space(8.0);
+        if clear {
+            self.outgoing.clear();
+        } else if let Some((target, label)) = send_to {
+            self.send_files(ctx, target, label);
+        }
+    }
+
     fn sessions_card(&mut self, ui: &mut egui::Ui) {
         if self.sessions.is_empty() {
             return;
@@ -1284,7 +1486,8 @@ impl Gui {
                 .any(|session| session.mode == "Work / Game")
             {
                 ui.label(RichText::new(
-                    "Ctrl+Alt+G captures or releases the mouse, Ctrl+Alt+F toggles fullscreen, Ctrl+Alt+Q disconnects.",
+                    "Ctrl+Alt+G captures or releases the mouse, Ctrl+Alt+F toggles fullscreen, Ctrl+Alt+Q disconnects. \
+                     Drop files on the session window to send them to the host.",
                 ).small().weak());
             }
             for (i, s) in self.sessions.iter_mut().enumerate() {
@@ -1308,6 +1511,9 @@ impl Gui {
                         ui.label(RichText::new(state).small());
                         if running && !status.stats.is_empty() {
                             ui.label(RichText::new(&status.stats).small().weak());
+                        }
+                        if !status.files.is_empty() {
+                            ui.label(RichText::new(&status.files).small().weak());
                         }
                     });
                     ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
@@ -1381,6 +1587,7 @@ impl Gui {
             });
             ui.separator();
 
+            ui.label(RichText::new("Drop files on this window to send them to a device.").small().weak());
             if devices.is_empty() {
                 ui.label(RichText::new("No other devices signed in to your tailnet yet.").weak());
             } else {

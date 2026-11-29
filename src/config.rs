@@ -228,7 +228,7 @@ pub async fn run(options: Options) -> Result<()> {
 #[cfg(target_os = "linux")]
 pub use linux::uninstall;
 #[cfg(windows)]
-pub use windows::uninstall;
+pub use windows::{add_to_path, uninstall};
 
 fn lan(setup: &mut Setup) {
     const NAME: &str = "LAN addresses";
@@ -1077,18 +1077,34 @@ mod windows {
             "Add it to your Windows Path?",
             &format!("add {shown} to your user Path"),
         ) {
-            let current = user_path();
-            let updated = if current.trim().is_empty() {
-                shown.clone()
-            } else {
-                format!("{};{shown}", current.trim_end_matches(';'))
-            };
-            CURRENT_USER
-                .create("Environment")
-                .and_then(|key| key.set_expand_string("Path", &updated))?;
-            broadcast_environment_change();
+            append_user_path(&shown)?;
             setup.fixed(name, format!("{shown}. {after}"));
         }
+        Ok(())
+    }
+
+    /// Adds `dir` to the user Path unless the saved Path already has it.
+    /// Returns whether it was added. Used when the launcher opens.
+    pub fn add_to_path(dir: &Path) -> Result<bool> {
+        let shown = dir.display().to_string();
+        if saved_path().contains(&normalize(&shown)) {
+            return Ok(false);
+        }
+        append_user_path(&shown)?;
+        Ok(true)
+    }
+
+    fn append_user_path(dir: &str) -> Result<()> {
+        let current = user_path();
+        let updated = if current.trim().is_empty() {
+            dir.to_string()
+        } else {
+            format!("{};{dir}", current.trim_end_matches(';'))
+        };
+        CURRENT_USER
+            .create("Environment")
+            .and_then(|key| key.set_expand_string("Path", &updated))?;
+        broadcast_environment_change();
         Ok(())
     }
 

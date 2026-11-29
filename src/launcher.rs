@@ -99,7 +99,10 @@ pub fn open(ready: Option<PathBuf>) -> Result<()> {
         log::warn!("could not report that ORD started: {e}");
     }
     match signals {
-        Some(signals) => crate::gui::open_launcher(signals),
+        Some(signals) => {
+            crate::terminal::ensure_in_background();
+            crate::gui::open_launcher(signals)
+        }
         None => {
             log::info!("ORD is already open. Its window was brought to the front");
             Ok(())
@@ -107,12 +110,35 @@ pub fn open(ready: Option<PathBuf>) -> Result<()> {
     }
 }
 
+/// Whether this process was started from a terminal, which the launcher
+/// should not hold open.
+pub fn in_terminal() -> bool {
+    use std::io::IsTerminal;
+    std::io::stdin().is_terminal() || std::io::stderr().is_terminal()
+}
+
+/// Opens the launcher detached from this terminal, so the terminal is free
+/// again and closing it leaves the window open. Brings the open launcher to
+/// the front instead if there is one.
+pub fn open_detached() -> Result<()> {
+    crate::gui::check_display()?;
+    let dir = data_dir()?;
+    // Checked here rather than in a child so the open launcher's log is not
+    // truncated by a second launch.
+    if !try_lock(&lock_file(&dir, INSTANCE)?)? {
+        request_focus(&dir)?;
+        log::info!("ORD is already open. Its window was brought to the front");
+        return Ok(());
+    }
+    start_detached(&dir, "opened")
+}
+
 /// Closes the open launcher, then starts a new one detached from this terminal.
 pub fn restart() -> Result<()> {
     crate::gui::check_display()?;
     let dir = data_dir()?;
     close_open_launcher(&dir)?;
-    start_detached(&dir)
+    start_detached(&dir, "restarted")
 }
 
 fn close_open_launcher(dir: &Path) -> Result<()> {
@@ -143,7 +169,7 @@ fn close_open_launcher(dir: &Path) -> Result<()> {
     Ok(())
 }
 
-fn start_detached(dir: &Path) -> Result<()> {
+fn start_detached(dir: &Path, done: &str) -> Result<()> {
     let ready = dir.join(format!("launcher-ready-{}", std::process::id()));
     let _ = fs::remove_file(&ready);
     let log_path = dir.join(LOG);
@@ -164,7 +190,7 @@ fn start_detached(dir: &Path) -> Result<()> {
     let started = ready.exists();
     let _ = fs::remove_file(&ready);
     if started {
-        log::info!("ORD restarted. Its log is in {}", log_path.display());
+        log::info!("ORD {done}. Its log is in {}", log_path.display());
         return Ok(());
     }
     if !finished {

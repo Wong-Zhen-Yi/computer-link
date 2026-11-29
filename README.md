@@ -72,8 +72,25 @@ Chrome companion and offers to remove the firewall rule.
 Only one launcher opens per login. Opening ORD again brings the open launcher
 to the front.
 
-Run `ord restart` from your desktop terminal to close and reopen the launcher.
-The new launcher keeps running after you close the terminal. Its log is in
+Opening the launcher, including by double-clicking `ord` or `ord.exe`, also sets
+up the `ord` terminal command for your account, so you can run `ord connect`,
+`ord devices`, `ord send` and the other commands from a new terminal:
+
+- **Linux** installs a per-user copy if there is none and links
+  `~/.local/bin/ord` to it. Run `ord config` to update an existing copy.
+- **Windows** adds the folder holding `ord.exe` to your user Path. Keep
+  `ord.exe` where it is, or open it again from its new folder.
+- **macOS** links `~/.local/bin/ord` to the program and adds `~/.local/bin` to
+  your shell's login profile (`~/.zprofile` for zsh) if it isn't there.
+
+A link or file at `~/.local/bin/ord` that belongs to another program is left
+alone.
+
+Running `ord` from a terminal opens the launcher in the background and returns
+the prompt, and the launcher keeps running after you close the terminal. Run
+`ord gui --foreground` to keep it attached and print its log in the terminal.
+Run `ord restart` from your desktop terminal to close and reopen the launcher,
+also detached from the terminal. Its log is in
 `${XDG_DATA_HOME:-$HOME/.local/share}/open-remote-desktop/launcher.log` on Linux and
 `%APPDATA%\open-remote-desktop\data\launcher.log` on Windows. Restarting the
 launcher ends outgoing sessions opened from that window. Background hosting
@@ -92,8 +109,12 @@ continues.
   each library. On the client, choose a device and click **Browse**. Open a
   title to play it, pause, or seek. ORD streams the original when the client
   can decode it and uses FFmpeg on the host as a fallback.
-- **Sessions** shows outgoing sessions and desktop streaming stats. **Activity**
-  shows session logs.
+- **Sending files.** Drop files on a session window to send them to the host,
+  over the same LAN or Tailscale path as the session. Or drop files on the
+  launcher and pick a hosting device under **Send files**. That works even while
+  the device's desktop is in use.
+- **Sessions** shows outgoing sessions, file transfers and desktop streaming
+  stats. **Activity** shows session logs.
 
 Both ports default to 47820. Set the client remote port to match the host port.
 The launcher refreshes devices every 15 seconds.
@@ -108,6 +129,24 @@ ord connect room-pc --profile game
 ```
 
 `ord config --check` shows the encoders and decoders found on this computer.
+
+### File transfer
+
+```sh
+ord send room-pc report.pdf photos.zip
+```
+
+The host saves received files in its Downloads folder (`XDG_DOWNLOAD_DIR` on
+Linux). To choose another folder, open **This computer → Received files** in
+the host's launcher, enter an absolute path and click **Use folder**. **Use
+Downloads** switches back. The change applies to the next file, without
+restarting the host. If the chosen folder goes missing (for example, an
+unplugged drive), transfers fail instead of recreating it. It never replaces an existing file: a second `report.pdf` is saved as
+`report (1).pdf`. Characters that aren't valid in file names on Windows are
+replaced with `_`. A transfer that stops part-way leaves nothing behind.
+Folders can't be sent yet, so archive them first. Files go one way, from the
+viewer to the host. `ord send` connects over Tailscale only, and files are
+accepted only from your own Tailscale devices, the same as desktop sessions.
 
 | Shortcut | Action |
 | --- | --- |

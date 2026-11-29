@@ -1,6 +1,7 @@
 //! The computer you sit at: shows the host's screen and sends it your input.
 
 use std::net::{IpAddr, Ipv4Addr, SocketAddr};
+use std::path::PathBuf;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicI64, AtomicU64, Ordering};
 use std::time::Duration;
@@ -21,10 +22,10 @@ use winit::window::{CursorGrabMode, Fullscreen, Window, WindowId};
 
 use crate::lan::{self, Route};
 use crate::media::{self, Pipe};
-use crate::net;
 use crate::profile::Profile;
 use crate::proto::{self, Hello, Input, MouseButton, Reply, Request, Session, VideoHeader};
 use crate::tailnet::{self, Path};
+use crate::{net, transfer};
 
 pub struct Options {
     pub device: String,
@@ -84,7 +85,8 @@ pub fn run(opts: Options) -> Result<()> {
         if session.audio { "on" } else { "off" },
     );
     log::info!(
-        "Ctrl+Alt+G captures or releases the mouse, Ctrl+Alt+F toggles fullscreen, Ctrl+Alt+Q disconnects"
+        "Ctrl+Alt+G captures or releases the mouse, Ctrl+Alt+F toggles fullscreen, Ctrl+Alt+Q disconnects. \
+         Drop files on the window to send them to the host's Downloads folder"
     );
 
     let proxy = event_loop.create_proxy();
@@ -103,6 +105,8 @@ pub fn run(opts: Options) -> Result<()> {
         window: None,
         media: None,
         input: None,
+        files: None,
+        sending: 0,
         captured: false,
         fullscreen: false,
         modifiers: ModifiersState::empty(),
@@ -371,6 +375,8 @@ struct ClientMedia {
 #[derive(Debug)]
 enum UserEvent {
     Ended(String),
+    /// A dropped file was sent or failed.
+    FileDone,
 }
 
 struct App {
@@ -383,6 +389,9 @@ struct App {
     window: Option<Arc<Window>>,
     media: Option<ClientMedia>,
     input: Option<mpsc::UnboundedSender<Input>>,
+    files: Option<mpsc::UnboundedSender<PathBuf>>,
+    /// Dropped files not yet sent.
+    sending: usize,
     captured: bool,
     fullscreen: bool,
     modifiers: ModifiersState,
@@ -467,6 +476,14 @@ impl App {
         let (tx, rx) = mpsc::unbounded_channel();
         self.input = Some(tx);
         self.rt.spawn(send_input(self.conn.clone(), rx));
+        let (tx, rx) = mpsc::unbounded_channel();
+        self.files = Some(tx);
+        self.rt.spawn(send_dropped(
+            self.conn.clone(),
+            self.session.host.name.clone(),
+            rx,
+            self.proxy.clone(),
+        ));
         self.rt.spawn(report(self.conn.clone(), stats));
 
         self.media = Some(ClientMedia {
@@ -503,7 +520,15 @@ impl App {
         } else {
             ""
         };
-        format!("{} ({}) — {}{hint}", s.host.name, s.host.os, s.profile)
+        let files = match self.sending {
+            0 => String::new(),
+            1 => " — sending 1 file".into(),
+            n => format!(" — sending {n} files"),
+        };
+        format!(
+            "{} ({}) — {}{hint}{files}",
+            s.host.name, s.host.os, s.profile
+        )
     }
 
     /// Window position to a fraction of the host screen, allowing for the
@@ -580,6 +605,12 @@ impl ApplicationHandler<UserEvent> for App {
                 self.conn.close(0u32.into(), b"bye");
                 event_loop.exit();
             }
+            UserEvent::FileDone => {
+                self.sending = self.sending.saturating_sub(1);
+                if let Some(w) = &self.window {
+                    w.set_title(&self.title());
+                }
+            }
         }
     }
 
@@ -602,6 +633,16 @@ impl ApplicationHandler<UserEvent> for App {
                 }
             }
             WindowEvent::ModifiersChanged(m) => self.modifiers = m.state(),
+            WindowEvent::DroppedFile(path) => {
+                if let Some(tx) = &self.files
+                    && tx.send(path).is_ok()
+                {
+                    self.sending += 1;
+                    if let Some(w) = &self.window {
+                        w.set_title(&self.title());
+                    }
+                }
+            }
             WindowEvent::KeyboardInput {
                 event,
                 is_synthetic: false,
@@ -763,6 +804,19 @@ async fn send_input(conn: quinn::Connection, mut rx: mpsc::UnboundedReceiver<Inp
     };
     if let Err(e) = result.await {
         log::debug!("input stream closed: {e:#}");
+    }
+}
+
+/// Sends files dropped on the window, one at a time, on the session connection.
+async fn send_dropped(
+    conn: quinn::Connection,
+    host: String,
+    mut rx: mpsc::UnboundedReceiver<PathBuf>,
+    proxy: EventLoopProxy<UserEvent>,
+) {
+    while let Some(path) = rx.recv().await {
+        transfer::send_files(&conn, &host, std::slice::from_ref(&path)).await;
+        let _ = proxy.send_event(UserEvent::FileDone);
     }
 }
 

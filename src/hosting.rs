@@ -263,6 +263,38 @@ mod linux {
         }
     }
 
+    /// Adds the `ord` terminal command when it is missing, installing the
+    /// per-user copy first if there is none. Returns the command's path when
+    /// it was added. An existing copy is left alone: `ord config` updates it,
+    /// and offers to restart a background host that runs it.
+    pub fn add_terminal_command() -> Result<Option<PathBuf>> {
+        let exe = binary_path()?;
+        let link = command_path()?;
+        if exe.is_file() && fs::read_link(&link).is_ok_and(|target| target == exe) {
+            return Ok(None);
+        }
+        let source = std::env::current_exe()?;
+        if !exe.is_file() {
+            atomic_write(&exe, |out| {
+                io::copy(&mut File::open(&source)?, out)?;
+                out.set_permissions(fs::Permissions::from_mode(0o755))?;
+                Ok(())
+            })?;
+        }
+        if install_command(&link, &exe, &source)
+            .with_context(|| format!("could not set up {}", link.display()))?
+        {
+            Ok(Some(link))
+        } else {
+            log::warn!(
+                "{} belongs to another program, so run ORD as {}",
+                link.display(),
+                exe.display()
+            );
+            Ok(None)
+        }
+    }
+
     pub async fn install() -> Result<()> {
         let settings = Settings::update(|_| Ok(()))?;
         let exe = binary_path()?;

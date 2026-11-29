@@ -18,7 +18,7 @@ traversal, support sessions for other people, mobile and browser clients.
 | 3. Sound and desktop presets | Done on Linux |
 | 4. Windows host and client | Code written, never built or run |
 | 5. macOS host and client | Code written, never built or run; no desktop audio |
-| 6. Clipboard, file transfer, controllers, Wayland | Not started |
+| 6. Clipboard, file transfer, controllers, Wayland | File transfer (viewer to host) done on Linux; the rest not started |
 | App window (launcher GUI) | Done on Linux X11 |
 | Background hosting and Video | Implemented for Linux X11, with two-device verification pending |
 
@@ -31,6 +31,7 @@ input tests. Not yet tested between two machines.
 | File | Purpose |
 | --- | --- |
 | `src/main.rs` | Launcher and CLI commands |
+| `src/launcher.rs`, `src/terminal.rs` | Single-instance launcher, `ord restart`, and adding the `ord` terminal command when the launcher opens |
 | `src/gui.rs` | Launcher, host controls, device list and library browser |
 | `src/hosting.rs`, `src/settings.rs` | Background host supervision, local control, startup registration and shared settings |
 | `src/tailnet.rs`, `src/net.rs` | Tailscale identity and QUIC transport |
@@ -38,6 +39,7 @@ input tests. Not yet tested between two machines.
 | `src/proto.rs`, `src/profile.rs` | Wire framing and desktop presets |
 | `src/media.rs`, `src/host.rs`, `src/client.rs` | Desktop capture, audio, input and playback |
 | `src/library.rs`, `src/player.rs` | Media listing, original file streaming, FFmpeg transcoding and playback |
+| `src/transfer.rs` | Sending files to a host's Downloads folder (`ord send`, drops on the session window or launcher) |
 
 ## Stack
 
@@ -110,6 +112,48 @@ input. Session workers clean up before releasing that slot.
 The launcher manages the host through the local socket. It launches each outgoing
 desktop connection and Video player in its own process and displays session logs.
 
+When `ord` or `ord gui` starts from a terminal (stdin or stderr is a TTY), it
+does not run the window itself. If a launcher is already open it asks that one
+to come forward. Otherwise it starts `ord gui --ready-file` in a new session
+(`setsid` on Linux, `DETACHED_PROCESS` on Windows) with its output in
+`launcher.log`, waits up to 15 s for the ready file, and exits. `ord restart`
+uses the same path. `ord gui --foreground` keeps the old attached behaviour.
+
+When the first launcher of a login opens, a background thread makes the `ord`
+terminal command available, so opening ORD by double-click is enough to use the
+CLI. It changes only per-user files and does nothing once the command exists.
+On Linux it installs the per-user copy if there is none and links
+`~/.local/bin/ord` to it. An existing copy is left for `ord config` to update,
+because that flow can offer to restart a running background host. On Windows
+it adds the folder holding `ord.exe` to the user Path. On macOS and other Unix
+systems it links `~/.local/bin/ord` to the running program, relinks a dangling
+link after ORD moves, and adds `~/.local/bin` to the shell's login profile
+unless the profile already mentions it.
+
+## File transfer
+
+Each file uses its own bidirectional QUIC stream, opened by the viewer. The
+viewer writes `Upload { name, bytes }`, then exactly `bytes` raw bytes, then
+finishes the stream. The host replies `UploadReply::Saved { name }` or
+`Failed(reason)`. The folder is `received` in `host.json` (set under **Received
+files** in the launcher), or Downloads when unset. The host reads it for each
+file and refuses transfers when a chosen folder is missing. These streams
+travel in one of two ways:
+
+- on a desktop session's connection, for files dropped on the session window,
+  so they follow the session's LAN or Tailscale path;
+- on a connection that starts with `Request::Files` (`ord send`, and drops on
+  the launcher). This is Tailscale-only, uses the same authorization as
+  Libraries, and does not take the session slot.
+
+The host saves into a hidden temporary file in the received-files folder and
+checks the length and the end of the stream. It then links the file into place
+without replacing an existing name, adding ` (1)`, ` (2)`… before the
+extension. It cleans the name first: path separators, characters that aren't
+valid on Windows, trailing dots and Windows device names are replaced. A
+stream that stops early or carries extra bytes is refused, and its temporary
+file is deleted. Either side gives up after 30 seconds without progress.
+
 ## Media libraries
 
 Video uses additional QUIC message variants. The background host reads directory
@@ -146,6 +190,7 @@ See the [automatic background hosting spec and acceptance checks](always-on-host
 4. Hide the local cursor in work mode and draw only the host's, or the reverse,
    to avoid two pointers.
 5. Clipboard sync, multi-monitor selection, controllers, Wayland portal capture.
+6. File transfer from host to viewer, and sending folders.
 
 ## Known limits
 
