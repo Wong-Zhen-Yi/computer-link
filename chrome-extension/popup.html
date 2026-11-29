@@ -1,0 +1,47 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>Open Remote Desktop</title>
+  <link rel="stylesheet" href="popup.css">
+  <script src="popup.js" defer></script>
+</head>
+<body>
+  <header class="topbar">
+    <img src="icons/48.png" width="36" height="36" alt="">
+    <h1>Open Remote Desktop</h1>
+    <button id="open-app" type="button" disabled>Open app <span aria-hidden="true">↗</span></button>
+  </header>
+  <main>
+    <section aria-labelledby="devices-title">
+      <div class="section-heading">
+        <h2 id="devices-title">Tailscale devices</h2>
+        <button id="refresh" type="button" disabled>Refresh</button>
+      </div>
+      <p id="status" role="status">Finding your devices…</p>
+      <ul id="device-list" aria-labelledby="devices-title" hidden></ul>
+    </section>
+  </main>
+  <footer aria-label="Session settings">
+    <label class="port-setting">Remote port
+      <input id="port" type="number" min="1" max="65535" step="1" value="47820" required disabled>
+    </label>
+    <label class="view-setting" title="Watch without sending keyboard or mouse input">
+      <input id="view-only" type="checkbox" disabled> View only
+    </label>
+  </footer>
+  <template id="device-template">
+    <li class="device">
+      <div class="device-details">
+        <strong class="device-name"></strong>
+        <div class="device-status"><span class="status-dot"></span><span class="device-address"></span></div>
+      </div>
+      <div class="device-actions">
+        <button class="browse" type="button">Video</button>
+        <button class="connect primary" type="button">Connect</button>
+      </div>
+    </li>
+  </template>
+</body>
+</html>

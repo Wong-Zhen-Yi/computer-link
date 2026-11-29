@@ -78,6 +78,39 @@ Options: `--port` on every command, `ord host --encoder x264enc` and
 `ord connect --decoder avdec_h264` to force an element, `ord connect --view-only`
 to watch without sending input. `RUST_LOG=ord=debug` shows more detail.
 
+## Chrome extension on Linux
+
+The [Chrome extension](chrome-extension/) lists your Tailscale devices and opens
+desktop sessions and shared Video libraries in the native ORD app. Chrome and
+ORD run on the client computer. Start ORD hosting on the remote computer and
+sign in to Tailscale with the same user on both.
+
+1. Build ORD and register its per-user Chrome companion.
+
+   ```sh
+   cargo build --release
+   ./target/release/ord chrome install
+   ```
+
+   The registration uses the executable at that path. If you use a copy
+   installed by `ord install`, run `chrome install` with that copy.
+2. Open `chrome://extensions`, enable **Developer mode**, and click **Load
+   unpacked**. Select the repository's `chrome-extension` folder.
+3. Open **Open Remote Desktop** from Chrome's Extensions menu. Choose
+   **Connect** for a desktop session or **Video** to browse shared folders on
+   the selected device. Use **View only** to watch a desktop without sending
+   keyboard or mouse input. Set **Remote port** to match the host.
+
+The extension talks to ORD through Chrome's native messaging API. It requests
+native messaging and local storage permissions. Chrome stores the remote port
+and view-only setting locally. Device status in the popup comes from Tailscale.
+
+If Chrome uses a custom user data directory, pass
+`ord chrome --user-data-dir /path/to/user-data install`. Find it in
+`chrome://version` as the parent directory of **Profile Path**.
+To remove the companion, run `ord chrome uninstall` with the same directory
+option if used, then remove the extension from Chrome.
+
 ## Build
 
 Install Rust from [rustup.rs](https://rustup.rs), then GStreamer for your OS.

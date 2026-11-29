@@ -20,19 +20,33 @@ use crate::{client, library, media, net, proto};
 const REFRESH_EVERY: Duration = Duration::from_secs(15);
 const LOG_LINES: usize = 500;
 
-pub fn run() -> Result<()> {
+pub struct Launch {
+    pub address: String,
+    pub port: u16,
+    pub video: bool,
+    pub view_only: bool,
+}
+
+pub fn run(launch: Option<Launch>) -> Result<()> {
     let options = eframe::NativeOptions {
         viewport: egui::ViewportBuilder::default()
             .with_title("Open Remote Desktop")
             .with_app_id(APP_ID)
             .with_inner_size([820.0, 640.0])
             .with_min_inner_size([560.0, 420.0]),
+        persist_window: launch.is_none(),
         ..Default::default()
     };
     eframe::run_native(
         "Open Remote Desktop",
         options,
-        Box::new(|cc| Ok(Box::new(Gui::new(cc)?))),
+        Box::new(move |cc| {
+            let mut app = Gui::new(cc)?;
+            if let Some(launch) = launch {
+                app.launch(&cc.egui_ctx, launch);
+            }
+            Ok(Box::new(app))
+        }),
     )
     .map_err(|e| anyhow::anyhow!("could not open the window: {e}"))
 }
@@ -297,6 +311,7 @@ struct Gui {
     log: Log,
     show_log: bool,
     debug_logs: bool,
+    save_preferences: bool,
     notice: Option<String>,
 }
 
@@ -343,8 +358,23 @@ impl Gui {
             log: Arc::default(),
             show_log: false,
             debug_logs: stored("debug_logs").as_deref() == Some("true"),
+            save_preferences: true,
             notice,
         })
+    }
+
+    fn launch(&mut self, ctx: &egui::Context, launch: Launch) {
+        self.save_preferences = false;
+        self.remote_port = launch.port;
+        self.video_tab = launch.video;
+        if launch.video {
+            self.browser.device = launch.address;
+            self.browser
+                .open(&self.rt, launch.port, LibraryRequest::Roots);
+        } else {
+            self.view_only = launch.view_only;
+            self.connect(ctx, launch.address.clone(), launch.address);
+        }
     }
 
     /// Reloads the device list from Tailscale and asks each online device
@@ -383,8 +413,7 @@ impl Gui {
             };
             let me = status.self_node.clone();
             let mut devices: Vec<Device> = status
-                .peers()
-                .filter(|p| p.user_id == me.user_id && p.tags.as_ref().is_none_or(|t| t.is_empty()))
+                .owned_peers()
                 .map(|p| Device {
                     node: p.clone(),
                     app: if p.online {
@@ -711,7 +740,14 @@ fn codec_setting(ui: &mut egui::Ui, label: &str, value: &mut String, candidates:
 }
 
 impl eframe::App for Gui {
+    fn persist_egui_memory(&self) -> bool {
+        self.save_preferences
+    }
+
     fn save(&mut self, storage: &mut dyn eframe::Storage) {
+        if !self.save_preferences {
+            return;
+        }
         storage.set_string("view_only", self.view_only.to_string());
         storage.set_string("remote_port", self.remote_port.to_string());
         storage.set_string("decoder", self.decoder.clone());

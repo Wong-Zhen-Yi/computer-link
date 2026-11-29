@@ -100,6 +100,12 @@ impl Status {
         self.peer.iter().flat_map(|peers| peers.values())
     }
 
+    pub fn owned_peers(&self) -> impl Iterator<Item = &Node> {
+        self.peers().filter(|p| {
+            p.user_id == self.self_node.user_id && p.tags.as_ref().is_none_or(|t| t.is_empty())
+        })
+    }
+
     /// Finds a peer by tailnet address, MagicDNS name or host name.
     pub fn find(&self, query: &str) -> Option<&Node> {
         let q = query.trim_end_matches('.').to_ascii_lowercase();
@@ -209,6 +215,11 @@ async fn run_bounded(args: &[&str]) -> Result<Vec<u8>> {
 
 pub fn status() -> Result<Status> {
     parse_status(&run(&["status", "--json"])?)
+}
+
+#[cfg(target_os = "linux")]
+pub async fn status_bounded() -> Result<Status> {
+    parse_status(&run_bounded(&["status", "--json"]).await?)
 }
 
 pub async fn local_status() -> Result<Node> {

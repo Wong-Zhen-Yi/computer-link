@@ -1,3 +1,5 @@
+#[cfg(target_os = "linux")]
+mod chrome;
 mod client;
 mod gui;
 mod host;
@@ -68,6 +70,28 @@ enum Command {
     /// Stop hosting and remove the per-user installation and startup entry.
     #[cfg(target_os = "linux")]
     Uninstall,
+    /// Register the ORD companion for the Chrome extension on this computer.
+    #[cfg(target_os = "linux")]
+    Chrome {
+        /// Chrome user data directory (the parent of the browser profiles).
+        #[arg(long)]
+        user_data_dir: Option<std::path::PathBuf>,
+        #[command(subcommand)]
+        action: chrome::InstallAction,
+    },
+    #[cfg(target_os = "linux")]
+    #[command(hide = true)]
+    ChromeNative { origin: String },
+    #[cfg(target_os = "linux")]
+    #[command(hide = true)]
+    ChromeLaunch {
+        address: std::net::Ipv4Addr,
+        port: std::num::NonZeroU16,
+        #[arg(long, conflicts_with = "view_only")]
+        video: bool,
+        #[arg(long)]
+        view_only: bool,
+    },
     #[cfg(target_os = "linux")]
     #[command(hide = true)]
     BackgroundHost {
@@ -96,7 +120,7 @@ fn main() {
 
 fn run(cli: Cli) -> Result<()> {
     match cli.command.unwrap_or(Command::Gui) {
-        Command::Gui => gui::run(),
+        Command::Gui => gui::run(None),
         Command::Host {
             port,
             encoder,
@@ -116,6 +140,25 @@ fn run(cli: Cli) -> Result<()> {
         Command::Install => host_runtime()?.block_on(hosting::install()),
         #[cfg(target_os = "linux")]
         Command::Uninstall => host_runtime()?.block_on(hosting::uninstall()),
+        #[cfg(target_os = "linux")]
+        Command::Chrome {
+            user_data_dir,
+            action,
+        } => chrome::setup(user_data_dir, action),
+        #[cfg(target_os = "linux")]
+        Command::ChromeNative { origin } => chrome::run(&origin),
+        #[cfg(target_os = "linux")]
+        Command::ChromeLaunch {
+            address,
+            port,
+            video,
+            view_only,
+        } => gui::run(Some(gui::Launch {
+            address: address.to_string(),
+            port: port.get(),
+            video,
+            view_only,
+        })),
         #[cfg(target_os = "linux")]
         Command::BackgroundHost { login } => host_runtime()?.block_on(hosting::supervise(login)),
         Command::Play { device, port, path } => {
@@ -148,12 +191,7 @@ fn host_runtime() -> std::io::Result<tokio::runtime::Runtime> {
 
 async fn devices(port: u16) -> Result<()> {
     let status = tokio::task::spawn_blocking(tailnet::status).await??;
-    let me = status.self_node.user_id;
-    let mut peers: Vec<_> = status
-        .peers()
-        .filter(|p| p.user_id == me && p.tags.as_ref().is_none_or(|t| t.is_empty()))
-        .cloned()
-        .collect();
+    let mut peers: Vec<_> = status.owned_peers().cloned().collect();
     peers.sort_by(|a, b| {
         b.online
             .cmp(&a.online)
