@@ -1,7 +1,8 @@
 # Open Remote Desktop 2
 
-Remote desktop between your own computers on one Tailscale tailnet, for work,
-gaming and watching video. One program, `ord`, acts as host or client.
+Remote desktop between your own computers over Tailscale or a direct Ethernet
+cable, for work, gaming and watching video. One program, `ord`, acts as host or
+client.
 
 Linux X11 is the implementation target for background hosting and Video. The
 Windows and macOS desktop hosts are experimental. See [docs/design.md](docs/design.md).
@@ -12,9 +13,9 @@ Windows and macOS desktop hosts are experimental. See [docs/design.md](docs/desi
   H.264 (NVENC, VA-API, Quick Sync, AMF, Media Foundation or VideoToolbox when
   available, x264 otherwise) and audio as Opus.
 - Video, audio and input travel over one QUIC connection on UDP port 47820.
-- The host listens only on its Tailscale address and asks Tailscale who each
-  connecting device belongs to. Only untagged devices signed in as the same
-  Tailscale user get in. There are no passwords or pairing codes.
+- By default, the host listens on its Tailscale address. Only untagged devices
+  signed in as the same Tailscale user get in. Direct Ethernet mode pairs over Tailscale and carries the
+  desktop session on the wired link.
 
 ## Install on Linux X11
 
@@ -80,6 +81,37 @@ frames older than 80 ms before sending, and plays immediately on the client.
 Options: `--port` on every command, `ord host --encoder x264enc` and
 `ord connect --decoder avdec_h264` to force an element, `ord connect --view-only`
 to watch without sending input. `RUST_LOG=ord=debug` shows more detail.
+
+## Direct Ethernet desktop session
+
+Use the updated ORD build on both computers and sign them into Tailscale with
+the same account. Connect them by cable and find each Ethernet adapter's IPv4
+address beginning with `169.254.`. On Windows, run `ipconfig` in PowerShell.
+On Linux, run `ip -br -4 address`. These addresses are usually assigned
+automatically when the cable has no DHCP server. If necessary, assign each
+end a distinct address in `169.254.1.0` through `169.254.254.255` with a `/16`
+mask and an empty gateway.
+
+Start the host from the signed-in Windows desktop session. Replace the
+example IP with the host's Ethernet address.
+
+```powershell
+.\ord.exe host --ethernet 169.254.13.203
+```
+
+On Linux, use the host's Tailscale device name and your local Ethernet IP.
+
+```sh
+ord connect room-pc --ethernet 169.254.219.214
+```
+
+ORD authenticates the viewer via Tailscale, then opens the desktop session
+directly on the cable. Pairing requires no codes or certificate exchange by
+hand. The client logs the Ethernet addresses and the session's QUIC round-trip
+time. If Windows Firewall blocks the wired connection, allow inbound UDP 47820
+for ORD on the Ethernet adapter, scoped to the viewer's Ethernet IP. Use
+`--port` on both commands for a different port. For a Linux host, click
+**Stop hosting** in the launcher before starting the host with `--ethernet`.
 
 ## Chrome extension on Linux and Windows
 

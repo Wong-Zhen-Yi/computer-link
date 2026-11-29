@@ -1,7 +1,7 @@
 //! The computer being controlled.
 
 use std::collections::HashSet;
-use std::net::{IpAddr, SocketAddr};
+use std::net::{IpAddr, Ipv4Addr, SocketAddr};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
@@ -20,11 +20,12 @@ use crate::profile::Profile;
 use crate::proto::{
     self, ClientControl, Hello, HostInfo, Input, MouseButton, Reply, Request, VideoHeader,
 };
-use crate::{hosting, library, net, tailnet};
+use crate::{ethernet, hosting, library, net, tailnet};
 
 pub struct Options {
     pub port: u16,
     pub encoder: Option<String>,
+    pub ethernet: Option<Ipv4Addr>,
 }
 
 const START_BUDGET: Duration = Duration::from_secs(12);
@@ -37,6 +38,9 @@ pub async fn run(opts: Options) -> Result<()> {
     let control = match hosting::Control::bind("host")? {
         Some(control) => control,
         None => {
+            if opts.ethernet.is_some() {
+                bail!("stop the running ORD host before starting the Ethernet host");
+            }
             log::info!("ORD is already hosting ({:?})", hosting::status().await?);
             return Ok(());
         }
@@ -85,8 +89,8 @@ async fn listen(
                 continue;
             }
         };
-        let endpoint = match net::server(identity.listen) {
-            Ok(endpoint) => endpoint,
+        let endpoint = match net::server(identity.listen, false) {
+            Ok((endpoint, _)) => endpoint,
             Err(e) => {
                 publish(&state, hosting::State::Blocked(format!("{e:#}")));
                 tokio::select! {
@@ -97,6 +101,21 @@ async fn listen(
                 continue;
             }
         };
+        let (wired_endpoint, ethernet) = if let Some(ip) = opts.ethernet {
+            let addr = SocketAddr::from((ip, opts.port));
+            let (endpoint, cert) = net::server(addr, true)?;
+            log::info!("direct Ethernet listener on {addr}");
+            (
+                Some(endpoint),
+                Some(Ethernet {
+                    ip,
+                    certificate: cert.to_vec(),
+                    tickets: Default::default(),
+                }),
+            )
+        } else {
+            (None, None)
+        };
         backoff = Duration::from_secs(1);
         let shared = Arc::new(Shared {
             owner: identity.owner,
@@ -105,6 +124,7 @@ async fn listen(
             busy: AtomicBool::new(false),
             encoder: opts.encoder.clone(),
             state: state.clone(),
+            ethernet,
         });
         shared.ready();
         let mut workers = JoinSet::new();
@@ -114,7 +134,7 @@ async fn listen(
             tokio::select! {
                 _ = &mut shutdown => break true,
                 _ = &mut monitor => break false,
-                incoming = endpoint.accept() => {
+                (incoming, wired) = accept(&endpoint, wired_endpoint.as_ref()) => {
                     let Some(incoming) = incoming else { break false; };
                     let Ok(slot) = handshake_slots.clone().try_acquire_owned() else {
                         incoming.refuse();
@@ -126,7 +146,7 @@ async fn listen(
                     }
                     let shared = shared.clone();
                     workers.spawn(async move {
-                        if let Err(e) = handle(incoming, shared, slot).await {
+                        if let Err(e) = handle(incoming, shared, slot, wired).await {
                             log::debug!("connection ended: {e:#}");
                         }
                     });
@@ -138,14 +158,14 @@ async fn listen(
                 }
             }
         };
-        endpoint.close(
-            0u32.into(),
-            if stopping {
-                b"host stopped"
-            } else {
-                b"Tailscale changed"
-            },
-        );
+        let reason: &[u8] = if stopping {
+            b"host stopped"
+        } else {
+            b"Tailscale changed"
+        };
+        for endpoint in std::iter::once(&endpoint).chain(wired_endpoint.as_ref()) {
+            endpoint.close(0u32.into(), reason);
+        }
         while let Some(result) = workers.join_next().await {
             if let Err(e) = result {
                 log::error!("host worker failed: {e}");
@@ -157,6 +177,19 @@ async fn listen(
     }
     publish(&state, hosting::State::Stopped);
     Ok(())
+}
+
+async fn accept(
+    tailnet: &quinn::Endpoint,
+    wired: Option<&quinn::Endpoint>,
+) -> (Option<quinn::Incoming>, bool) {
+    match wired {
+        Some(wired) => tokio::select! {
+            incoming = tailnet.accept() => (incoming, false),
+            incoming = wired.accept() => (incoming, true),
+        },
+        None => (tailnet.accept().await, false),
+    }
 }
 
 #[derive(PartialEq, Eq)]
@@ -223,6 +256,13 @@ struct Shared {
     busy: AtomicBool,
     encoder: Option<String>,
     state: watch::Sender<hosting::State>,
+    ethernet: Option<Ethernet>,
+}
+
+struct Ethernet {
+    ip: Ipv4Addr,
+    certificate: Vec<u8>,
+    tickets: ethernet::Tickets,
 }
 
 impl Shared {
@@ -251,18 +291,27 @@ async fn handle(
     incoming: quinn::Incoming,
     shared: Arc<Shared>,
     slot: tokio::sync::OwnedSemaphorePermit,
+    wired: bool,
 ) -> Result<()> {
     let ip: IpAddr = incoming.remote_address().ip().to_canonical();
-    if !tailnet::is_tailnet_ip(ip) {
-        incoming.refuse();
-        return Ok(());
-    }
-    let peer = match tailnet::authorize(ip, shared.owner).await {
-        Ok(peer) => peer,
-        Err(e) => {
-            log::debug!("refused {ip}: {e:#}");
+    let peer = if wired {
+        if !matches!(ip, IpAddr::V4(ip) if ethernet::is_link_local(ip)) {
             incoming.refuse();
             return Ok(());
+        }
+        None
+    } else {
+        if !tailnet::is_tailnet_ip(ip) {
+            incoming.refuse();
+            return Ok(());
+        }
+        match tailnet::authorize(ip, shared.owner).await {
+            Ok(peer) => Some(peer),
+            Err(e) => {
+                log::debug!("refused {ip}: {e:#}");
+                incoming.refuse();
+                return Ok(());
+            }
         }
     };
     let (conn, mut send, recv, hello) = tokio::time::timeout(Duration::from_secs(5), async {
@@ -287,28 +336,70 @@ async fn handle(
         )
         .await;
     }
-    match hello.request {
-        Request::Probe => reply(&mut send, Reply::Info(shared.info())).await,
-        Request::Session { profile } => {
-            if shared.busy.swap(true, Ordering::AcqRel) {
-                return reply(&mut send, Reply::Refused("already in a session".into())).await;
-            }
-            let _busy = BusyGuard(&shared);
-            publish(&shared.state, hosting::State::Busy(peer.device.clone()));
-            log::info!("{} ({}) requested {profile}", peer.device, peer.login);
-            let result = session(&conn, send, recv, profile, &shared).await;
-            match &result {
-                Ok(()) => conn.close(0u32.into(), b"desktop session ended"),
-                Err(e) => {
-                    let reason = format!("{e:#}");
-                    log::warn!("desktop session ended: {reason}");
-                    conn.close(1u32.into(), reason.as_bytes());
-                }
-            }
-            result
+    let (profile, device) = match (peer, hello.request) {
+        (Some(_), Request::Probe) => return reply(&mut send, Reply::Info(shared.info())).await,
+        (Some(_), Request::Library(request)) => {
+            return library::serve(conn, send, recv, request).await;
         }
-        Request::Library(request) => library::serve(conn, send, recv, request).await,
+        (Some(peer), Request::EthernetPair) => {
+            let response = match &shared.ethernet {
+                Some(ethernet) => match ethernet.tickets.issue(peer.device) {
+                    Ok(ticket) => Reply::EthernetPair(proto::EthernetPair {
+                        ip: ethernet.ip,
+                        certificate: ethernet.certificate.clone(),
+                        ticket,
+                    }),
+                    Err(e) => Reply::Refused(e.to_string()),
+                },
+                None => Reply::Refused(
+                    "start the host with --ethernet to use a wired connection".into(),
+                ),
+            };
+            return reply(&mut send, response).await;
+        }
+        (Some(peer), Request::Session { profile }) => {
+            log::debug!("{} signed in as {}", peer.device, peer.login);
+            (profile, peer.device)
+        }
+        (None, Request::EthernetSession { profile, ticket }) => {
+            let device = shared
+                .ethernet
+                .as_ref()
+                .and_then(|ethernet| ethernet.tickets.redeem(ticket));
+            let Some(device) = device else {
+                return reply(
+                    &mut send,
+                    Reply::Refused("Ethernet pairing expired or is invalid".into()),
+                )
+                .await;
+            };
+            log::info!("{device} paired over Ethernet from {ip}");
+            (profile, device)
+        }
+        _ => {
+            return reply(
+                &mut send,
+                Reply::Refused("pair over Tailscale before starting an Ethernet session".into()),
+            )
+            .await;
+        }
+    };
+    if shared.busy.swap(true, Ordering::AcqRel) {
+        return reply(&mut send, Reply::Refused("already in a session".into())).await;
     }
+    let _busy = BusyGuard(&shared);
+    log::info!("{device} requested {profile}");
+    publish(&shared.state, hosting::State::Busy(device));
+    let result = session(&conn, send, recv, profile, &shared).await;
+    match &result {
+        Ok(()) => conn.close(0u32.into(), b"desktop session ended"),
+        Err(e) => {
+            let reason = format!("{e:#}");
+            log::warn!("desktop session ended: {reason}");
+            conn.close(1u32.into(), reason.as_bytes());
+        }
+    }
+    result
 }
 
 async fn reply(send: &mut quinn::SendStream, reply: Reply) -> Result<()> {

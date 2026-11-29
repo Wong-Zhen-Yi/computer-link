@@ -1,6 +1,6 @@
 //! The computer you sit at: shows the host's screen and sends it your input.
 
-use std::net::{IpAddr, SocketAddr};
+use std::net::{IpAddr, Ipv4Addr, SocketAddr};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicI64, AtomicU64, Ordering};
 use std::time::Duration;
@@ -20,10 +20,10 @@ use winit::raw_window_handle::{HasWindowHandle, RawWindowHandle};
 use winit::window::{CursorGrabMode, Fullscreen, Window, WindowId};
 
 use crate::media::{self, Pipe};
-use crate::net;
 use crate::profile::Profile;
 use crate::proto::{self, Hello, Input, MouseButton, Reply, Request, Session, VideoHeader};
 use crate::tailnet::{self, Path};
+use crate::{ethernet, net};
 
 pub struct Options {
     pub device: String,
@@ -31,6 +31,7 @@ pub struct Options {
     pub profile: Profile,
     pub decoder: Option<String>,
     pub view_only: bool,
+    pub ethernet: Option<Ipv4Addr>,
 }
 
 pub fn run(opts: Options) -> Result<()> {
@@ -68,10 +69,8 @@ pub fn run(opts: Options) -> Result<()> {
         }
     }
 
-    let (conn, session, control) = rt.block_on(async {
-        let endpoint = net::client()?;
-        connect(&endpoint, addr, opts.profile).await
-    })?;
+    let (conn, session, control) =
+        rt.block_on(connect(addr, opts.profile.client_request(), opts.ethernet))?;
     log::info!(
         "connected to {} ({}): {}x{} at {} fps, {} profile, encoder {}, audio {}, decoder {decoder}",
         session.host.name,
@@ -152,34 +151,58 @@ pub(crate) async fn open(
     endpoint: &quinn::Endpoint,
     addr: SocketAddr,
 ) -> Result<quinn::Connection> {
-    let connecting = endpoint.connect(addr, "ord")?;
+    let connecting = endpoint.connect(addr, net::CERT_NAME)?;
     match tokio::time::timeout(Duration::from_secs(5), connecting).await {
         Err(_) => bail!("no answer from {addr}; is `ord host` running there?"),
         Ok(Err(quinn::ConnectionError::ConnectionClosed(c)))
             if c.error_code == quinn::TransportErrorCode::CONNECTION_REFUSED =>
         {
-            bail!(
-                "{addr} refused the connection; both devices must be signed in to Tailscale as the same user"
-            )
+            if tailnet::is_tailnet_ip(addr.ip()) {
+                bail!(
+                    "{addr} refused the connection; both devices must be signed in to Tailscale as the same user"
+                );
+            }
+            bail!("{addr} refused the Ethernet connection");
         }
         Ok(r) => Ok(r?),
     }
 }
 
 async fn connect(
-    endpoint: &quinn::Endpoint,
     addr: SocketAddr,
     profile: Profile,
+    ethernet_ip: Option<Ipv4Addr>,
 ) -> Result<(quinn::Connection, Session, quinn::SendStream)> {
-    let conn = open(endpoint, addr).await?;
+    let tailnet = net::client()?;
+    let (conn, request) = if let Some(ip) = ethernet_ip {
+        let pair = pair_ethernet(&tailnet, addr).await?;
+        anyhow::ensure!(
+            ethernet::is_link_local(pair.ip) && pair.ip != ip,
+            "the host advertised an invalid Ethernet address ({})",
+            pair.ip
+        );
+        let wired = net::ethernet_client(SocketAddr::from((ip, 0)), pair.certificate)?;
+        let wired_addr = SocketAddr::from((pair.ip, addr.port()));
+        let conn = open(&wired, wired_addr)
+            .await
+            .context("could not open the direct Ethernet path")?;
+        log::info!("direct Ethernet path from {ip} to {wired_addr}");
+        (
+            conn,
+            Request::EthernetSession {
+                profile,
+                ticket: pair.ticket,
+            },
+        )
+    } else {
+        (open(&tailnet, addr).await?, Request::Session { profile })
+    };
     let (mut send, mut recv) = conn.open_bi().await?;
     proto::write_msg(
         &mut send,
         &Hello {
             version: proto::VERSION,
-            request: Request::Session {
-                profile: profile.client_request(),
-            },
+            request,
         },
     )
     .await?;
@@ -190,6 +213,35 @@ async fn connect(
         Some(Reply::Accepted(session)) => Ok((conn, session, send)),
         Some(Reply::Refused(why)) => bail!("the host refused: {why}"),
         _ => bail!("unexpected reply from the host"),
+    }
+}
+
+async fn pair_ethernet(
+    endpoint: &quinn::Endpoint,
+    addr: SocketAddr,
+) -> Result<proto::EthernetPair> {
+    let conn = open(endpoint, addr)
+        .await
+        .context("Ethernet pairing over Tailscale failed")?;
+    let (mut send, mut recv) = conn.open_bi().await?;
+    proto::write_msg(
+        &mut send,
+        &Hello {
+            version: proto::VERSION,
+            request: Request::EthernetPair,
+        },
+    )
+    .await?;
+    let response =
+        tokio::time::timeout(Duration::from_secs(5), proto::read_msg::<Reply>(&mut recv))
+            .await
+            .context("the host did not answer Ethernet pairing")?
+            .context("Ethernet pairing failed; check that the host runs the updated ORD build")?;
+    conn.close(0u32.into(), b"Ethernet pairing done");
+    match response {
+        Some(Reply::EthernetPair(pair)) => Ok(pair),
+        Some(Reply::Refused(reason)) => bail!("{reason}"),
+        _ => bail!("the host does not support Ethernet pairing; update ORD on the host"),
     }
 }
 

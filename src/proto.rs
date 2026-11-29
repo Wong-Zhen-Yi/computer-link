@@ -10,6 +10,8 @@
 //! Audio travels as QUIC datagrams: an 8-byte timestamp followed by one Opus
 //! packet.
 
+use std::net::Ipv4Addr;
+
 use anyhow::{Context, Result, bail};
 use serde::{Deserialize, Serialize, de::DeserializeOwned};
 use winit::keyboard::KeyCode;
@@ -38,6 +40,11 @@ pub enum Request {
         profile: Profile,
     },
     Library(LibraryRequest),
+    EthernetPair,
+    EthernetSession {
+        profile: Profile,
+        ticket: EthernetTicket,
+    },
 }
 
 #[derive(Debug, Serialize, Deserialize)]
@@ -46,6 +53,16 @@ pub enum Reply {
     Accepted(Session),
     Refused(String),
     Library(LibraryReply),
+    EthernetPair(EthernetPair),
+}
+
+pub type EthernetTicket = [u8; 32];
+
+#[derive(Debug, Serialize, Deserialize)]
+pub struct EthernetPair {
+    pub ip: Ipv4Addr,
+    pub certificate: Vec<u8>,
+    pub ticket: EthernetTicket,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]

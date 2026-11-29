@@ -1,6 +1,7 @@
 #[cfg(any(target_os = "linux", windows))]
 mod chrome;
 mod client;
+mod ethernet;
 mod gui;
 mod host;
 mod hosting;
@@ -26,7 +27,7 @@ use profile::Profile;
 #[cfg(windows)]
 const CREATE_NO_WINDOW: u32 = 0x08000000;
 
-/// Remote desktop for your own devices on one Tailscale tailnet.
+/// Remote desktop for your own devices over Tailscale or a direct Ethernet cable.
 /// Run without a command to open the app window.
 #[derive(Parser)]
 #[command(version)]
@@ -48,10 +49,13 @@ enum Command {
         /// Use this GStreamer encoder instead of picking one, e.g. x264enc.
         #[arg(long)]
         encoder: Option<String>,
+        /// Also listen on this IPv4 link-local Ethernet address.
+        #[arg(long, value_parser = ethernet::link_local)]
+        ethernet: Option<std::net::Ipv4Addr>,
     },
     /// Show and control another computer.
     Connect {
-        /// Device name as Tailscale shows it, or its Tailscale IP address.
+        /// Tailscale device name or IP.
         device: String,
         #[arg(long, value_enum, default_value_t = Profile::Work)]
         profile: Profile,
@@ -63,6 +67,9 @@ enum Command {
         /// Watch only: send no keyboard or mouse input.
         #[arg(long)]
         view_only: bool,
+        /// Pair via Tailscale, then stream from this local Ethernet address.
+        #[arg(long, value_parser = ethernet::link_local)]
+        ethernet: Option<std::net::Ipv4Addr>,
     },
     /// List your Tailscale devices and which ones are hosting.
     Devices {
@@ -150,6 +157,7 @@ fn run(cli: Cli) -> Result<()> {
             port,
             encoder,
             managed,
+            ethernet,
         } => {
             let settings = settings::Settings::read()?;
             let port = port.unwrap_or(settings.port);
@@ -159,7 +167,11 @@ fn run(cli: Cli) -> Result<()> {
             if managed {
                 log::debug!("starting managed host");
             }
-            host_runtime()?.block_on(host::run(host::Options { port, encoder }))
+            host_runtime()?.block_on(host::run(host::Options {
+                port,
+                encoder,
+                ethernet,
+            }))
         }
         #[cfg(target_os = "linux")]
         Command::Install => host_runtime()?.block_on(hosting::install()),
@@ -197,12 +209,14 @@ fn run(cli: Cli) -> Result<()> {
             port,
             decoder,
             view_only,
+            ethernet,
         } => client::run(client::Options {
             device,
             port,
             profile,
             decoder,
             view_only,
+            ethernet,
         }),
         Command::Devices { port } => tokio::runtime::Runtime::new()?.block_on(devices(port)),
         Command::Check => host_runtime()?.block_on(check()),

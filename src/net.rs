@@ -1,9 +1,7 @@
 //! QUIC endpoint setup.
 //!
-//! The host uses a fresh self-signed certificate and the client accepts any
-//! certificate. That is safe only because the client refuses to connect to
-//! anything but tailnet addresses: WireGuard already proves which device is on
-//! the other end, so TLS here provides the QUIC transport, not identity.
+//! Tailnet endpoints rely on WireGuard for peer identity. Ethernet endpoints
+//! authenticate the host with a certificate obtained over the tailnet.
 
 use std::net::SocketAddr;
 use std::sync::Arc;
@@ -11,11 +9,14 @@ use std::time::Duration;
 
 use anyhow::{Context, Result};
 use quinn::crypto::rustls::{QuicClientConfig, QuicServerConfig};
+use rustls::RootCertStore;
 use rustls::client::danger::{HandshakeSignatureValid, ServerCertVerified, ServerCertVerifier};
 use rustls::crypto::{CryptoProvider, WebPkiSupportedAlgorithms};
 use rustls::pki_types::{CertificateDer, PrivateKeyDer, PrivatePkcs8KeyDer, ServerName, UnixTime};
 
 use crate::proto::ALPN;
+
+pub const CERT_NAME: &str = "ord";
 
 fn provider() -> Arc<CryptoProvider> {
     Arc::new(rustls::crypto::ring::default_provider())
@@ -35,38 +36,63 @@ fn transport() -> Arc<quinn::TransportConfig> {
     Arc::new(t)
 }
 
-pub fn server(listen: SocketAddr) -> Result<quinn::Endpoint> {
-    let cert = rcgen::generate_simple_self_signed(vec!["ord".to_string()])?;
+pub fn server(
+    listen: SocketAddr,
+    ethernet: bool,
+) -> Result<(quinn::Endpoint, CertificateDer<'static>)> {
+    let cert = rcgen::generate_simple_self_signed(vec![CERT_NAME.to_string()])?;
     let key = PrivateKeyDer::Pkcs8(PrivatePkcs8KeyDer::from(cert.signing_key.serialize_der()));
-    let chain = vec![CertificateDer::from(cert.cert.der().to_vec())];
-
+    let cert = cert.cert.der().clone();
     let mut tls = rustls::ServerConfig::builder_with_provider(provider())
         .with_protocol_versions(&[&rustls::version::TLS13])?
         .with_no_client_auth()
-        .with_single_cert(chain, key)?;
+        .with_single_cert(vec![cert.clone()], key)?;
     tls.alpn_protocols = vec![ALPN.to_vec()];
 
     let mut config = quinn::ServerConfig::with_crypto(Arc::new(QuicServerConfig::try_from(tls)?));
     config.transport_config(transport());
-    quinn::Endpoint::server(config, listen).with_context(|| format!("could not listen on {listen}"))
+    if ethernet {
+        config.migration(false);
+    }
+    let endpoint = quinn::Endpoint::server(config, listen)
+        .with_context(|| format!("could not listen on {listen}"))?;
+    Ok((endpoint, cert))
 }
 
 pub fn client() -> Result<quinn::Endpoint> {
     let provider = provider();
-    let mut tls = rustls::ClientConfig::builder_with_provider(provider.clone())
+    let tls = rustls::ClientConfig::builder_with_provider(provider.clone())
         .with_protocol_versions(&[&rustls::version::TLS13])?
         .dangerous()
         .with_custom_certificate_verifier(Arc::new(TailnetVerifier(
             provider.signature_verification_algorithms,
         )))
         .with_no_client_auth();
-    tls.alpn_protocols = vec![ALPN.to_vec()];
-
-    let mut config = quinn::ClientConfig::new(Arc::new(QuicClientConfig::try_from(tls)?));
-    config.transport_config(transport());
     let any6 = SocketAddr::from((std::net::Ipv6Addr::UNSPECIFIED, 0));
     let any4 = SocketAddr::from((std::net::Ipv4Addr::UNSPECIFIED, 0));
-    let mut endpoint = quinn::Endpoint::client(any6).or_else(|_| quinn::Endpoint::client(any4))?;
+    let endpoint = quinn::Endpoint::client(any6).or_else(|_| quinn::Endpoint::client(any4))?;
+    configure_client(endpoint, tls)
+}
+
+pub fn ethernet_client(bind: SocketAddr, certificate: Vec<u8>) -> Result<quinn::Endpoint> {
+    let mut roots = RootCertStore::empty();
+    roots.add(CertificateDer::from(certificate))?;
+    let tls = rustls::ClientConfig::builder_with_provider(provider())
+        .with_protocol_versions(&[&rustls::version::TLS13])?
+        .with_root_certificates(roots)
+        .with_no_client_auth();
+    let endpoint = quinn::Endpoint::client(bind)
+        .with_context(|| format!("could not bind to Ethernet address {}", bind.ip()))?;
+    configure_client(endpoint, tls)
+}
+
+fn configure_client(
+    mut endpoint: quinn::Endpoint,
+    mut tls: rustls::ClientConfig,
+) -> Result<quinn::Endpoint> {
+    tls.alpn_protocols = vec![ALPN.to_vec()];
+    let mut config = quinn::ClientConfig::new(Arc::new(QuicClientConfig::try_from(tls)?));
+    config.transport_config(transport());
     endpoint.set_default_client_config(config);
     Ok(endpoint)
 }
@@ -108,5 +134,31 @@ impl ServerCertVerifier for TailnetVerifier {
 
     fn supported_verify_schemes(&self) -> Vec<rustls::SignatureScheme> {
         self.0.supported_schemes()
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::net::Ipv4Addr;
+
+    #[tokio::test]
+    async fn ethernet_requires_the_certificate_from_pairing() -> Result<()> {
+        let bind = SocketAddr::from((Ipv4Addr::LOCALHOST, 0));
+        let (server, cert) = server(bind, true)?;
+        let addr = server.local_addr()?;
+        let other = rcgen::generate_simple_self_signed(vec![CERT_NAME.to_string()])?;
+
+        for (cert, accepted) in [(cert, true), (other.cert.der().clone(), false)] {
+            let client = ethernet_client(bind, cert.to_vec())?;
+            let connect = client.connect(addr, CERT_NAME)?;
+            let check =
+                async { tokio::join!(connect, async { server.accept().await.unwrap().await }) };
+            let (client_result, server_result) =
+                tokio::time::timeout(Duration::from_secs(3), check).await?;
+            assert_eq!(server_result.is_ok(), accepted, "{server_result:?}");
+            assert_eq!(client_result.is_ok(), accepted, "{client_result:?}");
+        }
+        Ok(())
     }
 }
