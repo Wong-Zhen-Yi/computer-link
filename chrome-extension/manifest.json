@@ -2,7 +2,7 @@
   "manifest_version": 3,
   "name": "Open Remote Desktop",
   "version": "0.1.0",
-  "description": "Open ORD desktop sessions and shared video libraries from Chrome.",
+  "description": "Open ORD desktop sessions and Videos from Chrome.",
   "key": "MIIBIjANBgkqhkiG9w0BAQEFAAOCAQ8AMIIBCgKCAQEA6Px5RVtE5Y11czpcf/HpmfLeW14qky+HIkUnzIidyP1iaFgOp44UW7PNMaM4n6RcgjWc535cvFgGU+K3L2C7MIlWPPN46qLpT83cORQ+QirnLSvaOsSizj1NMz2gVEDyhufpEd/etu5D8Nn6TxWgTHf/2nlE/VLNJu+LCK5+p5Ut3hM1bMp2/iyc9yI+yI1yIkD9ioWiZd8GeZb3hOA88UwJo5HkG0oird+XQFsAmgMrKEJeEJ5rwNDUTbOa5+qOeFBi6uPeQ5AVNv2qDv8gvF7zYK+rg0/+E/UaR23zwsHHoRwyemqMaLwJ1SNRgqNb6nZVHKsfFrZtajKvOafWPQIDAQAB",
   "permissions": ["nativeMessaging", "storage"],
   "action": {

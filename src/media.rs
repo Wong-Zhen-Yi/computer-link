@@ -38,8 +38,40 @@ pub fn format_candidates(candidates: &[&str]) -> String {
     if candidates.is_empty() {
         "none found".to_string()
     } else {
-        candidates.join(", ")
+        candidates
+            .iter()
+            .map(|c| match codec_name(c) {
+                Some(name) => format!("{name} ({c})"),
+                None => c.to_string(),
+            })
+            .collect::<Vec<_>>()
+            .join(", ")
     }
+}
+
+/// A readable name for a known H.264 encoder or decoder element.
+pub fn codec_name(factory: &str) -> Option<&'static str> {
+    Some(match factory {
+        "nvh264enc" => "NVIDIA NVENC",
+        "nvd3d11h264enc" => "NVIDIA NVENC (Direct3D 11)",
+        "amfh264enc" => "AMD AMF",
+        "qsvh264enc" => "Intel Quick Sync",
+        "mfh264enc" => "Media Foundation",
+        "vah264enc" => "VA-API",
+        "vah264lpenc" => "VA-API (low power)",
+        "vtenc_h264_hw" => "Apple VideoToolbox (hardware only)",
+        "vtenc_h264" => "Apple VideoToolbox",
+        "x264enc" => "x264 (software)",
+        "openh264enc" => "OpenH264 (software)",
+        "nvh264dec" => "NVIDIA NVDEC",
+        "d3d11h264dec" => "Direct3D 11 (hardware)",
+        "vah264dec" => "VA-API",
+        "vtdec_hw" => "Apple VideoToolbox (hardware only)",
+        "vtdec" => "Apple VideoToolbox",
+        "avdec_h264" => "FFmpeg (software)",
+        "openh264dec" => "OpenH264 (software)",
+        _ => return None,
+    })
 }
 
 /// The element factories a `gst::parse::launch` description uses.
@@ -314,7 +346,7 @@ pub fn client_audio() -> String {
     format!(
         "appsrc name=src is-live=true format=time \
          caps=audio/x-opus,channel-mapping-family=0,channels=2,rate=48000 \
-         ! opusdec plc=true ! audioconvert ! audioresample ! {} name=sink",
+         ! opusdec plc=true ! audioconvert ! audioresample ! volume name=vol ! {} name=sink",
         audio_sink()
     )
 }

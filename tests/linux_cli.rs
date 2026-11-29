@@ -17,6 +17,10 @@ fn cli(home: &Path, program: &str) -> Command {
         .env("XDG_DATA_HOME", home.join("data"))
         .env("XDG_RUNTIME_DIR", home)
         .env("RUST_LOG", "ord=info")
+        // `cl config` registers ORD with Claude Code and Codex. Keep both
+        // in the temporary home.
+        .env_remove("CLAUDE_CONFIG_DIR")
+        .env_remove("CODEX_HOME")
         .env_remove("DISPLAY")
         .env_remove("WAYLAND_DISPLAY")
         .env_remove("WAYLAND_SOCKET");
@@ -31,7 +35,7 @@ fn assert_success(output: Output) {
     );
 }
 
-/// Runs `ord config` without a terminal, so it changes only ORD's own files.
+/// Runs `cl config` without a terminal, so it changes only ORD's own files.
 fn config(home: &Path, args: &[&str]) -> Output {
     let output = cli(home, ORD).arg("config").args(args).output().unwrap();
     println!("{}", String::from_utf8_lossy(&output.stdout));
@@ -39,14 +43,50 @@ fn config(home: &Path, args: &[&str]) -> Output {
 }
 
 #[test]
+fn mcp_answers_over_stdio() {
+    use std::io::Write;
+    let home = tempfile::tempdir().unwrap();
+    let mut child = cli(home.path(), ORD)
+        .arg("mcp")
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::null())
+        .spawn()
+        .unwrap();
+    let mut stdin = child.stdin.take().unwrap();
+    for message in [
+        r#"{"jsonrpc":"2.0","id":1,"method":"initialize","params":{"protocolVersion":"2025-06-18","capabilities":{},"clientInfo":{"name":"test","version":"1"}}}"#,
+        r#"{"jsonrpc":"2.0","method":"notifications/initialized"}"#,
+        r#"{"jsonrpc":"2.0","id":2,"method":"tools/list"}"#,
+    ] {
+        writeln!(stdin, "{message}").unwrap();
+    }
+    drop(stdin);
+    let output = child.wait_with_output().unwrap();
+    assert!(output.status.success());
+    let lines: Vec<serde_json::Value> = String::from_utf8(output.stdout)
+        .unwrap()
+        .lines()
+        .map(|line| serde_json::from_str(line).expect("stdout must hold only JSON-RPC"))
+        .collect();
+    assert_eq!(lines.len(), 2, "{lines:?}");
+    assert_eq!(lines[0]["result"]["protocolVersion"], "2025-06-18");
+    assert_eq!(lines[1]["id"], 2);
+    assert_eq!(lines[1]["result"]["tools"].as_array().unwrap().len(), 4);
+}
+
+#[test]
 fn config_installs_a_stable_terminal_command() {
     let home = tempfile::tempdir().unwrap();
     let home = home.path();
     fs::set_permissions(home, fs::Permissions::from_mode(0o700)).unwrap();
-    let link = home.join(".local/bin/ord");
+    let link = home.join(".local/bin/cl");
     let installed = home.join("data/open-remote-desktop/bin/ord");
     fs::create_dir_all(link.parent().unwrap()).unwrap();
     symlink(ORD, &link).unwrap();
+    // The command earlier versions installed, which `cl` replaces.
+    let old = home.join(".local/bin/ord");
+    symlink(&installed, &old).unwrap();
 
     let check = config(home, &["--check"]);
     assert!(
@@ -58,6 +98,10 @@ fn config_installs_a_stable_terminal_command() {
 
     config(home, &[]);
     assert_eq!(fs::read_link(&link).unwrap(), installed);
+    assert!(
+        old.symlink_metadata().is_err(),
+        "the old ord link should be gone"
+    );
     let rerun = config(home, &["--check"]);
     assert!(String::from_utf8_lossy(&rerun.stdout).contains(&format!(
         "[ ok ] ORD install        {}",
@@ -67,7 +111,7 @@ fn config_installs_a_stable_terminal_command() {
     assert_success(
         cli(home, "sh")
             .env("PATH", path)
-            .args(["-c", "ord --version"])
+            .args(["-c", "cl --version"])
             .output()
             .unwrap(),
     );
@@ -119,7 +163,7 @@ fn headless_terminal_shows_help_and_reports_gui_requirement() {
     let home = tempfile::tempdir().unwrap();
     let home = home.path();
     let bare = cli(home, ORD).output().unwrap();
-    assert!(String::from_utf8_lossy(&bare.stdout).contains("Usage: ord"));
+    assert!(String::from_utf8_lossy(&bare.stdout).contains("Usage: cl"));
     assert_success(bare);
 
     for args in [
@@ -223,7 +267,7 @@ fn restart_reopens_the_launcher_and_a_second_launch_reuses_it() {
     std::thread::sleep(Duration::from_secs(2));
     assert!(instance_held(), "the new launcher did not stay open");
 
-    // Ask the detached launcher to close, the same way `ord restart` does.
+    // Ask the detached launcher to close, the same way `cl restart` does.
     let restart = lock_file(&data.join("launcher-restart.lock"));
     restart.lock().unwrap();
     assert!(

@@ -229,6 +229,9 @@ enum Reply {
 struct Device {
     name: String,
     address: Ipv4Addr,
+    /// The MagicDNS name, which the popup opens Videos under. Empty when
+    /// MagicDNS is off.
+    dns: String,
     online: bool,
 }
 
@@ -293,6 +296,7 @@ fn devices() -> Result<Vec<Device>> {
             tailnet::is_tailnet_ip(address.into()).then(|| Device {
                 name: node.short_name().to_string(),
                 address,
+                dns: node.dns().to_string(),
                 online: node.online,
             })
         })

@@ -37,6 +37,11 @@ pub async fn shutdown_signal() {
 #[cfg(target_os = "linux")]
 pub use linux::*;
 
+#[cfg(windows)]
+mod windows;
+#[cfg(windows)]
+pub use windows::*;
+
 #[cfg(target_os = "linux")]
 mod linux {
     use std::fs::{self, File, OpenOptions, TryLockError};
@@ -111,7 +116,21 @@ mod linux {
 
     fn command_path() -> Result<PathBuf> {
         let home = std::env::home_dir().context("could not find your home directory")?;
-        Ok(home.join(".local/bin/ord"))
+        Ok(home.join(".local/bin").join(crate::COMMAND))
+    }
+
+    /// Removes the `~/.local/bin/ord` link that earlier versions made, when it
+    /// still points to ORD's installed copy.
+    fn remove_old_command(exe: &Path) {
+        let Some(home) = std::env::home_dir() else {
+            return;
+        };
+        let old = home.join(".local/bin/ord");
+        if fs::read_link(&old).is_ok_and(|target| target == exe)
+            && let Err(e) = fs::remove_file(&old)
+        {
+            log::debug!("could not remove {}: {e}", old.display());
+        }
     }
 
     fn install_command(link: &Path, exe: &Path, source: &Path) -> Result<bool> {
@@ -134,7 +153,7 @@ mod linux {
             return Ok(false);
         }
         let temp = tempfile::tempdir_in(bin)?;
-        let replacement = temp.path().join("ord");
+        let replacement = temp.path().join(crate::COMMAND);
         symlink(exe, &replacement)?;
         fs::rename(replacement, link)?;
         Ok(true)
@@ -171,7 +190,7 @@ mod linux {
             Ok(_) if binary_path()?.is_file() => Ok("Enabled"),
             Ok(_) => Ok("Installed executable is missing"),
             Err(e) if e.kind() == io::ErrorKind::NotFound => {
-                Ok("Run ord config to register startup")
+                Ok("Run cl config to register startup")
             }
             Err(e) => Err(e.into()),
         }
@@ -231,7 +250,7 @@ mod linux {
             });
         }
         if !fs::read_link(command_path()?).is_ok_and(|target| target == exe) {
-            needed.push("add the ord terminal command");
+            needed.push("add the cl terminal command");
         }
         if settings.autostart && !register_path()?.try_exists()? {
             needed.push("register hosting at sign-in");
@@ -263,13 +282,14 @@ mod linux {
         }
     }
 
-    /// Adds the `ord` terminal command when it is missing, installing the
+    /// Adds the `cl` terminal command when it is missing, installing the
     /// per-user copy first if there is none. Returns the command's path when
-    /// it was added. An existing copy is left alone: `ord config` updates it,
+    /// it was added. An existing copy is left alone: `cl config` updates it,
     /// and offers to restart a background host that runs it.
     pub fn add_terminal_command() -> Result<Option<PathBuf>> {
         let exe = binary_path()?;
         let link = command_path()?;
+        remove_old_command(&exe);
         if exe.is_file() && fs::read_link(&link).is_ok_and(|target| target == exe) {
             return Ok(None);
         }
@@ -305,6 +325,7 @@ mod linux {
             Ok(())
         })?;
         let link = command_path()?;
+        remove_old_command(&exe);
         if install_command(&link, &exe, &source)
             .with_context(|| format!("could not set up {}", link.display()))?
         {
@@ -312,7 +333,7 @@ mod linux {
                 std::env::split_paths(&path).any(|dir| Some(dir.as_path()) == link.parent())
             }) {
                 println!(
-                    "       Open a new terminal to use `ord`. If it is still unavailable, run:"
+                    "       Open a new terminal to use `cl`. If it is still unavailable, run:"
                 );
                 println!(r#"         export PATH="$HOME/.local/bin:$PATH""#);
             }
@@ -338,6 +359,7 @@ mod linux {
         remove_registration()?;
         stop().await?;
         let exe = binary_path()?;
+        remove_old_command(&exe);
         let link = command_path()?;
         if fs::read_link(&link).is_ok_and(|target| target == exe) {
             match fs::remove_file(&link) {
@@ -356,7 +378,7 @@ mod linux {
             let exe = binary_path()?;
             ensure!(
                 exe.is_file(),
-                "run `ord config` to register hosting at sign-in"
+                "run `cl config` to register hosting at sign-in"
             );
             if !register_path()?.try_exists()? {
                 register(&exe)?;

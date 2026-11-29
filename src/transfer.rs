@@ -4,8 +4,10 @@
 //! `Upload` header followed by exactly `bytes` raw bytes and finishes the
 //! stream, and the host answers with one `UploadReply` once the file is saved.
 //! Streams arrive either on a desktop session's connection (files dropped on
-//! the session window, which also works over the LAN) or on a connection
-//! opened with `Request::Files` (`ord send`, the launcher).
+//! the session window) or on a connection opened with `Request::Files`,
+//! `FilesTo` or, over the LAN, `LanFiles` (`cl send`, the launcher). Both
+//! follow the LAN or Tailscale path the connection took. A `FilesTo` or
+//! `LanFiles` connection may name the folder on the host to save into.
 
 use std::path::{Path, PathBuf};
 use std::time::{Duration, Instant};
@@ -13,7 +15,8 @@ use std::time::{Duration, Instant};
 use anyhow::{Context, Result, bail, ensure};
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 
-use crate::proto::{self, Hello, Reply, Request, Upload, UploadReply};
+use crate::lan::Route;
+use crate::proto::{self, FolderList, Hello, Reply, Request, Upload, UploadReply};
 use crate::settings::Settings;
 use crate::{client, net};
 
@@ -39,13 +42,19 @@ pub fn folder() -> Result<PathBuf> {
     }
 }
 
-/// This computer's Downloads folder.
-pub fn downloads() -> Result<PathBuf> {
+fn home() -> Result<PathBuf> {
     #[cfg(windows)]
     let home = std::env::var_os("USERPROFILE");
     #[cfg(not(windows))]
     let home = std::env::var_os("HOME");
-    let home = PathBuf::from(home.context("could not find the home folder")?);
+    Ok(PathBuf::from(
+        home.context("could not find the home folder")?,
+    ))
+}
+
+/// This computer's Downloads folder.
+pub fn downloads() -> Result<PathBuf> {
+    let home = home()?;
     #[cfg(target_os = "linux")]
     if let Some(dir) = xdg_download_dir(&home) {
         return Ok(dir);
@@ -79,6 +88,86 @@ fn parse_user_dirs(text: &str, home: &Path) -> Option<PathBuf> {
     };
     // Pointing a user directory at $HOME means it is disabled.
     (dir.is_absolute() && dir != home).then_some(dir)
+}
+
+/// Turns a folder another device named into an existing folder here. `~`
+/// and relative paths start at the home folder. Nothing is created.
+pub fn chosen_folder(path: &str) -> Result<PathBuf> {
+    resolve_in(&home()?, path)
+}
+
+fn resolve_in(home: &Path, path: &str) -> Result<PathBuf> {
+    let path = path.trim();
+    let dir = match path.strip_prefix('~') {
+        Some(rest) if rest.is_empty() || rest.starts_with(['/', '\\']) => {
+            home.join(rest.trim_start_matches(['/', '\\']))
+        }
+        _ => home.join(path),
+    };
+    ensure!(dir.is_dir(), "there is no folder {}", dir.display());
+    let dir = dir
+        .canonicalize()
+        .with_context(|| format!("cannot open {}", dir.display()))?;
+    Ok(simplify(dir))
+}
+
+/// Drops the `\\?\` prefix `canonicalize` adds on Windows, where it is safe.
+fn simplify(path: PathBuf) -> PathBuf {
+    #[cfg(windows)]
+    if let Some(plain) = path.to_str().and_then(|p| p.strip_prefix(r"\\?\"))
+        && !plain.starts_with("UNC\\")
+    {
+        return PathBuf::from(plain);
+    }
+    path
+}
+
+/// Most folder names one `FolderList` carries, so it fits in one message.
+const MAX_LISTED: usize = 48 * 1024;
+
+/// The folders inside `path` (the home folder when unset), for a sender
+/// choosing where its files go. Hidden folders are left out.
+pub fn list_folders(path: Option<&str>) -> Result<FolderList> {
+    let home = home()?;
+    let dir = match path.map(str::trim).filter(|p| !p.is_empty()) {
+        Some(path) => resolve_in(&home, path)?,
+        None => simplify(home.canonicalize().unwrap_or_else(|_| home.clone())),
+    };
+    let mut folders: Vec<String> = std::fs::read_dir(&dir)
+        .with_context(|| format!("cannot list {}", dir.display()))?
+        .filter_map(|entry| {
+            let entry = entry.ok()?;
+            let name = entry.file_name().into_string().ok()?;
+            // `metadata` follows links, so linked folders are listed too.
+            let is_dir = std::fs::metadata(entry.path()).is_ok_and(|m| m.is_dir());
+            (is_dir && !name.starts_with('.')).then_some(name)
+        })
+        .collect();
+    folders.sort_by_key(|name| name.to_lowercase());
+    let mut total = 0;
+    folders.retain(|name| {
+        total += name.len() + 2;
+        total <= MAX_LISTED
+    });
+    let mut places = vec![home.display().to_string()];
+    for place in [
+        downloads().ok(),
+        Settings::read().ok().and_then(|s| s.received),
+    ]
+    .into_iter()
+    .flatten()
+    {
+        let place = place.display().to_string();
+        if !places.contains(&place) {
+            places.push(place);
+        }
+    }
+    Ok(FolderList {
+        path: dir.display().to_string(),
+        parent: dir.parent().map(|p| p.display().to_string()),
+        folders,
+        places,
+    })
 }
 
 /// Makes a file name from another computer safe to create here.
@@ -130,12 +219,23 @@ fn persist(mut temp: tempfile::TempPath, folder: &Path, name: &str) -> Result<St
     bail!("too many files named {name}")
 }
 
-/// Accepts files on `conn` until it closes. Never fails the connection.
-pub async fn receive_all(conn: quinn::Connection, from: String) {
-    receive_into(conn, from, folder).await
+/// Accepts files on `conn` until it closes, saving them in `chosen`, or the
+/// received-files folder when that is unset. Never fails the connection.
+pub async fn receive_all(conn: quinn::Connection, from: String, chosen: Option<PathBuf>) {
+    let folder = move || match &chosen {
+        // The folder may go away while the connection is open.
+        Some(dir) if dir.is_dir() => Ok(dir.clone()),
+        Some(dir) => bail!("the folder {} is unavailable", dir.display()),
+        None => folder(),
+    };
+    receive_into(conn, from, &folder).await
 }
 
-async fn receive_into(conn: quinn::Connection, from: String, folder: fn() -> Result<PathBuf>) {
+async fn receive_into(
+    conn: quinn::Connection,
+    from: String,
+    folder: &(impl Fn() -> Result<PathBuf> + Sync),
+) {
     while let Ok((send, recv)) = conn.accept_bi().await {
         if let Err(e) = receive(send, recv, &from, folder).await {
             log::debug!("file transfer stream ended: {e:#}");
@@ -147,7 +247,7 @@ async fn receive(
     mut send: quinn::SendStream,
     mut recv: quinn::RecvStream,
     from: &str,
-    folder: fn() -> Result<PathBuf>,
+    folder: &(impl Fn() -> Result<PathBuf> + Sync),
 ) -> Result<()> {
     let upload: Upload = tokio::time::timeout(STALL, proto::read_msg(&mut recv))
         .await
@@ -182,7 +282,7 @@ async fn receive(
 async fn save(
     recv: &mut quinn::RecvStream,
     upload: &Upload,
-    folder: fn() -> Result<PathBuf>,
+    folder: &(impl Fn() -> Result<PathBuf> + Sync),
 ) -> Result<(String, PathBuf)> {
     let name = safe_name(&upload.name)?;
     let folder = folder()?;
@@ -326,8 +426,16 @@ pub async fn send_files(conn: &quinn::Connection, host: &str, files: &[PathBuf])
     failed
 }
 
-/// `ord send`: opens a file connection over Tailscale and sends `files`.
-pub fn run(device: String, port: u16, files: Vec<PathBuf>) -> Result<()> {
+/// `cl send`: opens a file connection over the LAN or Tailscale, as `route`
+/// says, and sends `files` into `folder` on the host (its received-files
+/// folder when unset).
+pub fn run(
+    device: String,
+    port: u16,
+    files: Vec<PathBuf>,
+    folder: Option<String>,
+    route: Route,
+) -> Result<()> {
     ensure!(!files.is_empty(), "name at least one file to send");
     for path in &files {
         let meta =
@@ -339,36 +447,133 @@ pub fn run(device: String, port: u16, files: Vec<PathBuf>) -> Result<()> {
         );
     }
     tokio::runtime::Runtime::new()?.block_on(async {
-        let (addr, _) = client::resolve(&device, port).await?;
-        let endpoint = net::client()?;
-        let conn = client::open(&endpoint, addr).await?;
-        let (mut send, mut recv) = conn.open_bi().await?;
-        proto::write_msg(
-            &mut send,
-            &Hello {
-                version: proto::VERSION,
-                request: Request::Files,
-            },
-        )
-        .await?;
-        let reply = tokio::time::timeout(Duration::from_secs(8), proto::read_msg(&mut recv))
-            .await
-            .context("the host did not answer")?
-            .context("the host does not accept files; update ORD on the host")?;
-        let (host, folder) = match reply {
-            Some(Reply::Files { host, folder }) => (host, folder),
-            Some(Reply::Refused(why)) => bail!("the host refused: {why}"),
-            _ => bail!("the host does not accept files; update ORD on the host"),
-        };
-        log::info!("sending to {host}, which saves files in {folder}");
-        let failed = send_files(&conn, &host, &files).await;
-        conn.close(0u32.into(), b"files sent");
-        endpoint.wait_idle().await;
+        let target = Target::connect(&device, port, folder, route).await?;
+        log::info!(
+            "sending to {} over {}, which saves files in {}",
+            target.host,
+            target.via,
+            target.folder
+        );
+        let failed = send_files(&target.conn, &target.host, &files).await;
+        target.close().await;
         match failed {
             0 => Ok(()),
             n => bail!("{n} of {} files were not sent", files.len()),
         }
     })
+}
+
+/// A connection to a host that accepts files, for `send_file`.
+pub struct Target {
+    endpoint: quinn::Endpoint,
+    pub conn: quinn::Connection,
+    /// The host's name and the folder it saves the files in.
+    pub host: String,
+    pub folder: String,
+    /// `LAN` or `Tailscale`.
+    pub via: &'static str,
+}
+
+impl Target {
+    /// Opens a file connection along `route`, saving in `folder` on the host
+    /// (its received-files folder when unset).
+    pub async fn connect(
+        device: &str,
+        port: u16,
+        folder: Option<String>,
+        route: Route,
+    ) -> Result<Self> {
+        let folder = folder.filter(|f| !f.trim().is_empty());
+        let (addr, _) = client::resolve(device, port).await?;
+        let tailnet = net::client()?;
+        let lan = match route {
+            Route::Tailscale => None,
+            Route::Lan => Some(client::open_lan(&tailnet, addr).await?),
+            Route::Auto => match client::open_lan(&tailnet, addr).await {
+                Ok(lan) => Some(lan),
+                Err(e) => {
+                    log::info!("LAN unavailable, using Tailscale: {e:#}");
+                    None
+                }
+            },
+        };
+        let (endpoint, conn, request, via) = match lan {
+            Some((endpoint, conn, ticket)) => {
+                let request = Request::LanFiles { ticket, folder };
+                (endpoint, conn, request, "LAN")
+            }
+            None => {
+                let conn = client::open(&tailnet, addr).await?;
+                // Older hosts only know `Files`, which is the same without a folder.
+                let request = match folder {
+                    None => Request::Files,
+                    folder => Request::FilesTo { folder },
+                };
+                (tailnet, conn, request, "Tailscale")
+            }
+        };
+        let (host, folder) = start_files(&conn, request).await?;
+        Ok(Self {
+            endpoint,
+            conn,
+            host,
+            folder,
+            via,
+        })
+    }
+
+    /// Closes the connection once the host has heard it end.
+    pub async fn close(self) {
+        self.conn.close(0u32.into(), b"files sent");
+        let _ = tokio::time::timeout(Duration::from_secs(2), self.endpoint.wait_idle()).await;
+    }
+}
+
+/// Asks the host to accept files on `conn`. Returns its name and the folder.
+async fn start_files(conn: &quinn::Connection, request: Request) -> Result<(String, String)> {
+    let (mut send, mut recv) = conn.open_bi().await?;
+    proto::write_msg(
+        &mut send,
+        &Hello {
+            version: proto::VERSION,
+            request,
+        },
+    )
+    .await?;
+    let reply = tokio::time::timeout(Duration::from_secs(8), proto::read_msg(&mut recv))
+        .await
+        .context("the host did not answer")?
+        .context("the host does not accept files this way; update ORD on the host")?;
+    match reply {
+        Some(Reply::Files { host, folder }) => Ok((host, folder)),
+        Some(Reply::Refused(why)) => bail!("the host refused: {why}"),
+        _ => bail!("the host does not accept files this way; update ORD on the host"),
+    }
+}
+
+/// Lists folders on `device` over Tailscale, for choosing where files go.
+pub async fn remote_folders(device: &str, port: u16, path: Option<String>) -> Result<FolderList> {
+    let (addr, _) = client::resolve(device, port).await?;
+    let endpoint = net::client()?;
+    let conn = client::open(&endpoint, addr).await?;
+    let (mut send, mut recv) = conn.open_bi().await?;
+    proto::write_msg(
+        &mut send,
+        &Hello {
+            version: proto::VERSION,
+            request: Request::Folders { path },
+        },
+    )
+    .await?;
+    let reply = tokio::time::timeout(Duration::from_secs(8), proto::read_msg(&mut recv))
+        .await
+        .context("the host did not answer")?;
+    conn.close(0u32.into(), b"folders listed");
+    match reply.context("the host can't list folders; update ORD on the host")? {
+        Some(Reply::Folders(list)) => Ok(list),
+        Some(Reply::Refused(why)) => bail!("{why}"),
+        _ => bail!("the host can't list folders; update ORD on the host"),
+    }
 }
 
 pub fn size(bytes: u64) -> String {
@@ -454,6 +659,24 @@ mod tests {
         Ok(INBOX.get().unwrap().path().join("Downloads"))
     }
 
+    #[test]
+    fn resolves_chosen_folders_under_home() -> Result<()> {
+        let home = tempfile::tempdir()?;
+        let home_path = home.path().canonicalize()?;
+        std::fs::create_dir_all(home.path().join("Documents/Work"))?;
+        let docs = home_path.join("Documents");
+        assert_eq!(resolve_in(home.path(), "~")?, home_path);
+        assert_eq!(resolve_in(home.path(), "~/Documents")?, docs);
+        assert_eq!(resolve_in(home.path(), " Documents ")?, docs);
+        assert_eq!(resolve_in(home.path(), "Documents/Work/..")?, docs);
+        let absolute = docs.join("Work").display().to_string();
+        assert_eq!(resolve_in(home.path(), &absolute)?, docs.join("Work"));
+        assert!(resolve_in(home.path(), "Missing").is_err());
+        std::fs::write(home.path().join("file.txt"), "")?;
+        assert!(resolve_in(home.path(), "file.txt").is_err());
+        Ok(())
+    }
+
     #[tokio::test]
     async fn sends_files_over_quic() -> Result<()> {
         INBOX.set(tempfile::tempdir()?).unwrap();
@@ -461,7 +684,7 @@ mod tests {
         let addr = server.local_addr()?;
         let host = tokio::spawn(async move {
             let conn = server.accept().await.unwrap().await.unwrap();
-            receive_into(conn, "test".into(), inbox).await;
+            receive_into(conn, "test".into(), &inbox).await;
         });
         let client = net::lan_client("127.0.0.1:0".parse()?, cert.to_vec())?;
         let conn = client.connect(addr, net::CERT_NAME)?.await?;

@@ -15,10 +15,7 @@ pub enum Icon {
     Laptop,
     Search,
     Refresh,
-    Play,
     Arrow,
-    Back,
-    Folder,
     Film,
     File,
     Upload,
@@ -77,30 +74,10 @@ pub fn paint_icon(painter: &Painter, rect: Rect, icon: Icon, color: Color32) {
             path(&points);
             path(&[(19.0, 2.5), (19.0, 8.0), (13.5, 8.0)]);
         }
-        Icon::Play => {
-            painter.add(Shape::convex_polygon(
-                vec![at(7.0, 5.0), at(19.0, 12.0), at(7.0, 19.0)],
-                color,
-                Stroke::NONE,
-            ));
-        }
         Icon::Arrow => {
             path(&[(5.0, 12.0), (19.0, 12.0)]);
             path(&[(13.0, 6.0), (19.0, 12.0), (13.0, 18.0)]);
         }
-        Icon::Back => {
-            path(&[(19.0, 12.0), (5.0, 12.0)]);
-            path(&[(11.0, 6.0), (5.0, 12.0), (11.0, 18.0)]);
-        }
-        Icon::Folder => path(&[
-            (3.0, 6.0),
-            (9.0, 6.0),
-            (11.0, 8.0),
-            (21.0, 8.0),
-            (21.0, 19.0),
-            (3.0, 19.0),
-            (3.0, 6.0),
-        ]),
         Icon::Film => {
             boxed(3.0, 5.0, 18.0, 14.0);
             for x in [7.5, 16.5] {

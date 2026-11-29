@@ -22,7 +22,8 @@ app).
 | 5. macOS host and client | Code written, never built or run; no desktop audio |
 | 6. Clipboard, file transfer, controllers, Wayland | File transfer (viewer to host) done on Linux; the rest not started |
 | App window (launcher GUI) | Done on Linux X11 |
-| Background hosting and Video | Implemented for Linux X11, with two-device verification pending |
+| Background hosting | Implemented for Linux X11, with two-device verification pending |
+| Videos (browser media library) | Ported from Open Video Stream; tested end to end against FFmpeg on Linux, not yet in a browser over Tailscale |
 | Phone web app and QR pairing | Code written and unit-tested; not yet tried on a phone |
 
 Tested on one Linux machine (Ryzen 5 5600, RTX 3060, XFCE on X11), connecting
@@ -34,18 +35,20 @@ input tests. Not yet tested between two machines.
 | File | Purpose |
 | --- | --- |
 | `src/main.rs` | Launcher and CLI commands |
-| `src/launcher.rs`, `src/terminal.rs` | Single-instance launcher, `ord restart`, and adding the `ord` terminal command when the launcher opens |
-| `src/update.rs`, `build.rs` | Updating from GitHub before a plain `ord` opens the launcher, and `ord update` |
+| `src/launcher.rs`, `src/terminal.rs` | Single-instance launcher, `cl restart`, and adding the `cl` terminal command when the launcher opens |
+| `src/update.rs`, `build.rs` | Updating from GitHub before a plain `cl` opens the launcher, and `cl update` |
 | `src/gui.rs` | Launcher state: device probing, host control, outgoing session processes and settings changes |
 | `src/gui/` | Launcher window: layout (`view.rs`), host settings and phone pairing (`dialogs.rs`), colours and fonts (`theme.rs`), painted controls and icons (`widgets.rs`) |
 | `src/hosting.rs`, `src/settings.rs` | Background host supervision, local control, startup registration and shared settings |
+| `src/hosting/windows.rs`, `src/tray.rs` | Windows background hosting: Run-key startup (Task Manager's Startup apps), named-pipe control, a job object for the managed host, and the tray icon |
 | `src/tailnet.rs`, `src/net.rs` | Tailscale identity and QUIC transport |
 | `src/lan.rs` | LAN addresses, connection routes and one-time session tickets |
 | `src/proto.rs`, `src/profile.rs` | Wire framing and desktop presets |
 | `src/media.rs`, `src/host.rs`, `src/client.rs` | Desktop capture, audio, input and playback |
-| `src/library.rs`, `src/player.rs` | Media listing, original file streaming, FFmpeg transcoding and playback |
-| `src/transfer.rs` | Sending files to a host's Downloads folder (`ord send`, drops on the session window or launcher) |
-| `src/web.rs`, `web/` | Phone web app: HTTPS and WebSocket server on the Tailscale address, and the page itself (embedded in the binary) |
+| `src/videos/` | Videos: library database and scanner (`db.rs`, `scan.rs`, `parse.rs`), playback decisions and delivery (`media.rs`, `ffmpeg.rs`), the JSON API (`api.rs`), request and response types (`http.rs`) and settings (`config.rs`) |
+| `src/transfer.rs` | Sending files to a host's received-files folder or a folder the sender picks, over the LAN or Tailscale (`cl send`, drops on the session window or launcher), and listing a host's folders |
+| `src/mcp.rs`, `src/agents.rs` | `cl mcp`, the MCP server for coding agents (JSON-RPC over stdio: devices, file sending, sessions, launcher), and registering it with Claude Code and Codex from `cl config` |
+| `src/web.rs`, `web/` | Phone web app: HTTPS and WebSocket server on the Tailscale address, and the page itself (embedded in the binary). `web/videos/` is the Videos page |
 
 ## Stack
 
@@ -58,6 +61,7 @@ input tests. Not yet tested between two machines.
 | Input injection | `enigo` (XTEST, `SendInput`, `CGEvent`) |
 | Discovery | `tailscale status`, then a probe of the app's port |
 | Phone app | `tokio-rustls` with a `tailscale cert` certificate, a hand-written HTTP/1.1 reader, `tokio-tungstenite`; WebCodecs and Web Audio in the page; `qrcode` in the launcher |
+| Videos | `rusqlite` (bundled SQLite), `regex` for name parsing, FFmpeg and ffprobe as child processes; plain JavaScript modules in the page |
 
 Per-platform pipelines (`src/media.rs`):
 
@@ -116,37 +120,58 @@ Tailscale address or identity changes. Probe requests use listener state.
 Only an authorized desktop request holding the session slot starts capture and
 input. Session workers clean up before releasing that slot.
 
+On Windows (`hosting/windows.rs`) the same supervisor and `host --managed` pair
+starts from a `CurrentVersion\Run` value (`background-host --login`). The
+supervisor frees the console it is started with and shows a tray icon
+(`tray.rs`, `tray-icon` on its own Win32 message-loop thread) with the host's
+state, Open ORD and Stop hosting. Control uses per-user named pipes
+(`\\.\pipe\open-remote-desktop-<user>-host` and `-supervisor`) speaking the same
+`S`/`Q` bytes, with a length-prefixed JSON reply so the server can wait for the
+client to read before closing. Lock files under `data\run` mark running
+processes. The stop marker records the logon session ID (token
+`AuthenticationId`), so a stop lasts until the next sign-in. The managed host
+runs in a kill-on-close job object, so ending the supervisor ends hosting.
+
 The launcher manages the host through the local socket. It launches each outgoing
-desktop connection and Video player in its own process and displays session logs.
+desktop connection in its own process and displays session logs.
+It sends a desktop connection commands one per line on stdin (`mute`, `unmute`,
+`toggle-mute`; `client::read_commands`, skipped when stdin is a terminal). The
+client mutes through a `volume` element in its audio pipeline and logs `audio
+muted` or `audio unmuted`, which `interpret_session` reads to label the button,
+so Ctrl+Alt+M in the window and the launcher's button stay in step.
 
-When `ord` or `ord gui` starts from a terminal (stdin or stderr is a TTY), it
+When `cl` or `cl gui` starts from a terminal (stdin or stderr is a TTY), it
 does not run the window itself. If a launcher is already open it asks that one
-to come forward. Otherwise it starts `ord gui --ready-file` in a new session
+to come forward. Otherwise it starts `cl gui --ready-file` in a new session
 (`setsid` on Linux, `DETACHED_PROCESS` on Windows) with its output in
-`launcher.log`, waits up to 15 s for the ready file, and exits. `ord restart`
-uses the same path. `ord gui --foreground` keeps the old attached behaviour.
+`launcher.log`, waits up to 15 s for the ready file, and exits. `cl restart`
+uses the same path. `cl gui --foreground` keeps the old attached behaviour.
 
-When the first launcher of a login opens, a background thread makes the `ord`
+When the first launcher of a login opens, a background thread makes the `cl`
 terminal command available, so opening ORD by double-click is enough to use the
 CLI. It changes only per-user files and does nothing once the command exists.
 On Linux it installs the per-user copy if there is none and links
-`~/.local/bin/ord` to it. An existing copy is left for `ord config` to update,
+`~/.local/bin/cl` to it. An existing copy is left for `cl config` to update,
 because that flow can offer to restart a running background host. On Windows
-it adds the folder holding `ord.exe` to the user Path. On macOS and other Unix
-systems it links `~/.local/bin/ord` to the running program, relinks a dangling
+it writes a `cl.cmd` shim next to `ord.exe` (a `.cmd`, so it never shadows the
+MSVC `cl.exe` that build tools look up) and adds that folder to the user Path.
+On macOS and other Unix systems it links `~/.local/bin/cl` to the running
+program, relinks a dangling
 link after ORD moves, and adds `~/.local/bin` to the shell's login profile
-unless the profile already mentions it.
+unless the profile already mentions it. The program file stays `ord`; only the
+command is `cl` (`main::COMMAND`, also clap's `bin_name`). The `ord` link
+earlier versions made is removed when it still points to ORD.
 
 ## Updates
 
 `build.rs` records the commit (`ORD_COMMIT`) and the main checkout
 (`ORD_REPO`, from `git rev-parse --git-common-dir`, so a build in a linked
 worktree still points at the user's clone) and adds the short commit to
-`ord --version`. It reruns only when `HEAD` or the branch ref changes, so
+`cl --version`. It reruns only when `HEAD` or the branch ref changes, so
 local edits don't trigger a rebuild.
 
-A plain `ord` in a terminal runs `update::on_launch` before `launcher::open`.
-`ord update` runs the same steps without the launcher. The steps:
+A plain `cl` in a terminal runs `update::on_launch` before `launcher::open`.
+`cl update` runs the same steps without the launcher. The steps:
 
 1. Skip everything without a terminal on stdin and stdout, with
    `--skip-checks` or `ORD_SKIP_CHECKS`, or when a launcher is already open.
@@ -154,7 +179,7 @@ A plain `ord` in a terminal runs `update::on_launch` before `launcher::open`.
 2. `git fetch origin master` in `ORD_REPO`, with `GIT_TERMINAL_PROMPT=0` and
    a 20 s limit. Build only when the running commit is an ancestor of
    `origin/master`. A build with unpushed or unknown commits is left alone.
-   `update.json` remembers a commit that failed to build, and a plain `ord`
+   `update.json` remembers a commit that failed to build, and a plain `cl`
    doesn't retry it.
 3. Build the commit in a detached worktree, `target/update/src`, with
    `CARGO_TARGET_DIR=target/update/build`, and read the binary's path from
@@ -175,7 +200,7 @@ A plain `ord` in a terminal runs `update::on_launch` before `launcher::open`.
 5. Start the new program with the same arguments and `ORD_UPDATED_FROM` set
    (`exec` on Unix, wait-and-exit on Windows). It skips the update, then runs
    `config::check_dependencies`: the GStreamer, FFmpeg, Tailscale and Linux
-   session and kernel checks from `ord config`, in check-only mode, printing
+   session and kernel checks from `cl config`, in check-only mode, printing
    only warnings and problems. Then it opens the launcher detached from the
    terminal, as described above. On Windows the waiting old process exits
    as soon as the launcher is ready.
@@ -183,23 +208,38 @@ A plain `ord` in a terminal runs `update::on_launch` before `launcher::open`.
 Updates never restart hosting. The Linux background host keeps its old file
 open and runs the previous version until the user stops and starts it, and
 the update says so when it is active. Errors are printed and the launcher
-opens anyway. Only a failure to start the new program stops `ord`.
+opens anyway. Only a failure to start the new program stops `cl`.
 
 ## File transfer
 
 Each file uses its own bidirectional QUIC stream, opened by the viewer. The
 viewer writes `Upload { name, bytes }`, then exactly `bytes` raw bytes, then
 finishes the stream. The host replies `UploadReply::Saved { name }` or
-`Failed(reason)`. The folder is `received` in `host.json` (set under **Received
+`Failed(reason)`. The folder is the one the sender picked (below), otherwise
+`received` in `host.json` (set under **Received
 files** in the launcher), or Downloads when unset. The host reads it for each
 file and refuses transfers when a chosen folder is missing. These streams
 travel in one of two ways:
 
 - on a desktop session's connection, for files dropped on the session window,
   so they follow the session's LAN or Tailscale path;
-- on a connection that starts with `Request::Files` (`ord send`, and drops on
-  the launcher). This is Tailscale-only, uses the same authorization as
-  Libraries, and does not take the session slot.
+- on a connection opened for files (`cl send`, and drops on the launcher),
+  which does not take the session slot. Over Tailscale it starts with
+  `Request::Files`, or `Request::FilesTo { folder }` when the sender picked a
+  folder, and uses the same authorization as probes. Over the LAN, the viewer
+  first gets a ticket with `Request::LanPair` over Tailscale, exactly as for a
+  LAN desktop session, then connects to a shared-subnet address and sends
+  `Request::LanFiles { ticket, folder }`. `transfer::Target` picks the path
+  from `--via` the way `client::connect` does.
+
+A chosen `folder` is a path on the host. `~` and relative paths start at the
+host's home folder, and it must already be a folder (`transfer::chosen_folder`);
+the host never creates it. The `Reply::Files` answer carries the folder the
+files will go to, so the sender sees it before sending anything. The
+launcher's folder picker browses with `Request::Folders { path }` over
+Tailscale. The host answers `Reply::Folders(FolderList)` with the folder's
+subfolders (hidden ones left out, cut short to fit one message) and shortcuts
+to its home, Downloads and received-files folders.
 
 The host saves into a hidden temporary file in the received-files folder and
 checks the length and the end of the stream. It then links the file into place
@@ -209,10 +249,33 @@ valid on Windows, trailing dots and Windows device names are replaced. A
 stream that stops early or carries extra bytes is refused, and its temporary
 file is deleted. Either side gives up after 30 seconds without progress.
 
+## Coding agents (MCP)
+
+`cl mcp` serves MCP over stdio: one JSON-RPC message per line, with logs on
+stderr only. It answers `initialize` with the client's protocol version when it
+knows it (2024-11-05 to 2025-11-25) and its newest otherwise, and it offers only
+tools. Claude Code and Codex speak the same transport, so one server works for
+both. Each `tools/call` runs on its own thread, so a long transfer doesn't hold
+up `ping` or `tools/list`. Tool failures come back as `isError` results for the
+agent to read. Only unknown tools and methods are JSON-RPC errors.
+
+The tools add no new listener or protocol messages. `list_devices` and
+`send_files` call the same code as `cl devices` and `cl send`
+(`client::survey`, `transfer::Target`). `start_session` starts a detached
+`cl connect`, logs to a file, and waits up to 25 s for the `connected to ` line
+or for the process to exit. `open_launcher` is `launcher::open_detached`.
+
+`cl config` registers the server (`agents.rs`). For Claude Code it uses `claude
+mcp add --scope user`, because Claude Code keeps rewriting `~/.claude.json`
+while it runs. For Codex it edits `config.toml` with `toml_edit`, which keeps
+the rest of the file, and replaces it atomically. An entry counts as ORD's only
+when its command is a program named `ord`. Any other `ord` entry is left alone,
+both when registering and on `cl uninstall`.
+
 ## Phone web app
 
 Phones and tablets can't host and get no native app. Device lists (launcher,
-`ord devices`, the Chrome extension and the phone app) leave out Tailscale
+`cl devices`, the Chrome extension and the phone app) leave out Tailscale
 nodes whose OS is Android, iOS or tvOS (`Node::can_host`).
 
 - **Serving.** Next to the QUIC endpoint, each listener generation runs a
@@ -224,7 +287,7 @@ nodes whose OS is Android, iOS or tvOS (`Node::can_host`).
   the wake lock require.
 - **Status.** The listener writes `<data dir>/phone.json` (`url`, `ready`,
   `problem`), and the host removes it when it stops. The launcher's pairing
-  window and `ord config` read it, so no control-socket change was needed.
+  window and `cl config` read it, so no control-socket change was needed.
 - **Pairing.** The launcher's QR code holds `https://<dns>:<port>/?paired`. The
   page notes the pairing and drops the query. Pairing adds no secret: the
   phone's Tailscale identity is the credential, as for desktop clients.
@@ -251,14 +314,49 @@ nodes whose OS is Android, iOS or tvOS (`Node::can_host`).
   keyboard input is the difference between successive values of a hidden text
   field, which also covers autocorrect.
 
-## Media libraries
+## Videos
 
-Video uses additional QUIC message variants. The background host reads directory
-listings on demand and streams byte ranges from explicitly shared files. The
-player hands the original file to GStreamer and can request an H.264/AAC stream
-when local decoding fails. Seeking in a transcoded stream opens a new transcode
-at the selected timestamp. Libraries share the host's Tailscale authorization
-and use the connection independently of the desktop session slot.
+Videos is a port of Open Video Stream, a Node.js media server, into the host.
+It replaced the launcher's Video browser and `ord play`, which streamed
+original files over QUIC into a GStreamer player.
+
+- **Serving.** `host::listen` opens one `videos::Videos` at startup and shares
+  it with every listener generation through `Shared`, so a Tailscale address
+  change doesn't interrupt scans or conversions. `web::handle` passes any
+  request under `/videos` to `Videos::handle`. Requests reach it only after the
+  same `tailnet::authorize` check as the phone app, and `Host` must be the
+  MagicDNS name. There are no accounts: watch progress belongs to the item.
+- **HTTP.** The web reader keeps bytes that arrive after a request head, reads
+  `Content-Length` bodies up to 1 MB (chunked uploads are refused), and
+  accepts `GET`, `HEAD`, `POST`, `PUT` and `DELETE` under `/videos`. Responses
+  are a byte buffer, a file range (`Content-Length`) or a stream (chunked).
+  A write that stalls for 30 minutes ends the connection, since a paused video
+  stops reading. The CSP adds `media-src 'self'`.
+- **CSRF.** API writes need an `X-Requested-With` header. A page on another
+  origin can't add it without a CORS preflight, which the host never answers,
+  so only the Videos page can change anything.
+- **Library.** `<data dir>/videos/` holds `library.db` (WAL), `config.json`
+  and `cache/{thumbs,subs}`. A scan walks each folder on a blocking thread,
+  probes new or changed files with ffprobe four at a time, refreshes names and
+  sidecar files for unchanged ones, and deletes items whose files are gone,
+  but only under folders that are reachable. Scans run at startup, when a
+  library is added, edited or rescanned, and every `scanIntervalMinutes`.
+- **Playback.** The page reports the codecs and containers it decodes. `decide`
+  picks direct play (the file with range support), a copied video stream with
+  converted audio, or a full H.264 encode (NVENC, QSV, VA-API, AMF,
+  VideoToolbox or x264). The same query always gives the same decision, so
+  `/plan` and `/transcode` agree. A copied stream can only start on a keyframe,
+  so `/plan` asks ffprobe for it and reports the real start. Conversions write
+  fragmented MP4 to stdout, at most `maxTranscodes` at once; the ffmpeg
+  process is killed when the response is dropped.
+- **Migration.** A new library database adds the folders in `host.json`
+  `libraries` (the old shared video folders) as a Movies library.
+- **Protocol.** `Request::Library` and `Reply::Library` stay as `Retired`
+  placeholders so later variants keep their tags. The host refuses a Library
+  request with the Videos address.
+- **Launcher and Chrome.** The launcher's Videos card and the Chrome popup open
+  `https://<MagicDNS name>:<port>/videos/` in a browser. The Chrome companion
+  now lists each device's MagicDNS name for this.
 
 ## Access control
 
@@ -268,8 +366,9 @@ and use the connection independently of the desktop session slot.
 - Before the QUIC handshake on a Tailscale address, the host runs `tailscale
   whois` on the source address and refuses the connection unless the device is
   untagged and signed in as the host's own user.
-- The phone web app listens on TCP only on the host's Tailscale address and
-  runs the same `tailscale whois` check on every TCP connection before TLS.
+- The phone web app and Videos listen on TCP only on the host's Tailscale
+  address and run the same `tailscale whois` check on every TCP connection
+  before TLS.
   Its WebSocket also requires the page's own `Origin`, so another site open on
   an authorized phone can't reach the desktop.
 - The client connects only to Tailscale addresses (100.64.0.0/10,

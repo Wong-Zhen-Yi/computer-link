@@ -20,7 +20,8 @@ use crate::profile::Profile;
 use crate::proto::{
     self, ClientControl, Hello, HostInfo, Input, MouseButton, Reply, Request, VideoHeader,
 };
-use crate::{hosting, lan, library, net, tailnet, transfer, web};
+use crate::videos::Videos;
+use crate::{hosting, lan, net, tailnet, transfer, web};
 
 pub struct Options {
     pub port: u16,
@@ -33,7 +34,7 @@ const REFRESH: Duration = Duration::from_secs(10);
 pub async fn run(opts: Options) -> Result<()> {
     let (state, reader) = watch::channel(hosting::State::Starting);
     let (stop, stopped) = oneshot::channel();
-    #[cfg(target_os = "linux")]
+    #[cfg(any(target_os = "linux", windows))]
     let control = match hosting::Control::bind("host")? {
         Some(control) => control,
         None => {
@@ -41,7 +42,7 @@ pub async fn run(opts: Options) -> Result<()> {
             return Ok(());
         }
     };
-    #[cfg(target_os = "linux")]
+    #[cfg(any(target_os = "linux", windows))]
     let control_task = tokio::select! {
         result = listen(opts, state, stopped) => result,
         _ = async {
@@ -50,7 +51,7 @@ pub async fn run(opts: Options) -> Result<()> {
             std::future::pending::<()>().await;
         } => unreachable!(),
     };
-    #[cfg(not(target_os = "linux"))]
+    #[cfg(not(any(target_os = "linux", windows)))]
     let control_task = {
         let _keep_open = (reader, stop);
         listen(opts, state, stopped).await
@@ -67,6 +68,15 @@ async fn listen(
         tokio::select! { _ = hosting::shutdown_signal() => {}, _ = stopped => {} }
     };
     tokio::pin!(shutdown);
+    // One library for every listener generation, so scans and conversions
+    // carry on when the Tailscale address changes.
+    let videos = match Videos::start() {
+        Ok(videos) => Some(videos),
+        Err(e) => {
+            log::warn!("Videos unavailable: {e:#}");
+            None
+        }
+    };
     let mut backoff = Duration::from_secs(1);
     loop {
         let identity = tokio::select! {
@@ -110,6 +120,7 @@ async fn listen(
             state: state.clone(),
             certificate: certificate.to_vec(),
             tickets: Default::default(),
+            videos: videos.clone(),
         });
         shared.ready();
         let mut workers = JoinSet::new();
@@ -251,6 +262,8 @@ pub(crate) struct Shared {
     /// Sent to authorized viewers so they can verify the host on the LAN.
     certificate: Vec<u8>,
     tickets: lan::Tickets,
+    /// The media library served at `/videos/`, unless it could not open.
+    pub videos: Option<Arc<Videos>>,
 }
 
 impl Shared {
@@ -331,23 +344,37 @@ async fn handle(
     }
     let (profile, device) = match (peer, hello.request) {
         (Some(_), Request::Probe) => return reply(&mut send, Reply::Info(shared.info())).await,
-        (Some(_), Request::Library(request)) => {
-            return library::serve(conn, send, recv, request).await;
+        (Some(_), Request::Library(_)) => {
+            let url = crate::videos::url(&shared.dns, shared.address.port());
+            let why = format!("Video moved to the browser. Open {url}");
+            return reply(&mut send, Reply::Refused(why)).await;
         }
         (Some(peer), Request::Files) => {
-            let response = match transfer::folder() {
-                Ok(folder) => Reply::Files {
-                    host: shared.name.clone(),
-                    folder: folder.display().to_string(),
-                },
-                Err(e) => Reply::Refused(format!("{e:#}")),
+            return accept_files(conn, send, &shared, peer.device, None).await;
+        }
+        (Some(peer), Request::FilesTo { folder }) => {
+            return accept_files(conn, send, &shared, peer.device, folder).await;
+        }
+        (None, Request::LanFiles { ticket, folder }) => {
+            let Some(device) = shared.tickets.redeem(ticket) else {
+                return reply(
+                    &mut send,
+                    Reply::Refused("LAN pairing expired or is invalid".into()),
+                )
+                .await;
             };
-            let accepted = matches!(response, Reply::Files { .. });
-            reply(&mut send, response).await?;
-            if accepted {
-                transfer::receive_all(conn, peer.device).await;
-            }
-            return Ok(());
+            log::info!("{device} is sending files over the LAN from {ip}");
+            return accept_files(conn, send, &shared, device, folder).await;
+        }
+        (Some(_), Request::Folders { path }) => {
+            let response =
+                match tokio::task::spawn_blocking(move || transfer::list_folders(path.as_deref()))
+                    .await?
+                {
+                    Ok(list) => Reply::Folders(list),
+                    Err(e) => Reply::Refused(format!("{e:#}")),
+                };
+            return reply(&mut send, response).await;
         }
         (Some(_), Request::EthernetPair) => {
             return reply(
@@ -409,6 +436,42 @@ async fn handle(
         }
     }
     result
+}
+
+/// Answers a file connection, then saves the files it sends in `folder`, or
+/// the received-files folder when unset. Doesn't take the session slot.
+async fn accept_files(
+    conn: quinn::Connection,
+    mut send: quinn::SendStream,
+    shared: &Shared,
+    device: String,
+    folder: Option<String>,
+) -> Result<()> {
+    let chosen = match folder.filter(|f| !f.trim().is_empty()) {
+        Some(path) => transfer::chosen_folder(&path).map(Some),
+        None => Ok(None),
+    };
+    // Where files will go, checked now so the sender hears about a missing folder.
+    let target = chosen.and_then(|chosen| {
+        let dir = match &chosen {
+            Some(dir) => dir.clone(),
+            None => transfer::folder()?,
+        };
+        Ok((chosen, dir))
+    });
+    let (response, chosen) = match target {
+        Ok((chosen, dir)) => {
+            let host = shared.name.clone();
+            let folder = dir.display().to_string();
+            (Reply::Files { host, folder }, Some(chosen))
+        }
+        Err(e) => (Reply::Refused(format!("{e:#}")), None),
+    };
+    reply(&mut send, response).await?;
+    if let Some(chosen) = chosen {
+        transfer::receive_all(conn, device, chosen).await;
+    }
+    Ok(())
 }
 
 async fn reply(send: &mut quinn::SendStream, reply: Reply) -> Result<()> {
@@ -944,7 +1007,7 @@ async fn session(
             r = control => r.context("control stream"),
             r = input => r.context("receiving input"),
             // Files dropped on the viewer's window. Returns once the connection closes.
-            () = transfer::receive_all(conn.clone(), device) => Ok(()),
+            () = transfer::receive_all(conn.clone(), device, None) => Ok(()),
             e = failures.next() => Err(e),
         };
         // A client hanging up shows up first as a failed read on some stream.
@@ -1108,5 +1171,109 @@ mod tests {
         assert_eq!(native_key(KeyCode::KeyA), Some(38));
         assert_eq!(native_key(KeyCode::Enter), Some(36));
         assert_eq!(native_key(KeyCode::ArrowUp), Some(111));
+    }
+}
+
+#[cfg(test)]
+mod local_host_smoke {
+    use std::net::SocketAddr;
+
+    use anyhow::{Context, Result, bail};
+
+    use super::*;
+    use crate::client;
+    use crate::profile::Profile;
+
+    #[test]
+    #[ignore = "requires a separate test host with an X11 desktop"]
+    fn desktop_sessions() -> Result<()> {
+        exercise_host(true)
+    }
+
+    #[test]
+    #[ignore = "requires a separate test host with no accessible X11 desktop"]
+    fn desktop_unavailable() -> Result<()> {
+        exercise_host(false)
+    }
+
+    fn exercise_host(desktop_available: bool) -> Result<()> {
+        let addr: SocketAddr = std::env::var("ORD_SMOKE_ADDR")?.parse()?;
+        let rt = tokio::runtime::Runtime::new()?;
+        rt.block_on(async {
+            let endpoint = net::client()?;
+            // The old launcher Video request now points at the Videos page.
+            let (conn, _, reply) = request(&endpoint, addr, Request::Library(proto::Retired)).await?;
+            assert!(matches!(reply, Reply::Refused(ref why) if why.contains("/videos/")), "{reply:?}");
+            conn.close(0u32.into(), b"refusal checked");
+            if !desktop_available {
+                let (conn, _, reply) = desktop_request(&endpoint, addr, Profile::Game).await?;
+                assert!(matches!(reply, Reply::Refused(reason) if reason.contains("screen") || reason.contains("desktop")));
+                conn.close(0u32.into(), b"refusal checked");
+                return wait_for_slot(&endpoint, addr).await;
+            }
+            for cycle in 0..10 {
+                let profile = if cycle % 2 == 0 { Profile::Work } else { Profile::Game };
+                let (conn, _control, reply) = desktop_request(&endpoint, addr, profile).await?;
+                match reply {
+                    Reply::Accepted(session) => {
+                        assert_eq!((session.fps, session.profile), (60, profile))
+                    }
+                    other => bail!("desktop rejected: {other:?}"),
+                }
+                if cycle == 0 {
+                    let (_, _, busy) = desktop_request(&endpoint, addr, Profile::Game).await?;
+                    assert!(matches!(busy, Reply::Refused(reason) if reason.contains("already in a session")));
+                }
+                let mut video = conn.accept_uni().await?;
+                let mut bytes = [0; VideoHeader::SIZE];
+                tokio::time::timeout(Duration::from_secs(3), video.read_exact(&mut bytes)).await??;
+                assert!(VideoHeader::decode(&bytes).len > 0);
+                assert!(client::probe(&endpoint, addr).await?.busy);
+                conn.close(0u32.into(), b"smoke test finished");
+                wait_for_slot(&endpoint, addr).await?;
+            }
+            Ok(())
+        })
+    }
+
+    async fn wait_for_slot(endpoint: &quinn::Endpoint, addr: SocketAddr) -> Result<()> {
+        let deadline = tokio::time::Instant::now() + Duration::from_secs(5);
+        while client::probe(endpoint, addr).await?.busy {
+            assert!(
+                tokio::time::Instant::now() < deadline,
+                "desktop did not release its slot"
+            );
+            tokio::time::sleep(Duration::from_millis(100)).await;
+        }
+        Ok(())
+    }
+
+    async fn request(
+        endpoint: &quinn::Endpoint,
+        addr: SocketAddr,
+        request: Request,
+    ) -> Result<(quinn::Connection, quinn::SendStream, Reply)> {
+        let conn = client::open(endpoint, addr).await?;
+        let (mut send, mut recv) = conn.open_bi().await?;
+        proto::write_msg(
+            &mut send,
+            &Hello {
+                version: proto::VERSION,
+                request,
+            },
+        )
+        .await?;
+        let reply = tokio::time::timeout(Duration::from_secs(15), proto::read_msg(&mut recv))
+            .await??
+            .context("missing reply")?;
+        Ok((conn, send, reply))
+    }
+
+    async fn desktop_request(
+        endpoint: &quinn::Endpoint,
+        addr: SocketAddr,
+        profile: Profile,
+    ) -> Result<(quinn::Connection, quinn::SendStream, Reply)> {
+        request(endpoint, addr, Request::Session { profile }).await
     }
 }

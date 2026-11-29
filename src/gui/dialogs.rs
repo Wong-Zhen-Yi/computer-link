@@ -8,14 +8,14 @@ use eframe::egui::{self, Color32, RichText};
 use super::view::{codec_setting, port_setting};
 use super::{Gui, theme, widgets};
 use crate::tailnet::Node;
-use crate::{library, media, web};
+use crate::{media, web};
 
 impl Gui {
     pub(super) fn host_options(&mut self, ui: &mut egui::Ui) {
         let hosting = self.host.active();
-        #[cfg(target_os = "linux")]
+        #[cfg(any(target_os = "linux", windows))]
         let changing = self.host_job.is_some();
-        #[cfg(not(target_os = "linux"))]
+        #[cfg(not(any(target_os = "linux", windows)))]
         let changing = false;
         ui.add_enabled_ui(!hosting && !changing, |ui| {
             let previous = self.settings.clone();
@@ -28,40 +28,31 @@ impl Gui {
                 self.save_host_settings(previous);
             }
         });
-        ui.add_enabled_ui(!changing, |ui| {
-            ui.collapsing("Shared video folders", |ui| {
-                let mut remove = None;
-                for (index, folder) in self.settings.libraries.iter().enumerate() {
-                    ui.horizontal(|ui| {
-                        ui.label(folder.display().to_string());
-                        if ui.small_button("Remove").clicked() {
-                            remove = Some(index);
-                        }
-                    });
-                }
-                if let Some(index) = remove {
-                    let previous = self.settings.clone();
-                    self.settings.libraries.remove(index);
-                    self.save_host_settings(previous);
-                }
-                ui.horizontal(|ui| {
-                    ui.add(
-                        egui::TextEdit::singleline(&mut self.library_folder)
-                            .hint_text("Absolute folder path")
-                            .desired_width(240.0),
-                    );
-                    if ui
-                        .add_enabled(
-                            !self.library_folder.trim().is_empty()
-                                && self.settings.libraries.len() < library::MAX_ROOTS,
-                            egui::Button::new("Share folder"),
-                        )
-                        .clicked()
-                    {
-                        self.add_library();
-                    }
-                });
-            });
+        ui.collapsing("Videos", |ui| {
+            ui.label(
+                RichText::new(
+                    "Movie and TV libraries are set up in the browser, under Settings on the \
+                     Videos page. Folders shared with the old Video list become a Movies \
+                     library the first time it opens.",
+                )
+                .small()
+                .weak(),
+            );
+            let me = self.tailnet.lock().unwrap().me.clone();
+            let url = me
+                .filter(|me| !me.dns().is_empty())
+                .map(|me| crate::videos::url(me.dns(), self.settings.port));
+            let response = ui
+                .add_enabled(
+                    url.is_some(),
+                    egui::Button::new("Open Videos on this computer"),
+                )
+                .on_disabled_hover_text("Turn on MagicDNS in the Tailscale admin console");
+            if let Some(url) = url
+                && response.on_hover_text(&url).clicked()
+            {
+                self.open_videos(&url);
+            }
         });
         ui.add_enabled_ui(!changing, |ui| {
             ui.collapsing("Received files", |ui| {
@@ -155,7 +146,7 @@ impl Gui {
                     .filter(|dns| !dns.is_empty())
                     .map(|dns| web::url(dns, self.settings.port))
             });
-        let hosting = !cfg!(target_os = "linux") || self.host.active();
+        let hosting = !cfg!(any(target_os = "linux", windows)) || self.host.active();
         let mut open = true;
         egui::Window::new("Pair a phone or tablet")
             .open(&mut open)

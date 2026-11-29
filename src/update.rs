@@ -1,7 +1,7 @@
-//! Keeps `ord` current with this repository's `master` on GitHub.
+//! Keeps `cl` current with this repository's `master` on GitHub.
 //!
-//! A plain `ord` in a terminal calls [`on_launch`] before it opens the
-//! launcher, and `ord update` calls [`now`]. An update:
+//! A plain `cl` in a terminal calls [`on_launch`] before it opens the
+//! launcher, and `cl update` calls [`now`]. An update:
 //!
 //! 1. fetches `origin/master` in the checkout this program was built from
 //!    (`ORD_REPO`, recorded by `build.rs`);
@@ -42,15 +42,15 @@ const REPO: Option<&str> = option_env!("ORD_REPO");
 
 #[derive(Clone, Copy, PartialEq)]
 enum Mode {
-    /// A plain `ord`, about to open the launcher.
+    /// A plain `cl`, about to open the launcher.
     Launch,
-    /// `ord update`.
+    /// `cl update`.
     Now,
 }
 
 #[derive(Default, Serialize, Deserialize)]
 struct State {
-    /// The upstream commit that failed to build, so a plain `ord` doesn't
+    /// The upstream commit that failed to build, so a plain `cl` doesn't
     /// rebuild it on every launch.
     #[serde(default)]
     failed: Option<String>,
@@ -105,12 +105,12 @@ fn skip_requested() -> bool {
     std::env::var_os(SKIP_ENV).is_some_and(|value| !value.is_empty() && value != "0")
 }
 
-/// Runs before a plain `ord` opens the launcher: updates ORD, then checks
+/// Runs before a plain `cl` opens the launcher: updates ORD, then checks
 /// its dependencies. Returns the new program to start instead of opening
 /// the launcher here, after an update was installed.
 ///
 /// Does nothing without a terminal, with `ORD_SKIP_CHECKS` set, or when a
-/// launcher is already open (`ord` then only brings it forward).
+/// launcher is already open (`cl` then only brings it forward).
 pub fn on_launch() -> Option<PathBuf> {
     if skip_requested()
         || !(io::stdin().is_terminal() && io::stdout().is_terminal())
@@ -130,7 +130,7 @@ pub fn on_launch() -> Option<PathBuf> {
         ),
         Err(_) => {
             println!(
-                "Checking for updates and dependencies. To skip this, run `ord --skip-checks` \
+                "Checking for updates and dependencies. To skip this, run `cl --skip-checks` \
                  or set {SKIP_ENV}=1."
             );
             match update(Mode::Launch) {
@@ -153,10 +153,10 @@ pub fn on_launch() -> Option<PathBuf> {
     None
 }
 
-/// `ord update`: updates ORD now, without opening the launcher.
+/// `cl update`: updates ORD now, without opening the launcher.
 pub fn now() -> Result<()> {
     if update(Mode::Now)?.is_some() {
-        println!("Run `ord` to open the new version.");
+        println!("Run `cl` to open the new version.");
     }
     Ok(())
 }
@@ -259,7 +259,7 @@ fn update(mode: Mode) -> Result<Option<PathBuf>> {
                 Mark::Warning,
                 NAME,
                 format!(
-                    "{} on {tracking} failed to build before. Run `ord update` to try again",
+                    "{} on {tracking} failed to build before. Run `cl update` to try again",
                     short(&upstream)
                 ),
             );
@@ -308,7 +308,7 @@ fn update(mode: Mode) -> Result<Option<PathBuf>> {
             Mark::Note,
             NAME,
             format!(
-                "built {}. ORD is open, so close it, then run `ord` to switch",
+                "built {}. ORD is open, so close it, then run `cl` to switch",
                 short(&upstream)
             ),
         );
@@ -490,7 +490,7 @@ fn build(git: &Git, repo: &Path, commit: &str) -> Result<PathBuf> {
     let status = child.wait()?;
     if !status.success() {
         bail!(
-            "{} failed to build. See cargo's output above. Run `ord update` to try again",
+            "{} failed to build. See cargo's output above. Run `cl update` to try again",
             short(commit)
         );
     }

@@ -1,13 +1,19 @@
-//! Makes the `ord` terminal commands available when the launcher opens, so
-//! double-clicking ORD is enough to use `ord connect`, `ord devices` and the
-//! rest from a new terminal. Each step changes only per-user files and does
-//! nothing once the command is set up.
+//! Makes the `cl` terminal command available when the launcher opens, so
+//! double-clicking ORD is enough to use `cl connect`, `cl devices` and the
+//! rest from a new terminal. The program itself stays `ord` (`ord.exe`);
+//! `cl` runs it. Each step changes only per-user files and does nothing once
+//! the command is set up.
 //!
 //! - Linux: installs the per-user copy if there is none and links
-//!   `~/.local/bin/ord` to it, as `ord config` does.
-//! - Windows: adds the folder holding `ord.exe` to the user Path.
-//! - macOS and other Unix systems: links `~/.local/bin/ord` to this program
+//!   `~/.local/bin/cl` to it, as `cl config` does.
+//! - Windows: writes `cl.cmd` next to `ord.exe` and adds that folder to the
+//!   user Path. It is a `.cmd`, not a `cl.exe`, so it never stands in for
+//!   the Visual C++ compiler, which build tools look up as `cl.exe`.
+//! - macOS and other Unix systems: links `~/.local/bin/cl` to this program
 //!   and adds `~/.local/bin` to the login shell's profile.
+//!
+//! Earlier versions named the command `ord`; its old link is removed when it
+//! still points to ORD.
 
 use anyhow::Result;
 
@@ -18,10 +24,10 @@ pub fn ensure_in_background() {
         .spawn(|| match ensure() {
             Ok(Some(done)) => log::info!("{done}"),
             Ok(None) => {}
-            Err(e) => log::warn!("could not add the ord terminal command: {e:#}"),
+            Err(e) => log::warn!("could not add the cl terminal command: {e:#}"),
         });
     if let Err(e) = spawned {
-        log::warn!("could not add the ord terminal command: {e}");
+        log::warn!("could not add the cl terminal command: {e}");
     }
 }
 
@@ -36,12 +42,12 @@ fn ensure() -> Result<Option<String>> {
     });
     Ok(Some(if on_path {
         format!(
-            "Added the ord terminal command at {}. Open a new terminal to use it",
+            "Added the cl terminal command at {}. Open a new terminal to use it",
             link.display()
         )
     } else {
         format!(
-            "Added the ord terminal command at {}. If a new terminal can't find it, \
+            "Added the cl terminal command at {}. If a new terminal can't find it, \
              sign out and back in, or add $HOME/.local/bin to your PATH",
             link.display()
         )
@@ -55,12 +61,39 @@ fn ensure() -> Result<Option<String>> {
     let dir = exe
         .parent()
         .context("cannot find the folder holding ord.exe")?;
-    Ok(crate::config::add_to_path(dir)?.then(|| {
+    let shim = write_shim(&exe)?;
+    let path = crate::config::add_to_path(dir)?;
+    Ok((shim || path).then(|| {
         format!(
-            "Added {} to your Windows Path. Open a new terminal to run ord",
-            dir.display()
+            "Added the cl terminal command at {}. Open a new terminal to use it",
+            dir.join("cl.cmd").display()
         )
     }))
+}
+
+/// The contents of `cl.cmd`: runs the `ord.exe` beside it with the same
+/// arguments and passes back its exit code.
+#[cfg(any(windows, test))]
+fn shim_text(exe_name: &str) -> String {
+    format!("@\"%~dp0{exe_name}\" %*\r\n")
+}
+
+/// Writes `cl.cmd` next to `exe` unless it is already there. Returns
+/// whether it was written.
+#[cfg(windows)]
+pub(crate) fn write_shim(exe: &std::path::Path) -> Result<bool> {
+    use anyhow::Context;
+    let name = exe
+        .file_name()
+        .and_then(|n| n.to_str())
+        .context("ord.exe has no file name")?;
+    let shim = exe.with_file_name(format!("{}.cmd", crate::COMMAND));
+    let text = shim_text(name);
+    if std::fs::read_to_string(&shim).is_ok_and(|current| current == text) {
+        return Ok(false);
+    }
+    std::fs::write(&shim, text).with_context(|| format!("could not write {}", shim.display()))?;
+    Ok(true)
 }
 
 #[cfg(all(unix, not(target_os = "linux")))]
@@ -72,8 +105,14 @@ fn ensure() -> Result<Option<String>> {
 
     let home = std::env::home_dir().context("could not find your home directory")?;
     let bin = home.join(".local/bin");
-    let link = bin.join("ord");
+    let link = bin.join(crate::COMMAND);
     let exe = fs::canonicalize(std::env::current_exe()?)?;
+    let old = bin.join("ord");
+    if fs::symlink_metadata(&old).is_ok_and(|m| m.file_type().is_symlink())
+        && fs::canonicalize(&old).is_ok_and(|target| target == exe)
+    {
+        let _ = fs::remove_file(&old);
+    }
     let mut added = None;
     match fs::symlink_metadata(&link) {
         Ok(meta) if meta.file_type().is_symlink() => {
@@ -105,11 +144,11 @@ fn ensure() -> Result<Option<String>> {
     Ok(match (added, profile_changed) {
         (None, false) => None,
         (Some(link), _) => Some(format!(
-            "Added the ord terminal command at {}. Open a new terminal to use it",
+            "Added the cl terminal command at {}. Open a new terminal to use it",
             link.display()
         )),
         (None, true) => Some(format!(
-            "Added ~/.local/bin to your PATH in {}. Open a new terminal to use ord",
+            "Added ~/.local/bin to your PATH in {}. Open a new terminal to use cl",
             profile.display()
         )),
     })
@@ -152,7 +191,7 @@ fn add_to_profile(profile: &std::path::Path) -> Result<bool> {
     };
     write!(
         file,
-        "{separator}\n# Added by Open Remote Desktop for the ord terminal command.\nexport PATH=\"$HOME/.local/bin:$PATH\"\n"
+        "{separator}\n# Added by Open Remote Desktop for the cl terminal command.\nexport PATH=\"$HOME/.local/bin:$PATH\"\n"
     )?;
     Ok(true)
 }
@@ -160,4 +199,12 @@ fn add_to_profile(profile: &std::path::Path) -> Result<bool> {
 #[cfg(not(any(unix, windows)))]
 fn ensure() -> Result<Option<String>> {
     Ok(None)
+}
+
+#[cfg(test)]
+mod tests {
+    #[test]
+    fn shim_runs_the_program_beside_it() {
+        assert_eq!(super::shim_text("ord.exe"), "@\"%~dp0ord.exe\" %*\r\n");
+    }
 }

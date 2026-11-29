@@ -45,7 +45,7 @@ pub fn run(opts: Options) -> Result<()> {
         builder.with_x11();
     }
     let event_loop = builder.build().context(
-        "a desktop connection needs a graphical session. Run `ord connect` from your desktop",
+        "a desktop connection needs a graphical session. Run `cl connect` from your desktop",
     )?;
     media::init()?;
     let decoder = match &opts.decoder {
@@ -85,8 +85,9 @@ pub fn run(opts: Options) -> Result<()> {
         if session.audio { "on" } else { "off" },
     );
     log::info!(
-        "Ctrl+Alt+G captures or releases the mouse, Ctrl+Alt+F toggles fullscreen, Ctrl+Alt+Q disconnects. \
-         Drop files on the window to send them to the host's Downloads folder"
+        "Ctrl+Alt+G captures or releases the mouse, Ctrl+Alt+F toggles fullscreen, Ctrl+Alt+M mutes, \
+         Ctrl+Alt+Q disconnects. \
+         Drop files on the window to send them to the host's received-files folder"
     );
 
     let proxy = event_loop.create_proxy();
@@ -95,6 +96,7 @@ pub fn run(opts: Options) -> Result<()> {
             let _ = proxy.send_event(UserEvent::Ended("interrupted".into()));
         }
     });
+    read_commands(event_loop.create_proxy());
     let mut app = App {
         rt,
         conn,
@@ -113,6 +115,7 @@ pub fn run(opts: Options) -> Result<()> {
         scroll: (0.0, 0.0),
         motion: (0.0, 0.0),
         view_only: opts.view_only,
+        muted: false,
         error: None,
     };
     event_loop.run_app(&mut app)?;
@@ -140,7 +143,7 @@ pub(crate) async fn resolve(
     let node = status
         .find(device)
         .with_context(|| {
-            format!("no device named `{device}` on your tailnet; `ord devices` lists them")
+            format!("no device named `{device}` on your tailnet; `cl devices` lists them")
         })?
         .clone();
     if !node.online {
@@ -158,7 +161,7 @@ pub(crate) async fn open(
 ) -> Result<quinn::Connection> {
     let connecting = endpoint.connect(addr, net::CERT_NAME)?;
     match tokio::time::timeout(Duration::from_secs(5), connecting).await {
-        Err(_) => bail!("no answer from {addr}; is `ord host` running there?"),
+        Err(_) => bail!("no answer from {addr}; is `cl host` running there?"),
         Ok(Err(quinn::ConnectionError::ConnectionClosed(c)))
             if c.error_code == quinn::TransportErrorCode::CONNECTION_REFUSED =>
         {
@@ -191,7 +194,7 @@ async fn connect(
         },
     };
     let (conn, request, via) = match lan {
-        Some((conn, ticket)) => (conn, Request::LanSession { profile, ticket }, "LAN"),
+        Some((_, conn, ticket)) => (conn, Request::LanSession { profile, ticket }, "LAN"),
         None => (
             open(&tailnet, addr).await?,
             Request::Session { profile },
@@ -218,10 +221,11 @@ async fn connect(
 }
 
 /// Pairs over Tailscale, then opens a connection to the host on a shared LAN.
-async fn open_lan(
+/// Returns the LAN endpoint too, so callers can wait for it to close cleanly.
+pub(crate) async fn open_lan(
     tailnet: &quinn::Endpoint,
     addr: SocketAddr,
-) -> Result<(quinn::Connection, proto::LanTicket)> {
+) -> Result<(quinn::Endpoint, quinn::Connection, proto::LanTicket)> {
     let local: Vec<(Ipv4Addr, u8)> = lan::addresses()
         .into_iter()
         .map(|(_, ip, p)| (ip, p))
@@ -251,13 +255,13 @@ async fn open_lan(
                 .await
                 .map_err(|_| anyhow!("no answer from {remote}"))??;
             log::info!("direct LAN path from {mine} to {remote}");
-            anyhow::Ok(conn)
+            anyhow::Ok((endpoint, conn))
         });
     }
     let mut last = anyhow!("no LAN route");
     while let Some(result) = attempts.join_next().await {
         match result? {
-            Ok(conn) => return Ok((conn, pair.ticket)),
+            Ok((endpoint, conn)) => return Ok((endpoint, conn, pair.ticket)),
             Err(e) => last = e,
         }
     }
@@ -310,6 +314,71 @@ pub async fn probe(endpoint: &quinn::Endpoint, addr: SocketAddr) -> Result<proto
         Some(Reply::Refused(why)) => bail!(why),
         _ => bail!("unexpected reply"),
     }
+}
+
+/// A device on the tailnet that could run ORD, as `cl devices` lists it.
+pub struct Device {
+    pub name: String,
+    pub os: String,
+    pub address: Option<IpAddr>,
+    pub online: bool,
+    /// How Tailscale reaches it: direct, relayed or offline.
+    pub path: String,
+    /// Whether ORD is hosting there. `None` when the device is offline.
+    pub app: Option<String>,
+}
+
+/// Lists this account's devices, online ones first, and asks each online
+/// one whether it is hosting.
+pub async fn survey(port: u16) -> Result<Vec<Device>> {
+    let status = tailnet::status().await?;
+    let mut peers: Vec<_> = status.hosts().cloned().collect();
+    peers.sort_by(|a, b| {
+        b.online
+            .cmp(&a.online)
+            .then_with(|| a.short_name().cmp(b.short_name()))
+    });
+
+    let endpoint = net::client()?;
+    let probes: Vec<_> = peers
+        .iter()
+        .map(|p| {
+            let endpoint = endpoint.clone();
+            let addr = p
+                .ipv4()
+                .filter(|_| p.online)
+                .map(|ip| SocketAddr::new(ip, port));
+            tokio::spawn(async move {
+                let addr = addr?;
+                Some(
+                    match tokio::time::timeout(Duration::from_secs(3), probe(&endpoint, addr)).await
+                    {
+                        Ok(Ok(info)) if info.busy => "hosting, in a session".to_string(),
+                        Ok(Ok(_)) => "hosting, ready".to_string(),
+                        Ok(Err(e)) => format!("not hosting ({e})"),
+                        Err(_) => "not hosting".to_string(),
+                    },
+                )
+            })
+        })
+        .collect();
+    let mut devices = Vec::with_capacity(peers.len());
+    for (p, probe) in peers.iter().zip(probes) {
+        devices.push(Device {
+            name: p.short_name().to_string(),
+            os: p.os.clone(),
+            address: p.ipv4(),
+            online: p.online,
+            path: if p.online {
+                p.path().to_string()
+            } else {
+                "offline".to_string()
+            },
+            app: probe.await.context("probe task panicked")?,
+        });
+    }
+    endpoint.wait_idle().await;
+    Ok(devices)
 }
 
 /// Maps the host's timestamps onto this computer's clock, so audio and video
@@ -369,6 +438,8 @@ struct Stats {
 struct ClientMedia {
     _video: Pipe,
     _audio: Option<Pipe>,
+    /// The audio pipeline's `volume` element, for muting.
+    volume: Option<gst::Element>,
     overlay: gstreamer_video::VideoOverlay,
 }
 
@@ -377,6 +448,33 @@ enum UserEvent {
     Ended(String),
     /// A dropped file was sent or failed.
     FileDone,
+    /// Mute (`Some(true)`), unmute or toggle (`None`) the sound.
+    Mute(Option<bool>),
+}
+
+/// Reads commands from the launcher, one per line on stdin: `mute`, `unmute`
+/// or `toggle-mute`. A terminal's stdin is left alone.
+fn read_commands(proxy: EventLoopProxy<UserEvent>) {
+    use std::io::{BufRead, IsTerminal};
+    if std::io::stdin().is_terminal() {
+        return;
+    }
+    std::thread::spawn(move || {
+        for line in std::io::stdin().lock().lines().map_while(Result::ok) {
+            let mute = match line.trim() {
+                "mute" => Some(true),
+                "unmute" => Some(false),
+                "toggle-mute" => None,
+                other => {
+                    log::debug!("unknown command {other:?}");
+                    continue;
+                }
+            };
+            if proxy.send_event(UserEvent::Mute(mute)).is_err() {
+                return;
+            }
+        }
+    });
 }
 
 struct App {
@@ -398,6 +496,7 @@ struct App {
     scroll: (f64, f64),
     motion: (f64, f64),
     view_only: bool,
+    muted: bool,
     error: Option<anyhow::Error>,
 }
 
@@ -446,7 +545,7 @@ impl App {
             let _ = proxy.send_event(UserEvent::Ended(format!("video playback failed: {e}")));
         })?;
 
-        let audio = if self.session.audio {
+        let audio: Option<Pipe> = if self.session.audio {
             match start_audio(profile, &playout) {
                 Ok((pipe, src)) => {
                     self.rt
@@ -486,9 +585,11 @@ impl App {
         ));
         self.rt.spawn(report(self.conn.clone(), stats));
 
+        let volume = audio.as_ref().and_then(|a| a.get("vol").ok());
         self.media = Some(ClientMedia {
             _video: video,
             _audio: audio,
+            volume,
             overlay,
         });
         Ok(())
@@ -513,6 +614,19 @@ impl App {
         window.set_title(&self.title());
     }
 
+    fn set_muted(&mut self, on: bool) {
+        let Some(volume) = self.media.as_ref().and_then(|m| m.volume.as_ref()) else {
+            return;
+        };
+        volume.set_property("mute", on);
+        self.muted = on;
+        // The launcher reads these lines to show the session's state.
+        log::info!("{}", if on { "audio muted" } else { "audio unmuted" });
+        if let Some(w) = &self.window {
+            w.set_title(&self.title());
+        }
+    }
+
     fn title(&self) -> String {
         let s = &self.session;
         let hint = if self.captured {
@@ -520,13 +634,14 @@ impl App {
         } else {
             ""
         };
+        let muted = if self.muted { " — muted" } else { "" };
         let files = match self.sending {
             0 => String::new(),
             1 => " — sending 1 file".into(),
             n => format!(" — sending {n} files"),
         };
         format!(
-            "{} ({}) — {}{hint}{files}",
+            "{} ({}) — {}{muted}{hint}{files}",
             s.host.name, s.host.os, s.profile
         )
     }
@@ -556,6 +671,7 @@ impl App {
                     w.set_fullscreen(self.fullscreen.then_some(Fullscreen::Borderless(None)));
                 }
             }
+            KeyCode::KeyM => self.set_muted(!self.muted),
             KeyCode::KeyQ => {
                 self.send(Input::ReleaseAll);
                 self.conn.close(0u32.into(), b"bye");
@@ -605,6 +721,7 @@ impl ApplicationHandler<UserEvent> for App {
                 self.conn.close(0u32.into(), b"bye");
                 event_loop.exit();
             }
+            UserEvent::Mute(on) => self.set_muted(on.unwrap_or(!self.muted)),
             UserEvent::FileDone => {
                 self.sending = self.sending.saturating_sub(1);
                 if let Some(w) = &self.window {

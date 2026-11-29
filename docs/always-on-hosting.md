@@ -1,6 +1,7 @@
 # Automatic background hosting
 
-Status — Implemented for Linux X11. Two-device acceptance is pending.
+Status — Implemented for Linux X11 and, experimentally, Windows. Two-device
+acceptance is pending.
 
 ## Goal
 
@@ -37,7 +38,7 @@ capture are outside this spec.
   Turning off **Host at sign-in** also stops the managed host and persists
   across logins. Respect OS-level startup and permission settings and show
   when they prevent startup. Uninstall removes ORD's startup registration.
-- Keep `ord host` available for foreground use. Coordinate automatic,
+- Keep `cl host` available for foreground use. Coordinate automatic,
   launcher and CLI starts so only one host owns the configured port per
   machine. If ORD already owns it, report the existing host. If another
   application owns it, report the conflict and retain the configured port.
@@ -46,7 +47,7 @@ capture are outside this spec.
 | Platform | Startup mechanism |
 | --- | --- |
 | Linux (X11) | Per-user XDG autostart in the graphical session. Inherit the desktop's X11 and audio environment. [XDG Autostart specification](https://specifications.freedesktop.org/autostart/latest/) |
-| Windows | Per-user Task Scheduler task triggered at sign-in, running in the interactive session with standard user privileges. [Microsoft Task Scheduler documentation](https://learn.microsoft.com/en-us/windows/win32/taskschd/starting-an-executable-when-a-user-logs-on) |
+| Windows | Per-user `HKCU\Software\Microsoft\Windows\CurrentVersion\Run` value, so ORD appears in Task Manager's Startup apps where the user can turn it off (`Explorer\StartupApproved\Run`, which ORD reads and clears when Host at sign-in is turned on). Runs in the interactive session with standard user privileges and shows a notification-area icon while hosting. Chosen over a Task Scheduler task, which Task Manager doesn't list. |
 | macOS | Per-user LaunchAgent associated with the ORD app. Use `SMAppService` on macOS 13 and later and surface any required approval. The background host must be able to use the user's Screen Recording and Accessibility grants. [Apple Service Management documentation](https://developer.apple.com/documentation/servicemanagement/smappservice) |
 
 ## Host lifecycle
@@ -94,7 +95,7 @@ selected encoder.
 | Host frame age limit | 80 ms |
 | Client playback | Immediate, with no added playout buffer |
 
-Both `ord connect --profile work` and `ord connect --profile game` select the
+Both `cl connect --profile work` and `cl connect --profile game` select the
 shared preset. Existing saved Work and Game choices map to it. Preserve both
 profile values on the wire for compatibility. Updated hosts apply the shared
 settings to either value, and updated clients request the existing `game`

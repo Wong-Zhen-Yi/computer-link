@@ -2,9 +2,9 @@
 //! launcher through files in ORD's data directory:
 //!
 //! - `launcher.lock` is locked by the open launcher for as long as it runs.
-//! - `launcher-restart.lock` is locked by `ord restart` to ask it to close.
+//! - `launcher-restart.lock` is locked by `cl restart` to ask it to close.
 //! - `launcher-closing.lock` is locked by a launcher that agreed to close, until
-//!   it exits, so `ord restart` waits for it however long saving takes.
+//!   it exits, so `cl restart` waits for it however long saving takes.
 //! - `launcher-focus` is rewritten by a second launch to bring the window forward.
 
 use std::fs::{self, File, OpenOptions, TryLockError};
@@ -53,7 +53,7 @@ impl Signals {
         match self.restart.try_lock_shared() {
             Ok(()) => self.restart.unlock()?,
             Err(TryLockError::WouldBlock) => {
-                // Held until this process exits, which tells `ord restart`
+                // Held until this process exits, which tells `cl restart`
                 // that the window is closing.
                 self.closing.lock()?;
                 self.agreed_to_close = true;
@@ -151,7 +151,7 @@ fn close_open_launcher(dir: &Path) -> Result<()> {
     let instance = lock_file(dir, INSTANCE)?;
     let closing = lock_file(dir, CLOSING)?;
     if !wait_for(Duration::from_secs(15), || try_lock(&restart))? {
-        bail!("another `ord restart` is still running");
+        bail!("another `cl restart` is still running");
     }
     // Holding the restart lock asks the open launcher to close. It answers
     // within a few seconds by locking the closing file.
@@ -164,11 +164,11 @@ fn close_open_launcher(dir: &Path) -> Result<()> {
         restart.unlock()?;
         // It may have agreed just as the request was withdrawn.
         if !held_elsewhere(&closing)? {
-            bail!("the ORD window did not respond. Close it, then run `ord`");
+            bail!("the ORD window did not respond. Close it, then run `cl`");
         }
     }
     if !closed && !wait_for(Duration::from_secs(120), || try_lock(&instance))? {
-        bail!("the ORD window is still closing. Run `ord` once it has closed");
+        bail!("the ORD window is still closing. Run `cl` once it has closed");
     }
     // Dropping the files releases both locks, so the new launcher can start.
     Ok(())
@@ -215,7 +215,7 @@ fn start_detached(dir: &Path, done: &str) -> Result<()> {
 }
 
 /// Starts `command` in its own session so it outlives this terminal.
-fn detach(command: &mut Command) {
+pub(crate) fn detach(command: &mut Command) {
     #[cfg(target_os = "linux")]
     {
         use std::os::unix::process::CommandExt;

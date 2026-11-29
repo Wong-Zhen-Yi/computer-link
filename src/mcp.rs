@@ -1,0 +1,663 @@
+//! `cl mcp`: a Model Context Protocol server, so coding agents such as Claude
+//! Code and Codex can use ORD. It speaks JSON-RPC 2.0 over stdin and stdout,
+//! one message per line (the MCP stdio transport), and offers the launcher's
+//! main actions as tools. Standard output carries only protocol messages;
+//! logs go to standard error, which both agents keep in their own logs.
+//!
+//! The tools reach other devices the same way the terminal commands do: over
+//! Tailscale, so the host still checks that each request comes from one of
+//! this account's devices.
+
+use std::fs::{self, File};
+use std::io::{BufRead, Write};
+use std::path::{Path, PathBuf};
+use std::process::{Command, Stdio};
+use std::sync::{Arc, Mutex};
+use std::time::{Duration, Instant};
+
+use anyhow::{Context, Result, ensure};
+use serde::Deserialize;
+use serde_json::{Value, json};
+
+use crate::lan::Route;
+use crate::{client, launcher, proto, transfer};
+
+/// The name agents list the server under.
+pub const NAME: &str = "ord";
+
+/// Protocol revisions this server speaks, newest first. A client that asks
+/// for one of them gets it back; any other client gets the newest.
+const PROTOCOL_VERSIONS: &[&str] = &["2025-11-25", "2025-06-18", "2025-03-26", "2024-11-05"];
+
+const PARSE_ERROR: i64 = -32700;
+const INVALID_REQUEST: i64 = -32600;
+const METHOD_NOT_FOUND: i64 = -32601;
+const INVALID_PARAMS: i64 = -32602;
+
+/// How long `start_session` waits for the session to connect. The client
+/// gives up on the host after 15 s, and LAN pairing comes first.
+const SESSION_WAIT: Duration = Duration::from_secs(25);
+
+const INSTRUCTIONS: &str = "Open Remote Desktop (ORD) connects this computer to the user's own \
+devices on their Tailscale tailnet. Call list_devices first to find device names and which ones \
+are hosting. send_files copies local files to a device. start_session opens a \
+remote desktop window on this computer that the user watches and controls; the agent cannot see \
+or control the remote screen itself. open_launcher opens the ORD app window.";
+
+type Out = Arc<Mutex<std::io::Stdout>>;
+
+pub fn run() -> Result<()> {
+    let out: Out = Arc::new(Mutex::new(std::io::stdout()));
+    let runtime = Arc::new(
+        tokio::runtime::Builder::new_multi_thread()
+            .worker_threads(2)
+            .enable_all()
+            .build()?,
+    );
+    log::debug!("MCP server ready on stdin and stdout");
+    for line in std::io::stdin().lock().lines() {
+        let line = line.context("could not read from the MCP client")?;
+        if line.trim().is_empty() {
+            continue;
+        }
+        let message = match serde_json::from_str::<Value>(&line) {
+            Ok(message) => message,
+            Err(e) => {
+                send(
+                    &out,
+                    &failure(Value::Null, PARSE_ERROR, format!("invalid JSON: {e}")),
+                );
+                continue;
+            }
+        };
+        if message.get("method").and_then(Value::as_str) == Some("tools/call") {
+            // A call can take minutes (sending a large file), so it runs on
+            // its own thread and other requests are answered meanwhile.
+            let (out, runtime) = (out.clone(), runtime.clone());
+            std::thread::spawn(move || {
+                if let Some(reply) = handle(message, &runtime) {
+                    send(&out, &reply);
+                }
+            });
+        } else if let Some(reply) = handle(message, &runtime) {
+            send(&out, &reply);
+        }
+    }
+    // The client closed stdin, which is how MCP clients shut a server down.
+    log::debug!("MCP client disconnected");
+    Ok(())
+}
+
+fn send(out: &Out, message: &Value) {
+    let mut out = out.lock().unwrap_or_else(|e| e.into_inner());
+    let written = serde_json::to_writer(&mut *out, message)
+        .map_err(std::io::Error::from)
+        .and_then(|()| out.write_all(b"\n"))
+        .and_then(|()| out.flush());
+    if let Err(e) = written {
+        log::warn!("could not answer the MCP client: {e}");
+    }
+}
+
+/// Answers one message, or returns `None` for notifications and responses.
+fn handle(message: Value, runtime: &tokio::runtime::Runtime) -> Option<Value> {
+    let Some(method) = message.get("method").and_then(Value::as_str) else {
+        // A response or a batch. This server sends no requests, and MCP
+        // dropped batches in 2025-06-18.
+        return message
+            .get("id")
+            .is_none()
+            .then(|| failure(Value::Null, INVALID_REQUEST, "expected a JSON-RPC request"));
+    };
+    // Notifications (`notifications/initialized`, `notifications/cancelled`)
+    // need no answer.
+    let id = message.get("id")?.clone();
+    let params = message.get("params").cloned().unwrap_or(Value::Null);
+    let result = match method {
+        "initialize" => Ok(initialize(&params)),
+        "ping" => Ok(json!({})),
+        "tools/list" => Ok(json!({ "tools": tools() })),
+        "tools/call" => call(&params, runtime),
+        _ => Err((METHOD_NOT_FOUND, format!("unknown method `{method}`"))),
+    };
+    Some(match result {
+        Ok(result) => json!({ "jsonrpc": "2.0", "id": id, "result": result }),
+        Err((code, why)) => failure(id, code, why),
+    })
+}
+
+fn failure(id: Value, code: i64, message: impl Into<String>) -> Value {
+    json!({
+        "jsonrpc": "2.0",
+        "id": id,
+        "error": { "code": code, "message": message.into() },
+    })
+}
+
+fn initialize(params: &Value) -> Value {
+    let asked = params.get("protocolVersion").and_then(Value::as_str);
+    let version = PROTOCOL_VERSIONS
+        .iter()
+        .find(|v| Some(**v) == asked)
+        .unwrap_or(&PROTOCOL_VERSIONS[0]);
+    json!({
+        "protocolVersion": version,
+        "capabilities": { "tools": { "listChanged": false } },
+        "serverInfo": {
+            "name": NAME,
+            "title": "Open Remote Desktop",
+            "version": env!("ORD_VERSION"),
+        },
+        "instructions": INSTRUCTIONS,
+    })
+}
+
+fn port_schema() -> Value {
+    json!({
+        "type": "integer",
+        "minimum": 1,
+        "maximum": 65535,
+        "description": format!("The host's ORD port. Defaults to {}.", proto::DEFAULT_PORT),
+    })
+}
+
+fn device_schema() -> Value {
+    json!({
+        "type": "string",
+        "description": "Device name from list_devices, MagicDNS name or Tailscale IP.",
+    })
+}
+
+fn via_schema() -> Value {
+    json!({
+        "type": "string",
+        "enum": ["auto", "lan", "tailscale"],
+        "description": "auto (the default) uses a LAN both computers share when there is \
+            one, otherwise Tailscale.",
+    })
+}
+
+fn route(via: Option<&str>) -> Result<Route> {
+    match via {
+        None => Ok(Route::Auto),
+        Some(via) => Route::from_arg(via)
+            .with_context(|| format!("via must be auto, lan or tailscale, not `{via}`")),
+    }
+}
+
+fn tools() -> Value {
+    json!([
+        {
+            "name": "list_devices",
+            "title": "List devices",
+            "description": "List this account's devices on the tailnet: OS, Tailscale address, \
+                whether Tailscale reaches it directly or through a relay, and whether ORD is \
+                hosting there (and free, or already in a session).",
+            "inputSchema": {
+                "type": "object",
+                "properties": { "port": port_schema() },
+            },
+            "annotations": { "readOnlyHint": true, "openWorldHint": false },
+        },
+        {
+            "name": "send_files",
+            "title": "Send files",
+            "description": "Send files from this computer to a hosting device. They are saved \
+                in `to`, or else its received-files folder (Downloads unless the user chose \
+                another). An \
+                existing file is never replaced; a copy gets a numbered name. Folders can't be \
+                sent; archive them first.",
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "device": device_schema(),
+                    "paths": {
+                        "type": "array",
+                        "items": { "type": "string" },
+                        "minItems": 1,
+                        "description": "Files to send. Use absolute paths.",
+                    },
+                    "to": {
+                        "type": "string",
+                        "description": "Folder on the device to save into, which must exist. \
+                            `~` and relative paths start at its home folder. Defaults to its \
+                            received-files folder.",
+                    },
+                    "via": via_schema(),
+                    "port": port_schema(),
+                },
+                "required": ["device", "paths"],
+            },
+            "annotations": {
+                "readOnlyHint": false,
+                "destructiveHint": false,
+                "idempotentHint": false,
+                "openWorldHint": false,
+            },
+        },
+        {
+            "name": "start_session",
+            "title": "Start a desktop session",
+            "description": "Open a window on this computer that shows a hosting device's \
+                desktop and sends it the user's keyboard and mouse. Returns once it connects. \
+                Only one session runs on a host at a time. Needs this computer's graphical \
+                desktop; the session keeps running after the agent finishes, until the user \
+                closes the window.",
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "device": device_schema(),
+                    "view_only": {
+                        "type": "boolean",
+                        "description": "Watch only: send no keyboard or mouse input.",
+                    },
+                    "via": via_schema(),
+                    "port": port_schema(),
+                },
+                "required": ["device"],
+            },
+            "annotations": {
+                "readOnlyHint": false,
+                "destructiveHint": false,
+                "idempotentHint": false,
+                "openWorldHint": false,
+            },
+        },
+        {
+            "name": "open_launcher",
+            "title": "Open the ORD window",
+            "description": "Open the ORD app window on this computer, or bring it to the front \
+                if it is already open.",
+            "inputSchema": { "type": "object", "properties": {} },
+            "annotations": {
+                "readOnlyHint": false,
+                "destructiveHint": false,
+                "idempotentHint": true,
+                "openWorldHint": false,
+            },
+        },
+    ])
+}
+
+fn call(params: &Value, runtime: &tokio::runtime::Runtime) -> Result<Value, (i64, String)> {
+    let name = params
+        .get("name")
+        .and_then(Value::as_str)
+        .ok_or((INVALID_PARAMS, "tools/call needs a tool name".to_string()))?;
+    let args = match params.get("arguments") {
+        None | Some(Value::Null) => json!({}),
+        Some(args) => args.clone(),
+    };
+    let outcome = match name {
+        "list_devices" => parse(args).and_then(|a: PortArgs| runtime.block_on(list_devices(a))),
+        "send_files" => parse(args).and_then(|a| runtime.block_on(send_files(a))),
+        "start_session" => parse(args).and_then(start_session),
+        "open_launcher" => open_launcher(),
+        _ => return Err((INVALID_PARAMS, format!("unknown tool `{name}`"))),
+    };
+    let (text, failed) = match outcome {
+        Ok(Reply { text, failed }) => (text, failed),
+        Err(e) => (format!("{e:#}"), true),
+    };
+    Ok(json!({
+        "content": [{ "type": "text", "text": text }],
+        "isError": failed,
+    }))
+}
+
+/// A tool's answer for the agent.
+struct Reply {
+    text: String,
+    failed: bool,
+}
+
+impl Reply {
+    fn ok(text: impl Into<String>) -> Result<Self> {
+        Ok(Self {
+            text: text.into(),
+            failed: false,
+        })
+    }
+}
+
+fn parse<T: serde::de::DeserializeOwned>(args: Value) -> Result<T> {
+    serde_json::from_value(args).context("invalid arguments")
+}
+
+fn default_port() -> u16 {
+    proto::DEFAULT_PORT
+}
+
+fn check_port(port: u16) -> Result<u16> {
+    ensure!(port != 0, "port must be between 1 and 65535");
+    Ok(port)
+}
+
+#[derive(Deserialize)]
+struct PortArgs {
+    #[serde(default = "default_port")]
+    port: u16,
+}
+
+async fn list_devices(args: PortArgs) -> Result<Reply> {
+    let devices = client::survey(check_port(args.port)?).await?;
+    if devices.is_empty() {
+        return Reply::ok("No other devices of yours are on the tailnet.");
+    }
+    let list: Vec<Value> = devices
+        .into_iter()
+        .map(|d| {
+            json!({
+                "name": d.name,
+                "os": d.os,
+                "address": d.address.map(|ip| ip.to_string()),
+                "online": d.online,
+                "path": d.path,
+                "ord": d.app.unwrap_or_else(|| "offline".into()),
+            })
+        })
+        .collect();
+    Reply::ok(serde_json::to_string_pretty(&list)?)
+}
+
+#[derive(Deserialize)]
+struct SendArgs {
+    device: String,
+    paths: Vec<PathBuf>,
+    to: Option<String>,
+    via: Option<String>,
+    #[serde(default = "default_port")]
+    port: u16,
+}
+
+async fn send_files(args: SendArgs) -> Result<Reply> {
+    ensure!(!args.paths.is_empty(), "name at least one file to send");
+    let cwd = std::env::current_dir().ok();
+    let mut files = Vec::with_capacity(args.paths.len());
+    for path in &args.paths {
+        let path = match &cwd {
+            Some(cwd) if path.is_relative() => cwd.join(path),
+            _ => path.clone(),
+        };
+        let meta =
+            fs::metadata(&path).with_context(|| format!("cannot read {}", path.display()))?;
+        ensure!(
+            meta.is_file(),
+            "{} is a folder; only files can be sent",
+            path.display()
+        );
+        files.push(path);
+    }
+    let route = route(args.via.as_deref())?;
+    let target =
+        transfer::Target::connect(&args.device, check_port(args.port)?, args.to, route).await?;
+    let mut lines = vec![format!(
+        "Sending to {} over {}, into {}.",
+        target.host, target.via, target.folder
+    )];
+    let mut failed = 0;
+    for path in &files {
+        match transfer::send_file(&target.conn, path).await {
+            Ok(saved) => lines.push(format!("sent {} as {saved}", path.display())),
+            Err(e) => {
+                failed += 1;
+                lines.push(format!("could not send {}: {e:#}", path.display()));
+            }
+        }
+    }
+    target.close().await;
+    if failed > 0 {
+        lines.push(format!("{failed} of {} files were not sent.", files.len()));
+    }
+    Ok(Reply {
+        text: lines.join("\n"),
+        failed: failed > 0,
+    })
+}
+
+#[derive(Deserialize)]
+struct SessionArgs {
+    device: String,
+    #[serde(default)]
+    view_only: bool,
+    via: Option<String>,
+    #[serde(default = "default_port")]
+    port: u16,
+}
+
+/// Runs `cl connect` as a detached process, as the launcher's Connect does,
+/// and waits for it to connect.
+fn start_session(args: SessionArgs) -> Result<Reply> {
+    crate::gui::check_display()?;
+    let route = route(args.via.as_deref())?;
+    let port = check_port(args.port)?;
+    let dir = crate::settings::data_dir()?;
+    fs::create_dir_all(&dir)?;
+    let log_path = dir.join(format!(
+        "agent-session-{}.log",
+        transfer::safe_name(&args.device)?
+    ));
+    let log = File::create(&log_path)
+        .with_context(|| format!("could not create {}", log_path.display()))?;
+    let mut command = Command::new(std::env::current_exe().context("cannot find the ord program")?);
+    command
+        .args(["connect", &args.device, "--profile", "game"])
+        .arg(format!("--port={port}"))
+        .arg(format!("--via={}", route.as_arg()))
+        // `connected to …` is an info line, so keep it in the log.
+        .env("RUST_LOG", "ord=info")
+        .stdin(Stdio::null())
+        .stdout(log.try_clone()?)
+        .stderr(log);
+    if args.view_only {
+        command.arg("--view-only");
+    }
+    launcher::detach(&mut command);
+    let mut child = command.spawn().context("could not start the session")?;
+
+    let deadline = Instant::now() + SESSION_WAIT;
+    let outcome = loop {
+        let text = fs::read_to_string(&log_path).unwrap_or_default();
+        if let Some(connected) = messages(&text).find(|m| m.starts_with("connected to ")) {
+            break Reply::ok(format!(
+                "Session window open: {connected}. The user controls it; it stays open until \
+                 they close it."
+            ));
+        }
+        if let Some(status) = child.try_wait()? {
+            break match last_problem(&text) {
+                Some(why) => Err(anyhow::anyhow!("the session did not start: {why}")),
+                None => Err(anyhow::anyhow!(
+                    "the session did not start ({status}). See {}",
+                    log_path.display()
+                )),
+            };
+        }
+        if Instant::now() >= deadline {
+            break Reply::ok(format!(
+                "Still connecting after {} s. The window opens when it connects; its log is {}",
+                SESSION_WAIT.as_secs(),
+                log_path.display()
+            ));
+        }
+        std::thread::sleep(Duration::from_millis(200));
+    };
+    // Reaps the session process when it ends, so it leaves no zombie.
+    std::thread::spawn(move || child.wait());
+    outcome
+}
+
+/// The messages in a log written by env_logger, without timestamps.
+fn messages(log: &str) -> impl Iterator<Item = &str> {
+    log.lines().map(|line| crate::gui::split_log_line(line).1)
+}
+
+/// Why a failed session ended: its last error, or else its last warning.
+fn last_problem(log: &str) -> Option<&str> {
+    let last = |wanted: &str| {
+        log.lines()
+            .rev()
+            .map(crate::gui::split_log_line)
+            .find(|(level, msg)| *level == wanted && !msg.trim().is_empty())
+            .map(|(_, msg)| msg)
+    };
+    last("ERROR").or_else(|| last("WARN"))
+}
+
+fn open_launcher() -> Result<Reply> {
+    let was_open = launcher::is_open()?;
+    launcher::open_detached()?;
+    if was_open {
+        Reply::ok("The ORD window was already open. It was brought to the front.")
+    } else {
+        Reply::ok("Opened the ORD window.")
+    }
+}
+
+/// Whether `path` is an ORD program, for telling ORD's agent registration
+/// apart from another server that happens to be called `ord`.
+pub fn is_ord_program(path: &Path) -> bool {
+    path.file_stem().is_some_and(|stem| stem == "ord")
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn rt() -> tokio::runtime::Runtime {
+        tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .unwrap()
+    }
+
+    fn request(id: Value, method: &str, params: Value) -> Value {
+        json!({ "jsonrpc": "2.0", "id": id, "method": method, "params": params })
+    }
+
+    #[test]
+    fn initialize_echoes_a_known_protocol_version() {
+        for (asked, expected) in [
+            ("2025-06-18", "2025-06-18"),
+            ("2024-11-05", "2024-11-05"),
+            ("2099-01-01", PROTOCOL_VERSIONS[0]),
+        ] {
+            let reply = handle(
+                request(json!(1), "initialize", json!({ "protocolVersion": asked })),
+                &rt(),
+            )
+            .unwrap();
+            assert_eq!(reply["id"], 1);
+            assert_eq!(reply["result"]["protocolVersion"], expected);
+            assert_eq!(reply["result"]["serverInfo"]["name"], NAME);
+            assert!(reply["result"]["capabilities"]["tools"].is_object());
+        }
+    }
+
+    #[test]
+    fn notifications_and_responses_get_no_answer() {
+        let rt = rt();
+        let note = json!({ "jsonrpc": "2.0", "method": "notifications/initialized" });
+        assert!(handle(note, &rt).is_none());
+        let response = json!({ "jsonrpc": "2.0", "id": 7, "result": {} });
+        assert!(handle(response, &rt).is_none());
+    }
+
+    #[test]
+    fn unknown_methods_and_tools_are_protocol_errors() {
+        let rt = rt();
+        let reply = handle(request(json!("a"), "resources/list", json!({})), &rt).unwrap();
+        assert_eq!(reply["id"], "a");
+        assert_eq!(reply["error"]["code"], METHOD_NOT_FOUND);
+        let reply = handle(
+            request(
+                json!(2),
+                "tools/call",
+                json!({ "name": "nope", "arguments": {} }),
+            ),
+            &rt,
+        )
+        .unwrap();
+        assert_eq!(reply["error"]["code"], INVALID_PARAMS);
+    }
+
+    #[test]
+    fn tools_have_object_schemas() {
+        let tools = tools();
+        let names: Vec<&str> = tools
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|t| t["name"].as_str().unwrap())
+            .collect();
+        assert_eq!(
+            names,
+            [
+                "list_devices",
+                "send_files",
+                "start_session",
+                "open_launcher"
+            ]
+        );
+        for tool in tools.as_array().unwrap() {
+            assert_eq!(tool["inputSchema"]["type"], "object", "{}", tool["name"]);
+            assert!(tool["description"].as_str().unwrap().len() > 20);
+        }
+    }
+
+    #[test]
+    fn bad_arguments_are_tool_errors() {
+        let reply = handle(
+            request(
+                json!(3),
+                "tools/call",
+                json!({ "name": "send_files", "arguments": {} }),
+            ),
+            &rt(),
+        )
+        .unwrap();
+        assert_eq!(reply["result"]["isError"], true);
+        let text = reply["result"]["content"][0]["text"].as_str().unwrap();
+        assert!(text.contains("invalid arguments"), "{text}");
+    }
+
+    #[test]
+    fn a_missing_file_fails_before_connecting() {
+        let reply = handle(
+            request(
+                json!(4),
+                "tools/call",
+                json!({
+                    "name": "send_files",
+                    "arguments": { "device": "nowhere", "paths": ["/no/such/file"] },
+                }),
+            ),
+            &rt(),
+        )
+        .unwrap();
+        assert_eq!(reply["result"]["isError"], true);
+        let text = reply["result"]["content"][0]["text"].as_str().unwrap();
+        assert!(text.contains("/no/such/file"), "{text}");
+    }
+
+    #[test]
+    fn session_logs_are_read_without_timestamps() {
+        let log = "[2026-11-29T01:25:43Z INFO ] pairing over Tailscale\n\
+                   [2026-11-29T01:25:44Z WARN ] LAN unavailable, using Tailscale\n\
+                   [2026-11-29T01:25:45Z ERROR] the host refused: busy\n";
+        assert_eq!(
+            messages(log).collect::<Vec<_>>()[0],
+            "pairing over Tailscale"
+        );
+        assert_eq!(last_problem(log), Some("the host refused: busy"));
+    }
+
+    #[test]
+    fn only_ord_programs_count_as_ord() {
+        assert!(is_ord_program(Path::new(
+            "/home/u/.local/share/open-remote-desktop/bin/ord"
+        )));
+        assert!(is_ord_program(Path::new("ord.exe")));
+        assert!(!is_ord_program(Path::new("/usr/bin/node")));
+    }
+}

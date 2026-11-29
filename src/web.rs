@@ -38,6 +38,7 @@ use winit::keyboard::KeyCode;
 use crate::host::{Action, AudioOut, Desktop, Shared, Startup};
 use crate::profile::Profile;
 use crate::proto::{Input, MouseButton};
+use crate::videos::http::{Body, Request, Response};
 use crate::{client, net, settings, tailnet};
 
 /// How long to wait before asking Tailscale for a certificate again.
@@ -47,6 +48,8 @@ const RENEW: Duration = Duration::from_secs(12 * 3600);
 const HANDSHAKE: Duration = Duration::from_secs(10);
 const IDLE: Duration = Duration::from_secs(30);
 const MAX_HEAD: usize = 8 * 1024;
+const MAX_BODY: usize = 1024 * 1024;
+const STALL: Duration = Duration::from_secs(30 * 60);
 const MAX_TEXT: usize = 256;
 
 const VIDEO: u8 = 1;
@@ -319,10 +322,13 @@ impl Head {
     }
 }
 
-/// Reads one request head. `None` when the browser closed an idle connection.
-async fn read_head(stream: &mut (impl AsyncRead + Unpin)) -> Result<Option<Head>> {
-    let mut buf = Vec::with_capacity(1024);
-    let mut chunk = [0u8; 1024];
+/// Reads one request head, keeping whatever follows it in `buf` for the
+/// body and later requests. `None` when the browser closed an idle connection.
+async fn read_head(
+    stream: &mut (impl AsyncRead + Unpin),
+    buf: &mut Vec<u8>,
+) -> Result<Option<Head>> {
+    let mut chunk = [0u8; 4096];
     let end = loop {
         if let Some(end) = buf.windows(4).position(|w| w == b"\r\n\r\n") {
             break end;
@@ -335,7 +341,6 @@ async fn read_head(stream: &mut (impl AsyncRead + Unpin)) -> Result<Option<Head>
         }
         buf.extend_from_slice(&chunk[..n]);
     };
-    // Only GET requests are served, so nothing follows the head.
     let text = std::str::from_utf8(&buf[..end]).context("request head is not UTF-8")?;
     let mut lines = text.split("\r\n");
     let mut start = lines.next().unwrap_or_default().split(' ');
@@ -348,11 +353,58 @@ async fn read_head(stream: &mut (impl AsyncRead + Unpin)) -> Result<Option<Head>
         .filter_map(|line| line.split_once(':'))
         .map(|(key, value)| (key.trim().to_ascii_lowercase(), value.trim().to_string()))
         .collect();
-    Ok(Some(Head {
+    let head = Head {
         method: method.to_string(),
         target: target.to_string(),
         headers,
-    }))
+    };
+    buf.drain(..end + 4);
+    Ok(Some(head))
+}
+
+/// Reads a `Content-Length` body of at most `MAX_BODY` bytes.
+async fn read_body(
+    stream: &mut (impl AsyncRead + Unpin),
+    buf: &mut Vec<u8>,
+    head: &Head,
+) -> Result<Option<Vec<u8>>> {
+    if head.header("transfer-encoding").is_some() {
+        return Ok(None);
+    }
+    let len: usize = match head.header("content-length") {
+        None => 0,
+        Some(len) => len.parse().context("invalid Content-Length")?,
+    };
+    if len > MAX_BODY {
+        return Ok(None);
+    }
+    let mut chunk = [0u8; 4096];
+    while buf.len() < len {
+        let n = stream.read(&mut chunk).await?;
+        ensure!(n > 0, "connection closed mid-body");
+        buf.extend_from_slice(&chunk[..n]);
+    }
+    Ok(Some(buf.drain(..len).collect()))
+}
+
+fn reason(status: u16) -> &'static str {
+    match status {
+        200 => "OK",
+        206 => "Partial Content",
+        301 => "Moved Permanently",
+        304 => "Not Modified",
+        400 => "Bad Request",
+        403 => "Forbidden",
+        404 => "Not Found",
+        405 => "Method Not Allowed",
+        409 => "Conflict",
+        413 => "Content Too Large",
+        415 => "Unsupported Media Type",
+        416 => "Range Not Satisfiable",
+        421 => "Misdirected Request",
+        503 => "Service Unavailable",
+        _ => "Internal Server Error",
+    }
 }
 
 async fn respond(
@@ -362,26 +414,112 @@ async fn respond(
     content_type: &str,
     body: &[u8],
 ) -> Result<()> {
+    let code = status
+        .split(' ')
+        .next()
+        .and_then(|c| c.parse().ok())
+        .unwrap_or(500);
+    let response = Response::new(code, content_type, Body::Bytes(body.to_vec()))
+        .with("Cache-Control", "no-cache");
+    send(stream, site, response, false).await
+}
+
+/// Writes a response. A streamed body is sent chunked; `head_only` leaves
+/// the body out, for `HEAD`.
+async fn send(
+    stream: &mut (impl AsyncWrite + Unpin),
+    site: &Site,
+    response: Response,
+    head_only: bool,
+) -> Result<()> {
     let origin = site.origin();
     let ws = origin.replacen("https://", "wss://", 1);
-    let head = format!(
-        "HTTP/1.1 {status}\r\n\
-         Content-Type: {content_type}\r\n\
-         Content-Length: {}\r\n\
-         Cache-Control: no-cache\r\n\
-         X-Content-Type-Options: nosniff\r\n\
+    let mut head = format!(
+        "HTTP/1.1 {} {}\r\n",
+        response.status,
+        reason(response.status)
+    );
+    for (name, value) in &response.headers {
+        head.push_str(&format!("{name}: {value}\r\n"));
+    }
+    if response.header("content-length").is_none() {
+        match &response.body {
+            Body::Empty => head.push_str("Content-Length: 0\r\n"),
+            Body::Bytes(bytes) => head.push_str(&format!("Content-Length: {}\r\n", bytes.len())),
+            Body::File { len, .. } => head.push_str(&format!("Content-Length: {len}\r\n")),
+            Body::Stream { .. } if head_only => {}
+            Body::Stream { .. } => head.push_str("Transfer-Encoding: chunked\r\n"),
+        }
+    }
+    head.push_str(&format!(
+        "X-Content-Type-Options: nosniff\r\n\
          Referrer-Policy: no-referrer\r\n\
          Permissions-Policy: camera=(), microphone=(), geolocation=()\r\n\
          Content-Security-Policy: default-src 'none'; script-src 'self'; style-src 'self'; \
-         img-src 'self' data:; manifest-src 'self'; connect-src 'self' {ws}; \
+         img-src 'self' data:; media-src 'self'; manifest-src 'self'; connect-src 'self' {ws}; \
          base-uri 'none'; form-action 'none'; frame-ancestors 'none'\r\n\
-         \r\n",
-        body.len()
-    );
+         \r\n"
+    ));
     stream.write_all(head.as_bytes()).await?;
-    stream.write_all(body).await?;
+    if !head_only {
+        match response.body {
+            Body::Empty => {}
+            Body::Bytes(bytes) => stream.write_all(&bytes).await?,
+            Body::File { file, len } => {
+                let mut file = file.take(len);
+                let mut chunk = vec![0u8; 256 * 1024];
+                let mut sent = 0;
+                loop {
+                    let n = file.read(&mut chunk).await?;
+                    if n == 0 {
+                        break;
+                    }
+                    write_stalled(stream, &chunk[..n]).await?;
+                    sent += n as u64;
+                }
+                ensure!(sent == len, "the file got shorter while it was sent");
+            }
+            Body::Stream { mut reader, guard } => {
+                let mut chunk = vec![0u8; 64 * 1024];
+                loop {
+                    let n = reader.read(&mut chunk).await?;
+                    if n == 0 {
+                        break;
+                    }
+                    let mut framed = format!("{n:x}\r\n").into_bytes();
+                    framed.extend_from_slice(&chunk[..n]);
+                    framed.extend_from_slice(b"\r\n");
+                    write_stalled(stream, &framed).await?;
+                }
+                stream.write_all(b"0\r\n\r\n").await?;
+                drop(guard);
+            }
+        }
+    }
     stream.flush().await?;
     Ok(())
+}
+
+/// A paused video stops reading for a while, so only a very long stall
+/// counts as a dead viewer.
+async fn write_stalled(stream: &mut (impl AsyncWrite + Unpin), bytes: &[u8]) -> Result<()> {
+    tokio::time::timeout(STALL, stream.write_all(bytes))
+        .await
+        .context("the viewer stopped reading")??;
+    Ok(())
+}
+
+/// The decoded path and query of a request target.
+fn split_target(target: &str) -> (String, Vec<(String, String)>) {
+    let target = target.split('#').next().unwrap_or_default();
+    let (path, query) = target.split_once('?').unwrap_or((target, ""));
+    let path = percent_encoding::percent_decode_str(path)
+        .decode_utf8_lossy()
+        .into_owned();
+    let query = form_urlencoded::parse(query.as_bytes())
+        .into_owned()
+        .collect();
+    (path, query)
 }
 
 /// Serves one phone connection: static files, the device list, or a
@@ -412,8 +550,9 @@ pub(crate) async fn handle(
     };
     let mut slot = Some(slot);
     let mut limit = HANDSHAKE;
+    let mut buf = Vec::with_capacity(4096);
     loop {
-        let Some(head) = tokio::time::timeout(limit, read_head(&mut stream))
+        let Some(head) = tokio::time::timeout(limit, read_head(&mut stream, &mut buf))
             .await
             .context("request timed out")??
         else {
@@ -432,6 +571,42 @@ pub(crate) async fn handle(
             )
             .await?;
             return Ok(());
+        }
+        let (path, query) = split_target(&head.target);
+        if path == "/videos" || path.starts_with("/videos/") {
+            let Some(body) = tokio::time::timeout(IDLE, read_body(&mut stream, &mut buf, &head))
+                .await
+                .context("request body timed out")??
+            else {
+                let response = Response::error(413, "Request body is too large.");
+                send(&mut stream, &site, response, false).await?;
+                return Ok(());
+            };
+            if !matches!(
+                head.method.as_str(),
+                "GET" | "HEAD" | "POST" | "PUT" | "DELETE"
+            ) {
+                let response = Response::error(405, "Method not allowed.");
+                send(&mut stream, &site, response, false).await?;
+                return Ok(());
+            }
+            let head_only = head.method == "HEAD";
+            let response = match &shared.videos {
+                Some(videos) => {
+                    videos
+                        .handle(Request {
+                            method: head.method,
+                            path,
+                            query,
+                            headers: head.headers,
+                            body,
+                        })
+                        .await
+                }
+                None => Response::error(503, "Videos could not open its library on this host."),
+            };
+            send(&mut stream, &site, response, head_only).await?;
+            continue;
         }
         if head.method != "GET" {
             respond(
@@ -872,15 +1047,80 @@ mod tests {
     #[tokio::test]
     async fn reads_request_heads() {
         let raw = b"GET /api/devices?x=1 HTTP/1.1\r\nHost: box:47820\r\nUpgrade: WebSocket\r\nConnection: keep-alive, Upgrade\r\n\r\n";
-        let head = read_head(&mut &raw[..]).await.unwrap().unwrap();
+        let mut buf = Vec::new();
+        let head = read_head(&mut &raw[..], &mut buf).await.unwrap().unwrap();
         assert_eq!(head.method, "GET");
         assert_eq!(head.path(), "/api/devices");
         assert_eq!(head.header("host"), Some("box:47820"));
         assert!(head.has_token("upgrade", "websocket"));
         assert!(head.has_token("connection", "upgrade"));
-        assert!(read_head(&mut &b""[..]).await.unwrap().is_none());
-        assert!(read_head(&mut &b"GET / HTTP/1.1\r\n"[..]).await.is_err());
+        assert!(buf.is_empty());
+        assert!(
+            read_head(&mut &b""[..], &mut Vec::new())
+                .await
+                .unwrap()
+                .is_none()
+        );
+        let partial = b"GET / HTTP/1.1\r\n";
+        assert!(read_head(&mut &partial[..], &mut Vec::new()).await.is_err());
         let huge = vec![b'a'; MAX_HEAD + 2048];
-        assert!(read_head(&mut &huge[..]).await.is_err());
+        assert!(read_head(&mut &huge[..], &mut Vec::new()).await.is_err());
+    }
+
+    #[tokio::test]
+    async fn reads_bodies_that_arrive_with_the_head() {
+        let raw = b"PUT /videos/api/settings HTTP/1.1\r\nContent-Length: 7\r\n\r\n{\"a\":1}GET / HTTP/1.1\r\n\r\n";
+        let mut stream = &raw[..];
+        let mut buf = Vec::new();
+        let head = read_head(&mut stream, &mut buf).await.unwrap().unwrap();
+        let body = read_body(&mut stream, &mut buf, &head).await.unwrap();
+        assert_eq!(body.as_deref(), Some(&b"{\"a\":1}"[..]));
+        // The next request on the connection is still there.
+        let next = read_head(&mut stream, &mut buf).await.unwrap().unwrap();
+        assert_eq!((next.method.as_str(), next.path()), ("GET", "/"));
+
+        let chunked = b"POST /x HTTP/1.1\r\nTransfer-Encoding: chunked\r\n\r\n";
+        let mut stream = &chunked[..];
+        let head = read_head(&mut stream, &mut buf).await.unwrap().unwrap();
+        assert!(
+            read_body(&mut stream, &mut buf, &head)
+                .await
+                .unwrap()
+                .is_none()
+        );
+    }
+
+    #[test]
+    fn decodes_targets() {
+        let (path, query) = split_target("/videos/api/search?q=the+bear%21&x=%2F#frag");
+        assert_eq!(path, "/videos/api/search");
+        assert_eq!(
+            query,
+            [("q".into(), "the bear!".into()), ("x".into(), "/".into())]
+        );
+        assert_eq!(split_target("/videos/a%20b").0, "/videos/a b");
+    }
+
+    #[tokio::test]
+    async fn streams_chunked_bodies() {
+        let site = Site {
+            dns: "box.ts.net".into(),
+            port: 47820,
+        };
+        let response = Response::new(
+            200,
+            "video/mp4",
+            Body::Stream {
+                reader: Box::pin(&b"hello"[..]),
+                guard: Box::new(()),
+            },
+        );
+        let mut out = Vec::new();
+        send(&mut out, &site, response, false).await.unwrap();
+        let text = String::from_utf8(out).unwrap();
+        assert!(text.starts_with("HTTP/1.1 200 OK\r\n"), "{text}");
+        assert!(text.contains("Transfer-Encoding: chunked\r\n"), "{text}");
+        assert!(text.contains("media-src 'self'"), "{text}");
+        assert!(text.ends_with("\r\n\r\n5\r\nhello\r\n0\r\n\r\n"), "{text}");
     }
 }

@@ -8,10 +8,9 @@ use eframe::egui::{
 
 use super::widgets::{self, Button, Icon, Kind};
 use super::{AppState, Device, Gui, Session, theme};
-use crate::hosting;
 use crate::lan::Route;
-use crate::proto::{LibraryReply, LibraryRequest, MediaPath};
 use crate::tailnet::{self, Node};
+use crate::{hosting, media};
 
 const RAIL_WIDTH: f32 = 292.0;
 /// Narrower than this, the sidebar folds into the main column.
@@ -111,7 +110,7 @@ impl Gui {
         self.take_dropped_files(&ctx);
 
         // Start on a device that can be connected to, once one is known.
-        if self.browser.device.is_empty() {
+        if self.selection.device.is_empty() {
             let checking = net.devices.iter().any(|d| d.app == AppState::Checking);
             let first = net
                 .devices
@@ -155,6 +154,7 @@ impl Gui {
         if self.pairing {
             self.pairing_window(&ctx, net.me.as_ref());
         }
+        self.folder_window(&ctx);
     }
 
     fn header(&mut self, ui: &mut Ui, net: &Network) {
@@ -416,7 +416,7 @@ impl Gui {
         let node = &device.node;
         let name = node.short_name();
         let state = device.state(self.remote_port, probe_port);
-        let selected = !self.manual_target && self.browser.device == name;
+        let selected = !self.manual_target && self.selection.device == name;
         let mine = self
             .sessions
             .iter_mut()
@@ -543,9 +543,9 @@ impl Gui {
     }
 
     fn host_card(&mut self, ui: &mut Ui) {
-        #[cfg(target_os = "linux")]
+        #[cfg(any(target_os = "linux", windows))]
         let hosting = self.host.active();
-        #[cfg(target_os = "linux")]
+        #[cfg(any(target_os = "linux", windows))]
         let changing = self.host_job.is_some();
         widgets::surface().inner_margin(12.0).show(ui, |ui| {
             ui.set_width(ui.available_width());
@@ -576,8 +576,8 @@ impl Gui {
                 }
                 hosting::State::Blocked(why) => ("Hosting blocked", why.as_str(), theme::RED),
             };
-            // Only Linux has a background host whose state the launcher can read.
-            if cfg!(target_os = "linux") {
+            // Linux and Windows have a background host whose state the launcher can read.
+            if cfg!(any(target_os = "linux", windows)) {
                 ui.horizontal(|ui| {
                     widgets::dot(ui, color);
                     ui.label(RichText::new(text).font(theme::semibold(13.0)));
@@ -589,10 +589,10 @@ impl Gui {
                 }
             } else {
                 let text =
-                    RichText::new("Run ord host to host in the foreground.").color(theme::MUTED);
+                    RichText::new("Run cl host to host in the foreground.").color(theme::MUTED);
                 ui.add(egui::Label::new(text).wrap());
             }
-            #[cfg(target_os = "linux")]
+            #[cfg(any(target_os = "linux", windows))]
             {
                 let mut enabled = self.settings.autostart && self.registration == "Enabled";
                 ui.horizontal(|ui| {
@@ -610,7 +610,7 @@ impl Gui {
             }
             ui.add_space(2.0);
             ui.horizontal_wrapped(|ui| {
-                #[cfg(target_os = "linux")]
+                #[cfg(any(target_os = "linux", windows))]
                 {
                     let action = if hosting {
                         "Stop hosting"
@@ -650,12 +650,7 @@ impl Gui {
             ui.add_space(GAP - ui.spacing().item_spacing.y);
         }
 
-        // The library belongs to one port; start again when it changes.
-        if self.browser.port != self.remote_port && !self.browser.target.is_empty() {
-            let target = self.browser.device.clone();
-            self.select_device(&target, self.manual_target);
-        }
-        let target = self.browser.device.clone();
+        let target = self.selection.device.clone();
         let manual = self.manual_target && !target.is_empty();
         let device = net
             .devices
@@ -668,10 +663,6 @@ impl Gui {
                 && matches!(state, Some(AppState::Ready | AppState::Busy)));
 
         self.connection_card(ui, device, state, can_connect);
-        if can_share && self.browser.target.is_empty() {
-            self.browser
-                .open(&self.rt, self.remote_port, LibraryRequest::Roots);
-        }
         ui.add_space(GAP - ui.spacing().item_spacing.y);
 
         // The middle cards take whatever the sessions list leaves.
@@ -715,7 +706,7 @@ impl Gui {
         state: Option<&AppState>,
         ready: bool,
     ) {
-        let target = self.browser.device.clone();
+        let target = self.selection.device.clone();
         let manual = self.manual_target && !target.is_empty();
         widgets::surface()
             .inner_margin(Margin::symmetric(18, 14))
@@ -795,6 +786,7 @@ impl Gui {
                     for (keys, action) in [
                         ("Ctrl+Alt+G", "mouse"),
                         ("Ctrl+Alt+F", "fullscreen"),
+                        ("Ctrl+Alt+M", "mute"),
                         ("Ctrl+Alt+Q", "disconnect"),
                     ] {
                         if ui.available_size_before_wrap().x < 150.0 {
@@ -809,176 +801,73 @@ impl Gui {
             });
     }
 
-    fn poll_library(&mut self, ui: &mut Ui) {
-        let Some(pending) = &mut self.browser.pending else {
-            return;
-        };
-        match pending.try_recv() {
-            Ok(result) => {
-                self.browser.pending = None;
-                match result {
-                    Ok(LibraryReply::Roots(roots)) => self.browser.roots = roots,
-                    Ok(LibraryReply::Entries { entries, more }) => {
-                        self.browser.entries.extend(entries);
-                        self.browser.more = more;
-                    }
-                    Ok(_) => {
-                        self.browser.error = Some("Unexpected reply from the media host.".into())
-                    }
-                    Err(e) => self.browser.error = Some(format!("{e:#}")),
-                }
-            }
-            Err(tokio::sync::oneshot::error::TryRecvError::Empty) => {
-                ui.ctx()
-                    .request_repaint_after(std::time::Duration::from_millis(100));
-            }
-            Err(e) => {
-                self.browser.pending = None;
-                self.browser.error = Some(e.to_string());
-            }
-        }
-    }
-
+    /// Videos opens in the browser, served by the selected device's host.
     fn video_card(&mut self, ui: &mut Ui, available: bool, height: f32) {
-        if available {
-            self.poll_library(ui);
-        }
+        let device = self.selection.device.clone();
+        let url = available.then(|| self.videos_url(&device)).flatten();
         let mut open = None;
-        let mut play = None;
         widgets::card(ui, Some(height), |ui| {
-            let browser = &self.browser;
-            let crumbs: Vec<&str> = match &browser.path {
-                _ if !available => Vec::new(),
-                None => vec![browser.device.as_str()],
-                Some(path) => {
-                    let root = browser
-                        .roots
-                        .iter()
-                        .find(|r| r.id == path.library)
-                        .map_or("Library", |root| root.name.as_str());
-                    [browser.device.as_str(), root]
-                        .into_iter()
-                        .chain(path.parts.iter().map(String::as_str))
-                        .collect()
-                }
-            };
             widgets::card_header(
                 ui,
                 Some(Icon::Film),
                 "Videos",
+                |_| {},
                 |ui| {
-                    if !available {
-                        return;
+                    if !device.is_empty() {
+                        ui.add_space(6.0);
+                        let text = RichText::new(format!("on {device}"))
+                            .small()
+                            .color(theme::MUTED);
+                        ui.add(egui::Label::new(text).truncate());
                     }
-                    let reload = Button::icon_only(Icon::Refresh, "Reload libraries");
-                    if ui.add(reload).clicked() {
-                        open = Some(LibraryRequest::Roots);
-                    }
-                    if let Some(path) = &browser.path {
-                        let back = Button::new("Back").icon(Icon::Back).kind(Kind::Ghost);
-                        if ui.add(back).clicked() {
-                            let mut parent = path.clone();
-                            open = Some(if parent.parts.pop().is_some() {
-                                LibraryRequest::Browse {
-                                    path: parent,
-                                    after: None,
-                                }
-                            } else {
-                                LibraryRequest::Roots
-                            });
-                        }
-                    }
-                },
-                |ui| {
-                    if crumbs.is_empty() {
-                        return;
-                    }
-                    ui.add_space(6.0);
-                    let text = crumbs.join("  ›  ");
-                    let label = RichText::new(&text).small().color(theme::MUTED);
-                    ui.add(egui::Label::new(label).truncate())
-                        .on_hover_text(text);
                 },
             );
             if !available {
-                note(ui, "Select a hosting device to browse its video library.");
+                note(ui, "Select a hosting device to watch its movies and shows.");
                 return;
             }
-            if let Some(error) = &browser.error {
-                egui::Frame::new()
-                    .inner_margin(Margin::symmetric(14, 10))
-                    .show(ui, |ui| {
-                        let text = RichText::new(error).color(theme::RED);
-                        ui.add(egui::Label::new(text).wrap());
-                    });
-            }
-            egui::ScrollArea::vertical()
-                .id_salt("titles")
-                .auto_shrink(false)
+            egui::Frame::new()
+                .inner_margin(Margin::symmetric(18, 12))
                 .show(ui, |ui| {
-                    let Some(path) = &browser.path else {
-                        for root in &browser.roots {
-                            if library_row(ui, &root.name, true).0 {
-                                open = Some(LibraryRequest::Browse {
-                                    path: MediaPath {
-                                        library: root.id,
-                                        parts: Vec::new(),
-                                    },
-                                    after: None,
-                                });
-                            }
-                        }
-                        if browser.pending.is_some() {
-                            loading(ui);
-                        } else if !browser.target.is_empty()
-                            && browser.error.is_none()
-                            && browser.roots.is_empty()
-                        {
-                            note(ui, "This device has no shared video folders.");
-                        }
-                        return;
-                    };
-                    for entry in &browser.entries {
-                        let (opened, played) = library_row(ui, &entry.name, entry.directory);
-                        let mut child = path.clone();
-                        child.parts.push(entry.name.clone());
-                        if opened {
-                            open = Some(LibraryRequest::Browse {
-                                path: child,
-                                after: None,
-                            });
-                        } else if played {
-                            play = Some((browser.target.clone(), browser.port, child));
-                        }
+                    ui.spacing_mut().item_spacing.y = 10.0;
+                    let text = RichText::new(
+                        "Movies and TV shows from this device's libraries, in your browser. \
+                         It remembers where you stopped, switches audio and subtitle tracks, \
+                         and converts files the browser can't play.",
+                    )
+                    .color(theme::MUTED);
+                    ui.add(egui::Label::new(text).wrap());
+                    let button = Button::new("Open Videos")
+                        .icon(Icon::Arrow)
+                        .kind(Kind::Primary)
+                        .height(34.0);
+                    let why = "This device has no MagicDNS name. Turn on MagicDNS and HTTPS \
+                               certificates in the Tailscale admin console";
+                    let response = ui
+                        .add_enabled(url.is_some(), button)
+                        .on_disabled_hover_text(why);
+                    if let Some(url) = &url
+                        && response.on_hover_text(url).clicked()
+                    {
+                        open = Some(url.clone());
                     }
-                    if browser.pending.is_some() {
-                        loading(ui);
-                    } else if browser.more {
-                        ui.vertical_centered(|ui| {
-                            ui.add_space(4.0);
-                            if ui.add(Button::new("Show more").kind(Kind::Ghost)).clicked() {
-                                open = Some(LibraryRequest::Browse {
-                                    path: path.clone(),
-                                    after: browser.entries.last().map(|e| e.name.clone()),
-                                });
-                            }
-                        });
-                    } else if browser.entries.is_empty() && browser.error.is_none() {
-                        note(ui, "No videos in this folder.");
-                    }
+                    let hint = RichText::new(
+                        "Add libraries under Settings on the page. Needs HTTPS certificates \
+                         turned on for your tailnet.",
+                    )
+                    .small()
+                    .color(theme::FAINT);
+                    ui.add(egui::Label::new(hint).wrap());
                 });
         });
-        if let Some(request) = open {
-            self.browser.open(&self.rt, self.remote_port, request);
-        }
-        if let Some((target, port, path)) = play {
-            self.play(target, port, path, ui.ctx());
+        if let Some(url) = open {
+            self.open_videos(&url);
         }
     }
 
     /// Files dropped on the launcher, waiting to be sent to the selected device.
     fn files_card(&mut self, ui: &mut Ui, available: bool, height: f32) {
-        let target = self.browser.device.clone();
+        let target = self.selection.device.clone();
         let hovering = ui.input(|i| !i.raw.hovered_files.is_empty());
         widgets::card(ui, Some(height), |ui| {
             widgets::card_header(
@@ -999,7 +888,7 @@ impl Gui {
             drop_zone(ui, hovering);
             ui.add_space(6.0);
 
-            const FOOTER: f32 = 52.0;
+            const FOOTER: f32 = 52.0 + 40.0;
             let list = (ui.available_height() - FOOTER).max(32.0);
             let mut remove = None;
             egui::ScrollArea::vertical()
@@ -1017,6 +906,8 @@ impl Gui {
             if let Some(i) = remove {
                 self.outgoing.remove(i);
             }
+            widgets::rule(ui);
+            self.save_to_row(ui, &target, available);
             widgets::rule(ui);
             egui::Frame::new()
                 .inner_margin(Margin::symmetric(14, 8))
@@ -1042,17 +933,68 @@ impl Gui {
                                 self.outgoing.clear();
                             }
                             ui.with_layout(Layout::left_to_right(Align::Center), |ui| {
-                                let text = RichText::new(
-                                    "Saved in its Downloads folder. Existing files are kept.",
-                                )
-                                .small()
-                                .color(theme::FAINT);
-                                ui.add(egui::Label::new(text).wrap());
+                                let route = match self.route {
+                                    Route::Auto => "Over your LAN when shared, else Tailscale.",
+                                    Route::Lan => "Over your LAN only.",
+                                    Route::Tailscale => "Over Tailscale.",
+                                };
+                                let text =
+                                    RichText::new(format!("{route} Existing files are kept."))
+                                        .small()
+                                        .color(theme::FAINT);
+                                ui.add(egui::Label::new(text).wrap())
+                                    .on_hover_text("Change the route under Connect over");
                             });
                         },
                     );
                 });
         });
+    }
+
+    /// Where on the selected host sent files go, with a button to choose.
+    fn save_to_row(&mut self, ui: &mut Ui, target: &str, available: bool) {
+        egui::Frame::new()
+            .inner_margin(Margin::symmetric(14, 6))
+            .show(ui, |ui| {
+                let width = ui.available_width();
+                ui.allocate_ui_with_layout(
+                    vec2(width, 28.0),
+                    Layout::right_to_left(Align::Center),
+                    |ui| {
+                        ui.spacing_mut().item_spacing.x = 6.0;
+                        let chosen = self.send_folders.get(target).cloned();
+                        let choose = Button::new("Choose…").kind(Kind::Ghost);
+                        if ui
+                            .add_enabled(available && !target.is_empty(), choose)
+                            .on_hover_text("Browse the host's folders")
+                            .clicked()
+                        {
+                            self.choose_folder(ui.ctx(), target.to_owned());
+                        }
+                        if chosen.is_some() {
+                            let reset = Button::new("Default").kind(Kind::Ghost);
+                            if ui
+                                .add(reset)
+                                .on_hover_text("Use the host's received-files folder")
+                                .clicked()
+                            {
+                                self.send_folders.remove(target);
+                            }
+                        }
+                        ui.with_layout(Layout::left_to_right(Align::Center), |ui| {
+                            ui.label(RichText::new("Save to").color(theme::MUTED));
+                            let (text, color) = match &chosen {
+                                Some(folder) => (folder.clone(), theme::TEXT),
+                                None => ("Its received-files folder".to_owned(), theme::FAINT),
+                            };
+                            ui.add(
+                                egui::Label::new(RichText::new(text).small().color(color))
+                                    .truncate(),
+                            );
+                        });
+                    },
+                );
+            });
     }
 
     fn sessions_card(&mut self, ui: &mut Ui) {
@@ -1209,63 +1151,6 @@ fn device_summary(
     );
 }
 
-fn loading(ui: &mut Ui) {
-    ui.vertical_centered(|ui| {
-        ui.add_space(8.0);
-        ui.add(egui::Spinner::new().size(18.0));
-    });
-}
-
-/// A folder or video. Returns whether it was opened or played.
-fn library_row(ui: &mut Ui, name: &str, directory: bool) -> (bool, bool) {
-    let sense = if directory {
-        Sense::click()
-    } else {
-        Sense::hover()
-    };
-    let (rect, response) = widgets::row(ui, 34.0, sense);
-    let hot = ui.rect_contains_pointer(rect) || response.has_focus();
-    if hot {
-        ui.painter().rect_filled(rect, 0.0, theme::RAISED);
-    }
-    ui.painter()
-        .hline(rect.x_range(), rect.bottom(), Stroke::new(1.0, theme::LINE));
-    let square =
-        Rect::from_center_size(pos2(rect.left() + 22.0, rect.center().y), Vec2::splat(15.0));
-    let (symbol, color) = if directory {
-        (Icon::Folder, theme::AMBER)
-    } else {
-        (Icon::Film, theme::FAINT)
-    };
-    widgets::paint_icon(ui.painter(), square, symbol, color);
-    let x = rect.left() + 40.0;
-    widgets::text(
-        ui.painter(),
-        pos2(x, rect.center().y),
-        Align2::LEFT_CENTER,
-        name,
-        theme::regular(13.0),
-        theme::TEXT,
-        rect.right() - x - 90.0,
-    );
-    if directory {
-        response.widget_info(|| WidgetInfo::labeled(Role::Button, true, name));
-        let clicked = response.on_hover_cursor(CursorIcon::PointingHand).clicked();
-        return (clicked, false);
-    }
-    let label = format!("Play {name}");
-    let kind = if hot { Kind::Primary } else { Kind::Ghost };
-    let play = Button::new("Play").icon(Icon::Play).kind(kind).height(24.0);
-    let size = vec2(play.width(ui), 24.0);
-    let area = Rect::from_min_size(
-        pos2(rect.right() - 12.0 - size.x, rect.center().y - size.y / 2.0),
-        size,
-    );
-    let button = widgets::place(ui, area, play);
-    button.widget_info(|| WidgetInfo::labeled(Role::Button, true, &label));
-    (false, button.clicked())
-}
-
 fn drop_zone(ui: &mut Ui, hovering: bool) {
     let (row, _) = widgets::row(ui, 58.0, Sense::hover());
     let rect = row.shrink2(vec2(14.0, 0.0));
@@ -1418,8 +1303,18 @@ fn session_row(ui: &mut Ui, session: &mut Session) -> bool {
         name_width,
     );
 
-    // Stream numbers, from the right.
+    // Mute, beside Disconnect, while the session plays the host's sound.
     let mut right = button_rect.left() - 20.0;
+    let mute = (running && session.mode == "Work / Game" && status.audio).then(|| {
+        let button = Button::new(if status.muted { "Unmute" } else { "Mute" });
+        let size = vec2(button.width(ui), 28.0);
+        let rect =
+            Rect::from_min_size(pos2(button_rect.left() - 8.0 - size.x, middle - 14.0), size);
+        right = rect.left() - 20.0;
+        (button, rect)
+    });
+
+    // Stream numbers, from the right.
     let stats = stream_stats(&status.stats);
     if running && rect.width() >= 700.0 {
         for &(value, unit) in stats.iter().rev() {
@@ -1492,6 +1387,15 @@ fn session_row(ui: &mut Ui, session: &mut Session) -> bool {
     if !details.is_empty() {
         response.on_hover_text(details);
     }
+    if let Some((button, rect)) = mute
+        && widgets::place(ui, rect, button)
+            .on_hover_text("Ctrl+Alt+M in the session window")
+            .clicked()
+    {
+        session
+            .proc
+            .command(if status.muted { "unmute" } else { "mute" });
+    }
     if widgets::place(ui, button_rect, button).clicked() {
         if running {
             session.proc.stop();
@@ -1518,7 +1422,7 @@ pub(super) fn codec_setting(ui: &mut Ui, label: &str, value: &mut String, candid
         .selected_text(if value.is_empty() {
             "Automatic"
         } else {
-            value.as_str()
+            media::codec_name(value).unwrap_or(value.as_str())
         })
         .close_behavior(egui::PopupCloseBehavior::CloseOnClickOutside)
         .show_ui(ui, |ui| {
@@ -1527,7 +1431,12 @@ pub(super) fn codec_setting(ui: &mut Ui, label: &str, value: &mut String, candid
                 ui.close();
             }
             for &candidate in candidates {
-                if ui.selectable_label(value == candidate, candidate).clicked() {
+                let name = media::codec_name(candidate).unwrap_or(candidate);
+                if ui
+                    .selectable_label(value == candidate, name)
+                    .on_hover_text(candidate)
+                    .clicked()
+                {
                     *value = candidate.into();
                     ui.close();
                 }

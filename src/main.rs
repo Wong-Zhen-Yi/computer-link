@@ -1,3 +1,4 @@
+mod agents;
 #[cfg(any(target_os = "linux", windows))]
 mod chrome;
 mod client;
@@ -7,21 +8,20 @@ mod host;
 mod hosting;
 mod lan;
 mod launcher;
-mod library;
+mod mcp;
 mod media;
 mod net;
-mod player;
 mod profile;
 mod proto;
 mod settings;
 mod tailnet;
 mod terminal;
 mod transfer;
+#[cfg(windows)]
+mod tray;
 mod update;
+mod videos;
 mod web;
-
-use std::net::SocketAddr;
-use std::time::Duration;
 
 use anyhow::Result;
 #[cfg(target_os = "linux")]
@@ -36,8 +36,11 @@ const CREATE_NO_WINDOW: u32 = 0x08000000;
 /// Remote desktop for your own devices over Tailscale or your LAN.
 /// Run without a command to update ORD, check its dependencies and open the
 /// app window.
+/// The terminal command, linked to (or, on Windows, a shim for) the `ord` program.
+pub const COMMAND: &str = "cl";
+
 #[derive(Parser)]
-#[command(version = env!("ORD_VERSION"))]
+#[command(version = env!("ORD_VERSION"), bin_name = COMMAND)]
 struct Cli {
     /// Open the app window without checking for updates and dependencies
     /// first. Setting ORD_SKIP_CHECKS=1 does the same.
@@ -51,7 +54,7 @@ struct Cli {
 enum Command {
     /// Open the app window (the default).
     Gui {
-        /// Created once the launcher is open. Used by `ord restart`.
+        /// Created once the launcher is open. Used by `cl restart`.
         #[arg(long, hide = true)]
         ready_file: Option<std::path::PathBuf>,
         /// Keep the launcher attached to this terminal and print its log here.
@@ -92,16 +95,28 @@ enum Command {
         #[arg(long, value_enum, default_value_t = lan::Route::Auto)]
         via: lan::Route,
     },
-    /// Send files to another computer's Downloads folder over Tailscale.
+    /// Send files to another computer, over your LAN when both are on it.
     Send {
         /// Tailscale device name or IP.
         device: String,
         /// Files to send. Folders aren't supported; archive them first.
         #[arg(required = true)]
         files: Vec<std::path::PathBuf>,
+        /// Folder on the host to save into, which must exist. `~` and relative
+        /// paths start at the host's home folder. Without it, the host's
+        /// received-files folder (Downloads unless changed) is used.
+        #[arg(long, value_name = "FOLDER")]
+        to: Option<String>,
+        /// How to reach the host: over a shared LAN when possible (auto), the
+        /// LAN only, or Tailscale only. Devices always pair over Tailscale.
+        #[arg(long, value_enum, default_value_t = lan::Route::Auto)]
+        via: lan::Route,
         #[arg(long, default_value_t = proto::DEFAULT_PORT, value_parser = clap::value_parser!(u16).range(1..))]
         port: u16,
     },
+    /// Serve ORD's tools to coding agents such as Claude Code and Codex, as an
+    /// MCP server on stdin and stdout. `cl config` registers it with both.
+    Mcp,
     /// List your Tailscale devices and which ones are hosting.
     Devices {
         #[arg(long, default_value_t = proto::DEFAULT_PORT, value_parser = clap::value_parser!(u16).range(1..))]
@@ -120,7 +135,7 @@ enum Command {
         #[arg(long, value_name = "DIR")]
         chrome_user_data_dir: Option<std::path::PathBuf>,
     },
-    /// Stop hosting and remove what `ord config` set up for this account.
+    /// Stop hosting and remove what `cl config` set up for this account.
     #[cfg(any(target_os = "linux", windows))]
     Uninstall {
         /// Chrome user data directory, when Chrome doesn't use the default.
@@ -141,17 +156,11 @@ enum Command {
         #[arg(long)]
         view_only: bool,
     },
-    #[cfg(target_os = "linux")]
+    #[cfg(any(target_os = "linux", windows))]
     #[command(hide = true)]
     BackgroundHost {
         #[arg(long)]
         login: bool,
-    },
-    #[command(hide = true)]
-    Play {
-        device: String,
-        port: u16,
-        path: String,
     },
 }
 
@@ -248,8 +257,13 @@ fn run(cli: Cli) -> Result<()> {
         }),
         #[cfg(target_os = "linux")]
         Command::BackgroundHost { login } => host_runtime()?.block_on(hosting::supervise(login)),
-        Command::Play { device, port, path } => {
-            player::run(device, port, serde_json::from_str(&path)?)
+        #[cfg(windows)]
+        Command::BackgroundHost { login } => {
+            // Startup runs ORD with a console window. The tray icon replaces
+            // it, and the log goes to host.log.
+            hosting::detach_console();
+            log::info!("background host starting");
+            host_runtime()?.block_on(hosting::supervise(login))
         }
         Command::Connect {
             device,
@@ -269,13 +283,16 @@ fn run(cli: Cli) -> Result<()> {
         Command::Send {
             device,
             files,
+            to,
+            via,
             port,
-        } => transfer::run(device, port, files),
+        } => transfer::run(device, port, files, to, via),
+        Command::Mcp => mcp::run(),
         Command::Devices { port } => tokio::runtime::Runtime::new()?.block_on(devices(port)),
     }
 }
 
-/// A plain `ord`: updates ORD and checks its dependencies when run in a
+/// A plain `cl`: updates ORD and checks its dependencies when run in a
 /// terminal, then opens the launcher, detached from a terminal. When an
 /// update was installed, the new version opens the launcher instead.
 fn open_from_terminal(skip_checks: bool) -> Result<()> {
@@ -299,71 +316,20 @@ fn host_runtime() -> std::io::Result<tokio::runtime::Runtime> {
 }
 
 async fn devices(port: u16) -> Result<()> {
-    let status = tailnet::status().await?;
-    let mut peers: Vec<_> = status.hosts().cloned().collect();
-    peers.sort_by(|a, b| {
-        b.online
-            .cmp(&a.online)
-            .then_with(|| a.short_name().cmp(b.short_name()))
-    });
-
-    let endpoint = net::client()?;
-    let probes = peers.iter().map(|p| {
-        let endpoint = endpoint.clone();
-        let addr = p
-            .ipv4()
-            .filter(|_| p.online)
-            .map(|ip| SocketAddr::new(ip, port));
-        async move {
-            let addr = addr?;
-            Some(
-                match tokio::time::timeout(Duration::from_secs(3), client::probe(&endpoint, addr))
-                    .await
-                {
-                    Ok(Ok(info)) if info.busy => "hosting, in a session".to_string(),
-                    Ok(Ok(_)) => "hosting, ready".to_string(),
-                    Ok(Err(e)) => format!("not hosting ({e})"),
-                    Err(_) => "not hosting".to_string(),
-                },
-            )
-        }
-    });
-    let results = futures_join(probes).await;
-
+    let devices = client::survey(port).await?;
     println!(
         "{:<20} {:<8} {:<16} {:<16} APP",
         "DEVICE", "OS", "ADDRESS", "PATH"
     );
-    for (p, app) in peers.iter().zip(results) {
-        let addr = p.ipv4().map(|ip| ip.to_string()).unwrap_or_default();
-        let path = if p.online {
-            p.path().to_string()
-        } else {
-            "offline".to_string()
-        };
+    for d in devices {
         println!(
             "{:<20} {:<8} {:<16} {:<16} {}",
-            p.short_name(),
-            p.os,
-            addr,
-            path,
-            app.unwrap_or_default()
+            d.name,
+            d.os,
+            d.address.map(|ip| ip.to_string()).unwrap_or_default(),
+            d.path,
+            d.app.unwrap_or_default()
         );
     }
-    endpoint.wait_idle().await;
     Ok(())
-}
-
-async fn futures_join<F: std::future::Future + Send + 'static>(
-    futs: impl Iterator<Item = F>,
-) -> Vec<F::Output>
-where
-    F::Output: Send + 'static,
-{
-    let handles: Vec<_> = futs.map(tokio::spawn).collect();
-    let mut out = Vec::with_capacity(handles.len());
-    for h in handles {
-        out.push(h.await.expect("probe task panicked"));
-    }
-    out
 }

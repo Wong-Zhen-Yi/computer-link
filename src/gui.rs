@@ -1,10 +1,10 @@
 //! Launcher and device browser. Each outgoing session runs in its own process.
 
-use std::collections::VecDeque;
-use std::io::{BufRead, BufReader, Read};
+use std::collections::{HashMap, VecDeque};
+use std::io::{BufRead, BufReader, Read, Write};
 use std::net::SocketAddr;
 use std::path::PathBuf;
-use std::process::{Child, Command, Stdio};
+use std::process::{Child, ChildStdin, Command, Stdio};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
@@ -12,16 +12,16 @@ use anyhow::{Context, Result};
 use eframe::egui;
 
 mod dialogs;
+mod folders;
 mod theme;
 mod view;
 mod widgets;
 
 use crate::hosting;
 use crate::lan::Route;
-use crate::proto::{LibraryReply, LibraryRequest, MediaPath};
 use crate::settings::{APP_ID, Settings};
 use crate::tailnet::{self, Node};
-use crate::{client, launcher, library, media, net, proto, web};
+use crate::{client, launcher, media, net, proto, web};
 
 const REFRESH_EVERY: Duration = Duration::from_secs(15);
 const LOG_LINES: usize = 500;
@@ -44,7 +44,7 @@ pub fn check_display() -> Result<()> {
     #[cfg(target_os = "linux")]
     anyhow::ensure!(
         display_configured(),
-        "the ORD window needs a graphical session. Run it from your desktop, or use `ord --help` for terminal commands"
+        "the ORD window needs a graphical session. Run it from your desktop, or use `cl --help` for terminal commands"
     );
     Ok(())
 }
@@ -133,6 +133,8 @@ struct Tailnet {
 /// A child `ord` process and the last thing it said.
 struct Proc {
     child: Option<Child>,
+    /// Takes commands such as `mute`, one per line (see `client::read_commands`).
+    stdin: Option<ChildStdin>,
     status: Arc<Mutex<Status>>,
     exited: Option<String>,
 }
@@ -149,6 +151,9 @@ struct Status {
     size: String,
     /// Whether Tailscale said it is relaying this session.
     relayed: bool,
+    /// Whether the session plays the host's sound, and whether it is muted.
+    audio: bool,
+    muted: bool,
     /// The latest file transfer line.
     files: String,
     error: Option<String>,
@@ -175,11 +180,12 @@ impl Proc {
         }
         let mut child = command
             .args(args)
-            .stdin(Stdio::null())
+            .stdin(Stdio::piped())
             .stdout(Stdio::piped())
             .stderr(Stdio::piped())
             .spawn()
             .context("could not start ord")?;
+        let stdin = child.stdin.take();
         let status = Arc::new(Mutex::new(Status::default()));
         let out: Box<dyn Read + Send> = Box::new(child.stdout.take().unwrap());
         let err: Box<dyn Read + Send> = Box::new(child.stderr.take().unwrap());
@@ -203,9 +209,21 @@ impl Proc {
         }
         Ok(Self {
             child: Some(child),
+            stdin,
             status,
             exited: None,
         })
+    }
+
+    /// Sends the child one line on stdin.
+    fn command(&mut self, line: &str) {
+        if let Some(stdin) = &mut self.stdin
+            && writeln!(stdin, "{line}")
+                .and_then(|_| stdin.flush())
+                .is_err()
+        {
+            self.stdin = None;
+        }
     }
 
     fn status(&self) -> Status {
@@ -244,6 +262,7 @@ impl Proc {
             return;
         };
         self.exited.get_or_insert_with(|| "Stopped".into());
+        self.stdin = None;
         std::thread::spawn(move || {
             #[cfg(unix)]
             {
@@ -271,7 +290,7 @@ impl Drop for Proc {
 }
 
 /// `[2026-11-29T01:25:43Z INFO ] message` → ("INFO", "message").
-fn split_log_line(line: &str) -> (&str, &str) {
+pub(crate) fn split_log_line(line: &str) -> (&str, &str) {
     if let Some(rest) = line.strip_prefix('[')
         && let Some((head, msg)) = rest.split_once("] ")
     {
@@ -285,6 +304,8 @@ fn interpret_session(s: &mut Status, msg: &str) {
     if msg.starts_with("connected to ") {
         s.text = "Connected".into();
         s.stats.clear();
+        s.audio = msg.contains(", audio on, ");
+        s.muted = false;
         if let Some((_, via)) = msg.rsplit_once(" over ")
             && let Some((route, _)) = via.split_once(": ")
         {
@@ -296,6 +317,10 @@ fn interpret_session(s: &mut Status, msg: &str) {
         {
             s.size = size.replace('x', " × ");
         }
+    } else if msg == "audio muted" || msg == "audio unmuted" {
+        s.muted = msg == "audio muted";
+    } else if msg.starts_with("no audio playback") {
+        s.audio = false;
     } else if msg.contains(" fps, ") {
         s.stats = msg.to_string();
     } else if let Some(reason) = msg.strip_prefix("session ended: ") {
@@ -307,7 +332,17 @@ fn interpret_session(s: &mut Status, msg: &str) {
         s.text = "No shared LAN, trying Tailscale…".into();
     } else if let Some(rest) = msg.strip_prefix("sending to ") {
         s.text = "Sending files".into();
-        s.stats = format!("to {rest}");
+        // "<host> over <route>, which saves files in <folder>"
+        match rest.split_once(" over ").and_then(|(host, after)| {
+            let (route, folder) = after.split_once(", which saves files in ")?;
+            Some((host, route, folder))
+        }) {
+            Some((host, route, folder)) => {
+                s.route = route.to_owned();
+                s.stats = format!("to {host}, into {folder}");
+            }
+            None => s.stats = format!("to {rest}"),
+        }
     } else if msg.starts_with("sending ")
         || msg.starts_with("sent ")
         || msg.starts_with("could not send ")
@@ -322,47 +357,10 @@ struct Session {
     proc: Proc,
 }
 
+/// The device the workspace shows.
 #[derive(Default)]
-struct Browser {
+struct Selection {
     device: String,
-    target: String,
-    port: u16,
-    roots: Vec<proto::LibraryRoot>,
-    path: Option<MediaPath>,
-    entries: Vec<proto::MediaEntry>,
-    more: bool,
-    pending: Option<tokio::sync::oneshot::Receiver<Result<LibraryReply>>>,
-    error: Option<String>,
-}
-
-impl Browser {
-    fn open(&mut self, rt: &tokio::runtime::Runtime, port: u16, request: LibraryRequest) {
-        self.error = None;
-        self.more = false;
-        match &request {
-            LibraryRequest::Roots => {
-                self.target = self.device.trim().into();
-                self.port = port;
-                self.roots.clear();
-                self.path = None;
-                self.entries.clear();
-            }
-            LibraryRequest::Browse { path, after } => {
-                self.path = Some(path.clone());
-                if after.is_none() {
-                    self.entries.clear();
-                }
-            }
-            LibraryRequest::Open { .. } => return,
-        }
-        let target = self.target.clone();
-        let port = self.port;
-        let (ready, pending) = tokio::sync::oneshot::channel();
-        self.pending = Some(pending);
-        rt.spawn(async move {
-            let _ = ready.send(library::browse(target, port, request).await);
-        });
-    }
 }
 
 struct Gui {
@@ -374,28 +372,32 @@ struct Gui {
     manual_target: bool,
     filter: String,
     host_settings: bool,
-    browser: Browser,
+    selection: Selection,
     view_only: bool,
     route: Route,
     address: String,
     settings: Settings,
-    library_folder: String,
     received_folder: String,
     remote_port: u16,
     capabilities: Result<media::Capabilities>,
     decoder: String,
     host: hosting::State,
-    #[cfg(target_os = "linux")]
+    #[cfg(any(target_os = "linux", windows))]
     registration: String,
-    #[cfg(target_os = "linux")]
+    #[cfg(any(target_os = "linux", windows))]
     host_job: Option<tokio::sync::oneshot::Receiver<Result<()>>>,
-    #[cfg(target_os = "linux")]
+    #[cfg(any(target_os = "linux", windows))]
     host_poll: Option<tokio::sync::oneshot::Receiver<Result<hosting::State>>>,
-    #[cfg(target_os = "linux")]
+    #[cfg(any(target_os = "linux", windows))]
     last_host_poll: Option<Instant>,
     sessions: Vec<Session>,
     /// Files dropped on the launcher, waiting for a device to send them to.
     outgoing: Vec<PathBuf>,
+    /// The folder on each host that files sent from here go to, when it
+    /// isn't the host's own received-files folder.
+    send_folders: HashMap<String, String>,
+    /// The open "choose a folder" window.
+    browser: Option<folders::Browser>,
     log: Log,
     show_log: bool,
     debug_logs: bool,
@@ -431,7 +433,7 @@ impl Gui {
             manual_target: false,
             filter: String::new(),
             host_settings: false,
-            browser: Browser::default(),
+            selection: Selection::default(),
             view_only: stored("view_only").as_deref() == Some("true"),
             route: stored("route")
                 .as_deref()
@@ -439,22 +441,25 @@ impl Gui {
                 .unwrap_or_default(),
             address: String::new(),
             settings,
-            library_folder: String::new(),
             received_folder: String::new(),
             remote_port: stored_port("remote_port"),
             capabilities: media::Capabilities::detect(),
             decoder: stored("decoder").unwrap_or_default(),
             host: hosting::State::Stopped,
-            #[cfg(target_os = "linux")]
+            #[cfg(any(target_os = "linux", windows))]
             registration: String::new(),
-            #[cfg(target_os = "linux")]
+            #[cfg(any(target_os = "linux", windows))]
             host_job: None,
-            #[cfg(target_os = "linux")]
+            #[cfg(any(target_os = "linux", windows))]
             host_poll: None,
-            #[cfg(target_os = "linux")]
+            #[cfg(any(target_os = "linux", windows))]
             last_host_poll: None,
             sessions: Vec::new(),
             outgoing: Vec::new(),
+            send_folders: stored("send_folders")
+                .and_then(|json| serde_json::from_str(&json).ok())
+                .unwrap_or_default(),
+            browser: None,
             log: Arc::default(),
             show_log: false,
             debug_logs: stored("debug_logs").as_deref() == Some("true"),
@@ -470,10 +475,9 @@ impl Gui {
         self.save_preferences = false;
         self.remote_port = launch.port;
         self.manual_target = true;
-        self.browser.device = launch.address.clone();
+        self.selection.device = launch.address.clone();
         if launch.video {
-            self.browser
-                .open(&self.rt, launch.port, LibraryRequest::Roots);
+            self.open_videos_of(launch.address, launch.port);
         } else {
             self.view_only = launch.view_only;
             self.connect(ctx, launch.address.clone(), launch.address);
@@ -615,18 +619,6 @@ impl Gui {
             if edit.received != previous.received {
                 settings.received.clone_from(&edit.received);
             }
-            settings.libraries.retain(|folder| {
-                edit.libraries.contains(folder) || !previous.libraries.contains(folder)
-            });
-            for folder in &edit.libraries {
-                if !previous.libraries.contains(folder) && !settings.libraries.contains(folder) {
-                    anyhow::ensure!(
-                        settings.libraries.len() < library::MAX_ROOTS,
-                        "the library list is full"
-                    );
-                    settings.libraries.push(folder.clone());
-                }
-            }
             Ok(())
         }) {
             Ok(settings) => self.settings = settings,
@@ -637,7 +629,7 @@ impl Gui {
         }
     }
 
-    #[cfg(target_os = "linux")]
+    #[cfg(any(target_os = "linux", windows))]
     fn host_action(
         &mut self,
         ctx: &egui::Context,
@@ -652,7 +644,7 @@ impl Gui {
         });
     }
 
-    #[cfg(target_os = "linux")]
+    #[cfg(any(target_os = "linux", windows))]
     fn poll_host(&mut self, ctx: &egui::Context) {
         use tokio::sync::oneshot::error::TryRecvError;
 
@@ -731,11 +723,15 @@ impl Gui {
     fn send_files(&mut self, ctx: &egui::Context, target: String, label: String) {
         let mut args = vec![
             "send".to_string(),
-            target,
+            target.clone(),
             "--port".into(),
             self.remote_port.to_string(),
-            "--".into(),
+            format!("--via={}", self.route.as_arg()),
         ];
+        if let Some(folder) = self.send_folders.get(&target) {
+            args.push(format!("--to={folder}"));
+        }
+        args.push("--".into());
         args.extend(
             self.outgoing
                 .iter()
@@ -746,17 +742,46 @@ impl Gui {
         }
     }
 
-    fn play(&mut self, target: String, port: u16, path: MediaPath, ctx: &egui::Context) {
-        let label = path.parts.last().cloned().unwrap_or_else(|| "Video".into());
-        let path = match serde_json::to_string(&path) {
-            Ok(path) => path,
-            Err(e) => {
-                self.notice = Some(e.to_string());
-                return;
+    /// The address of a device's Videos page, from the device list.
+    fn videos_url(&self, device: &str) -> Option<String> {
+        let tailnet = self.tailnet.lock().unwrap();
+        let node = tailnet
+            .devices
+            .iter()
+            .map(|d| &d.node)
+            .chain(tailnet.me.as_ref())
+            .find(|n| n.short_name() == device || n.dns() == device)?;
+        (!node.dns().is_empty()).then(|| crate::videos::url(node.dns(), self.remote_port))
+    }
+
+    fn open_videos(&mut self, url: &str) {
+        if let Err(e) = open::that_detached(url) {
+            self.notice = Some(format!("Could not open a browser for {url}: {e}"));
+        }
+    }
+
+    /// Opens Videos for a name or address the device list may not hold yet.
+    fn open_videos_of(&self, device: String, port: u16) {
+        self.rt.spawn(async move {
+            let url = match tailnet::status().await {
+                Ok(status) => status
+                    .find(&device)
+                    .filter(|n| !n.dns().is_empty())
+                    .map(|n| crate::videos::url(n.dns(), port)),
+                Err(e) => {
+                    log::warn!("could not find {device}: {e:#}");
+                    return;
+                }
+            };
+            match url {
+                Some(url) => {
+                    if let Err(e) = open::that_detached(&url) {
+                        log::warn!("could not open a browser for {url}: {e}");
+                    }
+                }
+                None => log::warn!("{device} has no MagicDNS name, which Videos needs"),
             }
-        };
-        let args = ["play".to_string(), target, port.to_string(), path];
-        self.open_process(&args, label, "Video", "Player opened", ctx);
+        });
     }
 
     fn open_process(
@@ -842,12 +867,15 @@ impl eframe::App for Gui {
         storage.set_string("remote_port", self.remote_port.to_string());
         storage.set_string("decoder", self.decoder.clone());
         storage.set_string("debug_logs", self.debug_logs.to_string());
+        if let Ok(json) = serde_json::to_string(&self.send_folders) {
+            storage.set_string("send_folders", json);
+        }
     }
 
     fn ui(&mut self, ui: &mut egui::Ui, _frame: &mut eframe::Frame) {
         let ctx = ui.ctx().clone();
         self.refresh(ctx.clone(), false);
-        #[cfg(target_os = "linux")]
+        #[cfg(any(target_os = "linux", windows))]
         self.poll_host(&ctx);
         // Keep child-process state and timers current even when idle.
         ctx.request_repaint_after(Duration::from_secs(1));
@@ -864,25 +892,6 @@ impl eframe::App for Gui {
 }
 
 impl Gui {
-    fn add_library(&mut self) {
-        let path = PathBuf::from(self.library_folder.trim());
-        if !path.is_absolute() {
-            self.notice = Some("Enter an absolute folder path.".into());
-            return;
-        }
-        match path.canonicalize() {
-            Ok(path) if path.is_dir() => {
-                if !self.settings.libraries.contains(&path) {
-                    let previous = self.settings.clone();
-                    self.settings.libraries.push(path);
-                    self.save_host_settings(previous);
-                }
-                self.library_folder.clear();
-            }
-            _ => self.notice = Some("The folder is unavailable.".into()),
-        }
-    }
-
     /// Saves `folder` as where received files go, or Downloads for `None`.
     fn set_received(&mut self, folder: Option<PathBuf>) {
         let folder = match folder {
@@ -909,9 +918,8 @@ impl Gui {
 
     fn select_device(&mut self, target: &str, manual: bool) {
         self.manual_target = manual;
-        self.browser = Browser {
+        self.selection = Selection {
             device: target.to_owned(),
-            ..Browser::default()
         };
     }
 }
@@ -921,7 +929,7 @@ mod tests {
     use super::*;
 
     #[test]
-    fn workspace_selection_resets_library_and_keeps_queued_files() {
+    fn workspace_selection_keeps_queued_files() {
         let ctx = egui::Context::default();
         let mut app = Gui::new(&eframe::CreationContext::_new_kittest(ctx.clone())).unwrap();
         app.last_refresh = Some(Instant::now());
@@ -952,10 +960,8 @@ mod tests {
             ctx.run_ui(input, |ui| eframe::App::ui(app, ui, frame))
         };
         render(&mut app, &mut frame, 1380.0, vec![]);
-        assert_eq!(app.browser.device, "studio");
+        assert_eq!(app.selection.device, "studio");
         app.outgoing.push("queued.txt".into());
-        app.browser.target = "studio".into();
-        app.browser.port = app.remote_port;
         let output = render(&mut app, &mut frame, 1380.0, vec![]);
         let pos = output
             .shapes
@@ -983,8 +989,7 @@ mod tests {
                 ],
             );
         }
-        assert_eq!(app.browser.device, "workshop");
-        assert!(app.browser.target.is_empty());
+        assert_eq!(app.selection.device, "workshop");
         assert_eq!(app.outgoing, vec![PathBuf::from("queued.txt")]);
         render(&mut app, &mut frame, 560.0, vec![]);
     }
@@ -1001,6 +1006,7 @@ mod tests {
                 mode: "Files",
                 proc: Proc {
                     child: None,
+                    stdin: None,
                     status: Arc::default(),
                     exited: Some("Ended".into()),
                 },
@@ -1061,6 +1067,35 @@ mod tests {
         assert_eq!(status.route, "LAN");
         assert_eq!(status.size, "1920 × 1080");
         assert_eq!(status.stats, "60 fps, 12 Mbit/s");
+    }
+
+    #[test]
+    fn file_sends_show_route_and_folder() {
+        let mut status = Status::default();
+        interpret_session(
+            &mut status,
+            "sending to studio over LAN, which saves files in /home/me/Work, Notes",
+        );
+        assert_eq!(status.text, "Sending files");
+        assert_eq!(status.route, "LAN");
+        assert_eq!(status.stats, "to studio, into /home/me/Work, Notes");
+    }
+
+    #[test]
+    fn tracks_audio_and_mute() {
+        let mut status = Status::default();
+        interpret_session(
+            &mut status,
+            "connected to studio (linux) over LAN: 1920x1080 at 60 fps, game profile, \
+             encoder x264enc, audio on, decoder avdec_h264",
+        );
+        assert!(status.audio && !status.muted);
+        interpret_session(&mut status, "audio muted");
+        assert!(status.muted);
+        interpret_session(&mut status, "audio unmuted");
+        assert!(!status.muted);
+        interpret_session(&mut status, "no audio playback: no sink");
+        assert!(!status.audio);
     }
 
     #[test]

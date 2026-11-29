@@ -20,7 +20,7 @@ use winit::keyboard::KeyCode;
 
 use crate::profile::Profile;
 
-/// Desktop protocol version. New library requests use appended variants.
+/// Desktop protocol version. New requests use appended variants.
 pub const VERSION: u32 = 1;
 pub const ALPN: &[u8] = b"ord/1";
 pub const DEFAULT_PORT: u16 = 47820;
@@ -41,7 +41,9 @@ pub enum Request {
     Session {
         profile: Profile,
     },
-    Library(LibraryRequest),
+    /// The old launcher Video browser, replaced by the Videos web page. Kept
+    /// so later variants keep their wire tags; the host refuses it.
+    Library(Retired),
     /// Replaced by `LanPair`. Kept so later variants keep their wire tags.
     EthernetPair,
     /// Redeems a `LanPair` ticket on the direct LAN connection.
@@ -51,8 +53,25 @@ pub enum Request {
     },
     /// Asks, over Tailscale, for a ticket to start a session on the LAN.
     LanPair,
-    /// Opens a connection for sending files to the host (see `Upload`).
+    /// Opens a connection for sending files to the host (see `Upload`),
+    /// saved in the host's received-files folder.
     Files,
+    /// Like `Files`, saving into `folder` on the host when it is set. A
+    /// relative folder or one starting with `~` is under the host's home.
+    FilesTo {
+        folder: Option<String>,
+    },
+    /// Redeems a `LanPair` ticket on the direct LAN connection to send files,
+    /// like `FilesTo`.
+    LanFiles {
+        ticket: LanTicket,
+        folder: Option<String>,
+    },
+    /// Lists the folders in `path` on the host (its home when unset), for
+    /// choosing where sent files go.
+    Folders {
+        path: Option<String>,
+    },
 }
 
 #[derive(Debug, Serialize, Deserialize)]
@@ -60,7 +79,8 @@ pub enum Reply {
     Info(HostInfo),
     Accepted(Session),
     Refused(String),
-    Library(LibraryReply),
+    /// See `Request::Library`.
+    Library(Retired),
     /// Replaced by `LanPair`. Kept so later variants keep their wire tags.
     EthernetPair(EthernetPair),
     LanPair(LanPair),
@@ -69,6 +89,19 @@ pub enum Reply {
         host: String,
         folder: String,
     },
+    Folders(FolderList),
+}
+
+/// One folder on the host and the folders inside it.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct FolderList {
+    /// The folder, as an absolute path on the host.
+    pub path: String,
+    pub parent: Option<String>,
+    /// Names of the folders inside, sorted. Cut short in very large folders.
+    pub folders: Vec<String>,
+    /// The host's Downloads folder and its received-files folder, as shortcuts.
+    pub places: Vec<String>,
 }
 
 pub type LanTicket = [u8; 32];
@@ -88,59 +121,10 @@ pub struct LanPair {
     pub ticket: LanTicket,
 }
 
-#[derive(Debug, Clone, Serialize, Deserialize)]
-pub struct MediaPath {
-    pub library: u64,
-    pub parts: Vec<String>,
-}
-
+/// A placeholder for a removed message. It reads any payload an older peer
+/// sends after the variant tag and writes none.
 #[derive(Debug, Serialize, Deserialize)]
-pub enum LibraryRequest {
-    Roots,
-    Browse {
-        path: MediaPath,
-        after: Option<String>,
-    },
-    Open {
-        path: MediaPath,
-        start_ms: Option<u64>,
-    },
-}
-
-#[derive(Debug, Serialize, Deserialize)]
-pub enum LibraryReply {
-    Roots(Vec<LibraryRoot>),
-    Entries {
-        entries: Vec<MediaEntry>,
-        more: bool,
-    },
-    Original {
-        bytes: u64,
-    },
-    Transcoded {
-        duration_ms: Option<u64>,
-    },
-}
-
-#[derive(Debug, Clone, Serialize, Deserialize)]
-pub struct LibraryRoot {
-    pub id: u64,
-    pub name: String,
-}
-
-#[derive(Debug, Clone, Serialize, Deserialize)]
-pub struct MediaEntry {
-    pub name: String,
-    pub directory: bool,
-}
-
-#[derive(Debug, Serialize, Deserialize)]
-pub struct FileRead {
-    pub offset: u64,
-    pub bytes: u32,
-}
-
-pub const FILE_CHUNK: u32 = 512 * 1024;
+pub struct Retired;
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct HostInfo {
@@ -308,16 +292,19 @@ mod tests {
             };
             assert_eq!(postcard::to_stdvec(&hello).unwrap(), [1, 1, value as u8]);
         }
-        let hello = Hello {
-            version: VERSION,
-            request: Request::Library(LibraryRequest::Roots),
-        };
-        assert_eq!(postcard::to_stdvec(&hello).unwrap(), [1, 2, 0]);
+        // An older viewer's library request still reads as `Library`.
+        let old: Hello = postcard::from_bytes(&[1, 2, 0]).unwrap();
+        assert!(matches!(old.request, Request::Library(Retired)));
         let hello = Hello {
             version: VERSION,
             request: Request::Files,
         };
         assert_eq!(postcard::to_stdvec(&hello).unwrap(), [1, 6]);
+        let hello = Hello {
+            version: VERSION,
+            request: Request::FilesTo { folder: None },
+        };
+        assert_eq!(postcard::to_stdvec(&hello).unwrap(), [1, 7, 0]);
         assert_eq!(Profile::Work.client_request(), Profile::Game);
         assert_eq!(Profile::Game.client_request(), Profile::Game);
         for profile in [Profile::Work, Profile::Game] {

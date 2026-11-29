@@ -65,6 +65,10 @@ h3 { font-size: 0.95rem; margin: 14px 0 6px; }
 
 .topbar { display: flex; gap: 12px; align-items: center; margin-bottom: 18px; }
 .topbar p { margin: 2px 0 0; font-size: 0.9rem; }
+.videos-link {
+  margin-left: auto; padding: 10px 14px; border-radius: 10px;
+  background: var(--panel-2); color: var(--text); text-decoration: none; font-weight: 600;
+}
 
 section {
   background: var(--panel);

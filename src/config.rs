@@ -1,4 +1,4 @@
-//! `ord config`: checks what ORD needs on this computer and sets up what it can.
+//! `cl config`: checks what ORD needs on this computer and sets up what it can.
 //!
 //! ORD's own per-user files (the installed copy, terminal command, startup
 //! entry and Chrome companion) are set up without asking. System changes, such
@@ -40,7 +40,7 @@ pub(crate) enum Mark {
     Problem,
 }
 
-/// Prints one result line in the `ord config` format.
+/// Prints one result line in the `cl config` format.
 pub(crate) fn line(mark: Mark, name: &str, detail: impl Display) {
     let tag = match mark {
         Mark::Ready => " ok ",
@@ -222,12 +222,18 @@ pub async fn run(options: Options) -> Result<()> {
     os::finish(&mut setup, options.chrome_user_data_dir).await?;
     #[cfg(windows)]
     os::finish(&mut setup)?;
+    #[cfg(windows)]
+    os::host(&mut setup).await;
+    #[cfg(target_os = "linux")]
+    agents(&mut setup, &crate::hosting::binary_path()?);
+    #[cfg(not(target_os = "linux"))]
+    agents(&mut setup, &std::env::current_exe()?);
 
     println!();
     if !setup.problems.is_empty() {
         let names = setup.problems.join(", ");
         if setup.check_only {
-            bail!("needs attention: {names}. Run `ord config` to set it up");
+            bail!("needs attention: {names}. Run `cl config` to set it up");
         }
         bail!("needs attention: {names}. See the steps above");
     }
@@ -242,7 +248,7 @@ pub async fn run(options: Options) -> Result<()> {
     Ok(())
 }
 
-/// The dependency checks a plain `ord` runs before it opens the launcher:
+/// The dependency checks a plain `cl` runs before it opens the launcher:
 /// GStreamer, FFmpeg and Tailscale, plus the desktop session and kernel on
 /// Linux. Changes nothing and prints only what needs attention.
 pub async fn check_dependencies() {
@@ -266,9 +272,9 @@ pub async fn check_dependencies() {
             "GStreamer, FFmpeg and Tailscale are ready",
         );
     } else if setup.problems.is_empty() {
-        println!("       Run `ord config` to set up the optional parts.");
+        println!("       Run `cl config` to set up the optional parts.");
     } else {
-        println!("       Run `ord config` to set up what is missing.");
+        println!("       Run `cl config` to set up what is missing.");
     }
 }
 
@@ -277,11 +283,83 @@ pub use linux::uninstall;
 #[cfg(windows)]
 pub use windows::{add_to_path, uninstall};
 
+/// Registers ORD's MCP server (`cl mcp`) with Claude Code and Codex. Like
+/// the Chrome companion, this changes only per-user files, so it is done
+/// without asking.
+fn agents(setup: &mut Setup, exe: &Path) {
+    use crate::agents::Status;
+    for agent in crate::agents::Agent::ALL {
+        let name = agent.name();
+        let ready = || match agent.location() {
+            Ok(file) => format!(
+                "can use ORD's tools (MCP server `ord` in {})",
+                file.display()
+            ),
+            Err(_) => "can use ORD's tools".to_string(),
+        };
+        let problem = match agent.status(exe) {
+            Ok(Status::NotInstalled) => {
+                setup.report(Mark::Note, name, "not installed. Skipped");
+                continue;
+            }
+            Ok(Status::Registered) => {
+                setup.report(Mark::Ready, name, ready());
+                continue;
+            }
+            Ok(Status::Taken(command)) => {
+                setup.report(
+                    Mark::Warning,
+                    name,
+                    format!("another MCP server named `ord` runs {command}. Left alone"),
+                );
+                continue;
+            }
+            Ok(Status::Unregistered) => "ORD's MCP server is not registered".to_string(),
+            Ok(Status::Outdated(old)) => format!("ORD's MCP server runs {old}"),
+            Err(e) => {
+                setup.report(Mark::Warning, name, format!("{e:#}"));
+                continue;
+            }
+        };
+        if !setup.may_change() {
+            setup.report(Mark::Warning, name, problem);
+            continue;
+        }
+        match agent.register(exe) {
+            Ok(()) => setup.report(Mark::Ready, name, ready()),
+            Err(e) => setup.report(
+                Mark::Warning,
+                name,
+                format!("could not register ORD's MCP server: {e:#}"),
+            ),
+        }
+    }
+}
+
+/// Removes ORD's MCP server from Claude Code and Codex, for `cl uninstall`.
+#[cfg(any(target_os = "linux", windows))]
+fn unregister_agents() {
+    for agent in crate::agents::Agent::ALL {
+        match agent.unregister() {
+            Ok(true) => println!("Removed ORD's MCP server from {}.", agent.name()),
+            Ok(false) => {}
+            Err(e) => println!(
+                "Could not remove ORD's MCP server from {}: {e:#}",
+                agent.name()
+            ),
+        }
+    }
+}
+
 /// The phone web app, as the running host last reported it.
 fn phone(setup: &mut Setup) {
     const NAME: &str = "Phone access";
     match crate::web::read_status() {
-        Some(status) if status.ready => setup.report(Mark::Ready, NAME, status.url),
+        Some(status) if status.ready => setup.report(
+            Mark::Ready,
+            NAME,
+            format!("{}, Videos at {}videos/", status.url, status.url),
+        ),
         Some(crate::web::Status {
             problem: Some(why), ..
         }) => setup.report(Mark::Warning, NAME, why),
@@ -417,9 +495,8 @@ fn gstreamer(setup: &mut Setup) {
         }
     }
     if still_missing {
-        setup.say(
-            "Some elements are still missing. Open a new terminal and run `ord config` again.",
-        );
+        setup
+            .say("Some elements are still missing. Open a new terminal and run `cl config` again.");
     }
 }
 
@@ -456,15 +533,11 @@ fn ffmpeg_problem() -> Option<&'static str> {
     if !encoders.split_whitespace().any(|word| word == "libx264") {
         return Some("this FFmpeg has no libx264 encoder");
     }
-    let protocols = output(&ffmpeg, &["-hide_banner", "-protocols"]).unwrap_or_default();
-    if !protocols.lines().any(|line| line.trim() == "fd") {
-        return Some("this FFmpeg has no fd: input");
-    }
     None
 }
 
 fn ffmpeg(setup: &mut Setup) {
-    const NAME: &str = "Video transcoding";
+    const NAME: &str = "Videos (FFmpeg)";
     let Some(problem) = ffmpeg_problem() else {
         setup.report(Mark::Ready, NAME, "FFmpeg ready");
         return;
@@ -472,14 +545,14 @@ fn ffmpeg(setup: &mut Setup) {
     setup.report(
         Mark::Warning,
         NAME,
-        format!("{problem}. Shared videos a viewer can't decode won't play"),
+        format!("{problem}. Videos can't scan libraries or convert files a browser can't play"),
     );
     if let Some(fix) = os::ffmpeg_fix()
         && setup.offer(&fix)
     {
         match ffmpeg_problem() {
             None => setup.fixed(NAME, "FFmpeg ready"),
-            Some(_) => setup.say("Open a new terminal and run `ord config` again to confirm."),
+            Some(_) => setup.say("Open a new terminal and run `cl config` again to confirm."),
         }
     }
 }
@@ -746,7 +819,7 @@ mod linux {
             setup.report(
                 Mark::Warning,
                 NAME,
-                "none in this terminal. Run `ord config` from your X11 desktop to start hosting",
+                "none in this terminal. Run `cl config` from your X11 desktop to start hosting",
             );
         }
     }
@@ -950,6 +1023,7 @@ mod linux {
         let registration = Registration::new(chrome_user_data_dir)?;
         registration.uninstall()?;
         println!("Removed the Chrome companion. Remove the extension in chrome://extensions.");
+        super::unregister_agents();
         println!("Your preferences and shared folders are kept.");
         Ok(())
     }
@@ -1038,6 +1112,56 @@ mod windows {
         Ok(())
     }
 
+    /// Registers hosting at sign-in (shown in Task Manager's Startup apps)
+    /// and reports the background host.
+    pub async fn host(setup: &mut Setup) {
+        use crate::hosting::{self, State};
+        const NAME: &str = "Background host";
+        let settings = match Settings::read() {
+            Ok(settings) => settings,
+            Err(e) => return setup.report(Mark::Warning, NAME, format!("{e:#}")),
+        };
+        let mut registered = false;
+        if setup.may_change() {
+            match hosting::ensure_registered(&settings) {
+                Ok(changed) => registered = changed,
+                Err(e) => {
+                    return setup.report(
+                        Mark::Problem,
+                        NAME,
+                        format!("could not register startup: {e:#}"),
+                    );
+                }
+            }
+        }
+        let startup = hosting::startup_status(&settings).unwrap_or("unknown");
+        let mut state = hosting::status().await.unwrap_or_default();
+        if registered && startup == "Enabled" && !state.active() {
+            match hosting::start().await {
+                Ok(()) => state = hosting::status().await.unwrap_or_default(),
+                Err(e) => setup.say(format!("Could not start the background host: {e:#}")),
+            }
+        }
+        match &state {
+            State::Ready(address) => setup.report(Mark::Ready, NAME, format!("ready at {address}")),
+            State::Busy(who) => setup.report(Mark::Ready, NAME, format!("in a session with {who}")),
+            State::Starting => setup.report(Mark::Note, NAME, "starting"),
+            State::Waiting(why) => setup.report(Mark::Warning, NAME, format!("waiting: {why}")),
+            State::Blocked(why) => setup.report(Mark::Problem, NAME, why),
+            State::Stopped if startup == "Off" => setup.report(
+                Mark::Note,
+                NAME,
+                "off. Turn on Host at sign-in in the launcher to host this computer",
+            ),
+            State::Stopped if startup == "Enabled" => setup.report(
+                Mark::Note,
+                NAME,
+                "stopped for this sign-in. Click Start hosting in the launcher",
+            ),
+            State::Stopped => setup.report(Mark::Warning, NAME, startup),
+        }
+    }
+
     fn normalize(dir: &str) -> String {
         dir.trim().trim_end_matches(['\\', '/']).to_lowercase()
     }
@@ -1118,17 +1242,23 @@ mod windows {
         }
     }
 
-    /// Puts ord.exe's folder on the Path so `ord` works in a new terminal.
+    /// Writes `cl.cmd` next to ord.exe and puts that folder on the Path so
+    /// `cl` works in a new terminal.
     fn ord_path(setup: &mut Setup, exe: &Path) -> Result<()> {
         let Some(dir) = exe.parent() else {
             return Ok(());
         };
+        if setup.may_change()
+            && let Err(e) = crate::terminal::write_shim(exe)
+        {
+            setup.report(Mark::Problem, "cl command", format!("{e:#}"));
+        }
         on_path(
             setup,
-            "ORD on Path",
+            "cl on Path",
             dir,
-            "so `ord` doesn't work in a terminal",
-            "Open a new terminal to run `ord`",
+            "so `cl` doesn't work in a terminal",
+            "Open a new terminal to run `cl`",
         )
     }
 
@@ -1347,8 +1477,11 @@ mod windows {
     }
 
     pub fn uninstall() -> Result<()> {
+        tokio::runtime::Runtime::new()?.block_on(crate::hosting::uninstall())?;
+        println!("Stopped hosting and removed ORD from Task Manager's Startup apps.");
         Registration::new()?.uninstall()?;
         println!("Removed the Chrome companion. Remove the extension in chrome://extensions.");
+        super::unregister_agents();
         let port = Settings::read()?.port;
         let exe = std::env::current_exe()?;
         if rule_matches(port, &exe) || phone_rule_matches(port, &exe) {
