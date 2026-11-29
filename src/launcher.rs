@@ -1,0 +1,282 @@
+//! Keeps one ORD launcher open per login. Terminal commands reach the open
+//! launcher through files in ORD's data directory:
+//!
+//! - `launcher.lock` is locked by the open launcher for as long as it runs.
+//! - `launcher-restart.lock` is locked by `ord restart` to ask it to close.
+//! - `launcher-closing.lock` is locked by a launcher that agreed to close, until
+//!   it exits, so `ord restart` waits for it however long saving takes.
+//! - `launcher-focus` is rewritten by a second launch to bring the window forward.
+
+use std::fs::{self, File, OpenOptions, TryLockError};
+use std::path::{Path, PathBuf};
+use std::process::{Command, Stdio};
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
+
+use anyhow::{Context, Result, bail};
+
+const INSTANCE: &str = "launcher.lock";
+const RESTART: &str = "launcher-restart.lock";
+const CLOSING: &str = "launcher-closing.lock";
+const FOCUS: &str = "launcher-focus";
+const LOG: &str = "launcher.log";
+const POLL_EVERY: Duration = Duration::from_secs(1);
+
+/// What the open launcher has been asked to do.
+pub enum Request {
+    Close,
+    Focus,
+}
+
+/// The open launcher's side of the requests above.
+pub struct Signals {
+    restart: File,
+    closing: File,
+    agreed_to_close: bool,
+    focus: PathBuf,
+    focus_seen: Option<Vec<u8>>,
+    next_poll: Instant,
+}
+
+impl Signals {
+    /// How often the launcher should call [`Signals::poll`].
+    pub const EVERY: Duration = POLL_EVERY;
+
+    /// Checks for a request, at most once per [`Signals::EVERY`].
+    pub fn poll(&mut self) -> Result<Option<Request>> {
+        if self.agreed_to_close {
+            return Ok(Some(Request::Close));
+        }
+        if Instant::now() < self.next_poll {
+            return Ok(None);
+        }
+        self.next_poll = Instant::now() + POLL_EVERY;
+        match self.restart.try_lock_shared() {
+            Ok(()) => self.restart.unlock()?,
+            Err(TryLockError::WouldBlock) => {
+                // Held until this process exits, which tells `ord restart`
+                // that the window is closing.
+                self.closing.lock()?;
+                self.agreed_to_close = true;
+                return Ok(Some(Request::Close));
+            }
+            Err(TryLockError::Error(e)) => return Err(e.into()),
+        }
+        let focus = fs::read(&self.focus).ok();
+        if focus.is_some() && focus != self.focus_seen {
+            self.focus_seen = focus;
+            return Ok(Some(Request::Focus));
+        }
+        Ok(None)
+    }
+}
+
+/// Opens the launcher, or brings the open one to the front.
+///
+/// `ready` is created once this process either holds the launcher lock or has
+/// asked the open launcher to come forward.
+pub fn open(ready: Option<PathBuf>) -> Result<()> {
+    crate::gui::check_display()?;
+    let dir = data_dir()?;
+    // Stays locked until this function returns, after the window closes.
+    let instance = lock_file(&dir, INSTANCE)?;
+    let first = try_lock(&instance)?;
+    let signals = if first {
+        Some(Signals {
+            restart: lock_file(&dir, RESTART)?,
+            closing: lock_file(&dir, CLOSING)?,
+            agreed_to_close: false,
+            focus: dir.join(FOCUS),
+            focus_seen: fs::read(dir.join(FOCUS)).ok(),
+            next_poll: Instant::now(),
+        })
+    } else {
+        request_focus(&dir)?;
+        None
+    };
+    if let Some(ready) = ready
+        && let Err(e) = fs::write(&ready, b"")
+    {
+        log::warn!("could not report that ORD started: {e}");
+    }
+    match signals {
+        Some(signals) => crate::gui::open_launcher(signals),
+        None => {
+            log::info!("ORD is already open. Its window was brought to the front");
+            Ok(())
+        }
+    }
+}
+
+/// Closes the open launcher, then starts a new one detached from this terminal.
+pub fn restart() -> Result<()> {
+    crate::gui::check_display()?;
+    let dir = data_dir()?;
+    close_open_launcher(&dir)?;
+    start_detached(&dir)
+}
+
+fn close_open_launcher(dir: &Path) -> Result<()> {
+    let restart = lock_file(dir, RESTART)?;
+    let instance = lock_file(dir, INSTANCE)?;
+    let closing = lock_file(dir, CLOSING)?;
+    if !wait_for(Duration::from_secs(15), || try_lock(&restart))? {
+        bail!("another `ord restart` is still running");
+    }
+    // Holding the restart lock asks the open launcher to close. It answers
+    // within a few seconds by locking the closing file.
+    let mut closed = false;
+    let agreed = wait_for(Duration::from_secs(10), || {
+        closed = try_lock(&instance)?;
+        Ok(closed || held_elsewhere(&closing)?)
+    })?;
+    if !agreed {
+        restart.unlock()?;
+        // It may have agreed just as the request was withdrawn.
+        if !held_elsewhere(&closing)? {
+            bail!("the ORD window did not respond. Close it, then run `ord`");
+        }
+    }
+    if !closed && !wait_for(Duration::from_secs(120), || try_lock(&instance))? {
+        bail!("the ORD window is still closing. Run `ord` once it has closed");
+    }
+    // Dropping the files releases both locks, so the new launcher can start.
+    Ok(())
+}
+
+fn start_detached(dir: &Path) -> Result<()> {
+    let ready = dir.join(format!("launcher-ready-{}", std::process::id()));
+    let _ = fs::remove_file(&ready);
+    let log_path = dir.join(LOG);
+    let log = File::create(&log_path).context("could not create the launcher log")?;
+    let mut command = Command::new(std::env::current_exe().context("cannot find the ord program")?);
+    command
+        .arg("gui")
+        .arg("--ready-file")
+        .arg(&ready)
+        .stdin(Stdio::null())
+        .stdout(log.try_clone()?)
+        .stderr(log);
+    detach(&mut command);
+    let mut child = command.spawn().context("could not start ORD")?;
+    let finished = wait_for(Duration::from_secs(15), || {
+        Ok(ready.exists() || child.try_wait()?.is_some())
+    })?;
+    let started = ready.exists();
+    let _ = fs::remove_file(&ready);
+    if started {
+        log::info!("ORD restarted. Its log is in {}", log_path.display());
+        return Ok(());
+    }
+    if !finished {
+        bail!(
+            "ORD did not start within 15 seconds. See {}",
+            log_path.display()
+        );
+    }
+    let output = fs::read_to_string(&log_path).unwrap_or_default();
+    match output.lines().rev().find(|line| !line.trim().is_empty()) {
+        Some(line) => bail!(
+            "ORD did not start: {}",
+            line.split_once("] ").map_or(line, |(_, msg)| msg)
+        ),
+        None => bail!("ORD did not start. See {}", log_path.display()),
+    }
+}
+
+/// Starts `command` in its own session so it outlives this terminal.
+fn detach(command: &mut Command) {
+    #[cfg(target_os = "linux")]
+    {
+        use std::os::unix::process::CommandExt;
+        // SAFETY: setsid is async-signal-safe and touches no memory.
+        unsafe {
+            command.pre_exec(|| {
+                if libc::setsid() == -1 {
+                    return Err(std::io::Error::last_os_error());
+                }
+                Ok(())
+            });
+        }
+    }
+    #[cfg(windows)]
+    {
+        use std::os::windows::process::CommandExt;
+        const DETACHED_PROCESS: u32 = 0x0000_0008;
+        const CREATE_NEW_PROCESS_GROUP: u32 = 0x0000_0200;
+        command.creation_flags(DETACHED_PROCESS | CREATE_NEW_PROCESS_GROUP);
+    }
+}
+
+fn request_focus(dir: &Path) -> Result<()> {
+    #[cfg(windows)]
+    allow_foreground();
+    let stamp = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .unwrap_or_default()
+        .as_nanos();
+    fs::write(dir.join(FOCUS), format!("{} {stamp}", std::process::id()))
+        .context("could not reach the open ORD window")
+}
+
+/// Windows only lets the foreground process raise another window. This
+/// process was just launched by the user, so it passes that right on.
+#[cfg(windows)]
+fn allow_foreground() {
+    #[link(name = "user32")]
+    unsafe extern "system" {
+        fn AllowSetForegroundWindow(process_id: u32) -> i32;
+    }
+    const ASFW_ANY: u32 = u32::MAX;
+    // SAFETY: takes a plain integer and reads no memory.
+    unsafe {
+        AllowSetForegroundWindow(ASFW_ANY);
+    }
+}
+
+fn data_dir() -> Result<PathBuf> {
+    let dir = crate::settings::data_dir()?;
+    fs::create_dir_all(&dir)?;
+    Ok(dir)
+}
+
+fn lock_file(dir: &Path, name: &str) -> Result<File> {
+    OpenOptions::new()
+        .read(true)
+        .write(true)
+        .create(true)
+        .truncate(false)
+        .open(dir.join(name))
+        .with_context(|| format!("could not open {name}"))
+}
+
+/// Locks `file` if no other process has it locked.
+fn try_lock(file: &File) -> Result<bool> {
+    match file.try_lock() {
+        Ok(()) => Ok(true),
+        Err(TryLockError::WouldBlock) => Ok(false),
+        Err(TryLockError::Error(e)) => Err(e.into()),
+    }
+}
+
+/// Whether another process has `file` locked. Locks it for a moment if not.
+fn held_elsewhere(file: &File) -> Result<bool> {
+    let free = try_lock(file)?;
+    if free {
+        file.unlock()?;
+    }
+    Ok(!free)
+}
+
+/// Polls `ready` every 50 ms until it returns true or `timeout` passes.
+fn wait_for(timeout: Duration, mut ready: impl FnMut() -> Result<bool>) -> Result<bool> {
+    let deadline = Instant::now() + timeout;
+    loop {
+        if ready()? {
+            return Ok(true);
+        }
+        if Instant::now() >= deadline {
+            return Ok(false);
+        }
+        std::thread::sleep(Duration::from_millis(50));
+    }
+}

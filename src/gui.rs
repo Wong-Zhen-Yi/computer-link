@@ -15,7 +15,7 @@ use crate::hosting;
 use crate::proto::{LibraryReply, LibraryRequest, MediaPath};
 use crate::settings::{APP_ID, Settings};
 use crate::tailnet::{self, Node, Path};
-use crate::{client, library, media, net, proto};
+use crate::{client, launcher, library, media, net, proto};
 
 const REFRESH_EVERY: Duration = Duration::from_secs(15);
 const LOG_LINES: usize = 500;
@@ -34,12 +34,27 @@ pub fn display_configured() -> bool {
         .any(|name| std::env::var_os(name).is_some_and(|value| !value.is_empty()))
 }
 
-pub fn run(launch: Option<Launch>) -> Result<()> {
+pub fn check_display() -> Result<()> {
     #[cfg(target_os = "linux")]
     anyhow::ensure!(
         display_configured(),
         "the ORD window needs a graphical session. Run it from your desktop, or use `ord --help` for terminal commands"
     );
+    Ok(())
+}
+
+/// Opens a window for one session. It does not count as the launcher.
+pub fn run(launch: Launch) -> Result<()> {
+    check_display()?;
+    open_window(Some(launch), None)
+}
+
+/// Opens the launcher. The caller holds the launcher lock.
+pub fn open_launcher(signals: launcher::Signals) -> Result<()> {
+    open_window(None, Some(signals))
+}
+
+fn open_window(launch: Option<Launch>, signals: Option<launcher::Signals>) -> Result<()> {
     let options = eframe::NativeOptions {
         viewport: egui::ViewportBuilder::default()
             .with_title("Open Remote Desktop")
@@ -54,6 +69,7 @@ pub fn run(launch: Option<Launch>) -> Result<()> {
         options,
         Box::new(move |cc| {
             let mut app = Gui::new(cc)?;
+            app.launcher = signals;
             if let Some(launch) = launch {
                 app.launch(&cc.egui_ctx, launch);
             }
@@ -304,6 +320,8 @@ impl Browser {
 }
 
 struct Gui {
+    /// Restart and focus requests, when this window is the launcher.
+    launcher: Option<launcher::Signals>,
     rt: tokio::runtime::Runtime,
     tailnet: Arc<Mutex<Tailnet>>,
     last_refresh: Option<Instant>,
@@ -352,6 +370,7 @@ impl Gui {
             Err(e) => (Settings::default(), Some(format!("{e:#}"))),
         };
         Ok(Self {
+            launcher: None,
             rt: tokio::runtime::Runtime::new()?,
             tailnet: Arc::default(),
             last_refresh: None,
@@ -757,6 +776,37 @@ fn codec_setting(ui: &mut egui::Ui, label: &str, value: &mut String, candidates:
 }
 
 impl eframe::App for Gui {
+    fn logic(&mut self, ctx: &egui::Context, _frame: &mut eframe::Frame) {
+        let Some(signals) = &mut self.launcher else {
+            return;
+        };
+        match signals.poll() {
+            Ok(Some(launcher::Request::Close)) => {
+                ctx.send_viewport_cmd(egui::ViewportCommand::Close)
+            }
+            Ok(Some(launcher::Request::Focus)) => {
+                for command in [
+                    egui::ViewportCommand::Visible(true),
+                    egui::ViewportCommand::Minimized(false),
+                    egui::ViewportCommand::Focus,
+                    // Where the desktop refuses focus, this highlights the window instead.
+                    egui::ViewportCommand::RequestUserAttention(
+                        egui::UserAttentionType::Informational,
+                    ),
+                ] {
+                    ctx.send_viewport_cmd(command);
+                }
+            }
+            Ok(None) => {}
+            Err(e) => {
+                log::warn!("ORD stopped listening for restart requests: {e:#}");
+                self.launcher = None;
+                return;
+            }
+        }
+        ctx.request_repaint_after(launcher::Signals::EVERY);
+    }
+
     fn persist_egui_memory(&self) -> bool {
         self.save_preferences
     }

@@ -1,9 +1,11 @@
 #![cfg(target_os = "linux")]
 
-use std::fs;
+use std::fs::{self, File, OpenOptions};
+use std::io::{BufRead, BufReader};
 use std::os::unix::fs::{PermissionsExt, symlink};
 use std::path::Path;
-use std::process::{Command, Output};
+use std::process::{Child, Command, Output, Stdio};
+use std::time::{Duration, Instant};
 
 const ORD: &str = env!("CARGO_BIN_EXE_ord");
 
@@ -71,9 +73,112 @@ fn headless_terminal_shows_help_and_reports_gui_requirement() {
     assert!(String::from_utf8_lossy(&bare.stdout).contains("Usage: ord"));
     assert_success(bare);
 
-    for args in [vec!["gui"], vec!["connect", "unknown-device"]] {
+    for args in [
+        vec!["gui"],
+        vec!["restart"],
+        vec!["connect", "unknown-device"],
+    ] {
         let output = cli(home, ORD).args(args).output().unwrap();
         assert!(!output.status.success());
         assert!(String::from_utf8_lossy(&output.stderr).contains("graphical session"));
     }
+}
+
+/// Kills the process when the test ends, even if it fails.
+struct Running(Child);
+
+impl Drop for Running {
+    fn drop(&mut self) {
+        let _ = self.0.kill();
+        let _ = self.0.wait();
+    }
+}
+
+fn wait_until(mut done: impl FnMut() -> bool) -> bool {
+    let deadline = Instant::now() + Duration::from_secs(20);
+    while Instant::now() < deadline {
+        if done() {
+            return true;
+        }
+        std::thread::sleep(Duration::from_millis(50));
+    }
+    false
+}
+
+fn lock_file(path: &Path) -> File {
+    OpenOptions::new()
+        .read(true)
+        .write(true)
+        .create(true)
+        .truncate(false)
+        .open(path)
+        .unwrap()
+}
+
+#[test]
+#[ignore = "requires Xvfb"]
+fn restart_reopens_the_launcher_and_a_second_launch_reuses_it() {
+    let mut xvfb = Command::new("Xvfb")
+        .args(["-displayfd", "1", "-nolisten", "tcp"])
+        .stdout(Stdio::piped())
+        .stderr(Stdio::null())
+        .spawn()
+        .expect("Xvfb is not installed");
+    let mut display = String::new();
+    BufReader::new(xvfb.stdout.take().unwrap())
+        .read_line(&mut display)
+        .unwrap();
+    let _xvfb = Running(xvfb);
+    let display = format!(":{}", display.trim());
+
+    let home = tempfile::tempdir().unwrap();
+    let home = home.path();
+    let data = home.join("data/open-remote-desktop");
+    let gui = |args: &[&str]| {
+        let mut command = cli(home, ORD);
+        command
+            .args(args)
+            .env("DISPLAY", &display)
+            .env("LIBGL_ALWAYS_SOFTWARE", "1");
+        command
+    };
+    let instance_held = || lock_file(&data.join("launcher.lock")).try_lock().is_err();
+
+    let ready = home.join("ready");
+    let first = gui(&["gui", "--ready-file", ready.to_str().unwrap()])
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .spawn()
+        .unwrap();
+    let mut first = Running(first);
+    assert!(wait_until(|| ready.exists()), "the launcher did not start");
+
+    let second = gui(&["gui"]).output().unwrap();
+    assert!(String::from_utf8_lossy(&second.stderr).contains("already open"));
+    assert_success(second);
+    assert!(
+        first.0.try_wait().unwrap().is_none(),
+        "a second launch closed the first"
+    );
+
+    // Returns once the new launcher is open, without waiting for it to close.
+    assert_success(gui(&["restart"]).output().unwrap());
+    assert!(
+        first.0.try_wait().unwrap().is_some(),
+        "the old launcher is still open"
+    );
+    assert!(
+        data.join("app.ron").exists(),
+        "the old launcher did not save preferences"
+    );
+    std::thread::sleep(Duration::from_secs(2));
+    assert!(instance_held(), "the new launcher did not stay open");
+
+    // Ask the detached launcher to close, the same way `ord restart` does.
+    let restart = lock_file(&data.join("launcher-restart.lock"));
+    restart.lock().unwrap();
+    assert!(
+        wait_until(|| !instance_held()),
+        "the new launcher ignored the restart request"
+    );
 }

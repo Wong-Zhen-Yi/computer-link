@@ -5,6 +5,7 @@ mod ethernet;
 mod gui;
 mod host;
 mod hosting;
+mod launcher;
 mod library;
 mod media;
 mod net;
@@ -39,7 +40,13 @@ struct Cli {
 #[derive(Subcommand)]
 enum Command {
     /// Open the app window (the default).
-    Gui,
+    Gui {
+        /// Created once the launcher is open. Used by `ord restart`.
+        #[arg(long, hide = true)]
+        ready_file: Option<std::path::PathBuf>,
+    },
+    /// Close and reopen the ORD launcher.
+    Restart,
     /// Let your other devices see and control this computer.
     Host {
         #[arg(long, value_parser = clap::value_parser!(u16).range(1..))]
@@ -151,8 +158,9 @@ fn run(cli: Cli) -> Result<()> {
         println!();
         return Ok(());
     }
-    match cli.command.unwrap_or(Command::Gui) {
-        Command::Gui => gui::run(None),
+    match cli.command.unwrap_or(Command::Gui { ready_file: None }) {
+        Command::Gui { ready_file } => launcher::open(ready_file),
+        Command::Restart => launcher::restart(),
         Command::Host {
             port,
             encoder,
@@ -192,12 +200,12 @@ fn run(cli: Cli) -> Result<()> {
             port,
             video,
             view_only,
-        } => gui::run(Some(gui::Launch {
+        } => gui::run(gui::Launch {
             address: address.to_string(),
             port: port.get(),
             video,
             view_only,
-        })),
+        }),
         #[cfg(target_os = "linux")]
         Command::BackgroundHost { login } => host_runtime()?.block_on(hosting::supervise(login)),
         Command::Play { device, port, path } => {

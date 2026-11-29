@@ -36,6 +36,16 @@ settings. The background host log is in
 
 ## Use
 
+Only one launcher opens per login. Opening ORD again brings the open launcher
+to the front.
+
+Run `ord restart` from your desktop terminal to close and reopen the launcher.
+The new launcher keeps running after you close the terminal. Its log is in
+`${XDG_DATA_HOME:-$HOME/.local/share}/open-remote-desktop/launcher.log` on Linux and
+`%APPDATA%\open-remote-desktop\data\launcher.log` on Windows. Restarting the
+launcher ends outgoing sessions opened from that window. Background hosting
+continues.
+
 - **This computer** shows host status and the **Host at sign-in** setting.
   **Stop hosting** ends incoming desktop sessions and file playback for the
   current login. **Start hosting** resumes it. Closing the launcher leaves the
