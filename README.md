@@ -141,28 +141,34 @@ also detached from the terminal. Its log is in
 launcher ends outgoing sessions opened from that window. Background hosting
 continues.
 
-- **This computer** shows host status and the **Host at sign-in** setting.
-  **Stop hosting** ends incoming desktop sessions and file playback for the
-  current login. **Start hosting** resumes it. Closing the launcher leaves the
-  background host running. **Pair a phone or tablet** shows the QR code for
-  [the phone app](#phones-and-tablets).
-- **Your devices** lists the computers on your Tailscale account. Phones and
-  tablets aren't listed, because they can't host.
-- **Work / Game** opens a desktop session. You can choose a decoder or turn on
+The launcher lists your computers on the left. Pick one, and the rest of the
+window acts on it.
+
+- **The device list** groups your computers by hosting status and marks relayed
+  Tailscale paths. Filter by name or address with **Ctrl+K**. For a computer that
+  is not listed, type its Tailscale name or IP below the list and click
+  **Select**. Phones and tablets aren't listed, because they can't host.
+- **This computer**, below the list, shows host status and the **Host at
+  sign-in** switch. **Stop hosting** ends incoming desktop sessions and file
+  playback for the current login. **Start hosting** resumes it. Closing the
+  launcher leaves the background host running. **Pair phone** shows the QR code
+  for [the phone app](#phones-and-tablets). The gear opens **Settings** for the
+  host port, encoder, shared video folders, received files and diagnostics.
+- **Connect** opens a desktop session. You can choose a decoder or turn on
   **View only**. **Connect over** picks **Auto** (the default: LAN when
-  possible, otherwise Tailscale), **LAN only** or **Tailscale only**. The
-  mouse starts uncaptured.
-- **Video** browses and plays files from a device even while its desktop is in
-  use. On the host, open **Shared video folders** and add an absolute path for
-  each library. On the client, choose a device and click **Browse**. Open a
-  title to play it, pause, or seek. ORD streams the original when the client
-  can decode it and uses FFmpeg on the host as a fallback.
+  possible, otherwise Tailscale), **LAN only** or **Tailscale only**. The mouse
+  starts uncaptured.
+- **Videos** browses and plays files from the selected device even while its
+  desktop is in use. On the host, open **Settings → Shared video folders** and
+  add an absolute path for each library. Open a title to play it, pause, or
+  seek. ORD streams the original when the client can decode it and uses FFmpeg
+  on the host as a fallback.
 - **Sending files.** Drop files on a session window to send them to the host,
   over the same LAN or Tailscale path as the session. Or drop files on the
-  launcher and pick a hosting device under **Send files**. That works even while
-  the device's desktop is in use.
+  launcher, pick a hosting device, and click **Send** under **Send files**. That
+  works even while the device's desktop is in use.
 - **Sessions** shows outgoing sessions, file transfers and desktop streaming
-  stats. **Activity** shows session logs.
+  stats. **Activity**, at the bottom, shows session logs.
 
 Both ports default to 47820. Set the client remote port to match the host port.
 The launcher refreshes devices every 15 seconds.
@@ -185,7 +191,7 @@ ord send room-pc report.pdf photos.zip
 ```
 
 The host saves received files in its Downloads folder (`XDG_DOWNLOAD_DIR` on
-Linux). To choose another folder, open **This computer → Received files** in
+Linux). To choose another folder, open **Settings → Received files** in
 the host's launcher, enter an absolute path and click **Use folder**. **Use
 Downloads** switches back. The change applies to the next file, without
 restarting the host. If the chosen folder goes missing (for example, an

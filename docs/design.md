@@ -36,7 +36,8 @@ input tests. Not yet tested between two machines.
 | `src/main.rs` | Launcher and CLI commands |
 | `src/launcher.rs`, `src/terminal.rs` | Single-instance launcher, `ord restart`, and adding the `ord` terminal command when the launcher opens |
 | `src/update.rs`, `build.rs` | Updating from GitHub before a plain `ord` opens the launcher, and `ord update` |
-| `src/gui.rs` | Launcher, host controls, device list and library browser |
+| `src/gui.rs` | Launcher state: device probing, host control, outgoing session processes and settings changes |
+| `src/gui/` | Launcher window: layout (`view.rs`), host settings and phone pairing (`dialogs.rs`), colours and fonts (`theme.rs`), painted controls and icons (`widgets.rs`) |
 | `src/hosting.rs`, `src/settings.rs` | Background host supervision, local control, startup registration and shared settings |
 | `src/tailnet.rs`, `src/net.rs` | Tailscale identity and QUIC transport |
 | `src/lan.rs` | LAN addresses, connection routes and one-time session tickets |

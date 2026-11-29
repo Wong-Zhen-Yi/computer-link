@@ -9,13 +9,18 @@ use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
 use anyhow::{Context, Result};
-use eframe::egui::{self, Color32, RichText};
+use eframe::egui;
+
+mod dialogs;
+mod theme;
+mod view;
+mod widgets;
 
 use crate::hosting;
 use crate::lan::Route;
 use crate::proto::{LibraryReply, LibraryRequest, MediaPath};
 use crate::settings::{APP_ID, Settings};
-use crate::tailnet::{self, Node, Path};
+use crate::tailnet::{self, Node};
 use crate::{client, launcher, library, media, net, proto, web};
 
 const REFRESH_EVERY: Duration = Duration::from_secs(15);
@@ -60,7 +65,7 @@ fn open_window(launch: Option<Launch>, signals: Option<launcher::Signals>) -> Re
         viewport: egui::ViewportBuilder::default()
             .with_title("Open Remote Desktop")
             .with_app_id(APP_ID)
-            .with_inner_size([820.0, 640.0])
+            .with_inner_size([1380.0, 850.0])
             .with_min_inner_size([560.0, 420.0]),
         persist_window: launch.is_none(),
         ..Default::default()
@@ -106,6 +111,16 @@ struct Device {
     app: AppState,
 }
 
+impl Device {
+    fn state(&self, remote_port: u16, probe_port: Option<u16>) -> &AppState {
+        if self.node.online && probe_port != Some(remote_port) {
+            &AppState::Checking
+        } else {
+            &self.app
+        }
+    }
+}
+
 #[derive(Default)]
 struct Tailnet {
     me: Option<Node>,
@@ -128,6 +143,12 @@ struct Status {
     text: String,
     /// The latest stats line from a session.
     stats: String,
+    /// `LAN` or `Tailscale`, once connected.
+    route: String,
+    /// The streamed desktop size, once connected.
+    size: String,
+    /// Whether Tailscale said it is relaying this session.
+    relayed: bool,
     /// The latest file transfer line.
     files: String,
     error: Option<String>,
@@ -263,12 +284,24 @@ fn split_log_line(line: &str) -> (&str, &str) {
 fn interpret_session(s: &mut Status, msg: &str) {
     if msg.starts_with("connected to ") {
         s.text = "Connected".into();
-        s.stats = msg.trim_start_matches("connected to ").to_string();
+        s.stats.clear();
+        if let Some((_, via)) = msg.rsplit_once(" over ")
+            && let Some((route, _)) = via.split_once(": ")
+        {
+            s.route = route.to_owned();
+        }
+        if let Some((_, after)) = msg.rsplit_once(" over ")
+            && let Some((_, mode)) = after.split_once(": ")
+            && let Some((size, _)) = mode.split_once(" at ")
+        {
+            s.size = size.replace('x', " × ");
+        }
     } else if msg.contains(" fps, ") {
         s.stats = msg.to_string();
     } else if let Some(reason) = msg.strip_prefix("session ended: ") {
         s.text = format!("Ended: {reason}");
     } else if msg.starts_with("Tailscale is relaying") {
+        s.relayed = true;
         s.text = "Connected through a Tailscale relay (slower)".into();
     } else if msg.starts_with("LAN unavailable") {
         s.text = "No shared LAN, trying Tailscale…".into();
@@ -338,7 +371,9 @@ struct Gui {
     rt: tokio::runtime::Runtime,
     tailnet: Arc<Mutex<Tailnet>>,
     last_refresh: Option<Instant>,
-    video_tab: bool,
+    manual_target: bool,
+    filter: String,
+    host_settings: bool,
     browser: Browser,
     view_only: bool,
     route: Route,
@@ -375,10 +410,7 @@ struct Gui {
 
 impl Gui {
     fn new(cc: &eframe::CreationContext<'_>) -> Result<Self> {
-        let mut style = (*cc.egui_ctx.global_style()).clone();
-        style.spacing.item_spacing = egui::vec2(8.0, 8.0);
-        style.spacing.button_padding = egui::vec2(10.0, 5.0);
-        cc.egui_ctx.set_global_style(style);
+        theme::apply(&cc.egui_ctx);
 
         let stored = |key: &str| cc.storage.and_then(|s| s.get_string(key));
         let stored_port = |key| {
@@ -396,7 +428,9 @@ impl Gui {
             rt: tokio::runtime::Runtime::new()?,
             tailnet: Arc::default(),
             last_refresh: None,
-            video_tab: false,
+            manual_target: false,
+            filter: String::new(),
+            host_settings: false,
             browser: Browser::default(),
             view_only: stored("view_only").as_deref() == Some("true"),
             route: stored("route")
@@ -435,9 +469,9 @@ impl Gui {
     fn launch(&mut self, ctx: &egui::Context, launch: Launch) {
         self.save_preferences = false;
         self.remote_port = launch.port;
-        self.video_tab = launch.video;
+        self.manual_target = true;
+        self.browser.device = launch.address.clone();
         if launch.video {
-            self.browser.device = launch.address;
             self.browser
                 .open(&self.rt, launch.port, LibraryRequest::Roots);
         } else {
@@ -704,10 +738,12 @@ impl Gui {
         ];
         args.extend(
             self.outgoing
-                .drain(..)
+                .iter()
                 .map(|p| p.to_string_lossy().into_owned()),
         );
-        self.open_process(&args, label, "Files", "Connecting…", ctx);
+        if self.open_process(&args, label, "Files", "Connecting…", ctx) {
+            self.outgoing.clear();
+        }
     }
 
     fn play(&mut self, target: String, port: u16, path: MediaPath, ctx: &egui::Context) {
@@ -730,7 +766,7 @@ impl Gui {
         mode: &'static str,
         status: &str,
         ctx: &egui::Context,
-    ) {
+    ) -> bool {
         match Proc::spawn(
             args,
             label.clone(),
@@ -740,118 +776,25 @@ impl Gui {
             interpret_session,
         ) {
             Ok(p) => {
-                p.status.lock().unwrap().text = status.into();
+                {
+                    let mut current = p.status.lock().unwrap();
+                    if current.text.is_empty() {
+                        current.text = status.into();
+                    }
+                }
                 self.sessions.push(Session {
                     device: label,
                     mode,
                     proc: p,
                 });
+                true
             }
-            Err(e) => self.notice = Some(format!("{e:#}")),
+            Err(e) => {
+                self.notice = Some(format!("{e:#}"));
+                false
+            }
         }
     }
-}
-
-fn dot(ui: &mut egui::Ui, color: Color32) {
-    let (rect, _) = ui.allocate_exact_size(egui::vec2(10.0, 10.0), egui::Sense::hover());
-    ui.painter().circle_filled(rect.center(), 4.5, color);
-}
-
-fn green(ui: &egui::Ui) -> Color32 {
-    if ui.visuals().dark_mode {
-        Color32::from_rgb(80, 200, 120)
-    } else {
-        Color32::from_rgb(30, 140, 70)
-    }
-}
-
-fn amber(ui: &egui::Ui) -> Color32 {
-    if ui.visuals().dark_mode {
-        Color32::from_rgb(235, 180, 70)
-    } else {
-        Color32::from_rgb(180, 110, 0)
-    }
-}
-
-fn card<R>(ui: &mut egui::Ui, title: &str, add: impl FnOnce(&mut egui::Ui) -> R) -> R {
-    ui.label(RichText::new(title).strong().size(15.0));
-    egui::Frame::group(ui.style())
-        .inner_margin(12.0)
-        .corner_radius(8.0)
-        .show(ui, |ui| {
-            ui.set_width(ui.available_width());
-            add(ui)
-        })
-        .inner
-}
-
-/// Draws `text` as a QR code, with the quiet zone scanners need around it.
-fn qr_code(ui: &mut egui::Ui, text: &str, size: f32) {
-    let Ok(code) = qrcode::QrCode::new(text.as_bytes()) else {
-        ui.label("This address is too long for a QR code.");
-        return;
-    };
-    let modules = code.width();
-    const QUIET: usize = 4;
-    let total = modules + 2 * QUIET;
-    let cell = (size / total as f32).floor().max(1.0);
-    let side = cell * total as f32;
-    let (rect, _) = ui.allocate_exact_size(egui::vec2(side, side), egui::Sense::hover());
-    let painter = ui.painter_at(rect);
-    painter.rect_filled(rect, 4.0, Color32::WHITE);
-    for (i, color) in code.to_colors().into_iter().enumerate() {
-        if color != qrcode::Color::Dark {
-            continue;
-        }
-        let (x, y) = ((i % modules + QUIET) as f32, (i / modules + QUIET) as f32);
-        let min = rect.min + egui::vec2(x * cell, y * cell);
-        painter.rect_filled(
-            egui::Rect::from_min_size(min, egui::vec2(cell, cell)),
-            0.0,
-            Color32::BLACK,
-        );
-    }
-}
-
-fn port_setting(ui: &mut egui::Ui, label: &str, port: &mut u16) {
-    let label = ui.label(label);
-    ui.add(
-        egui::DragValue::new(port)
-            .range(1..=u16::MAX)
-            .update_while_editing(false),
-    )
-    .labelled_by(label.id);
-}
-
-fn codec_setting(ui: &mut egui::Ui, label: &str, value: &mut String, candidates: &[&str]) {
-    let label = ui.label(label);
-    egui::ComboBox::from_id_salt(label.id)
-        .selected_text(if value.is_empty() {
-            "Automatic"
-        } else {
-            value.as_str()
-        })
-        .close_behavior(egui::PopupCloseBehavior::CloseOnClickOutside)
-        .show_ui(ui, |ui| {
-            if ui.selectable_label(value.is_empty(), "Automatic").clicked() {
-                value.clear();
-                ui.close();
-            }
-            for &candidate in candidates {
-                if ui.selectable_label(value == candidate, candidate).clicked() {
-                    *value = candidate.into();
-                    ui.close();
-                }
-            }
-            ui.separator();
-            let edit = ui.label("Custom GStreamer element");
-            let edit = ui.text_edit_singleline(value).labelled_by(edit.id);
-            if edit.lost_focus() && ui.input(|i| i.key_pressed(egui::Key::Enter)) {
-                ui.close();
-            }
-        })
-        .response
-        .labelled_by(label.id);
 }
 
 impl eframe::App for Gui {
@@ -908,115 +851,7 @@ impl eframe::App for Gui {
         self.poll_host(&ctx);
         // Keep child-process state and timers current even when idle.
         ctx.request_repaint_after(Duration::from_secs(1));
-
-        let tailnet = {
-            let t = self.tailnet.lock().unwrap();
-            (
-                t.me.clone(),
-                t.error.clone(),
-                t.devices.clone(),
-                t.refreshing,
-                t.port,
-            )
-        };
-        let (me, ts_error, devices, refreshing, probe_port) = tailnet;
-
-        egui::Panel::top("header").show(ui, |ui| {
-            ui.add_space(6.0);
-            ui.horizontal(|ui| {
-                ui.heading(RichText::new("Open Remote Desktop").strong());
-                ui.with_layout(
-                    egui::Layout::right_to_left(egui::Align::Center),
-                    |ui| match (&me, &ts_error) {
-                        (_, Some(e)) => {
-                            ui.label(RichText::new(e).color(ui.visuals().error_fg_color));
-                            dot(ui, ui.visuals().error_fg_color);
-                        }
-                        (Some(me), None) => {
-                            let ip = me.ipv4().map(|i| i.to_string()).unwrap_or_default();
-                            ui.label(format!("Tailscale: {} · {ip}", me.short_name()));
-                            dot(ui, green(ui));
-                        }
-                        (None, None) => {
-                            ui.label("Checking Tailscale…");
-                            ui.spinner();
-                        }
-                    },
-                );
-            });
-            ui.add_space(4.0);
-        });
-
-        egui::Panel::bottom("activity").show(ui, |ui| {
-            ui.horizontal(|ui| {
-                let label = if self.show_log {
-                    "Hide activity"
-                } else {
-                    "Show activity"
-                };
-                if ui.selectable_label(false, label).clicked() {
-                    self.show_log = !self.show_log;
-                }
-                if let Some(notice) = self.notice.clone() {
-                    ui.label(RichText::new(notice).color(ui.visuals().error_fg_color));
-                    if ui.small_button("✕").clicked() {
-                        self.notice = None;
-                    }
-                }
-            });
-            if self.show_log {
-                ui.checkbox(&mut self.debug_logs, "Debug logs for new sessions");
-                egui::ScrollArea::vertical()
-                    .max_height(160.0)
-                    .stick_to_bottom(true)
-                    .show(ui, |ui| {
-                        ui.set_width(ui.available_width());
-                        for line in self.log.lock().unwrap().iter() {
-                            ui.label(RichText::new(line).monospace().small());
-                        }
-                    });
-            }
-        });
-
-        for file in ctx.input(|i| i.raw.dropped_files.clone()) {
-            let path = file.path().to_path_buf();
-            if path.is_dir() {
-                self.notice = Some(format!(
-                    "{} is a folder; only files can be sent",
-                    path.display()
-                ));
-            } else if !self.outgoing.contains(&path) {
-                self.outgoing.push(path);
-            }
-        }
-        let hovering = ctx.input(|i| !i.raw.hovered_files.is_empty());
-
-        egui::CentralPanel::default().show(ui, |ui| {
-            egui::ScrollArea::vertical().show(ui, |ui| {
-                if hovering {
-                    card(ui, "Send files", |ui| {
-                        ui.label("Drop to choose a device to send them to.");
-                    });
-                    ui.add_space(8.0);
-                }
-                self.files_card(ui, &ctx, &devices);
-                self.host_card(ui);
-                ui.add_space(8.0);
-                self.sessions_card(ui);
-                ui.horizontal(|ui| {
-                    ui.selectable_value(&mut self.video_tab, false, "Work / Game");
-                    ui.selectable_value(&mut self.video_tab, true, "Video");
-                });
-                if self.video_tab {
-                    self.video_card(ui, &ctx, &devices);
-                } else {
-                    self.devices_card(ui, &ctx, &devices, refreshing, probe_port);
-                }
-            });
-        });
-        if self.pairing {
-            self.pairing_window(&ctx, me.as_ref());
-        }
+        self.show(ui);
     }
 
     fn on_exit(&mut self, _gl: Option<&eframe::glow::Context>) {
@@ -1029,306 +864,6 @@ impl eframe::App for Gui {
 }
 
 impl Gui {
-    fn host_card(&mut self, ui: &mut egui::Ui) {
-        let hosting = self.host.active();
-        #[cfg(target_os = "linux")]
-        let changing = self.host_job.is_some();
-        #[cfg(not(target_os = "linux"))]
-        let changing = false;
-        card(ui, "This computer", |ui| {
-            ui.horizontal(|ui| {
-                let (text, detail, color) = match &self.host {
-                    hosting::State::Stopped => {
-                        ("Hosting stopped", "", ui.visuals().weak_text_color())
-                    }
-                    hosting::State::Starting => ("Starting host…", "", amber(ui)),
-                    hosting::State::Waiting(why) => {
-                        ("Waiting for Tailscale", why.as_str(), amber(ui))
-                    }
-                    hosting::State::Ready(addr) => {
-                        ("Ready for connections", addr.as_str(), green(ui))
-                    }
-                    hosting::State::Busy(who) => {
-                        ("Desktop session in progress", who.as_str(), green(ui))
-                    }
-                    hosting::State::Blocked(why) => {
-                        ("Hosting blocked", why.as_str(), ui.visuals().error_fg_color)
-                    }
-                };
-                dot(ui, color);
-                ui.vertical(|ui| {
-                    ui.label(RichText::new(text).strong());
-                    if !detail.is_empty() {
-                        ui.label(RichText::new(detail).small().weak());
-                    }
-                });
-                #[cfg(target_os = "linux")]
-                ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                    let action = if hosting {
-                        "Stop hosting"
-                    } else {
-                        "Start hosting"
-                    };
-                    if ui
-                        .add_enabled(!changing, egui::Button::new(action))
-                        .clicked()
-                    {
-                        if hosting {
-                            self.host_action(ui.ctx(), hosting::stop());
-                        } else {
-                            self.host_action(ui.ctx(), hosting::start());
-                        }
-                    }
-                });
-            });
-            #[cfg(target_os = "linux")]
-            ui.horizontal(|ui| {
-                let mut enabled = self.settings.autostart && self.registration == "Enabled";
-                if ui
-                    .add_enabled(
-                        !changing,
-                        egui::Checkbox::new(&mut enabled, "Host at sign-in"),
-                    )
-                    .changed()
-                {
-                    self.host_action(ui.ctx(), hosting::set_autostart(enabled));
-                }
-                ui.label(RichText::new(&self.registration).small().weak());
-            });
-            #[cfg(not(target_os = "linux"))]
-            ui.label("Run ord host to host in the foreground.");
-            ui.add_enabled_ui(!hosting && !changing, |ui| {
-                let previous = self.settings.clone();
-                ui.horizontal_wrapped(|ui| {
-                    port_setting(ui, "Host port", &mut self.settings.port);
-                    let encoders = self.capabilities.as_ref().map_or(&[][..], |c| &c.encoders);
-                    codec_setting(ui, "Encoder", &mut self.settings.encoder, encoders);
-                });
-                if self.settings.port != previous.port || self.settings.encoder != previous.encoder
-                {
-                    self.save_host_settings(previous);
-                }
-            });
-            ui.horizontal_wrapped(|ui| {
-                if ui
-                    .button("Pair a phone or tablet")
-                    .on_hover_text(
-                        "Show a QR code that opens ORD in Chrome on your phone or tablet",
-                    )
-                    .clicked()
-                {
-                    self.pairing = true;
-                    self.phone_read = None;
-                }
-                ui.label(
-                    RichText::new("Phones and tablets connect from Chrome; they can't host.")
-                        .small()
-                        .weak(),
-                );
-            });
-            ui.add_enabled_ui(!changing, |ui| {
-                ui.collapsing("Shared video folders", |ui| {
-                    let mut remove = None;
-                    for (index, folder) in self.settings.libraries.iter().enumerate() {
-                        ui.horizontal(|ui| {
-                            ui.label(folder.display().to_string());
-                            if ui.small_button("Remove").clicked() {
-                                remove = Some(index);
-                            }
-                        });
-                    }
-                    if let Some(index) = remove {
-                        let previous = self.settings.clone();
-                        self.settings.libraries.remove(index);
-                        self.save_host_settings(previous);
-                    }
-                    ui.horizontal(|ui| {
-                        ui.add(
-                            egui::TextEdit::singleline(&mut self.library_folder)
-                                .hint_text("Absolute folder path")
-                                .desired_width(240.0),
-                        );
-                        if ui
-                            .add_enabled(
-                                !self.library_folder.trim().is_empty()
-                                    && self.settings.libraries.len() < library::MAX_ROOTS,
-                                egui::Button::new("Share folder"),
-                            )
-                            .clicked()
-                        {
-                            self.add_library();
-                        }
-                    });
-                });
-            });
-            ui.add_enabled_ui(!changing, |ui| {
-                ui.collapsing("Received files", |ui| {
-                    ui.label(
-                        RichText::new(
-                            "Files your other devices send to this computer are saved here.",
-                        )
-                        .small()
-                        .weak(),
-                    );
-                    let mut change = None;
-                    match &self.settings.received {
-                        Some(folder) => {
-                            ui.add(egui::Label::new(folder.display().to_string()).wrap());
-                            ui.horizontal(|ui| {
-                                if !folder.is_dir() {
-                                    ui.label(
-                                        RichText::new("Unavailable")
-                                            .color(ui.visuals().error_fg_color),
-                                    );
-                                }
-                                if ui.small_button("Use Downloads").clicked() {
-                                    change = Some(None);
-                                }
-                            });
-                        }
-                        None => {
-                            let downloads = crate::transfer::downloads()
-                                .map(|d| d.display().to_string())
-                                .unwrap_or_else(|e| e.to_string());
-                            ui.add(egui::Label::new(format!("Downloads: {downloads}")).wrap());
-                        }
-                    }
-                    ui.horizontal(|ui| {
-                        let edit = ui.add(
-                            egui::TextEdit::singleline(&mut self.received_folder)
-                                .hint_text("Absolute folder path")
-                                .desired_width(240.0),
-                        );
-                        let enter =
-                            edit.lost_focus() && ui.input(|i| i.key_pressed(egui::Key::Enter));
-                        let path = self.received_folder.trim();
-                        if (ui
-                            .add_enabled(!path.is_empty(), egui::Button::new("Use folder"))
-                            .clicked()
-                            || enter)
-                            && !path.is_empty()
-                        {
-                            change = Some(Some(PathBuf::from(path)));
-                        }
-                    });
-                    if let Some(folder) = change {
-                        self.set_received(folder);
-                    }
-                });
-            });
-            ui.collapsing("Diagnostics", |ui| match &self.capabilities {
-                Ok(c) => {
-                    ui.label(format!(
-                        "H.264 encoders: {}",
-                        media::format_candidates(&c.encoders)
-                    ));
-                    ui.label(format!(
-                        "H.264 decoders: {}",
-                        media::format_candidates(&c.decoders)
-                    ));
-                    ui.label(if c.desktop_audio {
-                        "Desktop audio capture is supported on this OS"
-                    } else {
-                        "Desktop audio capture is unavailable on this OS"
-                    });
-                }
-                Err(e) => {
-                    ui.colored_label(ui.visuals().error_fg_color, format!("{e:#}"));
-                }
-            });
-        });
-    }
-
-    /// A QR code a phone or tablet scans to open the phone web app in Chrome.
-    fn pairing_window(&mut self, ctx: &egui::Context, me: Option<&Node>) {
-        if self
-            .phone_read
-            .is_none_or(|t| t.elapsed() > Duration::from_secs(2))
-        {
-            self.phone = web::read_status();
-            self.phone_read = Some(Instant::now());
-        }
-        let status = self.phone.clone();
-        let url = status
-            .as_ref()
-            .map(|s| s.url.clone())
-            .filter(|url| !url.is_empty())
-            .or_else(|| {
-                me.map(Node::dns)
-                    .filter(|dns| !dns.is_empty())
-                    .map(|dns| web::url(dns, self.settings.port))
-            });
-        let hosting = !cfg!(target_os = "linux") || self.host.active();
-        let mut open = true;
-        egui::Window::new("Pair a phone or tablet")
-            .open(&mut open)
-            .collapsible(false)
-            .resizable(false)
-            .default_width(380.0)
-            .anchor(egui::Align2::CENTER_CENTER, egui::Vec2::ZERO)
-            .show(ctx, |ui| {
-                let (text, color) = match &status {
-                    _ if !hosting => (
-                        "Start hosting first. This computer serves the phone app.".to_string(),
-                        amber(ui),
-                    ),
-                    Some(s) if s.ready => (
-                        "Ready. Scan the code with your phone's camera.".to_string(),
-                        green(ui),
-                    ),
-                    Some(web::Status {
-                        problem: Some(why), ..
-                    }) => (
-                        format!("Phone access is off: {why}"),
-                        ui.visuals().error_fg_color,
-                    ),
-                    Some(_) => (
-                        "Getting an HTTPS certificate from Tailscale…".to_string(),
-                        amber(ui),
-                    ),
-                    None => (
-                        "Waiting for the host. Restart hosting if this doesn't change.".to_string(),
-                        amber(ui),
-                    ),
-                };
-                ui.horizontal(|ui| {
-                    dot(ui, color);
-                    ui.add(egui::Label::new(RichText::new(text).strong()).wrap());
-                });
-                let Some(url) = url else {
-                    ui.label("Turn on MagicDNS in the Tailscale admin console to get a link.");
-                    return;
-                };
-                let link = format!("{url}?paired");
-                ui.vertical_centered(|ui| qr_code(ui, &link, 232.0));
-                ui.horizontal(|ui| {
-                    ui.label(RichText::new(&url).monospace());
-                    if ui.small_button("Copy").clicked() {
-                        ui.ctx().copy_text(url.clone());
-                    }
-                });
-                ui.separator();
-                for step in [
-                    "1. Install Tailscale on the phone or tablet and sign in with this account.",
-                    "2. Scan the code and open the link in Chrome.",
-                    "3. Add ORD to the Home screen from Chrome's menu to open it like an app.",
-                ] {
-                    ui.add(egui::Label::new(step).wrap());
-                }
-                ui.label(
-                    RichText::new(
-                        "The page lists the computers you can connect to. Phones and tablets \
-                         can't host, so they never appear under Your devices.",
-                    )
-                    .small()
-                    .weak(),
-                );
-            });
-        if !open {
-            self.pairing = false;
-        }
-    }
-
     fn add_library(&mut self) {
         let path = PathBuf::from(self.library_folder.trim());
         if !path.is_absolute() {
@@ -1372,452 +907,161 @@ impl Gui {
         self.received_folder.clear();
     }
 
-    fn video_card(&mut self, ui: &mut egui::Ui, ctx: &egui::Context, devices: &[Device]) {
-        let mut play = None;
-        card(ui, "Video libraries", |ui| {
-            ui.horizontal_wrapped(|ui| {
-                port_setting(ui, "Remote port", &mut self.remote_port);
-                let browser = &mut self.browser;
-                let available = devices
-                    .iter()
-                    .filter(|d| matches!(d.app, AppState::Ready | AppState::Busy));
-                egui::ComboBox::from_id_salt("video_device")
-                    .selected_text(if browser.device.is_empty() {
-                        "Choose a device"
-                    } else {
-                        &browser.device
-                    })
-                    .show_ui(ui, |ui| {
-                        for device in available {
-                            let name = device.node.short_name();
-                            ui.selectable_value(&mut browser.device, name.to_string(), name);
-                        }
-                    });
-                ui.add(
-                    egui::TextEdit::singleline(&mut browser.device)
-                        .hint_text("Tailscale name or IP")
-                        .desired_width(160.0),
-                );
-                if ui
-                    .add_enabled(
-                        !browser.device.trim().is_empty(),
-                        egui::Button::new("Browse"),
-                    )
-                    .clicked()
-                {
-                    browser.open(&self.rt, self.remote_port, LibraryRequest::Roots);
-                }
-            });
-            if let Some(pending) = &mut self.browser.pending {
-                match pending.try_recv() {
-                    Ok(result) => {
-                        self.browser.pending = None;
-                        match result {
-                            Ok(LibraryReply::Roots(roots)) => self.browser.roots = roots,
-                            Ok(LibraryReply::Entries { entries, more }) => {
-                                self.browser.entries.extend(entries);
-                                self.browser.more = more;
-                            }
-                            Ok(_) => {
-                                self.browser.error =
-                                    Some("Unexpected reply from the media host.".into())
-                            }
-                            Err(e) => self.browser.error = Some(format!("{e:#}")),
-                        }
-                    }
-                    Err(tokio::sync::oneshot::error::TryRecvError::Empty) => {
-                        ui.spinner();
-                    }
-                    Err(e) => {
-                        self.browser.pending = None;
-                        self.browser.error = Some(e.to_string());
-                    }
-                }
-            }
-            let browser = &mut self.browser;
-            if let Some(error) = &browser.error {
-                ui.colored_label(ui.visuals().error_fg_color, error);
-            }
-            if browser.pending.is_some() {
-                return;
-            }
-            if let Some(path) = browser.path.clone() {
-                ui.horizontal(|ui| {
-                    if ui.button("Back").clicked() {
-                        let mut parent = path.clone();
-                        if parent.parts.pop().is_some() {
-                            browser.open(
-                                &self.rt,
-                                self.remote_port,
-                                LibraryRequest::Browse {
-                                    path: parent,
-                                    after: None,
-                                },
-                            );
-                        } else {
-                            browser.open(&self.rt, self.remote_port, LibraryRequest::Roots);
-                        }
-                    }
-                    let root = browser
-                        .roots
-                        .iter()
-                        .find(|r| r.id == path.library)
-                        .map_or("Library", |root| root.name.as_str());
-                    ui.label(
-                        std::iter::once(root)
-                            .chain(path.parts.iter().map(String::as_str))
-                            .collect::<Vec<_>>()
-                            .join(" / "),
-                    );
-                });
-                if browser.pending.is_some() {
-                    return;
-                }
-                egui::ScrollArea::vertical()
-                    .id_salt("titles")
-                    .max_height(420.0)
-                    .show(ui, |ui| {
-                        let mut folder = None;
-                        for entry in &browser.entries {
-                            ui.horizontal(|ui| {
-                                if entry.directory {
-                                    if ui.button(&entry.name).clicked() {
-                                        folder = Some(entry.name.clone());
-                                    }
-                                } else {
-                                    ui.label(&entry.name);
-                                    if ui.small_button("Play").clicked() {
-                                        let mut title = path.clone();
-                                        title.parts.push(entry.name.clone());
-                                        play = Some((browser.target.clone(), browser.port, title));
-                                    }
-                                }
-                            });
-                        }
-                        if let Some(name) = folder {
-                            let mut child = path.clone();
-                            child.parts.push(name);
-                            browser.open(
-                                &self.rt,
-                                self.remote_port,
-                                LibraryRequest::Browse {
-                                    path: child,
-                                    after: None,
-                                },
-                            );
-                        }
-                    });
-                if browser.more && ui.button("Show more").clicked() {
-                    let after = browser.entries.last().map(|entry| entry.name.clone());
-                    browser.open(
-                        &self.rt,
-                        self.remote_port,
-                        LibraryRequest::Browse { path, after },
-                    );
-                } else if browser.entries.is_empty()
-                    && browser.error.is_none()
-                    && browser.pending.is_none()
-                {
-                    ui.label("No videos in this folder.");
-                }
-            } else {
-                let mut selected = None;
-                for root in &browser.roots {
-                    if ui.button(&root.name).clicked() {
-                        selected = Some(root.id);
-                    }
-                }
-                if let Some(library) = selected {
-                    browser.open(
-                        &self.rt,
-                        self.remote_port,
-                        LibraryRequest::Browse {
-                            path: MediaPath {
-                                library,
-                                parts: Vec::new(),
-                            },
-                            after: None,
-                        },
-                    );
-                }
-                if !browser.target.is_empty() && browser.error.is_none() && browser.roots.is_empty()
-                {
-                    ui.label("This device has no shared video folders.");
-                }
-            }
-        });
-        if let Some((target, port, path)) = play {
-            self.play(target, port, path, ctx);
-        }
-    }
-
-    /// Files dropped on the launcher and the devices that can receive them.
-    fn files_card(&mut self, ui: &mut egui::Ui, ctx: &egui::Context, devices: &[Device]) {
-        if self.outgoing.is_empty() {
-            return;
-        }
-        let mut send_to = None;
-        let mut clear = false;
-        card(ui, "Send files", |ui| {
-            let mut remove = None;
-            for (i, path) in self.outgoing.iter().enumerate() {
-                ui.horizontal(|ui| {
-                    let name = path
-                        .file_name()
-                        .map(|n| n.to_string_lossy().into_owned())
-                        .unwrap_or_else(|| path.display().to_string());
-                    let size = std::fs::metadata(path)
-                        .map(|m| crate::transfer::size(m.len()))
-                        .unwrap_or_default();
-                    ui.label(name).on_hover_text(path.display().to_string());
-                    ui.label(RichText::new(size).small().weak());
-                    if ui.small_button("Remove").clicked() {
-                        remove = Some(i);
-                    }
-                });
-            }
-            if let Some(i) = remove {
-                self.outgoing.remove(i);
-            }
-            ui.label(
-                RichText::new(
-                    "Saved in the other computer's Downloads folder. Existing files are kept.",
-                )
-                .small()
-                .weak(),
-            );
-            ui.horizontal_wrapped(|ui| {
-                ui.label("Send to");
-                let mut any = false;
-                for d in devices {
-                    if matches!(d.app, AppState::Ready | AppState::Busy) {
-                        any = true;
-                        let name = d.node.short_name();
-                        if ui.button(name).clicked() {
-                            send_to = Some((name.to_string(), name.to_string()));
-                        }
-                    }
-                }
-                let target = self.address.trim().to_string();
-                if !target.is_empty() && ui.button(&target).clicked() {
-                    send_to = Some((target.clone(), target));
-                }
-                if !any && self.address.trim().is_empty() {
-                    ui.label(
-                        RichText::new("no device is hosting; enter one under Other address").weak(),
-                    );
-                }
-                if ui.button("Cancel").clicked() {
-                    clear = true;
-                }
-            });
-        });
-        ui.add_space(8.0);
-        if clear {
-            self.outgoing.clear();
-        } else if let Some((target, label)) = send_to {
-            self.send_files(ctx, target, label);
-        }
-    }
-
-    fn sessions_card(&mut self, ui: &mut egui::Ui) {
-        if self.sessions.is_empty() {
-            return;
-        }
-        let mut dismiss = None;
-        card(ui, "Sessions", |ui| {
-            if self
-                .sessions
-                .iter()
-                .any(|session| session.mode == "Work / Game")
-            {
-                ui.label(RichText::new(
-                    "Ctrl+Alt+G captures or releases the mouse, Ctrl+Alt+F toggles fullscreen, Ctrl+Alt+Q disconnects. \
-                     Drop files on the session window to send them to the host.",
-                ).small().weak());
-            }
-            for (i, s) in self.sessions.iter_mut().enumerate() {
-                let running = s.proc.running();
-                let status = s.proc.status();
-                ui.horizontal(|ui| {
-                    let color = if !running {
-                        ui.visuals().weak_text_color()
-                    } else if status.text == "Connected" {
-                        green(ui)
-                    } else {
-                        amber(ui)
-                    };
-                    dot(ui, color);
-                    ui.vertical(|ui| {
-                        let state = match (&s.proc.exited, running) {
-                            (Some(why), false) => why.clone(),
-                            _ => status.text.clone(),
-                        };
-                        ui.label(RichText::new(format!("{} · {}", s.device, s.mode)).strong());
-                        ui.label(RichText::new(state).small());
-                        if running && !status.stats.is_empty() {
-                            ui.label(RichText::new(&status.stats).small().weak());
-                        }
-                        if !status.files.is_empty() {
-                            ui.label(RichText::new(&status.files).small().weak());
-                        }
-                    });
-                    ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                        if running {
-                            if ui.button("Disconnect").clicked() {
-                                s.proc.stop();
-                            }
-                        } else if ui.button("Dismiss").clicked() {
-                            dismiss = Some(i);
-                        }
-                    });
-                });
-            }
-        });
-        if let Some(i) = dismiss {
-            self.sessions.remove(i);
-        }
-        ui.add_space(8.0);
-    }
-
-    fn devices_card(
-        &mut self,
-        ui: &mut egui::Ui,
-        ctx: &egui::Context,
-        devices: &[Device],
-        refreshing: bool,
-        probe_port: Option<u16>,
-    ) {
-        ui.horizontal(|ui| {
-            ui.label(RichText::new("Your devices").strong().size(15.0));
-            ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                if ui
-                    .add_enabled(!refreshing, egui::Button::new("Refresh"))
-                    .clicked()
-                {
-                    self.refresh(ctx.clone(), true);
-                }
-                if refreshing {
-                    ui.spinner();
-                }
-            });
-        });
-        egui::Frame::group(ui.style()).inner_margin(12.0).corner_radius(8.0).show(ui, |ui| {
-            ui.set_width(ui.available_width());
-            ui.horizontal_wrapped(|ui| {
-                ui.checkbox(&mut self.view_only, "View only")
-                    .on_hover_text("Watch without sending keyboard or mouse input");
-            });
-            ui.horizontal_wrapped(|ui| {
-                ui.label("Connect over");
-                for route in Route::ALL {
-                    let (label, hint) = match route {
-                        Route::Auto => (
-                            "Auto",
-                            "Stream over your LAN when both devices are on it, otherwise over Tailscale",
-                        ),
-                        Route::Lan => (
-                            "LAN only",
-                            "Stream over your LAN. Fails instead of using Tailscale",
-                        ),
-                        Route::Tailscale => ("Tailscale only", "Always stream through Tailscale"),
-                    };
-                    ui.selectable_value(&mut self.route, route, label)
-                        .on_hover_text(hint);
-                }
-            });
-            ui.horizontal_wrapped(|ui| {
-                port_setting(ui, "Remote port", &mut self.remote_port);
-                let decoders = self.capabilities.as_ref().map_or(&[][..], |c| &c.decoders);
-                codec_setting(ui, "Decoder", &mut self.decoder, decoders);
-            });
-            ui.separator();
-
-            ui.label(RichText::new("Drop files on this window to send them to a device.").small().weak());
-            if devices.is_empty() {
-                ui.label(RichText::new("No other computers signed in to your tailnet yet. Phones and tablets pair from This computer.").weak());
-            } else {
-                let mut connect_to = None;
-                egui::Grid::new("devices").num_columns(5).striped(true).spacing([16.0, 10.0]).show(ui, |ui| {
-                    for title in ["Device", "System", "Network path", "App", ""] {
-                        ui.label(RichText::new(title).small().weak());
-                    }
-                    ui.end_row();
-                    for d in devices {
-                        let n = &d.node;
-                        ui.label(RichText::new(n.short_name()).strong())
-                            .on_hover_text(n.ipv4().map(|i| i.to_string()).unwrap_or_default());
-                        ui.label(&n.os);
-                        if n.online {
-                            match n.path() {
-                                Path::Direct(_) => ui.label("Direct"),
-                                Path::Relay(r) => ui
-                                    .label(RichText::new(format!("Relay ({r})")).color(amber(ui)))
-                                    .on_hover_text("Traffic goes through a Tailscale relay, which adds delay"),
-                                Path::Unknown => ui.label("—"),
-                            };
-                        } else {
-                            ui.label(RichText::new("Offline").weak());
-                        }
-                        let app = if n.online && probe_port != Some(self.remote_port) {
-                            &AppState::Checking
-                        } else {
-                            &d.app
-                        };
-                        let (text, ready) = match app {
-                            AppState::Checking => ("Checking…".to_string(), false),
-                            AppState::Ready => ("Hosting".to_string(), true),
-                            AppState::Busy => ("In a session".to_string(), false),
-                            AppState::NotHosting => ("Not hosting".to_string(), false),
-                            AppState::Refused(_) => ("Refused".to_string(), false),
-                            AppState::Offline => (String::new(), false),
-                        };
-                        let label = if ready { RichText::new(text).color(green(ui)) } else { RichText::new(text).weak() };
-                        let resp = ui.label(label);
-                        if let AppState::Refused(why) = app {
-                            resp.on_hover_text(why);
-                        }
-                        let hint = if ready {
-                            "Open a session"
-                        } else {
-                            "Start hosting on that device and check the remote port"
-                        };
-                        if !n.online {
-                            ui.label("");
-                        } else if ui.add_enabled(ready, egui::Button::new("Connect")).on_hover_text(hint).clicked() {
-                            connect_to = Some((n.short_name().to_string(), n.short_name().to_string()));
-                        }
-                        ui.end_row();
-                    }
-                });
-                if let Some((target, label)) = connect_to {
-                    self.connect(ctx, target, label);
-                }
-            }
-
-            ui.separator();
-            ui.horizontal(|ui| {
-                ui.label("Other address");
-                let edit = ui.add(
-                    egui::TextEdit::singleline(&mut self.address)
-                        .hint_text("Tailscale name or 100.x.y.z")
-                        .desired_width(220.0),
-                );
-                let enter = edit.lost_focus() && ui.input(|i| i.key_pressed(egui::Key::Enter));
-                let target = self.address.trim().to_string();
-                if (ui.add_enabled(!target.is_empty(), egui::Button::new("Connect")).clicked() || enter)
-                    && !target.is_empty()
-                {
-                    self.connect(ctx, target.clone(), target);
-                }
-            });
-        });
+    fn select_device(&mut self, target: &str, manual: bool) {
+        self.manual_target = manual;
+        self.browser = Browser {
+            device: target.to_owned(),
+            ..Browser::default()
+        };
     }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn workspace_selection_resets_library_and_keeps_queued_files() {
+        let ctx = egui::Context::default();
+        let mut app = Gui::new(&eframe::CreationContext::_new_kittest(ctx.clone())).unwrap();
+        app.last_refresh = Some(Instant::now());
+        let node = |name: &str| {
+            serde_json::from_value(serde_json::json!({"HostName":name,"OS":"linux"})).unwrap()
+        };
+        {
+            let mut tailnet = app.tailnet.lock().unwrap();
+            tailnet.port = Some(app.remote_port);
+            tailnet.devices = ["studio", "workshop"]
+                .into_iter()
+                .map(|name| Device {
+                    node: node(name),
+                    app: AppState::Offline,
+                })
+                .collect();
+        }
+        let mut frame = eframe::Frame::_new_kittest();
+        let render = |app: &mut Gui, frame: &mut eframe::Frame, width, events| {
+            let input = egui::RawInput {
+                screen_rect: Some(egui::Rect::from_min_size(
+                    egui::Pos2::ZERO,
+                    egui::vec2(width, 850.0),
+                )),
+                events,
+                ..Default::default()
+            };
+            ctx.run_ui(input, |ui| eframe::App::ui(app, ui, frame))
+        };
+        render(&mut app, &mut frame, 1380.0, vec![]);
+        assert_eq!(app.browser.device, "studio");
+        app.outgoing.push("queued.txt".into());
+        app.browser.target = "studio".into();
+        app.browser.port = app.remote_port;
+        let output = render(&mut app, &mut frame, 1380.0, vec![]);
+        let pos = output
+            .shapes
+            .iter()
+            .find_map(|shape| match &shape.shape {
+                egui::Shape::Text(t) if t.galley.job.text.starts_with("workshop") => {
+                    Some(t.pos + egui::vec2(3.0, 3.0))
+                }
+                _ => None,
+            })
+            .expect("second device is visible");
+        for pressed in [true, false] {
+            render(
+                &mut app,
+                &mut frame,
+                1380.0,
+                vec![
+                    egui::Event::PointerMoved(pos),
+                    egui::Event::PointerButton {
+                        pos,
+                        button: egui::PointerButton::Primary,
+                        pressed,
+                        modifiers: Default::default(),
+                    },
+                ],
+            );
+        }
+        assert_eq!(app.browser.device, "workshop");
+        assert!(app.browser.target.is_empty());
+        assert_eq!(app.outgoing, vec![PathBuf::from("queued.txt")]);
+        render(&mut app, &mut frame, 560.0, vec![]);
+    }
+
+    #[test]
+    fn session_rows_keep_their_height_and_their_buttons_work() {
+        let ctx = egui::Context::default();
+        let mut app = Gui::new(&eframe::CreationContext::_new_kittest(ctx.clone())).unwrap();
+        app.last_refresh = Some(Instant::now());
+        app.tailnet.lock().unwrap().port = Some(app.remote_port);
+        for device in ["first", "second"] {
+            app.sessions.push(Session {
+                device: device.into(),
+                mode: "Files",
+                proc: Proc {
+                    child: None,
+                    status: Arc::default(),
+                    exited: Some("Ended".into()),
+                },
+            });
+        }
+        let mut frame = eframe::Frame::_new_kittest();
+        let mut render = |app: &mut Gui, events| {
+            let input = egui::RawInput {
+                screen_rect: Some(egui::Rect::from_min_size(
+                    egui::Pos2::ZERO,
+                    egui::vec2(1380.0, 850.0),
+                )),
+                events,
+                ..Default::default()
+            };
+            ctx.run_ui(input, |ui| eframe::App::ui(app, ui, &mut frame))
+        };
+        render(&mut app, vec![]);
+        let output = render(&mut app, vec![]);
+        let buttons: Vec<_> = output
+            .shapes
+            .iter()
+            .filter_map(|shape| match &shape.shape {
+                egui::Shape::Text(t) if t.galley.job.text == "Dismiss" => {
+                    Some(t.pos + egui::vec2(3.0, 3.0))
+                }
+                _ => None,
+            })
+            .collect();
+        assert_eq!(buttons.len(), 2);
+        assert!(buttons[1].y - buttons[0].y >= 52.0, "rows overlap");
+        for pressed in [true, false] {
+            render(
+                &mut app,
+                vec![
+                    egui::Event::PointerMoved(buttons[0]),
+                    egui::Event::PointerButton {
+                        pos: buttons[0],
+                        button: egui::PointerButton::Primary,
+                        pressed,
+                        modifiers: Default::default(),
+                    },
+                ],
+            );
+        }
+        assert_eq!(app.sessions.len(), 1);
+        assert_eq!(app.sessions[0].device, "second");
+    }
+
+    #[test]
+    fn route_survives_stream_stats() {
+        let mut status = Status::default();
+        interpret_session(
+            &mut status,
+            "connected to studio (linux) over LAN: 1920x1080 at 60 fps, game profile",
+        );
+        interpret_session(&mut status, "60 fps, 12 Mbit/s");
+        assert_eq!(status.route, "LAN");
+        assert_eq!(status.size, "1920 × 1080");
+        assert_eq!(status.stats, "60 fps, 12 Mbit/s");
+    }
 
     #[test]
     fn parses_log_lines() {
