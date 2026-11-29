@@ -1,0 +1,112 @@
+//! QUIC endpoint setup.
+//!
+//! The host uses a fresh self-signed certificate and the client accepts any
+//! certificate. That is safe only because the client refuses to connect to
+//! anything but tailnet addresses: WireGuard already proves which device is on
+//! the other end, so TLS here provides the QUIC transport, not identity.
+
+use std::net::SocketAddr;
+use std::sync::Arc;
+use std::time::Duration;
+
+use anyhow::{Context, Result};
+use quinn::crypto::rustls::{QuicClientConfig, QuicServerConfig};
+use rustls::client::danger::{HandshakeSignatureValid, ServerCertVerified, ServerCertVerifier};
+use rustls::crypto::{CryptoProvider, WebPkiSupportedAlgorithms};
+use rustls::pki_types::{CertificateDer, PrivateKeyDer, PrivatePkcs8KeyDer, ServerName, UnixTime};
+
+use crate::proto::ALPN;
+
+fn provider() -> Arc<CryptoProvider> {
+    Arc::new(rustls::crypto::ring::default_provider())
+}
+
+fn transport() -> Arc<quinn::TransportConfig> {
+    let mut t = quinn::TransportConfig::default();
+    t.keep_alive_interval(Some(Duration::from_secs(2)))
+        .max_idle_timeout(Some(Duration::from_secs(10).try_into().unwrap()))
+        // Video bursts (keyframes) need room in the receiver's window.
+        .stream_receive_window(quinn::VarInt::from_u32(8 * 1024 * 1024))
+        // A small send buffer keeps congestion visible to the host, which then
+        // drops frames instead of queueing seconds of video.
+        .send_window(1024 * 1024)
+        .datagram_receive_buffer_size(Some(512 * 1024))
+        .datagram_send_buffer_size(256 * 1024);
+    Arc::new(t)
+}
+
+pub fn server(listen: SocketAddr) -> Result<quinn::Endpoint> {
+    let cert = rcgen::generate_simple_self_signed(vec!["ord".to_string()])?;
+    let key = PrivateKeyDer::Pkcs8(PrivatePkcs8KeyDer::from(cert.signing_key.serialize_der()));
+    let chain = vec![CertificateDer::from(cert.cert.der().to_vec())];
+
+    let mut tls = rustls::ServerConfig::builder_with_provider(provider())
+        .with_protocol_versions(&[&rustls::version::TLS13])?
+        .with_no_client_auth()
+        .with_single_cert(chain, key)?;
+    tls.alpn_protocols = vec![ALPN.to_vec()];
+
+    let mut config = quinn::ServerConfig::with_crypto(Arc::new(QuicServerConfig::try_from(tls)?));
+    config.transport_config(transport());
+    quinn::Endpoint::server(config, listen).with_context(|| format!("could not listen on {listen}"))
+}
+
+pub fn client() -> Result<quinn::Endpoint> {
+    let provider = provider();
+    let mut tls = rustls::ClientConfig::builder_with_provider(provider.clone())
+        .with_protocol_versions(&[&rustls::version::TLS13])?
+        .dangerous()
+        .with_custom_certificate_verifier(Arc::new(TailnetVerifier(
+            provider.signature_verification_algorithms,
+        )))
+        .with_no_client_auth();
+    tls.alpn_protocols = vec![ALPN.to_vec()];
+
+    let mut config = quinn::ClientConfig::new(Arc::new(QuicClientConfig::try_from(tls)?));
+    config.transport_config(transport());
+    let any6 = SocketAddr::from((std::net::Ipv6Addr::UNSPECIFIED, 0));
+    let any4 = SocketAddr::from((std::net::Ipv4Addr::UNSPECIFIED, 0));
+    let mut endpoint = quinn::Endpoint::client(any6).or_else(|_| quinn::Endpoint::client(any4))?;
+    endpoint.set_default_client_config(config);
+    Ok(endpoint)
+}
+
+/// Accepts any certificate but still checks the handshake signature, so the
+/// session keys belong to whoever holds the certificate's key.
+#[derive(Debug)]
+struct TailnetVerifier(WebPkiSupportedAlgorithms);
+
+impl ServerCertVerifier for TailnetVerifier {
+    fn verify_server_cert(
+        &self,
+        _end_entity: &CertificateDer<'_>,
+        _intermediates: &[CertificateDer<'_>],
+        _server_name: &ServerName<'_>,
+        _ocsp: &[u8],
+        _now: UnixTime,
+    ) -> Result<ServerCertVerified, rustls::Error> {
+        Ok(ServerCertVerified::assertion())
+    }
+
+    fn verify_tls12_signature(
+        &self,
+        message: &[u8],
+        cert: &CertificateDer<'_>,
+        dss: &rustls::DigitallySignedStruct,
+    ) -> Result<HandshakeSignatureValid, rustls::Error> {
+        rustls::crypto::verify_tls12_signature(message, cert, dss, &self.0)
+    }
+
+    fn verify_tls13_signature(
+        &self,
+        message: &[u8],
+        cert: &CertificateDer<'_>,
+        dss: &rustls::DigitallySignedStruct,
+    ) -> Result<HandshakeSignatureValid, rustls::Error> {
+        rustls::crypto::verify_tls13_signature(message, cert, dss, &self.0)
+    }
+
+    fn supported_verify_schemes(&self) -> Vec<rustls::SignatureScheme> {
+        self.0.supported_schemes()
+    }
+}

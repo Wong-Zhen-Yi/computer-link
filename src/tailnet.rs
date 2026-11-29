@@ -1,0 +1,257 @@
+//! Talks to the local Tailscale service through its command-line tool.
+//!
+//! Tailscale is the security boundary: WireGuard authenticates every packet's
+//! source address, so asking Tailscale "who owns this address?" tells the host
+//! exactly which user and device is connecting.
+
+use std::collections::HashMap;
+use std::net::IpAddr;
+use std::process::Command;
+
+use anyhow::{Context, Result, bail};
+use serde::Deserialize;
+
+#[derive(Debug, Clone, Deserialize)]
+#[serde(rename_all = "PascalCase")]
+pub struct Node {
+    #[serde(default)]
+    pub host_name: String,
+    #[serde(rename = "DNSName", default)]
+    pub dns_name: String,
+    #[serde(rename = "OS", default)]
+    pub os: String,
+    #[serde(rename = "UserID", default)]
+    pub user_id: u64,
+    #[serde(rename = "TailscaleIPs", default)]
+    pub tailscale_ips: Vec<IpAddr>,
+    #[serde(default)]
+    pub online: bool,
+    /// Name of the Tailscale relay (DERP) region used when no direct path exists.
+    #[serde(default)]
+    pub relay: String,
+    /// The direct address in use. Empty when traffic goes through a relay.
+    #[serde(default)]
+    pub cur_addr: String,
+    #[serde(default)]
+    pub tags: Option<Vec<String>>,
+    /// True for this computer's own entry.
+    #[serde(skip)]
+    pub is_self: bool,
+}
+
+impl Node {
+    /// The short device name from MagicDNS, e.g. `room-pc`.
+    pub fn short_name(&self) -> &str {
+        let name = self.dns_name.split('.').next().unwrap_or_default();
+        if name.is_empty() {
+            &self.host_name
+        } else {
+            name
+        }
+    }
+
+    pub fn ipv4(&self) -> Option<IpAddr> {
+        self.tailscale_ips.iter().copied().find(IpAddr::is_ipv4)
+    }
+
+    pub fn path(&self) -> Path {
+        if !self.cur_addr.is_empty() {
+            Path::Direct(self.cur_addr.clone())
+        } else if !self.relay.is_empty() {
+            Path::Relay(self.relay.clone())
+        } else {
+            Path::Unknown
+        }
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum Path {
+    Direct(String),
+    Relay(String),
+    Unknown,
+}
+
+impl std::fmt::Display for Path {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Path::Direct(_) => write!(f, "direct"),
+            Path::Relay(region) => write!(f, "relay ({region})"),
+            Path::Unknown => write!(f, "no path yet"),
+        }
+    }
+}
+
+#[derive(Debug, Deserialize)]
+#[serde(rename_all = "PascalCase")]
+pub struct Status {
+    #[serde(default)]
+    pub backend_state: String,
+    #[serde(rename = "Self")]
+    pub self_node: Node,
+    #[serde(default)]
+    pub peer: Option<HashMap<String, Node>>,
+}
+
+impl Status {
+    pub fn peers(&self) -> impl Iterator<Item = &Node> {
+        self.peer.iter().flat_map(|peers| peers.values())
+    }
+
+    /// Finds a peer by tailnet address, MagicDNS name or host name.
+    pub fn find(&self, query: &str) -> Option<&Node> {
+        let q = query.trim_end_matches('.').to_ascii_lowercase();
+        self.peers()
+            .chain(std::iter::once(&self.self_node))
+            .find(|n| {
+                n.tailscale_ips.iter().any(|ip| ip.to_string() == q)
+                    || n.short_name().eq_ignore_ascii_case(&q)
+                    || n.dns_name.trim_end_matches('.').eq_ignore_ascii_case(&q)
+                    || n.host_name.eq_ignore_ascii_case(&q)
+            })
+    }
+
+    pub fn by_ip(&self, ip: IpAddr) -> Option<&Node> {
+        self.peers()
+            .chain(std::iter::once(&self.self_node))
+            .find(|n| n.tailscale_ips.contains(&ip))
+    }
+}
+
+#[derive(Debug, Deserialize)]
+#[serde(rename_all = "PascalCase")]
+struct WhoIs {
+    node: WhoIsNode,
+    user_profile: UserProfile,
+}
+
+#[derive(Debug, Deserialize)]
+#[serde(rename_all = "PascalCase")]
+struct WhoIsNode {
+    #[serde(default)]
+    computed_name: String,
+    #[serde(default)]
+    tags: Option<Vec<String>>,
+}
+
+#[derive(Debug, Deserialize)]
+#[serde(rename_all = "PascalCase")]
+struct UserProfile {
+    #[serde(rename = "ID")]
+    id: u64,
+    #[serde(default)]
+    login_name: String,
+}
+
+/// A connecting device that Tailscale says belongs to the host's own user.
+#[derive(Debug, Clone)]
+pub struct Peer {
+    pub device: String,
+    pub login: String,
+}
+
+fn tailscale_bin() -> &'static str {
+    #[cfg(target_os = "macos")]
+    {
+        const APP: &str = "/Applications/Tailscale.app/Contents/MacOS/Tailscale";
+        if std::path::Path::new(APP).exists() {
+            return APP;
+        }
+    }
+    "tailscale"
+}
+
+fn run(args: &[&str]) -> Result<Vec<u8>> {
+    let out = Command::new(tailscale_bin())
+        .args(args)
+        .output()
+        .context("could not run the `tailscale` command; is Tailscale installed?")?;
+    if !out.status.success() {
+        bail!(
+            "`tailscale {}` failed: {}",
+            args.join(" "),
+            String::from_utf8_lossy(&out.stderr).trim()
+        );
+    }
+    Ok(out.stdout)
+}
+
+pub fn status() -> Result<Status> {
+    let mut status: Status = serde_json::from_slice(&run(&["status", "--json"])?)
+        .context("unexpected `tailscale status` output")?;
+    status.self_node.is_self = true;
+    if status.backend_state != "Running" {
+        bail!(
+            "Tailscale is not connected (state: {})",
+            status.backend_state
+        );
+    }
+    Ok(status)
+}
+
+/// Accepts `ip` only if Tailscale says it belongs to an untagged device signed
+/// in as `owner`. Any lookup failure refuses the connection.
+pub fn authorize(ip: IpAddr, owner: u64) -> Result<Peer> {
+    let raw = run(&["whois", "--json", &ip.to_string()])?;
+    let who: WhoIs = serde_json::from_slice(&raw).context("unexpected `tailscale whois` output")?;
+    if who.node.tags.as_ref().is_some_and(|t| !t.is_empty()) {
+        bail!(
+            "{} is a tagged device, not one of your own",
+            who.node.computed_name
+        );
+    }
+    if who.user_profile.id != owner {
+        bail!(
+            "{} belongs to {}, not to this computer's Tailscale user",
+            who.node.computed_name,
+            who.user_profile.login_name
+        );
+    }
+    Ok(Peer {
+        device: who.node.computed_name,
+        login: who.user_profile.login_name,
+    })
+}
+
+/// Tailscale's address ranges: 100.64.0.0/10 and fd7a:115c:a1e0::/48.
+pub fn is_tailnet_ip(ip: IpAddr) -> bool {
+    match ip {
+        IpAddr::V4(v4) => {
+            let o = v4.octets();
+            o[0] == 100 && (o[1] & 0xc0) == 64
+        }
+        IpAddr::V6(v6) => {
+            let s = v6.segments();
+            s[0] == 0xfd7a && s[1] == 0x115c && s[2] == 0xa1e0
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn tailnet_ranges() {
+        assert!(is_tailnet_ip("100.86.235.83".parse().unwrap()));
+        assert!(is_tailnet_ip("100.127.255.255".parse().unwrap()));
+        assert!(!is_tailnet_ip("100.128.0.1".parse().unwrap()));
+        assert!(!is_tailnet_ip("100.63.0.1".parse().unwrap()));
+        assert!(!is_tailnet_ip("192.168.1.6".parse().unwrap()));
+        assert!(is_tailnet_ip("fd7a:115c:a1e0::da3b:eb54".parse().unwrap()));
+        assert!(!is_tailnet_ip("fd7a:115c:a1e1::1".parse().unwrap()));
+    }
+
+    #[test]
+    fn parses_status() {
+        let json = r#"{"BackendState":"Running","Self":{"HostName":"me","DNSName":"me.tail.ts.net.","OS":"linux","UserID":7,"TailscaleIPs":["100.86.235.83"],"Online":true},
+            "Peer":{"k":{"HostName":"Room-PC","DNSName":"room-pc.tail.ts.net.","OS":"windows","UserID":7,"TailscaleIPs":["100.84.147.92","fd7a:115c:a1e0::1"],"Online":true,"Relay":"sin","CurAddr":"192.168.1.6:41641","Tags":null}}}"#;
+        let s: Status = serde_json::from_str(json).unwrap();
+        let pc = s.find("room-pc").unwrap();
+        assert_eq!(pc.ipv4(), Some("100.84.147.92".parse().unwrap()));
+        assert_eq!(pc.path(), Path::Direct("192.168.1.6:41641".into()));
+        assert!(s.find("ROOM-PC.tail.ts.net.").is_some());
+        assert!(s.find("100.84.147.92").is_some());
+        assert!(s.find("nobody").is_none());
+    }
+}

@@ -1,0 +1,697 @@
+//! The computer you sit at: shows the host's screen and sends it your input.
+
+use std::net::{IpAddr, SocketAddr};
+use std::sync::Arc;
+use std::sync::atomic::{AtomicI64, AtomicU64, Ordering};
+use std::time::Duration;
+
+use anyhow::{Context, Result, anyhow, bail};
+use gstreamer as gst;
+use gstreamer::prelude::*;
+use gstreamer_app::AppSrc;
+use gstreamer_video::prelude::*;
+use tokio::sync::mpsc;
+use winit::application::ApplicationHandler;
+use winit::dpi::{PhysicalPosition, PhysicalSize};
+use winit::event::{DeviceEvent, DeviceId, ElementState, MouseScrollDelta, WindowEvent};
+use winit::event_loop::{ActiveEventLoop, EventLoop, EventLoopProxy};
+use winit::keyboard::{KeyCode, ModifiersState, PhysicalKey};
+use winit::raw_window_handle::{HasWindowHandle, RawWindowHandle};
+use winit::window::{CursorGrabMode, Fullscreen, Window, WindowId};
+
+use crate::media::{self, Pipe};
+use crate::net;
+use crate::profile::Profile;
+use crate::proto::{self, Hello, Input, MouseButton, Reply, Request, Session, VideoHeader};
+use crate::tailnet::{self, Path};
+
+pub struct Options {
+    pub device: String,
+    pub port: u16,
+    pub profile: Profile,
+    pub decoder: Option<String>,
+    pub view_only: bool,
+}
+
+pub fn run(opts: Options) -> Result<()> {
+    media::init()?;
+    let decoder = match &opts.decoder {
+        Some(d) if media::available(d) => d.clone(),
+        Some(d) => bail!("GStreamer element `{d}` is not installed"),
+        None => media::decoder_candidates()
+            .first()
+            .context("no H.264 decoder found; install GStreamer's plugins (see README)")?
+            .to_string(),
+    };
+
+    let (addr, node) = resolve(&opts.device, opts.port)?;
+    if let Some(node) = node.as_ref().filter(|n| !n.is_self) {
+        match node.path() {
+            Path::Relay(region) => log::warn!(
+                "Tailscale is relaying traffic to {} through {region}; expect extra delay. \
+                 A direct path usually appears after a few seconds of traffic.",
+                node.short_name()
+            ),
+            Path::Direct(_) => log::info!("direct Tailscale path to {}", node.short_name()),
+            Path::Unknown => {}
+        }
+    }
+
+    let rt = tokio::runtime::Runtime::new()?;
+    let (conn, session, control) = rt.block_on(async {
+        let endpoint = net::client()?;
+        connect(&endpoint, addr, opts.profile).await
+    })?;
+    log::info!(
+        "connected to {} ({}): {}x{} at {} fps, {} profile, encoder {}, audio {}, decoder {decoder}",
+        session.host.name,
+        session.host.os,
+        session.width,
+        session.height,
+        session.fps,
+        session.profile,
+        session.encoder,
+        if session.audio { "on" } else { "off" },
+    );
+    log::info!(
+        "Ctrl+Alt+G captures or releases the mouse, Ctrl+Alt+F toggles fullscreen, Ctrl+Alt+Q disconnects"
+    );
+
+    let mut builder = EventLoop::<UserEvent>::with_user_event();
+    #[cfg(all(unix, not(target_os = "macos")))]
+    {
+        // GStreamer draws into the window through X11, so use XWayland on Wayland.
+        use winit::platform::x11::EventLoopBuilderExtX11;
+        builder.with_x11();
+    }
+    let event_loop = builder.build()?;
+    let proxy = event_loop.create_proxy();
+    rt.spawn(async move {
+        if tokio::signal::ctrl_c().await.is_ok() {
+            let _ = proxy.send_event(UserEvent::Ended("interrupted".into()));
+        }
+    });
+    let mut app = App {
+        rt,
+        conn,
+        _control: control,
+        session,
+        decoder,
+        proxy: event_loop.create_proxy(),
+        window: None,
+        media: None,
+        input: None,
+        captured: false,
+        fullscreen: false,
+        modifiers: ModifiersState::empty(),
+        scroll: (0.0, 0.0),
+        motion: (0.0, 0.0),
+        view_only: opts.view_only,
+        error: None,
+    };
+    event_loop.run_app(&mut app)?;
+    match app.error {
+        Some(e) => Err(e),
+        None => Ok(()),
+    }
+}
+
+fn resolve(device: &str, port: u16) -> Result<(SocketAddr, Option<tailnet::Node>)> {
+    if let Ok(ip) = device.parse::<IpAddr>() {
+        if !tailnet::is_tailnet_ip(ip) {
+            bail!("{ip} is not a Tailscale address; only devices on your tailnet can be reached");
+        }
+        let node = tailnet::status().ok().and_then(|s| s.by_ip(ip).cloned());
+        return Ok((SocketAddr::new(ip, port), node));
+    }
+    let status = tailnet::status()?;
+    let node = status
+        .find(device)
+        .with_context(|| {
+            format!("no device named `{device}` on your tailnet; `ord devices` lists them")
+        })?
+        .clone();
+    if !node.online {
+        log::warn!("Tailscale reports {} as offline", node.short_name());
+    }
+    let ip = node
+        .ipv4()
+        .with_context(|| format!("{} has no Tailscale IPv4 address", node.short_name()))?;
+    Ok((SocketAddr::new(ip, port), Some(node)))
+}
+
+async fn open(endpoint: &quinn::Endpoint, addr: SocketAddr) -> Result<quinn::Connection> {
+    let connecting = endpoint.connect(addr, "ord")?;
+    match tokio::time::timeout(Duration::from_secs(5), connecting).await {
+        Err(_) => bail!("no answer from {addr}; is `ord host` running there?"),
+        Ok(Err(quinn::ConnectionError::ConnectionClosed(c)))
+            if c.error_code == quinn::TransportErrorCode::CONNECTION_REFUSED =>
+        {
+            bail!(
+                "{addr} refused the connection; both devices must be signed in to Tailscale as the same user"
+            )
+        }
+        Ok(r) => Ok(r?),
+    }
+}
+
+async fn connect(
+    endpoint: &quinn::Endpoint,
+    addr: SocketAddr,
+    profile: Profile,
+) -> Result<(quinn::Connection, Session, quinn::SendStream)> {
+    let conn = open(endpoint, addr).await?;
+    let (mut send, mut recv) = conn.open_bi().await?;
+    proto::write_msg(
+        &mut send,
+        &Hello {
+            version: proto::VERSION,
+            request: Request::Session { profile },
+        },
+    )
+    .await?;
+    let reply = tokio::time::timeout(Duration::from_secs(15), proto::read_msg::<Reply>(&mut recv))
+        .await
+        .context("the host did not start streaming in time")??;
+    match reply {
+        Some(Reply::Accepted(session)) => Ok((conn, session, send)),
+        Some(Reply::Refused(why)) => bail!("the host refused: {why}"),
+        _ => bail!("unexpected reply from the host"),
+    }
+}
+
+/// Asks a host whether it's running and free.
+pub async fn probe(endpoint: &quinn::Endpoint, addr: SocketAddr) -> Result<proto::HostInfo> {
+    let conn = open(endpoint, addr).await?;
+    let (mut send, mut recv) = conn.open_bi().await?;
+    proto::write_msg(
+        &mut send,
+        &Hello {
+            version: proto::VERSION,
+            request: Request::Probe,
+        },
+    )
+    .await?;
+    let reply = proto::read_msg::<Reply>(&mut recv).await?;
+    conn.close(0u32.into(), b"probe done");
+    match reply {
+        Some(Reply::Info(info)) => Ok(info),
+        Some(Reply::Refused(why)) => bail!(why),
+        _ => bail!("unexpected reply"),
+    }
+}
+
+/// Maps the host's timestamps onto this computer's clock, so audio and video
+/// line up and (in the video profile) play at an even pace.
+struct Playout {
+    clock: gst::Clock,
+    base: gst::ClockTime,
+    /// Smallest (local arrival - host timestamp) seen: the least-delayed packet.
+    offset_ns: AtomicI64,
+    delay_ns: i64,
+}
+
+impl Playout {
+    fn new(profile: Profile) -> Self {
+        let clock = gst::SystemClock::obtain();
+        let base = clock.time();
+        Self {
+            clock,
+            base,
+            offset_ns: AtomicI64::new(i64::MAX),
+            delay_ns: profile.playout_delay_ms() as i64 * 1_000_000,
+        }
+    }
+
+    fn attach(&self, pipe: &Pipe) {
+        pipe.pipeline.use_clock(Some(&self.clock));
+        pipe.pipeline.set_start_time(gst::ClockTime::NONE);
+        pipe.pipeline.set_base_time(self.base);
+    }
+
+    /// Returns the presentation time and how late this packet arrived compared
+    /// with the fastest one so far.
+    fn stamp(&self, host_us: u64) -> (gst::ClockTime, u64) {
+        let now = self.clock.time().nseconds() as i64;
+        let host = host_us as i64 * 1000;
+        let offset = now - host;
+        let best = self
+            .offset_ns
+            .fetch_min(offset, Ordering::Relaxed)
+            .min(offset);
+        let pts = host + best + self.delay_ns - self.base.nseconds() as i64;
+        (
+            gst::ClockTime::from_nseconds(pts.max(0) as u64),
+            (offset - best) as u64,
+        )
+    }
+}
+
+#[derive(Default)]
+struct Stats {
+    frames: AtomicU64,
+    bytes: AtomicU64,
+    late_sum_ns: AtomicU64,
+    late_max_ns: AtomicU64,
+}
+
+struct ClientMedia {
+    _video: Pipe,
+    _audio: Option<Pipe>,
+    overlay: gstreamer_video::VideoOverlay,
+}
+
+#[derive(Debug)]
+enum UserEvent {
+    Ended(String),
+}
+
+struct App {
+    rt: tokio::runtime::Runtime,
+    conn: quinn::Connection,
+    _control: quinn::SendStream,
+    session: Session,
+    decoder: String,
+    proxy: EventLoopProxy<UserEvent>,
+    window: Option<Arc<Window>>,
+    media: Option<ClientMedia>,
+    input: Option<mpsc::UnboundedSender<Input>>,
+    captured: bool,
+    fullscreen: bool,
+    modifiers: ModifiersState,
+    scroll: (f64, f64),
+    motion: (f64, f64),
+    view_only: bool,
+    error: Option<anyhow::Error>,
+}
+
+impl App {
+    fn fail(&mut self, event_loop: &ActiveEventLoop, e: anyhow::Error) {
+        self.conn.close(1u32.into(), b"client error");
+        self.error = Some(e);
+        event_loop.exit();
+    }
+
+    fn send(&self, msg: Input) {
+        if self.view_only {
+            return;
+        }
+        if let Some(tx) = &self.input {
+            let _ = tx.send(msg);
+        }
+    }
+
+    fn start(&mut self, window: &Window) -> Result<()> {
+        let handle = match window.window_handle()?.as_raw() {
+            RawWindowHandle::Xlib(h) => h.window as usize,
+            RawWindowHandle::Xcb(h) => h.window.get() as usize,
+            RawWindowHandle::Win32(h) => h.hwnd.get() as usize,
+            RawWindowHandle::AppKit(h) => h.ns_view.as_ptr() as usize,
+            other => bail!("unsupported window system: {other:?}"),
+        };
+
+        let profile = self.session.profile;
+        let playout = Arc::new(Playout::new(profile));
+        let stats = Arc::new(Stats::default());
+
+        let mut video = Pipe::parse(&media::client_video(&self.decoder))?;
+        media::configure_client_video(&video, profile)?;
+        playout.attach(&video);
+        let overlay = video
+            .get("sink")?
+            .dynamic_cast::<gstreamer_video::VideoOverlay>()
+            .map_err(|_| anyhow!("video sink cannot draw into a window"))?;
+        // SAFETY: the window outlives the pipeline; both are dropped together
+        // when the session ends, pipeline first.
+        unsafe { overlay.set_window_handle(handle) };
+        let video_src = appsrc(&video)?;
+        let proxy = self.proxy.clone();
+        video.start("video", move |e| {
+            let _ = proxy.send_event(UserEvent::Ended(format!("video playback failed: {e}")));
+        })?;
+
+        let audio = if self.session.audio {
+            match start_audio(profile, &playout) {
+                Ok((pipe, src)) => {
+                    self.rt
+                        .spawn(receive_audio(self.conn.clone(), src, playout.clone()));
+                    Some(pipe)
+                }
+                Err(e) => {
+                    log::warn!("no audio playback: {e:#}");
+                    None
+                }
+            }
+        } else {
+            None
+        };
+
+        let proxy = self.proxy.clone();
+        let conn = self.conn.clone();
+        let rx_stats = stats.clone();
+        self.rt.spawn(async move {
+            let reason = match receive_video(conn, video_src, playout, rx_stats).await {
+                Ok(()) => "the host ended the session".to_string(),
+                Err(e) => format!("{e:#}"),
+            };
+            let _ = proxy.send_event(UserEvent::Ended(reason));
+        });
+
+        let (tx, rx) = mpsc::unbounded_channel();
+        self.input = Some(tx);
+        self.rt.spawn(send_input(self.conn.clone(), rx));
+        self.rt.spawn(report(self.conn.clone(), stats));
+
+        self.media = Some(ClientMedia {
+            _video: video,
+            _audio: audio,
+            overlay,
+        });
+        Ok(())
+    }
+
+    fn set_captured(&mut self, on: bool) {
+        let Some(window) = &self.window else { return };
+        if on {
+            let grabbed = window
+                .set_cursor_grab(CursorGrabMode::Locked)
+                .or_else(|_| window.set_cursor_grab(CursorGrabMode::Confined));
+            if let Err(e) = grabbed {
+                log::warn!("could not capture the mouse: {e}");
+                return;
+            }
+            window.set_cursor_visible(false);
+        } else {
+            let _ = window.set_cursor_grab(CursorGrabMode::None);
+            window.set_cursor_visible(true);
+        }
+        self.captured = on;
+        window.set_title(&self.title());
+    }
+
+    fn title(&self) -> String {
+        let s = &self.session;
+        let hint = if self.captured {
+            " — mouse captured, Ctrl+Alt+G releases"
+        } else {
+            ""
+        };
+        format!("{} ({}) — {}{hint}", s.host.name, s.host.os, s.profile)
+    }
+
+    /// Window position to a fraction of the host screen, allowing for the
+    /// black bars that keep the picture's shape.
+    fn to_host(&self, pos: PhysicalPosition<f64>) -> Option<(f32, f32)> {
+        let size = self.window.as_ref()?.inner_size();
+        let (vw, vh) = (self.session.width as f64, self.session.height as f64);
+        let scale = (size.width as f64 / vw).min(size.height as f64 / vh);
+        let (dw, dh) = (vw * scale, vh * scale);
+        let x = (pos.x - (size.width as f64 - dw) / 2.0) / dw;
+        let y = (pos.y - (size.height as f64 - dh) / 2.0) / dh;
+        Some((x.clamp(0.0, 1.0) as f32, y.clamp(0.0, 1.0) as f32))
+    }
+
+    /// Handles Ctrl+Alt shortcuts. Returns true if the key was ours.
+    fn shortcut(&mut self, event_loop: &ActiveEventLoop, code: KeyCode) -> bool {
+        if !(self.modifiers.control_key() && self.modifiers.alt_key()) {
+            return false;
+        }
+        match code {
+            KeyCode::KeyG => self.set_captured(!self.captured),
+            KeyCode::KeyF => {
+                self.fullscreen = !self.fullscreen;
+                if let Some(w) = &self.window {
+                    w.set_fullscreen(self.fullscreen.then_some(Fullscreen::Borderless(None)));
+                }
+            }
+            KeyCode::KeyQ => {
+                self.send(Input::ReleaseAll);
+                self.conn.close(0u32.into(), b"bye");
+                event_loop.exit();
+            }
+            _ => return false,
+        }
+        true
+    }
+}
+
+impl ApplicationHandler<UserEvent> for App {
+    fn resumed(&mut self, event_loop: &ActiveEventLoop) {
+        if self.window.is_some() {
+            return;
+        }
+        let (w, h) = (self.session.width, self.session.height);
+        let mut size = PhysicalSize::new(w, h);
+        if let Some(monitor) = event_loop
+            .primary_monitor()
+            .or_else(|| event_loop.available_monitors().next())
+        {
+            let m = monitor.size();
+            let fit = (m.width as f64 * 0.9 / w as f64)
+                .min(m.height as f64 * 0.85 / h as f64)
+                .min(1.0);
+            size = PhysicalSize::new((w as f64 * fit) as u32, (h as f64 * fit) as u32);
+        }
+        let attrs = Window::default_attributes()
+            .with_title(self.title())
+            .with_inner_size(size);
+        let window = match event_loop.create_window(attrs) {
+            Ok(w) => Arc::new(w),
+            Err(e) => return self.fail(event_loop, e.into()),
+        };
+        if let Err(e) = self.start(&window) {
+            return self.fail(event_loop, e);
+        }
+        self.window = Some(window);
+    }
+
+    fn user_event(&mut self, event_loop: &ActiveEventLoop, event: UserEvent) {
+        match event {
+            UserEvent::Ended(reason) => {
+                log::info!("session ended: {reason}");
+                self.send(Input::ReleaseAll);
+                self.conn.close(0u32.into(), b"bye");
+                event_loop.exit();
+            }
+        }
+    }
+
+    fn window_event(&mut self, event_loop: &ActiveEventLoop, _id: WindowId, event: WindowEvent) {
+        match event {
+            WindowEvent::CloseRequested => {
+                self.send(Input::ReleaseAll);
+                self.conn.close(0u32.into(), b"bye");
+                event_loop.exit();
+            }
+            WindowEvent::Resized(_) | WindowEvent::RedrawRequested => {
+                if let Some(m) = &self.media {
+                    m.overlay.expose();
+                }
+            }
+            WindowEvent::Focused(false) => {
+                self.send(Input::ReleaseAll);
+                if self.captured {
+                    self.set_captured(false);
+                }
+            }
+            WindowEvent::ModifiersChanged(m) => self.modifiers = m.state(),
+            WindowEvent::KeyboardInput {
+                event,
+                is_synthetic: false,
+                ..
+            } => {
+                let PhysicalKey::Code(code) = event.physical_key else {
+                    return;
+                };
+                let down = event.state == ElementState::Pressed;
+                if event.repeat {
+                    // The host's own key repeat takes care of held keys.
+                    return;
+                }
+                if down && self.shortcut(event_loop, code) {
+                    return;
+                }
+                self.send(Input::Key { code, down });
+            }
+            WindowEvent::CursorMoved { position, .. } if !self.captured => {
+                if let Some((x, y)) = self.to_host(position) {
+                    self.send(Input::MouseAbs { x, y });
+                }
+            }
+            WindowEvent::MouseInput { state, button, .. } => {
+                let down = state == ElementState::Pressed;
+                if down
+                    && !self.captured
+                    && !self.view_only
+                    && self.session.profile.captures_mouse()
+                {
+                    self.set_captured(true);
+                }
+                let button = match button {
+                    winit::event::MouseButton::Left => MouseButton::Left,
+                    winit::event::MouseButton::Right => MouseButton::Right,
+                    winit::event::MouseButton::Middle => MouseButton::Middle,
+                    winit::event::MouseButton::Back => MouseButton::Back,
+                    winit::event::MouseButton::Forward => MouseButton::Forward,
+                    winit::event::MouseButton::Other(_) => return,
+                };
+                self.send(Input::Button { button, down });
+            }
+            WindowEvent::MouseWheel { delta, .. } => {
+                // winit: positive y scrolls up. Ours: positive dy scrolls down.
+                let (dx, dy) = match delta {
+                    MouseScrollDelta::LineDelta(x, y) => (x as f64, -y as f64),
+                    MouseScrollDelta::PixelDelta(p) => (p.x / 40.0, -p.y / 40.0),
+                };
+                self.scroll.0 += dx;
+                self.scroll.1 += dy;
+                let (sx, sy) = (self.scroll.0.trunc(), self.scroll.1.trunc());
+                self.scroll.0 -= sx;
+                self.scroll.1 -= sy;
+                if sx != 0.0 || sy != 0.0 {
+                    self.send(Input::Scroll {
+                        dx: sx as i32,
+                        dy: sy as i32,
+                    });
+                }
+            }
+            _ => {}
+        }
+    }
+
+    fn device_event(&mut self, _event_loop: &ActiveEventLoop, _id: DeviceId, event: DeviceEvent) {
+        if let DeviceEvent::MouseMotion { delta } = event {
+            if !self.captured {
+                return;
+            }
+            self.motion.0 += delta.0;
+            self.motion.1 += delta.1;
+            let (dx, dy) = (self.motion.0.trunc(), self.motion.1.trunc());
+            self.motion.0 -= dx;
+            self.motion.1 -= dy;
+            if dx != 0.0 || dy != 0.0 {
+                self.send(Input::MouseRel {
+                    dx: dx as i32,
+                    dy: dy as i32,
+                });
+            }
+        }
+    }
+
+    fn exiting(&mut self, _event_loop: &ActiveEventLoop) {
+        // Stop playback before the window it draws into goes away.
+        self.media = None;
+        self.window = None;
+    }
+}
+
+fn appsrc(pipe: &Pipe) -> Result<AppSrc> {
+    pipe.get("src")?
+        .downcast::<AppSrc>()
+        .map_err(|_| anyhow!("src is not an appsrc"))
+}
+
+fn start_audio(profile: Profile, playout: &Playout) -> Result<(Pipe, AppSrc)> {
+    let mut pipe = Pipe::parse(&media::client_audio())?;
+    media::configure_client_audio(&pipe, profile)?;
+    playout.attach(&pipe);
+    let src = appsrc(&pipe)?;
+    pipe.start("audio", |e| log::warn!("audio playback stopped: {e}"))?;
+    Ok((pipe, src))
+}
+
+async fn receive_video(
+    conn: quinn::Connection,
+    src: AppSrc,
+    playout: Arc<Playout>,
+    stats: Arc<Stats>,
+) -> Result<()> {
+    let mut recv = conn.accept_uni().await.context("waiting for video")?;
+    let mut header = [0u8; VideoHeader::SIZE];
+    loop {
+        match recv.read_exact(&mut header).await {
+            Ok(()) => {}
+            Err(quinn::ReadExactError::FinishedEarly(0)) => return Ok(()),
+            Err(e) => return Err(e.into()),
+        }
+        let h = VideoHeader::decode(&header);
+        if h.len as usize > proto::MAX_FRAME {
+            bail!("video frame too large ({} bytes)", h.len);
+        }
+        let mut data = vec![0u8; h.len as usize];
+        recv.read_exact(&mut data).await?;
+        let (pts, late) = playout.stamp(h.timestamp_us);
+
+        stats.frames.fetch_add(1, Ordering::Relaxed);
+        stats.bytes.fetch_add(data.len() as u64, Ordering::Relaxed);
+        stats.late_sum_ns.fetch_add(late, Ordering::Relaxed);
+        stats.late_max_ns.fetch_max(late, Ordering::Relaxed);
+
+        let mut buffer = gst::Buffer::from_mut_slice(data);
+        {
+            let b = buffer.get_mut().unwrap();
+            b.set_pts(pts);
+            if !h.keyframe {
+                b.set_flags(gst::BufferFlags::DELTA_UNIT);
+            }
+        }
+        src.push_buffer(buffer)
+            .map_err(|e| anyhow!("video playback stopped: {e:?}"))?;
+    }
+}
+
+async fn receive_audio(conn: quinn::Connection, src: AppSrc, playout: Arc<Playout>) {
+    while let Ok(datagram) = conn.read_datagram().await {
+        let Some((ts, opus)) = proto::decode_audio(&datagram) else {
+            continue;
+        };
+        let mut buffer = gst::Buffer::from_slice(opus.to_vec());
+        buffer.get_mut().unwrap().set_pts(playout.stamp(ts).0);
+        if src.push_buffer(buffer).is_err() {
+            break;
+        }
+    }
+}
+
+async fn send_input(conn: quinn::Connection, mut rx: mpsc::UnboundedReceiver<Input>) {
+    let result = async {
+        let mut send = conn.open_uni().await?;
+        while let Some(msg) = rx.recv().await {
+            proto::write_msg(&mut send, &msg).await?;
+        }
+        anyhow::Ok(())
+    };
+    if let Err(e) = result.await {
+        log::debug!("input stream closed: {e:#}");
+    }
+}
+
+/// Prints a line of connection health every few seconds.
+async fn report(conn: quinn::Connection, stats: Arc<Stats>) {
+    const EVERY: Duration = Duration::from_secs(5);
+    let mut tick = tokio::time::interval(EVERY);
+    tick.tick().await;
+    loop {
+        tokio::select! {
+            _ = tick.tick() => {}
+            _ = conn.closed() => return,
+        }
+        let frames = stats.frames.swap(0, Ordering::Relaxed);
+        let bytes = stats.bytes.swap(0, Ordering::Relaxed);
+        let late_sum = stats.late_sum_ns.swap(0, Ordering::Relaxed);
+        let late_max = stats.late_max_ns.swap(0, Ordering::Relaxed);
+        let secs = EVERY.as_secs_f64();
+        log::info!(
+            "{:.0} fps, {:.1} Mbit/s, round trip {:.1} ms, frame jitter avg {:.1} ms / max {:.1} ms",
+            frames as f64 / secs,
+            bytes as f64 * 8.0 / secs / 1e6,
+            conn.rtt().as_secs_f64() * 1000.0,
+            if frames > 0 {
+                late_sum as f64 / frames as f64 / 1e6
+            } else {
+                0.0
+            },
+            late_max as f64 / 1e6,
+        );
+    }
+}

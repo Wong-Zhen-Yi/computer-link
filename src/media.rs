@@ -1,0 +1,358 @@
+//! GStreamer pipelines for each platform.
+//!
+//! Elements are chosen at run time from whatever the local GStreamer install
+//! provides, preferring hardware encoders and decoders.
+
+use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::thread::JoinHandle;
+use std::time::Duration;
+
+use anyhow::{Context, Result, anyhow};
+use gstreamer as gst;
+use gstreamer::prelude::*;
+
+use crate::profile::Profile;
+
+pub fn init() -> Result<()> {
+    gst::init().context("could not start GStreamer; is it installed?")
+}
+
+pub fn available(factory: &str) -> bool {
+    gst::ElementFactory::find(factory).is_some()
+}
+
+/// Hardware first, software last. The first one that starts is used.
+pub fn encoder_candidates() -> Vec<&'static str> {
+    let list: &[&str] = if cfg!(target_os = "windows") {
+        &[
+            "nvd3d11h264enc",
+            "nvh264enc",
+            "amfh264enc",
+            "qsvh264enc",
+            "mfh264enc",
+            "x264enc",
+            "openh264enc",
+        ]
+    } else if cfg!(target_os = "macos") {
+        &["vtenc_h264_hw", "vtenc_h264", "x264enc", "openh264enc"]
+    } else {
+        &[
+            "nvh264enc",
+            "vah264lpenc",
+            "vah264enc",
+            "qsvh264enc",
+            "x264enc",
+            "openh264enc",
+        ]
+    };
+    list.iter().copied().filter(|e| available(e)).collect()
+}
+
+pub fn decoder_candidates() -> Vec<&'static str> {
+    let list: &[&str] = if cfg!(target_os = "windows") {
+        &["d3d11h264dec", "nvh264dec", "avdec_h264", "openh264dec"]
+    } else if cfg!(target_os = "macos") {
+        &["vtdec_hw", "vtdec", "avdec_h264", "openh264dec"]
+    } else {
+        &["nvh264dec", "vah264dec", "avdec_h264", "openh264dec"]
+    };
+    list.iter().copied().filter(|e| available(e)).collect()
+}
+
+fn video_sink() -> &'static str {
+    if cfg!(target_os = "windows") {
+        "d3d11videosink"
+    } else {
+        "glimagesink"
+    }
+}
+
+fn audio_sink() -> &'static str {
+    if cfg!(target_os = "windows") {
+        "wasapi2sink"
+    } else if cfg!(target_os = "macos") {
+        "osxaudiosink"
+    } else if available("pulsesink") {
+        "pulsesink"
+    } else {
+        "autoaudiosink"
+    }
+}
+
+/// Screen capture through `encoder` into an appsink named `sink`.
+/// The capture element is named `cap` and the encoder `enc`.
+pub fn host_video(encoder: &str, profile: Profile) -> String {
+    let fps = profile.fps();
+    // Never queue raw frames: if the encoder falls behind, drop the old one.
+    let leaky = "queue max-size-buffers=1 max-size-bytes=0 max-size-time=0 leaky=downstream";
+    let out = "h264parse config-interval=-1 ! video/x-h264,stream-format=byte-stream,alignment=au \
+               ! appsink name=sink sync=false max-buffers=8";
+    if cfg!(target_os = "windows") {
+        let gpu = matches!(
+            encoder,
+            "nvd3d11h264enc" | "amfh264enc" | "qsvh264enc" | "mfh264enc"
+        );
+        let convert = if gpu {
+            "d3d11convert ! video/x-raw(memory:D3D11Memory),format=NV12"
+        } else {
+            "d3d11download ! videoconvert ! video/x-raw,format=NV12"
+        };
+        format!(
+            "d3d11screencapturesrc name=cap show-cursor=true ! video/x-raw(memory:D3D11Memory),framerate={fps}/1 \
+             ! {leaky} ! {convert} ! {encoder} name=enc ! {out}"
+        )
+    } else if cfg!(target_os = "macos") {
+        format!(
+            "avfvideosrc name=cap capture-screen=true capture-screen-cursor=true ! video/x-raw,framerate={fps}/1 \
+             ! {leaky} ! videoconvert ! video/x-raw,format=NV12 ! {encoder} name=enc ! {out}"
+        )
+    } else {
+        // NVENC takes the X server's BGRx directly and converts on the GPU.
+        // Other encoders get NV12 so they produce a stream every decoder plays.
+        let convert = if encoder == "nvh264enc" {
+            "videoconvert"
+        } else {
+            "videoconvert n-threads=4 ! video/x-raw,format=NV12"
+        };
+        format!(
+            "ximagesrc name=cap use-damage=false show-pointer=true ! video/x-raw,framerate={fps}/1 \
+             ! {leaky} ! {convert} ! {encoder} name=enc ! {out}"
+        )
+    }
+}
+
+/// Tunes an encoder for the profile. Unknown properties are skipped, so one
+/// table serves every encoder family.
+pub fn configure_encoder(enc: &gst::Element, factory: &str, profile: Profile) {
+    let kbps = profile.bitrate_kbps();
+    let fps = profile.fps();
+    let game = profile == Profile::Game;
+    let kbps_s = kbps.to_string();
+    // Room for roughly two frames limits bitrate spikes, which become delay.
+    let vbv = (kbps * 2 / fps).to_string();
+    match factory {
+        "nvh264enc" | "nvd3d11h264enc" => {
+            set(enc, "preset", if game { "p1" } else { "p4" });
+            set(
+                enc,
+                "tune",
+                if game {
+                    "ultra-low-latency"
+                } else {
+                    "low-latency"
+                },
+            );
+            set(enc, "rc-mode", "cbr");
+            set(enc, "bitrate", &kbps_s);
+            set(enc, "vbv-buffer-size", &vbv);
+            set(enc, "gop-size", "-1");
+            set(enc, "bframes", "0");
+            set(enc, "rc-lookahead", "0");
+            set(enc, "zerolatency", "true");
+            set(enc, "aud", "false");
+        }
+        "vah264enc" | "vah264lpenc" => {
+            set(enc, "rate-control", "cbr");
+            set(enc, "bitrate", &kbps_s);
+            set(enc, "b-frames", "0");
+            set(enc, "key-int-max", "0");
+            set(enc, "target-usage", if game { "7" } else { "4" });
+        }
+        "qsvh264enc" => {
+            set(enc, "low-latency", "true");
+            set(enc, "rate-control", "cbr");
+            set(enc, "bitrate", &kbps_s);
+            set(enc, "b-frames", "0");
+            set(enc, "target-usage", if game { "7" } else { "4" });
+        }
+        "amfh264enc" => {
+            set(
+                enc,
+                "usage",
+                if game {
+                    "ultra-low-latency"
+                } else {
+                    "low-latency"
+                },
+            );
+            set(enc, "rate-control", "cbr");
+            set(enc, "bitrate", &kbps_s);
+            set(enc, "preset", if game { "speed" } else { "balanced" });
+        }
+        "mfh264enc" => {
+            set(enc, "low-latency", "true");
+            set(enc, "rc-mode", "cbr");
+            set(enc, "bitrate", &kbps_s);
+            set(enc, "bframes", "0");
+        }
+        "vtenc_h264_hw" | "vtenc_h264" => {
+            set(enc, "realtime", "true");
+            set(enc, "allow-frame-reordering", "false");
+            set(enc, "bitrate", &kbps_s);
+            set(enc, "max-keyframe-interval", "0");
+        }
+        "x264enc" => {
+            set(enc, "tune", "zerolatency");
+            set(
+                enc,
+                "speed-preset",
+                if game { "ultrafast" } else { "veryfast" },
+            );
+            set(enc, "bitrate", &kbps_s);
+            set(enc, "vbv-buf-capacity", &(2000 / fps).to_string());
+            set(enc, "key-int-max", "0");
+            set(enc, "bframes", "0");
+        }
+        "openh264enc" => {
+            set(enc, "bitrate", &(kbps * 1000).to_string());
+            set(enc, "rate-control", "bitrate");
+            set(enc, "complexity", "low");
+            set(enc, "gop-size", "0");
+        }
+        _ => {}
+    }
+}
+
+/// Captures what the computer is playing (not the microphone) as Opus.
+/// Returns `None` where this isn't implemented yet.
+pub fn host_audio(profile: Profile) -> Option<String> {
+    let src = if cfg!(target_os = "windows") {
+        "wasapi2src loopback=true low-latency=true"
+    } else if cfg!(target_os = "macos") {
+        // System audio capture on macOS needs ScreenCaptureKit; not done yet.
+        return None;
+    } else {
+        "pulsesrc device=@DEFAULT_MONITOR@ buffer-time=20000 latency-time=5000"
+    };
+    Some(format!(
+        "{src} ! audioconvert ! audioresample ! audio/x-raw,rate=48000,channels=2 \
+         ! opusenc bitrate={} frame-size=10 ! appsink name=sink sync=false max-buffers=50",
+        profile.audio_bitrate()
+    ))
+}
+
+/// H.264 from an appsrc named `src` to a video sink named `sink`.
+pub fn client_video(decoder: &str) -> String {
+    format!(
+        "appsrc name=src is-live=true format=time max-bytes=0 \
+         caps=video/x-h264,stream-format=byte-stream,alignment=au \
+         ! h264parse ! {decoder} name=dec ! {} name=sink",
+        video_sink()
+    )
+}
+
+pub fn configure_client_video(pipe: &Pipe, profile: Profile) -> Result<()> {
+    let sink = pipe.get("sink")?;
+    let sync = (profile.playout_delay_ms() > 0).to_string();
+    set(&sink, "sync", &sync);
+    set(&sink, "force-aspect-ratio", "true");
+    // Keyboard and mouse belong to our window, not the video sink.
+    set(&sink, "handle-events", "false");
+    set(&sink, "qos", "false");
+    let dec = pipe.get("dec")?;
+    // Frame threading holds frames back; slice threading doesn't.
+    set(&dec, "thread-type", "slice");
+    set(&dec, "max-display-delay", "0");
+    Ok(())
+}
+
+pub fn client_audio() -> String {
+    format!(
+        "appsrc name=src is-live=true format=time \
+         caps=audio/x-opus,channel-mapping-family=0,channels=2,rate=48000 \
+         ! opusdec plc=true ! audioconvert ! audioresample ! {} name=sink",
+        audio_sink()
+    )
+}
+
+pub fn configure_client_audio(pipe: &Pipe, profile: Profile) -> Result<()> {
+    let sink = pipe.get("sink")?;
+    set(&sink, "sync", &(profile.playout_delay_ms() > 0).to_string());
+    set(&sink, "buffer-time", "40000");
+    set(&sink, "latency-time", "10000");
+    set(&sink, "low-latency", "true");
+    Ok(())
+}
+
+pub fn set(el: &gst::Element, prop: &str, value: &str) {
+    if el.find_property(prop).is_some() {
+        el.set_property_from_str(prop, value);
+    } else {
+        log::debug!("{} has no property {prop}", el.name());
+    }
+}
+
+/// A running pipeline. Dropping it stops the pipeline.
+pub struct Pipe {
+    pub pipeline: gst::Pipeline,
+    stop: Arc<AtomicBool>,
+    watcher: Option<JoinHandle<()>>,
+}
+
+impl Pipe {
+    pub fn parse(desc: &str) -> Result<Self> {
+        log::debug!("pipeline: {desc}");
+        let pipeline = gst::parse::launch(desc)
+            .with_context(|| format!("could not build pipeline `{desc}`"))?
+            .downcast::<gst::Pipeline>()
+            .map_err(|_| anyhow!("not a pipeline"))?;
+        Ok(Self {
+            pipeline,
+            stop: Arc::new(AtomicBool::new(false)),
+            watcher: None,
+        })
+    }
+
+    pub fn get(&self, name: &str) -> Result<gst::Element> {
+        self.pipeline
+            .by_name(name)
+            .ok_or_else(|| anyhow!("pipeline has no element `{name}`"))
+    }
+
+    /// Starts playing and reports errors from GStreamer's bus to `on_error`.
+    pub fn start(
+        &mut self,
+        label: &'static str,
+        on_error: impl Fn(String) + Send + 'static,
+    ) -> Result<()> {
+        let bus = self.pipeline.bus().context("pipeline has no bus")?;
+        let stop = self.stop.clone();
+        self.watcher = Some(std::thread::spawn(move || {
+            while !stop.load(Ordering::Relaxed) {
+                let Some(msg) = bus.timed_pop(gst::ClockTime::from_mseconds(200)) else {
+                    continue;
+                };
+                match msg.view() {
+                    gst::MessageView::Error(e) => {
+                        let text = format!("{}: {}", e.error(), e.debug().unwrap_or_default());
+                        log::debug!("{label} pipeline error: {text}");
+                        on_error(e.error().to_string());
+                        break;
+                    }
+                    gst::MessageView::Warning(w) => {
+                        log::debug!("{label} pipeline warning: {}", w.error())
+                    }
+                    gst::MessageView::Eos(_) => break,
+                    _ => {}
+                }
+            }
+        }));
+        self.pipeline
+            .set_state(gst::State::Playing)
+            .with_context(|| format!("{label} pipeline would not start"))?;
+        Ok(())
+    }
+}
+
+impl Drop for Pipe {
+    fn drop(&mut self) {
+        self.stop.store(true, Ordering::Relaxed);
+        let _ = self.pipeline.set_state(gst::State::Null);
+        if let Some(w) = self.watcher.take() {
+            let _ = w.join();
+        }
+    }
+}
+
+pub const START_TIMEOUT: Duration = Duration::from_secs(5);
