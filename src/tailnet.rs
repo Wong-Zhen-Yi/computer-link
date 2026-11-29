@@ -158,7 +158,7 @@ pub struct Peer {
     pub login: String,
 }
 
-fn tailscale_bin() -> PathBuf {
+pub fn tailscale_bin() -> PathBuf {
     #[cfg(target_os = "linux")]
     for path in [
         "/usr/bin/tailscale",
@@ -213,6 +213,19 @@ async fn run_bounded(args: &[&str]) -> Result<Vec<u8>> {
 
 pub async fn status() -> Result<Status> {
     parse_status(&run_bounded(&["status", "--json"]).await?)
+}
+
+/// Tailscale's connection state, such as `Running`, `NeedsLogin` or `Stopped`.
+pub async fn backend_state() -> Result<String> {
+    #[derive(Deserialize)]
+    struct State {
+        #[serde(rename = "BackendState")]
+        backend_state: String,
+    }
+    let raw = run_bounded(&["status", "--json", "--peers=false"]).await?;
+    let state: State =
+        serde_json::from_slice(&raw).context("unexpected `tailscale status` output")?;
+    Ok(state.backend_state)
 }
 
 pub async fn local_status() -> Result<Node> {

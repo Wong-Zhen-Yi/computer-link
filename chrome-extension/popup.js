@@ -24,9 +24,9 @@ async function send(request, expectedResult) {
     if (/not found|forbidden/i.test(error.message)) {
       const { os } = await chrome.runtime.getPlatformInfo();
       if (os === "win") {
-        throw new Error("Double-click Setup ORD for Chrome.cmd in the ORD folder, then click Refresh.");
+        throw new Error("Double-click Setup ORD.cmd in the ORD folder, then click Refresh.");
       }
-      throw new Error("Run `ord chrome install` on this computer, then click Refresh.");
+      throw new Error("Run `ord config` on this computer, then click Refresh.");
     }
     throw new Error("Chrome could not reach ORD. Check the companion installation and try again.");
   }

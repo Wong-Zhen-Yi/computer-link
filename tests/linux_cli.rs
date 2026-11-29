@@ -31,8 +31,15 @@ fn assert_success(output: Output) {
     );
 }
 
+/// Runs `ord config` without a terminal, so it changes only ORD's own files.
+fn config(home: &Path, args: &[&str]) -> Output {
+    let output = cli(home, ORD).arg("config").args(args).output().unwrap();
+    println!("{}", String::from_utf8_lossy(&output.stdout));
+    output
+}
+
 #[test]
-fn install_registers_a_stable_terminal_command() {
+fn config_installs_a_stable_terminal_command() {
     let home = tempfile::tempdir().unwrap();
     let home = home.path();
     fs::set_permissions(home, fs::Permissions::from_mode(0o700)).unwrap();
@@ -41,8 +48,21 @@ fn install_registers_a_stable_terminal_command() {
     fs::create_dir_all(link.parent().unwrap()).unwrap();
     symlink(ORD, &link).unwrap();
 
-    assert_success(cli(home, ORD).arg("install").output().unwrap());
+    let check = config(home, &["--check"]);
+    assert!(
+        !check.status.success(),
+        "a missing install should fail the check"
+    );
+    assert!(String::from_utf8_lossy(&check.stdout).contains("ORD install"));
+    assert!(!installed.exists(), "--check must not install");
+
+    config(home, &[]);
     assert_eq!(fs::read_link(&link).unwrap(), installed);
+    let rerun = config(home, &["--check"]);
+    assert!(String::from_utf8_lossy(&rerun.stdout).contains(&format!(
+        "[ ok ] ORD install        {}",
+        installed.display()
+    )));
     let path = std::env::join_paths([link.parent().unwrap(), Path::new("/usr/bin")]).unwrap();
     assert_success(
         cli(home, "sh")
@@ -56,13 +76,42 @@ fn install_registers_a_stable_terminal_command() {
     assert!(!installed.exists());
 
     fs::write(&link, b"another program").unwrap();
-    assert_success(cli(home, ORD).arg("install").output().unwrap());
+    config(home, &[]);
+    assert!(installed.exists());
     assert_success(cli(home, ORD).arg("uninstall").output().unwrap());
     assert_eq!(fs::read(&link).unwrap(), b"another program");
 
     fs::remove_file(&link).unwrap();
-    assert_success(cli(home, ORD).arg("install").output().unwrap());
+    config(home, &[]);
     assert_eq!(fs::read_link(&link).unwrap(), installed);
+}
+
+#[test]
+fn config_registers_and_uninstall_removes_the_chrome_companion() {
+    let home = tempfile::tempdir().unwrap();
+    let home = home.path();
+    fs::set_permissions(home, fs::Permissions::from_mode(0o700)).unwrap();
+    let chrome = home.join("chrome");
+    fs::create_dir_all(&chrome).unwrap();
+    let dir = chrome.to_str().unwrap();
+    let manifest = chrome.join("NativeMessagingHosts/com.open_remote_desktop.ord.json");
+
+    config(home, &["--chrome-user-data-dir", dir]);
+    let registered: serde_json::Value =
+        serde_json::from_slice(&fs::read(&manifest).unwrap()).unwrap();
+    let wrapper = fs::read_to_string(registered["path"].as_str().unwrap()).unwrap();
+    let installed = home.join("data/open-remote-desktop/bin/ord");
+    assert!(wrapper.contains(installed.to_str().unwrap()), "{wrapper}");
+    let rerun = config(home, &["--check", "--chrome-user-data-dir", dir]);
+    assert!(String::from_utf8_lossy(&rerun.stdout).contains("[ ok ] Chrome companion"));
+
+    assert_success(
+        cli(home, ORD)
+            .args(["uninstall", "--chrome-user-data-dir", dir])
+            .output()
+            .unwrap(),
+    );
+    assert!(!manifest.exists());
 }
 
 #[test]

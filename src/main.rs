@@ -1,6 +1,7 @@
 #[cfg(any(target_os = "linux", windows))]
 mod chrome;
 mod client;
+mod config;
 mod ethernet;
 mod gui;
 mod host;
@@ -83,21 +84,26 @@ enum Command {
         #[arg(long, default_value_t = proto::DEFAULT_PORT, value_parser = clap::value_parser!(u16).range(1..))]
         port: u16,
     },
-    /// Install a per-user copy and enable hosting at X11 sign-in.
-    #[cfg(target_os = "linux")]
-    Install,
-    /// Stop hosting and remove the per-user installation and startup entry.
-    #[cfg(target_os = "linux")]
-    Uninstall,
-    /// Register the ORD companion for the Chrome extension on this computer.
-    #[cfg(any(target_os = "linux", windows))]
-    Chrome {
-        /// Chrome user data directory (the parent of the browser profiles).
+    /// Check everything ORD needs on this computer and set up what is missing.
+    Config {
+        /// Only report. Change nothing.
+        #[arg(long, conflicts_with = "yes")]
+        check: bool,
+        /// Make system changes, such as installing packages, without asking.
+        #[arg(long, short)]
+        yes: bool,
+        /// Chrome user data directory, when Chrome doesn't use the default.
         #[cfg(target_os = "linux")]
-        #[arg(long)]
-        user_data_dir: Option<std::path::PathBuf>,
-        #[command(subcommand)]
-        action: chrome::InstallAction,
+        #[arg(long, value_name = "DIR")]
+        chrome_user_data_dir: Option<std::path::PathBuf>,
+    },
+    /// Stop hosting and remove what `ord config` set up for this account.
+    #[cfg(any(target_os = "linux", windows))]
+    Uninstall {
+        /// Chrome user data directory, when Chrome doesn't use the default.
+        #[cfg(target_os = "linux")]
+        #[arg(long, value_name = "DIR")]
+        chrome_user_data_dir: Option<std::path::PathBuf>,
     },
     #[cfg(target_os = "linux")]
     #[command(hide = true)]
@@ -124,8 +130,6 @@ enum Command {
         port: u16,
         path: String,
     },
-    /// Show what this computer can do: Tailscale state, encoders and decoders.
-    Check,
 }
 
 fn main() {
@@ -182,16 +186,26 @@ fn run(cli: Cli) -> Result<()> {
             }))
         }
         #[cfg(target_os = "linux")]
-        Command::Install => host_runtime()?.block_on(hosting::install()),
+        Command::Config {
+            check,
+            yes,
+            chrome_user_data_dir,
+        } => host_runtime()?.block_on(config::run(config::Options {
+            check_only: check,
+            yes,
+            chrome_user_data_dir,
+        })),
+        #[cfg(not(target_os = "linux"))]
+        Command::Config { check, yes } => host_runtime()?.block_on(config::run(config::Options {
+            check_only: check,
+            yes,
+        })),
         #[cfg(target_os = "linux")]
-        Command::Uninstall => host_runtime()?.block_on(hosting::uninstall()),
-        #[cfg(target_os = "linux")]
-        Command::Chrome {
-            user_data_dir,
-            action,
-        } => chrome::setup(user_data_dir, action),
+        Command::Uninstall {
+            chrome_user_data_dir,
+        } => host_runtime()?.block_on(config::uninstall(chrome_user_data_dir)),
         #[cfg(windows)]
-        Command::Chrome { action } => chrome::setup(action),
+        Command::Uninstall {} => config::uninstall(),
         #[cfg(target_os = "linux")]
         Command::ChromeNative { origin } => chrome::run(&origin),
         #[cfg(any(target_os = "linux", windows))]
@@ -227,7 +241,6 @@ fn run(cli: Cli) -> Result<()> {
             ethernet,
         }),
         Command::Devices { port } => tokio::runtime::Runtime::new()?.block_on(devices(port)),
-        Command::Check => host_runtime()?.block_on(check()),
     }
 }
 
@@ -306,36 +319,4 @@ where
         out.push(h.await.expect("probe task panicked"));
     }
     out
-}
-
-async fn check() -> Result<()> {
-    match tailnet::status().await {
-        Ok(s) => println!(
-            "Tailscale: connected as {} ({})",
-            s.self_node.short_name(),
-            s.self_node
-                .ipv4()
-                .map(|i| i.to_string())
-                .unwrap_or_default()
-        ),
-        Err(e) => println!("Tailscale: {e:#}"),
-    }
-    let capabilities = media::Capabilities::detect()?;
-    println!(
-        "H.264 encoders: {}",
-        media::format_candidates(&capabilities.encoders)
-    );
-    println!(
-        "H.264 decoders: {}",
-        media::format_candidates(&capabilities.decoders)
-    );
-    println!(
-        "Desktop audio capture: {}",
-        if capabilities.desktop_audio {
-            "supported"
-        } else {
-            "not on this OS yet"
-        }
-    );
-    Ok(())
 }

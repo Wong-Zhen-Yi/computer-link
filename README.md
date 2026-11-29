@@ -17,22 +17,52 @@ Windows and macOS desktop hosts are experimental. See [docs/design.md](docs/desi
   signed in as the same Tailscale user get in. Direct Ethernet mode pairs over Tailscale and carries the
   desktop session on the wired link.
 
-## Install on Linux X11
+## Set up
 
-After building, run `./target/release/ord install` from your X11 session. It
-installs a per-user copy and adds an `ord` shortcut in `~/.local/bin`.
-Open a new terminal and run `ord` to open the launcher. If the terminal still
-cannot find it, run `~/.local/bin/ord` or add that directory to your shell's
-`PATH`. In a terminal without a graphical session, `ord` shows the available
-commands. `ord devices` and `ord check` work without a window.
+`ord config` checks everything ORD needs on a computer and sets up what is
+missing. Run it after building, after updating ORD, or whenever something stops
+working. It reports each item as `ok`, `warn` (an optional feature is missing)
+or `FAIL` (ORD needs it).
 
-The installer registers the background host with XDG Autostart, starts it in an
-active X11 session, and retains your saved port, encoder and startup preference
-when rerun. Start Tailscale on both devices and sign in to both with the same
-Tailscale user. `ord uninstall` stops the installed host and removes the
-executable and startup entry. It keeps your preferences and shared-folder
-settings. The background host log is in
+| Check | What `ord config` does |
+| --- | --- |
+| GStreamer plugins for hosting, viewing and Video | Installs missing plugins with `apt-get` on Debian and Ubuntu, or `winget` on Windows |
+| FFmpeg with libx264, for Video transcoding | Installs FFmpeg with `apt-get` or `winget` |
+| Tailscale | Installs it, starts its service and signs in |
+| Firewall | Allows UDP 47820 on Tailscale in ufw, or adds a Windows Firewall rule for `ord.exe` that accepts Tailscale and direct Ethernet addresses |
+| ORD install (Linux) | Installs a per-user copy, the `ord` terminal command and hosting at X11 sign-in |
+| Background host (Linux) | Reports its state. After an update, offers to restart it on the new version |
+| Chrome companion | Registers the Chrome extension's companion when Chrome is installed |
+| GStreamer on Path (Windows) | Adds GStreamer to your Windows Path so Chrome and shortcuts can start ORD |
+| Desktop session, kernel, encoders, decoders, Ethernet addresses | Reports what it finds |
+
+ORD's own per-user files are set up without asking. Before any system change,
+such as installing a package, `ord config` shows the command and asks first. Use
+`ord config --yes` to skip the questions, or `ord config --check` to only report.
+Without a terminal to answer in, it only reports system changes.
+
+**Linux X11** — After building, run `./target/release/ord config` from your X11
+session. Open a new terminal and run `ord` to open the launcher. If the terminal
+still cannot find it, run `~/.local/bin/ord` or add that directory to your
+shell's `PATH`. In a terminal without a graphical session, `ord` shows the
+available commands. `ord devices` and `ord config` work without a window.
+
+The background host starts through XDG Autostart in an active X11 session.
+Rerunning `ord config` keeps your saved port, encoder and startup preference.
+Sign in to Tailscale with the same user on every device. `ord uninstall` stops
+the installed host and removes the executable, startup entry and Chrome
+companion. It keeps your preferences and shared-folder settings. The background
+host log is in
 `${XDG_DATA_HOME:-$HOME/.local/share}/open-remote-desktop/host.log`.
+
+**Windows** — Put `ord.exe` next to [**Setup ORD.cmd**](Setup%20ORD.cmd) and
+double-click the setup file. It also finds `target\release\ord.exe` if you
+built ORD from source. If GStreamer is missing, ORD cannot start, so the setup
+file offers to install it with `winget` first, then runs `ord config`. Use the
+same Windows account you use for Chrome. Windows asks for administrator
+permission only to add the firewall rule. Keep `ord.exe` in place after setup.
+If you move it, run the setup file again. `.\ord.exe uninstall` removes the
+Chrome companion and offers to remove the firewall rule.
 
 ## Use
 
@@ -72,7 +102,7 @@ ord connect room-pc
 ord connect room-pc --profile game
 ```
 
-`ord check` shows the encoders and decoders found on this computer.
+`ord config --check` shows the encoders and decoders found on this computer.
 
 | Shortcut | Action |
 | --- | --- |
@@ -130,17 +160,12 @@ desktop sessions and shared Video libraries in the native ORD app. Chrome and
 ORD run on the client computer. Start ORD hosting on the remote computer and
 sign in to Tailscale with the same user on both.
 
-1. Set up ORD on the computer running Chrome.
-   - **Windows** — Extract the ORD folder. Put the updated `ord.exe` next
-     to [**Setup ORD for Chrome.cmd**](Setup%20ORD%20for%20Chrome.cmd) and
-     double-click the setup file. It also finds `target\release\ord.exe` if
-     you built ORD from source. Use the same Windows account you use for
-     Chrome. Administrator access is unnecessary.
-   - **Linux** — Run `ord chrome install` after installing ORD. If your shell
-     cannot find `ord`, run `~/.local/bin/ord chrome install`.
+1. Set up ORD on the computer running Chrome. On Windows, double-click
+   **Setup ORD.cmd**. On Linux, run `ord config`. Both register the companion
+   Chrome uses to reach ORD. Administrator access is unnecessary.
 2. On `chrome://extensions`, enable **Developer mode**, then click **Load
    unpacked** and select the `chrome-extension` folder. Windows setup opens
-   this page for you.
+   this page the first time.
 3. Open **Open Remote Desktop** from Chrome's Extensions menu. Choose
    **Connect** for a desktop session or **Video** to browse shared folders on
    the selected device. Use **View only** to watch a desktop without sending
@@ -151,19 +176,14 @@ native messaging and local storage permissions. Chrome stores the remote port
 and view-only setting locally. Device status in the popup comes from Tailscale.
 
 Keep the ORD executable and extension folder in place after setup. If you
-move either one, rerun the companion setup or load the extension from its
-new location, respectively.
-
-If Windows reports a missing DLL, install the 64-bit MSVC GStreamer runtime,
-add its `bin` folder to your Windows `Path`, and reopen Chrome before trying
-setup again. [GStreamer setup for Windows](https://gstreamer.freedesktop.org/documentation/installing/on-windows.html)
+move either one, set up ORD again or load the extension from its new location,
+respectively.
 
 On Linux, if Chrome uses a custom user data directory, pass
-`ord chrome --user-data-dir /path/to/user-data install`. Find it in
-`chrome://version` as the parent directory of **Profile Path**.
-To remove the companion, run `ord chrome uninstall` on Linux or
-`.\ord.exe chrome uninstall` in Windows PowerShell, then remove the extension
-from Chrome. On Linux use the same directory option if you set one at install.
+`ord config --chrome-user-data-dir /path/to/user-data`. Find it in
+`chrome://version` as the parent directory of **Profile Path**. To remove the
+companion, run `ord uninstall` (with the same directory option, if you set one)
+or `.\ord.exe uninstall` on Windows, then remove the extension from Chrome.
 
 ## Build
 

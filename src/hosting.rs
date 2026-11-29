@@ -104,7 +104,8 @@ mod linux {
         Ok(config.join("autostart").join(ENTRY))
     }
 
-    fn binary_path() -> Result<PathBuf> {
+    /// The per-user copy that startup, the terminal command and Chrome run.
+    pub fn binary_path() -> Result<PathBuf> {
         Ok(data_dir()?.join("bin/ord"))
     }
 
@@ -170,7 +171,7 @@ mod linux {
             Ok(_) if binary_path()?.is_file() => Ok("Enabled"),
             Ok(_) => Ok("Installed executable is missing"),
             Err(e) if e.kind() == io::ErrorKind::NotFound => {
-                Ok("Run ord install to register startup")
+                Ok("Run ord config to register startup")
             }
             Err(e) => Err(e.into()),
         }
@@ -206,13 +207,60 @@ mod linux {
         }
     }
 
-    fn graphical_session() -> bool {
+    /// Whether this process runs in an X11 desktop that can host.
+    pub fn graphical_session() -> bool {
         std::env::var_os("DISPLAY").is_some()
             && match std::env::var("XDG_SESSION_TYPE").as_deref() {
                 Ok("x11") => true,
                 Ok("wayland") => false,
                 _ => std::env::var_os("WAYLAND_DISPLAY").is_none(),
             }
+    }
+
+    /// What `install` would change: an outdated copy, the terminal command
+    /// or the startup entry. Empty when the installation is current.
+    pub fn install_needed() -> Result<Vec<&'static str>> {
+        let settings = Settings::read()?;
+        let exe = binary_path()?;
+        let mut needed = Vec::new();
+        if !same_file_contents(&std::env::current_exe()?, &exe)? {
+            needed.push(if exe.is_file() {
+                "update the installed copy"
+            } else {
+                "install a per-user copy"
+            });
+        }
+        if !fs::read_link(command_path()?).is_ok_and(|target| target == exe) {
+            needed.push("add the ord terminal command");
+        }
+        if settings.autostart && !register_path()?.try_exists()? {
+            needed.push("register hosting at sign-in");
+        }
+        Ok(needed)
+    }
+
+    fn same_file_contents(a: &Path, b: &Path) -> Result<bool> {
+        use std::io::Read;
+        if fs::canonicalize(a).ok() == fs::canonicalize(b).ok() {
+            return Ok(true);
+        }
+        let (Ok(mut a), Ok(mut b)) = (File::open(a), File::open(b)) else {
+            return Ok(false);
+        };
+        if a.metadata()?.len() != b.metadata()?.len() {
+            return Ok(false);
+        }
+        let (mut x, mut y) = (vec![0; 1 << 16], vec![0; 1 << 16]);
+        loop {
+            let n = a.read(&mut x)?;
+            if n == 0 {
+                return Ok(true);
+            }
+            b.read_exact(&mut y[..n])?;
+            if x[..n] != y[..n] {
+                return Ok(false);
+            }
+        }
     }
 
     pub async fn install() -> Result<()> {
@@ -225,21 +273,22 @@ mod linux {
             Ok(())
         })?;
         let link = command_path()?;
-        println!("ORD installed at {}", exe.display());
         if install_command(&link, &exe, &source)
             .with_context(|| format!("could not set up {}", link.display()))?
         {
-            println!("Terminal command installed at {}", link.display());
             if !std::env::var_os("PATH").is_some_and(|path| {
                 std::env::split_paths(&path).any(|dir| Some(dir.as_path()) == link.parent())
             }) {
-                println!("Open a new terminal. If ord is still unavailable, run:");
-                println!(r#"  export PATH="$HOME/.local/bin:$PATH""#);
+                println!(
+                    "       Open a new terminal to use `ord`. If it is still unavailable, run:"
+                );
+                println!(r#"         export PATH="$HOME/.local/bin:$PATH""#);
             }
         } else {
-            eprintln!(
-                "{} already exists. Use the installed path shown above.",
-                link.display()
+            println!(
+                "       {} belongs to another program, so run ORD as {}",
+                link.display(),
+                exe.display()
             );
         }
         if settings.autostart {
@@ -275,7 +324,7 @@ mod linux {
             let exe = binary_path()?;
             ensure!(
                 exe.is_file(),
-                "run `ord install` to register hosting at sign-in"
+                "run `ord config` to register hosting at sign-in"
             );
             if !register_path()?.try_exists()? {
                 register(&exe)?;

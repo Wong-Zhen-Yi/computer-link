@@ -42,6 +42,35 @@ pub fn format_candidates(candidates: &[&str]) -> String {
     }
 }
 
+/// The element factories a `gst::parse::launch` description uses.
+pub fn elements(desc: &str) -> Vec<String> {
+    desc.split('!')
+        .filter_map(|segment| segment.split_whitespace().next())
+        // Caps such as `video/x-raw,...` and pad references such as `name.` aren't elements.
+        .filter(|name| !name.contains(['/', '.', ',', '=']))
+        .map(str::to_string)
+        .collect()
+}
+
+/// Picks up plugins installed since GStreamer started, from the folders it
+/// already loads plugins from.
+pub fn rescan_plugins() {
+    let registry = gst::Registry::get();
+    let mut dirs: Vec<std::path::PathBuf> = Vec::new();
+    for plugin in registry.plugins() {
+        if let Some(dir) = plugin
+            .filename()
+            .and_then(|f| f.parent().map(|d| d.to_path_buf()))
+            && !dirs.contains(&dir)
+        {
+            dirs.push(dir);
+        }
+    }
+    for dir in dirs {
+        registry.scan_path(dir);
+    }
+}
+
 pub fn available(factory: &str) -> bool {
     gst::ElementFactory::find(factory).is_some()
 }
@@ -379,5 +408,18 @@ impl Drop for Pipe {
         if let Some(w) = self.watcher.take() {
             let _ = w.join();
         }
+    }
+}
+
+#[cfg(test)]
+mod element_tests {
+    #[test]
+    fn lists_elements_and_skips_caps() {
+        let desc = super::client_video("avdec_h264");
+        let elements = super::elements(&desc);
+        assert_eq!(elements[0], "appsrc");
+        assert!(elements.contains(&"h264parse".to_string()));
+        assert!(elements.contains(&"avdec_h264".to_string()));
+        assert!(!elements.iter().any(|e| e.contains('/')));
     }
 }

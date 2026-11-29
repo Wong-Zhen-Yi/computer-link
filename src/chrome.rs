@@ -10,9 +10,7 @@ use std::os::unix::fs::PermissionsExt;
 use std::os::unix::process::CommandExt;
 #[cfg(windows)]
 use std::os::windows::process::CommandExt;
-use std::path::Path;
-#[cfg(target_os = "linux")]
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
 
 use anyhow::{Context, Result, ensure};
@@ -25,77 +23,137 @@ const ORIGIN: &str = "chrome-extension://ooiblfeheelfoijkiplpameboibogcko/";
 const MAX_REQUEST: u32 = 4096;
 const MAX_REPLY: usize = 1024 * 1024;
 
-#[derive(clap::Subcommand)]
-pub enum InstallAction {
-    /// Register the companion with Chrome.
-    Install,
-    /// Remove the companion registration from Chrome.
-    Uninstall,
+/// Where Chrome looks for the ORD companion on this computer.
+pub struct Registration {
+    #[cfg(target_os = "linux")]
+    root: PathBuf,
 }
 
 #[cfg(target_os = "linux")]
-pub fn setup(user_data_dir: Option<PathBuf>, action: InstallAction) -> Result<()> {
-    let root = match user_data_dir {
-        Some(dir) => std::path::absolute(dir)?,
-        None => chrome_data_dir()?,
-    };
-    let folder = root.join("NativeMessagingHosts");
-    let manifest = folder.join(format!("{HOST}.json"));
-    let wrapper = folder.join(format!("{HOST}.sh"));
-    match action {
-        InstallAction::Install => {
-            let exe = std::env::current_exe()?;
-            let exe = exe.to_str().context("ORD path must be valid UTF-8")?;
-            let quoted_exe = exe.replace('\'', "'\"'\"'");
-            settings::atomic_write(&wrapper, |file| {
-                writeln!(file, "#!/bin/sh\nexec '{quoted_exe}' chrome-native \"$1\"")?;
-                file.set_permissions(fs::Permissions::from_mode(0o700))?;
-                Ok(())
-            })?;
-            write_manifest(&manifest, &wrapper)?;
-            println!("ORD companion registered at {}", manifest.display());
-        }
-        InstallAction::Uninstall => {
-            for path in [&manifest, &wrapper] {
-                remove_file(path)?;
-            }
-            println!("ORD companion removed from {}", root.display());
-        }
+impl Registration {
+    /// `user_data_dir` is Chrome's user data directory, when it isn't the default.
+    pub fn new(user_data_dir: Option<PathBuf>) -> Result<Self> {
+        let root = match user_data_dir {
+            Some(dir) => std::path::absolute(dir)?,
+            None => chrome_data_dir()?,
+        };
+        Ok(Self { root })
     }
-    Ok(())
+
+    /// Chrome creates its user data directory the first time it runs.
+    pub fn chrome_found(&self) -> bool {
+        self.root.is_dir()
+    }
+
+    fn manifest(&self) -> PathBuf {
+        self.root
+            .join("NativeMessagingHosts")
+            .join(format!("{HOST}.json"))
+    }
+
+    fn wrapper(&self) -> PathBuf {
+        self.root
+            .join("NativeMessagingHosts")
+            .join(format!("{HOST}.sh"))
+    }
+
+    fn script(exe: &Path) -> Result<String> {
+        let exe = exe.to_str().context("ORD path must be valid UTF-8")?;
+        let quoted_exe = exe.replace('\'', "'\"'\"'");
+        Ok(format!(
+            "#!/bin/sh\nexec '{quoted_exe}' chrome-native \"$1\"\n"
+        ))
+    }
+
+    /// Whether Chrome would start `exe` as the companion.
+    pub fn points_to(&self, exe: &Path) -> bool {
+        manifest_path(&self.manifest()).is_some_and(|path| path == self.wrapper())
+            && Self::script(exe)
+                .is_ok_and(|script| fs::read_to_string(self.wrapper()).is_ok_and(|s| s == script))
+    }
+
+    pub fn install(&self, exe: &Path) -> Result<()> {
+        let script = Self::script(exe)?;
+        settings::atomic_write(&self.wrapper(), |file| {
+            file.write_all(script.as_bytes())?;
+            file.set_permissions(fs::Permissions::from_mode(0o700))?;
+            Ok(())
+        })?;
+        write_manifest(&self.manifest(), &self.wrapper())
+    }
+
+    pub fn uninstall(&self) -> Result<()> {
+        remove_file(&self.manifest())?;
+        remove_file(&self.wrapper())
+    }
+
+    pub fn location(&self) -> String {
+        self.manifest().display().to_string()
+    }
 }
 
 #[cfg(windows)]
-pub fn setup(action: InstallAction) -> Result<()> {
-    use windows_registry::CURRENT_USER;
+impl Registration {
+    const KEY: &str = r"Software\Google\Chrome\NativeMessagingHosts\com.open_remote_desktop.ord";
 
-    let key = format!(r"Software\Google\Chrome\NativeMessagingHosts\{HOST}");
-    let manifest = settings::data_dir()?
-        .join("chrome")
-        .join(format!("{HOST}.json"));
-    match action {
-        InstallAction::Install => {
-            let path = manifest
-                .to_str()
-                .context("Chrome manifest path must be valid UTF-8")?;
-            write_manifest(&manifest, &std::env::current_exe()?)?;
-            CURRENT_USER
-                .create(&key)
-                .and_then(|registry| registry.set_string("", path))
-                .context("could not register ORD with Chrome for this Windows account")?;
-            println!("ORD companion registered with Chrome.");
-        }
-        InstallAction::Uninstall => {
-            match CURRENT_USER.remove_tree(&key) {
-                // HRESULT_FROM_WIN32(ERROR_FILE_NOT_FOUND)
-                Err(e) if e.code().0 as u32 == 0x80070002 => {}
-                result => result.context("could not remove ORD's Chrome registration")?,
-            }
-            remove_file(&manifest)?;
-            println!("ORD companion removed from Chrome.");
-        }
+    pub fn new() -> Result<Self> {
+        Ok(Self {})
     }
-    Ok(())
+
+    pub fn chrome_found(&self) -> bool {
+        std::env::var_os("LOCALAPPDATA")
+            .map(PathBuf::from)
+            .is_some_and(|dir| dir.join(r"Google\Chrome\User Data").is_dir())
+    }
+
+    fn manifest(&self) -> Result<PathBuf> {
+        Ok(settings::data_dir()?
+            .join("chrome")
+            .join(format!("{HOST}.json")))
+    }
+
+    /// Whether Chrome would start `exe` as the companion.
+    pub fn points_to(&self, exe: &Path) -> bool {
+        let Ok(manifest) = self.manifest() else {
+            return false;
+        };
+        windows_registry::CURRENT_USER
+            .open(Self::KEY)
+            .and_then(|key| key.get_string(""))
+            .is_ok_and(|registered| Path::new(&registered) == manifest)
+            && manifest_path(&manifest).is_some_and(|path| path == exe)
+    }
+
+    pub fn install(&self, exe: &Path) -> Result<()> {
+        let manifest = self.manifest()?;
+        let path = manifest
+            .to_str()
+            .context("Chrome manifest path must be valid UTF-8")?;
+        write_manifest(&manifest, exe)?;
+        windows_registry::CURRENT_USER
+            .create(Self::KEY)
+            .and_then(|registry| registry.set_string("", path))
+            .context("could not register ORD with Chrome for this Windows account")
+    }
+
+    pub fn uninstall(&self) -> Result<()> {
+        match windows_registry::CURRENT_USER.remove_tree(Self::KEY) {
+            // HRESULT_FROM_WIN32(ERROR_FILE_NOT_FOUND)
+            Err(e) if e.code().0 as u32 == 0x80070002 => {}
+            result => result.context("could not remove ORD's Chrome registration")?,
+        }
+        remove_file(&self.manifest()?)
+    }
+
+    pub fn location(&self) -> String {
+        "Chrome for this Windows account".into()
+    }
+}
+
+/// The program a companion manifest starts, if the manifest is readable.
+fn manifest_path(manifest: &Path) -> Option<PathBuf> {
+    let manifest: serde_json::Value = serde_json::from_slice(&fs::read(manifest).ok()?).ok()?;
+    manifest["path"].as_str().map(PathBuf::from)
 }
 
 fn write_manifest(manifest: &Path, executable: &Path) -> Result<()> {
