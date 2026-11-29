@@ -18,7 +18,22 @@ are written but have not been built or tested yet. See [docs/design.md](docs/des
 
 ## Use
 
-On the computer you want to control:
+Run `ord` with no arguments to open the app window:
+
+- **This computer:** Start or stop hosting, pick an encoder, and see who is
+  connected.
+- **Your devices:** every device signed in to your tailnet, its network path
+  (direct or relayed), and whether it's hosting. Pick Work, Game or Video, then
+  Connect. Devices are checked again every 15 seconds.
+- **Sessions:** each open session with live frame rate, bitrate and delay, and
+  a Disconnect button.
+- **Activity:** the log from hosting and every session.
+
+Hosting and each session run as separate `ord` processes started by the window.
+Closing the window stops them.
+
+The same features are available from the command line. On the computer you
+want to control:
 
 ```sh
 ord host

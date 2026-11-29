@@ -60,7 +60,12 @@ pub async fn run(opts: Options) -> Result<()> {
         shared.encoders.join(", ")
     );
 
-    while let Some(incoming) = endpoint.accept().await {
+    loop {
+        let incoming = tokio::select! {
+            incoming = endpoint.accept() => incoming,
+            _ = tokio::signal::ctrl_c() => None,
+        };
+        let Some(incoming) = incoming else { break };
         let shared = shared.clone();
         tokio::spawn(async move {
             if let Err(e) = handle(incoming, shared).await {
@@ -68,6 +73,10 @@ pub async fn run(opts: Options) -> Result<()> {
             }
         });
     }
+    // Tell any connected client right away instead of letting it time out.
+    endpoint.close(0u32.into(), b"host stopped");
+    let _ = tokio::time::timeout(Duration::from_secs(1), endpoint.wait_idle()).await;
+    log::info!("stopped hosting");
     Ok(())
 }
 

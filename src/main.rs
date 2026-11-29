@@ -1,4 +1,5 @@
 mod client;
+mod gui;
 mod host;
 mod media;
 mod net;
@@ -15,15 +16,18 @@ use clap::{Parser, Subcommand};
 use profile::Profile;
 
 /// Remote desktop for your own devices on one Tailscale tailnet.
+/// Run without a command to open the app window.
 #[derive(Parser)]
 #[command(version)]
 struct Cli {
     #[command(subcommand)]
-    command: Command,
+    command: Option<Command>,
 }
 
 #[derive(Subcommand)]
 enum Command {
+    /// Open the app window (the default).
+    Gui,
     /// Let your other devices see and control this computer.
     Host {
         #[arg(long, default_value_t = proto::DEFAULT_PORT)]
@@ -67,7 +71,8 @@ fn main() {
 }
 
 fn run(cli: Cli) -> Result<()> {
-    match cli.command {
+    match cli.command.unwrap_or(Command::Gui) {
+        Command::Gui => gui::run(),
         Command::Host { port, encoder } => {
             tokio::runtime::Runtime::new()?.block_on(host::run(host::Options { port, encoder }))
         }

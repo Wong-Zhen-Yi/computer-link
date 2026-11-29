@@ -19,6 +19,7 @@ traversal, support sessions for other people, mobile and browser clients.
 | 4. Windows host and client | Code written, never built or run |
 | 5. macOS host and client | Code written, never built or run; no desktop audio |
 | 6. Clipboard, file transfer, controllers, Wayland | Not started |
+| App window (launcher GUI) | Done on Linux X11 |
 
 Tested on one Linux machine (Ryzen 5 5600, RTX 3060, XFCE on X11), connecting
 to itself through its Tailscale address, with the host on a virtual display for
@@ -28,7 +29,8 @@ input tests. Not yet tested between two machines.
 
 | File | Purpose |
 | --- | --- |
-| `src/main.rs` | Commands: `host`, `connect`, `devices`, `check` |
+| `src/main.rs` | Commands: `gui` (default), `host`, `connect`, `devices`, `check` |
+| `src/gui.rs` | Launcher window (egui): hosting, device list, sessions, activity log |
 | `src/tailnet.rs` | Tailscale CLI: status, peer lookup, `whois` identity check |
 | `src/net.rs` | QUIC endpoints and transport settings |
 | `src/proto.rs` | Wire messages and framing |
@@ -44,6 +46,7 @@ input tests. Not yet tested between two machines.
 | Media | GStreamer (`gstreamer-rs`), H.264 video, Opus audio |
 | Transport | QUIC (`quinn`) |
 | Client window | `winit`; GStreamer draws into it through `VideoOverlay` |
+| Launcher | `eframe`/`egui` (glow renderer); runs host and sessions as child processes |
 | Input injection | `enigo` (XTEST, `SendInput`, `CGEvent`) |
 | Discovery | `tailscale status`, then a probe of the app's port |
 
@@ -82,6 +85,16 @@ produces a frame within five seconds.
   its own clock using the least-delayed packet seen, so audio and video share a
   timeline. The video profile adds 120 ms and plays frames on schedule; the
   other profiles show frames as soon as they are decoded.
+
+## Launcher
+
+The launcher starts `ord host` and one `ord connect` per session as child
+processes, because a process can own only one windowing event loop, and so a
+failing session can't take down the launcher or other sessions. It reads their
+log output to show status and stats. Stopping sends SIGINT (the host closes its
+QUIC endpoint so clients notice at once; a client says goodbye to its host) and
+force-kills after two seconds. On Windows it force-kills straight away, so a
+connected client only notices when its 10-second idle timeout runs out.
 
 ## Access control
 
