@@ -199,6 +199,7 @@ const stats = { frames: 0, bytes: 0 };
 // Where the remote screen is drawn, in CSS pixels.
 const view = { x: 0, y: 0, w: 0, h: 0 };
 let zoom = 1;
+let filling = false; // "Fill screen": keep the stream covering the screen across rotations
 // The pointer, as a fraction of the remote screen. Used in trackpad mode.
 const cursor = { x: 0.5, y: 0.5 };
 
@@ -228,6 +229,7 @@ function startSession() {
   showNotice("");
   home.hidden = true;
   session.hidden = false;
+  document.documentElement.classList.add("in-session");
   history.pushState({ session: true }, "");
   menu.hidden = true;
   help.hidden = true;
@@ -236,9 +238,13 @@ function startSession() {
   $("#act-view-only").checked = settings.viewOnly;
   updateModeLabel();
   if (settings.audio) startAudioContext();
+  filling = false;
+  zoom = 1;
+  updateFitLabel();
   resize();
   reconnects = 0;
   connect();
+  if (landscape.matches) onRotate();
 }
 
 function connect() {
@@ -327,7 +333,10 @@ function leave() {
   hideKeyboard();
   session.hidden = true;
   home.hidden = false;
-  if (document.fullscreenElement) document.exitFullscreen().catch(() => {});
+  document.documentElement.classList.remove("in-session");
+  fullscreenArmed = false;
+  autoFullscreen = false;
+  if (fullscreenElement()) exitFullscreen().catch(() => {});
   if (history.state?.session) history.back();
   loadDevices();
 }
@@ -560,7 +569,8 @@ function resize() {
   const dpr = window.devicePixelRatio || 1;
   canvas.width = Math.round(canvas.clientWidth * dpr);
   canvas.height = Math.round(canvas.clientHeight * dpr);
-  clampView();
+  if (filling) centreFill();
+  else clampView();
   scheduleDraw();
 }
 
@@ -582,12 +592,42 @@ function clampView() {
 }
 
 function fit() {
+  filling = false;
   zoom = 1;
   clampView();
   scheduleDraw();
+  updateFitLabel();
+}
+
+/** The zoom at which the stream covers the whole screen, cropping the overflow. */
+function fillZoom() {
+  const { w, h, width, height } = fitted();
+  return clamp(Math.max(width / w, height / h), 1, 6);
+}
+
+/** Zoom so the stream covers the screen, centred, like a video set to fill. */
+function fill() {
+  filling = true;
+  centreFill();
+  scheduleDraw();
+  updateFitLabel();
+}
+
+function centreFill() {
+  zoom = fillZoom();
+  const { w, h, width, height } = fitted();
+  view.x = (width - w * zoom) / 2;
+  view.y = (height - h * zoom) / 2;
+  clampView();
+}
+
+function updateFitLabel() {
+  const zoomed = zoom > 1.01;
+  $("#fit-label").textContent = zoomed ? "Fit screen" : "Fill screen";
 }
 
 function zoomAt(factor, px, py) {
+  filling = false;
   const next = clamp(zoom * factor, 1, 6);
   const f = next / zoom;
   zoom = next;
@@ -1114,6 +1154,77 @@ function refocusTyping() {
   if (keyboardOpen && document.activeElement !== typing) typing.focus({ preventScroll: true });
 }
 
+// ---------------------------------------------------------- Full screen
+
+// Turning the phone sideways during a session goes full screen, and turning
+// it back leaves. Browsers only allow full screen from a tap, so rotating
+// arms it and the next touch on the screen enters it. iPhone Safari has no
+// full screen for pages at all; there the Home screen app is the way.
+const landscape = matchMedia("(orientation: landscape)");
+let fullscreenArmed = false;
+let autoFullscreen = false; // entered by rotating, so rotating back leaves
+let rotateHintShown = false;
+
+function fullscreenElement() {
+  return document.fullscreenElement || document.webkitFullscreenElement || null;
+}
+
+function fullscreenSupported() {
+  return Boolean(document.fullscreenEnabled || document.webkitFullscreenEnabled);
+}
+
+function enterFullscreen() {
+  const root = document.documentElement;
+  if (root.requestFullscreen) return root.requestFullscreen({ navigationUI: "hide" });
+  if (root.webkitRequestFullscreen) return Promise.resolve(root.webkitRequestFullscreen());
+  return Promise.reject(new Error("full screen is not supported"));
+}
+
+function exitFullscreen() {
+  if (document.exitFullscreen) return document.exitFullscreen();
+  if (document.webkitExitFullscreen) return Promise.resolve(document.webkitExitFullscreen());
+  return Promise.resolve();
+}
+
+function onRotate() {
+  if (session.hidden) return;
+  if (!landscape.matches) {
+    fullscreenArmed = false;
+    if (autoFullscreen && fullscreenElement()) exitFullscreen().catch(() => {});
+    autoFullscreen = false;
+    return;
+  }
+  if (installed() || fullscreenElement()) return;
+  if (fullscreenSupported()) {
+    fullscreenArmed = true;
+    // Works when the rotation came with a tap (Connect while sideways), and
+    // otherwise waits for the next touch.
+    tryArmedFullscreen();
+  } else if (!rotateHintShown) {
+    rotateHintShown = true;
+    toast("Add ORD to your Home screen to use it full screen");
+  }
+}
+
+function tryArmedFullscreen() {
+  if (!fullscreenArmed || !landscape.matches || session.hidden) return;
+  if (navigator.userActivation && !navigator.userActivation.isActive) return;
+  fullscreenArmed = false;
+  enterFullscreen()
+    .then(() => { autoFullscreen = true; })
+    .catch(() => {});
+}
+
+landscape.addEventListener("change", onRotate);
+// Touches on the picture only, so the menu's own Full screen button can't race it.
+canvas.addEventListener("touchend", tryArmedFullscreen);
+canvas.addEventListener("pointerup", tryArmedFullscreen);
+document.addEventListener("fullscreenchange", () => {
+  if (!fullscreenElement()) autoFullscreen = false;
+  resize();
+});
+document.addEventListener("webkitfullscreenchange", resize);
+
 // --------------------------------------------------------------- Toolbar
 
 function closeSheets() {
@@ -1136,6 +1247,7 @@ function updateModeLabel() {
 
 $("#menu-button").addEventListener("click", () => {
   const open = menu.hidden;
+  updateFitLabel();
   closeSheets();
   menu.hidden = !open;
   $("#menu-button").setAttribute("aria-expanded", String(open));
@@ -1153,7 +1265,8 @@ $("#act-keys").addEventListener("click", () => {
   closeSheets();
 });
 $("#act-fit").addEventListener("click", () => {
-  fit();
+  if (zoom > 1.01) fit();
+  else fill();
   closeSheets();
 });
 $("#act-cad").addEventListener("click", () => {
@@ -1164,9 +1277,10 @@ $("#act-cad").addEventListener("click", () => {
 });
 $("#act-fullscreen").addEventListener("click", async () => {
   closeSheets();
+  autoFullscreen = false;
   try {
-    if (document.fullscreenElement) await document.exitFullscreen();
-    else await document.documentElement.requestFullscreen({ navigationUI: "hide" });
+    if (fullscreenElement()) await exitFullscreen();
+    else await enterFullscreen();
   } catch {
     toast(installed() ? "Already full screen" : "Add ORD to your Home screen for full screen");
   }
@@ -1252,6 +1366,9 @@ window.addEventListener("popstate", () => {
 
 window.addEventListener("resize", resize);
 window.visualViewport?.addEventListener("resize", resize);
+// Rotating can fire "resize" before the layout settles, so also follow the
+// canvas's own size.
+new ResizeObserver(() => resize()).observe(canvas);
 window.addEventListener("blur", () => send({ t: "release" }));
 
 // --------------------------------------------------------------------- Start

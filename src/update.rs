@@ -46,6 +46,8 @@ enum Mode {
     Launch,
     /// `cl update`.
     Now,
+    /// "Check for updates" in the open launcher.
+    Launcher,
 }
 
 #[derive(Default, Serialize, Deserialize)]
@@ -183,62 +185,124 @@ pub fn relaunch(exe: &Path) -> Result<()> {
     }
 }
 
+/// The git checkout this build came from.
+struct Source {
+    ours: &'static str,
+    repo: PathBuf,
+    git: Git,
+}
+
+impl Source {
+    /// `None` when updates are off for this build and `mode` is
+    /// [`Mode::Launch`]. The other modes say why instead.
+    fn find(mode: Mode) -> Result<Option<Self>> {
+        let Some(ours) = COMMIT else {
+            if mode == Mode::Launch {
+                log::debug!("this build doesn't record its commit, so updates are off");
+                return Ok(None);
+            }
+            bail!(
+                "this build doesn't record its commit. Build ORD from a git clone to get updates"
+            );
+        };
+        let Some(repo) = REPO
+            .map(PathBuf::from)
+            .filter(|repo| repo.join(".git").exists() && repo.join("Cargo.toml").is_file())
+        else {
+            if mode == Mode::Launch {
+                log::debug!("the source checkout is gone, so updates are off");
+                return Ok(None);
+            }
+            bail!(
+                "the git checkout this build came from ({}) is gone. Build ORD from a git clone \
+                 to get updates",
+                REPO.unwrap_or("unknown")
+            );
+        };
+        let git = Git::find(&repo)?;
+        Ok(Some(Self { ours, repo, git }))
+    }
+
+    /// Fetches the default branch. Returns its name on the remote and its
+    /// newest commit.
+    fn fetch(&self) -> Result<(String, String)> {
+        let branch = self.git.default_branch();
+        self.git.fetch(&branch)?;
+        let tracking = format!("{REMOTE}/{branch}");
+        let upstream = self.git.rev_parse(&tracking)?;
+        Ok((tracking, upstream))
+    }
+
+    fn plan(&self, upstream: &str, failed: Option<&str>, mode: Mode) -> Plan {
+        plan(
+            self.ours,
+            upstream,
+            self.git.is_ancestor(self.ours, upstream),
+            failed,
+            mode,
+        )
+    }
+
+    /// Builds `commit`, remembering in `update.json` whether it failed.
+    fn build(&self, dir: &Path, commit: &str, output: Output) -> Result<PathBuf> {
+        let mut state = State::read(dir);
+        let built = match build(&self.git, &self.repo, commit, output) {
+            Ok(built) => built,
+            Err(e) => {
+                state.failed = Some(commit.to_string());
+                state.write(dir);
+                return Err(e);
+            }
+        };
+        if state.failed.take().is_some() {
+            state.write(dir);
+        }
+        Ok(built)
+    }
+}
+
+/// Takes `update.lock`, so two programs don't update at once. `None` when
+/// another one holds it. The lock lasts until the file is dropped.
+fn lock(dir: &Path) -> Result<Option<File>> {
+    fs::create_dir_all(dir)?;
+    let lock = File::create(dir.join(LOCK)).context("could not open the update lock")?;
+    match lock.try_lock() {
+        Ok(()) => Ok(Some(lock)),
+        Err(TryLockError::WouldBlock) => Ok(None),
+        Err(TryLockError::Error(e)) => Err(e).context("could not lock the update"),
+    }
+}
+
+/// Copies `built` over each of `targets`.
+fn install_all(built: &Path, targets: &[PathBuf]) -> Result<()> {
+    for target in targets {
+        install(built, target)
+            .with_context(|| format!("could not replace {}", target.display()))?;
+    }
+    Ok(())
+}
+
 /// Fetches, builds and installs a newer commit. Returns the installed
 /// program when it replaced this one.
 fn update(mode: Mode) -> Result<Option<PathBuf>> {
-    let Some(ours) = COMMIT else {
-        if mode == Mode::Launch {
-            log::debug!("this build doesn't record its commit, so updates are off");
-            return Ok(None);
-        }
-        bail!("this build doesn't record its commit. Build ORD from a git clone to get updates");
+    let Some(source) = Source::find(mode)? else {
+        return Ok(None);
     };
-    let Some(repo) = REPO
-        .map(PathBuf::from)
-        .filter(|repo| repo.join(".git").exists() && repo.join("Cargo.toml").is_file())
-    else {
-        if mode == Mode::Launch {
-            log::debug!("the source checkout is gone, so updates are off");
-            return Ok(None);
-        }
-        bail!(
-            "the git checkout this build came from ({}) is gone. Build ORD from a git clone \
-             to get updates",
-            REPO.unwrap_or("unknown")
-        );
-    };
-    let git = Git::find(&repo)?;
-
+    let ours = source.ours;
     let dir = crate::settings::data_dir()?;
-    fs::create_dir_all(&dir)?;
-    // Held until this function returns.
-    let lock = File::create(dir.join(LOCK)).context("could not open the update lock")?;
-    match lock.try_lock() {
-        Ok(()) => {}
-        Err(TryLockError::WouldBlock) => {
-            line(Mark::Note, NAME, "another ord is updating. Skipped");
-            return Ok(None);
-        }
-        Err(TryLockError::Error(e)) => return Err(e).context("could not lock the update"),
-    }
+    let Some(_lock) = lock(&dir)? else {
+        line(Mark::Note, NAME, "another ord is updating. Skipped");
+        return Ok(None);
+    };
     let targets = targets()?;
     #[cfg(windows)]
     for target in &targets {
         remove_old_copies(target);
     }
 
-    let branch = git.default_branch();
-    let tracking = format!("{REMOTE}/{branch}");
-    git.fetch(&branch)?;
-    let upstream = git.rev_parse(&tracking)?;
-    let mut state = State::read(&dir);
-    match plan(
-        ours,
-        &upstream,
-        git.is_ancestor(ours, &upstream),
-        state.failed.as_deref(),
-        mode,
-    ) {
+    let (tracking, upstream) = source.fetch()?;
+    let failed = State::read(&dir).failed;
+    match source.plan(&upstream, failed.as_deref(), mode) {
         Plan::Current => {
             line(Mark::Ready, NAME, format!("up to date ({})", short(ours)));
             return Ok(None);
@@ -268,11 +332,10 @@ fn update(mode: Mode) -> Result<Option<PathBuf>> {
         Plan::Build => {}
     }
 
-    let new = git
+    let new = source
+        .git
         .count(&format!("{ours}..{upstream}"))
-        .map_or_else(String::new, |n| {
-            format!("{n} new commit{} ", if n == 1 { "" } else { "s" })
-        });
+        .map_or_else(String::new, |n| format!("{} ", commits(n)));
     line(
         Mark::Note,
         NAME,
@@ -282,24 +345,14 @@ fn update(mode: Mode) -> Result<Option<PathBuf>> {
             short(&upstream)
         ),
     );
-    let root = repo.join("target").join("update");
+    let root = source.repo.join("target").join("update");
     if !root.join("build").exists() {
         println!(
             "       The first build, in {}, takes several minutes.",
             root.display()
         );
     }
-    let built = match build(&git, &repo, &upstream) {
-        Ok(built) => built,
-        Err(e) => {
-            state.failed = Some(upstream);
-            state.write(&dir);
-            return Err(e);
-        }
-    };
-    if state.failed.take().is_some() {
-        state.write(&dir);
-    }
+    let built = source.build(&dir, &upstream, Output::Terminal)?;
 
     // The launcher may have opened during the build. Replacing its program
     // would leave it unable to start sessions, so wait for it to close.
@@ -314,10 +367,7 @@ fn update(mode: Mode) -> Result<Option<PathBuf>> {
         );
         return Ok(None);
     }
-    for target in &targets {
-        install(&built, target)
-            .with_context(|| format!("could not replace {}", target.display()))?;
-    }
+    install_all(&built, &targets)?;
     let shown: Vec<String> = targets.iter().map(|t| t.display().to_string()).collect();
     line(
         Mark::Ready,
@@ -327,6 +377,96 @@ fn update(mode: Mode) -> Result<Option<PathBuf>> {
     #[cfg(target_os = "linux")]
     host_note();
     Ok(targets.into_iter().next())
+}
+
+/// "1 new commit", "3 new commits".
+fn commits(n: u32) -> String {
+    format!("{n} new commit{}", if n == 1 { "" } else { "s" })
+}
+
+/// What [`check`] found.
+#[derive(Clone, Debug, PartialEq)]
+pub enum Check {
+    /// This build is the newest commit, given in short form.
+    Current(String),
+    /// This build has commits the remote branch doesn't, so it isn't replaced.
+    Ahead { ours: String, tracking: String },
+    /// A newer commit can be built and installed with [`install_from_launcher`].
+    Available {
+        /// The full commit to pass to [`install_from_launcher`].
+        commit: String,
+        /// For showing: the short commit and how many commits it adds.
+        summary: String,
+    },
+}
+
+/// The launcher's "Check for updates": fetches and compares, without
+/// building. Unlike a plain `cl`, offers a commit that failed to build before.
+pub fn check() -> Result<Check> {
+    let source = Source::find(Mode::Launcher)?.context("updates are off for this build")?;
+    let dir = crate::settings::data_dir()?;
+    let _lock = lock(&dir)?.context("another ord is updating. Try again once it has finished")?;
+    let (tracking, upstream) = source.fetch()?;
+    Ok(match source.plan(&upstream, None, Mode::Launcher) {
+        Plan::Current => Check::Current(short(source.ours).to_string()),
+        Plan::Ahead => Check::Ahead {
+            ours: short(source.ours).to_string(),
+            tracking,
+        },
+        Plan::FailedBefore | Plan::Build => {
+            let new = source
+                .git
+                .count(&format!("{}..{upstream}", source.ours))
+                .map_or_else(String::new, |n| format!(", {}", commits(n)));
+            Check::Available {
+                summary: format!("{}{new}", short(&upstream)),
+                commit: upstream,
+            }
+        }
+    })
+}
+
+/// Builds and installs `commit`, which [`check`] offered, while the launcher
+/// stays open. Each line cargo writes goes to `progress`. Returns the
+/// installed program, which [`restart_launcher`] then opens.
+///
+/// This launcher can't start sessions once its program file is replaced, so
+/// it should restart soon after.
+pub fn install_from_launcher(
+    commit: &str,
+    progress: impl Fn(String) + Send + 'static,
+) -> Result<PathBuf> {
+    let source = Source::find(Mode::Launcher)?.context("updates are off for this build")?;
+    let dir = crate::settings::data_dir()?;
+    let _lock = lock(&dir)?.context("another ord is updating. Try again once it has finished")?;
+    let targets = targets()?;
+    #[cfg(windows)]
+    for target in &targets {
+        remove_old_copies(target);
+    }
+    let built = source.build(&dir, commit, Output::Lines(Box::new(progress)))?;
+    install_all(&built, &targets)?;
+    log::info!("installed {} from the launcher", short(commit));
+    targets
+        .into_iter()
+        .next()
+        .context("cannot find the ord program")
+}
+
+/// Asks `exe`, the program an update installed, to close this launcher and
+/// open a new one (`cl restart`). Open sessions end when this one closes.
+pub fn restart_launcher(exe: &Path) -> Result<()> {
+    let mut command = Command::new(exe);
+    command
+        .arg("restart")
+        .stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .stderr(Stdio::null());
+    crate::launcher::detach(&mut command);
+    command
+        .spawn()
+        .with_context(|| format!("could not start {}", exe.display()))?;
+    Ok(())
 }
 
 /// Git commands in the source checkout.
@@ -458,8 +598,16 @@ fn last_line(text: &str) -> &str {
         .unwrap_or("no details")
 }
 
+/// Where cargo's progress and errors go during a build.
+enum Output {
+    /// This process's stderr, for a terminal.
+    Terminal,
+    /// One call per line, for the launcher.
+    Lines(Box<dyn Fn(String) + Send>),
+}
+
 /// Builds `commit` in the private worktree and returns the built program.
-fn build(git: &Git, repo: &Path, commit: &str) -> Result<PathBuf> {
+fn build(git: &Git, repo: &Path, commit: &str, output: Output) -> Result<PathBuf> {
     let root = repo.join("target").join("update");
     let src = root.join("src");
     checkout(git, &src, commit)?;
@@ -477,9 +625,26 @@ fn build(git: &Git, repo: &Path, commit: &str) -> Result<PathBuf> {
         .env("CARGO_TARGET_DIR", root.join("build"))
         .stdin(Stdio::null())
         .stdout(Stdio::piped())
-        .stderr(Stdio::inherit())
+        .stderr(match output {
+            Output::Terminal => Stdio::inherit(),
+            Output::Lines(_) => Stdio::piped(),
+        })
         .spawn()
         .context("could not start cargo")?;
+    // Reads cargo's messages and returns its first error.
+    let reader = match (output, child.stderr.take()) {
+        (Output::Lines(progress), Some(stderr)) => Some(std::thread::spawn(move || {
+            let mut first_error = None;
+            for text in BufReader::new(stderr).lines().map_while(Result::ok) {
+                if first_error.is_none() && text.starts_with("error") {
+                    first_error = Some(text.clone());
+                }
+                progress(text);
+            }
+            first_error
+        })),
+        _ => None,
+    };
     let mut exe = None;
     let stdout = child.stdout.take().context("missing cargo output")?;
     for message in BufReader::new(stdout).lines() {
@@ -488,11 +653,15 @@ fn build(git: &Git, repo: &Path, commit: &str) -> Result<PathBuf> {
         }
     }
     let status = child.wait()?;
+    let first_error = reader.and_then(|reader| reader.join().ok().flatten());
     if !status.success() {
-        bail!(
-            "{} failed to build. See cargo's output above. Run `cl update` to try again",
-            short(commit)
-        );
+        match first_error {
+            Some(error) => bail!("{} failed to build: {error}", short(commit)),
+            None => bail!(
+                "{} failed to build. See cargo's output above. Run `cl update` to try again",
+                short(commit)
+            ),
+        }
     }
     let exe = exe.context("cargo did not report the built program")?;
     println!("       Built in {} s.", began.elapsed().as_secs());

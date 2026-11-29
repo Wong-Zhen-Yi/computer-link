@@ -14,6 +14,7 @@ use eframe::egui;
 mod dialogs;
 mod folders;
 mod theme;
+mod updates;
 mod view;
 mod widgets;
 
@@ -408,6 +409,13 @@ struct Gui {
     /// Phone access as the host last reported it.
     phone: Option<web::Status>,
     phone_read: Option<Instant>,
+    /// When the pairing link was last copied, to show "Copied" briefly.
+    pairing_copied: Option<Instant>,
+    /// Whether the pairing window shows the MagicDNS link instead of the
+    /// direct one.
+    pairing_named: bool,
+    /// "Check for updates" and the update it may be installing.
+    updates: updates::Updates,
 }
 
 impl Gui {
@@ -468,6 +476,9 @@ impl Gui {
             pairing: false,
             phone: None,
             phone_read: None,
+            pairing_copied: None,
+            pairing_named: false,
+            updates: updates::Updates::default(),
         })
     }
 
@@ -792,6 +803,11 @@ impl Gui {
         status: &str,
         ctx: &egui::Context,
     ) -> bool {
+        if self.update_installed() {
+            // This program's file was replaced, so it can't start itself.
+            self.notice = Some("ORD was updated. Click Restart to update first.".into());
+            return false;
+        }
         match Proc::spawn(
             args,
             label.clone(),
@@ -877,6 +893,7 @@ impl eframe::App for Gui {
         self.refresh(ctx.clone(), false);
         #[cfg(any(target_os = "linux", windows))]
         self.poll_host(&ctx);
+        self.poll_updates();
         // Keep child-process state and timers current even when idle.
         ctx.request_repaint_after(Duration::from_secs(1));
         self.show(ui);

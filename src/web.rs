@@ -12,7 +12,7 @@
 //! WebSocket also checks `Origin`, so another site open on the phone can't
 //! drive the desktop through the phone's own Tailscale address.
 
-use std::net::SocketAddr;
+use std::net::{IpAddr, SocketAddr};
 use std::path::PathBuf;
 use std::pin::Pin;
 use std::sync::Arc;
@@ -23,6 +23,8 @@ use bytes::Bytes;
 use futures_util::{Sink, SinkExt, Stream, StreamExt};
 use rustls::pki_types::pem::PemObject;
 use rustls::pki_types::{CertificateDer, PrivateKeyDer};
+use rustls::server::{ClientHello, ResolvesServerCert};
+use rustls::sign::CertifiedKey;
 use serde::{Deserialize, Serialize};
 use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt};
 use tokio::net::{TcpListener, TcpStream};
@@ -61,12 +63,12 @@ const STYLE: &str = include_str!("../web/app.css");
 const MANIFEST: &str = include_str!("../web/manifest.webmanifest");
 const ICON: &[u8] = include_bytes!("../chrome-extension/icons/128.png");
 
-/// The address a phone opens, which the pairing QR code holds.
-pub fn url(dns: &str, port: u16) -> String {
+/// The page's address under `host`, a Tailscale IP or MagicDNS name.
+pub fn url(host: &str, port: u16) -> String {
     if port == 443 {
-        format!("https://{dns}/")
+        format!("https://{host}/")
     } else {
-        format!("https://{dns}:{port}/")
+        format!("https://{host}:{port}/")
     }
 }
 
@@ -74,9 +76,13 @@ pub fn url(dns: &str, port: u16) -> String {
 /// the pairing QR code.
 #[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
 pub struct Status {
+    /// The direct link, by Tailscale IP, which needs no DNS on the phone.
     pub url: String,
     pub ready: bool,
     pub problem: Option<String>,
+    /// The MagicDNS link, once Tailscale has issued its certificate.
+    #[serde(default)]
+    pub named_url: Option<String>,
 }
 
 fn status_path() -> Result<PathBuf> {
@@ -104,25 +110,25 @@ pub fn read_status() -> Option<Status> {
     serde_json::from_slice(&std::fs::read(status_path().ok()?).ok()?).ok()
 }
 
-type ConfigTask = JoinHandle<Result<Arc<rustls::ServerConfig>>>;
+type CertTask = JoinHandle<Result<Arc<CertifiedKey>>>;
 
-enum Phase {
-    /// MagicDNS is off, so there is no name to get a certificate for.
-    Off,
-    Fetching(ConfigTask),
-    Waiting(Pin<Box<tokio::time::Sleep>>),
-    Open {
-        tcp: TcpListener,
-        tls: TlsAcceptor,
-        renewal: ConfigTask,
-    },
-}
-
-/// Accepts phone connections once Tailscale has issued a certificate.
+/// Accepts phone connections over HTTPS on the Tailscale address.
+///
+/// The address in the pairing QR code is the Tailscale IP, so a phone needs
+/// no DNS to find the page. Let's Encrypt can't certify a 100.x address, so
+/// that address is served with a self-signed certificate the phone taps
+/// through once. TLS authenticates nothing here anyway: only authorized
+/// tailnet peers get past the TCP accept, and WireGuard already protects the
+/// connection, as for desktop sessions (`net::TailnetVerifier`). When MagicDNS
+/// works, the MagicDNS name is also served, with Tailscale's real certificate.
 pub struct Listener {
     dns: String,
     listen: SocketAddr,
-    phase: Phase,
+    open: Option<(TcpListener, TlsAcceptor, Arc<Certs>)>,
+    /// Waits before opening again after a failure.
+    retry: Option<Pin<Box<tokio::time::Sleep>>>,
+    /// Fetches, or later renews, the certificate for the MagicDNS name.
+    named: Option<CertTask>,
 }
 
 impl Listener {
@@ -130,90 +136,126 @@ impl Listener {
         let mut listener = Self {
             dns,
             listen,
-            phase: Phase::Off,
+            open: None,
+            retry: None,
+            named: None,
         };
-        if listener.dns.is_empty() {
-            listener.report(
-                false,
-                Some("turn on MagicDNS in the Tailscale admin console".into()),
-            );
-        } else {
-            listener.report(false, None);
-            listener.phase = Phase::Fetching(fetch(&listener.dns, Duration::ZERO));
-        }
+        listener.try_open();
         listener
     }
 
+    fn url(&self) -> String {
+        url(&self.listen.ip().to_string(), self.listen.port())
+    }
+
     fn report(&self, ready: bool, problem: Option<String>) {
+        let named = self.open.as_ref().is_some_and(|(_, _, certs)| {
+            certs
+                .named
+                .read()
+                .unwrap_or_else(|e| e.into_inner())
+                .is_some()
+        });
         write_status(&Status {
-            url: url(&self.dns, self.listen.port()),
+            url: self.url(),
             ready,
             problem,
+            named_url: named.then(|| url(&self.dns, self.listen.port())),
         });
     }
 
-    fn open(&self, config: Arc<rustls::ServerConfig>) -> Result<Phase> {
+    fn try_open(&mut self) {
+        match self.bind() {
+            Ok(open) => {
+                log::info!("phone access ready at {}", self.url());
+                self.open = Some(open);
+                self.retry = None;
+                self.report(true, None);
+                if !self.dns.is_empty() {
+                    self.named = Some(fetch(&self.dns, Duration::ZERO));
+                }
+            }
+            Err(e) => {
+                log::warn!("phone access unavailable: {e:#}");
+                self.report(false, Some(format!("{e:#}")));
+                self.retry = Some(Box::pin(tokio::time::sleep(RETRY)));
+            }
+        }
+    }
+
+    fn bind(&self) -> Result<(TcpListener, TlsAcceptor, Arc<Certs>)> {
+        let certs = Arc::new(Certs {
+            dns: self.dns.to_ascii_lowercase(),
+            ip: ip_certificate(self.listen.ip())?,
+            named: std::sync::RwLock::new(None),
+        });
+        let mut config = rustls::ServerConfig::builder_with_provider(Arc::new(
+            rustls::crypto::ring::default_provider(),
+        ))
+        .with_safe_default_protocol_versions()?
+        .with_no_client_auth()
+        .with_cert_resolver(certs.clone());
+        config.alpn_protocols = vec![b"http/1.1".to_vec()];
         let socket = std::net::TcpListener::bind(self.listen)
             .with_context(|| format!("could not listen on TCP {}", self.listen))?;
         socket.set_nonblocking(true)?;
-        Ok(Phase::Open {
-            tcp: TcpListener::from_std(socket)?,
-            tls: TlsAcceptor::from(config),
-            renewal: fetch(&self.dns, RENEW),
-        })
+        Ok((
+            TcpListener::from_std(socket)?,
+            TlsAcceptor::from(Arc::new(config)),
+            certs,
+        ))
     }
 
     /// The next TCP connection, with the TLS settings to accept it with.
     /// Never returns while phone access is unavailable. Cancel-safe.
     pub async fn accept(&mut self) -> (TcpStream, SocketAddr, TlsAcceptor) {
         loop {
-            match &mut self.phase {
-                Phase::Off => std::future::pending().await,
-                Phase::Fetching(task) => {
-                    let config = flatten(task.await);
-                    self.phase = match config.and_then(|config| self.open(config)) {
-                        Ok(open) => {
-                            log::info!(
-                                "phone access ready at {}",
-                                url(&self.dns, self.listen.port())
-                            );
-                            self.report(true, None);
-                            open
+            let Some((tcp, tls, certs)) = &self.open else {
+                match &mut self.retry {
+                    Some(wait) => wait.await,
+                    None => std::future::pending().await,
+                }
+                self.try_open();
+                continue;
+            };
+            let named = async {
+                match &mut self.named {
+                    Some(task) => flatten(task.await),
+                    None => std::future::pending().await,
+                }
+            };
+            tokio::select! {
+                accepted = tcp.accept() => match accepted {
+                    Ok((stream, peer)) => return (stream, peer, tls.clone()),
+                    Err(e) => {
+                        log::debug!("phone accept failed: {e}");
+                        tokio::time::sleep(Duration::from_millis(250)).await;
+                    }
+                },
+                result = named => {
+                    let next = match result {
+                        Ok(key) => {
+                            let first = certs
+                                .named
+                                .write()
+                                .unwrap_or_else(|e| e.into_inner())
+                                .replace(key)
+                                .is_none();
+                            if first {
+                                log::info!(
+                                    "phone access also at {}",
+                                    url(&self.dns, self.listen.port())
+                                );
+                                self.report(true, None);
+                            }
+                            RENEW
                         }
                         Err(e) => {
-                            log::warn!("phone access unavailable: {e:#}");
-                            self.report(false, Some(format!("{e:#}")));
-                            Phase::Waiting(Box::pin(tokio::time::sleep(RETRY)))
+                            log::info!("phone access is by IP address only: {e:#}");
+                            RETRY
                         }
                     };
-                }
-                Phase::Waiting(wait) => {
-                    wait.await;
-                    self.phase = Phase::Fetching(fetch(&self.dns, Duration::ZERO));
-                }
-                Phase::Open { tcp, tls, renewal } => {
-                    tokio::select! {
-                        accepted = tcp.accept() => match accepted {
-                            Ok((stream, peer)) => return (stream, peer, tls.clone()),
-                            Err(e) => {
-                                log::debug!("phone accept failed: {e}");
-                                tokio::time::sleep(Duration::from_millis(250)).await;
-                            }
-                        },
-                        result = &mut *renewal => {
-                            let next = match flatten(result) {
-                                Ok(config) => {
-                                    *tls = TlsAcceptor::from(config);
-                                    RENEW
-                                }
-                                Err(e) => {
-                                    log::warn!("could not renew the phone access certificate: {e:#}");
-                                    RETRY
-                                }
-                            };
-                            *renewal = fetch(&self.dns, next);
-                        }
-                    }
+                    self.named = Some(fetch(&self.dns, next));
                 }
             }
         }
@@ -222,10 +264,30 @@ impl Listener {
 
 impl Drop for Listener {
     fn drop(&mut self) {
-        match &self.phase {
-            Phase::Fetching(task) | Phase::Open { renewal: task, .. } => task.abort(),
-            Phase::Off | Phase::Waiting(_) => {}
+        if let Some(task) = &self.named {
+            task.abort();
         }
+    }
+}
+
+/// Picks the certificate by the name the browser asked for. A browser opening
+/// `https://100.x.y.z/` sends no name, and gets the self-signed one.
+#[derive(Debug)]
+struct Certs {
+    dns: String,
+    ip: Arc<CertifiedKey>,
+    named: std::sync::RwLock<Option<Arc<CertifiedKey>>>,
+}
+
+impl ResolvesServerCert for Certs {
+    fn resolve(&self, hello: ClientHello<'_>) -> Option<Arc<CertifiedKey>> {
+        if !self.dns.is_empty() && hello.server_name() == Some(self.dns.as_str()) {
+            let named = self.named.read().unwrap_or_else(|e| e.into_inner());
+            if let Some(key) = named.as_ref() {
+                return Some(key.clone());
+            }
+        }
+        Some(self.ip.clone())
     }
 }
 
@@ -233,15 +295,25 @@ fn flatten<T>(joined: Result<Result<T>, tokio::task::JoinError>) -> Result<T> {
     joined.context("certificate task failed")?
 }
 
-fn fetch(dns: &str, after: Duration) -> ConfigTask {
+fn fetch(dns: &str, after: Duration) -> CertTask {
     let dns = dns.to_string();
     tokio::spawn(async move {
         tokio::time::sleep(after).await;
-        tls_config(&dns).await
+        named_certificate(&dns).await
     })
 }
 
-async fn tls_config(dns: &str) -> Result<Arc<rustls::ServerConfig>> {
+fn certified_key(
+    chain: Vec<CertificateDer<'static>>,
+    key: PrivateKeyDer<'static>,
+) -> Result<Arc<CertifiedKey>> {
+    let signer = rustls::crypto::ring::sign::any_supported_type(&key)
+        .context("unsupported certificate key")?;
+    Ok(Arc::new(CertifiedKey::new(chain, signer)))
+}
+
+/// Tailscale's Let's Encrypt certificate for the MagicDNS name.
+async fn named_certificate(dns: &str) -> Result<Arc<CertifiedKey>> {
     let dir = settings::data_dir()?.join("phone");
     private_dir(&dir)?;
     let (cert, key) = (dir.join("certificate.pem"), dir.join("key.pem"));
@@ -250,15 +322,74 @@ async fn tls_config(dns: &str) -> Result<Arc<rustls::ServerConfig>> {
         .and_then(|certs| certs.collect::<Result<Vec<_>, _>>())
         .context("could not read the Tailscale certificate")?;
     let key = PrivateKeyDer::from_pem_file(&key).context("could not read the certificate key")?;
-    let mut config = rustls::ServerConfig::builder_with_provider(Arc::new(
-        rustls::crypto::ring::default_provider(),
-    ))
-    .with_safe_default_protocol_versions()?
-    .with_no_client_auth()
-    .with_single_cert(chain, key)
-    .context("the Tailscale certificate is not usable")?;
-    config.alpn_protocols = vec![b"http/1.1".to_vec()];
-    Ok(Arc::new(config))
+    certified_key(chain, key).context("the Tailscale certificate is not usable")
+}
+
+/// How long a self-signed certificate lasts. Apple refuses TLS certificates
+/// valid for more than 825 days.
+const IP_CERT_DAYS: i64 = 397;
+
+/// The self-signed certificate for the Tailscale address, saved in
+/// `<data dir>/phone/` so a phone's exception for it survives host restarts.
+/// A new one is made when the address changes or it is a month from expiring.
+#[derive(Serialize, Deserialize)]
+struct SavedCertificate {
+    ip: IpAddr,
+    /// Unix seconds.
+    expires: i64,
+    certificate: String,
+    key: String,
+}
+
+fn ip_certificate(ip: IpAddr) -> Result<Arc<CertifiedKey>> {
+    let dir = settings::data_dir()?.join("phone");
+    private_dir(&dir)?;
+    let path = dir.join("ip-certificate.json");
+    let now = time::OffsetDateTime::now_utc();
+    let saved = std::fs::read(&path)
+        .ok()
+        .and_then(|bytes| serde_json::from_slice::<SavedCertificate>(&bytes).ok())
+        .filter(|saved| saved.ip == ip && saved.expires - now.unix_timestamp() > 30 * 24 * 3600);
+    let saved = match saved {
+        Some(saved) => saved,
+        None => {
+            let saved = new_ip_certificate(ip, now)?;
+            settings::atomic_write(&path, |file| {
+                serde_json::to_writer(file, &saved)?;
+                Ok(())
+            })?;
+            saved
+        }
+    };
+    let chain = vec![
+        CertificateDer::from_pem_slice(saved.certificate.as_bytes())
+            .context("invalid saved certificate")?,
+    ];
+    let key = PrivateKeyDer::from_pem_slice(saved.key.as_bytes())
+        .context("invalid saved certificate key")?;
+    certified_key(chain, key)
+}
+
+fn new_ip_certificate(ip: IpAddr, now: time::OffsetDateTime) -> Result<SavedCertificate> {
+    let mut params = rcgen::CertificateParams::new(Vec::<String>::new())?;
+    params.subject_alt_names = vec![rcgen::SanType::IpAddress(ip)];
+    params.distinguished_name.push(
+        rcgen::DnType::CommonName,
+        format!("Open Remote Desktop {ip}"),
+    );
+    params.extended_key_usages = vec![rcgen::ExtendedKeyUsagePurpose::ServerAuth];
+    params.key_usages = vec![rcgen::KeyUsagePurpose::DigitalSignature];
+    params.not_before = now - time::Duration::days(1);
+    let expires = now + time::Duration::days(IP_CERT_DAYS);
+    params.not_after = expires;
+    let key = rcgen::KeyPair::generate()?;
+    let cert = params.self_signed(&key)?;
+    Ok(SavedCertificate {
+        ip,
+        expires: expires.unix_timestamp(),
+        certificate: cert.pem(),
+        key: key.serialize_pem(),
+    })
 }
 
 fn private_dir(dir: &std::path::Path) -> Result<()> {
@@ -276,22 +407,51 @@ fn private_dir(dir: &std::path::Path) -> Result<()> {
     Ok(())
 }
 
-/// Names and origin the page is served under.
-struct Site {
+/// The addresses the page is served under: the Tailscale IP, and the
+/// MagicDNS name when there is one.
+struct Names {
     dns: String,
+    ip: String,
+    port: u16,
+}
+
+impl Names {
+    /// The address a request's `Host` header names, if it is one of ours.
+    fn site(&self, host: Option<&str>) -> Option<Site> {
+        let host = host?.to_ascii_lowercase();
+        let port = format!(":{}", self.port);
+        let name = host.strip_suffix(&port).unwrap_or(&host);
+        let ours =
+            name == self.ip || (!self.dns.is_empty() && name == self.dns.to_ascii_lowercase());
+        ours.then(|| Site {
+            name: name.to_string(),
+            port: self.port,
+        })
+    }
+
+    /// For answers to requests that named no address of ours.
+    fn fallback(&self) -> Site {
+        Site {
+            name: self.ip.clone(),
+            port: self.port,
+        }
+    }
+}
+
+/// The address one request reached the page by.
+struct Site {
+    name: String,
     port: u16,
 }
 
 impl Site {
-    fn host_ok(&self, host: Option<&str>) -> bool {
-        let Some(host) = host else { return false };
-        let host = host.to_ascii_lowercase();
-        let dns = self.dns.to_ascii_lowercase();
-        host == dns || host == format!("{dns}:{}", self.port)
+    fn origin(&self) -> String {
+        url(&self.name, self.port).trim_end_matches('/').to_string()
     }
 
-    fn origin(&self) -> String {
-        url(&self.dns, self.port).trim_end_matches('/').to_string()
+    /// Whether the page was opened by IP address rather than MagicDNS name.
+    fn by_ip(&self) -> bool {
+        self.name.parse::<IpAddr>().is_ok()
     }
 }
 
@@ -544,8 +704,9 @@ pub(crate) async fn handle(
     let mut stream = tokio::time::timeout(HANDSHAKE, tls.accept(stream))
         .await
         .context("TLS handshake timed out")??;
-    let site = Site {
+    let names = Names {
         dns: shared.dns.clone(),
+        ip: shared.address.ip().to_string(),
         port: shared.address.port(),
     };
     let mut slot = Some(slot);
@@ -561,17 +722,17 @@ pub(crate) async fn handle(
         // An idle keep-alive connection doesn't hold a handshake slot.
         drop(slot.take());
         limit = IDLE;
-        if !site.host_ok(head.header("host")) {
+        let Some(site) = names.site(head.header("host")) else {
             respond(
                 &mut stream,
-                &site,
+                &names.fallback(),
                 "421 Misdirected Request",
                 "text/plain",
                 b"Wrong host",
             )
             .await?;
             return Ok(());
-        }
+        };
         let (path, query) = split_target(&head.target);
         if path == "/videos" || path.starts_with("/videos/") {
             let Some(body) = tokio::time::timeout(IDLE, read_body(&mut stream, &mut buf, &head))
@@ -629,7 +790,7 @@ pub(crate) async fn handle(
             "/manifest.webmanifest" => ("application/manifest+json", MANIFEST.as_bytes()),
             "/icon.png" => ("image/png", ICON),
             "/api/devices" => {
-                let list = serde_json::to_vec(&devices(&shared).await)?;
+                let list = serde_json::to_vec(&devices(&shared, &site).await)?;
                 respond(&mut stream, &site, "200 OK", "application/json", &list).await?;
                 continue;
             }
@@ -665,12 +826,14 @@ struct DeviceEntry {
 }
 
 /// This host and your other devices that could host. Phones and tablets are
-/// left out, since they can't host.
-async fn devices(shared: &Shared) -> DeviceList {
+/// left out, since they can't host. Links to the others use the same kind of
+/// address this page was opened by, so a phone without MagicDNS can follow
+/// them.
+async fn devices(shared: &Shared, site: &Site) -> DeviceList {
     let port = shared.address.port();
     let mut devices = vec![DeviceEntry {
         name: shared.name.clone(),
-        url: url(&shared.dns, port),
+        url: url(&site.name, port),
         os: std::env::consts::OS.to_string(),
         state: "this",
     }];
@@ -682,10 +845,17 @@ async fn devices(shared: &Shared) -> DeviceList {
     };
     let endpoint = net::client().ok();
     let mut probes = Vec::new();
-    for node in status.hosts().filter(|n| !n.dns().is_empty()) {
+    for node in status.hosts() {
+        let address = match node.ipv4() {
+            Some(ip) if site.by_ip() => ip.to_string(),
+            _ => node.dns().to_string(),
+        };
+        if address.is_empty() {
+            continue;
+        }
         let entry = DeviceEntry {
             name: node.short_name().to_string(),
-            url: url(node.dns(), port),
+            url: url(&address, port),
             os: node.os.clone(),
             state: "offline",
         };
@@ -1031,17 +1201,50 @@ mod tests {
 
     #[test]
     fn host_and_origin() {
-        let site = Site {
+        let names = Names {
             dns: "box.tail1.ts.net".into(),
+            ip: "100.86.235.83".into(),
             port: 47820,
         };
-        assert!(site.host_ok(Some("box.tail1.ts.net:47820")));
-        assert!(site.host_ok(Some("BOX.tail1.ts.net")));
-        assert!(!site.host_ok(Some("100.86.235.83:47820")));
-        assert!(!site.host_ok(Some("evil.example:47820")));
-        assert!(!site.host_ok(None));
-        assert_eq!(site.origin(), "https://box.tail1.ts.net:47820");
+        let origin = |host| names.site(Some(host)).map(|site| site.origin());
+        assert_eq!(
+            origin("box.tail1.ts.net:47820").as_deref(),
+            Some("https://box.tail1.ts.net:47820")
+        );
+        assert_eq!(
+            origin("BOX.tail1.ts.net").as_deref(),
+            Some("https://box.tail1.ts.net:47820")
+        );
+        assert_eq!(
+            origin("100.86.235.83:47820").as_deref(),
+            Some("https://100.86.235.83:47820")
+        );
+        assert!(names.site(Some("100.86.235.83:47820")).unwrap().by_ip());
+        assert!(!names.site(Some("box.tail1.ts.net")).unwrap().by_ip());
+        assert!(origin("100.86.235.84:47820").is_none());
+        assert!(origin("box.tail1.ts.net:443").is_none());
+        assert!(origin("evil.example:47820").is_none());
+        assert!(names.site(None).is_none());
+        // Without MagicDNS, only the IP address.
+        let names = Names {
+            dns: String::new(),
+            ..names
+        };
+        assert!(names.site(Some("100.86.235.83:47820")).is_some());
+        assert!(names.site(Some(":47820")).is_none());
         assert_eq!(url("box.tail1.ts.net", 443), "https://box.tail1.ts.net/");
+        assert_eq!(url("100.86.235.83", 47820), "https://100.86.235.83:47820/");
+    }
+
+    #[test]
+    fn makes_ip_certificates() {
+        let ip: IpAddr = "100.86.235.83".parse().unwrap();
+        let now = time::OffsetDateTime::now_utc();
+        let saved = new_ip_certificate(ip, now).unwrap();
+        assert!(saved.expires - now.unix_timestamp() > 390 * 24 * 3600);
+        let chain = vec![CertificateDer::from_pem_slice(saved.certificate.as_bytes()).unwrap()];
+        let key = PrivateKeyDer::from_pem_slice(saved.key.as_bytes()).unwrap();
+        certified_key(chain, key).unwrap();
     }
 
     #[tokio::test]
@@ -1104,7 +1307,7 @@ mod tests {
     #[tokio::test]
     async fn streams_chunked_bodies() {
         let site = Site {
-            dns: "box.ts.net".into(),
+            name: "box.ts.net".into(),
             port: 47820,
         };
         let response = Response::new(

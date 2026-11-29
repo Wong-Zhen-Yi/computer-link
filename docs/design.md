@@ -24,7 +24,7 @@ app).
 | App window (launcher GUI) | Done on Linux X11 |
 | Background hosting | Implemented for Linux X11, with two-device verification pending |
 | Videos (browser media library) | Ported from Open Video Stream; tested end to end against FFmpeg on Linux, not yet in a browser over Tailscale |
-| Phone web app and QR pairing | Code written and unit-tested; not yet tried on a phone |
+| Phone web app and QR pairing | Direct (IP, self-signed) and MagicDNS links, sessions, rotation and zoom tried in Safari and as a Home Screen app on an iPhone simulator (iOS 27) with Tailscale DNS off; not yet on Android or a real phone |
 
 Tested on one Linux machine (Ryzen 5 5600, RTX 3060, XFCE on X11), connecting
 to itself through its Tailscale address, with the host on a virtual display for
@@ -36,9 +36,9 @@ input tests. Not yet tested between two machines.
 | --- | --- |
 | `src/main.rs` | Launcher and CLI commands |
 | `src/launcher.rs`, `src/terminal.rs` | Single-instance launcher, `cl restart`, and adding the `cl` terminal command when the launcher opens |
-| `src/update.rs`, `build.rs` | Updating from GitHub before a plain `cl` opens the launcher, and `cl update` |
+| `src/update.rs`, `build.rs` | Updating from GitHub before a plain `cl` opens the launcher, `cl update`, and the launcher's Check for updates |
 | `src/gui.rs` | Launcher state: device probing, host control, outgoing session processes and settings changes |
-| `src/gui/` | Launcher window: layout (`view.rs`), host settings and phone pairing (`dialogs.rs`), colours and fonts (`theme.rs`), painted controls and icons (`widgets.rs`) |
+| `src/gui/` | Launcher window: layout (`view.rs`), host settings and phone pairing (`dialogs.rs`), Check for updates (`updates.rs`), colours and fonts (`theme.rs`), painted controls and icons (`widgets.rs`) |
 | `src/hosting.rs`, `src/settings.rs` | Background host supervision, local control, startup registration and shared settings |
 | `src/hosting/windows.rs`, `src/tray.rs` | Windows background hosting: Run-key startup (Task Manager's Startup apps), named-pipe control, a job object for the managed host, and the tray icon |
 | `src/tailnet.rs`, `src/net.rs` | Tailscale identity and QUIC transport |
@@ -211,6 +211,18 @@ A plain `cl` in a terminal runs `update::on_launch` before `launcher::open`.
    terminal, as described above. On Windows the waiting old process exits
    as soon as the launcher is ready.
 
+The launcher's **Check for updates** (`gui/updates.rs`) runs the same steps
+on background threads, in two calls. `update::check` takes the lock, fetches
+and compares, and ignores `update.json` because the user asked. When a newer
+commit is offered, `update::install_from_launcher` builds it, sends each line
+of cargo's stderr to the Activity log, and installs it without the
+launcher-open check in step 4: the launcher itself is open, and it restarts
+straight away by starting the installed program as `cl restart`
+(`update::restart_launcher`), which closes this window through
+`launcher::Signals` and opens the new one. With an outgoing session running,
+it waits for the user to click **Restart to update**, and refuses new
+sessions meanwhile, because its own program path is gone.
+
 Updates never restart hosting. The Linux background host keeps its old file
 open and runs the previous version until the user stops and starts it, and
 the update says so when it is active. Errors are printed and the launcher
@@ -286,17 +298,35 @@ nodes whose OS is Android, iOS or tvOS (`Node::can_host`).
 
 - **Serving.** Next to the QUIC endpoint, each listener generation runs a
   `web::Listener` on TCP at the same port, bound to the Tailscale IPv4 address
-  only. It asks `tailscale cert` for the MagicDNS name's certificate (saved
-  under `<data dir>/phone/`, private on Unix), retries every 5 minutes on
-  failure and re-reads it every 12 hours. Until then it accepts nothing. A
-  browser needs a real certificate for a secure context, which WebCodecs and
-  the wake lock require.
-- **Status.** The listener writes `<data dir>/phone.json` (`url`, `ready`,
-  `problem`), and the host removes it when it stops. The launcher's pairing
-  window and `cl config` read it, so no control-socket change was needed.
-- **Pairing.** The launcher's QR code holds `https://<dns>:<port>/?paired`. The
-  page notes the pairing and drops the query. Pairing adds no secret: the
-  phone's Tailscale identity is the credential, as for desktop clients.
+  only. WebCodecs and the wake lock need a secure context, so the page is
+  always HTTPS. A rustls `ResolvesServerCert` (`web::Certs`) picks the
+  certificate by SNI. A browser opening `https://100.x.y.z:port/` sends no
+  SNI and gets a self-signed certificate for the IP (ECDSA, serverAuth, 397
+  days, because Apple refuses more than 825). It is saved in
+  `<data dir>/phone/ip-certificate.json` so a phone's exception survives
+  restarts, and is replaced when the IP changes or a month before it expires.
+  The MagicDNS name gets `tailscale cert`'s Let's Encrypt certificate when it
+  can be had (retried every 5 minutes, re-read every 12 hours). The listener
+  opens with the IP certificate straight away and doesn't wait for it. The
+  self-signed certificate authenticates nothing, and doesn't need to: as for
+  QUIC (`net::TailnetVerifier`), WireGuard protects the connection and
+  `tailnet::authorize` admits only your own devices before TLS.
+- **Status.** The listener writes `<data dir>/phone.json` (`url`, the direct
+  link; `ready`; `problem`; `named_url`, the MagicDNS link once its certificate
+  is in), and the host removes it when it stops. The launcher's pairing window
+  and `cl config` read it, so no control-socket change was needed.
+- **Pairing.** Like Budget Terminal's mobile access, the pairing window offers
+  a direct link, `https://<tailscale ip>:<port>/?paired`, which needs no DNS on
+  the phone (the default, with a one-time certificate warning), and a MagicDNS
+  link, `https://<dns>:<port>/?paired`, with no warning but needing Use
+  Tailscale DNS. Each has a QR code and **Copy link**. The page notes the
+  pairing and drops the query. Pairing adds no secret: the phone's Tailscale
+  identity is the credential, as for desktop clients.
+- **Addresses.** `Host` must be the IP or the MagicDNS name (`web::Names`), and
+  the WebSocket's `Origin` must match the address the request used.
+  `/api/devices` links to other computers by the same kind of address the page
+  was opened by. A Home Screen app keeps its own certificate exceptions apart
+  from Safari's, so it warns once more on first launch.
 - **HTTP.** One connection serves several GET requests (keep-alive, 30 s idle).
   The `Host` header must be the MagicDNS name. Responses carry a strict CSP.
   `/api/devices` lists this host and the other hostable devices, probing each
@@ -318,7 +348,18 @@ nodes whose OS is Android, iOS or tvOS (`Node::can_host`).
   Opus goes through `AudioDecoder` into Web Audio with a ~40 ms cushion. Touch
   gestures follow Chrome Remote Desktop's trackpad and touch modes. On-screen
   keyboard input is the difference between successive values of a hidden text
-  field, which also covers autocorrect.
+  field, which also covers autocorrect. A `ResizeObserver` on the canvas refits
+  the picture after rotation, because `resize` can fire before the layout
+  settles. Fill screen zooms until the picture covers the screen and keeps
+  doing so across rotations, until a pinch or Fit screen.
+- **Full screen.** Turning the device sideways during a session arms the
+  Fullscreen API, and the next touch on the picture enters it, because
+  browsers only allow full screen from a user gesture. Turning back leaves it.
+  iPhone Safari has no full screen for pages, so there the page suggests the
+  Home Screen app once. An iPhone Home Screen app with a translucent status bar
+  shrinks its viewport by the status bar's height when the page has nothing to
+  scroll, so during a session `html.in-session` keeps the body at
+  `100vh + safe-area-inset-top`.
 
 ## Videos
 

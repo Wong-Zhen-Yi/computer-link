@@ -137,15 +137,19 @@ impl Gui {
             self.phone_read = Some(Instant::now());
         }
         let status = self.phone.clone();
-        let url = status
+        let port = self.settings.port;
+        // The direct link, by Tailscale IP, needs no DNS on the phone.
+        let direct = status
             .as_ref()
             .map(|s| s.url.clone())
             .filter(|url| !url.is_empty())
             .or_else(|| {
-                me.map(Node::dns)
-                    .filter(|dns| !dns.is_empty())
-                    .map(|dns| web::url(dns, self.settings.port))
+                me.and_then(Node::ipv4)
+                    .map(|ip| web::url(&ip.to_string(), port))
             });
+        let named = status.as_ref().and_then(|s| s.named_url.clone());
+        let use_named = self.pairing_named && named.is_some();
+        let url = if use_named { named.clone() } else { direct };
         let hosting = !cfg!(any(target_os = "linux", windows)) || self.host.active();
         let mut open = true;
         egui::Window::new("Pair a phone or tablet")
@@ -161,7 +165,8 @@ impl Gui {
                         theme::AMBER,
                     ),
                     Some(s) if s.ready => (
-                        "Ready. Scan the code with your phone's camera.".to_string(),
+                        "Ready. Connect Tailscale on your phone, then scan with your camera."
+                            .to_string(),
                         theme::GREEN,
                     ),
                     Some(web::Status {
@@ -170,10 +175,7 @@ impl Gui {
                         format!("Phone access is off: {why}"),
                         ui.visuals().error_fg_color,
                     ),
-                    Some(_) => (
-                        "Getting an HTTPS certificate from Tailscale…".to_string(),
-                        theme::AMBER,
-                    ),
+                    Some(_) => ("Starting phone access…".to_string(), theme::AMBER),
                     None => (
                         "Waiting for the host. Restart hosting if this doesn't change.".to_string(),
                         theme::AMBER,
@@ -184,22 +186,56 @@ impl Gui {
                     ui.add(egui::Label::new(RichText::new(text).strong()).wrap());
                 });
                 let Some(url) = url else {
-                    ui.label("Turn on MagicDNS in the Tailscale admin console to get a link.");
+                    ui.label("Waiting for Tailscale to give this computer an address.");
                     return;
                 };
+                if named.is_some() {
+                    ui.horizontal(|ui| {
+                        ui.selectable_value(&mut self.pairing_named, false, "Direct link");
+                        ui.selectable_value(&mut self.pairing_named, true, "MagicDNS link");
+                    });
+                }
+                let note = if use_named {
+                    "No warning on the phone, but its Tailscale app needs Use Tailscale DNS on."
+                } else {
+                    "Works with Use Tailscale DNS off. The first time, the phone warns that the \
+                     connection isn't private: tap Show Details, then visit this website \
+                     (Chrome: Advanced, then Proceed). Tailscale already encrypts the \
+                     connection and checks it's your phone."
+                };
+                ui.add(egui::Label::new(RichText::new(note).small()).wrap());
                 let link = format!("{url}?paired");
                 ui.vertical_centered(|ui| qr_code(ui, &link, 232.0));
                 ui.horizontal(|ui| {
-                    ui.label(RichText::new(&url).monospace());
-                    if ui.small_button("Copy").clicked() {
-                        ui.ctx().copy_text(url.clone());
-                    }
+                    let copied = self
+                        .pairing_copied
+                        .is_some_and(|t| t.elapsed() < Duration::from_secs(2));
+                    let label = if copied { "Copied" } else { "Copy link" };
+                    // Lay the button out from the right so a long address
+                    // can't push it out of the fixed-width window.
+                    ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                        if ui.button(label).clicked() {
+                            ui.ctx().copy_text(link.clone());
+                            self.pairing_copied = Some(Instant::now());
+                        }
+                        if copied {
+                            ui.ctx().request_repaint_after(Duration::from_millis(250));
+                        }
+                        // Read-only, but selectable, for copying by hand.
+                        ui.add(
+                            egui::TextEdit::singleline(&mut link.as_str())
+                                .font(egui::TextStyle::Monospace)
+                                .desired_width(f32::INFINITY),
+                        );
+                    });
                 });
                 ui.separator();
                 for step in [
-                    "1. Install Tailscale on the phone or tablet and sign in with this account.",
-                    "2. Scan the code and open the link in Chrome.",
-                    "3. Add ORD to the Home screen from Chrome's menu to open it like an app.",
+                    "1. Install Tailscale on the phone or tablet, sign in with this account and \
+                     connect.",
+                    "2. Scan the code with the camera, or copy the link to the phone, and open it.",
+                    "3. Add ORD to the Home screen (Share, then Add to Home Screen on iPhone) to \
+                     open it full screen, like an app.",
                 ] {
                     ui.add(egui::Label::new(step).wrap());
                 }

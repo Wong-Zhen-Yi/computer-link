@@ -355,19 +355,21 @@ fn unregister_agents() {
 fn phone(setup: &mut Setup) {
     const NAME: &str = "Phone access";
     match crate::web::read_status() {
-        Some(status) if status.ready => setup.report(
-            Mark::Ready,
-            NAME,
-            format!("{}, Videos at {}videos/", status.url, status.url),
-        ),
+        Some(status) if status.ready => {
+            let named = match &status.named_url {
+                Some(url) => format!(", or {url} with Tailscale DNS"),
+                None => String::new(),
+            };
+            setup.report(
+                Mark::Ready,
+                NAME,
+                format!("{}{named}. Videos at {}videos/", status.url, status.url),
+            )
+        }
         Some(crate::web::Status {
             problem: Some(why), ..
         }) => setup.report(Mark::Warning, NAME, why),
-        Some(_) => setup.report(
-            Mark::Note,
-            NAME,
-            "getting an HTTPS certificate from Tailscale",
-        ),
+        Some(_) => setup.report(Mark::Note, NAME, "starting"),
         None => setup.report(
             Mark::Note,
             NAME,

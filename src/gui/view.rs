@@ -173,6 +173,10 @@ impl Gui {
                     if roomy {
                         ui.label(RichText::new(env!("CARGO_PKG_VERSION")).color(theme::FAINT));
                     }
+                    // Only the launcher can restart itself onto a new version.
+                    if self.launcher.is_some() {
+                        self.update_control(ui);
+                    }
                     ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
                         let refresh = Button::new("Refresh").icon(Icon::Refresh).kind(Kind::Ghost);
                         if ui.add_enabled(!net.refreshing, refresh).clicked() {

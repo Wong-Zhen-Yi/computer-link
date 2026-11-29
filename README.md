@@ -121,6 +121,15 @@ the launcher is already open, `cl` only brings it forward. Close it to update.
 A build that ends while the launcher is open installs the next time you run
 `cl`. A build with commits that aren't on `origin/master` is left alone.
 
+In the launcher, **Check for updates** next to the version does the same
+from the window. When `origin/master` has new commits, the button becomes
+**Update to** the new commit. It builds in the background (cargo's progress
+shows under **Activity**), installs, then restarts the launcher on the new
+version. Sessions started from the launcher end when it restarts, so with a
+session open it waits and shows **Restart to update** instead. Hosting
+carries on. Unlike a plain `cl`, the button offers a commit that failed to
+build before.
+
 `cl update` checks, builds and installs without opening the launcher, and
 works without a graphical session. Checks are skipped without a terminal,
 for example when you double-click ORD, and with `cl --skip-checks` or
@@ -331,13 +340,34 @@ There is no ORD app for Android, iPhone or iPad, and phones and tablets can't
 host. Instead, each host serves a small web app that you open in Chrome on the
 phone or tablet.
 
-1. Install Tailscale on the phone and sign in with the same account as your
-   computers.
+1. Install Tailscale on the phone, sign in with the same account as your
+   computers and connect.
 2. On the computer you want to use, open the launcher and click **This
    computer → Pair a phone or tablet**.
-3. Scan the QR code with the phone's camera and open the link in Chrome.
-4. In Chrome's menu, choose **Add to Home screen** (on iPhone and iPad: **Share
-   → Add to Home Screen**). ORD then opens full screen, like an app.
+3. Scan the QR code with the phone's camera and open the link. Or click **Copy
+   link** under the code and send the link to the phone.
+4. The first time, the phone warns that the connection isn't private. Tap
+   **Show Details**, then **visit this website** (in Chrome: **Advanced**, then
+   **Proceed**).
+5. Add ORD to the Home screen: **Share → Add to Home Screen** on iPhone and
+   iPad, or **Add to Home screen** in Chrome's menu. ORD then opens full screen,
+   like an app. The Home Screen app shows the warning once more the first time
+   you open it.
+
+The QR code holds the **direct link**, the computer's Tailscale IP address (for
+example `https://100.86.235.83:47820/`). It works with **Use Tailscale DNS**
+off on the phone. Let's Encrypt
+can't certify a 100.x address, so the direct link uses a certificate the
+computer makes itself, and that's why the phone warns. The warning doesn't
+weaken anything: Tailscale already encrypts the connection, and the computer
+only answers your own Tailscale devices. The certificate is kept, so the
+warning doesn't come back when the host restarts. It changes only when the
+computer's Tailscale address changes, or once a year.
+
+When MagicDNS works on the phone, the pairing window's **MagicDNS link** tab
+gives the computer's Tailscale name instead (for example
+`https://room-pc.tail1234.ts.net:47820/`). It has a real certificate, so there
+is no warning, but the phone's Tailscale app needs **Use Tailscale DNS** on.
 
 The page lists your computers. **Connect** opens a session with the computer
 that served the page. For another computer, it opens that computer's own copy
@@ -356,9 +386,17 @@ The phone app follows Chrome Remote Desktop's mobile controls:
 | Zoom | Pinch | Pinch |
 
 The **☰** button opens the session menu: on-screen keyboard, trackpad or touch
-mode, extra keys, fit to screen, Ctrl+Alt+Del, full screen, gesture help, view
-only and disconnect. Swipe up with three fingers to open the keyboard, and down
-to close it. The extra keys bar adds Esc, Tab, arrows, Home/End, Page Up/Down,
+mode, extra keys, fit or fill the screen, Ctrl+Alt+Del, full screen, gesture
+help, view only and disconnect. **Fill screen** zooms until the desktop covers
+the whole screen, with no black bars. Pinch to zoom further, and **Fit screen**
+to see all of it again.
+
+Turn the phone or tablet sideways during a session to go full screen. Chrome
+on Android and iPad enter full screen at your next tap, and turning back
+leaves it. iPhone Safari doesn't let pages go full screen, so on an iPhone add
+ORD to the Home screen: that app always runs full screen.
+
+Swipe up with three fingers to open the keyboard, and down to close it. The extra keys bar adds Esc, Tab, arrows, Home/End, Page Up/Down,
 Delete, Print Screen and F1–F12. Tap Ctrl, Alt, Shift or ⊞ once to apply it to
 the next key or click, or twice to keep it on. Hold an extra key to repeat it.
 A hardware keyboard or mouse connected to a tablet works too.
@@ -369,36 +407,34 @@ reconnects up to three times. The phone app streams at 12 Mbit/s with sound.
 Turn off sound, turn on view only or show connection stats on the device list
 page. The Android back button closes the menu, then disconnects.
 
-**Requirements.** The page needs a real HTTPS certificate, which Tailscale
-issues:
+**Requirements.**
 
-- Turn on **MagicDNS** and **HTTPS Certificates** on the DNS page of the
-  Tailscale admin console.
-- On Linux, let your user ask Tailscale for certificates:
-  `sudo tailscale set --operator=$USER`.
-- Use a recent Chrome. On iPhone and iPad, Chrome needs iOS 16.4 or newer to
-  decode the video; sound needs a newer iOS release.
+- Use a recent Safari or Chrome. On iPhone and iPad, iOS 16.4 or newer decodes
+  the video; sound needs a newer iOS release.
+- The page needs HTTPS (an `http://` link can't decode video), so there is no
+  plain HTTP link.
+- For the MagicDNS link only: turn on **MagicDNS** and **HTTPS Certificates** on
+  the DNS page of the Tailscale admin console, and on Linux let your user ask
+  Tailscale for certificates with `sudo tailscale set --operator=$USER`.
+  Certificates from Let's Encrypt are published in public Certificate
+  Transparency logs, so the host's MagicDNS name (such as
+  `room-pc.tail1234.ts.net`) becomes public. Its addresses and services stay
+  private to your tailnet.
 
-Certificates from Let's Encrypt are published in public Certificate
-Transparency logs, so the host's MagicDNS name (such as
-`room-pc.tail1234.ts.net`) becomes public. Its addresses and services stay
-private to your tailnet.
-
-The host listens on TCP 47820 on its Tailscale address only, with the
-certificate for its MagicDNS name (for example
-`https://room-pc.tail1234.ts.net:47820/`). Only untagged devices signed in as
-your Tailscale user get past the TCP connection, the same check as desktop
-sessions, and the session socket accepts only the page's own origin. The phone
-app takes the same single session slot as a desktop client. The pairing window
-and `cl config --check` show why phone access is unavailable if the
-certificate can't be issued. The certificate and key are kept in ORD's data
-folder under `phone/`.
+The host listens on TCP 47820 on its Tailscale address only, and answers to
+both links there. Only untagged devices signed in as your Tailscale user get
+past the TCP connection, the same check as desktop sessions, and the session
+socket accepts only the page's own origin. The phone app takes the same single
+session slot as a desktop client. The pairing window and `cl config --check`
+show the links, or why phone access is unavailable. The certificates are kept
+in ORD's data folder under `phone/`.
 
 ## Videos
 
 Every host serves a movie and TV library at `/videos/` on the same HTTPS
-address as the phone app, for example
-`https://room-pc.tail1234.ts.net:47820/videos/`. Open it from **Videos** in
+addresses as the phone app, for example
+`https://room-pc.tail1234.ts.net:47820/videos/`, or by Tailscale IP with the
+same one-time warning. Open it from **Videos** in
 the launcher, the Chrome extension or the phone app's device list, or type the
 address into any browser on one of your Tailscale devices. It has the same
 [requirements](#phones-and-tablets) as the phone app: MagicDNS and HTTPS

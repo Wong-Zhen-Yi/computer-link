@@ -129,6 +129,11 @@ section {
 .install p { margin: 0 0 10px; }
 
 /* Session view */
+/* With the device list hidden the page has nothing to scroll, and an iPhone
+   Home Screen app then shrinks its viewport by the status bar's height,
+   leaving a strip under the session. Keeping the page full height stops it. */
+html.in-session, html.in-session body { background: #000; }
+html.in-session body { min-height: calc(100vh + env(safe-area-inset-top)); }
 #session {
   position: fixed;
   inset: 0;
