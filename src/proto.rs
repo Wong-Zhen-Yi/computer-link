@@ -42,8 +42,7 @@ pub enum Request {
     Session {
         profile: Profile,
     },
-    /// The old launcher Video browser, replaced by the Videos web page. Kept
-    /// so later variants keep their wire tags; the host refuses it.
+    /// Retired media-library request. Kept so later variants keep their wire tags.
     Library(Retired),
     /// Replaced by `LanPair`. Kept so later variants keep their wire tags.
     EthernetPair,
@@ -73,6 +72,9 @@ pub enum Request {
     Folders {
         path: Option<String>,
     },
+    /// Reserved so older viewers receive a refusal for the retired phone-link request.
+    RetiredPhoneLink,
+    Power(Power),
 }
 
 #[derive(Debug, Serialize, Deserialize)]
@@ -91,6 +93,16 @@ pub enum Reply {
         folder: String,
     },
     Folders(FolderList),
+    /// Retired phone-link reply. Kept to reserve its wire tag.
+    RetiredPhoneLink(Option<String>),
+    PowerAccepted,
+}
+
+#[derive(Debug, Clone, Copy, Serialize, Deserialize)]
+pub enum Power {
+    Sleep,
+    Shutdown,
+    Wake { mac: [u8; 6] },
 }
 
 /// One folder on the host and the folders inside it.
@@ -321,6 +333,32 @@ mod tests {
             assert_eq!(profile.max_send_age_ms(), 80);
             assert_eq!(profile.playout_delay_ms(), 0);
         }
+    }
+
+    #[test]
+    fn retired_phone_link_preserves_power_wire_tags() {
+        let hello: Hello = postcard::from_bytes(&[1, 10]).unwrap();
+        assert!(matches!(hello.request, Request::RetiredPhoneLink));
+        let hello = Hello {
+            version: VERSION,
+            request: Request::Power(Power::Sleep),
+        };
+        assert_eq!(postcard::to_stdvec(&hello).unwrap(), [1, 11, 0]);
+        assert_eq!(postcard::to_stdvec(&Reply::PowerAccepted).unwrap(), [9]);
+    }
+
+    #[test]
+    fn wake_request_preserves_mac_bytes_on_the_wire() {
+        let hello = Hello {
+            version: VERSION,
+            request: Request::Power(Power::Wake {
+                mac: [2, 17, 34, 51, 68, 85],
+            }),
+        };
+        assert_eq!(
+            postcard::to_stdvec(&hello).unwrap(),
+            [1, 11, 2, 2, 17, 34, 51, 68, 85]
+        );
     }
 
     #[test]

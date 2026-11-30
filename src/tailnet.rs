@@ -56,8 +56,7 @@ impl Node {
         self.tailscale_ips.iter().copied().find(IpAddr::is_ipv4)
     }
 
-    /// Phones and tablets can't run ORD as a host. They connect through the
-    /// phone web app instead, so device lists leave them out.
+    /// Whether this device can appear in the computer list.
     pub fn can_host(&self) -> bool {
         !["android", "ios", "ipados", "tvos"]
             .iter()
@@ -211,15 +210,11 @@ pub fn tailscale_bin() -> PathBuf {
 }
 
 async fn run_bounded(args: &[&str]) -> Result<Vec<u8>> {
-    run_for(args, std::time::Duration::from_secs(3)).await
-}
-
-async fn run_for(args: &[&str], limit: std::time::Duration) -> Result<Vec<u8>> {
     let mut command = tokio::process::Command::new(tailscale_bin());
     #[cfg(windows)]
     command.creation_flags(crate::CREATE_NO_WINDOW);
     let child = command.args(args).kill_on_drop(true).output();
-    let out = tokio::time::timeout(limit, child)
+    let out = tokio::time::timeout(std::time::Duration::from_secs(3), child)
         .await
         .context("Tailscale did not respond")?
         .context("could not run Tailscale. Make sure Tailscale is installed on this computer")?;
@@ -290,29 +285,6 @@ pub async fn authorize(ip: IpAddr, owner: u64) -> Result<Peer> {
         device: who.node.computed_name,
         login: who.user_profile.login_name,
     })
-}
-
-/// Asks Tailscale for this device's HTTPS certificate (from Let's Encrypt) and
-/// writes it to `cert` and `key`. Tailscale reuses a cached certificate until
-/// it is close to expiring, so calling this again is cheap.
-pub async fn cert(domain: &str, cert: &std::path::Path, key: &std::path::Path) -> Result<()> {
-    let cert = cert
-        .to_str()
-        .context("certificate path must be valid UTF-8")?;
-    let key = key.to_str().context("key path must be valid UTF-8")?;
-    let args = ["cert", "--cert-file", cert, "--key-file", key, domain];
-    run_for(&args, std::time::Duration::from_secs(120))
-        .await
-        .map(drop)
-        .map_err(|e| {
-            let text = format!("{e:#}").to_ascii_lowercase();
-            let hint = if text.contains("access denied") {
-                "let ORD request certificates by running `sudo tailscale set --operator=$USER`"
-            } else {
-                "turn on MagicDNS and HTTPS Certificates on the DNS page of the Tailscale admin console"
-            };
-            e.context(format!("could not get an HTTPS certificate from Tailscale; {hint}"))
-        })
 }
 
 /// Tailscale's address ranges: 100.64.0.0/10 and fd7a:115c:a1e0::/48.

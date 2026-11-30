@@ -12,6 +12,7 @@ mod launcher;
 mod mcp;
 mod media;
 mod net;
+mod power;
 mod profile;
 mod proto;
 mod settings;
@@ -21,8 +22,6 @@ mod transfer;
 #[cfg(windows)]
 mod tray;
 mod update;
-mod videos;
-mod web;
 
 use anyhow::Result;
 #[cfg(target_os = "linux")]
@@ -115,6 +114,15 @@ enum Command {
         #[arg(long, default_value_t = proto::DEFAULT_PORT, value_parser = clap::value_parser!(u16).range(1..))]
         port: u16,
     },
+    /// Sleep, wake or shut down a computer.
+    Power {
+        #[command(subcommand)]
+        action: power::Command,
+    },
+    /// Request Windows sleep in a child process with its own privilege token.
+    #[cfg(windows)]
+    #[command(hide = true)]
+    WindowsSuspend,
     /// Serve ORD's tools to coding agents such as Claude Code and Codex, as an
     /// MCP server on stdin and stdout. `cl config` registers it with both.
     Mcp,
@@ -152,8 +160,6 @@ enum Command {
     ChromeLaunch {
         address: std::net::Ipv4Addr,
         port: std::num::NonZeroU16,
-        #[arg(long, conflicts_with = "view_only")]
-        video: bool,
         #[arg(long)]
         view_only: bool,
     },
@@ -248,12 +254,10 @@ fn run(cli: Cli) -> Result<()> {
         Command::ChromeLaunch {
             address,
             port,
-            video,
             view_only,
         } => gui::run(gui::Launch {
             address: address.to_string(),
             port: port.get(),
-            video,
             view_only,
         }),
         #[cfg(target_os = "linux")]
@@ -288,6 +292,9 @@ fn run(cli: Cli) -> Result<()> {
             via,
             port,
         } => transfer::run(device, port, files, to, via),
+        Command::Power { action } => host_runtime()?.block_on(action.run()),
+        #[cfg(windows)]
+        Command::WindowsSuspend => power::suspend_windows(),
         Command::Mcp => mcp::run(),
         Command::Devices { port } => tokio::runtime::Runtime::new()?.block_on(devices(port)),
     }

@@ -9,8 +9,8 @@ Every supported ORD installation hosts by default. After the user signs in to
 their desktop, their other authorized Tailscale devices can connect without
 anyone opening ORD on the host. The host keeps a lightweight listener running
 and starts the desktop capture, encoding, audio and input pipeline only when
-an authorized device requests a remote desktop session. The same host
-serves configured media libraries to authorized devices for Video playback.
+an authorized device requests a remote desktop session. The same listener
+accepts file transfers over the LAN or Tailscale.
 
 Startup means desktop sign-in after boot because ORD captures and controls the
 signed-in desktop. The listener can stay up while that desktop is locked and
@@ -32,7 +32,7 @@ capture are outside this spec.
   error. Closing the launcher leaves hosting running. Opening it again shows
   the existing host and its status. Use a local control channel restricted to
   the owning OS account for status and management.
-- An explicit **Stop hosting** ends desktop sessions and Video streams and
+- An explicit **Stop hosting** ends desktop sessions and file transfers and
   stops the listener for the current login. An explicit **Start hosting**
   resumes it.
   Turning off **Host at sign-in** also stops the managed host and persists
@@ -102,31 +102,6 @@ settings to either value, and updated clients request the existing `game`
 value so older hosts also select their 60 fps preset. Mouse capture starts off
 and can be toggled with Ctrl+Alt+G.
 
-## Video media library
-
-**Video** is ORD's media library and player for movies, shows and other video
-files stored on the user's own machines. Give it a separate entry in the
-launcher. Replace the buffered desktop Video option in the launcher with
-this experience. Keep the legacy desktop Video wire value distinct from
-media-library requests so older peers cannot mistake one for the other.
-
-- The host owner selects which folders to share as libraries. An authorized
-  device can browse those libraries and select a title to play, pause or
-  seek. Only explicitly shared media is visible. Resolve requested media
-  within a configured library, including after following symbolic links,
-  and apply the same Tailscale authorization to browsing and playback.
-- Stream the original file when the client supports its container and codecs.
-  Start server-side transcoding on demand when playback requires it, and stop
-  transcode and file-reading workers when the stream ends. Playback settings
-  follow the media and client capabilities. Desktop frame-rate and bitrate
-  settings belong to the Work / Game preset.
-- Library browsing and playback use the background host independently of a
-  Work / Game session. Neither occupies the desktop session slot nor needs
-  screen capture, desktop audio capture or input permissions. Playback can
-  continue while the signed-in desktop is locked.
-- Read or refresh library listings on request. Keep library scans and
-  transcoders off at startup and while nobody is browsing or playing media.
-
 ## Idle resource targets
 
 - While idle, run only the background host and any supervision process
@@ -138,10 +113,10 @@ media-library requests so older peers cannot mistake one for the other.
   of private resident memory across ORD background processes during a
   10-minute idle measurement with no clients or probes. Record the platform,
   hardware and measurement tool. Exclude the OS and Tailscale from that budget.
-- After the last desktop session or Video stream ends, return to that budget
+- After the last desktop session or file transfer ends, return to that budget
   within five seconds of the host processing the stop, disconnect or timeout.
   Across ten connect and disconnect cycles, confirm that no capture, encoding,
-  input, file-reading or transcoding resources accumulate.
+  input or file-transfer resources accumulate.
 
 ## Acceptance checks
 
@@ -154,9 +129,6 @@ media-library requests so older peers cannot mistake one for the other.
 | Disconnect normally, terminate the client abruptly, and force a capture failure | The host returns to the idle budget after detecting the end, and the next authorized client can connect. A second client is refused while the first holds the slot. |
 | Attempt to connect while the desktop is inaccessible | The host reports why the session cannot start, releases the slot, and accepts a later request once the desktop is available. |
 | Connect with the default preset and both CLI profile names | All three use identical capture, encoder, audio and playback settings. The mouse starts uncaptured and Ctrl+Alt+G toggles capture. An older client can still request either wire value from an updated host. |
-| Browse and play a shared video from another authorized device while the host desktop is locked | The client can play, pause and seek. A compatible file plays directly, and a file that requires supported transcoding starts a worker only during playback. No desktop capture starts. |
-| Try to browse as a disallowed peer or request a file outside the shared library | The host refuses the request and exposes no file contents or library listings. |
-| Play a video while a Work / Game session is open | The desktop session and Video playback both work. Ending playback releases its resources without ending the desktop session. |
 | Start from the launcher and CLI while the startup host is running | Only one listener owns the port. Existing port and encoder preferences still apply. |
 | Stop for this login, opt out, then upgrade and reboot | A temporary stop lasts through the current login. An explicit opt-out survives upgrade and reboot, and re-enabling restores automatic hosting. |
 | Terminate the managed host unexpectedly, then sign out or uninstall | The host recovers after an unexpected exit. Sign-out ends the host, and uninstall removes its startup registration. |
@@ -176,11 +148,6 @@ X11 desktop. Both sides connected through the machine's Tailscale IPv4 address.
   the host running. Ending the X11 session stopped the managed host.
 - A killed host process restarted, and a conflicting UDP bind was reported
   and resolved on the configured port once it became available.
-- Video played directly and through FFmpeg, including seeking. The player
-  switched automatically to transcoding when its MP4 demuxer was disabled.
-  Media was available with a desktop session in progress and with the X11
-  display unavailable. Tests confirmed that traversal and symlinks outside
-  the share cannot expose files.
 - Ten desktop connect/disconnect cycles alternated the Work and Game wire
   values. Both received 60 fps settings. A second desktop was refused while
   the first held the slot.

@@ -211,10 +211,6 @@ enum Request {
         port: NonZeroU16,
         view_only: bool,
     },
-    Browse {
-        address: Ipv4Addr,
-        port: NonZeroU16,
-    },
 }
 
 #[derive(Serialize)]
@@ -229,9 +225,6 @@ enum Reply {
 struct Device {
     name: String,
     address: Ipv4Addr,
-    /// The MagicDNS name, which the popup opens Videos under. Empty when
-    /// MagicDNS is off.
-    dns: String,
     online: bool,
 }
 
@@ -277,7 +270,6 @@ fn handle(request: Request) -> Result<Reply> {
             port,
             view_only,
         } => launch_session(address, port, view_only.then_some("--view-only")),
-        Request::Browse { address, port } => launch_session(address, port, Some("--video")),
     }
 }
 
@@ -296,7 +288,6 @@ fn devices() -> Result<Vec<Device>> {
             tailnet::is_tailnet_ip(address.into()).then(|| Device {
                 name: node.short_name().to_string(),
                 address,
-                dns: node.dns().to_string(),
                 online: node.online,
             })
         })

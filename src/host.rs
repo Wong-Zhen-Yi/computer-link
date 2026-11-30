@@ -20,8 +20,7 @@ use crate::profile::Profile;
 use crate::proto::{
     self, ClientControl, Hello, HostInfo, Input, MouseButton, Reply, Request, VideoHeader,
 };
-use crate::videos::Videos;
-use crate::{clipboard, hosting, lan, net, tailnet, transfer, web};
+use crate::{clipboard, hosting, lan, net, power, tailnet, transfer};
 
 pub struct Options {
     pub port: u16,
@@ -68,15 +67,6 @@ async fn listen(
         tokio::select! { _ = hosting::shutdown_signal() => {}, _ = stopped => {} }
     };
     tokio::pin!(shutdown);
-    // One library for every listener generation, so scans and conversions
-    // carry on when the Tailscale address changes.
-    let videos = match Videos::start() {
-        Ok(videos) => Some(videos),
-        Err(e) => {
-            log::warn!("Videos unavailable: {e:#}");
-            None
-        }
-    };
     let mut backoff = Duration::from_secs(1);
     loop {
         let identity = tokio::select! {
@@ -113,39 +103,21 @@ async fn listen(
         let shared = Arc::new(Shared {
             owner: identity.owner,
             name: identity.name.clone(),
-            dns: identity.dns.clone(),
             address: identity.listen,
             busy: AtomicBool::new(false),
             encoder: opts.encoder.clone(),
             state: state.clone(),
             certificate: certificate.to_vec(),
             tickets: Default::default(),
-            videos: videos.clone(),
         });
         shared.ready();
         let mut workers = JoinSet::new();
         let handshake_slots = Arc::new(Semaphore::new(8));
         let mut monitor = Box::pin(wait_for_change(&identity));
-        // The phone web app, on TCP at the same port and Tailscale address.
-        let mut phone = web::Listener::new(identity.dns.clone(), identity.listen);
         let stopping = loop {
             tokio::select! {
                 _ = &mut shutdown => break true,
                 _ = &mut monitor => break false,
-                (stream, peer, tls) = phone.accept() => {
-                    let Ok(slot) = handshake_slots.clone().try_acquire_owned() else {
-                        continue;
-                    };
-                    if workers.len() >= 32 {
-                        continue;
-                    }
-                    let shared = shared.clone();
-                    workers.spawn(async move {
-                        if let Err(e) = web::handle(stream, peer, tls, shared, slot).await {
-                            log::debug!("phone connection from {peer} ended: {e:#}");
-                        }
-                    });
-                }
                 incoming = endpoint.accept() => {
                     let Some(incoming) = incoming else { break false; };
                     let Ok(slot) = handshake_slots.clone().try_acquire_owned() else {
@@ -176,7 +148,6 @@ async fn listen(
             b"Tailscale changed"
         };
         endpoint.close(0u32.into(), reason);
-        drop(phone);
         while let Some(result) = workers.join_next().await {
             if let Err(e) = result {
                 log::error!("host worker failed: {e}");
@@ -186,7 +157,6 @@ async fn listen(
             break;
         }
     }
-    web::clear_status();
     publish(&state, hosting::State::Stopped);
     Ok(())
 }
@@ -196,7 +166,6 @@ struct Identity {
     owner: u64,
     node: String,
     name: String,
-    dns: String,
     listen: SocketAddr,
 }
 
@@ -212,7 +181,6 @@ async fn identity(port: u16) -> Result<Identity> {
     Ok(Identity {
         owner: me.user_id,
         name: me.short_name().to_string(),
-        dns: me.dns().to_string(),
         node: me.id,
         listen: SocketAddr::new(ip, port),
     })
@@ -250,20 +218,16 @@ fn publish(state: &watch::Sender<hosting::State>, next: hosting::State) {
     });
 }
 
-pub(crate) struct Shared {
-    pub owner: u64,
-    pub name: String,
-    /// This computer's MagicDNS name, which the phone web app is served under.
-    pub dns: String,
-    pub address: SocketAddr,
+struct Shared {
+    owner: u64,
+    name: String,
+    address: SocketAddr,
     busy: AtomicBool,
     encoder: Option<String>,
     state: watch::Sender<hosting::State>,
     /// Sent to authorized viewers so they can verify the host on the LAN.
     certificate: Vec<u8>,
     tickets: lan::Tickets,
-    /// The media library served at `/videos/`, unless it could not open.
-    pub videos: Option<Arc<Videos>>,
 }
 
 impl Shared {
@@ -280,7 +244,7 @@ impl Shared {
     }
 
     /// Takes the single desktop session slot, if it is free.
-    pub(crate) fn claim(&self, device: &str) -> Option<BusyGuard<'_>> {
+    fn claim(&self, device: &str) -> Option<BusyGuard<'_>> {
         if self.busy.swap(true, Ordering::AcqRel) {
             return None;
         }
@@ -289,7 +253,7 @@ impl Shared {
     }
 }
 
-pub(crate) struct BusyGuard<'a>(&'a Shared);
+struct BusyGuard<'a>(&'a Shared);
 impl Drop for BusyGuard<'_> {
     fn drop(&mut self) {
         self.0.ready();
@@ -344,10 +308,30 @@ async fn handle(
     }
     let (profile, device) = match (peer, hello.request) {
         (Some(_), Request::Probe) => return reply(&mut send, Reply::Info(shared.info())).await,
+        (Some(peer), Request::Power(action)) => {
+            log::info!("{} requested {action:?}", peer.device);
+            let response = match power::execute(action).await {
+                Ok(()) => Reply::PowerAccepted,
+                Err(e) => {
+                    log::warn!("power request failed: {e:#}");
+                    Reply::Refused(format!("{e:#}"))
+                }
+            };
+            return reply(&mut send, response).await;
+        }
+        (Some(_), Request::RetiredPhoneLink) => {
+            return reply(
+                &mut send,
+                Reply::Refused("phone access has been retired".into()),
+            )
+            .await;
+        }
         (Some(_), Request::Library(_)) => {
-            let url = crate::videos::url(&shared.dns, shared.address.port());
-            let why = format!("Video moved to the browser. Open {url}");
-            return reply(&mut send, Reply::Refused(why)).await;
+            return reply(
+                &mut send,
+                Reply::Refused("media libraries are retired".into()),
+            )
+            .await;
         }
         (Some(peer), Request::Files) => {
             return accept_files(conn, send, &shared, peer.device, None).await;
@@ -484,22 +468,22 @@ async fn reply(send: &mut quinn::SendStream, reply: Reply) -> Result<()> {
     .await?
 }
 
-pub(crate) struct Frame {
-    pub(crate) timestamp_us: u64,
-    pub(crate) keyframe: bool,
-    pub(crate) data: Bytes,
+struct Frame {
+    timestamp_us: u64,
+    keyframe: bool,
+    data: Bytes,
 }
 
 /// Drops delta frames until the next keyframe, and asks the encoder for one.
 /// Needed whenever a frame is skipped, since later frames depend on it.
 #[derive(Clone)]
-pub(crate) struct KeyframeGate {
+struct KeyframeGate {
     waiting: Arc<AtomicBool>,
     sink: AppSink,
 }
 
 impl KeyframeGate {
-    pub(crate) fn request(&self) {
+    fn request(&self) {
         if !self.waiting.swap(true, Ordering::AcqRel) {
             let event = gstreamer_video::UpstreamForceKeyUnitEvent::builder()
                 .all_headers(true)
@@ -661,7 +645,7 @@ fn try_video(
 }
 
 /// Receives each Opus packet with its session timestamp.
-pub(crate) type AudioOut = Box<dyn Fn(u64, &[u8]) + Send + Sync>;
+type AudioOut = Box<dyn Fn(u64, &[u8]) + Send + Sync>;
 
 fn start_audio(
     profile: Profile,
@@ -713,15 +697,8 @@ fn start_audio(
     }
 }
 
-/// What the injector replays on this computer.
-pub(crate) enum Action {
-    Input(Input),
-    /// Typed text, from a phone's on-screen keyboard.
-    Text(String),
-}
-
 /// Encoded frames, with the delay limit applied.
-pub(crate) struct Frames {
+struct Frames {
     rx: mpsc::Receiver<Frame>,
     gate: KeyframeGate,
     clock: Instant,
@@ -732,7 +709,7 @@ pub(crate) struct Frames {
 impl Frames {
     /// The next frame worth sending. Frames that waited too long are dropped,
     /// along with later delta frames, until a fresh keyframe arrives.
-    pub(crate) async fn next(&mut self) -> Option<Frame> {
+    async fn next(&mut self) -> Option<Frame> {
         loop {
             let frame = self.rx.recv().await?;
             let age = self
@@ -751,14 +728,14 @@ impl Frames {
 }
 
 /// Capture failures that end the session.
-pub(crate) struct Failures {
+struct Failures {
     video: mpsc::UnboundedReceiver<String>,
     audio: mpsc::UnboundedReceiver<String>,
     audio_on: bool,
 }
 
 impl Failures {
-    pub(crate) async fn next(&mut self) -> anyhow::Error {
+    async fn next(&mut self) -> anyhow::Error {
         tokio::select! {
             Some(e) = self.video.recv() => anyhow!("video stopped: {e}"),
             Some(e) = self.audio.recv(), if self.audio_on => anyhow!("audio stopped: {e}"),
@@ -767,21 +744,21 @@ impl Failures {
     }
 }
 
-/// A running desktop capture and input injector, whatever the viewer's transport.
-pub(crate) struct Desktop {
-    pub frames: Frames,
-    pub gate: KeyframeGate,
-    pub input: mpsc::Sender<Action>,
-    pub failures: Failures,
-    pub accepted: proto::Session,
+/// A running desktop capture and input injector.
+struct Desktop {
+    frames: Frames,
+    gate: KeyframeGate,
+    input: mpsc::Sender<Input>,
+    failures: Failures,
+    accepted: proto::Session,
     /// The reply to the viewer must be sent by this time.
-    pub deadline: tokio::time::Instant,
+    deadline: tokio::time::Instant,
     pipes: (Pipe, Option<Pipe>),
     cancelled: Arc<AtomicBool>,
     injector: std::thread::JoinHandle<()>,
 }
 
-pub(crate) enum Startup {
+enum Startup {
     Ready(Box<Desktop>),
     Refused(String),
     /// The viewer left during startup.
@@ -790,7 +767,7 @@ pub(crate) enum Startup {
 
 impl Desktop {
     /// Starts capture, audio and input within the shared startup budget.
-    pub(crate) async fn start(
+    async fn start(
         shared: &Shared,
         profile: Profile,
         audio_out: AudioOut,
@@ -846,7 +823,7 @@ impl Desktop {
         } = video;
 
         let screen = (width, height);
-        let (input, input_rx) = mpsc::channel::<Action>(128);
+        let (input, input_rx) = mpsc::channel::<Input>(128);
         let (ready, input_ready) = oneshot::channel();
         let injector = std::thread::spawn({
             let cancelled = cancelled.clone();
@@ -906,7 +883,7 @@ impl Desktop {
     }
 
     /// Stops capture and waits for the injector to release held keys.
-    pub(crate) async fn stop(self) {
+    async fn stop(self) {
         let Desktop {
             pipes,
             cancelled,
@@ -1007,7 +984,7 @@ async fn session(
         let input = async {
             let mut recv = conn.accept_uni().await?;
             while let Some(msg) = proto::read_msg::<Input>(&mut recv).await? {
-                if input.send(Action::Input(msg)).await.is_err() {
+                if input.send(msg).await.is_err() {
                     bail!("input injection stopped");
                 }
             }
@@ -1039,7 +1016,7 @@ async fn session(
 
 /// Replays the client's keyboard and mouse on this computer.
 fn inject(
-    mut rx: mpsc::Receiver<Action>,
+    mut rx: mpsc::Receiver<Input>,
     screen: (u32, u32),
     ready: oneshot::Sender<Result<(), String>>,
     cancelled: Arc<AtomicBool>,
@@ -1063,19 +1040,10 @@ fn inject(
     let mut keys: HashSet<u16> = HashSet::new();
     let mut buttons: HashSet<MouseButton> = HashSet::new();
 
-    while let Some(action) = rx.blocking_recv() {
+    while let Some(msg) = rx.blocking_recv() {
         if cancelled.load(Ordering::Acquire) {
             break;
         }
-        let msg = match action {
-            Action::Input(msg) => msg,
-            Action::Text(text) => {
-                if let Err(e) = enigo.text(&text) {
-                    log::debug!("typing {} characters failed: {e}", text.chars().count());
-                }
-                continue;
-            }
-        };
         log::trace!("input {msg:?}");
         let result = match msg {
             Input::MouseAbs { x, y } => {
@@ -1217,9 +1185,12 @@ mod local_host_smoke {
         let rt = tokio::runtime::Runtime::new()?;
         rt.block_on(async {
             let endpoint = net::client()?;
-            // The old launcher Video request now points at the Videos page.
+            // Old media-library requests still decode and are refused.
             let (conn, _, reply) = request(&endpoint, addr, Request::Library(proto::Retired)).await?;
-            assert!(matches!(reply, Reply::Refused(ref why) if why.contains("/videos/")), "{reply:?}");
+            assert!(matches!(reply, Reply::Refused(ref why) if why == "media libraries are retired"), "{reply:?}");
+            conn.close(0u32.into(), b"refusal checked");
+            let (conn, _, reply) = request(&endpoint, addr, Request::RetiredPhoneLink).await?;
+            assert!(matches!(reply, Reply::Refused(ref why) if why == "phone access has been retired"), "{reply:?}");
             conn.close(0u32.into(), b"refusal checked");
             if !desktop_available {
                 let (conn, _, reply) = desktop_request(&endpoint, addr, Profile::Game).await?;

@@ -11,10 +11,6 @@ pub enum Profile {
     /// Smooth playback: frames are held briefly so they show at an even pace.
     #[value(hide = true)]
     Video,
-    /// The phone web app: a lower bitrate that suits Wi-Fi and mobile data.
-    /// Only the host uses it; desktop clients never send it.
-    #[value(hide = true)]
-    Phone,
 }
 
 impl Profile {
@@ -26,7 +22,6 @@ impl Profile {
         match self {
             Profile::Work | Profile::Game => 30_000,
             Profile::Video => 20_000,
-            Profile::Phone => 12_000,
         }
     }
 
@@ -35,7 +30,6 @@ impl Profile {
     pub fn max_send_age_ms(self) -> u64 {
         match self {
             Profile::Work | Profile::Game => 80,
-            Profile::Phone => 150,
             Profile::Video => 400,
         }
     }
@@ -45,7 +39,7 @@ impl Profile {
     pub fn playout_delay_ms(self) -> u64 {
         match self {
             Profile::Video => 120,
-            Profile::Work | Profile::Game | Profile::Phone => 0,
+            Profile::Work | Profile::Game => 0,
         }
     }
 
@@ -57,7 +51,6 @@ impl Profile {
         match self {
             Self::Work | Self::Game => Self::Game,
             Self::Video => Self::Video,
-            Self::Phone => Self::Phone,
         }
     }
 }
@@ -68,7 +61,6 @@ impl std::fmt::Display for Profile {
             Profile::Work => "work",
             Profile::Game => "game",
             Profile::Video => "video",
-            Profile::Phone => "phone",
         })
     }
 }

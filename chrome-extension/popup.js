@@ -84,28 +84,15 @@ function deviceRow(device) {
     `${device.online ? "Online" : "Offline"} · ${device.address}`;
 
   const connect = row.querySelector(".connect");
-  const browse = row.querySelector(".browse");
   connect.setAttribute("aria-label", `Connect to ${name}`);
-  browse.setAttribute("aria-label", `Open Videos on ${name}`);
   connect.disabled = !device.online;
-  browse.disabled = !device.online || !device.dns;
-  if (!device.dns) browse.title = "Turn on MagicDNS in the Tailscale admin console to use Videos.";
-  connect.addEventListener("click", () => openSession("connect", device.address));
-  browse.addEventListener("click", () => openVideos(device.dns));
+  connect.addEventListener("click", () => openSession(device.address));
   return row;
 }
 
-// Videos is a web page the device's host serves over HTTPS.
-function openVideos(dns) {
+function openSession(address) {
   if (!port.reportValidity()) return;
-  const suffix = port.valueAsNumber === 443 ? "" : `:${port.valueAsNumber}`;
-  chrome.tabs.create({ url: `https://${dns}${suffix}/videos/` });
-  window.close();
-}
-
-function openSession(action, address) {
-  if (!port.reportValidity()) return;
-  const request = { action, address, port: port.valueAsNumber, view_only: viewOnly.checked };
+  const request = { action: "connect", address, port: port.valueAsNumber, view_only: viewOnly.checked };
   return runAction(async () => {
     showStatus("Starting ORD…");
     await send(request, "launched");

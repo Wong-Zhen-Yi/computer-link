@@ -212,12 +212,10 @@ pub async fn run(options: Options) -> Result<()> {
     media::init()?;
     gstreamer(&mut setup);
     encoders(&mut setup);
-    ffmpeg(&mut setup);
     #[cfg(target_os = "linux")]
     os::kernel(&mut setup);
     tailscale(&mut setup).await;
     lan(&mut setup);
-    phone(&mut setup);
     #[cfg(target_os = "linux")]
     os::finish(&mut setup, options.chrome_user_data_dir).await?;
     #[cfg(windows)]
@@ -249,7 +247,7 @@ pub async fn run(options: Options) -> Result<()> {
 }
 
 /// The dependency checks a plain `cl` runs before it opens the launcher:
-/// GStreamer, FFmpeg and Tailscale, plus the desktop session and kernel on
+/// GStreamer and Tailscale, plus the desktop session and kernel on
 /// Linux. Changes nothing and prints only what needs attention.
 pub async fn check_dependencies() {
     const NAME: &str = "Dependencies";
@@ -261,16 +259,11 @@ pub async fn check_dependencies() {
         Ok(()) => gstreamer(&mut setup),
         Err(e) => setup.report(Mark::Problem, "GStreamer", format!("{e:#}")),
     }
-    ffmpeg(&mut setup);
     #[cfg(target_os = "linux")]
     os::kernel(&mut setup);
     tailscale(&mut setup).await;
     if setup.problems.is_empty() && setup.warnings.is_empty() {
-        line(
-            Mark::Ready,
-            NAME,
-            "GStreamer, FFmpeg and Tailscale are ready",
-        );
+        line(Mark::Ready, NAME, "GStreamer and Tailscale are ready");
     } else if setup.problems.is_empty() {
         println!("       Run `cl config` to set up the optional parts.");
     } else {
@@ -348,33 +341,6 @@ fn unregister_agents() {
                 agent.name()
             ),
         }
-    }
-}
-
-/// The phone web app, as the running host last reported it.
-fn phone(setup: &mut Setup) {
-    const NAME: &str = "Phone access";
-    match crate::web::read_status() {
-        Some(status) if status.ready => {
-            let named = match &status.named_url {
-                Some(url) => format!(", or {url} with Tailscale DNS"),
-                None => String::new(),
-            };
-            setup.report(
-                Mark::Ready,
-                NAME,
-                format!("{}{named}. Videos at {}videos/", status.url, status.url),
-            )
-        }
-        Some(crate::web::Status {
-            problem: Some(why), ..
-        }) => setup.report(Mark::Warning, NAME, why),
-        Some(_) => setup.report(Mark::Note, NAME, "starting"),
-        None => setup.report(
-            Mark::Note,
-            NAME,
-            "starts with the host. Pair from This computer in the launcher",
-        ),
     }
 }
 
@@ -520,43 +486,6 @@ fn encoders(setup: &mut Setup) {
         "Video decoders",
         media::format_candidates(&media::decoder_candidates()),
     );
-}
-
-// ---- FFmpeg ----
-
-fn ffmpeg_problem() -> Option<&'static str> {
-    let Some(ffmpeg) = find_program("ffmpeg") else {
-        return Some("FFmpeg is not installed");
-    };
-    if find_program("ffprobe").is_none() {
-        return Some("ffprobe is missing");
-    }
-    let encoders = output(&ffmpeg, &["-hide_banner", "-encoders"]).unwrap_or_default();
-    if !encoders.split_whitespace().any(|word| word == "libx264") {
-        return Some("this FFmpeg has no libx264 encoder");
-    }
-    None
-}
-
-fn ffmpeg(setup: &mut Setup) {
-    const NAME: &str = "Videos (FFmpeg)";
-    let Some(problem) = ffmpeg_problem() else {
-        setup.report(Mark::Ready, NAME, "FFmpeg ready");
-        return;
-    };
-    setup.report(
-        Mark::Warning,
-        NAME,
-        format!("{problem}. Videos can't scan libraries or convert files a browser can't play"),
-    );
-    if let Some(fix) = os::ffmpeg_fix()
-        && setup.offer(&fix)
-    {
-        match ffmpeg_problem() {
-            None => setup.fixed(NAME, "FFmpeg ready"),
-            Some(_) => setup.say("Open a new terminal and run `cl config` again to confirm."),
-        }
-    }
 }
 
 // ---- Tailscale ----
@@ -769,10 +698,6 @@ mod linux {
         fix
     }
 
-    pub fn ffmpeg_fix() -> Option<Fix> {
-        apt_install("Install FFmpeg now?", &["ffmpeg"])
-    }
-
     pub fn tailscale_fix(setup: &Setup, state: &Tailscale) -> Option<Fix> {
         let bin = crate::tailnet::tailscale_bin();
         let bin = bin.to_string_lossy();
@@ -871,54 +796,44 @@ mod linux {
         }
         // Reading ufw's rules needs root. Don't prompt for a password just to look.
         let rules = super::output("sudo", &["-n", "ufw", "status"]);
-        // UDP carries desktop sessions; TCP serves the phone web app.
-        for (proto, label, what) in [
-            ("udp", "UDP", "Open Remote Desktop"),
-            ("tcp", "TCP", "Open Remote Desktop phone app"),
-        ] {
-            let allowed = rules.as_ref().is_some_and(|rules| {
-                rules.contains(&format!("{port}/{proto} on tailscale0"))
-                    || rules.contains(&format!("{port} on tailscale0"))
-            });
-            let ready = format!("ufw allows {label} {port} on Tailscale");
-            if allowed {
-                setup.report(Mark::Ready, NAME, ready);
-                continue;
-            }
-            let (mark, problem) = match rules {
-                Some(_) => (
-                    Mark::Problem,
-                    format!("ufw blocks {label} {port} on Tailscale"),
-                ),
-                None => (
-                    Mark::Warning,
-                    format!("ufw is on. Make sure it allows {label} {port} on Tailscale"),
-                ),
-            };
-            setup.report(mark, NAME, problem);
-            let port = port.to_string();
-            let fix = Fix::new(
-                format!("Allow {label} {port} on Tailscale in ufw?"),
-                "sudo",
-                &[
-                    "ufw",
-                    "allow",
-                    "in",
-                    "on",
-                    "tailscale0",
-                    "to",
-                    "any",
-                    "port",
-                    &port,
-                    "proto",
-                    proto,
-                    "comment",
-                    what,
-                ],
-            );
-            if setup.offer(&fix) {
-                setup.fixed(NAME, ready);
-            }
+        let allowed = rules.as_ref().is_some_and(|rules| {
+            rules.contains(&format!("{port}/udp on tailscale0"))
+                || rules.contains(&format!("{port} on tailscale0"))
+        });
+        let ready = format!("ufw allows UDP {port} on Tailscale");
+        if allowed {
+            setup.report(Mark::Ready, NAME, ready);
+            return;
+        }
+        let (mark, problem) = match rules {
+            Some(_) => (Mark::Problem, format!("ufw blocks UDP {port} on Tailscale")),
+            None => (
+                Mark::Warning,
+                format!("ufw is on. Make sure it allows UDP {port} on Tailscale"),
+            ),
+        };
+        setup.report(mark, NAME, problem);
+        let fix = Fix::new(
+            format!("Allow UDP {port} on Tailscale in ufw?"),
+            "sudo",
+            &[
+                "ufw",
+                "allow",
+                "in",
+                "on",
+                "tailscale0",
+                "to",
+                "any",
+                "port",
+                &port.to_string(),
+                "proto",
+                "udp",
+                "comment",
+                "Open Remote Desktop",
+            ],
+        );
+        if setup.offer(&fix) {
+            setup.fixed(NAME, ready);
         }
     }
 
@@ -1045,7 +960,8 @@ mod windows {
     pub const HARDWARE_HINT: &str =
         "No hardware encoder found. Update your graphics driver to use the GPU encoder.";
     const RULE: &str = "Open Remote Desktop";
-    const PHONE_RULE: &str = "Open Remote Desktop phone app";
+    // Used by uninstall to clean up the rule created by older versions.
+    const LEGACY_PHONE_RULE: &str = "Open Remote Desktop phone app";
     const SYSTEM_ENVIRONMENT: &str =
         r"SYSTEM\CurrentControlSet\Control\Session Manager\Environment";
 
@@ -1077,10 +993,6 @@ mod windows {
             ));
         }
         fix
-    }
-
-    pub fn ffmpeg_fix() -> Option<Fix> {
-        winget("Install FFmpeg now?", "Gyan.FFmpeg")
     }
 
     pub fn tailscale_fix(setup: &Setup, state: &Tailscale) -> Option<Fix> {
@@ -1359,15 +1271,6 @@ mod windows {
         })
     }
 
-    /// The phone web app's rule: TCP from Tailscale only.
-    fn phone_rule_matches(port: u16, exe: &Path) -> bool {
-        show_rule(PHONE_RULE).is_some_and(|rule| {
-            rule.contains(&exe.display().to_string().to_lowercase())
-                && rule.contains(&port.to_string())
-                && rule.contains("tcp")
-        })
-    }
-
     fn show_rule(name: &str) -> Option<String> {
         super::output(
             "netsh",
@@ -1406,47 +1309,26 @@ mod windows {
 
     fn firewall(setup: &mut Setup, port: u16, exe: &Path) {
         const NAME: &str = "Firewall";
-        let ready = format!(
-            "allows UDP {port} from Tailscale and the LAN, and TCP {port} (phone app) from Tailscale"
-        );
-        let desktop = rule_matches(port, exe);
-        let phone = phone_rule_matches(port, exe);
-        if desktop && phone {
+        let ready = format!("allows UDP {port} from Tailscale and the LAN");
+        if rule_matches(port, exe) {
             setup.report(Mark::Ready, NAME, &ready);
             return;
         }
-        let missing = match (desktop, phone) {
-            (false, false) => format!("UDP {port} or TCP {port}"),
-            (false, true) => format!("UDP {port}"),
-            _ => format!("TCP {port} (phone app)"),
-        };
         setup.report(
             Mark::Problem,
             NAME,
-            format!("no Windows Firewall rule lets other devices reach {missing}"),
+            format!("no Windows Firewall rule lets other computers reach UDP {port}"),
         );
         let exe = exe.display();
-        let mut lines = Vec::new();
-        if !desktop {
-            lines.push(format!(
+        let fix = elevated(
+            "Add the firewall rule? Windows will ask for administrator permission.",
+            &format!("allow inbound UDP {port} for {exe} as an administrator"),
+            &format!(
                 "netsh advfirewall firewall delete rule name=\"{RULE}\" >nul & \
                  netsh advfirewall firewall add rule name=\"{RULE}\" dir=in action=allow \
                  program=\"{exe}\" protocol=UDP localport={port} \
                  remoteip=100.64.0.0/10,fd7a:115c:a1e0::/48,169.254.0.0/16,LocalSubnet profile=any"
-            ));
-        }
-        if !phone {
-            lines.push(format!(
-                "netsh advfirewall firewall delete rule name=\"{PHONE_RULE}\" >nul & \
-                 netsh advfirewall firewall add rule name=\"{PHONE_RULE}\" dir=in action=allow \
-                 program=\"{exe}\" protocol=TCP localport={port} \
-                 remoteip=100.64.0.0/10,fd7a:115c:a1e0::/48 profile=any"
-            ));
-        }
-        let fix = elevated(
-            "Add the firewall rules? Windows will ask for administrator permission.",
-            &format!("allow inbound {missing} for {exe} as an administrator"),
-            &lines.join(" & "),
+            ),
         );
         if setup.offer(&fix) {
             setup.fixed(NAME, ready);
@@ -1486,14 +1368,14 @@ mod windows {
         super::unregister_agents();
         let port = Settings::read()?.port;
         let exe = std::env::current_exe()?;
-        if rule_matches(port, &exe) || phone_rule_matches(port, &exe) {
+        if rule_matches(port, &exe) || show_rule(LEGACY_PHONE_RULE).is_some() {
             let setup = Setup::new(false, false);
             let fix = elevated(
                 "Remove ORD's firewall rules? Windows will ask for administrator permission.",
                 "remove the Open Remote Desktop firewall rules as an administrator",
                 &format!(
                     "netsh advfirewall firewall delete rule name=\"{RULE}\" & \
-                     netsh advfirewall firewall delete rule name=\"{PHONE_RULE}\""
+                     netsh advfirewall firewall delete rule name=\"{LEGACY_PHONE_RULE}\""
                 ),
             );
             if setup.offer(&fix) {
@@ -1546,10 +1428,6 @@ mod other {
             "Install the GStreamer plugins that provide {}.",
             missing.join(", ")
         ));
-        None
-    }
-
-    pub fn ffmpeg_fix() -> Option<Fix> {
         None
     }
 

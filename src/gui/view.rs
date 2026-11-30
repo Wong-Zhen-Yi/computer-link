@@ -1,4 +1,4 @@
-//! The launcher window: device sidebar, the selected device's connection, video
+//! The launcher window: device sidebar, the selected device's connection
 //! and file controls, outgoing sessions and the activity bar.
 
 use eframe::egui::{
@@ -15,8 +15,6 @@ use crate::{hosting, media};
 const RAIL_WIDTH: f32 = 292.0;
 /// Narrower than this, the sidebar folds into the main column.
 const SIDEBAR_FROM: f32 = 820.0;
-/// Narrower than this, the video and file cards stack.
-const COLUMNS_FROM: f32 = 700.0;
 const GAP: f32 = 14.0;
 const SESSION_ROW: f32 = 52.0;
 
@@ -151,10 +149,8 @@ impl Gui {
                 .show(&ctx, |ui| self.host_options(ui));
             self.host_settings = open;
         }
-        if self.pairing {
-            self.pairing_window(&ctx, net.me.as_ref());
-        }
         self.folder_window(&ctx);
+        self.power_window(&ctx);
     }
 
     fn header(&mut self, ui: &mut Ui, net: &Network) {
@@ -409,8 +405,7 @@ impl Gui {
             } else if net.refreshing {
                 "Looking for devices…"
             } else {
-                "No other computers signed in to your tailnet yet. Phones and tablets pair from \
-                 This computer."
+                "No other computers signed in to your tailnet yet."
             };
             note(ui, text);
         }
@@ -538,7 +533,7 @@ impl Gui {
             let target = self.address.trim().to_owned();
             let clicked = ui
                 .add_enabled(!target.is_empty(), select)
-                .on_hover_text("Connect, browse videos or send files to this address")
+                .on_hover_text("Connect or send files to this address")
                 .clicked();
             if (clicked || enter) && !target.is_empty() {
                 self.select_device(&target, true);
@@ -613,33 +608,21 @@ impl Gui {
                 }
             }
             ui.add_space(2.0);
-            ui.horizontal_wrapped(|ui| {
-                #[cfg(any(target_os = "linux", windows))]
-                {
-                    let action = if hosting {
-                        "Stop hosting"
+            #[cfg(any(target_os = "linux", windows))]
+            {
+                let action = if hosting {
+                    "Stop hosting"
+                } else {
+                    "Start hosting"
+                };
+                if ui.add_enabled(!changing, Button::new(action)).clicked() {
+                    if hosting {
+                        self.host_action(ui.ctx(), hosting::stop());
                     } else {
-                        "Start hosting"
-                    };
-                    if ui.add_enabled(!changing, Button::new(action)).clicked() {
-                        if hosting {
-                            self.host_action(ui.ctx(), hosting::stop());
-                        } else {
-                            self.host_action(ui.ctx(), hosting::start());
-                        }
+                        self.host_action(ui.ctx(), hosting::start());
                     }
                 }
-                if ui
-                    .add(Button::new("Pair phone").icon(Icon::Phone))
-                    .on_hover_text(
-                        "Show a QR code that opens ORD in Chrome on your phone or tablet",
-                    )
-                    .clicked()
-                {
-                    self.pairing = true;
-                    self.phone_read = None;
-                }
-            });
+            }
         });
     }
 
@@ -669,7 +652,7 @@ impl Gui {
         self.connection_card(ui, device, state, can_connect);
         ui.add_space(GAP - ui.spacing().item_spacing.y);
 
-        // The middle cards take whatever the sessions list leaves.
+        // The file card takes whatever the sessions list leaves.
         let rows = self.sessions.len();
         let sessions = 43.0
             + if rows == 0 {
@@ -678,27 +661,7 @@ impl Gui {
                 rows.min(4) as f32 * (SESSION_ROW + 1.0)
             };
         let height = (ui.available_height() - sessions - GAP).max(210.0);
-        let width = ui.available_width();
-        if width >= COLUMNS_FROM {
-            let left = ((width - GAP) * 0.575).floor();
-            ui.horizontal_top(|ui| {
-                ui.spacing_mut().item_spacing.x = GAP;
-                let top_down = Layout::top_down(Align::Min);
-                ui.allocate_ui_with_layout(vec2(left, height), top_down, |ui| {
-                    ui.set_width(left);
-                    self.video_card(ui, can_share, height);
-                });
-                let right = width - GAP - left;
-                ui.allocate_ui_with_layout(vec2(right, height), top_down, |ui| {
-                    ui.set_width(right);
-                    self.files_card(ui, can_share, height);
-                });
-            });
-        } else {
-            self.video_card(ui, can_share, 300.0);
-            ui.add_space(GAP - ui.spacing().item_spacing.y);
-            self.files_card(ui, can_share, 300.0);
-        }
+        self.files_card(ui, can_share, height);
         ui.add_space(GAP - ui.spacing().item_spacing.y);
         self.sessions_card(ui);
     }
@@ -741,6 +704,11 @@ impl Gui {
                         .clicked()
                     {
                         self.connect(ui.ctx(), target.clone(), target.clone());
+                    }
+                    if (manual || device.is_some())
+                        && ui.add(Button::new("Power…").height(38.0)).clicked()
+                    {
+                        self.open_power_dialog(target.clone(), device, state);
                     }
                     ui.add(widgets::switch(&mut self.view_only, "View only"))
                         .on_hover_text("Watch without sending keyboard or mouse input");
@@ -803,70 +771,6 @@ impl Gui {
                     }
                 });
             });
-    }
-
-    /// Videos opens in the browser, served by the selected device's host.
-    fn video_card(&mut self, ui: &mut Ui, available: bool, height: f32) {
-        let device = self.selection.device.clone();
-        let url = available.then(|| self.videos_url(&device)).flatten();
-        let mut open = None;
-        widgets::card(ui, Some(height), |ui| {
-            widgets::card_header(
-                ui,
-                Some(Icon::Film),
-                "Videos",
-                |_| {},
-                |ui| {
-                    if !device.is_empty() {
-                        ui.add_space(6.0);
-                        let text = RichText::new(format!("on {device}"))
-                            .small()
-                            .color(theme::MUTED);
-                        ui.add(egui::Label::new(text).truncate());
-                    }
-                },
-            );
-            if !available {
-                note(ui, "Select a hosting device to watch its movies and shows.");
-                return;
-            }
-            egui::Frame::new()
-                .inner_margin(Margin::symmetric(18, 12))
-                .show(ui, |ui| {
-                    ui.spacing_mut().item_spacing.y = 10.0;
-                    let text = RichText::new(
-                        "Movies and TV shows from this device's libraries, in your browser. \
-                         It remembers where you stopped, switches audio and subtitle tracks, \
-                         and converts files the browser can't play.",
-                    )
-                    .color(theme::MUTED);
-                    ui.add(egui::Label::new(text).wrap());
-                    let button = Button::new("Open Videos")
-                        .icon(Icon::Arrow)
-                        .kind(Kind::Primary)
-                        .height(34.0);
-                    let why = "This device has no MagicDNS name. Turn on MagicDNS and HTTPS \
-                               certificates in the Tailscale admin console";
-                    let response = ui
-                        .add_enabled(url.is_some(), button)
-                        .on_disabled_hover_text(why);
-                    if let Some(url) = &url
-                        && response.on_hover_text(url).clicked()
-                    {
-                        open = Some(url.clone());
-                    }
-                    let hint = RichText::new(
-                        "Add libraries under Settings on the page. Needs HTTPS certificates \
-                         turned on for your tailnet.",
-                    )
-                    .small()
-                    .color(theme::FAINT);
-                    ui.add(egui::Label::new(hint).wrap());
-                });
-        });
-        if let Some(url) = open {
-            self.open_videos(&url);
-        }
     }
 
     /// Files dropped on the launcher, waiting to be sent to the selected device.

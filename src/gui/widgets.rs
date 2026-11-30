@@ -16,12 +16,10 @@ pub enum Icon {
     Search,
     Refresh,
     Arrow,
-    Film,
     File,
     Upload,
     Close,
     Gear,
-    Phone,
     ChevronDown,
     ChevronUp,
     Info,
@@ -78,14 +76,6 @@ pub fn paint_icon(painter: &Painter, rect: Rect, icon: Icon, color: Color32) {
             path(&[(5.0, 12.0), (19.0, 12.0)]);
             path(&[(13.0, 6.0), (19.0, 12.0), (13.0, 18.0)]);
         }
-        Icon::Film => {
-            boxed(3.0, 5.0, 18.0, 14.0);
-            for x in [7.5, 16.5] {
-                path(&[(x, 5.0), (x, 19.0)]);
-            }
-            path(&[(3.0, 12.0), (7.5, 12.0)]);
-            path(&[(16.5, 12.0), (21.0, 12.0)]);
-        }
         Icon::File => path(&[
             (14.0, 3.0),
             (5.0, 3.0),
@@ -115,10 +105,6 @@ pub fn paint_icon(painter: &Painter, rect: Rect, icon: Icon, color: Color32) {
                     (12.0 + 10.0 * cos, 12.0 + 10.0 * sin),
                 ]);
             }
-        }
-        Icon::Phone => {
-            boxed(7.0, 3.0, 10.0, 18.0);
-            path(&[(11.0, 17.5), (13.0, 17.5)]);
         }
         Icon::ChevronDown => path(&[(6.0, 9.0), (12.0, 15.0), (18.0, 9.0)]),
         Icon::ChevronUp => path(&[(6.0, 15.0), (12.0, 9.0), (18.0, 15.0)]),

@@ -18,9 +18,6 @@ pub struct Settings {
     pub port: u16,
     pub encoder: String,
     pub autostart: bool,
-    /// Folders shared with the old launcher Video. Only read once, when the
-    /// Videos library is first created (see `videos::Videos::start`).
-    pub libraries: Vec<PathBuf>,
     /// Where files sent to this computer are saved. `None` means Downloads.
     pub received: Option<PathBuf>,
 }
@@ -31,7 +28,6 @@ impl Default for Settings {
             port: DEFAULT_PORT,
             encoder: String::new(),
             autostart: true,
-            libraries: Vec::new(),
             received: None,
         }
     }

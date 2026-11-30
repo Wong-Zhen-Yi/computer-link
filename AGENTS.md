@@ -1,0 +1,26 @@
+# Repository Guidelines
+
+## Project Structure
+
+Open Remote Desktop (ORD) is a Rust 2024 project that builds one `ord` binary, installed as `cl`. Linux X11 is the primary target. `src/main.rs` dispatches CLI commands, `src/gui/` contains launcher UI modules. Chrome extension code and icons live in `chrome-extension/`, and launcher mockups live in `design-prototypes/`. Consult `docs/design.md` for connection and protocol changes and `docs/always-on-hosting.md` for background host changes.
+
+## Build and Development
+
+Install Rust and the GStreamer development packages listed in the README’s Build section.
+
+- `cargo build --release` builds the executable at `target/release/ord`.
+- `./target/release/ord config --check` reports dependency, encoder, and network diagnostics.
+- `cargo fmt --check` checks formatting. Run `cargo fmt` to apply fixes.
+- `cargo clippy --release --all-targets` lints the binary and tests.
+
+## Coding Conventions
+
+Use rustfmt’s four-space indentation, `snake_case` for Rust modules and functions, and `PascalCase` for Rust types. Match the surrounding JavaScript style in the Chrome extension. Append protocol variants in `src/proto.rs` and preserve existing discriminant positions because postcard encodes variants by index.
+
+## Testing
+
+Use Rust’s built-in test harness. Give test functions descriptive `snake_case` names that state the expected behavior. Run `cargo test` for unit tests and Linux CLI integration tests in `tests/linux_cli.rs`. The CLI tests isolate home and XDG paths in temporary directories. See the README’s Tests section for the ignored desktop smoke tests that require a second host.
+
+## Commits and Pull Requests
+
+Use concise imperative subjects, as in “Add clipboard sync to desktop sessions.” In pull requests, summarize the behavior change, list the checks run, link related issues when available, and include screenshots for visible UI changes. Update `README.md` and `docs/design.md` when behavior changes.

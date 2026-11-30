@@ -2,14 +2,12 @@
 
 ## Goal
 
-A remote desktop app for work, gaming and video watching between my own devices
-over Tailscale or the LAN. Hosts: Linux, Windows and macOS. A
-fresh codebase with its own streaming pipeline, built on standard libraries.
+A remote desktop app for work, gaming and video watching between my own computers
+over Tailscale or the LAN. Hosts: Linux, Windows and macOS. A fresh codebase
+with its own streaming pipeline, built on standard libraries.
 
 Out of scope: connections over the public internet, our own relay or NAT
-traversal, support sessions for other people, native mobile apps and phone or
-tablet hosts. Phones and tablets use the web app the host serves (see Phone web
-app).
+traversal, support sessions for other people, and phone or tablet access.
 
 ## Status
 
@@ -23,8 +21,6 @@ app).
 | 6. Clipboard, file transfer, controllers, Wayland | Desktop text clipboard sync and viewer-to-host file transfer implemented. Controllers and Wayland pending |
 | App window (launcher GUI) | Done on Linux X11 |
 | Background hosting | Implemented for Linux X11, with two-device verification pending |
-| Videos (browser media library) | Ported from Open Video Stream; tested end to end against FFmpeg on Linux, not yet in a browser over Tailscale |
-| Phone web app and QR pairing | Direct (IP, self-signed) and MagicDNS links, sessions, rotation and zoom tried in Safari and as a Home Screen app on an iPhone simulator (iOS 27) with Tailscale DNS off; not yet on Android or a real phone |
 
 Tested on one Linux machine (Ryzen 5 5600, RTX 3060, XFCE on X11), connecting
 to itself through its Tailscale address, with the host on a virtual display for
@@ -38,18 +34,17 @@ input tests. Not yet tested between two machines.
 | `src/launcher.rs`, `src/terminal.rs` | Single-instance launcher, `cl restart`, and adding the `cl` terminal command when the launcher opens |
 | `src/update.rs`, `build.rs` | Updating from GitHub before a plain `cl` opens the launcher, `cl update`, and the launcher's Check for updates |
 | `src/gui.rs` | Launcher state: device probing, host control, outgoing session processes and settings changes |
-| `src/gui/` | Launcher window: layout (`view.rs`), host settings and phone pairing (`dialogs.rs`), Check for updates (`updates.rs`), colours and fonts (`theme.rs`), painted controls and icons (`widgets.rs`) |
+| `src/gui/` | Launcher window: layout (`view.rs`), host settings (`dialogs.rs`), Check for updates (`updates.rs`), colours and fonts (`theme.rs`), painted controls and icons (`widgets.rs`) |
 | `src/hosting.rs`, `src/settings.rs` | Background host supervision, local control, startup registration and shared settings |
 | `src/hosting/windows.rs`, `src/tray.rs` | Windows background hosting: Run-key startup (Task Manager's Startup apps), named-pipe control, a job object for the managed host, and the tray icon |
 | `src/tailnet.rs`, `src/net.rs` | Tailscale identity and QUIC transport |
 | `src/lan.rs` | LAN addresses, connection routes and one-time session tickets |
+| `src/power.rs`, `src/gui/power.rs` | Power requests, Wake-on-LAN broadcasts, and the launcher's per-device controls |
 | `src/proto.rs`, `src/profile.rs` | Wire framing and desktop presets |
 | `src/media.rs`, `src/host.rs`, `src/client.rs` | Desktop capture, audio, input and playback |
 | `src/clipboard.rs` | Plain-text clipboard polling and exchange for native desktop sessions |
-| `src/videos/` | Videos: library database and scanner (`db.rs`, `scan.rs`, `parse.rs`), playback decisions and delivery (`media.rs`, `ffmpeg.rs`), the JSON API (`api.rs`), request and response types (`http.rs`) and settings (`config.rs`) |
 | `src/transfer.rs` | Sending files to a host's received-files folder or a folder the sender picks, over the LAN or Tailscale (`cl send`, drops on the session window or launcher), and listing a host's folders |
 | `src/mcp.rs`, `src/agents.rs` | `cl mcp`, the MCP server for coding agents (JSON-RPC over stdio: devices, file sending, sessions, launcher), and registering it with Claude Code and Codex from `cl config` |
-| `src/web.rs`, `web/` | Phone web app: HTTPS and WebSocket server on the Tailscale address, and the page itself (embedded in the binary). `web/videos/` is the Videos page |
 
 ## Stack
 
@@ -61,8 +56,6 @@ input tests. Not yet tested between two machines.
 | Launcher | `eframe`/`egui` (glow renderer); runs outgoing sessions as child processes |
 | Input injection | `enigo` (XTEST, `SendInput`, `CGEvent`) |
 | Discovery | `tailscale status`, then a probe of the app's port |
-| Phone app | `tokio-rustls` with a `tailscale cert` certificate, a hand-written HTTP/1.1 reader, `tokio-tungstenite`; WebCodecs and Web Audio in the page; `qrcode` in the launcher |
-| Videos | `rusqlite` (bundled SQLite), `regex` for name parsing, FFmpeg and ffprobe as child processes; plain JavaScript modules in the page |
 
 Per-platform pipelines (`src/media.rs`):
 
@@ -115,6 +108,26 @@ fallback shares the startup deadline so the host can reply within the client's
   its own clock using the least-delayed packet seen, so audio and video share a
   timeline. Work / Game plays frames as soon as decoding finishes. The legacy
   desktop Video wire value still adds 120 ms of playout delay.
+
+The retired `Request::Library` and `Reply::Library` variants keep their
+postcard indexes so file-transfer and other protocol messages stay compatible.
+Hosts refuse the old library request.
+
+### Power controls
+
+The launcher and `cl power` send a standalone `Request::Power` over QUIC. The
+host handles it after the same-owner Tailscale identity check, independently
+of the desktop session slot. Sleep and shutdown use the host OS's power
+management under the host account. `Reply::PowerAccepted` acknowledges an
+accepted OS request or a sent wake packet. A power transition can interrupt the
+connection before a reply arrives.
+
+Wake-on-LAN broadcasts a magic packet to UDP port 9 on the sender's private
+and link-local IPv4 subnets. The client can send it directly or ask an
+authenticated, awake ORD host on the target's LAN to broadcast it. The
+launcher keeps the target's MAC address and optional relay in its preferences.
+The power request and reply variants are appended so existing wire tags stay
+compatible.
 
 ## Host lifecycle and launcher
 
@@ -174,7 +187,14 @@ earlier versions made is removed when it still points to ORD.
 (`ORD_REPO`, from `git rev-parse --git-common-dir`, so a build in a linked
 worktree still points at the user's clone) and adds the short commit to
 `cl --version`. It reruns only when `HEAD` or the branch ref changes, so
-local edits don't trigger a rebuild.
+local edits don't trigger a rebuild. A build without `ORD_COMMIT` can never
+update itself, so when `git` can't run it reads `HEAD`, the loose ref or
+`packed-refs` from `.git` itself (following a worktree's `gitdir:` and
+`commondir`). If that fails too it prints a cargo warning and watches a path
+that never exists, so cargo reruns it on the next build. An earlier version
+cached a failed lookup until `build.rs` itself changed. Without a commit or
+checkout, a plain `cl` prints why updates are off, and the launcher shows it
+once in its notice bar (`update::unavailable`).
 
 A plain `cl` in a terminal runs `update::on_launch` before `launcher::open`.
 `cl update` runs the same steps without the launcher. The steps:
@@ -205,8 +225,8 @@ A plain `cl` in a terminal runs `update::on_launch` before `launcher::open`.
    and Chrome registration still apply.
 5. Start the new program with the same arguments and `ORD_UPDATED_FROM` set
    (`exec` on Unix, wait-and-exit on Windows). It skips the update, then runs
-   `config::check_dependencies`: the GStreamer, FFmpeg, Tailscale and Linux
-   session and kernel checks from `cl config`, in check-only mode, printing
+   `config::check_dependencies`: the GStreamer, Tailscale and Linux session
+   and kernel checks from `cl config`, in check-only mode, printing
    only warnings and problems. Then it opens the launcher detached from the
    terminal, as described above. On Windows the waiting old process exits
    as soon as the launcher is ready.
@@ -222,6 +242,14 @@ straight away by starting the installed program as `cl restart`
 `launcher::Signals` and opens the new one. With an outgoing session running,
 it waits for the user to click **Restart to update**, and refuses new
 sessions meanwhile, because its own program path is gone.
+
+The launcher also runs `update::check` by itself when it opens and then every
+hour (`CHECK_EVERY`), because autostart, the tray and the Chrome extension
+open it without a terminal, so `on_launch` never runs for them. An automatic
+check only fetches. A newer commit turns the button into **Update to**, and
+building still waits for a click so it never takes the CPU during a session.
+Other results, including fetch errors when offline, go to the Activity log
+only.
 
 Updates never restart hosting. The Linux background host keeps its old file
 open and runs the previous version until the user stops and starts it, and
@@ -290,121 +318,6 @@ the rest of the file, and replaces it atomically. An entry counts as ORD's only
 when its command is a program named `ord`. Any other `ord` entry is left alone,
 both when registering and on `cl uninstall`.
 
-## Phone web app
-
-Phones and tablets can't host and get no native app. Device lists (launcher,
-`cl devices`, the Chrome extension and the phone app) leave out Tailscale
-nodes whose OS is Android, iOS or tvOS (`Node::can_host`).
-
-- **Serving.** Next to the QUIC endpoint, each listener generation runs a
-  `web::Listener` on TCP at the same port, bound to the Tailscale IPv4 address
-  only. WebCodecs and the wake lock need a secure context, so the page is
-  always HTTPS. A rustls `ResolvesServerCert` (`web::Certs`) picks the
-  certificate by SNI. A browser opening `https://100.x.y.z:port/` sends no
-  SNI and gets a self-signed certificate for the IP (ECDSA, serverAuth, 397
-  days, because Apple refuses more than 825). It is saved in
-  `<data dir>/phone/ip-certificate.json` so a phone's exception survives
-  restarts, and is replaced when the IP changes or a month before it expires.
-  The MagicDNS name gets `tailscale cert`'s Let's Encrypt certificate when it
-  can be had (retried every 5 minutes, re-read every 12 hours). The listener
-  opens with the IP certificate straight away and doesn't wait for it. The
-  self-signed certificate authenticates nothing, and doesn't need to: as for
-  QUIC (`net::TailnetVerifier`), WireGuard protects the connection and
-  `tailnet::authorize` admits only your own devices before TLS.
-- **Status.** The listener writes `<data dir>/phone.json` (`url`, the direct
-  link; `ready`; `problem`; `named_url`, the MagicDNS link once its certificate
-  is in), and the host removes it when it stops. The launcher's pairing window
-  and `cl config` read it, so no control-socket change was needed.
-- **Pairing.** Like Budget Terminal's mobile access, the pairing window offers
-  a direct link, `https://<tailscale ip>:<port>/?paired`, which needs no DNS on
-  the phone (the default, with a one-time certificate warning), and a MagicDNS
-  link, `https://<dns>:<port>/?paired`, with no warning but needing Use
-  Tailscale DNS. Each has a QR code and **Copy link**. The page notes the
-  pairing and drops the query. Pairing adds no secret: the phone's Tailscale
-  identity is the credential, as for desktop clients.
-- **Addresses.** `Host` must be the IP or the MagicDNS name (`web::Names`), and
-  the WebSocket's `Origin` must match the address the request used.
-  `/api/devices` links to other computers by the same kind of address the page
-  was opened by. A Home Screen app keeps its own certificate exceptions apart
-  from Safari's, so it warns once more on first launch.
-- **HTTP.** One connection serves several GET requests (keep-alive, 30 s idle).
-  The `Host` header must be the MagicDNS name. Responses carry a strict CSP.
-  `/api/devices` lists this host and the other hostable devices, probing each
-  over QUIC with a 2-second limit.
-- **Session.** `/ws` upgrades to a WebSocket after checking `Origin` against
-  the page's own origin. It then claims the session slot and starts a
-  `host::Desktop` with the hidden `Phone` profile (12 Mbit/s, frames older than
-  150 ms dropped). `Desktop` holds capture, audio and the injector, and serves
-  QUIC and WebSocket sessions alike. Host to phone: a JSON `accepted`,
-  `refused` or `ended` message, then binary packets `[kind][timestamp u64
-  LE][keyframe][payload]`, where kind 1 is an Annex B H.264 access unit and
-  kind 2 an Opus packet. Phone to host: JSON commands (`move`, `button`,
-  `scroll`, `key` with a `KeyboardEvent.code`, `text`, `release`, `keyframe`).
-  Text from on-screen keyboards is typed with `enigo.text` (`host::Action::Text`).
-  Nothing about the phone session travels over QUIC, so `proto::VERSION` is
-  unchanged.
-- **Page.** WebCodecs decodes video, with the codec string taken from the SPS.
-  It skips to the next keyframe when the decode queue passes three frames.
-  Opus goes through `AudioDecoder` into Web Audio with a ~40 ms cushion. Touch
-  gestures follow Chrome Remote Desktop's trackpad and touch modes. On-screen
-  keyboard input is the difference between successive values of a hidden text
-  field, which also covers autocorrect. A `ResizeObserver` on the canvas refits
-  the picture after rotation, because `resize` can fire before the layout
-  settles. Fill screen zooms until the picture covers the screen and keeps
-  doing so across rotations, until a pinch or Fit screen.
-- **Full screen.** Turning the device sideways during a session arms the
-  Fullscreen API, and the next touch on the picture enters it, because
-  browsers only allow full screen from a user gesture. Turning back leaves it.
-  iPhone Safari has no full screen for pages, so there the page suggests the
-  Home Screen app once. An iPhone Home Screen app with a translucent status bar
-  shrinks its viewport by the status bar's height when the page has nothing to
-  scroll, so during a session `html.in-session` keeps the body at
-  `100vh + safe-area-inset-top`.
-
-## Videos
-
-Videos is a port of Open Video Stream, a Node.js media server, into the host.
-It replaced the launcher's Video browser and `ord play`, which streamed
-original files over QUIC into a GStreamer player.
-
-- **Serving.** `host::listen` opens one `videos::Videos` at startup and shares
-  it with every listener generation through `Shared`, so a Tailscale address
-  change doesn't interrupt scans or conversions. `web::handle` passes any
-  request under `/videos` to `Videos::handle`. Requests reach it only after the
-  same `tailnet::authorize` check as the phone app, and `Host` must be the
-  MagicDNS name. There are no accounts: watch progress belongs to the item.
-- **HTTP.** The web reader keeps bytes that arrive after a request head, reads
-  `Content-Length` bodies up to 1 MB (chunked uploads are refused), and
-  accepts `GET`, `HEAD`, `POST`, `PUT` and `DELETE` under `/videos`. Responses
-  are a byte buffer, a file range (`Content-Length`) or a stream (chunked).
-  A write that stalls for 30 minutes ends the connection, since a paused video
-  stops reading. The CSP adds `media-src 'self'`.
-- **CSRF.** API writes need an `X-Requested-With` header. A page on another
-  origin can't add it without a CORS preflight, which the host never answers,
-  so only the Videos page can change anything.
-- **Library.** `<data dir>/videos/` holds `library.db` (WAL), `config.json`
-  and `cache/{thumbs,subs}`. A scan walks each folder on a blocking thread,
-  probes new or changed files with ffprobe four at a time, refreshes names and
-  sidecar files for unchanged ones, and deletes items whose files are gone,
-  but only under folders that are reachable. Scans run at startup, when a
-  library is added, edited or rescanned, and every `scanIntervalMinutes`.
-- **Playback.** The page reports the codecs and containers it decodes. `decide`
-  picks direct play (the file with range support), a copied video stream with
-  converted audio, or a full H.264 encode (NVENC, QSV, VA-API, AMF,
-  VideoToolbox or x264). The same query always gives the same decision, so
-  `/plan` and `/transcode` agree. A copied stream can only start on a keyframe,
-  so `/plan` asks ffprobe for it and reports the real start. Conversions write
-  fragmented MP4 to stdout, at most `maxTranscodes` at once; the ffmpeg
-  process is killed when the response is dropped.
-- **Migration.** A new library database adds the folders in `host.json`
-  `libraries` (the old shared video folders) as a Movies library.
-- **Protocol.** `Request::Library` and `Reply::Library` stay as `Retired`
-  placeholders so later variants keep their tags. The host refuses a Library
-  request with the Videos address.
-- **Launcher and Chrome.** The launcher's Videos card and the Chrome popup open
-  `https://<MagicDNS name>:<port>/videos/` in a browser. The Chrome companion
-  now lists each device's MagicDNS name for this.
-
 ## Access control
 
 - The host listens on every IPv4 address. Connections from LAN addresses need
@@ -413,11 +326,6 @@ original files over QUIC into a GStreamer player.
 - Before the QUIC handshake on a Tailscale address, the host runs `tailscale
   whois` on the source address and refuses the connection unless the device is
   untagged and signed in as the host's own user.
-- The phone web app and Videos listen on TCP only on the host's Tailscale
-  address and run the same `tailscale whois` check on every TCP connection
-  before TLS.
-  Its WebSocket also requires the page's own `Origin`, so another site open on
-  an authorized phone can't reach the desktop.
 - The client connects only to Tailscale addresses (100.64.0.0/10,
   fd7a:115c:a1e0::/48) and accepts the host's self-signed certificate.
   WireGuard authenticates both ends, so TLS here only carries QUIC.

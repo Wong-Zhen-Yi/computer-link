@@ -4,8 +4,14 @@
 //! - `ORD_COMMIT`: the full commit hash, when built from a git checkout.
 //! - `ORD_REPO`: the main checkout, even when built in a linked worktree.
 //! - `ORD_VERSION`: the version shown by `ord --version`.
+//!
+//! A build without `ORD_COMMIT` can't update itself, so this tries hard to
+//! find it: `git` first, then the files in `.git` when `git` can't run. When
+//! both fail, the script runs again on the next build instead of leaving
+//! the missing commit in cargo's cache.
 
-use std::path::Path;
+use std::fs;
+use std::path::{Component, Path, PathBuf};
 use std::process::Command;
 
 fn git(args: &[&str]) -> Option<String> {
@@ -21,29 +27,116 @@ fn git(args: &[&str]) -> Option<String> {
 
 /// Reruns this script when `path` changes. A path that doesn't exist would
 /// rerun it on every build, so those are skipped.
-fn watch(path: Option<String>) {
-    if let Some(path) = path.filter(|p| Path::new(p).exists()) {
-        println!("cargo:rerun-if-changed={path}");
+fn watch(path: &Path) {
+    if path.exists() {
+        println!("cargo:rerun-if-changed={}", path.display());
     }
+}
+
+/// Where git keeps this checkout's files, found without running git.
+struct GitDir {
+    /// `HEAD` lives here: `.git`, or `.git/worktrees/<name>` in a worktree.
+    own: PathBuf,
+    /// Refs and `packed-refs` live here: `.git` in both cases.
+    common: PathBuf,
+}
+
+impl GitDir {
+    fn find(root: &Path) -> Option<Self> {
+        let dot_git = root.join(".git");
+        let own = if dot_git.is_dir() {
+            dot_git
+        } else {
+            // A linked worktree's `.git` is a file: `gitdir: <path>`.
+            let text = fs::read_to_string(&dot_git).ok()?;
+            let path = PathBuf::from(text.trim().strip_prefix("gitdir:")?.trim());
+            if path.is_absolute() {
+                path
+            } else {
+                root.join(path)
+            }
+        };
+        let common = match fs::read_to_string(own.join("commondir")) {
+            Ok(text) => own.join(text.trim()),
+            Err(_) => own.clone(),
+        };
+        Some(Self { own, common })
+    }
+
+    /// The symbolic ref `HEAD` points to, like `refs/heads/master`.
+    fn head_ref(&self) -> Option<String> {
+        let head = fs::read_to_string(self.own.join("HEAD")).ok()?;
+        Some(head.trim().strip_prefix("ref:")?.trim().to_string())
+    }
+
+    /// The commit `HEAD` names, read from `HEAD`, the loose ref or `packed-refs`.
+    fn head_commit(&self) -> Option<String> {
+        let is_hash = |s: &str| s.len() >= 40 && s.bytes().all(|b| b.is_ascii_hexdigit());
+        let Some(name) = self.head_ref() else {
+            let head = fs::read_to_string(self.own.join("HEAD")).ok()?;
+            return Some(head.trim().to_string()).filter(|h| is_hash(h));
+        };
+        if let Ok(text) = fs::read_to_string(self.common.join(&name)) {
+            return Some(text.trim().to_string()).filter(|h| is_hash(h));
+        }
+        let packed = fs::read_to_string(self.common.join("packed-refs")).ok()?;
+        packed.lines().find_map(|line| {
+            let (hash, refname) = line.split_once(' ')?;
+            (refname.trim() == name && is_hash(hash)).then(|| hash.to_string())
+        })
+    }
+}
+
+/// Resolves `.` and `..` in `path` without touching the disk.
+fn normalize(path: &Path) -> PathBuf {
+    let mut out = PathBuf::new();
+    for part in path.components() {
+        match part {
+            Component::CurDir => {}
+            Component::ParentDir => {
+                out.pop();
+            }
+            other => out.push(other),
+        }
+    }
+    out
 }
 
 fn main() {
     println!("cargo:rerun-if-changed=build.rs");
     let version = env!("CARGO_PKG_VERSION");
-    let Some(commit) = git(&["rev-parse", "HEAD"]) else {
+    let root = Path::new(env!("CARGO_MANIFEST_DIR"));
+    let dir = GitDir::find(root);
+    if let Some(dir) = &dir {
+        watch(&dir.own.join("HEAD"));
+        watch(&dir.common.join("packed-refs"));
+        if let Some(name) = dir.head_ref() {
+            watch(&dir.common.join(name));
+        }
+    }
+
+    let commit = git(&["rev-parse", "HEAD"]).or_else(|| dir.as_ref()?.head_commit());
+    let repo = git(&["rev-parse", "--path-format=absolute", "--git-common-dir"])
+        .map(PathBuf::from)
+        .or_else(|| dir.as_ref().map(|d| normalize(&d.common)))
+        .and_then(|common| common.parent().map(Path::to_path_buf));
+
+    let Some(commit) = commit else {
+        if dir.is_some() {
+            println!(
+                "cargo:warning=could not read the git commit, so this build of ord can't \
+                 update itself. Cargo retries on the next build"
+            );
+            // A path that never exists makes cargo rerun this script on
+            // every build until the commit is found.
+            println!("cargo:rerun-if-changed=.git/ord-commit-not-found");
+        }
         println!("cargo:rustc-env=ORD_VERSION={version}");
         return;
     };
-    let git_path = |name: &str| git(&["rev-parse", "--path-format=absolute", "--git-path", name]);
-    watch(git_path("HEAD"));
-    watch(git_path("packed-refs"));
-    if let Some(branch) = git(&["symbolic-ref", "-q", "HEAD"]) {
-        watch(git_path(&branch));
-    }
-    if let Some(repo) = git(&["rev-parse", "--path-format=absolute", "--git-common-dir"])
-        .and_then(|dir| Path::new(&dir).parent().map(|p| p.display().to_string()))
-    {
+    if let Some(repo) = repo {
         // Git prints forward slashes on Windows too.
+        let repo = repo.display().to_string();
         let repo = if cfg!(windows) {
             repo.replace('/', "\\")
         } else {

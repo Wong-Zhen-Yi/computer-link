@@ -194,33 +194,38 @@ struct Source {
 
 impl Source {
     /// `None` when updates are off for this build and `mode` is
-    /// [`Mode::Launch`]. The other modes say why instead.
+    /// [`Mode::Launch`], which says why and opens the launcher anyway. The
+    /// other modes return why as the error.
     fn find(mode: Mode) -> Result<Option<Self>> {
-        let Some(ours) = COMMIT else {
-            if mode == Mode::Launch {
-                log::debug!("this build doesn't record its commit, so updates are off");
-                return Ok(None);
+        match Self::locate() {
+            Ok(source) => Ok(Some(source)),
+            Err(e) if mode == Mode::Launch => {
+                line(Mark::Warning, NAME, format!("{e:#}"));
+                Ok(None)
             }
+            Err(e) => Err(e),
+        }
+    }
+
+    fn locate() -> Result<Self> {
+        let Some(ours) = COMMIT else {
             bail!(
-                "this build doesn't record its commit. Build ORD from a git clone to get updates"
+                "this build doesn't record its git commit, so it can't update itself. Run \
+                 `cargo build --release` in the git clone, then `target/release/ord config`"
             );
         };
         let Some(repo) = REPO
             .map(PathBuf::from)
             .filter(|repo| repo.join(".git").exists() && repo.join("Cargo.toml").is_file())
         else {
-            if mode == Mode::Launch {
-                log::debug!("the source checkout is gone, so updates are off");
-                return Ok(None);
-            }
             bail!(
-                "the git checkout this build came from ({}) is gone. Build ORD from a git clone \
-                 to get updates",
+                "the git checkout this build came from ({}) is gone, so it can't update \
+                 itself. Build ORD from a git clone to get updates",
                 REPO.unwrap_or("unknown")
             );
         };
         let git = Git::find(&repo)?;
-        Ok(Some(Self { ours, repo, git }))
+        Ok(Self { ours, repo, git })
     }
 
     /// Fetches the default branch. Returns its name on the remote and its
@@ -400,10 +405,16 @@ pub enum Check {
     },
 }
 
+/// Why this build can't update itself, or `None` when it can. Doesn't
+/// touch the network, so the launcher can ask before it checks on its own.
+pub fn unavailable() -> Option<String> {
+    Source::locate().err().map(|e| format!("{e:#}"))
+}
+
 /// The launcher's "Check for updates": fetches and compares, without
 /// building. Unlike a plain `cl`, offers a commit that failed to build before.
 pub fn check() -> Result<Check> {
-    let source = Source::find(Mode::Launcher)?.context("updates are off for this build")?;
+    let source = Source::locate()?;
     let dir = crate::settings::data_dir()?;
     let _lock = lock(&dir)?.context("another ord is updating. Try again once it has finished")?;
     let (tracking, upstream) = source.fetch()?;
@@ -436,7 +447,7 @@ pub fn install_from_launcher(
     commit: &str,
     progress: impl Fn(String) + Send + 'static,
 ) -> Result<PathBuf> {
-    let source = Source::find(Mode::Launcher)?.context("updates are off for this build")?;
+    let source = Source::locate()?;
     let dir = crate::settings::data_dir()?;
     let _lock = lock(&dir)?.context("another ord is updating. Try again once it has finished")?;
     let targets = targets()?;

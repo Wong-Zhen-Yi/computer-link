@@ -13,6 +13,7 @@ use eframe::egui;
 
 mod dialogs;
 mod folders;
+mod power;
 mod theme;
 mod updates;
 mod view;
@@ -22,7 +23,7 @@ use crate::hosting;
 use crate::lan::Route;
 use crate::settings::{APP_ID, Settings};
 use crate::tailnet::{self, Node};
-use crate::{client, launcher, media, net, proto, web};
+use crate::{client, launcher, media, net, proto};
 
 const REFRESH_EVERY: Duration = Duration::from_secs(15);
 const LOG_LINES: usize = 500;
@@ -30,7 +31,6 @@ const LOG_LINES: usize = 500;
 pub struct Launch {
     pub address: String,
     pub port: u16,
-    pub video: bool,
     pub view_only: bool,
 }
 
@@ -397,6 +397,8 @@ struct Gui {
     /// The folder on each host that files sent from here go to, when it
     /// isn't the host's own received-files folder.
     send_folders: HashMap<String, String>,
+    wake_settings: HashMap<String, power::WakeSettings>,
+    power_dialog: Option<power::Dialog>,
     /// The open "choose a folder" window.
     browser: Option<folders::Browser>,
     log: Log,
@@ -404,18 +406,10 @@ struct Gui {
     debug_logs: bool,
     save_preferences: bool,
     notice: Option<String>,
-    /// Whether the phone pairing window is open.
-    pairing: bool,
-    /// Phone access as the host last reported it.
-    phone: Option<web::Status>,
-    phone_read: Option<Instant>,
-    /// When the pairing link was last copied, to show "Copied" briefly.
-    pairing_copied: Option<Instant>,
-    /// Whether the pairing window shows the MagicDNS link instead of the
-    /// direct one.
-    pairing_named: bool,
     /// "Check for updates" and the update it may be installing.
     updates: updates::Updates,
+    /// When updates were last checked, by the launcher or the button.
+    update_checked: Option<Instant>,
 }
 
 impl Gui {
@@ -467,18 +461,18 @@ impl Gui {
             send_folders: stored("send_folders")
                 .and_then(|json| serde_json::from_str(&json).ok())
                 .unwrap_or_default(),
+            wake_settings: stored("wake_settings")
+                .and_then(|json| serde_json::from_str(&json).ok())
+                .unwrap_or_default(),
+            power_dialog: None,
             browser: None,
             log: Arc::default(),
             show_log: false,
             debug_logs: stored("debug_logs").as_deref() == Some("true"),
             save_preferences: true,
             notice,
-            pairing: false,
-            phone: None,
-            phone_read: None,
-            pairing_copied: None,
-            pairing_named: false,
             updates: updates::Updates::default(),
+            update_checked: None,
         })
     }
 
@@ -487,12 +481,8 @@ impl Gui {
         self.remote_port = launch.port;
         self.manual_target = true;
         self.selection.device = launch.address.clone();
-        if launch.video {
-            self.open_videos_of(launch.address, launch.port);
-        } else {
-            self.view_only = launch.view_only;
-            self.connect(ctx, launch.address.clone(), launch.address);
-        }
+        self.view_only = launch.view_only;
+        self.connect(ctx, launch.address.clone(), launch.address);
     }
 
     /// Reloads the device list from Tailscale and asks each online device
@@ -753,48 +743,6 @@ impl Gui {
         }
     }
 
-    /// The address of a device's Videos page, from the device list.
-    fn videos_url(&self, device: &str) -> Option<String> {
-        let tailnet = self.tailnet.lock().unwrap();
-        let node = tailnet
-            .devices
-            .iter()
-            .map(|d| &d.node)
-            .chain(tailnet.me.as_ref())
-            .find(|n| n.short_name() == device || n.dns() == device)?;
-        (!node.dns().is_empty()).then(|| crate::videos::url(node.dns(), self.remote_port))
-    }
-
-    fn open_videos(&mut self, url: &str) {
-        if let Err(e) = open::that_detached(url) {
-            self.notice = Some(format!("Could not open a browser for {url}: {e}"));
-        }
-    }
-
-    /// Opens Videos for a name or address the device list may not hold yet.
-    fn open_videos_of(&self, device: String, port: u16) {
-        self.rt.spawn(async move {
-            let url = match tailnet::status().await {
-                Ok(status) => status
-                    .find(&device)
-                    .filter(|n| !n.dns().is_empty())
-                    .map(|n| crate::videos::url(n.dns(), port)),
-                Err(e) => {
-                    log::warn!("could not find {device}: {e:#}");
-                    return;
-                }
-            };
-            match url {
-                Some(url) => {
-                    if let Err(e) = open::that_detached(&url) {
-                        log::warn!("could not open a browser for {url}: {e}");
-                    }
-                }
-                None => log::warn!("{device} has no MagicDNS name, which Videos needs"),
-            }
-        });
-    }
-
     fn open_process(
         &mut self,
         args: &[String],
@@ -886,6 +834,9 @@ impl eframe::App for Gui {
         if let Ok(json) = serde_json::to_string(&self.send_folders) {
             storage.set_string("send_folders", json);
         }
+        if let Ok(json) = serde_json::to_string(&self.wake_settings) {
+            storage.set_string("wake_settings", json);
+        }
     }
 
     fn ui(&mut self, ui: &mut egui::Ui, _frame: &mut eframe::Frame) {
@@ -893,7 +844,7 @@ impl eframe::App for Gui {
         self.refresh(ctx.clone(), false);
         #[cfg(any(target_os = "linux", windows))]
         self.poll_host(&ctx);
-        self.poll_updates();
+        self.poll_updates(&ctx);
         // Keep child-process state and timers current even when idle.
         ctx.request_repaint_after(Duration::from_secs(1));
         self.show(ui);
@@ -974,7 +925,9 @@ mod tests {
                 events,
                 ..Default::default()
             };
-            ctx.run_ui(input, |ui| eframe::App::ui(app, ui, frame))
+            let mut output = ctx.run_ui(input, |ui| eframe::App::ui(app, ui, frame));
+            output.textures_delta.clear();
+            output
         };
         render(&mut app, &mut frame, 1380.0, vec![]);
         assert_eq!(app.selection.device, "studio");
@@ -1039,7 +992,9 @@ mod tests {
                 events,
                 ..Default::default()
             };
-            ctx.run_ui(input, |ui| eframe::App::ui(app, ui, &mut frame))
+            let mut output = ctx.run_ui(input, |ui| eframe::App::ui(app, ui, &mut frame));
+            output.textures_delta.clear();
+            output
         };
         render(&mut app, vec![]);
         let output = render(&mut app, vec![]);
