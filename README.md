@@ -309,10 +309,32 @@ restarting the host. If the chosen folder goes missing (for example, an
 unplugged drive), transfers fail instead of recreating it. Without `--to` (or a
 folder chosen in the launcher), files go to this folder. It never replaces an existing file: a second `report.pdf` is saved as
 `report (1).pdf`. Characters that aren't valid in file names on Windows are
-replaced with `_`. A transfer that stops part-way leaves nothing behind.
-Folders can't be sent yet, so archive them first. Files go one way, from the
+replaced with `_`. Folders can't be sent yet, so archive them first. Files go one way, from the
 viewer to the host. Files are accepted only from your own Tailscale devices,
 the same as desktop sessions.
+
+#### Large files
+
+- **Space is checked first.** Before the first byte arrives, the host reserves
+  room for the whole file. A full disk, or a FAT32 drive given a file of 4 GB or
+  more, fails at once instead of partway through. (macOS hosts can't check
+  this.)
+- **Interrupted files continue.** When the connection drops during a `cl send`,
+  a launcher send or an MCP `send_files` call, the sender reconnects for up to
+  2 minutes and the file continues from where the host's copy ends. It gives
+  up after the connection drops 5 times in a row without getting further.
+  Files dropped on a session window don't reconnect, because the session has
+  ended. Drop the same file again in a new session and it continues.
+- **Where the partial copy lives.** The host keeps the partial copy in the
+  destination folder as a hidden `.ord-….part` file, next to a `.ord-….resume`
+  file that records how much of it is safely on disk. It flushes the copy to
+  disk every 128 MB. A file that changes on the sender (a new modification
+  time or size) starts over instead of continuing. Partial copies that aren't
+  resumed within 7 days are deleted on the next transfer into that folder.
+  Hosts older than this release don't keep partial copies, and a transfer to
+  them that stops partway leaves nothing behind.
+- **Progress.** The sender logs it every 5 seconds, with the rate and the time
+  left. The launcher's **Sessions** list shows the latest line.
 
 | Shortcut | Action |
 | --- | --- |

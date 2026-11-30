@@ -45,7 +45,7 @@ input tests. Not yet tested between two machines.
 | `src/proto.rs`, `src/profile.rs` | Wire framing and desktop presets |
 | `src/media.rs`, `src/host.rs`, `src/client.rs` | Desktop capture, audio, input and playback |
 | `src/clipboard.rs` | Plain-text clipboard polling and exchange for native desktop sessions |
-| `src/transfer.rs` | Sending files to a host's received-files folder or a folder the sender picks, over the LAN or Tailscale (`cl send`, drops on the session window or launcher), and listing a host's folders |
+| `src/transfer.rs` | Sending files to a host's received-files folder or a folder the sender picks, over the LAN or Tailscale (`cl send`, drops on the session window or launcher), resuming interrupted large files, and listing a host's folders |
 | `src/mcp.rs`, `src/agents.rs` | `cl mcp`, the MCP server for coding agents (JSON-RPC over stdio: devices, file sending, sessions, launcher), and registering it with Claude Code and Codex from `cl config` |
 
 ## Stack
@@ -353,8 +353,66 @@ checks the length and the end of the stream. It then links the file into place
 without replacing an existing name, adding ` (1)`, ` (2)`… before the
 extension. It cleans the name first: path separators, characters that aren't
 valid on Windows, trailing dots and Windows device names are replaced. A
-stream that stops early or carries extra bytes is refused, and its temporary
+stream that carries extra bytes is refused, and its temporary
 file is deleted. Either side gives up after 30 seconds without progress.
+
+### Large files and resuming
+
+Resuming is negotiated without changing `proto::VERSION`. Messages may carry
+an extension after their postcard body, inside the same frame
+(`proto::write_msg_with` / `read_msg_with`). Older peers ignore it because
+`postcard::from_bytes` stops at the end of the message it knows, and a reader
+that gets no extension uses its default.
+
+1. The host appends `FileFeatures { resume: true }` to `Reply::Files` and
+   `Reply::Accepted`.
+2. A sender that sees it appends `Some(UploadResume { key })` to `Upload`. The
+   key is a hash of the file's absolute path, length and modification time
+   (`transfer::file_key`). The sender then waits for
+   `UploadReply::Resume { offset }` before sending bytes `offset..`.
+3. Without the extension, or with an older host, the flow is the one above.
+
+On the host (`transfer::Part`):
+
+- A resumable part is `.ord-<id>.part` in the destination folder. `id` hashes
+  the sending device, the key, the cleaned name and the length, so a changed
+  file never continues an old part.
+- Beside it, `.ord-<id>.resume` holds the checkpoint, in decimal. Every
+  `CHECKPOINT` (128 MB) the host flushes its buffer and starts `sync_data` on
+  a cloned handle in the background, and writes the checkpoint once that sync
+  finishes. The record therefore never claims more than is durable, even
+  after a power cut. A resume starts at the checkpoint, never at the file's
+  length. Periodic syncing also keeps the final `sync_all` short, well within
+  the sender's 60 s wait for `Saved`.
+- When a resumable stream fails after writing anything, other than by
+  sending extra bytes, the host checkpoints what it wrote and keeps the part.
+  Otherwise it deletes the part. A success persists the part like a temporary
+  file and removes the record.
+- An in-process claim (`ACTIVE`) keeps two streams from writing one part. A
+  new stream waits up to 30 s for the claim, because after a drop the sender
+  may reconnect before the host has noticed the old stream is dead. If the
+  wait runs out, it falls back to a fresh temporary file.
+- Before receiving, the host reserves the rest of the file. On Linux it uses
+  `fallocate`, falls back to a `statvfs` free-space check where `fallocate`
+  is unsupported, and refuses files of 4 GB or more on FAT (`statfs`). On
+  Windows, `set_len` allocates on NTFS/exFAT and fails on FAT32. Other systems
+  skip the reservation, because extending a file on HFS+ writes zeros. Errors
+  name a full disk or an oversized file in words.
+- Each transfer into a folder first sweeps out `.ord-*.part` and
+  `.ord-*.resume` files untouched for 7 days.
+
+`transfer::Target::send` retries only when the connection itself closed and
+the host supports resuming. It reconnects with backoff for up to 2 minutes
+(`RECONNECT_FOR`), into the folder path the host reported, and logs the
+`sending to …` line again so the launcher picks up a changed route. It gives
+up after 5 drops in a row that made no progress (`RETRIES`). A stall on a
+live connection is not retried. A session connection (files dropped on the
+window) never reconnects, but the part is kept, so dropping the file again
+continues it.
+
+File connections use `net::Traffic::Files`, which allows 32 MB unacknowledged
+instead of the desktop's 1 MB. That window is what caps an upload over a
+high-latency Tailscale path, at about 1 MB per round trip.
 
 ## Coding agents (MCP)
 

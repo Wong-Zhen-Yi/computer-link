@@ -528,11 +528,12 @@ impl Part {
     /// flushed, its length recorded and kept. Anything else is deleted.
     async fn interrupted(mut self) {
         let mut kept = self.mark.is_some() && self.written > 0 && !self.discard;
-        if kept && let Err(e) = async {
-            self.checkpoint().await?;
-            self.settle().await
-        }
-        .await
+        if kept
+            && let Err(e) = async {
+                self.checkpoint().await?;
+                self.settle().await
+            }
+            .await
         {
             log::debug!("could not keep the part for a resume: {e:#}");
             kept = false;
@@ -1370,7 +1371,9 @@ mod tests {
         // The host keeps the part and records how much of it is on disk.
         let mark = tokio::time::timeout(Duration::from_secs(5), async {
             loop {
-                if let Some(mark) = names(inbox.path()).into_iter().find(|n| n.ends_with(".resume"))
+                if let Some(mark) = names(inbox.path())
+                    .into_iter()
+                    .find(|n| n.ends_with(".resume"))
                     && active().is_empty()
                 {
                     return std::fs::read_to_string(inbox.path().join(mark)).unwrap();
@@ -1391,11 +1394,66 @@ mod tests {
         Ok(())
     }
 
+    #[cfg(unix)]
+    /// A multi-gigabyte file over loopback QUIC, through many checkpoints:
+    /// `ORD_BIG_DIR=/path/on/disk ORD_BIG_GB=4 cargo test --release large_file -- --ignored --nocapture`
+    #[tokio::test]
+    #[ignore = "writes gigabytes; set ORD_BIG_DIR to a folder on a real disk"]
+    async fn sends_a_large_file() -> Result<()> {
+        let root = PathBuf::from(std::env::var("ORD_BIG_DIR").context("set ORD_BIG_DIR")?);
+        let gb: u64 = std::env::var("ORD_BIG_GB").map_or(Ok(4), |v| v.parse())?;
+        let work = tempfile::tempdir_in(&root)?;
+        let inbox = work.path().join("inbox");
+        std::fs::create_dir(&inbox)?;
+        let (server, cert) = net::server("127.0.0.1:0".parse()?)?;
+        let addr = server.local_addr()?;
+        let dir = inbox.clone();
+        tokio::spawn(async move {
+            let conn = server.accept().await.unwrap().await.unwrap();
+            let folder = move || anyhow::Ok(dir.clone());
+            receive_into(conn, "laptop".into(), &folder).await
+        });
+        let path = work.path().join("big.img");
+        {
+            // Sparse, apart from a marker every 512 MB to check the copy by.
+            let file = std::fs::File::create(&path)?;
+            file.set_len(gb << 30)?;
+            for i in 0..(gb * 2) {
+                std::os::unix::fs::FileExt::write_all_at(&file, &i.to_le_bytes(), i << 29)?;
+            }
+        }
+        let client = net::lan_client("127.0.0.1:0".parse()?, cert.to_vec(), Traffic::Files)?;
+        let conn = client.connect(addr, net::CERT_NAME)?.await?;
+        let started = Instant::now();
+        assert_eq!(send_file(&conn, &path, true).await?, "big.img");
+        let secs = started.elapsed().as_secs_f64();
+        eprintln!(
+            "{gb} GB in {secs:.1} s, {}/s",
+            size(((gb << 30) as f64 / secs) as u64)
+        );
+        let copy = std::fs::File::open(inbox.join("big.img"))?;
+        assert_eq!(copy.metadata()?.len(), gb << 30);
+        for i in 0..(gb * 2) {
+            let mut b = [0u8; 8];
+            std::os::unix::fs::FileExt::read_exact_at(&copy, &mut b, i << 29)?;
+            assert_eq!(u64::from_le_bytes(b), i);
+        }
+        assert_eq!(names(&inbox), ["big.img"]);
+        conn.close(0u32.into(), b"done");
+        Ok(())
+    }
+
     #[test]
     fn sweeps_only_old_parts() -> Result<()> {
         let dir = tempfile::tempdir()?;
         let old = std::time::SystemTime::now() - KEEP_PARTS - Duration::from_secs(60);
-        for name in [".ord-a.part", ".ord-a.resume", ".ord-b.part", ".ord-c.txt", "x.part"] {
+        for name in [
+            ".ord-a.part",
+            ".ord-a.resume",
+            ".ord-b.part",
+            ".ord-c.txt",
+            "x.part",
+        ] {
             let file = std::fs::File::create(dir.path().join(name))?;
             if name != ".ord-b.part" {
                 file.set_modified(old)?;
