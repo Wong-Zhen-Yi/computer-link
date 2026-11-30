@@ -8,7 +8,13 @@
 //!   repeated.
 //! - input (unidirectional, client opens): `Input` messages.
 //! - files (bidirectional, client opens one per file): `Upload`, the file's
-//!   bytes, then `UploadReply` from the host.
+//!   bytes, then `UploadReply` from the host. A sender that may resume
+//!   appends `UploadResume` and waits for `UploadReply::Resume` first.
+//!
+//! Some messages carry an optional extension after their postcard body, inside
+//! the same length-prefixed frame (`write_msg_with`). Older peers stop reading
+//! at the end of the message they know, so they ignore it, and a reader falls
+//! back to the extension's default when it is missing.
 //!
 //! Audio travels as QUIC datagrams: an 8-byte timestamp followed by one Opus
 //! packet.
@@ -173,6 +179,28 @@ pub enum UploadReply {
         name: String,
     },
     Failed(String),
+    /// Answers an `Upload` with `UploadResume` before any bytes: send the
+    /// file from `offset`, which is 0 unless an earlier attempt left part of it.
+    Resume {
+        offset: u64,
+    },
+}
+
+/// The extension a host appends to `Reply::Files` and `Reply::Accepted` to
+/// say which file-transfer features it supports.
+#[derive(Debug, Default, Clone, Copy, Serialize, Deserialize)]
+pub struct FileFeatures {
+    /// The host keeps interrupted uploads and accepts `UploadResume`.
+    pub resume: bool,
+}
+
+/// The extension a sender appends to `Upload` when the host supports resuming.
+#[derive(Debug, Default, Clone, Copy, Serialize, Deserialize)]
+pub struct UploadResume {
+    /// Identifies this version of the file on the sender (its path, length and
+    /// modification time), so a changed file never continues an old part.
+    /// All zeros means the sender can't resume and only wants the handshake.
+    pub key: [u8; 16],
 }
 
 #[derive(Debug, Serialize, Deserialize)]
@@ -265,7 +293,21 @@ pub fn decode_audio(b: &[u8]) -> Option<(u64, &[u8])> {
 }
 
 pub async fn write_msg<T: Serialize>(send: &mut quinn::SendStream, msg: &T) -> Result<()> {
-    let body = postcard::to_stdvec(msg)?;
+    write_frame(send, postcard::to_stdvec(msg)?).await
+}
+
+/// Writes `msg` with `ext` appended in the same frame. Older readers ignore `ext`.
+pub async fn write_msg_with<T: Serialize, E: Serialize>(
+    send: &mut quinn::SendStream,
+    msg: &T,
+    ext: &E,
+) -> Result<()> {
+    let mut body = postcard::to_stdvec(msg)?;
+    body.extend(postcard::to_stdvec(ext)?);
+    write_frame(send, body).await
+}
+
+async fn write_frame(send: &mut quinn::SendStream, body: Vec<u8>) -> Result<()> {
     if body.len() > MAX_MESSAGE {
         bail!("message too large ({} bytes)", body.len());
     }
@@ -278,6 +320,37 @@ pub async fn write_msg<T: Serialize>(send: &mut quinn::SendStream, msg: &T) -> R
 
 /// Reads one message. Returns `None` when the peer closed the stream cleanly.
 pub async fn read_msg<T: DeserializeOwned>(recv: &mut quinn::RecvStream) -> Result<Option<T>> {
+    let Some(body) = read_frame(recv).await? else {
+        return Ok(None);
+    };
+    Ok(Some(
+        postcard::from_bytes(&body).context("malformed message")?,
+    ))
+}
+
+/// Reads one message and the extension after it (see `write_msg_with`), or
+/// the extension's default when an older peer sent none.
+pub async fn read_msg_with<T: DeserializeOwned, E: DeserializeOwned + Default>(
+    recv: &mut quinn::RecvStream,
+) -> Result<Option<(T, E)>> {
+    let Some(body) = read_frame(recv).await? else {
+        return Ok(None);
+    };
+    Ok(Some(split_ext(&body)?))
+}
+
+fn split_ext<T: DeserializeOwned, E: DeserializeOwned + Default>(body: &[u8]) -> Result<(T, E)> {
+    let (msg, rest) = postcard::take_from_bytes(body).context("malformed message")?;
+    // A newer peer may append fields this side doesn't know; they're ignored.
+    let ext = if rest.is_empty() {
+        E::default()
+    } else {
+        postcard::from_bytes(rest).unwrap_or_default()
+    };
+    Ok((msg, ext))
+}
+
+async fn read_frame(recv: &mut quinn::RecvStream) -> Result<Option<Vec<u8>>> {
     let mut len = [0u8; 4];
     match recv.read_exact(&mut len).await {
         Ok(()) => {}
@@ -290,9 +363,7 @@ pub async fn read_msg<T: DeserializeOwned>(recv: &mut quinn::RecvStream) -> Resu
     }
     let mut body = vec![0u8; len];
     recv.read_exact(&mut body).await?;
-    Ok(Some(
-        postcard::from_bytes(&body).context("malformed message")?,
-    ))
+    Ok(Some(body))
 }
 
 #[cfg(test)]
@@ -358,6 +429,43 @@ mod tests {
         assert_eq!(
             postcard::to_stdvec(&hello).unwrap(),
             [1, 11, 2, 2, 17, 34, 51, 68, 85]
+        );
+    }
+
+    #[test]
+    fn extensions_are_invisible_to_older_peers() {
+        let upload = Upload {
+            name: "a.bin".into(),
+            bytes: 5,
+        };
+        let mut body = postcard::to_stdvec(&upload).unwrap();
+        let plain = body.clone();
+        body.extend(postcard::to_stdvec(&UploadResume { key: [7; 16] }).unwrap());
+        // An older host reads the header and ignores the extension.
+        let old: Upload = postcard::from_bytes(&body).unwrap();
+        assert_eq!((old.name.as_str(), old.bytes), ("a.bin", 5));
+        // A newer host reads both, and the default from an older sender.
+        let (new, ext): (Upload, UploadResume) = split_ext(&body).unwrap();
+        assert_eq!((new.bytes, ext.key), (5, [7; 16]));
+        let (_, ext): (Upload, UploadResume) = split_ext(&plain).unwrap();
+        assert_eq!(ext.key, [0; 16]);
+
+        let reply = Reply::Files {
+            host: "h".into(),
+            folder: "f".into(),
+        };
+        let mut body = postcard::to_stdvec(&reply).unwrap();
+        body.extend(postcard::to_stdvec(&FileFeatures { resume: true }).unwrap());
+        assert!(matches!(
+            postcard::from_bytes::<Reply>(&body).unwrap(),
+            Reply::Files { .. }
+        ));
+        let (_, features): (Reply, FileFeatures) = split_ext(&body).unwrap();
+        assert!(features.resume);
+        // Upload replies keep their wire tags.
+        assert_eq!(
+            postcard::to_stdvec(&UploadReply::Resume { offset: 1 }).unwrap(),
+            [2, 1]
         );
     }
 

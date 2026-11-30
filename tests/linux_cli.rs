@@ -72,7 +72,15 @@ fn mcp_answers_over_stdio() {
     assert_eq!(lines.len(), 2, "{lines:?}");
     assert_eq!(lines[0]["result"]["protocolVersion"], "2025-06-18");
     assert_eq!(lines[1]["id"], 2);
-    assert_eq!(lines[1]["result"]["tools"].as_array().unwrap().len(), 4);
+    let tools = lines[1]["result"]["tools"].as_array().unwrap();
+    let command = tools
+        .iter()
+        .find(|tool| tool["name"] == "run_command")
+        .unwrap();
+    assert_eq!(
+        command["inputSchema"]["required"],
+        serde_json::json!(["device", "command"])
+    );
 }
 
 #[test]
@@ -81,7 +89,13 @@ fn config_installs_a_stable_terminal_command() {
     let home = home.path();
     fs::set_permissions(home, fs::Permissions::from_mode(0o700)).unwrap();
     let link = home.join(".local/bin/cl");
-    let installed = home.join("data/open-remote-desktop/bin/ord");
+    let data = home.join("data/open-remote-desktop");
+    let installed = data.join("bin/ord");
+    let startup = home.join("config/autostart");
+    let phone_startup = startup.join("open-remote-desktop-power.desktop");
+    let desktop_startup = startup.join("open-remote-desktop-host.desktop");
+    fs::create_dir_all(&data).unwrap();
+    fs::write(data.join("host.json"), br#"{"autostart":false}"#).unwrap();
     fs::create_dir_all(link.parent().unwrap()).unwrap();
     symlink(ORD, &link).unwrap();
     // The command earlier versions installed, which `cl` replaces.
@@ -98,6 +112,12 @@ fn config_installs_a_stable_terminal_command() {
 
     config(home, &[]);
     assert_eq!(fs::read_link(&link).unwrap(), installed);
+    assert!(
+        fs::read_to_string(&phone_startup)
+            .unwrap()
+            .contains("power-agent --background")
+    );
+    assert!(!desktop_startup.exists());
     assert!(
         old.symlink_metadata().is_err(),
         "the old ord link should be gone"
@@ -118,6 +138,7 @@ fn config_installs_a_stable_terminal_command() {
     assert_success(cli(home, ORD).arg("uninstall").output().unwrap());
     assert!(link.symlink_metadata().is_err());
     assert!(!installed.exists());
+    assert!(!phone_startup.exists());
 
     fs::write(&link, b"another program").unwrap();
     config(home, &[]);

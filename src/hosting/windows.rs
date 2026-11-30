@@ -28,6 +28,7 @@ use windows_registry::CURRENT_USER;
 
 use super::{State, shutdown_signal};
 use crate::settings::{Settings, data_dir};
+use crate::update::Program;
 
 const HANDOFF: Duration = Duration::from_secs(3);
 const RUN_KEY: &str = r"Software\Microsoft\Windows\CurrentVersion\Run";
@@ -35,6 +36,7 @@ const APPROVED_KEY: &str =
     r"Software\Microsoft\Windows\CurrentVersion\Explorer\StartupApproved\Run";
 /// The Run value's name. Task Manager shows the program's own name, `ord`.
 const RUN_VALUE: &str = "Open Remote Desktop";
+const POWER_RUN_VALUE: &str = "ORD Phone Power";
 const DISABLED: &str = "Turned off in Task Manager's Startup apps";
 /// The process starts without a console window.
 const DETACHED_PROCESS: u32 = 0x0000_0008;
@@ -64,11 +66,15 @@ pub fn binary_path() -> Result<PathBuf> {
 }
 
 fn startup_command(exe: &Path) -> Result<String> {
+    startup_entry(exe, "background-host --login")
+}
+
+fn startup_entry(exe: &Path, args: &str) -> Result<String> {
     let exe = exe
         .to_str()
         .context("installation path must be valid Unicode")?;
     ensure!(!exe.contains('"'), "invalid startup executable path");
-    Ok(format!("\"{exe}\" background-host --login"))
+    Ok(format!("\"{exe}\" {args}"))
 }
 
 fn registered() -> Option<String> {
@@ -152,8 +158,34 @@ pub async fn set_autostart(enabled: bool) -> Result<()> {
     Ok(())
 }
 
+pub fn register_power_agent(exe: &Path) -> Result<()> {
+    let command = startup_entry(exe, "power-agent --background")?;
+    let key = CURRENT_USER.create(RUN_KEY)?;
+    if key.get_string(POWER_RUN_VALUE).as_deref().ok() != Some(command.as_str()) {
+        key.set_string(POWER_RUN_VALUE, command)?;
+    }
+    Ok(())
+}
+
+pub fn power_agent_running() -> Result<bool> {
+    Ok(lock(&run_dir()?, "phone-power.lock")?.is_none())
+}
+
+async fn uninstall_power_agent() -> Result<()> {
+    let key = CURRENT_USER.create(RUN_KEY)?;
+    if key.get_string(POWER_RUN_VALUE).is_ok() {
+        key.remove_value(POWER_RUN_VALUE)?;
+    }
+    if let Ok(approved) = CURRENT_USER.open(APPROVED_KEY) {
+        let _ = approved.remove_value(POWER_RUN_VALUE);
+    }
+    let _ = request("phone-power", b'Q').await?;
+    Ok(())
+}
+
 /// Removes the startup entry and stops hosting. Used by `cl uninstall`.
 pub async fn uninstall() -> Result<()> {
+    uninstall_power_agent().await?;
     remove_registration()?;
     stop().await
 }
@@ -467,20 +499,55 @@ impl Drop for Job {
 }
 
 /// `ord background-host`: shows the tray icon and keeps `ord host --managed`
-/// running until hosting is stopped or the user signs out.
+/// running until hosting is stopped or the user signs out. When an update or
+/// `cl config` replaces the program, it moves onto the new one once nobody is
+/// connected: this supervisor lets go of its locks, pipes and tray icon, then
+/// starts the new program the same way and exits.
 pub async fn supervise(login: bool) -> Result<()> {
-    if login && startup_status(&Settings::read()?)? != "Enabled" {
+    let Some(program) = supervise_until_replaced(login).await? else {
         return Ok(());
+    };
+    log::info!("restarting the background host on the new version");
+    let mut command = std::process::Command::new(program.path());
+    command.arg("background-host");
+    if login {
+        command.arg("--login");
+    }
+    command
+        .creation_flags(DETACHED_PROCESS)
+        .stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .spawn()
+        .context("could not restart the background host on the new version")?;
+    Ok(())
+}
+
+/// Resolves once `program` was replaced and the managed host has no session,
+/// so moving to the new version ends nothing.
+async fn replaced_while_idle(program: &Program) {
+    loop {
+        tokio::time::sleep(super::LOOK_EVERY).await;
+        if program.replaced() && !matches!(request("host", b'S').await, Ok(Some(State::Busy(_)))) {
+            return;
+        }
+    }
+}
+
+/// Supervises until hosting stops, or returns the replaced program.
+async fn supervise_until_replaced(login: bool) -> Result<Option<Program>> {
+    if login && startup_status(&Settings::read()?)? != "Enabled" {
+        return Ok(None);
     }
     let dir = run_dir()?;
     let Some(control) = Control::bind("supervisor")? else {
-        return Ok(());
+        return Ok(None);
     };
     let stopped = dir.join("stop");
     // Startup runs again only at the next sign-in. Only that, or an explicit
     // Start hosting, clears a stop for the current login.
     if login && stopped_this_login(&dir) {
-        return Ok(());
+        return Ok(None);
     }
     match fs::remove_file(&stopped) {
         Ok(()) => {}
@@ -507,10 +574,11 @@ pub async fn supervise(login: bool) -> Result<()> {
     tokio::pin!(shutdown);
     let job = Job::new().inspect_err(|e| log::warn!("{e:#}")).ok();
     let mut delay = Duration::from_secs(1);
-    let exe = std::env::current_exe()?;
+    let program = Program::running()?;
+    let exe = program.path().to_path_buf();
     let result = loop {
         if stopped.exists() {
-            break Ok(());
+            break Ok(None);
         }
         state.send_replace(State::Starting);
         let began = tokio::time::Instant::now();
@@ -557,11 +625,18 @@ pub async fn supervise(login: bool) -> Result<()> {
                 if tokio::time::timeout(Duration::from_secs(5), child.wait()).await.is_err() {
                     let _ = child.kill().await;
                 }
-                break Ok(());
+                break Ok(None);
+            }
+            _ = replaced_while_idle(&program) => {
+                let _ = request("host", b'Q').await;
+                if tokio::time::timeout(Duration::from_secs(5), child.wait()).await.is_err() {
+                    let _ = child.kill().await;
+                }
+                break Ok(Some(program));
             }
         };
         if stopped.exists() || (exit.success() && lock(&dir, "host.lock")?.is_none()) {
-            break Ok(());
+            break Ok(None);
         }
         if began.elapsed() >= Duration::from_secs(60) {
             delay = Duration::from_secs(1);
@@ -572,7 +647,7 @@ pub async fn supervise(login: bool) -> Result<()> {
         )));
         tokio::select! {
             _ = tokio::time::sleep(delay) => {},
-            _ = &mut shutdown => break Ok(()),
+            _ = &mut shutdown => break Ok(None),
         }
         delay = (delay * 2).min(Duration::from_secs(30));
     };

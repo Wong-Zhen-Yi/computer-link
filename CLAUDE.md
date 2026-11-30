@@ -18,7 +18,7 @@ ORD_SMOKE_ADDR=100.x.y.z:47820 cargo test desktop_sessions -- --ignored  # needs
 
 `tests/linux_cli.rs` runs the built binary with `HOME` and the `XDG_*` variables pointed at a temp dir, so it never touches the real install.
 
-Running `ord config` (without `--check`) installs the build as `~/.local/share/open-remote-desktop/bin/ord` and offers to restart the background host. **Restarting the host ends any live desktop session**, and the user often controls this machine through ORD from Room-PC. Don't restart the installed host without asking.
+Running `ord config` (without `--check`) installs the build as `~/.local/share/open-remote-desktop/bin/ord` and offers to restart the background host. **Restarting the host ends any live desktop session**, and the user often controls this machine through ORD from Room-PC. Don't restart the installed host without asking. Installing a new copy is enough: the background host and the launcher restart onto it by themselves once nobody is connected (`update::Program`), and the launcher also builds new commits from `origin/master` by itself.
 
 ## Architecture
 

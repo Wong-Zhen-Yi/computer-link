@@ -23,7 +23,15 @@ fn provider() -> Arc<CryptoProvider> {
     Arc::new(rustls::crypto::ring::default_provider())
 }
 
-fn transport() -> Arc<quinn::TransportConfig> {
+/// What a connection carries, which sets how much it keeps in flight.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Traffic {
+    Desktop,
+    /// A connection opened only to send files (`transfer::Target`).
+    Files,
+}
+
+fn transport(traffic: Traffic) -> Arc<quinn::TransportConfig> {
     let mut t = quinn::TransportConfig::default();
     t.keep_alive_interval(Some(Duration::from_secs(2)))
         .max_idle_timeout(Some(Duration::from_secs(10).try_into().unwrap()))
@@ -31,7 +39,12 @@ fn transport() -> Arc<quinn::TransportConfig> {
         .stream_receive_window(quinn::VarInt::from_u32(8 * 1024 * 1024))
         // A small send buffer keeps congestion visible to the host, which then
         // drops frames instead of queueing seconds of video.
-        .send_window(1024 * 1024)
+        .send_window(match traffic {
+            Traffic::Desktop => 1024 * 1024,
+            // Nothing on a file connection is urgent, and 1 MB per round trip
+            // would cap an upload at 20 MB/s over a 50 ms Tailscale path.
+            Traffic::Files => 32 * 1024 * 1024,
+        })
         .datagram_receive_buffer_size(Some(512 * 1024))
         .datagram_send_buffer_size(256 * 1024);
     Arc::new(t)
@@ -48,7 +61,7 @@ pub fn server(listen: SocketAddr) -> Result<(quinn::Endpoint, CertificateDer<'st
     tls.alpn_protocols = vec![ALPN.to_vec()];
 
     let mut config = quinn::ServerConfig::with_crypto(Arc::new(QuicServerConfig::try_from(tls)?));
-    config.transport_config(transport());
+    config.transport_config(transport(Traffic::Desktop));
     // A LAN connection is tied to the address that redeemed its ticket.
     config.migration(false);
     let endpoint = quinn::Endpoint::server(config, listen)
@@ -57,6 +70,10 @@ pub fn server(listen: SocketAddr) -> Result<(quinn::Endpoint, CertificateDer<'st
 }
 
 pub fn client() -> Result<quinn::Endpoint> {
+    client_for(Traffic::Desktop)
+}
+
+pub fn client_for(traffic: Traffic) -> Result<quinn::Endpoint> {
     let provider = provider();
     let tls = rustls::ClientConfig::builder_with_provider(provider.clone())
         .with_protocol_versions(&[&rustls::version::TLS13])?
@@ -68,10 +85,14 @@ pub fn client() -> Result<quinn::Endpoint> {
     let any6 = SocketAddr::from((std::net::Ipv6Addr::UNSPECIFIED, 0));
     let any4 = SocketAddr::from((std::net::Ipv4Addr::UNSPECIFIED, 0));
     let endpoint = quinn::Endpoint::client(any6).or_else(|_| quinn::Endpoint::client(any4))?;
-    configure_client(endpoint, tls)
+    configure_client(endpoint, tls, traffic)
 }
 
-pub fn lan_client(bind: SocketAddr, certificate: Vec<u8>) -> Result<quinn::Endpoint> {
+pub fn lan_client(
+    bind: SocketAddr,
+    certificate: Vec<u8>,
+    traffic: Traffic,
+) -> Result<quinn::Endpoint> {
     let mut roots = RootCertStore::empty();
     roots.add(CertificateDer::from(certificate))?;
     let tls = rustls::ClientConfig::builder_with_provider(provider())
@@ -80,16 +101,17 @@ pub fn lan_client(bind: SocketAddr, certificate: Vec<u8>) -> Result<quinn::Endpo
         .with_no_client_auth();
     let endpoint = quinn::Endpoint::client(bind)
         .with_context(|| format!("could not bind to LAN address {}", bind.ip()))?;
-    configure_client(endpoint, tls)
+    configure_client(endpoint, tls, traffic)
 }
 
 fn configure_client(
     mut endpoint: quinn::Endpoint,
     mut tls: rustls::ClientConfig,
+    traffic: Traffic,
 ) -> Result<quinn::Endpoint> {
     tls.alpn_protocols = vec![ALPN.to_vec()];
     let mut config = quinn::ClientConfig::new(Arc::new(QuicClientConfig::try_from(tls)?));
-    config.transport_config(transport());
+    config.transport_config(transport(traffic));
     endpoint.set_default_client_config(config);
     Ok(endpoint)
 }
@@ -147,7 +169,7 @@ mod tests {
         let other = rcgen::generate_simple_self_signed(vec![CERT_NAME.to_string()])?;
 
         for (cert, accepted) in [(cert, true), (other.cert.der().clone(), false)] {
-            let client = lan_client(bind, cert.to_vec())?;
+            let client = lan_client(bind, cert.to_vec(), Traffic::Desktop)?;
             let connect = client.connect(addr, CERT_NAME)?;
             let check =
                 async { tokio::join!(connect, async { server.accept().await.unwrap().await }) };

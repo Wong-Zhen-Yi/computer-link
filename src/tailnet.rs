@@ -68,6 +68,13 @@ impl Node {
         self.dns_name.trim_end_matches('.')
     }
 
+    pub fn matches_name(&self, query: &str) -> bool {
+        let query = query.trim_end_matches('.');
+        self.short_name().eq_ignore_ascii_case(query)
+            || self.dns().eq_ignore_ascii_case(query)
+            || self.host_name.eq_ignore_ascii_case(query)
+    }
+
     pub fn path(&self) -> Path {
         if !self.cur_addr.is_empty() {
             Path::Direct(self.cur_addr.clone())
@@ -125,14 +132,11 @@ impl Status {
 
     /// Finds a peer by tailnet address, MagicDNS name or host name.
     pub fn find(&self, query: &str) -> Option<&Node> {
-        let q = query.trim_end_matches('.').to_ascii_lowercase();
+        let query = query.trim_end_matches('.').to_ascii_lowercase();
         self.peers()
             .chain(std::iter::once(&self.self_node))
             .find(|n| {
-                n.tailscale_ips.iter().any(|ip| ip.to_string() == q)
-                    || n.short_name().eq_ignore_ascii_case(&q)
-                    || n.dns_name.trim_end_matches('.').eq_ignore_ascii_case(&q)
-                    || n.host_name.eq_ignore_ascii_case(&q)
+                n.tailscale_ips.iter().any(|ip| ip.to_string() == query) || n.matches_name(&query)
             })
     }
 

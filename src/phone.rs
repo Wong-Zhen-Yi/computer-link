@@ -1,0 +1,634 @@
+//! The phone power panel uses HTTP inside the encrypted Tailscale tunnel.
+
+mod pairing;
+
+use std::convert::Infallible;
+use std::net::{IpAddr, Ipv4Addr, SocketAddr};
+use std::num::NonZeroU16;
+use std::path::PathBuf;
+use std::sync::Arc;
+use std::time::Duration;
+
+use anyhow::{Context, Result, ensure};
+use bytes::Bytes;
+use http_body_util::{BodyExt, Full, Limited};
+use hyper::body::Incoming;
+use hyper::header;
+#[cfg(test)]
+use hyper::header::HeaderValue;
+use hyper::server::conn::http1;
+use hyper::service::service_fn;
+use hyper::{Method, Request, Response, StatusCode};
+use hyper_util::rt::{TokioIo, TokioTimer};
+use serde::{Deserialize, Serialize};
+use tokio::net::{TcpListener, TcpStream};
+use tokio::task::JoinSet;
+use tokio::time::timeout;
+
+use crate::proto::{DEFAULT_PORT, Power};
+use crate::{hosting, power, settings, tailnet};
+
+pub use pairing::{CODE_LIFETIME, new_link, unpair_all};
+
+const AGENT_PATH: &str = "/power/agent";
+const AGENT_HEADER: &str = "x-ord-power-agent";
+const HOME: &str = "/power/";
+const IO_TIMEOUT: Duration = Duration::from_secs(5);
+const MAX_CONNECTIONS: usize = 16;
+
+type PhoneResponse = Response<Full<Bytes>>;
+
+#[derive(Deserialize, Serialize)]
+pub struct Status {
+    pub address: SocketAddr,
+    pub owner: u64,
+    pub problem: Option<String>,
+}
+
+fn status_path() -> Result<PathBuf> {
+    Ok(settings::data_dir()?.join("phone-power-status.json"))
+}
+
+pub fn read_status() -> Option<Status> {
+    serde_json::from_slice(&std::fs::read(status_path().ok()?).ok()?).ok()
+}
+
+fn clear_status() {
+    if let Ok(path) = status_path() {
+        let _ = std::fs::remove_file(path);
+    }
+}
+
+struct StatusGuard;
+impl Drop for StatusGuard {
+    fn drop(&mut self) {
+        clear_status();
+    }
+}
+
+/// Run the power listener in its own process, without capturing the desktop.
+pub async fn run(port: Option<u16>) -> Result<()> {
+    #[cfg(any(target_os = "linux", windows))]
+    {
+        let Some(control) = hosting::Control::bind("phone-power")? else {
+            return Ok(());
+        };
+        let (_state, reader) = tokio::sync::watch::channel(hosting::State::Starting);
+        let (stop, _stopped) = tokio::sync::oneshot::channel();
+        tokio::select! {
+            _ = control.serve(reader, stop) => {}
+            _ = run_listener(port) => {}
+        }
+    }
+    #[cfg(not(any(target_os = "linux", windows)))]
+    run_listener(port).await;
+    Ok(())
+}
+
+async fn run_listener(port: Option<u16>) {
+    clear_status();
+    let shutdown = hosting::shutdown_signal();
+    tokio::pin!(shutdown);
+    loop {
+        tokio::select! {
+            _ = &mut shutdown => return,
+            _ = serve_identity(port) => {}
+        }
+        tokio::select! {
+            _ = &mut shutdown => return,
+            _ = tokio::time::sleep(Duration::from_secs(3)) => {}
+        }
+    }
+}
+
+async fn identity(port: Option<u16>) -> Result<(String, SocketAddr, u64)> {
+    let port = match port {
+        Some(port) => port,
+        None => settings::Settings::read()?.port,
+    };
+    let node = tailnet::local_status().await?;
+    let ip = node
+        .ipv4()
+        .filter(|ip| tailnet::is_tailnet_ip(*ip))
+        .context("this computer has no Tailscale IPv4 address")?;
+    ensure!(
+        node.user_id != 0 && node.tags.as_ref().is_none_or(Vec::is_empty),
+        "sign in to Tailscale as a user on an untagged device"
+    );
+    Ok((node.id, SocketAddr::new(ip, port), node.user_id))
+}
+
+async fn serve_identity(port: Option<u16>) {
+    let current = match identity(port).await {
+        Ok(current) => current,
+        Err(e) => {
+            log::debug!("phone power waiting for Tailscale: {e:#}");
+            return;
+        }
+    };
+    tokio::select! {
+        _ = serve(current.1, current.2) => {}
+        _ = async {
+            loop {
+                tokio::time::sleep(Duration::from_secs(10)).await;
+                if !identity(port).await.is_ok_and(|next| next == current) {
+                    break;
+                }
+            }
+        } => {}
+    }
+}
+
+#[cfg(any(target_os = "linux", windows))]
+pub fn start(exe: &std::path::Path) -> Result<()> {
+    if hosting::power_agent_running()? {
+        return Ok(());
+    }
+    let mut command = std::process::Command::new(exe);
+    #[cfg(windows)]
+    {
+        use std::os::windows::process::CommandExt;
+        command.creation_flags(crate::CREATE_NO_WINDOW);
+    }
+    #[cfg(unix)]
+    {
+        use std::os::unix::process::CommandExt;
+        command.process_group(0);
+    }
+    let mut child = command
+        .args(["power-agent", "--background"])
+        .stdin(std::process::Stdio::null())
+        .stdout(std::process::Stdio::null())
+        .stderr(std::process::Stdio::null())
+        .spawn()
+        .context("could not start the phone power service")?;
+    std::thread::spawn(move || {
+        let _ = child.wait();
+    });
+    Ok(())
+}
+
+async fn serve(address: SocketAddr, owner: u64) {
+    let _status = StatusGuard;
+    let site = Arc::new(Site::new(address, owner));
+    loop {
+        let result = async {
+            let listener = TcpListener::bind(address)
+                .await
+                .with_context(|| format!("could not listen on TCP {address}"))?;
+            report(address, owner, None);
+            listen(listener, site.clone()).await
+        }
+        .await;
+        if let Err(e) = result {
+            log::warn!("phone power unavailable: {e:#}");
+            report(address, owner, Some(format!("{e:#}")));
+        }
+        tokio::time::sleep(Duration::from_secs(30)).await;
+    }
+}
+
+fn report(address: SocketAddr, owner: u64, problem: Option<String>) {
+    let result = status_path().and_then(|path| {
+        settings::atomic_write(&path, |file| {
+            serde_json::to_writer(
+                file,
+                &Status {
+                    address,
+                    owner,
+                    problem,
+                },
+            )?;
+            Ok(())
+        })
+    });
+    if let Err(e) = result {
+        log::debug!("could not publish phone power status: {e:#}");
+    }
+}
+
+async fn listen(listener: TcpListener, site: Arc<Site>) -> Result<()> {
+    let mut connections = JoinSet::new();
+    loop {
+        tokio::select! {
+            incoming = listener.accept() => {
+                let (stream, peer) = incoming.context("could not accept a phone connection")?;
+                if connections.len() < MAX_CONNECTIONS && tailnet::is_tailnet_ip(peer.ip()) {
+                    let site = site.clone();
+                    connections.spawn(async move {
+                        if let Err(e) = connection(stream, peer.ip(), site).await {
+                            log::debug!("phone power connection from {peer} ended: {e:#}");
+                        }
+                    });
+                }
+            }
+            _ = connections.join_next(), if !connections.is_empty() => {}
+        }
+    }
+}
+
+async fn connection(stream: TcpStream, ip: IpAddr, site: Arc<Site>) -> Result<()> {
+    let peer = tailnet::authorize(ip, site.owner).await?;
+    let service = service_fn(|request| async {
+        Ok::<_, Infallible>(site.respond(request, &peer.device).await)
+    });
+    timeout(
+        Duration::from_secs(60),
+        http1::Builder::new()
+            .timer(TokioTimer::new())
+            .header_read_timeout(IO_TIMEOUT)
+            .keep_alive(false)
+            .serve_connection(TokioIo::new(stream), service),
+    )
+    .await??;
+    Ok(())
+}
+
+fn authority(address: SocketAddr) -> String {
+    if address.port() == 80 {
+        address.ip().to_string()
+    } else {
+        address.to_string()
+    }
+}
+
+struct Site {
+    address: SocketAddr,
+    owner: u64,
+    authority: String,
+    origin: String,
+}
+
+impl Site {
+    fn new(address: SocketAddr, owner: u64) -> Self {
+        let authority = authority(address);
+        Self {
+            address,
+            owner,
+            origin: format!("http://{authority}"),
+            authority,
+        }
+    }
+
+    async fn respond(&self, request: Request<Incoming>, peer: &str) -> PhoneResponse {
+        let headers = request.headers();
+        if headers
+            .get(header::HOST)
+            .is_none_or(|host| *host != self.authority)
+        {
+            return message(
+                StatusCode::MISDIRECTED_REQUEST,
+                "Open the Tailscale IP link.",
+            );
+        }
+        let method = request.method();
+        if request.uri().path() == AGENT_PATH && method == Method::POST {
+            if !valid_agent_post(headers) {
+                return message(
+                    StatusCode::FORBIDDEN,
+                    "Expected an ORD power service request.",
+                );
+            }
+            let action = match json::<Power>(request).await {
+                Ok(action) => action,
+                Err(e) => return message(StatusCode::BAD_REQUEST, &e.to_string()),
+            };
+            log::info!("{peer} requested {action:?} from the power service");
+            return match power::execute(action).await {
+                Ok(()) => message(StatusCode::OK, power::accepted_message(action)),
+                Err(e) => message(StatusCode::BAD_REQUEST, &format!("{e:#}")),
+            };
+        }
+        if method == Method::POST && !valid_post(headers, &self.origin) {
+            return message(
+                StatusCode::FORBIDDEN,
+                "Open the ORD power panel to send this request.",
+            );
+        }
+        match (method, request.uri().path()) {
+            (&Method::GET, HOME) => response(
+                StatusCode::OK,
+                "text/html; charset=utf-8",
+                include_str!("../web/power/index.html"),
+            ),
+            (&Method::GET, "/power/app.js") => response(
+                StatusCode::OK,
+                "text/javascript; charset=utf-8",
+                include_str!("../web/power/app.js"),
+            ),
+            (&Method::GET, "/power/app.css") => response(
+                StatusCode::OK,
+                "text/css; charset=utf-8",
+                include_str!("../web/power/app.css"),
+            ),
+            (&Method::POST, "/power/pair") => match json::<Enrollment>(request).await {
+                Ok(enrollment) => enroll(&enrollment.code, self.address, self.owner),
+                Err(e) => message(StatusCode::BAD_REQUEST, &e.to_string()),
+            },
+            (&Method::GET, "/power/devices") => {
+                if !paired(&request, self.address, self.owner) {
+                    return needs_pairing();
+                }
+                match self.devices().await {
+                    Ok(devices) => response(
+                        StatusCode::OK,
+                        "application/json",
+                        serde_json::to_vec(&devices).expect("device fields are serializable"),
+                    ),
+                    Err(e) => message(StatusCode::SERVICE_UNAVAILABLE, &format!("{e:#}")),
+                }
+            }
+            (&Method::POST, "/power/request") => {
+                if !paired(&request, self.address, self.owner) {
+                    return needs_pairing();
+                }
+                let command = match json::<PowerRequest>(request).await {
+                    Ok(command) => command,
+                    Err(e) => return message(StatusCode::BAD_REQUEST, &e.to_string()),
+                };
+                match self.run_power(command, peer).await {
+                    Ok(message_text) => message(StatusCode::OK, message_text),
+                    Err(e) => message(StatusCode::BAD_REQUEST, &format!("{e:#}")),
+                }
+            }
+            _ => message(StatusCode::NOT_FOUND, "Page not found."),
+        }
+    }
+
+    async fn devices(&self) -> Result<Vec<Device>> {
+        let status = tailnet::status().await?;
+        ensure!(
+            status.self_node.user_id == self.owner
+                && status.self_node.ipv4() == Some(self.address.ip())
+                && status.self_node.tags.as_ref().is_none_or(Vec::is_empty),
+            "The relay's Tailscale identity changed. Reopen phone pairing on that computer."
+        );
+        let mut devices: Vec<_> = status
+            .hosts()
+            .chain(std::iter::once(&status.self_node))
+            .filter_map(|node| {
+                let ip = node.ipv4().filter(|ip| tailnet::is_tailnet_ip(*ip))?;
+                let relay = ip == self.address.ip();
+                Some(Device {
+                    address: ip,
+                    name: node.short_name().to_owned(),
+                    relay,
+                    port: if relay {
+                        self.address.port()
+                    } else {
+                        DEFAULT_PORT
+                    },
+                })
+            })
+            .collect();
+        devices.sort_by(|a, b| (a.relay, &a.name, a.address).cmp(&(b.relay, &b.name, b.address)));
+        Ok(devices)
+    }
+
+    async fn run_power(&self, request: PowerRequest, peer: &str) -> Result<&'static str> {
+        let device = self
+            .devices()
+            .await?
+            .into_iter()
+            .find(|d| d.address == IpAddr::V4(request.address))
+            .context("Choose a computer on your Tailscale account.")?;
+        let action = match request.action {
+            PhoneAction::Sleep => Power::Sleep,
+            PhoneAction::Shutdown => Power::Shutdown,
+            PhoneAction::Wake => {
+                ensure!(
+                    !device.relay,
+                    "Pair with another awake ORD computer on this LAN to wake this computer."
+                );
+                let mac = power::parse_mac(request.mac.as_deref().unwrap_or_default())?;
+                Power::Wake { mac }
+            }
+        };
+        log::info!(
+            "{peer} requested {action:?} for {} from the phone panel",
+            device.name
+        );
+        if device.relay || matches!(action, Power::Wake { .. }) {
+            power::execute(action).await?;
+        } else {
+            let address = SocketAddr::new(device.address, request.port.get());
+            power::request_remote(address, action)
+                .await
+                .with_context(|| {
+                    format!(
+                        "Check the ORD power service on {} (cl config or cl power-agent)",
+                        device.name
+                    )
+                })?;
+        }
+        Ok(power::accepted_message(action))
+    }
+}
+
+#[derive(Serialize)]
+struct Device {
+    address: IpAddr,
+    name: String,
+    relay: bool,
+    port: u16,
+}
+
+#[derive(Deserialize)]
+struct Enrollment {
+    code: String,
+}
+
+#[derive(Deserialize)]
+struct PowerRequest {
+    address: Ipv4Addr,
+    port: NonZeroU16,
+    action: PhoneAction,
+    mac: Option<String>,
+}
+
+#[derive(Deserialize)]
+#[serde(rename_all = "snake_case")]
+enum PhoneAction {
+    Sleep,
+    Shutdown,
+    Wake,
+}
+
+// Native clients have the same-owner Tailscale permission that QUIC power
+// requests use. Browsers cannot set this header cross-origin without CORS.
+fn valid_agent_post(headers: &header::HeaderMap) -> bool {
+    !headers.contains_key(header::ORIGIN)
+        && headers.get(AGENT_HEADER).is_some_and(|value| *value == "1")
+        && headers
+            .get(header::CONTENT_TYPE)
+            .is_some_and(|value| *value == "application/json")
+}
+
+/// A missing listener or route permits a legacy QUIC attempt. A failed request
+/// after connect is ambiguous and must never be sent again automatically.
+pub(crate) async fn request_agent(address: SocketAddr, action: Power) -> Result<bool> {
+    ensure!(
+        tailnet::is_tailnet_ip(address.ip()),
+        "Choose a Tailscale address."
+    );
+    let Ok(Ok(stream)) = timeout(IO_TIMEOUT, TcpStream::connect(address)).await else {
+        return Ok(false);
+    };
+    let result = timeout(Duration::from_secs(39), async {
+        let (mut sender, connection) =
+            hyper::client::conn::http1::handshake(TokioIo::new(stream)).await?;
+        let request = Request::post(AGENT_PATH)
+            .header(header::HOST, authority(address))
+            .header(header::CONTENT_TYPE, "application/json")
+            .header(AGENT_HEADER, "1")
+            .body(Full::new(Bytes::from(serde_json::to_vec(&action)?)))?;
+        let request = async {
+            let response = sender.send_request(request).await?;
+            let status = response.status();
+            let body = Limited::new(response.into_body(), 8192)
+                .collect()
+                .await
+                .map_err(|_| anyhow::anyhow!("invalid power service response"))?;
+            anyhow::Ok((status, body.to_bytes()))
+        };
+        let (_, response) = tokio::join!(connection, request);
+        response
+    })
+    .await;
+    match result {
+        Ok(Ok((StatusCode::NOT_FOUND, _))) => Ok(false),
+        Ok(Ok((StatusCode::FORBIDDEN, body)))
+            if body == "Open the ORD power panel to send this request." =>
+        {
+            Ok(false)
+        }
+        Ok(Ok((StatusCode::OK, _))) => Ok(true),
+        Ok(Ok((_, body))) => anyhow::bail!("{}", String::from_utf8_lossy(&body)),
+        _ => anyhow::bail!(
+            "No power service reply from {address}. Check that it runs the updated ORD power service. If it disconnected during this request, check whether the action took effect."
+        ),
+    }
+}
+
+fn valid_post(headers: &header::HeaderMap, origin: &str) -> bool {
+    headers
+        .get(header::ORIGIN)
+        .is_some_and(|value| *value == origin)
+        && headers
+            .get(header::CONTENT_TYPE)
+            .is_some_and(|value| *value == "application/json")
+}
+
+fn paired(request: &Request<Incoming>, address: SocketAddr, owner: u64) -> bool {
+    request
+        .headers()
+        .get(header::AUTHORIZATION)
+        .and_then(|value| value.to_str().ok())
+        .and_then(|value| value.strip_prefix("Bearer "))
+        .is_some_and(|token| pairing::valid(token, address, owner))
+}
+
+fn needs_pairing() -> PhoneResponse {
+    message(
+        StatusCode::UNAUTHORIZED,
+        "Open Pair phone in the ORD launcher to pair this browser.",
+    )
+}
+
+fn enroll(code: &str, address: SocketAddr, owner: u64) -> PhoneResponse {
+    match pairing::redeem(code, address, owner) {
+        Ok(Some(token)) => message(StatusCode::OK, &token),
+        Ok(None) => message(
+            StatusCode::UNAUTHORIZED,
+            "This pairing code expired or was already used. Open Pair phone for a new code.",
+        ),
+        Err(e) => {
+            log::warn!("could not pair phone: {e:#}");
+            message(
+                StatusCode::INTERNAL_SERVER_ERROR,
+                "Could not save phone pairing on the ORD computer.",
+            )
+        }
+    }
+}
+
+async fn json<T: serde::de::DeserializeOwned>(request: Request<Incoming>) -> Result<T> {
+    let body = timeout(
+        IO_TIMEOUT,
+        Limited::new(request.into_body(), 2048).collect(),
+    )
+    .await
+    .context("Request body timed out.")?
+    .map_err(|_| anyhow::anyhow!("Could not read the request body."))?;
+    serde_json::from_slice(&body.to_bytes()).context("Invalid request data.")
+}
+
+fn message(status: StatusCode, text: &str) -> PhoneResponse {
+    response(status, "text/plain; charset=utf-8", text.to_owned())
+}
+
+fn response(
+    status: StatusCode,
+    content_type: &'static str,
+    body: impl Into<Bytes>,
+) -> PhoneResponse {
+    Response::builder()
+        .status(status)
+        .header(header::CONTENT_TYPE, content_type)
+        .header(header::CACHE_CONTROL, "no-store")
+        // Keep the Origin header on same-origin POSTs in WebKit.
+        .header(header::REFERRER_POLICY, "same-origin")
+        .header(header::X_CONTENT_TYPE_OPTIONS, "nosniff")
+        .header(header::X_FRAME_OPTIONS, "DENY")
+        .header(
+            header::CONTENT_SECURITY_POLICY,
+            "default-src 'none'; script-src 'self'; style-src 'self'; connect-src 'self'; base-uri 'none'; frame-ancestors 'none'; form-action 'none'",
+        )
+        .body(Full::new(body.into()))
+        .expect("response headers are valid")
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn native_power_posts_require_the_agent_header_and_reject_browser_origins() {
+        let mut headers = header::HeaderMap::new();
+        headers.insert(
+            header::CONTENT_TYPE,
+            HeaderValue::from_static("application/json"),
+        );
+        assert!(!valid_agent_post(&headers));
+        headers.insert(AGENT_HEADER, HeaderValue::from_static("1"));
+        assert!(valid_agent_post(&headers));
+        for origin in ["null", "http://100.64.1.2:47820", "https://example.org"] {
+            headers.insert(header::ORIGIN, HeaderValue::from_static(origin));
+            assert!(!valid_agent_post(&headers));
+        }
+    }
+
+    #[test]
+    fn power_posts_require_json_from_the_exact_tailscale_origin() {
+        let site = Site::new("100.64.1.2:47820".parse().unwrap(), 1);
+        let mut headers = header::HeaderMap::new();
+        headers.insert(
+            header::CONTENT_TYPE,
+            HeaderValue::from_static("application/json"),
+        );
+        assert!(!valid_post(&headers, &site.origin));
+        for origin in [
+            "null",
+            "https://100.64.1.2:47820",
+            "http://100.64.1.2",
+            "https://example.org",
+        ] {
+            headers.insert(header::ORIGIN, HeaderValue::from_static(origin));
+            assert!(!valid_post(&headers, &site.origin));
+        }
+        headers.insert(header::ORIGIN, HeaderValue::from_str(&site.origin).unwrap());
+        assert!(valid_post(&headers, &site.origin));
+        headers.insert(header::CONTENT_TYPE, HeaderValue::from_static("text/plain"));
+        assert!(!valid_post(&headers, &site.origin));
+    }
+}

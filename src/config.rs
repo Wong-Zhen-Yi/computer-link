@@ -620,6 +620,36 @@ fn chrome_steps(setup: &Setup) {
     }
 }
 
+#[cfg(any(target_os = "linux", windows))]
+fn configure_phone_power(setup: &mut Setup, exe: &std::path::Path) -> Result<()> {
+    use crate::{hosting, phone};
+    if setup.may_change() {
+        hosting::register_power_agent(exe)?;
+        #[cfg(target_os = "linux")]
+        if crate::gui::display_configured() {
+            phone::start(exe)?;
+        }
+        #[cfg(windows)]
+        phone::start(exe)?;
+    }
+    if let Some(status) =
+        phone::read_status().filter(|_| hosting::power_agent_running().unwrap_or(false))
+    {
+        let (mark, detail) = match status.problem {
+            Some(problem) => (Mark::Warning, problem),
+            None => (Mark::Ready, format!("ready at {}", status.address)),
+        };
+        setup.report(mark, "Phone power", detail);
+    } else {
+        setup.report(
+            Mark::Note,
+            "Phone power",
+            "available independently at sign-in or with cl power-agent",
+        );
+    }
+    Ok(())
+}
+
 #[cfg(target_os = "linux")]
 mod linux {
     use std::fs;
@@ -778,6 +808,7 @@ mod linux {
         firewall(setup, settings.port);
         let updated = install(setup).await?;
         host(setup, &settings, updated).await;
+        super::configure_phone_power(setup, &hosting::binary_path()?)?;
         chrome(
             setup,
             &Registration::new(chrome_user_data_dir)?,
@@ -796,44 +827,52 @@ mod linux {
         }
         // Reading ufw's rules needs root. Don't prompt for a password just to look.
         let rules = super::output("sudo", &["-n", "ufw", "status"]);
-        let allowed = rules.as_ref().is_some_and(|rules| {
-            rules.contains(&format!("{port}/udp on tailscale0"))
-                || rules.contains(&format!("{port} on tailscale0"))
-        });
-        let ready = format!("ufw allows UDP {port} on Tailscale");
-        if allowed {
-            setup.report(Mark::Ready, NAME, ready);
-            return;
-        }
-        let (mark, problem) = match rules {
-            Some(_) => (Mark::Problem, format!("ufw blocks UDP {port} on Tailscale")),
-            None => (
-                Mark::Warning,
-                format!("ufw is on. Make sure it allows UDP {port} on Tailscale"),
-            ),
-        };
-        setup.report(mark, NAME, problem);
-        let fix = Fix::new(
-            format!("Allow UDP {port} on Tailscale in ufw?"),
-            "sudo",
-            &[
-                "ufw",
-                "allow",
-                "in",
-                "on",
-                "tailscale0",
-                "to",
-                "any",
-                "port",
-                &port.to_string(),
-                "proto",
-                "udp",
-                "comment",
-                "Open Remote Desktop",
-            ],
-        );
-        if setup.offer(&fix) {
-            setup.fixed(NAME, ready);
+        for (protocol, label, purpose) in [
+            ("udp", "UDP", "Open Remote Desktop"),
+            ("tcp", "TCP", "Open Remote Desktop phone power"),
+        ] {
+            let allowed = rules.as_ref().is_some_and(|rules| {
+                rules.contains(&format!("{port}/{protocol} on tailscale0"))
+                    || rules.contains(&format!("{port} on tailscale0"))
+            });
+            let ready = format!("ufw allows {label} {port} on Tailscale");
+            if allowed {
+                setup.report(Mark::Ready, NAME, ready);
+                continue;
+            }
+            let (mark, problem) = match rules {
+                Some(_) => (
+                    Mark::Problem,
+                    format!("ufw blocks {label} {port} on Tailscale"),
+                ),
+                None => (
+                    Mark::Warning,
+                    format!("ufw is on. Make sure it allows {label} {port} on Tailscale"),
+                ),
+            };
+            setup.report(mark, NAME, problem);
+            let fix = Fix::new(
+                format!("Allow {label} {port} on Tailscale in ufw?"),
+                "sudo",
+                &[
+                    "ufw",
+                    "allow",
+                    "in",
+                    "on",
+                    "tailscale0",
+                    "to",
+                    "any",
+                    "port",
+                    &port.to_string(),
+                    "proto",
+                    protocol,
+                    "comment",
+                    purpose,
+                ],
+            );
+            if setup.offer(&fix) {
+                setup.fixed(NAME, ready);
+            }
         }
     }
 
@@ -893,9 +932,11 @@ mod linux {
         if !(updated && state.active()) {
             return;
         }
-        setup.say("It is still running the previous version of ORD.");
+        setup.say(
+            "It is still running the previous version of ORD, and restarts on the new one by \
+             itself once nobody is connected.",
+        );
         if !setup.can_ask() {
-            setup.say("To update it: click Stop hosting, then Start hosting in the launcher.");
             return;
         }
         if setup.confirm(
@@ -960,8 +1001,7 @@ mod windows {
     pub const HARDWARE_HINT: &str =
         "No hardware encoder found. Update your graphics driver to use the GPU encoder.";
     const RULE: &str = "Open Remote Desktop";
-    // Used by uninstall to clean up the rule created by older versions.
-    const LEGACY_PHONE_RULE: &str = "Open Remote Desktop phone app";
+    const PHONE_RULE: &str = "Open Remote Desktop phone app";
     const SYSTEM_ENVIRONMENT: &str =
         r"SYSTEM\CurrentControlSet\Control\Session Manager\Environment";
 
@@ -1022,6 +1062,7 @@ mod windows {
         ord_path(setup, &exe)?;
         gstreamer_path(setup)?;
         firewall(setup, Settings::read()?.port, &exe);
+        super::configure_phone_power(setup, &exe)?;
         chrome(setup, &Registration::new()?, &exe)?;
         Ok(())
     }
@@ -1309,29 +1350,45 @@ mod windows {
 
     fn firewall(setup: &mut Setup, port: u16, exe: &Path) {
         const NAME: &str = "Firewall";
-        let ready = format!("allows UDP {port} from Tailscale and the LAN");
-        if rule_matches(port, exe) {
-            setup.report(Mark::Ready, NAME, &ready);
-            return;
-        }
-        setup.report(
-            Mark::Problem,
-            NAME,
-            format!("no Windows Firewall rule lets other computers reach UDP {port}"),
-        );
-        let exe = exe.display();
-        let fix = elevated(
-            "Add the firewall rule? Windows will ask for administrator permission.",
-            &format!("allow inbound UDP {port} for {exe} as an administrator"),
-            &format!(
-                "netsh advfirewall firewall delete rule name=\"{RULE}\" >nul & \
-                 netsh advfirewall firewall add rule name=\"{RULE}\" dir=in action=allow \
-                 program=\"{exe}\" protocol=UDP localport={port} \
-                 remoteip=100.64.0.0/10,fd7a:115c:a1e0::/48,169.254.0.0/16,LocalSubnet profile=any"
+        let phone_rule = show_rule(PHONE_RULE).is_some_and(|rule| {
+            rule.contains(&exe.display().to_string().to_lowercase())
+                && rule.contains(&port.to_string())
+                && rule.contains("tcp")
+                && rule.contains("100.64.0.0/")
+        });
+        let exe_path = exe.display();
+        for (present, name, protocol, sources) in [
+            (
+                rule_matches(port, exe),
+                RULE,
+                "UDP",
+                "100.64.0.0/10,fd7a:115c:a1e0::/48,169.254.0.0/16,LocalSubnet",
             ),
-        );
-        if setup.offer(&fix) {
-            setup.fixed(NAME, ready);
+            (phone_rule, PHONE_RULE, "TCP", "100.64.0.0/10"),
+        ] {
+            let ready = format!("allows {protocol} {port} for {name}");
+            if present {
+                setup.report(Mark::Ready, NAME, &ready);
+                continue;
+            }
+            setup.report(
+                Mark::Problem,
+                NAME,
+                format!("no Windows Firewall rule allows {protocol} {port} for {name}"),
+            );
+            let fix = elevated(
+                "Add the firewall rule? Windows will ask for administrator permission.",
+                &format!("allow inbound {protocol} {port} for {exe_path} as an administrator"),
+                &format!(
+                    "netsh advfirewall firewall delete rule name=\"{name}\" >nul & \
+                     netsh advfirewall firewall add rule name=\"{name}\" dir=in action=allow \
+                     program=\"{exe_path}\" protocol={protocol} localport={port} \
+                     remoteip={sources} profile=any"
+                ),
+            );
+            if setup.offer(&fix) {
+                setup.fixed(NAME, ready);
+            }
         }
     }
 
@@ -1368,14 +1425,14 @@ mod windows {
         super::unregister_agents();
         let port = Settings::read()?.port;
         let exe = std::env::current_exe()?;
-        if rule_matches(port, &exe) || show_rule(LEGACY_PHONE_RULE).is_some() {
+        if rule_matches(port, &exe) || show_rule(PHONE_RULE).is_some() {
             let setup = Setup::new(false, false);
             let fix = elevated(
                 "Remove ORD's firewall rules? Windows will ask for administrator permission.",
                 "remove the Open Remote Desktop firewall rules as an administrator",
                 &format!(
                     "netsh advfirewall firewall delete rule name=\"{RULE}\" & \
-                     netsh advfirewall firewall delete rule name=\"{LEGACY_PHONE_RULE}\""
+                     netsh advfirewall firewall delete rule name=\"{PHONE_RULE}\""
                 ),
             );
             if setup.offer(&fix) {

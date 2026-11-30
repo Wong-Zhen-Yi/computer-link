@@ -6,7 +6,7 @@ use std::time::Duration;
 use anyhow::{Context, Result, bail, ensure};
 
 use crate::proto::{self, Hello, Power, Reply, Request};
-use crate::{client, lan, net};
+use crate::{client, lan, net, phone};
 
 #[derive(clap::Subcommand)]
 pub enum Command {
@@ -55,38 +55,53 @@ impl Command {
 pub async fn request(device: Option<&str>, port: u16, action: Power) -> Result<&'static str> {
     if let Some(device) = device {
         let (addr, _) = client::resolve(device, port).await?;
-        let endpoint = net::client()?;
-        let conn = client::open(&endpoint, addr).await?;
-        let (mut send, mut recv) = conn.open_bi().await?;
-        proto::write_msg(
-            &mut send,
-            &Hello {
-                version: proto::VERSION,
-                request: Request::Power(action),
-            },
-        )
-        .await?;
-        let result =
-            tokio::time::timeout(Duration::from_secs(40), proto::read_msg::<Reply>(&mut recv))
-                .await;
-        conn.close(0u32.into(), b"power request done");
-        match result {
-            Ok(Ok(Some(Reply::PowerAccepted))) => {}
-            Ok(Ok(Some(Reply::Refused(reason)))) => bail!("{reason}"),
-            _ => bail!(
-                "No power reply from {device}. The request may have taken effect if the host +                 disconnected. Check the computer and make sure it runs a version of ORD with power controls."
-            ),
-        }
+        request_remote(addr, action).await?;
     } else if let Power::Wake { mac } = action {
         broadcast(mac)?;
     } else {
         bail!("Choose a host for this action");
     }
-    Ok(match action {
+    Ok(accepted_message(action))
+}
+
+pub(crate) async fn request_remote(addr: std::net::SocketAddr, action: Power) -> Result<()> {
+    if phone::request_agent(addr, action).await? {
+        return Ok(());
+    }
+    request_host(addr, action).await
+}
+
+async fn request_host(addr: std::net::SocketAddr, action: Power) -> Result<()> {
+    let endpoint = net::client()?;
+    let conn = client::open(&endpoint, addr).await?;
+    let (mut send, mut recv) = conn.open_bi().await?;
+    proto::write_msg(
+        &mut send,
+        &Hello {
+            version: proto::VERSION,
+            request: Request::Power(action),
+        },
+    )
+    .await?;
+    let result =
+        tokio::time::timeout(Duration::from_secs(40), proto::read_msg::<Reply>(&mut recv)).await;
+    conn.close(0u32.into(), b"power request done");
+    match result {
+        Ok(Ok(Some(Reply::PowerAccepted))) => Ok(()),
+        Ok(Ok(Some(Reply::Refused(reason)))) => bail!("{reason}"),
+        _ => bail!(
+            "No power reply from {addr}. If the host disconnected, the request may have taken \
+             effect. Check the computer and make sure its ORD version supports power controls."
+        ),
+    }
+}
+
+pub(crate) fn accepted_message(action: Power) -> &'static str {
+    match action {
         Power::Sleep => "Sleep requested.",
         Power::Shutdown => "Shutdown requested.",
         Power::Wake { .. } => "Wake packet sent. Allow time for the computer to come online.",
-    })
+    }
 }
 
 pub(crate) async fn execute(action: Power) -> Result<()> {

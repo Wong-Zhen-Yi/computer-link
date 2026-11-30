@@ -451,7 +451,14 @@ async fn accept_files(
         }
         Err(e) => (Reply::Refused(format!("{e:#}")), None),
     };
-    reply(&mut send, response).await?;
+    // Viewers that know `FileFeatures` read it after the reply; others ignore it.
+    tokio::time::timeout(Duration::from_secs(2), async {
+        proto::write_msg_with(&mut send, &response, &transfer::FEATURES).await?;
+        send.finish()?;
+        anyhow::Ok(())
+    })
+    .await
+    .context("the viewer did not read the reply")??;
     if let Some(chosen) = chosen {
         transfer::receive_all(conn, device, chosen).await;
     }
@@ -929,7 +936,7 @@ async fn session(
         let accepted = Reply::Accepted(desktop.accepted.clone());
         tokio::time::timeout_at(
             desktop.deadline + Duration::from_secs(1),
-            proto::write_msg(&mut ctl_send, &accepted),
+            proto::write_msg_with(&mut ctl_send, &accepted, &transfer::FEATURES),
         )
         .await??;
 

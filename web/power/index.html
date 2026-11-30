@@ -1,0 +1,54 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <meta name="theme-color" content="#11151c">
+  <title>ORD Power</title>
+  <link rel="stylesheet" href="/power/app.css">
+  <script src="/power/app.js" defer></script>
+</head>
+<body>
+  <main>
+    <header>
+      <span class="brand">ORD</span>
+      <h1>Power controls</h1>
+      <p id="relay"></p>
+    </header>
+    <section id="enrollment" hidden>
+      <h2>Pair this phone</h2>
+      <p>Allow this browser to control your computers over Tailscale.</p>
+      <button class="primary" id="pair" type="button">Pair this phone</button>
+    </section>
+    <section id="controls" hidden>
+      <label for="device">Computer</label>
+      <select id="device"></select>
+      <div class="actions">
+        <button class="primary" id="wake" type="button">Wake</button>
+        <button id="sleep" type="button">Sleep…</button>
+        <button class="danger" id="shutdown" type="button">Shut down…</button>
+      </div>
+      <p id="wake-note"></p>
+      <details>
+        <summary>Connection settings</summary>
+        <div id="network-fields">
+          <label for="mac">Wired adapter MAC address</label>
+          <input id="mac" type="text" placeholder="00:11:22:33:44:55" maxlength="17" autocapitalize="off" spellcheck="false">
+          <label for="port">ORD port</label>
+          <input id="port" type="number" min="1" max="65535" inputmode="numeric">
+        </div>
+      </details>
+    </section>
+    <p id="status" role="status" aria-live="polite">Loading power controls…</p>
+    <button id="refresh" type="button" hidden>Reload computers</button>
+  </main>
+  <dialog id="confirm" aria-labelledby="confirm-title" aria-describedby="confirm-note">
+    <h2 id="confirm-title"></h2>
+    <p id="confirm-note"></p>
+    <div class="actions">
+      <button id="confirm-cancel" type="button" autofocus>Cancel</button>
+      <button id="confirm-action" type="button"></button>
+    </div>
+  </dialog>
+</body>
+</html>

@@ -7,7 +7,8 @@ over Tailscale or the LAN. Hosts: Linux, Windows and macOS. A fresh codebase
 with its own streaming pipeline, built on standard libraries.
 
 Out of scope: connections over the public internet, our own relay or NAT
-traversal, support sessions for other people, and phone or tablet access.
+traversal, support sessions for other people, and desktop streaming to phones
+or tablets.
 
 ## Status
 
@@ -32,7 +33,7 @@ input tests. Not yet tested between two machines.
 | --- | --- |
 | `src/main.rs` | Launcher and CLI commands |
 | `src/launcher.rs`, `src/terminal.rs` | Single-instance launcher, `cl restart`, and adding the `cl` terminal command when the launcher opens |
-| `src/update.rs`, `build.rs` | Updating from GitHub before a plain `cl` opens the launcher, `cl update`, and the launcher's Check for updates |
+| `src/update.rs`, `build.rs` | Updating from GitHub before a plain `cl` opens the launcher, `cl update`, and the launcher's Check for updates; `cl config` after each install; `Program`, which the launcher and background host watch to restart onto a new install |
 | `src/gui.rs` | Launcher state: device probing, host control, outgoing session processes and settings changes |
 | `src/gui/` | Launcher window: layout (`view.rs`), host settings (`dialogs.rs`), Check for updates (`updates.rs`), colours and fonts (`theme.rs`), painted controls and icons (`widgets.rs`) |
 | `src/hosting.rs`, `src/settings.rs` | Background host supervision, local control, startup registration and shared settings |
@@ -40,6 +41,7 @@ input tests. Not yet tested between two machines.
 | `src/tailnet.rs`, `src/net.rs` | Tailscale identity and QUIC transport |
 | `src/lan.rs` | LAN addresses, connection routes and one-time session tickets |
 | `src/power.rs`, `src/gui/power.rs` | Power requests, Wake-on-LAN broadcasts, and the launcher's per-device controls |
+| `src/phone.rs`, `src/phone/pairing.rs`, `src/gui/phone.rs`, `web/power/` | Tailscale HTTP power panel, browser enrollment and launcher pairing |
 | `src/proto.rs`, `src/profile.rs` | Wire framing and desktop presets |
 | `src/media.rs`, `src/host.rs`, `src/client.rs` | Desktop capture, audio, input and playback |
 | `src/clipboard.rs` | Plain-text clipboard polling and exchange for native desktop sessions |
@@ -129,6 +131,36 @@ launcher keeps the target's MAC address and optional relay in its preferences.
 The power request and reply variants are appended so existing wire tags stay
 compatible.
 
+### Phone pairing
+
+The separate `cl power-agent` process serves the power panel on its
+Tailscale IPv4 address and configured TCP port. On Linux and Windows,
+`cl config` registers it at sign-in separately from desktop hosting. The browser uses HTTP inside Tailscale’s encrypted
+WireGuard tunnel. The host checks the connecting address with Tailscale
+before it handles any HTTP requests and accepts only untagged devices from
+the same account. The agent rebinds when the local Tailscale identity or
+configured port changes.
+
+The launcher creates a five-minute, single-use code in the local ORD data
+directory. It displays both a QR code and a copyable URL with the code in the
+fragment. The browser redeems it by POST and stores the session token in
+origin-scoped local storage. The browser sends the token in the Authorization
+header for API requests. Codes and sessions are scoped to the host address,
+port and Tailscale user. The launcher can revoke all sessions, and serialized
+updates prevent concurrent redemption. The server checks the exact origin
+and JSON content type for POSTs. The browser keeps the selected computer, its
+ORD port and its Wake-on-LAN MAC address in local storage.
+
+The panel lists same-owner computers from Tailscale, including offline ones.
+Sleep and shutdown run locally for the relay or use the target's power
+agent over HTTP. The native endpoint requires a non-safelisted identifying
+header, accepts no browser Origin, and uses the same-owner Tailscale check
+before dispatch. Clients can fall back to the existing QUIC power request
+for older hosts when the agent is absent or explicitly rejects the route. Wake sends the magic packet from the relay's LAN,
+so the relay must stay online separately from the sleeping computer. The
+panel never opens a desktop session or claims its slot. The retired
+`Request::RetiredPhoneLink` and matching reply keep their existing wire tags.
+
 ## Host lifecycle and launcher
 
 On Linux X11, a per-user XDG startup entry runs the supervisor at sign-in.
@@ -215,10 +247,10 @@ A plain `cl` in a terminal runs `update::on_launch` before `launcher::open`.
    directory is also never locked by a running ORD, which matters on
    Windows. A worktree already at the commit is left as it is, so an
    unchanged commit costs only cargo's freshness check.
-4. Check again that no launcher is open, because an open launcher starts its
-   sessions from its own program path. Linux would find that file deleted,
-   and Windows would start the new file under the old launcher. Then replace
-   the running program and, on Linux, the per-user copy. Unix renames a copy
+4. Replace the running program and, on Linux, the per-user copy, then run
+   `cl config` from it (below). A launcher that opened during the build
+   starts its sessions from its own program path, so it notices the new file
+   and restarts onto it once no session from it is open (below). Unix renames a copy
    over the old file. Windows renames the running `ord.exe` to `ord.exe.old`
    (or `.old-N` while an old copy still runs) and deletes those copies on a
    later update. The path stays the same, so the firewall rule, Path entry
@@ -243,17 +275,46 @@ straight away by starting the installed program as `cl restart`
 it waits for the user to click **Restart to update**, and refuses new
 sessions meanwhile, because its own program path is gone.
 
-The launcher also runs `update::check` by itself when it opens and then every
-hour (`CHECK_EVERY`), because autostart, the tray and the Chrome extension
-open it without a terminal, so `on_launch` never runs for them. An automatic
-check only fetches. A newer commit turns the button into **Update to**, and
-building still waits for a click so it never takes the CPU during a session.
-Other results, including fetch errors when offline, go to the Activity log
-only.
+Every install, from a terminal or the launcher, then runs `cl config` from
+the installed program (`update::reconfigure`) with stdin closed, so
+`Setup::can_ask` is false: it refreshes ORD's own per-user files (installed
+copy, `cl` link, startup entry, Chrome companion, MCP registrations, Windows
+Path), prints the system changes it would make, and never offers the host
+restart. Its output goes to the terminal or the Activity log, and a
+failure only warns.
 
-Updates never restart hosting. The Linux background host keeps its old file
-open and runs the previous version until the user stops and starts it, and
-the update says so when it is active. Errors are printed and the launcher
+The launcher also updates by itself (`gui/updates.rs`, `Watch`), because
+autostart, the tray and the Chrome extension open it without a terminal, so
+`on_launch` never runs for them. Every 3 s (`LOOK_EVERY`) it:
+
+1. Restarts onto its program file if something replaced it
+   (`update::Program` compares size, mtime and inode with what it saw at
+   start; installs rename a complete file into place, so a changed file is
+   ready to run). That covers `cl update` and `cl config` too, so the
+   terminal update no longer refuses to install while a launcher is open.
+   It restarts once no session from it is open, and refuses new sessions
+   until then.
+2. Builds an offered commit once `idle_for_update`: no session from the
+   launcher and no `State::Busy` host. Builds started here run at low
+   priority (`setpriority` on Linux, `BELOW_NORMAL_PRIORITY_CLASS` on
+   Windows). A commit named in `update.json` as failed waits for a click.
+3. Starts `update::check` when `CHECK_EVERY` (5 minutes) has passed or
+   `update::remote_stamp` changed: the mtimes of
+   `.git/refs/remotes/origin/<branch>` and `.git/packed-refs` in
+   `ORD_REPO`, which a push or pull in the clone updates. The stamp is
+   re-read after each check so ORD's own fetch doesn't trigger another.
+   Automatic results other than a newer commit, including fetch errors when
+   offline, go to the Activity log only.
+
+Updates never end a session. The background host supervisor, on Linux and
+Windows, keeps an `update::Program` for its own program file and checks it
+every 10 s (`hosting::LOOK_EVERY`). Once it was replaced and the managed
+host isn't `State::Busy`, the supervisor stops the managed host, leaves
+`supervise_until_replaced` so its lock, control socket or pipe, and tray
+icon are released, and starts the new program with the same arguments:
+`exec` on Linux (same PID, so whatever started it doesn't notice), a new
+detached process on Windows. A supervisor older than this does not do this,
+so the first move onto it needs **Stop hosting**, then **Start hosting**. Errors are printed and the launcher
 opens anyway. Only a failure to start the new program stops `cl`.
 
 ## File transfer
@@ -310,6 +371,15 @@ The tools add no new listener or protocol messages. `list_devices` and
 (`client::survey`, `transfer::Target`). `start_session` starts a detached
 `cl connect`, logs to a file, and waits up to 25 s for the `connected to ` line
 or for the process to exit. `open_launcher` is `launcher::open_detached`.
+
+`run_command` resolves a device from the same owned, untagged computers that
+`list_devices` surveys, then invokes OpenSSH with its Tailscale IP. SSH handles
+host-key verification and user authentication. The command is passed as one
+argument for the remote shell. The connection runs in batch mode without a
+PTY, and both output pipes are drained concurrently with a 32 KiB capture cap
+per pipe. Nonzero SSH exits return the exit code and captured output as a tool
+error. The deadline closes the local SSH process. Remote process lifetime
+after disconnect is controlled by the host and command.
 
 `cl config` registers the server (`agents.rs`). For Claude Code it uses `claude
 mcp add --scope user`, because Claude Code keeps rewriting `~/.claude.json`

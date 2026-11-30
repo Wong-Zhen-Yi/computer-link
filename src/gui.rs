@@ -13,6 +13,7 @@ use eframe::egui;
 
 mod dialogs;
 mod folders;
+mod phone;
 mod power;
 mod theme;
 mod updates;
@@ -399,6 +400,7 @@ struct Gui {
     send_folders: HashMap<String, String>,
     wake_settings: HashMap<String, power::WakeSettings>,
     power_dialog: Option<power::Dialog>,
+    phone_pairing: Option<phone::Pairing>,
     /// The open "choose a folder" window.
     browser: Option<folders::Browser>,
     log: Log,
@@ -408,8 +410,8 @@ struct Gui {
     notice: Option<String>,
     /// "Check for updates" and the update it may be installing.
     updates: updates::Updates,
-    /// When updates were last checked, by the launcher or the button.
-    update_checked: Option<Instant>,
+    /// What the launcher watches to update by itself.
+    update_watch: updates::Watch,
 }
 
 impl Gui {
@@ -465,6 +467,7 @@ impl Gui {
                 .and_then(|json| serde_json::from_str(&json).ok())
                 .unwrap_or_default(),
             power_dialog: None,
+            phone_pairing: None,
             browser: None,
             log: Arc::default(),
             show_log: false,
@@ -472,7 +475,7 @@ impl Gui {
             save_preferences: true,
             notice,
             updates: updates::Updates::default(),
-            update_checked: None,
+            update_watch: updates::Watch::default(),
         })
     }
 

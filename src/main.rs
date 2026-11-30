@@ -12,6 +12,7 @@ mod launcher;
 mod mcp;
 mod media;
 mod net;
+mod phone;
 mod power;
 mod profile;
 mod proto;
@@ -118,6 +119,13 @@ enum Command {
     Power {
         #[command(subcommand)]
         action: power::Command,
+    },
+    /// Run the phone power service independently of desktop hosting.
+    PowerAgent {
+        #[arg(long, value_parser = clap::value_parser!(u16).range(1..))]
+        port: Option<u16>,
+        #[arg(long, hide = true)]
+        background: bool,
     },
     /// Request Windows sleep in a child process with its own privilege token.
     #[cfg(windows)]
@@ -293,6 +301,15 @@ fn run(cli: Cli) -> Result<()> {
             port,
         } => transfer::run(device, port, files, to, via),
         Command::Power { action } => host_runtime()?.block_on(action.run()),
+        Command::PowerAgent { port, background } => {
+            #[cfg(windows)]
+            if background {
+                hosting::detach_console();
+            }
+            #[cfg(not(windows))]
+            let _ = background;
+            host_runtime()?.block_on(phone::run(port))
+        }
         #[cfg(windows)]
         Command::WindowsSuspend => power::suspend_windows(),
         Command::Mcp => mcp::run(),

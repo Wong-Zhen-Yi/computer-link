@@ -22,8 +22,11 @@ use winit::window::{CursorGrabMode, Fullscreen, Window, WindowId};
 
 use crate::lan::{self, Route};
 use crate::media::{self, Pipe};
+use crate::net::Traffic;
 use crate::profile::Profile;
-use crate::proto::{self, Hello, Input, MouseButton, Reply, Request, Session, VideoHeader};
+use crate::proto::{
+    self, FileFeatures, Hello, Input, MouseButton, Reply, Request, Session, VideoHeader,
+};
 use crate::tailnet::{self, Path};
 use crate::{clipboard, net, transfer};
 
@@ -71,7 +74,7 @@ pub fn run(opts: Options) -> Result<()> {
         }
     }
 
-    let (conn, session, (mut send, mut recv), via) =
+    let (conn, session, (mut send, mut recv), via, features) =
         rt.block_on(connect(addr, opts.profile.client_request(), opts.route))?;
     log::info!(
         "connected to {} ({}) over {via}: {}x{} at {} fps, {} profile, encoder {}, audio {}, decoder {decoder}",
@@ -120,6 +123,7 @@ pub fn run(opts: Options) -> Result<()> {
         rt,
         conn,
         session,
+        features,
         decoder,
         proxy: event_loop.create_proxy(),
         window: None,
@@ -203,12 +207,13 @@ async fn connect(
     Session,
     (quinn::SendStream, quinn::RecvStream),
     &'static str,
+    FileFeatures,
 )> {
     let tailnet = net::client()?;
     let lan = match route {
         Route::Tailscale => None,
-        Route::Lan => Some(open_lan(&tailnet, addr).await?),
-        Route::Auto => match open_lan(&tailnet, addr).await {
+        Route::Lan => Some(open_lan(&tailnet, addr, Traffic::Desktop).await?),
+        Route::Auto => match open_lan(&tailnet, addr, Traffic::Desktop).await {
             Ok(lan) => Some(lan),
             Err(e) => {
                 log::info!("LAN unavailable, using Tailscale: {e:#}");
@@ -233,12 +238,17 @@ async fn connect(
         },
     )
     .await?;
-    let reply = tokio::time::timeout(Duration::from_secs(15), proto::read_msg::<Reply>(&mut recv))
-        .await
-        .context("the host did not start streaming in time")??;
+    let reply = tokio::time::timeout(
+        Duration::from_secs(15),
+        proto::read_msg_with::<Reply, FileFeatures>(&mut recv),
+    )
+    .await
+    .context("the host did not start streaming in time")??;
     match reply {
-        Some(Reply::Accepted(session)) => Ok((conn, session, (send, recv), via)),
-        Some(Reply::Refused(why)) => bail!("the host refused: {why}"),
+        Some((Reply::Accepted(session), features)) => {
+            Ok((conn, session, (send, recv), via, features))
+        }
+        Some((Reply::Refused(why), _)) => bail!("the host refused: {why}"),
         _ => bail!("unexpected reply from the host"),
     }
 }
@@ -248,6 +258,7 @@ async fn connect(
 pub(crate) async fn open_lan(
     tailnet: &quinn::Endpoint,
     addr: SocketAddr,
+    traffic: Traffic,
 ) -> Result<(quinn::Endpoint, quinn::Connection, proto::LanTicket)> {
     let local: Vec<(Ipv4Addr, u8)> = lan::addresses()
         .into_iter()
@@ -272,7 +283,7 @@ pub(crate) async fn open_lan(
         let certificate = pair.certificate.clone();
         let remote = SocketAddr::from((theirs, addr.port()));
         attempts.spawn(async move {
-            let endpoint = net::lan_client(SocketAddr::from((mine, 0)), certificate)?;
+            let endpoint = net::lan_client(SocketAddr::from((mine, 0)), certificate, traffic)?;
             let connecting = endpoint.connect(remote, net::CERT_NAME)?;
             let conn = tokio::time::timeout(Duration::from_secs(2), connecting)
                 .await
@@ -504,6 +515,8 @@ struct App {
     rt: tokio::runtime::Runtime,
     conn: quinn::Connection,
     session: Session,
+    /// What the host supports for files dropped on the window.
+    features: FileFeatures,
     decoder: String,
     proxy: EventLoopProxy<UserEvent>,
     window: Option<Arc<Window>>,
@@ -602,6 +615,7 @@ impl App {
         self.rt.spawn(send_dropped(
             self.conn.clone(),
             self.session.host.name.clone(),
+            self.features,
             rx,
             self.proxy.clone(),
         ));
@@ -947,14 +961,16 @@ async fn send_input(conn: quinn::Connection, mut rx: mpsc::UnboundedReceiver<Inp
 }
 
 /// Sends files dropped on the window, one at a time, on the session connection.
+/// A file cut off when the session ends continues when it is dropped again.
 async fn send_dropped(
     conn: quinn::Connection,
     host: String,
+    features: FileFeatures,
     mut rx: mpsc::UnboundedReceiver<PathBuf>,
     proxy: EventLoopProxy<UserEvent>,
 ) {
     while let Some(path) = rx.recv().await {
-        transfer::send_files(&conn, &host, std::slice::from_ref(&path)).await;
+        transfer::send_files(&conn, &host, std::slice::from_ref(&path), features.resume).await;
         let _ = proxy.send_event(UserEvent::FileDone);
     }
 }

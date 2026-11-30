@@ -38,6 +38,8 @@ capture are outside this spec.
   Turning off **Host at sign-in** also stops the managed host and persists
   across logins. Respect OS-level startup and permission settings and show
   when they prevent startup. Uninstall removes ORD's startup registration.
+  Phone power is served by a separate process and remains available when
+  desktop hosting is stopped.
 - Keep `cl host` available for foreground use. Coordinate automatic,
   launcher and CLI starts so only one host owns the configured port per
   machine. If ORD already owns it, report the existing host. If another

@@ -19,6 +19,10 @@ impl State {
     }
 }
 
+/// How often a background host looks at its program file for an update.
+#[cfg(any(target_os = "linux", windows))]
+const LOOK_EVERY: std::time::Duration = std::time::Duration::from_secs(10);
+
 pub async fn shutdown_signal() {
     #[cfg(unix)]
     {
@@ -59,9 +63,11 @@ mod linux {
 
     use super::{State, shutdown_signal};
     use crate::settings::{Settings, atomic_write, data_dir};
+    use crate::update::Program;
 
     const HANDOFF: Duration = Duration::from_secs(3);
     const ENTRY: &str = "open-remote-desktop-host.desktop";
+    const POWER_ENTRY: &str = "open-remote-desktop-power.desktop";
 
     fn private_directory(dir: &Path, meta: &fs::Metadata) -> Result<()> {
         ensure!(
@@ -197,6 +203,41 @@ mod linux {
     }
 
     fn register(exe: &Path) -> Result<()> {
+        register_entry(
+            exe,
+            &register_path()?,
+            "Open Remote Desktop Host",
+            "background-host --login",
+        )
+    }
+
+    fn power_entry() -> Result<PathBuf> {
+        Ok(register_path()?.with_file_name(POWER_ENTRY))
+    }
+
+    pub fn register_power_agent(exe: &Path) -> Result<()> {
+        let entry = power_entry()?;
+        if !entry.try_exists()? {
+            register_entry(exe, &entry, "ORD Phone Power", "power-agent --background")?;
+        }
+        Ok(())
+    }
+
+    pub fn power_agent_running() -> Result<bool> {
+        Ok(lock(&runtime_dir()?, "phone-power.lock")?.is_none())
+    }
+
+    async fn uninstall_power_agent() -> Result<()> {
+        match fs::remove_file(power_entry()?) {
+            Ok(()) => {}
+            Err(e) if e.kind() == io::ErrorKind::NotFound => {}
+            Err(e) => return Err(e.into()),
+        }
+        let _ = request(&runtime_dir()?.join("phone-power.sock"), b'Q').await?;
+        Ok(())
+    }
+
+    fn register_entry(exe: &Path, path: &Path, name: &str, args: &str) -> Result<()> {
         let exe = exe
             .to_str()
             .context("installation path must be valid UTF-8")?;
@@ -211,9 +252,9 @@ mod linux {
             .replace('$', "\\\\$")
             .replace('%', "%%");
         let body = format!(
-            "[Desktop Entry]\nType=Application\nName=Open Remote Desktop Host\nExec=\"{escaped}\" background-host --login\nTerminal=false\n"
+            "[Desktop Entry]\nType=Application\nName={name}\nExec=\"{escaped}\" {args}\nTerminal=false\n"
         );
-        atomic_write(&register_path()?, |file| {
+        atomic_write(path, |file| {
             std::io::Write::write_all(file, body.as_bytes())?;
             Ok(())
         })
@@ -356,6 +397,7 @@ mod linux {
     }
 
     pub async fn uninstall() -> Result<()> {
+        uninstall_power_agent().await?;
         remove_registration()?;
         stop().await?;
         let exe = binary_path()?;
@@ -671,20 +713,52 @@ mod linux {
             .open(path)?)
     }
 
+    /// `ord background-host`: keeps `ord host --managed` running until
+    /// hosting is stopped or the login ends. When an update or `cl config`
+    /// replaces the program, it moves onto the new one once nobody is
+    /// connected, by running it in place of this process.
     pub async fn supervise(login: bool) -> Result<()> {
-        if !graphical_session() || (login && startup_status(&Settings::read()?)? != "Enabled") {
+        let Some(program) = supervise_until_replaced(login).await? else {
             return Ok(());
+        };
+        log::info!("restarting the background host on the new version");
+        let e = Command::new(program.path())
+            .args(std::env::args_os().skip(1))
+            .exec();
+        Err(e).context("could not restart the background host on the new version")
+    }
+
+    /// Resolves once `program` was replaced and the managed host has no
+    /// session, so moving to the new version ends nothing.
+    async fn replaced_while_idle(program: &Program, dir: &Path) {
+        loop {
+            tokio::time::sleep(super::LOOK_EVERY).await;
+            if program.replaced()
+                && !matches!(
+                    request(&dir.join("host.sock"), b'S').await,
+                    Ok(Some(State::Busy(_)))
+                )
+            {
+                return;
+            }
+        }
+    }
+
+    /// Supervises until hosting stops, or returns the replaced program.
+    async fn supervise_until_replaced(login: bool) -> Result<Option<Program>> {
+        if !graphical_session() || (login && startup_status(&Settings::read()?)? != "Enabled") {
+            return Ok(None);
         }
         let dir = runtime_dir()?;
         let Some(control) = Control::bind("supervisor")? else {
-            return Ok(());
+            return Ok(None);
         };
         let stopped = dir.join("stop");
         // Autostart can run again during a desktop session. Only a new sign-in
         // or an explicit Start should clear a stop for the current login.
         let current_login = login_id();
         if login && current_login.is_some() && stopped_this_login(&dir) {
-            return Ok(());
+            return Ok(None);
         }
         match fs::remove_file(&stopped) {
             Ok(()) => {}
@@ -709,10 +783,11 @@ mod linux {
         };
         tokio::pin!(shutdown);
         let mut delay = Duration::from_secs(1);
-        let exe = std::env::current_exe()?;
+        let program = Program::running()?;
+        let exe = program.path().to_path_buf();
         loop {
             if stopped.exists() {
-                return Ok(());
+                return Ok(None);
             }
             state.send_replace(State::Starting);
             let began = tokio::time::Instant::now();
@@ -739,21 +814,31 @@ mod linux {
                 });
             }
             let mut child = command.spawn().context("could not start managed host")?;
-            let exit = tokio::select! {
-                exit = child.wait() => exit?,
-                _ = &mut shutdown => {
+            let replaced = tokio::select! {
+                exit = child.wait() => Err(exit?),
+                _ = &mut shutdown => Ok(false),
+                _ = replaced_while_idle(&program, &dir) => Ok(true),
+            };
+            let exit = match replaced {
+                Err(exit) => exit,
+                Ok(replaced) => {
                     if let Some(pid) = child.id() {
                         // SAFETY: this PID belongs to the unreaped child.
-                        unsafe { libc::kill(pid as i32, libc::SIGTERM); }
+                        unsafe {
+                            libc::kill(pid as i32, libc::SIGTERM);
+                        }
                     }
-                    if tokio::time::timeout(Duration::from_secs(5), child.wait()).await.is_err() {
+                    if tokio::time::timeout(Duration::from_secs(5), child.wait())
+                        .await
+                        .is_err()
+                    {
                         child.kill().await?;
                     }
-                    return Ok(());
+                    return Ok(replaced.then_some(program));
                 }
             };
             if stopped.exists() || (exit.success() && lock(&dir, "host.lock")?.is_none()) {
-                return Ok(());
+                return Ok(None);
             }
             if began.elapsed() >= Duration::from_secs(60) {
                 delay = Duration::from_secs(1);
@@ -764,7 +849,7 @@ mod linux {
             )));
             tokio::select! {
                 _ = tokio::time::sleep(delay) => {},
-                _ = &mut shutdown => return Ok(()),
+                _ = &mut shutdown => return Ok(None),
             }
             delay = (delay * 2).min(Duration::from_secs(30));
         }

@@ -18,6 +18,8 @@ experimental, as are the Windows and macOS desktop hosts. See [docs/design.md](d
   session then streams directly over the LAN, skipping Tailscale. See
   [LAN sessions](#lan-sessions).
 - Send files over the LAN without opening a desktop session. See [File transfer](#file-transfer).
+- Pair a phone over Tailscale for sleep, wake and shutdown. See
+  [Phone power controls](#phone-power-controls).
 
 ## Set up
 
@@ -30,9 +32,10 @@ or `FAIL` (ORD needs it).
 | --- | --- |
 | GStreamer plugins for hosting and viewing | Installs missing plugins with `apt-get` on Debian and Ubuntu, or `winget` on Windows |
 | Tailscale | Installs it, starts its service and signs in |
-| Firewall | Allows UDP 47820 for desktop sessions and file transfers on Tailscale in ufw. On Windows, adds a UDP rule for `ord.exe` that accepts Tailscale and local subnet addresses |
+| Firewall | Allows UDP 47820 for desktop sessions and file transfers and TCP 47820 for the phone power panel on Tailscale in ufw. On Windows, also allows desktop and file traffic from the LAN |
 | ORD install (Linux) | Installs a per-user copy, the `cl` terminal command and hosting at X11 sign-in |
 | Background host (Linux) | Reports its state. After an update, offers to restart it on the new version |
+| Phone power (Linux and Windows) | Registers a separate power service at sign-in and starts it from a desktop session |
 | Background host (Windows) | Adds ORD to Task Manager's Startup apps (unless Host at sign-in is off), starts it and reports its state |
 | Chrome companion | Registers the Chrome extension's companion when Chrome is installed |
 | Claude Code, Codex | Registers ORD's MCP server (`cl mcp`) with each coding agent that is installed. See [Coding agents](#coding-agents) |
@@ -102,34 +105,44 @@ Checking for updates and dependencies. To skip this, run `cl --skip-checks` or s
    later ones are incremental. The cargo output shows in the terminal. A build
    that fails isn't retried on each launch. Run `cl update` to retry it.
 3. It replaces the program you ran, and on Linux the per-user copy that
-   `~/.local/bin/cl` and background hosting use, then opens the new version.
-   On Windows the old `ord.exe` is renamed to `ord.exe.old` and deleted by a
-   later update.
-4. It runs the GStreamer and Tailscale checks from `cl config --check`
-   and prints only what needs attention. Run `cl config` to fix it.
+   `~/.local/bin/cl` and background hosting use. On Windows the old `ord.exe`
+   is renamed to `ord.exe.old` and deleted by a later update.
+4. It runs `cl config` from the new program, so the setup that points at ORD
+   (the `cl` command, the startup entry, the Chrome companion, the Claude Code
+   and Codex MCP registrations, the Windows Path entry) follows the new
+   version. It runs without asking anything: changes that need `sudo` or an
+   administrator are only printed, and hosting isn't restarted by it.
+5. It opens the new version and runs the GStreamer and Tailscale checks from
+   `cl config --check`, printing only what needs attention.
 
-Updates never restart hosting. On Linux the background host keeps running the
-previous version until you click **Stop hosting**, then **Start hosting**. If
-the launcher is already open, `cl` only brings it forward. Close it to update.
-A build that ends while the launcher is open installs the next time you run
-`cl`. A build with commits that aren't on `origin/master` is left alone.
+Updates never end a session. The launcher and the background host each
+notice when a new program is installed over theirs, by an update or by
+`cl config`, and restart on it by themselves: the launcher once no session is
+open from it, the background host once nobody is connected to this
+computer. Until then they run the previous version. A build with commits
+that aren't on `origin/master` is left alone.
 
-In the launcher, **Check for updates** next to the version does the same
-from the window. When `origin/master` has new commits, the button becomes
-**Update to** the new commit. It builds in the background (cargo's progress
-shows under **Activity**), installs, then restarts the launcher on the new
-version. Sessions started from the launcher end when it restarts, so with a
-session open it waits and shows **Restart to update** instead. Hosting
-carries on. Unlike a plain `cl`, the button offers a commit that failed to
-build before.
+The launcher keeps itself current without a click, because it's usually
+opened without a terminal (sign-in, the tray, the Chrome extension), where
+`cl`'s check doesn't run:
 
-The launcher also checks by itself when it opens and every hour after,
-because it's usually opened without a terminal (sign-in, the tray, the Chrome
-extension), where `cl`'s check doesn't run. It only looks: when GitHub has a
-newer commit, the button turns into **Update to**, and nothing builds until
-you click it. If the build can't update itself, for example because it
-doesn't know which git commit it came from, the launcher says so once at the
-top of the window. `cl --version` shows the commit, as in `0.1.0 (74addb1)`.
+- It checks GitHub when it opens, every 5 minutes after, and within a few
+  seconds of the clone's copy of `origin/master` moving, as a `git push` or
+  `git pull` in that clone does.
+- A newer commit builds by itself once nothing is connected through this
+  computer, at low priority so it doesn't slow down whatever else runs.
+  Cargo's progress shows under **Activity**. Then it installs, runs
+  `cl config`, and restarts as described above.
+- A commit that failed to build is built again only when you click, or once
+  GitHub has a newer one.
+
+**Check for updates** next to the version checks straight away. When
+`origin/master` has new commits, the button becomes **Update to** the new
+commit, and clicking it builds now, even with a session open. With a
+session open after the install, the launcher shows **Restart to update**
+and waits. If this build can't update itself, for example because it doesn't
+know which git commit it came from, the launcher says so once at the top of
+the window. `cl --version` shows the commit, as in `0.1.0 (74addb1)`.
 
 `cl update` checks, builds and installs without opening the launcher, and
 works without a graphical session. Checks are skipped without a terminal,
@@ -235,6 +248,34 @@ cl power wake 00:11:22:33:44:55 --via always-on-pc
 cl power shutdown room-pc
 ```
 
+### Phone power controls
+
+1. Connect the phone to Tailscale using the same account as your computers.
+2. On the ORD computer that will serve the panel, run `cl config` to set up
+   the phone power service. In the launcher, open **This computer → Pair phone**,
+   start phone power if prompted, and select **Generate pairing code**.
+3. Scan the QR code or use **Copy link** and open the link on your phone.
+   The HTTP link uses the computer’s Tailscale IPv4 address, so MagicDNS and
+   Tailscale DNS can be off. Tailscale’s WireGuard tunnel encrypts the traffic.
+4. Tap **Pair this phone**, then choose a computer and an action. The pairing
+   code expires after five minutes and works once. Bookmark the power panel
+   after pairing to return to it in the same browser. Use **Unpair all
+   phones** in the launcher to revoke access on that relay.
+
+For Sleep and Shut down, set up the power service with `cl config` on each
+target. It runs independently of desktop hosting. **Stop hosting** and
+**Host at sign-in** control desktop hosting and file transfers. To run the
+power service in the foreground, use `cl power-agent`. If the target uses
+a custom ORD port, enter it under **Connection settings**. If upgrading from
+a build that served the phone panel through the desktop host, restart that
+old host once to release the TCP port.
+
+For Wake, pair on a second ORD computer that stays awake on the target’s LAN.
+Enter the target’s wired adapter MAC address under **Connection settings**.
+That relay sends the Wake-on-LAN packet, including when the phone is away from
+home. The relay can itself sleep or shut down, which takes its panel offline.
+Run `cl config` on the relay if its firewall blocks TCP access to the host port.
+
 ### Clipboard sync
 
 In an interactive desktop session, copy text on either computer and paste it
@@ -306,6 +347,7 @@ with your devices for you:
 | --- | --- |
 | `list_devices` | Lists your devices, as `cl devices` does |
 | `send_files` | Sends files to a device, as `cl send` does, with optional `to` and `via` |
+| `run_command` | Runs a non-interactive shell command over SSH on one of your Tailscale computers and returns the exit code, stdout, and stderr |
 | `start_session` | Opens a desktop session window on this computer, as `cl connect` does, and waits until it connects. You control the session. The agent can't see the remote screen |
 | `open_launcher` | Opens the ORD window, or brings it to the front |
 
@@ -321,10 +363,23 @@ pointing at the installed program (Linux) or `ord.exe` (Windows):
 An existing server named `ord` that doesn't run ORD is left alone. To register
 by hand, or with another MCP client, run `cl mcp` (or the full path to `ord`
 followed by `mcp`) as a stdio server. Restart the agent after registering.
-The tools reach other devices over Tailscale (or the LAN after Tailscale
+The desktop and file tools reach other devices over Tailscale (or the LAN after Tailscale
 pairing), the same as the terminal commands, so hosts still accept only your
 own devices. A session started by an agent logs to
 `agent-session-<device>.log` in ORD's data directory.
+
+`run_command` requires OpenSSH on the agent's computer and a working SSH
+login on the destination. Set up and verify that login using the destination's
+Tailscale IP before using the tool. The SSH host key must already be trusted,
+and authentication must work without a prompt. ORD hosting is optional for
+this tool.
+
+For example, `{"device":"room-pc","command":"hostname","user":"sam"}` runs
+`hostname` as `sam`. Omit `user` and `port` to use your SSH configuration for
+the Tailscale IP. `timeout_seconds` defaults to 20 and accepts 1–120. The tool
+returns up to 32 KiB each of stdout and stderr, with flags indicating when
+either was truncated. On timeout the tool closes its SSH connection. The remote
+command may still be running.
 
 ## LAN sessions
 

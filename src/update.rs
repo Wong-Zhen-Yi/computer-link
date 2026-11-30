@@ -9,17 +9,22 @@
 //!    its own target directory, `target/update/build`. The user's checkout
 //!    gets nothing but the fetch, so uncommitted work and a detached HEAD
 //!    don't matter, and the installed program is always a pushed commit;
-//! 3. replaces the program that is running (and the per-user copy on Linux)
-//!    and starts the new version in its place.
+//! 3. replaces the program that is running (and the per-user copy on Linux);
+//! 4. runs `cl config` from the new program ([`reconfigure`]), without a
+//!    terminal, so per-user setup such as the Chrome companion and the MCP
+//!    registrations follows the new version;
+//! 5. starts the new version in its place.
 //!
-//! It never restarts hosting. An open launcher is left alone, and the
-//! update installs on a later run once the launcher has closed.
+//! An update never stops a session. The launcher and the background host
+//! each watch their own program file ([`Program`]) and restart onto a new
+//! one once nothing is connected through them.
 
 use std::fs::{self, File, TryLockError};
 use std::io::{self, BufRead, BufReader, IsTerminal, Read};
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
-use std::time::{Duration, Instant};
+use std::sync::Arc;
+use std::time::{Duration, Instant, SystemTime};
 
 use anyhow::{Context, Result, bail};
 use serde::{Deserialize, Serialize};
@@ -249,7 +254,7 @@ impl Source {
     }
 
     /// Builds `commit`, remembering in `update.json` whether it failed.
-    fn build(&self, dir: &Path, commit: &str, output: Output) -> Result<PathBuf> {
+    fn build(&self, dir: &Path, commit: &str, output: &Output) -> Result<PathBuf> {
         let mut state = State::read(dir);
         let built = match build(&self.git, &self.repo, commit, output) {
             Ok(built) => built,
@@ -357,21 +362,10 @@ fn update(mode: Mode) -> Result<Option<PathBuf>> {
             root.display()
         );
     }
-    let built = source.build(&dir, &upstream, Output::Terminal)?;
+    let built = source.build(&dir, &upstream, &Output::Terminal)?;
 
-    // The launcher may have opened during the build. Replacing its program
-    // would leave it unable to start sessions, so wait for it to close.
-    if crate::launcher::is_open()? {
-        line(
-            Mark::Note,
-            NAME,
-            format!(
-                "built {}. ORD is open, so close it, then run `cl` to switch",
-                short(&upstream)
-            ),
-        );
-        return Ok(None);
-    }
+    // An open launcher (it may have opened during the build) notices its
+    // program file change and restarts onto it once no session is open.
     install_all(&built, &targets)?;
     let shown: Vec<String> = targets.iter().map(|t| t.display().to_string()).collect();
     line(
@@ -379,9 +373,12 @@ fn update(mode: Mode) -> Result<Option<PathBuf>> {
         NAME,
         format!("installed {} at {}", short(&upstream), shown.join(" and ")),
     );
-    #[cfg(target_os = "linux")]
+    let exe = targets.into_iter().next();
+    if let Some(exe) = &exe {
+        reconfigure(exe, &Output::Terminal);
+    }
     host_note();
-    Ok(targets.into_iter().next())
+    Ok(exe)
 }
 
 /// "1 new commit", "3 new commits".
@@ -445,7 +442,7 @@ pub fn check() -> Result<Check> {
 /// it should restart soon after.
 pub fn install_from_launcher(
     commit: &str,
-    progress: impl Fn(String) + Send + 'static,
+    progress: impl Fn(String) + Send + Sync + 'static,
 ) -> Result<PathBuf> {
     let source = Source::locate()?;
     let dir = crate::settings::data_dir()?;
@@ -455,13 +452,146 @@ pub fn install_from_launcher(
     for target in &targets {
         remove_old_copies(target);
     }
-    let built = source.build(&dir, commit, Output::Lines(Box::new(progress)))?;
+    let output = Output::Lines(Arc::new(progress));
+    let built = source.build(&dir, commit, &output)?;
     install_all(&built, &targets)?;
     log::info!("installed {} from the launcher", short(commit));
-    targets
+    let exe = targets
         .into_iter()
         .next()
-        .context("cannot find the ord program")
+        .context("cannot find the ord program")?;
+    reconfigure(&exe, &output);
+    Ok(exe)
+}
+
+/// Whether building `commit` failed before, so the launcher doesn't build
+/// it again by itself on every check. The button still offers it.
+pub fn failed_before(commit: &str) -> bool {
+    crate::settings::data_dir().is_ok_and(|dir| State::read(&dir).failed.as_deref() == Some(commit))
+}
+
+/// Runs `cl config` from `exe`, the program an update just installed, so
+/// per-user setup (the installed copy and `cl` command, the startup entry,
+/// the Chrome companion, the MCP registrations, the Windows Path entry)
+/// matches the new version.
+///
+/// It runs without a terminal, so setup can't ask: it changes only ORD's
+/// own files, prints the system changes it would make, and never restarts
+/// hosting. A failure is reported and the update stands.
+pub fn reconfigure(exe: &Path, output: &Output) {
+    let mut command = Command::new(exe);
+    command.arg("config").stdin(Stdio::null());
+    let result = match output {
+        Output::Terminal => {
+            println!("       Updating this computer's setup for the new version:");
+            command.status().map(|status| (status, String::new()))
+        }
+        Output::Lines(progress) => {
+            command.stdout(Stdio::piped()).stderr(Stdio::piped());
+            command.spawn().and_then(|mut child| {
+                let stderr = child.stderr.take().map(|err| {
+                    let progress = progress.clone();
+                    std::thread::spawn(move || {
+                        BufReader::new(err)
+                            .lines()
+                            .map_while(Result::ok)
+                            .for_each(|text| progress(text))
+                    })
+                });
+                let mut last = String::new();
+                if let Some(out) = child.stdout.take() {
+                    for text in BufReader::new(out).lines().map_while(Result::ok) {
+                        if !text.trim().is_empty() {
+                            last = text.trim().to_string();
+                        }
+                        progress(text);
+                    }
+                }
+                if let Some(reader) = stderr {
+                    let _ = reader.join();
+                }
+                child.wait().map(|status| (status, last))
+            })
+        }
+    };
+    let text = match result {
+        Ok((status, _)) if status.success() => {
+            log::info!("ran `{} config` after the update", exe.display());
+            return;
+        }
+        Ok((_, last)) if !last.is_empty() => format!("setup: {last}"),
+        Ok((status, _)) => format!("setup ended with {status}. Run `cl config`"),
+        Err(e) => format!("could not run `{} config`: {e}", exe.display()),
+    };
+    match output {
+        Output::Terminal => line(Mark::Warning, NAME, text),
+        Output::Lines(progress) => progress(format!("warning: {text}")),
+    }
+}
+
+/// A program file as it was when this process started, to notice when an
+/// update or `cl config` replaces it. Installs always write a complete file
+/// and then rename it into place, so a changed file is ready to run.
+pub struct Program {
+    path: PathBuf,
+    stamp: Option<Stamp>,
+}
+
+/// Size, modification time and, on Unix, the inode.
+type Stamp = (u64, Option<SystemTime>, u64);
+
+fn stamp(path: &Path) -> Option<Stamp> {
+    let meta = fs::metadata(path).ok()?;
+    #[cfg(unix)]
+    let inode = std::os::unix::fs::MetadataExt::ino(&meta);
+    #[cfg(not(unix))]
+    let inode = 0;
+    Some((meta.len(), meta.modified().ok(), inode))
+}
+
+impl Program {
+    /// The program this process runs, as it is now.
+    pub fn running() -> Result<Self> {
+        let path = std::env::current_exe().context("cannot find the ord program")?;
+        #[cfg(unix)]
+        let path = fs::canonicalize(&path)?;
+        Ok(Self::at(path))
+    }
+
+    pub fn at(path: PathBuf) -> Self {
+        let stamp = stamp(&path);
+        Self { path, stamp }
+    }
+
+    pub fn path(&self) -> &Path {
+        &self.path
+    }
+
+    /// Whether a different program file is at the path now.
+    pub fn replaced(&self) -> bool {
+        let now = stamp(&self.path);
+        now.is_some() && now != self.stamp
+    }
+}
+
+/// Changes when the source checkout's copy of the remote branch moves, as
+/// a push or pull there does, so the launcher can check at once instead of
+/// waiting for its next fetch. Reads only file times. `None` without a
+/// checkout.
+pub fn remote_stamp() -> Option<Vec<Option<SystemTime>>> {
+    let git = PathBuf::from(REPO?).join(".git");
+    let branch = fs::read_to_string(git.join("refs/remotes/origin/HEAD"))
+        .ok()
+        .and_then(|head| {
+            let name = head.trim().strip_prefix("ref: refs/remotes/origin/")?;
+            Some(name.to_string())
+        })
+        .unwrap_or_else(|| DEFAULT_BRANCH.to_string());
+    let modified = |path: PathBuf| fs::metadata(path).and_then(|m| m.modified()).ok();
+    Some(vec![
+        modified(git.join("refs/remotes").join(REMOTE).join(branch)),
+        modified(git.join("packed-refs")),
+    ])
 }
 
 /// Asks `exe`, the program an update installed, to close this launcher and
@@ -609,22 +739,28 @@ fn last_line(text: &str) -> &str {
         .unwrap_or("no details")
 }
 
-/// Where cargo's progress and errors go during a build.
-enum Output {
-    /// This process's stderr, for a terminal.
+/// Where cargo's and setup's progress and errors go.
+pub enum Output {
+    /// This process's stdout and stderr, for a terminal.
     Terminal,
     /// One call per line, for the launcher.
-    Lines(Box<dyn Fn(String) + Send>),
+    Lines(Arc<dyn Fn(String) + Send + Sync>),
 }
 
 /// Builds `commit` in the private worktree and returns the built program.
-fn build(git: &Git, repo: &Path, commit: &str, output: Output) -> Result<PathBuf> {
+fn build(git: &Git, repo: &Path, commit: &str, output: &Output) -> Result<PathBuf> {
     let root = repo.join("target").join("update");
     let src = root.join("src");
     checkout(git, &src, commit)?;
     let cargo = cargo().context("cargo is not installed. Install Rust from https://rustup.rs")?;
     let began = Instant::now();
-    let mut child = Command::new(cargo)
+    let mut command = Command::new(cargo);
+    // The launcher builds in the background, perhaps while this computer
+    // hosts or plays something, so its build gets what CPU is spare.
+    if matches!(output, Output::Lines(_)) {
+        low_priority(&mut command);
+    }
+    let mut child = command
         .args([
             "build",
             "--release",
@@ -644,15 +780,18 @@ fn build(git: &Git, repo: &Path, commit: &str, output: Output) -> Result<PathBuf
         .context("could not start cargo")?;
     // Reads cargo's messages and returns its first error.
     let reader = match (output, child.stderr.take()) {
-        (Output::Lines(progress), Some(stderr)) => Some(std::thread::spawn(move || {
-            let mut first_error = None;
-            for text in BufReader::new(stderr).lines().map_while(Result::ok) {
-                if first_error.is_none() && text.starts_with("error") {
-                    first_error = Some(text.clone());
+        (Output::Lines(progress), Some(stderr)) => Some(std::thread::spawn({
+            let progress = progress.clone();
+            move || {
+                let mut first_error = None;
+                for text in BufReader::new(stderr).lines().map_while(Result::ok) {
+                    if first_error.is_none() && text.starts_with("error") {
+                        first_error = Some(text.clone());
+                    }
+                    progress(text);
                 }
-                progress(text);
+                first_error
             }
-            first_error
         })),
         _ => None,
     };
@@ -677,6 +816,29 @@ fn build(git: &Git, repo: &Path, commit: &str, output: Output) -> Result<PathBuf
     let exe = exe.context("cargo did not report the built program")?;
     println!("       Built in {} s.", began.elapsed().as_secs());
     Ok(exe)
+}
+
+/// Lowers the priority of `command` and everything it starts.
+fn low_priority(command: &mut Command) {
+    #[cfg(target_os = "linux")]
+    {
+        use std::os::unix::process::CommandExt;
+        // SAFETY: setpriority is async-signal-safe, so it may run after fork.
+        unsafe {
+            command.pre_exec(|| {
+                libc::setpriority(libc::PRIO_PROCESS, 0, 10);
+                Ok(())
+            });
+        }
+    }
+    #[cfg(windows)]
+    {
+        use std::os::windows::process::CommandExt;
+        const BELOW_NORMAL_PRIORITY_CLASS: u32 = 0x0000_4000;
+        command.creation_flags(BELOW_NORMAL_PRIORITY_CLASS);
+    }
+    #[cfg(not(any(target_os = "linux", windows)))]
+    let _ = command;
 }
 
 /// Puts the private worktree at `commit`, creating it if needed.
@@ -824,9 +986,11 @@ fn remove_old_copies(target: &Path) {
     }
 }
 
-/// The background host keeps its program file open, so it runs the previous
-/// version until it restarts. Updates never restart it: that would end a
-/// session someone may be using right now.
+/// The background host restarts onto the new version by itself, but only
+/// once nobody is connected, so it may run the previous one for a while.
+#[cfg(not(target_os = "linux"))]
+fn host_note() {}
+
 #[cfg(target_os = "linux")]
 fn host_note() {
     let active = tokio::runtime::Builder::new_current_thread()
@@ -836,9 +1000,8 @@ fn host_note() {
         .and_then(|runtime| runtime.block_on(crate::hosting::status()).ok())
         .is_some_and(|state| state.active());
     if active {
-        println!("       The background host still runs the previous version, so sessions");
-        println!("       carry on. To move it to the new one when nobody is connected, click");
-        println!("       Stop hosting, then Start hosting in the launcher.");
+        println!("       The background host restarts on the new version by itself once");
+        println!("       nobody is connected to this computer, so sessions carry on.");
     }
 }
 
@@ -927,6 +1090,26 @@ mod tests {
             .collect();
         left.sort();
         assert_eq!(left, ["built.exe", "ord.exe", "ord.exe.config"]);
+    }
+
+    #[test]
+    fn notices_a_program_installed_over_this_one() {
+        let dir = tempfile::tempdir().unwrap();
+        let exe = dir.path().join("ord");
+        assert!(!Program::at(exe.clone()).replaced(), "no file yet");
+        fs::write(&exe, b"old").unwrap();
+        let program = Program::at(exe.clone());
+        assert!(!program.replaced());
+
+        // Installs write a new file and rename it over the old one.
+        let new = dir.path().join("ord.new");
+        fs::write(&new, b"newer").unwrap();
+        fs::rename(&new, &exe).unwrap();
+        assert!(program.replaced());
+
+        // A missing file (mid-uninstall, say) is not a new version.
+        fs::remove_file(&exe).unwrap();
+        assert!(!program.replaced());
     }
 
     #[test]

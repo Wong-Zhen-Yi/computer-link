@@ -1,15 +1,23 @@
 //! "Check for updates" in the launcher header: checks GitHub, builds and
 //! installs a newer commit in the background, then restarts the launcher on it.
 //!
-//! The launcher also checks on its own when it opens and every
-//! [`CHECK_EVERY`] after, because it is usually opened without a terminal
-//! (autostart, the tray, the Chrome extension), where a plain `cl`'s check
-//! doesn't run. An automatic check only fetches: a newer commit shows as
-//! the "Update to" button, and building it waits for a click.
+//! The launcher also keeps itself current without a click, because it is
+//! usually opened without a terminal (autostart, the tray, the Chrome
+//! extension), where a plain `cl`'s check doesn't run:
+//!
+//! - It checks when it opens, every [`CHECK_EVERY`] after, and as soon as
+//!   the source checkout's copy of the remote branch moves (a push or pull
+//!   there).
+//! - A newer commit builds by itself once nothing is connected through this
+//!   computer, at low priority. The button builds it straight away.
+//! - Installing runs `cl config` from the new program ([`update::reconfigure`]).
+//! - When its program file is replaced, by this or by `cl update` or
+//!   `cl config`, it restarts onto the new one once no session is open
+//!   from here. The background host does the same for itself.
 
 use std::path::PathBuf;
 use std::sync::mpsc::{self, Receiver, TryRecvError};
-use std::time::{Duration, Instant};
+use std::time::{Duration, Instant, SystemTime};
 
 use anyhow::Result;
 use eframe::egui::{self, RichText, Ui};
@@ -20,8 +28,24 @@ use crate::update::{self, Check};
 
 /// How long "Up to date" shows before the button comes back.
 const SHOW_RESULT: Duration = Duration::from_secs(10);
-/// How often an open launcher looks for a newer commit by itself.
-const CHECK_EVERY: Duration = Duration::from_secs(60 * 60);
+/// How often an open launcher fetches to look for a newer commit.
+const CHECK_EVERY: Duration = Duration::from_secs(5 * 60);
+/// How often it looks at its program file and the checkout's remote branch,
+/// which costs only a few file reads.
+const LOOK_EVERY: Duration = Duration::from_secs(3);
+
+/// What the launcher watches to update by itself.
+#[derive(Default)]
+pub(super) struct Watch {
+    /// When updates were last checked, by the launcher or the button.
+    checked: Option<Instant>,
+    /// When the files below were last looked at.
+    looked: Option<Instant>,
+    /// The checkout's remote branch, from [`update::remote_stamp`].
+    remote: Option<Vec<Option<SystemTime>>>,
+    /// This launcher's program file, read when the launcher first looks.
+    program: Option<update::Program>,
+}
 
 #[derive(Default)]
 pub(super) enum Updates {
@@ -73,16 +97,69 @@ impl Gui {
         matches!(self.updates, Updates::Installed(_) | Updates::Restarting)
     }
 
-    /// Starts a check when the launcher opens and every [`CHECK_EVERY`]
-    /// after, while nothing else is going on.
-    fn check_automatically(&mut self, ctx: &egui::Context) {
-        let due = self
-            .update_checked
-            .is_none_or(|at| at.elapsed() >= CHECK_EVERY);
-        if self.launcher.is_none() || !due || !matches!(self.updates, Updates::Idle) {
+    /// Whether nothing is connected through this computer, so an update may
+    /// build and restart without getting in anyone's way.
+    fn idle_for_update(&mut self) -> bool {
+        #[cfg(any(target_os = "linux", windows))]
+        if matches!(self.host, crate::hosting::State::Busy(_)) {
+            return false;
+        }
+        self.open_sessions() == 0
+    }
+
+    /// Starts checks, builds and restarts by itself: see the module notes.
+    /// Looks at most every [`LOOK_EVERY`].
+    fn watch_updates(&mut self, ctx: &egui::Context) {
+        if self.launcher.is_none()
+            || self
+                .update_watch
+                .looked
+                .is_some_and(|at| at.elapsed() < LOOK_EVERY)
+        {
             return;
         }
-        let first = self.update_checked.replace(Instant::now()).is_none();
+        self.update_watch.looked = Some(Instant::now());
+        if self.update_watch.program.is_none() {
+            self.update_watch.program = update::Program::running().ok();
+        }
+
+        // Something installed a new program over this one: restart onto it.
+        let checking = matches!(self.updates, Updates::Idle | Updates::Checked(..));
+        if checking
+            && let Some(program) = &self.update_watch.program
+            && program.replaced()
+        {
+            push_log(
+                &self.log,
+                "update: a new version of ORD was installed".into(),
+            );
+            self.updates = Updates::Installed(program.path().to_path_buf());
+            return;
+        }
+
+        // A newer commit found earlier builds once nothing is connected.
+        if let Updates::Checked(Check::Available { commit, summary }, _) = &self.updates
+            && !update::failed_before(commit)
+        {
+            let (commit, summary) = (commit.clone(), summary.clone());
+            if self.idle_for_update() {
+                self.build_update(ctx, commit, summary);
+                return;
+            }
+        }
+
+        let remote = update::remote_stamp();
+        let moved = self.update_watch.remote.is_some() && remote != self.update_watch.remote;
+        self.update_watch.remote = remote;
+        let due = moved
+            || self
+                .update_watch
+                .checked
+                .is_none_or(|at| at.elapsed() >= CHECK_EVERY);
+        if !due || !checking {
+            return;
+        }
+        let first = self.update_watch.checked.replace(Instant::now()).is_none();
         // A build that can't update itself never will, so say why once.
         if let Some(why) = update::unavailable() {
             push_log(&self.log, format!("update: {why}"));
@@ -92,20 +169,41 @@ impl Gui {
             }
             return;
         }
-        push_log(&self.log, "update: checking GitHub".into());
+        push_log(
+            &self.log,
+            if moved {
+                "update: the checkout's remote branch moved, checking GitHub".into()
+            } else {
+                "update: checking GitHub".into()
+            },
+        );
         self.updates = Updates::Checking {
             job: spawn(ctx, update::check),
             automatic: true,
         };
     }
 
+    /// Builds and installs `commit` in the background.
+    fn build_update(&mut self, ctx: &egui::Context, commit: String, summary: String) {
+        let log = self.log.clone();
+        push_log(&log, format!("update: building {summary}"));
+        let job = spawn(ctx, move || {
+            update::install_from_launcher(&commit, move |line| {
+                push_log(&log, format!("update: {}", line.trim()));
+            })
+        });
+        self.updates = Updates::Building { summary, job };
+    }
+
     /// Moves the update along. Called every frame.
     pub(super) fn poll_updates(&mut self, ctx: &egui::Context) {
-        self.check_automatically(ctx);
+        self.watch_updates(ctx);
         match &self.updates {
             Updates::Checking { job, automatic } => {
                 let automatic = *automatic;
                 let Some(result) = finished(job) else { return };
+                // The fetch may have moved the remote branch. That isn't news.
+                self.update_watch.remote = update::remote_stamp();
                 self.updates = match result {
                     Ok(check) if automatic && !matches!(check, Check::Available { .. }) => {
                         let text = match &check {
@@ -154,6 +252,8 @@ impl Gui {
                         Updates::Installed(exe)
                     }
                     Err(e) => {
+                        // update.json now names the commit, so it builds by
+                        // itself again only once GitHub has a newer one.
                         self.notice = Some(format!("Could not update: {e:#}"));
                         Updates::Idle
                     }
@@ -221,7 +321,7 @@ impl Gui {
                         self.notice = None;
                     }
                     push_log(&self.log, "update: checking GitHub".into());
-                    self.update_checked = Some(Instant::now());
+                    self.update_watch.checked = Some(Instant::now());
                     self.updates = Updates::Checking {
                         job: spawn(&ctx, update::check),
                         automatic: false,
@@ -243,24 +343,19 @@ impl Gui {
                 let label = format!("Update to {summary}");
                 let button = Button::new(&label).kind(Kind::Primary).height(26.0);
                 let response = ui.add(button).on_hover_text(
-                    "Builds the new version, which can take several minutes, then restarts \
-                     ORD. Sessions open from here end when it restarts. Hosting carries on.",
+                    "ORD builds this by itself once nothing is connected. Click to build it \
+                     now, which can take several minutes. ORD restarts when no session is \
+                     open from here, and hosting restarts once nobody is connected.",
                 );
                 if response.clicked() {
                     let (commit, summary) = (commit.clone(), summary.clone());
-                    let log = self.log.clone();
-                    push_log(&log, format!("update: building {summary}"));
-                    let job = spawn(&ctx, move || {
-                        update::install_from_launcher(&commit, move |line| {
-                            push_log(&log, format!("update: {}", line.trim()));
-                        })
-                    });
-                    self.updates = Updates::Building { summary, job };
+                    self.build_update(&ctx, commit, summary);
                 }
             }
             Updates::Building { summary, .. } => {
                 busy(ui, &format!("Building {summary}")).on_hover_text(
-                    "Cargo's progress is under Activity. ORD restarts when the build is done.",
+                    "Cargo's progress is under Activity. ORD restarts when the build is done \
+                     and no session is open from here.",
                 );
             }
             Updates::Installed(_) => {

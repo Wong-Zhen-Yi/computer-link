@@ -151,6 +151,7 @@ impl Gui {
         }
         self.folder_window(&ctx);
         self.power_window(&ctx);
+        self.phone_window(&ctx, net.me.as_ref());
     }
 
     fn header(&mut self, ui: &mut Ui, net: &Network) {
@@ -622,6 +623,9 @@ impl Gui {
                         self.host_action(ui.ctx(), hosting::start());
                     }
                 }
+            }
+            if ui.add(Button::new("Pair phone")).clicked() {
+                self.phone_pairing = Some(Default::default());
             }
         });
     }

@@ -4,9 +4,10 @@
 //! main actions as tools. Standard output carries only protocol messages;
 //! logs go to standard error, which both agents keep in their own logs.
 //!
-//! The tools reach other devices the same way the terminal commands do: over
-//! Tailscale, so the host still checks that each request comes from one of
-//! this account's devices.
+//! The desktop and file tools use ORD's authenticated connections. Remote
+//! commands use SSH to the selected device's Tailscale IP.
+
+mod ssh;
 
 use std::fs::{self, File};
 use std::io::{BufRead, Write};
@@ -40,7 +41,8 @@ const SESSION_WAIT: Duration = Duration::from_secs(25);
 
 const INSTRUCTIONS: &str = "Open Remote Desktop (ORD) connects this computer to the user's own \
 devices on their Tailscale tailnet. Call list_devices first to find device names and which ones \
-are hosting. send_files copies local files to a device. start_session opens a \
+are hosting. send_files copies local files to a device. run_command runs a shell command over \
+SSH on one of the user's devices and returns its exit status and output. start_session opens a \
 remote desktop window on this computer that the user watches and controls; the agent cannot see \
 or control the remote screen itself. open_launcher opens the ORD app window.";
 
@@ -236,6 +238,33 @@ fn tools() -> Value {
             },
         },
         {
+            "name": "run_command",
+            "title": "Run a remote command",
+            "description": "Run a non-interactive shell command on one of your Tailscale devices \
+                over SSH. Requires a trusted SSH host key and working non-interactive SSH login. \
+                Returns the exit code, stdout, stderr, and output truncation flags. Use the \
+                remote account's shell syntax.",
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "device": device_schema(),
+                    "command": { "type": "string", "minLength": 1 },
+                    "user": { "type": "string", "description": "Optional SSH login. Defaults to the SSH client's configured user." },
+                    "port": { "type": "integer", "minimum": 1, "maximum": 65535,
+                              "description": "Optional SSH port. Defaults to the SSH client's configured port (normally 22)." },
+                    "timeout_seconds": { "type": "integer", "minimum": 1, "maximum": ssh::MAX_TIMEOUT,
+                                         "default": ssh::DEFAULT_TIMEOUT },
+                },
+                "required": ["device", "command"],
+            },
+            "annotations": {
+                "readOnlyHint": false,
+                "destructiveHint": true,
+                "idempotentHint": false,
+                "openWorldHint": true,
+            },
+        },
+        {
             "name": "start_session",
             "title": "Start a desktop session",
             "description": "Open a window on this computer that shows a hosting device's \
@@ -291,6 +320,7 @@ fn call(params: &Value, runtime: &tokio::runtime::Runtime) -> Result<Value, (i64
     let outcome = match name {
         "list_devices" => parse(args).and_then(|a: PortArgs| runtime.block_on(list_devices(a))),
         "send_files" => parse(args).and_then(|a| runtime.block_on(send_files(a))),
+        "run_command" => parse(args).and_then(|a| runtime.block_on(ssh::run(a))),
         "start_session" => parse(args).and_then(start_session),
         "open_launcher" => open_launcher(),
         _ => return Err((INVALID_PARAMS, format!("unknown tool `{name}`"))),
@@ -389,7 +419,7 @@ async fn send_files(args: SendArgs) -> Result<Reply> {
         files.push(path);
     }
     let route = route(args.via.as_deref())?;
-    let target =
+    let mut target =
         transfer::Target::connect(&args.device, check_port(args.port)?, args.to, route).await?;
     let mut lines = vec![format!(
         "Sending to {} over {}, into {}.",
@@ -397,7 +427,7 @@ async fn send_files(args: SendArgs) -> Result<Reply> {
     )];
     let mut failed = 0;
     for path in &files {
-        match transfer::send_file(&target.conn, path).await {
+        match target.send(path).await {
             Ok(saved) => lines.push(format!("sent {} as {saved}", path.display())),
             Err(e) => {
                 failed += 1;
@@ -595,6 +625,7 @@ mod tests {
             [
                 "list_devices",
                 "send_files",
+                "run_command",
                 "start_session",
                 "open_launcher"
             ]
@@ -638,6 +669,27 @@ mod tests {
         assert_eq!(reply["result"]["isError"], true);
         let text = reply["result"]["content"][0]["text"].as_str().unwrap();
         assert!(text.contains("/no/such/file"), "{text}");
+    }
+
+    #[test]
+    fn an_empty_command_fails_before_connecting() {
+        let reply = handle(
+            request(
+                json!(5),
+                "tools/call",
+                json!({
+                    "name": "run_command",
+                    "arguments": { "device": "nowhere", "command": "   " },
+                }),
+            ),
+            &rt(),
+        )
+        .unwrap();
+        assert_eq!(reply["result"]["isError"], true);
+        assert_eq!(
+            reply["result"]["content"][0]["text"],
+            "supply a command to run"
+        );
     }
 
     #[test]
