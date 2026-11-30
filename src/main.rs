@@ -17,6 +17,7 @@ mod power;
 mod profile;
 mod proto;
 mod settings;
+mod sync;
 mod tailnet;
 mod terminal;
 mod transfer;
@@ -108,6 +109,45 @@ enum Command {
         /// received-files folder (Downloads unless changed) is used.
         #[arg(long, value_name = "FOLDER")]
         to: Option<String>,
+        /// How to reach the host: over a shared LAN when possible (auto), the
+        /// LAN only, or Tailscale only. Devices always pair over Tailscale.
+        #[arg(long, value_enum, default_value_t = lan::Route::Auto)]
+        via: lan::Route,
+        #[arg(long, default_value_t = proto::DEFAULT_PORT, value_parser = clap::value_parser!(u16).range(1..))]
+        port: u16,
+    },
+    /// Mirror a folder to or from another computer, copying only what changed.
+    ///
+    /// The destination ends up with the source's files: new and changed ones
+    /// are copied and replace what is there, and with --delete, files the
+    /// source doesn't have are removed. Changes made only at the destination
+    /// are overwritten; sync never copies them back.
+    Sync {
+        /// Tailscale device name or IP.
+        device: String,
+        /// Folder on this computer.
+        local: std::path::PathBuf,
+        /// Folder on the other computer. `~` and relative paths start at its
+        /// home folder. The folder it is in must exist; the folder itself is
+        /// created when missing. Without it, a push goes to a folder named
+        /// like LOCAL in its received-files folder.
+        remote: Option<String>,
+        /// Copy from the other computer into LOCAL instead.
+        #[arg(long)]
+        pull: bool,
+        /// Also delete what the source doesn't have from the destination.
+        #[arg(long)]
+        delete: bool,
+        /// Keep running, and sync again whenever the source changes.
+        #[arg(long)]
+        watch: bool,
+        /// List what would change, and change nothing.
+        #[arg(long, short = 'n', conflicts_with = "watch")]
+        dry_run: bool,
+        /// Leave out files and folders with this name, on both sides. `*` and
+        /// `?` are wildcards. Repeat it for more names.
+        #[arg(long, value_name = "NAME")]
+        exclude: Vec<String>,
         /// How to reach the host: over a shared LAN when possible (auto), the
         /// LAN only, or Tailscale only. Devices always pair over Tailscale.
         #[arg(long, value_enum, default_value_t = lan::Route::Auto)]
@@ -300,6 +340,27 @@ fn run(cli: Cli) -> Result<()> {
             via,
             port,
         } => transfer::run(device, port, files, to, via),
+        Command::Sync {
+            device,
+            local,
+            remote,
+            pull,
+            delete,
+            watch,
+            dry_run,
+            exclude,
+            via,
+            port,
+        } => {
+            let job = sync::Job {
+                delete,
+                dry_run,
+                exclude,
+            };
+            let options =
+                sync::Options::new(device, port, via, &local, remote.as_deref(), pull, job)?;
+            sync::run(options, watch)
+        }
         Command::Power { action } => host_runtime()?.block_on(action.run()),
         Command::PowerAgent { port, background } => {
             #[cfg(windows)]

@@ -208,7 +208,9 @@ window acts on it.
   over** choice (LAN when both devices share one, by default). **Choose…** next
   to **Save to** browses the host's folders so you can pick where the files go;
   **Default** goes back to the host's received-files folder. The launcher
-  remembers the folder for each device.
+  remembers the folder for each device. A folder dropped on the launcher is
+  synced (see [Folder sync](#folder-sync)) into a folder of the same name
+  there. Send it again later and only new and changed files are copied.
 - **Sessions** shows outgoing sessions, file transfers and desktop streaming
   stats. **Activity**, at the bottom, shows session logs.
 
@@ -309,8 +311,8 @@ restarting the host. If the chosen folder goes missing (for example, an
 unplugged drive), transfers fail instead of recreating it. Without `--to` (or a
 folder chosen in the launcher), files go to this folder. It never replaces an existing file: a second `report.pdf` is saved as
 `report (1).pdf`. Characters that aren't valid in file names on Windows are
-replaced with `_`. Folders can't be sent yet, so archive them first. Files go one way, from the
-viewer to the host. Files are accepted only from your own Tailscale devices,
+replaced with `_`. `cl send` takes files only; to copy a folder, use
+`cl sync` (below). Files go one way, from the viewer to the host. Files are accepted only from your own Tailscale devices,
 the same as desktop sessions.
 
 #### Large files
@@ -335,6 +337,56 @@ the same as desktop sessions.
   them that stops partway leaves nothing behind.
 - **Progress.** The sender logs it every 5 seconds, with the rate and the time
   left. The launcher's **Sessions** list shows the latest line.
+
+### Folder sync
+
+`cl sync` mirrors a folder from this computer to a hosting device (a push), or
+from the device to this computer with `--pull`. Each run copies only the files
+that are new or changed, compared by size and modification time. It uses the
+same LAN-or-Tailscale path and access rules as `cl send`.
+
+```sh
+cl sync room-pc ~/Photos                       # into Photos in its received-files folder
+cl sync room-pc ~/Projects/site ~/Backups/site --delete --exclude node_modules
+cl sync room-pc ~/Notes ~/Notes --watch        # keep syncing until Ctrl+C
+cl sync room-pc ./reports --pull "D:\Reports" -n # list what a pull would change
+```
+
+- **It is a one-way mirror.** New and changed files are copied to the
+  destination and replace what is there. Each copy keeps the source's
+  modification time, so the next run sees it as unchanged. A file changed only
+  at the destination is overwritten by the source's copy the next time that
+  file is synced. Nothing is ever copied back.
+- **Deleting is opt-in.** Without `--delete`, files that exist only at the
+  destination stay. With it, they are removed, along with empty folders the
+  source doesn't have. Sync refuses to delete anything when the source is
+  empty (an unplugged drive, for example), and skips deleting for that run if
+  part of the source couldn't be read.
+- **The remote folder.** `~` and relative paths start at the host's home
+  folder. The folder that holds it must exist, and the folder itself is
+  created when missing. Without a remote folder, a push goes to a folder named
+  like the local one in the host's received-files folder. A pull needs a remote
+  folder, and creates the local folder when it is missing.
+- **`--dry-run`** (`-n`) lists the copies and deletions without making them.
+- **`--exclude NAME`** leaves out files and folders with that name on both
+  sides, so they are neither copied nor deleted. `*` and `?` are wildcards, as
+  in `--exclude '*.tmp'`. Repeat it for more names.
+- **`--watch`** syncs, then keeps checking the source and syncs again once a
+  change has settled. It checks a local source every 2 seconds and a remote
+  source (`--pull`) every 10 seconds, and does a full sync every 10 minutes
+  either way. That also repairs changes made at the destination. It
+  reconnects by itself if the connection drops.
+- **Large files resume.** Copies use the same partial files as `cl send`. A
+  copy cut off partway continues from there on the next run, or after an
+  automatic reconnect.
+- **What is skipped.** Links (and anything under a linked folder) are neither
+  followed nor copied. Names that aren't valid Unicode are also skipped, and so
+  are names the destination can't hold, such as `a:b` on Windows. Sync never
+  writes or deletes through a link at the destination.
+
+A pull reads files from the host. Like everything else here, it is open only
+to your own Tailscale devices, or to LAN connections that paired over
+Tailscale first.
 
 | Shortcut | Action |
 | --- | --- |
@@ -369,6 +421,7 @@ with your devices for you:
 | --- | --- |
 | `list_devices` | Lists your devices, as `cl devices` does |
 | `send_files` | Sends files to a device, as `cl send` does, with optional `to` and `via` |
+| `sync_folder` | Syncs a folder to or from a device once, as `cl sync` does, with `direction` (`push` or `pull`), `delete`, `dry_run`, `exclude` and `via` |
 | `run_command` | Runs a non-interactive shell command over SSH on one of your Tailscale computers and returns the exit code, stdout, and stderr |
 | `start_session` | Opens a desktop session window on this computer, as `cl connect` does, and waits until it connects. You control the session. The agent can't see the remote screen |
 | `open_launcher` | Opens the ORD window, or brings it to the front |

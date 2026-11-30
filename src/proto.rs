@@ -10,6 +10,8 @@
 //! - files (bidirectional, client opens one per file): `Upload`, the file's
 //!   bytes, then `UploadReply` from the host. A sender that may resume
 //!   appends `UploadResume` and waits for `UploadReply::Resume` first.
+//! - sync (bidirectional, client opens one per operation, on a `Sync` or
+//!   `LanSync` connection): a `SyncOp`, then what that operation describes.
 //!
 //! Some messages carry an optional extension after their postcard body, inside
 //! the same length-prefixed frame (`write_msg_with`). Older peers stop reading
@@ -81,6 +83,23 @@ pub enum Request {
     /// Reserved so older viewers receive a refusal for the retired phone-link request.
     RetiredPhoneLink,
     Power(Power),
+    /// Opens a connection for mirroring a folder to or from the host (see
+    /// `SyncOp`). The folder is `subfolder` inside `folder`: `folder` must
+    /// exist (the received-files folder when unset; `~` and relative paths
+    /// start at the host's home), and `subfolder` is created by the first
+    /// write when it is missing. Answered with `Reply::Files`, naming the
+    /// whole folder.
+    Sync {
+        folder: Option<String>,
+        subfolder: Option<String>,
+    },
+    /// Redeems a `LanPair` ticket on the direct LAN connection to sync a
+    /// folder, like `Sync`.
+    LanSync {
+        ticket: LanTicket,
+        folder: Option<String>,
+        subfolder: Option<String>,
+    },
 }
 
 #[derive(Debug, Serialize, Deserialize)]
@@ -201,6 +220,70 @@ pub struct UploadResume {
     /// modification time), so a changed file never continues an old part.
     /// All zeros means the sender can't resume and only wants the handshake.
     pub key: [u8; 16],
+}
+
+/// Starts each stream on a sync connection. Paths are relative to the synced
+/// folder, with `/` between names, and never contain `.` or `..`.
+#[derive(Debug, Serialize, Deserialize)]
+pub enum SyncOp {
+    /// List everything under the folder, leaving out names that match
+    /// `exclude` (`*` and `?` are wildcards). The host answers with
+    /// `SyncListing` messages, ending with `Done` or `Failed`. A missing
+    /// folder lists as empty.
+    List { exclude: Vec<String> },
+    /// Write a file, replacing what is at `path`. The host answers
+    /// `UploadReply::Resume`, the client sends the bytes from that offset and
+    /// finishes, and the host answers `Saved` or `Failed`.
+    Put(SyncPut),
+    /// Read a file the listing described, from `offset`. The host answers
+    /// `UploadReply::Resume`, then the bytes from there, and finishes; or
+    /// `Failed` when the file is gone or changed.
+    Get {
+        path: String,
+        bytes: u64,
+        modified: i64,
+        offset: u64,
+    },
+    /// Create a folder and any missing folders above it. Answered `Saved` or
+    /// `Failed`.
+    MakeDir { path: String },
+    /// Delete a file, or an empty folder when `dir` is set. Answered `Saved`
+    /// or `Failed`.
+    Delete { path: String, dir: bool },
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct SyncPut {
+    pub path: String,
+    pub bytes: u64,
+    /// Modification time, in milliseconds since 1970, which the copy gets.
+    pub modified: i64,
+    /// Identifies this version of the file, as `UploadResume::key` does.
+    pub key: [u8; 16],
+}
+
+/// Answers `SyncOp::List`.
+#[derive(Debug, Serialize, Deserialize)]
+pub enum SyncListing {
+    /// Some of the entries, as many as fit in one message.
+    Entries(Vec<SyncEntry>),
+    /// The end of the listing. `incomplete` when some folders couldn't be
+    /// read, so the listing must not be used to decide what to delete.
+    Done {
+        incomplete: bool,
+    },
+    Failed(String),
+}
+
+/// One file or folder in a `SyncOp::List` answer.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct SyncEntry {
+    pub path: String,
+    /// Folders have no length or time.
+    pub dir: bool,
+    pub bytes: u64,
+    /// Milliseconds since 1970.
+    pub modified: i64,
 }
 
 #[derive(Debug, Serialize, Deserialize)]
@@ -416,6 +499,14 @@ mod tests {
         };
         assert_eq!(postcard::to_stdvec(&hello).unwrap(), [1, 11, 0]);
         assert_eq!(postcard::to_stdvec(&Reply::PowerAccepted).unwrap(), [9]);
+        let hello = Hello {
+            version: VERSION,
+            request: Request::Sync {
+                folder: None,
+                subfolder: None,
+            },
+        };
+        assert_eq!(postcard::to_stdvec(&hello).unwrap(), [1, 12, 0, 0]);
     }
 
     #[test]

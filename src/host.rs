@@ -20,7 +20,7 @@ use crate::profile::Profile;
 use crate::proto::{
     self, ClientControl, Hello, HostInfo, Input, MouseButton, Reply, Request, VideoHeader,
 };
-use crate::{clipboard, hosting, lan, net, power, tailnet, transfer};
+use crate::{clipboard, hosting, lan, net, power, sync, tailnet, transfer};
 
 pub struct Options {
     pub port: u16,
@@ -350,6 +350,27 @@ async fn handle(
             log::info!("{device} is sending files over the LAN from {ip}");
             return accept_files(conn, send, &shared, device, folder).await;
         }
+        (Some(peer), Request::Sync { folder, subfolder }) => {
+            return accept_sync(conn, send, &shared, peer.device, folder, subfolder).await;
+        }
+        (
+            None,
+            Request::LanSync {
+                ticket,
+                folder,
+                subfolder,
+            },
+        ) => {
+            let Some(device) = shared.tickets.redeem(ticket) else {
+                return reply(
+                    &mut send,
+                    Reply::Refused("LAN pairing expired or is invalid".into()),
+                )
+                .await;
+            };
+            log::info!("{device} is syncing a folder over the LAN from {ip}");
+            return accept_sync(conn, send, &shared, device, folder, subfolder).await;
+        }
         (Some(_), Request::Folders { path }) => {
             let response =
                 match tokio::task::spawn_blocking(move || transfer::list_folders(path.as_deref()))
@@ -447,9 +468,10 @@ async fn accept_files(
         Ok((chosen, dir)) => {
             let host = shared.name.clone();
             let folder = dir.display().to_string();
-            (Reply::Files { host, folder }, Some(chosen))
+            (Reply::Files { host, folder }, chosen)
         }
-        Err(e) => (Reply::Refused(format!("{e:#}")), None),
+        // `reply` waits for the refusal to arrive before the connection closes.
+        Err(e) => return reply(&mut send, Reply::Refused(format!("{e:#}"))).await,
     };
     // Viewers that know `FileFeatures` read it after the reply; others ignore it.
     tokio::time::timeout(Duration::from_secs(2), async {
@@ -459,9 +481,38 @@ async fn accept_files(
     })
     .await
     .context("the viewer did not read the reply")??;
-    if let Some(chosen) = chosen {
-        transfer::receive_all(conn, device, chosen).await;
-    }
+    transfer::receive_all(conn, device, chosen).await;
+    Ok(())
+}
+
+/// Answers a sync connection, then serves it for `subfolder` in `folder` (the
+/// received-files folder when unset). Doesn't take the session slot.
+async fn accept_sync(
+    conn: quinn::Connection,
+    mut send: quinn::SendStream,
+    shared: &Shared,
+    device: String,
+    folder: Option<String>,
+    subfolder: Option<String>,
+) -> Result<()> {
+    let root = match sync::host_folder(folder.as_deref(), subfolder.as_deref()) {
+        Ok(root) => root,
+        // `reply` waits for the refusal to arrive before the connection closes.
+        Err(e) => return reply(&mut send, Reply::Refused(format!("{e:#}"))).await,
+    };
+    log::info!("{device} is syncing {}", root.display());
+    let response = Reply::Files {
+        host: shared.name.clone(),
+        folder: root.display().to_string(),
+    };
+    tokio::time::timeout(Duration::from_secs(2), async {
+        proto::write_msg(&mut send, &response).await?;
+        send.finish()?;
+        anyhow::Ok(())
+    })
+    .await
+    .context("the viewer did not read the reply")??;
+    sync::serve(conn, device, root).await;
     Ok(())
 }
 

@@ -332,6 +332,36 @@ fn interpret_session(s: &mut Status, msg: &str) {
         s.text = "Connected through a Tailscale relay (slower)".into();
     } else if msg.starts_with("LAN unavailable") {
         s.text = "No shared LAN, trying Tailscale…".into();
+    } else if let Some(rest) = msg.strip_prefix("syncing ") {
+        s.text = "Syncing".into();
+        // "<source> to <destination> over <route>"
+        match rest.rsplit_once(" over ") {
+            Some((what, route)) => {
+                s.route = route.to_owned();
+                s.stats = what.to_owned();
+            }
+            None => s.stats = rest.to_owned(),
+        }
+    } else if msg.starts_with("in sync") {
+        s.text = "In sync".into();
+        s.files = msg.to_string();
+    } else if msg.starts_with("not fully in sync") {
+        s.text = "Some changes failed".into();
+        s.files = msg.to_string();
+    } else if msg.starts_with("watching ") {
+        s.text = "Watching for changes".into();
+    } else if [
+        "synced ",
+        "deleted ",
+        "created ",
+        "receiving ",
+        "could not sync ",
+        "could not delete ",
+    ]
+    .iter()
+    .any(|p| msg.starts_with(p))
+    {
+        s.files = msg.to_string();
     } else if let Some(rest) = msg.strip_prefix("sending to ") {
         s.text = "Sending files".into();
         // "<host> over <route>, which saves files in <folder>"
@@ -393,7 +423,8 @@ struct Gui {
     #[cfg(any(target_os = "linux", windows))]
     last_host_poll: Option<Instant>,
     sessions: Vec<Session>,
-    /// Files dropped on the launcher, waiting for a device to send them to.
+    /// Files and folders dropped on the launcher, waiting for a device to
+    /// send them to. Folders are synced (`cl sync`).
     outgoing: Vec<PathBuf>,
     /// The folder on each host that files sent from here go to, when it
     /// isn't the host's own received-files folder.
@@ -724,26 +755,43 @@ impl Gui {
         self.open_process(&args, label, "Work / Game", "Connecting…", ctx);
     }
 
+    /// Sends the queued files in one `cl send`, and syncs each queued folder
+    /// into the chosen folder on the host with its own `cl sync`.
     fn send_files(&mut self, ctx: &egui::Context, target: String, label: String) {
-        let mut args = vec![
-            "send".to_string(),
-            target.clone(),
-            "--port".into(),
-            self.remote_port.to_string(),
-            format!("--via={}", self.route.as_arg()),
-        ];
-        if let Some(folder) = self.send_folders.get(&target) {
-            args.push(format!("--to={folder}"));
+        let chosen = self.send_folders.get(&target).cloned();
+        let (folders, files): (Vec<PathBuf>, Vec<PathBuf>) =
+            self.outgoing.iter().cloned().partition(|p| p.is_dir());
+        let mut left = Vec::new();
+        if !files.is_empty() {
+            let mut args = vec![
+                "send".to_string(),
+                target.clone(),
+                "--port".into(),
+                self.remote_port.to_string(),
+                format!("--via={}", self.route.as_arg()),
+            ];
+            if let Some(folder) = &chosen {
+                args.push(format!("--to={folder}"));
+            }
+            args.push("--".into());
+            args.extend(files.iter().map(|p| p.to_string_lossy().into_owned()));
+            if !self.open_process(&args, label.clone(), "Files", "Connecting…", ctx) {
+                left.extend(files);
+            }
         }
-        args.push("--".into());
-        args.extend(
-            self.outgoing
-                .iter()
-                .map(|p| p.to_string_lossy().into_owned()),
-        );
-        if self.open_process(&args, label, "Files", "Connecting…", ctx) {
-            self.outgoing.clear();
+        for folder in folders {
+            let args = sync_args(
+                &target,
+                self.remote_port,
+                self.route,
+                &folder,
+                chosen.as_deref(),
+            );
+            if !self.open_process(&args, label.clone(), "Folder sync", "Connecting…", ctx) {
+                left.push(folder);
+            }
         }
+        self.outgoing = left;
     }
 
     fn open_process(
@@ -787,6 +835,34 @@ impl Gui {
             }
         }
     }
+}
+
+/// `cl sync` arguments that mirror `folder` into a folder of the same name
+/// inside `into` on `target` (its received-files folder when unset).
+fn sync_args(
+    target: &str,
+    port: u16,
+    route: Route,
+    folder: &std::path::Path,
+    into: Option<&str>,
+) -> Vec<String> {
+    let mut args = vec![
+        "sync".to_string(),
+        target.to_string(),
+        "--port".into(),
+        port.to_string(),
+        format!("--via={}", route.as_arg()),
+        "--".into(),
+        folder.to_string_lossy().into_owned(),
+    ];
+    let name = folder.file_name().map(|n| n.to_string_lossy().into_owned());
+    if let (Some(into), Some(name)) = (into, name) {
+        let into = into.trim_end_matches(['/', '\\']);
+        // The host's own separator, so the path reads naturally there too.
+        let sep = if into.contains('\\') { '\\' } else { '/' };
+        args.push(format!("{into}{sep}{name}"));
+    }
+    args
 }
 
 impl eframe::App for Gui {
@@ -1054,6 +1130,47 @@ mod tests {
         assert_eq!(status.text, "Sending files");
         assert_eq!(status.route, "LAN");
         assert_eq!(status.stats, "to studio, into /home/me/Work, Notes");
+    }
+
+    #[test]
+    fn folder_syncs_show_progress_and_outcome() {
+        let mut status = Status::default();
+        interpret_session(
+            &mut status,
+            "syncing /home/me/Photos to studio:/home/me/Downloads/Photos over Tailscale",
+        );
+        assert_eq!(status.text, "Syncing");
+        assert_eq!(status.route, "Tailscale");
+        assert_eq!(
+            status.stats,
+            "/home/me/Photos to studio:/home/me/Downloads/Photos"
+        );
+        interpret_session(&mut status, "synced 2026/beach.jpg (3.1 MB)");
+        assert_eq!(status.files, "synced 2026/beach.jpg (3.1 MB)");
+        interpret_session(&mut status, "in sync: copied 1 file (3.1 MB)");
+        assert_eq!(status.text, "In sync");
+    }
+
+    #[test]
+    fn folders_sync_into_the_chosen_folder() {
+        let folder = std::path::Path::new("/home/me/Photos");
+        let args = sync_args("studio", 47820, Route::Lan, folder, None);
+        assert_eq!(
+            args,
+            [
+                "sync",
+                "studio",
+                "--port",
+                "47820",
+                "--via=lan",
+                "--",
+                "/home/me/Photos"
+            ]
+        );
+        let args = sync_args("studio", 47820, Route::Lan, folder, Some(r"C:\Users\me\"));
+        assert_eq!(args.last().unwrap(), r"C:\Users\me\Photos");
+        let args = sync_args("studio", 47820, Route::Lan, folder, Some("~/Backup"));
+        assert_eq!(args.last().unwrap(), "~/Backup/Photos");
     }
 
     #[test]

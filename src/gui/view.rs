@@ -256,13 +256,9 @@ impl Gui {
 
     fn take_dropped_files(&mut self, ctx: &egui::Context) {
         for file in ctx.input(|i| i.raw.dropped_files.clone()) {
+            // Folders are synced when sent.
             let path = file.path().to_path_buf();
-            if path.is_dir() {
-                self.notice = Some(format!(
-                    "{} is a folder; only files can be sent",
-                    path.display()
-                ));
-            } else if !self.outgoing.contains(&path) {
+            if !self.outgoing.contains(&path) {
                 self.outgoing.push(path);
             }
         }
@@ -831,10 +827,14 @@ impl Gui {
                         |ui| {
                             ui.spacing_mut().item_spacing.x = 6.0;
                             let count = self.outgoing.len();
-                            let label = match count {
-                                0 => "Send files".to_owned(),
-                                1 => "Send 1 file".to_owned(),
-                                n => format!("Send {n} files"),
+                            let folders = self.outgoing.iter().filter(|p| p.is_dir()).count();
+                            let label = match (count, folders) {
+                                (0, _) => "Send files".to_owned(),
+                                (1, 1) => "Sync 1 folder".to_owned(),
+                                (1, _) => "Send 1 file".to_owned(),
+                                (n, 0) => format!("Send {n} files"),
+                                (n, f) if n == f => format!("Sync {n} folders"),
+                                (n, _) => format!("Send {n} items"),
                             };
                             let send = Button::new(&label).kind(Kind::Outline);
                             if ui.add_enabled(available && count > 0, send).clicked() {
@@ -854,8 +854,12 @@ impl Gui {
                                     RichText::new(format!("{route} Existing files are kept."))
                                         .small()
                                         .color(theme::FAINT);
-                                ui.add(egui::Label::new(text).wrap())
-                                    .on_hover_text("Change the route under Connect over");
+                                ui.add(egui::Label::new(text).wrap()).on_hover_text(
+                                    "Change the route under Connect over. A folder is synced \
+                                     into a folder of the same name: only new and changed \
+                                     files are copied, changed ones replace the host's copy, \
+                                     and nothing is deleted.",
+                                );
                             });
                         },
                     );
@@ -1116,9 +1120,11 @@ fn file_row(ui: &mut Ui, path: &std::path::Path) -> bool {
         .file_name()
         .map(|n| n.to_string_lossy().into_owned())
         .unwrap_or_else(|| path.display().to_string());
-    let size = std::fs::metadata(path)
-        .map(|m| crate::transfer::size(m.len()))
-        .unwrap_or_default();
+    let size = match std::fs::metadata(path) {
+        Ok(m) if m.is_dir() => "folder".to_owned(),
+        Ok(m) => crate::transfer::size(m.len()),
+        Err(_) => String::new(),
+    };
     let (rect, response) = widgets::row(ui, 32.0, Sense::hover());
     let square =
         Rect::from_center_size(pos2(rect.left() + 22.0, rect.center().y), Vec2::splat(15.0));

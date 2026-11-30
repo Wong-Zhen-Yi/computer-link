@@ -17,7 +17,7 @@
 use std::io::{Seek, SeekFrom};
 use std::path::{Path, PathBuf};
 use std::sync::Mutex;
-use std::time::{Duration, Instant, UNIX_EPOCH};
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use anyhow::{Context, Result, bail, ensure};
 use tokio::io::{AsyncReadExt, AsyncSeekExt, AsyncWriteExt};
@@ -25,14 +25,15 @@ use tokio::io::{AsyncReadExt, AsyncSeekExt, AsyncWriteExt};
 use crate::lan::Route;
 use crate::net::Traffic;
 use crate::proto::{
-    self, FileFeatures, FolderList, Hello, Reply, Request, Upload, UploadReply, UploadResume,
+    self, FileFeatures, FolderList, Hello, LanTicket, Reply, Request, Upload, UploadReply,
+    UploadResume,
 };
 use crate::settings::Settings;
 use crate::{client, net};
 
-const CHUNK: usize = 256 * 1024;
+pub(crate) const CHUNK: usize = 256 * 1024;
 /// How long either side waits for the other to make progress.
-const STALL: Duration = Duration::from_secs(30);
+pub(crate) const STALL: Duration = Duration::from_secs(30);
 const PROGRESS_EVERY: Duration = Duration::from_secs(5);
 
 /// Where this computer saves files sent to it: the folder chosen in the
@@ -52,7 +53,7 @@ pub fn folder() -> Result<PathBuf> {
     }
 }
 
-fn home() -> Result<PathBuf> {
+pub(crate) fn home() -> Result<PathBuf> {
     #[cfg(windows)]
     let home = std::env::var_os("USERPROFILE");
     #[cfg(not(windows))]
@@ -106,7 +107,7 @@ pub fn chosen_folder(path: &str) -> Result<PathBuf> {
     resolve_in(&home()?, path)
 }
 
-fn resolve_in(home: &Path, path: &str) -> Result<PathBuf> {
+pub(crate) fn resolve_in(home: &Path, path: &str) -> Result<PathBuf> {
     let path = path.trim();
     let dir = match path.strip_prefix('~') {
         Some(rest) if rest.is_empty() || rest.starts_with(['/', '\\']) => {
@@ -324,7 +325,7 @@ async fn save(
             size(upload.bytes)
         );
     }
-    if let Err(e) = part.receive(recv, upload.bytes).await {
+    if let Err(e) = part.receive(recv, upload.bytes, None).await {
         part.interrupted().await;
         return Err(e);
     }
@@ -339,7 +340,7 @@ const CHECKPOINT: u64 = 128 * 1024 * 1024;
 /// How long an interrupted file's part is kept for a resume.
 const KEEP_PARTS: Duration = Duration::from_secs(7 * 24 * 60 * 60);
 /// Part files, and the checkpoint records beside them, start with this.
-const PART_PREFIX: &str = ".ord-";
+pub(crate) const PART_PREFIX: &str = ".ord-";
 
 /// Resumable part files that a transfer on this computer is writing.
 static ACTIVE: Mutex<Vec<PathBuf>> = Mutex::new(Vec::new());
@@ -382,14 +383,14 @@ impl Drop for Claim {
 /// A resumable part is named after the sender and the file's version and is
 /// kept when the transfer is cut off. A checkpoint record beside it holds how
 /// many of its bytes are flushed to disk. Other parts are deleted on failure.
-struct Part {
+pub(crate) struct Part {
     file: tokio::fs::File,
     /// Deleted when dropped, unless kept for a resume.
     path: tempfile::TempPath,
     /// Where a resumable part's checkpoint is recorded.
     mark: Option<PathBuf>,
     /// How much of the file is written.
-    written: u64,
+    pub(crate) written: u64,
     /// A flush running in the background, and the length it makes safe.
     syncing: Option<tokio::task::JoinHandle<std::io::Result<u64>>>,
     /// Set when what arrived can't be trusted, so the part isn't kept.
@@ -400,7 +401,7 @@ struct Part {
 impl Part {
     /// Opens the part for a file of `bytes`, continuing the resumable part
     /// `id` when there is one, and makes room for the rest of the file.
-    async fn open(folder: &Path, id: Option<String>, bytes: u64) -> Result<Self> {
+    pub(crate) async fn open(folder: &Path, id: Option<String>, bytes: u64) -> Result<Self> {
         let claim = match id {
             Some(id) => Claim::wait(folder.join(format!("{PART_PREFIX}{id}.part"))).await,
             None => None,
@@ -462,9 +463,16 @@ impl Part {
     }
 
     /// Writes the rest of a file of `bytes` from `recv`, which must end there.
-    async fn receive(&mut self, recv: &mut quinn::RecvStream, bytes: u64) -> Result<()> {
+    /// With `progress`, logs how far it got under that name now and then.
+    pub(crate) async fn receive(
+        &mut self,
+        recv: &mut quinn::RecvStream,
+        bytes: u64,
+        progress: Option<&str>,
+    ) -> Result<()> {
         let mut buf = vec![0u8; CHUNK];
         let mut next = self.written + CHECKPOINT;
+        let mut last = (Instant::now(), self.written);
         while self.written < bytes {
             let want = (bytes - self.written).min(CHUNK as u64) as usize;
             let read = tokio::time::timeout(STALL, recv.read(&mut buf[..want]))
@@ -485,6 +493,9 @@ impl Part {
             if self.written >= next && self.written < bytes {
                 next = self.written + CHECKPOINT;
                 self.checkpoint().await?;
+            }
+            if let Some(name) = progress {
+                log_progress(name, "receiving", self.written, bytes, &mut last);
             }
         }
         let extra = tokio::time::timeout(STALL, recv.read(&mut buf[..1]))
@@ -526,7 +537,7 @@ impl Part {
 
     /// After a failed transfer: a resumable part with something in it is
     /// flushed, its length recorded and kept. Anything else is deleted.
-    async fn interrupted(mut self) {
+    pub(crate) async fn interrupted(mut self) {
         let mut kept = self.mark.is_some() && self.written > 0 && !self.discard;
         if kept
             && let Err(e) = async {
@@ -549,8 +560,31 @@ impl Part {
         }
     }
 
-    /// Flushes the finished file and moves it into place as `name`.
-    async fn finish(mut self, folder: &Path, name: &str) -> Result<String> {
+    /// Flushes the finished file and moves it into place as `name`, next to
+    /// any file already called that.
+    async fn finish(self, folder: &Path, name: &str) -> Result<String> {
+        let (folder, name) = (folder.to_path_buf(), name.to_string());
+        self.complete(None, move |path| persist(path, &folder, &name))
+            .await
+    }
+
+    /// Flushes the finished file, gives it the modification time `modified`
+    /// and moves it to `dest`, replacing what is there.
+    pub(crate) async fn finish_replacing(self, dest: &Path, modified: SystemTime) -> Result<()> {
+        let dest = dest.to_path_buf();
+        self.complete(Some(modified), move |path| {
+            path.persist(&dest)
+                .map_err(|e| e.error)
+                .with_context(|| format!("could not replace {}", dest.display()))
+        })
+        .await
+    }
+
+    async fn complete<T: Send + 'static>(
+        mut self,
+        modified: Option<SystemTime>,
+        place: impl FnOnce(tempfile::TempPath) -> Result<T> + Send + 'static,
+    ) -> Result<T> {
         let flushed = async {
             self.settle().await?;
             self.file.flush().await.map_err(write_error)?;
@@ -564,11 +598,18 @@ impl Part {
         let Part {
             file, path, mark, ..
         } = self;
-        drop(file);
+        let file = file.into_std().await;
         let saved = match flushed {
             Ok(()) => {
-                let (folder, name) = (folder.to_path_buf(), name.to_string());
-                tokio::task::spawn_blocking(move || persist(path, &folder, &name)).await?
+                tokio::task::spawn_blocking(move || {
+                    if let Some(time) = modified {
+                        file.set_modified(time)
+                            .context("could not set the file's modification time")?;
+                    }
+                    drop(file);
+                    place(path)
+                })
+                .await?
             }
             Err(e) => Err(e),
         };
@@ -581,7 +622,7 @@ impl Part {
 
 /// Names a resumable part after who sent the file, its version on the sender
 /// and what it is called and how long it is here.
-fn part_id(from: &str, key: &[u8; 16], name: &str, bytes: u64) -> String {
+pub(crate) fn part_id(from: &str, key: &[u8; 16], name: &str, bytes: u64) -> String {
     let digest = digest(&[from.as_bytes(), key, name.as_bytes(), &bytes.to_le_bytes()]);
     digest.iter().map(|b| format!("{b:02x}")).collect()
 }
@@ -738,7 +779,7 @@ fn write_error(e: std::io::Error) -> anyhow::Error {
 
 /// Identifies this version of a file to send: its path, length and
 /// modification time. `None` when the time is unknown, so it can't resume.
-fn file_key(path: &Path, meta: &std::fs::Metadata) -> Option<[u8; 16]> {
+pub(crate) fn file_key(path: &Path, meta: &std::fs::Metadata) -> Option<[u8; 16]> {
     let modified = meta.modified().ok()?.duration_since(UNIX_EPOCH).ok()?;
     let path = std::path::absolute(path).ok()?;
     Some(digest(&[
@@ -790,17 +831,41 @@ async fn send_once(
         }
         Some(key) => {
             proto::write_msg_with(&mut send, &header, &Some(UploadResume { key })).await?;
-            // The host may first wait for an earlier attempt to let go of the file.
-            let reply = tokio::time::timeout(Duration::from_secs(60), proto::read_msg(&mut recv))
-                .await
-                .context("the host did not answer")??;
-            match reply {
-                Some(UploadReply::Resume { offset }) if offset <= bytes => offset,
-                Some(UploadReply::Failed(why)) => bail!("the host could not save it: {why}"),
-                _ => bail!("the host did not accept the file"),
-            }
+            await_resume(&mut recv, bytes).await?
         }
     };
+    stream_file(
+        &mut file, &mut send, &mut recv, &name, bytes, offset, reached,
+    )
+    .await
+}
+
+/// Waits for the host's `UploadReply::Resume` and returns the offset in a
+/// file of `bytes` it asks for.
+pub(crate) async fn await_resume(recv: &mut quinn::RecvStream, bytes: u64) -> Result<u64> {
+    // The host may first wait for an earlier attempt to let go of the file.
+    let reply = tokio::time::timeout(Duration::from_secs(60), proto::read_msg(recv))
+        .await
+        .context("the host did not answer")??;
+    match reply {
+        Some(UploadReply::Resume { offset }) if offset <= bytes => Ok(offset),
+        Some(UploadReply::Failed(why)) => bail!("the host could not save it: {why}"),
+        _ => bail!("the host did not accept the file"),
+    }
+}
+
+/// Sends `file`, `bytes` long, from `offset` on `send`, finishes the stream
+/// and returns the name the host's `UploadReply::Saved` gives. Raises
+/// `reached` to the furthest point in the file it got.
+pub(crate) async fn stream_file(
+    file: &mut tokio::fs::File,
+    send: &mut quinn::SendStream,
+    recv: &mut quinn::RecvStream,
+    name: &str,
+    bytes: u64,
+    offset: u64,
+    reached: &mut u64,
+) -> Result<String> {
     if offset > 0 {
         file.seek(SeekFrom::Start(offset)).await?;
         log::info!(
@@ -825,19 +890,7 @@ async fn send_once(
                 .context("the host stopped accepting the file; update ORD on the host")??;
             sent += count as u64;
             *reached = (*reached).max(sent);
-            let elapsed = last.0.elapsed();
-            if elapsed >= PROGRESS_EVERY && sent < bytes {
-                let rate = (sent - last.1) as f64 / elapsed.as_secs_f64();
-                last = (Instant::now(), sent);
-                log::info!(
-                    "sending {name}: {}%, {} of {}, {}/s{}",
-                    sent * 100 / bytes,
-                    size(sent),
-                    size(bytes),
-                    size(rate as u64),
-                    time_left(bytes - sent, rate)
-                );
-            }
+            log_progress(name, "sending", sent, bytes, &mut last);
         }
         send.finish()?;
         anyhow::Ok(())
@@ -850,7 +903,7 @@ async fn send_once(
     } else {
         Duration::from_secs(2)
     };
-    let reply = tokio::time::timeout(wait, proto::read_msg::<UploadReply>(&mut recv)).await;
+    let reply = tokio::time::timeout(wait, proto::read_msg::<UploadReply>(recv)).await;
     match (reply, copied) {
         (Ok(Ok(Some(UploadReply::Saved { name }))), Ok(())) => Ok(name),
         (Ok(Ok(Some(UploadReply::Failed(why)))), _) => bail!("the host could not save it: {why}"),
@@ -859,6 +912,25 @@ async fn send_once(
         (Ok(Err(e)), Ok(())) => Err(e.context("the host did not confirm the file")),
         (Ok(Ok(_)), Ok(())) => bail!("the host closed the transfer without confirming it"),
     }
+}
+
+/// Logs "<verb> <name>: 40%, …" every `PROGRESS_EVERY`, until `done` reaches
+/// `bytes`. `last` holds when it last logged and how far it had got.
+fn log_progress(name: &str, verb: &str, done: u64, bytes: u64, last: &mut (Instant, u64)) {
+    let elapsed = last.0.elapsed();
+    if elapsed < PROGRESS_EVERY || done >= bytes {
+        return;
+    }
+    let rate = done.saturating_sub(last.1) as f64 / elapsed.as_secs_f64();
+    *last = (Instant::now(), done);
+    log::info!(
+        "{verb} {name}: {}%, {} of {}, {}/s{}",
+        done * 100 / bytes,
+        size(done),
+        size(bytes),
+        size(rate as u64),
+        time_left(bytes - done, rate)
+    );
 }
 
 /// ", about 3 min left", when the rate says something useful.
@@ -995,33 +1067,19 @@ impl Target {
         route: Route,
     ) -> Result<Self> {
         let folder = folder.filter(|f| !f.trim().is_empty());
-        let (addr, _) = client::resolve(device, port).await?;
-        let tailnet = net::client_for(Traffic::Files)?;
-        let lan = match route {
-            Route::Tailscale => None,
-            Route::Lan => Some(client::open_lan(&tailnet, addr, Traffic::Files).await?),
-            Route::Auto => match client::open_lan(&tailnet, addr, Traffic::Files).await {
-                Ok(lan) => Some(lan),
-                Err(e) => {
-                    log::info!("LAN unavailable, using Tailscale: {e:#}");
-                    None
-                }
+        let Opened {
+            endpoint,
+            conn,
+            ticket,
+            via,
+        } = open_route(device, port, route).await?;
+        let request = match ticket {
+            Some(ticket) => Request::LanFiles { ticket, folder },
+            // Older hosts only know `Files`, which is the same without a folder.
+            None => match folder {
+                None => Request::Files,
+                folder => Request::FilesTo { folder },
             },
-        };
-        let (endpoint, conn, request, via) = match lan {
-            Some((endpoint, conn, ticket)) => {
-                let request = Request::LanFiles { ticket, folder };
-                (endpoint, conn, request, "LAN")
-            }
-            None => {
-                let conn = client::open(&tailnet, addr).await?;
-                // Older hosts only know `Files`, which is the same without a folder.
-                let request = match folder {
-                    None => Request::Files,
-                    folder => Request::FilesTo { folder },
-                };
-                (tailnet, conn, request, "Tailscale")
-            }
         };
         let (host, folder, features) = start_files(&conn, request).await?;
         Ok(Self {
@@ -1108,9 +1166,51 @@ impl Target {
     }
 }
 
+/// A connection for files, opened along a `Route`.
+pub(crate) struct Opened {
+    pub endpoint: quinn::Endpoint,
+    pub conn: quinn::Connection,
+    /// The LAN ticket to redeem on `conn`, when it is a direct LAN connection.
+    pub ticket: Option<LanTicket>,
+    /// `LAN` or `Tailscale`.
+    pub via: &'static str,
+}
+
+/// Opens a file connection to `device`: over a shared LAN, paired over
+/// Tailscale, or over Tailscale, as `route` says.
+pub(crate) async fn open_route(device: &str, port: u16, route: Route) -> Result<Opened> {
+    let (addr, _) = client::resolve(device, port).await?;
+    let tailnet = net::client_for(Traffic::Files)?;
+    let lan = match route {
+        Route::Tailscale => None,
+        Route::Lan => Some(client::open_lan(&tailnet, addr, Traffic::Files).await?),
+        Route::Auto => match client::open_lan(&tailnet, addr, Traffic::Files).await {
+            Ok(lan) => Some(lan),
+            Err(e) => {
+                log::info!("LAN unavailable, using Tailscale: {e:#}");
+                None
+            }
+        },
+    };
+    Ok(match lan {
+        Some((endpoint, conn, ticket)) => Opened {
+            endpoint,
+            conn,
+            ticket: Some(ticket),
+            via: "LAN",
+        },
+        None => Opened {
+            conn: client::open(&tailnet, addr).await?,
+            endpoint: tailnet,
+            ticket: None,
+            via: "Tailscale",
+        },
+    })
+}
+
 /// Asks the host to accept files on `conn`. Returns its name, the folder and
 /// what it supports.
-async fn start_files(
+pub(crate) async fn start_files(
     conn: &quinn::Connection,
     request: Request,
 ) -> Result<(String, String, FileFeatures)> {

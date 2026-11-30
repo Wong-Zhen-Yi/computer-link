@@ -19,7 +19,7 @@ or tablets.
 | 3. Sound and desktop presets | Done on Linux |
 | 4. Windows host and client | Code written, never built or run |
 | 5. macOS host and client | Code written, never built or run; no desktop audio |
-| 6. Clipboard, file transfer, controllers, Wayland | Desktop text clipboard sync and viewer-to-host file transfer implemented. Controllers and Wayland pending |
+| 6. Clipboard, file transfer, controllers, Wayland | Desktop text clipboard sync, viewer-to-host file transfer and one-way folder sync (push and pull) implemented. Controllers and Wayland pending |
 | App window (launcher GUI) | Done on Linux X11 |
 | Background hosting | Implemented for Linux X11, with two-device verification pending |
 
@@ -45,6 +45,7 @@ input tests. Not yet tested between two machines.
 | `src/proto.rs`, `src/profile.rs` | Wire framing and desktop presets |
 | `src/media.rs`, `src/host.rs`, `src/client.rs` | Desktop capture, audio, input and playback |
 | `src/clipboard.rs` | Plain-text clipboard polling and exchange for native desktop sessions |
+| `src/sync.rs` | One-way folder mirroring to or from a host (`cl sync`, MCP `sync_folder`, folders dropped on the launcher): listing and comparing both sides, planning copies and deletions, the host's `SyncOp` server, and `--watch` |
 | `src/transfer.rs` | Sending files to a host's received-files folder or a folder the sender picks, over the LAN or Tailscale (`cl send`, drops on the session window or launcher), resuming interrupted large files, and listing a host's folders |
 | `src/mcp.rs`, `src/agents.rs` | `cl mcp`, the MCP server for coding agents (JSON-RPC over stdio: devices, file sending, sessions, launcher), and registering it with Claude Code and Codex from `cl config` |
 
@@ -414,6 +415,70 @@ File connections use `net::Traffic::Files`, which allows 32 MB unacknowledged
 instead of the desktop's 1 MB. That window is what caps an upload over a
 high-latency Tailscale path, at about 1 MB per round trip.
 
+## Folder sync
+
+`cl sync` mirrors a folder in one direction. The client always drives. It
+lists both sides, decides what changes (`sync::plan`), and asks the host for
+each change. The host only serves requests on the folder it agreed to.
+
+The connection starts like a file connection. Over Tailscale it sends
+`Request::Sync { folder, subfolder }`, and over the LAN, after `LanPair`, it
+sends `Request::LanSync { ticket, folder, subfolder }`. The host resolves
+`folder` as `transfer::chosen_folder` does (falling back to its received-files
+folder), checks that `subfolder` is one plain name, and answers `Reply::Files`
+with the whole path. `subfolder` doesn't need to exist yet, and the first write
+creates it. The client splits its remote path into these two parts, so the
+parent must exist but the last folder needn't. This works the same way for a
+push and a pull, and a pull never creates a stray folder on the host. These
+requests don't take the session slot.
+
+Each operation is its own bidirectional stream that starts with a `SyncOp`:
+
+- `List { exclude }` is answered with `SyncListing::Entries` chunks (about
+  32 KB each, to stay under the 64 KB message limit), then
+  `Done { incomplete }` or `Failed`. A missing folder lists as empty.
+- `Put(SyncPut { path, bytes, modified, key })` reuses the resumable upload. The
+  host opens `transfer::Part` beside the destination, answers
+  `UploadReply::Resume { offset }`, receives the rest, and
+  `Part::finish_replacing` sets the modification time and renames the part
+  over the destination. Unlike `cl send`, this replaces the existing file.
+- `Get { path, bytes, modified, offset }` is the reverse, for `--pull`. The
+  host checks that the file still has the listed length and time, answers
+  `Resume { offset }`, and streams the rest. The client writes it through the
+  same `Part` machinery locally. Part ids include the host name and listed
+  time, so a pull cut off partway resumes too.
+- `MakeDir { path }` and `Delete { path, dir }` are answered with `Saved` or
+  `Failed`. A folder is only deleted once it is empty, and the plan deletes
+  contents first.
+
+Paths are relative, use `/`, and are checked name by name on both sides
+(`sync::rel_path`), with no `.`, `..`, separators or NUL. On Windows,
+`transfer::safe_name` must also leave the name unchanged. Listings skip links,
+and no write or delete goes through a linked folder below the root
+(`check_no_links`). `.ord-*.part`/`.resume` files are never listed, so they
+are never synced or deleted.
+
+Files count as unchanged when the length matches and the modification time is
+equal to the millisecond. A whole-second time on either side matches within
+2 s, for FAT and HFS+ (`same_time`). A file in the source that a folder at the
+destination blocks is reported, and only replaced with `--delete`. A folder
+replaces a file at the destination either way. Empty folders are created
+explicitly; other folders appear as their files are copied in. Deletions
+need `--delete`, are skipped for a pass whose source listing is incomplete,
+and are refused when the source is empty while the destination isn't.
+
+Copies run four at a time on one connection. If the connection drops, the
+pass ends and `sync_once` reconnects (up to 2 minutes, 5 tries in a row
+without progress, as for `cl send`) and runs a fresh pass, which skips what
+already arrived and resumes the part that was cut off. `--watch` checks the
+source every 2 s (local) or 10 s (remote listing). It syncs when the source
+differs from the last synced listing and has stayed the same across two looks,
+and does a full pass every 10 minutes, or 1 minute after a pass with failures.
+
+The launcher syncs dropped folders with a child `cl sync <device> <folder>
+[<save-to>/<name>]` per folder. `interpret_session` reads the `syncing … over
+<route>`, `synced …` and `in sync: …` lines.
+
 ## Coding agents (MCP)
 
 `cl mcp` serves MCP over stdio: one JSON-RPC message per line, with logs on
@@ -424,9 +489,9 @@ both. Each `tools/call` runs on its own thread, so a long transfer doesn't hold
 up `ping` or `tools/list`. Tool failures come back as `isError` results for the
 agent to read. Only unknown tools and methods are JSON-RPC errors.
 
-The tools add no new listener or protocol messages. `list_devices` and
-`send_files` call the same code as `cl devices` and `cl send`
-(`client::survey`, `transfer::Target`). `start_session` starts a detached
+The tools add no new listener or protocol messages. `list_devices`,
+`send_files` and `sync_folder` call the same code as `cl devices`, `cl send`
+and `cl sync` (`client::survey`, `transfer::Target`, `sync::once`). `start_session` starts a detached
 `cl connect`, logs to a file, and waits up to 25 s for the `connected to ` line
 or for the process to exit. `open_launcher` is `launcher::open_detached`.
 
@@ -459,6 +524,10 @@ both when registering and on `cl uninstall`.
   WireGuard authenticates both ends, so TLS here only carries QUIC.
   On a LAN path the client instead pins the certificate it received over
   Tailscale.
+- File and sync connections pass the same checks. A sync connection can read
+  files in the folder it named (`--pull`), as well as replace and, with
+  `--delete`, remove them, so it trusts the other device as much as `cl send`
+  does, plus read access to that folder.
 
 ## Next steps
 
@@ -473,7 +542,8 @@ See the [automatic background hosting spec and acceptance checks](always-on-host
 4. Hide the local cursor in work mode and draw only the host's, or the reverse,
    to avoid two pointers.
 5. Multi-monitor selection, controllers, Wayland portal capture.
-6. File transfer from host to viewer, and sending folders.
+6. Two-way folder sync, which needs a record of the last synced state on
+   each side to tell deletions from additions and to detect conflicts.
 
 ## Known limits
 

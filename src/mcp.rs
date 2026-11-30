@@ -21,7 +21,7 @@ use serde::Deserialize;
 use serde_json::{Value, json};
 
 use crate::lan::Route;
-use crate::{client, launcher, proto, transfer};
+use crate::{client, launcher, proto, sync, transfer};
 
 /// The name agents list the server under.
 pub const NAME: &str = "ord";
@@ -41,7 +41,8 @@ const SESSION_WAIT: Duration = Duration::from_secs(25);
 
 const INSTRUCTIONS: &str = "Open Remote Desktop (ORD) connects this computer to the user's own \
 devices on their Tailscale tailnet. Call list_devices first to find device names and which ones \
-are hosting. send_files copies local files to a device. run_command runs a shell command over \
+are hosting. send_files copies local files to a device. sync_folder mirrors a folder to or from \
+a device, copying only what changed. run_command runs a shell command over \
 SSH on one of the user's devices and returns its exit status and output. start_session opens a \
 remote desktop window on this computer that the user watches and controls; the agent cannot see \
 or control the remote screen itself. open_launcher opens the ORD app window.";
@@ -238,6 +239,63 @@ fn tools() -> Value {
             },
         },
         {
+            "name": "sync_folder",
+            "title": "Sync a folder",
+            "description": "Mirror a folder from this computer to a hosting device (push, the \
+                default) or from the device to this computer (pull), copying only new and \
+                changed files, compared by size and modification time. Changed files at the \
+                destination are replaced by the source's copy; with `delete`, what the source \
+                lacks is deleted from the destination. One-way: nothing is copied back. Use \
+                `dry_run` first to see what would change. Links are skipped.",
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "device": device_schema(),
+                    "local": {
+                        "type": "string",
+                        "description": "Folder on this computer. Use an absolute path. A pull \
+                            creates it when missing.",
+                    },
+                    "remote": {
+                        "type": "string",
+                        "description": "Folder on the device. `~` and relative paths start at \
+                            its home folder. The folder it is in must exist; the folder itself \
+                            is created when missing. Required for a pull; a push defaults to a \
+                            folder named like `local` in its received-files folder.",
+                    },
+                    "direction": {
+                        "type": "string",
+                        "enum": ["push", "pull"],
+                        "default": "push",
+                    },
+                    "delete": {
+                        "type": "boolean",
+                        "description": "Also delete files and folders the source doesn't have \
+                            from the destination.",
+                    },
+                    "dry_run": {
+                        "type": "boolean",
+                        "description": "Only list what would change.",
+                    },
+                    "exclude": {
+                        "type": "array",
+                        "items": { "type": "string" },
+                        "description": "File and folder names to leave out on both sides; \
+                            `*` and `?` are wildcards, e.g. `node_modules` or `*.tmp`.",
+                    },
+                    "via": via_schema(),
+                    "port": port_schema(),
+                },
+                "required": ["device", "local"],
+            },
+            "annotations": {
+                "readOnlyHint": false,
+                "destructiveHint": true,
+                "idempotentHint": true,
+                "openWorldHint": false,
+            },
+        },
+        {
             "name": "run_command",
             "title": "Run a remote command",
             "description": "Run a non-interactive shell command on one of your Tailscale devices \
@@ -320,6 +378,7 @@ fn call(params: &Value, runtime: &tokio::runtime::Runtime) -> Result<Value, (i64
     let outcome = match name {
         "list_devices" => parse(args).and_then(|a: PortArgs| runtime.block_on(list_devices(a))),
         "send_files" => parse(args).and_then(|a| runtime.block_on(send_files(a))),
+        "sync_folder" => parse(args).and_then(|a| runtime.block_on(sync_folder(a))),
         "run_command" => parse(args).and_then(|a| runtime.block_on(ssh::run(a))),
         "start_session" => parse(args).and_then(start_session),
         "open_launcher" => open_launcher(),
@@ -442,6 +501,70 @@ async fn send_files(args: SendArgs) -> Result<Reply> {
     Ok(Reply {
         text: lines.join("\n"),
         failed: failed > 0,
+    })
+}
+
+#[derive(Deserialize)]
+#[serde(rename_all = "lowercase")]
+enum Direction {
+    Push,
+    Pull,
+}
+
+#[derive(Deserialize)]
+struct SyncArgs {
+    device: String,
+    local: PathBuf,
+    remote: Option<String>,
+    direction: Option<Direction>,
+    #[serde(default)]
+    delete: bool,
+    #[serde(default)]
+    dry_run: bool,
+    #[serde(default)]
+    exclude: Vec<String>,
+    via: Option<String>,
+    #[serde(default = "default_port")]
+    port: u16,
+}
+
+/// How many changes a `sync_folder` answer lists before summing up the rest.
+const MAX_EVENTS: usize = 100;
+
+async fn sync_folder(args: SyncArgs) -> Result<Reply> {
+    let local = match std::env::current_dir() {
+        Ok(cwd) if args.local.is_relative() => cwd.join(&args.local),
+        _ => args.local.clone(),
+    };
+    let job = sync::Job {
+        delete: args.delete,
+        dry_run: args.dry_run,
+        exclude: args.exclude,
+    };
+    let options = sync::Options::new(
+        args.device,
+        check_port(args.port)?,
+        route(args.via.as_deref())?,
+        &local,
+        args.remote.as_deref(),
+        matches!(args.direction, Some(Direction::Pull)),
+        job,
+    )?;
+    let report = sync::once(&options).await?;
+    let mut lines = vec![format!(
+        "From {} to {} over {}.",
+        report.source, report.destination, report.via
+    )];
+    let events = &report.done.events;
+    lines.extend(events.iter().take(MAX_EVENTS).cloned());
+    if events.len() > MAX_EVENTS {
+        lines.push(format!("…and {} more changes.", events.len() - MAX_EVENTS));
+    }
+    lines.extend(report.failed.iter().cloned());
+    lines.push(report.summary);
+    Ok(Reply {
+        text: lines.join("\n"),
+        failed: !report.failed.is_empty(),
     })
 }
 
@@ -625,6 +748,7 @@ mod tests {
             [
                 "list_devices",
                 "send_files",
+                "sync_folder",
                 "run_command",
                 "start_session",
                 "open_launcher"
@@ -669,6 +793,25 @@ mod tests {
         assert_eq!(reply["result"]["isError"], true);
         let text = reply["result"]["content"][0]["text"].as_str().unwrap();
         assert!(text.contains("/no/such/file"), "{text}");
+    }
+
+    #[test]
+    fn a_pull_needs_a_remote_folder() {
+        let reply = handle(
+            request(
+                json!(6),
+                "tools/call",
+                json!({
+                    "name": "sync_folder",
+                    "arguments": { "device": "nowhere", "local": "/tmp", "direction": "pull" },
+                }),
+            ),
+            &rt(),
+        )
+        .unwrap();
+        assert_eq!(reply["result"]["isError"], true);
+        let text = reply["result"]["content"][0]["text"].as_str().unwrap();
+        assert!(text.contains("name the folder on nowhere"), "{text}");
     }
 
     #[test]
