@@ -49,7 +49,7 @@ capture are outside this spec.
 | Platform | Startup mechanism |
 | --- | --- |
 | Linux (X11) | Per-user XDG autostart in the graphical session. Inherit the desktop's X11 and audio environment. [XDG Autostart specification](https://specifications.freedesktop.org/autostart/latest/) |
-| Windows | Per-user `HKCU\Software\Microsoft\Windows\CurrentVersion\Run` value, so ORD appears in Task Manager's Startup apps where the user can turn it off (`Explorer\StartupApproved\Run`, which ORD reads and clears when Host at sign-in is turned on). Runs in the interactive session with standard user privileges and shows a notification-area icon while hosting. Chosen over a Task Scheduler task, which Task Manager doesn't list. |
+| Windows | Per-user `HKCU\Software\Microsoft\Windows\CurrentVersion\Run` value, so ORD appears in Task Manager's Startup apps where the user can turn it off (`Explorer\StartupApproved\Run`, which ORD reads and clears when Host at sign-in is turned on). Runs in the interactive session with standard user privileges and shows a notification-area icon while hosting. The one value also starts the phone power service, so it stays registered while Host at sign-in is off and ORD appears once in Startup apps. Chosen over a Task Scheduler task, which Task Manager doesn't list. |
 | macOS | Per-user LaunchAgent associated with the ORD app. Use `SMAppService` on macOS 13 and later and surface any required approval. The background host must be able to use the user's Screen Recording and Accessibility grants. [Apple Service Management documentation](https://developer.apple.com/documentation/servicemanagement/smappservice) |
 
 ## Host lifecycle

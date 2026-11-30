@@ -57,11 +57,13 @@ available commands. `cl devices` and `cl config` work without a window.
 The background host starts through XDG Autostart in an active X11 session.
 
 On Windows, ORD hosts at sign-in from Task Manager's **Startup apps**, where it
-is listed as `ord`. It runs without a window and shows an icon in the
+is listed once as `ord`. It runs without a window and shows an icon in the
 notification area (the tray): hover for its status, double-click to open the
-launcher, or right-click for **Open ORD** and **Stop hosting**. Turning ORD off
-in Task Manager's Startup apps stops it starting at sign-in; turning **Host at
-sign-in** back on in the launcher turns it on there too. Startup runs `ord.exe`
+launcher, or right-click for **Open ORD** and **Stop hosting**. The same entry
+starts the phone power service, so it stays listed while **Host at sign-in** is
+off. Turning ORD off in Task Manager's Startup apps stops both starting at
+sign-in; turning **Host at sign-in** back on in the launcher turns it on there
+too. Startup runs `ord.exe`
 from where it is, so keep it in place. The host's log is
 `%APPDATA%\open-remote-desktop\data\host.log`.
 Rerunning `cl config` keeps your saved port, encoder and startup preference.

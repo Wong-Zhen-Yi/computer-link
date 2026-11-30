@@ -136,7 +136,10 @@ compatible.
 
 The separate `cl power-agent` process serves the power panel on its
 Tailscale IPv4 address and configured TCP port. On Linux and Windows,
-`cl config` registers it at sign-in separately from desktop hosting. The browser uses HTTP inside Tailscale’s encrypted
+`cl config` registers it at sign-in independently of desktop hosting. On
+Linux that is its own autostart entry. On Windows it shares ORD's single
+Run-key entry, so Task Manager lists `ord` once: `background-host --login`
+starts the agent, then hosts only if Host at sign-in is on. The browser uses HTTP inside Tailscale’s encrypted
 WireGuard tunnel. The host checks the connecting address with Tailscale
 before it handles any HTTP requests and accepts only untagged devices from
 the same account. The agent rebinds when the local Tailscale identity or

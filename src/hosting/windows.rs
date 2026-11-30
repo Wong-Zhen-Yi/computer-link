@@ -1,10 +1,12 @@
 //! Background hosting on Windows: the same model as Linux (a supervisor that
 //! restarts `ord host --managed`), with Windows mechanisms.
 //!
-//! - **Startup:** a value under `HKCU\...\CurrentVersion\Run`, so ORD shows in
-//!   Task Manager's Startup apps, where it can be turned off. Task Manager
-//!   records that under `Explorer\StartupApproved\Run`, which
-//!   [`startup_status`] reads.
+//! - **Startup:** one value under `HKCU\...\CurrentVersion\Run`, so ORD shows
+//!   once in Task Manager's Startup apps, where it can be turned off. Task
+//!   Manager records that under `Explorer\StartupApproved\Run`, which
+//!   [`startup_status`] reads. The entry starts the phone power service, then
+//!   hosts if Host at sign-in is on, so it stays registered while hosting is
+//!   off.
 //! - **Tray:** the supervisor shows a notification-area icon while it runs
 //!   (`crate::tray`).
 //! - **Control:** per-user named pipes instead of Unix sockets, with the same
@@ -36,7 +38,9 @@ const APPROVED_KEY: &str =
     r"Software\Microsoft\Windows\CurrentVersion\Explorer\StartupApproved\Run";
 /// The Run value's name. Task Manager shows the program's own name, `ord`.
 const RUN_VALUE: &str = "Open Remote Desktop";
-const POWER_RUN_VALUE: &str = "ORD Phone Power";
+/// The separate phone power entry older versions added, which made `ord`
+/// appear twice in Startup apps. Removed when found.
+const LEGACY_POWER_RUN_VALUE: &str = "ORD Phone Power";
 const DISABLED: &str = "Turned off in Task Manager's Startup apps";
 /// The process starts without a console window.
 const DETACHED_PROCESS: u32 = 0x0000_0008;
@@ -148,21 +152,38 @@ pub async fn set_autostart(enabled: bool) -> Result<()> {
         })?;
         start().await?;
     } else {
+        // The startup entry stays: it also starts phone power, and the
+        // supervisor it runs exits at once while Host at sign-in is off.
         Settings::update(|settings| {
             settings.autostart = false;
             Ok(())
         })?;
-        remove_registration()?;
         stop().await?;
     }
     Ok(())
 }
 
+/// Phone power starts from ORD's single startup entry. Registers that entry
+/// for this copy, without overriding a Task Manager "Disabled", and removes
+/// the separate entry older versions added.
 pub fn register_power_agent(exe: &Path) -> Result<()> {
-    let command = startup_entry(exe, "power-agent --background")?;
+    remove_legacy_power_entry()?;
+    let command = startup_command(exe)?;
+    if registered().as_deref() != Some(command.as_str()) {
+        CURRENT_USER
+            .create(RUN_KEY)?
+            .set_string(RUN_VALUE, command)?;
+    }
+    Ok(())
+}
+
+fn remove_legacy_power_entry() -> Result<()> {
     let key = CURRENT_USER.create(RUN_KEY)?;
-    if key.get_string(POWER_RUN_VALUE).as_deref().ok() != Some(command.as_str()) {
-        key.set_string(POWER_RUN_VALUE, command)?;
+    if key.get_string(LEGACY_POWER_RUN_VALUE).is_ok() {
+        key.remove_value(LEGACY_POWER_RUN_VALUE)?;
+    }
+    if let Ok(approved) = CURRENT_USER.create(APPROVED_KEY) {
+        let _ = approved.remove_value(LEGACY_POWER_RUN_VALUE);
     }
     Ok(())
 }
@@ -172,13 +193,7 @@ pub fn power_agent_running() -> Result<bool> {
 }
 
 async fn uninstall_power_agent() -> Result<()> {
-    let key = CURRENT_USER.create(RUN_KEY)?;
-    if key.get_string(POWER_RUN_VALUE).is_ok() {
-        key.remove_value(POWER_RUN_VALUE)?;
-    }
-    if let Ok(approved) = CURRENT_USER.open(APPROVED_KEY) {
-        let _ = approved.remove_value(POWER_RUN_VALUE);
-    }
+    remove_legacy_power_entry()?;
     let _ = request("phone-power", b'Q').await?;
     Ok(())
 }
@@ -504,6 +519,13 @@ impl Drop for Job {
 /// connected: this supervisor lets go of its locks, pipes and tray icon, then
 /// starts the new program the same way and exits.
 pub async fn supervise(login: bool) -> Result<()> {
+    if login {
+        // Phone power shares this startup entry but runs independently of
+        // hosting, so it starts even when Host at sign-in is off.
+        if let Err(e) = binary_path().and_then(|exe| crate::phone::start(&exe)) {
+            log::warn!("{e:#}");
+        }
+    }
     let Some(program) = supervise_until_replaced(login).await? else {
         return Ok(());
     };
