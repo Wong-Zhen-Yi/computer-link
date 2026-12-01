@@ -307,23 +307,29 @@ failure only warns.
 
 The launcher also updates by itself (`gui/updates.rs`, `Watch`), because
 autostart, the tray and the Chrome extension open it without a terminal, so
-`on_launch` never runs for them. Every 3 s (`LOOK_EVERY`) it:
+`on_launch` never runs for them. Every 3 s (`LOOK_EVERY`) it works out
+`idle_for_update`: no session from the launcher, no `State::Busy` host, and
+on Windows no full-screen program in front (`fullscreen_app`:
+`SHQueryUserNotificationState` reports busy, full-screen Direct3D or
+presentation mode, or the foreground window covers its whole monitor, which
+catches borderless games). While that's false, nothing below happens by
+itself; due work waits, and Activity says so once. Then it:
 
 1. Restarts onto its program file if something replaced it
    (`update::Program` compares size, mtime and inode with what it saw at
    start; installs rename a complete file into place, so a changed file is
    ready to run). That covers `cl update` and `cl config` too, so the
    terminal update no longer refuses to install while a launcher is open.
-   It restarts once no session from it is open, and refuses new sessions
-   until then.
-2. Builds an offered commit once `idle_for_update`: no session from the
-   launcher and no `State::Busy` host. Builds started here run at low
-   priority (`setpriority` on Linux, `BELOW_NORMAL_PRIORITY_CLASS` on
-   Windows). A commit named in `update.json` as failed waits for a click.
+   It restarts once idle, and refuses new sessions until then. The new
+   launcher opens without taking focus (`update::QUIET_START_ENV`, through
+   `cl restart`) and minimized if the old one was.
+2. Builds an offered commit once idle. Builds started here run at low
+   priority (`setpriority` on Linux, `IDLE_PRIORITY_CLASS` on Windows, which
+   cargo's compilers inherit), so a game started mid-build keeps the CPU. A commit named in `update.json` as failed waits for a click.
    On Windows the launcher has no console, so git, cargo and the
    post-update `cl config` start with `CREATE_NO_WINDOW`
    (`update::hide_console`); otherwise each would open a terminal window.
-3. Starts `update::check` when `CHECK_EVERY` (4 hours) has passed or
+3. Starts `update::check` once idle, when `CHECK_EVERY` (4 hours) has passed or
    `update::remote_stamp` changed: the mtimes of
    `.git/refs/remotes/origin/<branch>` and `.git/packed-refs` in
    `COMPUTER_LINK_REPO`, which a push or pull in the clone updates. The stamp is

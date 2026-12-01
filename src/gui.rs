@@ -63,12 +63,19 @@ pub fn open_launcher(signals: launcher::Signals) -> Result<()> {
 }
 
 fn open_window(launch: Option<Launch>, signals: Option<launcher::Signals>) -> Result<()> {
+    // A launcher an update restarted opens without taking focus, perhaps
+    // from a game, and stays minimized if the old one was.
+    let quiet = signals
+        .as_ref()
+        .and_then(|_| std::env::var(crate::update::QUIET_START_ENV).ok());
+    let minimized = quiet.as_deref() == Some("minimized");
     let options = eframe::NativeOptions {
         viewport: egui::ViewportBuilder::default()
             .with_title("Computer Link")
             .with_app_id(APP_ID)
             .with_inner_size([1380.0, 850.0])
-            .with_min_inner_size([560.0, 420.0]),
+            .with_min_inner_size([560.0, 420.0])
+            .with_active(quiet.is_none()),
         persist_window: launch.is_none(),
         ..Default::default()
     };
@@ -77,6 +84,10 @@ fn open_window(launch: Option<Launch>, signals: Option<launcher::Signals>) -> Re
         options,
         Box::new(move |cc| {
             let mut app = Gui::new(cc)?;
+            if minimized {
+                cc.egui_ctx
+                    .send_viewport_cmd(egui::ViewportCommand::Minimized(true));
+            }
             app.launcher = signals;
             if let Some(launch) = launch {
                 app.launch(&cc.egui_ctx, launch);

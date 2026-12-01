@@ -39,6 +39,9 @@ const FETCH_TIMEOUT: Duration = Duration::from_secs(20);
 const SKIP_ENV: &str = "COMPUTER_LINK_SKIP_CHECKS";
 /// Given to the new version an update starts: the commit it replaced.
 const UPDATED_ENV: &str = "COMPUTER_LINK_UPDATED_FROM";
+/// Set by [`restart_launcher`] for the launcher it opens: `behind` opens
+/// it without taking focus, `minimized` also minimizes it.
+pub const QUIET_START_ENV: &str = "COMPUTER_LINK_QUIET_START";
 const STATE: &str = "update.json";
 const LOCK: &str = "update.lock";
 
@@ -627,10 +630,16 @@ pub fn remote_stamp() -> Option<Vec<Option<SystemTime>>> {
 
 /// Asks `exe`, the program an update installed, to close this launcher and
 /// open a new one (`cl restart`). Open sessions end when this one closes.
-pub fn restart_launcher(exe: &Path) -> Result<()> {
+/// The new launcher opens without taking focus, and minimized if
+/// `minimized`, so an update never pulls anyone out of what they're doing.
+pub fn restart_launcher(exe: &Path, minimized: bool) -> Result<()> {
     let mut command = Command::new(exe);
     command
         .arg("restart")
+        .env(
+            QUIET_START_ENV,
+            if minimized { "minimized" } else { "behind" },
+        )
         .stdin(Stdio::null())
         .stdout(Stdio::null())
         .stderr(Stdio::null());
@@ -882,9 +891,11 @@ fn low_priority(command: &mut Command) {
     #[cfg(windows)]
     {
         use std::os::windows::process::CommandExt;
-        const BELOW_NORMAL_PRIORITY_CLASS: u32 = 0x0000_4000;
+        // Idle priority, which the compilers cargo starts inherit, so a game
+        // started mid-build keeps the CPU.
+        const IDLE_PRIORITY_CLASS: u32 = 0x0000_0040;
         // creation_flags replaces the flags, so this includes hide_console's.
-        command.creation_flags(BELOW_NORMAL_PRIORITY_CLASS | crate::CREATE_NO_WINDOW);
+        command.creation_flags(IDLE_PRIORITY_CLASS | crate::CREATE_NO_WINDOW);
     }
     #[cfg(not(any(target_os = "linux", windows)))]
     let _ = command;

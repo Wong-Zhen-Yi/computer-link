@@ -14,6 +14,9 @@
 //! - When its program file is replaced, by this or by `cl update` or
 //!   `cl config`, it restarts onto the new one once no session is open
 //!   from here. The background host does the same for itself.
+//! - None of this happens by itself while something is connected through
+//!   this computer or a full-screen program, usually a game, is in front
+//!   ([`fullscreen_app`]). It waits until that ends.
 
 use std::path::PathBuf;
 use std::sync::mpsc::{self, Receiver, TryRecvError};
@@ -45,6 +48,11 @@ pub(super) struct Watch {
     remote: Option<Vec<Option<SystemTime>>>,
     /// This launcher's program file, read when the launcher first looks.
     program: Option<update::Program>,
+    /// Whether [`Gui::idle_for_update`] held when the launcher last looked.
+    idle: bool,
+    /// Whether Activity already says the update is waiting for a
+    /// full-screen program.
+    told_waiting: bool,
 }
 
 #[derive(Default)]
@@ -90,6 +98,79 @@ fn finished<T>(job: &Receiver<Result<T>>) -> Option<Result<T>> {
     }
 }
 
+/// Whether a full-screen program, usually a game, is in front, so updates
+/// wait instead of starting programs, using the CPU or opening a window.
+#[cfg(windows)]
+fn fullscreen_app() -> bool {
+    use windows_sys::Win32::Graphics::Gdi::{
+        GetMonitorInfoW, MONITOR_DEFAULTTONULL, MONITORINFO, MonitorFromWindow,
+    };
+    use windows_sys::Win32::UI::Shell::{
+        QUNS_BUSY, QUNS_PRESENTATION_MODE, QUNS_RUNNING_D3D_FULL_SCREEN,
+        SHQueryUserNotificationState,
+    };
+    use windows_sys::Win32::UI::WindowsAndMessaging::{
+        GetClassNameW, GetForegroundWindow, GetShellWindow, GetWindowRect, GetWindowThreadProcessId,
+    };
+
+    // What Windows uses to hold back notifications: exclusive full-screen
+    // Direct3D, full-screen windows and presentation mode.
+    let mut state = 0;
+    // SAFETY: state is a valid out pointer.
+    if unsafe { SHQueryUserNotificationState(&mut state) } >= 0
+        && matches!(
+            state,
+            QUNS_BUSY | QUNS_RUNNING_D3D_FULL_SCREEN | QUNS_PRESENTATION_MODE
+        )
+    {
+        return true;
+    }
+
+    // Borderless games Windows doesn't count: the foreground window covers
+    // its whole monitor, taskbar included.
+    // SAFETY: plain Win32 calls on the foreground window handle, which may
+    // close meanwhile; each call then fails and is checked.
+    unsafe {
+        let window = GetForegroundWindow();
+        if window.is_null() || window == GetShellWindow() {
+            return false;
+        }
+        let mut pid = 0;
+        GetWindowThreadProcessId(window, &mut pid);
+        if pid == std::process::id() {
+            return false;
+        }
+        // The desktop behind the icons.
+        let mut class = [0u16; 16];
+        let len = GetClassNameW(window, class.as_mut_ptr(), class.len() as i32);
+        let class = String::from_utf16_lossy(&class[..len.max(0) as usize]);
+        if class == "WorkerW" || class == "Progman" {
+            return false;
+        }
+        let monitor = MonitorFromWindow(window, MONITOR_DEFAULTTONULL);
+        let mut info: MONITORINFO = std::mem::zeroed();
+        info.cbSize = std::mem::size_of::<MONITORINFO>() as u32;
+        let mut rect = std::mem::zeroed();
+        if monitor.is_null()
+            || GetMonitorInfoW(monitor, &mut info) == 0
+            || GetWindowRect(window, &mut rect) == 0
+        {
+            return false;
+        }
+        let screen = info.rcMonitor;
+        rect.left <= screen.left
+            && rect.top <= screen.top
+            && rect.right >= screen.right
+            && rect.bottom >= screen.bottom
+    }
+}
+
+/// Other systems have no reliable way to tell, so updates go ahead.
+#[cfg(not(windows))]
+fn fullscreen_app() -> bool {
+    false
+}
+
 impl Gui {
     /// Whether the program file was replaced, so new sessions can't start
     /// until the launcher restarts.
@@ -97,14 +178,26 @@ impl Gui {
         matches!(self.updates, Updates::Installed(_) | Updates::Restarting)
     }
 
-    /// Whether nothing is connected through this computer, so an update may
-    /// build and restart without getting in anyone's way.
+    /// Whether nothing is connected through this computer and no
+    /// full-screen program is in front, so an update may check, build and
+    /// restart without getting in anyone's way.
     fn idle_for_update(&mut self) -> bool {
         #[cfg(any(target_os = "linux", windows))]
         if matches!(self.host, crate::hosting::State::Busy(_)) {
             return false;
         }
-        self.open_sessions() == 0
+        if self.open_sessions() > 0 {
+            return false;
+        }
+        let fullscreen = fullscreen_app();
+        if fullscreen && !self.update_watch.told_waiting {
+            push_log(
+                &self.log,
+                "update: waiting until the full-screen program closes".into(),
+            );
+        }
+        self.update_watch.told_waiting = fullscreen;
+        !fullscreen
     }
 
     /// Starts checks, builds and restarts by itself: see the module notes.
@@ -119,6 +212,8 @@ impl Gui {
             return;
         }
         self.update_watch.looked = Some(Instant::now());
+        let idle = self.idle_for_update();
+        self.update_watch.idle = idle;
         if self.update_watch.program.is_none() {
             self.update_watch.program = update::Program::running().ok();
         }
@@ -142,12 +237,17 @@ impl Gui {
             && !update::failed_before(commit)
         {
             let (commit, summary) = (commit.clone(), summary.clone());
-            if self.idle_for_update() {
+            if idle {
                 self.build_update(ctx, commit, summary);
                 return;
             }
         }
 
+        // A due check, or a move of the remote branch, waits for idle too:
+        // the stamp stays unread, so the move is still seen afterwards.
+        if !idle {
+            return;
+        }
         let remote = update::remote_stamp();
         let moved = self.update_watch.remote.is_some() && remote != self.update_watch.remote;
         self.update_watch.remote = remote;
@@ -263,8 +363,10 @@ impl Gui {
             }
             _ => {}
         }
-        if matches!(self.updates, Updates::Installed(_)) && self.open_sessions() == 0 {
-            self.restart_for_update();
+        // Checked every LOOK_EVERY, so a new window never opens over a game
+        // or a remote session.
+        if matches!(self.updates, Updates::Installed(_)) && self.update_watch.idle {
+            self.restart_for_update(ctx);
         }
     }
 
@@ -276,11 +378,12 @@ impl Gui {
             .count()
     }
 
-    fn restart_for_update(&mut self) {
+    fn restart_for_update(&mut self, ctx: &egui::Context) {
         let Updates::Installed(exe) = &self.updates else {
             return;
         };
-        self.updates = match update::restart_launcher(exe) {
+        let minimized = ctx.input(|i| i.viewport().minimized.unwrap_or(false));
+        self.updates = match update::restart_launcher(exe, minimized) {
             Ok(()) => {
                 push_log(&self.log, "update: restarting Computer Link".into());
                 Updates::Restarting
@@ -356,8 +459,8 @@ impl Gui {
             }
             Updates::Building { summary, .. } => {
                 busy(ui, &format!("Building {summary}")).on_hover_text(
-                    "Cargo's progress is under Activity. Computer Link restarts when the build is done \
-                     and no session is open from here.",
+                    "Cargo's progress is under Activity. Computer Link restarts when the build is done, \
+                     nothing is connected and no full-screen program is in front.",
                 );
             }
             Updates::Installed(_) => {
@@ -370,7 +473,7 @@ impl Gui {
                     if open == 1 { "" } else { "s" }
                 );
                 if ui.add(button).on_hover_text(ending).clicked() {
-                    self.restart_for_update();
+                    self.restart_for_update(&ctx);
                 }
             }
             Updates::Restarting => {

@@ -141,6 +141,10 @@ opened without a terminal (sign-in, the tray, the Chrome extension), where
   `cl config`, and restarts as described above.
 - A commit that failed to build is built again only when you click, or once
   GitHub has a newer one.
+- None of this happens by itself while a full-screen program, such as a game,
+  is in front on Windows, or while someone is connected. Checks, builds and
+  the restart wait until it closes. No terminal windows open, and the
+  restarted launcher doesn't take focus (it stays minimized if it was).
 
 **Check for updates** next to the version checks straight away. When
 `origin/master` has new commits, the button becomes **Update to** the new
