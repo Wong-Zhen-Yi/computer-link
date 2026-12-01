@@ -871,6 +871,20 @@ mod linux {
 
     async fn host(setup: &mut Setup, settings: &Settings, updated: bool) {
         const NAME: &str = "Background host";
+        // A host from before the rename that can't update itself would keep
+        // the port. Hand hosting over to this version while nobody is connected.
+        if setup.may_change() && settings.autostart && hosting::graphical_session() {
+            match hosting::retire_legacy().await {
+                Ok(true) => match hosting::start().await {
+                    Ok(()) => {
+                        setup.fixed(NAME, "moved hosting off the version from before the rename")
+                    }
+                    Err(e) => setup.say(format!("Could not start the background host: {e:#}")),
+                },
+                Ok(false) => {}
+                Err(e) => setup.say(format!("Could not stop the old background host: {e:#}")),
+            }
+        }
         let state = match hosting::status().await {
             Ok(state) => state,
             Err(e) => {

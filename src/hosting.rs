@@ -73,6 +73,10 @@ mod linux {
         "open-remote-desktop-host.desktop",
         "open-remote-desktop-power.desktop",
     ];
+    /// The entry that opens the launcher at sign-in, and the one the launcher
+    /// from before the rename used.
+    const LAUNCHER_ENTRY: &str = "computer-link.desktop";
+    const LEGACY_LAUNCHER_ENTRY: &str = "ord.desktop";
     /// The control folder's name, and its name before the rename.
     const RUNTIME_NAME: &str = "computer-link";
     const LEGACY_RUNTIME_NAME: &str = "ord";
@@ -164,6 +168,8 @@ mod linux {
     }
 
     /// Removes the autostart entries from before the rename to Computer Link.
+    /// The old launcher's own sign-in entry moves to this version, so the
+    /// launcher still opens at sign-in and keeps Computer Link up to date.
     fn remove_legacy_entries() -> Result<()> {
         let path = register_path()?;
         for name in LEGACY_ENTRIES {
@@ -172,7 +178,82 @@ mod linux {
                 _ => {}
             }
         }
+        let old = path.with_file_name(LEGACY_LAUNCHER_ENTRY);
+        if legacy_launcher_entry(&old) {
+            let new = path.with_file_name(LAUNCHER_ENTRY);
+            if !new.try_exists()? {
+                register_entry(&binary_path()?, &new, "Computer Link", "--skip-checks")?;
+            }
+            fs::remove_file(old)?;
+        }
         Ok(())
+    }
+
+    /// Whether `path` is a sign-in entry that opens the launcher from before
+    /// the rename. The name alone could belong to another program.
+    fn legacy_launcher_entry(path: &Path) -> bool {
+        fs::read_to_string(path).is_ok_and(|entry| {
+            entry.lines().any(|line| {
+                line.strip_prefix("Exec=").is_some_and(|exec| {
+                    exec.trim_start_matches('"')
+                        .split('"')
+                        .next()
+                        .is_some_and(|program| crate::update::is_legacy(Path::new(program)))
+                })
+            })
+        })
+    }
+
+    /// Stops a host and phone power service from before the rename to
+    /// Computer Link. They move onto a new version only when one arrives under
+    /// their own program file, which an `ord` build that can't update itself
+    /// never gets, so they would keep the port and hide the installed host.
+    /// A host in a session is left alone. Returns whether a host was stopped.
+    pub async fn retire_legacy() -> Result<bool> {
+        let Some(legacy) = legacy_runtime_dir() else {
+            return Ok(false);
+        };
+        // Phone power stays up as long as this version's agent serves it.
+        if power_agent_running()? {
+            let _ = request(&legacy.join("phone-power.sock"), b'Q').await;
+        }
+        let mut state = None;
+        for socket in ["host.sock", "supervisor.sock"] {
+            if let Ok(Some(found)) = request(&legacy.join(socket), b'S').await {
+                state = Some(found);
+                break;
+            }
+        }
+        match state {
+            None | Some(State::Stopped) => return Ok(false),
+            Some(State::Busy(who)) => {
+                log::info!(
+                    "the host from before the rename is in a session with {who}; leaving it"
+                );
+                return Ok(false);
+            }
+            Some(_) => {}
+        }
+        if !matches!(
+            request(&legacy.join("supervisor.sock"), b'Q').await,
+            Ok(Some(_))
+        ) {
+            let _ = request(&legacy.join("host.sock"), b'Q').await;
+        }
+        tokio::time::timeout(Duration::from_secs(8), async {
+            loop {
+                if lock(&legacy, "host.lock")?.is_some()
+                    && lock(&legacy, "supervisor.lock")?.is_some()
+                {
+                    return Ok::<_, anyhow::Error>(());
+                }
+                tokio::time::sleep(Duration::from_millis(100)).await;
+            }
+        })
+        .await
+        .context("the host from before the rename is still shutting down")??;
+        log::info!("stopped the host from before the rename to Computer Link");
+        Ok(true)
     }
 
     fn install_command(link: &Path, exe: &Path, source: &Path) -> Result<bool> {
@@ -345,6 +426,7 @@ mod linux {
         if LEGACY_ENTRIES
             .iter()
             .any(|name| path.with_file_name(name).exists())
+            || legacy_launcher_entry(&path.with_file_name(LEGACY_LAUNCHER_ENTRY))
         {
             needed.push("remove the startup entries from before the rename to Computer Link");
         }
@@ -443,6 +525,7 @@ mod linux {
                 register(&exe)?;
             }
             if graphical_session() && startup_status(&settings)? == "Enabled" {
+                retire_legacy().await?;
                 launch(&exe, true).await?;
             }
         }

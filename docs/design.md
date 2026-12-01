@@ -46,6 +46,7 @@ input tests. Not yet tested between two machines.
 | `src/phone.rs`, `src/phone/pairing.rs`, `src/gui/phone.rs`, `web/power/` | Tailscale HTTP power panel, browser enrollment and launcher pairing |
 | `src/proto.rs`, `src/profile.rs` | Wire framing and desktop presets |
 | `src/media.rs`, `src/host.rs`, `src/client.rs` | Desktop capture, audio, input and playback |
+| `src/seat.rs` | Linux: for a desktop session, brings a desktop that a screen locker switched away from back on screen through logind (`loginctl activate`), and locks it again when the session ends |
 | `src/preview.rs` | The screen preview: the host's one-JPEG-a-second capture (`Request::Preview`, `LanPreview`) and the launcher's viewer, which reconnects, idles while hidden and scales pictures to fit |
 | `src/clipboard.rs` | Plain-text clipboard polling and exchange for native desktop sessions |
 | `src/sync.rs` | One-way folder mirroring to or from a host (`cl sync`, MCP `sync_folder`, folders dropped on the launcher): listing and comparing both sides, planning copies and deletions, the host's `SyncOp` server, and `--watch` |
@@ -440,9 +441,16 @@ without anyone touching them:
 - **Running hosts.** `hosting::status` and `hosting::stop` also ask a host on
   the old control names (`$XDG_RUNTIME_DIR/ord` on Linux, the
   `open-remote-desktop-*` pipes on Windows), so the launcher shows an old
-  host and doesn't start a second one while it runs.
+  host and doesn't start a second one while it runs. An old build without
+  its git commit never updates, so it would hold the port forever. On Linux
+  `hosting::retire_legacy`, called from `hosting::install` and from
+  `cl config`'s host step, stops an old host that isn't `State::Busy` (and
+  the old phone power agent when this version's is running), then
+  Computer Link's host starts.
 - **Registrations.** `cl config` removes the old startup entries
-  (`open-remote-desktop-*.desktop`; the "Open Remote Desktop" and
+  (`open-remote-desktop-*.desktop`, and `ord.desktop` when it runs an `ord`
+  program, which becomes `computer-link.desktop` opening the launcher; the
+  "Open Remote Desktop" and
   "ORD Phone Power" Run values, carrying a Task Manager "Disabled" over),
   the old Chrome companion (`com.open_remote_desktop.ord`) and an `ord` MCP
   server that runs Computer Link. The Windows firewall fix deletes the

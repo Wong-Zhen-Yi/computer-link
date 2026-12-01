@@ -20,7 +20,7 @@ use crate::profile::Profile;
 use crate::proto::{
     self, ClientControl, Hello, HostInfo, Input, MouseButton, Reply, Request, VideoHeader,
 };
-use crate::{clipboard, hosting, lan, net, power, preview, sync, tailnet, transfer};
+use crate::{clipboard, hosting, lan, net, power, preview, seat, sync, tailnet, transfer};
 
 pub struct Options {
     pub port: u16,
@@ -925,6 +925,8 @@ struct Desktop {
     pipes: (Pipe, Option<Pipe>),
     cancelled: Arc<AtomicBool>,
     injector: std::thread::JoinHandle<()>,
+    /// Locks the desktop again when the session ends, if it started locked.
+    relock: Option<seat::Relock>,
 }
 
 enum Startup {
@@ -951,12 +953,14 @@ impl Desktop {
         let mut startup = tokio::task::spawn_blocking({
             let cancelled = cancelled.clone();
             move || {
+                // Dropping it on a failed start locks the desktop again.
+                let relock = seat::bring_forward();
                 let video = start_video(encoder, profile, clock, frames_tx, &cancelled)?;
                 if cancelled.load(Ordering::Acquire) {
                     bail!("session ended during startup");
                 }
                 let audio = start_audio(profile, clock, audio_out, audio_failed);
-                Ok::<_, anyhow::Error>((video, audio))
+                Ok::<_, anyhow::Error>((video, audio, relock))
             }
         });
         let deadline = tokio::time::Instant::from_std(clock + START_BUDGET);
@@ -978,7 +982,7 @@ impl Desktop {
                 );
             }
         };
-        let (video, audio) = match result {
+        let (video, audio, relock) = match result {
             Ok(media) => media,
             Err(e) => return Startup::Refused(format!("{e:#}")),
         };
@@ -1027,6 +1031,7 @@ impl Desktop {
             pipes: (video_pipe, audio),
             cancelled,
             injector,
+            relock,
         };
         let input_ready = tokio::select! {
             result = tokio::time::timeout_at(deadline, input_ready) => result,
@@ -1058,6 +1063,7 @@ impl Desktop {
             cancelled,
             input,
             injector,
+            relock,
             ..
         } = self;
         cancelled.store(true, Ordering::Release);
@@ -1065,6 +1071,7 @@ impl Desktop {
         let _ = tokio::task::spawn_blocking(move || {
             drop(pipes);
             let _ = injector.join();
+            drop(relock);
         })
         .await;
     }

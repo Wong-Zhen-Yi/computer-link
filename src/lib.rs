@@ -20,6 +20,7 @@ mod power;
 mod preview;
 mod profile;
 mod proto;
+mod seat;
 mod settings;
 mod sync;
 mod tailnet;

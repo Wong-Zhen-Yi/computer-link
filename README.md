@@ -61,6 +61,14 @@ available commands. `cl devices` and `cl config` work without a window.
 
 The background host starts through XDG Autostart in an active X11 session.
 
+Some screen lockers, such as light-locker with LightDM, lock the screen by
+switching to a login screen on another virtual terminal, and the desktop behind
+it stops drawing. When a desktop session starts on a desktop locked this way,
+the host brings the desktop back on screen through logind, and it locks the
+desktop again when the session ends. While the session runs, the host's own
+monitor shows the unlocked desktop too. Screen previews don't unlock it, so
+they show a black screen while it is locked.
+
 On Windows, Computer Link hosts at sign-in from Task Manager's **Startup apps**, where it
 is listed once as `computer-link`. It runs without a window and shows an icon in the
 notification area (the tray): hover for its status, double-click to open the
@@ -183,6 +191,12 @@ Computer Link used to be called Open Remote Desktop (ORD), and its program was
   data folder (`~/.local/share/open-remote-desktop` on Linux,
   `%APPDATA%\open-remote-desktop\data` on Windows) to the new one. The old
   folder is left in place. Delete it once everything works.
+- **An old host that can't update itself is replaced.** A build that
+  doesn't know which git commit it came from never gets the new version, so
+  on Linux `cl config` stops its background host and phone power service
+  once nobody is connected to it, and starts Computer Link's. The old
+  launcher's sign-in entry (`ord.desktop`) becomes `computer-link.desktop`,
+  so the launcher still opens at sign-in and keeps updating.
 - **`cl config` replaces the old setup**: the startup entries (keeping a Task
   Manager "Disabled"), the Chrome companion, which is now
   `com.computer_link.companion`, and the MCP server, which is now
