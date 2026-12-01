@@ -29,7 +29,7 @@ use crate::update::{self, Check};
 /// How long "Up to date" shows before the button comes back.
 const SHOW_RESULT: Duration = Duration::from_secs(10);
 /// How often an open launcher fetches to look for a newer commit.
-const CHECK_EVERY: Duration = Duration::from_secs(5 * 60);
+const CHECK_EVERY: Duration = Duration::from_secs(4 * 60 * 60);
 /// How often it looks at its program file and the checkout's remote branch,
 /// which costs only a few file reads.
 const LOOK_EVERY: Duration = Duration::from_secs(3);

@@ -132,7 +132,7 @@ The launcher keeps itself current without a click, because it's usually
 opened without a terminal (sign-in, the tray, the Chrome extension), where
 `cl`'s check doesn't run:
 
-- It checks GitHub when it opens, every 5 minutes after, and within a few
+- It checks GitHub when it opens, every 4 hours after, and within a few
   seconds of the clone's copy of `origin/master` moving, as a `git push` or
   `git pull` in that clone does.
 - A newer commit builds by itself once nothing is connected through this

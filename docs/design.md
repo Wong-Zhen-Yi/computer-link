@@ -320,7 +320,10 @@ autostart, the tray and the Chrome extension open it without a terminal, so
    launcher and no `State::Busy` host. Builds started here run at low
    priority (`setpriority` on Linux, `BELOW_NORMAL_PRIORITY_CLASS` on
    Windows). A commit named in `update.json` as failed waits for a click.
-3. Starts `update::check` when `CHECK_EVERY` (5 minutes) has passed or
+   On Windows the launcher has no console, so git, cargo and the
+   post-update `cl config` start with `CREATE_NO_WINDOW`
+   (`update::hide_console`); otherwise each would open a terminal window.
+3. Starts `update::check` when `CHECK_EVERY` (4 hours) has passed or
    `update::remote_stamp` changed: the mtimes of
    `.git/refs/remotes/origin/<branch>` and `.git/packed-refs` in
    `COMPUTER_LINK_REPO`, which a push or pull in the clone updates. The stamp is

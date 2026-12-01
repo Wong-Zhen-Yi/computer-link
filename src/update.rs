@@ -493,6 +493,7 @@ pub fn reconfigure(exe: &Path, output: &Output) {
             command.status().map(|status| (status, String::new()))
         }
         Output::Lines(progress) => {
+            hide_console(&mut command);
             command.stdout(Stdio::piped()).stderr(Stdio::piped());
             command.spawn().and_then(|mut child| {
                 let stderr = child.stderr.take().map(|err| {
@@ -665,6 +666,9 @@ impl Git {
             .env("GIT_TERMINAL_PROMPT", "0")
             .env("GCM_INTERACTIVE", "never")
             .stdin(Stdio::null());
+        // The launcher checks for updates every few minutes without a
+        // console, so each git.exe would otherwise open a terminal window.
+        hide_console(&mut command);
         command
     }
 
@@ -848,7 +852,21 @@ fn build(git: &Git, repo: &Path, commit: &str, output: &Output) -> Result<PathBu
     Ok(exe)
 }
 
-/// Lowers the priority of `command` and everything it starts.
+/// Starts `command` without a console window on Windows. The launcher has
+/// no console, so a console program it starts would otherwise open a new
+/// terminal window, perhaps over a game.
+fn hide_console(command: &mut Command) {
+    #[cfg(windows)]
+    {
+        use std::os::windows::process::CommandExt;
+        command.creation_flags(crate::CREATE_NO_WINDOW);
+    }
+    #[cfg(not(windows))]
+    let _ = command;
+}
+
+/// Lowers the priority of `command` and everything it starts. On Windows it
+/// also hides the console window, which the programs cargo starts share.
 fn low_priority(command: &mut Command) {
     #[cfg(target_os = "linux")]
     {
@@ -865,7 +883,8 @@ fn low_priority(command: &mut Command) {
     {
         use std::os::windows::process::CommandExt;
         const BELOW_NORMAL_PRIORITY_CLASS: u32 = 0x0000_4000;
-        command.creation_flags(BELOW_NORMAL_PRIORITY_CLASS);
+        // creation_flags replaces the flags, so this includes hide_console's.
+        command.creation_flags(BELOW_NORMAL_PRIORITY_CLASS | crate::CREATE_NO_WINDOW);
     }
     #[cfg(not(any(target_os = "linux", windows)))]
     let _ = command;
