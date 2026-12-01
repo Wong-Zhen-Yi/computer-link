@@ -419,17 +419,19 @@ fn host_runtime() -> std::io::Result<tokio::runtime::Runtime> {
 
 async fn devices(port: u16) -> Result<()> {
     let devices = client::survey(port).await?;
+    println!("This computer runs {}", update::version_label());
     println!(
-        "{:<20} {:<8} {:<16} {:<16} APP",
-        "DEVICE", "OS", "ADDRESS", "PATH"
+        "{:<20} {:<8} {:<16} {:<16} {:<8} APP",
+        "DEVICE", "OS", "ADDRESS", "PATH", "COMMIT"
     );
     for d in devices {
         println!(
-            "{:<20} {:<8} {:<16} {:<16} {}",
+            "{:<20} {:<8} {:<16} {:<16} {:<8} {}",
             d.name,
             d.os,
             d.address.map(|ip| ip.to_string()).unwrap_or_default(),
             d.path,
+            d.commit.as_deref().map(update::short).unwrap_or("-"),
             d.app.unwrap_or_default()
         );
     }

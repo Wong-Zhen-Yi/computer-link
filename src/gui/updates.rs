@@ -18,6 +18,7 @@
 //!   this computer or a full-screen program, usually a game, is in front
 //!   ([`fullscreen_app`]). It waits until that ends.
 
+use std::collections::HashSet;
 use std::path::PathBuf;
 use std::sync::mpsc::{self, Receiver, TryRecvError};
 use std::time::{Duration, Instant, SystemTime};
@@ -53,6 +54,9 @@ pub(super) struct Watch {
     /// Whether Activity already says the update is waiting for a
     /// full-screen program.
     told_waiting: bool,
+    /// Commits other hosts reported that differ from this build and already
+    /// led to a check, so each one checks once instead of on every look.
+    compared: HashSet<String>,
 }
 
 #[derive(Default)]
@@ -259,13 +263,28 @@ impl Gui {
         let remote = update::remote_stamp();
         let moved = self.update_watch.remote.is_some() && remote != self.update_watch.remote;
         self.update_watch.remote = remote;
+        // Another computer runs a different commit: one of the two is behind,
+        // so look now instead of at the next scheduled check.
+        let deviation = self.new_deviation();
         let due = moved
+            || deviation.is_some()
             || self
                 .update_watch
                 .checked
                 .is_none_or(|at| at.elapsed() >= CHECK_EVERY);
         if !due || !checking {
             return;
+        }
+        if let Some((device, commit)) = &deviation {
+            self.update_watch.compared.insert(commit.clone());
+            push_log(
+                &self.log,
+                format!(
+                    "update: {device} runs {} and this computer runs {}, checking GitHub",
+                    update::short(commit),
+                    update::commit().map_or("an unknown commit", update::short),
+                ),
+            );
         }
         let first = self.update_watch.checked.replace(Instant::now()).is_none();
         // A build that can't update itself never will, so say why once.
@@ -277,18 +296,31 @@ impl Gui {
             }
             return;
         }
-        push_log(
-            &self.log,
-            if moved {
-                "update: the checkout's remote branch moved, checking GitHub".into()
-            } else {
-                "update: checking GitHub".into()
-            },
-        );
+        if deviation.is_none() {
+            push_log(
+                &self.log,
+                if moved {
+                    "update: the checkout's remote branch moved, checking GitHub".into()
+                } else {
+                    "update: checking GitHub".into()
+                },
+            );
+        }
         self.updates = Updates::Checking {
             job: spawn(ctx, update::check),
             automatic: true,
         };
+    }
+
+    /// A host that reports a commit other than this build's, which hasn't
+    /// led to a check yet: its name and full commit.
+    fn new_deviation(&self) -> Option<(String, String)> {
+        let tailnet = self.tailnet.lock().unwrap();
+        tailnet.devices.iter().find_map(|d| {
+            let commit = d.commit.as_deref()?;
+            (update::differs(Some(commit)) && !self.update_watch.compared.contains(commit))
+                .then(|| (d.node.short_name().to_string(), commit.to_string()))
+        })
     }
 
     /// Builds and installs `commit` in the background.

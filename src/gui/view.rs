@@ -55,6 +55,41 @@ fn device_icon(os: &str) -> Icon {
     }
 }
 
+/// The commit a hosting device runs, in amber when it isn't this build's.
+fn build_label(ui: &mut Ui, device: &Device) {
+    use crate::update;
+    if !matches!(device.app, AppState::Ready | AppState::Busy) {
+        return;
+    }
+    let ours = update::commit().map_or("an unknown commit", update::short);
+    let (text, color, hover) = match device.commit.as_deref() {
+        Some(theirs) if update::differs(Some(theirs)) => (
+            format!("Runs {}", update::short(theirs)),
+            theme::AMBER,
+            format!(
+                "This computer runs {ours}. Computer Link checks GitHub when versions differ: \
+                 Update to … appears at the top when this computer is behind, and the other \
+                 computer updates itself the same way when it is."
+            ),
+        ),
+        Some(theirs) => (
+            format!("Runs {}", update::short(theirs)),
+            theme::MUTED,
+            format!("The same commit as this computer ({theirs})"),
+        ),
+        None => (
+            "Older version".to_owned(),
+            theme::AMBER,
+            format!(
+                "Its Computer Link doesn't report its commit, so it predates this computer's \
+                 {ours}. Update Computer Link on it."
+            ),
+        ),
+    };
+    ui.add(egui::Label::new(RichText::new(text).color(color).monospace()).truncate())
+        .on_hover_text(hover);
+}
+
 fn path_label(path: &tailnet::Path) -> (String, Color32) {
     match path {
         tailnet::Path::Direct(_) => ("Direct".into(), theme::FAINT),
@@ -169,7 +204,14 @@ impl Gui {
                     widgets::tile(ui, Icon::Monitor, 26.0, theme::ACCENT, theme::ACCENT_INK);
                     ui.label(RichText::new("Computer Link").font(theme::semibold(14.0)));
                     if roomy {
-                        ui.label(RichText::new(env!("CARGO_PKG_VERSION")).color(theme::FAINT));
+                        ui.label(RichText::new(crate::update::version_label()).color(theme::FAINT))
+                            .on_hover_text(crate::update::commit().map_or_else(
+                                || {
+                                    "This build doesn't know which git commit it came from"
+                                        .to_owned()
+                                },
+                                |commit| format!("Built from commit {commit}"),
+                            ));
                     }
                     // Only the launcher can restart itself onto a new version.
                     if self.launcher.is_some() {
@@ -1042,6 +1084,7 @@ fn device_summary(
                                     );
                                 }
                             }
+                            build_label(ui, d);
                         } else if manual {
                             ui.label(muted("Typed address".to_owned()));
                         } else {

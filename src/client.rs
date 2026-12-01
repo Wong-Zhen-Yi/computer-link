@@ -481,9 +481,16 @@ async fn pair_lan(
     }
 }
 
+/// A host's answer to a probe.
+pub struct Probed {
+    pub info: proto::HostInfo,
+    /// The git commit the host runs, `None` from older hosts.
+    pub commit: Option<String>,
+}
+
 /// Asks a host whether it's running and free, over the LAN with its saved
 /// pairing, for when Tailscale can't reach it.
-pub async fn probe_lan(saved: &SavedHost, port: u16) -> Result<proto::HostInfo> {
+pub async fn probe_lan(saved: &SavedHost, port: u16) -> Result<Probed> {
     let local: Vec<(Ipv4Addr, u8)> = lan::addresses()
         .into_iter()
         .map(|(_, ip, p)| (ip, p))
@@ -502,12 +509,12 @@ pub async fn probe_lan(saved: &SavedHost, port: u16) -> Result<proto::HostInfo> 
 }
 
 /// Asks a host whether it's running and free.
-pub async fn probe(endpoint: &quinn::Endpoint, addr: SocketAddr) -> Result<proto::HostInfo> {
+pub async fn probe(endpoint: &quinn::Endpoint, addr: SocketAddr) -> Result<Probed> {
     let conn = open(endpoint, addr).await?;
     ask_probe(&conn, Request::Probe).await
 }
 
-async fn ask_probe(conn: &quinn::Connection, request: Request) -> Result<proto::HostInfo> {
+async fn ask_probe(conn: &quinn::Connection, request: Request) -> Result<Probed> {
     let (mut send, mut recv) = conn.open_bi().await?;
     proto::write_msg(
         &mut send,
@@ -517,11 +524,14 @@ async fn ask_probe(conn: &quinn::Connection, request: Request) -> Result<proto::
         },
     )
     .await?;
-    let reply = proto::read_msg::<Reply>(&mut recv).await?;
+    let reply = proto::read_msg_with::<Reply, proto::HostBuild>(&mut recv).await?;
     conn.close(0u32.into(), b"probe done");
     match reply {
-        Some(Reply::Info(info)) => Ok(info),
-        Some(Reply::Refused(why)) => bail!(why),
+        Some((Reply::Info(info), build)) => Ok(Probed {
+            info,
+            commit: build.commit,
+        }),
+        Some((Reply::Refused(why), _)) => bail!(why),
         _ => bail!("unexpected reply"),
     }
 }
@@ -536,6 +546,8 @@ pub struct Device {
     pub path: String,
     /// Whether Computer Link is hosting there. `None` when the device is offline.
     pub app: Option<String>,
+    /// The git commit its host runs, when it is hosting and reports one.
+    pub commit: Option<String>,
 }
 
 /// Lists this account's devices, online ones first, and asks each online
@@ -583,25 +595,30 @@ pub async fn survey(port: u16) -> Result<Vec<Device>> {
                 };
                 if !matches!(tailnet, Some(Ok(Ok(_))))
                     && let Some(saved) = saved
-                    && let Ok(Ok(info)) = tokio::time::timeout(wait, probe_lan(&saved, port)).await
+                    && let Ok(Ok(p)) = tokio::time::timeout(wait, probe_lan(&saved, port)).await
                 {
-                    return Some(if info.busy {
-                        "hosting, in a session (LAN only)".to_string()
+                    let app = if p.info.busy {
+                        "hosting, in a session (LAN only)"
                     } else {
-                        "hosting, ready (LAN only)".to_string()
-                    });
+                        "hosting, ready (LAN only)"
+                    };
+                    return (Some(app.to_string()), p.commit);
                 }
-                Some(match tailnet? {
-                    Ok(Ok(info)) if info.busy => "hosting, in a session".to_string(),
-                    Ok(Ok(_)) => "hosting, ready".to_string(),
-                    Ok(Err(e)) => format!("not hosting ({e})"),
-                    Err(_) => "not hosting".to_string(),
-                })
+                let Some(tailnet) = tailnet else {
+                    return (None, None);
+                };
+                match tailnet {
+                    Ok(Ok(p)) if p.info.busy => (Some("hosting, in a session".into()), p.commit),
+                    Ok(Ok(p)) => (Some("hosting, ready".into()), p.commit),
+                    Ok(Err(e)) => (Some(format!("not hosting ({e})")), None),
+                    Err(_) => (Some("not hosting".into()), None),
+                }
             })
         })
         .collect();
     let mut devices = Vec::with_capacity(peers.len());
     for (p, probe) in peers.iter().zip(probes) {
+        let (app, commit) = probe.await.context("probe task panicked")?;
         devices.push(Device {
             name: p.short_name().to_string(),
             os: p.os.clone(),
@@ -612,7 +629,8 @@ pub async fn survey(port: u16) -> Result<Vec<Device>> {
             } else {
                 "offline".to_string()
             },
-            app: probe.await.context("probe task panicked")?,
+            app,
+            commit,
         });
     }
     endpoint.wait_idle().await;

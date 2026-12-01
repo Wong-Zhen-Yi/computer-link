@@ -106,8 +106,33 @@ fn plan(ours: &str, upstream: &str, behind: bool, failed: Option<&str>, mode: Mo
     }
 }
 
-fn short(commit: &str) -> &str {
+pub fn short(commit: &str) -> &str {
     &commit[..commit.len().min(7)]
+}
+
+/// The full git commit this build came from, when it knows it.
+pub fn commit() -> Option<&'static str> {
+    COMMIT
+}
+
+/// The version and short commit, as the launcher header shows them:
+/// `0.1.0 (d556341)`.
+pub fn version_label() -> String {
+    match COMMIT {
+        Some(commit) => format!("{} ({})", env!("CARGO_PKG_VERSION"), short(commit)),
+        None => format!("{} (unknown commit)", env!("CARGO_PKG_VERSION")),
+    }
+}
+
+/// Whether a host reporting `theirs` runs a different build from this one.
+/// Unknown on either side counts as different only when the other side
+/// knows its commit, so two builds without one don't nag each other.
+pub fn differs(theirs: Option<&str>) -> bool {
+    match (COMMIT, theirs) {
+        (Some(ours), Some(theirs)) => ours != theirs,
+        (None, Some(_)) => true,
+        (_, None) => false,
+    }
 }
 
 /// Whether `COMPUTER_LINK_SKIP_CHECKS` asks to skip the startup checks.
@@ -1092,6 +1117,18 @@ fn host_note() {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn only_a_known_other_commit_differs() {
+        assert!(!differs(None));
+        if let Some(ours) = COMMIT {
+            assert!(!differs(Some(ours)));
+            assert!(differs(Some("0000000000000000000000000000000000000000")));
+        } else {
+            assert!(differs(Some("d556341")));
+        }
+        assert!(version_label().starts_with(env!("CARGO_PKG_VERSION")));
+    }
 
     #[test]
     fn plans_only_forward_updates() {

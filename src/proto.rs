@@ -193,6 +193,15 @@ pub struct LanAccess {
     pub os: String,
 }
 
+/// The extension a host appends to `Reply::Info`: the git commit its build
+/// came from, so viewers can show it and notice when two computers run
+/// different versions. Older hosts send none.
+#[derive(Debug, Default, Clone, Serialize, Deserialize)]
+pub struct HostBuild {
+    /// The full commit hash, or `None` for a build that doesn't know it.
+    pub commit: Option<String>,
+}
+
 /// A placeholder for a removed message. It reads any payload an older peer
 /// sends after the variant tag and writes none.
 #[derive(Debug, Serialize, Deserialize)]
@@ -561,6 +570,31 @@ mod tests {
             postcard::to_stdvec(&hello).unwrap(),
             [1, 11, 2, 2, 17, 34, 51, 68, 85]
         );
+    }
+
+    #[test]
+    fn probe_replies_carry_the_commit() {
+        let info = Reply::Info(HostInfo {
+            name: "h".into(),
+            os: "linux".into(),
+            busy: false,
+        });
+        let plain = postcard::to_stdvec(&info).unwrap();
+        let mut body = plain.clone();
+        let build = HostBuild {
+            commit: Some("d556341".into()),
+        };
+        body.extend(postcard::to_stdvec(&build).unwrap());
+        // An older viewer still reads the reply.
+        assert!(matches!(
+            postcard::from_bytes::<Reply>(&body).unwrap(),
+            Reply::Info(_)
+        ));
+        let (_, build): (Reply, HostBuild) = split_ext(&body).unwrap();
+        assert_eq!(build.commit.as_deref(), Some("d556341"));
+        // An older host sends no commit.
+        let (_, build): (Reply, HostBuild) = split_ext(&plain).unwrap();
+        assert_eq!(build.commit, None);
     }
 
     #[test]

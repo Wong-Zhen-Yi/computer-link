@@ -374,7 +374,9 @@ async fn handle(
         .await;
     }
     let (profile, device) = match (peer, hello.request) {
-        (Some(_), Request::Probe) => return reply(&mut send, Reply::Info(shared.info())).await,
+        (Some(_), Request::Probe) => {
+            return reply_with(&mut send, Reply::Info(shared.info()), build()).await;
+        }
         (Some(peer), Request::Power(action)) => {
             log::info!("{} requested {action:?}", peer.device);
             let response = match power::execute(action).await {
@@ -500,11 +502,13 @@ async fn handle(
             return reply_with(&mut send, pair, access).await;
         }
         (None, Request::LanProbe { key }) => {
-            let response = match shared.lan.device_for(&key) {
-                Some(_) => Reply::Info(shared.info()),
-                None => Reply::Refused("this computer's LAN pairing is no longer valid".into()),
+            return match shared.lan.device_for(&key) {
+                Some(_) => reply_with(&mut send, Reply::Info(shared.info()), build()).await,
+                None => {
+                    let why = "this computer's LAN pairing is no longer valid";
+                    reply(&mut send, Reply::Refused(why.into())).await
+                }
             };
-            return reply(&mut send, response).await;
         }
         (Some(peer), Request::Session { profile }) => {
             log::debug!("{} signed in as {}", peer.device, peer.login);
@@ -616,6 +620,13 @@ async fn accept_sync(
     .context("the viewer did not read the reply")??;
     sync::serve(conn, device, root).await;
     Ok(())
+}
+
+/// The commit this host runs, for `Reply::Info`.
+fn build() -> proto::HostBuild {
+    proto::HostBuild {
+        commit: crate::update::commit().map(String::from),
+    }
 }
 
 async fn reply(send: &mut quinn::SendStream, reply: Reply) -> Result<()> {
@@ -1391,7 +1402,7 @@ mod local_host_smoke {
                 let mut bytes = [0; VideoHeader::SIZE];
                 tokio::time::timeout(Duration::from_secs(3), video.read_exact(&mut bytes)).await??;
                 assert!(VideoHeader::decode(&bytes).len > 0);
-                assert!(client::probe(&endpoint, addr).await?.busy);
+                assert!(client::probe(&endpoint, addr).await?.info.busy);
                 conn.close(0u32.into(), b"smoke test finished");
                 wait_for_slot(&endpoint, addr).await?;
             }
@@ -1401,7 +1412,7 @@ mod local_host_smoke {
 
     async fn wait_for_slot(endpoint: &quinn::Endpoint, addr: SocketAddr) -> Result<()> {
         let deadline = tokio::time::Instant::now() + Duration::from_secs(5);
-        while client::probe(endpoint, addr).await?.busy {
+        while client::probe(endpoint, addr).await?.info.busy {
             assert!(
                 tokio::time::Instant::now() < deadline,
                 "desktop did not release its slot"

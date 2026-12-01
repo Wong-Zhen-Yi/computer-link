@@ -169,7 +169,18 @@ commit, and clicking it builds now, even with a session open. With a
 session open after the install, the launcher shows **Restart to update**
 and waits. If this build can't update itself, for example because it doesn't
 know which git commit it came from, the launcher says so once at the top of
-the window. `cl --version` shows the commit, as in `0.1.0 (74addb1)`.
+the window. `cl --version` and the launcher header show the commit, as in
+`0.1.0 (74addb1)`.
+
+Every host reports its commit when the launcher asks whether it's hosting.
+The selected device shows it next to its address, in amber when it differs
+from this computer's (**Older version** for a host from before hosts
+reported it). A different commit means one of the two computers is behind,
+so the launcher checks GitHub right away instead of at its next scheduled
+check. When this computer is behind, **Update to** appears and builds as
+described above. The other computer's launcher does the same when it is the
+one behind. `cl devices` lists each host's commit, and the MCP
+`list_devices` tool reports it with this computer's.
 
 `cl update` checks, builds and installs without opening the launcher, and
 works without a graphical session. Startup updates and setup are skipped without a terminal,

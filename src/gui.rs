@@ -127,6 +127,9 @@ struct Device {
     /// Answered over the LAN with a saved pairing, because Tailscale couldn't
     /// reach it.
     lan: bool,
+    /// The git commit its host reported, `None` before it answers or from
+    /// hosts that don't report one.
+    commit: Option<String>,
 }
 
 impl Device {
@@ -591,6 +594,7 @@ impl Gui {
                                 AppState::Offline
                             },
                             lan: false,
+                            commit: None,
                         })
                         .collect();
                     (Some(status.self_node.clone()), devices, None)
@@ -606,6 +610,7 @@ impl Gui {
                         node: host.node(),
                         app: AppState::Offline,
                         lan: false,
+                        commit: None,
                     });
                 }
             }
@@ -627,6 +632,7 @@ impl Gui {
                     {
                         d.app = old.app.clone();
                         d.lan = old.lan;
+                        d.commit = old.commit.clone();
                     }
                 }
                 if me.is_some() {
@@ -646,7 +652,7 @@ impl Gui {
                     let endpoint = endpoint.clone();
                     let saved = saved.iter().find(|s| s.matches(&name)).cloned();
                     tokio::spawn(async move {
-                        let mut app = match (tailnet, endpoint) {
+                        let (mut app, mut commit) = match (tailnet, endpoint) {
                             (Some(ip), Some(endpoint)) => {
                                 let addr = SocketAddr::new(ip, port);
                                 let answer = tokio::time::timeout(
@@ -656,8 +662,8 @@ impl Gui {
                                 .await;
                                 hosting_state(answer, true)
                             }
-                            (Some(_), None) => AppState::NotHosting,
-                            (None, _) => AppState::Offline,
+                            (Some(_), None) => (AppState::NotHosting, None),
+                            (None, _) => (AppState::Offline, None),
                         };
                         let mut lan = false;
                         if !matches!(app, AppState::Ready | AppState::Busy)
@@ -668,17 +674,17 @@ impl Gui {
                                 client::probe_lan(&saved, port),
                             )
                             .await;
-                            let over_lan = hosting_state(answer, false);
+                            let (over_lan, lan_commit) = hosting_state(answer, false);
                             if matches!(over_lan, AppState::Ready | AppState::Busy) {
-                                (app, lan) = (over_lan, true);
+                                (app, commit, lan) = (over_lan, lan_commit, true);
                             }
                         }
-                        (name, app, lan)
+                        (name, app, lan, commit)
                     })
                 })
                 .collect();
             for probe in probes {
-                if let Ok((name, app, lan)) = probe.await {
+                if let Ok((name, app, lan, commit)) = probe.await {
                     if let Some(d) = state
                         .lock()
                         .unwrap()
@@ -688,6 +694,7 @@ impl Gui {
                     {
                         d.app = app;
                         d.lan = lan;
+                        d.commit = commit;
                     }
                     ctx.request_repaint();
                 }
@@ -696,16 +703,16 @@ impl Gui {
         });
 
         fn hosting_state(
-            answer: Result<Result<proto::HostInfo>, tokio::time::error::Elapsed>,
+            answer: Result<Result<client::Probed>, tokio::time::error::Elapsed>,
             tailnet: bool,
-        ) -> AppState {
+        ) -> (AppState, Option<String>) {
             match answer {
-                Ok(Ok(info)) if info.busy => AppState::Busy,
-                Ok(Ok(_)) => AppState::Ready,
+                Ok(Ok(p)) if p.info.busy => (AppState::Busy, p.commit),
+                Ok(Ok(p)) => (AppState::Ready, p.commit),
                 Ok(Err(e)) if tailnet && e.to_string().contains("refused") => {
-                    AppState::Refused(format!("{e:#}"))
+                    (AppState::Refused(format!("{e:#}")), None)
                 }
-                _ => AppState::NotHosting,
+                _ => (AppState::NotHosting, None),
             }
         }
         fn finish(state: &Mutex<Tailnet>, ctx: &egui::Context, f: impl FnOnce(&mut Tailnet)) {
@@ -1120,6 +1127,7 @@ mod tests {
                     node: node(name),
                     app: AppState::Offline,
                     lan: false,
+                    commit: None,
                 })
                 .collect();
         }

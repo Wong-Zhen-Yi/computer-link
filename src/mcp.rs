@@ -198,7 +198,8 @@ fn tools() -> Value {
             "title": "List devices",
             "description": "List this account's devices on the tailnet: OS, Tailscale address, \
                 whether Tailscale reaches it directly or through a relay, and whether Computer Link is \
-                hosting there (and free, or already in a session).",
+                hosting there (and free, or already in a session), and the git commit each host and \
+                this computer run, so mismatched versions are easy to spot.",
             "inputSchema": {
                 "type": "object",
                 "properties": { "port": port_schema() },
@@ -446,10 +447,15 @@ async fn list_devices(args: PortArgs) -> Result<Reply> {
                 "online": d.online,
                 "path": d.path,
                 "computer_link": d.app.unwrap_or_else(|| "offline".into()),
+                "commit": d.commit,
             })
         })
         .collect();
-    Reply::ok(serde_json::to_string_pretty(&list)?)
+    let text = serde_json::to_string_pretty(&json!({
+        "this_computer_commit": crate::update::commit(),
+        "devices": list,
+    }))?;
+    Reply::ok(text)
 }
 
 #[derive(Deserialize)]
