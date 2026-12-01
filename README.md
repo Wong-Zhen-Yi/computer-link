@@ -16,9 +16,10 @@ experimental, as are the Windows and macOS desktop hosts. See [docs/design.md](d
   H.264 (NVENC, VA-API, Quick Sync, AMF, Media Foundation or VideoToolbox when
   available, x264 otherwise) and audio as Opus.
 - Video, audio and input travel over one QUIC connection on UDP port 47820.
-- Only untagged devices signed in as the same Tailscale user get in. Devices
-  pair over Tailscale. When both are on the same LAN, the desktop
-  session then streams directly over the LAN, skipping Tailscale. Once paired,
+- Only untagged devices signed in as the same Tailscale user get in, and the
+  viewer likewise connects only to such devices. Devices pair over Tailscale.
+  When both are on the same LAN, the desktop session then streams directly
+  over the LAN, skipping Tailscale. Once paired,
   the LAN keeps working when either computer loses its internet connection.
   See [LAN sessions](#lan-sessions).
 - Send files over the LAN without opening a desktop session. See [File transfer](#file-transfer).
@@ -107,8 +108,11 @@ Checking for updates and dependencies. To skip this, run `cl --skip-checks` or s
    stay as they are.
 2. When `origin/master` has commits that the running build doesn't, it builds
    that commit in a separate worktree, `target/update/src`, with its own build
-   folder, `target/update/build`. The first build takes several minutes and
-   later ones are incremental. The cargo output shows in the terminal. A build
+   folder, `target/update/build`. It fetches only over authenticated
+   transports (HTTPS or SSH, never `http://` or `git://`) and builds with
+   `--locked`, so the dependency versions are the ones the commit pins. The
+   first build takes several minutes and later ones are incremental. The
+   cargo output shows in the terminal. A build
    that fails isn't retried on each launch. Run `cl update` to retry it.
 3. It replaces the program you ran, and on Linux the per-user copy that
    `~/.local/bin/cl` and background hosting use. On Windows the old `computer-link.exe`
@@ -249,6 +253,10 @@ window acts on it.
   remembers the folder for each device. A folder dropped on the launcher is
   synced (see [Folder sync](#folder-sync)) into a folder of the same name
   there. Send it again later and only new and changed files are copied.
+- **Backups.** To back up dropped folders on a schedule, click **Back up…**
+  instead and choose every hour, every 6 hours, every day or every week. Each
+  folder goes into the **Save to** folder, like a sync, and runs right away,
+  then on that schedule. See [Scheduled backups](#scheduled-backups).
 - **Sessions** shows outgoing sessions, file transfers and desktop streaming
   stats. **Activity**, at the bottom, shows session logs.
 
@@ -377,6 +385,30 @@ the same as desktop sessions.
   them that stops partway leaves nothing behind.
 - **Progress.** The sender logs it every 5 seconds, with the rate and the time
   left. The launcher's **Sessions** list shows the latest line.
+
+### Scheduled backups
+
+The launcher can sync folders to a hosting device on a schedule. Drop one or
+more folders on the launcher, pick the device and the **Save to** folder, then
+click **Back up…** and choose how often. The **Backups** card lists each
+backup with when it last ran and what it copied. There you can change the
+schedule, run it now (**Back up now**), or remove it (files already on the
+host stay).
+
+- **Backups only run while the launcher is open**, minimized windows included.
+  There's no background service. A backup that came due while the launcher
+  was closed runs soon after it opens.
+- **Nothing is ever deleted on the host.** Each run is a one-way push, like
+  `cl sync` without `--delete`. New and changed files are copied, a changed
+  file replaces the host's older copy, and files deleted here stay on the host.
+- **It waits for the device.** A due backup starts once the device is hosting.
+  A busy desktop is fine, because syncing doesn't use it. Backups run one at a
+  time, and each uses the current **Connect over** choice. A failed backup
+  tries again after 15 minutes. Hover over a backup for its folders and when it
+  runs next.
+- The list is kept in `backups.json` in Computer Link's data folder. The
+  launcher waits for a running backup to finish before it restarts for an
+  update.
 
 ### Folder sync
 
@@ -543,9 +575,12 @@ host's LAN address changes while Tailscale is down, the saved pairing can't
 find it until both are on Tailscale again.
 
 The host keeps its certificate and a hash of each LAN key in `lan-host.json`
-in its data folder. Pairing again replaces a device's older keys, and signing
-the host in to a different Tailscale user forgets them all. To revoke every
-saved pairing, delete `lan-host.json` on the host and restart hosting.
+in its data folder. Pairing again replaces a device's older keys. Removing a
+device from your tailnet (or tagging it, or signing it in as another user)
+revokes its LAN key within a minute of the host next being on Tailscale, so
+remove a lost or stolen device in the Tailscale admin console. Signing the
+host in to a different Tailscale user forgets every key. To revoke every saved
+pairing at once, delete `lan-host.json` on the host and restart hosting.
 
 Both computers need this Computer Link build. The host's firewall must let UDP 47820 in
 from the LAN. On Windows, run `cl config` again to update Computer Link's rule. With ufw

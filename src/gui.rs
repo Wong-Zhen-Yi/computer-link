@@ -11,6 +11,7 @@ use std::time::{Duration, Instant};
 use anyhow::{Context, Result};
 use eframe::egui;
 
+mod backups;
 mod dialogs;
 mod folders;
 mod phone;
@@ -443,6 +444,8 @@ struct Gui {
     /// The folder on each host that files sent from here go to, when it
     /// isn't the host's own received-files folder.
     send_folders: HashMap<String, String>,
+    /// Folders backed up to a host on a schedule while the launcher is open.
+    backups: backups::Backups,
     wake_settings: HashMap<String, power::WakeSettings>,
     power_dialog: Option<power::Dialog>,
     phone_pairing: Option<phone::Pairing>,
@@ -508,6 +511,7 @@ impl Gui {
             send_folders: stored("send_folders")
                 .and_then(|json| serde_json::from_str(&json).ok())
                 .unwrap_or_default(),
+            backups: backups::Backups::default(),
             wake_settings: stored("wake_settings")
                 .and_then(|json| serde_json::from_str(&json).ok())
                 .unwrap_or_default(),
@@ -913,14 +917,18 @@ fn sync_args(
         "--".into(),
         folder.to_string_lossy().into_owned(),
     ];
-    let name = folder.file_name().map(|n| n.to_string_lossy().into_owned());
-    if let (Some(into), Some(name)) = (into, name) {
-        let into = into.trim_end_matches(['/', '\\']);
-        // The host's own separator, so the path reads naturally there too.
-        let sep = if into.contains('\\') { '\\' } else { '/' };
-        args.push(format!("{into}{sep}{name}"));
-    }
+    args.extend(sync_remote(folder, into));
     args
+}
+
+/// The folder on the host that `folder` syncs into: a folder of the same
+/// name inside `into`, or `None` for one inside its received-files folder.
+fn sync_remote(folder: &std::path::Path, into: Option<&str>) -> Option<String> {
+    let name = folder.file_name()?.to_string_lossy();
+    let into = into?.trim_end_matches(['/', '\\']);
+    // The host's own separator, so the path reads naturally there too.
+    let sep = if into.contains('\\') { '\\' } else { '/' };
+    Some(format!("{into}{sep}{name}"))
 }
 
 impl eframe::App for Gui {
@@ -952,6 +960,8 @@ impl eframe::App for Gui {
                 return;
             }
         }
+        // Here rather than in `ui`, so backups also run while minimized.
+        self.run_backups(ctx);
         ctx.request_repaint_after(launcher::Signals::EVERY);
     }
 

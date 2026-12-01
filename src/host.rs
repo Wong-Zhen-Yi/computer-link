@@ -29,6 +29,8 @@ pub struct Options {
 
 const START_BUDGET: Duration = Duration::from_secs(12);
 const REFRESH: Duration = Duration::from_secs(10);
+/// How often the host drops saved LAN keys of devices that left the tailnet.
+const REVOKE_EVERY: Duration = Duration::from_secs(60);
 
 pub async fn run(opts: Options) -> Result<()> {
     let (state, reader) = watch::channel(hosting::State::Starting);
@@ -181,6 +183,7 @@ async fn identity(port: u16) -> Result<Identity> {
 async fn follow_tailscale(shared: Arc<Shared>) {
     #[cfg(target_os = "linux")]
     let mut addresses = tailnet::AddressChanges::subscribe().ok();
+    let mut revoked: Option<Instant> = None;
     loop {
         #[cfg(target_os = "linux")]
         if let Some(watcher) = &addresses {
@@ -199,7 +202,17 @@ async fn follow_tailscale(shared: Arc<Shared>) {
         {
             return;
         }
+        let online = next.is_ok();
         shared.set_identity(next);
+        // Removing a device from the tailnet also takes away its saved LAN
+        // key, once the host can see Tailscale again.
+        if online && revoked.is_none_or(|at| at.elapsed() >= REVOKE_EVERY) {
+            revoked = Some(Instant::now());
+            match tailnet::status().await {
+                Ok(status) => shared.lan.revoke_departed(&status),
+                Err(e) => log::debug!("could not check saved LAN pairings: {e:#}"),
+            }
+        }
     }
 }
 
@@ -229,7 +242,13 @@ struct Shared {
 
 impl Shared {
     fn owner(&self) -> Option<u64> {
-        self.tailnet.lock().unwrap().as_ref().ok().map(|i| i.owner)
+        self.tailnet_owner().map(|(owner, _)| owner)
+    }
+
+    /// The host's Tailscale user and its Tailscale address.
+    fn tailnet_owner(&self) -> Option<(u64, IpAddr)> {
+        let identity = self.tailnet.lock().unwrap();
+        identity.as_ref().ok().map(|i| (i.owner, i.listen.ip()))
     }
 
     fn name(&self) -> String {
@@ -313,8 +332,13 @@ async fn handle(
     let peer = if matches!(ip, IpAddr::V4(ip) if lan::is_lan(ip)) {
         None
     } else {
-        let owner = shared.owner().filter(|_| tailnet::is_tailnet_ip(ip));
-        let Some(owner) = owner else {
+        // A tailnet address must also have reached the host's own Tailscale
+        // address. Anything else had its source forged on another network.
+        let arrived = incoming.local_ip().map(|ip| ip.to_canonical());
+        let owner = shared.tailnet_owner().filter(|(_, mine)| {
+            tailnet::is_tailnet_ip(ip) && arrived.is_none_or(|arrived| arrived == *mine)
+        });
+        let Some((owner, _)) = owner else {
             incoming.refuse();
             return Ok(());
         };
@@ -447,7 +471,7 @@ async fn handle(
             // can't reach the host.
             let key = shared
                 .lan
-                .issue(&peer.device)
+                .issue(&peer.device, &peer.node)
                 .inspect_err(|e| log::warn!("no saved LAN key for {}: {e:#}", peer.device))
                 .ok();
             let pair = Reply::LanPair(proto::LanPair {

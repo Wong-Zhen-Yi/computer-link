@@ -7,7 +7,7 @@ use eframe::egui::{
 };
 
 use super::widgets::{self, Button, Icon, Kind};
-use super::{AppState, Device, Gui, Session, theme};
+use super::{AppState, Device, Gui, Session, backups, theme};
 use crate::lan::Route;
 use crate::tailnet::{self, Node};
 use crate::{hosting, media};
@@ -675,7 +675,7 @@ impl Gui {
         self.connection_card(ui, device, state, can_connect);
         ui.add_space(GAP - ui.spacing().item_spacing.y);
 
-        // The file card takes whatever the sessions list leaves.
+        // The file card takes whatever the backups and sessions lists leave.
         let rows = self.sessions.len();
         let sessions = 43.0
             + if rows == 0 {
@@ -683,9 +683,17 @@ impl Gui {
             } else {
                 rows.min(4) as f32 * (SESSION_ROW + 1.0)
             };
-        let height = (ui.available_height() - sessions - GAP).max(210.0);
+        let backups = match self.backups.list.len() {
+            0 => 0.0,
+            n => 43.0 + n.min(4) as f32 * (backups::ROW + 1.0) + GAP,
+        };
+        let height = (ui.available_height() - sessions - backups - GAP).max(210.0);
         self.files_card(ui, can_share, height);
         ui.add_space(GAP - ui.spacing().item_spacing.y);
+        if !self.backups.list.is_empty() {
+            self.backups_card(ui);
+            ui.add_space(GAP - ui.spacing().item_spacing.y);
+        }
         self.sessions_card(ui);
     }
 
@@ -862,6 +870,27 @@ impl Gui {
                             let send = Button::new(&label).kind(Kind::Outline);
                             if ui.add_enabled(available && count > 0, send).clicked() {
                                 self.send_files(ui.ctx(), target.clone(), target.clone());
+                            }
+                            // Only the launcher runs backups.
+                            if folders > 0 && self.launcher.is_some() {
+                                let button = Button::new("Back up…").kind(Kind::Ghost);
+                                let response =
+                                    ui.add_enabled(!target.is_empty(), button).on_hover_text(
+                                        "Back up the queued folders to this device on a \
+                                         schedule, into the Save to folder, while Computer \
+                                         Link is open. Nothing is deleted on the host.",
+                                    );
+                                let mut chosen = None;
+                                egui::Popup::menu(&response).show(|ui| {
+                                    for every in backups::Every::ALL {
+                                        if ui.button(every.label()).clicked() {
+                                            chosen = Some(every);
+                                        }
+                                    }
+                                });
+                                if let Some(every) = chosen {
+                                    self.back_up_queued(&target, every);
+                                }
                             }
                             let clear = Button::new("Clear").kind(Kind::Ghost);
                             if ui.add_enabled(count > 0, clear).clicked() {

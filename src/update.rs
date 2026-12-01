@@ -717,7 +717,21 @@ impl Git {
     fn fetch(&self, branch: &str) -> Result<()> {
         let mut child = self
             .command(&self.repo)
-            .args(["fetch", "--quiet", "--no-tags", REMOTE, branch])
+            // Updates are built and run without asking, so never fetch them
+            // over a transport that doesn't authenticate the server.
+            .args([
+                "-c",
+                "protocol.http.allow=never",
+                "-c",
+                "protocol.git.allow=never",
+                "-c",
+                "protocol.ext.allow=never",
+                "fetch",
+                "--quiet",
+                "--no-tags",
+                REMOTE,
+                branch,
+            ])
             .stdout(Stdio::null())
             .stderr(Stdio::piped())
             .spawn()
@@ -807,6 +821,9 @@ fn build(git: &Git, repo: &Path, commit: &str, output: &Output) -> Result<PathBu
         .args([
             "build",
             "--release",
+            // Build with the dependency versions the commit pins, never
+            // newer ones published since.
+            "--locked",
             "--bin",
             crate::PROGRAM,
             "--message-format=json-render-diagnostics",

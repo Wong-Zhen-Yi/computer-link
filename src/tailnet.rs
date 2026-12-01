@@ -120,9 +120,15 @@ impl Status {
     }
 
     pub fn owned_peers(&self) -> impl Iterator<Item = &Node> {
-        self.peers().filter(|p| {
-            p.user_id == self.self_node.user_id && p.tags.as_ref().is_none_or(|t| t.is_empty())
-        })
+        self.peers().filter(|p| self.owns(p))
+    }
+
+    /// Whether `node` is an untagged device signed in as this computer's
+    /// user, the only kind of device Computer Link talks to over Tailscale.
+    pub fn owns(&self, node: &Node) -> bool {
+        self.self_node.user_id != 0
+            && node.user_id == self.self_node.user_id
+            && node.tags.as_ref().is_none_or(|t| t.is_empty())
     }
 
     /// Your own devices that could host Computer Link: no phones or tablets.
@@ -157,6 +163,8 @@ struct WhoIs {
 #[derive(Debug, Deserialize)]
 #[serde(rename_all = "PascalCase")]
 struct WhoIsNode {
+    #[serde(rename = "StableID", default)]
+    stable_id: String,
     #[serde(default)]
     computed_name: String,
     #[serde(default)]
@@ -176,6 +184,8 @@ struct UserProfile {
 #[derive(Debug, Clone)]
 pub struct Peer {
     pub device: String,
+    /// The device's stable Tailscale node ID, the `ID` in `tailscale status`.
+    pub node: String,
     pub login: String,
 }
 
@@ -287,6 +297,7 @@ pub async fn authorize(ip: IpAddr, owner: u64) -> Result<Peer> {
     }
     Ok(Peer {
         device: who.node.computed_name,
+        node: who.node.stable_id,
         login: who.user_profile.login_name,
     })
 }
@@ -413,5 +424,20 @@ mod tests {
         hosts.sort();
         assert_eq!(hosts, ["mac", "pc"]);
         assert_eq!(s.owned_peers().count(), 4);
+    }
+
+    #[test]
+    fn only_untagged_devices_of_the_same_user_are_owned() {
+        let json = r#"{"BackendState":"Running","Self":{"HostName":"me","UserID":7,"TailscaleIPs":["100.86.235.83"]},
+            "Peer":{
+              "a":{"HostName":"mine","UserID":7,"TailscaleIPs":["100.84.147.92"]},
+              "b":{"HostName":"server","UserID":7,"Tags":["tag:server"],"TailscaleIPs":["100.84.147.93"]},
+              "c":{"HostName":"theirs","UserID":8,"TailscaleIPs":["100.84.147.94"]}}}"#;
+        let s: Status = serde_json::from_str(json).unwrap();
+        let owned = |name| s.owns(s.find(name).unwrap());
+        assert!(owned("mine"));
+        assert!(owned("me"));
+        assert!(!owned("server"));
+        assert!(!owned("theirs"));
     }
 }

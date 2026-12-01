@@ -9,8 +9,10 @@
 //!
 //! The host keeps its certificate across restarts so saved pairings stay
 //! valid, and stores only a hash of each key. Pairing again replaces a
-//! device's older keys. Signing the host in to a different Tailscale user
-//! forgets every key. Deleting `lan-host.json` on the host revokes them all.
+//! device's older keys. Removing a device from the tailnet revokes its keys
+//! the next time the host sees Tailscale (`revoke_departed`). Signing the
+//! host in to a different Tailscale user forgets every key. Deleting
+//! `lan-host.json` on the host revokes them all.
 
 use std::fs;
 use std::net::{IpAddr, Ipv4Addr};
@@ -52,6 +54,9 @@ struct HostFile {
 #[serde(default)]
 struct DeviceKeys {
     device: String,
+    /// The device's stable Tailscale node ID. Empty for keys saved by
+    /// versions that didn't record it, which are matched by name instead.
+    node: String,
     /// SHA-256 of each key, newest last.
     #[serde(with = "hex_list")]
     hashes: Vec<Vec<u8>>,
@@ -134,27 +139,77 @@ impl HostKeys {
         });
     }
 
-    /// Gives `device` a new key for LAN connections without Tailscale.
-    pub fn issue(&self, device: &str) -> Result<LanTicket> {
+    /// Gives `device`, Tailscale node `node`, a new key for LAN connections
+    /// without Tailscale.
+    pub fn issue(&self, device: &str, node: &str) -> Result<LanTicket> {
         let key = random()?;
         let hash = sha256(&key);
         let saved = self.update(|file| {
-            let entry = match file.devices.iter_mut().position(|d| d.device == device) {
+            let found = file.devices.iter().position(|d| {
+                if node.is_empty() || d.node.is_empty() {
+                    d.device == device
+                } else {
+                    d.node == node
+                }
+            });
+            let entry = match found {
                 Some(i) => &mut file.devices[i],
                 None => {
-                    file.devices.push(DeviceKeys {
-                        device: device.to_string(),
-                        hashes: Vec::new(),
-                    });
+                    file.devices.push(DeviceKeys::default());
                     file.devices.last_mut().unwrap()
                 }
             };
+            entry.device = device.to_string();
+            if !node.is_empty() {
+                entry.node = node.to_string();
+            }
             entry.hashes.push(hash);
             let extra = entry.hashes.len().saturating_sub(KEYS_PER_DEVICE);
             entry.hashes.drain(..extra);
             true
         });
         saved.then_some(key).context("could not save the LAN key")
+    }
+
+    /// Forgets the keys of devices that are no longer this user's own,
+    /// untagged devices on the tailnet: removed, signed out, re-tagged or
+    /// moved to another user. A device that pairs again gets a new key.
+    pub fn revoke_departed(&self, status: &tailnet::Status) {
+        let owner = status.self_node.user_id;
+        // Without a peer list Tailscale may not have its network map yet.
+        if owner == 0 || status.peer.is_none() {
+            return;
+        }
+        let owned: Vec<&tailnet::Node> = status
+            .peers()
+            .chain(std::iter::once(&status.self_node))
+            .filter(|n| status.owns(n))
+            .collect();
+        self.update(|file| {
+            // A different user forgets every key in `adopt` instead.
+            if file.owner != owner {
+                return false;
+            }
+            let (kept, gone): (Vec<_>, Vec<_>) = std::mem::take(&mut file.devices)
+                .into_iter()
+                .partition(|d| {
+                    owned.iter().any(|n| {
+                        if d.node.is_empty() {
+                            n.matches_name(&d.device)
+                        } else {
+                            n.id == d.node
+                        }
+                    })
+                });
+            file.devices = kept;
+            for device in &gone {
+                log::info!(
+                    "{} is no longer one of your Tailscale devices; revoked its LAN pairing",
+                    device.device
+                );
+            }
+            !gone.is_empty()
+        });
     }
 
     /// The device a key was issued to.
@@ -359,7 +414,7 @@ mod tests {
         let path = dir.path().join(HOST_FILE);
         let keys = HostKeys::load_from(Some(path.clone()))?;
         keys.adopt(7, "studio");
-        let first = keys.issue("viewer")?;
+        let first = keys.issue("viewer", "n1")?;
         assert_eq!(keys.device_for(&first).as_deref(), Some("viewer"));
         assert_eq!(keys.device_for(&[0; 32]), None);
 
@@ -371,13 +426,58 @@ mod tests {
         assert!(!fs::read_to_string(&path)?.contains(&to_hex(&first)));
 
         let later: Vec<_> = (0..KEYS_PER_DEVICE)
-            .map(|_| reloaded.issue("viewer"))
+            .map(|_| reloaded.issue("viewer", "n1"))
             .collect::<Result<_>>()?;
         assert_eq!(reloaded.device_for(&first), None, "oldest key dropped");
         assert!(later.iter().all(|k| reloaded.device_for(k).is_some()));
 
         reloaded.adopt(8, "studio");
         assert!(!reloaded.has_keys(), "a new Tailscale user starts over");
+        Ok(())
+    }
+
+    #[test]
+    fn devices_that_leave_the_tailnet_lose_their_keys() -> Result<()> {
+        let keys = HostKeys::ephemeral();
+        keys.adopt(7, "studio");
+        let laptop = keys.issue("laptop", "n1")?;
+        let renamed = keys.issue("old-name", "n2")?;
+        // Saved by a version that didn't record node IDs.
+        let legacy = keys.issue("desktop", "")?;
+        let stolen = keys.issue("stolen", "n4")?;
+        let tagged = keys.issue("server", "n5")?;
+
+        let status = |peers: &str| -> tailnet::Status {
+            serde_json::from_str(&format!(
+                r#"{{"BackendState":"Running","Self":{{"ID":"n0","HostName":"studio","UserID":7}},"Peer":{peers}}}"#
+            ))
+            .unwrap()
+        };
+        // Tailscale without its network map yet changes nothing.
+        keys.revoke_departed(&status("null"));
+        assert!(keys.device_for(&stolen).is_some());
+
+        keys.revoke_departed(&status(
+            r#"{
+              "a":{"ID":"n1","HostName":"laptop","UserID":7},
+              "b":{"ID":"n2","HostName":"new-name","UserID":7},
+              "c":{"ID":"n3","HostName":"desktop","UserID":7},
+              "e":{"ID":"n5","HostName":"server","UserID":7,"Tags":["tag:server"]},
+              "f":{"ID":"n6","HostName":"stolen","UserID":8}}"#,
+        ));
+        assert_eq!(keys.device_for(&laptop).as_deref(), Some("laptop"));
+        assert_eq!(keys.device_for(&renamed).as_deref(), Some("old-name"));
+        assert_eq!(keys.device_for(&legacy).as_deref(), Some("desktop"));
+        assert_eq!(keys.device_for(&stolen), None, "removed from the tailnet");
+        assert_eq!(
+            keys.device_for(&tagged),
+            None,
+            "tagged devices aren't yours"
+        );
+
+        // Pairing again adds the node ID to a legacy entry.
+        let again = keys.issue("desktop", "n3")?;
+        assert!(keys.device_for(&legacy).is_some() && keys.device_for(&again).is_some());
         Ok(())
     }
 

@@ -6,7 +6,7 @@ use std::sync::Arc;
 use std::sync::atomic::{AtomicI64, AtomicU64, Ordering};
 use std::time::Duration;
 
-use anyhow::{Context, Result, anyhow, bail};
+use anyhow::{Context, Result, anyhow, bail, ensure};
 use gstreamer as gst;
 use gstreamer::prelude::*;
 use gstreamer_app::AppSrc;
@@ -213,30 +213,43 @@ pub(crate) async fn resolve(
     device: &str,
     port: u16,
 ) -> Result<(SocketAddr, Option<tailnet::Node>)> {
-    if let Ok(ip) = device.parse::<IpAddr>() {
-        if !tailnet::is_tailnet_ip(ip) {
-            bail!("{ip} is not a Tailscale address; only devices on your tailnet can be reached");
-        }
-        let node = tailnet::status()
-            .await
-            .ok()
-            .and_then(|s| s.by_ip(ip).cloned());
-        return Ok((SocketAddr::new(ip, port), node));
-    }
     let status = tailnet::status().await?;
-    let node = status
-        .find(device)
-        .with_context(|| {
-            format!("no device named `{device}` on your tailnet; `cl devices` lists them")
-        })?
-        .clone();
+    let (node, ip) = match device.parse::<IpAddr>() {
+        Ok(ip) => {
+            if !tailnet::is_tailnet_ip(ip) {
+                bail!(
+                    "{ip} is not a Tailscale address; only devices on your tailnet can be reached"
+                );
+            }
+            let node = status
+                .by_ip(ip)
+                .with_context(|| format!("{ip} is not a device on your tailnet"))?;
+            (node, ip)
+        }
+        Err(_) => {
+            let node = status.find(device).with_context(|| {
+                format!("no device named `{device}` on your tailnet; `cl devices` lists them")
+            })?;
+            let ip = node
+                .ipv4()
+                .with_context(|| format!("{} has no Tailscale IPv4 address", node.short_name()))?;
+            (node, ip)
+        }
+    };
+    // The host checks that the viewer is one of its user's devices; the
+    // viewer checks the same of the host before it sends input, clipboard
+    // text or files, or saves a LAN pairing from it. WireGuard ties the
+    // address to the device, so the address is enough.
+    ensure!(
+        status.owns(node),
+        "{} is not one of your own devices (it is tagged or signed in as another \
+         Tailscale user), so Computer Link won't connect to it",
+        node.short_name()
+    );
     if !node.online {
         log::warn!("Tailscale reports {} as offline", node.short_name());
     }
-    let ip = node
-        .ipv4()
-        .with_context(|| format!("{} has no Tailscale IPv4 address", node.short_name()))?;
-    Ok((SocketAddr::new(ip, port), Some(node)))
+    Ok((SocketAddr::new(ip, port), Some(node.clone())))
 }
 
 pub(crate) async fn open(

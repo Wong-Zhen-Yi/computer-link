@@ -47,6 +47,7 @@ input tests. Not yet tested between two machines.
 | `src/media.rs`, `src/host.rs`, `src/client.rs` | Desktop capture, audio, input and playback |
 | `src/clipboard.rs` | Plain-text clipboard polling and exchange for native desktop sessions |
 | `src/sync.rs` | One-way folder mirroring to or from a host (`cl sync`, MCP `sync_folder`, folders dropped on the launcher): listing and comparing both sides, planning copies and deletions, the host's `SyncOp` server, and `--watch` |
+| `src/gui/backups.rs` | Scheduled backups in the launcher: the saved list (`backups.json`), when each is due, running them with `sync::once`, and the Backups card |
 | `src/transfer.rs` | Sending files to a host's received-files folder or a folder the sender picks, over the LAN or Tailscale (`cl send`, drops on the session window or launcher), resuming interrupted large files, and listing a host's folders |
 | `src/mcp.rs`, `src/agents.rs` | `cl mcp`, the MCP server for coding agents (JSON-RPC over stdio: devices, file sending, sessions, launcher), and registering it with Claude Code and Codex from `cl config` |
 
@@ -95,9 +96,14 @@ fallback shares the startup deadline so the host can reply within the client's
   `LanSync`. The host accepts either a live ticket or a key it issued, and
   answers `LanProbe { key }` so the launcher and `cl devices` can see such a
   host. The host keeps its certificate and key hashes in `lan-host.json`, so
-  saved pairings survive restarts. Pairing again replaces a device's older keys
-  (four are kept, for programs pairing at once), and a different Tailscale
-  user on the host clears them.
+  saved pairings survive restarts. Keys are filed under the device's stable
+  Tailscale node ID (`StableID` from `whois`, `ID` in `tailscale status`).
+  Pairing again replaces a device's older keys (four are kept, for programs
+  pairing at once), and a different Tailscale user on the host clears them.
+  While Tailscale is up, `follow_tailscale` calls `HostKeys::revoke_departed`
+  once a minute, which drops the keys of devices that are no longer the host
+  user's own untagged devices. Keys saved before node IDs were recorded are
+  matched by device name.
 - The host's endpoint doesn't depend on Tailscale. It listens on the LAN
   without a Tailscale identity (Tailscale addresses are then refused) and
   follows identity changes in place, so Tailscale dropping out doesn't end a
@@ -256,13 +262,14 @@ A plain `cl` in a terminal runs `update::on_launch` before `launcher::open`.
 1. Skip everything without a terminal on stdin and stdout, with
    `--skip-checks` or `COMPUTER_LINK_SKIP_CHECKS`, or when a launcher is already open.
    Take `update.lock` in the data directory so two runs don't build at once.
-2. `git fetch origin master` in `COMPUTER_LINK_REPO`, with `GIT_TERMINAL_PROMPT=0` and
-   a 20 s limit. Build only when the running commit is an ancestor of
+2. `git fetch origin master` in `COMPUTER_LINK_REPO`, with `GIT_TERMINAL_PROMPT=0`,
+   the `http`, `git` and `ext` transports disallowed (the result is built and run
+   without asking, so the server must be authenticated), and a 20 s limit. Build only when the running commit is an ancestor of
    `origin/master`. A build with unpushed or unknown commits is left alone.
    `update.json` remembers a commit that failed to build, and a plain `cl`
    doesn't retry it.
-3. Build the commit in a detached worktree, `target/update/src`, with
-   `CARGO_TARGET_DIR=target/update/build`, and read the binary's path from
+3. Build the commit with `cargo build --locked` in a detached worktree,
+   `target/update/src`, with `CARGO_TARGET_DIR=target/update/build`, and read the binary's path from
    cargo's JSON messages. The user's checkout gets only the fetch: its
    branch, index and uncommitted files aren't touched, which keeps
    work-in-progress out of the installed program. The separate target
@@ -549,6 +556,34 @@ The launcher syncs dropped folders with a child `cl sync <device> <folder>
 [<save-to>/<name>]` per folder. `interpret_session` reads the `syncing … over
 <route>`, `synced …` and `in sync: …` lines.
 
+### Scheduled backups
+
+The launcher backs up folders on a schedule (`src/gui/backups.rs`). A backup
+is a device, a local folder, the remote folder as `cl sync` takes it (fixed
+when the backup is added, from the device's **Save to** folder), an interval
+(1 h, 6 h, 1 day or 1 week), the start time of the last run that finished with
+no failures (`last_ok`), and the last outcome. The list lives in
+`backups.json` in the data folder and is written whenever it changes, so
+schedules survive restarts. Only the launcher writes it: a window opened for
+one session neither runs backups nor offers **Back up…**.
+
+`Gui::logic` calls `run_backups`, so backups keep running while the window is
+minimized (eframe calls `logic`, but not `ui`, while the window is hidden).
+Every 5 s it looks for a backup that is due: its interval has passed since
+`last_ok`, and a failed last try is at least 15 minutes old. A time in the
+future, from a clock set back, counts as long ago. A due backup waits until its
+device probes as hosting (ready or busy) on the remote port. A device missing
+from a non-empty list, such as a typed address, is just tried. While a backup
+waits, `run_backups` also refreshes the device list, because `ui` doesn't run
+while the window is hidden.
+
+Backups run one at a time. Unlike dropped folders, a backup runs inside the
+launcher (`sync::once` on the launcher's runtime) rather than as a child
+`cl sync`, so it gets a structured `Report` back and keeps working after an
+update replaced the program file. The job is a push with no deletions, using
+the launcher's current route and remote port. `idle_for_update` counts a
+running backup as busy, so the launcher never restarts partway through one.
+
 ## Coding agents (MCP)
 
 `cl mcp` serves MCP over stdio: one JSON-RPC message per line, with logs on
@@ -590,9 +625,13 @@ from before the rename that runs Computer Link.
   Connection). Other non-Tailscale addresses are refused.
 - Before the QUIC handshake on a Tailscale address, the host runs `tailscale
   whois` on the source address and refuses the connection unless the device is
-  untagged and signed in as the host's own user.
+  untagged and signed in as the host's own user. The connection must also
+  have been sent to the host's own Tailscale address (`Incoming::local_ip`),
+  so a Tailscale source address forged on the LAN is refused before `whois`.
 - The client connects only to Tailscale addresses (100.64.0.0/10,
-  fd7a:115c:a1e0::/48) and accepts the host's self-signed certificate.
+  fd7a:115c:a1e0::/48) of untagged devices signed in as its own Tailscale user
+  (`client::resolve`, `Status::owns`), and accepts the host's self-signed
+  certificate.
   WireGuard authenticates both ends, so TLS here only carries QUIC.
   On a LAN path the client instead pins the certificate it received over
   Tailscale, either just now or when it saved the pairing.

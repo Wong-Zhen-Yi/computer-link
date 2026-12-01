@@ -186,7 +186,7 @@ impl Gui {
         if matches!(self.host, crate::hosting::State::Busy(_)) {
             return false;
         }
-        if self.open_sessions() > 0 {
+        if self.open_sessions() > 0 || self.backups.running().is_some() {
             return false;
         }
         let fullscreen = fullscreen_app();

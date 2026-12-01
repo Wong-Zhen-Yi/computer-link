@@ -168,6 +168,30 @@ mod tests {
     use super::*;
     use std::net::Ipv4Addr;
 
+    /// `host::handle` checks that a tailnet connection reached the host's
+    /// Tailscale address, so a server on every address must see which one
+    /// each connection was sent to.
+    #[tokio::test]
+    async fn server_sees_the_address_a_connection_reached() -> Result<()> {
+        let identity = crate::lan::saved::HostKeys::ephemeral().certificate();
+        let server = server(SocketAddr::from((Ipv4Addr::UNSPECIFIED, 0)), identity)?;
+        let port = server.local_addr()?.port();
+        let client = client()?;
+        let _connect = client.connect(SocketAddr::from((Ipv4Addr::LOCALHOST, port)), CERT_NAME)?;
+        let incoming = tokio::time::timeout(Duration::from_secs(3), server.accept())
+            .await?
+            .unwrap();
+        let arrived = incoming.local_ip().map(|ip| ip.to_canonical());
+        assert!(
+            arrived.is_none_or(|ip| ip == Ipv4Addr::LOCALHOST),
+            "{arrived:?}"
+        );
+        if cfg!(any(target_os = "linux", windows)) {
+            assert!(arrived.is_some());
+        }
+        Ok(())
+    }
+
     #[tokio::test]
     async fn lan_requires_the_certificate_from_pairing() -> Result<()> {
         let bind = SocketAddr::from((Ipv4Addr::LOCALHOST, 0));
