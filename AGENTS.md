@@ -2,14 +2,14 @@
 
 ## Project Structure
 
-Open Remote Desktop (ORD) is a Rust 2024 project that builds one `ord` binary, installed as `cl`. Linux X11 is the primary target. `src/main.rs` dispatches CLI commands, `src/gui/` contains launcher UI modules. Chrome extension code and icons live in `chrome-extension/`, and launcher mockups live in `design-prototypes/`. Consult `docs/design.md` for connection and protocol changes and `docs/always-on-hosting.md` for background host changes.
+Computer Link (formerly Open Remote Desktop, ORD) is a Rust 2024 project that builds one `computer-link` binary, installed as `cl`, plus a legacy `ord` binary that only exists so copies from before the rename keep updating. Linux X11 is the primary target. `src/lib.rs` dispatches CLI commands, `src/gui/` contains launcher UI modules. Chrome extension code and icons live in `chrome-extension/`, and launcher mockups live in `design-prototypes/`. Consult `docs/design.md` for connection and protocol changes and `docs/always-on-hosting.md` for background host changes.
 
 ## Build and Development
 
 Install Rust and the GStreamer development packages listed in the README’s Build section.
 
-- `cargo build --release` builds the executable at `target/release/ord`.
-- `./target/release/ord config --check` reports dependency, encoder, and network diagnostics.
+- `cargo build --release` builds the executable at `target/release/computer-link`.
+- `./target/release/computer-link config --check` reports dependency, encoder, and network diagnostics.
 - `cargo fmt --check` checks formatting. Run `cargo fmt` to apply fixes.
 - `cargo clippy --release --all-targets` lints the binary and tests.
 

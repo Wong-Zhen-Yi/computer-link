@@ -37,7 +37,10 @@ pub async fn run(opts: Options) -> Result<()> {
     let control = match hosting::Control::bind("host")? {
         Some(control) => control,
         None => {
-            log::info!("ORD is already hosting ({:?})", hosting::status().await?);
+            log::info!(
+                "Computer Link is already hosting ({:?})",
+                hosting::status().await?
+            );
             return Ok(());
         }
     };
@@ -384,7 +387,9 @@ async fn handle(
         (Some(_), Request::EthernetPair) => {
             return reply(
                 &mut send,
-                Reply::Refused("update ORD on this device to connect over the LAN".into()),
+                Reply::Refused(
+                    "update Computer Link on this device to connect over the LAN".into(),
+                ),
             )
             .await;
         }

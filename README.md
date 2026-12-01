@@ -1,7 +1,10 @@
-# Open Remote Desktop 2
+# Computer Link
 
 Remote desktop and file transfer between your own computers over Tailscale or
-your LAN. One program, `ord` (the `cl` terminal command), acts as host or client.
+your LAN. One program, `computer-link` (the `cl` terminal command), acts as host
+or client. Computer Link used to be called Open Remote Desktop (ORD); see
+[Renamed from Open Remote Desktop](#renamed-from-open-remote-desktop) if you
+set up an older version.
 
 Linux X11 is the primary target for background hosting.
 Windows background hosting (Task Manager startup and a tray icon) is new and
@@ -23,32 +26,32 @@ experimental, as are the Windows and macOS desktop hosts. See [docs/design.md](d
 
 ## Set up
 
-`cl config` checks everything ORD needs on a computer and sets up what is
-missing. Run it after building, after updating ORD, or whenever something stops
+`cl config` checks everything Computer Link needs on a computer and sets up what is
+missing. Run it after building, after updating Computer Link, or whenever something stops
 working. It reports each item as `ok`, `warn` (an optional feature is missing)
-or `FAIL` (ORD needs it).
+or `FAIL` (Computer Link needs it).
 
 | Check | What `cl config` does |
 | --- | --- |
 | GStreamer plugins for hosting and viewing | Installs missing plugins with `apt-get` on Debian and Ubuntu, or `winget` on Windows |
 | Tailscale | Installs it, starts its service and signs in |
 | Firewall | Allows UDP 47820 for desktop sessions and file transfers and TCP 47820 for the phone power panel on Tailscale in ufw. On Windows, also allows desktop and file traffic from the LAN |
-| ORD install (Linux) | Installs a per-user copy, the `cl` terminal command and hosting at X11 sign-in |
+| Computer Link install (Linux) | Installs a per-user copy, the `cl` terminal command and hosting at X11 sign-in |
 | Background host (Linux) | Reports its state. After an update, offers to restart it on the new version |
 | Phone power (Linux and Windows) | Registers a separate power service at sign-in and starts it from a desktop session |
-| Background host (Windows) | Adds ORD to Task Manager's Startup apps (unless Host at sign-in is off), starts it and reports its state |
+| Background host (Windows) | Adds Computer Link to Task Manager's Startup apps (unless Host at sign-in is off), starts it and reports its state |
 | Chrome companion | Registers the Chrome extension's companion when Chrome is installed |
-| Claude Code, Codex | Registers ORD's MCP server (`cl mcp`) with each coding agent that is installed. See [Coding agents](#coding-agents) |
-| cl on Path (Windows) | Writes `cl.cmd` next to `ord.exe` and adds that folder to your user Path so `cl` works in a new terminal |
-| GStreamer on Path (Windows) | Adds GStreamer to your Windows Path so Chrome and shortcuts can start ORD |
+| Claude Code, Codex | Registers Computer Link's MCP server (`cl mcp`) with each coding agent that is installed. See [Coding agents](#coding-agents) |
+| cl on Path (Windows) | Writes `cl.cmd` next to `computer-link.exe` and adds that folder to your user Path so `cl` works in a new terminal |
+| GStreamer on Path (Windows) | Adds GStreamer to your Windows Path so Chrome and shortcuts can start Computer Link |
 | Desktop session, kernel, encoders, decoders, LAN addresses | Reports what it finds |
 
-ORD's own per-user files are set up without asking. Before any system change,
+Computer Link's own per-user files are set up without asking. Before any system change,
 such as installing a package, `cl config` shows the command and asks first. Use
 `cl config --yes` to skip the questions, or `cl config --check` to only report.
 Without a terminal to answer in, it only reports system changes.
 
-**Linux X11** — After building, run `./target/release/ord config` from your X11
+**Linux X11** — After building, run `./target/release/computer-link config` from your X11
 session. Open a new terminal and run `cl` to open the launcher. If the terminal
 still cannot find it, run `~/.local/bin/cl` or add that directory to your
 shell's `PATH`. In a terminal without a graphical session, `cl` shows the
@@ -56,49 +59,49 @@ available commands. `cl devices` and `cl config` work without a window.
 
 The background host starts through XDG Autostart in an active X11 session.
 
-On Windows, ORD hosts at sign-in from Task Manager's **Startup apps**, where it
-is listed once as `ord`. It runs without a window and shows an icon in the
+On Windows, Computer Link hosts at sign-in from Task Manager's **Startup apps**, where it
+is listed once as `computer-link`. It runs without a window and shows an icon in the
 notification area (the tray): hover for its status, double-click to open the
-launcher, or right-click for **Open ORD** and **Stop hosting**. The same entry
+launcher, or right-click for **Open Computer Link** and **Stop hosting**. The same entry
 starts the phone power service, so it stays listed while **Host at sign-in** is
-off. Turning ORD off in Task Manager's Startup apps stops both starting at
+off. Turning Computer Link off in Task Manager's Startup apps stops both starting at
 sign-in; turning **Host at sign-in** back on in the launcher turns it on there
-too. Startup runs `ord.exe`
+too. Startup runs `computer-link.exe`
 from where it is, so keep it in place. The host's log is
-`%APPDATA%\open-remote-desktop\data\host.log`.
+`%APPDATA%\computer-link\data\host.log`.
 Rerunning `cl config` keeps your saved port, encoder and startup preference.
 Sign in to Tailscale with the same user on every device. `cl uninstall` stops
 the installed host and removes the executable, startup entry and Chrome
-companion, and ORD's MCP server from Claude Code and Codex. It keeps your
+companion, and Computer Link's MCP server from Claude Code and Codex. It keeps your
 preferences. The background host log is in
-`${XDG_DATA_HOME:-$HOME/.local/share}/open-remote-desktop/host.log`.
+`${XDG_DATA_HOME:-$HOME/.local/share}/computer-link/host.log`.
 
-**Windows** — Put `ord.exe` next to [**Setup ORD.cmd**](Setup%20ORD.cmd) and
-double-click the setup file. It also finds `target\release\ord.exe` if you
-built ORD from source. If GStreamer is missing, ORD cannot start, so the setup
+**Windows** — Put `computer-link.exe` next to [**Setup Computer Link.cmd**](Setup%20Computer%20Link.cmd) and
+double-click the setup file. It also finds `target\release\computer-link.exe` if you
+built Computer Link from source. If GStreamer is missing, Computer Link cannot start, so the setup
 file offers to install it with `winget` first, then runs `cl config`. Use the
 same Windows account you use for Chrome. Windows asks for administrator
 permission only to add the firewall rule. Setup adds the folder holding
-`ord.exe` to your user Path, so open a new Command Prompt or PowerShell window
-and run `cl` to open the launcher. Keep `ord.exe` in place after setup. If you
-move it, run the setup file again. `.\ord.exe uninstall` removes the
-Chrome companion and ORD's MCP server from Claude Code and Codex, and offers to
+`computer-link.exe` to your user Path, so open a new Command Prompt or PowerShell window
+and run `cl` to open the launcher. Keep `computer-link.exe` in place after setup. If you
+move it, run the setup file again. `.\computer-link.exe uninstall` removes the
+Chrome companion and Computer Link's MCP server from Claude Code and Codex, and offers to
 remove the firewall rule.
 
 ## Updates
 
-When you built ORD from a git clone, typing `cl` in a terminal checks for a
+When you built Computer Link from a git clone, typing `cl` in a terminal checks for a
 newer version and missing dependencies before it opens the launcher:
 
 ```
-Checking for updates and dependencies. To skip this, run `cl --skip-checks` or set ORD_SKIP_CHECKS=1.
-[    ] ORD update         2 new commits on origin/master (8ec327c to b3994d5). Building it
-[ ok ] ORD update         installed b3994d5 at C:\...\target\release\ord.exe
-[ ok ] ORD update         updated from 8ec327c to b3994d5
+Checking for updates and dependencies. To skip this, run `cl --skip-checks` or set COMPUTER_LINK_SKIP_CHECKS=1.
+[    ] Update             2 new commits on origin/master (8ec327c to b3994d5). Building it
+[ ok ] Update             installed b3994d5 at C:\...\target\release\computer-link.exe
+[ ok ] Update             updated from 8ec327c to b3994d5
 [ ok ] Dependencies       GStreamer and Tailscale are ready
 ```
 
-1. It fetches `master` from GitHub in the clone ORD was built from. Your
+1. It fetches `master` from GitHub in the clone Computer Link was built from. Your
    clone gets nothing but the fetch. Its branch, files and uncommitted changes
    stay as they are.
 2. When `origin/master` has commits that the running build doesn't, it builds
@@ -107,9 +110,9 @@ Checking for updates and dependencies. To skip this, run `cl --skip-checks` or s
    later ones are incremental. The cargo output shows in the terminal. A build
    that fails isn't retried on each launch. Run `cl update` to retry it.
 3. It replaces the program you ran, and on Linux the per-user copy that
-   `~/.local/bin/cl` and background hosting use. On Windows the old `ord.exe`
-   is renamed to `ord.exe.old` and deleted by a later update.
-4. It runs `cl config` from the new program, so the setup that points at ORD
+   `~/.local/bin/cl` and background hosting use. On Windows the old `computer-link.exe`
+   is renamed to `computer-link.exe.old` and deleted by a later update.
+4. It runs `cl config` from the new program, so the setup that points at Computer Link
    (the `cl` command, the startup entry, the Chrome companion, the Claude Code
    and Codex MCP registrations, the Windows Path entry) follows the new
    version. It runs without asking anything: changes that need `sudo` or an
@@ -148,24 +151,52 @@ the window. `cl --version` shows the commit, as in `0.1.0 (74addb1)`.
 
 `cl update` checks, builds and installs without opening the launcher, and
 works without a graphical session. Checks are skipped without a terminal,
-for example when you double-click ORD, and with `cl --skip-checks` or
-`ORD_SKIP_CHECKS=1`. Without a git clone, `git` or `cargo`, there is nothing
+for example when you double-click Computer Link, and with `cl --skip-checks` or
+`COMPUTER_LINK_SKIP_CHECKS=1`. Without a git clone, `git` or `cargo`, there is nothing
 to update from. `cl update` says which one is missing. To reclaim the space,
 delete `target/update` and run `git worktree prune`.
 
+## Renamed from Open Remote Desktop
+
+Computer Link used to be called Open Remote Desktop (ORD), and its program was
+`ord`. A computer set up with the old name moves over by itself:
+
+- **Updates keep working.** An older copy updates by building `ord`, so the
+  project still builds a small `ord` program alongside `computer-link`. The
+  update then runs `cl config` from it, which sets up the new name, and the
+  background host moves onto `computer-link` once nobody is connected.
+- **Settings come along.** The first time Computer Link runs, it copies the old
+  data folder (`~/.local/share/open-remote-desktop` on Linux,
+  `%APPDATA%\open-remote-desktop\data` on Windows) to the new one. The old
+  folder is left in place. Delete it once everything works.
+- **`cl config` replaces the old setup**: the startup entries (keeping a Task
+  Manager "Disabled"), the Chrome companion, which is now
+  `com.computer_link.companion`, and the MCP server, which is now
+  `computer-link`. On Windows it copies `ord.exe` to `computer-link.exe`
+  beside it, and offers to replace the "Open Remote Desktop" firewall rules
+  with "Computer Link" rules for the new program. Until you accept that, the
+  old rules don't cover `computer-link.exe`, so other devices may not reach
+  this computer.
+- **Reload the Chrome extension** (chrome://extensions, then the reload button
+  on Computer Link) so it uses the new companion name. If you moved the
+  checkout, remove it and load the `chrome-extension` folder again.
+
+Older and newer versions still connect to each other: the names they exchange
+over the network didn't change.
+
 ## Use
 
-Only one launcher opens per login. Opening ORD again brings the open launcher
+Only one launcher opens per login. Opening Computer Link again brings the open launcher
 to the front.
 
-Opening the launcher, including by double-clicking `ord` or `ord.exe`, also sets
+Opening the launcher, including by double-clicking `computer-link` or `computer-link.exe`, also sets
 up the `cl` terminal command for your account, so you can run `cl connect`,
 `cl devices`, `cl send` and the other commands from a new terminal:
 
 - **Linux** installs a per-user copy if there is none and links
   `~/.local/bin/cl` to it. Run `cl config` to update an existing copy.
-- **Windows** writes `cl.cmd` next to `ord.exe` and adds that folder to your
-  user Path. Keep `ord.exe` where it is, or open it again from its new folder.
+- **Windows** writes `cl.cmd` next to `computer-link.exe` and adds that folder to your
+  user Path. Keep `computer-link.exe` where it is, or open it again from its new folder.
   `cl` here is a `.cmd` file, so build tools that look for the Visual C++
   compiler (`cl.exe`) still find it. In a Visual Studio developer terminal the
   compiler comes first on the Path, so run `cl.cmd` there.
@@ -174,16 +205,16 @@ up the `cl` terminal command for your account, so you can run `cl connect`,
 
 A link or file at `~/.local/bin/cl` that belongs to another program is left
 alone. The command used to be `ord`: the old `~/.local/bin/ord` link is removed
-when it still points to ORD. The program file itself is still `ord`
-(`ord.exe`).
+when it still points to Computer Link. The program file itself is
+`computer-link` (`computer-link.exe`).
 
 Running `cl` from a terminal opens the launcher in the background and returns
 the prompt, and the launcher keeps running after you close the terminal. Run
 `cl gui --foreground` to keep it attached and print its log in the terminal.
 Run `cl restart` from your desktop terminal to close and reopen the launcher,
 also detached from the terminal. Its log is in
-`${XDG_DATA_HOME:-$HOME/.local/share}/open-remote-desktop/launcher.log` on Linux and
-`%APPDATA%\open-remote-desktop\data\launcher.log` on Windows. Restarting the
+`${XDG_DATA_HOME:-$HOME/.local/share}/computer-link/launcher.log` on Linux and
+`%APPDATA%\computer-link\data\launcher.log` on Windows. Restarting the
 launcher ends outgoing sessions opened from that window. Background hosting
 continues.
 
@@ -233,14 +264,14 @@ cl connect room-pc --profile game
 ### Power controls
 
 Select a computer and open **Power…** in the launcher. **Sleep** and
-**Shut down** ask for confirmation and require a running ORD host on
+**Shut down** ask for confirmation and require a running Computer Link host on
 systemd-based Linux or Windows. The host uses its signed-in account’s power
 permissions. Save any open work before shutting it down.
 
 For **Wake**, enable Wake-on-LAN in the target computer’s firmware and network
 adapter settings, then enter its wired adapter’s MAC address. Leave **Relay**
 blank if this computer is on the target’s LAN. From elsewhere, enter the
-Tailscale name or IP and ORD port of an awake ORD host on that LAN. The
+Tailscale name or IP and Computer Link port of an awake Computer Link host on that LAN. The
 launcher remembers these settings for each target. Waking from a full shutdown
 depends on the target’s hardware and OS settings. After a cold boot, hosting at
 sign-in starts when you sign in to the desktop.
@@ -255,7 +286,7 @@ cl power shutdown room-pc
 ### Phone power controls
 
 1. Connect the phone to Tailscale using the same account as your computers.
-2. On the ORD computer that will serve the panel, run `cl config` to set up
+2. On the Computer Link computer that will serve the panel, run `cl config` to set up
    the phone power service. In the launcher, open **This computer → Pair phone**,
    start phone power if prompted, and select **Generate pairing code**.
 3. Scan the QR code or use **Copy link** and open the link on your phone.
@@ -270,11 +301,11 @@ For Sleep and Shut down, set up the power service with `cl config` on each
 target. It runs independently of desktop hosting. **Stop hosting** and
 **Host at sign-in** control desktop hosting and file transfers. To run the
 power service in the foreground, use `cl power-agent`. If the target uses
-a custom ORD port, enter it under **Connection settings**. If upgrading from
+a custom Computer Link port, enter it under **Connection settings**. If upgrading from
 a build that served the phone panel through the desktop host, restart that
 old host once to release the TCP port.
 
-For Wake, pair on a second ORD computer that stays awake on the target’s LAN.
+For Wake, pair on a second Computer Link computer that stays awake on the target’s LAN.
 Enter the target’s wired adapter MAC address under **Connection settings**.
 That relay sends the Wake-on-LAN packet, including when the phone is away from
 home. The relay can itself sleep or shut down, which takes its panel offline.
@@ -289,7 +320,7 @@ both LAN and Tailscale when both ends support it. It shares plain text up to
 
 ### File transfer
 
-Start ORD hosting on the receiving computer. Use `--via lan` to require
+Start Computer Link hosting on the receiving computer. Use `--via lan` to require
 a local-network transfer. The source files stay on the sending computer.
 
 ```sh
@@ -411,7 +442,7 @@ frames older than 80 ms before sending, and plays immediately on the client.
 
 Options: `--port` on every command, `cl host --encoder x264enc` and
 `cl connect --decoder avdec_h264` to force an element, `cl connect --view-only`
-to watch without sending input. `RUST_LOG=ord=debug` shows more detail.
+to watch without sending input. `RUST_LOG=computer_link=debug` shows more detail.
 
 ## Coding agents
 
@@ -426,29 +457,31 @@ with your devices for you:
 | `sync_folder` | Syncs a folder to or from a device once, as `cl sync` does, with `direction` (`push` or `pull`), `delete`, `dry_run`, `exclude` and `via` |
 | `run_command` | Runs a non-interactive shell command over SSH on one of your Tailscale computers and returns the exit code, stdout, and stderr |
 | `start_session` | Opens a desktop session window on this computer, as `cl connect` does, and waits until it connects. You control the session. The agent can't see the remote screen |
-| `open_launcher` | Opens the ORD window, or brings it to the front |
+| `open_launcher` | Opens the Computer Link window, or brings it to the front |
 
-`cl config` registers the server under the name `ord` for each agent it finds,
-pointing at the installed program (Linux) or `ord.exe` (Windows):
+`cl config` registers the server under the name `computer-link` for each agent it finds,
+pointing at the installed program (Linux) or `computer-link.exe` (Windows):
 
-- Claude Code: `claude mcp add --scope user ord -- <program> mcp`, which writes
+- Claude Code: `claude mcp add --scope user computer-link -- <program> mcp`, which writes
   `~/.claude.json`.
-- Codex: an `[mcp_servers.ord]` table in `~/.codex/config.toml` (or
+- Codex: an `[mcp_servers.computer-link]` table in `~/.codex/config.toml` (or
   `$CODEX_HOME/config.toml`), with `tool_timeout_sec = 600` so that large
   files have time to send. The rest of the file is kept.
 
-An existing server named `ord` that doesn't run ORD is left alone. To register
-by hand, or with another MCP client, run `cl mcp` (or the full path to `ord`
-followed by `mcp`) as a stdio server. Restart the agent after registering.
+An existing server named `computer-link` that doesn't run Computer Link is left
+alone. A registration named `ord` from before the rename is removed when it
+runs Computer Link. To register
+by hand, or with another MCP client, run `cl mcp` (or the full path to
+`computer-link` followed by `mcp`) as a stdio server. Restart the agent after registering.
 The desktop and file tools reach other devices over Tailscale (or the LAN after Tailscale
 pairing), the same as the terminal commands, so hosts still accept only your
 own devices. A session started by an agent logs to
-`agent-session-<device>.log` in ORD's data directory.
+`agent-session-<device>.log` in Computer Link's data directory.
 
 `run_command` requires OpenSSH on the agent's computer and a working SSH
 login on the destination. Set up and verify that login using the destination's
 Tailscale IP before using the tool. The SSH host key must already be trusted,
-and authentication must work without a prompt. ORD hosting is optional for
+and authentication must work without a prompt. Computer Link hosting is optional for
 this tool.
 
 For example, `{"device":"room-pc","command":"hostname","user":"sam"}` runs
@@ -483,41 +516,41 @@ seconds. The host gives the ticket, its LAN addresses and its TLS certificate
 to an authorized viewer over Tailscale, and the viewer checks that certificate
 on the LAN connection. Other devices on the LAN cannot start a session.
 
-Both computers need this ORD build. The host's firewall must let UDP 47820 in
-from the LAN. On Windows, run `cl config` again to update ORD's rule. With ufw
+Both computers need this Computer Link build. The host's firewall must let UDP 47820 in
+from the LAN. On Windows, run `cl config` again to update Computer Link's rule. With ufw
 on Linux, allow the port from your LAN, for example
 `sudo ufw allow from 192.168.1.0/24 to any port 47820 proto udp`.
 
 ## Chrome extension on Linux and Windows
 
 The [Chrome extension](chrome-extension/) lists your Tailscale devices, opens
-desktop sessions in the native ORD app. Chrome and ORD run on the client
-computer. Start ORD hosting on the remote computer and
+desktop sessions in the native Computer Link app. Chrome and Computer Link run on the client
+computer. Start Computer Link hosting on the remote computer and
 sign in to Tailscale with the same user on both.
 
-1. Set up ORD on the computer running Chrome. On Windows, double-click
-   **Setup ORD.cmd**. On Linux, run `cl config`. Both register the companion
-   Chrome uses to reach ORD. Administrator access is unnecessary.
+1. Set up Computer Link on the computer running Chrome. On Windows, double-click
+   **Setup Computer Link.cmd**. On Linux, run `cl config`. Both register the companion
+   Chrome uses to reach Computer Link. Administrator access is unnecessary.
 2. On `chrome://extensions`, enable **Developer mode**, then click **Load
    unpacked** and select the `chrome-extension` folder. Windows setup opens
    this page the first time.
-3. Open **Open Remote Desktop** from Chrome's Extensions menu. Choose
+3. Open **Computer Link** from Chrome's Extensions menu. Choose
    **Connect** for a desktop session. Use **View only** to watch a desktop
    without sending keyboard or mouse input. Set **Remote port** to match the host.
 
-The extension talks to ORD through Chrome's native messaging API. It requests
+The extension talks to Computer Link through Chrome's native messaging API. It requests
 native messaging and local storage permissions. Chrome stores the remote port
 and view-only setting locally. Device status in the popup comes from Tailscale.
 
-Keep the ORD executable and extension folder in place after setup. If you
-move either one, set up ORD again or load the extension from its new location,
+Keep the Computer Link executable and extension folder in place after setup. If you
+move either one, set up Computer Link again or load the extension from its new location,
 respectively.
 
 On Linux, if Chrome uses a custom user data directory, pass
 `cl config --chrome-user-data-dir /path/to/user-data`. Find it in
 `chrome://version` as the parent directory of **Profile Path**. To remove the
 companion, run `cl uninstall` (with the same directory option, if you set one)
-or `.\ord.exe uninstall` on Windows, then remove the extension from Chrome.
+or `.\computer-link.exe uninstall` on Windows, then remove the extension from Chrome.
 
 ## Build
 
@@ -541,7 +574,7 @@ driver.
 development packages (1.26 or newer) from gstreamer.freedesktop.org, add
 `C:\gstreamer\1.0\msvc_x86_64\bin` to `PATH`, set `PKG_CONFIG_PATH` to
 `C:\gstreamer\1.0\msvc_x86_64\lib\pkgconfig`, install `pkg-config`, then
-`cargo build --release`. Allow `ord.exe` through Windows Firewall when asked.
+`cargo build --release`. Allow `computer-link.exe` through Windows Firewall when asked.
 
 **macOS** (untested): `brew install gstreamer pkg-config`, then
 `cargo build --release`. The host needs Screen Recording and Accessibility
@@ -557,7 +590,7 @@ To exercise desktop sessions end to end, start hosting on a second computer
 with an X11 desktop, then run:
 
 ```sh
-ORD_SMOKE_ADDR=100.x.y.z:47820 cargo test desktop_sessions -- --ignored
+COMPUTER_LINK_SMOKE_ADDR=100.x.y.z:47820 cargo test desktop_sessions -- --ignored
 ```
 
 Run `desktop_unavailable` as the test filter against a host without an

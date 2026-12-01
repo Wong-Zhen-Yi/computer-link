@@ -1,12 +1,14 @@
-//! Records the commit and source checkout this build came from, so `ord`
-//! can tell whether GitHub has a newer version and where to build it.
+//! Records the commit and source checkout this build came from, so Computer
+//! Link can tell whether GitHub has a newer version and where to build it.
 //!
-//! - `ORD_COMMIT`: the full commit hash, when built from a git checkout.
-//! - `ORD_REPO`: the main checkout, even when built in a linked worktree.
-//! - `ORD_VERSION`: the version shown by `ord --version`.
+//! - `COMPUTER_LINK_COMMIT`: the full commit hash, when built from a git
+//!   checkout.
+//! - `COMPUTER_LINK_REPO`: the main checkout, even when built in a linked
+//!   worktree.
+//! - `COMPUTER_LINK_VERSION`: the version shown by `cl --version`.
 //!
-//! A build without `ORD_COMMIT` can't update itself, so this tries hard to
-//! find it: `git` first, then the files in `.git` when `git` can't run. When
+//! A build without `COMPUTER_LINK_COMMIT` can't update itself, so this tries
+//! hard to find it: `git` first, then the files in `.git` when `git` can't run. When
 //! both fail, the script runs again on the next build instead of leaving
 //! the missing commit in cargo's cache.
 
@@ -124,14 +126,14 @@ fn main() {
     let Some(commit) = commit else {
         if dir.is_some() {
             println!(
-                "cargo:warning=could not read the git commit, so this build of ord can't \
+                "cargo:warning=could not read the git commit, so this build of Computer Link can't \
                  update itself. Cargo retries on the next build"
             );
             // A path that never exists makes cargo rerun this script on
             // every build until the commit is found.
-            println!("cargo:rerun-if-changed=.git/ord-commit-not-found");
+            println!("cargo:rerun-if-changed=.git/computer-link-commit-not-found");
         }
-        println!("cargo:rustc-env=ORD_VERSION={version}");
+        println!("cargo:rustc-env=COMPUTER_LINK_VERSION={version}");
         return;
     };
     if let Some(repo) = repo {
@@ -142,11 +144,11 @@ fn main() {
         } else {
             repo
         };
-        println!("cargo:rustc-env=ORD_REPO={repo}");
+        println!("cargo:rustc-env=COMPUTER_LINK_REPO={repo}");
     }
-    println!("cargo:rustc-env=ORD_COMMIT={commit}");
+    println!("cargo:rustc-env=COMPUTER_LINK_COMMIT={commit}");
     println!(
-        "cargo:rustc-env=ORD_VERSION={version} ({})",
+        "cargo:rustc-env=COMPUTER_LINK_VERSION={version} ({})",
         &commit[..commit.len().min(7)]
     );
 }

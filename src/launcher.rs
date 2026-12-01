@@ -1,5 +1,5 @@
-//! Keeps one ORD launcher open per login. Terminal commands reach the open
-//! launcher through files in ORD's data directory:
+//! Keeps one Computer Link launcher open per login. Terminal commands reach the open
+//! launcher through files in Computer Link's data directory:
 //!
 //! - `launcher.lock` is locked by the open launcher for as long as it runs.
 //! - `launcher-restart.lock` is locked by `cl restart` to ask it to close.
@@ -96,7 +96,7 @@ pub fn open(ready: Option<PathBuf>) -> Result<()> {
     if let Some(ready) = ready
         && let Err(e) = fs::write(&ready, b"")
     {
-        log::warn!("could not report that ORD started: {e}");
+        log::warn!("could not report that Computer Link started: {e}");
     }
     match signals {
         Some(signals) => {
@@ -104,7 +104,7 @@ pub fn open(ready: Option<PathBuf>) -> Result<()> {
             crate::gui::open_launcher(signals)
         }
         None => {
-            log::info!("ORD is already open. Its window was brought to the front");
+            log::info!("Computer Link is already open. Its window was brought to the front");
             Ok(())
         }
     }
@@ -127,7 +127,7 @@ pub fn open_detached() -> Result<()> {
     // truncated by a second launch.
     if !try_lock(&lock_file(&dir, INSTANCE)?)? {
         request_focus(&dir)?;
-        log::info!("ORD is already open. Its window was brought to the front");
+        log::info!("Computer Link is already open. Its window was brought to the front");
         return Ok(());
     }
     start_detached(&dir, "opened")
@@ -164,11 +164,11 @@ fn close_open_launcher(dir: &Path) -> Result<()> {
         restart.unlock()?;
         // It may have agreed just as the request was withdrawn.
         if !held_elsewhere(&closing)? {
-            bail!("the ORD window did not respond. Close it, then run `cl`");
+            bail!("the Computer Link window did not respond. Close it, then run `cl`");
         }
     }
     if !closed && !wait_for(Duration::from_secs(120), || try_lock(&instance))? {
-        bail!("the ORD window is still closing. Run `cl` once it has closed");
+        bail!("the Computer Link window is still closing. Run `cl` once it has closed");
     }
     // Dropping the files releases both locks, so the new launcher can start.
     Ok(())
@@ -179,7 +179,8 @@ fn start_detached(dir: &Path, done: &str) -> Result<()> {
     let _ = fs::remove_file(&ready);
     let log_path = dir.join(LOG);
     let log = File::create(&log_path).context("could not create the launcher log")?;
-    let mut command = Command::new(std::env::current_exe().context("cannot find the ord program")?);
+    let mut command =
+        Command::new(std::env::current_exe().context("cannot find the Computer Link program")?);
     command
         .arg("gui")
         .arg("--ready-file")
@@ -188,29 +189,29 @@ fn start_detached(dir: &Path, done: &str) -> Result<()> {
         .stdout(log.try_clone()?)
         .stderr(log);
     detach(&mut command);
-    let mut child = command.spawn().context("could not start ORD")?;
+    let mut child = command.spawn().context("could not start Computer Link")?;
     let finished = wait_for(Duration::from_secs(15), || {
         Ok(ready.exists() || child.try_wait()?.is_some())
     })?;
     let started = ready.exists();
     let _ = fs::remove_file(&ready);
     if started {
-        log::info!("ORD {done}. Its log is in {}", log_path.display());
+        log::info!("Computer Link {done}. Its log is in {}", log_path.display());
         return Ok(());
     }
     if !finished {
         bail!(
-            "ORD did not start within 15 seconds. See {}",
+            "Computer Link did not start within 15 seconds. See {}",
             log_path.display()
         );
     }
     let output = fs::read_to_string(&log_path).unwrap_or_default();
     match output.lines().rev().find(|line| !line.trim().is_empty()) {
         Some(line) => bail!(
-            "ORD did not start: {}",
+            "Computer Link did not start: {}",
             line.split_once("] ").map_or(line, |(_, msg)| msg)
         ),
-        None => bail!("ORD did not start. See {}", log_path.display()),
+        None => bail!("Computer Link did not start. See {}", log_path.display()),
     }
 }
 
@@ -246,7 +247,7 @@ fn request_focus(dir: &Path) -> Result<()> {
         .unwrap_or_default()
         .as_nanos();
     fs::write(dir.join(FOCUS), format!("{} {stamp}", std::process::id()))
-        .context("could not reach the open ORD window")
+        .context("could not reach the open Computer Link window")
 }
 
 /// Windows only lets the foreground process raise another window. This

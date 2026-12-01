@@ -1,19 +1,19 @@
 //! Makes the `cl` terminal command available when the launcher opens, so
-//! double-clicking ORD is enough to use `cl connect`, `cl devices` and the
-//! rest from a new terminal. The program itself stays `ord` (`ord.exe`);
-//! `cl` runs it. Each step changes only per-user files and does nothing once
-//! the command is set up.
+//! double-clicking Computer Link is enough to use `cl connect`, `cl devices`
+//! and the rest from a new terminal. The program itself stays
+//! `computer-link` (`computer-link.exe`); `cl` runs it. Each step changes
+//! only per-user files and does nothing once the command is set up.
 //!
 //! - Linux: installs the per-user copy if there is none and links
 //!   `~/.local/bin/cl` to it, as `cl config` does.
-//! - Windows: writes `cl.cmd` next to `ord.exe` and adds that folder to the
-//!   user Path. It is a `.cmd`, not a `cl.exe`, so it never stands in for
+//! - Windows: writes `cl.cmd` next to `computer-link.exe` and adds that
+//!   folder to the user Path. It is a `.cmd`, not a `cl.exe`, so it never stands in for
 //!   the Visual C++ compiler, which build tools look up as `cl.exe`.
 //! - macOS and other Unix systems: links `~/.local/bin/cl` to this program
 //!   and adds `~/.local/bin` to the login shell's profile.
 //!
 //! Earlier versions named the command `ord`; its old link is removed when it
-//! still points to ORD.
+//! still points to Computer Link.
 
 use anyhow::Result;
 
@@ -57,10 +57,10 @@ fn ensure() -> Result<Option<String>> {
 #[cfg(windows)]
 fn ensure() -> Result<Option<String>> {
     use anyhow::Context;
-    let exe = std::env::current_exe()?;
+    let exe = crate::hosting::binary_path()?;
     let dir = exe
         .parent()
-        .context("cannot find the folder holding ord.exe")?;
+        .context("cannot find the folder holding computer-link.exe")?;
     let shim = write_shim(&exe)?;
     let path = crate::config::add_to_path(dir)?;
     Ok((shim || path).then(|| {
@@ -71,7 +71,7 @@ fn ensure() -> Result<Option<String>> {
     }))
 }
 
-/// The contents of `cl.cmd`: runs the `ord.exe` beside it with the same
+/// The contents of `cl.cmd`: runs the `computer-link.exe` beside it with the same
 /// arguments and passes back its exit code.
 #[cfg(any(windows, test))]
 fn shim_text(exe_name: &str) -> String {
@@ -86,7 +86,7 @@ pub(crate) fn write_shim(exe: &std::path::Path) -> Result<bool> {
     let name = exe
         .file_name()
         .and_then(|n| n.to_str())
-        .context("ord.exe has no file name")?;
+        .context("the program has no file name")?;
     let shim = exe.with_file_name(format!("{}.cmd", crate::COMMAND));
     let text = shim_text(name);
     if std::fs::read_to_string(&shim).is_ok_and(|current| current == text) {
@@ -116,7 +116,7 @@ fn ensure() -> Result<Option<String>> {
     let mut added = None;
     match fs::symlink_metadata(&link) {
         Ok(meta) if meta.file_type().is_symlink() => {
-            // Follow ORD when it moves, but leave a link to another
+            // Follow Computer Link when it moves, but leave a link to another
             // existing program alone.
             if fs::canonicalize(&link).is_err() {
                 fs::remove_file(&link)?;
@@ -126,7 +126,7 @@ fn ensure() -> Result<Option<String>> {
         }
         Ok(_) => {
             log::warn!(
-                "{} belongs to another program, so run ORD as {}",
+                "{} belongs to another program, so run Computer Link as {}",
                 link.display(),
                 exe.display()
             );
@@ -191,7 +191,7 @@ fn add_to_profile(profile: &std::path::Path) -> Result<bool> {
     };
     write!(
         file,
-        "{separator}\n# Added by Open Remote Desktop for the cl terminal command.\nexport PATH=\"$HOME/.local/bin:$PATH\"\n"
+        "{separator}\n# Added by Computer Link for the cl terminal command.\nexport PATH=\"$HOME/.local/bin:$PATH\"\n"
     )?;
     Ok(true)
 }
@@ -205,6 +205,9 @@ fn ensure() -> Result<Option<String>> {
 mod tests {
     #[test]
     fn shim_runs_the_program_beside_it() {
-        assert_eq!(super::shim_text("ord.exe"), "@\"%~dp0ord.exe\" %*\r\n");
+        assert_eq!(
+            super::shim_text("computer-link.exe"),
+            "@\"%~dp0computer-link.exe\" %*\r\n"
+        );
     }
 }

@@ -286,7 +286,7 @@ impl Site {
             if !valid_agent_post(headers) {
                 return message(
                     StatusCode::FORBIDDEN,
-                    "Expected an ORD power service request.",
+                    "Expected a Computer Link power service request.",
                 );
             }
             let action = match json::<Power>(request).await {
@@ -302,7 +302,7 @@ impl Site {
         if method == Method::POST && !valid_post(headers, &self.origin) {
             return message(
                 StatusCode::FORBIDDEN,
-                "Open the ORD power panel to send this request.",
+                "Open the Computer Link power panel to send this request.",
             );
         }
         match (method, request.uri().path()) {
@@ -398,7 +398,7 @@ impl Site {
             PhoneAction::Wake => {
                 ensure!(
                     !device.relay,
-                    "Pair with another awake ORD computer on this LAN to wake this computer."
+                    "Pair with another awake computer running Computer Link on this LAN to wake this computer."
                 );
                 let mac = power::parse_mac(request.mac.as_deref().unwrap_or_default())?;
                 Power::Wake { mac }
@@ -416,7 +416,7 @@ impl Site {
                 .await
                 .with_context(|| {
                     format!(
-                        "Check the ORD power service on {} (cl config or cl power-agent)",
+                        "Check the Computer Link power service on {} (cl config or cl power-agent)",
                         device.name
                     )
                 })?;
@@ -498,14 +498,18 @@ pub(crate) async fn request_agent(address: SocketAddr, action: Power) -> Result<
     match result {
         Ok(Ok((StatusCode::NOT_FOUND, _))) => Ok(false),
         Ok(Ok((StatusCode::FORBIDDEN, body)))
-            if body == "Open the ORD power panel to send this request." =>
+            // A power service without the agent path refuses it like a
+            // browser request. Versions from before the rename to Computer
+            // Link word it with the old name.
+            if body == "Open the Computer Link power panel to send this request."
+                || body == "Open the ORD power panel to send this request." =>
         {
             Ok(false)
         }
         Ok(Ok((StatusCode::OK, _))) => Ok(true),
         Ok(Ok((_, body))) => anyhow::bail!("{}", String::from_utf8_lossy(&body)),
         _ => anyhow::bail!(
-            "No power service reply from {address}. Check that it runs the updated ORD power service. If it disconnected during this request, check whether the action took effect."
+            "No power service reply from {address}. Check that it runs the updated Computer Link power service. If it disconnected during this request, check whether the action took effect."
         ),
     }
 }
@@ -531,7 +535,7 @@ fn paired(request: &Request<Incoming>, address: SocketAddr, owner: u64) -> bool 
 fn needs_pairing() -> PhoneResponse {
     message(
         StatusCode::UNAUTHORIZED,
-        "Open Pair phone in the ORD launcher to pair this browser.",
+        "Open Pair phone in the Computer Link launcher to pair this browser.",
     )
 }
 
@@ -546,7 +550,7 @@ fn enroll(code: &str, address: SocketAddr, owner: u64) -> PhoneResponse {
             log::warn!("could not pair phone: {e:#}");
             message(
                 StatusCode::INTERNAL_SERVER_ERROR,
-                "Could not save phone pairing on the ORD computer.",
+                "Could not save phone pairing on this computer.",
             )
         }
     }

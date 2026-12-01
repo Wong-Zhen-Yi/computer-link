@@ -887,7 +887,9 @@ pub(crate) async fn stream_file(
             ensure!(count > 0, "{name} got shorter while it was being sent");
             tokio::time::timeout(STALL, send.write_all(&buf[..count]))
                 .await
-                .context("the host stopped accepting the file; update ORD on the host")??;
+                .context(
+                    "the host stopped accepting the file; update Computer Link on the host",
+                )??;
             sent += count as u64;
             *reached = (*reached).max(sent);
             log_progress(name, "sending", sent, bytes, &mut last);
@@ -1226,11 +1228,11 @@ pub(crate) async fn start_files(
     let reply = tokio::time::timeout(Duration::from_secs(8), proto::read_msg_with(&mut recv))
         .await
         .context("the host did not answer")?
-        .context("the host does not accept files this way; update ORD on the host")?;
+        .context("the host does not accept files this way; update Computer Link on the host")?;
     match reply {
         Some((Reply::Files { host, folder }, features)) => Ok((host, folder, features)),
         Some((Reply::Refused(why), _)) => bail!("the host refused: {why}"),
-        _ => bail!("the host does not accept files this way; update ORD on the host"),
+        _ => bail!("the host does not accept files this way; update Computer Link on the host"),
     }
 }
 
@@ -1252,10 +1254,10 @@ pub async fn remote_folders(device: &str, port: u16, path: Option<String>) -> Re
         .await
         .context("the host did not answer")?;
     conn.close(0u32.into(), b"folders listed");
-    match reply.context("the host can't list folders; update ORD on the host")? {
+    match reply.context("the host can't list folders; update Computer Link on the host")? {
         Some(Reply::Folders(list)) => Ok(list),
         Some(Reply::Refused(why)) => bail!("{why}"),
-        _ => bail!("the host can't list folders; update ORD on the host"),
+        _ => bail!("the host can't list folders; update Computer Link on the host"),
     }
 }
 

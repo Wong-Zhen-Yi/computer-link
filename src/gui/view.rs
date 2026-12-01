@@ -166,7 +166,7 @@ impl Gui {
                 let roomy = ui.available_width() >= 760.0;
                 ui.horizontal_centered(|ui| {
                     widgets::tile(ui, Icon::Monitor, 26.0, theme::ACCENT, theme::ACCENT_INK);
-                    ui.label(RichText::new("Open Remote Desktop").font(theme::semibold(14.0)));
+                    ui.label(RichText::new("Computer Link").font(theme::semibold(14.0)));
                     if roomy {
                         ui.label(RichText::new(env!("CARGO_PKG_VERSION")).color(theme::FAINT));
                     }

@@ -4,7 +4,7 @@
 //! launcher, and `cl update` calls [`now`]. An update:
 //!
 //! 1. fetches `origin/master` in the checkout this program was built from
-//!    (`ORD_REPO`, recorded by `build.rs`);
+//!    (`COMPUTER_LINK_REPO`, recorded by `build.rs`);
 //! 2. builds the new commit in a private worktree, `target/update/src`, with
 //!    its own target directory, `target/update/build`. The user's checkout
 //!    gets nothing but the fetch, so uncommitted work and a detached HEAD
@@ -31,19 +31,19 @@ use serde::{Deserialize, Serialize};
 
 use crate::config::{Mark, line};
 
-const NAME: &str = "ORD update";
+const NAME: &str = "Update";
 const REMOTE: &str = "origin";
 const DEFAULT_BRANCH: &str = "master";
 const FETCH_TIMEOUT: Duration = Duration::from_secs(20);
 /// Set to a value other than `0` to skip the checks before the launcher opens.
-const SKIP_ENV: &str = "ORD_SKIP_CHECKS";
+const SKIP_ENV: &str = "COMPUTER_LINK_SKIP_CHECKS";
 /// Given to the new version an update starts: the commit it replaced.
-const UPDATED_ENV: &str = "ORD_UPDATED_FROM";
+const UPDATED_ENV: &str = "COMPUTER_LINK_UPDATED_FROM";
 const STATE: &str = "update.json";
 const LOCK: &str = "update.lock";
 
-const COMMIT: Option<&str> = option_env!("ORD_COMMIT");
-const REPO: Option<&str> = option_env!("ORD_REPO");
+const COMMIT: Option<&str> = option_env!("COMPUTER_LINK_COMMIT");
+const REPO: Option<&str> = option_env!("COMPUTER_LINK_REPO");
 
 #[derive(Clone, Copy, PartialEq)]
 enum Mode {
@@ -107,16 +107,16 @@ fn short(commit: &str) -> &str {
     &commit[..commit.len().min(7)]
 }
 
-/// Whether `ORD_SKIP_CHECKS` asks to skip the startup checks.
+/// Whether `COMPUTER_LINK_SKIP_CHECKS` asks to skip the startup checks.
 fn skip_requested() -> bool {
     std::env::var_os(SKIP_ENV).is_some_and(|value| !value.is_empty() && value != "0")
 }
 
-/// Runs before a plain `cl` opens the launcher: updates ORD, then checks
+/// Runs before a plain `cl` opens the launcher: updates Computer Link, then checks
 /// its dependencies. Returns the new program to start instead of opening
 /// the launcher here, after an update was installed.
 ///
-/// Does nothing without a terminal, with `ORD_SKIP_CHECKS` set, or when a
+/// Does nothing without a terminal, with `COMPUTER_LINK_SKIP_CHECKS` set, or when a
 /// launcher is already open (`cl` then only brings it forward).
 pub fn on_launch() -> Option<PathBuf> {
     if skip_requested()
@@ -160,7 +160,7 @@ pub fn on_launch() -> Option<PathBuf> {
     None
 }
 
-/// `cl update`: updates ORD now, without opening the launcher.
+/// `cl update`: updates Computer Link now, without opening the launcher.
 pub fn now() -> Result<()> {
     if update(Mode::Now)?.is_some() {
         println!("Run `cl` to open the new version.");
@@ -216,7 +216,7 @@ impl Source {
         let Some(ours) = COMMIT else {
             bail!(
                 "this build doesn't record its git commit, so it can't update itself. Run \
-                 `cargo build --release` in the git clone, then `target/release/ord config`"
+                 `cargo build --release` in the git clone, then `target/release/computer-link config`"
             );
         };
         let Some(repo) = REPO
@@ -225,7 +225,7 @@ impl Source {
         else {
             bail!(
                 "the git checkout this build came from ({}) is gone, so it can't update \
-                 itself. Build ORD from a git clone to get updates",
+                 itself. Build Computer Link from a git clone to get updates",
                 REPO.unwrap_or("unknown")
             );
         };
@@ -301,7 +301,11 @@ fn update(mode: Mode) -> Result<Option<PathBuf>> {
     let ours = source.ours;
     let dir = crate::settings::data_dir()?;
     let Some(_lock) = lock(&dir)? else {
-        line(Mark::Note, NAME, "another ord is updating. Skipped");
+        line(
+            Mark::Note,
+            NAME,
+            "another copy of Computer Link is updating. Skipped",
+        );
         return Ok(None);
     };
     let targets = targets()?;
@@ -413,7 +417,8 @@ pub fn unavailable() -> Option<String> {
 pub fn check() -> Result<Check> {
     let source = Source::locate()?;
     let dir = crate::settings::data_dir()?;
-    let _lock = lock(&dir)?.context("another ord is updating. Try again once it has finished")?;
+    let _lock = lock(&dir)?
+        .context("another copy of Computer Link is updating. Try again once it has finished")?;
     let (tracking, upstream) = source.fetch()?;
     Ok(match source.plan(&upstream, None, Mode::Launcher) {
         Plan::Current => Check::Current(short(source.ours).to_string()),
@@ -446,7 +451,8 @@ pub fn install_from_launcher(
 ) -> Result<PathBuf> {
     let source = Source::locate()?;
     let dir = crate::settings::data_dir()?;
-    let _lock = lock(&dir)?.context("another ord is updating. Try again once it has finished")?;
+    let _lock = lock(&dir)?
+        .context("another copy of Computer Link is updating. Try again once it has finished")?;
     let targets = targets()?;
     #[cfg(windows)]
     for target in &targets {
@@ -459,7 +465,7 @@ pub fn install_from_launcher(
     let exe = targets
         .into_iter()
         .next()
-        .context("cannot find the ord program")?;
+        .context("cannot find the Computer Link program")?;
     reconfigure(&exe, &output);
     Ok(exe)
 }
@@ -475,7 +481,7 @@ pub fn failed_before(commit: &str) -> bool {
 /// the Chrome companion, the MCP registrations, the Windows Path entry)
 /// matches the new version.
 ///
-/// It runs without a terminal, so setup can't ask: it changes only ORD's
+/// It runs without a terminal, so setup can't ask: it changes only Computer Link's
 /// own files, prints the system changes it would make, and never restarts
 /// hosting. A failure is reported and the update stands.
 pub fn reconfigure(exe: &Path, output: &Output) {
@@ -552,7 +558,7 @@ fn stamp(path: &Path) -> Option<Stamp> {
 impl Program {
     /// The program this process runs, as it is now.
     pub fn running() -> Result<Self> {
-        let path = std::env::current_exe().context("cannot find the ord program")?;
+        let path = std::env::current_exe().context("cannot find the Computer Link program")?;
         #[cfg(unix)]
         let path = fs::canonicalize(&path)?;
         Ok(Self::at(path))
@@ -572,6 +578,30 @@ impl Program {
         let now = stamp(&self.path);
         now.is_some() && now != self.stamp
     }
+}
+
+/// The program's file name before the rename to Computer Link. Copies from
+/// before the rename update by building this target, so a new version can
+/// arrive under this name.
+const LEGACY_PROGRAM: &str = "ord";
+
+/// Whether `path` is the program under its name from before the rename.
+pub fn is_legacy(path: &Path) -> bool {
+    path.file_stem().is_some_and(|stem| stem == LEGACY_PROGRAM)
+}
+
+/// Where this program lives under its new name, when it runs under its name
+/// from before the rename and `cl config` has installed it there: the
+/// per-user copy on Linux, and `computer-link.exe` beside `ord.exe` on
+/// Windows. The background host hands over to it, so a host that an older
+/// updater restarted moves onto the startup entry's program.
+pub fn successor() -> Option<PathBuf> {
+    let exe = std::env::current_exe().ok()?;
+    if !is_legacy(&exe) {
+        return None;
+    }
+    let new = crate::hosting::binary_path().ok()?;
+    (new.is_file() && !is_legacy(&new)).then_some(new)
 }
 
 /// Changes when the source checkout's copy of the remote branch moves, as
@@ -619,7 +649,7 @@ struct Git {
 impl Git {
     fn find(repo: &Path) -> Result<Self> {
         let program = crate::config::find_program("git")
-            .context("git is not installed, so ORD can't check for updates")?;
+            .context("git is not installed, so Computer Link can't check for updates")?;
         Ok(Self {
             program,
             repo: repo.to_path_buf(),
@@ -765,7 +795,7 @@ fn build(git: &Git, repo: &Path, commit: &str, output: &Output) -> Result<PathBu
             "build",
             "--release",
             "--bin",
-            "ord",
+            crate::PROGRAM,
             "--message-format=json-render-diagnostics",
         ])
         .current_dir(&src)
@@ -877,13 +907,13 @@ fn checkout(git: &Git, src: &Path, commit: &str) -> Result<()> {
     Ok(())
 }
 
-/// The program path in a cargo `compiler-artifact` message for `ord`.
+/// The program path in a cargo `compiler-artifact` message for [`crate::PROGRAM`].
 fn artifact(message: &str) -> Option<PathBuf> {
     let msg: serde_json::Value = serde_json::from_str(message).ok()?;
-    let is_ord = msg["reason"] == "compiler-artifact"
-        && msg["target"]["name"] == "ord"
+    let is_program = msg["reason"] == "compiler-artifact"
+        && msg["target"]["name"] == crate::PROGRAM
         && msg["target"]["kind"].as_array()?.iter().any(|k| k == "bin");
-    is_ord.then(|| msg["executable"].as_str().map(PathBuf::from))?
+    is_program.then(|| msg["executable"].as_str().map(PathBuf::from))?
 }
 
 fn cargo() -> Option<PathBuf> {
@@ -901,7 +931,7 @@ fn cargo() -> Option<PathBuf> {
 /// The programs an update replaces: the one running, and on Linux the
 /// per-user copy that the terminal command and background host run.
 fn targets() -> Result<Vec<PathBuf>> {
-    let exe = std::env::current_exe().context("cannot find the ord program")?;
+    let exe = std::env::current_exe().context("cannot find the Computer Link program")?;
     #[cfg(unix)]
     let exe = fs::canonicalize(&exe)?;
     #[allow(unused_mut)]
@@ -919,7 +949,7 @@ fn targets() -> Result<Vec<PathBuf>> {
 /// Replaces `target` with a copy of `new`. A running program keeps its old
 /// file, so open session windows and the background host carry on.
 #[cfg(unix)]
-fn install(new: &Path, target: &Path) -> Result<()> {
+pub(crate) fn install(new: &Path, target: &Path) -> Result<()> {
     use std::os::unix::fs::PermissionsExt;
     crate::settings::atomic_write(target, |out| {
         io::copy(&mut File::open(new)?, out)?;
@@ -929,9 +959,9 @@ fn install(new: &Path, target: &Path) -> Result<()> {
 }
 
 /// Windows can't overwrite a running program, but it can rename one. The
-/// old copy moves aside to `ord.exe.old` and a later update deletes it.
+/// old copy moves aside to `computer-link.exe.old` and a later update deletes it.
 #[cfg(windows)]
-fn install(new: &Path, target: &Path) -> Result<()> {
+pub(crate) fn install(new: &Path, target: &Path) -> Result<()> {
     let staged = with_suffix(target, ".new");
     fs::copy(new, &staged)?;
     let aside = (0..10)
@@ -1019,7 +1049,7 @@ mod tests {
     }
 
     #[test]
-    fn a_failed_build_waits_for_a_new_commit_or_ord_update() {
+    fn a_failed_build_waits_for_a_new_commit_or_an_update() {
         assert_eq!(
             plan("a", "b", true, Some("b"), Mode::Launch),
             Plan::FailedBefore
@@ -1029,12 +1059,17 @@ mod tests {
 
     #[test]
     fn finds_the_built_program_in_cargo_messages() {
-        let bin = r#"{"reason":"compiler-artifact","target":{"kind":["bin"],"name":"ord"},"executable":"/t/release/ord","fresh":true}"#;
-        assert_eq!(artifact(bin), Some(PathBuf::from("/t/release/ord")));
+        let bin = r#"{"reason":"compiler-artifact","target":{"kind":["bin"],"name":"computer-link"},"executable":"/t/release/computer-link","fresh":true}"#;
+        assert_eq!(
+            artifact(bin),
+            Some(PathBuf::from("/t/release/computer-link"))
+        );
         let lib = r#"{"reason":"compiler-artifact","target":{"kind":["lib"],"name":"quinn"},"executable":null}"#;
         assert_eq!(artifact(lib), None);
         let test = r#"{"reason":"compiler-artifact","target":{"kind":["bin"],"name":"other"},"executable":"/t/other"}"#;
         assert_eq!(artifact(test), None);
+        let legacy = r#"{"reason":"compiler-artifact","target":{"kind":["bin"],"name":"ord"},"executable":"/t/release/ord"}"#;
+        assert_eq!(artifact(legacy), None);
         assert_eq!(
             artifact(r#"{"reason":"build-finished","success":true}"#),
             None
@@ -1055,15 +1090,18 @@ mod tests {
     #[test]
     fn install_moves_the_old_program_aside_and_cleans_it_up() {
         let dir = tempfile::tempdir().unwrap();
-        let target = dir.path().join("ord.exe");
+        let target = dir.path().join("computer-link.exe");
         let new = dir.path().join("built.exe");
         fs::write(&target, b"old").unwrap();
         fs::write(&new, b"new").unwrap();
 
         install(&new, &target).unwrap();
         assert_eq!(fs::read(&target).unwrap(), b"new");
-        assert_eq!(fs::read(dir.path().join("ord.exe.old")).unwrap(), b"old");
-        assert!(!dir.path().join("ord.exe.new").exists());
+        assert_eq!(
+            fs::read(dir.path().join("computer-link.exe.old")).unwrap(),
+            b"old"
+        );
+        assert!(!dir.path().join("computer-link.exe.new").exists());
 
         // An old copy that is still running can't be deleted, so the next
         // update uses another name.
@@ -1073,36 +1111,42 @@ mod tests {
             fs::OpenOptions::new()
                 .read(true)
                 .share_mode(FILE_SHARE_READ)
-                .open(dir.path().join("ord.exe.old"))
+                .open(dir.path().join("computer-link.exe.old"))
                 .unwrap()
         };
         fs::write(&new, b"newer").unwrap();
         install(&new, &target).unwrap();
         assert_eq!(fs::read(&target).unwrap(), b"newer");
-        assert_eq!(fs::read(dir.path().join("ord.exe.old-1")).unwrap(), b"new");
+        assert_eq!(
+            fs::read(dir.path().join("computer-link.exe.old-1")).unwrap(),
+            b"new"
+        );
 
         drop(busy);
-        fs::write(dir.path().join("ord.exe.config"), b"keep").unwrap();
+        fs::write(dir.path().join("computer-link.exe.config"), b"keep").unwrap();
         remove_old_copies(&target);
         let mut left: Vec<String> = fs::read_dir(dir.path())
             .unwrap()
             .map(|e| e.unwrap().file_name().to_string_lossy().into_owned())
             .collect();
         left.sort();
-        assert_eq!(left, ["built.exe", "ord.exe", "ord.exe.config"]);
+        assert_eq!(
+            left,
+            ["built.exe", "computer-link.exe", "computer-link.exe.config"]
+        );
     }
 
     #[test]
     fn notices_a_program_installed_over_this_one() {
         let dir = tempfile::tempdir().unwrap();
-        let exe = dir.path().join("ord");
+        let exe = dir.path().join("computer-link");
         assert!(!Program::at(exe.clone()).replaced(), "no file yet");
         fs::write(&exe, b"old").unwrap();
         let program = Program::at(exe.clone());
         assert!(!program.replaced());
 
         // Installs write a new file and rename it over the old one.
-        let new = dir.path().join("ord.new");
+        let new = dir.path().join("computer-link.new");
         fs::write(&new, b"newer").unwrap();
         fs::rename(&new, &exe).unwrap();
         assert!(program.replaced());

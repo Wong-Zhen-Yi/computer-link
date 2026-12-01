@@ -78,7 +78,7 @@ impl Gui {
             ui.set_width(380.0);
             ui.heading("Pair phone");
             ui.label("Control sleep, wake and shutdown from your phone.");
-            ui.label("For Wake, pair with an ORD computer that stays awake on the target’s LAN.");
+            ui.label("For Wake, pair with a computer running Computer Link that stays awake on the target’s LAN.");
             ui.separator();
 
             if pairing.confirm_unpair {

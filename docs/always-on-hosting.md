@@ -5,14 +5,14 @@ acceptance is pending.
 
 ## Goal
 
-Every supported ORD installation hosts by default. After the user signs in to
+Every supported Computer Link installation hosts by default. After the user signs in to
 their desktop, their other authorized Tailscale devices can connect without
-anyone opening ORD on the host. The host keeps a lightweight listener running
+anyone opening Computer Link on the host. The host keeps a lightweight listener running
 and starts the desktop capture, encoding, audio and input pipeline only when
 an authorized device requests a remote desktop session. The same listener
 accepts file transfers over the LAN or Tailscale.
 
-Startup means desktop sign-in after boot because ORD captures and controls the
+Startup means desktop sign-in after boot because Computer Link captures and controls the
 signed-in desktop. The listener can stay up while that desktop is locked and
 can report an unavailable desktop when the OS prevents capture. Pre-login
 access, control of protected system screens, wake from sleep and Wayland
@@ -37,20 +37,20 @@ capture are outside this spec.
   resumes it.
   Turning off **Host at sign-in** also stops the managed host and persists
   across logins. Respect OS-level startup and permission settings and show
-  when they prevent startup. Uninstall removes ORD's startup registration.
+  when they prevent startup. Uninstall removes Computer Link's startup registration.
   Phone power is served by a separate process and remains available when
   desktop hosting is stopped.
 - Keep `cl host` available for foreground use. Coordinate automatic,
   launcher and CLI starts so only one host owns the configured port per
-  machine. If ORD already owns it, report the existing host. If another
+  machine. If Computer Link already owns it, report the existing host. If another
   application owns it, report the conflict and retain the configured port.
   Preserve the saved host port and encoder preference when upgrading.
 
 | Platform | Startup mechanism |
 | --- | --- |
 | Linux (X11) | Per-user XDG autostart in the graphical session. Inherit the desktop's X11 and audio environment. [XDG Autostart specification](https://specifications.freedesktop.org/autostart/latest/) |
-| Windows | Per-user `HKCU\Software\Microsoft\Windows\CurrentVersion\Run` value, so ORD appears in Task Manager's Startup apps where the user can turn it off (`Explorer\StartupApproved\Run`, which ORD reads and clears when Host at sign-in is turned on). Runs in the interactive session with standard user privileges and shows a notification-area icon while hosting. The one value also starts the phone power service, so it stays registered while Host at sign-in is off and ORD appears once in Startup apps. Chosen over a Task Scheduler task, which Task Manager doesn't list. |
-| macOS | Per-user LaunchAgent associated with the ORD app. Use `SMAppService` on macOS 13 and later and surface any required approval. The background host must be able to use the user's Screen Recording and Accessibility grants. [Apple Service Management documentation](https://developer.apple.com/documentation/servicemanagement/smappservice) |
+| Windows | Per-user `HKCU\Software\Microsoft\Windows\CurrentVersion\Run` value, so Computer Link appears in Task Manager's Startup apps where the user can turn it off (`Explorer\StartupApproved\Run`, which Computer Link reads and clears when Host at sign-in is turned on). Runs in the interactive session with standard user privileges and shows a notification-area icon while hosting. The one value also starts the phone power service, so it stays registered while Host at sign-in is off and Computer Link appears once in Startup apps. Chosen over a Task Scheduler task, which Task Manager doesn't list. |
+| macOS | Per-user LaunchAgent associated with the Computer Link app. Use `SMAppService` on macOS 13 and later and surface any required approval. The background host must be able to use the user's Screen Recording and Accessibility grants. [Apple Service Management documentation](https://developer.apple.com/documentation/servicemanagement/smappservice) |
 
 ## Host lifecycle
 
@@ -112,7 +112,7 @@ and can be toggled with Ctrl+Alt+G.
   host's main loop blocks while waiting for work.
 - On each supported platform, a release build ready to accept connections
   must average at most 0.5% of one logical CPU core and use at most 50 MiB
-  of private resident memory across ORD background processes during a
+  of private resident memory across Computer Link background processes during a
   10-minute idle measurement with no clients or probes. Record the platform,
   hardware and measurement tool. Exclude the OS and Tailscale from that budget.
 - After the last desktop session or file transfer ends, return to that budget
@@ -160,7 +160,7 @@ probes, the release build averaged **0.005% of one logical CPU core** and
 peaked at **17.88 MiB** of private resident memory. The run used Linux
 7.0.0-44-generic and the x264 encoder. A Python sampler read CPU ticks from
 `/proc/<pid>/stat` and combined private clean and dirty resident memory from
-`/proc/<pid>/smaps_rollup` across both ORD processes every five seconds.
+`/proc/<pid>/smaps_rollup` across both Computer Link processes every five seconds.
 
 The remaining acceptance checks need physical devices, including reboot and
 sign-in, lock and resume, and a Tailscale restart. Windows Task Scheduler and

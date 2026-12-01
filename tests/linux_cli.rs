@@ -7,7 +7,7 @@ use std::path::Path;
 use std::process::{Child, Command, Output, Stdio};
 use std::time::{Duration, Instant};
 
-const ORD: &str = env!("CARGO_BIN_EXE_ord");
+const BIN: &str = env!("CARGO_BIN_EXE_computer-link");
 
 fn cli(home: &Path, program: &str) -> Command {
     let mut command = Command::new(program);
@@ -16,8 +16,8 @@ fn cli(home: &Path, program: &str) -> Command {
         .env("XDG_CONFIG_HOME", home.join("config"))
         .env("XDG_DATA_HOME", home.join("data"))
         .env("XDG_RUNTIME_DIR", home)
-        .env("RUST_LOG", "ord=info")
-        // `cl config` registers ORD with Claude Code and Codex. Keep both
+        .env("RUST_LOG", "computer_link=info")
+        // `cl config` registers Computer Link with Claude Code and Codex. Keep both
         // in the temporary home.
         .env_remove("CLAUDE_CONFIG_DIR")
         .env_remove("CODEX_HOME")
@@ -35,9 +35,9 @@ fn assert_success(output: Output) {
     );
 }
 
-/// Runs `cl config` without a terminal, so it changes only ORD's own files.
+/// Runs `cl config` without a terminal, so it changes only Computer Link's own files.
 fn config(home: &Path, args: &[&str]) -> Output {
-    let output = cli(home, ORD).arg("config").args(args).output().unwrap();
+    let output = cli(home, BIN).arg("config").args(args).output().unwrap();
     println!("{}", String::from_utf8_lossy(&output.stdout));
     output
 }
@@ -46,7 +46,7 @@ fn config(home: &Path, args: &[&str]) -> Output {
 fn mcp_answers_over_stdio() {
     use std::io::Write;
     let home = tempfile::tempdir().unwrap();
-    let mut child = cli(home.path(), ORD)
+    let mut child = cli(home.path(), BIN)
         .arg("mcp")
         .stdin(Stdio::piped())
         .stdout(Stdio::piped())
@@ -89,25 +89,33 @@ fn config_installs_a_stable_terminal_command() {
     let home = home.path();
     fs::set_permissions(home, fs::Permissions::from_mode(0o700)).unwrap();
     let link = home.join(".local/bin/cl");
-    let data = home.join("data/open-remote-desktop");
-    let installed = data.join("bin/ord");
+    let data = home.join("data/computer-link");
+    let installed = data.join("bin/computer-link");
     let startup = home.join("config/autostart");
-    let phone_startup = startup.join("open-remote-desktop-power.desktop");
-    let desktop_startup = startup.join("open-remote-desktop-host.desktop");
-    fs::create_dir_all(&data).unwrap();
-    fs::write(data.join("host.json"), br#"{"autostart":false}"#).unwrap();
+    let phone_startup = startup.join("computer-link-power.desktop");
+    let desktop_startup = startup.join("computer-link-host.desktop");
+    // An install from before the rename to Computer Link: its data folder,
+    // per-user copy and phone power autostart entry.
+    let legacy = home.join("data/open-remote-desktop");
+    let legacy_installed = legacy.join("bin/ord");
+    let legacy_phone_startup = startup.join("open-remote-desktop-power.desktop");
+    fs::create_dir_all(legacy.join("bin")).unwrap();
+    fs::write(legacy.join("host.json"), br#"{"autostart":false}"#).unwrap();
+    fs::copy(BIN, &legacy_installed).unwrap();
+    fs::create_dir_all(&startup).unwrap();
+    fs::write(&legacy_phone_startup, "[Desktop Entry]\n").unwrap();
     fs::create_dir_all(link.parent().unwrap()).unwrap();
-    symlink(ORD, &link).unwrap();
+    symlink(BIN, &link).unwrap();
     // The command earlier versions installed, which `cl` replaces.
     let old = home.join(".local/bin/ord");
-    symlink(&installed, &old).unwrap();
+    symlink(&legacy_installed, &old).unwrap();
 
     let check = config(home, &["--check"]);
     assert!(
         !check.status.success(),
         "a missing install should fail the check"
     );
-    assert!(String::from_utf8_lossy(&check.stdout).contains("ORD install"));
+    assert!(String::from_utf8_lossy(&check.stdout).contains("Install"));
     assert!(!installed.exists(), "--check must not install");
 
     config(home, &[]);
@@ -117,14 +125,20 @@ fn config_installs_a_stable_terminal_command() {
             .unwrap()
             .contains("power-agent --background")
     );
+    assert!(
+        !legacy_phone_startup.exists(),
+        "the entry from before the rename should be gone"
+    );
+    // The old settings came along: hosting at sign-in stays off.
     assert!(!desktop_startup.exists());
+    assert!(legacy.join("host.json").exists(), "the old folder stays");
     assert!(
         old.symlink_metadata().is_err(),
         "the old ord link should be gone"
     );
     let rerun = config(home, &["--check"]);
     assert!(String::from_utf8_lossy(&rerun.stdout).contains(&format!(
-        "[ ok ] ORD install        {}",
+        "[ ok ] Install            {}",
         installed.display()
     )));
     let path = std::env::join_paths([link.parent().unwrap(), Path::new("/usr/bin")]).unwrap();
@@ -135,7 +149,7 @@ fn config_installs_a_stable_terminal_command() {
             .output()
             .unwrap(),
     );
-    assert_success(cli(home, ORD).arg("uninstall").output().unwrap());
+    assert_success(cli(home, BIN).arg("uninstall").output().unwrap());
     assert!(link.symlink_metadata().is_err());
     assert!(!installed.exists());
     assert!(!phone_startup.exists());
@@ -143,7 +157,7 @@ fn config_installs_a_stable_terminal_command() {
     fs::write(&link, b"another program").unwrap();
     config(home, &[]);
     assert!(installed.exists());
-    assert_success(cli(home, ORD).arg("uninstall").output().unwrap());
+    assert_success(cli(home, BIN).arg("uninstall").output().unwrap());
     assert_eq!(fs::read(&link).unwrap(), b"another program");
 
     fs::remove_file(&link).unwrap();
@@ -159,19 +173,19 @@ fn config_registers_and_uninstall_removes_the_chrome_companion() {
     let chrome = home.join("chrome");
     fs::create_dir_all(&chrome).unwrap();
     let dir = chrome.to_str().unwrap();
-    let manifest = chrome.join("NativeMessagingHosts/com.open_remote_desktop.ord.json");
+    let manifest = chrome.join("NativeMessagingHosts/com.computer_link.companion.json");
 
     config(home, &["--chrome-user-data-dir", dir]);
     let registered: serde_json::Value =
         serde_json::from_slice(&fs::read(&manifest).unwrap()).unwrap();
     let wrapper = fs::read_to_string(registered["path"].as_str().unwrap()).unwrap();
-    let installed = home.join("data/open-remote-desktop/bin/ord");
+    let installed = home.join("data/computer-link/bin/computer-link");
     assert!(wrapper.contains(installed.to_str().unwrap()), "{wrapper}");
     let rerun = config(home, &["--check", "--chrome-user-data-dir", dir]);
     assert!(String::from_utf8_lossy(&rerun.stdout).contains("[ ok ] Chrome companion"));
 
     assert_success(
-        cli(home, ORD)
+        cli(home, BIN)
             .args(["uninstall", "--chrome-user-data-dir", dir])
             .output()
             .unwrap(),
@@ -183,7 +197,7 @@ fn config_registers_and_uninstall_removes_the_chrome_companion() {
 fn headless_terminal_shows_help_and_reports_gui_requirement() {
     let home = tempfile::tempdir().unwrap();
     let home = home.path();
-    let bare = cli(home, ORD).output().unwrap();
+    let bare = cli(home, BIN).output().unwrap();
     assert!(String::from_utf8_lossy(&bare.stdout).contains("Usage: cl"));
     assert_success(bare);
 
@@ -192,7 +206,7 @@ fn headless_terminal_shows_help_and_reports_gui_requirement() {
         vec!["restart"],
         vec!["connect", "unknown-device"],
     ] {
-        let output = cli(home, ORD).args(args).output().unwrap();
+        let output = cli(home, BIN).args(args).output().unwrap();
         assert!(!output.status.success());
         assert!(String::from_utf8_lossy(&output.stderr).contains("graphical session"));
     }
@@ -247,9 +261,9 @@ fn restart_reopens_the_launcher_and_a_second_launch_reuses_it() {
 
     let home = tempfile::tempdir().unwrap();
     let home = home.path();
-    let data = home.join("data/open-remote-desktop");
+    let data = home.join("data/computer-link");
     let gui = |args: &[&str]| {
-        let mut command = cli(home, ORD);
+        let mut command = cli(home, BIN);
         command
             .args(args)
             .env("DISPLAY", &display)

@@ -1,17 +1,21 @@
 //! Background hosting on Windows: the same model as Linux (a supervisor that
-//! restarts `ord host --managed`), with Windows mechanisms.
+//! restarts `computer-link host --managed`), with Windows mechanisms.
 //!
-//! - **Startup:** one value under `HKCU\...\CurrentVersion\Run`, so ORD shows
-//!   once in Task Manager's Startup apps, where it can be turned off. Task
-//!   Manager records that under `Explorer\StartupApproved\Run`, which
-//!   [`startup_status`] reads. The entry starts the phone power service, then
-//!   hosts if Host at sign-in is on, so it stays registered while hosting is
-//!   off.
+//! - **Startup:** one value under `HKCU\...\CurrentVersion\Run`, so Computer
+//!   Link shows once in Task Manager's Startup apps, where it can be turned
+//!   off. Task Manager records that under `Explorer\StartupApproved\Run`,
+//!   which [`startup_status`] reads. The entry starts the phone power
+//!   service, then hosts if Host at sign-in is on, so it stays registered
+//!   while hosting is off. Registering it removes the values versions from
+//!   before the rename to Computer Link added, keeping a Task Manager
+//!   "Disabled".
 //! - **Tray:** the supervisor shows a notification-area icon while it runs
 //!   (`crate::tray`).
 //! - **Control:** per-user named pipes instead of Unix sockets, with the same
-//!   one-byte requests (`S` status, `Q` quit). Lock files in ORD's data folder
-//!   say which processes are running.
+//!   one-byte requests (`S` status, `Q` quit). Lock files in Computer Link's
+//!   data folder say which processes are running. A host from before the
+//!   rename answers on its old pipe names, which [`status`] and [`stop`]
+//!   also try.
 //! - **Child cleanup:** the managed host runs in a job object that closes with
 //!   the supervisor, so ending the supervisor in Task Manager ends hosting.
 
@@ -36,11 +40,17 @@ const HANDOFF: Duration = Duration::from_secs(3);
 const RUN_KEY: &str = r"Software\Microsoft\Windows\CurrentVersion\Run";
 const APPROVED_KEY: &str =
     r"Software\Microsoft\Windows\CurrentVersion\Explorer\StartupApproved\Run";
-/// The Run value's name. Task Manager shows the program's own name, `ord`.
-const RUN_VALUE: &str = "Open Remote Desktop";
+/// The Run value's name. Task Manager shows the program's own name,
+/// `computer-link`.
+const RUN_VALUE: &str = "Computer Link";
+/// The Run value from before the rename to Computer Link. Removed when found.
+const LEGACY_RUN_VALUE: &str = "Open Remote Desktop";
 /// The separate phone power entry older versions added, which made `ord`
 /// appear twice in Startup apps. Removed when found.
 const LEGACY_POWER_RUN_VALUE: &str = "ORD Phone Power";
+/// The pipe names' prefix, and the prefix from before the rename.
+const PIPE_PREFIX: &str = "computer-link";
+const LEGACY_PIPE_PREFIX: &str = "open-remote-desktop";
 const DISABLED: &str = "Turned off in Task Manager's Startup apps";
 /// The process starts without a console window.
 const DETACHED_PROCESS: u32 = 0x0000_0008;
@@ -49,24 +59,39 @@ const ERROR_PIPE_BUSY: i32 = 231;
 /// Lock files, the stop marker and the login it applies to.
 fn run_dir() -> Result<PathBuf> {
     let dir = data_dir()?.join("run");
-    fs::create_dir_all(&dir).context("could not create ORD's local control folder")?;
+    fs::create_dir_all(&dir).context("could not create Computer Link's local control folder")?;
     Ok(dir)
 }
 
 /// A pipe name only this Windows account uses.
 fn pipe_name(name: &str) -> String {
+    pipe_name_with(PIPE_PREFIX, name)
+}
+
+fn pipe_name_with(prefix: &str, name: &str) -> String {
     let user: String = std::env::var("USERNAME")
         .unwrap_or_default()
         .chars()
         .map(|c| if c.is_ascii_alphanumeric() { c } else { '_' })
         .collect();
-    format!(r"\\.\pipe\open-remote-desktop-{user}-{name}")
+    format!(r"\\.\pipe\{prefix}-{user}-{name}")
 }
 
-/// The program that startup runs. Windows has no per-user copy: ORD runs from
-/// where `ord.exe` is, and updates replace it in place.
+/// The program that startup runs. Windows has no per-user copy: Computer
+/// Link runs from where `computer-link.exe` is, and updates replace it in
+/// place.
+///
+/// An `ord.exe` (a build by an updater from before the rename) means the
+/// `computer-link.exe` beside it, once `cl config` has copied it there.
 pub fn binary_path() -> Result<PathBuf> {
-    Ok(std::env::current_exe()?)
+    let exe = std::env::current_exe()?;
+    if crate::update::is_legacy(&exe) {
+        let new = exe.with_file_name(format!("{}.exe", crate::PROGRAM));
+        if new.is_file() {
+            return Ok(new);
+        }
+    }
+    Ok(exe)
 }
 
 fn startup_command(exe: &Path) -> Result<String> {
@@ -85,13 +110,41 @@ fn registered() -> Option<String> {
     CURRENT_USER.open(RUN_KEY).ok()?.get_string(RUN_VALUE).ok()
 }
 
-/// Whether Task Manager's Startup apps has ORD turned off. Its first byte is
-/// even when enabled and odd when disabled.
+/// Whether Task Manager's Startup apps has Computer Link turned off. Its
+/// first byte is even when enabled and odd when disabled.
 fn disabled_in_task_manager() -> bool {
+    disabled_value(RUN_VALUE).is_some()
+}
+
+/// Task Manager's record for `name` when it says turned off.
+fn disabled_value(name: &str) -> Option<Vec<u8>> {
     CURRENT_USER
         .open(APPROVED_KEY)
-        .and_then(|key| key.get_value(RUN_VALUE))
-        .is_ok_and(|value| value.first().is_some_and(|b| b & 1 == 1))
+        .and_then(|key| key.get_value(name))
+        .ok()
+        .map(|value| value.to_vec())
+        .filter(|value| value.first().is_some_and(|b| b & 1 == 1))
+}
+
+/// Removes the Run values from before the rename to Computer Link. A Task
+/// Manager "Disabled" on the old main entry carries over to the new one,
+/// unless `enable` (Host at sign-in was just turned on).
+fn remove_legacy_entries(enable: bool) -> Result<()> {
+    let disabled = disabled_value(LEGACY_RUN_VALUE);
+    let key = CURRENT_USER.create(RUN_KEY)?;
+    for name in [LEGACY_RUN_VALUE, LEGACY_POWER_RUN_VALUE] {
+        if key.get_string(name).is_ok() {
+            key.remove_value(name)?;
+        }
+    }
+    if let Ok(approved) = CURRENT_USER.create(APPROVED_KEY) {
+        if let Some(disabled) = disabled.filter(|_| !enable) {
+            approved.set_bytes(RUN_VALUE, windows_registry::Type::Bytes, &disabled)?;
+        }
+        let _ = approved.remove_value(LEGACY_RUN_VALUE);
+        let _ = approved.remove_value(LEGACY_POWER_RUN_VALUE);
+    }
+    Ok(())
 }
 
 pub fn startup_status(settings: &Settings) -> Result<&'static str> {
@@ -105,15 +158,17 @@ pub fn startup_status(settings: &Settings) -> Result<&'static str> {
         return Ok(DISABLED);
     }
     if command != startup_command(&binary_path()?)? {
-        return Ok("Registered for another copy of ORD. Turn Host at sign-in off and on");
+        return Ok("Registered for another copy of Computer Link. Turn Host at sign-in off and on");
     }
     Ok("Enabled")
 }
 
 fn register(exe: &Path) -> Result<()> {
+    remove_legacy_entries(true)?;
     let key = CURRENT_USER.create(RUN_KEY)?;
     key.set_string(RUN_VALUE, startup_command(exe)?)?;
-    // Turning Host at sign-in on in ORD also turns it back on in Task Manager.
+    // Turning Host at sign-in on in Computer Link also turns it back on in
+    // Task Manager.
     if let Ok(approved) = CURRENT_USER.create(APPROVED_KEY) {
         let _ = approved.remove_value(RUN_VALUE);
     }
@@ -121,6 +176,7 @@ fn register(exe: &Path) -> Result<()> {
 }
 
 fn remove_registration() -> Result<()> {
+    remove_legacy_entries(true)?;
     if let Ok(key) = CURRENT_USER.create(RUN_KEY)
         && key.get_string(RUN_VALUE).is_ok()
     {
@@ -133,13 +189,24 @@ fn remove_registration() -> Result<()> {
 }
 
 /// Registers startup when it is wanted but missing or points to another
-/// copy. Returns whether it changed anything. Used by `cl config`.
+/// copy, and removes the entries from before the rename. Returns whether it
+/// changed anything. Used by `cl config`, which doesn't override a Task
+/// Manager "Disabled".
 pub fn ensure_registered(settings: &Settings) -> Result<bool> {
     let exe = binary_path()?;
-    if !settings.autostart || registered().as_deref() == Some(&startup_command(&exe)?) {
-        return Ok(false);
+    let had_legacy = CURRENT_USER
+        .open(RUN_KEY)
+        .is_ok_and(|key| key.get_string(LEGACY_RUN_VALUE).is_ok());
+    remove_legacy_entries(false)?;
+    let command = startup_command(&exe)?;
+    // The entry also starts phone power, so a copy from before the rename
+    // keeps one even while Host at sign-in is off.
+    if (!settings.autostart && !had_legacy) || registered().as_deref() == Some(&command) {
+        return Ok(had_legacy);
     }
-    register(&exe)?;
+    CURRENT_USER
+        .create(RUN_KEY)?
+        .set_string(RUN_VALUE, command)?;
     Ok(true)
 }
 
@@ -163,11 +230,11 @@ pub async fn set_autostart(enabled: bool) -> Result<()> {
     Ok(())
 }
 
-/// Phone power starts from ORD's single startup entry. Registers that entry
-/// for this copy, without overriding a Task Manager "Disabled", and removes
-/// the separate entry older versions added.
+/// Phone power starts from Computer Link's single startup entry. Registers
+/// that entry for this copy, without overriding a Task Manager "Disabled",
+/// and removes the entries older versions added.
 pub fn register_power_agent(exe: &Path) -> Result<()> {
-    remove_legacy_power_entry()?;
+    remove_legacy_entries(false)?;
     let command = startup_command(exe)?;
     if registered().as_deref() != Some(command.as_str()) {
         CURRENT_USER
@@ -177,24 +244,13 @@ pub fn register_power_agent(exe: &Path) -> Result<()> {
     Ok(())
 }
 
-fn remove_legacy_power_entry() -> Result<()> {
-    let key = CURRENT_USER.create(RUN_KEY)?;
-    if key.get_string(LEGACY_POWER_RUN_VALUE).is_ok() {
-        key.remove_value(LEGACY_POWER_RUN_VALUE)?;
-    }
-    if let Ok(approved) = CURRENT_USER.create(APPROVED_KEY) {
-        let _ = approved.remove_value(LEGACY_POWER_RUN_VALUE);
-    }
-    Ok(())
-}
-
 pub fn power_agent_running() -> Result<bool> {
     Ok(lock(&run_dir()?, "phone-power.lock")?.is_none())
 }
 
 async fn uninstall_power_agent() -> Result<()> {
-    remove_legacy_power_entry()?;
     let _ = request("phone-power", b'Q').await?;
+    let _ = request_pipe(&pipe_name_with(LEGACY_PIPE_PREFIX, "phone-power"), b'Q').await;
     Ok(())
 }
 
@@ -294,10 +350,21 @@ impl Control {
 }
 
 async fn request(name: &str, op: u8) -> Result<Option<State>> {
-    let pipe = pipe_name(name);
+    request_pipe(&pipe_name(name), op).await
+}
+
+/// Asks a host from before the rename to Computer Link, on its old pipe.
+async fn request_legacy(name: &str, op: u8) -> Option<State> {
+    request_pipe(&pipe_name_with(LEGACY_PIPE_PREFIX, name), op)
+        .await
+        .ok()
+        .flatten()
+}
+
+async fn request_pipe(pipe: &str, op: u8) -> Result<Option<State>> {
     tokio::time::timeout(HANDOFF, async {
         let mut client = loop {
-            match ClientOptions::new().open(&pipe) {
+            match ClientOptions::new().open(pipe) {
                 Ok(client) => break client,
                 Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(None),
                 Err(e) if e.raw_os_error() == Some(ERROR_PIPE_BUSY) => {
@@ -327,6 +394,13 @@ pub async fn status() -> Result<State> {
     let dir = run_dir()?;
     if lock(&dir, "supervisor.lock")?.is_none() || lock(&dir, "host.lock")?.is_none() {
         return Ok(State::Starting);
+    }
+    // A host from before the rename runs until it moves onto this version.
+    if let Some(status) = request_legacy("host", b'S').await {
+        return Ok(status);
+    }
+    if let Some(status) = request_legacy("supervisor", b'S').await {
+        return Ok(status);
     }
     Ok(State::Stopped)
 }
@@ -383,6 +457,9 @@ pub async fn stop() -> Result<()> {
     mark_stopped(&dir)?;
     if request("supervisor", b'Q').await?.is_none() {
         let _ = request("host", b'Q').await?;
+    }
+    if request_legacy("supervisor", b'Q').await.is_none() {
+        let _ = request_legacy("host", b'Q').await;
     }
     tokio::time::timeout(Duration::from_secs(8), async {
         loop {
@@ -513,12 +590,17 @@ impl Drop for Job {
     }
 }
 
-/// `ord background-host`: shows the tray icon and keeps `ord host --managed`
-/// running until hosting is stopped or the user signs out. When an update or
-/// `cl config` replaces the program, it moves onto the new one once nobody is
-/// connected: this supervisor lets go of its locks, pipes and tray icon, then
-/// starts the new program the same way and exits.
+/// `computer-link background-host`: shows the tray icon and keeps
+/// `computer-link host --managed` running until hosting is stopped or the
+/// user signs out. When an update or `cl config` replaces the program, it
+/// moves onto the new one once nobody is connected: this supervisor lets go
+/// of its locks, pipes and tray icon, then starts the new program the same
+/// way and exits.
 pub async fn supervise(login: bool) -> Result<()> {
+    if let Some(new) = crate::update::successor() {
+        log::info!("handing over to {}", new.display());
+        return restart_on(&new, login);
+    }
     if login {
         // Phone power shares this startup entry but runs independently of
         // hosting, so it starts even when Host at sign-in is off.
@@ -530,7 +612,11 @@ pub async fn supervise(login: bool) -> Result<()> {
         return Ok(());
     };
     log::info!("restarting the background host on the new version");
-    let mut command = std::process::Command::new(program.path());
+    restart_on(program.path(), login)
+}
+
+fn restart_on(exe: &Path, login: bool) -> Result<()> {
+    let mut command = std::process::Command::new(exe);
     command.arg("background-host");
     if login {
         command.arg("--login");
@@ -682,9 +768,14 @@ mod tests {
     #[test]
     fn startup_command_quotes_the_program() {
         assert_eq!(
-            super::startup_command(std::path::Path::new(r"C:\Program Files\ORD\ord.exe")).unwrap(),
-            r#""C:\Program Files\ORD\ord.exe" background-host --login"#
+            super::startup_command(std::path::Path::new(
+                r"C:\Program Files\Computer Link\computer-link.exe"
+            ))
+            .unwrap(),
+            r#""C:\Program Files\Computer Link\computer-link.exe" background-host --login"#
         );
-        assert!(super::startup_command(std::path::Path::new(r#"C:\a"b\ord.exe"#)).is_err());
+        assert!(
+            super::startup_command(std::path::Path::new(r#"C:\a"b\computer-link.exe"#)).is_err()
+        );
     }
 }

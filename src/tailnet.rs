@@ -125,7 +125,7 @@ impl Status {
         })
     }
 
-    /// Your own devices that could host ORD: no phones or tablets.
+    /// Your own devices that could host Computer Link: no phones or tablets.
     pub fn hosts(&self) -> impl Iterator<Item = &Node> {
         self.owned_peers().filter(|p| p.can_host())
     }

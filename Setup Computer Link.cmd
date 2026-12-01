@@ -1,42 +1,42 @@
 @echo off
 setlocal DisableDelayedExpansion
-title Open Remote Desktop setup
+title Computer Link setup
 
-rem Double-click to check and set up everything ORD needs on this PC.
+rem Double-click to check and set up everything Computer Link needs on this PC.
 
-set "ord=%~dp0ord.exe"
-if not exist "%ord%" set "ord=%~dp0target\release\ord.exe"
-if not exist "%ord%" (
-    echo ORD could not find ord.exe. Put ord.exe next to this file and try again.
+set "app=%~dp0computer-link.exe"
+if not exist "%app%" set "app=%~dp0target\release\computer-link.exe"
+if not exist "%app%" (
+    echo Computer Link could not find computer-link.exe. Put computer-link.exe next to this file and try again.
     pause
     exit /b 1
 )
 
 call :use_gstreamer
-"%ord%" --version >nul 2>&1
+"%app%" --version >nul 2>&1
 if not "%errorlevel%"=="0" goto :install_gstreamer
 
 :configure
-"%ord%" config
+"%app%" config
 set "result=%errorlevel%"
 echo.
-if "%result%"=="0" echo Setup finished. Open a new Command Prompt and run ord to open ORD.
+if "%result%"=="0" echo Setup finished. Open a new Command Prompt and run cl to open Computer Link.
 if not "%result%"=="0" echo Fix the items marked FAIL above, then double-click this file again.
 pause
 exit /b %result%
 
 :install_gstreamer
-echo ORD cannot start because the GStreamer runtime is missing.
+echo Computer Link cannot start because the GStreamer runtime is missing.
 where winget >nul 2>&1
 if not "%errorlevel%"=="0" goto :manual_gstreamer
 choice /c YN /m "Install GStreamer now"
 if errorlevel 2 goto :manual_gstreamer
 winget install --exact --id gstreamerproject.gstreamer --accept-package-agreements --accept-source-agreements
 call :use_gstreamer
-"%ord%" --version >nul 2>&1
+"%app%" --version >nul 2>&1
 if "%errorlevel%"=="0" goto :configure
 echo.
-echo GStreamer is installed, but ORD still cannot start.
+echo GStreamer is installed, but Computer Link still cannot start.
 echo Restart Windows, then double-click this file again.
 pause
 exit /b 1
@@ -49,7 +49,7 @@ pause
 exit /b 1
 
 rem Puts an installed GStreamer on this window's Path, even before Windows
-rem reloads the Path. `ord config` then saves it for Chrome and shortcuts.
+rem reloads the Path. `computer-link config` then saves it for Chrome and shortcuts.
 rem The winget installer puts GStreamer under %LOCALAPPDATA%\Programs for one
 rem user, or under Program Files for everyone, and records the folder in the
 rem registry. Older installers set GSTREAMER_1_0_ROOT_MSVC_X86_64 instead.

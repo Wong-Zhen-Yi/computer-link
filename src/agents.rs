@@ -1,10 +1,10 @@
-//! Registers ORD's MCP server (`cl mcp`) with the coding agents installed for
+//! Registers Computer Link's MCP server (`cl mcp`) with the coding agents installed for
 //! this account, so they can list devices, send files and start sessions:
 //!
 //! - Claude Code, through its own `claude mcp add --scope user`, which
 //!   writes `~/.claude.json`. That file is large and Claude Code rewrites it
-//!   while it runs, so ORD only reads it.
-//! - Codex, by adding `[mcp_servers.ord]` to `~/.codex/config.toml` (or
+//!   while it runs, so Computer Link only reads it.
+//! - Codex, by adding `[mcp_servers.computer-link]` to `~/.codex/config.toml` (or
 //!   `$CODEX_HOME/config.toml`) and keeping the rest of the file as it is.
 //!
 //! Both point at the program `cl config` installs, so the registration keeps
@@ -18,7 +18,7 @@ use anyhow::{Context, Result, bail};
 use toml_edit::{DocumentMut, Item, Table, value};
 
 use crate::config::find_program;
-use crate::mcp::{NAME, is_ord_program};
+use crate::mcp::{LEGACY_NAME, NAME, is_program};
 
 /// Codex stops waiting for a tool after 60 s by default, which a large file
 /// can take to send.
@@ -30,19 +30,20 @@ pub enum Agent {
     Codex,
 }
 
-/// How an agent stands with ORD's server.
+/// How an agent stands with Computer Link's server.
 #[derive(Debug, PartialEq)]
 pub enum Status {
     NotInstalled,
     Registered,
     Unregistered,
-    /// `ord` runs an older or moved ORD program, or other arguments.
+    /// It runs an older or moved Computer Link program or other arguments, or
+    /// a registration from before the rename is left.
     Outdated(String),
-    /// A server named `ord` that is not ORD.
+    /// A server with Computer Link's name that is not Computer Link.
     Taken(String),
 }
 
-/// What ORD finds registered under its name.
+/// What is registered under a name.
 struct Entry {
     command: String,
     args: Vec<String>,
@@ -53,7 +54,7 @@ impl Entry {
         let Some(entry) = entry else {
             return Status::Unregistered;
         };
-        if !is_ord_program(Path::new(&entry.command)) {
+        if !is_program(Path::new(&entry.command)) {
             return Status::Taken(entry.command);
         }
         if Path::new(&entry.command) == exe && entry.args == ["mcp"] {
@@ -82,67 +83,102 @@ impl Agent {
         }
     }
 
-    pub fn status(self, exe: &Path) -> Result<Status> {
+    /// What is registered under `name` in the agent's settings.
+    fn entry(self, name: &str) -> Result<Option<Entry>> {
         match self {
-            Agent::Claude => {
-                if claude_program().is_none() {
-                    return Ok(Status::NotInstalled);
-                }
-                Ok(Entry::status(claude_entry(&self.location()?)?, exe))
-            }
-            Agent::Codex => {
-                if codex_program().is_none() && !codex_home()?.is_dir() {
-                    return Ok(Status::NotInstalled);
-                }
-                let text = read_optional(&self.location()?)?;
-                Ok(Entry::status(codex_entry(&text)?, exe))
-            }
+            Agent::Claude => claude_entry(&self.location()?, name),
+            Agent::Codex => codex_entry(&read_optional(&self.location()?)?, name),
         }
     }
 
-    /// Points the agent's `ord` server at `exe mcp`, replacing an older ORD
-    /// registration. Never replaces a server that is not ORD.
+    fn installed(self) -> Result<bool> {
+        Ok(match self {
+            Agent::Claude => claude_program().is_some(),
+            Agent::Codex => codex_program().is_some() || codex_home()?.is_dir(),
+        })
+    }
+
+    /// The registration under the name from before the rename to Computer
+    /// Link, when it runs Computer Link.
+    fn legacy(self) -> Result<Option<Entry>> {
+        Ok(self
+            .entry(LEGACY_NAME)?
+            .filter(|entry| is_program(Path::new(&entry.command))))
+    }
+
+    pub fn status(self, exe: &Path) -> Result<Status> {
+        if !self.installed()? {
+            return Ok(Status::NotInstalled);
+        }
+        let status = Entry::status(self.entry(NAME)?, exe);
+        Ok(match (status, self.legacy()?) {
+            (Status::Registered | Status::Unregistered, Some(old)) => Status::Outdated(format!(
+                "{LEGACY_NAME}: {} {}",
+                old.command,
+                old.args.join(" ")
+            )),
+            (status, _) => status,
+        })
+    }
+
+    /// Points the agent's `computer-link` server at `exe mcp`, replacing an
+    /// older registration, including one under the name from before the
+    /// rename. Never replaces a server that is not Computer Link.
     pub fn register(self, exe: &Path) -> Result<()> {
         match self.status(exe)? {
             Status::NotInstalled => bail!("{} is not installed", self.name()),
             Status::Registered => return Ok(()),
             Status::Taken(command) => bail!(
                 "an MCP server named {NAME} that runs {command} is already registered; \
-                 remove it to use ORD's"
+                 remove it to use Computer Link's"
             ),
             Status::Outdated(_) | Status::Unregistered => {}
         }
-        match self {
-            Agent::Claude => {
-                let claude = claude_program().context("cannot find the claude command")?;
-                if claude_entry(&self.location()?)?.is_some() {
-                    run(&claude, &["mcp", "remove", "--scope", "user", NAME])?;
+        if Entry::status(self.entry(NAME)?, exe) != Status::Registered {
+            match self {
+                Agent::Claude => {
+                    let claude = claude_program().context("cannot find the claude command")?;
+                    if self.entry(NAME)?.is_some() {
+                        run(&claude, &["mcp", "remove", "--scope", "user", NAME])?;
+                    }
+                    let exe = exe
+                        .to_str()
+                        .context("Computer Link's path is not valid Unicode")?;
+                    run(
+                        &claude,
+                        &["mcp", "add", "--scope", "user", NAME, "--", exe, "mcp"],
+                    )?;
                 }
-                let exe = exe.to_str().context("ORD's path is not valid Unicode")?;
-                run(
-                    &claude,
-                    &["mcp", "add", "--scope", "user", NAME, "--", exe, "mcp"],
-                )
-            }
-            Agent::Codex => {
-                let path = self.location()?;
-                let text = codex_register(&read_optional(&path)?, exe)?;
-                write_atomic(&path, &text)
+                Agent::Codex => {
+                    let path = self.location()?;
+                    let text = codex_register(&read_optional(&path)?, exe)?;
+                    write_atomic(&path, &text)?;
+                }
             }
         }
+        self.remove(LEGACY_NAME)?;
+        Ok(())
     }
 
-    /// Removes the agent's `ord` server if it runs ORD. Returns whether one
-    /// was removed.
+    /// Removes the agent's Computer Link servers, under its name and its name
+    /// from before the rename. Returns whether one was removed.
     pub fn unregister(self) -> Result<bool> {
+        let new = self.remove(NAME)?;
+        let old = self.remove(LEGACY_NAME)?;
+        Ok(new || old)
+    }
+
+    /// Removes the server called `name` if it runs Computer Link. Returns
+    /// whether it was removed.
+    fn remove(self, name: &str) -> Result<bool> {
         match self {
             Agent::Claude => {
                 let Some(claude) = claude_program() else {
                     return Ok(false);
                 };
-                match claude_entry(&self.location()?)? {
-                    Some(entry) if is_ord_program(Path::new(&entry.command)) => {
-                        run(&claude, &["mcp", "remove", "--scope", "user", NAME])?;
+                match claude_entry(&self.location()?, name)? {
+                    Some(entry) if is_program(Path::new(&entry.command)) => {
+                        run(&claude, &["mcp", "remove", "--scope", "user", name])?;
                         Ok(true)
                     }
                     _ => Ok(false),
@@ -151,7 +187,7 @@ impl Agent {
             Agent::Codex => {
                 let path = self.location()?;
                 let text = read_optional(&path)?;
-                match codex_unregister(&text)? {
+                match codex_unregister(&text, name)? {
                     Some(text) => write_atomic(&path, &text).map(|()| true),
                     None => Ok(false),
                 }
@@ -222,7 +258,7 @@ fn read_optional(path: &Path) -> Result<String> {
 fn write_atomic(path: &Path, text: &str) -> Result<()> {
     let dir = path.parent().context("the config file has no folder")?;
     fs::create_dir_all(dir)?;
-    let temp = dir.join(format!(".config.toml.ord-{}", std::process::id()));
+    let temp = dir.join(format!(".config.toml.computer-link-{}", std::process::id()));
     fs::write(&temp, text).with_context(|| format!("could not write {}", temp.display()))?;
     fs::rename(&temp, path).with_context(|| format!("could not replace {}", path.display()))
 }
@@ -256,18 +292,18 @@ fn run(program: &Path, args: &[&str]) -> Result<()> {
     Ok(())
 }
 
-fn claude_entry(config: &Path) -> Result<Option<Entry>> {
+fn claude_entry(config: &Path, name: &str) -> Result<Option<Entry>> {
     let text = read_optional(config)?;
     if text.trim().is_empty() {
         return Ok(None);
     }
     let json: serde_json::Value = serde_json::from_str(&text)
         .with_context(|| format!("could not read {}", config.display()))?;
-    Ok(claude_entry_in(&json))
+    Ok(claude_entry_in(&json, name))
 }
 
-fn claude_entry_in(json: &serde_json::Value) -> Option<Entry> {
-    let server = json.get("mcpServers")?.get(NAME)?;
+fn claude_entry_in(json: &serde_json::Value, name: &str) -> Option<Entry> {
+    let server = json.get("mcpServers")?.get(name)?;
     Some(Entry {
         command: server.get("command")?.as_str()?.to_string(),
         args: server
@@ -287,11 +323,11 @@ fn parse_toml(text: &str) -> Result<DocumentMut> {
         .context("could not read Codex's config.toml; fix it, then run `cl config` again")
 }
 
-fn codex_entry(text: &str) -> Result<Option<Entry>> {
+fn codex_entry(text: &str, name: &str) -> Result<Option<Entry>> {
     let doc = parse_toml(text)?;
     let Some(server) = doc
         .get("mcp_servers")
-        .and_then(|s| s.get(NAME))
+        .and_then(|s| s.get(name))
         .and_then(Item::as_table_like)
     else {
         return Ok(None);
@@ -313,11 +349,13 @@ fn codex_entry(text: &str) -> Result<Option<Entry>> {
     Ok(Some(Entry { command, args }))
 }
 
-/// `text` with `[mcp_servers.ord]` running `exe mcp`. Other settings in
+/// `text` with `[mcp_servers.computer-link]` running `exe mcp`. Other settings in
 /// that table, such as a timeout the user chose, are kept.
 fn codex_register(text: &str, exe: &Path) -> Result<String> {
     let mut doc = parse_toml(text)?;
-    let exe = exe.to_str().context("ORD's path is not valid Unicode")?;
+    let exe = exe
+        .to_str()
+        .context("Computer Link's path is not valid Unicode")?;
     let servers = doc
         .entry("mcp_servers")
         .or_insert_with(|| {
@@ -342,16 +380,16 @@ fn codex_register(text: &str, exe: &Path) -> Result<String> {
     Ok(doc.to_string())
 }
 
-/// `text` without an `[mcp_servers.ord]` that runs ORD, or `None` when
+/// `text` without an `[mcp_servers.<name>]` that runs Computer Link, or `None` when
 /// there is nothing to remove.
-fn codex_unregister(text: &str) -> Result<Option<String>> {
-    match codex_entry(text)? {
-        Some(entry) if is_ord_program(Path::new(&entry.command)) => {}
+fn codex_unregister(text: &str, name: &str) -> Result<Option<String>> {
+    match codex_entry(text, name)? {
+        Some(entry) if is_program(Path::new(&entry.command)) => {}
         _ => return Ok(None),
     }
     let mut doc = parse_toml(text)?;
     if let Some(servers) = doc.get_mut("mcp_servers").and_then(Item::as_table_mut) {
-        servers.remove(NAME);
+        servers.remove(name);
     }
     Ok(Some(doc.to_string()))
 }
@@ -360,20 +398,20 @@ fn codex_unregister(text: &str) -> Result<Option<String>> {
 mod tests {
     use super::*;
 
-    const EXE: &str = "/home/u/.local/share/open-remote-desktop/bin/ord";
+    const EXE: &str = "/home/u/.local/share/computer-link/bin/computer-link";
 
     #[test]
     fn codex_registration_keeps_the_rest_of_the_file() {
         let before = "# my settings\nmodel = \"o3\"\n\n[mcp_servers.other]\ncommand = \"node\"\n";
         let after = codex_register(before, Path::new(EXE)).unwrap();
         assert!(after.starts_with(before), "{after}");
-        assert!(after.contains("[mcp_servers.ord]"), "{after}");
-        let entry = codex_entry(&after).unwrap().unwrap();
+        assert!(after.contains("[mcp_servers.computer-link]"), "{after}");
+        let entry = codex_entry(&after, NAME).unwrap().unwrap();
         assert_eq!(entry.command, EXE);
         assert_eq!(entry.args, ["mcp"]);
         assert!(after.contains("tool_timeout_sec = 600"), "{after}");
         assert_eq!(
-            Entry::status(codex_entry(&after).unwrap(), Path::new(EXE)),
+            Entry::status(codex_entry(&after, NAME).unwrap(), Path::new(EXE)),
             Status::Registered
         );
         // Registering again changes nothing.
@@ -382,14 +420,14 @@ mod tests {
 
     #[test]
     fn codex_registration_updates_an_old_path_and_keeps_user_settings() {
-        let before = "[mcp_servers.ord]\ncommand = \"/old/ord\"\nargs = [\"mcp\"]\n\
-                      tool_timeout_sec = 30\n\n[mcp_servers.ord.env]\nRUST_LOG = \"ord=debug\"\n";
+        let before = "[mcp_servers.computer-link]\ncommand = \"/old/computer-link\"\nargs = [\"mcp\"]\n\
+                      tool_timeout_sec = 30\n\n[mcp_servers.computer-link.env]\nRUST_LOG = \"computer_link=debug\"\n";
         assert_eq!(
-            Entry::status(codex_entry(before).unwrap(), Path::new(EXE)),
-            Status::Outdated("/old/ord mcp".into())
+            Entry::status(codex_entry(before, NAME).unwrap(), Path::new(EXE)),
+            Status::Outdated("/old/computer-link mcp".into())
         );
         let after = codex_register(before, Path::new(EXE)).unwrap();
-        assert_eq!(codex_entry(&after).unwrap().unwrap().command, EXE);
+        assert_eq!(codex_entry(&after, NAME).unwrap().unwrap().command, EXE);
         assert!(after.contains("tool_timeout_sec = 30"), "{after}");
         assert!(after.contains("RUST_LOG"), "{after}");
     }
@@ -397,27 +435,39 @@ mod tests {
     #[test]
     fn codex_registration_starts_an_empty_file() {
         let after = codex_register("", Path::new(EXE)).unwrap();
-        assert!(after.starts_with("[mcp_servers.ord]"), "{after}");
+        assert!(after.starts_with("[mcp_servers.computer-link]"), "{after}");
     }
 
     #[test]
-    fn another_server_named_ord_is_left_alone() {
-        let text = "[mcp_servers.ord]\ncommand = \"node\"\nargs = [\"ord.js\"]\n";
+    fn another_server_with_the_name_is_left_alone() {
+        let text = "[mcp_servers.computer-link]\ncommand = \"node\"\nargs = [\"ord.js\"]\n";
         assert_eq!(
-            Entry::status(codex_entry(text).unwrap(), Path::new(EXE)),
+            Entry::status(codex_entry(text, NAME).unwrap(), Path::new(EXE)),
             Status::Taken("node".into())
         );
-        assert_eq!(codex_unregister(text).unwrap(), None);
+        assert_eq!(codex_unregister(text, NAME).unwrap(), None);
     }
 
     #[test]
-    fn codex_unregistration_removes_only_ord() {
+    fn codex_unregistration_removes_only_computer_link() {
         let text =
             codex_register("[mcp_servers.other]\ncommand = \"node\"\n", Path::new(EXE)).unwrap();
-        let after = codex_unregister(&text).unwrap().unwrap();
-        assert!(!after.contains("ord"), "{after}");
+        let after = codex_unregister(&text, NAME).unwrap().unwrap();
+        assert!(!after.contains("computer-link"), "{after}");
         assert!(after.contains("[mcp_servers.other]"), "{after}");
-        assert_eq!(codex_unregister(&after).unwrap(), None);
+        assert_eq!(codex_unregister(&after, NAME).unwrap(), None);
+    }
+
+    #[test]
+    fn codex_registration_from_before_the_rename_is_removed() {
+        let text = "[mcp_servers.ord]\ncommand = \"/home/u/.local/share/open-remote-desktop/bin/ord\"\n\
+                    args = [\"mcp\"]\n\n[mcp_servers.other]\ncommand = \"node\"\n";
+        let after = codex_unregister(text, LEGACY_NAME).unwrap().unwrap();
+        assert!(!after.contains("[mcp_servers.ord]"), "{after}");
+        assert!(after.contains("[mcp_servers.other]"), "{after}");
+        // Another program's `ord` server stays.
+        let other = "[mcp_servers.ord]\ncommand = \"node\"\nargs = [\"ord.js\"]\n";
+        assert_eq!(codex_unregister(other, LEGACY_NAME).unwrap(), None);
     }
 
     #[test]
@@ -425,14 +475,14 @@ mod tests {
         let json = serde_json::json!({
             "numStartups": 3,
             "mcpServers": {
-                "ord": { "type": "stdio", "command": EXE, "args": ["mcp"], "env": {} },
+                "computer-link": { "type": "stdio", "command": EXE, "args": ["mcp"], "env": {} },
             },
         });
-        let entry = claude_entry_in(&json).unwrap();
+        let entry = claude_entry_in(&json, NAME).unwrap();
         assert_eq!(
             Entry::status(Some(entry), Path::new(EXE)),
             Status::Registered
         );
-        assert!(claude_entry_in(&serde_json::json!({ "mcpServers": {} })).is_none());
+        assert!(claude_entry_in(&serde_json::json!({ "mcpServers": {} }), NAME).is_none());
     }
 }

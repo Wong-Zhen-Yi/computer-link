@@ -1,6 +1,6 @@
-//! `cl config`: checks what ORD needs on this computer and sets up what it can.
+//! `cl config`: checks what Computer Link needs on this computer and sets up what it can.
 //!
-//! ORD's own per-user files (the installed copy, terminal command, startup
+//! Computer Link's own per-user files (the installed copy, terminal command, startup
 //! entry and Chrome companion) are set up without asking. System changes, such
 //! as installing packages, signing in to Tailscale or opening the firewall,
 //! are shown first and run only after a yes, or with `--yes`.
@@ -36,7 +36,7 @@ pub(crate) enum Mark {
     Note,
     /// Something optional is missing.
     Warning,
-    /// Something ORD needs is missing.
+    /// Something Computer Link needs is missing.
     Problem,
 }
 
@@ -101,7 +101,7 @@ impl Setup {
         }
     }
 
-    /// Whether ORD may set up its own per-user files.
+    /// Whether Computer Link may set up its own per-user files.
     fn may_change(&self) -> bool {
         !self.check_only
     }
@@ -203,9 +203,9 @@ impl Fix {
 pub async fn run(options: Options) -> Result<()> {
     let mut setup = Setup::new(options.check_only, options.yes);
     if setup.check_only {
-        println!("Checking what ORD needs on this computer. Nothing will be changed.\n");
+        println!("Checking what Computer Link needs on this computer. Nothing will be changed.\n");
     } else {
-        println!("Setting up ORD on this computer.\n");
+        println!("Setting up Computer Link on this computer.\n");
     }
     #[cfg(target_os = "linux")]
     os::session(&mut setup);
@@ -236,10 +236,10 @@ pub async fn run(options: Options) -> Result<()> {
         bail!("needs attention: {names}. See the steps above");
     }
     if setup.warnings.is_empty() {
-        println!("ORD is ready.");
+        println!("Computer Link is ready.");
     } else {
         println!(
-            "ORD is ready. Optional: {}. See the notes above.",
+            "Computer Link is ready. Optional: {}. See the notes above.",
             setup.warnings.join(", ")
         );
     }
@@ -276,7 +276,7 @@ pub use linux::uninstall;
 #[cfg(windows)]
 pub use windows::{add_to_path, uninstall};
 
-/// Registers ORD's MCP server (`cl mcp`) with Claude Code and Codex. Like
+/// Registers Computer Link's MCP server (`cl mcp`) with Claude Code and Codex. Like
 /// the Chrome companion, this changes only per-user files, so it is done
 /// without asking.
 fn agents(setup: &mut Setup, exe: &Path) {
@@ -285,10 +285,11 @@ fn agents(setup: &mut Setup, exe: &Path) {
         let name = agent.name();
         let ready = || match agent.location() {
             Ok(file) => format!(
-                "can use ORD's tools (MCP server `ord` in {})",
+                "can use Computer Link's tools (MCP server `{}` in {})",
+                crate::mcp::NAME,
                 file.display()
             ),
-            Err(_) => "can use ORD's tools".to_string(),
+            Err(_) => "can use Computer Link's tools".to_string(),
         };
         let problem = match agent.status(exe) {
             Ok(Status::NotInstalled) => {
@@ -303,12 +304,15 @@ fn agents(setup: &mut Setup, exe: &Path) {
                 setup.report(
                     Mark::Warning,
                     name,
-                    format!("another MCP server named `ord` runs {command}. Left alone"),
+                    format!(
+                        "another MCP server named `{}` runs {command}. Left alone",
+                        crate::mcp::NAME
+                    ),
                 );
                 continue;
             }
-            Ok(Status::Unregistered) => "ORD's MCP server is not registered".to_string(),
-            Ok(Status::Outdated(old)) => format!("ORD's MCP server runs {old}"),
+            Ok(Status::Unregistered) => "Computer Link's MCP server is not registered".to_string(),
+            Ok(Status::Outdated(old)) => format!("Computer Link's MCP server runs {old}"),
             Err(e) => {
                 setup.report(Mark::Warning, name, format!("{e:#}"));
                 continue;
@@ -323,21 +327,21 @@ fn agents(setup: &mut Setup, exe: &Path) {
             Err(e) => setup.report(
                 Mark::Warning,
                 name,
-                format!("could not register ORD's MCP server: {e:#}"),
+                format!("could not register Computer Link's MCP server: {e:#}"),
             ),
         }
     }
 }
 
-/// Removes ORD's MCP server from Claude Code and Codex, for `cl uninstall`.
+/// Removes Computer Link's MCP server from Claude Code and Codex, for `cl uninstall`.
 #[cfg(any(target_os = "linux", windows))]
 fn unregister_agents() {
     for agent in crate::agents::Agent::ALL {
         match agent.unregister() {
-            Ok(true) => println!("Removed ORD's MCP server from {}.", agent.name()),
+            Ok(true) => println!("Removed Computer Link's MCP server from {}.", agent.name()),
             Ok(false) => {}
             Err(e) => println!(
-                "Could not remove ORD's MCP server from {}: {e:#}",
+                "Could not remove Computer Link's MCP server from {}: {e:#}",
                 agent.name()
             ),
         }
@@ -368,7 +372,7 @@ fn lan(setup: &mut Setup) {
 const FALLBACK_ENCODER: &str = "x264enc";
 const FALLBACK_DECODER: &str = "avdec_h264";
 
-/// A part of ORD and the GStreamer elements it uses.
+/// A part of Computer Link and the GStreamer elements it uses.
 struct Feature {
     name: &'static str,
     elements: Vec<String>,
@@ -593,7 +597,7 @@ fn output(program: impl AsRef<std::ffi::OsStr>, args: &[&str]) -> Option<String>
         .then(|| String::from_utf8_lossy(&out.stdout).into_owned())
 }
 
-/// The unpacked Chrome extension, next to the ORD program or its build folder.
+/// The unpacked Chrome extension, next to the Computer Link program or its build folder.
 #[cfg(any(target_os = "linux", windows))]
 fn chrome_extension() -> Option<PathBuf> {
     let exe = std::env::current_exe().ok()?;
@@ -615,7 +619,7 @@ fn chrome_steps(setup: &Setup) {
         }
         None => setup.say(
             "To add the extension: open chrome://extensions, turn on Developer mode, click \
-             Load unpacked and select ORD's chrome-extension folder.",
+             Load unpacked and select Computer Link's chrome-extension folder.",
         ),
     }
 }
@@ -828,8 +832,8 @@ mod linux {
         // Reading ufw's rules needs root. Don't prompt for a password just to look.
         let rules = super::output("sudo", &["-n", "ufw", "status"]);
         for (protocol, label, purpose) in [
-            ("udp", "UDP", "Open Remote Desktop"),
-            ("tcp", "TCP", "Open Remote Desktop phone power"),
+            ("udp", "UDP", "Computer Link"),
+            ("tcp", "TCP", "Computer Link phone power"),
         ] {
             let allowed = rules.as_ref().is_some_and(|rules| {
                 rules.contains(&format!("{port}/{protocol} on tailscale0"))
@@ -878,7 +882,7 @@ mod linux {
 
     /// Returns whether the installed copy was replaced.
     async fn install(setup: &mut Setup) -> Result<bool> {
-        const NAME: &str = "ORD install";
+        const NAME: &str = "Install";
         let exe = hosting::binary_path()?;
         let needed = hosting::install_needed()?;
         if needed.is_empty() {
@@ -933,7 +937,7 @@ mod linux {
             return;
         }
         setup.say(
-            "It is still running the previous version of ORD, and restarts on the new one by \
+            "It is still running the previous version of Computer Link, and restarts on the new one by \
              itself once nobody is connected.",
         );
         if !setup.can_ask() {
@@ -977,7 +981,7 @@ mod linux {
 
     pub async fn uninstall(chrome_user_data_dir: Option<PathBuf>) -> Result<()> {
         hosting::uninstall().await?;
-        println!("Removed ORD's installed copy, terminal command and startup entry.");
+        println!("Removed Computer Link's installed copy, terminal command and startup entry.");
         let registration = Registration::new(chrome_user_data_dir)?;
         registration.uninstall()?;
         println!("Removed the Chrome companion. Remove the extension in chrome://extensions.");
@@ -991,7 +995,7 @@ mod linux {
 mod windows {
     use std::path::{Path, PathBuf};
 
-    use anyhow::Result;
+    use anyhow::{Context, Result};
     use windows_registry::{CURRENT_USER, LOCAL_MACHINE};
 
     use super::{Fix, Mark, Setup, Tailscale, find_program};
@@ -1000,8 +1004,11 @@ mod windows {
 
     pub const HARDWARE_HINT: &str =
         "No hardware encoder found. Update your graphics driver to use the GPU encoder.";
-    const RULE: &str = "Open Remote Desktop";
-    const PHONE_RULE: &str = "Open Remote Desktop phone app";
+    const RULE: &str = "Computer Link";
+    const PHONE_RULE: &str = "Computer Link phone app";
+    /// The rules from before the rename to Computer Link, which allow the
+    /// old program. Adding a rule removes them.
+    const LEGACY_RULES: [&str; 2] = ["Open Remote Desktop", "Open Remote Desktop phone app"];
     const SYSTEM_ENVIRONMENT: &str =
         r"SYSTEM\CurrentControlSet\Control\Session Manager\Environment";
 
@@ -1058,8 +1065,8 @@ mod windows {
     }
 
     pub fn finish(setup: &mut Setup) -> Result<()> {
-        let exe = std::env::current_exe()?;
-        ord_path(setup, &exe)?;
+        let exe = program(setup)?;
+        program_path(setup, &exe)?;
         gstreamer_path(setup)?;
         firewall(setup, Settings::read()?.port, &exe);
         super::configure_phone_power(setup, &exe)?;
@@ -1170,7 +1177,7 @@ mod windows {
             .collect()
     }
 
-    /// The folder this process loaded GStreamer from, unless it is ORD's own folder.
+    /// The folder this process loaded GStreamer from, unless it is Computer Link's own folder.
     fn gstreamer_dir() -> Option<PathBuf> {
         let exe_dir = std::env::current_exe().ok()?.parent()?.to_path_buf();
         if exe_dir.join("gstreamer-1.0-0.dll").is_file() {
@@ -1187,19 +1194,44 @@ mod windows {
                 setup,
                 NAME,
                 &dir,
-                "so Chrome and shortcuts can't start ORD",
+                "so Chrome and shortcuts can't start Computer Link",
                 "Reopen Chrome to use it",
             ),
             None => {
-                setup.report(Mark::Ready, NAME, "found next to ord.exe");
+                setup.report(Mark::Ready, NAME, "found next to computer-link.exe");
                 Ok(())
             }
         }
     }
 
-    /// Writes `cl.cmd` next to ord.exe and puts that folder on the Path so
-    /// `cl` works in a new terminal.
-    fn ord_path(setup: &mut Setup, exe: &Path) -> Result<()> {
+    /// The program that startup, `cl` and Chrome run. A build by an updater
+    /// from before the rename is `ord.exe`, so it copies itself to
+    /// `computer-link.exe` beside it; startup and `cl` move to that copy, and
+    /// so do later updates.
+    fn program(setup: &mut Setup) -> Result<PathBuf> {
+        let current = std::env::current_exe()?;
+        if !crate::update::is_legacy(&current) {
+            return Ok(current);
+        }
+        let exe = current.with_file_name(format!("{}.exe", crate::PROGRAM));
+        if setup.may_change() {
+            crate::update::install(&current, &exe)
+                .with_context(|| format!("could not copy the program to {}", exe.display()))?;
+            setup.report(Mark::Ready, "Program", exe.display());
+            Ok(exe)
+        } else {
+            setup.report(
+                Mark::Warning,
+                "Program",
+                format!("named ord.exe. `cl config` copies it to {}", exe.display()),
+            );
+            Ok(current)
+        }
+    }
+
+    /// Writes `cl.cmd` next to the program and puts that folder on the Path
+    /// so `cl` works in a new terminal.
+    fn program_path(setup: &mut Setup, exe: &Path) -> Result<()> {
         let Some(dir) = exe.parent() else {
             return Ok(());
         };
@@ -1357,14 +1389,21 @@ mod windows {
                 && rule.contains("100.64.0.0/")
         });
         let exe_path = exe.display();
-        for (present, name, protocol, sources) in [
+        for (present, name, legacy, protocol, sources) in [
             (
                 rule_matches(port, exe),
                 RULE,
+                LEGACY_RULES[0],
                 "UDP",
                 "100.64.0.0/10,fd7a:115c:a1e0::/48,169.254.0.0/16,LocalSubnet",
             ),
-            (phone_rule, PHONE_RULE, "TCP", "100.64.0.0/10"),
+            (
+                phone_rule,
+                PHONE_RULE,
+                LEGACY_RULES[1],
+                "TCP",
+                "100.64.0.0/10",
+            ),
         ] {
             let ready = format!("allows {protocol} {port} for {name}");
             if present {
@@ -1380,7 +1419,8 @@ mod windows {
                 "Add the firewall rule? Windows will ask for administrator permission.",
                 &format!("allow inbound {protocol} {port} for {exe_path} as an administrator"),
                 &format!(
-                    "netsh advfirewall firewall delete rule name=\"{name}\" >nul & \
+                    "netsh advfirewall firewall delete rule name=\"{legacy}\" >nul & \
+                     netsh advfirewall firewall delete rule name=\"{name}\" >nul & \
                      netsh advfirewall firewall add rule name=\"{name}\" dir=in action=allow \
                      program=\"{exe_path}\" protocol={protocol} localport={port} \
                      remoteip={sources} profile=any"
@@ -1419,21 +1459,26 @@ mod windows {
 
     pub fn uninstall() -> Result<()> {
         tokio::runtime::Runtime::new()?.block_on(crate::hosting::uninstall())?;
-        println!("Stopped hosting and removed ORD from Task Manager's Startup apps.");
+        println!("Stopped hosting and removed Computer Link from Task Manager's Startup apps.");
         Registration::new()?.uninstall()?;
         println!("Removed the Chrome companion. Remove the extension in chrome://extensions.");
         super::unregister_agents();
         let port = Settings::read()?.port;
-        let exe = std::env::current_exe()?;
-        if rule_matches(port, &exe) || show_rule(PHONE_RULE).is_some() {
+        let exe = crate::hosting::binary_path()?;
+        if rule_matches(port, &exe)
+            || [PHONE_RULE, LEGACY_RULES[0], LEGACY_RULES[1]]
+                .iter()
+                .any(|rule| show_rule(rule).is_some())
+        {
             let setup = Setup::new(false, false);
+            let line = [RULE, PHONE_RULE, LEGACY_RULES[0], LEGACY_RULES[1]]
+                .map(|rule| format!("netsh advfirewall firewall delete rule name=\"{rule}\""))
+                .join(" & ");
             let fix = elevated(
-                "Remove ORD's firewall rules? Windows will ask for administrator permission.",
-                "remove the Open Remote Desktop firewall rules as an administrator",
-                &format!(
-                    "netsh advfirewall firewall delete rule name=\"{RULE}\" & \
-                     netsh advfirewall firewall delete rule name=\"{PHONE_RULE}\""
-                ),
+                "Remove Computer Link's firewall rules? Windows will ask for administrator \
+                 permission.",
+                "remove the Computer Link firewall rules as an administrator",
+                &line,
             );
             if setup.offer(&fix) {
                 println!("Removed the firewall rules.");

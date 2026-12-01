@@ -1,6 +1,6 @@
 //! The Windows notification-area (tray) icon that the background host shows
-//! while it runs. It shows the host's state and offers Open ORD and Stop
-//! hosting. Double-clicking it opens ORD.
+//! while it runs. It shows the host's state and offers Open Computer Link and Stop
+//! hosting. Double-clicking it opens Computer Link.
 //!
 //! The icon lives on its own thread, which runs the Win32 message loop that
 //! `tray-icon` needs. A timer wakes the loop to check for menu clicks and
@@ -82,7 +82,7 @@ struct Icons {
 impl Icons {
     fn new() -> anyhow::Result<Self> {
         let status = MenuItem::new(describe(&State::Starting), false, None);
-        let open = MenuItem::new("Open ORD", true, None);
+        let open = MenuItem::new("Open Computer Link", true, None);
         let stop = MenuItem::new("Stop hosting", true, None);
         let menu = Menu::new();
         menu.append_items(&[&status, &PredefinedMenuItem::separator(), &open, &stop])?;
@@ -147,13 +147,13 @@ fn describe(state: &State) -> String {
         State::Waiting(_) => "Waiting for Tailscale".into(),
         State::Ready(address) => format!("Ready at {address}"),
         State::Busy(who) => format!("In a session with {who}"),
-        State::Blocked(_) => "Hosting blocked. Open ORD for details".into(),
+        State::Blocked(_) => "Hosting blocked. Open Computer Link for details".into(),
     }
 }
 
 /// Windows cuts tooltips at 127 characters.
 fn tooltip(state: &State) -> String {
-    let text = format!("ORD: {}", describe(state));
+    let text = format!("Computer Link: {}", describe(state));
     text.chars().take(120).collect()
 }
 
@@ -166,7 +166,7 @@ fn open_launcher() {
         .creation_flags(DETACHED_PROCESS)
         .spawn()
     {
-        log::warn!("could not open ORD: {e}");
+        log::warn!("could not open Computer Link: {e}");
     }
 }
 

@@ -1,4 +1,4 @@
-const nativeHost = "com.open_remote_desktop.ord";
+const nativeHost = "com.computer_link.companion";
 const defaultPort = 47820;
 
 const statusMessage = document.querySelector("#status");
@@ -24,17 +24,17 @@ async function send(request, expectedResult) {
     if (/not found|forbidden/i.test(error.message)) {
       const { os } = await chrome.runtime.getPlatformInfo();
       if (os === "win") {
-        throw new Error("Double-click Setup ORD.cmd in the ORD folder, then click Refresh.");
+        throw new Error("Double-click Setup Computer Link.cmd in the Computer Link folder, then click Refresh.");
       }
-      throw new Error("Run `ord config` on this computer, then click Refresh.");
+      throw new Error("Run `cl config` on this computer, then click Refresh.");
     }
-    throw new Error("Chrome could not reach ORD. Check the companion installation and try again.");
+    throw new Error("Chrome could not reach Computer Link. Check the companion installation and try again.");
   }
   if (reply?.result === "error") {
     throw new Error(reply.message);
   }
   if (reply?.result !== expectedResult) {
-    throw new Error("Unexpected reply from ORD. Rebuild ORD and register the companion again.");
+    throw new Error("Unexpected reply from Computer Link. Rebuild Computer Link and register the companion again.");
   }
   return reply;
 }
@@ -94,9 +94,9 @@ function openSession(address) {
   if (!port.reportValidity()) return;
   const request = { action: "connect", address, port: port.valueAsNumber, view_only: viewOnly.checked };
   return runAction(async () => {
-    showStatus("Starting ORD…");
+    showStatus("Starting Computer Link…");
     await send(request, "launched");
-    showStatus("Opening desktop session in ORD…");
+    showStatus("Opening desktop session in Computer Link…");
   });
 }
 
@@ -112,9 +112,9 @@ async function saveSettings() {
 
 refreshButton.addEventListener("click", refresh);
 openButton.addEventListener("click", () => runAction(async () => {
-  showStatus("Starting ORD…");
+  showStatus("Starting Computer Link…");
   await send({ action: "open_app" }, "launched");
-  showStatus("Opening the ORD launcher…");
+  showStatus("Opening the Computer Link launcher…");
 }));
 port.addEventListener("change", saveSettings);
 viewOnly.addEventListener("change", saveSettings);

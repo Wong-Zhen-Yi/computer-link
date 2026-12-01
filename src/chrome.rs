@@ -18,12 +18,15 @@ use serde::{Deserialize, Serialize};
 
 use crate::{host_runtime, settings, tailnet};
 
-const HOST: &str = "com.open_remote_desktop.ord";
+const HOST: &str = "com.computer_link.companion";
+/// The companion's name before the rename to Computer Link. Its
+/// registration is removed when found.
+const LEGACY_HOST: &str = "com.open_remote_desktop.ord";
 const ORIGIN: &str = "chrome-extension://ooiblfeheelfoijkiplpameboibogcko/";
 const MAX_REQUEST: u32 = 4096;
 const MAX_REPLY: usize = 1024 * 1024;
 
-/// Where Chrome looks for the ORD companion on this computer.
+/// Where Chrome looks for the Computer Link companion on this computer.
 pub struct Registration {
     #[cfg(target_os = "linux")]
     root: PathBuf,
@@ -46,30 +49,41 @@ impl Registration {
     }
 
     fn manifest(&self) -> PathBuf {
-        self.root
-            .join("NativeMessagingHosts")
-            .join(format!("{HOST}.json"))
+        self.file(HOST, "json")
     }
 
     fn wrapper(&self) -> PathBuf {
+        self.file(HOST, "sh")
+    }
+
+    fn file(&self, host: &str, extension: &str) -> PathBuf {
         self.root
             .join("NativeMessagingHosts")
-            .join(format!("{HOST}.sh"))
+            .join(format!("{host}.{extension}"))
+    }
+
+    /// The manifest and wrapper from before the rename to Computer Link.
+    fn legacy_files(&self) -> [PathBuf; 2] {
+        [self.file(LEGACY_HOST, "json"), self.file(LEGACY_HOST, "sh")]
     }
 
     fn script(exe: &Path) -> Result<String> {
-        let exe = exe.to_str().context("ORD path must be valid UTF-8")?;
+        let exe = exe
+            .to_str()
+            .context("Computer Link's path must be valid UTF-8")?;
         let quoted_exe = exe.replace('\'', "'\"'\"'");
         Ok(format!(
             "#!/bin/sh\nexec '{quoted_exe}' chrome-native \"$1\"\n"
         ))
     }
 
-    /// Whether Chrome would start `exe` as the companion.
+    /// Whether Chrome would start `exe` as the companion, and nothing is left
+    /// from before the rename.
     pub fn points_to(&self, exe: &Path) -> bool {
         manifest_path(&self.manifest()).is_some_and(|path| path == self.wrapper())
             && Self::script(exe)
                 .is_ok_and(|script| fs::read_to_string(self.wrapper()).is_ok_and(|s| s == script))
+            && !self.legacy_files().iter().any(|file| file.exists())
     }
 
     pub fn install(&self, exe: &Path) -> Result<()> {
@@ -79,12 +93,18 @@ impl Registration {
             file.set_permissions(fs::Permissions::from_mode(0o700))?;
             Ok(())
         })?;
-        write_manifest(&self.manifest(), &self.wrapper())
+        write_manifest(&self.manifest(), &self.wrapper())?;
+        self.legacy_files()
+            .iter()
+            .try_for_each(|file| remove_file(file))
     }
 
     pub fn uninstall(&self) -> Result<()> {
         remove_file(&self.manifest())?;
-        remove_file(&self.wrapper())
+        remove_file(&self.wrapper())?;
+        self.legacy_files()
+            .iter()
+            .try_for_each(|file| remove_file(file))
     }
 
     pub fn location(&self) -> String {
@@ -94,7 +114,9 @@ impl Registration {
 
 #[cfg(windows)]
 impl Registration {
-    const KEY: &str = r"Software\Google\Chrome\NativeMessagingHosts\com.open_remote_desktop.ord";
+    const KEY: &str = r"Software\Google\Chrome\NativeMessagingHosts\com.computer_link.companion";
+    const LEGACY_KEY: &str =
+        r"Software\Google\Chrome\NativeMessagingHosts\com.open_remote_desktop.ord";
 
     pub fn new() -> Result<Self> {
         Ok(Self {})
@@ -112,7 +134,8 @@ impl Registration {
             .join(format!("{HOST}.json")))
     }
 
-    /// Whether Chrome would start `exe` as the companion.
+    /// Whether Chrome would start `exe` as the companion, and nothing is left
+    /// from before the rename.
     pub fn points_to(&self, exe: &Path) -> bool {
         let Ok(manifest) = self.manifest() else {
             return false;
@@ -122,6 +145,27 @@ impl Registration {
             .and_then(|key| key.get_string(""))
             .is_ok_and(|registered| Path::new(&registered) == manifest)
             && manifest_path(&manifest).is_some_and(|path| path == exe)
+            && windows_registry::CURRENT_USER
+                .open(Self::LEGACY_KEY)
+                .is_err()
+    }
+
+    /// Removes the registration from before the rename to Computer Link.
+    fn remove_legacy(&self) -> Result<()> {
+        Self::remove_key(Self::LEGACY_KEY)?;
+        remove_file(
+            &settings::data_dir()?
+                .join("chrome")
+                .join(format!("{LEGACY_HOST}.json")),
+        )
+    }
+
+    fn remove_key(key: &str) -> Result<()> {
+        match windows_registry::CURRENT_USER.remove_tree(key) {
+            // HRESULT_FROM_WIN32(ERROR_FILE_NOT_FOUND)
+            Err(e) if e.code().0 as u32 == 0x80070002 => Ok(()),
+            result => result.context("could not remove Computer Link's Chrome registration"),
+        }
     }
 
     pub fn install(&self, exe: &Path) -> Result<()> {
@@ -133,16 +177,14 @@ impl Registration {
         windows_registry::CURRENT_USER
             .create(Self::KEY)
             .and_then(|registry| registry.set_string("", path))
-            .context("could not register ORD with Chrome for this Windows account")
+            .context("could not register Computer Link with Chrome for this Windows account")?;
+        self.remove_legacy()
     }
 
     pub fn uninstall(&self) -> Result<()> {
-        match windows_registry::CURRENT_USER.remove_tree(Self::KEY) {
-            // HRESULT_FROM_WIN32(ERROR_FILE_NOT_FOUND)
-            Err(e) if e.code().0 as u32 == 0x80070002 => {}
-            result => result.context("could not remove ORD's Chrome registration")?,
-        }
-        remove_file(&self.manifest()?)
+        Self::remove_key(Self::KEY)?;
+        remove_file(&self.manifest()?)?;
+        self.remove_legacy()
     }
 
     pub fn location(&self) -> String {
@@ -165,7 +207,7 @@ fn write_manifest(manifest: &Path, executable: &Path) -> Result<()> {
             file,
             &serde_json::json!({
                 "name": HOST,
-                "description": "Open Remote Desktop companion",
+                "description": "Computer Link companion",
                 "path": executable,
                 "type": "stdio",
                 "allowed_origins": [ORIGIN],
@@ -239,7 +281,7 @@ pub fn run(origin: &str) -> Result<()> {
     let mut body = serde_json::to_vec(&reply)?;
     if body.len() > MAX_REPLY {
         body = serde_json::to_vec(&Reply::Error {
-            message: "ORD's reply is too large for Chrome.".into(),
+            message: "Computer Link's reply is too large for Chrome.".into(),
         })?;
     }
     let mut stdout = io::stdout().lock();
@@ -330,7 +372,7 @@ fn launch(args: &[String]) -> Result<Reply> {
         .stdout(Stdio::null())
         .stderr(Stdio::null())
         .spawn()
-        .context("could not start the ORD desktop app")?;
+        .context("could not start the Computer Link desktop app")?;
     Ok(Reply::Launched)
 }
 

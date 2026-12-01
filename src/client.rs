@@ -320,12 +320,12 @@ async fn pair_lan(endpoint: &quinn::Endpoint, addr: SocketAddr) -> Result<proto:
         tokio::time::timeout(Duration::from_secs(5), proto::read_msg::<Reply>(&mut recv))
             .await
             .context("the host did not answer LAN pairing")?
-            .context("LAN pairing failed; update ORD on the host")?;
+            .context("LAN pairing failed; update Computer Link on the host")?;
     conn.close(0u32.into(), b"LAN pairing done");
     match response {
         Some(Reply::LanPair(pair)) => Ok(pair),
         Some(Reply::Refused(reason)) => bail!("{reason}"),
-        _ => bail!("the host does not support LAN sessions; update ORD on the host"),
+        _ => bail!("the host does not support LAN sessions; update Computer Link on the host"),
     }
 }
 
@@ -350,7 +350,7 @@ pub async fn probe(endpoint: &quinn::Endpoint, addr: SocketAddr) -> Result<proto
     }
 }
 
-/// A device on the tailnet that could run ORD, as `cl devices` lists it.
+/// A device on the tailnet that could run Computer Link, as `cl devices` lists it.
 pub struct Device {
     pub name: String,
     pub os: String,
@@ -358,7 +358,7 @@ pub struct Device {
     pub online: bool,
     /// How Tailscale reaches it: direct, relayed or offline.
     pub path: String,
-    /// Whether ORD is hosting there. `None` when the device is offline.
+    /// Whether Computer Link is hosting there. `None` when the device is offline.
     pub app: Option<String>,
 }
 

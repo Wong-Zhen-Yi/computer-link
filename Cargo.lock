@@ -798,6 +798,47 @@ dependencies = [
 ]
 
 [[package]]
+name = "computer-link"
+version = "0.1.0"
+dependencies = [
+ "anyhow",
+ "arboard",
+ "bytes",
+ "clap",
+ "eframe",
+ "enigo",
+ "env_logger",
+ "gstreamer",
+ "gstreamer-app",
+ "gstreamer-video",
+ "http-body-util",
+ "hyper",
+ "hyper-util",
+ "if-addrs",
+ "libc",
+ "log",
+ "png",
+ "postcard",
+ "qrcode",
+ "quinn",
+ "rcgen",
+ "ring",
+ "ron",
+ "rustls",
+ "serde",
+ "serde_json",
+ "tempfile",
+ "time",
+ "tokio",
+ "toml_edit",
+ "tray-icon",
+ "windows-registry",
+ "windows-sys 0.61.2",
+ "winit",
+ "x11rb",
+]
+
+[[package]]
 name = "concurrent-queue"
 version = "2.5.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -2893,47 +2934,6 @@ checksum = "5df339f526ea9a60e371768d50efc2f2508c7203290731565d1f7a6f71d21747"
 dependencies = [
  "libc",
  "libredox",
-]
-
-[[package]]
-name = "ord"
-version = "0.1.0"
-dependencies = [
- "anyhow",
- "arboard",
- "bytes",
- "clap",
- "eframe",
- "enigo",
- "env_logger",
- "gstreamer",
- "gstreamer-app",
- "gstreamer-video",
- "http-body-util",
- "hyper",
- "hyper-util",
- "if-addrs",
- "libc",
- "log",
- "png",
- "postcard",
- "qrcode",
- "quinn",
- "rcgen",
- "ring",
- "ron",
- "rustls",
- "serde",
- "serde_json",
- "tempfile",
- "time",
- "tokio",
- "toml_edit",
- "tray-icon",
- "windows-registry",
- "windows-sys 0.61.2",
- "winit",
- "x11rb",
 ]
 
 [[package]]

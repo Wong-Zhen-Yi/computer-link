@@ -18,10 +18,10 @@ pub enum Command {
     Wake {
         /// MAC address, such as 00:11:22:33:44:55.
         mac: String,
-        /// Online ORD host on the target's LAN. Omit to send from this computer.
+        /// Online Computer Link host on the target's LAN. Omit to send from this computer.
         #[arg(long, value_name = "DEVICE")]
         via: Option<String>,
-        /// ORD port on the relay host.
+        /// Computer Link port on the relay host.
         #[arg(long, requires = "via", default_value_t = proto::DEFAULT_PORT, value_parser = clap::value_parser!(u16).range(1..))]
         port: u16,
     },
@@ -31,7 +31,7 @@ pub enum Command {
 pub struct Host {
     /// Tailscale device name or IP.
     device: String,
-    /// ORD port on the target.
+    /// Computer Link port on the target.
     #[arg(long, default_value_t = proto::DEFAULT_PORT, value_parser = clap::value_parser!(u16).range(1..))]
     port: u16,
 }
@@ -91,7 +91,7 @@ async fn request_host(addr: std::net::SocketAddr, action: Power) -> Result<()> {
         Ok(Ok(Some(Reply::Refused(reason)))) => bail!("{reason}"),
         _ => bail!(
             "No power reply from {addr}. If the host disconnected, the request may have taken \
-             effect. Check the computer and make sure its ORD version supports power controls."
+             effect. Check the computer and make sure its Computer Link version supports power controls."
         ),
     }
 }

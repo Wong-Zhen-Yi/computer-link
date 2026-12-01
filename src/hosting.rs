@@ -66,8 +66,16 @@ mod linux {
     use crate::update::Program;
 
     const HANDOFF: Duration = Duration::from_secs(3);
-    const ENTRY: &str = "open-remote-desktop-host.desktop";
-    const POWER_ENTRY: &str = "open-remote-desktop-power.desktop";
+    const ENTRY: &str = "computer-link-host.desktop";
+    const POWER_ENTRY: &str = "computer-link-power.desktop";
+    /// The autostart entries from before the rename to Computer Link.
+    const LEGACY_ENTRIES: [&str; 2] = [
+        "open-remote-desktop-host.desktop",
+        "open-remote-desktop-power.desktop",
+    ];
+    /// The control folder's name, and its name before the rename.
+    const RUNTIME_NAME: &str = "computer-link";
+    const LEGACY_RUNTIME_NAME: &str = "ord";
 
     fn private_directory(dir: &Path, meta: &fs::Metadata) -> Result<()> {
         ensure!(
@@ -79,26 +87,40 @@ mod linux {
     }
 
     fn runtime_dir() -> Result<PathBuf> {
-        let system = PathBuf::from(format!("/run/user/{}", uid()));
-        let root = std::env::var_os("XDG_RUNTIME_DIR")
-            .map(PathBuf::from)
-            .filter(|p| p.is_absolute())
-            .or_else(|| system.is_dir().then_some(system));
-        let dir = if let Some(root) = root {
-            private_directory(&root, &fs::symlink_metadata(&root)?)?;
-            root.join("ord")
-        } else {
-            PathBuf::from(format!("/tmp/ord-{}", uid()))
-        };
+        let dir = runtime_dir_named(RUNTIME_NAME)?;
         if let Err(e) = fs::DirBuilder::new()
             .recursive(true)
             .mode(0o700)
             .create(&dir)
         {
-            return Err(e).context("could not create ORD's local control directory");
+            return Err(e).context("could not create Computer Link's local control directory");
         }
         private_directory(&dir, &fs::symlink_metadata(&dir)?)?;
         Ok(dir)
+    }
+
+    fn runtime_dir_named(name: &str) -> Result<PathBuf> {
+        let system = PathBuf::from(format!("/run/user/{}", uid()));
+        let root = std::env::var_os("XDG_RUNTIME_DIR")
+            .map(PathBuf::from)
+            .filter(|p| p.is_absolute())
+            .or_else(|| system.is_dir().then_some(system));
+        Ok(if let Some(root) = root {
+            private_directory(&root, &fs::symlink_metadata(&root)?)?;
+            root.join(name)
+        } else {
+            PathBuf::from(format!("/tmp/{name}-{}", uid()))
+        })
+    }
+
+    /// The control folder of a host from before the rename to Computer Link,
+    /// which keeps running until it moves onto this version. `None` when
+    /// there is none that this account owns.
+    fn legacy_runtime_dir() -> Option<PathBuf> {
+        let dir = runtime_dir_named(LEGACY_RUNTIME_NAME).ok()?;
+        let meta = fs::symlink_metadata(&dir).ok()?;
+        private_directory(&dir, &meta).ok()?;
+        Some(dir)
     }
 
     fn uid() -> u32 {
@@ -117,7 +139,7 @@ mod linux {
 
     /// The per-user copy that startup, the terminal command and Chrome run.
     pub fn binary_path() -> Result<PathBuf> {
-        Ok(data_dir()?.join("bin/ord"))
+        Ok(data_dir()?.join("bin").join(crate::PROGRAM))
     }
 
     fn command_path() -> Result<PathBuf> {
@@ -126,17 +148,31 @@ mod linux {
     }
 
     /// Removes the `~/.local/bin/ord` link that earlier versions made, when it
-    /// still points to ORD's installed copy.
+    /// still points to an installed copy, this one or the one from before the
+    /// rename to Computer Link.
     fn remove_old_command(exe: &Path) {
         let Some(home) = std::env::home_dir() else {
             return;
         };
         let old = home.join(".local/bin/ord");
-        if fs::read_link(&old).is_ok_and(|target| target == exe)
+        if fs::read_link(&old)
+            .is_ok_and(|target| target == exe || crate::update::is_legacy(&target))
             && let Err(e) = fs::remove_file(&old)
         {
             log::debug!("could not remove {}: {e}", old.display());
         }
+    }
+
+    /// Removes the autostart entries from before the rename to Computer Link.
+    fn remove_legacy_entries() -> Result<()> {
+        let path = register_path()?;
+        for name in LEGACY_ENTRIES {
+            match fs::remove_file(path.with_file_name(name)) {
+                Err(e) if e.kind() != io::ErrorKind::NotFound => return Err(e.into()),
+                _ => {}
+            }
+        }
+        Ok(())
     }
 
     fn install_command(link: &Path, exe: &Path, source: &Path) -> Result<bool> {
@@ -206,7 +242,7 @@ mod linux {
         register_entry(
             exe,
             &register_path()?,
-            "Open Remote Desktop Host",
+            "Computer Link Host",
             "background-host --login",
         )
     }
@@ -218,9 +254,14 @@ mod linux {
     pub fn register_power_agent(exe: &Path) -> Result<()> {
         let entry = power_entry()?;
         if !entry.try_exists()? {
-            register_entry(exe, &entry, "ORD Phone Power", "power-agent --background")?;
+            register_entry(
+                exe,
+                &entry,
+                "Computer Link Phone Power",
+                "power-agent --background",
+            )?;
         }
-        Ok(())
+        remove_legacy_entries()
     }
 
     pub fn power_agent_running() -> Result<bool> {
@@ -234,6 +275,9 @@ mod linux {
             Err(e) => return Err(e.into()),
         }
         let _ = request(&runtime_dir()?.join("phone-power.sock"), b'Q').await?;
+        if let Some(legacy) = legacy_runtime_dir() {
+            let _ = request(&legacy.join("phone-power.sock"), b'Q').await;
+        }
         Ok(())
     }
 
@@ -261,6 +305,7 @@ mod linux {
     }
 
     fn remove_registration() -> Result<()> {
+        remove_legacy_entries()?;
         match fs::remove_file(register_path()?) {
             Err(e) if e.kind() == io::ErrorKind::NotFound => Ok(()),
             r => Ok(r?),
@@ -295,6 +340,13 @@ mod linux {
         }
         if settings.autostart && !register_path()?.try_exists()? {
             needed.push("register hosting at sign-in");
+        }
+        let path = register_path()?;
+        if LEGACY_ENTRIES
+            .iter()
+            .any(|name| path.with_file_name(name).exists())
+        {
+            needed.push("remove the startup entries from before the rename to Computer Link");
         }
         Ok(needed)
     }
@@ -348,7 +400,7 @@ mod linux {
             Ok(Some(link))
         } else {
             log::warn!(
-                "{} belongs to another program, so run ORD as {}",
+                "{} belongs to another program, so run Computer Link as {}",
                 link.display(),
                 exe.display()
             );
@@ -380,11 +432,12 @@ mod linux {
             }
         } else {
             println!(
-                "       {} belongs to another program, so run ORD as {}",
+                "       {} belongs to another program, so run Computer Link as {}",
                 link.display(),
                 exe.display()
             );
         }
+        remove_legacy_entries()?;
         if settings.autostart {
             if !register_path()?.try_exists()? {
                 register(&exe)?;
@@ -429,7 +482,7 @@ mod linux {
                 settings.autostart = true;
                 ensure!(
                     startup_status(settings)? != "Disabled in desktop startup settings",
-                    "enable ORD in the desktop startup settings first"
+                    "enable Computer Link in the desktop startup settings first"
                 );
                 Ok(())
             })?;
@@ -558,6 +611,14 @@ mod linux {
         if lock(&dir, "supervisor.lock")?.is_none() || lock(&dir, "host.lock")?.is_none() {
             return Ok(State::Starting);
         }
+        // A host from before the rename runs until it moves onto this version.
+        if let Some(legacy) = legacy_runtime_dir() {
+            for socket in ["host.sock", "supervisor.sock"] {
+                if let Ok(Some(status)) = request(&legacy.join(socket), b'S').await {
+                    return Ok(status);
+                }
+            }
+        }
         Ok(State::Stopped)
     }
 
@@ -572,6 +633,14 @@ mod linux {
         let supervisor = request(&dir.join("supervisor.sock"), b'Q').await?;
         if supervisor.is_none() {
             let _ = request(&dir.join("host.sock"), b'Q').await?;
+        }
+        if let Some(legacy) = legacy_runtime_dir()
+            && !matches!(
+                request(&legacy.join("supervisor.sock"), b'Q').await,
+                Ok(Some(_))
+            )
+        {
+            let _ = request(&legacy.join("host.sock"), b'Q').await;
         }
         tokio::time::timeout(Duration::from_secs(8), async {
             loop {
@@ -713,11 +782,16 @@ mod linux {
             .open(path)?)
     }
 
-    /// `ord background-host`: keeps `ord host --managed` running until
-    /// hosting is stopped or the login ends. When an update or `cl config`
-    /// replaces the program, it moves onto the new one once nobody is
-    /// connected, by running it in place of this process.
+    /// `computer-link background-host`: keeps `computer-link host --managed`
+    /// running until hosting is stopped or the login ends. When an update or
+    /// `cl config` replaces the program, it moves onto the new one once nobody
+    /// is connected, by running it in place of this process.
     pub async fn supervise(login: bool) -> Result<()> {
+        if let Some(new) = crate::update::successor() {
+            log::info!("handing over to {}", new.display());
+            let e = Command::new(&new).args(std::env::args_os().skip(1)).exec();
+            return Err(e).with_context(|| format!("could not start {}", new.display()));
+        }
         let Some(program) = supervise_until_replaced(login).await? else {
             return Ok(());
         };

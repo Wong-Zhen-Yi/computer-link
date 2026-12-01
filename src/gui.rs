@@ -46,7 +46,7 @@ pub fn check_display() -> Result<()> {
     #[cfg(target_os = "linux")]
     anyhow::ensure!(
         display_configured(),
-        "the ORD window needs a graphical session. Run it from your desktop, or use `cl --help` for terminal commands"
+        "the Computer Link window needs a graphical session. Run it from your desktop, or use `cl --help` for terminal commands"
     );
     Ok(())
 }
@@ -65,7 +65,7 @@ pub fn open_launcher(signals: launcher::Signals) -> Result<()> {
 fn open_window(launch: Option<Launch>, signals: Option<launcher::Signals>) -> Result<()> {
     let options = eframe::NativeOptions {
         viewport: egui::ViewportBuilder::default()
-            .with_title("Open Remote Desktop")
+            .with_title("Computer Link")
             .with_app_id(APP_ID)
             .with_inner_size([1380.0, 850.0])
             .with_min_inner_size([560.0, 420.0]),
@@ -73,7 +73,7 @@ fn open_window(launch: Option<Launch>, signals: Option<launcher::Signals>) -> Re
         ..Default::default()
     };
     eframe::run_native(
-        "Open Remote Desktop",
+        "Computer Link",
         options,
         Box::new(move |cc| {
             let mut app = Gui::new(cc)?;
@@ -132,7 +132,7 @@ struct Tailnet {
     refreshing: bool,
 }
 
-/// A child `ord` process and the last thing it said.
+/// A child `computer-link` process and the last thing it said.
 struct Proc {
     child: Option<Child>,
     /// Takes commands such as `mute`, one per line (see `client::read_commands`).
@@ -170,7 +170,7 @@ impl Proc {
         ctx: egui::Context,
         interpret: fn(&mut Status, &str),
     ) -> Result<Self> {
-        let exe = std::env::current_exe().context("cannot find the ord program")?;
+        let exe = std::env::current_exe().context("cannot find the Computer Link program")?;
         let mut command = Command::new(exe);
         #[cfg(windows)]
         {
@@ -178,7 +178,7 @@ impl Proc {
             command.creation_flags(crate::CREATE_NO_WINDOW);
         }
         if debug_logs {
-            command.env("RUST_LOG", "ord=debug");
+            command.env("RUST_LOG", "computer_link=debug");
         }
         let mut child = command
             .args(args)
@@ -186,7 +186,7 @@ impl Proc {
             .stdout(Stdio::piped())
             .stderr(Stdio::piped())
             .spawn()
-            .context("could not start ord")?;
+            .context("could not start Computer Link")?;
         let stdin = child.stdin.take();
         let status = Arc::new(Mutex::new(Status::default()));
         let out: Box<dyn Read + Send> = Box::new(child.stdout.take().unwrap());
@@ -804,7 +804,7 @@ impl Gui {
     ) -> bool {
         if self.update_installed() {
             // This program's file was replaced, so it can't start itself.
-            self.notice = Some("ORD was updated. Click Restart to update first.".into());
+            self.notice = Some("Computer Link was updated. Click Restart to update first.".into());
             return false;
         }
         match Proc::spawn(
@@ -889,7 +889,7 @@ impl eframe::App for Gui {
             }
             Ok(None) => {}
             Err(e) => {
-                log::warn!("ORD stopped listening for restart requests: {e:#}");
+                log::warn!("Computer Link stopped listening for restart requests: {e:#}");
                 self.launcher = None;
                 return;
             }

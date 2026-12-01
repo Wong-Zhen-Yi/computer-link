@@ -2,7 +2,7 @@
 
 This file provides guidance to Claude Code (claude.ai/code) when working with code in this repository.
 
-ORD (Open Remote Desktop 2) provides remote desktop and file transfer between your own computers. A single binary, `ord` (installed as the terminal command `cl`; `main::COMMAND`), is the host, client, launcher GUI, setup tool and Chrome native-messaging companion. Linux X11 is the primary target. The Windows and macOS paths are experimental and only partly tested. `docs/design.md` is the design doc, and `docs/always-on-hosting.md` is the spec for background hosting.
+Computer Link (formerly Open Remote Desktop, ORD) provides remote desktop and file transfer between your own computers. A single binary, `computer-link` (installed as the terminal command `cl`; `PROGRAM` and `COMMAND` in `src/lib.rs`), is the host, client, launcher GUI, setup tool and Chrome native-messaging companion. Linux X11 is the primary target. The Windows and macOS paths are experimental and only partly tested. `docs/design.md` is the design doc, and `docs/always-on-hosting.md` is the spec for background hosting.
 
 ## Commands
 
@@ -12,17 +12,17 @@ cargo fmt && cargo clippy --release --all-targets
 cargo test --release                  # unit tests + tests/linux_cli.rs
 cargo test --release lan::tests       # one module; or a test name substring
 cargo test restart_reopens -- --ignored   # Xvfb-only launcher test
-ORD_SMOKE_ADDR=100.x.y.z:47820 cargo test desktop_sessions -- --ignored  # needs a second host, see README "Tests"
-./target/release/ord config --check   # report deps/encoders/LAN addresses without changing anything
+COMPUTER_LINK_SMOKE_ADDR=100.x.y.z:47820 cargo test desktop_sessions -- --ignored  # needs a second host, see README "Tests"
+./target/release/computer-link config --check   # report deps/encoders/LAN addresses without changing anything
 ```
 
 `tests/linux_cli.rs` runs the built binary with `HOME` and the `XDG_*` variables pointed at a temp dir, so it never touches the real install.
 
-Running `ord config` (without `--check`) installs the build as `~/.local/share/open-remote-desktop/bin/ord` and offers to restart the background host. **Restarting the host ends any live desktop session**, and the user often controls this machine through ORD from Room-PC. Don't restart the installed host without asking. Installing a new copy is enough: the background host and the launcher restart onto it by themselves once nobody is connected (`update::Program`), and the launcher also builds new commits from `origin/master` by itself.
+Running `computer-link config` (without `--check`) installs the build as `~/.local/share/computer-link/bin/computer-link` and offers to restart the background host. **Restarting the host ends any live desktop session**, and the user often controls this machine through Computer Link from Room-PC. Don't restart the installed host without asking. Installing a new copy is enough: the background host and the launcher restart onto it by themselves once nobody is connected (`update::Program`), and the launcher also builds new commits from `origin/master` by itself.
 
 ## Architecture
 
-- **Process model.** `main.rs` dispatches clap subcommands. On Linux, `ord background-host --login` (started through XDG autostart) supervises the `ord host --managed` child (`hosting.rs`). Foreground hosts, the launcher and the supervisor coordinate over a per-user Unix socket and lock (`hosting::Control`). The launcher (`gui.rs`, eframe/egui) enforces a single instance (`launcher.rs`). It runs each outgoing session (`ord connect`) as a **child process**, and reads that child's log lines to show status (`interpret_session`). If you change client log messages, check `interpret_session` and the `connected to ` prefix it parses.
+- **Process model.** `lib.rs` dispatches clap subcommands (`src/main.rs` and the legacy `src/bin/ord.rs` only call it). On Linux, `computer-link background-host --login` (started through XDG autostart) supervises the `computer-link host --managed` child (`hosting.rs`). Foreground hosts, the launcher and the supervisor coordinate over a per-user Unix socket and lock (`hosting::Control`). The launcher (`gui.rs`, eframe/egui) enforces a single instance (`launcher.rs`). It runs each outgoing session (`computer-link connect`) as a **child process**, and reads that child's log lines to show status (`interpret_session`). If you change client log messages, check `interpret_session` and the `connected to ` prefix it parses.
 - **Transport.** Everything uses one QUIC connection (`quinn`) on UDP 47820. The control bidi stream carries `Hello` → `Reply`, then `ClientControl` messages. Video is a uni stream of length-prefixed H.264 frames, input is another uni stream, and audio is Opus in datagrams. Messages are serialized with `postcard`, which encodes enum variants **by index**. Only append new `Request`/`Reply` variants. Never reorder or remove them: keep obsolete ones as placeholders, the way `EthernetPair` and `Library(Retired)` are kept. `proto::VERSION` must match exactly between client and host.
 - **Access control.** The host binds `0.0.0.0:port` (`host.rs::listen`) and branches on the source IP in `handle`:
   - **Tailscale address (100.64/10).** `tailnet::authorize` (tailscale whois) must report an untagged device owned by the host's own user. TLS doesn't authenticate anything here; WireGuard does (`net::TailnetVerifier` accepts any certificate).
@@ -37,3 +37,4 @@ Running `ord config` (without `--check`) installs the build as `~/.local/share/o
 
 - When behaviour changes, update `README.md` (user-facing) and `docs/design.md` (code table and connection design).
 - Require a Tailscale-issued ticket for direct LAN sessions and file transfers.
+- The project was called Open Remote Desktop (ORD). Names other machines or older versions see keep the old spelling on purpose: the ALPN `ord/1`, the certificate name `ord`, the `x-ord-power-agent` header and the `.ord-` partial file prefix. The `LEGACY_*` constants and the `ord` binary target exist only to migrate old installs.

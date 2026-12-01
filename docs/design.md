@@ -31,7 +31,7 @@ input tests. Not yet tested between two machines.
 
 | File | Purpose |
 | --- | --- |
-| `src/main.rs` | Launcher and CLI commands |
+| `src/lib.rs` | Launcher and CLI commands. `src/main.rs` (the `computer-link` program) and `src/bin/ord.rs` (the legacy `ord` program, see Rename) only call it |
 | `src/launcher.rs`, `src/terminal.rs` | Single-instance launcher, `cl restart`, and adding the `cl` terminal command when the launcher opens |
 | `src/update.rs`, `build.rs` | Updating from GitHub before a plain `cl` opens the launcher, `cl update`, and the launcher's Check for updates; `cl config` after each install; `Program`, which the launcher and background host watch to restart onto a new install |
 | `src/gui.rs` | Launcher state: device probing, host control, outgoing session processes and settings changes |
@@ -127,7 +127,7 @@ connection before a reply arrives.
 
 Wake-on-LAN broadcasts a magic packet to UDP port 9 on the sender's private
 and link-local IPv4 subnets. The client can send it directly or ask an
-authenticated, awake ORD host on the target's LAN to broadcast it. The
+authenticated, awake Computer Link host on the target's LAN to broadcast it. The
 launcher keeps the target's MAC address and optional relay in its preferences.
 The power request and reply variants are appended so existing wire tags stay
 compatible.
@@ -137,15 +137,15 @@ compatible.
 The separate `cl power-agent` process serves the power panel on its
 Tailscale IPv4 address and configured TCP port. On Linux and Windows,
 `cl config` registers it at sign-in independently of desktop hosting. On
-Linux that is its own autostart entry. On Windows it shares ORD's single
-Run-key entry, so Task Manager lists `ord` once: `background-host --login`
+Linux that is its own autostart entry. On Windows it shares Computer Link's single
+Run-key entry, so Task Manager lists `computer-link` once: `background-host --login`
 starts the agent, then hosts only if Host at sign-in is on. The browser uses HTTP inside Tailscale’s encrypted
 WireGuard tunnel. The host checks the connecting address with Tailscale
 before it handles any HTTP requests and accepts only untagged devices from
 the same account. The agent rebinds when the local Tailscale identity or
 configured port changes.
 
-The launcher creates a five-minute, single-use code in the local ORD data
+The launcher creates a five-minute, single-use code in the local Computer Link data
 directory. It displays both a QR code and a copyable URL with the code in the
 fragment. The browser redeems it by POST and stores the session token in
 origin-scoped local storage. The browser sends the token in the Authorization
@@ -153,7 +153,7 @@ header for API requests. Codes and sessions are scoped to the host address,
 port and Tailscale user. The launcher can revoke all sessions, and serialized
 updates prevent concurrent redemption. The server checks the exact origin
 and JSON content type for POSTs. The browser keeps the selected computer, its
-ORD port and its Wake-on-LAN MAC address in local storage.
+Computer Link port and its Wake-on-LAN MAC address in local storage.
 
 The panel lists same-owner computers from Tailscale, including offline ones.
 Sleep and shutdown run locally for the relay or use the target's power
@@ -179,8 +179,8 @@ On Windows (`hosting/windows.rs`) the same supervisor and `host --managed` pair
 starts from a `CurrentVersion\Run` value (`background-host --login`). The
 supervisor frees the console it is started with and shows a tray icon
 (`tray.rs`, `tray-icon` on its own Win32 message-loop thread) with the host's
-state, Open ORD and Stop hosting. Control uses per-user named pipes
-(`\\.\pipe\open-remote-desktop-<user>-host` and `-supervisor`) speaking the same
+state, Open Computer Link and Stop hosting. Control uses per-user named pipes
+(`\\.\pipe\computer-link-<user>-host` and `-supervisor`) speaking the same
 `S`/`Q` bytes, with a length-prefixed JSON reply so the server can wait for the
 client to read before closing. Lock files under `data\run` mark running
 processes. The stop marker records the logon session ID (token
@@ -203,27 +203,27 @@ to come forward. Otherwise it starts `cl gui --ready-file` in a new session
 uses the same path. `cl gui --foreground` keeps the old attached behaviour.
 
 When the first launcher of a login opens, a background thread makes the `cl`
-terminal command available, so opening ORD by double-click is enough to use the
+terminal command available, so opening Computer Link by double-click is enough to use the
 CLI. It changes only per-user files and does nothing once the command exists.
 On Linux it installs the per-user copy if there is none and links
 `~/.local/bin/cl` to it. An existing copy is left for `cl config` to update,
 because that flow can offer to restart a running background host. On Windows
-it writes a `cl.cmd` shim next to `ord.exe` (a `.cmd`, so it never shadows the
+it writes a `cl.cmd` shim next to `computer-link.exe` (a `.cmd`, so it never shadows the
 MSVC `cl.exe` that build tools look up) and adds that folder to the user Path.
 On macOS and other Unix systems it links `~/.local/bin/cl` to the running
 program, relinks a dangling
-link after ORD moves, and adds `~/.local/bin` to the shell's login profile
-unless the profile already mentions it. The program file stays `ord`; only the
-command is `cl` (`main::COMMAND`, also clap's `bin_name`). The `ord` link
-earlier versions made is removed when it still points to ORD.
+link after Computer Link moves, and adds `~/.local/bin` to the shell's login profile
+unless the profile already mentions it. The program file is `computer-link`;
+only the command is `cl` (`COMMAND` in `src/lib.rs`, also clap's `bin_name`). The `ord` link
+earlier versions made is removed when it still points to Computer Link.
 
 ## Updates
 
-`build.rs` records the commit (`ORD_COMMIT`) and the main checkout
-(`ORD_REPO`, from `git rev-parse --git-common-dir`, so a build in a linked
+`build.rs` records the commit (`COMPUTER_LINK_COMMIT`) and the main checkout
+(`COMPUTER_LINK_REPO`, from `git rev-parse --git-common-dir`, so a build in a linked
 worktree still points at the user's clone) and adds the short commit to
 `cl --version`. It reruns only when `HEAD` or the branch ref changes, so
-local edits don't trigger a rebuild. A build without `ORD_COMMIT` can never
+local edits don't trigger a rebuild. A build without `COMPUTER_LINK_COMMIT` can never
 update itself, so when `git` can't run it reads `HEAD`, the loose ref or
 `packed-refs` from `.git` itself (following a worktree's `gitdir:` and
 `commondir`). If that fails too it prints a cargo warning and watches a path
@@ -236,9 +236,9 @@ A plain `cl` in a terminal runs `update::on_launch` before `launcher::open`.
 `cl update` runs the same steps without the launcher. The steps:
 
 1. Skip everything without a terminal on stdin and stdout, with
-   `--skip-checks` or `ORD_SKIP_CHECKS`, or when a launcher is already open.
+   `--skip-checks` or `COMPUTER_LINK_SKIP_CHECKS`, or when a launcher is already open.
    Take `update.lock` in the data directory so two runs don't build at once.
-2. `git fetch origin master` in `ORD_REPO`, with `GIT_TERMINAL_PROMPT=0` and
+2. `git fetch origin master` in `COMPUTER_LINK_REPO`, with `GIT_TERMINAL_PROMPT=0` and
    a 20 s limit. Build only when the running commit is an ancestor of
    `origin/master`. A build with unpushed or unknown commits is left alone.
    `update.json` remembers a commit that failed to build, and a plain `cl`
@@ -248,18 +248,18 @@ A plain `cl` in a terminal runs `update::on_launch` before `launcher::open`.
    cargo's JSON messages. The user's checkout gets only the fetch: its
    branch, index and uncommitted files aren't touched, which keeps
    work-in-progress out of the installed program. The separate target
-   directory is also never locked by a running ORD, which matters on
+   directory is also never locked by a running Computer Link, which matters on
    Windows. A worktree already at the commit is left as it is, so an
    unchanged commit costs only cargo's freshness check.
 4. Replace the running program and, on Linux, the per-user copy, then run
    `cl config` from it (below). A launcher that opened during the build
    starts its sessions from its own program path, so it notices the new file
    and restarts onto it once no session from it is open (below). Unix renames a copy
-   over the old file. Windows renames the running `ord.exe` to `ord.exe.old`
+   over the old file. Windows renames the running `computer-link.exe` to `computer-link.exe.old`
    (or `.old-N` while an old copy still runs) and deletes those copies on a
    later update. The path stays the same, so the firewall rule, Path entry
    and Chrome registration still apply.
-5. Start the new program with the same arguments and `ORD_UPDATED_FROM` set
+5. Start the new program with the same arguments and `COMPUTER_LINK_UPDATED_FROM` set
    (`exec` on Unix, wait-and-exit on Windows). It skips the update, then runs
    `config::check_dependencies`: the GStreamer, Tailscale and Linux session
    and kernel checks from `cl config`, in check-only mode, printing
@@ -281,7 +281,7 @@ sessions meanwhile, because its own program path is gone.
 
 Every install, from a terminal or the launcher, then runs `cl config` from
 the installed program (`update::reconfigure`) with stdin closed, so
-`Setup::can_ask` is false: it refreshes ORD's own per-user files (installed
+`Setup::can_ask` is false: it refreshes Computer Link's own per-user files (installed
 copy, `cl` link, startup entry, Chrome companion, MCP registrations, Windows
 Path), prints the system changes it would make, and never offers the host
 restart. Its output goes to the terminal or the Activity log, and a
@@ -305,8 +305,8 @@ autostart, the tray and the Chrome extension open it without a terminal, so
 3. Starts `update::check` when `CHECK_EVERY` (5 minutes) has passed or
    `update::remote_stamp` changed: the mtimes of
    `.git/refs/remotes/origin/<branch>` and `.git/packed-refs` in
-   `ORD_REPO`, which a push or pull in the clone updates. The stamp is
-   re-read after each check so ORD's own fetch doesn't trigger another.
+   `COMPUTER_LINK_REPO`, which a push or pull in the clone updates. The stamp is
+   re-read after each check so Computer Link's own fetch doesn't trigger another.
    Automatic results other than a newer commit, including fetch errors when
    offline, go to the Activity log only.
 
@@ -320,6 +320,46 @@ icon are released, and starts the new program with the same arguments:
 detached process on Windows. A supervisor older than this does not do this,
 so the first move onto it needs **Stop hosting**, then **Start hosting**. Errors are printed and the launcher
 opens anyway. Only a failure to start the new program stops `cl`.
+
+## Rename
+
+The project was Open Remote Desktop (ORD), with the program `ord`, until it
+became Computer Link. Installs from before the rename have to keep working
+without anyone touching them:
+
+- **Updates.** An old updater runs `cargo build --bin ord` and installs the
+  result over its own program, then runs `config` from it. So `Cargo.toml`
+  keeps an `ord` binary target (`src/bin/ord.rs`), which calls the same
+  `computer_link::main` as `computer-link`. The code lives in a library
+  (`src/lib.rs`) so both targets link it without compiling it twice. New
+  updaters build only `--bin computer-link`. Drop the `ord` target once
+  every computer runs Computer Link.
+- **Handover.** `update::successor` is the program under its new name when
+  this one runs under the old name and `cl config` has put the new one in
+  place: the per-user copy on Linux, `computer-link.exe` beside `ord.exe` on
+  Windows (the Windows `config` copies it there with `update::install`).
+  `hosting::supervise` starts it instead of supervising, so an old
+  supervisor that restarts onto the new `ord` ends up on the startup entry's
+  program.
+- **Data.** `settings::data_dir` copies the old data folder
+  (`open-remote-desktop`) to the new one (`computer-link`) the first time a
+  process asks for it, skipping `bin`, `run` and `*.lock`. The copy is
+  staged beside the target and renamed into place. The old folder stays, so
+  old processes still running keep their files.
+- **Running hosts.** `hosting::status` and `hosting::stop` also ask a host on
+  the old control names (`$XDG_RUNTIME_DIR/ord` on Linux, the
+  `open-remote-desktop-*` pipes on Windows), so the launcher shows an old
+  host and doesn't start a second one while it runs.
+- **Registrations.** `cl config` removes the old startup entries
+  (`open-remote-desktop-*.desktop`; the "Open Remote Desktop" and
+  "ORD Phone Power" Run values, carrying a Task Manager "Disabled" over),
+  the old Chrome companion (`com.open_remote_desktop.ord`) and an `ord` MCP
+  server that runs Computer Link. The Windows firewall fix deletes the
+  matching "Open Remote Desktop" rule before adding the new one.
+- **Kept names.** What crosses the network or another version reads keeps the
+  old spelling: the ALPN `ord/1`, the certificate name `ord`, the
+  `x-ord-power-agent` header, the `.ord-` partial file prefix, and the phone
+  panel's `ord-power-*` browser storage keys.
 
 ## File transfer
 
@@ -510,9 +550,11 @@ after disconnect is controlled by the host and command.
 `cl config` registers the server (`agents.rs`). For Claude Code it uses `claude
 mcp add --scope user`, because Claude Code keeps rewriting `~/.claude.json`
 while it runs. For Codex it edits `config.toml` with `toml_edit`, which keeps
-the rest of the file, and replaces it atomically. An entry counts as ORD's only
-when its command is a program named `ord`. Any other `ord` entry is left alone,
-both when registering and on `cl uninstall`.
+the rest of the file, and replaces it atomically. An entry counts as Computer Link's only
+when its command is a program named `computer-link` (or `ord`, from before
+the rename). Any other entry with the name is left alone, both when
+registering and on `cl uninstall`. Registering also removes an `ord` entry
+from before the rename that runs Computer Link.
 
 ## Access control
 

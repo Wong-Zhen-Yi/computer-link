@@ -131,7 +131,7 @@ impl Gui {
         {
             push_log(
                 &self.log,
-                "update: a new version of ORD was installed".into(),
+                "update: a new version of Computer Link was installed".into(),
             );
             self.updates = Updates::Installed(program.path().to_path_buf());
             return;
@@ -165,7 +165,7 @@ impl Gui {
             push_log(&self.log, format!("update: {why}"));
             if first {
                 self.notice
-                    .get_or_insert(format!("ORD can't update itself: {why}"));
+                    .get_or_insert(format!("Computer Link can't update itself: {why}"));
             }
             return;
         }
@@ -210,7 +210,7 @@ impl Gui {
                             Check::Ahead { ours, tracking } => {
                                 format!("this build ({ours}) is newer than {tracking}")
                             }
-                            _ => "ORD is up to date".into(),
+                            _ => "Computer Link is up to date".into(),
                         };
                         push_log(&self.log, format!("update: {text}"));
                         Updates::Idle
@@ -222,7 +222,9 @@ impl Gui {
                     }
                     Ok(check) => {
                         let text = match &check {
-                            Check::Current(commit) => format!("ORD is up to date ({commit})"),
+                            Check::Current(commit) => {
+                                format!("Computer Link is up to date ({commit})")
+                            }
                             Check::Ahead { ours, tracking } => {
                                 format!("this build ({ours}) is newer than {tracking}")
                             }
@@ -280,12 +282,12 @@ impl Gui {
         };
         self.updates = match update::restart_launcher(exe) {
             Ok(()) => {
-                push_log(&self.log, "update: restarting ORD".into());
+                push_log(&self.log, "update: restarting Computer Link".into());
                 Updates::Restarting
             }
             Err(e) => {
                 self.notice = Some(format!(
-                    "ORD was updated but could not restart: {e:#}. Close it and run `cl`"
+                    "Computer Link was updated but could not restart: {e:#}. Close it and run `cl`"
                 ));
                 Updates::Idle
             }
@@ -309,7 +311,7 @@ impl Gui {
                     .height(26.0);
                 if ui
                     .add(button)
-                    .on_hover_text("Look for a newer ORD on GitHub")
+                    .on_hover_text("Look for a newer Computer Link on GitHub")
                     .clicked()
                 {
                     // A new check replaces the last one's error.
@@ -343,8 +345,8 @@ impl Gui {
                 let label = format!("Update to {summary}");
                 let button = Button::new(&label).kind(Kind::Primary).height(26.0);
                 let response = ui.add(button).on_hover_text(
-                    "ORD builds this by itself once nothing is connected. Click to build it \
-                     now, which can take several minutes. ORD restarts when no session is \
+                    "Computer Link builds this by itself once nothing is connected. Click to build it \
+                     now, which can take several minutes. Computer Link restarts when no session is \
                      open from here, and hosting restarts once nobody is connected.",
                 );
                 if response.clicked() {
@@ -354,7 +356,7 @@ impl Gui {
             }
             Updates::Building { summary, .. } => {
                 busy(ui, &format!("Building {summary}")).on_hover_text(
-                    "Cargo's progress is under Activity. ORD restarts when the build is done \
+                    "Cargo's progress is under Activity. Computer Link restarts when the build is done \
                      and no session is open from here.",
                 );
             }

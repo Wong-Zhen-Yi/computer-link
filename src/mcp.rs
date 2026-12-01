@@ -1,10 +1,10 @@
 //! `cl mcp`: a Model Context Protocol server, so coding agents such as Claude
-//! Code and Codex can use ORD. It speaks JSON-RPC 2.0 over stdin and stdout,
+//! Code and Codex can use Computer Link. It speaks JSON-RPC 2.0 over stdin and stdout,
 //! one message per line (the MCP stdio transport), and offers the launcher's
 //! main actions as tools. Standard output carries only protocol messages;
 //! logs go to standard error, which both agents keep in their own logs.
 //!
-//! The desktop and file tools use ORD's authenticated connections. Remote
+//! The desktop and file tools use Computer Link's authenticated connections. Remote
 //! commands use SSH to the selected device's Tailscale IP.
 
 mod ssh;
@@ -24,7 +24,10 @@ use crate::lan::Route;
 use crate::{client, launcher, proto, sync, transfer};
 
 /// The name agents list the server under.
-pub const NAME: &str = "ord";
+pub const NAME: &str = "computer-link";
+/// The name before the rename to Computer Link. `cl config` removes a
+/// registration under it that runs Computer Link.
+pub const LEGACY_NAME: &str = "ord";
 
 /// Protocol revisions this server speaks, newest first. A client that asks
 /// for one of them gets it back; any other client gets the newest.
@@ -39,13 +42,13 @@ const INVALID_PARAMS: i64 = -32602;
 /// gives up on the host after 15 s, and LAN pairing comes first.
 const SESSION_WAIT: Duration = Duration::from_secs(25);
 
-const INSTRUCTIONS: &str = "Open Remote Desktop (ORD) connects this computer to the user's own \
+const INSTRUCTIONS: &str = "Computer Link connects this computer to the user's own \
 devices on their Tailscale tailnet. Call list_devices first to find device names and which ones \
 are hosting. send_files copies local files to a device. sync_folder mirrors a folder to or from \
 a device, copying only what changed. run_command runs a shell command over \
 SSH on one of the user's devices and returns its exit status and output. start_session opens a \
 remote desktop window on this computer that the user watches and controls; the agent cannot see \
-or control the remote screen itself. open_launcher opens the ORD app window.";
+or control the remote screen itself. open_launcher opens the Computer Link app window.";
 
 type Out = Arc<Mutex<std::io::Stdout>>;
 
@@ -148,8 +151,8 @@ fn initialize(params: &Value) -> Value {
         "capabilities": { "tools": { "listChanged": false } },
         "serverInfo": {
             "name": NAME,
-            "title": "Open Remote Desktop",
-            "version": env!("ORD_VERSION"),
+            "title": "Computer Link",
+            "version": env!("COMPUTER_LINK_VERSION"),
         },
         "instructions": INSTRUCTIONS,
     })
@@ -160,7 +163,7 @@ fn port_schema() -> Value {
         "type": "integer",
         "minimum": 1,
         "maximum": 65535,
-        "description": format!("The host's ORD port. Defaults to {}.", proto::DEFAULT_PORT),
+        "description": format!("The host's Computer Link port. Defaults to {}.", proto::DEFAULT_PORT),
     })
 }
 
@@ -194,7 +197,7 @@ fn tools() -> Value {
             "name": "list_devices",
             "title": "List devices",
             "description": "List this account's devices on the tailnet: OS, Tailscale address, \
-                whether Tailscale reaches it directly or through a relay, and whether ORD is \
+                whether Tailscale reaches it directly or through a relay, and whether Computer Link is \
                 hosting there (and free, or already in a session).",
             "inputSchema": {
                 "type": "object",
@@ -352,8 +355,8 @@ fn tools() -> Value {
         },
         {
             "name": "open_launcher",
-            "title": "Open the ORD window",
-            "description": "Open the ORD app window on this computer, or bring it to the front \
+            "title": "Open the Computer Link window",
+            "description": "Open the Computer Link app window on this computer, or bring it to the front \
                 if it is already open.",
             "inputSchema": { "type": "object", "properties": {} },
             "annotations": {
@@ -442,7 +445,7 @@ async fn list_devices(args: PortArgs) -> Result<Reply> {
                 "address": d.address.map(|ip| ip.to_string()),
                 "online": d.online,
                 "path": d.path,
-                "ord": d.app.unwrap_or_else(|| "offline".into()),
+                "computer_link": d.app.unwrap_or_else(|| "offline".into()),
             })
         })
         .collect();
@@ -592,13 +595,14 @@ fn start_session(args: SessionArgs) -> Result<Reply> {
     ));
     let log = File::create(&log_path)
         .with_context(|| format!("could not create {}", log_path.display()))?;
-    let mut command = Command::new(std::env::current_exe().context("cannot find the ord program")?);
+    let mut command =
+        Command::new(std::env::current_exe().context("cannot find the Computer Link program")?);
     command
         .args(["connect", &args.device, "--profile", "game"])
         .arg(format!("--port={port}"))
         .arg(format!("--via={}", route.as_arg()))
         // `connected to …` is an info line, so keep it in the log.
-        .env("RUST_LOG", "ord=info")
+        .env("RUST_LOG", "computer_link=info")
         .stdin(Stdio::null())
         .stdout(log.try_clone()?)
         .stderr(log);
@@ -661,16 +665,17 @@ fn open_launcher() -> Result<Reply> {
     let was_open = launcher::is_open()?;
     launcher::open_detached()?;
     if was_open {
-        Reply::ok("The ORD window was already open. It was brought to the front.")
+        Reply::ok("The Computer Link window was already open. It was brought to the front.")
     } else {
-        Reply::ok("Opened the ORD window.")
+        Reply::ok("Opened the Computer Link window.")
     }
 }
 
-/// Whether `path` is an ORD program, for telling ORD's agent registration
-/// apart from another server that happens to be called `ord`.
-pub fn is_ord_program(path: &Path) -> bool {
-    path.file_stem().is_some_and(|stem| stem == "ord")
+/// Whether `path` is Computer Link, under its name or its name from before
+/// the rename, for telling its agent registration apart from another server
+/// with the same name.
+pub fn is_program(path: &Path) -> bool {
+    path.file_stem().is_some_and(|stem| stem == crate::PROGRAM) || crate::update::is_legacy(path)
 }
 
 #[cfg(test)]
@@ -848,11 +853,15 @@ mod tests {
     }
 
     #[test]
-    fn only_ord_programs_count_as_ord() {
-        assert!(is_ord_program(Path::new(
+    fn only_computer_link_programs_count() {
+        assert!(is_program(Path::new(
+            "/home/u/.local/share/computer-link/bin/computer-link"
+        )));
+        assert!(is_program(Path::new("computer-link.exe")));
+        assert!(is_program(Path::new(
             "/home/u/.local/share/open-remote-desktop/bin/ord"
         )));
-        assert!(is_ord_program(Path::new("ord.exe")));
-        assert!(!is_ord_program(Path::new("/usr/bin/node")));
+        assert!(is_program(Path::new("ord.exe")));
+        assert!(!is_program(Path::new("/usr/bin/node")));
     }
 }

@@ -4,13 +4,16 @@ use std::collections::HashMap;
 use std::fs::{self, OpenOptions};
 use std::io::Write;
 use std::path::{Path, PathBuf};
+use std::sync::Once;
 
 use anyhow::{Context, Result, ensure};
 use serde::{Deserialize, Serialize};
 
 use crate::proto::DEFAULT_PORT;
 
-pub const APP_ID: &str = "open-remote-desktop";
+pub const APP_ID: &str = "computer-link";
+/// The data folder's name before the rename to Computer Link.
+const LEGACY_APP_ID: &str = "open-remote-desktop";
 
 #[derive(Clone, Serialize, Deserialize)]
 #[serde(default)]
@@ -34,7 +37,72 @@ impl Default for Settings {
 }
 
 pub fn data_dir() -> Result<PathBuf> {
-    eframe::storage_dir(APP_ID).context("could not find ORD's user data directory")
+    static MIGRATE: Once = Once::new();
+    let dir = eframe::storage_dir(APP_ID)
+        .context("could not find Computer Link's user data directory")?;
+    MIGRATE.call_once(|| {
+        if let Some(old) = eframe::storage_dir(LEGACY_APP_ID)
+            && let Err(e) = migrate(&old, &dir)
+        {
+            log::warn!(
+                "could not copy settings from {} to {}: {e:#}",
+                old.display(),
+                dir.display()
+            );
+        }
+    });
+    Ok(dir)
+}
+
+/// Copies the data folder from before the rename to Computer Link (settings,
+/// keys, paired phones, the launcher's state) into `new`, the first time
+/// this version runs. The old folder stays as it was, so a copy from before
+/// the rename that is still running keeps working until it hands over.
+///
+/// Leaves out the per-user program copy (`bin`) and the locks and control
+/// files (`run`, `*.lock`), which belong to the running processes. The copy
+/// is made beside `new` and renamed into place, so another process
+/// migrating at the same moment never sees half a folder.
+fn migrate(old: &Path, new: &Path) -> Result<()> {
+    if new.exists() || !old.is_dir() {
+        return Ok(());
+    }
+    let parent = new.parent().context("missing data folder parent")?;
+    fs::create_dir_all(parent)?;
+    let staged = tempfile::tempdir_in(parent)?;
+    copy_tree(old, staged.path(), true)?;
+    let staged = staged.keep();
+    if let Err(e) = fs::rename(&staged, new) {
+        let _ = fs::remove_dir_all(&staged);
+        // Another process finished first.
+        if !new.exists() {
+            return Err(e).context("could not move the copied settings into place");
+        }
+    }
+    log::info!("copied settings from {}", old.display());
+    Ok(())
+}
+
+fn copy_tree(from: &Path, to: &Path, top: bool) -> Result<()> {
+    for entry in fs::read_dir(from)? {
+        let entry = entry?;
+        let name = entry.file_name();
+        let kind = entry.file_type()?;
+        let skip =
+            top && (name == "bin" || name == "run") || name.to_string_lossy().ends_with(".lock");
+        let target = to.join(&name);
+        if skip {
+            continue;
+        } else if kind.is_dir() {
+            fs::create_dir(&target)?;
+            fs::set_permissions(&target, entry.metadata()?.permissions())?;
+            copy_tree(&entry.path(), &target, false)?;
+        } else if kind.is_file() {
+            // Keeps each file's permissions, such as a private key's 0600.
+            fs::copy(entry.path(), &target)?;
+        }
+    }
+    Ok(())
 }
 
 impl Settings {
@@ -42,8 +110,8 @@ impl Settings {
         let dir = data_dir()?;
         match fs::read(dir.join("host.json")) {
             Ok(bytes) => {
-                let settings: Self =
-                    serde_json::from_slice(&bytes).context("invalid ORD host settings")?;
+                let settings: Self = serde_json::from_slice(&bytes)
+                    .context("invalid Computer Link host settings")?;
                 ensure!(
                     settings.port != 0,
                     "the configured host port must be at least 1"
@@ -68,7 +136,7 @@ impl Settings {
                 }
                 Ok(settings)
             }
-            Err(e) => Err(e).context("could not read ORD host settings"),
+            Err(e) => Err(e).context("could not read Computer Link host settings"),
         }
     }
 
@@ -101,4 +169,40 @@ pub fn atomic_write(path: &Path, write: impl FnOnce(&mut fs::File) -> Result<()>
     file.persist(path)
         .with_context(|| format!("could not write {}", path.display()))?;
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn migration_copies_settings_but_not_the_program_or_locks() -> Result<()> {
+        let home = tempfile::tempdir()?;
+        let old = home.path().join("open-remote-desktop");
+        let new = home.path().join("computer-link");
+        fs::create_dir_all(old.join("bin"))?;
+        fs::create_dir_all(old.join("run"))?;
+        fs::create_dir_all(old.join("phones"))?;
+        fs::write(old.join("host.json"), "{}")?;
+        fs::write(old.join("phones/a.json"), "a")?;
+        fs::write(old.join("bin/ord"), "program")?;
+        fs::write(old.join("run/host.lock"), "")?;
+        fs::write(old.join("launcher.lock"), "")?;
+
+        migrate(&old, &new)?;
+        assert_eq!(fs::read_to_string(new.join("host.json"))?, "{}");
+        assert_eq!(fs::read_to_string(new.join("phones/a.json"))?, "a");
+        assert!(!new.join("bin").exists());
+        assert!(!new.join("run").exists());
+        assert!(!new.join("launcher.lock").exists());
+        assert!(old.join("bin/ord").is_file(), "the old folder stays");
+
+        // Once the new folder exists, it is never overwritten.
+        fs::write(new.join("host.json"), "new")?;
+        migrate(&old, &new)?;
+        assert_eq!(fs::read_to_string(new.join("host.json"))?, "new");
+        let names: Vec<_> = fs::read_dir(home.path())?.collect();
+        assert_eq!(names.len(), 2, "no staging folder is left behind");
+        Ok(())
+    }
 }

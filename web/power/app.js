@@ -52,7 +52,7 @@ function showDevice() {
   mac.value = saved?.mac ?? "";
   port.value = saved?.port || target.port;
   byId("wake-note").textContent = target.relay
-    ? "This computer serves the panel. To wake it, pair with another awake ORD computer on its LAN."
+    ? "This computer serves the panel. To wake it, pair with another awake computer running Computer Link on its LAN."
     : "Wake sends a packet from the relay. The relay must share this computer’s LAN, and Wake-on-LAN must be enabled.";
   updateButtons();
 }
@@ -142,7 +142,7 @@ async function send(action) {
     return;
   }
   if (!Number.isInteger(targetPort) || targetPort < 1 || targetPort > 65535) {
-    showStatus("Enter an ORD port from 1 to 65535.", true);
+    showStatus("Enter a Computer Link port from 1 to 65535.", true);
     port.closest("details").open = true;
     port.focus();
     return;
