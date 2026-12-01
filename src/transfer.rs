@@ -1178,7 +1178,7 @@ pub(crate) struct Opened {
     pub via: &'static str,
 }
 
-/// Opens a file connection to `device`: over a shared LAN (paired over
+/// Opens a file or preview connection to `device`: over a shared LAN (paired over
 /// Tailscale, or with the pairing saved for when Tailscale can't reach it),
 /// or over Tailscale, as `route` says.
 pub(crate) async fn open_route(device: &str, port: u16, route: Route) -> Result<Opened> {

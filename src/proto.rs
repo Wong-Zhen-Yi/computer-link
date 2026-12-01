@@ -10,6 +10,8 @@
 //! - files (bidirectional, client opens one per file): `Upload`, the file's
 //!   bytes, then `UploadReply` from the host. A sender that may resume
 //!   appends `UploadResume` and waits for `UploadReply::Resume` first.
+//! - preview (the control stream of a `Preview` or `LanPreview` connection):
+//!   after `Reply::Preview`, a JPEG of the host's screen about once a second.
 //! - sync (bidirectional, client opens one per operation, on a `Sync` or
 //!   `LanSync` connection): a `SyncOp`, then what that operation describes.
 //!
@@ -105,6 +107,20 @@ pub enum Request {
     LanProbe {
         key: LanTicket,
     },
+    /// Opens a view-only preview of the host's screen. The host answers
+    /// `Reply::Preview`, then sends a picture on the control stream about
+    /// once a second until the viewer closes the connection: a little-endian
+    /// `u32` length and that many bytes of JPEG, or a length of 0 when the
+    /// screen hasn't changed. Screens wider than `max_width` are scaled down.
+    Preview {
+        max_width: u32,
+    },
+    /// Redeems a `LanPair` ticket or a saved LAN key on the direct LAN
+    /// connection to open a preview, like `Preview`.
+    LanPreview {
+        ticket: LanTicket,
+        max_width: u32,
+    },
 }
 
 #[derive(Debug, Serialize, Deserialize)]
@@ -126,6 +142,8 @@ pub enum Reply {
     /// Retired phone-link reply. Kept to reserve its wire tag.
     RetiredPhoneLink(Option<String>),
     PowerAccepted,
+    /// Accepts a `Preview`: frames follow on the same stream.
+    Preview,
 }
 
 #[derive(Debug, Clone, Copy, Serialize, Deserialize)]
@@ -523,6 +541,12 @@ mod tests {
             },
         };
         assert_eq!(postcard::to_stdvec(&hello).unwrap(), [1, 12, 0, 0]);
+        let hello = Hello {
+            version: VERSION,
+            request: Request::Preview { max_width: 5 },
+        };
+        assert_eq!(postcard::to_stdvec(&hello).unwrap(), [1, 15, 5]);
+        assert_eq!(postcard::to_stdvec(&Reply::Preview).unwrap(), [10]);
     }
 
     #[test]

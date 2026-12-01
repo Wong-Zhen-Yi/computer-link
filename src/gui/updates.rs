@@ -200,6 +200,14 @@ impl Gui {
         !fullscreen
     }
 
+    /// Whether a plain `cl` may restart this launcher: nothing it runs
+    /// would end, meaning no session, backup or update build or restart.
+    pub(super) fn idle_for_restart(&mut self) -> bool {
+        self.open_sessions() == 0
+            && self.backups.running().is_none()
+            && !matches!(self.updates, Updates::Building { .. } | Updates::Restarting)
+    }
+
     /// Starts checks, builds and restarts by itself: see the module notes.
     /// Looks at most every [`LOOK_EVERY`].
     fn watch_updates(&mut self, ctx: &egui::Context) {

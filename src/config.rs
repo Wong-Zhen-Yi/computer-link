@@ -55,10 +55,6 @@ struct Setup {
     check_only: bool,
     yes: bool,
     interactive: bool,
-    /// Print only what needs attention, with the advice that follows it.
-    quiet: bool,
-    /// Whether the last reported item was printed.
-    shown: bool,
     problems: Vec<&'static str>,
     warnings: Vec<&'static str>,
 }
@@ -69,18 +65,13 @@ impl Setup {
             check_only,
             yes,
             interactive: io::stdin().is_terminal() && io::stdout().is_terminal(),
-            quiet: false,
-            shown: true,
             problems: Vec::new(),
             warnings: Vec::new(),
         }
     }
 
     fn report(&mut self, mark: Mark, name: &'static str, detail: impl Display) {
-        self.shown = !self.quiet || matches!(mark, Mark::Warning | Mark::Problem);
-        if self.shown {
-            line(mark, name, detail);
-        }
+        line(mark, name, detail);
         match mark {
             Mark::Problem => self.problems.push(name),
             Mark::Warning => self.warnings.push(name),
@@ -96,9 +87,7 @@ impl Setup {
     }
 
     fn say(&self, text: impl Display) {
-        if self.shown {
-            println!("       {text}");
-        }
+        println!("       {text}");
     }
 
     /// Whether Computer Link may set up its own per-user files.
@@ -246,31 +235,6 @@ pub async fn run(options: Options) -> Result<()> {
     Ok(())
 }
 
-/// The dependency checks a plain `cl` runs before it opens the launcher:
-/// GStreamer and Tailscale, plus the desktop session and kernel on
-/// Linux. Changes nothing and prints only what needs attention.
-pub async fn check_dependencies() {
-    const NAME: &str = "Dependencies";
-    let mut setup = Setup::new(true, false);
-    setup.quiet = true;
-    #[cfg(target_os = "linux")]
-    os::session(&mut setup);
-    match media::init() {
-        Ok(()) => gstreamer(&mut setup),
-        Err(e) => setup.report(Mark::Problem, "GStreamer", format!("{e:#}")),
-    }
-    #[cfg(target_os = "linux")]
-    os::kernel(&mut setup);
-    tailscale(&mut setup).await;
-    if setup.problems.is_empty() && setup.warnings.is_empty() {
-        line(Mark::Ready, NAME, "GStreamer and Tailscale are ready");
-    } else if setup.problems.is_empty() {
-        println!("       Run `cl config` to set up the optional parts.");
-    } else {
-        println!("       Run `cl config` to set up what is missing.");
-    }
-}
-
 #[cfg(target_os = "linux")]
 pub use linux::uninstall;
 #[cfg(windows)]
@@ -402,6 +366,7 @@ fn features() -> Vec<Feature> {
         .copied()
         .unwrap_or(FALLBACK_DECODER);
     let mut host = media::elements(&media::host_video(encoder, Profile::Work));
+    host.extend(media::elements(&media::host_preview(1920)));
     if let Some(audio) = media::host_audio(Profile::Work) {
         host.extend(media::elements(&audio));
     }
@@ -673,7 +638,9 @@ mod linux {
     /// The Debian package that provides a GStreamer element.
     fn debian_packages(element: &str) -> &'static [&'static str] {
         match element {
-            "ximagesrc" | "matroskademux" | "autoaudiosink" => &["gstreamer1.0-plugins-good"],
+            "ximagesrc" | "jpegenc" | "matroskademux" | "autoaudiosink" => {
+                &["gstreamer1.0-plugins-good"]
+            }
             // PulseAudio moved from its own package into plugins-good.
             "pulsesrc" | "pulsesink" => &["gstreamer1.0-plugins-good", "gstreamer1.0-pulseaudio"],
             "glimagesink" => &["gstreamer1.0-gl"],

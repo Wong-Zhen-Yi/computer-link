@@ -5,7 +5,9 @@
 //! - `launcher-restart.lock` is locked by `cl restart` to ask it to close.
 //! - `launcher-closing.lock` is locked by a launcher that agreed to close, until
 //!   it exits, so `cl restart` waits for it however long saving takes.
-//! - `launcher-focus` is rewritten by a second launch to bring the window forward.
+//! - `launcher-focus` is rewritten by a second launch to bring the window forward,
+//!   or, from a plain `cl`, to ask it to restart unless something is running
+//!   from it ([`RESTART_MARK`]).
 
 use std::fs::{self, File, OpenOptions, TryLockError};
 use std::path::{Path, PathBuf};
@@ -20,11 +22,19 @@ const CLOSING: &str = "launcher-closing.lock";
 const FOCUS: &str = "launcher-focus";
 const LOG: &str = "launcher.log";
 const POLL_EVERY: Duration = Duration::from_secs(1);
+/// Starts the focus file when a plain `cl` asks the window to restart if idle.
+const RESTART_MARK: &str = "restart";
+/// How long a plain `cl` waits for the open launcher to agree to restart.
+/// It polls every [`POLL_EVERY`], so silence after this means it stayed open.
+const RESTART_ANSWER: Duration = Duration::from_secs(5);
 
 /// What the open launcher has been asked to do.
 pub enum Request {
     Close,
     Focus,
+    /// Restart if nothing is running from this launcher, otherwise come
+    /// forward. Agree with [`Signals::agree_to_close`].
+    RestartIfIdle,
 }
 
 /// The open launcher's side of the requests above.
@@ -63,10 +73,26 @@ impl Signals {
         }
         let focus = fs::read(&self.focus).ok();
         if focus.is_some() && focus != self.focus_seen {
+            let restart = focus
+                .as_deref()
+                .is_some_and(|f| f.starts_with(RESTART_MARK.as_bytes()));
             self.focus_seen = focus;
-            return Ok(Some(Request::Focus));
+            return Ok(Some(if restart {
+                Request::RestartIfIdle
+            } else {
+                Request::Focus
+            }));
         }
         Ok(None)
+    }
+
+    /// Answers [`Request::RestartIfIdle`]: the window closes, and the
+    /// waiting `cl` opens a new one once this process exits.
+    pub fn agree_to_close(&mut self) -> Result<()> {
+        // Held until this process exits, like for `cl restart`.
+        self.closing.lock()?;
+        self.agreed_to_close = true;
+        Ok(())
     }
 }
 
@@ -131,6 +157,39 @@ pub fn open_detached() -> Result<()> {
         return Ok(());
     }
     start_detached(&dir, "opened")
+}
+
+/// A plain `cl`: restarts the open launcher, or opens one detached from this
+/// terminal if none is open. A launcher with a session, backup or update
+/// build running stays open and comes forward instead, because closing it
+/// would end that.
+pub fn reopen_detached() -> Result<()> {
+    crate::gui::check_display()?;
+    let dir = data_dir()?;
+    let instance = lock_file(&dir, INSTANCE)?;
+    if try_lock(&instance)? {
+        drop(instance);
+        return start_detached(&dir, "opened");
+    }
+    let closing = lock_file(&dir, CLOSING)?;
+    request(&dir, RESTART_MARK)?;
+    let mut closed = false;
+    let agreed = wait_for(RESTART_ANSWER, || {
+        closed = try_lock(&instance)?;
+        Ok(closed || held_elsewhere(&closing)?)
+    })?;
+    if !agreed {
+        log::info!(
+            "Computer Link is open with a session, backup or update running, so it was \
+             brought to the front instead of restarting. Run `cl restart` to restart it anyway"
+        );
+        return Ok(());
+    }
+    if !closed && !wait_for(Duration::from_secs(120), || try_lock(&instance))? {
+        bail!("the Computer Link window is still closing. Run `cl` once it has closed");
+    }
+    drop(instance);
+    start_detached(&dir, "restarted")
 }
 
 /// Whether a launcher is open for this login.
@@ -240,14 +299,23 @@ pub(crate) fn detach(command: &mut Command) {
 }
 
 fn request_focus(dir: &Path) -> Result<()> {
+    request(dir, "focus")
+}
+
+/// Rewrites the focus file with `kind` and a fresh stamp, so the open
+/// launcher sees a change.
+fn request(dir: &Path, kind: &str) -> Result<()> {
     #[cfg(windows)]
     allow_foreground();
     let stamp = SystemTime::now()
         .duration_since(UNIX_EPOCH)
         .unwrap_or_default()
         .as_nanos();
-    fs::write(dir.join(FOCUS), format!("{} {stamp}", std::process::id()))
-        .context("could not reach the open Computer Link window")
+    fs::write(
+        dir.join(FOCUS),
+        format!("{kind} {} {stamp}", std::process::id()),
+    )
+    .context("could not reach the open Computer Link window")
 }
 
 /// Windows only lets the foreground process raise another window. This

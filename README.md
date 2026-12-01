@@ -93,14 +93,18 @@ remove the firewall rule.
 ## Updates
 
 When you built Computer Link from a git clone, typing `cl` in a terminal checks for a
-newer version and missing dependencies before it opens the launcher:
+newer version, runs setup, and opens the launcher. If the launcher is already open,
+`cl` restarts it, so plain `cl` covers `cl update`, `cl config` and `cl restart`
+in one command. A launcher with an outgoing session, a running backup or an
+update build stays open and comes forward instead, because restarting it would
+end that. `cl restart` restarts it anyway.
 
 ```
-Checking for updates and dependencies. To skip this, run `cl --skip-checks` or set COMPUTER_LINK_SKIP_CHECKS=1.
+Checking for updates before setup. To skip both, run `cl --skip-checks` or set COMPUTER_LINK_SKIP_CHECKS=1.
 [    ] Update             2 new commits on origin/master (8ec327c to b3994d5). Building it
 [ ok ] Update             installed b3994d5 at C:\...\target\release\computer-link.exe
 [ ok ] Update             updated from 8ec327c to b3994d5
-[ ok ] Dependencies       GStreamer and Tailscale are ready
+Setting up Computer Link on this computer.
 ```
 
 1. It fetches `master` from GitHub in the clone Computer Link was built from. Your
@@ -122,8 +126,9 @@ Checking for updates and dependencies. To skip this, run `cl --skip-checks` or s
    and Codex MCP registrations, the Windows Path entry) follows the new
    version. It runs without asking anything: changes that need `sudo` or an
    administrator are only printed, and hosting isn't restarted by it.
-5. It opens the new version and runs the GStreamer and Tailscale checks from
-   `cl config --check`, printing only what needs attention.
+5. It runs the same interactive setup as `cl config`, including when no update
+   was installed. Setup asks before system changes. The launcher opens or
+   restarts even if setup reports a problem.
 
 Updates never end a session. The launcher and the background host each
 notice when a new program is installed over theirs, by an update or by
@@ -159,7 +164,7 @@ know which git commit it came from, the launcher says so once at the top of
 the window. `cl --version` shows the commit, as in `0.1.0 (74addb1)`.
 
 `cl update` checks, builds and installs without opening the launcher, and
-works without a graphical session. Checks are skipped without a terminal,
+works without a graphical session. Startup updates and setup are skipped without a terminal,
 for example when you double-click Computer Link, and with `cl --skip-checks` or
 `COMPUTER_LINK_SKIP_CHECKS=1`. Without a git clone, `git` or `cargo`, there is nothing
 to update from. `cl update` says which one is missing. To reclaim the space,
@@ -218,7 +223,9 @@ when it still points to Computer Link. The program file itself is
 `computer-link` (`computer-link.exe`).
 
 Running `cl` from a terminal opens the launcher in the background and returns
-the prompt, and the launcher keeps running after you close the terminal. Run
+the prompt, and the launcher keeps running after you close the terminal. If
+the launcher is already open and nothing is running from it, `cl` restarts it.
+`cl gui` only opens it or brings the open one forward. Run
 `cl gui --foreground` to keep it attached and print its log in the terminal.
 Run `cl restart` from your desktop terminal to close and reopen the launcher,
 also detached from the terminal. Its log is in
@@ -243,9 +250,17 @@ window acts on it.
   **View only**. **Connect over** picks **Auto** (the default: LAN when
   possible, otherwise Tailscale), **LAN only** or **Tailscale only**. The mouse
   starts uncaptured.
+- **Screen.** Under the connection controls, the launcher shows a view-only
+  picture of the selected device's screen while it is hosting, refreshed once
+  a second. The host sends a sharp JPEG, at most 2560 pixels wide, and only
+  when the screen changed, so a still screen costs almost nothing. It follows
+  **Connect over** and works while someone else is using that desktop.
+  Double-click it to connect. The picture stops while the launcher is
+  minimized. An older host shows a note asking you to update it.
 - **Sending files.** Drop files on a session window to send them to the host,
-  over the same LAN or Tailscale path as the session. Or drop files on the
-  launcher, pick a hosting device, and click **Send** under **Send files**. That
+  over the same LAN or Tailscale path as the session. Or drop files anywhere on
+  the launcher, pick a hosting device, and click **Send** below the screen
+  picture. That
   works even while the device's desktop is in use, and follows the **Connect
   over** choice (LAN when both devices share one, by default). **Choose…** next
   to **Save to** browses the host's folders so you can pick where the files go;
@@ -259,6 +274,14 @@ window acts on it.
   then on that schedule. See [Scheduled backups](#scheduled-backups).
 - **Sessions** shows outgoing sessions, file transfers and desktop streaming
   stats. **Activity**, at the bottom, shows session logs.
+- **The header** has an **Ethernet** and a **Wi-Fi** readout next to the
+  Tailscale status. Each icon is green while this computer is connected
+  through that link, and shows how fast Computer Link is receiving (↓) and
+  sending (↑) over it right now. That covers everything Computer Link does on
+  this computer: hosting, outgoing sessions, file transfers and syncs.
+  Traffic to a Tailscale peer counts on the link Tailscale's direct path to
+  it uses, or the internet link when Tailscale relays it. Hover a readout for
+  the interface, its address and the totals since the launcher opened.
 
 Both ports default to 47820. Set the client remote port to match the host port.
 The launcher refreshes devices every 15 seconds.

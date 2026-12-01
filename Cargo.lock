@@ -815,6 +815,7 @@ dependencies = [
  "hyper",
  "hyper-util",
  "if-addrs",
+ "image",
  "libc",
  "log",
  "png",
@@ -827,6 +828,7 @@ dependencies = [
  "rustls",
  "serde",
  "serde_json",
+ "socket2",
  "tempfile",
  "time",
  "tokio",
@@ -2088,6 +2090,8 @@ dependencies = [
  "num-traits",
  "png",
  "tiff",
+ "zune-core",
+ "zune-jpeg",
 ]
 
 [[package]]

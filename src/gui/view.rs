@@ -1,16 +1,16 @@
 //! The launcher window: device sidebar, the selected device's connection
-//! and file controls, outgoing sessions and the activity bar.
+//! controls and screen (`screen`), outgoing sessions and the activity bar.
 
 use eframe::egui::{
     self, Align, Align2, Color32, CornerRadius, CursorIcon, Layout, Margin, Rect, RichText, Role,
-    Sense, Shape, Stroke, Ui, Vec2, WidgetInfo, pos2, vec2,
+    Sense, Stroke, Ui, Vec2, WidgetInfo, pos2, vec2,
 };
 
 use super::widgets::{self, Button, Icon, Kind};
 use super::{AppState, Device, Gui, Session, backups, theme};
 use crate::lan::Route;
 use crate::tailnet::{self, Node};
-use crate::{hosting, media};
+use crate::{hosting, media, traffic};
 
 const RAIL_WIDTH: f32 = 292.0;
 /// Narrower than this, the sidebar folds into the main column.
@@ -163,7 +163,8 @@ impl Gui {
                     .inner_margin(Margin::symmetric(16, 0)),
             )
             .show(ui, |ui| {
-                let roomy = ui.available_width() >= 760.0;
+                let width = ui.available_width();
+                let roomy = width >= 760.0;
                 ui.horizontal_centered(|ui| {
                     widgets::tile(ui, Icon::Monitor, 26.0, theme::ACCENT, theme::ACCENT_INK);
                     ui.label(RichText::new("Computer Link").font(theme::semibold(14.0)));
@@ -183,6 +184,9 @@ impl Gui {
                             ui.add(egui::Spinner::new().size(14.0));
                         }
                         tailscale_chip(ui, net, roomy);
+                        for medium in [traffic::Medium::WiFi, traffic::Medium::Ethernet] {
+                            link_chip(ui, medium, &self.meter, &self.links, width);
+                        }
                     });
                 });
             });
@@ -675,7 +679,7 @@ impl Gui {
         self.connection_card(ui, device, state, can_connect);
         ui.add_space(GAP - ui.spacing().item_spacing.y);
 
-        // The file card takes whatever the backups and sessions lists leave.
+        // The screen takes whatever the backups and sessions lists leave.
         let rows = self.sessions.len();
         let sessions = 43.0
             + if rows == 0 {
@@ -687,8 +691,8 @@ impl Gui {
             0 => 0.0,
             n => 43.0 + n.min(4) as f32 * (backups::ROW + 1.0) + GAP,
         };
-        let height = (ui.available_height() - sessions - backups - GAP).max(210.0);
-        self.files_card(ui, can_share, height);
+        let height = (ui.available_height() - sessions - backups - GAP).max(300.0);
+        self.screen_card(ui, can_share, can_connect, height);
         ui.add_space(GAP - ui.spacing().item_spacing.y);
         if !self.backups.list.is_empty() {
             self.backups_card(ui);
@@ -804,167 +808,6 @@ impl Gui {
             });
     }
 
-    /// Files dropped on the launcher, waiting to be sent to the selected device.
-    fn files_card(&mut self, ui: &mut Ui, available: bool, height: f32) {
-        let target = self.selection.device.clone();
-        let hovering = ui.input(|i| !i.raw.hovered_files.is_empty());
-        widgets::card(ui, Some(height), |ui| {
-            widgets::card_header(
-                ui,
-                Some(Icon::Upload),
-                "Send files",
-                |ui| {
-                    if !target.is_empty() {
-                        let text = RichText::new(format!("to {target}"))
-                            .small()
-                            .color(theme::MUTED);
-                        ui.add(egui::Label::new(text).truncate());
-                    }
-                },
-                |_| {},
-            );
-            ui.add_space(10.0);
-            drop_zone(ui, hovering);
-            ui.add_space(6.0);
-
-            const FOOTER: f32 = 52.0 + 40.0;
-            let list = (ui.available_height() - FOOTER).max(32.0);
-            let mut remove = None;
-            egui::ScrollArea::vertical()
-                .id_salt("outgoing")
-                .max_height(list)
-                .min_scrolled_height(list)
-                .auto_shrink(false)
-                .show(ui, |ui| {
-                    for (i, path) in self.outgoing.iter().enumerate() {
-                        if file_row(ui, path) {
-                            remove = Some(i);
-                        }
-                    }
-                });
-            if let Some(i) = remove {
-                self.outgoing.remove(i);
-            }
-            widgets::rule(ui);
-            self.save_to_row(ui, &target, available);
-            widgets::rule(ui);
-            egui::Frame::new()
-                .inner_margin(Margin::symmetric(14, 8))
-                .show(ui, |ui| {
-                    let width = ui.available_width();
-                    ui.allocate_ui_with_layout(
-                        vec2(width, 34.0),
-                        Layout::right_to_left(Align::Center),
-                        |ui| {
-                            ui.spacing_mut().item_spacing.x = 6.0;
-                            let count = self.outgoing.len();
-                            let folders = self.outgoing.iter().filter(|p| p.is_dir()).count();
-                            let label = match (count, folders) {
-                                (0, _) => "Send files".to_owned(),
-                                (1, 1) => "Sync 1 folder".to_owned(),
-                                (1, _) => "Send 1 file".to_owned(),
-                                (n, 0) => format!("Send {n} files"),
-                                (n, f) if n == f => format!("Sync {n} folders"),
-                                (n, _) => format!("Send {n} items"),
-                            };
-                            let send = Button::new(&label).kind(Kind::Outline);
-                            if ui.add_enabled(available && count > 0, send).clicked() {
-                                self.send_files(ui.ctx(), target.clone(), target.clone());
-                            }
-                            // Only the launcher runs backups.
-                            if folders > 0 && self.launcher.is_some() {
-                                let button = Button::new("Back up…").kind(Kind::Ghost);
-                                let response =
-                                    ui.add_enabled(!target.is_empty(), button).on_hover_text(
-                                        "Back up the queued folders to this device on a \
-                                         schedule, into the Save to folder, while Computer \
-                                         Link is open. Nothing is deleted on the host.",
-                                    );
-                                let mut chosen = None;
-                                egui::Popup::menu(&response).show(|ui| {
-                                    for every in backups::Every::ALL {
-                                        if ui.button(every.label()).clicked() {
-                                            chosen = Some(every);
-                                        }
-                                    }
-                                });
-                                if let Some(every) = chosen {
-                                    self.back_up_queued(&target, every);
-                                }
-                            }
-                            let clear = Button::new("Clear").kind(Kind::Ghost);
-                            if ui.add_enabled(count > 0, clear).clicked() {
-                                self.outgoing.clear();
-                            }
-                            ui.with_layout(Layout::left_to_right(Align::Center), |ui| {
-                                let route = match self.route {
-                                    Route::Auto => "Over your LAN when shared, else Tailscale.",
-                                    Route::Lan => "Over your LAN only.",
-                                    Route::Tailscale => "Over Tailscale.",
-                                };
-                                let text =
-                                    RichText::new(format!("{route} Existing files are kept."))
-                                        .small()
-                                        .color(theme::FAINT);
-                                ui.add(egui::Label::new(text).wrap()).on_hover_text(
-                                    "Change the route under Connect over. A folder is synced \
-                                     into a folder of the same name: only new and changed \
-                                     files are copied, changed ones replace the host's copy, \
-                                     and nothing is deleted.",
-                                );
-                            });
-                        },
-                    );
-                });
-        });
-    }
-
-    /// Where on the selected host sent files go, with a button to choose.
-    fn save_to_row(&mut self, ui: &mut Ui, target: &str, available: bool) {
-        egui::Frame::new()
-            .inner_margin(Margin::symmetric(14, 6))
-            .show(ui, |ui| {
-                let width = ui.available_width();
-                ui.allocate_ui_with_layout(
-                    vec2(width, 28.0),
-                    Layout::right_to_left(Align::Center),
-                    |ui| {
-                        ui.spacing_mut().item_spacing.x = 6.0;
-                        let chosen = self.send_folders.get(target).cloned();
-                        let choose = Button::new("Choose…").kind(Kind::Ghost);
-                        if ui
-                            .add_enabled(available && !target.is_empty(), choose)
-                            .on_hover_text("Browse the host's folders")
-                            .clicked()
-                        {
-                            self.choose_folder(ui.ctx(), target.to_owned());
-                        }
-                        if chosen.is_some() {
-                            let reset = Button::new("Default").kind(Kind::Ghost);
-                            if ui
-                                .add(reset)
-                                .on_hover_text("Use the host's received-files folder")
-                                .clicked()
-                            {
-                                self.send_folders.remove(target);
-                            }
-                        }
-                        ui.with_layout(Layout::left_to_right(Align::Center), |ui| {
-                            ui.label(RichText::new("Save to").color(theme::MUTED));
-                            let (text, color) = match &chosen {
-                                Some(folder) => (folder.clone(), theme::TEXT),
-                                None => ("Its received-files folder".to_owned(), theme::FAINT),
-                            };
-                            ui.add(
-                                egui::Label::new(RichText::new(text).small().color(color))
-                                    .truncate(),
-                            );
-                        });
-                    },
-                );
-            });
-    }
-
     fn sessions_card(&mut self, ui: &mut Ui) {
         let mut dismiss = None;
         widgets::card(ui, None, |ui| {
@@ -1046,6 +889,100 @@ fn tailscale_chip(ui: &mut Ui, net: &Network, roomy: bool) {
         });
 }
 
+/// One kind of network link: lit when this computer is connected through
+/// it, with how fast Computer Link is receiving and sending over it.
+fn link_chip(
+    ui: &mut Ui,
+    medium: traffic::Medium,
+    meter: &traffic::Meter,
+    links: &[traffic::Link],
+    width: f32,
+) {
+    let (icon, name) = match medium {
+        traffic::Medium::Ethernet => (Icon::Ethernet, "Ethernet"),
+        traffic::Medium::WiFi => (Icon::Wifi, "Wi-Fi"),
+    };
+    let connected: Vec<_> = links.iter().filter(|l| l.medium == medium).collect();
+    let (down, up) = meter.rate(Some(medium));
+    let response = egui::Frame::new()
+        .stroke(Stroke::new(1.0, theme::LINE_STRONG))
+        .corner_radius(14.0)
+        .inner_margin(Margin::symmetric(10, 4))
+        .show(ui, |ui| {
+            ui.spacing_mut().interact_size.y = 18.0;
+            ui.spacing_mut().item_spacing.x = 5.0;
+            // Laid out from the right, so the last item is added first.
+            ui.horizontal(|ui| {
+                if connected.is_empty() {
+                    if width >= 1000.0 {
+                        let text = RichText::new("Off").small().color(theme::FAINT);
+                        ui.add(egui::Label::new(text).selectable(false));
+                    }
+                } else if width >= 1000.0 {
+                    for (rate, arrow) in [(up, Icon::Up), (down, Icon::Down)] {
+                        let color = if rate >= 125_000.0 {
+                            theme::TEXT
+                        } else {
+                            theme::MUTED
+                        };
+                        // Fixed width, so the chip doesn't twitch as the
+                        // numbers change.
+                        let text = RichText::new(format!("{:<11}", traffic::format_rate(rate)))
+                            .font(theme::mono(11.5))
+                            .color(color);
+                        ui.add(egui::Label::new(text).selectable(false));
+                        widgets::icon(ui, arrow, 12.0, theme::FAINT);
+                    }
+                }
+                if width >= 1240.0 {
+                    let color = if connected.is_empty() {
+                        theme::FAINT
+                    } else {
+                        theme::TEXT
+                    };
+                    let text = RichText::new(name).font(theme::semibold(12.0)).color(color);
+                    ui.add(egui::Label::new(text).selectable(false));
+                }
+                let color = if connected.is_empty() {
+                    theme::LINE_STRONG
+                } else {
+                    theme::GREEN
+                };
+                widgets::icon(ui, icon, 16.0, color);
+            });
+        })
+        .response;
+    let mut detail = if connected.is_empty() {
+        format!("{name}: not connected")
+    } else {
+        let (received, sent) = meter.total(Some(medium));
+        let mut lines: Vec<String> = connected
+            .iter()
+            .map(|l| format!("{name}: {} ({})", l.ip, l.name))
+            .collect();
+        lines.push(format!(
+            "Computer Link over {name}: receiving {}, sending {}",
+            traffic::format_rate(down),
+            traffic::format_rate(up),
+        ));
+        lines.push(format!(
+            "Since this window opened: {} received, {} sent",
+            traffic::format_bytes(received),
+            traffic::format_bytes(sent),
+        ));
+        lines.join("\n")
+    };
+    let (received, sent) = meter.total(None);
+    if received + sent > 0 {
+        detail.push_str(&format!(
+            "\nOver neither link (such as a Tailscale exit node): {} received, {} sent",
+            traffic::format_bytes(received),
+            traffic::format_bytes(sent),
+        ));
+    }
+    response.on_hover_text(detail);
+}
+
 /// The selected device's name, system, address and hosting state.
 fn device_summary(
     ui: &mut Ui,
@@ -1117,101 +1054,6 @@ fn device_summary(
             });
         },
     );
-}
-
-fn drop_zone(ui: &mut Ui, hovering: bool) {
-    let (row, _) = widgets::row(ui, 58.0, Sense::hover());
-    let rect = row.shrink2(vec2(14.0, 0.0));
-    let color = if hovering {
-        theme::ACCENT
-    } else {
-        theme::LINE_STRONG
-    };
-    if hovering {
-        ui.painter()
-            .rect_filled(rect, CornerRadius::same(8), theme::ACCENT_SOFT);
-    }
-    let outline = [
-        rect.left_top(),
-        rect.right_top(),
-        rect.right_bottom(),
-        rect.left_bottom(),
-        rect.left_top(),
-    ];
-    ui.painter().extend(Shape::dashed_line(
-        &outline,
-        Stroke::new(1.0, color),
-        5.0,
-        4.0,
-    ));
-    let text = if hovering {
-        "Release to add the files"
-    } else {
-        "Drop files anywhere on this window"
-    };
-    let ink = if hovering { theme::TEXT } else { theme::MUTED };
-    let label = widgets::text(
-        ui.painter(),
-        rect.center() + vec2(12.0, 0.0),
-        Align2::CENTER_CENTER,
-        text,
-        theme::regular(13.0),
-        ink,
-        rect.width() - 48.0,
-    );
-    let square = Rect::from_center_size(
-        pos2(label.left() - 14.0, rect.center().y),
-        Vec2::splat(16.0),
-    );
-    widgets::paint_icon(ui.painter(), square, Icon::Upload, ink);
-}
-
-/// A queued file. Returns whether it should be removed.
-fn file_row(ui: &mut Ui, path: &std::path::Path) -> bool {
-    let name = path
-        .file_name()
-        .map(|n| n.to_string_lossy().into_owned())
-        .unwrap_or_else(|| path.display().to_string());
-    let size = match std::fs::metadata(path) {
-        Ok(m) if m.is_dir() => "folder".to_owned(),
-        Ok(m) => crate::transfer::size(m.len()),
-        Err(_) => String::new(),
-    };
-    let (rect, response) = widgets::row(ui, 32.0, Sense::hover());
-    let square =
-        Rect::from_center_size(pos2(rect.left() + 22.0, rect.center().y), Vec2::splat(15.0));
-    widgets::paint_icon(ui.painter(), square, Icon::File, theme::FAINT);
-    let size = widgets::text(
-        ui.painter(),
-        pos2(rect.right() - 44.0, rect.center().y),
-        Align2::RIGHT_CENTER,
-        size,
-        theme::regular(11.5),
-        theme::FAINT,
-        90.0,
-    );
-    let x = rect.left() + 40.0;
-    widgets::text(
-        ui.painter(),
-        pos2(x, rect.center().y),
-        Align2::LEFT_CENTER,
-        name.clone(),
-        theme::regular(13.0),
-        theme::TEXT,
-        size.left() - x - 10.0,
-    );
-    response.on_hover_text(path.display().to_string());
-    let label = format!("Remove {name}");
-    let area = Rect::from_center_size(
-        pos2(rect.right() - 24.0, rect.center().y),
-        Vec2::splat(24.0),
-    );
-    widgets::place(
-        ui,
-        area,
-        Button::icon_only(Icon::Close, &label).height(24.0),
-    )
-    .clicked()
 }
 
 /// One outgoing session. Returns whether a finished one was dismissed.

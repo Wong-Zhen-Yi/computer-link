@@ -23,6 +23,10 @@ pub enum Icon {
     ChevronDown,
     ChevronUp,
     Info,
+    Wifi,
+    Ethernet,
+    Down,
+    Up,
 }
 
 /// Draws `icon` inside the square `rect`, designed on a 24 unit grid.
@@ -112,6 +116,44 @@ pub fn paint_icon(painter: &Painter, rect: Rect, icon: Icon, color: Color32) {
             ring(12.0, 12.0, 9.0);
             path(&[(12.0, 11.0), (12.0, 16.5)]);
             path(&[(12.0, 7.5), (12.0, 8.5)]);
+        }
+        Icon::Wifi => {
+            // Three arcs opening upwards from a dot.
+            for radius in [4.5_f32, 9.0, 13.5] {
+                let points: Vec<_> = (0..=12)
+                    .map(|i| {
+                        let angle = (-135.0 + 90.0 * i as f32 / 12.0_f32).to_radians();
+                        (12.0 + radius * angle.cos(), 19.5 + radius * angle.sin())
+                    })
+                    .collect();
+                path(&points);
+            }
+            painter.circle_filled(at(12.0, 19.5), 1.6 * unit, color);
+        }
+        Icon::Ethernet => {
+            // An RJ45 socket with its contacts.
+            path(&[
+                (4.0, 6.0),
+                (20.0, 6.0),
+                (20.0, 16.0),
+                (16.0, 16.0),
+                (16.0, 19.5),
+                (8.0, 19.5),
+                (8.0, 16.0),
+                (4.0, 16.0),
+                (4.0, 6.0),
+            ]);
+            for x in [8.5, 11.0, 13.5, 16.0] {
+                path(&[(x, 6.0), (x, 9.5)]);
+            }
+        }
+        Icon::Down => {
+            path(&[(12.0, 4.0), (12.0, 19.0)]);
+            path(&[(6.0, 13.0), (12.0, 19.0), (18.0, 13.0)]);
+        }
+        Icon::Up => {
+            path(&[(12.0, 20.0), (12.0, 5.0)]);
+            path(&[(6.0, 11.0), (12.0, 5.0), (18.0, 11.0)]);
         }
     }
 }

@@ -16,6 +16,7 @@ mod dialogs;
 mod folders;
 mod phone;
 mod power;
+mod screen;
 mod theme;
 mod updates;
 mod view;
@@ -25,7 +26,7 @@ use crate::hosting;
 use crate::lan::{Route, saved};
 use crate::settings::{APP_ID, Settings};
 use crate::tailnet::{self, Node};
-use crate::{client, launcher, media, net, proto};
+use crate::{client, launcher, media, net, proto, traffic};
 
 const REFRESH_EVERY: Duration = Duration::from_secs(15);
 const LOG_LINES: usize = 500;
@@ -451,6 +452,8 @@ struct Gui {
     phone_pairing: Option<phone::Pairing>,
     /// The open "choose a folder" window.
     browser: Option<folders::Browser>,
+    /// The selected device's screen, while it is hosting.
+    preview: Option<screen::Preview>,
     log: Log,
     show_log: bool,
     debug_logs: bool,
@@ -460,6 +463,11 @@ struct Gui {
     updates: updates::Updates,
     /// What the launcher watches to update by itself.
     update_watch: updates::Watch,
+    /// Data every Computer Link process on this computer moves.
+    meter: traffic::Meter,
+    /// The Ethernet and Wi-Fi links, and when they were last read.
+    links: Vec<traffic::Link>,
+    links_read: Option<Instant>,
 }
 
 impl Gui {
@@ -518,6 +526,7 @@ impl Gui {
             power_dialog: None,
             phone_pairing: None,
             browser: None,
+            preview: None,
             log: Arc::default(),
             show_log: false,
             debug_logs: stored("debug_logs").as_deref() == Some("true"),
@@ -525,6 +534,9 @@ impl Gui {
             notice,
             updates: updates::Updates::default(),
             update_watch: updates::Watch::default(),
+            meter: traffic::Meter::default(),
+            links: Vec::new(),
+            links_read: None,
         })
     }
 
@@ -936,11 +948,26 @@ impl eframe::App for Gui {
         let Some(signals) = &mut self.launcher else {
             return;
         };
-        match signals.poll() {
+        let request = signals.poll();
+        match request {
             Ok(Some(launcher::Request::Close)) => {
                 ctx.send_viewport_cmd(egui::ViewportCommand::Close)
             }
-            Ok(Some(launcher::Request::Focus)) => {
+            Ok(Some(launcher::Request::RestartIfIdle)) if self.idle_for_restart() => {
+                let agreed = self
+                    .launcher
+                    .as_mut()
+                    .map(launcher::Signals::agree_to_close);
+                match agreed {
+                    Some(Ok(())) => {
+                        push_log(&self.log, "restarting for `cl`".into());
+                        ctx.send_viewport_cmd(egui::ViewportCommand::Close)
+                    }
+                    Some(Err(e)) => log::warn!("Computer Link could not agree to restart: {e:#}"),
+                    None => {}
+                }
+            }
+            Ok(Some(launcher::Request::Focus | launcher::Request::RestartIfIdle)) => {
                 for command in [
                     egui::ViewportCommand::Visible(true),
                     egui::ViewportCommand::Minimized(false),
@@ -992,6 +1019,14 @@ impl eframe::App for Gui {
         #[cfg(any(target_os = "linux", windows))]
         self.poll_host(&ctx);
         self.poll_updates(&ctx);
+        if self
+            .links_read
+            .is_none_or(|at| at.elapsed() >= Duration::from_secs(5))
+        {
+            self.links = traffic::links();
+            self.links_read = Some(Instant::now());
+        }
+        self.sample_traffic();
         // Keep child-process state and timers current even when idle.
         ctx.request_repaint_after(Duration::from_secs(1));
         self.show(ui);
@@ -1007,6 +1042,31 @@ impl eframe::App for Gui {
 }
 
 impl Gui {
+    /// Reads what Computer Link has moved, split by the link it went over.
+    fn sample_traffic(&mut self) {
+        // Tailscale peers reached directly: Tailscale address → the peer's
+        // address on the network Tailscale's packets cross.
+        let paths: HashMap<std::net::IpAddr, std::net::IpAddr> = {
+            let t = self.tailnet.lock().unwrap();
+            t.devices
+                .iter()
+                .filter_map(|d| {
+                    let direct = d.node.cur_addr.parse::<SocketAddr>().ok()?;
+                    Some(
+                        d.node
+                            .tailscale_ips
+                            .iter()
+                            .map(move |&ip| (ip, direct.ip())),
+                    )
+                })
+                .flatten()
+                .collect()
+        };
+        let links = &self.links;
+        self.meter
+            .sample(|remote| traffic::link_for(remote, &paths, links));
+    }
+
     /// Saves `folder` as where received files go, or Downloads for `None`.
     fn set_received(&mut self, folder: Option<PathBuf>) {
         let folder = match folder {

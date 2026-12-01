@@ -1,0 +1,467 @@
+//! A view-only picture of a host's screen, refreshed about once a second,
+//! which the launcher shows for the selected device.
+//!
+//! The host captures one JPEG a second (`media::host_preview`) and sends it on
+//! the control stream of a `Preview` or `LanPreview` connection, or a length
+//! of 0 when the screen hasn't changed. Previews don't take the desktop
+//! session slot, so they keep working while someone is connected.
+
+use std::sync::{Arc, Mutex};
+use std::time::{Duration, Instant};
+
+use anyhow::{Context, Result, anyhow, bail, ensure};
+use bytes::Bytes;
+use gstreamer as gst;
+use gstreamer::prelude::*;
+use gstreamer_app::{AppSink, AppSinkCallbacks};
+use tokio::sync::{Semaphore, mpsc, oneshot, watch};
+
+use crate::lan::Route;
+use crate::media::{self, Pipe};
+use crate::proto::{self, Hello, Reply, Request};
+use crate::transfer;
+
+/// The widest picture a viewer asks for. Wider screens are scaled down on
+/// the host, which keeps 4K screens to a few hundred KB a picture.
+const MAX_WIDTH: u32 = 2560;
+/// How many previews a host serves at once.
+static SLOTS: Semaphore = Semaphore::const_new(4);
+/// How long the host waits for the first picture before giving up.
+const FIRST_WITHIN: Duration = Duration::from_secs(6);
+/// A host that sends nothing for this long has stopped.
+const STALL: Duration = Duration::from_secs(10);
+/// A preview nobody has looked at for this long closes its connection.
+const IDLE: Duration = Duration::from_secs(5);
+
+// Host
+
+/// Captures the screen and sends it to the viewer on `send` until the
+/// connection closes. Refuses with a reason when the screen can't be captured.
+pub async fn serve(
+    conn: quinn::Connection,
+    mut send: quinn::SendStream,
+    device: String,
+    max_width: u32,
+) -> Result<()> {
+    let Ok(_slot) = SLOTS.try_acquire() else {
+        return refuse(&mut send, "too many screen previews are open".into()).await;
+    };
+    let max_width = max_width.clamp(320, 3840);
+    let (frames, mut latest) = watch::channel(Bytes::new());
+    let (errors, mut failed) = mpsc::unbounded_channel();
+    let pipe = match tokio::task::spawn_blocking(move || capture(max_width, frames, errors)).await?
+    {
+        Ok(pipe) => pipe,
+        Err(e) => return refuse(&mut send, format!("could not capture the screen: {e:#}")).await,
+    };
+    // Wait for the first picture, so the viewer hears why there is none.
+    let first = tokio::time::timeout(FIRST_WITHIN, async {
+        tokio::select! {
+            changed = latest.changed() => changed.map_err(|_| anyhow!("the capture stopped")),
+            Some(e) = failed.recv() => Err(anyhow!(e)),
+        }
+    })
+    .await
+    .unwrap_or_else(|_| Err(anyhow!("no picture within {FIRST_WITHIN:?}")));
+    if let Err(e) = first {
+        stop(pipe).await;
+        return refuse(&mut send, format!("could not capture the screen: {e:#}")).await;
+    }
+    log::info!("{device} is watching a preview of this screen");
+    let result = async {
+        proto::write_msg(&mut send, &Reply::Preview).await?;
+        let mut last = Bytes::new();
+        loop {
+            let jpeg = latest.borrow_and_update().clone();
+            tokio::time::timeout(STALL, async {
+                if jpeg == last {
+                    send.write_all(&[0; 4]).await
+                } else {
+                    send.write_all(&(jpeg.len() as u32).to_le_bytes()).await?;
+                    send.write_all(&jpeg).await
+                }
+            })
+            .await
+            .context("the viewer stopped reading")??;
+            last = jpeg;
+            tokio::select! {
+                changed = latest.changed() => changed.context("the capture stopped")?,
+                Some(e) = failed.recv() => bail!("the capture stopped: {e}"),
+                _ = conn.closed() => return Ok(()),
+            }
+        }
+    }
+    .await;
+    stop(pipe).await;
+    match &result {
+        Ok(()) => log::info!("{device} stopped watching this screen"),
+        Err(e) if conn.close_reason().is_some() => {
+            log::info!("{device} stopped watching this screen");
+            log::debug!("preview ended: {e:#}");
+            return Ok(());
+        }
+        Err(e) => log::warn!("preview for {device} ended: {e:#}"),
+    }
+    result
+}
+
+/// Starts capturing. Each picture replaces the last one in `frames`, so a
+/// slow network skips pictures instead of queueing them.
+fn capture(
+    max_width: u32,
+    frames: watch::Sender<Bytes>,
+    errors: mpsc::UnboundedSender<String>,
+) -> Result<Pipe> {
+    media::init()?;
+    let mut pipe = Pipe::parse(&media::host_preview(max_width))?;
+    let sink = pipe
+        .get("sink")?
+        .downcast::<AppSink>()
+        .map_err(|_| anyhow!("sink is not an appsink"))?;
+    sink.set_callbacks(
+        AppSinkCallbacks::builder()
+            .new_sample(move |sink| {
+                let sample = sink.pull_sample().map_err(|_| gst::FlowError::Eos)?;
+                let buffer = sample.buffer().ok_or(gst::FlowError::Error)?;
+                let map = buffer.map_readable().map_err(|_| gst::FlowError::Error)?;
+                frames.send_replace(Bytes::copy_from_slice(map.as_slice()));
+                Ok(gst::FlowSuccess::Ok)
+            })
+            .build(),
+    );
+    pipe.start("preview", move |e| {
+        let _ = errors.send(e);
+    })?;
+    Ok(pipe)
+}
+
+/// Stopping a pipeline waits for GStreamer, so it happens off the runtime.
+async fn stop(pipe: Pipe) {
+    let _ = tokio::task::spawn_blocking(move || drop(pipe)).await;
+}
+
+async fn refuse(send: &mut quinn::SendStream, why: String) -> Result<()> {
+    log::warn!("refused a screen preview: {why}");
+    tokio::time::timeout(Duration::from_secs(2), async {
+        proto::write_msg(send, &Reply::Refused(why)).await?;
+        send.finish()?;
+        let _ = send.stopped().await;
+        anyhow::Ok(())
+    })
+    .await?
+}
+
+// Viewer
+
+/// The latest picture, sized to fit where the launcher shows it.
+pub struct Picture {
+    pub width: usize,
+    pub height: usize,
+    pub rgba: Vec<u8>,
+    /// The size of the picture the host sent.
+    pub screen: [u32; 2],
+}
+
+#[derive(Debug, Clone, Default, PartialEq)]
+pub enum Status {
+    #[default]
+    Connecting,
+    /// Pictures are arriving, over `LAN` or `Tailscale`.
+    Live(&'static str),
+    /// The last attempt failed. Another follows shortly.
+    Failed(String),
+}
+
+struct Shared {
+    picture: Option<Picture>,
+    status: Status,
+    /// When the host last sent a picture or said the screen was unchanged.
+    heard: Option<Instant>,
+    /// The size the picture is shown at, in physical pixels.
+    fit: [u32; 2],
+    /// When the launcher last showed the preview.
+    wanted: Instant,
+}
+
+/// Keeps a preview of one host's screen open while the launcher shows it.
+/// Dropping it closes the connection.
+pub struct Viewer {
+    shared: Arc<Mutex<Shared>>,
+    _stop: oneshot::Sender<()>,
+}
+
+impl Viewer {
+    pub fn start(
+        rt: &tokio::runtime::Handle,
+        device: String,
+        port: u16,
+        route: Route,
+        repaint: impl Fn() + Send + Sync + 'static,
+    ) -> Self {
+        let shared = Arc::new(Mutex::new(Shared {
+            picture: None,
+            status: Status::Connecting,
+            heard: None,
+            fit: [0, 0],
+            wanted: Instant::now(),
+        }));
+        let (stop, stopped) = oneshot::channel();
+        rt.spawn(run(
+            device,
+            port,
+            route,
+            shared.clone(),
+            Box::new(repaint),
+            stopped,
+        ));
+        Self {
+            shared,
+            _stop: stop,
+        }
+    }
+
+    /// Says the preview is on screen at `size` physical pixels. A preview
+    /// that isn't shown for a few seconds closes its connection until it is.
+    pub fn show_at(&self, size: [u32; 2]) {
+        let mut shared = self.shared.lock().unwrap();
+        shared.fit = size;
+        shared.wanted = Instant::now();
+    }
+
+    /// The picture that arrived since the last call, if any.
+    pub fn take_picture(&self) -> Option<Picture> {
+        self.shared.lock().unwrap().picture.take()
+    }
+
+    /// How the preview is doing, and when the host was last heard from.
+    pub fn status(&self) -> (Status, Option<Instant>) {
+        let shared = self.shared.lock().unwrap();
+        (shared.status.clone(), shared.heard)
+    }
+}
+
+type Repaint = Box<dyn Fn() + Send + Sync>;
+
+/// Keeps a preview connection open, reconnecting after failures, until the
+/// `Viewer` is dropped.
+async fn run(
+    device: String,
+    port: u16,
+    route: Route,
+    shared: Arc<Mutex<Shared>>,
+    repaint: Repaint,
+    mut stop: oneshot::Receiver<()>,
+) {
+    let mut wait = Duration::from_secs(1);
+    loop {
+        while shared.lock().unwrap().wanted.elapsed() > IDLE {
+            tokio::select! {
+                _ = tokio::time::sleep(Duration::from_millis(500)) => {}
+                _ = &mut stop => return,
+            }
+        }
+        let started = Instant::now();
+        let result = tokio::select! {
+            result = watch(&device, port, route, &shared, &repaint) => result,
+            _ = &mut stop => return,
+        };
+        let Err(e) = result else {
+            // Nobody was looking. Start again quietly once someone is.
+            shared.lock().unwrap().status = Status::Connecting;
+            continue;
+        };
+        log::debug!("preview of {device}: {e:#}");
+        shared.lock().unwrap().status = Status::Failed(format!("{e:#}"));
+        repaint();
+        if started.elapsed() > Duration::from_secs(30) {
+            wait = Duration::from_secs(1);
+        }
+        tokio::select! {
+            _ = tokio::time::sleep(wait) => {}
+            _ = &mut stop => return,
+        }
+        wait = (wait * 2).min(Duration::from_secs(15));
+    }
+}
+
+/// One preview connection. Returns `Ok` when the launcher stopped showing it.
+async fn watch(
+    device: &str,
+    port: u16,
+    route: Route,
+    shared: &Mutex<Shared>,
+    repaint: &Repaint,
+) -> Result<()> {
+    let opened = transfer::open_route(device, port, route).await?;
+    let request = match opened.ticket {
+        Some(ticket) => Request::LanPreview {
+            ticket,
+            max_width: MAX_WIDTH,
+        },
+        None => Request::Preview {
+            max_width: MAX_WIDTH,
+        },
+    };
+    let (mut send, mut recv) = opened.conn.open_bi().await?;
+    let hello = Hello {
+        version: proto::VERSION,
+        request,
+    };
+    proto::write_msg(&mut send, &hello).await?;
+    const OLD_HOST: &str = "this host can't show its screen yet; update Computer Link on it";
+    let reply = tokio::time::timeout(Duration::from_secs(15), proto::read_msg(&mut recv))
+        .await
+        .context("the host did not answer")?
+        .context(OLD_HOST)?;
+    match reply {
+        Some(Reply::Preview) => {}
+        Some(Reply::Refused(why)) => bail!("{why}"),
+        _ => bail!(OLD_HOST),
+    }
+    shared.lock().unwrap().status = Status::Live(opened.via);
+    repaint();
+
+    let mut last: Option<Arc<Vec<u8>>> = None;
+    let mut decoded_for = [0, 0];
+    loop {
+        let mut len = [0u8; 4];
+        tokio::time::timeout(STALL, recv.read_exact(&mut len))
+            .await
+            .context("the host stopped sending pictures")??;
+        let len = u32::from_le_bytes(len) as usize;
+        ensure!(
+            len <= proto::MAX_FRAME,
+            "the host sent a picture of {len} bytes"
+        );
+        if len > 0 {
+            let mut jpeg = vec![0; len];
+            tokio::time::timeout(STALL, recv.read_exact(&mut jpeg))
+                .await
+                .context("the host stopped sending pictures")??;
+            last = Some(Arc::new(jpeg));
+            decoded_for = [0, 0];
+        }
+        let (fit, idle) = {
+            let shared = shared.lock().unwrap();
+            (shared.fit, shared.wanted.elapsed() > IDLE)
+        };
+        if idle {
+            opened.conn.close(0u32.into(), b"preview hidden");
+            let _ = tokio::time::timeout(Duration::from_secs(1), opened.endpoint.wait_idle()).await;
+            return Ok(());
+        }
+        // Decode a new picture, or the last one again when it's shown at a
+        // new size.
+        if let Some(jpeg) = last.clone().filter(|_| decoded_for != fit) {
+            let picture = tokio::task::spawn_blocking(move || decode(&jpeg, fit)).await??;
+            decoded_for = fit;
+            shared.lock().unwrap().picture = Some(picture);
+        }
+        shared.lock().unwrap().heard = Some(Instant::now());
+        repaint();
+    }
+}
+
+/// Decodes a picture and scales it down to fit `area` with a sharp filter,
+/// so text stays readable at the launcher's size.
+fn decode(jpeg: &[u8], area: [u32; 2]) -> Result<Picture> {
+    let image = image::load_from_memory_with_format(jpeg, image::ImageFormat::Jpeg)
+        .context("the host sent an unreadable picture")?
+        .into_rgba8();
+    let screen = [image.width(), image.height()];
+    let [width, height] = fitted(screen, area);
+    let image = if [width, height] == screen {
+        image
+    } else {
+        image::imageops::resize(&image, width, height, image::imageops::FilterType::Lanczos3)
+    };
+    Ok(Picture {
+        width: width as usize,
+        height: height as usize,
+        rgba: image.into_raw(),
+        screen,
+    })
+}
+
+/// The largest size with the screen's shape that fits in `area`, and never
+/// larger than the screen. An empty area keeps the screen's size.
+fn fitted(screen: [u32; 2], area: [u32; 2]) -> [u32; 2] {
+    if area.contains(&0) || screen.contains(&0) {
+        return screen;
+    }
+    let scale = (area[0] as f64 / screen[0] as f64)
+        .min(area[1] as f64 / screen[1] as f64)
+        .min(1.0);
+    screen.map(|side| ((side as f64 * scale).round() as u32).max(1))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn fits_inside_the_area_without_enlarging() {
+        assert_eq!(fitted([1920, 1080], [960, 1000]), [960, 540]);
+        assert_eq!(fitted([1920, 1080], [2000, 540]), [960, 540]);
+        assert_eq!(fitted([1920, 1080], [4000, 4000]), [1920, 1080]);
+        assert_eq!(fitted([1920, 1080], [0, 300]), [1920, 1080]);
+        assert_eq!(fitted([1000, 10], [10, 10]), [10, 1]);
+    }
+
+    /// Needs an X display, such as `Xvfb :97 -screen 0 1920x1080x24` with
+    /// `DISPLAY=:97`, showing a still screen.
+    #[test]
+    #[ignore]
+    fn serves_pictures_of_the_screen() -> Result<()> {
+        tokio::runtime::Runtime::new()?.block_on(async {
+            let (server, _) = crate::net::test_server("127.0.0.1:0".parse()?)?;
+            let addr = server.local_addr()?;
+            let host = tokio::spawn(async move {
+                let conn = server.accept().await.context("no viewer")?.await?;
+                let (send, mut recv) = conn.accept_bi().await?;
+                let hello: Hello = proto::read_msg(&mut recv).await?.context("no hello")?;
+                let Request::Preview { max_width } = hello.request else {
+                    bail!("expected a preview request");
+                };
+                serve(conn, send, "test".into(), max_width).await
+            });
+
+            let endpoint = crate::net::client()?;
+            let conn = crate::client::open(&endpoint, addr).await?;
+            let (mut send, mut recv) = conn.open_bi().await?;
+            let request = Request::Preview { max_width: 1280 };
+            let hello = Hello {
+                version: proto::VERSION,
+                request,
+            };
+            proto::write_msg(&mut send, &hello).await?;
+            let reply = proto::read_msg(&mut recv).await?;
+            assert!(matches!(reply, Some(Reply::Preview)), "{reply:?}");
+            let mut frames = Vec::new();
+            for _ in 0..2 {
+                let mut len = [0; 4];
+                recv.read_exact(&mut len).await?;
+                let mut jpeg = vec![0; u32::from_le_bytes(len) as usize];
+                recv.read_exact(&mut jpeg).await?;
+                frames.push(jpeg);
+            }
+            // A still screen is sent once, then reported unchanged.
+            assert!(frames[1].is_empty(), "the second picture was resent");
+            let picture = decode(&frames[0], [640, 640])?;
+            assert_eq!(picture.screen[0], 1280);
+            assert_eq!(picture.width, 640);
+            assert_eq!(picture.rgba.len(), picture.width * picture.height * 4);
+
+            conn.close(0u32.into(), b"done");
+            tokio::time::timeout(Duration::from_secs(5), host).await???;
+            Ok(())
+        })
+    }
+
+    #[test]
+    fn preview_pipeline_scales_wide_screens() {
+        let desc = media::host_preview(MAX_WIDTH);
+        assert!(desc.contains("width=[1,2560]"));
+        assert!(media::elements(&desc).contains(&"jpegenc".to_string()));
+    }
+}

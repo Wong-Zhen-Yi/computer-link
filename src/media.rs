@@ -207,6 +207,25 @@ pub fn host_video(encoder: &str, profile: Profile) -> String {
     }
 }
 
+/// The screen as one JPEG a second into an appsink named `sink`, scaled down
+/// to `max_width` when wider. 4:4:4 chroma keeps coloured text sharp.
+pub fn host_preview(max_width: u32) -> String {
+    let src = if cfg!(target_os = "windows") {
+        "d3d11screencapturesrc show-cursor=true ! video/x-raw(memory:D3D11Memory),framerate=1/1 \
+         ! d3d11download"
+    } else if cfg!(target_os = "macos") {
+        "avfvideosrc capture-screen=true capture-screen-cursor=true \
+         ! videorate drop-only=true max-rate=1"
+    } else {
+        "ximagesrc use-damage=false show-pointer=true ! video/x-raw,framerate=1/1"
+    };
+    format!(
+        "{src} ! videoscale method=lanczos ! videoconvert \
+         ! video/x-raw,format=Y444,width=[1,{max_width}],pixel-aspect-ratio=1/1 \
+         ! jpegenc quality=92 ! appsink name=sink sync=false max-buffers=1 drop=true"
+    )
+}
+
 /// Tunes an encoder for the profile. Unknown properties are skipped, so one
 /// table serves every encoder family.
 pub fn configure_encoder(enc: &gst::Element, factory: &str, profile: Profile) {

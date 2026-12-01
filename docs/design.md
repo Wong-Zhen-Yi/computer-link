@@ -32,19 +32,21 @@ input tests. Not yet tested between two machines.
 | File | Purpose |
 | --- | --- |
 | `src/lib.rs` | Launcher and CLI commands. `src/main.rs` (the `computer-link` program) and `src/bin/ord.rs` (the legacy `ord` program, see Rename) only call it |
-| `src/launcher.rs`, `src/terminal.rs` | Single-instance launcher, `cl restart`, and adding the `cl` terminal command when the launcher opens |
+| `src/launcher.rs`, `src/terminal.rs` | Single-instance launcher, `cl restart` and the restart-if-idle of a plain `cl`, and adding the `cl` terminal command when the launcher opens |
 | `src/update.rs`, `build.rs` | Updating from GitHub before a plain `cl` opens the launcher, `cl update`, and the launcher's Check for updates; `cl config` after each install; `Program`, which the launcher and background host watch to restart onto a new install |
 | `src/gui.rs` | Launcher state: device probing, host control, outgoing session processes and settings changes |
-| `src/gui/` | Launcher window: layout (`view.rs`), host settings (`dialogs.rs`), Check for updates (`updates.rs`), colours and fonts (`theme.rs`), painted controls and icons (`widgets.rs`) |
+| `src/gui/` | Launcher window: layout (`view.rs`), the Screen card with the selected device's preview and the send controls (`screen.rs`), host settings (`dialogs.rs`), Check for updates (`updates.rs`), colours and fonts (`theme.rs`), painted controls and icons (`widgets.rs`) |
 | `src/hosting.rs`, `src/settings.rs` | Background host supervision, local control, startup registration and shared settings |
 | `src/hosting/windows.rs`, `src/tray.rs` | Windows background hosting: Run-key startup (Task Manager's Startup apps), named-pipe control, a job object for the managed host, and the tray icon |
 | `src/tailnet.rs`, `src/net.rs` | Tailscale identity and QUIC transport |
+| `src/traffic.rs` | Counting the bytes every QUIC socket sends to and receives from each address, sharing each process's totals with the launcher, and working out which Ethernet or Wi-Fi link they went over for the header |
 | `src/lan.rs` | LAN addresses, connection routes and one-time session tickets |
 | `src/lan/saved.rs` | Saved LAN pairings: the host's lasting certificate and issued LAN keys, and the viewer's saved hosts, so the LAN works without Tailscale |
 | `src/power.rs`, `src/gui/power.rs` | Power requests, Wake-on-LAN broadcasts, and the launcher's per-device controls |
 | `src/phone.rs`, `src/phone/pairing.rs`, `src/gui/phone.rs`, `web/power/` | Tailscale HTTP power panel, browser enrollment and launcher pairing |
 | `src/proto.rs`, `src/profile.rs` | Wire framing and desktop presets |
 | `src/media.rs`, `src/host.rs`, `src/client.rs` | Desktop capture, audio, input and playback |
+| `src/preview.rs` | The screen preview: the host's one-JPEG-a-second capture (`Request::Preview`, `LanPreview`) and the launcher's viewer, which reconnects, idles while hidden and scales pictures to fit |
 | `src/clipboard.rs` | Plain-text clipboard polling and exchange for native desktop sessions |
 | `src/sync.rs` | One-way folder mirroring to or from a host (`cl sync`, MCP `sync_folder`, folders dropped on the launcher): listing and comparing both sides, planning copies and deletions, the host's `SyncOp` server, and `--watch` |
 | `src/gui/backups.rs` | Scheduled backups in the launcher: the saved list (`backups.json`), when each is due, running them with `sync::once`, and the Backups card |
@@ -136,6 +138,27 @@ fallback shares the startup deadline so the host can reply within the client's
   timeline. Work / Game plays frames as soon as decoding finishes. The legacy
   desktop Video wire value still adds 120 ms of playout delay.
 
+### Screen preview
+
+The launcher's Screen card asks the selected host for `Request::Preview {
+max_width }` over Tailscale, or `LanPreview { ticket, max_width }` with a LAN
+ticket or saved key, along the same route as file sending
+(`transfer::open_route`). The host checks the same identity as for a session
+but doesn't take the session slot, and serves up to four previews at once. It
+runs `media::host_preview`: the screen at 1 fps, scaled down with Lanczos to
+`max_width` (the launcher asks for 2560) and encoded as a 4:4:4 JPEG at
+quality 92, so coloured text stays sharp. It waits for the first picture
+before answering `Reply::Preview`, so a capture failure arrives as a refusal.
+Then each picture follows on the control stream as a `u32` length and the
+JPEG. An unchanged screen encodes to the same bytes, so the host sends a
+length of 0 instead. The viewer (`preview::Viewer`) decodes each picture off
+the UI thread and scales it with Lanczos to the card's size in physical
+pixels, which the launcher draws at 1:1. It reconnects with backoff after
+failures, and closes the connection when the card hasn't been drawn for 5
+seconds (the launcher is minimized or the device isn't hosting). An older
+host can't read the new variant and drops the connection, which the viewer
+reports as a host that needs updating.
+
 The retired `Request::Library` and `Reply::Library` variants keep their
 postcard indexes so file-transfer and other protocol messages stay compatible.
 Hosts refuse the old library request.
@@ -219,9 +242,41 @@ client mutes through a `volume` element in its audio pipeline and logs `audio
 muted` or `audio unmuted`, which `interpret_session` reads to label the button,
 so Ctrl+Alt+M in the window and the launcher's button stay in step.
 
+The header's Ethernet and Wi-Fi readouts cover every Computer Link process,
+since the host, each session, file transfer and sync run separately. `net`
+builds every QUIC endpoint on a socket wrapped by `traffic::counted`, which
+adds each datagram's size to process-wide counters per remote address. A
+process that has opened one writes `<ip> <received> <sent>` lines to a file
+named after its PID once a second while the counters change, and every 30 s
+regardless (in `$XDG_RUNTIME_DIR/computer-link-traffic`, or `traffic` in the
+data folder where there is none). The launcher's `traffic::Meter` reads them
+each second, adds up how much each grew, averages the rate over 3 s, and
+deletes files untouched for 2 minutes, whose processes have exited. A process
+that appears after the launcher opened counts from zero. Ones already running
+count from the first reading.
+
+`traffic::link_for` decides which link a remote address's traffic used: it
+connects an unbound UDP socket to the address (a route lookup, nothing is
+sent) and matches the chosen source address to an interface. For a Tailscale
+address it looks up the peer's direct address (`CurAddr` from `tailscale
+status`) instead, or a public address when the peer is relayed, since that is
+the path WireGuard's packets take. Traffic that matches neither link, such as
+through an exit node, shows only in the readouts' tooltips. `traffic::links`
+finds the interfaces: on Linux one is Wi-Fi when
+`/sys/class/net/<name>/wireless` exists and Ethernet when it is backed by a
+device, so bridges, containers and Tailscale don't count. Windows goes by the
+adapter's name and macOS by `networksetup -listallhardwareports`.
+
 When `cl` or `cl gui` starts from a terminal (stdin or stderr is a TTY), it
-does not run the window itself. If a launcher is already open it asks that one
-to come forward. Otherwise it starts `cl gui --ready-file` in a new session
+does not run the window itself. If a launcher is already open, `cl gui` asks
+that one to come forward by rewriting `launcher-focus`. A plain `cl`
+(`launcher::reopen_detached`) writes `launcher-focus` starting with `restart`
+instead. The open launcher agrees, by locking `launcher-closing.lock` and
+closing, only when no outgoing session, backup or update build or restart is
+running (`Gui::idle_for_restart`); otherwise it comes forward. `cl` waits 5 s
+for that answer, then for the old launcher to exit, and starts a new one. A
+launcher from before this change treats the request as a focus request, so
+`cl` reports that it stayed open. With no launcher open, either command starts `cl gui --ready-file` in a new session
 (`setsid` on Linux, `DETACHED_PROCESS` on Windows) with its output in
 `launcher.log`, waits up to 15 s for the ready file, and exits. `cl restart`
 uses the same path. `cl gui --foreground` keeps the old attached behaviour.
@@ -257,10 +312,11 @@ checkout, a plain `cl` prints why updates are off, and the launcher shows it
 once in its notice bar (`update::unavailable`).
 
 A plain `cl` in a terminal runs `update::on_launch` before `launcher::open`.
-`cl update` runs the same steps without the launcher. The steps:
+`cl update` runs the updater by itself. The plain `cl` steps:
 
-1. Skip everything without a terminal on stdin and stdout, with
-   `--skip-checks` or `COMPUTER_LINK_SKIP_CHECKS`, or when a launcher is already open.
+1. Skip everything without a terminal on stdin and stdout, or with
+   `--skip-checks` or `COMPUTER_LINK_SKIP_CHECKS`. An open launcher doesn't skip
+   the steps, since `cl` restarts it afterwards.
    Take `update.lock` in the data directory so two runs don't build at once.
 2. `git fetch origin master` in `COMPUTER_LINK_REPO`, with `GIT_TERMINAL_PROMPT=0`,
    the `http`, `git` and `ext` transports disallowed (the result is built and run
@@ -285,12 +341,13 @@ A plain `cl` in a terminal runs `update::on_launch` before `launcher::open`.
    later update. The path stays the same, so the firewall rule, Path entry
    and Chrome registration still apply.
 5. Start the new program with the same arguments and `COMPUTER_LINK_UPDATED_FROM` set
-   (`exec` on Unix, wait-and-exit on Windows). It skips the update, then runs
-   `config::check_dependencies`: the GStreamer, Tailscale and Linux session
-   and kernel checks from `cl config`, in check-only mode, printing
-   only warnings and problems. Then it opens the launcher detached from the
-   terminal, as described above. On Windows the waiting old process exits
-   as soon as the launcher is ready.
+   (`exec` on Unix, wait-and-exit on Windows). The new process skips the
+   update check.
+6. After the update check or relaunch, run `config::run` with the same
+   interactive defaults as `cl config`. Report setup errors, then open the
+   launcher detached from the terminal, or restart the open one if it is idle
+   (above). On Windows the waiting old process
+   exits as soon as the launcher is ready.
 
 The launcher's **Check for updates** (`gui/updates.rs`) runs the same steps
 on background threads, in two calls. `update::check` takes the lock, fetches

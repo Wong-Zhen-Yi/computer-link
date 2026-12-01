@@ -17,12 +17,14 @@ mod media;
 mod net;
 mod phone;
 mod power;
+mod preview;
 mod profile;
 mod proto;
 mod settings;
 mod sync;
 mod tailnet;
 mod terminal;
+mod traffic;
 mod transfer;
 #[cfg(windows)]
 mod tray;
@@ -44,14 +46,14 @@ pub const PROGRAM: &str = "computer-link";
 pub const COMMAND: &str = "cl";
 
 /// Remote desktop for your own devices over Tailscale or your LAN.
-/// Run without a command to update Computer Link, check its dependencies and
-/// open the app window.
+/// Run without a command to update and set up Computer Link, then open the app
+/// window, restarting it if it is already open.
 
 #[derive(Parser)]
 #[command(version = env!("COMPUTER_LINK_VERSION"), bin_name = COMMAND)]
 struct Cli {
-    /// Open the app window without checking for updates and dependencies
-    /// first. Setting COMPUTER_LINK_SKIP_CHECKS=1 does the same.
+    /// Open or restart the app window without checking for updates or running
+    /// setup first. Setting COMPUTER_LINK_SKIP_CHECKS=1 does the same.
     #[arg(long)]
     skip_checks: bool,
     #[command(subcommand)]
@@ -60,7 +62,7 @@ struct Cli {
 
 #[derive(Subcommand)]
 enum Command {
-    /// Open the app window (the default).
+    /// Open the app window, or bring the open one forward without restarting it.
     Gui {
         /// Created once the launcher is open. Used by `cl restart`.
         #[arg(long, hide = true)]
@@ -390,9 +392,10 @@ fn run(cli: Cli) -> Result<()> {
     }
 }
 
-/// A plain `cl`: updates Computer Link and checks its dependencies when run in a
-/// terminal, then opens the launcher, detached from a terminal. When an
-/// update was installed, the new version opens the launcher instead.
+/// A plain `cl`: updates and sets up Computer Link when run in a terminal,
+/// then opens the launcher detached from the terminal, restarting it if it is
+/// already open and idle. When an update was installed, the new version does
+/// this instead. Without a terminal it only opens or focuses the launcher.
 fn open_from_terminal(skip_checks: bool) -> Result<()> {
     if !skip_checks && let Some(exe) = update::on_launch() {
         // This program's file was replaced, so it can't open a working
@@ -400,7 +403,7 @@ fn open_from_terminal(skip_checks: bool) -> Result<()> {
         return update::relaunch(&exe);
     }
     if launcher::in_terminal() {
-        launcher::open_detached()
+        launcher::reopen_detached()
     } else {
         launcher::open(None)
     }

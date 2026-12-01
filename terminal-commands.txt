@@ -1,0 +1,118 @@
+Computer Link terminal commands
+===============================
+
+Use cl after installing Computer Link. You can also run the computer-link
+executable directly. The older ord executable accepts the same commands.
+
+Replace <device> with the other computer's Tailscale name or IP address.
+Replace other <placeholders> with your own values. Square brackets mark
+optional arguments. Put quotes around paths with spaces.
+
+Open, update, and set up
+----------------------
+
+cl                             Updates, runs setup, then opens the app or restarts it.
+cl --skip-checks               Opens or restarts the app, skipping updates and setup.
+cl gui                         Opens the app directly.
+cl gui --foreground            Opens the app and shows its log in this terminal.
+cl restart                     Closes and reopens the app.
+cl update                      Builds and installs the latest version from GitHub.
+cl config                      Checks requirements and sets up what's missing.
+cl config --check              Reports setup and dependency status without changes.
+cl config -y                   Runs setup without asking before system changes.
+cl config --yes                Same as cl config -y.
+cl uninstall                   Stops hosting and removes setup for this account (Linux and Windows).
+cl mcp                         Runs the MCP server for coding agents over stdin/stdout.
+
+Plain cl does the work of cl update, cl config and cl restart in one go.
+It asks before setup makes system changes. If the app is already open, it
+restarts it, unless a session, backup or update build is running from it;
+then it brings the window forward instead. Use cl restart to restart anyway,
+and cl gui to open the app without restarting it.
+
+On Linux, config and uninstall accept --chrome-user-data-dir <dir> for a
+custom Chrome data directory.
+
+Hosting and remote desktop
+--------------------------
+
+cl devices                     Lists Tailscale devices and shows which are hosting.
+cl host                        Lets your other devices view and control this computer.
+cl connect <device>            Opens a remote desktop session.
+
+Host options
+  --port <port>                Listen on a specific port instead of the saved port.
+  --encoder <name>             Choose a GStreamer encoder, such as x264enc.
+
+Connect options
+  --profile <profile>          Choose work (default), game (same preset), or video (smooth playback).
+  --decoder <name>             Choose a GStreamer decoder, such as avdec_h264.
+  --view-only                  Watch without sending keyboard, mouse, or clipboard input.
+
+File transfer and folder sync
+-----------------------------
+
+cl send <device> <file> ...     Sends one or more files. Archive folders first.
+cl sync <device> <local> [remote]
+                               Copies new or changed files from the local folder
+                               to the remote folder, replacing changed files.
+
+Send option
+  --to <folder>                Save files in an existing folder on the receiving
+                               computer. The default is its received-files folder.
+
+Sync options
+  --pull                       Copy from the remote folder to the local folder.
+                               Supply the remote folder when pulling.
+  --delete                     Delete destination files missing from the source.
+  --watch                      Keep syncing as the source changes.
+  -n, --dry-run                Preview changes without writing files. Use separately from --watch.
+  --exclude <pattern>          Skip matching names. Quote wildcards and repeat for more patterns.
+
+When pushing without a remote folder, sync creates a folder with the local
+folder's name inside the receiving computer's received-files folder. Remote
+paths starting with ~ or a relative path refer to the remote user's home folder.
+
+Options shared by connect, send, and sync
+  --via auto                   Prefer a shared LAN and fall back to Tailscale (default).
+  --via lan                    Use the LAN for the session or transfer.
+  --via tailscale              Use Tailscale for the session or transfer.
+
+Connect, send, sync, and devices accept --port <port>. The default is 47820.
+
+Power
+-----
+
+cl power sleep <device>        Puts a hosting computer to sleep.
+cl power shutdown <device>     Shuts down a hosting computer. Save your work first.
+cl power wake <mac>            Sends Wake-on-LAN from this computer to a wired MAC address.
+cl power wake <mac> --via <device>
+                               Sends Wake-on-LAN through an online host on the target's LAN.
+cl power-agent                 Runs the phone power service without desktop hosting.
+
+Sleep and shutdown accept --port <port> for the target. Wake accepts
+--port <port> for the relay when using --via. The default is 47820.
+Power-agent accepts --port <port> to set its listening port.
+
+Help and version
+----------------
+
+cl help                        Lists commands.
+cl --help                      Lists commands and global options. Short form is -h.
+cl help <command>              Shows help for a command, for example cl help connect.
+cl <command> --help            Shows options for a command, for example cl power wake --help.
+cl --version                   Prints the installed version. Short form is -V.
+
+Internal commands and options
+-----------------------------
+
+cl background-host             Runs the background desktop host supervisor (Linux and Windows).
+cl background-host --login     Runs the supervisor in login startup mode (Linux and Windows).
+cl chrome-native <origin>      Runs the Chrome extension's native messaging host (Linux).
+cl chrome-launch <ipv4> <port> Opens a connection requested by the Chrome extension (Linux and Windows).
+cl windows-suspend             Puts the local computer to sleep (Windows).
+
+Chrome-launch accepts --view-only to open a view-only session.
+Gui accepts --ready-file <path> to signal to restart that the launcher has opened.
+Host accepts --managed when started by the background supervisor.
+Power-agent accepts --background for background startup.

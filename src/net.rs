@@ -65,7 +65,35 @@ pub fn server(listen: SocketAddr, (cert, key): (Vec<u8>, Vec<u8>)) -> Result<qui
     config.transport_config(transport(Traffic::Desktop));
     // A LAN connection is tied to the address that redeemed its ticket.
     config.migration(false);
-    quinn::Endpoint::server(config, listen).with_context(|| format!("could not listen on {listen}"))
+    std::net::UdpSocket::bind(listen)
+        .and_then(|socket| endpoint(socket, Some(config)))
+        .with_context(|| format!("could not listen on {listen}"))
+}
+
+/// An endpoint on `socket` whose traffic the launcher's meter counts.
+fn endpoint(
+    socket: std::net::UdpSocket,
+    server: Option<quinn::ServerConfig>,
+) -> std::io::Result<quinn::Endpoint> {
+    quinn::Endpoint::new_with_abstract_socket(
+        quinn::EndpointConfig::default(),
+        server,
+        crate::traffic::counted(socket)?,
+        Arc::new(quinn::TokioRuntime),
+    )
+}
+
+/// What `quinn::Endpoint::client` does, on a counted socket.
+fn client_endpoint(bind: SocketAddr) -> std::io::Result<quinn::Endpoint> {
+    use socket2::{Domain, Protocol, Socket, Type};
+    let socket = Socket::new(Domain::for_address(bind), Type::DGRAM, Some(Protocol::UDP))?;
+    if bind.is_ipv6()
+        && let Err(e) = socket.set_only_v6(false)
+    {
+        log::debug!("unable to make socket dual-stack: {e}");
+    }
+    socket.bind(&bind.into())?;
+    endpoint(socket.into(), None)
 }
 
 /// A server with a throwaway certificate, for tests.
@@ -91,7 +119,7 @@ pub fn client_for(traffic: Traffic) -> Result<quinn::Endpoint> {
         .with_no_client_auth();
     let any6 = SocketAddr::from((std::net::Ipv6Addr::UNSPECIFIED, 0));
     let any4 = SocketAddr::from((std::net::Ipv4Addr::UNSPECIFIED, 0));
-    let endpoint = quinn::Endpoint::client(any6).or_else(|_| quinn::Endpoint::client(any4))?;
+    let endpoint = client_endpoint(any6).or_else(|_| client_endpoint(any4))?;
     configure_client(endpoint, tls, traffic)
 }
 
@@ -106,7 +134,7 @@ pub fn lan_client(
         .with_protocol_versions(&[&rustls::version::TLS13])?
         .with_root_certificates(roots)
         .with_no_client_auth();
-    let endpoint = quinn::Endpoint::client(bind)
+    let endpoint = client_endpoint(bind)
         .with_context(|| format!("could not bind to LAN address {}", bind.ip()))?;
     configure_client(endpoint, tls, traffic)
 }

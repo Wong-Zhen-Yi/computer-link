@@ -115,17 +115,14 @@ fn skip_requested() -> bool {
     std::env::var_os(SKIP_ENV).is_some_and(|value| !value.is_empty() && value != "0")
 }
 
-/// Runs before a plain `cl` opens the launcher: updates Computer Link, then checks
-/// its dependencies. Returns the new program to start instead of opening
+/// Runs before a plain `cl` opens the launcher: updates Computer Link, then runs
+/// interactive setup. Returns the new program to start instead of opening
 /// the launcher here, after an update was installed.
 ///
-/// Does nothing without a terminal, with `COMPUTER_LINK_SKIP_CHECKS` set, or when a
-/// launcher is already open (`cl` then only brings it forward).
+/// Does nothing without a terminal or with `COMPUTER_LINK_SKIP_CHECKS` set. It
+/// also runs when a launcher is already open, since `cl` restarts it after.
 pub fn on_launch() -> Option<PathBuf> {
-    if skip_requested()
-        || !(io::stdin().is_terminal() && io::stdout().is_terminal())
-        || crate::launcher::is_open().unwrap_or(false)
-    {
+    if skip_requested() || !(io::stdin().is_terminal() && io::stdout().is_terminal()) {
         return None;
     }
     match std::env::var(UPDATED_ENV) {
@@ -140,7 +137,7 @@ pub fn on_launch() -> Option<PathBuf> {
         ),
         Err(_) => {
             println!(
-                "Checking for updates and dependencies. To skip this, run `cl --skip-checks` \
+                "Checking for updates before setup. To skip both, run `cl --skip-checks` \
                  or set {SKIP_ENV}=1."
             );
             match update(Mode::Launch) {
@@ -157,8 +154,18 @@ pub fn on_launch() -> Option<PathBuf> {
         .enable_all()
         .build()
     {
-        Ok(runtime) => runtime.block_on(crate::config::check_dependencies()),
-        Err(e) => log::warn!("could not check dependencies: {e}"),
+        Ok(runtime) => {
+            let options = crate::config::Options {
+                check_only: false,
+                yes: false,
+                #[cfg(target_os = "linux")]
+                chrome_user_data_dir: None,
+            };
+            if let Err(e) = runtime.block_on(crate::config::run(options)) {
+                log::warn!("Computer Link setup: {e:#}");
+            }
+        }
+        Err(e) => log::warn!("could not start setup: {e}"),
     }
     None
 }

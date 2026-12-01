@@ -20,7 +20,7 @@ use crate::profile::Profile;
 use crate::proto::{
     self, ClientControl, Hello, HostInfo, Input, MouseButton, Reply, Request, VideoHeader,
 };
-use crate::{clipboard, hosting, lan, net, power, sync, tailnet, transfer};
+use crate::{clipboard, hosting, lan, net, power, preview, sync, tailnet, transfer};
 
 pub struct Options {
     pub port: u16,
@@ -437,6 +437,19 @@ async fn handle(
             };
             log::info!("{device} is syncing a folder over the LAN from {ip}");
             return accept_sync(conn, send, &shared, device, folder, subfolder).await;
+        }
+        (Some(peer), Request::Preview { max_width }) => {
+            return preview::serve(conn, send, peer.device, max_width).await;
+        }
+        (None, Request::LanPreview { ticket, max_width }) => {
+            let Some(device) = shared.redeem(ticket) else {
+                return reply(
+                    &mut send,
+                    Reply::Refused("LAN pairing expired or is invalid".into()),
+                )
+                .await;
+            };
+            return preview::serve(conn, send, device, max_width).await;
         }
         (Some(_), Request::Folders { path }) => {
             let response =
