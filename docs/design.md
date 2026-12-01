@@ -40,6 +40,7 @@ input tests. Not yet tested between two machines.
 | `src/hosting/windows.rs`, `src/tray.rs` | Windows background hosting: Run-key startup (Task Manager's Startup apps), named-pipe control, a job object for the managed host, and the tray icon |
 | `src/tailnet.rs`, `src/net.rs` | Tailscale identity and QUIC transport |
 | `src/lan.rs` | LAN addresses, connection routes and one-time session tickets |
+| `src/lan/saved.rs` | Saved LAN pairings: the host's lasting certificate and issued LAN keys, and the viewer's saved hosts, so the LAN works without Tailscale |
 | `src/power.rs`, `src/gui/power.rs` | Power requests, Wake-on-LAN broadcasts, and the launcher's per-device controls |
 | `src/phone.rs`, `src/phone/pairing.rs`, `src/gui/phone.rs`, `web/power/` | Tailscale HTTP power panel, browser enrollment and launcher pairing |
 | `src/proto.rs`, `src/profile.rs` | Wire framing and desktop presets |
@@ -85,6 +86,23 @@ fallback shares the startup deadline so the host can reply within the client's
   host's certificate, and redeems the ticket (`LanSession`) on the first LAN
   connection that answers. Other addresses are refused. In `auto` mode the
   viewer falls back to an ordinary Tailscale session when no LAN path works.
+- The `LanPair` reply carries a `LanAccess` extension with a long-lived LAN
+  key for the viewer's device (older viewers ignore it). The viewer saves the
+  key with the host's addresses and certificate (`lan::saved`). When Tailscale
+  can't reach the host (Tailscale isn't running, doesn't list the host, says
+  it is offline, or pairing fails), the viewer pins the saved certificate and
+  presents the key in the `ticket` field of `LanSession`, `LanFiles` or
+  `LanSync`. The host accepts either a live ticket or a key it issued, and
+  answers `LanProbe { key }` so the launcher and `cl devices` can see such a
+  host. The host keeps its certificate and key hashes in `lan-host.json`, so
+  saved pairings survive restarts. Pairing again replaces a device's older keys
+  (four are kept, for programs pairing at once), and a different Tailscale
+  user on the host clears them.
+- The host's endpoint doesn't depend on Tailscale. It listens on the LAN
+  without a Tailscale identity (Tailscale addresses are then refused) and
+  follows identity changes in place, so Tailscale dropping out doesn't end a
+  LAN session. Only a different Tailscale user signing in restarts the
+  endpoint, ending the previous user's connections.
 - The client opens a control stream and sends `Hello` with the profile. The host
   starts capture, then replies with the screen size, encoder and whether audio
   is on.
@@ -559,8 +577,8 @@ from before the rename that runs Computer Link.
 ## Access control
 
 - The host listens on every IPv4 address. Connections from LAN addresses need
-  a ticket issued over Tailscale (see Connection). Other non-Tailscale
-  addresses are refused.
+  a single-use ticket or a saved LAN key, both issued over Tailscale (see
+  Connection). Other non-Tailscale addresses are refused.
 - Before the QUIC handshake on a Tailscale address, the host runs `tailscale
   whois` on the source address and refuses the connection unless the device is
   untagged and signed in as the host's own user.
@@ -568,7 +586,7 @@ from before the rename that runs Computer Link.
   fd7a:115c:a1e0::/48) and accepts the host's self-signed certificate.
   WireGuard authenticates both ends, so TLS here only carries QUIC.
   On a LAN path the client instead pins the certificate it received over
-  Tailscale.
+  Tailscale, either just now or when it saved the pairing.
 - File and sync connections pass the same checks. A sync connection can read
   files in the folder it named (`--pull`), as well as replace and, with
   `--delete`, remove them, so it trusts the other device as much as `cl send`

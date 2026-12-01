@@ -1,5 +1,8 @@
-//! Direct LAN paths: local addresses and the one-time session tickets a host
-//! issues over the tailnet.
+//! Direct LAN paths: local addresses, the one-time session tickets a host
+//! issues over the tailnet, and the saved pairings (`saved`) that keep the
+//! LAN working while Tailscale can't reach the other computer.
+
+pub mod saved;
 
 use std::collections::HashMap;
 use std::net::Ipv4Addr;

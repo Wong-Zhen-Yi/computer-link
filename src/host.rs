@@ -70,28 +70,14 @@ async fn listen(
         tokio::select! { _ = hosting::shutdown_signal() => {}, _ = stopped => {} }
     };
     tokio::pin!(shutdown);
+    let lan_keys = Arc::new(lan::saved::HostKeys::load()?);
     let mut backoff = Duration::from_secs(1);
     loop {
-        let identity = tokio::select! {
-            _ = &mut shutdown => break,
-            result = identity(opts.port) => result,
-        };
-        let identity = match identity {
-            Ok(identity) => identity,
-            Err(e) => {
-                publish(&state, hosting::State::Waiting(format!("{e:#}")));
-                tokio::select! {
-                    _ = &mut shutdown => break,
-                    _ = tokio::time::sleep(backoff) => {},
-                }
-                backoff = (backoff * 2).min(Duration::from_secs(30));
-                continue;
-            }
-        };
-        // Listen on every IPv4 address so viewers on the LAN can skip Tailscale.
+        // Listen on every IPv4 address so viewers on the LAN can skip
+        // Tailscale, and keep listening there while Tailscale is down.
         let bind = SocketAddr::from((Ipv4Addr::UNSPECIFIED, opts.port));
-        let (endpoint, certificate) = match net::server(bind) {
-            Ok(server) => server,
+        let endpoint = match net::server(bind, lan_keys.certificate()) {
+            Ok(endpoint) => endpoint,
             Err(e) => {
                 publish(&state, hosting::State::Blocked(format!("{e:#}")));
                 tokio::select! {
@@ -104,19 +90,18 @@ async fn listen(
         };
         backoff = Duration::from_secs(1);
         let shared = Arc::new(Shared {
-            owner: identity.owner,
-            name: identity.name.clone(),
-            address: identity.listen,
+            port: opts.port,
+            tailnet: Mutex::new(Err("starting".into())),
             busy: AtomicBool::new(false),
             encoder: opts.encoder.clone(),
             state: state.clone(),
-            certificate: certificate.to_vec(),
             tickets: Default::default(),
+            lan: lan_keys.clone(),
         });
-        shared.ready();
+        shared.set_identity(identity(opts.port).await);
         let mut workers = JoinSet::new();
         let handshake_slots = Arc::new(Semaphore::new(8));
-        let mut monitor = Box::pin(wait_for_change(&identity));
+        let mut monitor = Box::pin(follow_tailscale(shared.clone()));
         let stopping = loop {
             tokio::select! {
                 _ = &mut shutdown => break true,
@@ -148,7 +133,7 @@ async fn listen(
         let reason: &[u8] = if stopping {
             b"host stopped"
         } else {
-            b"Tailscale changed"
+            b"Tailscale user changed"
         };
         endpoint.close(0u32.into(), reason);
         while let Some(result) = workers.join_next().await {
@@ -164,7 +149,7 @@ async fn listen(
     Ok(())
 }
 
-#[derive(PartialEq, Eq)]
+#[derive(Clone, PartialEq, Eq)]
 struct Identity {
     owner: u64,
     node: String,
@@ -189,7 +174,11 @@ async fn identity(port: u16) -> Result<Identity> {
     })
 }
 
-async fn wait_for_change(current: &Identity) {
+/// Keeps the host's Tailscale identity current. Tailscale going away or
+/// coming back doesn't touch running connections, so a LAN session carries
+/// on. Returns only when a different Tailscale user signs in, so the
+/// endpoint restarts and ends the previous user's connections.
+async fn follow_tailscale(shared: Arc<Shared>) {
     #[cfg(target_os = "linux")]
     let mut addresses = tailnet::AddressChanges::subscribe().ok();
     loop {
@@ -203,10 +192,14 @@ async fn wait_for_change(current: &Identity) {
         }
         #[cfg(not(target_os = "linux"))]
         tokio::time::sleep(REFRESH).await;
-        match identity(current.listen.port()).await {
-            Ok(next) if &next == current => {}
-            _ => return,
+        let next = identity(shared.port).await;
+        let previous = shared.owner();
+        if let (Some(before), Ok(now)) = (previous, &next)
+            && before != now.owner
+        {
+            return;
         }
+        shared.set_identity(next);
     }
 }
 
@@ -222,28 +215,66 @@ fn publish(state: &watch::Sender<hosting::State>, next: hosting::State) {
 }
 
 struct Shared {
-    owner: u64,
-    name: String,
-    address: SocketAddr,
+    port: u16,
+    /// The host's Tailscale identity, or why it has none right now.
+    tailnet: Mutex<Result<Identity, String>>,
     busy: AtomicBool,
     encoder: Option<String>,
     state: watch::Sender<hosting::State>,
-    /// Sent to authorized viewers so they can verify the host on the LAN.
-    certificate: Vec<u8>,
     tickets: lan::Tickets,
+    /// The certificate LAN viewers verify, and the keys saved by viewers that
+    /// paired before, which work without Tailscale.
+    lan: Arc<lan::saved::HostKeys>,
 }
 
 impl Shared {
+    fn owner(&self) -> Option<u64> {
+        self.tailnet.lock().unwrap().as_ref().ok().map(|i| i.owner)
+    }
+
+    fn name(&self) -> String {
+        match &*self.tailnet.lock().unwrap() {
+            Ok(identity) => identity.name.clone(),
+            Err(_) => Some(self.lan.name())
+                .filter(|n| !n.is_empty())
+                .unwrap_or_else(|| "host".into()),
+        }
+    }
+
+    fn set_identity(&self, next: Result<Identity>) {
+        let next = next.map_err(|e| format!("{e:#}"));
+        if let Ok(identity) = &next {
+            self.lan.adopt(identity.owner, &identity.name);
+        }
+        let changed = {
+            let mut current = self.tailnet.lock().unwrap();
+            let changed = *current != next;
+            *current = next;
+            changed
+        };
+        if changed && !self.busy.load(Ordering::Acquire) {
+            self.ready();
+        }
+    }
+
     fn info(&self) -> HostInfo {
         HostInfo {
-            name: self.name.clone(),
+            name: self.name(),
             os: std::env::consts::OS.to_string(),
             busy: self.busy.load(Ordering::Relaxed),
         }
     }
 
     fn ready(&self) {
-        publish(&self.state, hosting::State::Ready(self.address.to_string()));
+        let next = match &*self.tailnet.lock().unwrap() {
+            Ok(identity) => hosting::State::Ready(identity.listen.to_string()),
+            Err(why) if self.lan.has_keys() => hosting::State::Ready(format!(
+                "LAN port {} only, for computers paired before (Tailscale: {why})",
+                self.port
+            )),
+            Err(why) => hosting::State::Waiting(why.clone()),
+        };
+        publish(&self.state, next);
     }
 
     /// Takes the single desktop session slot, if it is free.
@@ -253,6 +284,13 @@ impl Shared {
         }
         publish(&self.state, hosting::State::Busy(device.to_string()));
         Some(BusyGuard(self))
+    }
+
+    /// The device a LAN ticket or saved LAN key belongs to.
+    fn redeem(&self, ticket: proto::LanTicket) -> Option<String> {
+        self.tickets
+            .redeem(ticket)
+            .or_else(|| self.lan.device_for(&ticket))
     }
 }
 
@@ -270,15 +308,17 @@ async fn handle(
     slot: tokio::sync::OwnedSemaphorePermit,
 ) -> Result<()> {
     let ip: IpAddr = incoming.remote_address().ip().to_canonical();
-    // LAN viewers carry no identity; they must redeem a ticket issued over Tailscale.
+    // LAN viewers carry no identity; they must redeem a ticket or saved key
+    // the host issued over Tailscale.
     let peer = if matches!(ip, IpAddr::V4(ip) if lan::is_lan(ip)) {
         None
     } else {
-        if !tailnet::is_tailnet_ip(ip) {
+        let owner = shared.owner().filter(|_| tailnet::is_tailnet_ip(ip));
+        let Some(owner) = owner else {
             incoming.refuse();
             return Ok(());
-        }
-        match tailnet::authorize(ip, shared.owner).await {
+        };
+        match tailnet::authorize(ip, owner).await {
             Ok(peer) => Some(peer),
             Err(e) => {
                 log::debug!("refused {ip}: {e:#}");
@@ -343,7 +383,7 @@ async fn handle(
             return accept_files(conn, send, &shared, peer.device, folder).await;
         }
         (None, Request::LanFiles { ticket, folder }) => {
-            let Some(device) = shared.tickets.redeem(ticket) else {
+            let Some(device) = shared.redeem(ticket) else {
                 return reply(
                     &mut send,
                     Reply::Refused("LAN pairing expired or is invalid".into()),
@@ -364,7 +404,7 @@ async fn handle(
                 subfolder,
             },
         ) => {
-            let Some(device) = shared.tickets.redeem(ticket) else {
+            let Some(device) = shared.redeem(ticket) else {
                 return reply(
                     &mut send,
                     Reply::Refused("LAN pairing expired or is invalid".into()),
@@ -395,17 +435,37 @@ async fn handle(
         }
         (Some(peer), Request::LanPair) => {
             let addresses: Vec<Ipv4Addr> = lan::addresses().into_iter().map(|a| a.1).collect();
-            let response = if addresses.is_empty() {
-                Reply::Refused("the host has no LAN address".into())
-            } else {
-                match shared.tickets.issue(peer.device) {
-                    Ok(ticket) => Reply::LanPair(proto::LanPair {
-                        addresses,
-                        certificate: shared.certificate.clone(),
-                        ticket,
-                    }),
-                    Err(e) => Reply::Refused(e.to_string()),
-                }
+            if addresses.is_empty() {
+                let refused = Reply::Refused("the host has no LAN address".into());
+                return reply(&mut send, refused).await;
+            }
+            let ticket = match shared.tickets.issue(peer.device.clone()) {
+                Ok(ticket) => ticket,
+                Err(e) => return reply(&mut send, Reply::Refused(e.to_string())).await,
+            };
+            // A saved key lets this device keep using the LAN while Tailscale
+            // can't reach the host.
+            let key = shared
+                .lan
+                .issue(&peer.device)
+                .inspect_err(|e| log::warn!("no saved LAN key for {}: {e:#}", peer.device))
+                .ok();
+            let pair = Reply::LanPair(proto::LanPair {
+                addresses,
+                certificate: shared.lan.certificate().0,
+                ticket,
+            });
+            let access = proto::LanAccess {
+                key,
+                name: shared.name(),
+                os: std::env::consts::OS.to_string(),
+            };
+            return reply_with(&mut send, pair, access).await;
+        }
+        (None, Request::LanProbe { key }) => {
+            let response = match shared.lan.device_for(&key) {
+                Some(_) => Reply::Info(shared.info()),
+                None => Reply::Refused("this computer's LAN pairing is no longer valid".into()),
             };
             return reply(&mut send, response).await;
         }
@@ -414,7 +474,7 @@ async fn handle(
             (profile, peer.device)
         }
         (None, Request::LanSession { profile, ticket }) => {
-            let Some(device) = shared.tickets.redeem(ticket) else {
+            let Some(device) = shared.redeem(ticket) else {
                 return reply(
                     &mut send,
                     Reply::Refused("LAN pairing expired or is invalid".into()),
@@ -471,7 +531,7 @@ async fn accept_files(
     });
     let (response, chosen) = match target {
         Ok((chosen, dir)) => {
-            let host = shared.name.clone();
+            let host = shared.name();
             let folder = dir.display().to_string();
             (Reply::Files { host, folder }, chosen)
         }
@@ -507,7 +567,7 @@ async fn accept_sync(
     };
     log::info!("{device} is syncing {}", root.display());
     let response = Reply::Files {
-        host: shared.name.clone(),
+        host: shared.name(),
         folder: root.display().to_string(),
     };
     tokio::time::timeout(Duration::from_secs(2), async {
@@ -522,8 +582,17 @@ async fn accept_sync(
 }
 
 async fn reply(send: &mut quinn::SendStream, reply: Reply) -> Result<()> {
+    reply_with(send, reply, ()).await
+}
+
+/// Like `reply`, with an extension older viewers ignore (`write_msg_with`).
+async fn reply_with(
+    send: &mut quinn::SendStream,
+    reply: Reply,
+    ext: impl serde::Serialize,
+) -> Result<()> {
     tokio::time::timeout(Duration::from_secs(2), async {
-        proto::write_msg(send, &reply).await?;
+        proto::write_msg_with(send, &reply, &ext).await?;
         send.finish()?;
         let _ = send.stopped().await;
         anyhow::Ok(())

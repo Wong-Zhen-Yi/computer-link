@@ -465,7 +465,26 @@ impl Gui {
         );
         let os = os_name(&node.os);
         let detail_pos = pos2(x, rect.center().y + 9.0);
-        if node.online {
+        if device.lan {
+            let drawn = widgets::text(
+                painter,
+                detail_pos,
+                Align2::LEFT_CENTER,
+                format!("{os} · "),
+                theme::regular(11.5),
+                theme::FAINT,
+                width,
+            );
+            widgets::text(
+                painter,
+                drawn.right_center(),
+                Align2::LEFT_CENTER,
+                "LAN only",
+                theme::regular(11.5),
+                theme::AMBER,
+                width - drawn.width(),
+            );
+        } else if node.online {
             let drawn = widgets::text(
                 painter,
                 detail_pos,
@@ -510,6 +529,10 @@ impl Gui {
         let address = node.ipv4().map(|ip| ip.to_string()).unwrap_or_default();
         let hover = match state {
             AppState::Refused(why) => format!("{address}\n{why}"),
+            _ if device.lan => format!(
+                "{address}\n{label} over the LAN. Tailscale can't reach it, \
+                 so this uses the pairing saved the last time both were on Tailscale"
+            ),
             _ => format!("{address}\n{label}"),
         };
         response.on_hover_text(hover);

@@ -1519,7 +1519,7 @@ mod tests {
     async fn pushes_and_pulls_over_quic() -> Result<()> {
         let hosted = tempfile::tempdir()?;
         let root = hosted.path().join("mirror");
-        let (server, cert) = net::server("127.0.0.1:0".parse()?)?;
+        let (server, cert) = net::test_server("127.0.0.1:0".parse()?)?;
         let addr = server.local_addr()?;
         let serving = root.clone();
         tokio::spawn(async move {

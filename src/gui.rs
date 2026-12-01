@@ -21,7 +21,7 @@ mod view;
 mod widgets;
 
 use crate::hosting;
-use crate::lan::Route;
+use crate::lan::{Route, saved};
 use crate::settings::{APP_ID, Settings};
 use crate::tailnet::{self, Node};
 use crate::{client, launcher, media, net, proto};
@@ -111,6 +111,9 @@ enum AppState {
 struct Device {
     node: Node,
     app: AppState,
+    /// Answered over the LAN with a saved pairing, because Tailscale couldn't
+    /// reach it.
+    lan: bool,
 }
 
 impl Device {
@@ -520,7 +523,9 @@ impl Gui {
     }
 
     /// Reloads the device list from Tailscale and asks each online device
-    /// whether it is hosting.
+    /// whether it is hosting. Devices with a saved LAN pairing are also asked
+    /// over the LAN when Tailscale can't reach them, and stay listed while
+    /// Tailscale isn't running.
     fn refresh(&mut self, ctx: egui::Context, force: bool) {
         let state = self.tailnet.clone();
         let port = self.remote_port;
@@ -547,22 +552,36 @@ impl Gui {
         }
         self.last_refresh = Some(Instant::now());
         self.rt.spawn(async move {
-            let status = match tailnet::status().await {
-                Ok(status) => status,
-                Err(e) => return finish(&state, &ctx, |t| t.error = Some(format!("{e:#}"))),
+            let (me, mut devices, error) = match tailnet::status().await {
+                Ok(status) => {
+                    let devices: Vec<Device> = status
+                        .hosts()
+                        .map(|p| Device {
+                            node: p.clone(),
+                            app: if p.online {
+                                AppState::Checking
+                            } else {
+                                AppState::Offline
+                            },
+                            lan: false,
+                        })
+                        .collect();
+                    (Some(status.self_node.clone()), devices, None)
+                }
+                Err(e) => (None, Vec::new(), Some(format!("{e:#}"))),
             };
-            let me = status.self_node.clone();
-            let mut devices: Vec<Device> = status
-                .hosts()
-                .map(|p| Device {
-                    node: p.clone(),
-                    app: if p.online {
-                        AppState::Checking
-                    } else {
-                        AppState::Offline
-                    },
-                })
-                .collect();
+            let saved = tokio::task::spawn_blocking(saved::saved_hosts)
+                .await
+                .unwrap_or_default();
+            for host in &saved {
+                if !devices.iter().any(|d| d.node.matches_name(&host.name)) {
+                    devices.push(Device {
+                        node: host.node(),
+                        app: AppState::Offline,
+                        lan: false,
+                    });
+                }
+            }
             devices.sort_by(|a, b| {
                 b.node
                     .online
@@ -576,57 +595,72 @@ impl Gui {
                     if let Some(old) = t
                         .devices
                         .iter()
-                        .find(|o| o.node.dns_name == d.node.dns_name)
-                        && d.node.online
-                        && old.app != AppState::Offline
+                        .find(|o| o.node.short_name() == d.node.short_name())
+                        && ((d.node.online && old.app != AppState::Offline) || old.lan)
                     {
                         d.app = old.app.clone();
+                        d.lan = old.lan;
                     }
                 }
-                t.me = Some(me);
-                t.error = None;
+                if me.is_some() {
+                    t.me = me;
+                }
+                t.error = error;
                 t.devices = devices.clone();
             }
             ctx.request_repaint();
 
-            let Ok(endpoint) = net::client() else {
-                return finish(&state, &ctx, |_| {});
-            };
+            let endpoint = net::client().ok();
             let probes: Vec<_> = devices
                 .iter()
-                .filter(|d| d.node.online)
-                .filter_map(|d| Some((d.node.dns_name.clone(), d.node.ipv4()?)))
-                .map(|(name, ip)| {
+                .map(|d| {
+                    let name = d.node.short_name().to_string();
+                    let tailnet = d.node.ipv4().filter(|_| d.node.online);
                     let endpoint = endpoint.clone();
+                    let saved = saved.iter().find(|s| s.matches(&name)).cloned();
                     tokio::spawn(async move {
-                        let addr = SocketAddr::new(ip, port);
-                        let app = match tokio::time::timeout(
-                            Duration::from_secs(3),
-                            client::probe(&endpoint, addr),
-                        )
-                        .await
-                        {
-                            Ok(Ok(info)) if info.busy => AppState::Busy,
-                            Ok(Ok(_)) => AppState::Ready,
-                            Ok(Err(e)) if e.to_string().contains("refused") => {
-                                AppState::Refused(format!("{e:#}"))
+                        let mut app = match (tailnet, endpoint) {
+                            (Some(ip), Some(endpoint)) => {
+                                let addr = SocketAddr::new(ip, port);
+                                let answer = tokio::time::timeout(
+                                    Duration::from_secs(3),
+                                    client::probe(&endpoint, addr),
+                                )
+                                .await;
+                                hosting_state(answer, true)
                             }
-                            _ => AppState::NotHosting,
+                            (Some(_), None) => AppState::NotHosting,
+                            (None, _) => AppState::Offline,
                         };
-                        (name, app)
+                        let mut lan = false;
+                        if !matches!(app, AppState::Ready | AppState::Busy)
+                            && let Some(saved) = saved
+                        {
+                            let answer = tokio::time::timeout(
+                                Duration::from_secs(3),
+                                client::probe_lan(&saved, port),
+                            )
+                            .await;
+                            let over_lan = hosting_state(answer, false);
+                            if matches!(over_lan, AppState::Ready | AppState::Busy) {
+                                (app, lan) = (over_lan, true);
+                            }
+                        }
+                        (name, app, lan)
                     })
                 })
                 .collect();
             for probe in probes {
-                if let Ok((name, app)) = probe.await {
+                if let Ok((name, app, lan)) = probe.await {
                     if let Some(d) = state
                         .lock()
                         .unwrap()
                         .devices
                         .iter_mut()
-                        .find(|d| d.node.dns_name == name)
+                        .find(|d| d.node.short_name() == name)
                     {
                         d.app = app;
+                        d.lan = lan;
                     }
                     ctx.request_repaint();
                 }
@@ -634,6 +668,19 @@ impl Gui {
             finish(&state, &ctx, |_| {});
         });
 
+        fn hosting_state(
+            answer: Result<Result<proto::HostInfo>, tokio::time::error::Elapsed>,
+            tailnet: bool,
+        ) -> AppState {
+            match answer {
+                Ok(Ok(info)) if info.busy => AppState::Busy,
+                Ok(Ok(_)) => AppState::Ready,
+                Ok(Err(e)) if tailnet && e.to_string().contains("refused") => {
+                    AppState::Refused(format!("{e:#}"))
+                }
+                _ => AppState::NotHosting,
+            }
+        }
         fn finish(state: &Mutex<Tailnet>, ctx: &egui::Context, f: impl FnOnce(&mut Tailnet)) {
             let mut t = state.lock().unwrap();
             f(&mut t);
@@ -991,6 +1038,7 @@ mod tests {
                 .map(|name| Device {
                     node: node(name),
                     app: AppState::Offline,
+                    lan: false,
                 })
                 .collect();
         }

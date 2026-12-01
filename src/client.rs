@@ -20,6 +20,7 @@ use winit::keyboard::{KeyCode, ModifiersState, PhysicalKey};
 use winit::raw_window_handle::{HasWindowHandle, RawWindowHandle};
 use winit::window::{CursorGrabMode, Fullscreen, Window, WindowId};
 
+use crate::lan::saved::{self, SavedHost};
 use crate::lan::{self, Route};
 use crate::media::{self, Pipe};
 use crate::net::Traffic;
@@ -61,8 +62,8 @@ pub fn run(opts: Options) -> Result<()> {
     };
 
     let rt = tokio::runtime::Runtime::new()?;
-    let (addr, node) = rt.block_on(resolve(&opts.device, opts.port))?;
-    if let Some(node) = node.as_ref().filter(|n| !n.is_self) {
+    let target = rt.block_on(locate(&opts.device, opts.port))?;
+    if let Some(node) = target.node.as_ref().filter(|n| !n.is_self && n.online) {
         match node.path() {
             Path::Relay(region) => log::warn!(
                 "Tailscale is relaying traffic to {} through {region}; expect extra delay. \
@@ -75,7 +76,7 @@ pub fn run(opts: Options) -> Result<()> {
     }
 
     let (conn, session, (mut send, mut recv), via, features) =
-        rt.block_on(connect(addr, opts.profile.client_request(), opts.route))?;
+        rt.block_on(connect(&target, opts.profile.client_request(), opts.route))?;
     log::info!(
         "connected to {} ({}) over {via}: {}x{} at {} fps, {} profile, encoder {}, audio {}, decoder {decoder}",
         session.host.name,
@@ -147,6 +148,67 @@ pub fn run(opts: Options) -> Result<()> {
     }
 }
 
+/// Where a host can be reached: over Tailscale, through a saved LAN pairing,
+/// or both.
+pub(crate) struct Located {
+    /// The host's Tailscale address, when Tailscale knows it.
+    pub tailnet: Option<SocketAddr>,
+    pub node: Option<tailnet::Node>,
+    /// The LAN pairing saved the last time this computer paired with the host.
+    pub saved: Option<SavedHost>,
+    pub port: u16,
+}
+
+impl Located {
+    /// The Tailscale address, for paths that can only use Tailscale.
+    pub fn tailnet(&self) -> Result<SocketAddr> {
+        self.tailnet.with_context(|| {
+            let name = self.saved.as_ref().map_or("the host", |s| s.name.as_str());
+            format!("Tailscale can't reach {name}, and it couldn't be reached over the LAN either")
+        })
+    }
+
+    /// The name the host goes by on Tailscale.
+    fn name(&self, fallback: &str) -> String {
+        match (&self.node, &self.saved) {
+            (Some(node), _) => node.short_name().to_string(),
+            (None, Some(saved)) => saved.name.clone(),
+            (None, None) => fallback.to_string(),
+        }
+    }
+}
+
+/// Finds `device` on Tailscale, or in the saved LAN pairings when Tailscale
+/// isn't running or can't find it.
+pub(crate) async fn locate(device: &str, port: u16) -> Result<Located> {
+    match resolve(device, port).await {
+        Ok((addr, node)) => {
+            let saved = node
+                .as_ref()
+                .and_then(|n| saved::find_host(n.short_name()))
+                .or_else(|| saved::find_host(device));
+            Ok(Located {
+                tailnet: Some(addr),
+                node,
+                saved,
+                port,
+            })
+        }
+        Err(e) => match saved::find_host(device) {
+            Some(saved) => {
+                log::info!("{e:#}; using the LAN pairing saved for {}", saved.name);
+                Ok(Located {
+                    tailnet: None,
+                    node: None,
+                    saved: Some(saved),
+                    port,
+                })
+            }
+            None => Err(e),
+        },
+    }
+}
+
 pub(crate) async fn resolve(
     device: &str,
     port: u16,
@@ -199,7 +261,7 @@ pub(crate) async fn open(
 }
 
 async fn connect(
-    addr: SocketAddr,
+    target: &Located,
     profile: Profile,
     route: Route,
 ) -> Result<(
@@ -212,9 +274,10 @@ async fn connect(
     let tailnet = net::client()?;
     let lan = match route {
         Route::Tailscale => None,
-        Route::Lan => Some(open_lan(&tailnet, addr, Traffic::Desktop).await?),
-        Route::Auto => match open_lan(&tailnet, addr, Traffic::Desktop).await {
+        Route::Lan => Some(open_lan(&tailnet, target, Traffic::Desktop).await?),
+        Route::Auto => match open_lan(&tailnet, target, Traffic::Desktop).await {
             Ok(lan) => Some(lan),
+            Err(e) if target.tailnet.is_none() => return Err(e),
             Err(e) => {
                 log::info!("LAN unavailable, using Tailscale: {e:#}");
                 None
@@ -224,7 +287,7 @@ async fn connect(
     let (conn, request, via) = match lan {
         Some((_, conn, ticket)) => (conn, Request::LanSession { profile, ticket }, "LAN"),
         None => (
-            open(&tailnet, addr).await?,
+            open(&tailnet, target.tailnet()?).await?,
             Request::Session { profile },
             "Tailscale",
         ),
@@ -253,11 +316,17 @@ async fn connect(
     }
 }
 
-/// Pairs over Tailscale, then opens a connection to the host on a shared LAN.
-/// Returns the LAN endpoint too, so callers can wait for it to close cleanly.
+/// Opens a connection to the host on a shared LAN. Returns the LAN endpoint
+/// too, so callers can wait for it to close cleanly, and the ticket or saved
+/// key to redeem on the connection.
+///
+/// Pairs over Tailscale for a fresh ticket and saves the pairing. When
+/// Tailscale can't reach the host (either computer lost its internet
+/// connection), uses the pairing saved last time instead, so the LAN keeps
+/// working without Tailscale.
 pub(crate) async fn open_lan(
     tailnet: &quinn::Endpoint,
-    addr: SocketAddr,
+    target: &Located,
     traffic: Traffic,
 ) -> Result<(quinn::Endpoint, quinn::Connection, proto::LanTicket)> {
     let local: Vec<(Ipv4Addr, u8)> = lan::addresses()
@@ -265,23 +334,88 @@ pub(crate) async fn open_lan(
         .map(|(_, ip, p)| (ip, p))
         .collect();
     anyhow::ensure!(!local.is_empty(), "this computer has no LAN address");
-    let pair = pair_lan(tailnet, addr).await?;
-    let routes = lan::routes(&local, &pair.addresses);
+    let port = target.port;
+    let local = &local;
+    let from_saved = |saved: SavedHost| async move {
+        let (endpoint, conn) =
+            connect_lan(local, &saved.addresses, &saved.certificate, port, traffic).await?;
+        anyhow::Ok((endpoint, conn, saved.key))
+    };
+    let paired = || async {
+        let addr = target.tailnet()?;
+        let (pair, access) = pair_lan(tailnet, addr).await?;
+        if let Some(key) = access.key {
+            let name = target.name(&access.name);
+            let saved = SavedHost {
+                dns: target
+                    .node
+                    .as_ref()
+                    .map(|n| n.dns().to_string())
+                    .unwrap_or_default(),
+                os: access.os,
+                tailscale: Some(addr.ip()),
+                addresses: pair.addresses.clone(),
+                certificate: pair.certificate.clone(),
+                key,
+                name,
+            };
+            if let Err(e) = saved::remember_host(saved) {
+                log::warn!("could not save the LAN pairing: {e:#}");
+            }
+        }
+        let (endpoint, conn) =
+            connect_lan(local, &pair.addresses, &pair.certificate, port, traffic).await?;
+        anyhow::Ok((endpoint, conn, pair.ticket))
+    };
+
+    // Asking Tailscale first keeps the addresses and key fresh, unless it
+    // already says the host is offline.
+    let offline = target.node.as_ref().is_some_and(|n| !n.online);
+    match &target.saved {
+        None => paired().await,
+        Some(saved) if target.tailnet.is_none() || offline => match from_saved(saved.clone()).await
+        {
+            Ok(opened) => Ok(opened),
+            Err(e) if target.tailnet.is_some() => {
+                log::info!("the saved LAN pairing did not answer ({e:#}); pairing over Tailscale");
+                paired().await
+            }
+            Err(e) => Err(e),
+        },
+        Some(saved) => match paired().await {
+            Ok(opened) => Ok(opened),
+            Err(e) => {
+                log::info!("{e:#}; using the saved LAN pairing");
+                from_saved(saved.clone()).await
+            }
+        },
+    }
+}
+
+/// Races a QUIC connection to every host address on a subnet this computer
+/// shares, pinning `certificate`, and keeps the first that answers.
+async fn connect_lan(
+    local: &[(Ipv4Addr, u8)],
+    addresses: &[Ipv4Addr],
+    certificate: &[u8],
+    port: u16,
+    traffic: Traffic,
+) -> Result<(quinn::Endpoint, quinn::Connection)> {
+    let routes = lan::routes(local, addresses);
     anyhow::ensure!(
         !routes.is_empty(),
         "no shared LAN: the host is on {}",
-        pair.addresses
+        addresses
             .iter()
             .map(|a| a.to_string())
             .collect::<Vec<_>>()
             .join(", ")
     );
 
-    // Try every shared subnet at once and keep the first that answers.
     let mut attempts = tokio::task::JoinSet::new();
     for (mine, theirs) in routes {
-        let certificate = pair.certificate.clone();
-        let remote = SocketAddr::from((theirs, addr.port()));
+        let certificate = certificate.to_vec();
+        let remote = SocketAddr::from((theirs, port));
         attempts.spawn(async move {
             let endpoint = net::lan_client(SocketAddr::from((mine, 0)), certificate, traffic)?;
             let connecting = endpoint.connect(remote, net::CERT_NAME)?;
@@ -295,7 +429,7 @@ pub(crate) async fn open_lan(
     let mut last = anyhow!("no LAN route");
     while let Some(result) = attempts.join_next().await {
         match result? {
-            Ok((endpoint, conn)) => return Ok((endpoint, conn, pair.ticket)),
+            Ok(opened) => return Ok(opened),
             Err(e) => last = e,
         }
     }
@@ -303,7 +437,10 @@ pub(crate) async fn open_lan(
         .context("could not reach the host on the LAN; check its firewall allows UDP on the LAN"))
 }
 
-async fn pair_lan(endpoint: &quinn::Endpoint, addr: SocketAddr) -> Result<proto::LanPair> {
+async fn pair_lan(
+    endpoint: &quinn::Endpoint,
+    addr: SocketAddr,
+) -> Result<(proto::LanPair, proto::LanAccess)> {
     let conn = open(endpoint, addr)
         .await
         .context("LAN pairing over Tailscale failed")?;
@@ -316,28 +453,54 @@ async fn pair_lan(endpoint: &quinn::Endpoint, addr: SocketAddr) -> Result<proto:
         },
     )
     .await?;
-    let response =
-        tokio::time::timeout(Duration::from_secs(5), proto::read_msg::<Reply>(&mut recv))
-            .await
-            .context("the host did not answer LAN pairing")?
-            .context("LAN pairing failed; update Computer Link on the host")?;
+    let response = tokio::time::timeout(
+        Duration::from_secs(5),
+        proto::read_msg_with::<Reply, proto::LanAccess>(&mut recv),
+    )
+    .await
+    .context("the host did not answer LAN pairing")?
+    .context("LAN pairing failed; update Computer Link on the host")?;
     conn.close(0u32.into(), b"LAN pairing done");
     match response {
-        Some(Reply::LanPair(pair)) => Ok(pair),
-        Some(Reply::Refused(reason)) => bail!("{reason}"),
+        Some((Reply::LanPair(pair), access)) => Ok((pair, access)),
+        Some((Reply::Refused(reason), _)) => bail!("{reason}"),
         _ => bail!("the host does not support LAN sessions; update Computer Link on the host"),
     }
+}
+
+/// Asks a host whether it's running and free, over the LAN with its saved
+/// pairing, for when Tailscale can't reach it.
+pub async fn probe_lan(saved: &SavedHost, port: u16) -> Result<proto::HostInfo> {
+    let local: Vec<(Ipv4Addr, u8)> = lan::addresses()
+        .into_iter()
+        .map(|(_, ip, p)| (ip, p))
+        .collect();
+    let (endpoint, conn) = connect_lan(
+        &local,
+        &saved.addresses,
+        &saved.certificate,
+        port,
+        Traffic::Desktop,
+    )
+    .await?;
+    let reply = ask_probe(&conn, Request::LanProbe { key: saved.key }).await;
+    endpoint.close(0u32.into(), b"probe done");
+    reply
 }
 
 /// Asks a host whether it's running and free.
 pub async fn probe(endpoint: &quinn::Endpoint, addr: SocketAddr) -> Result<proto::HostInfo> {
     let conn = open(endpoint, addr).await?;
+    ask_probe(&conn, Request::Probe).await
+}
+
+async fn ask_probe(conn: &quinn::Connection, request: Request) -> Result<proto::HostInfo> {
     let (mut send, mut recv) = conn.open_bi().await?;
     proto::write_msg(
         &mut send,
         &Hello {
             version: proto::VERSION,
-            request: Request::Probe,
+            request,
         },
     )
     .await?;
@@ -363,10 +526,26 @@ pub struct Device {
 }
 
 /// Lists this account's devices, online ones first, and asks each online
-/// one whether it is hosting.
+/// one whether it is hosting. A device with a saved LAN pairing is also asked
+/// over the LAN when Tailscale can't reach it.
 pub async fn survey(port: u16) -> Result<Vec<Device>> {
-    let status = tailnet::status().await?;
-    let mut peers: Vec<_> = status.hosts().cloned().collect();
+    let saved = tokio::task::spawn_blocking(saved::saved_hosts)
+        .await
+        .unwrap_or_default();
+    let mut peers: Vec<tailnet::Node> = match tailnet::status().await {
+        Ok(status) => status.hosts().cloned().collect(),
+        // Hosts with a saved LAN pairing can still be reached without Tailscale.
+        Err(e) if !saved.is_empty() => {
+            log::warn!("{e:#}; listing only the computers paired for the LAN");
+            Vec::new()
+        }
+        Err(e) => return Err(e),
+    };
+    for host in &saved {
+        if !peers.iter().any(|p| p.matches_name(&host.name)) {
+            peers.push(host.node());
+        }
+    }
     peers.sort_by(|a, b| {
         b.online
             .cmp(&a.online)
@@ -382,17 +561,29 @@ pub async fn survey(port: u16) -> Result<Vec<Device>> {
                 .ipv4()
                 .filter(|_| p.online)
                 .map(|ip| SocketAddr::new(ip, port));
+            let saved = saved.iter().find(|s| s.matches(p.short_name())).cloned();
             tokio::spawn(async move {
-                let addr = addr?;
-                Some(
-                    match tokio::time::timeout(Duration::from_secs(3), probe(&endpoint, addr)).await
-                    {
-                        Ok(Ok(info)) if info.busy => "hosting, in a session".to_string(),
-                        Ok(Ok(_)) => "hosting, ready".to_string(),
-                        Ok(Err(e)) => format!("not hosting ({e})"),
-                        Err(_) => "not hosting".to_string(),
-                    },
-                )
+                let wait = Duration::from_secs(3);
+                let tailnet = match addr {
+                    Some(addr) => Some(tokio::time::timeout(wait, probe(&endpoint, addr)).await),
+                    None => None,
+                };
+                if !matches!(tailnet, Some(Ok(Ok(_))))
+                    && let Some(saved) = saved
+                    && let Ok(Ok(info)) = tokio::time::timeout(wait, probe_lan(&saved, port)).await
+                {
+                    return Some(if info.busy {
+                        "hosting, in a session (LAN only)".to_string()
+                    } else {
+                        "hosting, ready (LAN only)".to_string()
+                    });
+                }
+                Some(match tailnet? {
+                    Ok(Ok(info)) if info.busy => "hosting, in a session".to_string(),
+                    Ok(Ok(_)) => "hosting, ready".to_string(),
+                    Ok(Err(e)) => format!("not hosting ({e})"),
+                    Err(_) => "not hosting".to_string(),
+                })
             })
         })
         .collect();

@@ -2,7 +2,8 @@
 //!
 //! The host listens on every IPv4 address. Tailnet connections rely on
 //! WireGuard for peer identity. LAN connections authenticate the host with a
-//! certificate obtained over the tailnet.
+//! certificate obtained over the tailnet, which the host keeps across restarts
+//! so viewers can save it (`lan::saved`).
 
 use std::net::SocketAddr;
 use std::sync::Arc;
@@ -50,23 +51,29 @@ fn transport(traffic: Traffic) -> Arc<quinn::TransportConfig> {
     Arc::new(t)
 }
 
-pub fn server(listen: SocketAddr) -> Result<(quinn::Endpoint, CertificateDer<'static>)> {
-    let cert = rcgen::generate_simple_self_signed(vec![CERT_NAME.to_string()])?;
-    let key = PrivateKeyDer::Pkcs8(PrivatePkcs8KeyDer::from(cert.signing_key.serialize_der()));
-    let cert = cert.cert.der().clone();
+/// Listens on `listen` with the host's certificate and PKCS #8 private key.
+pub fn server(listen: SocketAddr, (cert, key): (Vec<u8>, Vec<u8>)) -> Result<quinn::Endpoint> {
+    let key = PrivateKeyDer::Pkcs8(PrivatePkcs8KeyDer::from(key));
+    let cert = CertificateDer::from(cert);
     let mut tls = rustls::ServerConfig::builder_with_provider(provider())
         .with_protocol_versions(&[&rustls::version::TLS13])?
         .with_no_client_auth()
-        .with_single_cert(vec![cert.clone()], key)?;
+        .with_single_cert(vec![cert], key)?;
     tls.alpn_protocols = vec![ALPN.to_vec()];
 
     let mut config = quinn::ServerConfig::with_crypto(Arc::new(QuicServerConfig::try_from(tls)?));
     config.transport_config(transport(Traffic::Desktop));
     // A LAN connection is tied to the address that redeemed its ticket.
     config.migration(false);
-    let endpoint = quinn::Endpoint::server(config, listen)
-        .with_context(|| format!("could not listen on {listen}"))?;
-    Ok((endpoint, cert))
+    quinn::Endpoint::server(config, listen).with_context(|| format!("could not listen on {listen}"))
+}
+
+/// A server with a throwaway certificate, for tests.
+#[cfg(test)]
+pub fn test_server(listen: SocketAddr) -> Result<(quinn::Endpoint, CertificateDer<'static>)> {
+    let identity = crate::lan::saved::HostKeys::ephemeral().certificate();
+    let cert = CertificateDer::from(identity.0.clone());
+    Ok((server(listen, identity)?, cert))
 }
 
 pub fn client() -> Result<quinn::Endpoint> {
@@ -164,12 +171,14 @@ mod tests {
     #[tokio::test]
     async fn lan_requires_the_certificate_from_pairing() -> Result<()> {
         let bind = SocketAddr::from((Ipv4Addr::LOCALHOST, 0));
-        let (server, cert) = server(bind)?;
+        let identity = crate::lan::saved::HostKeys::ephemeral().certificate();
+        let cert = identity.0.clone();
+        let server = server(bind, identity)?;
         let addr = server.local_addr()?;
         let other = rcgen::generate_simple_self_signed(vec![CERT_NAME.to_string()])?;
 
-        for (cert, accepted) in [(cert, true), (other.cert.der().clone(), false)] {
-            let client = lan_client(bind, cert.to_vec(), Traffic::Desktop)?;
+        for (cert, accepted) in [(cert, true), (other.cert.der().to_vec(), false)] {
+            let client = lan_client(bind, cert, Traffic::Desktop)?;
             let connect = client.connect(addr, CERT_NAME)?;
             let check =
                 async { tokio::join!(connect, async { server.accept().await.unwrap().await }) };

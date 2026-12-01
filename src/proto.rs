@@ -54,7 +54,8 @@ pub enum Request {
     Library(Retired),
     /// Replaced by `LanPair`. Kept so later variants keep their wire tags.
     EthernetPair,
-    /// Redeems a `LanPair` ticket on the direct LAN connection.
+    /// Redeems a `LanPair` ticket, or a saved LAN key (`LanAccess`), on the
+    /// direct LAN connection.
     LanSession {
         profile: Profile,
         ticket: LanTicket,
@@ -69,8 +70,8 @@ pub enum Request {
     FilesTo {
         folder: Option<String>,
     },
-    /// Redeems a `LanPair` ticket on the direct LAN connection to send files,
-    /// like `FilesTo`.
+    /// Redeems a `LanPair` ticket or a saved LAN key on the direct LAN
+    /// connection to send files, like `FilesTo`.
     LanFiles {
         ticket: LanTicket,
         folder: Option<String>,
@@ -93,12 +94,16 @@ pub enum Request {
         folder: Option<String>,
         subfolder: Option<String>,
     },
-    /// Redeems a `LanPair` ticket on the direct LAN connection to sync a
-    /// folder, like `Sync`.
+    /// Redeems a `LanPair` ticket or a saved LAN key on the direct LAN
+    /// connection to sync a folder, like `Sync`.
     LanSync {
         ticket: LanTicket,
         folder: Option<String>,
         subfolder: Option<String>,
+    },
+    /// Like `Probe`, on a direct LAN connection, with a saved LAN key.
+    LanProbe {
+        key: LanTicket,
     },
 }
 
@@ -157,6 +162,17 @@ pub struct LanPair {
     pub addresses: Vec<Ipv4Addr>,
     pub certificate: Vec<u8>,
     pub ticket: LanTicket,
+}
+
+/// The extension a host appends to `Reply::LanPair`: a key the viewer saves
+/// to connect over the LAN later without Tailscale (`lan::saved`). The host
+/// keeps its certificate across restarts, so the saved pairing stays valid.
+#[derive(Debug, Default, Clone, Serialize, Deserialize)]
+pub struct LanAccess {
+    /// `None` from older hosts, or when the host could not save a key.
+    pub key: Option<LanTicket>,
+    pub name: String,
+    pub os: String,
 }
 
 /// A placeholder for a removed message. It reads any payload an older peer

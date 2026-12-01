@@ -17,9 +17,10 @@ experimental, as are the Windows and macOS desktop hosts. See [docs/design.md](d
   available, x264 otherwise) and audio as Opus.
 - Video, audio and input travel over one QUIC connection on UDP port 47820.
 - Only untagged devices signed in as the same Tailscale user get in. Devices
-  always pair over Tailscale. When both are on the same LAN, the desktop
-  session then streams directly over the LAN, skipping Tailscale. See
-  [LAN sessions](#lan-sessions).
+  pair over Tailscale. When both are on the same LAN, the desktop
+  session then streams directly over the LAN, skipping Tailscale. Once paired,
+  the LAN keeps working when either computer loses its internet connection.
+  See [LAN sessions](#lan-sessions).
 - Send files over the LAN without opening a desktop session. See [File transfer](#file-transfer).
 - Pair a phone over Tailscale for sleep, wake and shutdown. See
   [Phone power controls](#phone-power-controls).
@@ -334,7 +335,9 @@ paths start at the host's home folder. `--via` works like it does for `cl
 connect`: `auto` (the default) sends over your LAN when both computers share
 one and falls back to Tailscale, `lan` fails instead of using Tailscale, and
 `tailscale` never uses the LAN. LAN transfers pair over Tailscale first, the
-same way LAN desktop sessions do, so only your own devices can send.
+same way LAN desktop sessions do, so only your own devices can send. They also
+use the saved pairing when Tailscale can't reach the host (see
+[LAN sessions](#lan-sessions)).
 
 The host saves received files in its Downloads folder (`XDG_DOWNLOAD_DIR` on
 Linux). To choose another folder, open **Settings → Received files** in
@@ -419,7 +422,7 @@ cl sync room-pc ./reports --pull "D:\Reports" -n # list what a pull would change
 
 A pull reads files from the host. Like everything else here, it is open only
 to your own Tailscale devices, or to LAN connections that paired over
-Tailscale first.
+Tailscale before.
 
 | Shortcut | Action |
 | --- | --- |
@@ -512,9 +515,33 @@ shows whether the session uses the LAN or Tailscale.
 
 The host listens on UDP 47820 on all its IPv4 addresses. A connection from a
 LAN address is accepted only with a single-use ticket that expires after 20
-seconds. The host gives the ticket, its LAN addresses and its TLS certificate
-to an authorized viewer over Tailscale, and the viewer checks that certificate
-on the LAN connection. Other devices on the LAN cannot start a session.
+seconds, or with a saved LAN key. The host gives the ticket, a LAN key for the
+viewer's device, its LAN addresses and its TLS certificate to an authorized
+viewer over Tailscale, and the viewer checks that certificate on the LAN
+connection. Other devices on the LAN cannot start a session.
+
+### Without Tailscale
+
+Each time a viewer pairs over Tailscale, it saves the host's LAN addresses,
+certificate and LAN key (`lan-hosts.json` in Computer Link's data folder,
+`~/.local/share/computer-link` on Linux). If Tailscale later can't reach the
+host (one of the computers lost its internet connection, or Tailscale isn't
+running), the viewer connects over the LAN with that saved pairing instead.
+This works for desktop sessions, `cl send` and folder sync, with **Auto** or
+**LAN only**. The launcher still lists such a host and marks it **LAN only**,
+and `cl devices` shows it too. Browsing the host's folders, power controls and
+phone pairing still need Tailscale.
+
+The host keeps listening on the LAN while Tailscale is down, and a LAN session
+carries on when Tailscale drops. Pair each viewer once over Tailscale first: a
+viewer that never paired with the host can't use the LAN without it. If the
+host's LAN address changes while Tailscale is down, the saved pairing can't
+find it until both are on Tailscale again.
+
+The host keeps its certificate and a hash of each LAN key in `lan-host.json`
+in its data folder. Pairing again replaces a device's older keys, and signing
+the host in to a different Tailscale user forgets them all. To revoke every
+saved pairing, delete `lan-host.json` on the host and restart hosting.
 
 Both computers need this Computer Link build. The host's firewall must let UDP 47820 in
 from the LAN. On Windows, run `cl config` again to update Computer Link's rule. With ufw

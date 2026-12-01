@@ -1178,16 +1178,18 @@ pub(crate) struct Opened {
     pub via: &'static str,
 }
 
-/// Opens a file connection to `device`: over a shared LAN, paired over
-/// Tailscale, or over Tailscale, as `route` says.
+/// Opens a file connection to `device`: over a shared LAN (paired over
+/// Tailscale, or with the pairing saved for when Tailscale can't reach it),
+/// or over Tailscale, as `route` says.
 pub(crate) async fn open_route(device: &str, port: u16, route: Route) -> Result<Opened> {
-    let (addr, _) = client::resolve(device, port).await?;
+    let target = client::locate(device, port).await?;
     let tailnet = net::client_for(Traffic::Files)?;
     let lan = match route {
         Route::Tailscale => None,
-        Route::Lan => Some(client::open_lan(&tailnet, addr, Traffic::Files).await?),
-        Route::Auto => match client::open_lan(&tailnet, addr, Traffic::Files).await {
+        Route::Lan => Some(client::open_lan(&tailnet, &target, Traffic::Files).await?),
+        Route::Auto => match client::open_lan(&tailnet, &target, Traffic::Files).await {
             Ok(lan) => Some(lan),
+            Err(e) if target.tailnet.is_none() => return Err(e),
             Err(e) => {
                 log::info!("LAN unavailable, using Tailscale: {e:#}");
                 None
@@ -1202,7 +1204,7 @@ pub(crate) async fn open_route(device: &str, port: u16, route: Route) -> Result<
             via: "LAN",
         },
         None => Opened {
-            conn: client::open(&tailnet, addr).await?,
+            conn: client::open(&tailnet, target.tailnet()?).await?,
             endpoint: tailnet,
             ticket: None,
             via: "Tailscale",
@@ -1365,7 +1367,7 @@ mod tests {
     #[tokio::test]
     async fn sends_files_over_quic() -> Result<()> {
         INBOX.set(tempfile::tempdir()?).unwrap();
-        let (server, cert) = net::server("127.0.0.1:0".parse()?)?;
+        let (server, cert) = net::test_server("127.0.0.1:0".parse()?)?;
         let addr = server.local_addr()?;
         let host = tokio::spawn(async move {
             let conn = server.accept().await.unwrap().await.unwrap();
@@ -1434,7 +1436,7 @@ mod tests {
     async fn resumes_after_the_connection_drops() -> Result<()> {
         let inbox = tempfile::tempdir()?;
         let dir = inbox.path().to_path_buf();
-        let (server, cert) = net::server("127.0.0.1:0".parse()?)?;
+        let (server, cert) = net::test_server("127.0.0.1:0".parse()?)?;
         let addr = server.local_addr()?;
         tokio::spawn(async move {
             while let Some(incoming) = server.accept().await {
@@ -1507,7 +1509,7 @@ mod tests {
         let work = tempfile::tempdir_in(&root)?;
         let inbox = work.path().join("inbox");
         std::fs::create_dir(&inbox)?;
-        let (server, cert) = net::server("127.0.0.1:0".parse()?)?;
+        let (server, cert) = net::test_server("127.0.0.1:0".parse()?)?;
         let addr = server.local_addr()?;
         let dir = inbox.clone();
         tokio::spawn(async move {
