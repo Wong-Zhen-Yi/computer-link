@@ -580,8 +580,9 @@ pub struct Probed {
 }
 
 /// Asks a host whether it's running and free, over the LAN with its saved
-/// pairing, for when Tailscale can't reach it.
-pub async fn probe_lan(saved: &SavedHost, port: u16) -> Result<Probed> {
+/// pairing, for when Tailscale can't reach it. With `peer`, the host's short
+/// name, also swaps "Connect over" choices with it (`routes`).
+pub async fn probe_lan(saved: &SavedHost, port: u16, peer: Option<&str>) -> Result<Probed> {
     let local: Vec<(Ipv4Addr, u8)> = lan::addresses()
         .into_iter()
         .map(|(_, ip, p)| (ip, p))
@@ -594,35 +595,58 @@ pub async fn probe_lan(saved: &SavedHost, port: u16) -> Result<Probed> {
         Traffic::Desktop,
     )
     .await?;
-    let reply = ask_probe(&conn, Request::LanProbe { key: saved.key }).await;
+    let reply = ask_probe(&conn, Request::LanProbe { key: saved.key }, peer).await;
     endpoint.close(0u32.into(), b"probe done");
     reply
 }
 
-/// Asks a host whether it's running and free.
-pub async fn probe(endpoint: &quinn::Endpoint, addr: SocketAddr) -> Result<Probed> {
+/// Asks a host whether it's running and free. With `peer`, the host's short
+/// name, also swaps "Connect over" choices with it (`routes`).
+pub async fn probe(
+    endpoint: &quinn::Endpoint,
+    addr: SocketAddr,
+    peer: Option<&str>,
+) -> Result<Probed> {
     let conn = open(endpoint, addr).await?;
-    ask_probe(&conn, Request::Probe).await
+    ask_probe(&conn, Request::Probe, peer).await
 }
 
-async fn ask_probe(conn: &quinn::Connection, request: Request) -> Result<Probed> {
+async fn ask_probe(
+    conn: &quinn::Connection,
+    request: Request,
+    peer: Option<&str>,
+) -> Result<Probed> {
     let (mut send, mut recv) = conn.open_bi().await?;
-    proto::write_msg(
-        &mut send,
-        &Hello {
-            version: proto::VERSION,
-            request,
-        },
-    )
-    .await?;
-    let reply = proto::read_msg_with::<Reply, proto::HostBuild>(&mut recv).await?;
+    let hello = Hello {
+        version: proto::VERSION,
+        request,
+    };
+    match peer {
+        Some(peer) => {
+            let peer = peer.to_owned();
+            let choice = tokio::task::spawn_blocking(move || crate::routes::get(&peer))
+                .await
+                .ok()
+                .flatten();
+            let note = proto::RouteNote { choice };
+            proto::write_msg_with(&mut send, &hello, &(proto::Viewer::default(), note)).await?
+        }
+        None => proto::write_msg(&mut send, &hello).await?,
+    }
+    let reply =
+        proto::read_msg_with2::<Reply, proto::HostBuild, proto::RouteNote>(&mut recv).await?;
     conn.close(0u32.into(), b"probe done");
     match reply {
-        Some((Reply::Info(info), build)) => Ok(Probed {
-            info,
-            commit: build.commit,
-        }),
-        Some((Reply::Refused(why), _)) => bail!(why),
+        Some((Reply::Info(info), build, note)) => {
+            if let Some(peer) = peer {
+                crate::routes::exchange(peer.to_owned(), note.choice).await;
+            }
+            Ok(Probed {
+                info,
+                commit: build.commit,
+            })
+        }
+        Some((Reply::Refused(why), _, _)) => bail!(why),
         _ => bail!("unexpected reply"),
     }
 }
@@ -681,12 +705,15 @@ pub async fn survey(port: u16) -> Result<Vec<Device>> {
             tokio::spawn(async move {
                 let wait = Duration::from_secs(3);
                 let tailnet = match addr {
-                    Some(addr) => Some(tokio::time::timeout(wait, probe(&endpoint, addr)).await),
+                    Some(addr) => {
+                        Some(tokio::time::timeout(wait, probe(&endpoint, addr, None)).await)
+                    }
                     None => None,
                 };
                 if !matches!(tailnet, Some(Ok(Ok(_))))
                     && let Some(saved) = saved
-                    && let Ok(Ok(p)) = tokio::time::timeout(wait, probe_lan(&saved, port)).await
+                    && let Ok(Ok(p)) =
+                        tokio::time::timeout(wait, probe_lan(&saved, port, None)).await
                 {
                     let app = if p.info.busy {
                         "hosting, in a session (LAN only)"

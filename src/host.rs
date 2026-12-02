@@ -354,11 +354,11 @@ async fn handle(
             }
         }
     };
-    let (conn, mut send, recv, (hello, viewer)) =
+    let (conn, mut send, recv, (hello, viewer, route_note)) =
         tokio::time::timeout(Duration::from_secs(5), async {
             let conn = incoming.await?;
             let (send, mut recv) = conn.accept_bi().await?;
-            let hello = proto::read_msg_with::<Hello, proto::Viewer>(&mut recv)
+            let hello = proto::read_msg_with2::<Hello, proto::Viewer, proto::RouteNote>(&mut recv)
                 .await?
                 .context("client sent no hello")?;
             anyhow::Ok((conn, send, recv, hello))
@@ -378,8 +378,10 @@ async fn handle(
         .await;
     }
     let (profile, device) = match (peer, hello.request) {
-        (Some(_), Request::Probe) => {
-            return reply_with(&mut send, Reply::Info(shared.info()), build()).await;
+        (Some(peer), Request::Probe) => {
+            let choice = crate::routes::exchange(peer.device, route_note.choice).await;
+            let note = proto::RouteNote { choice };
+            return reply_with(&mut send, Reply::Info(shared.info()), (build(), note)).await;
         }
         (Some(_), Request::Performance { build, sample }) => {
             let result =
@@ -528,7 +530,11 @@ async fn handle(
         }
         (None, Request::LanProbe { key }) => {
             return match shared.lan.device_for(&key) {
-                Some(_) => reply_with(&mut send, Reply::Info(shared.info()), build()).await,
+                Some(device) => {
+                    let choice = crate::routes::exchange(device, route_note.choice).await;
+                    let note = proto::RouteNote { choice };
+                    reply_with(&mut send, Reply::Info(shared.info()), (build(), note)).await
+                }
                 None => {
                     let why = "this computer's LAN pairing is no longer valid";
                     reply(&mut send, Reply::Refused(why.into())).await
@@ -1518,7 +1524,7 @@ mod local_host_smoke {
                 let mut bytes = [0; VideoHeader::SIZE];
                 tokio::time::timeout(Duration::from_secs(3), video.read_exact(&mut bytes)).await??;
                 assert!(VideoHeader::decode(&bytes).len > 0);
-                assert!(client::probe(&endpoint, addr).await?.info.busy);
+                assert!(client::probe(&endpoint, addr, None).await?.info.busy);
                 conn.close(0u32.into(), b"smoke test finished");
                 wait_for_slot(&endpoint, addr).await?;
             }
@@ -1528,7 +1534,7 @@ mod local_host_smoke {
 
     async fn wait_for_slot(endpoint: &quinn::Endpoint, addr: SocketAddr) -> Result<()> {
         let deadline = tokio::time::Instant::now() + Duration::from_secs(5);
-        while client::probe(endpoint, addr).await?.info.busy {
+        while client::probe(endpoint, addr, None).await?.info.busy {
             assert!(
                 tokio::time::Instant::now() < deadline,
                 "desktop did not release its slot"

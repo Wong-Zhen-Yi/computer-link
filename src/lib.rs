@@ -23,6 +23,7 @@ mod power;
 mod preview;
 mod profile;
 mod proto;
+mod routes;
 mod seat;
 mod settings;
 mod sync;

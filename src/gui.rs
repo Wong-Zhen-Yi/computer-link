@@ -473,7 +473,12 @@ struct Gui {
     host_settings: bool,
     selection: Selection,
     view_only: bool,
+    /// "Connect over" for the selected device: its shared choice (`routes`)
+    /// when there is one, otherwise the last route used.
     route: Route,
+    /// The device `route` was last read for, and when.
+    route_for: String,
+    route_read: Option<Instant>,
     address: String,
     settings: Settings,
     received_folder: String,
@@ -561,6 +566,8 @@ impl Gui {
                 .as_deref()
                 .and_then(Route::from_arg)
                 .unwrap_or_default(),
+            route_for: String::new(),
+            route_read: None,
             address: String::new(),
             settings,
             received_folder: String::new(),
@@ -723,7 +730,7 @@ impl Gui {
                                 let addr = SocketAddr::new(ip, port);
                                 let answer = tokio::time::timeout(
                                     Duration::from_secs(3),
-                                    client::probe(&endpoint, addr),
+                                    client::probe(&endpoint, addr, Some(&name)),
                                 )
                                 .await;
                                 hosting_state(answer, true)
@@ -737,7 +744,7 @@ impl Gui {
                         {
                             let answer = tokio::time::timeout(
                                 Duration::from_secs(3),
-                                client::probe_lan(&saved, port),
+                                client::probe_lan(&saved, port, Some(&name)),
                             )
                             .await;
                             let (over_lan, lan_commit) = hosting_state(answer, false);
@@ -883,6 +890,7 @@ impl Gui {
     }
 
     fn connect(&mut self, ctx: &egui::Context, target: String, label: String) {
+        let via = format!("--via={}", self.route_to(&target).as_arg());
         let mut args = vec![
             "connect".to_string(),
             target,
@@ -898,7 +906,7 @@ impl Gui {
         if self.view_only {
             args.push("--view-only".into());
         }
-        args.push(format!("--via={}", self.route.as_arg()));
+        args.push(via);
         self.open_process(&args, label, "Work / Game", "Connecting…", ctx);
     }
 
@@ -906,6 +914,7 @@ impl Gui {
     /// into the chosen folder on the host with its own `cl sync`.
     fn send_files(&mut self, ctx: &egui::Context, target: String, label: String) {
         let chosen = self.send_folders.get(&target).cloned();
+        let route = self.route_to(&target);
         let (folders, files): (Vec<PathBuf>, Vec<PathBuf>) =
             self.outgoing.iter().cloned().partition(|p| p.is_dir());
         let mut left = Vec::new();
@@ -915,7 +924,7 @@ impl Gui {
                 target.clone(),
                 "--port".into(),
                 self.remote_port.to_string(),
-                format!("--via={}", self.route.as_arg()),
+                format!("--via={}", route.as_arg()),
             ];
             if let Some(folder) = &chosen {
                 args.push(format!("--to={folder}"));
@@ -927,13 +936,7 @@ impl Gui {
             }
         }
         for folder in folders {
-            let args = sync_args(
-                &target,
-                self.remote_port,
-                self.route,
-                &folder,
-                chosen.as_deref(),
-            );
+            let args = sync_args(&target, self.remote_port, route, &folder, chosen.as_deref());
             if !self.open_process(&args, label.clone(), "Folder sync", "Connecting…", ctx) {
                 left.push(folder);
             }
@@ -1099,6 +1102,7 @@ impl eframe::App for Gui {
             self.links = traffic::links();
             self.links_read = Some(Instant::now());
         }
+        self.follow_route();
         self.sample_traffic();
         self.take_picked();
         // Keep child-process state and timers current even when idle.
@@ -1116,6 +1120,51 @@ impl eframe::App for Gui {
 }
 
 impl Gui {
+    /// Shows the selected device's shared "Connect over" choice: at once when
+    /// the selection changes, and every couple of seconds after, since a probe
+    /// or this computer's host may have brought a newer one from that device.
+    fn follow_route(&mut self) {
+        let device = &self.selection.device;
+        if *device == self.route_for
+            && self
+                .route_read
+                .is_some_and(|at| at.elapsed() < Duration::from_secs(2))
+        {
+            return;
+        }
+        self.route_for = device.clone();
+        self.route_read = Some(Instant::now());
+        if !self.manual_target
+            && !device.is_empty()
+            && let Some(choice) = crate::routes::get(device)
+        {
+            self.route = choice.route;
+        }
+    }
+
+    /// The route to `device`: what "Connect over" shows when it is selected,
+    /// otherwise its shared choice, falling back to the last route used.
+    fn route_to(&self, device: &str) -> Route {
+        if device == self.selection.device {
+            return self.route;
+        }
+        crate::routes::get(device).map_or(self.route, |choice| choice.route)
+    }
+
+    /// Saves a "Connect over" change as the choice for the selected device,
+    /// and probes now so the device hears about it.
+    fn choose_route(&mut self, ctx: &egui::Context) {
+        let device = self.selection.device.clone();
+        if self.manual_target || device.is_empty() {
+            return;
+        }
+        if let Err(e) = crate::routes::choose(&device, self.route) {
+            self.notice = Some(format!("could not save the route for {device}: {e:#}"));
+            return;
+        }
+        self.refresh(ctx.clone(), true);
+    }
+
     /// Reads what Computer Link has moved, split by the link it went over.
     fn sample_traffic(&mut self) {
         // Tailscale peers reached directly: Tailscale address → the peer's

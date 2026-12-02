@@ -489,7 +489,7 @@ host stay).
   file replaces the host's older copy, and files deleted here stay on the host.
 - **It waits for the device.** A due backup starts once the device is hosting.
   A busy desktop is fine, because syncing doesn't use it. Backups run one at a
-  time, and each uses the current **Connect over** choice. A failed backup
+  time, and each uses the **Connect over** choice for its device. A failed backup
   tries again after 15 minutes. Hover over a backup for its folders and when it
   runs next.
 - The list is kept in `backups.json` in Computer Link's data folder. The
@@ -678,7 +678,12 @@ cl connect room-pc --via lan       # LAN or fail
 cl connect room-pc --via tailscale # Tailscale only
 ```
 
-The launcher's **Connect over** buttons set the same choice, and Chrome
+The launcher's **Connect over** buttons set the same choice, for the selected
+computer. The choice is shared with that computer: the other launcher shows
+it and uses it to connect back, so picking **LAN only** on either computer
+means LAN only in both directions. The newer choice wins. It reaches the other
+computer at the next device refresh (within about 15 seconds) when either
+computer is hosting. Backups use the choice for their computer, and Chrome
 sessions use the launcher's last choice. The connected line in **Sessions**
 shows whether the session uses the LAN or Tailscale.
 

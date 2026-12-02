@@ -45,6 +45,7 @@ input tests. Not yet tested between two machines.
 | `src/power.rs`, `src/gui/power.rs` | Power requests, Wake-on-LAN broadcasts, and the launcher's per-device controls, including the **Wake** button that replaces **Connect** for an offline device with a saved MAC address, and the Power dialog's watch on the device list for the computer coming online or going offline afterwards |
 | `src/phone.rs`, `src/phone/pairing.rs`, `src/gui/phone.rs`, `web/power/` | Tailscale HTTP power panel, browser enrollment and launcher pairing |
 | `src/proto.rs`, `src/profile.rs` | Wire framing and desktop presets |
+| `src/routes.rs` | The "Connect over" choice for each other computer (`routes.json`, shared by the launcher and the host process), swapped with that computer on every launcher probe (`RouteNote`) so both keep the newer one |
 | `src/media.rs`, `src/host.rs`, `src/client.rs` | Desktop capture, audio, input and playback |
 | `src/performance.rs` | Local viewer performance log |
 | `src/cursor.rs` | The X11 host's pointer shape (XFIXES), sent to a viewer that draws the pointer itself |
@@ -115,6 +116,19 @@ fallback shares the startup deadline so the host can reply within the client's
   once a minute, which drops the keys of devices that are no longer the host
   user's own untagged devices. Keys saved before node IDs were recorded are
   matched by device name.
+- The route (`auto`, `lan`, `tailscale`) is chosen per pair of computers and
+  shared between them (`routes`). Each computer keeps its choice for every
+  other computer in `routes.json`, keyed by the peer's lower-cased short name,
+  with the time it was made. The launcher's device probe (`Probe` or
+  `LanProbe`) appends `Viewer` and then `RouteNote` with its choice for that
+  host. The host merges it with the one it holds for the viewer, named by
+  `whois` or by the LAN key, and answers `Reply::Info` with `HostBuild` and
+  then `RouteNote` holding the newer one, which the viewer saves too. The host
+  process and the launcher share the file under `routes.lock`, and the
+  launcher re-reads the selected device's choice every two seconds, so a
+  choice made on either computer reaches the other within a refresh as long as
+  one of them is hosting. Other probes (`client::locate`, the tests) send no
+  note and ignore the answer.
 - The host's endpoint doesn't depend on Tailscale. It listens on the LAN
   without a Tailscale identity (Tailscale addresses are then refused) and
   follows identity changes in place, so Tailscale dropping out doesn't end a

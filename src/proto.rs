@@ -24,7 +24,11 @@
 //! Some messages carry an optional extension after their postcard body, inside
 //! the same length-prefixed frame (`write_msg_with`). Older peers stop reading
 //! at the end of the message they know, so they ignore it, and a reader falls
-//! back to the extension's default when it is missing.
+//! back to the extension's default when it is missing. A second extension can
+//! follow the first (`read_msg_with2`); the first then can't grow any more,
+//! since a reader that knows both takes the bytes after it as the second.
+//! The `Hello` of a probe carries `Viewer` then `RouteNote`, and the probe's
+//! `Reply::Info` carries `HostBuild` then `RouteNote`.
 //!
 //! Audio travels as QUIC datagrams: an 8-byte timestamp followed by one Opus
 //! packet.
@@ -255,6 +259,14 @@ pub enum Cursor {
 pub struct HostBuild {
     /// The full commit hash, or `None` for a build that doesn't know it.
     pub commit: Option<String>,
+}
+
+/// The second extension on a probe's `Hello` and on its `Reply::Info`: the
+/// "Connect over" choice the sender holds for the other computer (`routes`).
+/// Both sides keep the newer one. Older peers send none.
+#[derive(Debug, Default, Clone, Copy, Serialize, Deserialize)]
+pub struct RouteNote {
+    pub choice: Option<crate::routes::Choice>,
 }
 
 /// How busy and how hot the host is, on a `Load` stream. Each reading is
@@ -541,6 +553,35 @@ pub async fn read_msg_with<T: DeserializeOwned, E: DeserializeOwned + Default>(
     Ok(Some(split_ext(&body)?))
 }
 
+/// Like `read_msg_with`, with a second extension after the first.
+pub async fn read_msg_with2<T, E1, E2>(recv: &mut quinn::RecvStream) -> Result<Option<(T, E1, E2)>>
+where
+    T: DeserializeOwned,
+    E1: DeserializeOwned + Default,
+    E2: DeserializeOwned + Default,
+{
+    let Some(body) = read_frame(recv).await? else {
+        return Ok(None);
+    };
+    Ok(Some(split_ext2(&body)?))
+}
+
+fn split_ext2<T, E1, E2>(body: &[u8]) -> Result<(T, E1, E2)>
+where
+    T: DeserializeOwned,
+    E1: DeserializeOwned + Default,
+    E2: DeserializeOwned + Default,
+{
+    let (msg, rest) = postcard::take_from_bytes(body).context("malformed message")?;
+    let (first, rest) = postcard::take_from_bytes(rest).unwrap_or((E1::default(), &[]));
+    let second = if rest.is_empty() {
+        E2::default()
+    } else {
+        postcard::from_bytes(rest).unwrap_or_default()
+    };
+    Ok((msg, first, second))
+}
+
 fn split_ext<T: DeserializeOwned, E: DeserializeOwned + Default>(body: &[u8]) -> Result<(T, E)> {
     let (msg, rest) = postcard::take_from_bytes(body).context("malformed message")?;
     // A newer peer may append fields this side doesn't know; they're ignored.
@@ -687,6 +728,41 @@ mod tests {
         // An older host sends no commit.
         let (_, build): (Reply, HostBuild) = split_ext(&plain).unwrap();
         assert_eq!(build.commit, None);
+    }
+
+    #[test]
+    fn route_note_follows_the_first_extension() {
+        use crate::lan::Route;
+        let choice = crate::routes::Choice {
+            route: Route::Lan,
+            changed_ms: 1_700_000_000_000,
+        };
+        let build = HostBuild {
+            commit: Some("af5f0b8".into()),
+        };
+        let note = RouteNote {
+            choice: Some(choice),
+        };
+        let plain = postcard::to_stdvec(&Reply::Refused("x".into())).unwrap();
+        let mut body = plain.clone();
+        body.extend(postcard::to_stdvec(&(&build, note)).unwrap());
+
+        // An older viewer reads the build and ignores the note.
+        let (_, old): (Reply, HostBuild) = split_ext(&body).unwrap();
+        assert_eq!(old.commit.as_deref(), Some("af5f0b8"));
+        let (_, build, note): (Reply, HostBuild, RouteNote) = split_ext2(&body).unwrap();
+        assert_eq!(build.commit.as_deref(), Some("af5f0b8"));
+        assert_eq!(note.choice, Some(choice));
+
+        // An older host sends the build only, or nothing at all.
+        let mut build_only = plain.clone();
+        build_only.extend(postcard::to_stdvec(&build).unwrap());
+        let (_, build, note): (Reply, HostBuild, RouteNote) = split_ext2(&build_only).unwrap();
+        assert_eq!(build.commit.as_deref(), Some("af5f0b8"));
+        assert_eq!(note.choice, None);
+        let (_, build, note): (Reply, HostBuild, RouteNote) = split_ext2(&plain).unwrap();
+        assert_eq!(build.commit, None);
+        assert_eq!(note.choice, None);
     }
 
     #[test]

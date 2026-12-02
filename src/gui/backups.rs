@@ -329,7 +329,7 @@ impl Gui {
         let options = sync::Options::new(
             backup.device.clone(),
             self.remote_port,
-            self.route,
+            self.route_to(&backup.device),
             &backup.folder,
             backup.remote.as_deref(),
             false,

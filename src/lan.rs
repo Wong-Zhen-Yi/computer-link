@@ -16,8 +16,20 @@ use crate::proto::LanTicket;
 const TICKET_LIFETIME: Duration = Duration::from_secs(20);
 const MAX_PENDING: usize = 32;
 
-/// How a client reaches the host's desktop.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, clap::ValueEnum)]
+/// How a client reaches the host's desktop. Sent to other computers inside
+/// `proto::RouteNote`, where postcard encodes it by index: only append.
+#[derive(
+    Debug,
+    Clone,
+    Copy,
+    PartialEq,
+    Eq,
+    Default,
+    clap::ValueEnum,
+    serde::Serialize,
+    serde::Deserialize,
+)]
+#[serde(rename_all = "lowercase")]
 pub enum Route {
     /// Stream over the LAN when both devices share one, otherwise over Tailscale.
     #[default]

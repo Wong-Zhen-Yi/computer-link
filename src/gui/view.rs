@@ -1056,7 +1056,9 @@ impl Gui {
                     ui.add(widgets::switch(&mut self.view_only, "View only"))
                         .on_hover_text("Watch without sending keyboard or mouse input");
                     keep_together(ui, 340.0);
-                    ui.label(RichText::new("Connect over").color(theme::MUTED));
+                    ui.label(RichText::new("Connect over").color(theme::MUTED))
+                        .on_hover_text("Shared with this device, which uses it to connect back");
+                    let route = self.route;
                     widgets::segmented(
                         ui,
                         &mut self.route,
@@ -1079,6 +1081,9 @@ impl Gui {
                             ),
                         ],
                     );
+                    if self.route != route {
+                        self.choose_route(ui.ctx());
+                    }
                 });
                 // Rarely changed, so folded away. The heading says when
                 // something isn't the default.
