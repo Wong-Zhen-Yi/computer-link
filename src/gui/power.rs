@@ -367,6 +367,12 @@ impl Gui {
         }
         let waking = matches!(watch.action, Power::Wake { .. });
         let wait = if waking { WAKE_WAIT } else { OFF_WAIT };
+        // A wake packet that wasn't sent can't wake anything, so stop
+        // watching. A failed sleep or shutdown may still have taken effect.
+        if waking && matches!(dialog.result, Some(Err(_))) {
+            watch.reached = Some(false);
+            return;
+        }
         // Ignore the list from before the request was answered.
         if dialog.pending.is_none() && online == Some(waking) {
             watch.reached = Some(true);

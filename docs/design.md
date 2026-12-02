@@ -31,7 +31,7 @@ input tests. Not yet tested between two machines.
 
 | File | Purpose |
 | --- | --- |
-| `src/lib.rs` | Launcher and CLI commands. `src/main.rs` (the `computer-link` program) and `src/bin/ord.rs` (the legacy `ord` program, see Rename) only call it |
+| `src/lib.rs` | Launcher and CLI commands. `src/main.rs` (the `computer-link` program) only calls it |
 | `src/launcher.rs`, `src/terminal.rs` | Single-instance launcher, `cl restart` and the restart-if-idle of a plain `cl`, and adding the `cl` terminal command when the launcher opens |
 | `src/update.rs`, `build.rs` | Updating from GitHub before a plain `cl` opens the launcher, `cl update`, and the launcher's Check for updates; `cl config` after each install; `Program`, which the launcher and background host watch to restart onto a new install |
 | `src/gui.rs` | Launcher state: device probing, host control, outgoing session processes and settings changes |
@@ -46,7 +46,7 @@ input tests. Not yet tested between two machines.
 | `src/phone.rs`, `src/phone/pairing.rs`, `src/gui/phone.rs`, `web/power/` | Tailscale HTTP power panel, browser enrollment and launcher pairing |
 | `src/proto.rs`, `src/profile.rs` | Wire framing and desktop presets |
 | `src/media.rs`, `src/host.rs`, `src/client.rs` | Desktop capture, audio, input and playback |
-| `src/seat.rs` | Linux: for a desktop session, brings a desktop that a screen locker switched away from back on screen through logind (`loginctl activate`), and locks it again when the session ends |
+| `src/seat.rs` | Linux: for a desktop session, brings a desktop that a screen locker switched away from back on screen through logind (`loginctl activate`), only when the seat shows a greeter or lock-screen session, and locks it again when the session ends. An `unlocked-session` marker in the control folder lets the supervisor (when its child exits) or the next host (at startup) lock it after a crash |
 | `src/preview.rs` | The screen preview: the host's one-JPEG-a-second capture (`Request::Preview`, `LanPreview`) and the launcher's viewer, which reconnects, idles while hidden and scales pictures to fit |
 | `src/clipboard.rs` | Plain-text clipboard polling and exchange for native desktop sessions |
 | `src/sync.rs` | One-way folder mirroring to or from a host (`cl sync`, MCP `sync_folder`, folders dropped on the launcher): listing and comparing both sides, planning copies and deletions, the host's `SyncOp` server, and `--watch` |
@@ -285,10 +285,7 @@ that answer, then for the old launcher to exit, and starts a new one. With no
 answer, `cl` asks in the terminal whether to close it anyway, which ends what
 is running, and then closes it the way `cl restart` does. A launcher that
 predates the restart request treats it as a focus request, so it gets the
-same question. Before all that, a plain `cl` closes a launcher from before the
-rename to Computer Link, after asking: that one keeps its locks in the old
-`open-remote-desktop` data folder (`settings::legacy_data_dir`), so it would
-stay open beside the new one, but it answers the same close request. With no launcher open, either command starts `cl gui --ready-file` in a new session
+same question. With no launcher open, either command starts `cl gui --ready-file` in a new session
 (`setsid` on Linux, `DETACHED_PROCESS` on Windows) with its output in
 `launcher.log`, waits up to 15 s for the ready file, and exits. `cl restart`
 uses the same path. `cl gui --foreground` keeps the old attached behaviour.
@@ -305,8 +302,7 @@ On macOS and other Unix systems it links `~/.local/bin/cl` to the running
 program, relinks a dangling
 link after Computer Link moves, and adds `~/.local/bin` to the shell's login profile
 unless the profile already mentions it. The program file is `computer-link`;
-only the command is `cl` (`COMMAND` in `src/lib.rs`, also clap's `bin_name`). The `ord` link
-earlier versions made is removed when it still points to Computer Link.
+only the command is `cl` (`COMMAND` in `src/lib.rs`, also clap's `bin_name`).
 
 ## Updates
 
@@ -427,52 +423,14 @@ detached process on Windows. A supervisor older than this does not do this,
 so the first move onto it needs **Stop hosting**, then **Start hosting**. Errors are printed and the launcher
 opens anyway. Only a failure to start the new program stops `cl`.
 
-## Rename
+## Old names
 
-The project was Open Remote Desktop (ORD), with the program `ord`, until it
-became Computer Link. Installs from before the rename have to keep working
-without anyone touching them:
-
-- **Updates.** An old updater runs `cargo build --bin ord` and installs the
-  result over its own program, then runs `config` from it. So `Cargo.toml`
-  keeps an `ord` binary target (`src/bin/ord.rs`), which calls the same
-  `computer_link::main` as `computer-link`. The code lives in a library
-  (`src/lib.rs`) so both targets link it without compiling it twice. New
-  updaters build only `--bin computer-link`. Drop the `ord` target once
-  every computer runs Computer Link.
-- **Handover.** `update::successor` is the program under its new name when
-  this one runs under the old name and `cl config` has put the new one in
-  place: the per-user copy on Linux, `computer-link.exe` beside `ord.exe` on
-  Windows (the Windows `config` copies it there with `update::install`).
-  `hosting::supervise` starts it instead of supervising, so an old
-  supervisor that restarts onto the new `ord` ends up on the startup entry's
-  program.
-- **Data.** `settings::data_dir` copies the old data folder
-  (`open-remote-desktop`) to the new one (`computer-link`) the first time a
-  process asks for it, skipping `bin`, `run` and `*.lock`. The copy is
-  staged beside the target and renamed into place. The old folder stays, so
-  old processes still running keep their files.
-- **Running hosts.** `hosting::status` and `hosting::stop` also ask a host on
-  the old control names (`$XDG_RUNTIME_DIR/ord` on Linux, the
-  `open-remote-desktop-*` pipes on Windows), so the launcher shows an old
-  host and doesn't start a second one while it runs. An old build without
-  its git commit never updates, so it would hold the port forever. On Linux
-  `hosting::retire_legacy`, called from `hosting::install` and from
-  `cl config`'s host step, stops an old host that isn't `State::Busy` (and
-  the old phone power agent when this version's is running), then
-  Computer Link's host starts.
-- **Registrations.** `cl config` removes the old startup entries
-  (`open-remote-desktop-*.desktop`, and `ord.desktop` when it runs an `ord`
-  program, which becomes `computer-link.desktop` opening the launcher; the
-  "Open Remote Desktop" and
-  "ORD Phone Power" Run values, carrying a Task Manager "Disabled" over),
-  the old Chrome companion (`com.open_remote_desktop.ord`) and an `ord` MCP
-  server that runs Computer Link. The Windows firewall fix deletes the
-  matching "Open Remote Desktop" rule before adding the new one.
-- **Kept names.** What crosses the network or another version reads keeps the
-  old spelling: the ALPN `ord/1`, the certificate name `ord`, the
-  `x-ord-power-agent` header, the `.ord-` partial file prefix, and the phone
-  panel's `ord-power-*` browser storage keys.
+The project was called Open Remote Desktop (ORD). What crosses the network
+keeps that spelling, so changing it would need every computer to update at
+once: the ALPN `ord/1`, the certificate name `ord`, the `x-ord-power-agent`
+header, the `.ord-` partial file prefix, and the phone panel's `ord-power-*`
+browser storage keys. Nothing migrates installs from before the rename any
+more.
 
 ## File transfer
 
@@ -692,10 +650,8 @@ after disconnect is controlled by the host and command.
 mcp add --scope user`, because Claude Code keeps rewriting `~/.claude.json`
 while it runs. For Codex it edits `config.toml` with `toml_edit`, which keeps
 the rest of the file, and replaces it atomically. An entry counts as Computer Link's only
-when its command is a program named `computer-link` (or `ord`, from before
-the rename). Any other entry with the name is left alone, both when
-registering and on `cl uninstall`. Registering also removes an `ord` entry
-from before the rename that runs Computer Link.
+when its command is a program named `computer-link`. Any other entry with the
+name is left alone, both when registering and on `cl uninstall`.
 
 ## Access control
 

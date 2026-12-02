@@ -871,20 +871,6 @@ mod linux {
 
     async fn host(setup: &mut Setup, settings: &Settings, updated: bool) {
         const NAME: &str = "Background host";
-        // A host from before the rename that can't update itself would keep
-        // the port. Hand hosting over to this version while nobody is connected.
-        if setup.may_change() && settings.autostart && hosting::graphical_session() {
-            match hosting::retire_legacy().await {
-                Ok(true) => match hosting::start().await {
-                    Ok(()) => {
-                        setup.fixed(NAME, "moved hosting off the version from before the rename")
-                    }
-                    Err(e) => setup.say(format!("Could not start the background host: {e:#}")),
-                },
-                Ok(false) => {}
-                Err(e) => setup.say(format!("Could not stop the old background host: {e:#}")),
-            }
-        }
         let state = match hosting::status().await {
             Ok(state) => state,
             Err(e) => {
@@ -976,7 +962,7 @@ mod linux {
 mod windows {
     use std::path::{Path, PathBuf};
 
-    use anyhow::{Context, Result};
+    use anyhow::Result;
     use windows_registry::{CURRENT_USER, LOCAL_MACHINE};
 
     use super::{Fix, Mark, Setup, Tailscale, find_program};
@@ -987,9 +973,6 @@ mod windows {
         "No hardware encoder found. Update your graphics driver to use the GPU encoder.";
     const RULE: &str = "Computer Link";
     const PHONE_RULE: &str = "Computer Link phone app";
-    /// The rules from before the rename to Computer Link, which allow the
-    /// old program. Adding a rule removes them.
-    const LEGACY_RULES: [&str; 2] = ["Open Remote Desktop", "Open Remote Desktop phone app"];
     const SYSTEM_ENVIRONMENT: &str =
         r"SYSTEM\CurrentControlSet\Control\Session Manager\Environment";
 
@@ -1046,7 +1029,7 @@ mod windows {
     }
 
     pub fn finish(setup: &mut Setup) -> Result<()> {
-        let exe = program(setup)?;
+        let exe = std::env::current_exe()?;
         program_path(setup, &exe)?;
         gstreamer_path(setup)?;
         firewall(setup, Settings::read()?.port, &exe);
@@ -1182,31 +1165,6 @@ mod windows {
                 setup.report(Mark::Ready, NAME, "found next to computer-link.exe");
                 Ok(())
             }
-        }
-    }
-
-    /// The program that startup, `cl` and Chrome run. A build by an updater
-    /// from before the rename is `ord.exe`, so it copies itself to
-    /// `computer-link.exe` beside it; startup and `cl` move to that copy, and
-    /// so do later updates.
-    fn program(setup: &mut Setup) -> Result<PathBuf> {
-        let current = std::env::current_exe()?;
-        if !crate::update::is_legacy(&current) {
-            return Ok(current);
-        }
-        let exe = current.with_file_name(format!("{}.exe", crate::PROGRAM));
-        if setup.may_change() {
-            crate::update::install(&current, &exe)
-                .with_context(|| format!("could not copy the program to {}", exe.display()))?;
-            setup.report(Mark::Ready, "Program", exe.display());
-            Ok(exe)
-        } else {
-            setup.report(
-                Mark::Warning,
-                "Program",
-                format!("named ord.exe. `cl config` copies it to {}", exe.display()),
-            );
-            Ok(current)
         }
     }
 
@@ -1370,21 +1328,14 @@ mod windows {
                 && rule.contains("100.64.0.0/")
         });
         let exe_path = exe.display();
-        for (present, name, legacy, protocol, sources) in [
+        for (present, name, protocol, sources) in [
             (
                 rule_matches(port, exe),
                 RULE,
-                LEGACY_RULES[0],
                 "UDP",
                 "100.64.0.0/10,fd7a:115c:a1e0::/48,169.254.0.0/16,LocalSubnet",
             ),
-            (
-                phone_rule,
-                PHONE_RULE,
-                LEGACY_RULES[1],
-                "TCP",
-                "100.64.0.0/10",
-            ),
+            (phone_rule, PHONE_RULE, "TCP", "100.64.0.0/10"),
         ] {
             let ready = format!("allows {protocol} {port} for {name}");
             if present {
@@ -1400,8 +1351,7 @@ mod windows {
                 "Add the firewall rule? Windows will ask for administrator permission.",
                 &format!("allow inbound {protocol} {port} for {exe_path} as an administrator"),
                 &format!(
-                    "netsh advfirewall firewall delete rule name=\"{legacy}\" >nul & \
-                     netsh advfirewall firewall delete rule name=\"{name}\" >nul & \
+                    "netsh advfirewall firewall delete rule name=\"{name}\" >nul & \
                      netsh advfirewall firewall add rule name=\"{name}\" dir=in action=allow \
                      program=\"{exe_path}\" protocol={protocol} localport={port} \
                      remoteip={sources} profile=any"
@@ -1446,13 +1396,9 @@ mod windows {
         super::unregister_agents();
         let port = Settings::read()?.port;
         let exe = crate::hosting::binary_path()?;
-        if rule_matches(port, &exe)
-            || [PHONE_RULE, LEGACY_RULES[0], LEGACY_RULES[1]]
-                .iter()
-                .any(|rule| show_rule(rule).is_some())
-        {
+        if rule_matches(port, &exe) || show_rule(PHONE_RULE).is_some() {
             let setup = Setup::new(false, false);
-            let line = [RULE, PHONE_RULE, LEGACY_RULES[0], LEGACY_RULES[1]]
+            let line = [RULE, PHONE_RULE]
                 .map(|rule| format!("netsh advfirewall firewall delete rule name=\"{rule}\""))
                 .join(" & ");
             let fix = elevated(

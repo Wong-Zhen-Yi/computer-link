@@ -94,21 +94,12 @@ fn config_installs_a_stable_terminal_command() {
     let startup = home.join("config/autostart");
     let phone_startup = startup.join("computer-link-power.desktop");
     let desktop_startup = startup.join("computer-link-host.desktop");
-    // An install from before the rename to Computer Link: its data folder,
-    // per-user copy and phone power autostart entry.
-    let legacy = home.join("data/open-remote-desktop");
-    let legacy_installed = legacy.join("bin/ord");
-    let legacy_phone_startup = startup.join("open-remote-desktop-power.desktop");
-    fs::create_dir_all(legacy.join("bin")).unwrap();
-    fs::write(legacy.join("host.json"), br#"{"autostart":false}"#).unwrap();
-    fs::copy(BIN, &legacy_installed).unwrap();
-    fs::create_dir_all(&startup).unwrap();
-    fs::write(&legacy_phone_startup, "[Desktop Entry]\n").unwrap();
+    let launcher_startup = startup.join("computer-link.desktop");
+    // Hosting at sign-in off, so setup doesn't try to start a host.
+    fs::create_dir_all(&data).unwrap();
+    fs::write(data.join("host.json"), br#"{"autostart":false}"#).unwrap();
     fs::create_dir_all(link.parent().unwrap()).unwrap();
     symlink(BIN, &link).unwrap();
-    // The command earlier versions installed, which `cl` replaces.
-    let old = home.join(".local/bin/ord");
-    symlink(&legacy_installed, &old).unwrap();
 
     let check = config(home, &["--check"]);
     assert!(
@@ -125,16 +116,10 @@ fn config_installs_a_stable_terminal_command() {
             .unwrap()
             .contains("power-agent --background")
     );
+    assert!(!desktop_startup.exists(), "hosting at sign-in is off");
     assert!(
-        !legacy_phone_startup.exists(),
-        "the entry from before the rename should be gone"
-    );
-    // The old settings came along: hosting at sign-in stays off.
-    assert!(!desktop_startup.exists());
-    assert!(legacy.join("host.json").exists(), "the old folder stays");
-    assert!(
-        old.symlink_metadata().is_err(),
-        "the old ord link should be gone"
+        !launcher_startup.exists(),
+        "setup doesn't add a launcher sign-in entry"
     );
     let rerun = config(home, &["--check"]);
     assert!(String::from_utf8_lossy(&rerun.stdout).contains(&format!(
@@ -149,10 +134,20 @@ fn config_installs_a_stable_terminal_command() {
             .output()
             .unwrap(),
     );
+    // A launcher sign-in entry for the installed copy goes with it.
+    fs::write(
+        &launcher_startup,
+        format!(
+            "[Desktop Entry]\nType=Application\nExec=\"{}\" --skip-checks\n",
+            installed.display()
+        ),
+    )
+    .unwrap();
     assert_success(cli(home, BIN).arg("uninstall").output().unwrap());
     assert!(link.symlink_metadata().is_err());
     assert!(!installed.exists());
     assert!(!phone_startup.exists());
+    assert!(!launcher_startup.exists());
 
     fs::write(&link, b"another program").unwrap();
     config(home, &[]);
@@ -161,13 +156,6 @@ fn config_installs_a_stable_terminal_command() {
     assert_eq!(fs::read(&link).unwrap(), b"another program");
 
     fs::remove_file(&link).unwrap();
-    config(home, &[]);
-    assert_eq!(fs::read_link(&link).unwrap(), installed);
-
-    // `cl` from an install before the rename runs the old copy until
-    // setup moves it over.
-    assert_success(cli(home, BIN).arg("uninstall").output().unwrap());
-    symlink(&legacy_installed, &link).unwrap();
     config(home, &[]);
     assert_eq!(fs::read_link(&link).unwrap(), installed);
 }

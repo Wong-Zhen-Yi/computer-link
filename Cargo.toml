@@ -13,14 +13,6 @@ path = "src/lib.rs"
 name = "computer-link"
 path = "src/main.rs"
 
-# The program's name before the rename to Computer Link. Copies from before
-# the rename update themselves with `cargo build --bin ord`, so this target
-# keeps them updating. The program it builds hands over to `computer-link`
-# (`update::successor`). Remove it once every computer runs Computer Link.
-[[bin]]
-name = "ord"
-path = "src/bin/ord.rs"
-
 [dependencies]
 anyhow = "1.0.105"
 arboard = { version = "3.7.0", default-features = false }

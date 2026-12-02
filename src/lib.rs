@@ -228,8 +228,7 @@ enum Command {
     },
 }
 
-/// Runs the command line. Both programs, `computer-link` and the legacy
-/// `ord`, call it.
+/// Runs the command line.
 pub fn main() {
     env_logger::Builder::from_env(
         env_logger::Env::default().default_filter_or("computer_link=info"),

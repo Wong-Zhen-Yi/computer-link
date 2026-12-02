@@ -95,6 +95,8 @@ fn build_label(ui: &mut Ui, device: &Device) {
             theme::MUTED,
             format!("The same commit as this computer ({theirs})"),
         ),
+        // Without this build's commit there is nothing to compare it with.
+        None if update::commit().is_none() => return,
         None => (
             "Older version".to_owned(),
             theme::AMBER,
@@ -493,6 +495,10 @@ impl Gui {
         }
         let focus = ui.memory(|m| m.focused());
         if focus.is_some() && focus != Some(egui::Id::unique(FILTER)) {
+            return;
+        }
+        // The arrows belong to an open dialog or dropdown, not the list behind it.
+        if ui.memory(|m| m.top_modal_layer().is_some()) || egui::Popup::is_any_open(ui.ctx()) {
             return;
         }
         let (down, up) = ui.input(|i| {

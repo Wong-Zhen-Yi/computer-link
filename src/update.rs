@@ -318,11 +318,23 @@ fn lock(dir: &Path) -> Result<Option<File>> {
     }
 }
 
-/// Waits for whoever holds the update lock, then holds it.
-fn wait_for_lock(dir: &Path) -> Result<File> {
-    let lock = File::create(dir.join(LOCK)).context("could not open the update lock")?;
-    lock.lock().context("could not lock the update")?;
-    Ok(lock)
+/// How long a plain `cl` waits for another update to finish before going
+/// on without updating. A build from scratch takes a few minutes.
+const LOCK_WAIT: Duration = Duration::from_secs(10 * 60);
+
+/// Waits for whoever holds the update lock, then holds it. `None` when it is
+/// still held after `LOCK_WAIT`, by a stuck or suspended update.
+fn wait_for_lock(dir: &Path) -> Result<Option<File>> {
+    let deadline = Instant::now() + LOCK_WAIT;
+    loop {
+        if let Some(lock) = lock(dir)? {
+            return Ok(Some(lock));
+        }
+        if Instant::now() >= deadline {
+            return Ok(None);
+        }
+        std::thread::sleep(Duration::from_millis(500));
+    }
 }
 
 /// Copies `built` over each of `targets`.
@@ -353,7 +365,15 @@ fn update(mode: Mode) -> Result<Option<PathBuf>> {
                 "Computer Link is already updating, probably in the open window. \
                  Waiting for it to finish",
             );
-            wait_for_lock(&dir)?
+            let Some(lock) = wait_for_lock(&dir)? else {
+                line(
+                    Mark::Note,
+                    NAME,
+                    "the other update is still running. Skipped",
+                );
+                return Ok(None);
+            };
+            lock
         }
     };
     let targets = targets()?;
@@ -627,30 +647,6 @@ impl Program {
         let now = stamp(&self.path);
         now.is_some() && now != self.stamp
     }
-}
-
-/// The program's file name before the rename to Computer Link. Copies from
-/// before the rename update by building this target, so a new version can
-/// arrive under this name.
-const LEGACY_PROGRAM: &str = "ord";
-
-/// Whether `path` is the program under its name from before the rename.
-pub fn is_legacy(path: &Path) -> bool {
-    path.file_stem().is_some_and(|stem| stem == LEGACY_PROGRAM)
-}
-
-/// Where this program lives under its new name, when it runs under its name
-/// from before the rename and `cl config` has installed it there: the
-/// per-user copy on Linux, and `computer-link.exe` beside `ord.exe` on
-/// Windows. The background host hands over to it, so a host that an older
-/// updater restarted moves onto the startup entry's program.
-pub fn successor() -> Option<PathBuf> {
-    let exe = std::env::current_exe().ok()?;
-    if !is_legacy(&exe) {
-        return None;
-    }
-    let new = crate::hosting::binary_path().ok()?;
-    (new.is_file() && !is_legacy(&new)).then_some(new)
 }
 
 /// Changes when the source checkout's copy of the remote branch moves, as
@@ -1172,8 +1168,6 @@ mod tests {
         assert_eq!(artifact(lib), None);
         let test = r#"{"reason":"compiler-artifact","target":{"kind":["bin"],"name":"other"},"executable":"/t/other"}"#;
         assert_eq!(artifact(test), None);
-        let legacy = r#"{"reason":"compiler-artifact","target":{"kind":["bin"],"name":"ord"},"executable":"/t/release/ord"}"#;
-        assert_eq!(artifact(legacy), None);
         assert_eq!(
             artifact(r#"{"reason":"build-finished","success":true}"#),
             None

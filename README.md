@@ -2,9 +2,7 @@
 
 Remote desktop and file transfer between your own computers over Tailscale or
 your LAN. One program, `computer-link` (the `cl` terminal command), acts as host
-or client. Computer Link used to be called Open Remote Desktop (ORD); see
-[Renamed from Open Remote Desktop](#renamed-from-open-remote-desktop) if you
-set up an older version.
+or client.
 
 Linux X11 is the primary target for background hosting.
 Windows background hosting (Task Manager startup and a tray icon) is new and
@@ -65,9 +63,12 @@ Some screen lockers, such as light-locker with LightDM, lock the screen by
 switching to a login screen on another virtual terminal, and the desktop behind
 it stops drawing. When a desktop session starts on a desktop locked this way,
 the host brings the desktop back on screen through logind, and it locks the
-desktop again when the session ends. While the session runs, the host's own
-monitor shows the unlocked desktop too. Screen previews don't unlock it, so
-they show a black screen while it is locked.
+desktop again when the session ends. If the host dies mid-session, the
+background host locks it as soon as it notices, and any host locks it when it
+starts. Only a login or lock screen is moved aside: when another user's
+session is in front, the host leaves it there. While the session runs, the
+host's own monitor shows the unlocked desktop too. Screen previews don't
+unlock it, so they show a black screen while it is locked.
 
 On Windows, Computer Link hosts at sign-in from Task Manager's **Startup apps**, where it
 is listed once as `computer-link`. It runs without a window and shows an icon in the
@@ -104,11 +105,11 @@ When you built Computer Link from a git clone, typing `cl` in a terminal checks 
 newer version, runs setup, and opens the launcher. If the launcher is already open,
 `cl` closes it and opens the new version, so plain `cl` covers `cl update`,
 `cl config` and `cl restart` in one command. If the open launcher is already
-building the update, `cl` waits for that build instead of starting its own. When
+building the update, `cl` waits up to 10 minutes for that build instead of
+starting its own, then goes on without updating. When
 the launcher has an outgoing session, a running backup or an update build, `cl`
 asks before closing it, because closing ends that; answer no and it comes
-forward instead. A window from before the rename (ORD) is closed too, after
-asking, so the two don't stay open side by side.
+forward instead.
 
 ```
 Checking for updates before setup. To skip both, run `cl --skip-checks` or set COMPUTER_LINK_SKIP_CHECKS=1.
@@ -179,7 +180,7 @@ the window. `cl --version` and the launcher header show the commit, as in
 Every host reports its commit when the launcher asks whether it's hosting.
 The selected device shows it next to its address, in amber when it differs
 from this computer's (**Older version** for a host from before hosts
-reported it). A different commit means one of the two computers is behind,
+reported it, shown only when this build knows its own commit). A different commit means one of the two computers is behind,
 so the launcher checks GitHub right away instead of at its next scheduled
 check. When this computer is behind, **Update to** appears and builds as
 described above. The other computer's launcher does the same when it is the
@@ -192,40 +193,6 @@ for example when you double-click Computer Link, and with `cl --skip-checks` or
 `COMPUTER_LINK_SKIP_CHECKS=1`. Without a git clone, `git` or `cargo`, there is nothing
 to update from. `cl update` says which one is missing. To reclaim the space,
 delete `target/update` and run `git worktree prune`.
-
-## Renamed from Open Remote Desktop
-
-Computer Link used to be called Open Remote Desktop (ORD), and its program was
-`ord`. A computer set up with the old name moves over by itself:
-
-- **Updates keep working.** An older copy updates by building `ord`, so the
-  project still builds a small `ord` program alongside `computer-link`. The
-  update then runs `cl config` from it, which sets up the new name, and the
-  background host moves onto `computer-link` once nobody is connected.
-- **Settings come along.** The first time Computer Link runs, it copies the old
-  data folder (`~/.local/share/open-remote-desktop` on Linux,
-  `%APPDATA%\open-remote-desktop\data` on Windows) to the new one. The old
-  folder is left in place. Delete it once everything works.
-- **An old host that can't update itself is replaced.** A build that
-  doesn't know which git commit it came from never gets the new version, so
-  on Linux `cl config` stops its background host and phone power service
-  once nobody is connected to it, and starts Computer Link's. The old
-  launcher's sign-in entry (`ord.desktop`) becomes `computer-link.desktop`,
-  so the launcher still opens at sign-in and keeps updating.
-- **`cl config` replaces the old setup**: the startup entries (keeping a Task
-  Manager "Disabled"), the Chrome companion, which is now
-  `com.computer_link.companion`, and the MCP server, which is now
-  `computer-link`. On Windows it copies `ord.exe` to `computer-link.exe`
-  beside it, and offers to replace the "Open Remote Desktop" firewall rules
-  with "Computer Link" rules for the new program. Until you accept that, the
-  old rules don't cover `computer-link.exe`, so other devices may not reach
-  this computer.
-- **Reload the Chrome extension** (chrome://extensions, then the reload button
-  on Computer Link) so it uses the new companion name. If you moved the
-  checkout, remove it and load the `chrome-extension` folder again.
-
-Older and newer versions still connect to each other: the names they exchange
-over the network didn't change.
 
 ## Use
 
@@ -247,9 +214,7 @@ up the `cl` terminal command for your account, so you can run `cl connect`,
   your shell's login profile (`~/.zprofile` for zsh) if it isn't there.
 
 A link or file at `~/.local/bin/cl` that belongs to another program is left
-alone. The command used to be `ord`: the old `~/.local/bin/ord` link is removed
-when it still points to Computer Link. The program file itself is
-`computer-link` (`computer-link.exe`).
+alone. The program file itself is `computer-link` (`computer-link.exe`).
 
 Running `cl` from a terminal opens the launcher in the background and returns
 the prompt, and the launcher keeps running after you close the terminal. If
@@ -586,8 +551,7 @@ pointing at the installed program (Linux) or `computer-link.exe` (Windows):
   files have time to send. The rest of the file is kept.
 
 An existing server named `computer-link` that doesn't run Computer Link is left
-alone. A registration named `ord` from before the rename is removed when it
-runs Computer Link. To register
+alone. To register
 by hand, or with another MCP client, run `cl mcp` (or the full path to
 `computer-link` followed by `mcp`) as a stdio server. Restart the agent after registering.
 The desktop and file tools reach other devices over Tailscale (or the LAN after Tailscale

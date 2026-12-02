@@ -11,9 +11,6 @@
 //!   the Visual C++ compiler, which build tools look up as `cl.exe`.
 //! - macOS and other Unix systems: links `~/.local/bin/cl` to this program
 //!   and adds `~/.local/bin` to the login shell's profile.
-//!
-//! Earlier versions named the command `ord`; its old link is removed when it
-//! still points to Computer Link.
 
 use anyhow::Result;
 
@@ -107,12 +104,6 @@ fn ensure() -> Result<Option<String>> {
     let bin = home.join(".local/bin");
     let link = bin.join(crate::COMMAND);
     let exe = fs::canonicalize(std::env::current_exe()?)?;
-    let old = bin.join("ord");
-    if fs::symlink_metadata(&old).is_ok_and(|m| m.file_type().is_symlink())
-        && fs::canonicalize(&old).is_ok_and(|target| target == exe)
-    {
-        let _ = fs::remove_file(&old);
-    }
     let mut added = None;
     match fs::symlink_metadata(&link) {
         Ok(meta) if meta.file_type().is_symlink() => {

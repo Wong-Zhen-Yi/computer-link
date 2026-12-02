@@ -162,11 +162,9 @@ pub fn open_detached() -> Result<()> {
 /// A plain `cl`: closes the open launcher and opens a new one detached from
 /// this terminal, so it runs the version just installed. A launcher with a
 /// session, backup or update build running would end it by closing, so `cl`
-/// asks first, and brings it forward instead if the answer is no. Closes a
-/// launcher from before the rename to Computer Link too, after asking.
+/// asks first, and brings it forward instead if the answer is no.
 pub fn reopen_detached() -> Result<()> {
     crate::gui::check_display()?;
-    close_legacy_launcher();
     let dir = data_dir()?;
     let instance = lock_file(&dir, INSTANCE)?;
     if try_lock(&instance)? {
@@ -201,33 +199,6 @@ pub fn reopen_detached() -> Result<()> {
     }
     drop(instance);
     start_detached(&dir, "restarted")
-}
-
-/// Closes the launcher from before the rename to Computer Link, which keeps
-/// its locks in the old data folder and so would stay open beside the new
-/// one. It answers the same close request as `cl restart`. Asks first,
-/// because sessions opened from it end.
-fn close_legacy_launcher() {
-    let Some(dir) = crate::settings::legacy_data_dir() else {
-        return;
-    };
-    if !lock_file(&dir, INSTANCE)
-        .and_then(|f| held_elsewhere(&f))
-        .unwrap_or(false)
-    {
-        return;
-    }
-    if !ask(
-        "The ORD window from before the rename to Computer Link is open. \
-         Close it? Sessions opened from it end.",
-        true,
-    ) {
-        return;
-    }
-    match close_open_launcher(&dir) {
-        Ok(()) => log::info!("Closed the ORD window"),
-        Err(e) => log::warn!("could not close the ORD window: {e:#}"),
-    }
 }
 
 /// Asks `question` in the terminal. `default` answers an empty line, and

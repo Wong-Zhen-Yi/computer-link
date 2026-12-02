@@ -18,7 +18,7 @@ use anyhow::{Context, Result, bail};
 use toml_edit::{DocumentMut, Item, Table, value};
 
 use crate::config::find_program;
-use crate::mcp::{LEGACY_NAME, NAME, is_program};
+use crate::mcp::{NAME, is_program};
 
 /// Codex stops waiting for a tool after 60 s by default, which a large file
 /// can take to send.
@@ -36,8 +36,7 @@ pub enum Status {
     NotInstalled,
     Registered,
     Unregistered,
-    /// It runs an older or moved Computer Link program or other arguments, or
-    /// a registration from before the rename is left.
+    /// It runs an older or moved Computer Link program or other arguments.
     Outdated(String),
     /// A server with Computer Link's name that is not Computer Link.
     Taken(String),
@@ -98,32 +97,15 @@ impl Agent {
         })
     }
 
-    /// The registration under the name from before the rename to Computer
-    /// Link, when it runs Computer Link.
-    fn legacy(self) -> Result<Option<Entry>> {
-        Ok(self
-            .entry(LEGACY_NAME)?
-            .filter(|entry| is_program(Path::new(&entry.command))))
-    }
-
     pub fn status(self, exe: &Path) -> Result<Status> {
         if !self.installed()? {
             return Ok(Status::NotInstalled);
         }
-        let status = Entry::status(self.entry(NAME)?, exe);
-        Ok(match (status, self.legacy()?) {
-            (Status::Registered | Status::Unregistered, Some(old)) => Status::Outdated(format!(
-                "{LEGACY_NAME}: {} {}",
-                old.command,
-                old.args.join(" ")
-            )),
-            (status, _) => status,
-        })
+        Ok(Entry::status(self.entry(NAME)?, exe))
     }
 
     /// Points the agent's `computer-link` server at `exe mcp`, replacing an
-    /// older registration, including one under the name from before the
-    /// rename. Never replaces a server that is not Computer Link.
+    /// older registration. Never replaces a server that is not Computer Link.
     pub fn register(self, exe: &Path) -> Result<()> {
         match self.status(exe)? {
             Status::NotInstalled => bail!("{} is not installed", self.name()),
@@ -156,16 +138,13 @@ impl Agent {
                 }
             }
         }
-        self.remove(LEGACY_NAME)?;
         Ok(())
     }
 
-    /// Removes the agent's Computer Link servers, under its name and its name
-    /// from before the rename. Returns whether one was removed.
+    /// Removes the agent's Computer Link server. Returns whether one was
+    /// removed.
     pub fn unregister(self) -> Result<bool> {
-        let new = self.remove(NAME)?;
-        let old = self.remove(LEGACY_NAME)?;
-        Ok(new || old)
+        self.remove(NAME)
     }
 
     /// Removes the server called `name` if it runs Computer Link. Returns
@@ -456,18 +435,6 @@ mod tests {
         assert!(!after.contains("computer-link"), "{after}");
         assert!(after.contains("[mcp_servers.other]"), "{after}");
         assert_eq!(codex_unregister(&after, NAME).unwrap(), None);
-    }
-
-    #[test]
-    fn codex_registration_from_before_the_rename_is_removed() {
-        let text = "[mcp_servers.ord]\ncommand = \"/home/u/.local/share/open-remote-desktop/bin/ord\"\n\
-                    args = [\"mcp\"]\n\n[mcp_servers.other]\ncommand = \"node\"\n";
-        let after = codex_unregister(text, LEGACY_NAME).unwrap().unwrap();
-        assert!(!after.contains("[mcp_servers.ord]"), "{after}");
-        assert!(after.contains("[mcp_servers.other]"), "{after}");
-        // Another program's `ord` server stays.
-        let other = "[mcp_servers.ord]\ncommand = \"node\"\nargs = [\"ord.js\"]\n";
-        assert_eq!(codex_unregister(other, LEGACY_NAME).unwrap(), None);
     }
 
     #[test]

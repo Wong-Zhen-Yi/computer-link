@@ -25,9 +25,6 @@ use crate::{client, launcher, proto, sync, transfer};
 
 /// The name agents list the server under.
 pub const NAME: &str = "computer-link";
-/// The name before the rename to Computer Link. `cl config` removes a
-/// registration under it that runs Computer Link.
-pub const LEGACY_NAME: &str = "ord";
 
 /// Protocol revisions this server speaks, newest first. A client that asks
 /// for one of them gets it back; any other client gets the newest.
@@ -677,11 +674,10 @@ fn open_launcher() -> Result<Reply> {
     }
 }
 
-/// Whether `path` is Computer Link, under its name or its name from before
-/// the rename, for telling its agent registration apart from another server
-/// with the same name.
+/// Whether `path` is Computer Link, for telling its agent registration
+/// apart from another server with the same name.
 pub fn is_program(path: &Path) -> bool {
-    path.file_stem().is_some_and(|stem| stem == crate::PROGRAM) || crate::update::is_legacy(path)
+    path.file_stem().is_some_and(|stem| stem == crate::PROGRAM)
 }
 
 #[cfg(test)]
@@ -864,10 +860,7 @@ mod tests {
             "/home/u/.local/share/computer-link/bin/computer-link"
         )));
         assert!(is_program(Path::new("computer-link.exe")));
-        assert!(is_program(Path::new(
-            "/home/u/.local/share/open-remote-desktop/bin/ord"
-        )));
-        assert!(is_program(Path::new("ord.exe")));
+        assert!(!is_program(Path::new("ord.exe")));
         assert!(!is_program(Path::new("/usr/bin/node")));
     }
 }

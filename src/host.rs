@@ -72,6 +72,9 @@ async fn listen(
         tokio::select! { _ = hosting::shutdown_signal() => {}, _ = stopped => {} }
     };
     tokio::pin!(shutdown);
+    // This host holds the control lock, so no session is running: lock a
+    // desktop that a host which died mid-session left unlocked.
+    tokio::task::spawn_blocking(crate::seat::relock_left_unlocked);
     let lan_keys = Arc::new(lan::saved::HostKeys::load()?);
     let mut backoff = Duration::from_secs(1);
     loop {

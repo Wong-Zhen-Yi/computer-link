@@ -499,10 +499,8 @@ pub(crate) async fn request_agent(address: SocketAddr, action: Power) -> Result<
         Ok(Ok((StatusCode::NOT_FOUND, _))) => Ok(false),
         Ok(Ok((StatusCode::FORBIDDEN, body)))
             // A power service without the agent path refuses it like a
-            // browser request. Versions from before the rename to Computer
-            // Link word it with the old name.
-            if body == "Open the Computer Link power panel to send this request."
-                || body == "Open the ORD power panel to send this request." =>
+            // browser request.
+            if body == "Open the Computer Link power panel to send this request." =>
         {
             Ok(false)
         }

@@ -19,9 +19,6 @@ use serde::{Deserialize, Serialize};
 use crate::{host_runtime, settings, tailnet};
 
 const HOST: &str = "com.computer_link.companion";
-/// The companion's name before the rename to Computer Link. Its
-/// registration is removed when found.
-const LEGACY_HOST: &str = "com.open_remote_desktop.ord";
 const ORIGIN: &str = "chrome-extension://ooiblfeheelfoijkiplpameboibogcko/";
 const MAX_REQUEST: u32 = 4096;
 const MAX_REPLY: usize = 1024 * 1024;
@@ -62,11 +59,6 @@ impl Registration {
             .join(format!("{host}.{extension}"))
     }
 
-    /// The manifest and wrapper from before the rename to Computer Link.
-    fn legacy_files(&self) -> [PathBuf; 2] {
-        [self.file(LEGACY_HOST, "json"), self.file(LEGACY_HOST, "sh")]
-    }
-
     fn script(exe: &Path) -> Result<String> {
         let exe = exe
             .to_str()
@@ -77,13 +69,11 @@ impl Registration {
         ))
     }
 
-    /// Whether Chrome would start `exe` as the companion, and nothing is left
-    /// from before the rename.
+    /// Whether Chrome would start `exe` as the companion.
     pub fn points_to(&self, exe: &Path) -> bool {
         manifest_path(&self.manifest()).is_some_and(|path| path == self.wrapper())
             && Self::script(exe)
                 .is_ok_and(|script| fs::read_to_string(self.wrapper()).is_ok_and(|s| s == script))
-            && !self.legacy_files().iter().any(|file| file.exists())
     }
 
     pub fn install(&self, exe: &Path) -> Result<()> {
@@ -93,18 +83,12 @@ impl Registration {
             file.set_permissions(fs::Permissions::from_mode(0o700))?;
             Ok(())
         })?;
-        write_manifest(&self.manifest(), &self.wrapper())?;
-        self.legacy_files()
-            .iter()
-            .try_for_each(|file| remove_file(file))
+        write_manifest(&self.manifest(), &self.wrapper())
     }
 
     pub fn uninstall(&self) -> Result<()> {
         remove_file(&self.manifest())?;
-        remove_file(&self.wrapper())?;
-        self.legacy_files()
-            .iter()
-            .try_for_each(|file| remove_file(file))
+        remove_file(&self.wrapper())
     }
 
     pub fn location(&self) -> String {
@@ -115,8 +99,6 @@ impl Registration {
 #[cfg(windows)]
 impl Registration {
     const KEY: &str = r"Software\Google\Chrome\NativeMessagingHosts\com.computer_link.companion";
-    const LEGACY_KEY: &str =
-        r"Software\Google\Chrome\NativeMessagingHosts\com.open_remote_desktop.ord";
 
     pub fn new() -> Result<Self> {
         Ok(Self {})
@@ -134,8 +116,7 @@ impl Registration {
             .join(format!("{HOST}.json")))
     }
 
-    /// Whether Chrome would start `exe` as the companion, and nothing is left
-    /// from before the rename.
+    /// Whether Chrome would start `exe` as the companion.
     pub fn points_to(&self, exe: &Path) -> bool {
         let Ok(manifest) = self.manifest() else {
             return false;
@@ -145,19 +126,6 @@ impl Registration {
             .and_then(|key| key.get_string(""))
             .is_ok_and(|registered| Path::new(&registered) == manifest)
             && manifest_path(&manifest).is_some_and(|path| path == exe)
-            && windows_registry::CURRENT_USER
-                .open(Self::LEGACY_KEY)
-                .is_err()
-    }
-
-    /// Removes the registration from before the rename to Computer Link.
-    fn remove_legacy(&self) -> Result<()> {
-        Self::remove_key(Self::LEGACY_KEY)?;
-        remove_file(
-            &settings::data_dir()?
-                .join("chrome")
-                .join(format!("{LEGACY_HOST}.json")),
-        )
     }
 
     fn remove_key(key: &str) -> Result<()> {
@@ -178,13 +146,12 @@ impl Registration {
             .create(Self::KEY)
             .and_then(|registry| registry.set_string("", path))
             .context("could not register Computer Link with Chrome for this Windows account")?;
-        self.remove_legacy()
+        Ok(())
     }
 
     pub fn uninstall(&self) -> Result<()> {
         Self::remove_key(Self::KEY)?;
-        remove_file(&self.manifest()?)?;
-        self.remove_legacy()
+        remove_file(&self.manifest()?)
     }
 
     pub fn location(&self) -> String {
