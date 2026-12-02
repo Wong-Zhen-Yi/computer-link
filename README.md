@@ -87,10 +87,17 @@ companion, and Computer Link's MCP server from Claude Code and Codex. It keeps y
 preferences. The background host log is in
 `${XDG_DATA_HOME:-$HOME/.local/share}/computer-link/host.log`.
 
-**Windows** — Put `computer-link.exe` next to [**Setup Computer Link.cmd**](Setup%20Computer%20Link.cmd) and
-double-click the setup file. It also finds `target\release\computer-link.exe` if you
-built Computer Link from source. If GStreamer is missing, Computer Link cannot start, so the setup
-file offers to install it with `winget` first, then runs `cl config`. Use the
+**Windows** — Double-click [**Setup Computer Link.cmd**](Setup%20Computer%20Link.cmd).
+If `computer-link.exe` is next to it, setup uses that copy. Otherwise it builds
+Computer Link from source: it installs Git, the Visual Studio C++ build tools,
+Rust, GStreamer with its development files and pkg-config with `winget` when
+they are missing, uses the git clone the setup file is in (or clones this
+repository into `%USERPROFILE%\computer-link`), saves `PKG_CONFIG_PATH` for later
+builds and runs `cargo build --release`. The first build can take half an hour.
+A build from a git clone updates itself afterwards (see [Updates](#updates)).
+If GStreamer is missing, Computer Link cannot start, so the setup
+file offers to install it with `winget` first, then runs `cl config`. Install
+and sign in to Tailscale and load the Chrome extension yourself. Use the
 same Windows account you use for Chrome. Windows asks for administrator
 permission only to add the firewall rule. Setup adds the folder holding
 `computer-link.exe` to your user Path, so open a new Command Prompt or PowerShell window
@@ -678,7 +685,8 @@ The background desktop host uses a signed-in X11 desktop session. NVIDIA
 hardware encoding comes from `gstreamer1.0-plugins-bad` with the proprietary
 driver.
 
-**Windows** (untested): install the GStreamer MSVC 64-bit runtime and
+**Windows** (untested): **Setup Computer Link.cmd** does all of this for you.
+By hand: install the GStreamer MSVC 64-bit runtime and
 development packages (1.26 or newer) from gstreamer.freedesktop.org, add
 `C:\gstreamer\1.0\msvc_x86_64\bin` to `PATH`, set `PKG_CONFIG_PATH` to
 `C:\gstreamer\1.0\msvc_x86_64\lib\pkgconfig`, install `pkg-config`, then
