@@ -32,6 +32,7 @@ use crate::proto::{
 use crate::tailnet::{self, Path};
 use crate::{clipboard, net, performance, transfer};
 
+#[derive(Clone)]
 pub struct Options {
     pub device: String,
     pub port: u16,
@@ -81,19 +82,9 @@ pub fn run(opts: Options) -> Result<()> {
         max_fps: media::viewer_fps(&decoder, profile),
         cursor: !opts.view_only,
     };
-    let (conn, session, (mut send, mut recv), via, features) =
+    let (conn, session, control, via, features) =
         rt.block_on(connect(&target, profile, viewer, opts.route))?;
-    log::info!(
-        "connected to {} ({}) over {via}: {}x{} at {} fps, {} profile, encoder {}, audio {}, decoder {decoder}",
-        session.host.name,
-        session.host.os,
-        session.width,
-        session.height,
-        session.fps,
-        session.profile,
-        session.encoder,
-        if session.audio { "on" } else { "off" },
-    );
+    announce(&session, via, &decoder);
     log::info!(
         "Ctrl+Alt+G captures or releases the mouse, Ctrl+Alt+F toggles fullscreen, Ctrl+Alt+M mutes, \
          Ctrl+Alt+Q disconnects. \
@@ -101,24 +92,7 @@ pub fn run(opts: Options) -> Result<()> {
     );
 
     let (clipboard_focus, focus) = watch::channel(false);
-    if !opts.view_only {
-        rt.spawn(async move {
-            let result = async {
-                if let Some(proto::HostControl::ClipboardAvailable) =
-                    proto::read_msg(&mut recv).await?
-                {
-                    let mut clipboard = clipboard::Sync::start(clipboard::Side::Viewer(focus))?;
-                    proto::write_msg(&mut send, &proto::ClientControl::EnableClipboard).await?;
-                    clipboard.exchange(&mut send, &mut recv).await?;
-                }
-                anyhow::Ok(())
-            }
-            .await;
-            if let Err(e) = result {
-                log::debug!("clipboard sync ended: {e:#}");
-            }
-        });
-    }
+    attach_clipboard(&rt, control, focus, opts.view_only);
 
     let proxy = event_loop.create_proxy();
     rt.spawn(async move {
@@ -144,8 +118,10 @@ pub fn run(opts: Options) -> Result<()> {
         modifiers: ModifiersState::empty(),
         scroll: (0.0, 0.0),
         motion: (0.0, 0.0),
-        view_only: opts.view_only,
         clipboard_focus,
+        opts,
+        viewer,
+        reconnecting: false,
         muted: false,
         pointer: RemotePointer::default(),
         error: None,
@@ -155,6 +131,73 @@ pub fn run(opts: Options) -> Result<()> {
         Some(e) => Err(e),
         None => Ok(()),
     }
+}
+
+fn announce(session: &Session, via: &str, decoder: &str) {
+    log::info!(
+        "connected to {} ({}) over {via}: {}x{} at {} fps, {} profile, encoder {}, audio {}, decoder {decoder}",
+        session.host.name,
+        session.host.os,
+        session.width,
+        session.height,
+        session.fps,
+        session.profile,
+        session.encoder,
+        if session.audio { "on" } else { "off" },
+    );
+}
+
+type Control = (quinn::SendStream, quinn::RecvStream);
+type Connected = (
+    quinn::Connection,
+    Session,
+    Control,
+    &'static str,
+    FileFeatures,
+);
+
+fn attach_clipboard(
+    rt: &tokio::runtime::Runtime,
+    control: Control,
+    focus: watch::Receiver<bool>,
+    view_only: bool,
+) {
+    if !view_only {
+        let (mut send, mut recv) = control;
+        rt.spawn(async move {
+            let result = async {
+                if let Some(proto::HostControl::ClipboardAvailable) =
+                    proto::read_msg(&mut recv).await?
+                {
+                    let mut clipboard = clipboard::Sync::start(clipboard::Side::Viewer(focus))?;
+                    proto::write_msg(&mut send, &proto::ClientControl::EnableClipboard).await?;
+                    clipboard.exchange(&mut send, &mut recv).await?;
+                }
+                anyhow::Ok(())
+            }
+            .await;
+            if let Err(e) = result {
+                log::debug!("clipboard sync ended: {e:#}");
+            }
+        });
+    }
+}
+
+async fn reconnect(opts: Options, viewer: proto::Viewer) -> Result<Connected> {
+    tokio::time::timeout(Duration::from_secs(20), async {
+        loop {
+            let attempt = async {
+                let target = locate(&opts.device, opts.port).await?;
+                connect(&target, opts.profile.client_request(), viewer, opts.route).await
+            };
+            if let Ok(connected) = attempt.await {
+                return connected;
+            }
+            tokio::time::sleep(Duration::from_millis(750)).await;
+        }
+    })
+    .await
+    .context("the connection did not recover")
 }
 
 /// Where a host can be reached: over Tailscale, through a saved LAN pairing,
@@ -287,13 +330,7 @@ async fn connect(
     profile: Profile,
     viewer: proto::Viewer,
     route: Route,
-) -> Result<(
-    quinn::Connection,
-    Session,
-    (quinn::SendStream, quinn::RecvStream),
-    &'static str,
-    FileFeatures,
-)> {
+) -> Result<Connected> {
     let tailnet = net::client()?;
     let lan = match route {
         Route::Tailscale => None,
@@ -713,14 +750,16 @@ struct ClientMedia {
 #[derive(Debug)]
 enum UserEvent {
     Ended(String),
+    StreamEnded(usize, String),
+    Reconnected(Box<Result<Connected>>),
     /// A dropped file was sent or failed.
-    FileDone,
+    FileDone(usize),
     /// Mute (`Some(true)`), unmute or toggle (`None`) the sound.
     Mute(Option<bool>),
     /// Bring this session's window forward at the launcher's request.
     Show(Option<u32>),
     /// The host's pointer changed shape.
-    Pointer(proto::Cursor),
+    Pointer(usize, proto::Cursor),
 }
 
 /// The host's pointer, drawn as this window's cursor when the host sends its
@@ -782,8 +821,10 @@ struct App {
     modifiers: ModifiersState,
     scroll: (f64, f64),
     motion: (f64, f64),
-    view_only: bool,
     clipboard_focus: watch::Sender<bool>,
+    opts: Options,
+    viewer: proto::Viewer,
+    reconnecting: bool,
     muted: bool,
     pointer: RemotePointer,
     error: Option<anyhow::Error>,
@@ -797,7 +838,7 @@ impl App {
     }
 
     fn send(&self, msg: Input) {
-        if self.view_only {
+        if self.opts.view_only {
             return;
         }
         if let Some(tx) = &self.input {
@@ -830,8 +871,12 @@ impl App {
         unsafe { overlay.set_window_handle(handle) };
         let video_src = appsrc(&video)?;
         let proxy = self.proxy.clone();
+        let id = self.conn.stable_id();
         video.start("video", move |e| {
-            let _ = proxy.send_event(UserEvent::Ended(format!("video playback failed: {e}")));
+            let _ = proxy.send_event(UserEvent::StreamEnded(
+                id,
+                format!("video playback failed: {e}"),
+            ));
         })?;
 
         let audio: Option<Pipe> = if self.session.audio {
@@ -854,13 +899,13 @@ impl App {
         let conn = self.conn.clone();
         let rx_stats = stats.clone();
         // A view-only viewer doesn't ask for pointer shapes.
-        let pointer = (!self.view_only).then(|| self.proxy.clone());
+        let pointer = (!self.opts.view_only).then(|| self.proxy.clone());
         self.rt.spawn(async move {
             let reason = match receive_video(conn, video_src, playout, rx_stats, pointer).await {
                 Ok(()) => "the host ended the session".to_string(),
                 Err(e) => format!("{e:#}"),
             };
-            let _ = proxy.send_event(UserEvent::Ended(reason));
+            let _ = proxy.send_event(UserEvent::StreamEnded(id, reason));
         });
 
         let (tx, rx) = mpsc::unbounded_channel();
@@ -887,7 +932,53 @@ impl App {
         Ok(())
     }
 
+    fn begin_reconnect(&mut self) {
+        self.reconnecting = true;
+        self.input = None;
+        self.files = None;
+        self.sending = 0;
+        self.scroll = (0.0, 0.0);
+        self.motion = (0.0, 0.0);
+        self.pointer = RemotePointer::default();
+        self.set_captured(false);
+        self.media = None;
+        log::info!("connection timed out, reconnecting…");
+
+        let opts = self.opts.clone();
+        let viewer = self.viewer;
+        let proxy = self.proxy.clone();
+        self.rt.spawn(async move {
+            let result = reconnect(opts, viewer).await;
+            let _ = proxy.send_event(UserEvent::Reconnected(Box::new(result)));
+        });
+    }
+
+    fn resume_connection(&mut self, connected: Connected) -> Result<()> {
+        let (conn, session, control, via, features) = connected;
+        self.conn = conn;
+        self.session = session;
+        self.features = features;
+        self.reconnecting = false;
+        announce(&self.session, via, &self.decoder);
+        let window = self.window.clone().context("the viewer window closed")?;
+        self.start(&window)?;
+        if self.muted {
+            self.set_muted(true);
+        }
+        window.set_title(&self.title());
+        attach_clipboard(
+            &self.rt,
+            control,
+            self.clipboard_focus.subscribe(),
+            self.opts.view_only,
+        );
+        Ok(())
+    }
+
     fn set_captured(&mut self, on: bool) {
+        if on && self.reconnecting {
+            return;
+        }
         let Some(window) = self.window.clone() else {
             return;
         };
@@ -994,6 +1085,9 @@ impl App {
         } else {
             ""
         };
+        if self.reconnecting {
+            return format!("{} — reconnecting…", s.host.name);
+        }
         let muted = if self.muted { " — muted" } else { "" };
         let files = match self.sending {
             0 => String::new(),
@@ -1085,19 +1179,42 @@ impl ApplicationHandler<UserEvent> for App {
                 self.conn.close(0u32.into(), b"bye");
                 event_loop.exit();
             }
+            UserEvent::StreamEnded(id, reason)
+                if id == self.conn.stable_id() && !self.reconnecting =>
+            {
+                if matches!(
+                    self.conn.close_reason(),
+                    Some(quinn::ConnectionError::TimedOut)
+                ) {
+                    self.begin_reconnect();
+                } else {
+                    self.user_event(event_loop, UserEvent::Ended(reason));
+                }
+            }
+            UserEvent::Reconnected(result) => match *result {
+                Ok(connected) => {
+                    if let Err(e) = self.resume_connection(connected) {
+                        self.fail(event_loop, e);
+                    }
+                }
+                Err(e) => self.fail(event_loop, e),
+            },
             UserEvent::Mute(on) => self.set_muted(on.unwrap_or(!self.muted)),
             UserEvent::Show(source) => {
                 if let Some(window) = &self.window {
                     show_window(window, source);
                 }
             }
-            UserEvent::Pointer(msg) => self.pointer_changed(event_loop, msg),
-            UserEvent::FileDone => {
+            UserEvent::Pointer(id, msg) if id == self.conn.stable_id() && !self.reconnecting => {
+                self.pointer_changed(event_loop, msg);
+            }
+            UserEvent::FileDone(id) if id == self.conn.stable_id() && !self.reconnecting => {
                 self.sending = self.sending.saturating_sub(1);
                 if let Some(w) = &self.window {
                     w.set_title(&self.title());
                 }
             }
+            UserEvent::StreamEnded(..) | UserEvent::Pointer(..) | UserEvent::FileDone(_) => {}
         }
     }
 
@@ -1378,7 +1495,10 @@ async fn receive_pointer(conn: quinn::Connection, proxy: EventLoopProxy<UserEven
     loop {
         match proto::read_msg::<proto::Cursor>(&mut recv).await {
             Ok(Some(msg)) => {
-                if proxy.send_event(UserEvent::Pointer(msg)).is_err() {
+                if proxy
+                    .send_event(UserEvent::Pointer(conn.stable_id(), msg))
+                    .is_err()
+                {
                     return;
                 }
             }
@@ -1428,7 +1548,7 @@ async fn send_dropped(
 ) {
     while let Some(path) = rx.recv().await {
         transfer::send_files(&conn, &host, std::slice::from_ref(&path), features.resume).await;
-        let _ = proxy.send_event(UserEvent::FileDone);
+        let _ = proxy.send_event(UserEvent::FileDone(conn.stable_id()));
     }
 }
 

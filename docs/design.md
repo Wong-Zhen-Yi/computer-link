@@ -175,6 +175,12 @@ fallback shares the startup deadline so the host can reply within the client's
   together would stay queued for the rest of the session. The legacy desktop
   Video wire value still adds 120 ms of playout delay and shows every frame.
 
+After a QUIC idle timeout, the viewer drops the old media pipelines, releases
+mouse capture, and retries the original connection options for up to 20
+seconds. A successful handshake starts fresh pipelines, clipboard exchange,
+and input and file channels in the existing window. Events from the old
+connection are ignored during recovery. A normal disconnect ends the viewer.
+
 ### Desktop streaming performance log
 
 The viewer takes a snapshot of its received video frame and byte counts and

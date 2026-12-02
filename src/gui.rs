@@ -367,6 +367,10 @@ fn interpret_session(s: &mut Status, msg: &str) {
         s.muted = msg == "audio muted";
     } else if msg.starts_with("no audio playback") {
         s.audio = false;
+    } else if msg == "connection timed out, reconnecting…" {
+        s.text = "Reconnecting…".into();
+        s.stats.clear();
+        s.audio = false;
     } else if msg.contains(" fps, ") {
         s.stats = msg.to_string();
     } else if let Some(reason) = msg.strip_prefix("session ended: ") {
