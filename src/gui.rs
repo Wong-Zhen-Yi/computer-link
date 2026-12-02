@@ -17,6 +17,8 @@ mod folders;
 mod phone;
 mod power;
 mod screen;
+mod setup;
+mod syncing;
 mod theme;
 mod updates;
 mod view;
@@ -27,6 +29,9 @@ use crate::lan::{Route, saved};
 use crate::settings::{APP_ID, Settings};
 use crate::tailnet::{self, Node};
 use crate::{client, launcher, media, net, proto, traffic};
+
+#[cfg(target_os = "linux")]
+pub use setup::askpass;
 
 const REFRESH_EVERY: Duration = Duration::from_secs(15);
 const LOG_LINES: usize = 500;
@@ -408,6 +413,17 @@ struct Session {
     proc: Proc,
 }
 
+/// What a native file dialog is choosing.
+#[derive(Clone, Copy, PartialEq)]
+enum Pick {
+    /// Files to queue for sending.
+    Files,
+    /// A folder to queue for syncing.
+    Folder,
+    /// The sync dialog's folder on this computer.
+    SyncFolder,
+}
+
 /// The device the workspace shows.
 #[derive(Default)]
 struct Selection {
@@ -455,6 +471,16 @@ struct Gui {
     phone_pairing: Option<phone::Pairing>,
     /// The open "choose a folder" window.
     browser: Option<folders::Browser>,
+    /// The open "Sync a folder" dialog.
+    sync_dialog: Option<syncing::SyncDialog>,
+    /// The open native file dialog and what it is for.
+    picking: Option<(Pick, tokio::sync::oneshot::Receiver<Vec<PathBuf>>)>,
+    /// The Setup dialog and the `cl config` run it shows.
+    setup: setup::Setup,
+    show_setup: bool,
+    /// `cl host`, where there is no background host to start.
+    #[cfg(not(any(target_os = "linux", windows)))]
+    foreground_host: Option<Proc>,
     /// The selected device's screen, while it is hosting.
     preview: Option<screen::Preview>,
     log: Log,
@@ -529,6 +555,12 @@ impl Gui {
             power_dialog: None,
             phone_pairing: None,
             browser: None,
+            sync_dialog: None,
+            picking: None,
+            setup: setup::Setup::default(),
+            show_setup: false,
+            #[cfg(not(any(target_os = "linux", windows)))]
+            foreground_host: None,
             preview: None,
             log: Arc::default(),
             show_log: false,
@@ -1034,6 +1066,7 @@ impl eframe::App for Gui {
             self.links_read = Some(Instant::now());
         }
         self.sample_traffic();
+        self.take_picked();
         // Keep child-process state and timers current even when idle.
         ctx.request_repaint_after(Duration::from_secs(1));
         self.show(ui);
@@ -1096,6 +1129,143 @@ impl Gui {
             self.save_host_settings(previous);
         }
         self.received_folder.clear();
+    }
+
+    /// Opens a native file dialog for `what`, without blocking the window.
+    fn pick(&mut self, ctx: &egui::Context, what: Pick) {
+        if self.picking.is_some() {
+            return;
+        }
+        let (done, picked) = tokio::sync::oneshot::channel();
+        let ctx = ctx.clone();
+        self.rt.spawn(async move {
+            let dialog = rfd::AsyncFileDialog::new();
+            let chosen = match what {
+                Pick::Files => dialog
+                    .set_title("Files to send")
+                    .pick_files()
+                    .await
+                    .unwrap_or_default(),
+                Pick::Folder => dialog
+                    .set_title("Folder to sync")
+                    .pick_folder()
+                    .await
+                    .into_iter()
+                    .collect(),
+                Pick::SyncFolder => dialog
+                    .set_title("Folder on this computer")
+                    .pick_folder()
+                    .await
+                    .into_iter()
+                    .collect(),
+            };
+            let _ = done.send(chosen.iter().map(|f| f.path().to_path_buf()).collect());
+            ctx.request_repaint();
+        });
+        self.picking = Some((what, picked));
+    }
+
+    /// Takes what the file dialog chose, once it closes.
+    fn take_picked(&mut self) {
+        let Some((what, picked)) = &mut self.picking else {
+            return;
+        };
+        let paths = match picked.try_recv() {
+            Err(tokio::sync::oneshot::error::TryRecvError::Empty) => return,
+            Ok(paths) => paths,
+            Err(_) => Vec::new(),
+        };
+        let what = *what;
+        self.picking = None;
+        match what {
+            Pick::Files | Pick::Folder => {
+                for path in paths {
+                    if !self.outgoing.contains(&path) {
+                        self.outgoing.push(path);
+                    }
+                }
+            }
+            Pick::SyncFolder => {
+                if let (Some(dialog), Some(path)) = (&mut self.sync_dialog, paths.first()) {
+                    dialog.local = path.display().to_string();
+                }
+            }
+        }
+    }
+
+    /// Closes this launcher and opens a new one, as `cl restart` does.
+    fn restart_app(&mut self) {
+        let result = std::env::current_exe().and_then(|exe| {
+            let mut command = Command::new(exe);
+            command
+                .arg("restart")
+                .stdin(Stdio::null())
+                .stdout(Stdio::null())
+                .stderr(Stdio::null());
+            launcher::detach(&mut command);
+            command.spawn()
+        });
+        match result {
+            Ok(_) => push_log(&self.log, "restarting Computer Link".into()),
+            Err(e) => self.notice = Some(format!("Computer Link could not restart: {e:#}")),
+        }
+    }
+
+    /// Where there is no background host, `cl host` runs while this window
+    /// is open.
+    #[cfg(not(any(target_os = "linux", windows)))]
+    fn foreground_host_controls(&mut self, ui: &mut egui::Ui) {
+        use egui::RichText;
+        let running = self.foreground_host.as_mut().is_some_and(Proc::running);
+        let status = self.foreground_host.as_ref().map(Proc::status);
+        let (text, color) = match &status {
+            _ if running => ("Hosting while this window is open", theme::GREEN),
+            Some(Status { error: Some(_), .. }) => ("Hosting stopped", theme::RED),
+            _ => ("Hosting stopped", theme::FAINT),
+        };
+        ui.horizontal(|ui| {
+            widgets::dot(ui, color);
+            ui.label(RichText::new(text).font(theme::semibold(13.0)));
+        });
+        if let Some(status) = &status {
+            let detail = status.error.as_deref().unwrap_or(&status.text);
+            if !detail.is_empty() {
+                ui.add(
+                    egui::Label::new(RichText::new(detail).small().color(theme::MUTED)).truncate(),
+                )
+                .on_hover_text(detail);
+            }
+        }
+        let action = if running {
+            "Stop hosting"
+        } else {
+            "Start hosting"
+        };
+        let button = widgets::Button::new(action);
+        if ui
+            .add(button)
+            .on_hover_text("Hosting stops when Computer Link closes")
+            .clicked()
+        {
+            if running {
+                if let Some(host) = &mut self.foreground_host {
+                    host.stop();
+                }
+            } else {
+                let spawned = Proc::spawn(
+                    &["host".to_owned()],
+                    "host".to_owned(),
+                    self.debug_logs,
+                    self.log.clone(),
+                    ui.ctx().clone(),
+                    |s, msg| s.text = msg.to_owned(),
+                );
+                match spawned {
+                    Ok(host) => self.foreground_host = Some(host),
+                    Err(e) => self.notice = Some(format!("{e:#}")),
+                }
+            }
+        }
     }
 
     fn select_device(&mut self, target: &str, manual: bool) {

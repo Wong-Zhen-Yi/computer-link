@@ -26,6 +26,8 @@ use windows as os;
 pub struct Options {
     pub check_only: bool,
     pub yes: bool,
+    /// Never restart a running background host, which would end its sessions.
+    pub keep_host: bool,
     #[cfg(target_os = "linux")]
     pub chrome_user_data_dir: Option<PathBuf>,
 }
@@ -54,6 +56,7 @@ pub(crate) fn line(mark: Mark, name: &str, detail: impl Display) {
 struct Setup {
     check_only: bool,
     yes: bool,
+    keep_host: bool,
     interactive: bool,
     problems: Vec<&'static str>,
     warnings: Vec<&'static str>,
@@ -64,6 +67,7 @@ impl Setup {
         Self {
             check_only,
             yes,
+            keep_host: false,
             interactive: io::stdin().is_terminal() && io::stdout().is_terminal(),
             problems: Vec::new(),
             warnings: Vec::new(),
@@ -191,6 +195,7 @@ impl Fix {
 
 pub async fn run(options: Options) -> Result<()> {
     let mut setup = Setup::new(options.check_only, options.yes);
+    setup.keep_host = options.keep_host;
     if setup.check_only {
         println!("Checking what Computer Link needs on this computer. Nothing will be changed.\n");
     } else {
@@ -907,7 +912,7 @@ mod linux {
             "It is still running the previous version of Computer Link, and restarts on the new one by \
              itself once nobody is connected.",
         );
-        if !setup.can_ask() {
+        if setup.keep_host || !setup.can_ask() {
             return;
         }
         if setup.confirm(
@@ -1388,7 +1393,7 @@ mod windows {
         Ok(())
     }
 
-    pub fn uninstall() -> Result<()> {
+    pub fn uninstall(yes: bool) -> Result<()> {
         tokio::runtime::Runtime::new()?.block_on(crate::hosting::uninstall())?;
         println!("Stopped hosting and removed Computer Link from Task Manager's Startup apps.");
         Registration::new()?.uninstall()?;
@@ -1397,7 +1402,7 @@ mod windows {
         let port = Settings::read()?.port;
         let exe = crate::hosting::binary_path()?;
         if rule_matches(port, &exe) || show_rule(PHONE_RULE).is_some() {
-            let setup = Setup::new(false, false);
+            let setup = Setup::new(false, yes);
             let line = [RULE, PHONE_RULE]
                 .map(|rule| format!("netsh advfirewall firewall delete rule name=\"{rule}\""))
                 .join(" & ");

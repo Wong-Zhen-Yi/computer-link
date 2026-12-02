@@ -214,7 +214,10 @@ impl Gui {
         if self.host_settings {
             self.host_settings_window(&ctx);
         }
+        // Before the folder browser, which opens over it.
+        self.sync_window(&ctx);
         self.folder_window(&ctx);
+        self.setup_window(&ctx);
         self.power_window(&ctx);
         self.phone_window(&ctx, net.me.as_ref());
     }
@@ -251,6 +254,7 @@ impl Gui {
                         self.update_control(ui);
                     }
                     ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                        self.app_menu(ui);
                         // Narrower, the link chips' rates need the room.
                         let refresh = if width >= 1000.0 {
                             Button::new("Refresh").icon(Icon::Refresh).kind(Kind::Ghost)
@@ -270,6 +274,54 @@ impl Gui {
                     });
                 });
             });
+    }
+
+    /// Setup, restart and uninstall: what `cl config`, `cl restart` and
+    /// `cl uninstall` do in a terminal.
+    fn app_menu(&mut self, ui: &mut Ui) {
+        let idle = self.idle_for_restart();
+        let button = Button::icon_only(Icon::Gear, "Setup and app options").height(26.0);
+        let response = ui.add(button);
+        let mut setup = false;
+        let mut restart = false;
+        egui::Popup::menu(&response).show(|ui| {
+            ui.set_min_width(220.0);
+            if ui
+                .button("Setup and diagnostics…")
+                .on_hover_text("Check what Computer Link needs here, and fix what is missing")
+                .clicked()
+            {
+                setup = true;
+            }
+            #[cfg(any(target_os = "linux", windows))]
+            if ui
+                .button("Uninstall…")
+                .on_hover_text("Remove Computer Link from this account")
+                .clicked()
+            {
+                setup = true;
+                self.setup_uninstall();
+            }
+            // Only the launcher can restart itself.
+            if self.launcher.is_some() {
+                ui.separator();
+                if ui
+                    .add_enabled(idle, egui::Button::new("Restart Computer Link"))
+                    .on_disabled_hover_text(
+                        "Stop the open sessions and backups first. Restarting would end them",
+                    )
+                    .clicked()
+                {
+                    restart = true;
+                }
+            }
+        });
+        if setup {
+            self.open_setup(ui.ctx());
+        }
+        if restart {
+            self.restart_app();
+        }
     }
 
     fn activity_bar(&mut self, ui: &mut Ui) {
@@ -803,9 +855,8 @@ impl Gui {
                         .on_hover_text(detail);
                 }
             } else {
-                let text =
-                    RichText::new("Run cl host to host in the foreground.").color(theme::MUTED);
-                ui.add(egui::Label::new(text).wrap());
+                #[cfg(not(any(target_os = "linux", windows)))]
+                self.foreground_host_controls(ui);
             }
             #[cfg(any(target_os = "linux", windows))]
             {

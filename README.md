@@ -49,7 +49,16 @@ or `FAIL` (Computer Link needs it).
 Computer Link's own per-user files are set up without asking. Before any system change,
 such as installing a package, `cl config` shows the command and asks first. Use
 `cl config --yes` to skip the questions, or `cl config --check` to only report.
-Without a terminal to answer in, it only reports system changes.
+Without a terminal to answer in, it only reports system changes. `--keep-host`
+leaves a running background host alone instead of offering to restart it.
+
+The launcher does the same from its window: the gear at the top right opens
+**Setup and diagnostics…**, which runs `cl config --check` and shows each item
+with its status. **Set up** runs `cl config --yes --keep-host`, so it never ends
+a session. On Linux, system changes ask for your password in a Computer Link
+window (as `sudo`'s askpass helper); on Windows they ask for administrator
+permission. The dialog also takes Chrome's user data folder (Linux) and has
+**Uninstall…**, which runs `cl uninstall --yes` after you confirm.
 
 **Linux X11** — After building, run `./target/release/computer-link config` from your X11
 session. Open a new terminal and run `cl` to open the launcher. If the terminal
@@ -229,8 +238,10 @@ the launcher is already open, `cl` restarts it, asking first if a session,
 backup or update build is running from it.
 `cl gui` only opens it or brings the open one forward. Run
 `cl gui --foreground` to keep it attached and print its log in the terminal.
-Run `cl restart` from your desktop terminal to close and reopen the launcher,
-also detached from the terminal. Its log is in
+Run `cl restart` from your desktop terminal, or choose **Restart Computer
+Link** from the gear menu, to close and reopen the launcher, also detached from
+the terminal. The menu item is unavailable while a session, backup or update
+build is running from the window. Its log is in
 `${XDG_DATA_HOME:-$HOME/.local/share}/computer-link/launcher.log` on Linux and
 `%APPDATA%\computer-link\data\launcher.log` on Windows. Restarting the
 launcher ends outgoing sessions opened from that window. Background hosting
@@ -273,8 +284,8 @@ window acts on it.
   being offline or not hosting.
 - **Sending files.** Drop files on a session window to send them to the host,
   over the same LAN or Tailscale path as the session. Or drop files anywhere on
-  the launcher, pick a hosting device, and click **Send** below the screen
-  picture. That
+  the launcher (or choose them with **Add…** › **Files…** or **Folder…**), pick
+  a hosting device, and click **Send** below the screen picture. That
   works even while the device's desktop is in use, and follows the **Connect
   over** choice (LAN when both devices share one, by default). **Choose…** next
   to **Save to** browses the host's folders so you can pick where the files go;
@@ -282,6 +293,12 @@ window acts on it.
   remembers the folder for each device. A folder dropped on the launcher is
   synced (see [Folder sync](#folder-sync)) into a folder of the same name
   there. Send it again later and only new and changed files are copied.
+- **Folder sync with options.** **Sync…** below the screen picture opens a
+  dialog with every `cl sync` option: send to or get from the device, the
+  folder on each side (**Browse…** and **Choose…** pick them), deleting what
+  the source doesn't have, watching for changes, names to leave out, and
+  **Preview changes**, which lists what a sync would change without changing
+  anything. The sync then runs in **Sessions**, where **Stop** ends a watch.
 - **Backups.** To back up dropped folders on a schedule, click **Back up…**
   instead and choose every hour, every 6 hours, every day or every week. Each
   folder goes into the **Save to** folder, like a sync, and runs right away,
@@ -304,7 +321,9 @@ window acts on it.
 Both ports default to 47820. Set the client remote port to match the host port.
 The launcher refreshes devices every 15 seconds.
 
-Run `cl host` to host in the foreground using the saved port and encoder. To
+Run `cl host` to host in the foreground using the saved port and encoder. On
+macOS, which has no background host, **Start hosting** in the launcher runs it
+while the window is open. To
 find a device and open a session, run these commands from the client.
 
 ```sh
@@ -463,7 +482,8 @@ host stay).
 ### Folder sync
 
 `cl sync` mirrors a folder from this computer to a hosting device (a push), or
-from the device to this computer with `--pull`. Each run copies only the files
+from the device to this computer with `--pull`. The launcher's **Sync…** dialog
+runs the same command with the same options. Each run copies only the files
 that are new or changed, compared by size and modification time. It uses the
 same LAN-or-Tailscale path and access rules as `cl send`.
 
@@ -665,7 +685,9 @@ On Linux, if Chrome uses a custom user data directory, pass
 `cl config --chrome-user-data-dir /path/to/user-data`. Find it in
 `chrome://version` as the parent directory of **Profile Path**. To remove the
 companion, run `cl uninstall` (with the same directory option, if you set one)
-or `.\computer-link.exe uninstall` on Windows, then remove the extension from Chrome.
+or `.\computer-link.exe uninstall` on Windows, or use **Uninstall…** in the
+launcher's Setup dialog, then remove the extension from Chrome. The Setup
+dialog has a field for the user data directory too.
 
 ## Build
 

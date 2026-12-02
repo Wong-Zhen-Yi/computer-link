@@ -196,6 +196,10 @@ enum Command {
         /// Make system changes, such as installing packages, without asking.
         #[arg(long, short)]
         yes: bool,
+        /// Leave a running background host alone, even when it runs an older
+        /// version. Restarting it would end its sessions.
+        #[arg(long)]
+        keep_host: bool,
         /// Chrome user data directory, when Chrome doesn't use the default.
         #[cfg(target_os = "linux")]
         #[arg(long, value_name = "DIR")]
@@ -204,11 +208,19 @@ enum Command {
     /// Stop hosting and remove what `cl config` set up for this account.
     #[cfg(any(target_os = "linux", windows))]
     Uninstall {
+        /// Remove system settings, such as firewall rules, without asking.
+        #[arg(long, short)]
+        yes: bool,
         /// Chrome user data directory, when Chrome doesn't use the default.
         #[cfg(target_os = "linux")]
         #[arg(long, value_name = "DIR")]
         chrome_user_data_dir: Option<std::path::PathBuf>,
     },
+    /// Asks for a password in a window and prints it, for `sudo` when the
+    /// app runs setup (SUDO_ASKPASS).
+    #[cfg(target_os = "linux")]
+    #[command(hide = true)]
+    Askpass { prompt: Option<String> },
     #[cfg(target_os = "linux")]
     #[command(hide = true)]
     ChromeNative { origin: String },
@@ -293,23 +305,34 @@ fn run(cli: Cli) -> Result<()> {
         Command::Config {
             check,
             yes,
+            keep_host,
             chrome_user_data_dir,
         } => host_runtime()?.block_on(config::run(config::Options {
             check_only: check,
             yes,
+            keep_host,
             chrome_user_data_dir,
         })),
         #[cfg(not(target_os = "linux"))]
-        Command::Config { check, yes } => host_runtime()?.block_on(config::run(config::Options {
+        Command::Config {
+            check,
+            yes,
+            keep_host,
+        } => host_runtime()?.block_on(config::run(config::Options {
             check_only: check,
             yes,
+            keep_host,
         })),
         #[cfg(target_os = "linux")]
         Command::Uninstall {
+            // Nothing it removes on Linux needs asking.
+            yes: _,
             chrome_user_data_dir,
         } => host_runtime()?.block_on(config::uninstall(chrome_user_data_dir)),
         #[cfg(windows)]
-        Command::Uninstall {} => config::uninstall(),
+        Command::Uninstall { yes } => config::uninstall(yes),
+        #[cfg(target_os = "linux")]
+        Command::Askpass { prompt } => gui::askpass(prompt.as_deref().unwrap_or_default()),
         #[cfg(target_os = "linux")]
         Command::ChromeNative { origin } => chrome::run(&origin),
         #[cfg(any(target_os = "linux", windows))]

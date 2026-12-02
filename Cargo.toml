@@ -42,6 +42,7 @@ ron = "0.12.3"
 tempfile = "3.27.0"
 time = { version = "0.3.55", features = ["parsing"] }
 tokio = { version = "1.54.1", features = ["full"] }
+rfd = { version = "0.18.0", default-features = false, features = ["xdg-portal"] }
 winit = { version = "0.30.13", features = ["serde"] }
 if-addrs = { version = "0.15", features = ["link-local"] }
 toml_edit = "0.25.21"

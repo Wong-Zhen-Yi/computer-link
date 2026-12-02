@@ -1,4 +1,5 @@
-//! Choosing the folder on a host that sent files are saved in.
+//! Choosing a folder on a host: where sent files are saved, or the folder a
+//! sync uses.
 
 use anyhow::Result;
 use eframe::egui::{self, RichText};
@@ -11,6 +12,8 @@ use crate::proto::FolderList;
 /// The "Save files on" dialog, browsing one host's folders over Tailscale.
 pub(super) struct Browser {
     device: String,
+    /// Chooses the folder for the open sync dialog, not for sent files.
+    for_sync: bool,
     list: Option<FolderList>,
     error: Option<String>,
     pending: Option<oneshot::Receiver<Result<FolderList>>>,
@@ -19,9 +22,10 @@ pub(super) struct Browser {
 }
 
 impl Browser {
-    pub(super) fn new(device: String) -> Self {
+    pub(super) fn new(device: String, for_sync: bool) -> Self {
         Self {
             device,
+            for_sync,
             list: None,
             error: None,
             pending: None,
@@ -34,7 +38,18 @@ impl Gui {
     /// Opens the folder browser for `device`, starting in its chosen folder.
     pub(super) fn choose_folder(&mut self, ctx: &egui::Context, device: String) {
         let start = self.send_folders.get(&device).cloned();
-        self.browser = Some(Browser::new(device));
+        self.browser = Some(Browser::new(device, false));
+        self.list_folders(ctx, start);
+    }
+
+    /// Opens the folder browser for the sync dialog's folder on `device`.
+    pub(super) fn choose_sync_folder(
+        &mut self,
+        ctx: &egui::Context,
+        device: String,
+        start: Option<String>,
+    ) {
+        self.browser = Some(Browser::new(device, true));
         self.list_folders(ctx, start);
     }
 
@@ -74,7 +89,12 @@ impl Gui {
         let mut close = false;
         let mut go = None;
         let mut chosen = None;
-        let title = format!("Save files on {}", browser.device);
+        let title = if browser.for_sync {
+            format!("Choose a folder on {}", browser.device)
+        } else {
+            format!("Save files on {}", browser.device)
+        };
+        let for_sync = browser.for_sync;
         let (_, dismissed) = widgets::dialog(ctx, "folder_browser", 460.0, |ui| {
             close = widgets::dialog_header(ui, &title, true);
             ui.horizontal(|ui| {
@@ -164,7 +184,12 @@ impl Gui {
             ui.add_space(4.0);
             ui.horizontal(|ui| {
                 let here = browser.list.as_ref().map(|l| l.path.clone());
-                let save = Button::new("Save here").kind(Kind::Primary);
+                let save = Button::new(if for_sync {
+                    "Use this folder"
+                } else {
+                    "Save here"
+                })
+                .kind(Kind::Primary);
                 if ui
                     .add_enabled(!loading && here.is_some(), save)
                     .on_hover_text(here.clone().unwrap_or_default())
@@ -187,6 +212,13 @@ impl Gui {
         let open = !(close || dismissed);
         let device = browser.device.clone();
         if let Some(folder) = chosen {
+            if for_sync {
+                if let Some(dialog) = &mut self.sync_dialog {
+                    dialog.remote = folder.unwrap_or_default();
+                }
+                self.browser = None;
+                return;
+            }
             match folder {
                 Some(folder) => self.send_folders.insert(device, folder),
                 None => self.send_folders.remove(&device),

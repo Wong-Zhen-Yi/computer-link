@@ -183,6 +183,7 @@ pub fn on_launch() -> Option<PathBuf> {
             let options = crate::config::Options {
                 check_only: false,
                 yes: false,
+                keep_host: false,
                 #[cfg(target_os = "linux")]
                 chrome_user_data_dir: None,
             };

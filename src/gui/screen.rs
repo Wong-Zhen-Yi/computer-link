@@ -8,8 +8,9 @@ use eframe::egui::{
     Shape, Stroke, StrokeKind, TextureOptions, Ui, Vec2, pos2, vec2,
 };
 
+use super::syncing::SyncDialog;
 use super::widgets::{self, Button, Icon, Kind};
-use super::{Gui, backups, theme};
+use super::{Gui, Pick, backups, theme};
 use crate::lan::Route;
 use crate::preview::{self, Status};
 
@@ -319,10 +320,40 @@ impl Gui {
                                  folder of the same name: only new and changed files are \
                                  copied, and nothing is deleted."
                             ))
-                            .on_disabled_hover_text("Drop files anywhere on this window first")
+                            .on_disabled_hover_text(
+                                "Drop files on this window, or choose them with Add…",
+                            )
                             .clicked()
                         {
                             self.send_files(ui.ctx(), target.to_owned(), target.to_owned());
+                        }
+                        let add = Button::new("Add…").kind(Kind::Ghost);
+                        let response = ui
+                            .add_enabled(self.picking.is_none(), add)
+                            .on_hover_text("Choose files or a folder to send");
+                        let mut pick = None;
+                        egui::Popup::menu(&response).show(|ui| {
+                            if ui.button("Files…").clicked() {
+                                pick = Some(Pick::Files);
+                            }
+                            if ui.button("Folder…").clicked() {
+                                pick = Some(Pick::Folder);
+                            }
+                        });
+                        if let Some(what) = pick {
+                            self.pick(ui.ctx(), what);
+                        }
+                        let sync = Button::new("Sync…").kind(Kind::Ghost);
+                        if ui
+                            .add_enabled(available && !target.is_empty(), sync)
+                            .on_hover_text(
+                                "Sync a folder either way, with deleting, watching for changes, \
+                                 leaving names out and a preview",
+                            )
+                            .clicked()
+                        {
+                            let queued = self.outgoing.iter().find(|p| p.is_dir()).cloned();
+                            self.sync_dialog = Some(SyncDialog::new(target.to_owned(), queued));
                         }
                         // Only the launcher runs backups.
                         if folders > 0 && self.launcher.is_some() {
