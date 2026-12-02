@@ -159,12 +159,14 @@ pub fn open_detached() -> Result<()> {
     start_detached(&dir, "opened")
 }
 
-/// A plain `cl`: restarts the open launcher, or opens one detached from this
-/// terminal if none is open. A launcher with a session, backup or update
-/// build running stays open and comes forward instead, because closing it
-/// would end that.
+/// A plain `cl`: closes the open launcher and opens a new one detached from
+/// this terminal, so it runs the version just installed. A launcher with a
+/// session, backup or update build running would end it by closing, so `cl`
+/// asks first, and brings it forward instead if the answer is no. Closes a
+/// launcher from before the rename to Computer Link too, after asking.
 pub fn reopen_detached() -> Result<()> {
     crate::gui::check_display()?;
+    close_legacy_launcher();
     let dir = data_dir()?;
     let instance = lock_file(&dir, INSTANCE)?;
     if try_lock(&instance)? {
@@ -179,9 +181,18 @@ pub fn reopen_detached() -> Result<()> {
         Ok(closed || held_elsewhere(&closing)?)
     })?;
     if !agreed {
+        if ask(
+            "Computer Link is open with a session, backup or update build running. \
+             Close it anyway and end that?",
+            false,
+        ) {
+            drop(instance);
+            close_open_launcher(&dir)?;
+            return start_detached(&dir, "restarted");
+        }
         log::info!(
-            "Computer Link is open with a session, backup or update running, so it was \
-             brought to the front instead of restarting. Run `cl restart` to restart it anyway"
+            "Computer Link stayed open and was brought to the front. \
+             Run `cl restart` to restart it later"
         );
         return Ok(());
     }
@@ -190,6 +201,53 @@ pub fn reopen_detached() -> Result<()> {
     }
     drop(instance);
     start_detached(&dir, "restarted")
+}
+
+/// Closes the launcher from before the rename to Computer Link, which keeps
+/// its locks in the old data folder and so would stay open beside the new
+/// one. It answers the same close request as `cl restart`. Asks first,
+/// because sessions opened from it end.
+fn close_legacy_launcher() {
+    let Some(dir) = crate::settings::legacy_data_dir() else {
+        return;
+    };
+    if !lock_file(&dir, INSTANCE)
+        .and_then(|f| held_elsewhere(&f))
+        .unwrap_or(false)
+    {
+        return;
+    }
+    if !ask(
+        "The ORD window from before the rename to Computer Link is open. \
+         Close it? Sessions opened from it end.",
+        true,
+    ) {
+        return;
+    }
+    match close_open_launcher(&dir) {
+        Ok(()) => log::info!("Closed the ORD window"),
+        Err(e) => log::warn!("could not close the ORD window: {e:#}"),
+    }
+}
+
+/// Asks `question` in the terminal. `default` answers an empty line, and
+/// without a terminal the answer is no.
+fn ask(question: &str, default: bool) -> bool {
+    use std::io::{BufRead, IsTerminal, Write};
+    if !(std::io::stdin().is_terminal() && std::io::stdout().is_terminal()) {
+        return false;
+    }
+    print!("{question} {} ", if default { "[Y/n]" } else { "[y/N]" });
+    let _ = std::io::stdout().flush();
+    let mut answer = String::new();
+    if std::io::stdin().lock().read_line(&mut answer).is_err() {
+        return false;
+    }
+    match answer.trim().to_ascii_lowercase().as_str() {
+        "" => default,
+        "y" | "yes" => true,
+        _ => false,
+    }
 }
 
 /// Whether a launcher is open for this login.

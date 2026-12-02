@@ -318,6 +318,13 @@ fn lock(dir: &Path) -> Result<Option<File>> {
     }
 }
 
+/// Waits for whoever holds the update lock, then holds it.
+fn wait_for_lock(dir: &Path) -> Result<File> {
+    let lock = File::create(dir.join(LOCK)).context("could not open the update lock")?;
+    lock.lock().context("could not lock the update")?;
+    Ok(lock)
+}
+
 /// Copies `built` over each of `targets`.
 fn install_all(built: &Path, targets: &[PathBuf]) -> Result<()> {
     for target in targets {
@@ -335,13 +342,19 @@ fn update(mode: Mode) -> Result<Option<PathBuf>> {
     };
     let ours = source.ours;
     let dir = crate::settings::data_dir()?;
-    let Some(_lock) = lock(&dir)? else {
-        line(
-            Mark::Note,
-            NAME,
-            "another copy of Computer Link is updating. Skipped",
-        );
-        return Ok(None);
+    let _lock = match lock(&dir)? {
+        Some(lock) => lock,
+        None => {
+            // Usually the open launcher building the same update. Once it
+            // has, the build below only finds it fresh and installs it here.
+            line(
+                Mark::Note,
+                NAME,
+                "Computer Link is already updating, probably in the open window. \
+                 Waiting for it to finish",
+            );
+            wait_for_lock(&dir)?
+        }
     };
     let targets = targets()?;
     #[cfg(windows)]

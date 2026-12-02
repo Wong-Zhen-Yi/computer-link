@@ -1,4 +1,4 @@
-//! "Check for updates" in the launcher header: checks GitHub, builds and
+//! "Check for updates" (the arrow-into-tray icon) in the launcher header: checks GitHub, builds and
 //! installs a newer commit in the background, then restarts the launcher on it.
 //!
 //! The launcher also keeps itself current without a click, because it is
@@ -26,7 +26,7 @@ use std::time::{Duration, Instant, SystemTime};
 use anyhow::Result;
 use eframe::egui::{self, RichText, Ui};
 
-use super::widgets::{Button, Kind};
+use super::widgets::{Button, Icon, Kind};
 use super::{Gui, push_log, theme};
 use crate::update::{self, Check};
 
@@ -204,12 +204,13 @@ impl Gui {
         !fullscreen
     }
 
-    /// Whether a plain `cl` may restart this launcher: nothing it runs
-    /// would end, meaning no session, backup or update build or restart.
+    /// Whether a plain `cl` may restart this launcher without asking:
+    /// nothing it runs would end, meaning no session, backup or update build.
+    /// One already restarting for an update agrees too.
     pub(super) fn idle_for_restart(&mut self) -> bool {
         self.open_sessions() == 0
             && self.backups.running().is_none()
-            && !matches!(self.updates, Updates::Building { .. } | Updates::Restarting)
+            && !matches!(self.updates, Updates::Building { .. })
     }
 
     /// Starts checks, builds and restarts by itself: see the module notes.
@@ -449,14 +450,9 @@ impl Gui {
         };
         match &self.updates {
             Updates::Idle => {
-                let button = Button::new("Check for updates")
-                    .kind(Kind::Ghost)
-                    .height(26.0);
-                if ui
-                    .add(button)
-                    .on_hover_text("Look for a newer Computer Link on GitHub")
-                    .clicked()
-                {
+                // Checks run by themselves, so the button stays small.
+                let button = Button::icon_only(Icon::Update, "Check for updates").height(26.0);
+                if ui.add(button).clicked() {
                     // A new check replaces the last one's error.
                     if self
                         .notice

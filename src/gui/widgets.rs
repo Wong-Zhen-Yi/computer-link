@@ -27,6 +27,8 @@ pub enum Icon {
     Ethernet,
     Down,
     Up,
+    /// An arrow into a tray, for downloading an update.
+    Update,
 }
 
 /// Draws `icon` inside the square `rect`, designed on a 24 unit grid.
@@ -154,6 +156,11 @@ pub fn paint_icon(painter: &Painter, rect: Rect, icon: Icon, color: Color32) {
         Icon::Up => {
             path(&[(12.0, 20.0), (12.0, 5.0)]);
             path(&[(6.0, 11.0), (12.0, 5.0), (18.0, 11.0)]);
+        }
+        Icon::Update => {
+            path(&[(12.0, 3.5), (12.0, 14.5)]);
+            path(&[(7.5, 10.0), (12.0, 14.5), (16.5, 10.0)]);
+            path(&[(4.0, 14.0), (4.0, 19.5), (20.0, 19.5), (20.0, 14.0)]);
         }
     }
 }
@@ -531,6 +538,57 @@ pub fn surface() -> egui::Frame {
         .fill(theme::PANEL)
         .stroke(Stroke::new(1.0, theme::LINE))
         .corner_radius(12.0)
+}
+
+/// The frame every dialog uses, so they share their padding and edges.
+pub fn dialog_frame() -> egui::Frame {
+    egui::Frame::new()
+        .fill(theme::PANEL)
+        .stroke(Stroke::new(1.0, theme::LINE_STRONG))
+        .corner_radius(12.0)
+        .inner_margin(18.0)
+}
+
+/// A dialog that dims the window behind it and closes on Escape or a click
+/// beside it, `width` points wide or less in a small window. Returns what
+/// `add` returns and whether it should close.
+pub fn dialog<R>(
+    ctx: &egui::Context,
+    id: &str,
+    width: f32,
+    add: impl FnOnce(&mut Ui) -> R,
+) -> (R, bool) {
+    let response = egui::Modal::new(egui::Id::unique(id))
+        .frame(dialog_frame())
+        .show(ctx, |ui| {
+            ui.set_width((ctx.content_rect().width() - 72.0).clamp(280.0, width));
+            ui.spacing_mut().item_spacing.y = 6.0;
+            add(ui)
+        });
+    let close = response.should_close();
+    (response.inner, close)
+}
+
+/// A dialog's title row with its close button. Returns whether that was
+/// clicked. `closable` is false while the dialog is busy.
+pub fn dialog_header(ui: &mut Ui, title: &str, closable: bool) -> bool {
+    let mut close = false;
+    // The close button first, so a long title is cut short instead of it.
+    let width = ui.available_width();
+    ui.allocate_ui_with_layout(
+        vec2(width, 26.0),
+        egui::Layout::right_to_left(egui::Align::Center),
+        |ui| {
+            let x = Button::icon_only(Icon::Close, "Close").height(24.0);
+            close = ui.add_enabled(closable, x).clicked();
+            ui.with_layout(egui::Layout::left_to_right(egui::Align::Center), |ui| {
+                let title = egui::RichText::new(title).font(theme::semibold(16.0));
+                ui.add(egui::Label::new(title).truncate());
+            });
+        },
+    );
+    ui.add_space(2.0);
+    close
 }
 
 /// A card whose header and rows reach its edges. `height` fills a fixed space.

@@ -30,6 +30,17 @@ pub(super) struct Preview {
     screen: [u32; 2],
 }
 
+/// The Screen card's height when it only shows why there is no picture,
+/// with `files` queued to send.
+pub(super) fn compact_height(files: usize) -> f32 {
+    let list = match files.min(3) {
+        0 => 0.0,
+        rows => rows as f32 * FILE_ROW + 1.0,
+    };
+    // Header, message, list and send controls.
+    41.0 + 96.0 + list + 1.0 + FOOTER + 2.0
+}
+
 impl Gui {
     /// Points the preview at `device`, or closes it when `None`. A new route
     /// or port reconnects, keeping the last picture until a new one arrives.
@@ -74,6 +85,7 @@ impl Gui {
         available: bool,
         can_connect: bool,
         height: f32,
+        unavailable: &str,
     ) {
         let target = self.selection.device.clone();
         let ctx = ui.ctx().clone();
@@ -121,10 +133,11 @@ impl Gui {
             } else {
                 rows as f32 * FILE_ROW + 1.0
             };
-            let picture = (ui.available_height() - list - FOOTER - 1.0).max(120.0);
+            let least = if available { 120.0 } else { 96.0 };
+            let picture = (ui.available_height() - list - FOOTER - 1.0).max(least);
             let (rect, response) =
                 ui.allocate_exact_size(vec2(ui.available_width(), picture), Sense::click());
-            self.paint_screen(ui, rect, &target, available, status.as_ref());
+            self.paint_screen(ui, rect, &target, available, unavailable, status.as_ref());
             if shown && can_connect {
                 let response = response
                     .on_hover_cursor(CursorIcon::PointingHand)
@@ -165,6 +178,7 @@ impl Gui {
         rect: Rect,
         target: &str,
         available: bool,
+        unavailable: &str,
         status: Option<&(Status, Option<std::time::Instant>)>,
     ) {
         let painter = ui.painter_at(rect);
@@ -218,11 +232,7 @@ impl Gui {
             );
         };
         match (status, drawn) {
-            _ if target.is_empty() => center("Select a device to see its screen", theme::FAINT),
-            _ if !available => center(
-                &format!("{target} isn't hosting, so its screen can't be shown"),
-                theme::FAINT,
-            ),
+            _ if target.is_empty() || !available => center(unavailable, theme::FAINT),
             (Some((Status::Connecting, _)) | None, None) => {
                 center("Connecting to the screen…", theme::MUTED)
             }

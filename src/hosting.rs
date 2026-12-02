@@ -271,8 +271,12 @@ mod linux {
         if target == exe {
             return Ok(true);
         }
-        // Migrate an existing shortcut to the build this installer is running from.
-        if !fs::canonicalize(link).is_ok_and(|target| target == source) {
+        // Migrate an existing shortcut to the build this installer is running
+        // from, or to the copy from before the rename to Computer Link, which
+        // would otherwise keep running the old program.
+        if !(crate::update::is_legacy(&target)
+            || fs::canonicalize(link).is_ok_and(|target| target == source))
+        {
             return Ok(false);
         }
         let temp = tempfile::tempdir_in(bin)?;

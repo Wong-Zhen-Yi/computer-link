@@ -1,20 +1,43 @@
-//! The host settings window.
+//! The host settings dialog.
 
 use std::path::PathBuf;
 
 use eframe::egui::{self, RichText};
 
-use super::Gui;
 use super::view::{codec_setting, port_setting};
+use super::widgets;
+use super::{Gui, theme};
 use crate::media;
 
 impl Gui {
-    pub(super) fn host_options(&mut self, ui: &mut egui::Ui) {
+    /// A dialog, so Escape or a click beside it closes it, and it stays
+    /// inside the window however small that is.
+    pub(super) fn host_settings_window(&mut self, ctx: &egui::Context) {
+        let (close, dismissed) = widgets::dialog(ctx, "host_settings", 440.0, |ui| {
+            let close = widgets::dialog_header(ui, "Host settings", true);
+            let height = (ctx.content_rect().height() - 160.0).max(160.0);
+            egui::ScrollArea::vertical()
+                .max_height(height)
+                .auto_shrink([false, true])
+                .show(ui, |ui| self.host_options(ui));
+            close
+        });
+        if close || dismissed {
+            self.host_settings = false;
+        }
+    }
+
+    fn host_options(&mut self, ui: &mut egui::Ui) {
         let hosting = self.host.active();
         #[cfg(any(target_os = "linux", windows))]
         let changing = self.host_job.is_some();
         #[cfg(not(any(target_os = "linux", windows)))]
         let changing = false;
+        if hosting {
+            let text =
+                "Stop hosting to change the port or encoder. They apply when hosting starts.";
+            ui.add(egui::Label::new(RichText::new(text).small().color(theme::MUTED)).wrap());
+        }
         ui.add_enabled_ui(!hosting && !changing, |ui| {
             let previous = self.settings.clone();
             ui.horizontal_wrapped(|ui| {
@@ -27,7 +50,8 @@ impl Gui {
             }
         });
         ui.add_enabled_ui(!changing, |ui| {
-            ui.collapsing("Received files", |ui| {
+            let received = egui::CollapsingHeader::new("Received files").default_open(true);
+            received.show(ui, |ui| {
                 ui.label(
                     RichText::new("Files your other devices send to this computer are saved here.")
                         .small()

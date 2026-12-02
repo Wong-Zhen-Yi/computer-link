@@ -35,14 +35,14 @@ input tests. Not yet tested between two machines.
 | `src/launcher.rs`, `src/terminal.rs` | Single-instance launcher, `cl restart` and the restart-if-idle of a plain `cl`, and adding the `cl` terminal command when the launcher opens |
 | `src/update.rs`, `build.rs` | Updating from GitHub before a plain `cl` opens the launcher, `cl update`, and the launcher's Check for updates; `cl config` after each install; `Program`, which the launcher and background host watch to restart onto a new install |
 | `src/gui.rs` | Launcher state: device probing, host control, outgoing session processes and settings changes |
-| `src/gui/` | Launcher window: layout (`view.rs`), the Screen card with the selected device's preview and the send controls (`screen.rs`), host settings (`dialogs.rs`), Check for updates (`updates.rs`), colours and fonts (`theme.rs`), painted controls and icons (`widgets.rs`) |
+| `src/gui/` | Launcher window: layout, the device list and its keyboard navigation, the narrow window's Device menu and the activity bar's error headlines (`view.rs`), the Screen card with the selected device's preview and the send controls (`screen.rs`), the Host settings modal (`dialogs.rs`), Check for updates (`updates.rs`), colours and fonts (`theme.rs`, which the Chrome extension's `popup.css` copies), painted controls and icons, and the dialog frame and title row every dialog shares (`widgets.rs`) |
 | `src/hosting.rs`, `src/settings.rs` | Background host supervision, local control, startup registration and shared settings |
 | `src/hosting/windows.rs`, `src/tray.rs` | Windows background hosting: Run-key startup (Task Manager's Startup apps), named-pipe control, a job object for the managed host, and the tray icon |
 | `src/tailnet.rs`, `src/net.rs` | Tailscale identity and QUIC transport |
 | `src/traffic.rs` | Counting the bytes every QUIC socket sends to and receives from each address, sharing each process's totals with the launcher, and working out which Ethernet or Wi-Fi link they went over for the header |
 | `src/lan.rs` | LAN addresses, connection routes and one-time session tickets |
 | `src/lan/saved.rs` | Saved LAN pairings: the host's lasting certificate and issued LAN keys, and the viewer's saved hosts, so the LAN works without Tailscale |
-| `src/power.rs`, `src/gui/power.rs` | Power requests, Wake-on-LAN broadcasts, and the launcher's per-device controls |
+| `src/power.rs`, `src/gui/power.rs` | Power requests, Wake-on-LAN broadcasts, and the launcher's per-device controls, including the **Wake** button that replaces **Connect** for an offline device with a saved MAC address, and the Power dialog's watch on the device list for the computer coming online or going offline afterwards |
 | `src/phone.rs`, `src/phone/pairing.rs`, `src/gui/phone.rs`, `web/power/` | Tailscale HTTP power panel, browser enrollment and launcher pairing |
 | `src/proto.rs`, `src/profile.rs` | Wire framing and desktop presets |
 | `src/media.rs`, `src/host.rs`, `src/client.rs` | Desktop capture, audio, input and playback |
@@ -279,11 +279,16 @@ does not run the window itself. If a launcher is already open, `cl gui` asks
 that one to come forward by rewriting `launcher-focus`. A plain `cl`
 (`launcher::reopen_detached`) writes `launcher-focus` starting with `restart`
 instead. The open launcher agrees, by locking `launcher-closing.lock` and
-closing, only when no outgoing session, backup or update build or restart is
-running (`Gui::idle_for_restart`); otherwise it comes forward. `cl` waits 5 s
-for that answer, then for the old launcher to exit, and starts a new one. A
-launcher from before this change treats the request as a focus request, so
-`cl` reports that it stayed open. With no launcher open, either command starts `cl gui --ready-file` in a new session
+closing, only when no outgoing session, backup or update build is running
+(`Gui::idle_for_restart`); otherwise it comes forward. `cl` waits 5 s for
+that answer, then for the old launcher to exit, and starts a new one. With no
+answer, `cl` asks in the terminal whether to close it anyway, which ends what
+is running, and then closes it the way `cl restart` does. A launcher that
+predates the restart request treats it as a focus request, so it gets the
+same question. Before all that, a plain `cl` closes a launcher from before the
+rename to Computer Link, after asking: that one keeps its locks in the old
+`open-remote-desktop` data folder (`settings::legacy_data_dir`), so it would
+stay open beside the new one, but it answers the same close request. With no launcher open, either command starts `cl gui --ready-file` in a new session
 (`setsid` on Linux, `DETACHED_PROCESS` on Windows) with its output in
 `launcher.log`, waits up to 15 s for the ready file, and exits. `cl restart`
 uses the same path. `cl gui --foreground` keeps the old attached behaviour.
@@ -325,6 +330,9 @@ A plain `cl` in a terminal runs `update::on_launch` before `launcher::open`.
    `--skip-checks` or `COMPUTER_LINK_SKIP_CHECKS`. An open launcher doesn't skip
    the steps, since `cl` restarts it afterwards.
    Take `update.lock` in the data directory so two runs don't build at once.
+   When the open launcher holds it, usually because it is building the same
+   commit, wait for it. The build below then finds that commit fresh and
+   installs it, so `cl` still ends up on the new version.
 2. `git fetch origin master` in `COMPUTER_LINK_REPO`, with `GIT_TERMINAL_PROMPT=0`,
    the `http`, `git` and `ext` transports disallowed (the result is built and run
    without asking, so the server must be authenticated), and a 20 s limit. Build only when the running commit is an ancestor of

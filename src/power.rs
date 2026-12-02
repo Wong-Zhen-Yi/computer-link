@@ -203,21 +203,30 @@ async fn system_action(_action: Power) -> Result<()> {
     bail!("Sleep and shutdown are supported on systemd-based Linux and Windows hosts");
 }
 
+/// Reads a MAC address written as `00:11:22:33:44:55`, `00-11-22-33-44-55`,
+/// `0011.2233.4455` or `001122334455`, in either case.
 pub fn parse_mac(value: &str) -> Result<[u8; 6]> {
     let invalid = || anyhow::anyhow!("Enter a MAC address such as 00:11:22:33:44:55");
-    let bytes: &[u8; 17] = value.trim().as_bytes().try_into().map_err(|_| invalid())?;
-    let mut mac = [0; 6];
-    let separator = bytes[2];
-    if !matches!(separator, b':' | b'-') {
+    let value = value.trim();
+    let separator = value.chars().find(|c| !c.is_ascii_hexdigit());
+    let groups: Vec<&str> = match separator {
+        None => vec![value],
+        Some(c) if matches!(c, ':' | '-' | '.') => value.split(c).collect(),
+        Some(_) => return Err(invalid()),
+    };
+    // Equal groups of two or four digits, or none at all.
+    let size = groups[0].len();
+    let even = groups.iter().all(|g| g.len() == size);
+    if !even || size * groups.len() != 12 || !(groups.len() == 1 || matches!(size, 2 | 4)) {
         return Err(invalid());
     }
-    for (i, part) in bytes.chunks(3).enumerate() {
-        if !part[..2].iter().all(u8::is_ascii_hexdigit)
-            || part.get(2).is_some_and(|b| *b != separator)
-        {
-            return Err(invalid());
-        }
-        mac[i] = u8::from_str_radix(std::str::from_utf8(&part[..2])?, 16)?;
+    let digits: String = groups.concat();
+    if !digits.bytes().all(|b| b.is_ascii_hexdigit()) {
+        return Err(invalid());
+    }
+    let mut mac = [0; 6];
+    for (i, byte) in mac.iter_mut().enumerate() {
+        *byte = u8::from_str_radix(&digits[i * 2..i * 2 + 2], 16)?;
     }
     validate_mac(mac)?;
     Ok(mac)
@@ -278,7 +287,14 @@ mod tests {
         let packet = magic_packet(mac);
         assert_eq!(&packet[..6], &[255; 6]);
         assert_eq!(&packet[6..], mac.repeat(16));
+        for valid in ["02:11:aa:bb:44:55", "0211AABB4455", "0211.aabb.4455"] {
+            assert_eq!(parse_mac(valid).unwrap(), mac, "{valid}");
+        }
         for invalid in [
+            "0211aabb445",
+            "02:11:aa:bb:4455",
+            "0211.aabb4455",
+            "02 11 aa bb 44 55",
             "00:00:00:00:00:00",
             "01:11:aa:bb:44:55",
             "02:11-aa:bb:44:55",

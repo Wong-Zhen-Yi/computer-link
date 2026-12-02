@@ -1,18 +1,39 @@
-//! Power controls for the selected computer.
+//! Power controls for the selected computer: sleep, shut down and
+//! Wake-on-LAN, and whether the computer then went offline or came online.
+
+use std::time::{Duration, Instant};
 
 use anyhow::Result;
-use eframe::egui;
+use eframe::egui::{self, Margin, RichText, Ui};
 use serde::{Deserialize, Serialize};
 use tokio::sync::oneshot;
 
-use super::{AppState, Device, Gui, theme};
+use super::widgets::{self, Button, Kind};
+use super::{Device, Gui, theme};
 use crate::{power, proto::Power};
+
+/// How long the dialog watches for a woken computer to come online.
+const WAKE_WAIT: Duration = Duration::from_secs(180);
+/// How long it watches for a computer to go offline after sleep or shutdown.
+const OFF_WAIT: Duration = Duration::from_secs(90);
+/// How often it refreshes the device list while watching.
+const WATCH_REFRESH: Duration = Duration::from_secs(4);
 
 #[derive(Clone, Deserialize, Serialize)]
 pub(super) struct WakeSettings {
     mac: String,
+    /// The computer that sends the packet. Empty for this computer.
     relay: String,
     port: u16,
+}
+
+/// Waiting for a computer to change state after a power request.
+struct Watch {
+    action: Power,
+    since: Instant,
+    refreshed: Instant,
+    /// Whether it reached the state, or `None` while still waiting.
+    reached: Option<bool>,
 }
 
 pub(super) struct Dialog {
@@ -20,30 +41,86 @@ pub(super) struct Dialog {
     target: String,
     key: String,
     port: u16,
-    can_power_off: bool,
     wake: WakeSettings,
     confirm: Option<Power>,
+    /// Send the wake request on the next frame without a click.
+    wake_now: bool,
     pending: Option<oneshot::Receiver<Result<&'static str>>>,
     result: Option<Result<&'static str>>,
+    watch: Option<Watch>,
+}
+
+/// Where power requests for a device go, and the key its wake settings are
+/// saved under.
+fn address(name: &str, device: Option<&Device>) -> (String, String) {
+    let target = device
+        .map(|d| d.node.dns())
+        .filter(|name| !name.is_empty())
+        .unwrap_or(name)
+        .to_string();
+    let key = device
+        .map(|d| d.node.id.as_str())
+        .filter(|id| !id.is_empty())
+        .unwrap_or(&target)
+        .to_string();
+    (target, key)
+}
+
+/// `Sleep` or `Shut down`, for buttons and messages.
+fn verb(action: Power) -> &'static str {
+    match action {
+        Power::Sleep => "Sleep",
+        Power::Shutdown => "Shut down",
+        Power::Wake { .. } => "Wake",
+    }
+}
+
+/// A small heading over a part of the dialog.
+fn section(ui: &mut Ui, title: &str) {
+    ui.add_space(6.0);
+    ui.label(
+        RichText::new(title)
+            .font(theme::semibold(11.0))
+            .color(theme::FAINT),
+    );
+}
+
+/// Muted help text that wraps.
+fn help(ui: &mut Ui, text: impl Into<String>) {
+    let text = RichText::new(text.into()).small().color(theme::MUTED);
+    ui.add(egui::Label::new(text).wrap());
+}
+
+/// A status line with an optional spinner, wrapped to the dialog's width.
+fn status(ui: &mut Ui, spinner: bool, text: impl Into<String>, color: egui::Color32) {
+    ui.horizontal_top(|ui| {
+        if spinner {
+            ui.add(egui::Spinner::new().size(14.0));
+        }
+        ui.add(egui::Label::new(RichText::new(text.into()).color(color)).wrap());
+    });
 }
 
 impl Gui {
-    pub(super) fn open_power_dialog(
-        &mut self,
-        name: String,
-        device: Option<&Device>,
-        state: Option<&AppState>,
-    ) {
-        let target = device
-            .map(|d| d.node.dns())
-            .filter(|name| !name.is_empty())
-            .unwrap_or(&name)
-            .to_string();
-        let key = device
-            .map(|d| d.node.id.as_str())
-            .filter(|id| !id.is_empty())
-            .unwrap_or(&target)
-            .to_string();
+    /// Whether Wake-on-LAN was set up for this device in the Power dialog.
+    pub(super) fn can_wake(&self, name: &str, device: Option<&Device>) -> bool {
+        let (_, key) = address(name, device);
+        self.wake_settings
+            .get(&key)
+            .is_some_and(|w| power::parse_mac(&w.mac).is_ok())
+    }
+
+    /// Opens the Power dialog and sends the saved wake request straight away,
+    /// so the dialog shows its progress and whether the computer came online.
+    pub(super) fn wake_device(&mut self, name: String, device: Option<&Device>) {
+        self.open_power_dialog(name, device);
+        if let Some(dialog) = &mut self.power_dialog {
+            dialog.wake_now = true;
+        }
+    }
+
+    pub(super) fn open_power_dialog(&mut self, name: String, device: Option<&Device>) {
+        let (target, key) = address(&name, device);
         let wake = self
             .wake_settings
             .get(&key)
@@ -54,16 +131,16 @@ impl Gui {
                 port: self.remote_port,
             });
         self.power_dialog = Some(Dialog {
-            can_power_off: self.manual_target
-                || matches!(state, Some(AppState::Ready | AppState::Busy)),
             name,
             target,
             key,
             port: self.remote_port,
             wake,
             confirm: None,
+            wake_now: false,
             pending: None,
             result: None,
+            watch: None,
         });
     }
 
@@ -85,84 +162,176 @@ impl Gui {
             }
         }
 
+        // What the device list says now. A typed address has no entry, so
+        // its state is unknown and nothing is watched.
+        let (online, others) = {
+            let t = self.tailnet.lock().unwrap();
+            let online = t
+                .devices
+                .iter()
+                .find(|d| d.node.short_name() == dialog.name)
+                .map(|d| d.node.online && !d.lan);
+            let others: Vec<String> = t
+                .devices
+                .iter()
+                .filter(|d| d.node.online && d.node.short_name() != dialog.name)
+                .map(|d| d.node.short_name().to_owned())
+                .collect();
+            (online, others)
+        };
+        self.follow_watch(ctx, &mut dialog, online);
+
         let busy = dialog.pending.is_some();
         let mut close = false;
         let mut request = None;
-        let modal = egui::Modal::new(egui::Id::unique("device_power")).show(ctx, |ui| {
-            ui.set_width(360.0);
-            ui.heading(format!("Power · {}", dialog.name));
-            ui.add_space(6.0);
+        let mut wake = std::mem::take(&mut dialog.wake_now);
+        let ((), dismissed) = widgets::dialog(ctx, "device_power", 420.0, |ui| {
+            close = widgets::dialog_header(ui, &format!("Power · {}", dialog.name), !busy);
+
             if let Some(action) = dialog.confirm {
-                let (question, label) = match action {
-                    Power::Sleep => ("Put this computer to sleep?", "Sleep"),
-                    Power::Shutdown => ("Shut down this computer?", "Shut down"),
-                    Power::Wake { .. } => unreachable!(),
+                ui.add_space(4.0);
+                let question = match action {
+                    Power::Shutdown => format!("Shut down {}?", dialog.name),
+                    _ => format!("Put {} to sleep?", dialog.name),
                 };
-                ui.label(question);
-                ui.label("This will interrupt active sessions and file transfers. Save your work first.");
+                ui.label(RichText::new(question).font(theme::semibold(13.0)));
+                help(
+                    ui,
+                    "Desktop sessions and file transfers on it end. Save your work there first.",
+                );
+                ui.add_space(4.0);
                 ui.horizontal(|ui| {
-                    if ui.button("Back").clicked() {
+                    let go = Button::new(verb(action)).kind(Kind::Danger);
+                    if ui.add(go).clicked() {
+                        request = Some((Some(dialog.target.clone()), dialog.port, action));
                         dialog.confirm = None;
                     }
-                    if ui.button(label).clicked() {
-                        request = Some((Some(dialog.target.clone()), dialog.port, action));
+                    if ui.add(Button::new("Back").kind(Kind::Ghost)).clicked() {
                         dialog.confirm = None;
                     }
                 });
                 return;
             }
-            ui.add_enabled_ui(!busy, |ui| {
+
+            section(ui, "SLEEP OR SHUT DOWN");
+            let can_power_off = online != Some(false);
+            ui.add_enabled_ui(!busy && can_power_off, |ui| {
                 ui.horizontal(|ui| {
-                    for (label, action) in [("Sleep…", Power::Sleep), ("Shut down…", Power::Shutdown)] {
-                        if ui.add_enabled(dialog.can_power_off, egui::Button::new(label))
-                            .on_disabled_hover_text("This computer needs to be online and hosting")
-                            .clicked()
-                        {
+                    for action in [Power::Sleep, Power::Shutdown] {
+                        let label = format!("{}…", verb(action));
+                        if ui.add(Button::new(&label)).clicked() {
                             dialog.confirm = Some(action);
                             dialog.result = None;
+                            dialog.watch = None;
                         }
                     }
                 });
-                ui.separator();
-                ui.label("Wake-on-LAN");
-                ui.label("Enter the wired adapter’s MAC address. Set a relay if you’re on a different LAN.");
-                egui::Grid::new("wake_settings").show(ui, |ui| {
-                    ui.label("MAC address");
-                    ui.text_edit_singleline(&mut dialog.wake.mac);
-                    ui.end_row();
-                    ui.label("Relay");
-                    ui.add(egui::TextEdit::singleline(&mut dialog.wake.relay).hint_text("This computer"));
-                    ui.end_row();
+            });
+            if can_power_off {
+                help(
+                    ui,
+                    "Needs Computer Link hosting or its phone power service running there, on \
+                     systemd-based Linux or Windows.",
+                );
+            } else {
+                help(ui, format!("{} is offline. Wake it below.", dialog.name));
+            }
+
+            section(ui, "WAKE-ON-LAN");
+            ui.add_enabled_ui(!busy, |ui| {
+                ui.label(RichText::new("MAC address of its wired adapter").color(theme::MUTED));
+                let edit = ui.add(
+                    egui::TextEdit::singleline(&mut dialog.wake.mac)
+                        .hint_text("00:11:22:33:44:55")
+                        .font(theme::mono(12.5))
+                        .margin(Margin::symmetric(8, 6))
+                        .desired_width(f32::INFINITY),
+                );
+                let mac = power::parse_mac(&dialog.wake.mac);
+                if let Err(e) = &mac
+                    && !dialog.wake.mac.trim().is_empty()
+                    && !edit.has_focus()
+                {
+                    ui.label(RichText::new(e.to_string()).small().color(theme::RED));
+                }
+                let enter = edit.lost_focus() && ui.input(|i| i.key_pressed(egui::Key::Enter));
+
+                ui.label(RichText::new("Send from").color(theme::MUTED));
+                ui.horizontal(|ui| {
+                    let relay = dialog.wake.relay.trim().to_owned();
+                    let shown = if relay.is_empty() {
+                        "This computer".to_owned()
+                    } else {
+                        relay.clone()
+                    };
+                    egui::ComboBox::from_id_salt("wake_relay")
+                        .selected_text(shown)
+                        .width((ui.available_width() - 110.0).max(150.0))
+                        .show_ui(ui, |ui| {
+                            if ui
+                                .selectable_label(relay.is_empty(), "This computer")
+                                .clicked()
+                            {
+                                dialog.wake.relay.clear();
+                            }
+                            let mut names = others.clone();
+                            if !relay.is_empty() && !names.contains(&relay) {
+                                names.insert(0, relay.clone());
+                            }
+                            for name in names {
+                                let label = if others.contains(&name) {
+                                    name.clone()
+                                } else {
+                                    format!("{name} (offline)")
+                                };
+                                if ui.selectable_label(relay == name, label).clicked() {
+                                    dialog.wake.relay = name;
+                                }
+                            }
+                        });
                     if !dialog.wake.relay.trim().is_empty() {
-                        ui.label("Relay port");
+                        ui.label(RichText::new("Port").color(theme::MUTED));
                         ui.add(egui::DragValue::new(&mut dialog.wake.port).range(1..=u16::MAX));
-                        ui.end_row();
                     }
                 });
-                if ui.button("Wake").clicked() {
-                    match power::parse_mac(&dialog.wake.mac) {
-                        Ok(mac) => {
-                            let relay = dialog.wake.relay.trim();
-                            let relay = (!relay.is_empty()).then(|| relay.to_owned());
-                            self.wake_settings.insert(dialog.key.clone(), dialog.wake.clone());
-                            request = Some((relay, dialog.wake.port, Power::Wake { mac }));
-                        }
-                        Err(e) => dialog.result = Some(Err(e)),
-                    }
+                help(
+                    ui,
+                    if dialog.wake.relay.trim().is_empty() {
+                        format!(
+                            "The packet only reaches this computer's own network. From \
+                             elsewhere, send it from a computer on {}'s network that runs \
+                             Computer Link.",
+                            dialog.name
+                        )
+                    } else {
+                        "That computer broadcasts the packet on its own network.".to_owned()
+                    },
+                );
+                ui.add_space(2.0);
+                let send = Button::new("Wake").kind(Kind::Primary);
+                let clicked = ui
+                    .add_enabled(mac.is_ok(), send)
+                    .on_disabled_hover_text("Enter the MAC address first")
+                    .clicked();
+                if (clicked || enter || std::mem::take(&mut wake))
+                    && let Ok(mac) = mac
+                {
+                    let relay = dialog.wake.relay.trim();
+                    let relay = (!relay.is_empty()).then(|| relay.to_owned());
+                    self.wake_settings
+                        .insert(dialog.key.clone(), dialog.wake.clone());
+                    request = Some((relay, dialog.wake.port, Power::Wake { mac }));
                 }
             });
-            if busy {
-                ui.horizontal(|ui| {
-                    ui.spinner();
-                    ui.label("Sending power request…");
-                });
-            } else if let Some(result) = &dialog.result {
-                match result {
-                    Ok(message) => ui.label(*message),
-                    Err(e) => ui.colored_label(theme::RED, format!("{e:#}")),
-                };
+
+            // What happened.
+            let has_status = busy || dialog.result.is_some() || dialog.watch.is_some();
+            if has_status {
+                ui.add_space(4.0);
+                widgets::rule(ui);
+                ui.add_space(4.0);
+                Self::power_status(ui, &dialog);
             }
-            close = ui.add_enabled(!busy, egui::Button::new("Close")).clicked();
         });
 
         if let Some((target, port, action)) = request {
@@ -170,13 +339,118 @@ impl Gui {
             let ctx = ctx.clone();
             dialog.result = None;
             dialog.pending = Some(recv);
+            // Only a computer in the device list can be watched.
+            dialog.watch = online.map(|_| Watch {
+                action,
+                since: Instant::now(),
+                refreshed: Instant::now(),
+                reached: None,
+            });
             self.rt.spawn(async move {
                 let _ = send.send(power::request(target.as_deref(), port, action).await);
                 ctx.request_repaint();
             });
-        } else if !busy && (close || modal.should_close()) {
+        } else if !busy && (close || dismissed) {
             return;
         }
         self.power_dialog = Some(dialog);
+    }
+
+    /// Refreshes the device list while a power request's outcome is awaited,
+    /// and notes when the computer went offline or came online.
+    fn follow_watch(&mut self, ctx: &egui::Context, dialog: &mut Dialog, online: Option<bool>) {
+        let Some(watch) = &mut dialog.watch else {
+            return;
+        };
+        if watch.reached.is_some() {
+            return;
+        }
+        let waking = matches!(watch.action, Power::Wake { .. });
+        let wait = if waking { WAKE_WAIT } else { OFF_WAIT };
+        // Ignore the list from before the request was answered.
+        if dialog.pending.is_none() && online == Some(waking) {
+            watch.reached = Some(true);
+            return;
+        }
+        if watch.since.elapsed() >= wait {
+            watch.reached = Some(false);
+            return;
+        }
+        if dialog.pending.is_none() && watch.refreshed.elapsed() >= WATCH_REFRESH {
+            watch.refreshed = Instant::now();
+            self.refresh(ctx.clone(), true);
+        }
+        ctx.request_repaint_after(Duration::from_secs(1));
+    }
+
+    fn power_status(ui: &mut Ui, dialog: &Dialog) {
+        let name = &dialog.name;
+        if dialog.pending.is_some() {
+            let text = match dialog.watch.as_ref().map(|w| w.action) {
+                Some(Power::Wake { .. }) => "Sending the wake packet…".to_owned(),
+                Some(action) => format!("Asking {name} to {}…", verb(action).to_lowercase()),
+                None => "Sending the power request…".to_owned(),
+            };
+            status(ui, true, text, theme::MUTED);
+            return;
+        }
+        let Some(watch) = &dialog.watch else {
+            // Nothing to watch: say what the request returned.
+            match &dialog.result {
+                Some(Ok(message)) => status(ui, false, *message, theme::GREEN),
+                Some(Err(e)) => status(ui, false, format!("{e:#}"), theme::RED),
+                None => {}
+            }
+            return;
+        };
+        let waking = matches!(watch.action, Power::Wake { .. });
+        let failed = dialog.result.as_ref().and_then(|r| r.as_ref().err());
+        match (watch.reached, failed) {
+            (Some(true), _) => {
+                // A host that went to sleep may not have replied, so its
+                // error doesn't matter once it is offline.
+                let text = match watch.action {
+                    Power::Wake { .. } => format!("{name} is online."),
+                    Power::Sleep => format!("{name} is asleep."),
+                    Power::Shutdown => format!("{name} has shut down."),
+                };
+                status(ui, false, text, theme::GREEN);
+            }
+            (_, Some(e)) if waking => status(ui, false, format!("{e:#}"), theme::RED),
+            (None, Some(e)) => {
+                status(ui, false, format!("{e:#}"), theme::AMBER);
+                status(
+                    ui,
+                    true,
+                    format!("Checking whether {name} went offline anyway…"),
+                    theme::MUTED,
+                );
+            }
+            (None, None) => {
+                let seconds = watch.since.elapsed().as_secs();
+                let text = if waking {
+                    format!("Wake packet sent. Waiting for {name} to come online… {seconds} s")
+                } else {
+                    format!("Request accepted. Waiting for {name} to go offline… {seconds} s")
+                };
+                status(ui, true, text, theme::MUTED);
+            }
+            (Some(false), failed) => {
+                if let Some(e) = failed {
+                    status(ui, false, format!("{e:#}"), theme::RED);
+                }
+                let text = if waking {
+                    format!(
+                        "{name} hasn't come online after {} minutes. Check that Wake-on-LAN is \
+                         on in its firmware and network adapter settings, that the MAC address \
+                         is its wired adapter's, and that the packet is sent from its network.",
+                        WAKE_WAIT.as_secs() / 60
+                    )
+                } else {
+                    format!("{name} still shows as online.")
+                };
+                status(ui, false, text, theme::AMBER);
+            }
+        }
     }
 }

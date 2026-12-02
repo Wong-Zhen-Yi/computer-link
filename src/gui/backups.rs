@@ -569,7 +569,13 @@ fn backup_row(ui: &mut Ui, backup: &Backup, state: &State, now: i64) -> Option<A
                         action = Some(Action::Now);
                     }
                     let mut every = backup.every;
+                    // Wide enough for the longest choice, so none is cut off.
+                    let widest = Every::ALL
+                        .iter()
+                        .map(|e| widgets::text_width(ui, e.label(), theme::regular(13.0)))
+                        .fold(0.0, f32::max);
                     egui::ComboBox::from_id_salt(("backup_every", backup.id))
+                        .width(widest + 36.0)
                         .selected_text(every.label())
                         .show_ui(ui, |ui| {
                             for choice in Every::ALL {

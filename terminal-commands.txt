@@ -26,9 +26,10 @@ cl mcp                         Runs the MCP server for coding agents over stdin/
 
 Plain cl does the work of cl update, cl config and cl restart in one go.
 It asks before setup makes system changes. If the app is already open, it
-restarts it, unless a session, backup or update build is running from it;
-then it brings the window forward instead. Use cl restart to restart anyway,
-and cl gui to open the app without restarting it.
+closes it and opens the updated version. If a session, backup or update build
+is running from the app, it asks before closing it. It also offers to close
+an old ORD window from before the rename. Use cl gui to open the app without
+restarting it.
 
 On Linux, config and uninstall accept --chrome-user-data-dir <dir> for a
 custom Chrome data directory.

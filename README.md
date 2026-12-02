@@ -102,10 +102,13 @@ remove the firewall rule.
 
 When you built Computer Link from a git clone, typing `cl` in a terminal checks for a
 newer version, runs setup, and opens the launcher. If the launcher is already open,
-`cl` restarts it, so plain `cl` covers `cl update`, `cl config` and `cl restart`
-in one command. A launcher with an outgoing session, a running backup or an
-update build stays open and comes forward instead, because restarting it would
-end that. `cl restart` restarts it anyway.
+`cl` closes it and opens the new version, so plain `cl` covers `cl update`,
+`cl config` and `cl restart` in one command. If the open launcher is already
+building the update, `cl` waits for that build instead of starting its own. When
+the launcher has an outgoing session, a running backup or an update build, `cl`
+asks before closing it, because closing ends that; answer no and it comes
+forward instead. A window from before the rename (ORD) is closed too, after
+asking, so the two don't stay open side by side.
 
 ```
 Checking for updates before setup. To skip both, run `cl --skip-checks` or set COMPUTER_LINK_SKIP_CHECKS=1.
@@ -163,7 +166,8 @@ opened without a terminal (sign-in, the tray, the Chrome extension), where
   the restart wait until it closes. No terminal windows open, and the
   restarted launcher doesn't take focus (it stays minimized if it was).
 
-**Check for updates** next to the version checks straight away. When
+**Check for updates** (the arrow-into-tray icon next to the version) checks
+straight away. When
 `origin/master` has new commits, the button becomes **Update to** the new
 commit, and clicking it builds now, even with a session open. With a
 session open after the install, the launcher shows **Restart to update**
@@ -249,7 +253,8 @@ when it still points to Computer Link. The program file itself is
 
 Running `cl` from a terminal opens the launcher in the background and returns
 the prompt, and the launcher keeps running after you close the terminal. If
-the launcher is already open and nothing is running from it, `cl` restarts it.
+the launcher is already open, `cl` restarts it, asking first if a session,
+backup or update build is running from it.
 `cl gui` only opens it or brings the open one forward. Run
 `cl gui --foreground` to keep it attached and print its log in the terminal.
 Run `cl restart` from your desktop terminal to close and reopen the launcher,
@@ -262,26 +267,38 @@ continues.
 The launcher lists your computers on the left. Pick one, and the rest of the
 window acts on it.
 
-- **The device list** groups your computers by hosting status and marks relayed
-  Tailscale paths. Filter by name or address with **Ctrl+K**. For a computer that
-  is not listed, type its Tailscale name or IP below the list and click
-  **Select**.
+- **The device list** groups your computers by hosting status, marks relayed
+  Tailscale paths and says when an offline computer was last seen. Filter by
+  name or address with **Ctrl+K**. **Up** and **Down** move through the list,
+  and **Enter** in the filter selects the first match, then connects to it
+  once it is ready. For a computer that is not listed, type its Tailscale name
+  or IP below the list and click **Open**. In a narrow window, the list
+  becomes a **Device** menu at the top.
 - **This computer**, below the list, shows host status and the **Host at
   sign-in** switch. **Stop hosting** ends incoming desktop sessions and file
   transfers for the current login. **Start hosting** resumes it. Closing the
-  launcher leaves the background host running. The gear opens **Settings** for
-  the host port, encoder, received files and diagnostics.
-- **Connect** opens a desktop session. You can choose a decoder or turn on
-  **View only**. **Connect over** picks **Auto** (the default: LAN when
-  possible, otherwise Tailscale), **LAN only** or **Tailscale only**. The mouse
-  starts uncaptured.
+  launcher leaves the background host running. The gear opens **Host
+  settings** for the host port, encoder, received files and diagnostics
+  (Escape closes it). The port and encoder can only change while hosting is
+  stopped.
+- **Connect** opens a desktop session. You can turn on **View only**, and
+  **Connect over** picks **Auto** (the default: LAN when possible, otherwise
+  Tailscale), **LAN only** or **Tailscale only**. **Advanced** holds the
+  remote port and decoder, and its heading names either one when it isn't the
+  default. The mouse starts uncaptured. Hover **Connect** for the session
+  window's shortcuts, which the **Sessions** heading also lists while a
+  desktop session is open.
+- **Wake.** When the selected computer is offline and its Wake-on-LAN MAC
+  address is saved under **Power…**, **Wake** takes the place of **Connect**.
 - **Screen.** Under the connection controls, the launcher shows a view-only
   picture of the selected device's screen while it is hosting, refreshed once
   a second. The host sends a sharp JPEG, at most 2560 pixels wide, and only
   when the screen changed, so a still screen costs almost nothing. It follows
   **Connect over** and works while someone else is using that desktop.
   Double-click it to connect. The picture stops while the launcher is
-  minimized. An older host shows a note asking you to update it.
+  minimized. An older host shows a note asking you to update it. Without a
+  picture to show, the card shrinks to a line saying why, such as the device
+  being offline or not hosting.
 - **Sending files.** Drop files on a session window to send them to the host,
   over the same LAN or Tailscale path as the session. Or drop files anywhere on
   the launcher, pick a hosting device, and click **Send** below the screen
@@ -298,15 +315,19 @@ window acts on it.
   folder goes into the **Save to** folder, like a sync, and runs right away,
   then on that schedule. See [Scheduled backups](#scheduled-backups).
 - **Sessions** shows outgoing sessions, file transfers and desktop streaming
-  stats. **Activity**, at the bottom, shows session logs.
+  stats. **Activity**, at the bottom, shows session logs. Its one-line
+  summary leaves out the causes of an error; expand it or hover the line for
+  the full text.
 - **The header** has an **Ethernet** and a **Wi-Fi** readout next to the
   Tailscale status. Each icon is green while this computer is connected
   through that link, and shows how fast Computer Link is receiving (↓) and
   sending (↑) over it right now. That covers everything Computer Link does on
   this computer: hosting, outgoing sessions, file transfers and syncs.
   Traffic to a Tailscale peer counts on the link Tailscale's direct path to
-  it uses, or the internet link when Tailscale relays it. Hover a readout for
-  the interface, its address and the totals since the launcher opened.
+  it uses, or the internet link when Tailscale relays it. The rates show at
+  every window size; in a narrow window they stack (↓ over ↑) and shorten to
+  `850k` or `12.3M` bits a second. Hover a readout for the interface, its
+  address, the full rates and the totals since the launcher opened.
 
 Both ports default to 47820. Set the client remote port to match the host port.
 The launcher refreshes devices every 15 seconds.
@@ -325,17 +346,26 @@ cl connect room-pc --profile game
 ### Power controls
 
 Select a computer and open **Power…** in the launcher. **Sleep** and
-**Shut down** ask for confirmation and require a running Computer Link host on
-systemd-based Linux or Windows. The host uses its signed-in account’s power
-permissions. Save any open work before shutting it down.
+**Shut down** ask for confirmation and need Computer Link hosting or its phone
+power service running on the target, on systemd-based Linux or Windows. They
+are available while the target is online. The host uses its signed-in
+account’s power permissions. Save any open work before shutting it down.
 
 For **Wake**, enable Wake-on-LAN in the target computer’s firmware and network
-adapter settings, then enter its wired adapter’s MAC address. Leave **Relay**
-blank if this computer is on the target’s LAN. From elsewhere, enter the
-Tailscale name or IP and Computer Link port of an awake Computer Link host on that LAN. The
-launcher remembers these settings for each target. Waking from a full shutdown
-depends on the target’s hardware and OS settings. After a cold boot, hosting at
-sign-in starts when you sign in to the desktop.
+adapter settings, then enter its wired adapter’s MAC address (as
+`00:11:22:33:44:55`, `00-11-22-33-44-55`, `0011.2233.4455` or
+`001122334455`). Leave **Send from** on **This computer** if this computer is
+on the target’s LAN. From elsewhere, pick an online computer on that LAN that
+runs Computer Link, and set its port if it isn't the default. The launcher
+remembers these settings for each target, and once they are saved, **Wake**
+replaces **Connect** while the target is offline.
+
+After a request, the dialog watches the device list: it says when a woken
+computer comes online (or what to check if it hasn't after three minutes), and
+when a computer that was asked to sleep or shut down goes offline. A host that
+goes to sleep before it replies counts as asleep once it shows as offline.
+Waking from a full shutdown depends on the target’s hardware and OS settings.
+After a cold boot, hosting at sign-in starts when you sign in to the desktop.
 
 ```sh
 cl power sleep room-pc

@@ -15,6 +15,12 @@ pub const APP_ID: &str = "computer-link";
 /// The data folder's name before the rename to Computer Link.
 const LEGACY_APP_ID: &str = "open-remote-desktop";
 
+/// The data folder from before the rename to Computer Link, where a launcher
+/// from then keeps its locks. `None` when there is none.
+pub fn legacy_data_dir() -> Option<PathBuf> {
+    eframe::storage_dir(LEGACY_APP_ID).filter(|dir| dir.is_dir())
+}
+
 #[derive(Clone, Serialize, Deserialize)]
 #[serde(default)]
 pub struct Settings {

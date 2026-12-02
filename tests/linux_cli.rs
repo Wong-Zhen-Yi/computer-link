@@ -163,6 +163,13 @@ fn config_installs_a_stable_terminal_command() {
     fs::remove_file(&link).unwrap();
     config(home, &[]);
     assert_eq!(fs::read_link(&link).unwrap(), installed);
+
+    // `cl` from an install before the rename runs the old copy until
+    // setup moves it over.
+    assert_success(cli(home, BIN).arg("uninstall").output().unwrap());
+    symlink(&legacy_installed, &link).unwrap();
+    config(home, &[]);
+    assert_eq!(fs::read_link(&link).unwrap(), installed);
 }
 
 #[test]

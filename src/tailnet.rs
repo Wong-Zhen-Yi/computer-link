@@ -36,12 +36,24 @@ pub struct Node {
     pub cur_addr: String,
     #[serde(default)]
     pub tags: Option<Vec<String>>,
+    /// When the device was last connected to the tailnet, in RFC 3339.
+    /// Tailscale reports `0001-01-01T00:00:00Z` for online devices.
+    #[serde(default)]
+    pub last_seen: String,
     /// True for this computer's own entry.
     #[serde(skip)]
     pub is_self: bool,
 }
 
 impl Node {
+    /// When the device was last on the tailnet, in Unix seconds, if
+    /// Tailscale knows.
+    pub fn last_seen(&self) -> Option<i64> {
+        use time::format_description::well_known::Rfc3339;
+        let at = time::OffsetDateTime::parse(&self.last_seen, &Rfc3339).ok()?;
+        (at.year() > 1).then(|| at.unix_timestamp())
+    }
+
     /// The short device name from MagicDNS, e.g. `room-pc`.
     pub fn short_name(&self) -> &str {
         let name = self.dns_name.split('.').next().unwrap_or_default();
@@ -395,6 +407,20 @@ mod tests {
         assert!(!is_tailnet_ip("192.168.1.6".parse().unwrap()));
         assert!(is_tailnet_ip("fd7a:115c:a1e0::da3b:eb54".parse().unwrap()));
         assert!(!is_tailnet_ip("fd7a:115c:a1e1::1".parse().unwrap()));
+    }
+
+    #[test]
+    fn last_seen() {
+        let seen = |at: &str| {
+            Node {
+                last_seen: at.into(),
+                ..Default::default()
+            }
+            .last_seen()
+        };
+        assert_eq!(seen("2026-11-30T14:28:35.1Z"), Some(1_796_048_915));
+        assert_eq!(seen("0001-01-01T00:00:00Z"), None);
+        assert_eq!(seen(""), None);
     }
 
     #[test]

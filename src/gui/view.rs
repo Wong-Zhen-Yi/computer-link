@@ -7,7 +7,7 @@ use eframe::egui::{
 };
 
 use super::widgets::{self, Button, Icon, Kind};
-use super::{AppState, Device, Gui, Session, backups, theme};
+use super::{AppState, Device, Gui, Session, backups, screen, theme};
 use crate::lan::Route;
 use crate::tailnet::{self, Node};
 use crate::{hosting, media, traffic};
@@ -17,6 +17,24 @@ const RAIL_WIDTH: f32 = 292.0;
 const SIDEBAR_FROM: f32 = 820.0;
 const GAP: f32 = 14.0;
 const SESSION_ROW: f32 = 52.0;
+/// The device filter's id, so the list's arrow keys know when it has focus.
+const FILTER: &str = "device_filter";
+/// Whether `hosting::startup_status` says Host at sign-in is on but its
+/// startup entry is missing, which turning the switch on fixes.
+#[cfg(any(target_os = "linux", windows))]
+fn unregistered(status: &str) -> bool {
+    cfg!(target_os = "linux") && status == "Run cl config to register startup"
+}
+/// The session window's shortcuts, as keys and what they do.
+const KEYS: [(&str, &str); 4] = [
+    ("Ctrl+Alt+G", "mouse"),
+    ("Ctrl+Alt+F", "fullscreen"),
+    ("Ctrl+Alt+M", "mute"),
+    ("Ctrl+Alt+Q", "disconnect"),
+];
+const SHORTCUTS: &str = "In the session window: Ctrl+Alt+G captures or releases the mouse, \
+                         Ctrl+Alt+F toggles fullscreen, Ctrl+Alt+M mutes and Ctrl+Alt+Q \
+                         disconnects";
 
 /// A snapshot of what Tailscale last reported, taken once per frame.
 struct Network {
@@ -114,6 +132,25 @@ fn stream_stats(line: &str) -> Vec<(&str, &'static str)> {
         .collect()
 }
 
+/// An error's outermost message without the causes `{:#}` appends, such as
+/// `update: could not check` for `update: could not check: could not check
+/// GitHub: fatal: …`. Other lines are kept whole, since a session's status
+/// can contain `: ` too. The full text stays in the activity log.
+fn headline(line: &str) -> &str {
+    let (tag, rest) = match line.split_once(": ") {
+        Some((tag, rest)) if !tag.contains(' ') => (tag.len() + 2, rest),
+        _ => (0, line),
+    };
+    let lower = rest.to_ascii_lowercase();
+    let error = ["could not ", "couldn't ", "failed ", "error"]
+        .iter()
+        .any(|start| lower.starts_with(start));
+    match rest.find(": ") {
+        Some(cause) if error => &line[..tag + cause],
+        _ => line,
+    }
+}
+
 /// A line of muted text inside a card.
 fn note(ui: &mut Ui, text: &str) {
     egui::Frame::new()
@@ -173,16 +210,7 @@ impl Gui {
             });
 
         if self.host_settings {
-            let mut open = true;
-            egui::Window::new("Host settings")
-                .pivot(Align2::CENTER_CENTER)
-                .default_pos(ctx.content_rect().center())
-                .default_width(420.0)
-                .open(&mut open)
-                .collapsible(false)
-                .vscroll(true)
-                .show(&ctx, |ui| self.host_options(ui));
-            self.host_settings = open;
+            self.host_settings_window(&ctx);
         }
         self.folder_window(&ctx);
         self.power_window(&ctx);
@@ -202,7 +230,10 @@ impl Gui {
                 let roomy = width >= 760.0;
                 ui.horizontal_centered(|ui| {
                     widgets::tile(ui, Icon::Monitor, 26.0, theme::ACCENT, theme::ACCENT_INK);
-                    ui.label(RichText::new("Computer Link").font(theme::semibold(14.0)));
+                    // The narrowest windows keep the room for the link rates.
+                    if width >= 620.0 {
+                        ui.label(RichText::new("Computer Link").font(theme::semibold(14.0)));
+                    }
                     if roomy {
                         ui.label(RichText::new(crate::update::version_label()).color(theme::FAINT))
                             .on_hover_text(crate::update::commit().map_or_else(
@@ -218,14 +249,19 @@ impl Gui {
                         self.update_control(ui);
                     }
                     ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                        let refresh = Button::new("Refresh").icon(Icon::Refresh).kind(Kind::Ghost);
+                        // Narrower, the link chips' rates need the room.
+                        let refresh = if width >= 1000.0 {
+                            Button::new("Refresh").icon(Icon::Refresh).kind(Kind::Ghost)
+                        } else {
+                            Button::icon_only(Icon::Refresh, "Refresh")
+                        };
                         if ui.add_enabled(!net.refreshing, refresh).clicked() {
                             self.refresh(ui.ctx().clone(), true);
                         }
                         if net.refreshing {
                             ui.add(egui::Spinner::new().size(14.0));
                         }
-                        tailscale_chip(ui, net, roomy);
+                        tailscale_chip(ui, net, width);
                         for medium in [traffic::Medium::WiFi, traffic::Medium::Ethernet] {
                             link_chip(ui, medium, &self.meter, &self.links, width);
                         }
@@ -285,14 +321,15 @@ impl Gui {
                                 if ui.add(dismiss).clicked() {
                                     self.notice = None;
                                 }
-                                let text = RichText::new(&notice).color(theme::RED);
+                                let text = RichText::new(headline(&notice)).color(theme::RED);
                                 ui.add(egui::Label::new(text).truncate())
                                     .on_hover_text(notice);
                             } else if let Some(last) = self.log.lock().unwrap().back() {
-                                let text = RichText::new(last)
+                                let text = RichText::new(headline(last))
                                     .font(theme::mono(11.5))
                                     .color(theme::FAINT);
-                                ui.add(egui::Label::new(text).truncate());
+                                ui.add(egui::Label::new(text).truncate())
+                                    .on_hover_text(last);
                             }
                         });
                     },
@@ -324,7 +361,7 @@ impl Gui {
                         top: 12,
                         bottom: 2,
                     }))
-                    .show(ui, |ui| self.search_field(ui));
+                    .show(ui, |ui| self.search_field(ui, net));
                 // A short window scrolls this computer along with the devices.
                 let pinned = ui.available_height() >= 480.0;
                 if pinned {
@@ -358,7 +395,7 @@ impl Gui {
         self.host_card(ui);
     }
 
-    fn search_field(&mut self, ui: &mut Ui) {
+    fn search_field(&mut self, ui: &mut Ui, net: &Network) {
         egui::Frame::new()
             .fill(theme::BG)
             .stroke(Stroke::new(1.0, theme::LINE_STRONG))
@@ -372,6 +409,7 @@ impl Gui {
                     let width = ui.available_width() - 56.0;
                     let search = ui.add(
                         egui::TextEdit::singleline(&mut self.filter)
+                            .id(egui::Id::unique(FILTER))
                             .hint_text("Filter devices")
                             .frame(egui::Frame::NONE)
                             .margin(Margin::ZERO)
@@ -383,22 +421,27 @@ impl Gui {
                     if ui.input_mut(|i| i.consume_key(egui::Modifiers::COMMAND, egui::Key::K)) {
                         search.request_focus();
                     }
+                    let enter =
+                        search.lost_focus() && ui.input(|i| i.key_pressed(egui::Key::Enter));
+                    self.list_keys(ui, net, enter);
                 });
             });
     }
 
-    fn device_list(&mut self, ui: &mut Ui, net: &Network) {
-        ui.spacing_mut().item_spacing.y = 2.0;
-        let query = self.filter.trim().to_lowercase();
-        let mut any = false;
-        for (title, group) in [
+    /// The devices the list shows, in its order: grouped by state, and
+    /// matching `query` when it isn't empty.
+    fn listed<'a>(&self, net: &'a Network, query: &str) -> Vec<(&'static str, Vec<&'a Device>)> {
+        let query = query.trim().to_lowercase();
+        [
             ("READY", AppState::Ready),
             ("IN A SESSION", AppState::Busy),
             ("CHECKING", AppState::Checking),
             ("NOT HOSTING", AppState::NotHosting),
             ("REFUSED", AppState::Refused(String::new())),
             ("OFFLINE", AppState::Offline),
-        ] {
+        ]
+        .into_iter()
+        .map(|(title, group)| {
             let rows: Vec<_> = net
                 .devices
                 .iter()
@@ -416,10 +459,107 @@ impl Gui {
                             .contains(&query))
                 })
                 .collect();
-            if rows.is_empty() {
-                continue;
+            (title, rows)
+        })
+        .filter(|(_, rows)| !rows.is_empty())
+        .collect()
+    }
+
+    /// Up and Down move the selection through the list while nothing else
+    /// is typed into. Enter in the filter selects the first match, or
+    /// connects to the selected device once it is selected and ready.
+    fn list_keys(&mut self, ui: &mut Ui, net: &Network, filter_enter: bool) {
+        let order: Vec<&Device> = self
+            .listed(net, &self.filter)
+            .into_iter()
+            .flat_map(|(_, rows)| rows)
+            .collect();
+        if order.is_empty() {
+            return;
+        }
+        let at = order
+            .iter()
+            .position(|d| !self.manual_target && d.node.short_name() == self.selection.device);
+        if filter_enter {
+            match at.map(|i| order[i]) {
+                Some(d) if *d.state(self.remote_port, net.probe_port) == AppState::Ready => {
+                    let name = d.node.short_name().to_owned();
+                    self.connect(ui.ctx(), name.clone(), name);
+                }
+                Some(_) => {}
+                None => self.select_device(order[0].node.short_name(), false),
             }
-            any = true;
+            return;
+        }
+        let focus = ui.memory(|m| m.focused());
+        if focus.is_some() && focus != Some(egui::Id::unique(FILTER)) {
+            return;
+        }
+        let (down, up) = ui.input(|i| {
+            (
+                i.key_pressed(egui::Key::ArrowDown),
+                i.key_pressed(egui::Key::ArrowUp),
+            )
+        });
+        let next = match (at, down, up) {
+            (None, true, _) | (None, _, true) => Some(0),
+            (Some(i), true, _) => Some((i + 1).min(order.len() - 1)),
+            (Some(i), _, true) => Some(i.saturating_sub(1)),
+            _ => None,
+        };
+        if let Some(next) = next
+            && Some(next) != at
+        {
+            self.select_device(order[next].node.short_name(), false);
+        }
+    }
+
+    /// The narrow window's device switcher: every listed device with its
+    /// state, in the sidebar's order.
+    fn device_menu(&mut self, ui: &mut Ui, net: &Network) {
+        // The filter box is in the sidebar, so it doesn't apply here.
+        let groups = self.listed(net, "");
+        let current = if self.selection.device.is_empty() {
+            "Select a device".to_owned()
+        } else {
+            self.selection.device.clone()
+        };
+        let mut chosen = None;
+        ui.horizontal(|ui| {
+            ui.label(RichText::new("Device").color(theme::MUTED));
+            egui::ComboBox::from_id_salt("device_menu")
+                .selected_text(RichText::new(current).font(theme::semibold(13.0)))
+                .width((ui.available_width() - 8.0).min(360.0))
+                .show_ui(ui, |ui| {
+                    if groups.is_empty() {
+                        ui.label(RichText::new("No devices yet").color(theme::FAINT));
+                    }
+                    for device in groups.iter().flat_map(|(_, rows)| rows) {
+                        let name = device.node.short_name();
+                        let (label, color, _) =
+                            state_style(device.state(self.remote_port, net.probe_port));
+                        let selected = !self.manual_target && self.selection.device == name;
+                        let mut job = egui::text::LayoutJob::default();
+                        let format = |color| egui::TextFormat::simple(theme::regular(13.0), color);
+                        job.append(name, 0.0, format(theme::TEXT));
+                        job.append(&format!("  {label}"), 0.0, format(color));
+                        if ui.selectable_label(selected, job).clicked() {
+                            chosen = Some(name.to_owned());
+                        }
+                    }
+                });
+        });
+        if let Some(name) = chosen {
+            self.select_device(&name, false);
+        }
+    }
+
+    fn device_list(&mut self, ui: &mut Ui, net: &Network) {
+        ui.spacing_mut().item_spacing.y = 2.0;
+        let query = self.filter.trim().to_lowercase();
+        let groups = self.listed(net, &self.filter);
+        let any = !groups.is_empty();
+        for (title, rows) in groups {
             let (rect, _) = widgets::row(ui, 28.0, Sense::hover());
             let font = theme::semibold(11.0);
             ui.painter().text(
@@ -551,11 +691,15 @@ impl Gui {
                 width - drawn.width(),
             );
         } else {
+            let detail = match node.last_seen() {
+                Some(at) => format!("{os} · seen {}", backups::ago(at, backups::now())),
+                None => os.to_owned(),
+            };
             widgets::text(
                 painter,
                 detail_pos,
                 Align2::LEFT_CENTER,
-                os,
+                detail,
                 theme::regular(11.5),
                 theme::FAINT,
                 width,
@@ -587,7 +731,7 @@ impl Gui {
     /// Selects a computer by name or IP, for one that is not in the list.
     fn manual_address(&mut self, ui: &mut Ui) {
         ui.horizontal(|ui| {
-            let select = Button::new("Select");
+            let select = Button::new("Open");
             let width = ui.available_width() - select.width(ui) - ui.spacing().item_spacing.x;
             let edit = ui.add(
                 egui::TextEdit::singleline(&mut self.address)
@@ -599,7 +743,7 @@ impl Gui {
             let target = self.address.trim().to_owned();
             let clicked = ui
                 .add_enabled(!target.is_empty(), select)
-                .on_hover_text("Connect or send files to this address")
+                .on_hover_text("Show this computer's controls, to connect or send files to it")
                 .clicked();
             if (clicked || enter) && !target.is_empty() {
                 self.select_device(&target, true);
@@ -666,7 +810,13 @@ impl Gui {
                         self.host_action(ui.ctx(), hosting::set_autostart(enabled));
                     }
                 });
-                if !matches!(self.registration.as_str(), "" | "Off" | "Enabled") {
+                if unregistered(&self.registration) {
+                    // The switch registers it, as `cl config` would.
+                    let text = RichText::new("Not registered yet. Turn this on to register it.")
+                        .small()
+                        .color(theme::MUTED);
+                    ui.add(egui::Label::new(text).wrap());
+                } else if !matches!(self.registration.as_str(), "" | "Off" | "Enabled") {
                     let text = RichText::new(&self.registration)
                         .small()
                         .color(theme::MUTED);
@@ -674,32 +824,40 @@ impl Gui {
                 }
             }
             ui.add_space(2.0);
-            #[cfg(any(target_os = "linux", windows))]
-            {
-                let action = if hosting {
-                    "Stop hosting"
-                } else {
-                    "Start hosting"
-                };
-                if ui.add_enabled(!changing, Button::new(action)).clicked() {
-                    if hosting {
-                        self.host_action(ui.ctx(), hosting::stop());
+            ui.horizontal_wrapped(|ui| {
+                #[cfg(any(target_os = "linux", windows))]
+                {
+                    let action = if hosting {
+                        "Stop hosting"
                     } else {
-                        self.host_action(ui.ctx(), hosting::start());
+                        "Start hosting"
+                    };
+                    if ui.add_enabled(!changing, Button::new(action)).clicked() {
+                        if hosting {
+                            self.host_action(ui.ctx(), hosting::stop());
+                        } else {
+                            self.host_action(ui.ctx(), hosting::start());
+                        }
                     }
                 }
-            }
-            if ui.add(Button::new("Pair phone")).clicked() {
-                self.phone_pairing = Some(Default::default());
-            }
+                let pair = Button::new("Pair phone").kind(Kind::Ghost);
+                if ui
+                    .add(pair)
+                    .on_hover_text("Control sleep, wake and shutdown from your phone")
+                    .clicked()
+                {
+                    self.phone_pairing = Some(Default::default());
+                }
+            });
         });
     }
 
     fn workspace(&mut self, ui: &mut Ui, net: &Network, wide: bool) {
         if !wide {
-            egui::CollapsingHeader::new("Devices and this computer").show(ui, |ui| {
-                self.search_field(ui);
-                self.device_list(ui, net);
+            // Without the sidebar, a menu switches devices and the rest of
+            // the sidebar folds away.
+            self.device_menu(ui, net);
+            egui::CollapsingHeader::new("Typed address and this computer").show(ui, |ui| {
                 self.manual_address(ui);
                 self.host_card(ui);
             });
@@ -733,8 +891,23 @@ impl Gui {
             0 => 0.0,
             n => 43.0 + n.min(4) as f32 * (backups::ROW + 1.0) + GAP,
         };
-        let height = (ui.available_height() - sessions - backups - GAP).max(300.0);
-        self.screen_card(ui, can_share, can_connect, height);
+        // Without a picture to show, the card only needs room for why.
+        let height = if can_share {
+            (ui.available_height() - sessions - backups - GAP).max(300.0)
+        } else {
+            screen::compact_height(self.outgoing.len())
+        };
+        let why = match state {
+            _ if target.is_empty() => "Select a device to see its screen".to_owned(),
+            Some(AppState::Offline) => format!("{target} is offline"),
+            Some(AppState::Checking) => format!("Checking whether {target} is hosting…"),
+            Some(AppState::Refused(why)) => why.clone(),
+            Some(AppState::NotHosting) => {
+                format!("{target} isn't hosting, so its screen can't be shown")
+            }
+            _ => format!("{target} isn't hosting on port {}", self.remote_port),
+        };
+        self.screen_card(ui, can_share, can_connect, height, &why);
         ui.add_space(GAP - ui.spacing().item_spacing.y);
         if !self.backups.list.is_empty() {
             self.backups_card(ui);
@@ -763,29 +936,46 @@ impl Gui {
                 ui.horizontal_wrapped(|ui| {
                     ui.set_row_height(38.0);
                     ui.spacing_mut().item_spacing = vec2(10.0, 8.0);
-                    let connect = Button::new("Connect")
-                        .icon(Icon::Arrow)
-                        .kind(Kind::Primary)
-                        .height(38.0);
-                    let why = match state {
-                        Some(AppState::Busy) => "Another session is using this desktop",
-                        Some(AppState::Checking) => "Checking whether this device is hosting",
-                        Some(AppState::Offline) => "This device is offline",
-                        Some(AppState::Refused(why)) => why.as_str(),
-                        Some(_) => "Start hosting on that device and check the remote port",
-                        None => "Select a device",
-                    };
-                    if ui
-                        .add_enabled(ready, connect)
-                        .on_disabled_hover_text(why)
-                        .clicked()
-                    {
-                        self.connect(ui.ctx(), target.clone(), target.clone());
+                    let offline = matches!(state, Some(AppState::Offline));
+                    if offline && !manual && self.can_wake(&target, device) {
+                        // Waking is the only thing an offline computer can do.
+                        let wake = Button::new("Wake").kind(Kind::Primary).height(38.0);
+                        if ui
+                            .add(wake)
+                            .on_hover_text("Send the Wake-on-LAN packet saved under Power…")
+                            .clicked()
+                        {
+                            self.wake_device(target.clone(), device);
+                        }
+                    } else {
+                        let connect = Button::new("Connect")
+                            .icon(Icon::Arrow)
+                            .kind(Kind::Primary)
+                            .height(38.0);
+                        let why = match state {
+                            Some(AppState::Busy) => "Another session is using this desktop",
+                            Some(AppState::Checking) => "Checking whether this device is hosting",
+                            Some(AppState::Offline) => {
+                                "This device is offline. Set up Wake-on-LAN under Power… to wake \
+                                 it from here"
+                            }
+                            Some(AppState::Refused(why)) => why.as_str(),
+                            Some(_) => "Start hosting on that device and check the remote port",
+                            None => "Select a device",
+                        };
+                        if ui
+                            .add_enabled(ready, connect)
+                            .on_hover_text(SHORTCUTS)
+                            .on_disabled_hover_text(why)
+                            .clicked()
+                        {
+                            self.connect(ui.ctx(), target.clone(), target.clone());
+                        }
                     }
                     if (manual || device.is_some())
                         && ui.add(Button::new("Power…").height(38.0)).clicked()
                     {
-                        self.open_power_dialog(target.clone(), device, state);
+                        self.open_power_dialog(target.clone(), device);
                     }
                     ui.add(widgets::switch(&mut self.view_only, "View only"))
                         .on_hover_text("Watch without sending keyboard or mouse input");
@@ -798,8 +988,8 @@ impl Gui {
                             (
                                 Route::Auto,
                                 "Auto",
-                                "Stream over your LAN when both devices are on it, otherwise \
-                                 over Tailscale",
+                                "Stream over your LAN when both computers share a subnet, \
+                                 otherwise over Tailscale",
                             ),
                             (
                                 Route::Lan,
@@ -813,40 +1003,36 @@ impl Gui {
                             ),
                         ],
                     );
-                    keep_together(ui, 350.0);
-                    port_setting(ui, "Remote port", &mut self.remote_port);
-                    let decoders = self.capabilities.as_ref().map_or(&[][..], |c| &c.decoders);
-                    codec_setting(ui, "Decoder", &mut self.decoder, decoders);
                 });
-                ui.add_space(2.0);
-                ui.horizontal_wrapped(|ui| {
-                    ui.spacing_mut().item_spacing.x = 6.0;
-                    widgets::icon(ui, Icon::Info, 14.0, theme::FAINT);
-                    let route = match self.route {
-                        Route::Auto => {
-                            "Auto uses your LAN when both computers share a subnet, otherwise \
-                             Tailscale."
-                        }
-                        Route::Lan => "The connection requires a shared LAN.",
-                        Route::Tailscale => "The session uses Tailscale.",
-                    };
-                    let small = |text: &str| RichText::new(text).small().color(theme::FAINT);
-                    ui.label(small(route));
-                    for (keys, action) in [
-                        ("Ctrl+Alt+G", "mouse"),
-                        ("Ctrl+Alt+F", "fullscreen"),
-                        ("Ctrl+Alt+M", "mute"),
-                        ("Ctrl+Alt+Q", "disconnect"),
-                    ] {
-                        if ui.available_size_before_wrap().x < 150.0 {
-                            ui.end_row();
-                        } else {
-                            ui.add_space(6.0);
-                        }
-                        widgets::key(ui, keys);
-                        ui.label(small(action));
-                    }
-                });
+                // Rarely changed, so folded away. The heading says when
+                // something isn't the default.
+                let mut changed = Vec::new();
+                if self.remote_port != crate::proto::DEFAULT_PORT {
+                    changed.push(format!("port {}", self.remote_port));
+                }
+                let decoder = self.decoder.trim();
+                if !decoder.is_empty() {
+                    let name = media::codec_name(decoder).unwrap_or(decoder);
+                    changed.push(format!("{name} decoder"));
+                }
+                let heading = if changed.is_empty() {
+                    "Advanced".to_owned()
+                } else {
+                    format!("Advanced · {}", changed.join(", "))
+                };
+                let heading = RichText::new(heading).small().color(theme::MUTED);
+                egui::CollapsingHeader::new(heading)
+                    .id_salt("connection_advanced")
+                    .show(ui, |ui| {
+                        ui.horizontal_wrapped(|ui| {
+                            ui.spacing_mut().item_spacing.x = 10.0;
+                            port_setting(ui, "Remote port", &mut self.remote_port);
+                            let decoders =
+                                self.capabilities.as_ref().map_or(&[][..], |c| &c.decoders);
+                            keep_together(ui, 260.0);
+                            codec_setting(ui, "Decoder", &mut self.decoder, decoders);
+                        });
+                    });
             });
     }
 
@@ -854,20 +1040,37 @@ impl Gui {
         let mut dismiss = None;
         widgets::card(ui, None, |ui| {
             let count = self.sessions.len();
-            let desktop = self.sessions.iter().any(|s| s.mode == "Work / Game");
+            let desktop = self
+                .sessions
+                .iter_mut()
+                .any(|s| s.mode == "Work / Game" && s.proc.running());
             widgets::card_header(
                 ui,
                 None,
                 "Sessions",
-                |ui| {
-                    if desktop && ui.available_width() > 460.0 {
-                        let hint = "Drop files on a session window to send them to that host";
-                        ui.label(RichText::new(hint).small().color(theme::FAINT));
-                    }
-                },
+                |_| {},
                 |ui| {
                     if count > 0 {
                         ui.label(RichText::new(count.to_string()).color(theme::FAINT));
+                    }
+                    // The session window's shortcuts, while one is open.
+                    if desktop {
+                        let small = |text: &str| RichText::new(text).small().color(theme::FAINT);
+                        ui.spacing_mut().item_spacing.x = 6.0;
+                        ui.add_space(8.0);
+                        let tip = format!(
+                            "{SHORTCUTS}.\nDrop files on a session window to send them to that host."
+                        );
+                        widgets::icon(ui, Icon::Info, 14.0, theme::FAINT);
+                        ui.label(small("Shortcuts")).on_hover_text(tip);
+                        for (keys, action) in KEYS {
+                            if ui.available_size_before_wrap().x < 130.0 {
+                                break;
+                            }
+                            ui.add_space(4.0);
+                            widgets::key(ui, keys);
+                            ui.label(small(action));
+                        }
                     }
                 },
             );
@@ -889,8 +1092,10 @@ impl Gui {
     }
 }
 
-fn tailscale_chip(ui: &mut Ui, net: &Network, roomy: bool) {
-    egui::Frame::new()
+/// Whether Tailscale is connected and as whom. Narrower than 1000 points it
+/// leaves out the address, and narrower than 700 the "Tailscale" label.
+fn tailscale_chip(ui: &mut Ui, net: &Network, width: f32) {
+    let response = egui::Frame::new()
         .stroke(Stroke::new(1.0, theme::LINE_STRONG))
         .corner_radius(14.0)
         .inner_margin(Margin::symmetric(10, 4))
@@ -909,15 +1114,20 @@ fn tailscale_chip(ui: &mut Ui, net: &Network, roomy: bool) {
                     widgets::dot(ui, theme::RED);
                 }
                 (Some(me), None) => {
-                    if roomy && let Some(ip) = me.ipv4() {
+                    if width >= 1000.0
+                        && let Some(ip) = me.ipv4()
+                    {
                         ui.label(
                             RichText::new(ip.to_string())
                                 .monospace()
                                 .color(theme::MUTED),
                         );
                     }
-                    ui.label(RichText::new(me.short_name()).font(theme::semibold(12.0)));
-                    ui.label(RichText::new("Tailscale").small().color(theme::MUTED));
+                    let name = RichText::new(me.short_name()).font(theme::semibold(12.0));
+                    ui.add(egui::Label::new(name).truncate());
+                    if width >= 700.0 {
+                        ui.label(RichText::new("Tailscale").small().color(theme::MUTED));
+                    }
                     widgets::dot(ui, theme::GREEN);
                 }
                 (None, None) => {
@@ -928,11 +1138,33 @@ fn tailscale_chip(ui: &mut Ui, net: &Network, roomy: bool) {
                     widgets::dot(ui, theme::AMBER);
                 }
             });
-        });
+        })
+        .response;
+    if let (Some(me), None) = (&net.me, &net.error) {
+        let ip = me.ipv4().map(|ip| format!(" at {ip}")).unwrap_or_default();
+        response.on_hover_text(format!(
+            "Tailscale is connected: this is {}{ip}",
+            me.short_name()
+        ));
+    }
+}
+
+/// A rate in bits a second as `850k`, `12.3M` or `1.25G`, for a narrow
+/// header. The chip's tooltip has the full figures.
+fn short_rate(bytes_per_second: f64) -> String {
+    let bits = bytes_per_second * 8.0;
+    if bits >= 1e9 {
+        format!("{:.2}G", bits / 1e9)
+    } else if bits >= 1e6 {
+        format!("{:.1}M", bits / 1e6)
+    } else {
+        format!("{:.0}k", bits / 1e3)
+    }
 }
 
 /// One kind of network link: lit when this computer is connected through
-/// it, with how fast Computer Link is receiving and sending over it.
+/// it, with how fast Computer Link is receiving and sending over it. The
+/// rates show at every window size, stacked and shortened when narrow.
 fn link_chip(
     ui: &mut Ui,
     medium: traffic::Medium,
@@ -955,25 +1187,52 @@ fn link_chip(
             ui.spacing_mut().item_spacing.x = 5.0;
             // Laid out from the right, so the last item is added first.
             ui.horizontal(|ui| {
-                if connected.is_empty() {
-                    if width >= 1000.0 {
-                        let text = RichText::new("Off").small().color(theme::FAINT);
-                        ui.add(egui::Label::new(text).selectable(false));
+                let color = |rate: f64| {
+                    if rate >= 125_000.0 {
+                        theme::TEXT
+                    } else {
+                        theme::MUTED
                     }
+                };
+                if connected.is_empty() {
+                    let text = RichText::new("Off").small().color(theme::FAINT);
+                    ui.add(egui::Label::new(text).selectable(false));
                 } else if width >= 1000.0 {
                     for (rate, arrow) in [(up, Icon::Up), (down, Icon::Down)] {
-                        let color = if rate >= 125_000.0 {
-                            theme::TEXT
-                        } else {
-                            theme::MUTED
-                        };
                         // Fixed width, so the chip doesn't twitch as the
                         // numbers change.
                         let text = RichText::new(format!("{:<11}", traffic::format_rate(rate)))
                             .font(theme::mono(11.5))
-                            .color(color);
+                            .color(color(rate));
                         ui.add(egui::Label::new(text).selectable(false));
                         widgets::icon(ui, arrow, 12.0, theme::FAINT);
+                    }
+                } else {
+                    // Short of room, the rates stack, down over up, in a
+                    // box sized for the widest figure so it doesn't twitch.
+                    let font = theme::mono(10.5);
+                    let text_width = widgets::text_width(ui, "999.9M", font.clone());
+                    let size = vec2(10.0 + 3.0 + text_width, 26.0);
+                    let (rect, _) = ui.allocate_exact_size(size, Sense::hover());
+                    let painter = ui.painter();
+                    for (row, (rate, arrow)) in
+                        [(down, Icon::Down), (up, Icon::Up)].into_iter().enumerate()
+                    {
+                        let middle = rect.top() + 6.5 + row as f32 * 13.0;
+                        let square = Rect::from_center_size(
+                            pos2(rect.left() + 5.0, middle),
+                            Vec2::splat(10.0),
+                        );
+                        widgets::paint_icon(painter, square, arrow, theme::FAINT);
+                        widgets::text(
+                            painter,
+                            pos2(rect.left() + 13.0, middle),
+                            Align2::LEFT_CENTER,
+                            short_rate(rate),
+                            font.clone(),
+                            color(rate),
+                            text_width,
+                        );
                     }
                 }
                 if width >= 1240.0 {
@@ -1251,7 +1510,13 @@ fn session_row(ui: &mut Ui, session: &mut Session) -> bool {
             .proc
             .command(if status.muted { "unmute" } else { "mute" });
     }
-    if widgets::place(ui, button_rect, button).clicked() {
+    let response = widgets::place(ui, button_rect, button);
+    let response = if running && session.mode == "Work / Game" {
+        response.on_hover_text("Ctrl+Alt+Q in the session window")
+    } else {
+        response
+    };
+    if response.clicked() {
         if running {
             session.proc.stop();
         } else {
@@ -1314,5 +1579,34 @@ fn keep_together(ui: &mut Ui, width: f32) {
         ui.end_row();
     } else {
         ui.separator();
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::headline;
+
+    #[test]
+    fn headline_drops_error_causes() {
+        assert_eq!(
+            headline("update: could not check: could not check GitHub: fatal: no"),
+            "update: could not check"
+        );
+        assert_eq!(
+            headline("could not read the backups in /x: expected value"),
+            "could not read the backups in /x"
+        );
+        assert_eq!(
+            headline("room-pc: stream: 60 fps, round trip 4.0 ms"),
+            "room-pc: stream: 60 fps, round trip 4.0 ms"
+        );
+        assert_eq!(
+            headline("update: checking GitHub"),
+            "update: checking GitHub"
+        );
+        assert_eq!(
+            headline("Computer Link was updated. Click Restart"),
+            "Computer Link was updated. Click Restart"
+        );
     }
 }
