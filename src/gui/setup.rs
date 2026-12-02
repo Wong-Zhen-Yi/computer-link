@@ -86,6 +86,7 @@ fn parse(line: &str) -> Line<'_> {
 
 /// The password window `sudo` opens through `SUDO_ASKPASS`. Prints the
 /// password, or fails when cancelled so `sudo` stops asking.
+#[cfg(target_os = "linux")]
 pub fn askpass(prompt: &str) -> Result<()> {
     super::check_display()?;
     let answer: Arc<Mutex<Option<String>>> = Arc::default();
@@ -121,12 +122,14 @@ pub fn askpass(prompt: &str) -> Result<()> {
     Ok(())
 }
 
+#[cfg(target_os = "linux")]
 struct Askpass {
     prompt: String,
     password: String,
     answer: Arc<Mutex<Option<String>>>,
 }
 
+#[cfg(target_os = "linux")]
 impl eframe::App for Askpass {
     fn ui(&mut self, ui: &mut egui::Ui, _frame: &mut eframe::Frame) {
         egui::CentralPanel::default()
@@ -185,7 +188,7 @@ fn askpass_script(exe: &std::path::Path) -> Result<tempfile::TempPath> {
 
 impl Gui {
     fn start_setup_job(&mut self, ctx: &egui::Context, job: Job) {
-        let mut args: Vec<String> = match job {
+        let args: Vec<String> = match job {
             Job::Check => vec!["config".into(), "--check".into()],
             // Never restarts the background host, which would end the
             // session this window may be controlled through.
@@ -193,12 +196,14 @@ impl Gui {
             Job::Uninstall => vec!["uninstall".into(), "--yes".into()],
         };
         #[cfg(target_os = "linux")]
-        {
+        let args = {
+            let mut args = args;
             let dir = self.setup.chrome_dir.trim();
             if !dir.is_empty() {
                 args.push(format!("--chrome-user-data-dir={dir}"));
             }
-        }
+            args
+        };
         match spawn(&args, ctx.clone()) {
             Ok(run) => {
                 let run = Run { job, ..run };
