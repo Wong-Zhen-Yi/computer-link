@@ -164,7 +164,7 @@ fn note(ui: &mut Ui, text: &str) {
 }
 
 impl Gui {
-    pub(super) fn show(&mut self, ui: &mut Ui) {
+    pub(super) fn show(&mut self, ui: &mut Ui, _frame: &eframe::Frame) {
         let ctx = ui.ctx().clone();
         let net = {
             let t = self.tailnet.lock().unwrap();
@@ -194,6 +194,21 @@ impl Gui {
             }
         }
 
+        #[cfg(target_os = "linux")]
+        let launcher_xid = {
+            use winit::raw_window_handle::{HasWindowHandle, RawWindowHandle};
+            _frame
+                .window_handle()
+                .ok()
+                .and_then(|handle| match handle.as_raw() {
+                    RawWindowHandle::Xlib(handle) => handle.window.try_into().ok(),
+                    RawWindowHandle::Xcb(handle) => Some(handle.window.get()),
+                    _ => None,
+                })
+        };
+        #[cfg(not(target_os = "linux"))]
+        let launcher_xid = None;
+
         let wide = ui.available_width() >= SIDEBAR_FROM;
         if wide {
             self.sidebar(ui, &net);
@@ -208,7 +223,7 @@ impl Gui {
                 egui::ScrollArea::vertical()
                     .id_salt("workspace")
                     .auto_shrink(false)
-                    .show(ui, |ui| self.workspace(ui, &net, wide));
+                    .show(ui, |ui| self.workspace(ui, &net, wide, launcher_xid));
             });
 
         if self.host_settings {
@@ -909,7 +924,7 @@ impl Gui {
         });
     }
 
-    fn workspace(&mut self, ui: &mut Ui, net: &Network, wide: bool) {
+    fn workspace(&mut self, ui: &mut Ui, net: &Network, wide: bool, launcher_xid: Option<u32>) {
         if !wide {
             // Without the sidebar, a menu switches devices and the rest of
             // the sidebar folds away.
@@ -970,7 +985,7 @@ impl Gui {
             self.backups_card(ui);
             ui.add_space(GAP - ui.spacing().item_spacing.y);
         }
-        self.sessions_card(ui);
+        self.sessions_card(ui, launcher_xid);
     }
 
     fn connection_card(
@@ -1093,7 +1108,7 @@ impl Gui {
             });
     }
 
-    fn sessions_card(&mut self, ui: &mut Ui) {
+    fn sessions_card(&mut self, ui: &mut Ui, launcher_xid: Option<u32>) {
         let mut dismiss = None;
         widgets::card(ui, None, |ui| {
             let count = self.sessions.len();
@@ -1138,7 +1153,7 @@ impl Gui {
                 if i > 0 {
                     widgets::rule(ui);
                 }
-                if session_row(ui, session) {
+                if session_row(ui, session, launcher_xid) {
                     dismiss = Some(i);
                 }
             }
@@ -1416,7 +1431,7 @@ fn device_summary(
 }
 
 /// One outgoing session. Returns whether a finished one was dismissed.
-fn session_row(ui: &mut Ui, session: &mut Session) -> bool {
+fn session_row(ui: &mut Ui, session: &mut Session, launcher_xid: Option<u32>) -> bool {
     let running = session.proc.running();
     let status = session.proc.status();
     let state = match (&session.proc.exited, running) {
@@ -1563,10 +1578,13 @@ fn session_row(ui: &mut Ui, session: &mut Session) -> bool {
     }
     if let Some((button, rect)) = show
         && widgets::place(ui, rect, button)
-            .on_hover_text(format!("Bring {}'s session window forward", session.device))
+            .on_hover_text(format!(
+                "Ask the system to show {}'s session window",
+                session.device
+            ))
             .clicked()
     {
-        session.proc.command("show");
+        session.proc.show_window(launcher_xid);
     }
     if let Some((button, rect)) = mute
         && widgets::place(ui, rect, button)

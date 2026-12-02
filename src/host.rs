@@ -381,6 +381,16 @@ async fn handle(
         (Some(_), Request::Probe) => {
             return reply_with(&mut send, Reply::Info(shared.info()), build()).await;
         }
+        (Some(_), Request::Performance { build, sample }) => {
+            let result =
+                tokio::task::spawn_blocking(move || crate::performance::receive(&build, sample))
+                    .await?;
+            let response = match result {
+                Ok(()) => Reply::PerformanceSaved,
+                Err(_) => Reply::Refused("performance sample not saved".into()),
+            };
+            return reply(&mut send, response).await;
+        }
         (Some(peer), Request::Power(action)) => {
             log::info!("{} requested {action:?}", peer.device);
             let response = match power::execute(action).await {

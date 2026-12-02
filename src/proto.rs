@@ -125,6 +125,11 @@ pub enum Request {
         ticket: LanTicket,
         max_width: u32,
     },
+    /// Sends one performance sample over Tailscale to a configured master.
+    Performance {
+        build: String,
+        sample: crate::performance::Sample,
+    },
 }
 
 #[derive(Debug, Serialize, Deserialize)]
@@ -148,6 +153,7 @@ pub enum Reply {
     PowerAccepted,
     /// Accepts a `Preview`: frames follow on the same stream.
     Preview,
+    PerformanceSaved,
 }
 
 #[derive(Debug, Clone, Copy, Serialize, Deserialize)]

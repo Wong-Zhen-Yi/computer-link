@@ -252,6 +252,26 @@ impl Proc {
         }
     }
 
+    fn show_window(&mut self, launcher_xid: Option<u32>) {
+        #[cfg(windows)]
+        if let Some(child) = &self.child {
+            use windows_sys::Win32::UI::WindowsAndMessaging::AllowSetForegroundWindow;
+            // The launcher's click lets the selected child take focus.
+            if unsafe { AllowSetForegroundWindow(child.id()) } == 0 {
+                log::debug!(
+                    "could not grant viewer foreground access: {}",
+                    std::io::Error::last_os_error()
+                );
+            }
+        }
+
+        if let Some(xid) = launcher_xid {
+            self.command(&format!("show {xid}"));
+        } else {
+            self.command("show");
+        }
+    }
+
     fn status(&self) -> Status {
         self.status.lock().unwrap().clone()
     }
@@ -1052,7 +1072,7 @@ impl eframe::App for Gui {
         }
     }
 
-    fn ui(&mut self, ui: &mut egui::Ui, _frame: &mut eframe::Frame) {
+    fn ui(&mut self, ui: &mut egui::Ui, frame: &mut eframe::Frame) {
         let ctx = ui.ctx().clone();
         self.refresh(ctx.clone(), false);
         #[cfg(any(target_os = "linux", windows))]
@@ -1069,7 +1089,7 @@ impl eframe::App for Gui {
         self.take_picked();
         // Keep child-process state and timers current even when idle.
         ctx.request_repaint_after(Duration::from_secs(1));
-        self.show(ui);
+        self.show(ui, frame);
     }
 
     fn on_exit(&mut self, _gl: Option<&eframe::glow::Context>) {

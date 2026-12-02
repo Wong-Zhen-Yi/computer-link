@@ -108,8 +108,11 @@ enum Command {
         #[arg(long, value_enum, default_value_t = lan::Route::Auto)]
         via: lan::Route,
     },
-    /// Print the path to the local desktop streaming performance log.
-    Performance,
+    /// Find the local performance log or configure central collection.
+    Performance {
+        #[command(subcommand)]
+        command: Option<performance::Command>,
+    },
     /// Send files to another computer, over your LAN when both are on it.
     Send {
         /// Tailscale device name or IP.
@@ -374,10 +377,7 @@ fn run(cli: Cli) -> Result<()> {
             view_only,
             route: via,
         }),
-        Command::Performance => {
-            println!("{}", performance::Log::local()?.path().display());
-            Ok(())
-        }
+        Command::Performance { command } => performance::configure(command),
         Command::Send {
             device,
             files,

@@ -2,15 +2,130 @@
 
 use std::fs::{self, File, OpenOptions, TryLockError};
 use std::io::{self, Read, Seek, SeekFrom, Write};
-use std::path::{Path, PathBuf};
+use std::net::SocketAddr;
+use std::path::PathBuf;
+use std::time::Duration;
 
-use anyhow::Result;
+use anyhow::{Result, bail, ensure};
+use serde::{Deserialize, Serialize};
 
-use crate::settings;
+use crate::proto::{self, Hello, Reply, Request};
+use crate::settings::{self, Settings};
+use crate::{client, net, tailnet};
 
 const MAX_BYTES: u64 = 256 * 1024;
+const BUILD: &str = env!("COMPUTER_LINK_VERSION");
 
-#[derive(Clone, Copy)]
+#[derive(clap::Subcommand)]
+pub enum Command {
+    /// Accept performance samples from your own Tailscale devices.
+    Master,
+    /// Forward new performance samples to a specific master over Tailscale.
+    Forward {
+        device: String,
+        #[arg(long, default_value_t = proto::DEFAULT_PORT, value_parser = clap::value_parser!(u16).range(1..))]
+        port: u16,
+    },
+}
+
+pub fn configure(command: Option<Command>) -> Result<()> {
+    match command {
+        Some(Command::Master) => {
+            Settings::update(|settings| {
+                settings.performance_master = true;
+                settings.performance_destination = None;
+                Ok(())
+            })?;
+            println!("This PC is the performance master. Keep Computer Link hosting enabled.");
+        }
+        Some(Command::Forward { device, port }) => {
+            let (destination, node) =
+                tokio::runtime::Runtime::new()?.block_on(client::resolve(&device, port))?;
+            ensure!(
+                !node.is_some_and(|node| node.is_self),
+                "use `cl performance master` on the master itself"
+            );
+            Settings::update(|settings| {
+                settings.performance_master = false;
+                settings.performance_destination = Some(destination);
+                Ok(())
+            })?;
+            println!("New viewer sessions will forward performance samples to {destination}.");
+        }
+        None => {}
+    }
+    println!("{}", Log::local()?.path.display());
+    Ok(())
+}
+
+pub async fn forward(destination: SocketAddr, sample: Sample) -> Result<()> {
+    ensure!(
+        tailnet::is_tailnet_ip(destination.ip()),
+        "performance master must be on Tailscale"
+    );
+    tokio::time::timeout(Duration::from_secs(3), async {
+        let endpoint = net::client()?;
+        let conn = client::open(&endpoint, destination).await?;
+        let (mut send, mut recv) = conn.open_bi().await?;
+        proto::write_msg(
+            &mut send,
+            &Hello {
+                version: proto::VERSION,
+                request: Request::Performance {
+                    build: BUILD.into(),
+                    sample,
+                },
+            },
+        )
+        .await?;
+        send.finish()?;
+        ensure!(
+            matches!(
+                proto::read_msg::<Reply>(&mut recv).await?,
+                Some(Reply::PerformanceSaved)
+            ),
+            "performance master did not accept the sample"
+        );
+        Ok(())
+    })
+    .await?
+}
+
+pub fn receive(build: &str, sample: Sample) -> Result<()> {
+    ensure!(
+        Settings::read()?.performance_master,
+        "performance collection is disabled"
+    );
+    let (version, commit) = build
+        .split_once(" (")
+        .map_or((build, None), |(v, c)| (v, Some(c)));
+    ensure!(
+        version.len() <= 24
+            && version.split('.').count() == 3
+            && version
+                .split('.')
+                .all(|part| !part.is_empty() && part.bytes().all(|b| b.is_ascii_digit()))
+            && commit.is_none_or(|c| c.len() == 8
+                && c.ends_with(')')
+                && c.as_bytes()[..7].iter().all(u8::is_ascii_hexdigit)),
+        "invalid performance build"
+    );
+    ensure!(
+        [
+            sample.received_fps,
+            sample.video_mbit_per_sec,
+            sample.rtt_ms,
+            sample.frame_jitter_avg_ms,
+            sample.frame_jitter_max_ms
+        ]
+        .into_iter()
+        .all(|number| (0.0..=1e9).contains(&number)),
+        "invalid performance measurements"
+    );
+    Log::local()?.record_build(build, sample)
+}
+
+#[derive(Debug, Clone, Copy, Serialize, Deserialize)]
 pub struct Sample {
     pub received_fps: f64,
     pub video_mbit_per_sec: f64,
@@ -31,10 +146,6 @@ impl Log {
         })
     }
 
-    pub fn path(&self) -> &Path {
-        &self.path
-    }
-
     // The lock stays in place during rotation so it can coordinate all viewers.
     fn lock_file(&self) -> io::Result<File> {
         OpenOptions::new()
@@ -46,16 +157,20 @@ impl Log {
     }
 
     pub fn record(&self, sample: Sample) -> Result<()> {
+        self.record_build(BUILD, sample)
+    }
+
+    fn record_build(&self, build: &str, sample: Sample) -> Result<()> {
         fs::create_dir_all(self.path.parent().expect("log has a data directory"))?;
         let lock = self.lock_file()?;
         match lock.try_lock() {
             Ok(()) => {}
-            Err(TryLockError::WouldBlock) => return Ok(()),
+            Err(TryLockError::WouldBlock) => bail!("performance log is busy"),
             Err(TryLockError::Error(e)) => return Err(e.into()),
         }
         let round = |value: f64| (value * 10.0).round() / 10.0;
         let mut line = serde_json::to_vec(&serde_json::json!({
-            "build": env!("COMPUTER_LINK_VERSION"),
+            "build": build,
             "received_fps": round(sample.received_fps),
             "video_mbit_per_sec": round(sample.video_mbit_per_sec),
             "rtt_ms": round(sample.rtt_ms),

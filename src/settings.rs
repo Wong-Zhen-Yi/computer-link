@@ -3,6 +3,7 @@
 use std::collections::HashMap;
 use std::fs::{self, OpenOptions};
 use std::io::Write;
+use std::net::SocketAddr;
 use std::path::{Path, PathBuf};
 
 use anyhow::{Context, Result, ensure};
@@ -19,6 +20,8 @@ pub struct Settings {
     pub autostart: bool,
     /// Where files sent to this computer are saved. `None` means Downloads.
     pub received: Option<PathBuf>,
+    pub performance_master: bool,
+    pub performance_destination: Option<SocketAddr>,
 }
 
 impl Default for Settings {
@@ -28,6 +31,8 @@ impl Default for Settings {
             encoder: String::new(),
             autostart: true,
             received: None,
+            performance_master: false,
+            performance_destination: None,
         }
     }
 }

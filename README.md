@@ -266,8 +266,9 @@ window acts on it.
   stopped.
 - **Connect** opens a desktop session in its own window. To connect to more
   than one PC, return to the launcher, select another computer, and click
-  **Connect** again. Use **Show** in **Sessions** to bring a session forward
-  and **Disconnect** to end that connection. You can turn on **View only**, and
+  **Connect** again. Use **Show** in **Sessions** to ask the window manager
+  to restore and focus a session. Use **Disconnect** to end that connection.
+  You can turn on **View only**, and
   **Connect over** picks **Auto** (the default: LAN when possible, otherwise
   Tailscale), **LAN only** or **Tailscale only**. **Advanced** holds the
   remote port and decoder, and its heading names either one when it isn't the
@@ -398,11 +399,12 @@ Run `cl config` on the relay if its firewall blocks TCP access to the host port.
 
 ### Clipboard sync
 
-An interactive desktop session syncs new clipboard copies while its viewer
-window has keyboard focus. When you switch sessions, the new viewer keeps
-the current local clipboard as its starting point. Sync works over both LAN
-and Tailscale when both ends support it and shares plain text up to 63 KiB.
-View-only sessions keep their clipboards separate.
+With an interactive session open, copy text in a local app, then focus the
+session window to send the copy to that host. Text copied on the host reaches
+the local clipboard even if you switch away before it arrives. Computer Link
+keeps copies received from a host from being forwarded to another session.
+Sync works over LAN and Tailscale when both ends support it and shares plain
+text up to 63 KiB. View-only sessions keep their clipboards separate.
 
 ### File transfer
 
@@ -584,6 +586,17 @@ screen, audio, clipboard, or file contents. Computer Link stores the file
 locally for you to share if you choose. At 256 KiB, the app discards the oldest
 half of the log to make room for new samples.
 
+To collect new samples on one computer, run `cl performance master` there
+and keep Computer Link hosting enabled. On each other viewing computer,
+run `cl performance forward <master-device>` with the master's Tailscale
+name or IP address. Use `--port` if the master hosts on a custom port.
+Both computers must run a version that supports forwarding and be signed
+in to Tailscale as the same user. Forwarding applies to new viewer sessions.
+
+The master adds received samples to its own `performance.jsonl`. The viewer
+keeps its local log when the master is unreachable. Forwarding sends new
+samples as they arrive, with no replay of older records.
+
 ## Coding agents
 
 `cl mcp` is a [Model Context Protocol](https://modelcontextprotocol.io) server
@@ -638,6 +651,10 @@ WireGuard tunnel and its smaller packets (the session stays encrypted by QUIC),
 and works on home Wi-Fi, a wired network, or a
 direct Ethernet cable between the two computers (their automatic `169.254.x.x`
 addresses count as a LAN).
+
+Saving a new LAN pairing is best effort. If another viewer holds the pairing
+file lock for too long, the connection can still proceed with its current
+ticket.
 
 ```sh
 cl connect room-pc                 # LAN if possible, otherwise Tailscale

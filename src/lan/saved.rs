@@ -14,10 +14,11 @@
 //! host in to a different Tailscale user forgets every key. Deleting
 //! `lan-host.json` on the host revokes them all.
 
-use std::fs::{self, OpenOptions};
+use std::fs::{self, OpenOptions, TryLockError};
 use std::net::{IpAddr, Ipv4Addr};
 use std::path::{Path, PathBuf};
 use std::sync::Mutex;
+use std::time::{Duration, Instant};
 
 use anyhow::{Context, Result, anyhow};
 use serde::{Deserialize, Serialize};
@@ -27,6 +28,8 @@ use crate::{settings, tailnet};
 
 const HOST_FILE: &str = "lan-host.json";
 const VIEWER_FILE: &str = "lan-hosts.json";
+const VIEWER_LOCK: &str = "lan-hosts.lock";
+const VIEWER_LOCK_TIMEOUT: Duration = Duration::from_millis(500);
 /// Keys kept per device, so two programs pairing at once both keep working.
 const KEYS_PER_DEVICE: usize = 4;
 
@@ -321,8 +324,24 @@ fn write_host(path: &Path, host: SavedHost) -> Result<()> {
         .write(true)
         .create(true)
         .truncate(false)
-        .open(dir.join("lan-hosts.lock"))?;
-    lock.lock()?;
+        .open(dir.join(VIEWER_LOCK))?;
+    // Keep the lock file in place so all writers lock the same file, even
+    // while another viewer is between opening it and acquiring the lock.
+    let deadline = Instant::now() + VIEWER_LOCK_TIMEOUT;
+    loop {
+        match lock.try_lock() {
+            Ok(()) => break,
+            Err(TryLockError::WouldBlock) => {
+                let remaining = deadline.saturating_duration_since(Instant::now());
+                anyhow::ensure!(
+                    !remaining.is_zero(),
+                    "timed out waiting to save LAN pairings"
+                );
+                std::thread::sleep(remaining.min(Duration::from_millis(10)));
+            }
+            Err(TryLockError::Error(e)) => return Err(e.into()),
+        }
+    }
     let mut hosts = read_hosts(path);
     if hosts.contains(&host) {
         return Ok(());
@@ -513,6 +532,39 @@ mod tests {
             assert!(hosts[0].matches(query), "{query}");
         }
         assert!(!hosts[0].matches("workshop"));
+        Ok(())
+    }
+
+    #[test]
+    fn saving_a_pairing_times_out_when_another_viewer_holds_the_lock() -> Result<()> {
+        let dir = tempfile::tempdir()?;
+        let path = dir.path().join(VIEWER_FILE);
+        let lock = OpenOptions::new()
+            .read(true)
+            .write(true)
+            .create_new(true)
+            .open(dir.path().join(VIEWER_LOCK))?;
+        lock.lock()?;
+        let host = SavedHost {
+            name: "studio".into(),
+            dns: String::new(),
+            os: "linux".into(),
+            tailscale: None,
+            addresses: vec![Ipv4Addr::new(192, 168, 1, 2)],
+            certificate: vec![1],
+            key: [1; 32],
+        };
+
+        let err = write_host(&path, host.clone()).unwrap_err();
+        assert!(
+            err.to_string()
+                .contains("timed out waiting to save LAN pairings")
+        );
+        assert!(!path.exists());
+
+        lock.unlock()?;
+        write_host(&path, host.clone())?;
+        assert_eq!(read_hosts(&path), [host]);
         Ok(())
     }
 

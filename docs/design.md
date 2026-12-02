@@ -130,10 +130,13 @@ fallback shares the startup deadline so the host can reply within the client's
 - After accepting the session, the host offers clipboard sync on the control
   stream. An interactive viewer that supports it opts in and both sides exchange
   length-prefixed plain text on that stream. Each side takes a local baseline
-  before publishing changes. Each viewer syncs while its window has keyboard
-  focus and takes a new baseline on each focus gain. Updates queued for a
-  previous focus period are discarded. The host orders concurrent updates. Older builds
-  can still connect using the original handshake.
+  before publishing changes. Each viewer observes local changes and publishes
+  the latest local copy when its window has keyboard focus. Once queued for
+  transmission, a copy survives a focus change. Inbound copies apply
+  regardless of focus. Separate Computer Link processes share a lock and a
+  fingerprint of the last remote clipboard write so viewers skip remote text
+  when choosing which local copies to send. The host orders concurrent updates.
+  Older builds can still connect using the original handshake.
 - Video goes over one reliable QUIC stream, one length-prefixed H.264 access
   unit per frame. The design originally planned datagrams for video; a reliable
   stream avoids having to build loss recovery for multi-packet frames.
@@ -186,6 +189,13 @@ prints the path. Viewer processes share a file lock when writing. At the
 256 KiB limit the writer replaces the file atomically with the newest half
 starting at a complete line and the new sample. The viewer handles file
 writes on a blocking worker so playback can continue.
+
+A viewer configured with `cl performance forward` also sends each new
+sample to the specified Tailscale address. The host accepts
+`Request::Performance` only from Tailscale peers owned by the same user
+and when configured as a performance master. It validates and stores the
+same fields as the local viewer and adds no peer metadata. The viewer
+uses a short timeout and keeps its local sample if forwarding fails.
 
 ### Screen preview
 
@@ -294,11 +304,15 @@ desktop connection in its own process so connections to different PCs can run
 concurrently. Each viewer keeps its own window, stream, and session controls.
 Viewer processes take a file lock while merging LAN pairings into
 `lan-hosts.json` so concurrent connections preserve each other's entries.
+If the lock stays busy for 500 ms, the viewer logs a warning and continues
+the connection with its current ticket.
 The launcher sends commands to the selected viewer one per line on stdin
 (`show`, `mute`, `unmute`, `toggle-mute`; `client::read_commands`, skipped when
-stdin is a terminal). **Show** restores the window and asks the window manager
-to focus it. The
-client mutes through a `volume` element in its audio pipeline and logs `audio
+stdin is a terminal). **Show** asks the window manager to restore and focus
+the viewer. An X11 launcher includes its window ID in the request, and the
+Windows launcher grants the viewer permission to take the foreground. A
+compositor can still decline the focus request. The client mutes through a
+`volume` element in its audio pipeline and logs `audio
 muted` or `audio unmuted`, which `interpret_session` reads to label the button,
 so Ctrl+Alt+M in the window and the launcher's button stay in step.
 

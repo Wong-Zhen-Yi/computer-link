@@ -100,7 +100,7 @@ pub fn run(opts: Options) -> Result<()> {
          Drop files on the window to send them to the host's received-files folder"
     );
 
-    let (clipboard_focus, focus) = watch::channel(None);
+    let (clipboard_focus, focus) = watch::channel(false);
     if !opts.view_only {
         rt.spawn(async move {
             let result = async {
@@ -146,7 +146,6 @@ pub fn run(opts: Options) -> Result<()> {
         motion: (0.0, 0.0),
         view_only: opts.view_only,
         clipboard_focus,
-        focus_generation: 0,
         muted: false,
         pointer: RemotePointer::default(),
         error: None,
@@ -719,7 +718,7 @@ enum UserEvent {
     /// Mute (`Some(true)`), unmute or toggle (`None`) the sound.
     Mute(Option<bool>),
     /// Bring this session's window forward at the launcher's request.
-    Show,
+    Show(Option<u32>),
     /// The host's pointer changed shape.
     Pointer(proto::Cursor),
 }
@@ -748,11 +747,14 @@ fn read_commands(proxy: EventLoopProxy<UserEvent>) {
                 "mute" => UserEvent::Mute(Some(true)),
                 "unmute" => UserEvent::Mute(Some(false)),
                 "toggle-mute" => UserEvent::Mute(None),
-                "show" => UserEvent::Show,
-                other => {
-                    log::debug!("unknown command {other:?}");
-                    continue;
-                }
+                "show" => UserEvent::Show(None),
+                other => match other.strip_prefix("show ").and_then(|id| id.parse().ok()) {
+                    Some(xid) => UserEvent::Show(Some(xid)),
+                    None => {
+                        log::debug!("unknown command {other:?}");
+                        continue;
+                    }
+                },
             };
             if proxy.send_event(event).is_err() {
                 return;
@@ -781,8 +783,7 @@ struct App {
     scroll: (f64, f64),
     motion: (f64, f64),
     view_only: bool,
-    clipboard_focus: watch::Sender<Option<u64>>,
-    focus_generation: u64,
+    clipboard_focus: watch::Sender<bool>,
     muted: bool,
     pointer: RemotePointer,
     error: Option<anyhow::Error>,
@@ -1069,6 +1070,10 @@ impl ApplicationHandler<UserEvent> for App {
         if let Err(e) = self.start(&window) {
             return self.fail(event_loop, e);
         }
+        let focused = window.has_focus();
+        #[cfg(target_os = "linux")]
+        let focused = focused || x11_window_focused(&window).unwrap_or(false);
+        self.clipboard_focus.send_replace(focused);
         self.window = Some(window);
     }
 
@@ -1081,10 +1086,9 @@ impl ApplicationHandler<UserEvent> for App {
                 event_loop.exit();
             }
             UserEvent::Mute(on) => self.set_muted(on.unwrap_or(!self.muted)),
-            UserEvent::Show => {
-                if let Some(w) = &self.window {
-                    w.set_minimized(false);
-                    w.focus_window();
+            UserEvent::Show(source) => {
+                if let Some(window) = &self.window {
+                    show_window(window, source);
                 }
             }
             UserEvent::Pointer(msg) => self.pointer_changed(event_loop, msg),
@@ -1110,12 +1114,8 @@ impl ApplicationHandler<UserEvent> for App {
                 }
             }
             WindowEvent::Focused(focused) => {
-                if focused {
-                    self.focus_generation += 1;
-                    self.clipboard_focus
-                        .send_replace(Some(self.focus_generation));
-                } else {
-                    self.clipboard_focus.send_replace(None);
+                self.clipboard_focus.send_replace(focused);
+                if !focused {
                     self.modifiers = ModifiersState::empty();
                     self.send(Input::ReleaseAll);
                     if self.captured {
@@ -1211,11 +1211,101 @@ impl ApplicationHandler<UserEvent> for App {
     }
 
     fn exiting(&mut self, _event_loop: &ActiveEventLoop) {
-        self.clipboard_focus.send_replace(None);
+        self.clipboard_focus.send_replace(false);
         // Stop playback before the window it draws into goes away.
         self.media = None;
         self.window = None;
     }
+}
+
+fn show_window(window: &Window, _source: Option<u32>) {
+    #[cfg(target_os = "linux")]
+    if let Some(source) = _source {
+        match activate_x11_window(window, source) {
+            Ok(()) => return,
+            Err(e) => log::debug!("could not request session activation: {e:#}"),
+        }
+    }
+    #[cfg(windows)]
+    if let Ok(handle) = window.window_handle()
+        && let RawWindowHandle::Win32(handle) = handle.as_raw()
+    {
+        use windows_sys::Win32::UI::WindowsAndMessaging::{
+            IsIconic, SW_RESTORE, SetForegroundWindow, ShowWindow,
+        };
+        let hwnd = handle.hwnd.get() as _;
+        // SAFETY: the handle belongs to this live window on the event-loop thread.
+        unsafe {
+            if IsIconic(hwnd) != 0 {
+                ShowWindow(hwnd, SW_RESTORE);
+            }
+            SetForegroundWindow(hwnd);
+        }
+        return;
+    }
+    window.set_minimized(false);
+    window.focus_window();
+}
+
+#[cfg(target_os = "linux")]
+fn x11_window_id(window: &Window) -> Result<u32> {
+    match window.window_handle()?.as_raw() {
+        RawWindowHandle::Xlib(h) => Ok(h.window.try_into()?),
+        RawWindowHandle::Xcb(h) => Ok(h.window.get()),
+        _ => bail!("session is not an X11 window"),
+    }
+}
+
+#[cfg(target_os = "linux")]
+fn x11_window_focused(window: &Window) -> Result<bool> {
+    use x11rb::protocol::xproto::ConnectionExt as _;
+
+    // Winit's X11 has_focus() reflects the last focus event it processed.
+    let (conn, _) = x11rb::connect(None)?;
+    Ok(conn.get_input_focus()?.reply()?.focus == x11_window_id(window)?)
+}
+
+#[cfg(target_os = "linux")]
+fn activate_x11_window(window: &Window, source: u32) -> Result<()> {
+    use x11rb::connection::Connection as _;
+    use x11rb::protocol::xproto::{AtomEnum, ClientMessageEvent, ConnectionExt as _, EventMask};
+
+    let target = x11_window_id(window)?;
+    let (conn, _) = x11rb::connect(None)?;
+    let root = conn.query_tree(target)?.reply()?.root;
+    let active = conn
+        .intern_atom(false, b"_NET_ACTIVE_WINDOW")?
+        .reply()?
+        .atom;
+    let user_time = conn.intern_atom(false, b"_NET_WM_USER_TIME")?.reply()?.atom;
+    let time_window = conn
+        .intern_atom(false, b"_NET_WM_USER_TIME_WINDOW")?
+        .reply()?
+        .atom;
+    let time_window = conn
+        .get_property(false, source, time_window, AtomEnum::WINDOW, 0, 1)?
+        .reply()?
+        .value32()
+        .and_then(|mut value| value.next())
+        .unwrap_or(source);
+    let timestamp = conn
+        .get_property(false, time_window, user_time, AtomEnum::CARDINAL, 0, 1)?
+        .reply()?
+        .value32()
+        .and_then(|mut value| value.next())
+        .unwrap_or(x11rb::CURRENT_TIME);
+    // Request activation on behalf of the window that received the click.
+    // On X11 the window manager also restores an iconified window on activation.
+    let message = ClientMessageEvent::new(32, target, active, [1, timestamp, source, 0, 0]);
+    conn.send_event(
+        false,
+        root,
+        EventMask::SUBSTRUCTURE_REDIRECT | EventMask::SUBSTRUCTURE_NOTIFY,
+        message,
+    )?
+    .check()?;
+    conn.flush()?;
+    Ok(())
 }
 
 fn appsrc(pipe: &Pipe) -> Result<AppSrc> {
@@ -1346,6 +1436,9 @@ async fn send_dropped(
 async fn report(conn: quinn::Connection, stats: Arc<Mutex<Stats>>) {
     const EVERY: Duration = Duration::from_secs(5);
     let performance_log = performance::Log::local().ok();
+    let destination = crate::settings::Settings::read()
+        .ok()
+        .and_then(|settings| settings.performance_destination);
     let mut tick = tokio::time::interval(EVERY);
     tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
     tick.tick().await;
@@ -1386,6 +1479,11 @@ async fn report(conn: quinn::Connection, stats: Arc<Mutex<Stats>>) {
                 }
             })
             .await;
+        }
+        if let Some(destination) = destination
+            && performance::forward(destination, sample).await.is_err()
+        {
+            log::debug!("could not forward a performance sample");
         }
     }
 }
