@@ -377,7 +377,17 @@ async fn nvidia(enabled: bool) -> Option<Result<Gpu, ()>> {
         Err(_) => return Some(Ok(Gpu::default())),
     };
     if !output.status.success() {
-        // No NVIDIA GPU or driver: the tool is installed but has nothing to report.
+        // No NVIDIA GPU or driver, or a driver updated since boot: the tool is
+        // installed but has nothing to report. It prints why on stdout.
+        static WARNED: std::sync::Once = std::sync::Once::new();
+        WARNED.call_once(|| {
+            let text = String::from_utf8_lossy(&output.stdout);
+            let why = text.lines().next().unwrap_or("").trim();
+            log::warn!(
+                "no GPU readings: nvidia-smi exited with {}: {why}",
+                output.status
+            );
+        });
         return Some(Err(()));
     }
     Some(Ok(parse_nvidia(&String::from_utf8_lossy(&output.stdout))))
