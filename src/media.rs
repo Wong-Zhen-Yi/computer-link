@@ -134,10 +134,9 @@ pub fn encoder_candidates() -> Vec<&'static str> {
     list.iter().copied().filter(|e| available(e)).collect()
 }
 
-/// The highest frame rate a viewer asks for. Capturing faster than the host's
-/// screen refreshes still helps: a change waits less for the next capture, and
-/// the viewer has a fresher picture each time its display refreshes.
-pub const HIGH_FPS: u32 = 120;
+/// The highest frame rate a viewer asks for. Capped at 60: the handshake can
+/// carry more, but sessions capture at no more than 60 fps.
+pub const HIGH_FPS: u32 = 60;
 
 /// The frame rate a viewer decoding with `decoder` asks for. Software decoders
 /// keep to the profile's rate, and so does a profile that adds playout delay,
@@ -526,15 +525,15 @@ mod element_tests {
     }
 
     #[test]
-    fn frame_rate_needs_a_fast_viewer_and_hardware_encoder() {
+    fn frame_rate_is_capped_at_60() {
         assert_eq!(super::viewer_fps("avdec_h264", Profile::Game), 60);
         assert_eq!(super::viewer_fps("nvh264dec", Profile::Video), 60);
-        assert_eq!(super::viewer_fps("d3d11h264dec", Profile::Game), 120);
+        assert_eq!(super::viewer_fps("d3d11h264dec", Profile::Game), 60);
         // Viewers that don't say get the profile's rate.
         assert_eq!(super::session_fps("nvh264enc", Profile::Game, 0), 60);
         assert_eq!(super::session_fps("x264enc", Profile::Game, 120), 60);
-        let fast = if cfg!(target_os = "linux") { 120 } else { 60 };
-        assert_eq!(super::session_fps("nvh264enc", Profile::Game, 120), fast);
-        assert_eq!(super::session_fps("vah264enc", Profile::Game, 1000), fast);
+        // Higher requests are clamped.
+        assert_eq!(super::session_fps("nvh264enc", Profile::Game, 120), 60);
+        assert_eq!(super::session_fps("vah264enc", Profile::Game, 1000), 60);
     }
 }

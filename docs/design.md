@@ -117,14 +117,9 @@ fallback shares the startup deadline so the host can reply within the client's
   LAN session. Only a different Tailscale user signing in restarts the
   endpoint, ending the previous user's connections.
 - The client opens a control stream and sends `Hello` with the profile and a
-  `proto::Viewer { max_fps }` extension: 120 when it decodes in hardware and
-  the profile plays immediately, otherwise the profile's 60. A Linux host with
-  a hardware encoder captures at that rate (`media::session_fps`); software
-  encoders, Windows and macOS hosts, and viewers without the extension get
-  60 fps. Capturing faster than the host's screen refreshes still helps, since
-  a change waits less for the next capture, and the repeated frames cost
-  almost nothing. The VBV buffer stays two 60 fps frames (33 ms) at either
-  rate. The host
+  `proto::Viewer { max_fps }` extension. Sessions are capped at 60 fps
+  (`media::HIGH_FPS`), so viewers ask for 60 and the host clamps any higher
+  request to 60 (`media::session_fps`). The field stays so the ceiling can be raised without a protocol change. The host
   starts capture, then replies with the screen size, encoder and whether audio
   is on.
 - After accepting the session, the host offers clipboard sync on the control

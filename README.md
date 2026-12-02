@@ -562,10 +562,9 @@ open and tries to reconnect for up to 20 seconds. Closing the window or
 pressing Ctrl+Alt+Q ends the session, including during reconnection.
 
 Both `--profile work` and `--profile game` select the same preset. It captures
-at up to 120 fps from a Linux host with a hardware encoder when the viewer
-decodes in hardware (60 fps otherwise), targets 30 Mbit/s for H.264 and
-128 kbit/s for Opus, drops frames older than 80 ms before sending, and shows
-the newest decoded frame immediately on the client.
+at 60 fps, targets 30 Mbit/s for H.264 and 128 kbit/s for Opus, drops frames
+older than 80 ms before sending, and shows the newest decoded frame
+immediately on the client.
 
 On a direct cable, check that the link runs at gigabit
 (`cat /sys/class/net/<interface>/speed` should print `1000`). A link that falls
