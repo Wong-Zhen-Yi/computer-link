@@ -20,7 +20,7 @@ use crate::profile::Profile;
 use crate::proto::{
     self, ClientControl, Hello, HostInfo, Input, MouseButton, Reply, Request, VideoHeader,
 };
-use crate::{clipboard, hosting, lan, net, power, preview, seat, sync, tailnet, transfer};
+use crate::{clipboard, cursor, hosting, lan, net, power, preview, seat, sync, tailnet, transfer};
 
 pub struct Options {
     pub port: u16,
@@ -354,16 +354,17 @@ async fn handle(
             }
         }
     };
-    let (conn, mut send, recv, hello) = tokio::time::timeout(Duration::from_secs(5), async {
-        let conn = incoming.await?;
-        let (send, mut recv) = conn.accept_bi().await?;
-        let hello: Hello = proto::read_msg(&mut recv)
-            .await?
-            .context("client sent no hello")?;
-        anyhow::Ok((conn, send, recv, hello))
-    })
-    .await
-    .context("handshake or hello timed out")??;
+    let (conn, mut send, recv, (hello, viewer)) =
+        tokio::time::timeout(Duration::from_secs(5), async {
+            let conn = incoming.await?;
+            let (send, mut recv) = conn.accept_bi().await?;
+            let hello = proto::read_msg_with::<Hello, proto::Viewer>(&mut recv)
+                .await?
+                .context("client sent no hello")?;
+            anyhow::Ok((conn, send, recv, hello))
+        })
+        .await
+        .context("handshake or hello timed out")??;
     drop(slot);
     if hello.version != proto::VERSION {
         return reply(
@@ -540,7 +541,7 @@ async fn handle(
         return reply(&mut send, Reply::Refused("already in a session".into())).await;
     };
     log::info!("{device} requested {profile}");
-    let result = session(&conn, send, recv, profile, &shared, device).await;
+    let result = session(&conn, send, recv, profile, viewer, &shared, device).await;
     match &result {
         Ok(()) => conn.close(0u32.into(), b"desktop session ended"),
         Err(e) => {
@@ -690,6 +691,7 @@ struct Video {
     _pipe: Pipe,
     gate: KeyframeGate,
     encoder: String,
+    fps: u32,
     width: u32,
     height: u32,
     errors: mpsc::UnboundedReceiver<String>,
@@ -699,6 +701,7 @@ struct Video {
 fn start_video(
     encoder: Option<String>,
     profile: Profile,
+    viewer: proto::Viewer,
     clock: Instant,
     frames: mpsc::Sender<Frame>,
     cancelled: &AtomicBool,
@@ -727,7 +730,8 @@ fn start_video(
         }
         // Leave time for each fallback, including x264, even when a GPU encoder stalls.
         let budget = (remaining / (encoders.len() - i) as u32).min(Duration::from_secs(4));
-        match try_video(enc, profile, clock, frames.clone(), budget, cancelled) {
+        let fps = media::session_fps(enc, profile, viewer.max_fps);
+        match try_video(enc, profile, fps, clock, frames.clone(), budget, cancelled) {
             Ok(video) => return Ok(video),
             Err(e) => {
                 log::warn!("encoder {enc} did not work: {e:#}");
@@ -743,14 +747,15 @@ fn start_video(
 fn try_video(
     encoder: &str,
     profile: Profile,
+    fps: u32,
     clock: Instant,
     frames: mpsc::Sender<Frame>,
     budget: Duration,
     cancelled: &AtomicBool,
 ) -> Result<Video> {
     let deadline = Instant::now() + budget;
-    let mut pipe = Pipe::parse(&media::host_video(encoder, profile))?;
-    media::configure_encoder(&pipe.get("enc")?, encoder, profile);
+    let mut pipe = Pipe::parse(&media::host_video(encoder, fps))?;
+    media::configure_encoder(&pipe.get("enc")?, encoder, profile, fps);
     let sink = pipe
         .get("sink")?
         .downcast::<AppSink>()
@@ -821,6 +826,7 @@ fn try_video(
         _pipe: pipe,
         gate,
         encoder: encoder.to_string(),
+        fps,
         width,
         height,
         errors: error_rx,
@@ -941,6 +947,41 @@ struct Desktop {
     injector: std::thread::JoinHandle<()>,
     /// Locks the desktop again when the session ends, if it started locked.
     relock: Option<seat::Relock>,
+    /// Set when the viewer draws the pointer from shapes the host sends.
+    pointer: Option<Pointer>,
+}
+
+/// The host's pointer, sent to the viewer as shapes (`cursor`) and left out of
+/// the video.
+struct Pointer {
+    shapes: mpsc::UnboundedReceiver<cursor::Shape>,
+    /// The capture element, which draws the pointer while the viewer asks
+    /// (`Input::DrawPointer`).
+    capture: gst::Element,
+    _watcher: cursor::Watcher,
+}
+
+/// Starts sending pointer shapes, and leaves the pointer out of the video,
+/// when the capture element can do that. Otherwise the pointer stays in the
+/// video and the viewer shows its own.
+fn start_pointer(video: &Video) -> Option<Pointer> {
+    let capture = video._pipe.get("cap").ok()?;
+    capture.find_property("show-pointer")?;
+    let (tx, shapes) = mpsc::unbounded_channel();
+    match cursor::Watcher::start(tx) {
+        Ok(watcher) => {
+            capture.set_property("show-pointer", false);
+            Some(Pointer {
+                shapes,
+                capture,
+                _watcher: watcher,
+            })
+        }
+        Err(e) => {
+            log::debug!("drawing the pointer into the video: {e:#}");
+            None
+        }
+    }
 }
 
 enum Startup {
@@ -955,6 +996,7 @@ impl Desktop {
     async fn start(
         shared: &Shared,
         profile: Profile,
+        viewer: proto::Viewer,
         audio_out: AudioOut,
         closed: impl Future<Output = ()>,
     ) -> Startup {
@@ -969,12 +1011,13 @@ impl Desktop {
             move || {
                 // Dropping it on a failed start locks the desktop again.
                 let relock = seat::bring_forward();
-                let video = start_video(encoder, profile, clock, frames_tx, &cancelled)?;
+                let video = start_video(encoder, profile, viewer, clock, frames_tx, &cancelled)?;
                 if cancelled.load(Ordering::Acquire) {
                     bail!("session ended during startup");
                 }
+                let pointer = viewer.cursor.then(|| start_pointer(&video)).flatten();
                 let audio = start_audio(profile, clock, audio_out, audio_failed);
-                Ok::<_, anyhow::Error>((video, audio, relock))
+                Ok::<_, anyhow::Error>((video, audio, relock, pointer))
             }
         });
         let deadline = tokio::time::Instant::from_std(clock + START_BUDGET);
@@ -996,7 +1039,7 @@ impl Desktop {
                 );
             }
         };
-        let (video, audio, relock) = match result {
+        let (video, audio, relock, pointer) = match result {
             Ok(media) => media,
             Err(e) => return Startup::Refused(format!("{e:#}")),
         };
@@ -1004,6 +1047,7 @@ impl Desktop {
             _pipe: video_pipe,
             gate,
             encoder,
+            fps,
             width,
             height,
             errors,
@@ -1016,7 +1060,6 @@ impl Desktop {
             let cancelled = cancelled.clone();
             move || inject(input_rx, screen, ready, cancelled)
         });
-        let fps = profile.fps();
         let desktop = Desktop {
             frames: Frames {
                 rx: frames_rx,
@@ -1046,6 +1089,7 @@ impl Desktop {
             cancelled,
             injector,
             relock,
+            pointer,
         };
         let input_ready = tokio::select! {
             result = tokio::time::timeout_at(deadline, input_ready) => result,
@@ -1078,11 +1122,13 @@ impl Desktop {
             input,
             injector,
             relock,
+            pointer,
             ..
         } = self;
         cancelled.store(true, Ordering::Release);
         drop(input);
         let _ = tokio::task::spawn_blocking(move || {
+            drop(pointer);
             drop(pipes);
             let _ = injector.join();
             drop(relock);
@@ -1096,6 +1142,7 @@ async fn session(
     mut ctl_send: quinn::SendStream,
     mut ctl_recv: quinn::RecvStream,
     profile: Profile,
+    viewer: proto::Viewer,
     shared: &Shared,
     device: String,
 ) -> Result<()> {
@@ -1110,7 +1157,7 @@ async fn session(
     let closed = async {
         conn.closed().await;
     };
-    let mut desktop = match Desktop::start(shared, profile, audio, closed).await {
+    let mut desktop = match Desktop::start(shared, profile, viewer, audio, closed).await {
         Startup::Ready(desktop) => *desktop,
         Startup::Refused(why) => return reply(&mut ctl_send, Reply::Refused(why)).await,
         Startup::Closed => return Ok(()),
@@ -1128,10 +1175,21 @@ async fn session(
             gate,
             input,
             failures,
+            pointer,
             ..
         } = &mut desktop;
+        // The viewer takes the first stream the host opens as video and the
+        // second as pointer shapes.
+        let mut out = conn.open_uni().await?;
+        let mut shapes_out = match pointer {
+            Some(_) => {
+                log::info!("the viewer draws the pointer");
+                Some(conn.open_uni().await?)
+            }
+            None => None,
+        };
+        let capture = pointer.as_ref().map(|p| p.capture.clone());
         let writer = async {
-            let mut out = conn.open_uni().await?;
             while let Some(frame) = frames.next().await {
                 let header = VideoHeader {
                     len: frame.data.len() as u32,
@@ -1171,9 +1229,41 @@ async fn session(
             anyhow::Ok(())
         };
 
+        let shapes = async {
+            let (Some(pointer), Some(out)) = (pointer.as_mut(), shapes_out.as_mut()) else {
+                return std::future::pending().await;
+            };
+            let mut sent = HashSet::new();
+            while let Some(shape) = pointer.shapes.recv().await {
+                let msg = if sent.insert(shape.id) {
+                    proto::Cursor::Shape {
+                        id: shape.id,
+                        width: shape.width,
+                        height: shape.height,
+                        hot_x: shape.hot_x,
+                        hot_y: shape.hot_y,
+                        rgba: shape.rgba,
+                    }
+                } else {
+                    proto::Cursor::Show { id: shape.id }
+                };
+                proto::write_msg(out, &msg).await?;
+            }
+            // The X connection closed; the session ends some other way.
+            std::future::pending::<()>().await;
+            anyhow::Ok(())
+        };
+
         let input = async {
             let mut recv = conn.accept_uni().await?;
             while let Some(msg) = proto::read_msg::<Input>(&mut recv).await? {
+                if let Input::DrawPointer { on } = msg {
+                    log::debug!("the viewer asked for the pointer in the video: {on}");
+                    if let Some(capture) = &capture {
+                        capture.set_property("show-pointer", on);
+                    }
+                    continue;
+                }
                 if input.send(msg).await.is_err() {
                     bail!("input injection stopped");
                 }
@@ -1187,6 +1277,7 @@ async fn session(
                 Ok(())
             }
             r = writer => r.context("sending video"),
+            r = shapes => r.context("sending pointer shapes"),
             r = control => r.context("control stream"),
             r = input => r.context("receiving input"),
             // Files dropped on the viewer's window. Returns once the connection closes.
@@ -1280,6 +1371,8 @@ fn inject(
                     Ok(())
                 }
             },
+            // Handled by the session, which owns the capture element.
+            Input::DrawPointer { .. } => Ok(()),
             Input::ReleaseAll => {
                 release(&mut enigo, &mut keys, &mut buttons);
                 Ok(())

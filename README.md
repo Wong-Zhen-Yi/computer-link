@@ -537,6 +537,12 @@ Tailscale before.
 | Ctrl+Alt+M | Mute or unmute the host's sound |
 | Ctrl+Alt+Q | Disconnect |
 
+The pointer is drawn by your computer, so it moves with no delay and takes the
+host's shape (arrow, text cursor, hand, and so on). While the mouse is captured
+(Ctrl+Alt+G) the host draws its pointer into the picture instead. Windows and
+macOS hosts, and `--view-only` sessions, always show the host's pointer in the
+picture.
+
 The launcher also shows a **Mute** button beside **Disconnect** while a
 session plays the host's sound. Muting only silences this computer; the host
 keeps playing. The window title shows "muted" while it is on.
@@ -546,8 +552,15 @@ five seconds, and warns if Tailscale is relaying traffic instead of connecting
 directly (relayed traffic adds delay, which matters most for gaming).
 
 Both `--profile work` and `--profile game` select the same preset. It captures
-at up to 60 fps, targets 30 Mbit/s for H.264 and 128 kbit/s for Opus, drops
-frames older than 80 ms before sending, and plays immediately on the client.
+at up to 120 fps from a Linux host with a hardware encoder when the viewer
+decodes in hardware (60 fps otherwise), targets 30 Mbit/s for H.264 and
+128 kbit/s for Opus, drops frames older than 80 ms before sending, and shows
+the newest decoded frame immediately on the client.
+
+On a direct cable, check that the link runs at gigabit
+(`cat /sys/class/net/<interface>/speed` should print `1000`). A link that falls
+back to 100 Mbit/s, usually because of a damaged cable or a loose plug, spends
+about 5 ms sending each frame of motion instead of half a millisecond.
 
 Options: `--port` on every command, `cl host --encoder x264enc` and
 `cl connect --decoder avdec_h264` to force an element, `cl connect --view-only`

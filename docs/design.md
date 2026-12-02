@@ -46,6 +46,7 @@ input tests. Not yet tested between two machines.
 | `src/phone.rs`, `src/phone/pairing.rs`, `src/gui/phone.rs`, `web/power/` | Tailscale HTTP power panel, browser enrollment and launcher pairing |
 | `src/proto.rs`, `src/profile.rs` | Wire framing and desktop presets |
 | `src/media.rs`, `src/host.rs`, `src/client.rs` | Desktop capture, audio, input and playback |
+| `src/cursor.rs` | The X11 host's pointer shape (XFIXES), sent to a viewer that draws the pointer itself |
 | `src/seat.rs` | Linux: for a desktop session, brings a desktop that a screen locker switched away from back on screen through logind (`loginctl activate`), only when the seat shows a greeter or lock-screen session, and locks it again when the session ends. An `unlocked-session` marker in the control folder lets the supervisor (when its child exits) or the next host (at startup) lock it after a crash |
 | `src/preview.rs` | The screen preview: the host's one-JPEG-a-second capture (`Request::Preview`, `LanPreview`) and the launcher's viewer, which reconnects, idles while hidden and scales pictures to fit |
 | `src/clipboard.rs` | Plain-text clipboard polling and exchange for native desktop sessions |
@@ -114,7 +115,15 @@ fallback shares the startup deadline so the host can reply within the client's
   follows identity changes in place, so Tailscale dropping out doesn't end a
   LAN session. Only a different Tailscale user signing in restarts the
   endpoint, ending the previous user's connections.
-- The client opens a control stream and sends `Hello` with the profile. The host
+- The client opens a control stream and sends `Hello` with the profile and a
+  `proto::Viewer { max_fps }` extension: 120 when it decodes in hardware and
+  the profile plays immediately, otherwise the profile's 60. A Linux host with
+  a hardware encoder captures at that rate (`media::session_fps`); software
+  encoders, Windows and macOS hosts, and viewers without the extension get
+  60 fps. Capturing faster than the host's screen refreshes still helps, since
+  a change waits less for the next capture, and the repeated frames cost
+  almost nothing. The VBV buffer stays two 60 fps frames (33 ms) at either
+  rate. The host
   starts capture, then replies with the screen size, encoder and whether audio
   is on.
 - After accepting the session, the host offers clipboard sync on the control
@@ -136,10 +145,29 @@ fallback shares the startup deadline so the host can reply within the client's
   games and keyboard layouts behave like a local keyboard. Absolute mouse
   positions are sent as fractions of the host screen. A captured mouse sends
   relative motion.
+- Pointer: an interactive viewer sets `Viewer::cursor`. An X11 host then
+  watches the pointer through XFIXES (`cursor::Watcher`), turns
+  `show-pointer` off on `ximagesrc`, and opens a second uni stream right after
+  the video stream (the viewer accepts them in that order). It sends
+  `Cursor::Shape` the first time it sees an image (straight RGBA, scaled down
+  by halves to fit in one message) and `Cursor::Show { id }` after that. The
+  viewer makes each shape its window cursor, so the pointer moves as fast as
+  a local one, and hides its cursor when the shape is fully transparent.
+  While the mouse is captured the viewer's cursor is hidden, so it sends
+  `Input::DrawPointer { on: true }` and the host draws the pointer into the
+  video again until the mouse is released. Xorg refuses `GetCursorImage` on a
+  connection that was open when a cursor's owner went away (`xsetroot` does
+  that), so the watcher reads such a shape over a new connection. Windows and
+  macOS hosts, view-only viewers and older builds keep the pointer in the
+  video. Programs that move the host's pointer themselves aren't followed:
+  the viewer's cursor stays under the viewer's mouse.
 - Timing: every packet carries the host's session clock. The client maps it onto
   its own clock using the least-delayed packet seen, so audio and video share a
-  timeline. Work / Game plays frames as soon as decoding finishes. The legacy
-  desktop Video wire value still adds 120 ms of playout delay.
+  timeline. Work / Game plays frames as soon as decoding finishes, through a
+  one-picture leaky queue between decoder and sink: a sink that waits for the
+  display would otherwise hold up decoding, and frames that arrived bunched
+  together would stay queued for the rest of the session. The legacy desktop
+  Video wire value still adds 120 ms of playout delay and shows every frame.
 
 ### Screen preview
 
@@ -687,8 +715,7 @@ See the [automatic background hosting spec and acceptance checks](always-on-host
    scan codes with `SendInput`.
 3. Measure end-to-end latency (glass to glass) and tune NVENC and the send
    window for the game profile.
-4. Hide the local cursor in work mode and draw only the host's, or the reverse,
-   to avoid two pointers.
+4. Draw the pointer on the viewer for Windows and macOS hosts too.
 5. Multi-monitor selection, controllers, Wayland portal capture.
 6. Two-way folder sync, which needs a record of the last synced state on
    each side to tell deletions from additions and to detect conflicts.

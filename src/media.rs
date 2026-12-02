@@ -134,6 +134,36 @@ pub fn encoder_candidates() -> Vec<&'static str> {
     list.iter().copied().filter(|e| available(e)).collect()
 }
 
+/// The highest frame rate a viewer asks for. Capturing faster than the host's
+/// screen refreshes still helps: a change waits less for the next capture, and
+/// the viewer has a fresher picture each time its display refreshes.
+pub const HIGH_FPS: u32 = 120;
+
+/// The frame rate a viewer decoding with `decoder` asks for. Software decoders
+/// keep to the profile's rate, and so does a profile that adds playout delay,
+/// since it shows every frame.
+pub fn viewer_fps(decoder: &str, profile: Profile) -> u32 {
+    let software = matches!(decoder, "avdec_h264" | "openh264dec");
+    if software || profile.playout_delay_ms() > 0 {
+        profile.fps()
+    } else {
+        HIGH_FPS
+    }
+}
+
+/// The frame rate to capture at with `encoder` for a viewer that asked for
+/// `requested` (0 from viewers that don't say). Software encoders can't keep up
+/// beyond the profile's rate. Windows and macOS capture hasn't been tried
+/// faster yet.
+pub fn session_fps(encoder: &str, profile: Profile, requested: u32) -> u32 {
+    let base = profile.fps();
+    let software = matches!(encoder, "x264enc" | "openh264enc" | "mfh264enc");
+    if software || !cfg!(target_os = "linux") {
+        return base;
+    }
+    requested.clamp(base, HIGH_FPS)
+}
+
 pub fn decoder_candidates() -> Vec<&'static str> {
     let list: &[&str] = if cfg!(target_os = "windows") {
         &["d3d11h264dec", "nvh264dec", "avdec_h264", "openh264dec"]
@@ -167,8 +197,7 @@ fn audio_sink() -> &'static str {
 
 /// Screen capture through `encoder` into an appsink named `sink`.
 /// The capture element is named `cap` and the encoder `enc`.
-pub fn host_video(encoder: &str, profile: Profile) -> String {
-    let fps = profile.fps();
+pub fn host_video(encoder: &str, fps: u32) -> String {
     // Never queue raw frames: if the encoder falls behind, drop the old one.
     let leaky = "queue max-size-buffers=1 max-size-bytes=0 max-size-time=0 leaky=downstream";
     let out = "h264parse config-interval=-1 ! video/x-h264,stream-format=byte-stream,alignment=au \
@@ -228,13 +257,14 @@ pub fn host_preview(max_width: u32) -> String {
 
 /// Tunes an encoder for the profile. Unknown properties are skipped, so one
 /// table serves every encoder family.
-pub fn configure_encoder(enc: &gst::Element, factory: &str, profile: Profile) {
+pub fn configure_encoder(enc: &gst::Element, factory: &str, profile: Profile, fps: u32) {
     let kbps = profile.bitrate_kbps();
-    let fps = profile.fps();
     let game = profile != Profile::Video;
     let kbps_s = kbps.to_string();
-    // Room for roughly two frames limits bitrate spikes, which become delay.
-    let vbv = (kbps * 2 / fps).to_string();
+    // Room for two frames at the profile's rate (33 ms) limits bitrate spikes,
+    // which become delay. It stays the same at a higher capture rate, where
+    // the extra frames mostly repeat the screen and cost almost nothing.
+    let vbv = (kbps * 2 / profile.fps()).to_string();
     match factory {
         "nvh264enc" | "nvd3d11h264enc" => {
             set(enc, "preset", if game { "p1" } else { "p4" });
@@ -337,11 +367,21 @@ pub fn host_audio(profile: Profile) -> Option<String> {
 }
 
 /// H.264 from an appsrc named `src` to a video sink named `sink`.
-pub fn client_video(decoder: &str) -> String {
+pub fn client_video(decoder: &str, profile: Profile) -> String {
+    // A sink that waits for the display (vsync) would otherwise hold up the
+    // decoder, and frames that arrive bunched together would stay queued in
+    // front of it for the rest of the session. Every frame is still decoded,
+    // since later ones depend on it, but only the newest picture is kept. A
+    // profile with playout delay shows every frame on time instead.
+    let newest = if profile.playout_delay_ms() == 0 {
+        " ! queue max-size-buffers=1 max-size-bytes=0 max-size-time=0 leaky=downstream"
+    } else {
+        ""
+    };
     format!(
         "appsrc name=src is-live=true format=time max-bytes=0 \
          caps=video/x-h264,stream-format=byte-stream,alignment=au \
-         ! h264parse ! {decoder} name=dec ! {} name=sink",
+         ! h264parse ! {decoder} name=dec{newest} ! {} name=sink",
         video_sink()
     )
 }
@@ -464,13 +504,37 @@ impl Drop for Pipe {
 
 #[cfg(test)]
 mod element_tests {
+    use crate::profile::Profile;
+
     #[test]
     fn lists_elements_and_skips_caps() {
-        let desc = super::client_video("avdec_h264");
+        let desc = super::client_video("avdec_h264", Profile::Game);
         let elements = super::elements(&desc);
         assert_eq!(elements[0], "appsrc");
         assert!(elements.contains(&"h264parse".to_string()));
         assert!(elements.contains(&"avdec_h264".to_string()));
         assert!(!elements.iter().any(|e| e.contains('/')));
+    }
+
+    #[test]
+    fn keeps_only_the_newest_picture_without_playout_delay() {
+        let game = super::client_video("avdec_h264", Profile::Game);
+        assert!(game.contains("name=dec ! queue max-size-buffers=1"));
+        assert!(game.contains("leaky=downstream"));
+        let video = super::client_video("avdec_h264", Profile::Video);
+        assert!(!video.contains("leaky"));
+    }
+
+    #[test]
+    fn frame_rate_needs_a_fast_viewer_and_hardware_encoder() {
+        assert_eq!(super::viewer_fps("avdec_h264", Profile::Game), 60);
+        assert_eq!(super::viewer_fps("nvh264dec", Profile::Video), 60);
+        assert_eq!(super::viewer_fps("d3d11h264dec", Profile::Game), 120);
+        // Viewers that don't say get the profile's rate.
+        assert_eq!(super::session_fps("nvh264enc", Profile::Game, 0), 60);
+        assert_eq!(super::session_fps("x264enc", Profile::Game, 120), 60);
+        let fast = if cfg!(target_os = "linux") { 120 } else { 60 };
+        assert_eq!(super::session_fps("nvh264enc", Profile::Game, 120), fast);
+        assert_eq!(super::session_fps("vah264enc", Profile::Game, 1000), fast);
     }
 }

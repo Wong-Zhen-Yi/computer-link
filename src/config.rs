@@ -370,12 +370,12 @@ fn features() -> Vec<Feature> {
         .first()
         .copied()
         .unwrap_or(FALLBACK_DECODER);
-    let mut host = media::elements(&media::host_video(encoder, Profile::Work));
+    let mut host = media::elements(&media::host_video(encoder, Profile::Work.fps()));
     host.extend(media::elements(&media::host_preview(1920)));
     if let Some(audio) = media::host_audio(Profile::Work) {
         host.extend(media::elements(&audio));
     }
-    let mut view = media::elements(&media::client_video(decoder));
+    let mut view = media::elements(&media::client_video(decoder, Profile::Work));
     view.extend(media::elements(&media::client_audio()));
     let video = ["playbin", "appsrc", "appsink", "matroskademux", decoder]
         .map(str::to_string)

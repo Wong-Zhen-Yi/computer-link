@@ -7,6 +7,7 @@ mod chrome;
 mod client;
 mod clipboard;
 mod config;
+mod cursor;
 mod gui;
 mod host;
 mod hosting;

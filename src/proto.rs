@@ -6,6 +6,10 @@
 //!   opt-in can switch this stream to bidirectional clipboard text.
 //! - video (unidirectional, host opens): `VideoHeader` + H.264 access unit,
 //!   repeated.
+//! - cursor (unidirectional, host opens right after video, only when the viewer
+//!   set `Viewer::cursor` and the host can read its pointer): `Cursor`
+//!   messages. The host then leaves its pointer out of the video unless the
+//!   viewer sends `Input::DrawPointer`.
 //! - input (unidirectional, client opens): `Input` messages.
 //! - files (bidirectional, client opens one per file): `Upload`, the file's
 //!   bytes, then `UploadReply` from the host. A sender that may resume
@@ -193,6 +197,37 @@ pub struct LanAccess {
     pub os: String,
 }
 
+/// The extension a viewer appends to the `Hello` that starts a desktop
+/// session. Older viewers send none, and older hosts ignore it.
+#[derive(Debug, Default, Clone, Copy, Serialize, Deserialize)]
+pub struct Viewer {
+    /// The highest frame rate this viewer wants. The host captures at up to
+    /// this rate when its encoder can (`media::session_fps`); 0 means the
+    /// profile's rate.
+    pub max_fps: u32,
+    /// The viewer draws the host's pointer itself from `Cursor` shapes, so it
+    /// moves without waiting for video. View-only viewers leave it unset.
+    pub cursor: bool,
+}
+
+/// The host's pointer shape, on the cursor stream.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub enum Cursor {
+    /// A shape the host hasn't sent before on this connection, in straight
+    /// RGBA, `width * height * 4` bytes. Every pixel transparent means the
+    /// pointer is hidden.
+    Shape {
+        id: u64,
+        width: u16,
+        height: u16,
+        hot_x: u16,
+        hot_y: u16,
+        rgba: Vec<u8>,
+    },
+    /// Switches back to a shape sent earlier.
+    Show { id: u64 },
+}
+
 /// The extension a host appends to `Reply::Info`: the git commit its build
 /// came from, so viewers can show it and notice when two computers run
 /// different versions. Older hosts send none.
@@ -377,6 +412,12 @@ pub enum Input {
     },
     /// Release everything held, e.g. when the client window loses focus.
     ReleaseAll,
+    /// Asks a host that sends `Cursor` shapes to draw its pointer into the
+    /// video (while the viewer's mouse is captured and its own pointer is
+    /// hidden) or to leave it out again. Never sent to other hosts.
+    DrawPointer {
+        on: bool,
+    },
 }
 
 pub struct VideoHeader {

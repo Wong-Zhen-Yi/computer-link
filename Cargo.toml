@@ -49,7 +49,7 @@ toml_edit = "0.25.21"
 
 [target.'cfg(target_os = "linux")'.dependencies]
 libc = "0.2.191"
-x11rb = "0.13.2"
+x11rb = { version = "0.13.2", features = ["xfixes"] }
 
 [target.'cfg(windows)'.dependencies]
 windows-registry = "0.6.1"

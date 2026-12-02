@@ -1,5 +1,6 @@
 //! The computer you sit at: shows the host's screen and sends it your input.
 
+use std::collections::HashMap;
 use std::net::{IpAddr, Ipv4Addr, SocketAddr};
 use std::path::PathBuf;
 use std::sync::Arc;
@@ -18,7 +19,7 @@ use winit::event::{DeviceEvent, DeviceId, ElementState, MouseScrollDelta, Window
 use winit::event_loop::{ActiveEventLoop, EventLoop, EventLoopProxy};
 use winit::keyboard::{KeyCode, ModifiersState, PhysicalKey};
 use winit::raw_window_handle::{HasWindowHandle, RawWindowHandle};
-use winit::window::{CursorGrabMode, Fullscreen, Window, WindowId};
+use winit::window::{CursorGrabMode, CustomCursor, Fullscreen, Window, WindowId};
 
 use crate::lan::saved::{self, SavedHost};
 use crate::lan::{self, Route};
@@ -75,8 +76,13 @@ pub fn run(opts: Options) -> Result<()> {
         }
     }
 
+    let profile = opts.profile.client_request();
+    let viewer = proto::Viewer {
+        max_fps: media::viewer_fps(&decoder, profile),
+        cursor: !opts.view_only,
+    };
     let (conn, session, (mut send, mut recv), via, features) =
-        rt.block_on(connect(&target, opts.profile.client_request(), opts.route))?;
+        rt.block_on(connect(&target, profile, viewer, opts.route))?;
     log::info!(
         "connected to {} ({}) over {via}: {}x{} at {} fps, {} profile, encoder {}, audio {}, decoder {decoder}",
         session.host.name,
@@ -139,6 +145,7 @@ pub fn run(opts: Options) -> Result<()> {
         motion: (0.0, 0.0),
         view_only: opts.view_only,
         muted: false,
+        pointer: RemotePointer::default(),
         error: None,
     };
     event_loop.run_app(&mut app)?;
@@ -276,6 +283,7 @@ pub(crate) async fn open(
 async fn connect(
     target: &Located,
     profile: Profile,
+    viewer: proto::Viewer,
     route: Route,
 ) -> Result<(
     quinn::Connection,
@@ -306,12 +314,13 @@ async fn connect(
         ),
     };
     let (mut send, mut recv) = conn.open_bi().await?;
-    proto::write_msg(
+    proto::write_msg_with(
         &mut send,
         &Hello {
             version: proto::VERSION,
             request,
         },
+        &viewer,
     )
     .await?;
     let reply = tokio::time::timeout(
@@ -706,6 +715,19 @@ enum UserEvent {
     FileDone,
     /// Mute (`Some(true)`), unmute or toggle (`None`) the sound.
     Mute(Option<bool>),
+    /// The host's pointer changed shape.
+    Pointer(proto::Cursor),
+}
+
+/// The host's pointer, drawn as this window's cursor when the host sends its
+/// shapes, so it moves without waiting for video.
+#[derive(Default)]
+struct RemotePointer {
+    /// Shapes received so far, `None` for a hidden pointer.
+    shapes: HashMap<u64, Option<CustomCursor>>,
+    current: Option<u64>,
+    /// The host sends shapes and leaves its pointer out of the video.
+    forwarded: bool,
 }
 
 /// Reads commands from the launcher, one per line on stdin: `mute`, `unmute`
@@ -754,6 +776,7 @@ struct App {
     motion: (f64, f64),
     view_only: bool,
     muted: bool,
+    pointer: RemotePointer,
     error: Option<anyhow::Error>,
 }
 
@@ -786,7 +809,7 @@ impl App {
         let playout = Arc::new(Playout::new(profile));
         let stats = Arc::new(Stats::default());
 
-        let mut video = Pipe::parse(&media::client_video(&self.decoder))?;
+        let mut video = Pipe::parse(&media::client_video(&self.decoder, profile))?;
         media::configure_client_video(&video, profile)?;
         playout.attach(&video);
         let overlay = video
@@ -821,8 +844,10 @@ impl App {
         let proxy = self.proxy.clone();
         let conn = self.conn.clone();
         let rx_stats = stats.clone();
+        // A view-only viewer doesn't ask for pointer shapes.
+        let pointer = (!self.view_only).then(|| self.proxy.clone());
         self.rt.spawn(async move {
-            let reason = match receive_video(conn, video_src, playout, rx_stats).await {
+            let reason = match receive_video(conn, video_src, playout, rx_stats, pointer).await {
                 Ok(()) => "the host ended the session".to_string(),
                 Err(e) => format!("{e:#}"),
             };
@@ -854,7 +879,9 @@ impl App {
     }
 
     fn set_captured(&mut self, on: bool) {
-        let Some(window) = &self.window else { return };
+        let Some(window) = self.window.clone() else {
+            return;
+        };
         if on {
             let grabbed = window
                 .set_cursor_grab(CursorGrabMode::Locked)
@@ -863,13 +890,79 @@ impl App {
                 log::warn!("could not capture the mouse: {e}");
                 return;
             }
-            window.set_cursor_visible(false);
         } else {
             let _ = window.set_cursor_grab(CursorGrabMode::None);
-            window.set_cursor_visible(true);
         }
         self.captured = on;
+        self.show_pointer();
+        // With our own cursor hidden, the host draws its pointer into the video.
+        if self.pointer.forwarded {
+            self.send(Input::DrawPointer { on });
+        }
         window.set_title(&self.title());
+    }
+
+    /// Takes a pointer shape from the host and shows it.
+    fn pointer_changed(&mut self, event_loop: &ActiveEventLoop, msg: proto::Cursor) {
+        let id = match msg {
+            proto::Cursor::Shape {
+                id,
+                width,
+                height,
+                hot_x,
+                hot_y,
+                rgba,
+            } => {
+                let cursor = if rgba.iter().skip(3).step_by(4).all(|&a| a == 0) {
+                    None
+                } else {
+                    match CustomCursor::from_rgba(rgba, width, height, hot_x, hot_y) {
+                        Ok(source) => Some(event_loop.create_custom_cursor(source)),
+                        Err(e) => {
+                            log::debug!("unusable pointer shape from the host: {e}");
+                            return;
+                        }
+                    }
+                };
+                self.pointer.shapes.insert(id, cursor);
+                id
+            }
+            proto::Cursor::Show { id } => id,
+        };
+        if !self.pointer.shapes.contains_key(&id) {
+            return;
+        }
+        if !self.pointer.forwarded {
+            self.pointer.forwarded = true;
+            if self.captured {
+                self.send(Input::DrawPointer { on: true });
+            }
+        }
+        self.pointer.current = Some(id);
+        self.show_pointer();
+    }
+
+    /// Shows the host's pointer as this window's cursor, or no cursor while
+    /// the mouse is captured or the host hides its pointer. Before any shape
+    /// arrives the cursor is the ordinary one.
+    fn show_pointer(&self) {
+        let Some(window) = &self.window else { return };
+        if self.captured {
+            window.set_cursor_visible(false);
+            return;
+        }
+        match self
+            .pointer
+            .current
+            .and_then(|id| self.pointer.shapes.get(&id))
+        {
+            Some(Some(cursor)) => {
+                window.set_cursor(cursor.clone());
+                window.set_cursor_visible(true);
+            }
+            Some(None) => window.set_cursor_visible(false),
+            None => window.set_cursor_visible(true),
+        }
     }
 
     fn set_muted(&mut self, on: bool) {
@@ -980,6 +1073,7 @@ impl ApplicationHandler<UserEvent> for App {
                 event_loop.exit();
             }
             UserEvent::Mute(on) => self.set_muted(on.unwrap_or(!self.muted)),
+            UserEvent::Pointer(msg) => self.pointer_changed(event_loop, msg),
             UserEvent::FileDone => {
                 self.sending = self.sending.saturating_sub(1);
                 if let Some(w) = &self.window {
@@ -1121,8 +1215,13 @@ async fn receive_video(
     src: AppSrc,
     playout: Arc<Playout>,
     stats: Arc<Stats>,
+    pointer: Option<EventLoopProxy<UserEvent>>,
 ) -> Result<()> {
     let mut recv = conn.accept_uni().await.context("waiting for video")?;
+    // A host that sends pointer shapes opens their stream next.
+    if let Some(proxy) = pointer {
+        tokio::spawn(receive_pointer(conn.clone(), proxy));
+    }
     let mut header = [0u8; VideoHeader::SIZE];
     loop {
         match recv.read_exact(&mut header).await {
@@ -1153,6 +1252,26 @@ async fn receive_video(
         }
         src.push_buffer(buffer)
             .map_err(|e| anyhow!("video playback stopped: {e:?}"))?;
+    }
+}
+
+async fn receive_pointer(conn: quinn::Connection, proxy: EventLoopProxy<UserEvent>) {
+    let Ok(mut recv) = conn.accept_uni().await else {
+        return;
+    };
+    loop {
+        match proto::read_msg::<proto::Cursor>(&mut recv).await {
+            Ok(Some(msg)) => {
+                if proxy.send_event(UserEvent::Pointer(msg)).is_err() {
+                    return;
+                }
+            }
+            Ok(None) => return,
+            Err(e) => {
+                log::debug!("pointer shapes stopped: {e:#}");
+                return;
+            }
+        }
     }
 }
 
