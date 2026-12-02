@@ -46,6 +46,7 @@ input tests. Not yet tested between two machines.
 | `src/phone.rs`, `src/phone/pairing.rs`, `src/gui/phone.rs`, `web/power/` | Tailscale HTTP power panel, browser enrollment and launcher pairing |
 | `src/proto.rs`, `src/profile.rs` | Wire framing and desktop presets |
 | `src/media.rs`, `src/host.rs`, `src/client.rs` | Desktop capture, audio, input and playback |
+| `src/performance.rs` | Local viewer performance log |
 | `src/cursor.rs` | The X11 host's pointer shape (XFIXES), sent to a viewer that draws the pointer itself |
 | `src/seat.rs` | Linux: for a desktop session, brings a desktop that a screen locker switched away from back on screen through logind (`loginctl activate`), only when the seat shows a greeter or lock-screen session, and locks it again when the session ends. An `unlocked-session` marker in the control folder lets the supervisor (when its child exits) or the next host (at startup) lock it after a crash |
 | `src/preview.rs` | The screen preview: the host's one-JPEG-a-second capture (`Request::Preview`, `LanPreview`) and the launcher's viewer, which reconnects, idles while hidden and scales pictures to fit |
@@ -168,6 +169,21 @@ fallback shares the startup deadline so the host can reply within the client's
   display would otherwise hold up decoding, and frames that arrived bunched
   together would stay queued for the rest of the session. The legacy desktop
   Video wire value still adds 120 ms of playout delay and shows every frame.
+
+### Desktop streaming performance log
+
+The viewer takes a snapshot of its received video frame and byte counts and
+frame arrival jitter about every five seconds. The same snapshot supplies
+the terminal summary and a JSON line with video rates, QUIC
+round-trip time, average and maximum jitter, and the viewer build. The
+record has no wall-clock timestamp, session identifier, or peer or user
+data. It stays in the local application data directory.
+
+The first sample creates `performance.jsonl` if needed, and `cl performance`
+prints the path. Viewer processes share a file lock when writing. At the
+256 KiB limit the writer replaces the file atomically with the newest half
+starting at a complete line and the new sample. The viewer handles file
+writes on a blocking worker so playback can continue.
 
 ### Screen preview
 

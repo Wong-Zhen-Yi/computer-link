@@ -3,8 +3,8 @@
 use std::collections::HashMap;
 use std::net::{IpAddr, Ipv4Addr, SocketAddr};
 use std::path::PathBuf;
-use std::sync::Arc;
-use std::sync::atomic::{AtomicI64, AtomicU64, Ordering};
+use std::sync::atomic::{AtomicI64, Ordering};
+use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 use anyhow::{Context, Result, anyhow, bail, ensure};
@@ -30,7 +30,7 @@ use crate::proto::{
     self, FileFeatures, Hello, Input, MouseButton, Reply, Request, Session, VideoHeader,
 };
 use crate::tailnet::{self, Path};
-use crate::{clipboard, net, transfer};
+use crate::{clipboard, net, performance, transfer};
 
 pub struct Options {
     pub device: String,
@@ -694,10 +694,10 @@ impl Playout {
 
 #[derive(Default)]
 struct Stats {
-    frames: AtomicU64,
-    bytes: AtomicU64,
-    late_sum_ns: AtomicU64,
-    late_max_ns: AtomicU64,
+    frames: u64,
+    bytes: u64,
+    late_sum_ns: u64,
+    late_max_ns: u64,
 }
 
 struct ClientMedia {
@@ -807,7 +807,7 @@ impl App {
 
         let profile = self.session.profile;
         let playout = Arc::new(Playout::new(profile));
-        let stats = Arc::new(Stats::default());
+        let stats = Arc::new(Mutex::new(Stats::default()));
 
         let mut video = Pipe::parse(&media::client_video(&self.decoder, profile))?;
         media::configure_client_video(&video, profile)?;
@@ -1214,7 +1214,7 @@ async fn receive_video(
     conn: quinn::Connection,
     src: AppSrc,
     playout: Arc<Playout>,
-    stats: Arc<Stats>,
+    stats: Arc<Mutex<Stats>>,
     pointer: Option<EventLoopProxy<UserEvent>>,
 ) -> Result<()> {
     let mut recv = conn.accept_uni().await.context("waiting for video")?;
@@ -1237,10 +1237,13 @@ async fn receive_video(
         recv.read_exact(&mut data).await?;
         let (pts, late) = playout.stamp(h.timestamp_us);
 
-        stats.frames.fetch_add(1, Ordering::Relaxed);
-        stats.bytes.fetch_add(data.len() as u64, Ordering::Relaxed);
-        stats.late_sum_ns.fetch_add(late, Ordering::Relaxed);
-        stats.late_max_ns.fetch_max(late, Ordering::Relaxed);
+        {
+            let mut stats = stats.lock().unwrap();
+            stats.frames += 1;
+            stats.bytes += data.len() as u64;
+            stats.late_sum_ns += late;
+            stats.late_max_ns = stats.late_max_ns.max(late);
+        }
 
         let mut buffer = gst::Buffer::from_mut_slice(data);
         {
@@ -1316,32 +1319,50 @@ async fn send_dropped(
     }
 }
 
-/// Prints a line of connection health every few seconds.
-async fn report(conn: quinn::Connection, stats: Arc<Stats>) {
+/// Reports connection health and saves the same measurements locally.
+async fn report(conn: quinn::Connection, stats: Arc<Mutex<Stats>>) {
     const EVERY: Duration = Duration::from_secs(5);
+    let performance_log = performance::Log::local().ok();
     let mut tick = tokio::time::interval(EVERY);
+    tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
     tick.tick().await;
+    let mut last = tokio::time::Instant::now();
     loop {
         tokio::select! {
             _ = tick.tick() => {}
             _ = conn.closed() => return,
         }
-        let frames = stats.frames.swap(0, Ordering::Relaxed);
-        let bytes = stats.bytes.swap(0, Ordering::Relaxed);
-        let late_sum = stats.late_sum_ns.swap(0, Ordering::Relaxed);
-        let late_max = stats.late_max_ns.swap(0, Ordering::Relaxed);
-        let secs = EVERY.as_secs_f64();
+        let Stats {
+            frames,
+            bytes,
+            late_sum_ns,
+            late_max_ns,
+        } = std::mem::take(&mut *stats.lock().unwrap());
+        let now = tokio::time::Instant::now();
+        let secs = (now - last).as_secs_f64();
+        last = now;
+        let sample = performance::Sample {
+            received_fps: frames as f64 / secs,
+            video_mbit_per_sec: bytes as f64 * 8.0 / secs / 1e6,
+            rtt_ms: conn.rtt().as_secs_f64() * 1000.0,
+            frame_jitter_avg_ms: late_sum_ns as f64 / frames.max(1) as f64 / 1e6,
+            frame_jitter_max_ms: late_max_ns as f64 / 1e6,
+        };
         log::info!(
             "{:.0} fps, {:.1} Mbit/s, round trip {:.1} ms, frame jitter avg {:.1} ms / max {:.1} ms",
-            frames as f64 / secs,
-            bytes as f64 * 8.0 / secs / 1e6,
-            conn.rtt().as_secs_f64() * 1000.0,
-            if frames > 0 {
-                late_sum as f64 / frames as f64 / 1e6
-            } else {
-                0.0
-            },
-            late_max as f64 / 1e6,
+            sample.received_fps,
+            sample.video_mbit_per_sec,
+            sample.rtt_ms,
+            sample.frame_jitter_avg_ms,
+            sample.frame_jitter_max_ms,
         );
+        if let Some(log) = performance_log.clone() {
+            let _ = tokio::task::spawn_blocking(move || {
+                if log.record(sample).is_err() {
+                    log::debug!("could not save a performance sample");
+                }
+            })
+            .await;
+        }
     }
 }

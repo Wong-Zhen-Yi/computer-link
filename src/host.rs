@@ -1325,7 +1325,6 @@ fn inject(
         if cancelled.load(Ordering::Acquire) {
             break;
         }
-        log::trace!("input {msg:?}");
         let result = match msg {
             Input::MouseAbs { x, y } => {
                 let w = screen.0.max(1) as f32;
@@ -1367,7 +1366,7 @@ fn inject(
                     enigo.raw(raw, direction(down))
                 }
                 None => {
-                    log::debug!("no native key for {code:?}");
+                    log::debug!("no native mapping for an input key");
                     Ok(())
                 }
             },
@@ -1378,8 +1377,8 @@ fn inject(
                 Ok(())
             }
         };
-        if let Err(e) = result {
-            log::debug!("input {msg:?} failed: {e}");
+        if result.is_err() {
+            log::debug!("input injection failed");
         }
     }
     release(&mut enigo, &mut keys, &mut buttons);

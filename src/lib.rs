@@ -16,6 +16,7 @@ mod launcher;
 mod mcp;
 mod media;
 mod net;
+mod performance;
 mod phone;
 mod power;
 mod preview;
@@ -107,6 +108,8 @@ enum Command {
         #[arg(long, value_enum, default_value_t = lan::Route::Auto)]
         via: lan::Route,
     },
+    /// Print the path to the local desktop streaming performance log.
+    Performance,
     /// Send files to another computer, over your LAN when both are on it.
     Send {
         /// Tailscale device name or IP.
@@ -371,6 +374,10 @@ fn run(cli: Cli) -> Result<()> {
             view_only,
             route: via,
         }),
+        Command::Performance => {
+            println!("{}", performance::Log::local()?.path().display());
+            Ok(())
+        }
         Command::Send {
             device,
             files,

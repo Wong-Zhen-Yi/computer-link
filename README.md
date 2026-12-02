@@ -566,6 +566,20 @@ Options: `--port` on every command, `cl host --encoder x264enc` and
 `cl connect --decoder avdec_h264` to force an element, `cl connect --view-only`
 to watch without sending input. `RUST_LOG=computer_link=debug` shows more detail.
 
+### Performance logging
+
+The viewer automatically saves streaming measurements from sessions opened via
+the launcher or `cl connect`. Run `cl performance` on the viewing computer to
+find the `performance.jsonl` file.
+
+The app saves one row about every five seconds while streaming. Each row
+contains the viewer build, received video frame rate and bitrate, network
+round-trip time, and average and maximum frame arrival jitter. The file
+contains no timestamps, session IDs, names, addresses, input events, or
+screen, audio, clipboard, or file contents. Computer Link stores the file
+locally for you to share if you choose. At 256 KiB, the app discards the oldest
+half of the log to make room for new samples.
+
 ## Coding agents
 
 `cl mcp` is a [Model Context Protocol](https://modelcontextprotocol.io) server
