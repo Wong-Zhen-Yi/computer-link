@@ -14,6 +14,8 @@ pub enum Command {
     Sleep(Host),
     /// Shut down a hosting computer. Save your work on it first.
     Shutdown(Host),
+    /// Restart a hosting computer. Save your work on it first.
+    Restart(Host),
     /// Wake a computer using the MAC address of its wired network adapter.
     Wake {
         /// MAC address, such as 00:11:22:33:44:55.
@@ -41,6 +43,7 @@ impl Command {
         let message = match self {
             Self::Sleep(host) => request(Some(&host.device), host.port, Power::Sleep).await?,
             Self::Shutdown(host) => request(Some(&host.device), host.port, Power::Shutdown).await?,
+            Self::Restart(host) => request(Some(&host.device), host.port, Power::Restart).await?,
             Self::Wake { mac, via, port } => {
                 let mac = parse_mac(&mac)?;
                 request(via.as_deref(), port, Power::Wake { mac }).await?
@@ -100,6 +103,7 @@ pub(crate) fn accepted_message(action: Power) -> &'static str {
     match action {
         Power::Sleep => "Sleep requested.",
         Power::Shutdown => "Shutdown requested.",
+        Power::Restart => "Restart requested.",
         Power::Wake { .. } => "Wake packet sent. Allow time for the computer to come online.",
     }
 }
@@ -107,7 +111,7 @@ pub(crate) fn accepted_message(action: Power) -> &'static str {
 pub(crate) async fn execute(action: Power) -> Result<()> {
     match action {
         Power::Wake { mac } => broadcast(mac),
-        Power::Sleep | Power::Shutdown => system_action(action).await,
+        Power::Sleep | Power::Shutdown | Power::Restart => system_action(action).await,
     }
 }
 
@@ -119,6 +123,7 @@ async fn system_action(action: Power) -> Result<()> {
         match action {
             Power::Sleep => &["--no-ask-password", "suspend"],
             Power::Shutdown => &["--no-ask-password", "poweroff"],
+            Power::Restart => &["--no-ask-password", "reboot"],
             Power::Wake { .. } => unreachable!(),
         },
     );
@@ -126,6 +131,7 @@ async fn system_action(action: Power) -> Result<()> {
     let (program, args): (std::path::PathBuf, &[&str]) = match action {
         Power::Sleep => (std::env::current_exe()?, &["windows-suspend"]),
         Power::Shutdown => ("shutdown.exe".into(), &["/s", "/t", "0"]),
+        Power::Restart => ("shutdown.exe".into(), &["/r", "/t", "0"]),
         Power::Wake { .. } => unreachable!(),
     };
     let mut command = tokio::process::Command::new(&program);
@@ -200,7 +206,7 @@ pub fn suspend_windows() -> Result<()> {
 
 #[cfg(not(any(target_os = "linux", windows)))]
 async fn system_action(_action: Power) -> Result<()> {
-    bail!("Sleep and shutdown are supported on systemd-based Linux and Windows hosts");
+    bail!("Sleep, shutdown and restart are supported on systemd-based Linux and Windows hosts");
 }
 
 /// Reads a MAC address written as `00:11:22:33:44:55`, `00-11-22-33-44-55`,

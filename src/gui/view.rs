@@ -915,7 +915,7 @@ impl Gui {
                 let pair = Button::new("Pair phone").kind(Kind::Ghost);
                 if ui
                     .add(pair)
-                    .on_hover_text("Control sleep, wake and shutdown from your phone")
+                    .on_hover_text("Control sleep, wake, restart and shutdown from your phone")
                     .clicked()
                 {
                     self.phone_pairing = Some(Default::default());

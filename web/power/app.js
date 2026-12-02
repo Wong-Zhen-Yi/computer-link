@@ -8,6 +8,7 @@ const mac = byId("mac");
 const port = byId("port");
 const wake = byId("wake");
 const sleep = byId("sleep");
+const restart = byId("restart");
 const shutdown = byId("shutdown");
 const status = byId("status");
 const refresh = byId("refresh");
@@ -59,7 +60,7 @@ function showDevice() {
 
 function updateButtons() {
   const target = computers[device.selectedIndex];
-  for (const element of [device, sleep, shutdown, refresh]) {
+  for (const element of [device, sleep, restart, shutdown, refresh]) {
     element.disabled = busy;
   }
   mac.disabled = port.disabled = wake.disabled = busy || !target || target.relay;
@@ -174,7 +175,7 @@ function ask(action, label) {
   const button = byId("confirm-action");
   button.onclick = () => confirm.close("confirm");
   button.textContent = label;
-  button.className = action === "shutdown" ? "danger" : "primary";
+  button.className = action === "sleep" ? "primary" : "danger";
   confirm.returnValue = "cancel";
   confirm.addEventListener("close", () => {
     if (confirm.returnValue === "confirm") void send(action);
@@ -192,6 +193,7 @@ mac.addEventListener("change", saveSettings);
 port.addEventListener("change", saveSettings);
 wake.addEventListener("click", () => void send("wake"));
 sleep.addEventListener("click", () => ask("sleep", "Sleep"));
+restart.addEventListener("click", () => ask("restart", "Restart"));
 shutdown.addEventListener("click", () => ask("shutdown", "Shut down"));
 refresh.addEventListener("click", () => void loadComputers());
 

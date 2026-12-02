@@ -21,7 +21,7 @@ experimental, as are the Windows and macOS desktop hosts. See [docs/design.md](d
   the LAN keeps working when either computer loses its internet connection.
   See [LAN sessions](#lan-sessions).
 - Send files over the LAN without opening a desktop session. See [File transfer](#file-transfer).
-- Pair a phone over Tailscale for sleep, wake and shutdown. See
+- Pair a phone over Tailscale for sleep, wake, restart and shutdown. See
   [Phone power controls](#phone-power-controls).
 
 ## Set up
@@ -340,11 +340,12 @@ cl connect room-pc --profile game
 
 ### Power controls
 
-Select a computer and open **Power…** in the launcher. **Sleep** and
-**Shut down** ask for confirmation and need Computer Link hosting or its phone
+Select a computer and open **Power…** in the launcher. **Sleep**, **Restart**
+and **Shut down** ask for confirmation and need Computer Link hosting or its phone
 power service running on the target, on systemd-based Linux or Windows. They
 are available while the target is online. The host uses its signed-in
-account’s power permissions. Save any open work before shutting it down.
+account’s power permissions. Save any open work before restarting or shutting
+it down. Restart requires a version of Computer Link that supports it on the target.
 
 For **Wake**, enable Wake-on-LAN in the target computer’s firmware and network
 adapter settings, then enter its wired adapter’s MAC address (as
@@ -359,11 +360,13 @@ After a request, the dialog watches the device list: it says when a woken
 computer comes online (or what to check if it hasn't after three minutes), and
 when a computer that was asked to sleep or shut down goes offline. A host that
 goes to sleep before it replies counts as asleep once it shows as offline.
+For Restart, the dialog reports whether the request was acknowledged.
 Waking from a full shutdown depends on the target’s hardware and OS settings.
 After a cold boot, hosting at sign-in starts when you sign in to the desktop.
 
 ```sh
 cl power sleep room-pc
+cl power restart room-pc
 cl power wake 00:11:22:33:44:55
 cl power wake 00:11:22:33:44:55 --via always-on-pc
 cl power shutdown room-pc
@@ -383,7 +386,7 @@ cl power shutdown room-pc
    after pairing to return to it in the same browser. Use **Unpair all
    phones** in the launcher to revoke access on that relay.
 
-For Sleep and Shut down, set up the power service with `cl config` on each
+For Sleep, Restart and Shut down, set up the power service with `cl config` on each
 target. It runs independently of desktop hosting. **Stop hosting** and
 **Host at sign-in** control desktop hosting and file transfers. To run the
 power service in the foreground, use `cl power-agent`. If the target uses
@@ -394,7 +397,7 @@ old host once to release the TCP port.
 For Wake, pair on a second Computer Link computer that stays awake on the target’s LAN.
 Enter the target’s wired adapter MAC address under **Connection settings**.
 That relay sends the Wake-on-LAN packet, including when the phone is away from
-home. The relay can itself sleep or shut down, which takes its panel offline.
+home. The relay's panel goes offline when the relay sleeps, restarts or shuts down.
 Run `cl config` on the relay if its firewall blocks TCP access to the host port.
 
 ### Clipboard sync

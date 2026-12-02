@@ -227,17 +227,18 @@ Hosts refuse the old library request.
 
 The launcher and `cl power` send a standalone `Request::Power` over QUIC. The
 host handles it after the same-owner Tailscale identity check, independently
-of the desktop session slot. Sleep and shutdown use the host OS's power
-management under the host account. `Reply::PowerAccepted` acknowledges an
+of the desktop session slot. Sleep, shutdown and restart use the host OS's
+power management under the host account. `Reply::PowerAccepted` acknowledges an
 accepted OS request or a sent wake packet. A power transition can interrupt the
-connection before a reply arrives.
+connection before a reply arrives. For restart, the launcher reports the
+request result because a reboot may complete between device list refreshes.
 
 Wake-on-LAN broadcasts a magic packet to UDP port 9 on the sender's private
 and link-local IPv4 subnets. The client can send it directly or ask an
 authenticated, awake Computer Link host on the target's LAN to broadcast it. The
 launcher keeps the target's MAC address and optional relay in its preferences.
-The power request and reply variants are appended so existing wire tags stay
-compatible.
+Power protocol variants are appended so existing wire tags stay compatible.
+`Power::Restart` follows `Power::Wake` in the action enum.
 
 ### Phone pairing
 
@@ -263,7 +264,7 @@ and JSON content type for POSTs. The browser keeps the selected computer, its
 Computer Link port and its Wake-on-LAN MAC address in local storage.
 
 The panel lists same-owner computers from Tailscale, including offline ones.
-Sleep and shutdown run locally for the relay or use the target's power
+Sleep, shutdown and restart run locally for the relay or use the target's power
 agent over HTTP. The native endpoint requires a non-safelisted identifying
 header, accepts no browser Origin, and uses the same-owner Tailscale check
 before dispatch. Clients can fall back to the existing QUIC power request

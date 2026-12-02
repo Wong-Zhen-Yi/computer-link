@@ -84,13 +84,14 @@ Power
 -----
 
 cl power sleep <device>        Puts a hosting computer to sleep.
+cl power restart <device>      Restarts a hosting computer. Save your work first.
 cl power shutdown <device>     Shuts down a hosting computer. Save your work first.
 cl power wake <mac>            Sends Wake-on-LAN from this computer to a wired MAC address.
 cl power wake <mac> --via <device>
                                Sends Wake-on-LAN through an online host on the target's LAN.
 cl power-agent                 Runs the phone power service without desktop hosting.
 
-Sleep and shutdown accept --port <port> for the target. Wake accepts
+Sleep, restart and shutdown accept --port <port> for the target. Wake accepts
 --port <port> for the relay when using --via. The default is 47820.
 Power-agent accepts --port <port> to set its listening port.
 

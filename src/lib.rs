@@ -171,7 +171,7 @@ enum Command {
         #[arg(long, default_value_t = proto::DEFAULT_PORT, value_parser = clap::value_parser!(u16).range(1..))]
         port: u16,
     },
-    /// Sleep, wake or shut down a computer.
+    /// Sleep, wake, restart or shut down a computer.
     Power {
         #[command(subcommand)]
         action: power::Command,

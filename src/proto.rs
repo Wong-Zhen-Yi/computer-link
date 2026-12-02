@@ -161,6 +161,7 @@ pub enum Power {
     Sleep,
     Shutdown,
     Wake { mac: [u8; 6] },
+    Restart,
 }
 
 /// One folder on the host and the folders inside it.
@@ -588,6 +589,11 @@ mod tests {
             request: Request::Power(Power::Sleep),
         };
         assert_eq!(postcard::to_stdvec(&hello).unwrap(), [1, 11, 0]);
+        let hello = Hello {
+            version: VERSION,
+            request: Request::Power(Power::Restart),
+        };
+        assert_eq!(postcard::to_stdvec(&hello).unwrap(), [1, 11, 3]);
         assert_eq!(postcard::to_stdvec(&Reply::PowerAccepted).unwrap(), [9]);
         let hello = Hello {
             version: VERSION,

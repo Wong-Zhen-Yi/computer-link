@@ -1,4 +1,4 @@
-//! Power controls for the selected computer: sleep, shut down and
+//! Power controls for the selected computer: sleep, restart, shut down and
 //! Wake-on-LAN, and whether the computer then went offline or came online.
 
 use std::time::{Duration, Instant};
@@ -66,11 +66,12 @@ fn address(name: &str, device: Option<&Device>) -> (String, String) {
     (target, key)
 }
 
-/// `Sleep` or `Shut down`, for buttons and messages.
+/// The action label for buttons and messages.
 fn verb(action: Power) -> &'static str {
     match action {
         Power::Sleep => "Sleep",
         Power::Shutdown => "Shut down",
+        Power::Restart => "Restart",
         Power::Wake { .. } => "Wake",
     }
 }
@@ -190,9 +191,10 @@ impl Gui {
 
             if let Some(action) = dialog.confirm {
                 ui.add_space(4.0);
-                let question = match action {
-                    Power::Shutdown => format!("Shut down {}?", dialog.name),
-                    _ => format!("Put {} to sleep?", dialog.name),
+                let question = if matches!(action, Power::Sleep) {
+                    format!("Put {} to sleep?", dialog.name)
+                } else {
+                    format!("{} {}?", verb(action), dialog.name)
                 };
                 ui.label(RichText::new(question).font(theme::semibold(13.0)));
                 help(
@@ -213,11 +215,11 @@ impl Gui {
                 return;
             }
 
-            section(ui, "SLEEP OR SHUT DOWN");
-            let can_power_off = online != Some(false);
-            ui.add_enabled_ui(!busy && can_power_off, |ui| {
+            ui.add_space(6.0);
+            let can_send_power = online != Some(false);
+            ui.add_enabled_ui(!busy && can_send_power, |ui| {
                 ui.horizontal(|ui| {
-                    for action in [Power::Sleep, Power::Shutdown] {
+                    for action in [Power::Sleep, Power::Restart, Power::Shutdown] {
                         let label = format!("{}…", verb(action));
                         if ui.add(Button::new(&label)).clicked() {
                             dialog.confirm = Some(action);
@@ -227,7 +229,7 @@ impl Gui {
                     }
                 });
             });
-            if can_power_off {
+            if can_send_power {
                 help(
                     ui,
                     "Needs Computer Link hosting or its phone power service running there, on \
@@ -339,13 +341,15 @@ impl Gui {
             let ctx = ctx.clone();
             dialog.result = None;
             dialog.pending = Some(recv);
-            // Only a computer in the device list can be watched.
-            dialog.watch = online.map(|_| Watch {
-                action,
-                since: Instant::now(),
-                refreshed: Instant::now(),
-                reached: None,
-            });
+            // A quick reboot can happen between device list refreshes.
+            dialog.watch = online
+                .filter(|_| !matches!(action, Power::Restart))
+                .map(|_| Watch {
+                    action,
+                    since: Instant::now(),
+                    refreshed: Instant::now(),
+                    reached: None,
+                });
             self.rt.spawn(async move {
                 let _ = send.send(power::request(target.as_deref(), port, action).await);
                 ctx.request_repaint();
@@ -419,6 +423,7 @@ impl Gui {
                     Power::Wake { .. } => format!("{name} is online."),
                     Power::Sleep => format!("{name} is asleep."),
                     Power::Shutdown => format!("{name} has shut down."),
+                    Power::Restart => power::accepted_message(watch.action).to_owned(),
                 };
                 status(ui, false, text, theme::GREEN);
             }

@@ -395,6 +395,7 @@ impl Site {
         let action = match request.action {
             PhoneAction::Sleep => Power::Sleep,
             PhoneAction::Shutdown => Power::Shutdown,
+            PhoneAction::Restart => Power::Restart,
             PhoneAction::Wake => {
                 ensure!(
                     !device.relay,
@@ -451,6 +452,7 @@ struct PowerRequest {
 enum PhoneAction {
     Sleep,
     Shutdown,
+    Restart,
     Wake,
 }
 

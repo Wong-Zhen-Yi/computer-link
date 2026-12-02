@@ -86,7 +86,7 @@ impl Gui {
             close = widgets::dialog_header(ui, "Pair phone", true);
             help(
                 ui,
-                "Control sleep, wake and shutdown from your phone. For Wake, pair with a \
+                "Control sleep, wake, restart and shutdown from your phone. For Wake, pair with a \
                  computer running Computer Link that stays awake on the target's network.",
             );
             ui.add_space(4.0);
