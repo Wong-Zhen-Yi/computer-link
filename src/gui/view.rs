@@ -1474,18 +1474,21 @@ fn session_row(ui: &mut Ui, session: &mut Session) -> bool {
         name_width,
     );
 
-    // Mute, beside Disconnect, while the session plays the host's sound.
-    let mut right = button_rect.left() - 20.0;
-    let mute = (running && session.mode == "Work / Game" && status.audio).then(|| {
-        let button = Button::new(if status.muted { "Unmute" } else { "Mute" });
+    let desktop = running && session.mode == "Work / Game";
+    let mut controls_left = button_rect.left();
+    let mut place_control = |label| {
+        let button = Button::new(label);
         let size = vec2(button.width(ui), 28.0);
-        let rect =
-            Rect::from_min_size(pos2(button_rect.left() - 8.0 - size.x, middle - 14.0), size);
-        right = rect.left() - 20.0;
+        controls_left -= 8.0 + size.x;
+        let rect = Rect::from_min_size(pos2(controls_left, middle - 14.0), size);
         (button, rect)
-    });
+    };
+    let mute = (desktop && status.audio)
+        .then(|| place_control(if status.muted { "Unmute" } else { "Mute" }));
+    let show = (desktop && !status.route.is_empty()).then(|| place_control("Show"));
 
     // Stream numbers, from the right.
+    let mut right = controls_left - 20.0;
     let stats = stream_stats(&status.stats);
     if running && rect.width() >= 700.0 {
         for &(value, unit) in stats.iter().rev() {
@@ -1558,6 +1561,13 @@ fn session_row(ui: &mut Ui, session: &mut Session) -> bool {
     if !details.is_empty() {
         response.on_hover_text(details);
     }
+    if let Some((button, rect)) = show
+        && widgets::place(ui, rect, button)
+            .on_hover_text(format!("Bring {}'s session window forward", session.device))
+            .clicked()
+    {
+        session.proc.command("show");
+    }
     if let Some((button, rect)) = mute
         && widgets::place(ui, rect, button)
             .on_hover_text("Ctrl+Alt+M in the session window")
@@ -1568,7 +1578,7 @@ fn session_row(ui: &mut Ui, session: &mut Session) -> bool {
             .command(if status.muted { "unmute" } else { "mute" });
     }
     let response = widgets::place(ui, button_rect, button);
-    let response = if running && session.mode == "Work / Game" {
+    let response = if desktop {
         response.on_hover_text("Ctrl+Alt+Q in the session window")
     } else {
         response

@@ -130,7 +130,9 @@ fallback shares the startup deadline so the host can reply within the client's
 - After accepting the session, the host offers clipboard sync on the control
   stream. An interactive viewer that supports it opts in and both sides exchange
   length-prefixed plain text on that stream. Each side takes a local baseline
-  before publishing changes. The host orders concurrent updates. Older builds
+  before publishing changes. Each viewer syncs while its window has keyboard
+  focus and takes a new baseline on each focus gain. Updates queued for a
+  previous focus period are discarded. The host orders concurrent updates. Older builds
   can still connect using the original handshake.
 - Video goes over one reliable QUIC stream, one length-prefixed H.264 access
   unit per frame. The design originally planned datagrams for video; a reliable
@@ -288,9 +290,14 @@ processes. The stop marker records the logon session ID (token
 runs in a kill-on-close job object, so ending the supervisor ends hosting.
 
 The launcher manages the host through the local socket. It launches each outgoing
-desktop connection in its own process and displays session logs.
-It sends a desktop connection commands one per line on stdin (`mute`, `unmute`,
-`toggle-mute`; `client::read_commands`, skipped when stdin is a terminal). The
+desktop connection in its own process so connections to different PCs can run
+concurrently. Each viewer keeps its own window, stream, and session controls.
+Viewer processes take a file lock while merging LAN pairings into
+`lan-hosts.json` so concurrent connections preserve each other's entries.
+The launcher sends commands to the selected viewer one per line on stdin
+(`show`, `mute`, `unmute`, `toggle-mute`; `client::read_commands`, skipped when
+stdin is a terminal). **Show** restores the window and asks the window manager
+to focus it. The
 client mutes through a `volume` element in its audio pipeline and logs `audio
 muted` or `audio unmuted`, which `interpret_session` reads to label the button,
 so Ctrl+Alt+M in the window and the launcher's button stay in step.

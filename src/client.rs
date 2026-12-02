@@ -12,7 +12,7 @@ use gstreamer as gst;
 use gstreamer::prelude::*;
 use gstreamer_app::AppSrc;
 use gstreamer_video::prelude::*;
-use tokio::sync::mpsc;
+use tokio::sync::{mpsc, watch};
 use winit::application::ApplicationHandler;
 use winit::dpi::{PhysicalPosition, PhysicalSize};
 use winit::event::{DeviceEvent, DeviceId, ElementState, MouseScrollDelta, WindowEvent};
@@ -100,13 +100,14 @@ pub fn run(opts: Options) -> Result<()> {
          Drop files on the window to send them to the host's received-files folder"
     );
 
+    let (clipboard_focus, focus) = watch::channel(None);
     if !opts.view_only {
         rt.spawn(async move {
             let result = async {
                 if let Some(proto::HostControl::ClipboardAvailable) =
                     proto::read_msg(&mut recv).await?
                 {
-                    let mut clipboard = clipboard::Sync::start(clipboard::Side::Viewer)?;
+                    let mut clipboard = clipboard::Sync::start(clipboard::Side::Viewer(focus))?;
                     proto::write_msg(&mut send, &proto::ClientControl::EnableClipboard).await?;
                     clipboard.exchange(&mut send, &mut recv).await?;
                 }
@@ -144,6 +145,8 @@ pub fn run(opts: Options) -> Result<()> {
         scroll: (0.0, 0.0),
         motion: (0.0, 0.0),
         view_only: opts.view_only,
+        clipboard_focus,
+        focus_generation: 0,
         muted: false,
         pointer: RemotePointer::default(),
         error: None,
@@ -715,6 +718,8 @@ enum UserEvent {
     FileDone,
     /// Mute (`Some(true)`), unmute or toggle (`None`) the sound.
     Mute(Option<bool>),
+    /// Bring this session's window forward at the launcher's request.
+    Show,
     /// The host's pointer changed shape.
     Pointer(proto::Cursor),
 }
@@ -730,8 +735,8 @@ struct RemotePointer {
     forwarded: bool,
 }
 
-/// Reads commands from the launcher, one per line on stdin: `mute`, `unmute`
-/// or `toggle-mute`. A terminal's stdin is left alone.
+/// Reads commands from the launcher, one per line on stdin. A terminal's
+/// stdin is left alone.
 fn read_commands(proxy: EventLoopProxy<UserEvent>) {
     use std::io::{BufRead, IsTerminal};
     if std::io::stdin().is_terminal() {
@@ -739,16 +744,17 @@ fn read_commands(proxy: EventLoopProxy<UserEvent>) {
     }
     std::thread::spawn(move || {
         for line in std::io::stdin().lock().lines().map_while(Result::ok) {
-            let mute = match line.trim() {
-                "mute" => Some(true),
-                "unmute" => Some(false),
-                "toggle-mute" => None,
+            let event = match line.trim() {
+                "mute" => UserEvent::Mute(Some(true)),
+                "unmute" => UserEvent::Mute(Some(false)),
+                "toggle-mute" => UserEvent::Mute(None),
+                "show" => UserEvent::Show,
                 other => {
                     log::debug!("unknown command {other:?}");
                     continue;
                 }
             };
-            if proxy.send_event(UserEvent::Mute(mute)).is_err() {
+            if proxy.send_event(event).is_err() {
                 return;
             }
         }
@@ -775,6 +781,8 @@ struct App {
     scroll: (f64, f64),
     motion: (f64, f64),
     view_only: bool,
+    clipboard_focus: watch::Sender<Option<u64>>,
+    focus_generation: u64,
     muted: bool,
     pointer: RemotePointer,
     error: Option<anyhow::Error>,
@@ -1073,6 +1081,12 @@ impl ApplicationHandler<UserEvent> for App {
                 event_loop.exit();
             }
             UserEvent::Mute(on) => self.set_muted(on.unwrap_or(!self.muted)),
+            UserEvent::Show => {
+                if let Some(w) = &self.window {
+                    w.set_minimized(false);
+                    w.focus_window();
+                }
+            }
             UserEvent::Pointer(msg) => self.pointer_changed(event_loop, msg),
             UserEvent::FileDone => {
                 self.sending = self.sending.saturating_sub(1);
@@ -1095,10 +1109,18 @@ impl ApplicationHandler<UserEvent> for App {
                     m.overlay.expose();
                 }
             }
-            WindowEvent::Focused(false) => {
-                self.send(Input::ReleaseAll);
-                if self.captured {
-                    self.set_captured(false);
+            WindowEvent::Focused(focused) => {
+                if focused {
+                    self.focus_generation += 1;
+                    self.clipboard_focus
+                        .send_replace(Some(self.focus_generation));
+                } else {
+                    self.clipboard_focus.send_replace(None);
+                    self.modifiers = ModifiersState::empty();
+                    self.send(Input::ReleaseAll);
+                    if self.captured {
+                        self.set_captured(false);
+                    }
                 }
             }
             WindowEvent::ModifiersChanged(m) => self.modifiers = m.state(),
@@ -1189,6 +1211,7 @@ impl ApplicationHandler<UserEvent> for App {
     }
 
     fn exiting(&mut self, _event_loop: &ActiveEventLoop) {
+        self.clipboard_focus.send_replace(None);
         // Stop playback before the window it draws into goes away.
         self.media = None;
         self.window = None;

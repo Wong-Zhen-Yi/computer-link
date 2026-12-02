@@ -264,7 +264,10 @@ window acts on it.
   settings** for the host port, encoder, received files and diagnostics
   (Escape closes it). The port and encoder can only change while hosting is
   stopped.
-- **Connect** opens a desktop session. You can turn on **View only**, and
+- **Connect** opens a desktop session in its own window. To connect to more
+  than one PC, return to the launcher, select another computer, and click
+  **Connect** again. Use **Show** in **Sessions** to bring a session forward
+  and **Disconnect** to end that connection. You can turn on **View only**, and
   **Connect over** picks **Auto** (the default: LAN when possible, otherwise
   Tailscale), **LAN only** or **Tailscale only**. **Advanced** holds the
   remote port and decoder, and its heading names either one when it isn't the
@@ -395,10 +398,11 @@ Run `cl config` on the relay if its firewall blocks TCP access to the host port.
 
 ### Clipboard sync
 
-In an interactive desktop session, copy text on either computer and paste it
-on the other. Sync starts with the next copy after connecting and works over
-both LAN and Tailscale when both ends support it. It shares plain text up to
-63 KiB. View-only sessions keep their clipboards separate.
+An interactive desktop session syncs new clipboard copies while its viewer
+window has keyboard focus. When you switch sessions, the new viewer keeps
+the current local clipboard as its starting point. Sync works over both LAN
+and Tailscale when both ends support it and shares plain text up to 63 KiB.
+View-only sessions keep their clipboards separate.
 
 ### File transfer
 

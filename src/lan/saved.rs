@@ -14,7 +14,7 @@
 //! host in to a different Tailscale user forgets every key. Deleting
 //! `lan-host.json` on the host revokes them all.
 
-use std::fs;
+use std::fs::{self, OpenOptions};
 use std::net::{IpAddr, Ipv4Addr};
 use std::path::{Path, PathBuf};
 use std::sync::Mutex;
@@ -312,6 +312,17 @@ fn read_hosts(path: &Path) -> Vec<SavedHost> {
 }
 
 fn write_host(path: &Path, host: SavedHost) -> Result<()> {
+    // Each viewer has its own process. Protect the whole read-modify-write
+    // so two viewers pairing with different hosts keep both entries.
+    let dir = path.parent().context("missing LAN pairing directory")?;
+    fs::create_dir_all(dir)?;
+    let lock = OpenOptions::new()
+        .read(true)
+        .write(true)
+        .create(true)
+        .truncate(false)
+        .open(dir.join("lan-hosts.lock"))?;
+    lock.lock()?;
     let mut hosts = read_hosts(path);
     if hosts.contains(&host) {
         return Ok(());
@@ -502,6 +513,42 @@ mod tests {
             assert!(hosts[0].matches(query), "{query}");
         }
         assert!(!hosts[0].matches("workshop"));
+        Ok(())
+    }
+
+    #[test]
+    fn concurrent_viewers_keep_every_hosts_pairing() -> Result<()> {
+        let dir = tempfile::tempdir()?;
+        let path = &dir.path().join(VIEWER_FILE);
+        let hosts: Vec<_> = (1..=8)
+            .map(|n| SavedHost {
+                name: format!("host-{n}"),
+                dns: String::new(),
+                os: "linux".into(),
+                tailscale: None,
+                addresses: vec![Ipv4Addr::new(192, 168, 1, n)],
+                certificate: vec![n],
+                key: [n; 32],
+            })
+            .collect();
+        let ready = &std::sync::Barrier::new(hosts.len());
+        std::thread::scope(|scope| {
+            let writers: Vec<_> = hosts
+                .iter()
+                .cloned()
+                .map(|host| {
+                    scope.spawn(move || {
+                        ready.wait();
+                        write_host(path, host)
+                    })
+                })
+                .collect();
+            for writer in writers {
+                writer.join().unwrap()?;
+            }
+            anyhow::Ok(())
+        })?;
+        assert_eq!(read_hosts(path), hosts);
         Ok(())
     }
 }
