@@ -7,7 +7,6 @@ use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
 use anyhow::{Context, Result, anyhow, bail};
-use bytes::Bytes;
 use enigo::{Axis, Coordinate, Direction, Enigo, Keyboard, Mouse};
 use gstreamer as gst;
 use gstreamer::prelude::*;
@@ -18,7 +17,7 @@ use tokio::task::JoinSet;
 use crate::media::{self, Pipe};
 use crate::profile::Profile;
 use crate::proto::{
-    self, ClientControl, Hello, HostInfo, Input, MouseButton, Reply, Request, VideoHeader,
+    self, ClientControl, Hello, HostInfo, Input, MouseButton, Reply, Request, VideoFrame,
 };
 use crate::{clipboard, cursor, hosting, lan, net, power, preview, seat, sync, tailnet, transfer};
 
@@ -679,12 +678,6 @@ async fn reply_with(
     .await?
 }
 
-struct Frame {
-    timestamp_us: u64,
-    keyframe: bool,
-    data: Bytes,
-}
-
 /// Drops delta frames until the next keyframe, and asks the encoder for one.
 /// Needed whenever a frame is skipped, since later frames depend on it.
 #[derive(Clone)]
@@ -730,7 +723,7 @@ fn start_video(
     profile: Profile,
     viewer: proto::Viewer,
     clock: Instant,
-    frames: mpsc::Sender<Frame>,
+    frames: mpsc::Sender<VideoFrame>,
     cancelled: &AtomicBool,
 ) -> Result<Video> {
     media::init()?;
@@ -776,7 +769,7 @@ fn try_video(
     profile: Profile,
     fps: u32,
     clock: Instant,
-    frames: mpsc::Sender<Frame>,
+    frames: mpsc::Sender<VideoFrame>,
     budget: Duration,
     cancelled: &AtomicBool,
 ) -> Result<Video> {
@@ -793,13 +786,13 @@ fn try_video(
     };
 
     let (ready_tx, ready_rx) = std::sync::mpsc::sync_channel::<Result<(u32, u32), String>>(2);
-    let first = Mutex::new(Some(ready_tx.clone()));
+    let mut first = Some(ready_tx);
     let cb_gate = gate.clone();
     sink.set_callbacks(
         AppSinkCallbacks::builder()
             .new_sample(move |sink| {
                 let sample = sink.pull_sample().map_err(|_| gst::FlowError::Eos)?;
-                if let Some(tx) = first.lock().unwrap().take() {
+                if let Some(tx) = first.take() {
                     let size = sample.caps().and_then(|c| c.structure(0)).and_then(|s| {
                         Some((
                             s.get::<i32>("width").ok()? as u32,
@@ -814,16 +807,20 @@ fn try_video(
                 if !cb_gate.admit(keyframe) {
                     return Ok(gst::FlowSuccess::Ok);
                 }
+                let slot = match frames.try_reserve() {
+                    Ok(slot) => slot,
+                    Err(mpsc::error::TrySendError::Full(())) => {
+                        cb_gate.request();
+                        return Ok(gst::FlowSuccess::Ok);
+                    }
+                    Err(mpsc::error::TrySendError::Closed(())) => return Ok(gst::FlowSuccess::Ok),
+                };
                 let map = buffer.map_readable().map_err(|_| gst::FlowError::Error)?;
-                let frame = Frame {
+                slot.send(VideoFrame {
                     timestamp_us: clock.elapsed().as_micros() as u64,
                     keyframe,
-                    data: Bytes::copy_from_slice(map.as_slice()),
-                };
-                if let Err(mpsc::error::TrySendError::Full(_)) = frames.try_send(frame) {
-                    // The network can't keep up. Skip ahead rather than queue.
-                    cb_gate.request();
-                }
+                    data: map.as_slice().to_vec(),
+                });
                 Ok(gst::FlowSuccess::Ok)
             })
             .build(),
@@ -915,7 +912,7 @@ fn start_audio(
 
 /// Encoded frames, with the delay limit applied.
 struct Frames {
-    rx: mpsc::Receiver<Frame>,
+    rx: mpsc::Receiver<VideoFrame>,
     gate: KeyframeGate,
     clock: Instant,
     max_age: Duration,
@@ -925,7 +922,7 @@ struct Frames {
 impl Frames {
     /// The next frame worth sending. Frames that waited too long are dropped,
     /// along with later delta frames, until a fresh keyframe arrives.
-    async fn next(&mut self) -> Option<Frame> {
+    async fn next(&mut self) -> Option<VideoFrame> {
         loop {
             let frame = self.rx.recv().await?;
             let age = self
@@ -1029,7 +1026,7 @@ impl Desktop {
     ) -> Startup {
         tokio::pin!(closed);
         let clock = Instant::now();
-        let (frames_tx, frames_rx) = mpsc::channel::<Frame>(4);
+        let (frames_tx, frames_rx) = mpsc::channel(4);
         let (audio_failed, audio_errors) = mpsc::unbounded_channel::<String>();
         let cancelled = Arc::new(AtomicBool::new(false));
         let encoder = shared.encoder.clone();
@@ -1218,13 +1215,7 @@ async fn session(
         let capture = pointer.as_ref().map(|p| p.capture.clone());
         let writer = async {
             while let Some(frame) = frames.next().await {
-                let header = VideoHeader {
-                    len: frame.data.len() as u32,
-                    timestamp_us: frame.timestamp_us,
-                    keyframe: frame.keyframe,
-                };
-                out.write_all(&header.encode()).await?;
-                out.write_all(&frame.data).await?;
+                frame.write(&mut out).await?;
             }
             anyhow::Ok(())
         };
@@ -1521,9 +1512,10 @@ mod local_host_smoke {
                     assert!(matches!(busy, Reply::Refused(reason) if reason.contains("already in a session")));
                 }
                 let mut video = conn.accept_uni().await?;
-                let mut bytes = [0; VideoHeader::SIZE];
-                tokio::time::timeout(Duration::from_secs(3), video.read_exact(&mut bytes)).await??;
-                assert!(VideoHeader::decode(&bytes).len > 0);
+                let frame = tokio::time::timeout(Duration::from_secs(3), VideoFrame::read(&mut video))
+                    .await??
+                    .context("host closed video before sending a frame")?;
+                assert!(!frame.data.is_empty());
                 assert!(client::probe(&endpoint, addr, None).await?.info.busy);
                 conn.close(0u32.into(), b"smoke test finished");
                 wait_for_slot(&endpoint, addr).await?;

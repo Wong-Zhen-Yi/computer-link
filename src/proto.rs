@@ -46,7 +46,7 @@ pub const VERSION: u32 = 1;
 pub const ALPN: &[u8] = b"ord/1";
 pub const DEFAULT_PORT: u16 = 47820;
 const MAX_MESSAGE: usize = 64 * 1024;
-/// Generous upper bound for one encoded frame (a 4K keyframe is far smaller).
+/// Generous upper bound for one encoded video or preview frame.
 pub const MAX_FRAME: usize = 16 * 1024 * 1024;
 
 #[derive(Debug, Serialize, Deserialize)]
@@ -467,17 +467,65 @@ pub enum Input {
     },
 }
 
-pub struct VideoHeader {
-    pub len: u32,
+/// A complete H.264 access unit on the desktop video stream.
+pub struct VideoFrame {
     /// Microseconds on the host's session clock when the frame left the encoder.
     pub timestamp_us: u64,
     pub keyframe: bool,
+    pub data: Vec<u8>,
+}
+
+impl VideoFrame {
+    pub async fn read(recv: &mut quinn::RecvStream) -> Result<Option<Self>> {
+        let mut header = [0; VideoHeader::SIZE];
+        match recv.read_exact(&mut header).await {
+            Ok(()) => {}
+            Err(quinn::ReadExactError::FinishedEarly(0)) => return Ok(None),
+            Err(e) => return Err(e.into()),
+        }
+        let header = VideoHeader::decode(&header);
+        if header.len as usize > MAX_FRAME {
+            bail!("video frame too large ({} bytes)", header.len);
+        }
+        let mut data = vec![0; header.len as usize];
+        recv.read_exact(&mut data).await?;
+        Ok(Some(Self {
+            timestamp_us: header.timestamp_us,
+            keyframe: header.keyframe,
+            data,
+        }))
+    }
+
+    pub async fn write(self, send: &mut quinn::SendStream) -> Result<()> {
+        if self.data.len() > MAX_FRAME {
+            bail!("video frame too large ({} bytes)", self.data.len());
+        }
+        let header = VideoHeader {
+            len: self.data.len() as u32,
+            timestamp_us: self.timestamp_us,
+            keyframe: self.keyframe,
+        };
+        // Hand ownership of the payload to Quinn's send buffer. Writing a
+        // borrowed slice would copy it while holding the connection lock.
+        let mut chunks = [
+            bytes::Bytes::copy_from_slice(&header.encode()),
+            self.data.into(),
+        ];
+        send.write_all_chunks(&mut chunks).await?;
+        Ok(())
+    }
+}
+
+struct VideoHeader {
+    len: u32,
+    timestamp_us: u64,
+    keyframe: bool,
 }
 
 impl VideoHeader {
-    pub const SIZE: usize = 13;
+    const SIZE: usize = 13;
 
-    pub fn encode(&self) -> [u8; Self::SIZE] {
+    fn encode(&self) -> [u8; Self::SIZE] {
         let mut b = [0u8; Self::SIZE];
         b[0..4].copy_from_slice(&self.len.to_le_bytes());
         b[4..12].copy_from_slice(&self.timestamp_us.to_le_bytes());
@@ -485,7 +533,7 @@ impl VideoHeader {
         b
     }
 
-    pub fn decode(b: &[u8; Self::SIZE]) -> Self {
+    fn decode(b: &[u8; Self::SIZE]) -> Self {
         Self {
             len: u32::from_le_bytes(b[0..4].try_into().unwrap()),
             timestamp_us: u64::from_le_bytes(b[4..12].try_into().unwrap()),
@@ -814,6 +862,66 @@ mod tests {
             (d.len, d.timestamp_us, d.keyframe),
             (123_456, 9_876_543_210, true)
         );
+    }
+
+    #[tokio::test]
+    async fn video_frames_keep_wire_format_across_partial_writes() -> Result<()> {
+        use crate::net::{self, Traffic};
+
+        let bind = "127.0.0.1:0".parse()?;
+        let (server, cert) = net::test_server(bind)?;
+        let client = net::lan_client(bind, cert.to_vec(), Traffic::Desktop)?;
+        let connect = client.connect(server.local_addr()?, net::CERT_NAME)?;
+        // Larger than the desktop send window, so the payload can't be sent
+        // in one write. Follow it with a small delta frame on the same stream.
+        let data: Vec<u8> = (0..2 * 1024 * 1024).map(|i| (i % 251) as u8).collect();
+        let writer = async {
+            let conn = server.accept().await.context("test server closed")?.await?;
+            let mut send = conn.open_uni().await?;
+            VideoFrame {
+                timestamp_us: 42,
+                keyframe: true,
+                data: data.clone(),
+            }
+            .write(&mut send)
+            .await?;
+            VideoFrame {
+                timestamp_us: 43,
+                keyframe: false,
+                data: vec![7, 8],
+            }
+            .write(&mut send)
+            .await?;
+            send.finish()?;
+            send.stopped().await?;
+            anyhow::Ok(())
+        };
+        let reader = async {
+            let conn = connect.await?;
+            let mut recv = conn.accept_uni().await?;
+            // Read the first frame as an older viewer would.
+            let mut header = [0; VideoHeader::SIZE];
+            recv.read_exact(&mut header).await?;
+            assert_eq!(header, [0, 0, 32, 0, 42, 0, 0, 0, 0, 0, 0, 0, 1]);
+            let mut received = vec![0; data.len()];
+            recv.read_exact(&mut received).await?;
+            assert_eq!(received, data);
+
+            let frame = VideoFrame::read(&mut recv)
+                .await?
+                .context("missing delta frame")?;
+            assert_eq!(
+                (frame.timestamp_us, frame.keyframe, frame.data),
+                (43, false, vec![7, 8])
+            );
+            assert!(VideoFrame::read(&mut recv).await?.is_none());
+            Ok(())
+        };
+        tokio::time::timeout(std::time::Duration::from_secs(10), async {
+            tokio::try_join!(writer, reader)?;
+            anyhow::Ok(())
+        })
+        .await?
     }
 
     #[test]

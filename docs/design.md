@@ -153,6 +153,9 @@ fallback shares the startup deadline so the host can reply within the client's
 - Video goes over one reliable QUIC stream, one length-prefixed H.264 access
   unit per frame. The design originally planned datagrams for video; a reliable
   stream avoids having to build loss recovery for multi-packet frames.
+  `proto::VideoFrame` owns framing on both sides. The host reserves a queue
+  slot before copying an encoded frame out of GStreamer, then hands that
+  payload directly to Quinn along with its header.
 - To keep delay from building up, the host bounds the queue between encoder and
   network, uses a 1 MB QUIC send window, and drops a frame when it is older
   than the profile allows (80 ms for Work / Game and 400 ms for legacy desktop

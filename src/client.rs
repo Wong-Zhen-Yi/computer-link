@@ -27,7 +27,7 @@ use crate::media::{self, Pipe};
 use crate::net::Traffic;
 use crate::profile::Profile;
 use crate::proto::{
-    self, FileFeatures, Hello, Input, MouseButton, Reply, Request, Session, VideoHeader,
+    self, FileFeatures, Hello, Input, MouseButton, Reply, Request, Session, VideoFrame,
 };
 use crate::tailnet::{self, Path};
 use crate::{clipboard, net, performance, transfer};
@@ -1522,40 +1522,29 @@ async fn receive_video(
     if let Some(proxy) = pointer {
         tokio::spawn(receive_pointer(conn.clone(), proxy));
     }
-    let mut header = [0u8; VideoHeader::SIZE];
-    loop {
-        match recv.read_exact(&mut header).await {
-            Ok(()) => {}
-            Err(quinn::ReadExactError::FinishedEarly(0)) => return Ok(()),
-            Err(e) => return Err(e.into()),
-        }
-        let h = VideoHeader::decode(&header);
-        if h.len as usize > proto::MAX_FRAME {
-            bail!("video frame too large ({} bytes)", h.len);
-        }
-        let mut data = vec![0u8; h.len as usize];
-        recv.read_exact(&mut data).await?;
-        let (pts, late) = playout.stamp(h.timestamp_us);
+    while let Some(frame) = VideoFrame::read(&mut recv).await? {
+        let (pts, late) = playout.stamp(frame.timestamp_us);
 
         {
             let mut stats = stats.lock().unwrap();
             stats.frames += 1;
-            stats.bytes += data.len() as u64;
+            stats.bytes += frame.data.len() as u64;
             stats.late_sum_ns += late;
             stats.late_max_ns = stats.late_max_ns.max(late);
         }
 
-        let mut buffer = gst::Buffer::from_mut_slice(data);
+        let mut buffer = gst::Buffer::from_mut_slice(frame.data);
         {
             let b = buffer.get_mut().unwrap();
             b.set_pts(pts);
-            if !h.keyframe {
+            if !frame.keyframe {
                 b.set_flags(gst::BufferFlags::DELTA_UNIT);
             }
         }
         src.push_buffer(buffer)
             .map_err(|e| anyhow!("video playback stopped: {e:?}"))?;
     }
+    Ok(())
 }
 
 async fn receive_pointer(conn: quinn::Connection, proxy: EventLoopProxy<UserEvent>) {

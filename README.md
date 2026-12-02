@@ -575,7 +575,8 @@ pressing Ctrl+Alt+Q ends the session, including during reconnection.
 Both `--profile work` and `--profile game` select the same preset. It captures
 at 60 fps, targets 30 Mbit/s for H.264 and 128 kbit/s for Opus, drops frames
 older than 80 ms before sending, and shows the newest decoded frame
-immediately on the client.
+immediately on the client. When the send queue fills, the host skips frames
+before copying their encoded data and requests a fresh keyframe.
 
 On a direct cable, check that the link runs at gigabit
 (`cat /sys/class/net/<interface>/speed` should print `1000`). A link that falls
