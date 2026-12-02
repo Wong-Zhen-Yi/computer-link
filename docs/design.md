@@ -50,6 +50,7 @@ input tests. Not yet tested between two machines.
 | `src/cursor.rs` | The X11 host's pointer shape (XFIXES), sent to a viewer that draws the pointer itself |
 | `src/seat.rs` | Linux: for a desktop session, brings a desktop that a screen locker switched away from back on screen through logind (`loginctl activate`), only when the seat shows a greeter or lock-screen session, and locks it again when the session ends. An `unlocked-session` marker in the control folder lets the supervisor (when its child exits) or the next host (at startup) lock it after a crash |
 | `src/preview.rs` | The screen preview: the host's one-JPEG-a-second capture (`Request::Preview`, `LanPreview`) and the launcher's viewer, which reconnects, idles while hidden and scales pictures to fit |
+| `src/load.rs` | The host's CPU and GPU usage and temperatures (`Request::Load`, `LanLoad`), streamed to the launcher's header meters every two seconds while someone watches |
 | `src/clipboard.rs` | Plain-text clipboard polling and exchange for native desktop sessions |
 | `src/sync.rs` | One-way folder mirroring to or from a host (`cl sync`, MCP `sync_folder`, folders dropped on the launcher): listing and comparing both sides, planning copies and deletions, the host's `SyncOp` server, and `--watch` |
 | `src/gui/setup.rs` | The Setup dialog (gear menu): runs `cl config --check`, `cl config --yes --keep-host` and `cl uninstall --yes` as child processes and shows their output by item, and the `askpass` window `sudo` asks through (`SUDO_ASKPASS` points at a temporary script that runs `computer-link askpass`; the child runs in its own session so `sudo` has no terminal) |
@@ -91,8 +92,11 @@ fallback shares the startup deadline so the host can reply within the client's
   first asks over Tailscale (`LanPair`) and receives the host's LAN addresses,
   its TLS certificate and a short-lived single-use ticket. The viewer binds to
   each of its own addresses that shares a subnet with the host, verifies the
-  host's certificate, and redeems the ticket (`LanSession`) on the first LAN
-  connection that answers. Other addresses are refused. In `auto` mode the
+  host's certificate, and redeems the ticket (`LanSession`) on the LAN
+  connection with the lowest round-trip time among those that answer within
+  150 ms of the first (`client::quickest`), so a direct cable beats Wi-Fi when
+  both reach the host. The other connections are closed. Other addresses are
+  refused. In `auto` mode the
   viewer falls back to an ordinary Tailscale session when no LAN path works.
 - The `LanPair` reply carries a `LanAccess` extension with a long-lived LAN
   key for the viewer's device (older viewers ignore it). The viewer saves the
@@ -218,6 +222,26 @@ failures, and closes the connection when the card hasn't been drawn for 5
 seconds (the launcher is minimized or the device isn't hosting). An older
 host can't read the new variant and drops the connection, which the viewer
 reports as a host that needs updating.
+
+### Host load
+
+While the selected host is hosting, the launcher's header asks it for
+`Request::Load` over Tailscale, or `LanLoad { ticket }` with a LAN ticket or
+saved key, along the same route as the preview (`transfer::open_route`). The
+host checks the same identity as for a preview, doesn't take the session
+slot, and serves up to eight watchers at once. It answers `Reply::Load`, then
+sends a `HostLoad` (CPU and GPU percent and °C, each optional) on the control
+stream half a second later and every two seconds after that, measuring only
+while a watcher is connected. CPU usage is the busy share of `/proc/stat`
+(idle and I/O wait count as idle) or `GetSystemTimes` between readings. The
+CPU temperature is the Linux `coretemp` package or `k10temp` `Tdie`/`Tctl`
+sensor, falling back to a CPU thermal zone; Windows reports none. GPU
+readings take the busiest and hottest of `nvidia-smi`'s GPUs and `amdgpu`'s
+`gpu_busy_percent` and hwmon sensor; a host where `nvidia-smi` fails stops
+trying it for that connection. The viewer (`load::Watcher`) reconnects with
+backoff up to 30 seconds, which keeps an older host that drops the unknown
+request cheap, hides readings older than 7 seconds, and disconnects when the
+header hasn't been drawn for 5 seconds.
 
 The retired `Request::Library` and `Reply::Library` variants keep their
 postcard indexes so file-transfer and other protocol messages stay compatible.

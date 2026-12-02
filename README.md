@@ -275,6 +275,14 @@ window acts on it.
   default. The mouse starts uncaptured. Hover **Connect** for the session
   window's shortcuts, which the **Sessions** heading also lists while a
   desktop session is open.
+- **CPU and GPU meters.** While the selected computer is hosting, its header
+  shows CPU and GPU usage and temperature, updated every two seconds over the
+  same route as the screen. A temperature turns amber when it runs hot (85 °C
+  for the CPU, 83 °C for the GPU). Linux hosts report CPU usage and
+  temperature (Intel `coretemp`, AMD `k10temp`, or a board thermal zone), and
+  AMD GPUs through `amdgpu`. Windows hosts report CPU usage but not its
+  temperature. NVIDIA GPUs are read through `nvidia-smi` on both systems. A
+  meter with nothing to report is left out, and older hosts show none.
 - **Wake.** When the selected computer is offline and its Wake-on-LAN MAC
   address is saved under **Power…**, **Wake** takes the place of **Connect**.
 - **Screen.** Under the connection controls, the launcher shows a view-only
@@ -656,7 +664,9 @@ has an address on the same subnet as the viewer. This skips Tailscale's
 WireGuard tunnel and its smaller packets (the session stays encrypted by QUIC),
 and works on home Wi-Fi, a wired network, or a
 direct Ethernet cable between the two computers (their automatic `169.254.x.x`
-addresses count as a LAN).
+addresses count as a LAN). When the computers share more than one network, such
+as a cable and Wi-Fi, the viewer tries them all and streams over the one with
+the lowest round-trip time.
 
 Saving a new LAN pairing is best effort. If another viewer holds the pairing
 file lock for too long, the connection can still proceed with its current

@@ -453,8 +453,13 @@ pub(crate) async fn open_lan(
     }
 }
 
+/// How much longer the other LAN paths get once the first answers, so a
+/// quicker one (a cable next to Wi-Fi) still wins when it answers a little later.
+const LAN_GRACE: Duration = Duration::from_millis(150);
+
 /// Races a QUIC connection to every host address on a subnet this computer
-/// shares, pinning `certificate`, and keeps the first that answers.
+/// shares, pinning `certificate`, and keeps the one with the lowest round-trip
+/// time among those that answer within [`LAN_GRACE`] of the first.
 async fn connect_lan(
     local: &[(Ipv4Addr, u8)],
     addresses: &[Ipv4Addr],
@@ -483,19 +488,57 @@ async fn connect_lan(
             let conn = tokio::time::timeout(Duration::from_secs(2), connecting)
                 .await
                 .map_err(|_| anyhow!("no answer from {remote}"))??;
-            log::info!("direct LAN path from {mine} to {remote}");
-            anyhow::Ok((endpoint, conn))
+            anyhow::Ok((mine, remote, endpoint, conn))
         });
     }
+    let mut opened = quickest(attempts, LAN_GRACE, |(_, _, _, conn)| conn.rtt())
+        .await
+        .context("could not reach the host on the LAN; check its firewall allows UDP on the LAN")?;
+    let (mine, remote, endpoint, conn) = opened.remove(0);
+    for (other, theirs, slower, _) in opened {
+        log::info!("leaving the slower LAN path from {other} to {theirs}");
+        slower.close(0u32.into(), b"another LAN path is quicker");
+    }
+    log::info!(
+        "direct LAN path from {mine} to {remote} ({} ms round trip)",
+        conn.rtt().as_millis()
+    );
+    Ok((endpoint, conn))
+}
+
+/// Waits for the first attempt to succeed, then up to `grace` longer for the
+/// rest, and returns every success with the lowest `rtt` first. Attempts still
+/// running after that are cancelled. Fails with the last error when none succeed.
+async fn quickest<T: 'static>(
+    mut attempts: tokio::task::JoinSet<Result<T>>,
+    grace: Duration,
+    rtt: impl Fn(&T) -> Duration,
+) -> Result<Vec<T>> {
+    let mut opened = Vec::new();
     let mut last = anyhow!("no LAN route");
-    while let Some(result) = attempts.join_next().await {
+    let mut deadline = None;
+    loop {
+        let next = match deadline {
+            None => attempts.join_next().await,
+            Some(deadline) => match tokio::time::timeout_at(deadline, attempts.join_next()).await {
+                Ok(next) => next,
+                Err(_) => break,
+            },
+        };
+        let Some(result) = next else { break };
         match result? {
-            Ok(opened) => return Ok(opened),
+            Ok(t) => {
+                deadline.get_or_insert_with(|| tokio::time::Instant::now() + grace);
+                opened.push(t);
+            }
             Err(e) => last = e,
         }
     }
-    Err(last
-        .context("could not reach the host on the LAN; check its firewall allows UDP on the LAN"))
+    if opened.is_empty() {
+        return Err(last);
+    }
+    opened.sort_by_key(|t| rtt(t));
+    Ok(opened)
 }
 
 async fn pair_lan(
@@ -1605,5 +1648,75 @@ async fn report(conn: quinn::Connection, stats: Arc<Mutex<Stats>>) {
         {
             log::debug!("could not forward a performance sample");
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// An attempt that finishes after `after_ms` with a path `name` whose
+    /// round trip is `rtt_ms`, or fails when `rtt_ms` is `None`.
+    fn attempt(
+        set: &mut tokio::task::JoinSet<Result<(&'static str, Duration)>>,
+        name: &'static str,
+        after_ms: u64,
+        rtt_ms: Option<u64>,
+    ) {
+        set.spawn(async move {
+            tokio::time::sleep(Duration::from_millis(after_ms)).await;
+            match rtt_ms {
+                Some(ms) => Ok((name, Duration::from_millis(ms))),
+                None => Err(anyhow!("{name} did not answer")),
+            }
+        });
+    }
+
+    #[tokio::test]
+    async fn quicker_path_answering_later_still_wins() {
+        let mut set = tokio::task::JoinSet::new();
+        attempt(&mut set, "wifi", 0, Some(60));
+        attempt(&mut set, "cable", 40, Some(1));
+        let opened = quickest(set, Duration::from_millis(300), |(_, rtt)| *rtt)
+            .await
+            .unwrap();
+        let names: Vec<_> = opened.iter().map(|(name, _)| *name).collect();
+        assert_eq!(names, ["cable", "wifi"]);
+    }
+
+    #[tokio::test]
+    async fn does_not_wait_past_the_grace_period() {
+        let mut set = tokio::task::JoinSet::new();
+        attempt(&mut set, "wifi", 0, Some(60));
+        attempt(&mut set, "stuck", 5_000, Some(1));
+        let started = std::time::Instant::now();
+        let opened = quickest(set, Duration::from_millis(50), |(_, rtt)| *rtt)
+            .await
+            .unwrap();
+        assert!(started.elapsed() < Duration::from_secs(2));
+        assert_eq!(opened.len(), 1);
+        assert_eq!(opened[0].0, "wifi");
+    }
+
+    #[tokio::test]
+    async fn failures_before_a_success_are_skipped() {
+        let mut set = tokio::task::JoinSet::new();
+        attempt(&mut set, "down", 0, None);
+        attempt(&mut set, "cable", 20, Some(1));
+        let opened = quickest(set, Duration::from_millis(50), |(_, rtt)| *rtt)
+            .await
+            .unwrap();
+        assert_eq!(opened[0].0, "cable");
+    }
+
+    #[tokio::test]
+    async fn reports_the_last_error_when_nothing_answers() {
+        let mut set = tokio::task::JoinSet::new();
+        attempt(&mut set, "first", 0, None);
+        attempt(&mut set, "second", 20, None);
+        let err = quickest(set, Duration::from_millis(50), |(_, rtt)| *rtt)
+            .await
+            .unwrap_err();
+        assert_eq!(err.to_string(), "second did not answer");
     }
 }

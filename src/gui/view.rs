@@ -7,10 +7,11 @@ use eframe::egui::{
 };
 
 use super::widgets::{self, Button, Icon, Kind};
-use super::{AppState, Device, Gui, Session, backups, screen, theme};
+use super::{AppState, Device, Gui, LoadWatch, Session, backups, screen, theme};
 use crate::lan::Route;
+use crate::proto::HostLoad;
 use crate::tailnet::{self, Node};
-use crate::{hosting, media, traffic};
+use crate::{hosting, load, media, traffic};
 
 const RAIL_WIDTH: f32 = 292.0;
 /// Narrower than this, the sidebar folds into the main column.
@@ -948,7 +949,9 @@ impl Gui {
             || (net.probe_port == Some(self.remote_port)
                 && matches!(state, Some(AppState::Ready | AppState::Busy)));
 
-        self.connection_card(ui, device, state, can_connect);
+        let watched = can_share && !target.is_empty();
+        let load = self.follow_load(ui.ctx(), watched.then_some(target.as_str()));
+        self.connection_card(ui, device, state, can_connect, load);
         ui.add_space(GAP - ui.spacing().item_spacing.y);
 
         // The screen takes whatever the backups and sessions lists leave.
@@ -994,6 +997,7 @@ impl Gui {
         device: Option<&Device>,
         state: Option<&AppState>,
         ready: bool,
+        load: Option<HostLoad>,
     ) {
         let target = self.selection.device.clone();
         let manual = self.manual_target && !target.is_empty();
@@ -1001,7 +1005,7 @@ impl Gui {
             .inner_margin(Margin::symmetric(18, 14))
             .show(ui, |ui| {
                 ui.set_width(ui.available_width());
-                device_summary(ui, &target, manual, device, state);
+                device_summary(ui, &target, manual, device, state, load);
                 ui.add_space(4.0);
                 widgets::rule(ui);
                 ui.add_space(4.0);
@@ -1356,6 +1360,61 @@ fn link_chip(
     response.on_hover_text(detail);
 }
 
+/// The host's CPU and GPU meters, in a right-to-left layout. A meter with
+/// neither reading is left out.
+fn load_meters(ui: &mut Ui, target: &str, load: &HostLoad) {
+    let unknown = |what: &str| format!("{target} doesn't report its {what}");
+    let gpu = (load.gpu_percent, load.gpu_celsius);
+    if gpu != (None, None) {
+        let mut hover = format!("GPU utilization and temperature on {target}");
+        if gpu.1.is_none() {
+            hover = format!("{hover}. {}", unknown("GPU temperature"));
+        }
+        widgets::meter(ui, "GPU", gpu.0, gpu.1, 83).on_hover_text(hover);
+    }
+    let cpu = (load.cpu_percent, load.cpu_celsius);
+    if cpu != (None, None) {
+        let mut hover = format!("CPU usage across all cores and package temperature on {target}");
+        if cpu.1.is_none() {
+            hover = format!("{hover}. {}", unknown("CPU temperature"));
+        }
+        widgets::meter(ui, "CPU", cpu.0, cpu.1, 85).on_hover_text(hover);
+    }
+}
+
+impl Gui {
+    /// Watches `device`'s load, or stops when `None`, and returns the latest
+    /// reading. A new route or port reconnects.
+    fn follow_load(&mut self, ctx: &egui::Context, device: Option<&str>) -> Option<HostLoad> {
+        let Some(device) = device else {
+            self.load = None;
+            return None;
+        };
+        let (port, route) = (self.remote_port, self.route);
+        let current = self
+            .load
+            .as_ref()
+            .is_some_and(|l| (l.device.as_str(), l.port, l.route) == (device, port, route));
+        if !current {
+            let ctx = ctx.clone();
+            let watcher = load::Watcher::start(
+                self.rt.handle(),
+                device.to_owned(),
+                port,
+                route,
+                move || ctx.request_repaint(),
+            );
+            self.load = Some(LoadWatch {
+                device: device.to_owned(),
+                port,
+                route,
+                watcher,
+            });
+        }
+        self.load.as_ref().and_then(|l| l.watcher.latest())
+    }
+}
+
 /// The selected device's name, system, address and hosting state.
 fn device_summary(
     ui: &mut Ui,
@@ -1363,6 +1422,7 @@ fn device_summary(
     manual: bool,
     device: Option<&Device>,
     state: Option<&AppState>,
+    load: Option<HostLoad>,
 ) {
     let width = ui.available_width();
     ui.allocate_ui_with_layout(
@@ -1377,6 +1437,11 @@ fn device_summary(
                 }
             } else if manual {
                 widgets::pill(ui, "Manual address", theme::MUTED, theme::RAISED);
+            }
+            // Leave the name room on narrow windows.
+            if let Some(load) = load.filter(|_| width >= 760.0) {
+                ui.add_space(6.0);
+                load_meters(ui, target, &load);
             }
             ui.with_layout(Layout::left_to_right(Align::Center), |ui| {
                 let symbol = device.map_or(Icon::Monitor, |d| device_icon(&d.node.os));

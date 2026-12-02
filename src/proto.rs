@@ -16,6 +16,8 @@
 //!   appends `UploadResume` and waits for `UploadReply::Resume` first.
 //! - preview (the control stream of a `Preview` or `LanPreview` connection):
 //!   after `Reply::Preview`, a JPEG of the host's screen about once a second.
+//! - load (the control stream of a `Load` or `LanLoad` connection): after
+//!   `Reply::Load`, a `HostLoad` about every two seconds.
 //! - sync (bidirectional, client opens one per operation, on a `Sync` or
 //!   `LanSync` connection): a `SyncOp`, then what that operation describes.
 //!
@@ -130,6 +132,15 @@ pub enum Request {
         build: String,
         sample: crate::performance::Sample,
     },
+    /// Watches the host's CPU and GPU load and temperatures. The host answers
+    /// `Reply::Load`, then sends a `HostLoad` on the control stream about every
+    /// two seconds until the viewer closes the connection.
+    Load,
+    /// Redeems a `LanPair` ticket or a saved LAN key on the direct LAN
+    /// connection to watch the host's load, like `Load`.
+    LanLoad {
+        ticket: LanTicket,
+    },
 }
 
 #[derive(Debug, Serialize, Deserialize)]
@@ -154,6 +165,8 @@ pub enum Reply {
     /// Accepts a `Preview`: frames follow on the same stream.
     Preview,
     PerformanceSaved,
+    /// Accepts a `Load`: `HostLoad` messages follow on the same stream.
+    Load,
 }
 
 #[derive(Debug, Clone, Copy, Serialize, Deserialize)]
@@ -242,6 +255,21 @@ pub enum Cursor {
 pub struct HostBuild {
     /// The full commit hash, or `None` for a build that doesn't know it.
     pub commit: Option<String>,
+}
+
+/// How busy and how hot the host is, on a `Load` stream. Each reading is
+/// `None` when the host can't measure it, such as the GPU on a computer
+/// without a supported one.
+#[derive(Debug, Default, Clone, Copy, PartialEq, Serialize, Deserialize)]
+pub struct HostLoad {
+    /// Busy time across all cores since the last reading, in percent.
+    pub cpu_percent: Option<u8>,
+    /// The CPU package temperature, in degrees Celsius.
+    pub cpu_celsius: Option<u8>,
+    /// The busiest GPU's utilization, in percent.
+    pub gpu_percent: Option<u8>,
+    /// The hottest GPU's temperature, in degrees Celsius.
+    pub gpu_celsius: Option<u8>,
 }
 
 /// A placeholder for a removed message. It reads any payload an older peer
@@ -609,6 +637,17 @@ mod tests {
         };
         assert_eq!(postcard::to_stdvec(&hello).unwrap(), [1, 15, 5]);
         assert_eq!(postcard::to_stdvec(&Reply::Preview).unwrap(), [10]);
+        let hello = Hello {
+            version: VERSION,
+            request: Request::Load,
+        };
+        assert_eq!(postcard::to_stdvec(&hello).unwrap(), [1, 18]);
+        let hello = Hello {
+            version: VERSION,
+            request: Request::LanLoad { ticket: [7; 32] },
+        };
+        assert_eq!(postcard::to_stdvec(&hello).unwrap()[..3], [1, 19, 7]);
+        assert_eq!(postcard::to_stdvec(&Reply::Load).unwrap(), [12]);
     }
 
     #[test]

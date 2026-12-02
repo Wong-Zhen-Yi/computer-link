@@ -13,6 +13,7 @@ mod host;
 mod hosting;
 mod lan;
 mod launcher;
+mod load;
 mod mcp;
 mod media;
 mod net;

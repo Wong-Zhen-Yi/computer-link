@@ -454,6 +454,14 @@ struct Selection {
     device: String,
 }
 
+/// The selected device's CPU and GPU load, while it is hosting.
+struct LoadWatch {
+    device: String,
+    port: u16,
+    route: Route,
+    watcher: crate::load::Watcher,
+}
+
 struct Gui {
     /// Restart and focus requests, when this window is the launcher.
     launcher: Option<launcher::Signals>,
@@ -507,6 +515,7 @@ struct Gui {
     foreground_host: Option<Proc>,
     /// The selected device's screen, while it is hosting.
     preview: Option<screen::Preview>,
+    load: Option<LoadWatch>,
     log: Log,
     show_log: bool,
     debug_logs: bool,
@@ -586,6 +595,7 @@ impl Gui {
             #[cfg(not(any(target_os = "linux", windows)))]
             foreground_host: None,
             preview: None,
+            load: None,
             log: Arc::default(),
             show_log: false,
             debug_logs: stored("debug_logs").as_deref() == Some("true"),

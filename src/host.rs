@@ -467,6 +467,17 @@ async fn handle(
             };
             return preview::serve(conn, send, device, max_width).await;
         }
+        (Some(_), Request::Load) => return crate::load::serve(conn, send).await,
+        (None, Request::LanLoad { ticket }) => {
+            if shared.redeem(ticket).is_none() {
+                return reply(
+                    &mut send,
+                    Reply::Refused("LAN pairing expired or is invalid".into()),
+                )
+                .await;
+            }
+            return crate::load::serve(conn, send).await;
+        }
         (Some(_), Request::Folders { path }) => {
             let response =
                 match tokio::task::spawn_blocking(move || transfer::list_folders(path.as_deref()))
