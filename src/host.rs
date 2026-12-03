@@ -74,6 +74,7 @@ async fn listen(
     };
     tokio::pin!(shutdown);
     let program = update::Program::running().ok().map(Arc::new);
+    log::info!("hosting with Computer Link {}", update::version_label());
     // This host holds the control lock, so no session is running: lock a
     // desktop that a host which died mid-session left unlocked.
     tokio::task::spawn_blocking(crate::seat::relock_left_unlocked);
@@ -423,15 +424,22 @@ async fn handle(
                 .await;
             };
             log::info!("{} requested a Computer Link update", peer.device);
-            let result = tokio::task::spawn_blocking(move || update::from_remote(&program)).await?;
-            let response = match result {
-                Ok(commit) => Reply::Updated(commit),
+            return match tokio::task::spawn_blocking(move || update::install_for_host(&program))
+                .await?
+            {
+                Ok(installed) => {
+                    reply_with(
+                        &mut send,
+                        Reply::Updated(installed.commit),
+                        installed.restart_pending,
+                    )
+                    .await
+                }
                 Err(e) => {
                     log::warn!("remote update failed: {e:#}");
-                    Reply::Refused(format!("{e:#}"))
+                    reply(&mut send, Reply::Refused(format!("{e:#}"))).await
                 }
             };
-            return reply(&mut send, response).await;
         }
         (Some(_), Request::RetiredPhoneLink) => {
             return reply(
@@ -598,12 +606,36 @@ async fn handle(
     };
     log::info!("{device} requested {profile}");
     let encoder_settings = media::EncoderSettings::new(profile, direct_lan);
-    let result = session(&conn, send, recv, encoder_settings, viewer, &shared, device).await;
+    let began = std::time::Instant::now();
+    let result = session(
+        &conn,
+        send,
+        recv,
+        encoder_settings,
+        viewer,
+        &shared,
+        &device,
+    )
+    .await;
+    let elapsed = began.elapsed().as_secs_f32();
     match &result {
-        Ok(()) => conn.close(0u32.into(), b"desktop session ended"),
+        Ok(()) => {
+            let reason = match conn.close_reason() {
+                Some(quinn::ConnectionError::ApplicationClosed(close)) => {
+                    format!(
+                        "viewer closed the connection ({:?})",
+                        String::from_utf8_lossy(&close.reason)
+                    )
+                }
+                Some(error) => error.to_string(),
+                None => "session streams finished".into(),
+            };
+            log::info!("{device} desktop session ended after {elapsed:.1} s: {reason}");
+            conn.close(0u32.into(), b"desktop session ended");
+        }
         Err(e) => {
             let reason = format!("{e:#}");
-            log::warn!("desktop session ended: {reason}");
+            log::warn!("{device} desktop session ended after {elapsed:.1} s: {reason}");
             conn.close(1u32.into(), reason.as_bytes());
         }
     }
@@ -1207,7 +1239,7 @@ async fn session(
     encoder_settings: media::EncoderSettings,
     viewer: proto::Viewer,
     shared: &Shared,
-    device: String,
+    device: &str,
 ) -> Result<()> {
     let audio: AudioOut = {
         let conn = conn.clone();
@@ -1338,7 +1370,7 @@ async fn session(
             r = control => r.context("control stream"),
             r = input => r.context("receiving input"),
             // Files dropped on the viewer's window. Returns once the connection closes.
-            () = transfer::receive_all(conn.clone(), device, None) => Ok(()),
+            () = transfer::receive_all(conn.clone(), device.to_owned(), None) => Ok(()),
             e = failures.next() => Err(e),
         };
         // A client hanging up shows up first as a failed read on some stream.

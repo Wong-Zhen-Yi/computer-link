@@ -6,6 +6,7 @@
 //! of 0 when the screen hasn't changed. Previews don't take the desktop
 //! session slot, so they keep working while someone is connected.
 
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
@@ -26,6 +27,7 @@ use crate::transfer;
 const MAX_WIDTH: u32 = 2560;
 /// How many previews a host serves at once.
 static SLOTS: Semaphore = Semaphore::const_new(4);
+static NEXT_PREVIEW: AtomicU64 = AtomicU64::new(1);
 /// How long the host waits for the first picture before giving up.
 const FIRST_WITHIN: Duration = Duration::from_secs(6);
 /// A host that sends nothing for this long has stopped.
@@ -55,19 +57,27 @@ pub async fn serve(
         Err(e) => return refuse(&mut send, format!("could not capture the screen: {e:#}")).await,
     };
     // Wait for the first picture, so the viewer hears why there is none.
-    let first = tokio::time::timeout(FIRST_WITHIN, async {
+    let first_picture = async {
         tokio::select! {
             changed = latest.changed() => changed.map_err(|_| anyhow!("the capture stopped")),
             Some(e) = failed.recv() => Err(anyhow!(e)),
         }
-    })
-    .await
-    .unwrap_or_else(|_| Err(anyhow!("no picture within {FIRST_WITHIN:?}")));
+    };
+    let first = tokio::select! {
+        _ = conn.closed() => {
+            stop(pipe).await;
+            return Ok(());
+        }
+        result = tokio::time::timeout(FIRST_WITHIN, first_picture) => {
+            result.unwrap_or_else(|_| Err(anyhow!("no picture within {FIRST_WITHIN:?}")))
+        }
+    };
     if let Err(e) = first {
         stop(pipe).await;
         return refuse(&mut send, format!("could not capture the screen: {e:#}")).await;
     }
-    log::info!("{device} is watching a preview of this screen");
+    let id = NEXT_PREVIEW.fetch_add(1, Ordering::Relaxed);
+    log::info!("{device} is watching a preview of this screen (connection {id})");
     let result = async {
         proto::write_msg(&mut send, &Reply::Preview).await?;
         let mut last = Bytes::new();
@@ -94,13 +104,13 @@ pub async fn serve(
     .await;
     stop(pipe).await;
     match &result {
-        Ok(()) => log::info!("{device} stopped watching this screen"),
-        Err(e) if conn.close_reason().is_some() => {
-            log::info!("{device} stopped watching this screen");
-            log::debug!("preview ended: {e:#}");
+        _ if conn.close_reason().is_some() => {
+            log::info!("{device} stopped watching this screen (connection {id})");
+            log::debug!("preview {id} ended: {:?}", conn.close_reason());
             return Ok(());
         }
-        Err(e) => log::warn!("preview for {device} ended: {e:#}"),
+        Ok(()) => log::info!("{device} stopped watching this screen (connection {id})"),
+        Err(e) => log::warn!("preview {id} for {device} ended: {e:#}"),
     }
     result
 }
@@ -284,6 +294,15 @@ async fn run(
     }
 }
 
+/// Closes the QUIC connection even when the watch future is cancelled.
+struct PreviewConnection(transfer::Opened);
+
+impl Drop for PreviewConnection {
+    fn drop(&mut self) {
+        self.0.conn.close(0u32.into(), b"preview closed");
+    }
+}
+
 /// One preview connection. Returns `Ok` when the launcher stopped showing it.
 async fn watch(
     device: &str,
@@ -292,7 +311,8 @@ async fn watch(
     shared: &Mutex<Shared>,
     repaint: &Repaint,
 ) -> Result<()> {
-    let opened = transfer::open_route(device, port, route).await?;
+    let connection = PreviewConnection(transfer::open_route(device, port, route).await?);
+    let opened = &connection.0;
     let request = match opened.ticket {
         Some(ticket) => Request::LanPreview {
             ticket,
@@ -457,7 +477,12 @@ mod tests {
             assert_eq!(picture.width, 640);
             assert_eq!(picture.rgba.len(), picture.width * picture.height * 4);
 
-            conn.close(0u32.into(), b"done");
+            drop(PreviewConnection(transfer::Opened {
+                endpoint,
+                conn,
+                ticket: None,
+                via: "test",
+            }));
             tokio::time::timeout(Duration::from_secs(5), host).await???;
             Ok(())
         })

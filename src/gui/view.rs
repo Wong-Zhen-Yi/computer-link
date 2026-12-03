@@ -10,7 +10,8 @@ use eframe::egui::{
 
 use super::widgets::{self, Button, Icon, Kind};
 use super::{
-    AppState, Device, Gui, LOCAL_NETWORK_LABEL, LoadWatch, Session, backups, screen, theme,
+    AppState, Device, Gui, LOCAL_NETWORK_LABEL, LoadWatch, Session, backups, screen, terminal,
+    theme,
 };
 use crate::lan::Route;
 use crate::proto::HostLoad;
@@ -22,6 +23,10 @@ const RAIL_WIDTH: f32 = 292.0;
 const SIDEBAR_FROM: f32 = 820.0;
 /// Minimum workspace width for the screen and terminal to sit side by side.
 const TERMINAL_SPLIT_FROM: f32 = 940.0;
+/// The terminal sidebar's narrowest width, gap included.
+const TERMINAL_MIN_WIDTH: f32 = 300.0;
+/// Room the terminal sidebar always leaves for the screen beside it.
+const TERMINAL_MIN_SCREEN: f32 = 360.0;
 const GAP: f32 = 14.0;
 const SESSION_ROW: f32 = 52.0;
 /// The device filter's id, so the list's arrow keys know when it has focus.
@@ -234,12 +239,25 @@ impl Gui {
                         .and_then(|name| net.devices.iter().find(|d| d.node.short_name() == name))
                         .map(|d| &d.node);
                     let width = ui.available_width();
-                    if width < TERMINAL_SPLIT_FROM {
+                    if width < TERMINAL_SPLIT_FROM || self.terminal.expanded {
                         self.terminal.show(ui, target);
                         return;
                     }
-                    egui::Panel::right("terminal_pane")
-                        .exact_size((width * 0.27).clamp(320.0, 560.0) + GAP)
+                    // Wide enough for a full-width shell when there's room,
+                    // and the user can drag it wider or narrower from there.
+                    let comfortable = self
+                        .terminal
+                        .width_for(ui.ctx(), terminal::COMFORTABLE_COLUMNS)
+                        + GAP;
+                    let widest = width - TERMINAL_MIN_SCREEN;
+                    let default = comfortable.min(width * 0.5).max(TERMINAL_MIN_WIDTH);
+                    // egui saves the width the user drags it to. Not under
+                    // "terminal_pane", where the old fixed-width panel saved
+                    // a narrow one.
+                    egui::Panel::right("terminal_sidebar")
+                        .resizable(true)
+                        .default_size(default)
+                        .size_range(TERMINAL_MIN_WIDTH..=widest)
                         .frame(egui::Frame::new().outer_margin(Margin {
                             left: GAP as i8,
                             ..Margin::ZERO

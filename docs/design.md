@@ -35,6 +35,7 @@ input tests. Not yet tested between two machines.
 | `src/launcher.rs`, `src/terminal.rs` | Single-instance launcher, `cl restart` and the restart-if-idle of a plain `cl`, and adding the `cl` terminal command when the launcher opens |
 | `src/update.rs`, `build.rs` | Updating from GitHub before a plain `cl` opens the launcher, `cl update`, and the launcher's Check for updates; `cl config` after each install; `Program`, which the launcher and background host watch to restart onto a new install |
 | `src/gui.rs` | Launcher state: device probing, host control, outgoing session processes and settings changes |
+| `src/client/stats_border.rs` | Displays live streaming statistics in the Linux viewer's video borders |
 | `src/gui/terminal.rs` | The Terminal pane and its interactive OpenSSH process |
 | `src/gui/` | Launcher window: layout, the device list and its keyboard navigation, the narrow window's Device menu and the activity bar's error headlines (`view.rs`), the Screen card with the selected device's preview and the send controls (`screen.rs`), the Host settings modal (`dialogs.rs`), Check for updates (`updates.rs`), colours and fonts (`theme.rs`, which the Chrome extension's `popup.css` copies), painted controls and icons, and the dialog frame and title row every dialog shares (`widgets.rs`) |
 | `src/hosting.rs`, `src/settings.rs` | Background host supervision, local control, startup registration and shared settings |
@@ -162,7 +163,9 @@ fallback shares the startup deadline so the host can reply within the client's
   and tries each candidate until it produces a frame. The viewer prefers
   platform hardware decoders. A playback failure in automatic mode triggers
   a reconnect with the next decoder so it receives a fresh stream and can
-  advertise the new decoder's frame-rate limit. Explicit overrides select
+  advertise the new decoder's frame-rate limit. Fallback also triggers after
+  eight seconds of incoming frames without a frame reaching the video sink.
+  A gap of more than two seconds in the incoming stream resets that timer. Explicit overrides select
   one element.
   For direct LAN sessions, the host sets the H.264 encoder target to at least
   30 Mbit/s. Tailscale sessions use the profile's target.
@@ -255,9 +258,11 @@ length of 0 instead. The viewer (`preview::Viewer`) decodes each picture off
 the UI thread and scales it with Lanczos to the card's size in physical
 pixels, which the launcher draws at 1:1. It reconnects with backoff after
 failures, and closes the connection when the card hasn't been drawn for 5
-seconds (the launcher is minimized or the device isn't hosting). An older
-host can't read the new variant and drops the connection, which the viewer
-reports as a host that needs updating.
+seconds (for example when the launcher is minimized). Replacing the preview
+closes its QUIC connection. The host logs a connection number with each
+preview so overlapping starts and stops can be matched. An older host drops
+a preview request it can't read, which the viewer reports as a host that
+needs updating.
 
 ### Host load
 
@@ -386,8 +391,23 @@ configuration for the peer's Tailscale IP. An active SSH session stays on
 its original device when the workspace selection changes and continues to
 receive output while the sidebar is hidden. Automatic launcher restarts
 wait for SSH to exit. The sidebar keeps the final output after the client
-exits and drops the pseudo-terminal on Disconnect or launcher exit. A
-failed or ended connection can be retried from the sidebar header.
+exits. The sidebar header can clear that output, disconnect an active
+client or reconnect to the same device (Enter in a finished terminal does
+too).
+
+The remote shell's size follows the visible grid: `egui_xterm` resizes the
+local PTY (debounced 150 ms), and ssh forwards that as a window-change
+request. While the sidebar is hidden, `poll_hidden` lays the terminal out
+in room derived from the last visible grid (half a cell of slack per axis),
+so it keeps the same columns and rows and the remote never reflows. The
+sidebar is a resizable `egui::Panel` (`terminal_sidebar`, whose width egui
+persists) that defaults to 80 columns, capped at half the workspace and
+always leaving 360 points for the screen; **Expand** gives the terminal the
+whole workspace. Ctrl+= / Ctrl+- / Ctrl+0 change the terminal font zoom,
+saved as `terminal_zoom`; they are consumed before the terminal sees them
+and before egui's own window zoom. ssh runs with `ServerAliveInterval=15`
+and `ServerAliveCountMax=3`, and PTY errors are logged and shown in the
+status line while ssh is running.
 
 The header's Ethernet and Wi-Fi readouts cover every Computer Link process,
 since the host, each session, file transfer and sync run separately. `net`
@@ -573,10 +593,16 @@ connections and is refused over LAN.
 
 The request carries no update source or commit. The host fetches its own
 configured upstream and holds the existing update lock through fetch, build,
-and install. It sends the installed commit, already-current status, or a
-failure for the launcher's Activity log. The updater replaces the executable
-and leaves the background supervisor to switch versions when idle. Remote
-updates do not run `cl config` on the host.
+install, per-user setup and the reply. It sends the installed commit,
+already-current status, or a failure for the launcher's Activity log. An
+optional flag on the already-current reply distinguishes an update waiting
+for the host to restart. Cargo has a 30-minute limit and non-interactive
+`cl config --keep-host` has a one-minute limit. Setup warnings go to the
+host log. The viewer allows up to 32 minutes for the update exchange, and
+the launcher defers its own automatic restart while waiting for the result.
+The background supervisor waits for the update lock and an idle host before
+switching versions. Hosts log the running build and session ends, including
+clean viewer disconnects.
 
 ## Old names
 

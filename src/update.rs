@@ -19,10 +19,10 @@
 //! each watch their own program file ([`Program`]) and restart onto a new
 //! one once nothing is connected through them.
 
-use std::fs::{self, File, TryLockError};
+use std::fs::{self, File, OpenOptions, TryLockError};
 use std::io::{self, BufRead, BufReader, IsTerminal, Read};
 use std::path::{Path, PathBuf};
-use std::process::{Command, Stdio};
+use std::process::{Child, Command, ExitStatus, Stdio};
 use std::sync::Arc;
 use std::time::{Duration, Instant, SystemTime};
 
@@ -35,6 +35,10 @@ const NAME: &str = "Update";
 const REMOTE: &str = "origin";
 const DEFAULT_BRANCH: &str = "master";
 const FETCH_TIMEOUT: Duration = Duration::from_secs(20);
+const REMOTE_BUILD_TIMEOUT: Duration = Duration::from_secs(30 * 60);
+const REMOTE_SETUP_TIMEOUT: Duration = Duration::from_secs(60);
+pub(crate) const REMOTE_REPLY_TIMEOUT: Duration =
+    Duration::from_secs(REMOTE_BUILD_TIMEOUT.as_secs() + REMOTE_SETUP_TIMEOUT.as_secs() + 60);
 /// Set to a value other than `0` to skip the checks before the launcher opens.
 const SKIP_ENV: &str = "COMPUTER_LINK_SKIP_CHECKS";
 /// Given to the new version an update starts: the commit it replaced.
@@ -290,9 +294,15 @@ impl Source {
     }
 
     /// Builds `commit`, remembering in `update.json` whether it failed.
-    fn build(&self, dir: &Path, commit: &str, output: &Output) -> Result<PathBuf> {
+    fn build(
+        &self,
+        dir: &Path,
+        commit: &str,
+        output: &Output,
+        timeout: Option<Duration>,
+    ) -> Result<PathBuf> {
         let mut state = State::read(dir);
-        let built = match build(&self.git, &self.repo, commit, output) {
+        let built = match build(&self.git, &self.repo, commit, output, timeout) {
             Ok(built) => built,
             Err(e) => {
                 state.failed = Some(commit.to_string());
@@ -307,13 +317,19 @@ impl Source {
     }
 
     /// Builds and installs an update while the caller holds the update lock.
-    fn build_and_install(&self, dir: &Path, commit: &str, output: &Output) -> Result<PathBuf> {
+    fn build_and_install(
+        &self,
+        dir: &Path,
+        commit: &str,
+        output: &Output,
+        timeout: Option<Duration>,
+    ) -> Result<PathBuf> {
         let targets = targets()?;
         #[cfg(windows)]
         for target in &targets {
             remove_old_copies(target);
         }
-        let built = self.build(dir, commit, output)?;
+        let built = self.build(dir, commit, output, timeout)?;
         install_all(&built, &targets)?;
         targets
             .into_iter()
@@ -326,12 +342,31 @@ impl Source {
 /// another one holds it. The lock lasts until the file is dropped.
 fn lock(dir: &Path) -> Result<Option<File>> {
     fs::create_dir_all(dir)?;
-    let lock = File::create(dir.join(LOCK)).context("could not open the update lock")?;
+    let lock = OpenOptions::new()
+        .read(true)
+        .write(true)
+        .create(true)
+        .truncate(false)
+        .open(dir.join(LOCK))
+        .context("could not open the update lock")?;
     match lock.try_lock() {
         Ok(()) => Ok(Some(lock)),
         Err(TryLockError::WouldBlock) => Ok(None),
         Err(TryLockError::Error(e)) => Err(e).context("could not lock the update"),
     }
+}
+
+fn require_lock(dir: &Path) -> Result<File> {
+    lock(dir)?.context("another copy of Computer Link is updating. Try again once it has finished")
+}
+
+/// Defers a background host restart until the updater has finished setup
+/// and, for a remote update, sent its reply.
+#[cfg(any(target_os = "linux", windows))]
+pub(crate) fn in_progress() -> bool {
+    crate::settings::data_dir()
+        .and_then(|dir| lock(&dir))
+        .is_ok_and(|lock| lock.is_none())
 }
 
 /// How long a plain `cl` waits for another update to finish before going
@@ -450,7 +485,7 @@ fn update(mode: Mode) -> Result<Option<PathBuf>> {
             root.display()
         );
     }
-    let built = source.build(&dir, &upstream, &Output::Terminal)?;
+    let built = source.build(&dir, &upstream, &Output::Terminal, None)?;
 
     // An open launcher (it may have opened during the build) notices its
     // program file change and restarts onto it once no session is open.
@@ -501,8 +536,7 @@ pub fn unavailable() -> Option<String> {
 pub fn check() -> Result<Check> {
     let source = Source::locate()?;
     let dir = crate::settings::data_dir()?;
-    let _lock = lock(&dir)?
-        .context("another copy of Computer Link is updating. Try again once it has finished")?;
+    let _lock = require_lock(&dir)?;
     let (tracking, upstream) = source.fetch()?;
     Ok(match source.plan(&upstream, None, Mode::Launcher) {
         Plan::Current => Check::Current(short(source.ours).to_string()),
@@ -535,34 +569,52 @@ pub fn install_from_launcher(
 ) -> Result<PathBuf> {
     let source = Source::locate()?;
     let dir = crate::settings::data_dir()?;
-    let _lock = lock(&dir)?
-        .context("another copy of Computer Link is updating. Try again once it has finished")?;
+    let _lock = require_lock(&dir)?;
     let output = Output::Lines(Arc::new(progress));
-    let exe = source.build_and_install(&dir, commit, &output)?;
+    let exe = source.build_and_install(&dir, commit, &output, None)?;
     log::info!("installed {} from the launcher", short(commit));
     reconfigure(&exe, &output);
     Ok(exe)
 }
 
+pub(crate) struct HostUpdate {
+    pub(crate) commit: Option<String>,
+    pub(crate) restart_pending: bool,
+    // Held by the worker until it replies so the supervisor can't restart it first.
+    _lock: File,
+}
+
 /// Checks and installs from the host's configured upstream under one lock.
-pub(crate) fn from_remote(program: &Program) -> Result<Option<String>> {
-    let source = Source::locate()?;
+pub(crate) fn install_for_host(program: &Program) -> Result<HostUpdate> {
     let dir = crate::settings::data_dir()?;
-    let _lock = lock(&dir)?
-        .context("another copy of Computer Link is updating. Try again once it has finished")?;
-    if program.replaced() {
-        bail!("an update is already installed. Try again after the host restarts");
+    let lock = require_lock(&dir)?;
+    let mut result = HostUpdate {
+        commit: None,
+        restart_pending: program.replaced(),
+        _lock: lock,
+    };
+    if result.restart_pending {
+        return Ok(result);
     }
+    let source = Source::locate()?;
     let (tracking, upstream) = source.fetch()?;
     match source.plan(&upstream, None, Mode::Now) {
-        Plan::Current => return Ok(None),
+        Plan::Current => return Ok(result),
         Plan::Ahead => bail!("this build has commits that aren't on {tracking}"),
         Plan::FailedBefore | Plan::Build => {}
     }
-    let output = Output::Lines(Arc::new(|line| log::debug!("remote update: {line}")));
-    source.build_and_install(&dir, &upstream, &output)?;
+    let output = Output::Lines(Arc::new(|line| {
+        if line.starts_with("warning: ") {
+            log::warn!("remote update: {line}");
+        } else {
+            log::debug!("remote update: {line}");
+        }
+    }));
+    let exe = source.build_and_install(&dir, &upstream, &output, Some(REMOTE_BUILD_TIMEOUT))?;
     log::info!("installed {} by remote request", short(&upstream));
-    Ok(Some(upstream))
+    reconfigure_within(&exe, &output, Some(REMOTE_SETUP_TIMEOUT));
+    result.commit = Some(upstream);
+    Ok(result)
 }
 
 /// Whether building `commit` failed before, so the launcher doesn't build
@@ -580,40 +632,49 @@ pub fn failed_before(commit: &str) -> bool {
 /// own files, prints the system changes it would make, and never restarts
 /// hosting. A failure is reported and the update stands.
 pub fn reconfigure(exe: &Path, output: &Output) {
+    reconfigure_within(exe, output, None);
+}
+
+fn reconfigure_within(exe: &Path, output: &Output, timeout: Option<Duration>) {
     let mut command = Command::new(exe);
-    command.arg("config").stdin(Stdio::null());
+    command.args(["config", "--keep-host"]).stdin(Stdio::null());
     let result = match output {
         Output::Terminal => {
             println!("       Updating this computer's setup for the new version:");
-            command.status().map(|status| (status, String::new()))
+            command
+                .status()
+                .map(|status| (status, String::new()))
+                .map_err(anyhow::Error::from)
         }
         Output::Lines(progress) => {
             hide_console(&mut command);
-            command.stdout(Stdio::piped()).stderr(Stdio::piped());
-            command.spawn().and_then(|mut child| {
-                let stderr = child.stderr.take().map(|err| {
-                    let progress = progress.clone();
-                    std::thread::spawn(move || {
-                        BufReader::new(err)
-                            .lines()
-                            .map_while(Result::ok)
-                            .for_each(|text| progress(text))
-                    })
-                });
-                let mut last = String::new();
-                if let Some(out) = child.stdout.take() {
-                    for text in BufReader::new(out).lines().map_while(Result::ok) {
-                        if !text.trim().is_empty() {
-                            last = text.trim().to_string();
-                        }
+            (|| -> Result<_> {
+                if let Some(timeout) = timeout {
+                    let (status, stdout, stderr) = capture_timed(&mut command, timeout)?;
+                    for text in stderr.lines().map_while(Result::ok) {
                         progress(text);
                     }
+                    return Ok((status, setup_output(stdout, progress.as_ref())));
                 }
-                if let Some(reader) = stderr {
-                    let _ = reader.join();
-                }
-                child.wait().map(|status| (status, last))
-            })
+
+                let mut child = command
+                    .stdout(Stdio::piped())
+                    .stderr(Stdio::piped())
+                    .spawn()?;
+                let stdout = child.stdout.take().context("missing setup output")?;
+                let stderr = child.stderr.take().context("missing setup diagnostics")?;
+                let errors = std::thread::spawn({
+                    let progress = progress.clone();
+                    move || {
+                        for text in BufReader::new(stderr).lines().map_while(Result::ok) {
+                            progress(text);
+                        }
+                    }
+                });
+                let last = setup_output(BufReader::new(stdout), progress.as_ref());
+                let _ = errors.join();
+                Ok((child.wait()?, last))
+            })()
         }
     };
     let text = match result {
@@ -629,6 +690,17 @@ pub fn reconfigure(exe: &Path, output: &Output) {
         Output::Terminal => line(Mark::Warning, NAME, text),
         Output::Lines(progress) => progress(format!("warning: {text}")),
     }
+}
+
+fn setup_output(lines: impl BufRead, progress: &dyn Fn(String)) -> String {
+    let mut last = String::new();
+    for text in lines.lines().map_while(Result::ok) {
+        if !text.trim().is_empty() {
+            last = text.trim().to_string();
+        }
+        progress(text);
+    }
+    last
 }
 
 /// A program file as it was when this process started, to notice when an
@@ -873,7 +945,13 @@ pub enum Output {
 }
 
 /// Builds `commit` in the private worktree and returns the built program.
-fn build(git: &Git, repo: &Path, commit: &str, output: &Output) -> Result<PathBuf> {
+fn build(
+    git: &Git,
+    repo: &Path,
+    commit: &str,
+    output: &Output,
+    timeout: Option<Duration>,
+) -> Result<PathBuf> {
     let root = repo.join("target").join("update");
     let src = root.join("src");
     checkout(git, &src, commit)?;
@@ -885,7 +963,7 @@ fn build(git: &Git, repo: &Path, commit: &str, output: &Output) -> Result<PathBu
     if matches!(output, Output::Lines(_)) {
         low_priority(&mut command);
     }
-    let mut child = command
+    command
         .args([
             "build",
             "--release",
@@ -898,40 +976,35 @@ fn build(git: &Git, repo: &Path, commit: &str, output: &Output) -> Result<PathBu
         ])
         .current_dir(&src)
         .env("CARGO_TARGET_DIR", root.join("build"))
-        .stdin(Stdio::null())
-        .stdout(Stdio::piped())
-        .stderr(match output {
-            Output::Terminal => Stdio::inherit(),
-            Output::Lines(_) => Stdio::piped(),
-        })
-        .spawn()
-        .context("could not start cargo")?;
-    // Reads cargo's messages and returns its first error.
-    let reader = match (output, child.stderr.take()) {
-        (Output::Lines(progress), Some(stderr)) => Some(std::thread::spawn({
-            let progress = progress.clone();
-            move || {
-                let mut first_error = None;
-                for text in BufReader::new(stderr).lines().map_while(Result::ok) {
-                    if first_error.is_none() && text.starts_with("error") {
-                        first_error = Some(text.clone());
-                    }
-                    progress(text);
-                }
-                first_error
-            }
-        })),
-        _ => None,
+        .stdin(Stdio::null());
+    let (status, exe, first_error) = if let Some(timeout) = timeout {
+        let (status, stdout, stderr) =
+            capture_timed(&mut command, timeout).context("waiting for cargo")?;
+        (
+            status,
+            cargo_artifact(stdout)?,
+            cargo_errors(stderr, output),
+        )
+    } else {
+        let mut child = command
+            .stdout(Stdio::piped())
+            .stderr(match output {
+                Output::Terminal => Stdio::inherit(),
+                Output::Lines(_) => Stdio::piped(),
+            })
+            .spawn()
+            .context("could not start cargo")?;
+        let stdout = child.stdout.take().context("missing cargo output")?;
+        let (exe, first_error) = std::thread::scope(|scope| {
+            let reader = child
+                .stderr
+                .take()
+                .map(|stderr| scope.spawn(|| cargo_errors(BufReader::new(stderr), output)));
+            let exe = cargo_artifact(BufReader::new(stdout));
+            (exe, reader.and_then(|reader| reader.join().ok().flatten()))
+        });
+        (child.wait()?, exe?, first_error)
     };
-    let mut exe = None;
-    let stdout = child.stdout.take().context("missing cargo output")?;
-    for message in BufReader::new(stdout).lines() {
-        if let Some(path) = artifact(&message?) {
-            exe = Some(path);
-        }
-    }
-    let status = child.wait()?;
-    let first_error = reader.and_then(|reader| reader.join().ok().flatten());
     if !status.success() {
         match first_error {
             Some(error) => bail!("{} failed to build: {error}", short(commit)),
@@ -944,6 +1017,103 @@ fn build(git: &Git, repo: &Path, commit: &str, output: &Output) -> Result<PathBu
     let exe = exe.context("cargo did not report the built program")?;
     println!("       Built in {} s.", began.elapsed().as_secs());
     Ok(exe)
+}
+
+fn cargo_artifact(stdout: impl BufRead) -> io::Result<Option<PathBuf>> {
+    let mut exe = None;
+    for message in stdout.lines() {
+        if let Some(path) = artifact(&message?) {
+            exe = Some(path);
+        }
+    }
+    Ok(exe)
+}
+
+fn cargo_errors(stderr: impl BufRead, output: &Output) -> Option<String> {
+    let mut first_error = None;
+    for text in stderr.lines().map_while(Result::ok) {
+        if first_error.is_none() && text.starts_with("error") {
+            first_error = Some(text.clone());
+        }
+        if let Output::Lines(progress) = output {
+            progress(text);
+        }
+    }
+    first_error
+}
+
+/// Timed commands use files so any descendant that retains stdout or stderr
+/// after the command exits can't keep the updater blocked on a pipe.
+fn capture_timed(
+    command: &mut Command,
+    timeout: Duration,
+) -> Result<(ExitStatus, impl BufRead, impl BufRead)> {
+    let stdout = tempfile::NamedTempFile::new()?;
+    let stderr = tempfile::NamedTempFile::new()?;
+    isolate_process(command);
+    let mut child = command
+        .stdout(stdout.reopen()?)
+        .stderr(stderr.reopen()?)
+        .spawn()?;
+    let status = wait_for_process(&mut child, timeout)?;
+    let stdout = stdout.reopen()?;
+    let stderr = stderr.reopen()?;
+    let stdout_len = stdout.metadata()?.len();
+    let stderr_len = stderr.metadata()?.len();
+    Ok((
+        status,
+        BufReader::new(stdout.take(stdout_len)),
+        BufReader::new(stderr.take(stderr_len)),
+    ))
+}
+
+/// A timed command can spawn compilers, linkers or setup helpers.
+fn isolate_process(command: &mut Command) {
+    #[cfg(target_os = "linux")]
+    {
+        use std::os::unix::process::CommandExt;
+        command.process_group(0);
+    }
+    #[cfg(not(target_os = "linux"))]
+    let _ = command;
+}
+
+fn wait_for_process(child: &mut Child, timeout: Duration) -> Result<ExitStatus> {
+    #[cfg(windows)]
+    let job = {
+        use std::os::windows::io::AsRawHandle;
+        match crate::hosting::Job::new().and_then(|job| {
+            job.assign_handle(child.as_raw_handle())?;
+            Ok(job)
+        }) {
+            Ok(job) => job,
+            Err(e) => {
+                let _ = child.kill();
+                let _ = child.wait();
+                return Err(e);
+            }
+        }
+    };
+    let deadline = Instant::now() + timeout;
+    loop {
+        if let Some(status) = child.try_wait()? {
+            return Ok(status);
+        }
+        if Instant::now() >= deadline {
+            #[cfg(target_os = "linux")]
+            // SAFETY: the child is the leader of this process group and has
+            // not been reaped, so its PID can't have been reused.
+            unsafe {
+                libc::kill(-(child.id() as i32), libc::SIGKILL);
+            }
+            #[cfg(windows)]
+            drop(job);
+            let _ = child.kill();
+            let _ = child.wait();
+            bail!("process timed out after {} s", timeout.as_secs());
+        }
+        std::thread::sleep(Duration::from_millis(50));
+    }
 }
 
 /// Starts `command` without a console window on Windows. The launcher has
@@ -1200,6 +1370,19 @@ mod tests {
             None
         );
         assert_eq!(artifact("not json"), None);
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn an_expired_command_is_killed_and_reaped() -> Result<()> {
+        let mut command = Command::new("sleep");
+        command.arg("30");
+        isolate_process(&mut command);
+        let mut child = command.spawn()?;
+        let error = wait_for_process(&mut child, Duration::from_millis(50)).unwrap_err();
+        assert!(error.to_string().contains("timed out"));
+        assert!(child.try_wait()?.is_some());
+        Ok(())
     }
 
     #[test]

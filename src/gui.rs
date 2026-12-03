@@ -591,7 +591,10 @@ impl Gui {
             #[cfg(any(target_os = "linux", windows))]
             last_host_poll: None,
             sessions: Vec::new(),
-            terminal: terminal::Pane::new(stored("terminal_open").as_deref() != Some("false")),
+            terminal: terminal::Pane::new(
+                stored("terminal_open").as_deref() != Some("false"),
+                stored("terminal_zoom").and_then(|z| z.parse().ok()),
+            ),
             outgoing: Vec::new(),
             send_folders: stored("send_folders")
                 .and_then(|json| serde_json::from_str(&json).ok())
@@ -1100,6 +1103,7 @@ impl eframe::App for Gui {
         storage.set_string("decoder", self.decoder.clone());
         storage.set_string("debug_logs", self.debug_logs.to_string());
         storage.set_string("terminal_open", self.terminal.open.to_string());
+        storage.set_string("terminal_zoom", self.terminal.zoom.to_string());
         if let Ok(json) = serde_json::to_string(&self.send_folders) {
             storage.set_string("send_folders", json);
         }
@@ -1460,7 +1464,7 @@ mod tests {
 
         let output = render(&mut app, &mut frame, 1600.0, vec![]);
         let title = find(&output, "Terminal", false).expect("Terminal pane");
-        assert!(title.x > 1100.0, "terminal should be on the right");
+        assert!(title.x > 900.0, "terminal should be on the right");
         assert!(find(&output, "Screen", false).is_some());
         assert!(restored_visibility(&mut app));
         toggle(&mut app, &mut frame, 1600.0);

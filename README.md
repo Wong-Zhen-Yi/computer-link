@@ -214,9 +214,13 @@ To update another computer, click the arrow-into-tray icon beside its status
 dot in the device list. The host must be reachable over Tailscale and running
 a version that supports remote updates. Update older hosts locally once to
 enable the button. The target builds from its own Git checkout and reports the
-result in **Activity**. A background host switches to the installed version
-when no desktop session is active. If you started hosting with `cl host`, restart
-that process to use the new version.
+result in **Activity**. The host allows up to 30 minutes for Cargo and one
+minute for per-user setup. The launcher stops waiting after 32 minutes.
+Setup runs `cl config --keep-host` without prompts. Run `cl config` locally
+if the host log reports a setup warning or system changes are needed.
+A background host switches to the installed version when no desktop session
+is active. If you started hosting with `cl host`, restart that process to
+use the new version.
 
 ## Use
 
@@ -292,7 +296,15 @@ window acts on it.
   an SSH server and a host key that OpenSSH already trusts. Desktop hosting
   is optional. An open shell stays on the computer named in the sidebar
   while you hide it or select another device. Use **Disconnect** to end the
-  shell or **Connect SSH** to try again.
+  shell, **Clear** to remove the output after it exits, or **Reconnect**
+  (or Enter in the finished terminal) to try again. The sidebar opens wide
+  enough for 80 columns when there's room; drag its left edge to resize it,
+  or use **Expand** to give it the whole workspace. Ctrl+= and Ctrl+- change
+  the terminal's font size and Ctrl+0 resets it. The remote shell always
+  gets the terminal's current size (shown as columns×rows above the
+  output), so full-screen programs fit the window exactly, and hiding the
+  sidebar doesn't resize it. SSH checks the connection every 15 s and ends
+  after 45 s without an answer instead of freezing.
 - **CPU and GPU meters.** While the selected computer is hosting, its header
   shows CPU and GPU usage and temperature, updated every two seconds over the
   same route as the screen. A temperature turns amber when it runs hot (85 °C
@@ -603,7 +615,9 @@ can be lower, especially when little on screen changes.
 The host and viewer choose hardware independently. On Linux, the host can use
 NVENC, VA-API, Intel Quick Sync or Vulkan Video. The viewer can also use NVDEC
 and Video4Linux2 decoding. If automatic playback fails, the viewer reconnects
-with the next decoder, using software if the hardware choices fail.
+with the next decoder, using software if the hardware choices fail. It also
+tries the next decoder after eight seconds of incoming video with no frames
+reaching the video sink.
 `cl config --check` lists the candidates found on each machine. The connection
 log names the encoder and decoder selected for the session.
 

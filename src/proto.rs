@@ -174,7 +174,8 @@ pub enum Reply {
     PerformanceSaved,
     /// Accepts a `Load`: `HostLoad` messages follow on the same stream.
     Load,
-    /// The installed commit, or `None` if the host was already current.
+    /// The installed commit, or `None` when no build was needed. A trailing
+    /// true flag means the installed program is waiting for the host to restart.
     Updated(Option<String>),
 }
 
@@ -631,9 +632,14 @@ where
     Ok((msg, first, second))
 }
 
-pub async fn read_probe_reply(
-    recv: &mut quinn::RecvStream,
-) -> Result<Option<(Reply, HostBuild, RouteNote, bool)>> {
+pub(crate) struct ProbeReply {
+    pub reply: Reply,
+    pub build: HostBuild,
+    pub route_note: RouteNote,
+    pub can_update: bool,
+}
+
+pub(crate) async fn read_probe_reply(recv: &mut quinn::RecvStream) -> Result<Option<ProbeReply>> {
     read_frame(recv)
         .await?
         .as_deref()
@@ -641,12 +647,17 @@ pub async fn read_probe_reply(
         .transpose()
 }
 
-fn split_probe_reply(body: &[u8]) -> Result<(Reply, HostBuild, RouteNote, bool)> {
+fn split_probe_reply(body: &[u8]) -> Result<ProbeReply> {
     let (reply, rest) = postcard::take_from_bytes(body).context("malformed message")?;
     let (build, rest) = take_extension(rest);
     let (route_note, rest) = take_extension(rest);
     let (can_update, _) = take_extension(rest);
-    Ok((reply, build, route_note, can_update))
+    Ok(ProbeReply {
+        reply,
+        build,
+        route_note,
+        can_update,
+    })
 }
 
 fn take_extension<E: DeserializeOwned + Default>(rest: &[u8]) -> (E, &[u8]) {
@@ -850,18 +861,34 @@ mod tests {
         };
         let mut body = postcard::to_stdvec(&Reply::Refused("x".into())).unwrap();
         body.extend(postcard::to_stdvec(&(&build, note)).unwrap());
-        let (_, _, old_note, can_update) = split_probe_reply(&body).unwrap();
-        assert_eq!(old_note.choice, Some(choice));
-        assert!(!can_update);
+        let old = split_probe_reply(&body).unwrap();
+        assert_eq!(old.route_note.choice, Some(choice));
+        assert!(!old.can_update);
 
         body.extend(postcard::to_stdvec(&true).unwrap());
         let (_, old_build, old_note): (Reply, HostBuild, RouteNote) = split_ext2(&body).unwrap();
         assert_eq!(old_build.commit, build.commit);
         assert_eq!(old_note.choice, Some(choice));
-        let (_, new_build, new_note, can_update) = split_probe_reply(&body).unwrap();
-        assert_eq!(new_build.commit, build.commit);
-        assert_eq!(new_note.choice, Some(choice));
-        assert!(can_update);
+        let new = split_probe_reply(&body).unwrap();
+        assert_eq!(new.build.commit, build.commit);
+        assert_eq!(new.route_note.choice, Some(choice));
+        assert!(new.can_update);
+    }
+
+    #[test]
+    fn update_restart_flag_keeps_the_existing_reply_compatible() {
+        let old_body = postcard::to_stdvec(&Reply::Updated(None)).unwrap();
+        let (_, pending): (Reply, bool) = split_ext(&old_body).unwrap();
+        assert!(!pending);
+
+        let mut body = old_body;
+        body.extend(postcard::to_stdvec(&true).unwrap());
+        assert!(matches!(
+            postcard::from_bytes(&body),
+            Ok(Reply::Updated(None))
+        ));
+        let (_, pending): (Reply, bool) = split_ext(&body).unwrap();
+        assert!(pending);
     }
 
     #[test]

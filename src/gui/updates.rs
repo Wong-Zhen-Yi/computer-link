@@ -29,6 +29,7 @@ use eframe::egui::{self, RichText, Ui};
 
 use super::widgets::{Button, Icon, Kind};
 use super::{Gui, push_log, theme};
+use crate::client::UpdateOutcome;
 use crate::update::{self, Check};
 
 /// How long "Up to date" shows before the button comes back.
@@ -42,7 +43,7 @@ const LOOK_EVERY: Duration = Duration::from_secs(3);
 pub(super) struct RemoteUpdate {
     pub addr: SocketAddr,
     name: String,
-    job: tokio::sync::oneshot::Receiver<Result<Option<String>>>,
+    reply: tokio::sync::oneshot::Receiver<Result<UpdateOutcome>>,
 }
 
 /// What the launcher watches to update by itself.
@@ -189,7 +190,7 @@ impl Gui {
         name: &str,
         ctx: &egui::Context,
     ) {
-        let (done, job) = tokio::sync::oneshot::channel();
+        let (done, reply) = tokio::sync::oneshot::channel();
         let ctx = ctx.clone();
         self.rt.spawn(async move {
             let _ = done.send(crate::client::request_update(addr).await);
@@ -198,7 +199,7 @@ impl Gui {
         self.remote_updates.push(RemoteUpdate {
             addr,
             name: name.to_owned(),
-            job,
+            reply,
         });
         push_log(&self.log, format!("Updating Computer Link on {name}…"));
     }
@@ -208,12 +209,17 @@ impl Gui {
 
         self.remote_updates.retain_mut(|update| {
             let name = &update.name;
-            let message = match update.job.try_recv() {
+            let message = match update.reply.try_recv() {
                 Err(TryRecvError::Empty) => return true,
                 Err(TryRecvError::Closed) => format!("{name}: update request ended unexpectedly"),
                 Ok(Err(e)) => format!("{name}: {e:#}"),
-                Ok(Ok(None)) => format!("{name}: Computer Link is up to date"),
-                Ok(Ok(Some(commit))) => {
+                Ok(Ok(UpdateOutcome::Current)) => format!("{name}: Computer Link is up to date"),
+                Ok(Ok(UpdateOutcome::RestartPending)) => {
+                    format!(
+                        "{name}: an update is already installed and waiting for the host to restart"
+                    )
+                }
+                Ok(Ok(UpdateOutcome::Installed(commit))) => {
                     format!("{name}: installed Computer Link {}", update::short(&commit))
                 }
             };
@@ -458,7 +464,7 @@ impl Gui {
         // or a remote session.
         if matches!(self.updates, Updates::Installed(_))
             && self.update_watch.idle
-            && !self.terminal.running()
+            && self.idle_for_update()
         {
             self.restart_for_update(ctx);
         }

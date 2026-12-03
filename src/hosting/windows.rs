@@ -454,14 +454,14 @@ fn host_log() -> Result<File> {
 
 /// A job object that ends its processes when the supervisor exits, however
 /// it exits.
-struct Job(windows_sys::Win32::Foundation::HANDLE);
+pub(crate) struct Job(windows_sys::Win32::Foundation::HANDLE);
 
 // SAFETY: a job handle can be used from any thread.
 unsafe impl Send for Job {}
 unsafe impl Sync for Job {}
 
 impl Job {
-    fn new() -> Result<Self> {
+    pub(crate) fn new() -> Result<Self> {
         use windows_sys::Win32::System::JobObjects::{
             CreateJobObjectW, JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE,
             JOBOBJECT_EXTENDED_LIMIT_INFORMATION, JobObjectExtendedLimitInformation,
@@ -494,17 +494,20 @@ impl Job {
     }
 
     fn assign(&self, child: &tokio::process::Child) {
+        if let Some(handle) = child.raw_handle()
+            && let Err(e) = self.assign_handle(handle)
+        {
+            log::warn!("the managed host may outlive the supervisor: {e:#}");
+        }
+    }
+
+    pub(crate) fn assign_handle(&self, handle: std::os::windows::io::RawHandle) -> Result<()> {
         use windows_sys::Win32::System::JobObjects::AssignProcessToJobObject;
-        let Some(handle) = child.raw_handle() else {
-            return;
-        };
         // SAFETY: the handle belongs to the running child.
         if unsafe { AssignProcessToJobObject(self.0, handle.cast()) } == 0 {
-            log::warn!(
-                "the managed host may outlive the supervisor: {}",
-                io::Error::last_os_error()
-            );
+            return Err(io::Error::last_os_error()).context("could not assign process to job");
         }
+        Ok(())
     }
 }
 
@@ -557,7 +560,10 @@ fn restart_on(exe: &Path, login: bool) -> Result<()> {
 async fn replaced_while_idle(program: &Program) {
     loop {
         tokio::time::sleep(super::LOOK_EVERY).await;
-        if program.replaced() && !matches!(request("host", b'S').await, Ok(Some(State::Busy(_)))) {
+        if program.replaced()
+            && !crate::update::in_progress()
+            && !matches!(request("host", b'S').await, Ok(Some(State::Busy(_))))
+        {
             return;
         }
     }

@@ -5,7 +5,7 @@ use std::net::{IpAddr, Ipv4Addr, SocketAddr};
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicI64, Ordering};
 use std::sync::{Arc, Mutex};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use anyhow::{Context, Result, anyhow, bail, ensure};
 use gstreamer as gst;
@@ -654,9 +654,14 @@ async fn ask_probe(
     let reply = proto::read_probe_reply(&mut recv).await?;
     conn.close(0u32.into(), b"probe done");
     match reply {
-        Some((Reply::Info(info), build, note, can_update)) => {
+        Some(proto::ProbeReply {
+            reply: Reply::Info(info),
+            build,
+            route_note,
+            can_update,
+        }) => {
             if let Some(peer) = peer {
-                crate::routes::exchange(peer.to_owned(), note.choice).await;
+                crate::routes::exchange(peer.to_owned(), route_note.choice).await;
             }
             Ok(Probed {
                 info,
@@ -665,30 +670,57 @@ async fn ask_probe(
                 lan_label: None,
             })
         }
-        Some((Reply::Refused(why), ..)) => bail!(why),
+        Some(proto::ProbeReply {
+            reply: Reply::Refused(why),
+            ..
+        }) => bail!(why),
         _ => bail!("unexpected reply"),
     }
 }
 
-pub(crate) async fn request_update(addr: SocketAddr) -> Result<Option<String>> {
+#[derive(Debug)]
+pub(crate) enum UpdateOutcome {
+    Current,
+    RestartPending,
+    Installed(String),
+}
+
+pub(crate) async fn request_update(addr: SocketAddr) -> Result<UpdateOutcome> {
+    request_update_within(addr, crate::update::REMOTE_REPLY_TIMEOUT).await
+}
+
+async fn request_update_within(addr: SocketAddr, wait: Duration) -> Result<UpdateOutcome> {
     let endpoint = net::client()?;
     let conn = open(&endpoint, addr).await?;
-    let (mut send, mut recv) = conn.open_bi().await?;
-    proto::write_msg(
-        &mut send,
-        &Hello {
-            version: proto::VERSION,
-            request: Request::Update,
-        },
-    )
-    .await?;
-    send.finish()?;
-    let reply = proto::read_msg::<Reply>(&mut recv).await;
+    let reply = tokio::time::timeout(wait, async {
+        let (mut send, mut recv) = conn.open_bi().await?;
+        proto::write_msg(
+            &mut send,
+            &Hello {
+                version: proto::VERSION,
+                request: Request::Update,
+            },
+        )
+        .await?;
+        send.finish()?;
+        proto::read_msg_with::<Reply, bool>(&mut recv).await
+    })
+    .await;
     conn.close(0u32.into(), b"update request done");
     match reply {
-        Ok(Some(Reply::Updated(commit))) => Ok(commit),
-        Ok(Some(Reply::Refused(reason))) => bail!("{reason}"),
-        _ => bail!("the host did not confirm the update. Check its running version"),
+        Ok(Ok(Some((Reply::Updated(Some(commit)), _)))) => Ok(UpdateOutcome::Installed(commit)),
+        Ok(Ok(Some((Reply::Updated(None), true)))) => Ok(UpdateOutcome::RestartPending),
+        Ok(Ok(Some((Reply::Updated(None), false)))) => Ok(UpdateOutcome::Current),
+        Ok(Ok(Some((Reply::Refused(reason), _)))) => bail!("{reason}"),
+        Ok(Ok(Some(_))) => bail!("the host sent an unexpected update reply"),
+        Ok(Ok(None)) => bail!("the host closed the update stream before reporting a result"),
+        Ok(Err(e)) => {
+            Err(e.context("the update connection failed before the host reported a result"))
+        }
+        Err(_) => bail!(
+            "the update request timed out after {} s. The host may still be updating",
+            wait.as_secs()
+        ),
     }
 }
 
@@ -934,6 +966,43 @@ fn read_commands(proxy: EventLoopProxy<UserEvent>) {
     });
 }
 
+type PlaybackWatch = Arc<Mutex<PlaybackProgress>>;
+
+/// A network gap or a frame reaching the video sink resets the stall clock.
+#[derive(Default)]
+struct PlaybackProgress {
+    input_since: Option<Instant>,
+    last_input: Option<Instant>,
+}
+
+impl PlaybackProgress {
+    fn input(&mut self, now: Instant) -> bool {
+        if self
+            .last_input
+            .is_some_and(|last| now - last > Duration::from_secs(2))
+        {
+            self.input_since = None;
+        }
+        self.last_input = Some(now);
+        now - *self.input_since.get_or_insert(now) >= Duration::from_secs(8)
+    }
+
+    fn output(&mut self) {
+        self.input_since = None;
+    }
+}
+
+#[derive(Debug)]
+struct PlaybackStalled;
+
+impl std::fmt::Display for PlaybackStalled {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("video data arrived for 8 s without a picture reaching the video sink")
+    }
+}
+
+impl std::error::Error for PlaybackStalled {}
+
 struct App {
     rt: tokio::runtime::Runtime,
     conn: quinn::Connection,
@@ -999,6 +1068,18 @@ impl App {
         media::configure_client_video(&video, profile)?;
         playout.attach(&video);
         let sink = video.get("sink")?;
+        let progress = self.opts.decoder.is_none().then(PlaybackWatch::default);
+        if let Some(progress) = progress.clone() {
+            sink.static_pad("sink")
+                .context("video sink has no input pad")?
+                .add_probe(
+                    gst::PadProbeType::BUFFER | gst::PadProbeType::BUFFER_LIST,
+                    move |_, _| {
+                        progress.lock().unwrap().output();
+                        gst::PadProbeReturn::Ok
+                    },
+                );
+        }
         let id = self.conn.stable_id();
         #[cfg(target_os = "linux")]
         let stats_border = match x11_window_id(window).and_then(|parent| {
@@ -1047,13 +1128,14 @@ impl App {
         // A view-only viewer doesn't ask for pointer shapes.
         let pointer = (!self.opts.view_only).then(|| self.proxy.clone());
         self.rt.spawn(async move {
-            let event = match receive_video(conn, video_src, playout, rx_stats, pointer).await {
-                Ok(()) => UserEvent::StreamEnded(id, "the host ended the session".into()),
-                Err(e) if e.is::<gst::FlowError>() => {
-                    UserEvent::PlaybackFailed(id, format!("{e:#}"))
-                }
-                Err(e) => UserEvent::StreamEnded(id, format!("{e:#}")),
-            };
+            let event =
+                match receive_video(conn, video_src, playout, rx_stats, pointer, progress).await {
+                    Ok(()) => UserEvent::StreamEnded(id, "the host ended the session".into()),
+                    Err(e) if e.is::<gst::FlowError>() || e.is::<PlaybackStalled>() => {
+                        UserEvent::PlaybackFailed(id, format!("{e:#}"))
+                    }
+                    Err(e) => UserEvent::StreamEnded(id, format!("{e:#}")),
+                };
             let _ = proxy.send_event(event);
         });
 
@@ -1654,6 +1736,7 @@ async fn receive_video(
     playout: Arc<Playout>,
     stats: Arc<Mutex<Stats>>,
     pointer: Option<EventLoopProxy<UserEvent>>,
+    progress: Option<PlaybackWatch>,
 ) -> Result<()> {
     let mut recv = conn.accept_uni().await.context("waiting for video")?;
     // A host that sends pointer shapes opens their stream next.
@@ -1661,6 +1744,12 @@ async fn receive_video(
         tokio::spawn(receive_pointer(conn.clone(), proxy));
     }
     while let Some(frame) = VideoFrame::read(&mut recv).await? {
+        if progress
+            .as_ref()
+            .is_some_and(|p| p.lock().unwrap().input(Instant::now()))
+        {
+            return Err(PlaybackStalled.into());
+        }
         let (pts, late) = playout.stamp(frame.timestamp_us);
 
         {
@@ -1816,6 +1905,45 @@ async fn report(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn playback_stall_requires_sustained_input_without_output() {
+        let began = Instant::now();
+        let mut progress = PlaybackProgress::default();
+        for seconds in 0..=8 {
+            let stalled = progress.input(began + Duration::from_secs(seconds));
+            assert_eq!(stalled, seconds == 8);
+        }
+        progress.output();
+        assert!(!progress.input(began + Duration::from_secs(9)));
+        assert!(!progress.input(began + Duration::from_secs(30)));
+        assert!(!progress.input(began + Duration::from_secs(31)));
+    }
+
+    #[tokio::test]
+    async fn update_wait_ends_when_the_host_keeps_the_stream_open() -> Result<()> {
+        let (server, _) = net::test_server("127.0.0.1:0".parse()?)?;
+        let addr = server.local_addr()?;
+        let host = tokio::spawn(async move {
+            let conn = server.accept().await.context("no viewer")?.await?;
+            let (_send, mut recv) = conn.accept_bi().await?;
+            assert!(matches!(
+                proto::read_msg::<Hello>(&mut recv).await?,
+                Some(Hello {
+                    request: Request::Update,
+                    ..
+                })
+            ));
+            conn.closed().await;
+            anyhow::Ok(())
+        });
+        let error = request_update_within(addr, Duration::from_millis(200))
+            .await
+            .unwrap_err();
+        assert!(error.to_string().contains("timed out"), "{error:#}");
+        tokio::time::timeout(Duration::from_secs(2), host).await???;
+        Ok(())
+    }
 
     /// An attempt that finishes after `after_ms` with a path `name` whose
     /// round trip is `rtt_ms`, or fails when `rtt_ms` is `None`.

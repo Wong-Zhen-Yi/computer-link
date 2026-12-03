@@ -763,6 +763,7 @@ mod linux {
         loop {
             tokio::time::sleep(super::LOOK_EVERY).await;
             if program.replaced()
+                && !crate::update::in_progress()
                 && !matches!(
                     request(&dir.join("host.sock"), b'S').await,
                     Ok(Some(State::Busy(_)))

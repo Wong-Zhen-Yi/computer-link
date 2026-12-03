@@ -56,6 +56,10 @@ impl Gui {
         {
             return;
         }
+        let (texture, screen) = match self.preview.take() {
+            Some(p) if p.device == device => (p.texture, p.screen),
+            _ => (None, [0, 0]),
+        };
         let ctx = ctx.clone();
         let viewer = preview::Viewer::start(
             self.rt.handle(),
@@ -64,10 +68,6 @@ impl Gui {
             route,
             move || ctx.request_repaint(),
         );
-        let (texture, screen) = match self.preview.take() {
-            Some(p) if p.device == device => (p.texture, p.screen),
-            _ => (None, [0, 0]),
-        };
         self.preview = Some(Preview {
             device: device.to_owned(),
             port,
