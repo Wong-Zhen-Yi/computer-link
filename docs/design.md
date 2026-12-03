@@ -220,8 +220,9 @@ data. It stays in the local application data directory.
 
 The Linux viewer also sends that sample to its window event loop. It stacks
 received FPS, video bitrate, and round-trip time in the right black border
-using the negotiated video dimensions. The X11 label passes input
-through and hides when the video leaves too little room.
+using the negotiated video dimensions. The initial window size leaves room
+on both sides of the centered picture. The X11 label passes input through
+and hides when the video leaves too little room.
 
 The first sample creates `performance.jsonl` if needed, and `cl performance`
 prints the path. Viewer processes share a file lock when writing. At the

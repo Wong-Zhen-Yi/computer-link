@@ -235,6 +235,25 @@ mod tests {
     use super::placement;
 
     #[test]
+    fn initial_window_leaves_space_for_the_right_stats_border() {
+        use winit::dpi::PhysicalSize;
+
+        let size = crate::client::initial_window_size(
+            PhysicalSize::new(1920, 1080),
+            PhysicalSize::new(1920, 1080),
+        );
+        let video_width = size.height * 16 / 9;
+        let video = VideoRectangle::new(
+            ((size.width.saturating_sub(video_width)) / 2) as i32,
+            0,
+            video_width as i32,
+            size.height as i32,
+        );
+        assert!(placement(&video, (size.width as i32, size.height as i32), (80, 52)).is_some());
+        assert!(size.width <= 1728);
+    }
+
+    #[test]
     fn stacks_stats_in_the_right_bar_only() {
         let wide_video = VideoRectangle::new(0, 75, 800, 450);
         assert_eq!(placement(&wide_video, (800, 600), (100, 52)), None);

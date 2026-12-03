@@ -1290,6 +1290,24 @@ impl App {
     }
 }
 
+fn initial_window_size(video: PhysicalSize<u32>, monitor: PhysicalSize<u32>) -> PhysicalSize<u32> {
+    let max_width = monitor.width as f64 * 0.9;
+    // The sink centers the video, so the right stats border needs an equal
+    // amount of space on the left. Keep most of the width on small displays.
+    let side_bars = if cfg!(target_os = "linux") {
+        192.0_f64.min(max_width / 4.0)
+    } else {
+        0.0
+    };
+    let fit = ((max_width - side_bars) / video.width as f64)
+        .min(monitor.height as f64 * 0.85 / video.height as f64)
+        .min(1.0);
+    PhysicalSize::new(
+        (video.width as f64 * fit + side_bars) as u32,
+        ((video.height as f64 * fit) as u32).max(1),
+    )
+}
+
 impl ApplicationHandler<UserEvent> for App {
     fn resumed(&mut self, event_loop: &ActiveEventLoop) {
         if self.window.is_some() {
@@ -1302,10 +1320,7 @@ impl ApplicationHandler<UserEvent> for App {
             .or_else(|| event_loop.available_monitors().next())
         {
             let m = monitor.size();
-            let fit = (m.width as f64 * 0.9 / w as f64)
-                .min(m.height as f64 * 0.85 / h as f64)
-                .min(1.0);
-            size = PhysicalSize::new((w as f64 * fit) as u32, (h as f64 * fit) as u32);
+            size = initial_window_size(size, m);
         }
         let attrs = Window::default_attributes()
             .with_title(self.title())

@@ -601,8 +601,9 @@ to watch without sending input. `RUST_LOG=computer_link=debug` shows more detail
 ### Performance logging
 
 On Linux, the desktop viewer shows received FPS, video bitrate, and network
-round-trip time stacked in the right black border when there is room. The
-stats refresh about every five seconds.
+round-trip time stacked in the right black border. New windows leave room
+for the stats, which first appear after about five seconds. Resizing or
+going fullscreen can hide the stats if the right border becomes too narrow.
 
 The viewer automatically saves streaming measurements from sessions opened via
 the launcher or `cl connect`. Run `cl performance` on the viewing computer to
