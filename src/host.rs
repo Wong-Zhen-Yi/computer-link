@@ -19,7 +19,9 @@ use crate::profile::Profile;
 use crate::proto::{
     self, ClientControl, Hello, HostInfo, Input, MouseButton, Reply, Request, VideoFrame,
 };
-use crate::{clipboard, cursor, hosting, lan, net, power, preview, seat, sync, tailnet, transfer};
+use crate::{
+    clipboard, cursor, hosting, lan, net, power, preview, seat, sync, tailnet, transfer, update,
+};
 
 pub struct Options {
     pub port: u16,
@@ -71,6 +73,7 @@ async fn listen(
         tokio::select! { _ = hosting::shutdown_signal() => {}, _ = stopped => {} }
     };
     tokio::pin!(shutdown);
+    let program = update::Program::running().ok().map(Arc::new);
     // This host holds the control lock, so no session is running: lock a
     // desktop that a host which died mid-session left unlocked.
     tokio::task::spawn_blocking(crate::seat::relock_left_unlocked);
@@ -101,6 +104,7 @@ async fn listen(
             state: state.clone(),
             tickets: Default::default(),
             lan: lan_keys.clone(),
+            program: program.clone(),
         });
         shared.set_identity(identity(opts.port).await);
         let mut workers = JoinSet::new();
@@ -236,6 +240,7 @@ struct Shared {
     busy: AtomicBool,
     encoder: Option<String>,
     state: watch::Sender<hosting::State>,
+    program: Option<Arc<update::Program>>,
     tickets: lan::Tickets,
     /// The certificate LAN viewers verify, and the keys saved by viewers that
     /// paired before, which work without Tailscale.
@@ -381,7 +386,12 @@ async fn handle(
         (Some(peer), Request::Probe) => {
             let choice = crate::routes::exchange(peer.device, route_note.choice).await;
             let note = proto::RouteNote { choice };
-            return reply_with(&mut send, Reply::Info(shared.info()), (build(), note)).await;
+            return reply_with(
+                &mut send,
+                Reply::Info(shared.info()),
+                (build(), note, shared.program.is_some()),
+            )
+            .await;
         }
         (Some(_), Request::Performance { build, sample }) => {
             let result =
@@ -399,6 +409,25 @@ async fn handle(
                 Ok(()) => Reply::PowerAccepted,
                 Err(e) => {
                     log::warn!("power request failed: {e:#}");
+                    Reply::Refused(format!("{e:#}"))
+                }
+            };
+            return reply(&mut send, response).await;
+        }
+        (Some(peer), Request::Update) => {
+            let Some(program) = shared.program.clone() else {
+                return reply(
+                    &mut send,
+                    Reply::Refused("cannot find the host program".into()),
+                )
+                .await;
+            };
+            log::info!("{} requested a Computer Link update", peer.device);
+            let result = tokio::task::spawn_blocking(move || update::from_remote(&program)).await?;
+            let response = match result {
+                Ok(commit) => Reply::Updated(commit),
+                Err(e) => {
+                    log::warn!("remote update failed: {e:#}");
                     Reply::Refused(format!("{e:#}"))
                 }
             };

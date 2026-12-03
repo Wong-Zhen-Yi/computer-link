@@ -1,6 +1,8 @@
 //! The launcher window: device sidebar, the selected device's connection
 //! controls and screen (`screen`), outgoing sessions and the activity bar.
 
+use std::net::SocketAddr;
+
 use eframe::egui::{
     self, Align, Align2, Color32, CornerRadius, CursorIcon, Layout, Margin, Rect, RichText, Role,
     Sense, Stroke, Ui, Vec2, WidgetInfo, pos2, vec2,
@@ -183,6 +185,7 @@ impl Gui {
         };
 
         self.header(ui, &net);
+        self.terminal.poll_hidden(ui);
         self.activity_bar(ui);
         self.take_dropped_files(&ctx);
 
@@ -292,6 +295,25 @@ impl Gui {
                         self.update_control(ui);
                     }
                     ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                        let open = self.terminal.open;
+                        let toggle = Button::new("Terminal")
+                            .icon(Icon::Terminal)
+                            .kind(if open { Kind::Outline } else { Kind::Normal })
+                            .height(28.0);
+                        let toggle = ui.add(toggle);
+                        toggle.widget_info(|| {
+                            WidgetInfo::selected(Role::Button, true, open, "Terminal")
+                        });
+                        if toggle
+                            .on_hover_text(if open {
+                                "Hide terminal sidebar"
+                            } else {
+                                "Show terminal sidebar"
+                            })
+                            .clicked()
+                        {
+                            self.terminal.toggle(ui.ctx());
+                        }
                         self.app_menu(ui);
                         // Narrower, the link chips' rates need the room.
                         let refresh = if width >= 1000.0 {
@@ -702,8 +724,23 @@ impl Gui {
             .iter_mut()
             .any(|s| s.mode == "Work / Game" && s.device == name && s.proc.running());
         let (label, color, _) = state_style(state);
+        let update_addr = if device.can_update
+            && node.online
+            && device.lan.is_none()
+            && matches!(state, AppState::Ready | AppState::Busy)
+        {
+            node.ipv4().map(|ip| SocketAddr::new(ip, self.remote_port))
+        } else {
+            None
+        };
 
         let (rect, response) = widgets::row(ui, 42.0, Sense::click());
+        let update_size = 26.0;
+        let update_right = rect.right() - if mine { 44.0 } else { 24.0 };
+        let update_rect = Rect::from_center_size(
+            pos2(update_right - update_size / 2.0, rect.center().y),
+            Vec2::splat(update_size),
+        );
         response.widget_info(|| {
             WidgetInfo::selected(
                 Role::ListBoxOption,
@@ -737,7 +774,12 @@ impl Gui {
         widgets::paint_tile(painter, square, device_icon(&node.os), fill, ink);
 
         let x = square.right() + 9.0;
-        let width = rect.right() - 44.0 - x;
+        let text_right = if update_addr.is_some() {
+            update_rect.left() - 4.0
+        } else {
+            rect.right() - 44.0
+        };
+        let width = text_right - x;
         widgets::text(
             painter,
             pos2(x, rect.center().y - 8.0),
@@ -815,6 +857,20 @@ impl Gui {
             widgets::paint_badge(painter, left, "You", theme::GREEN, theme::GREEN_SOFT);
         } else if !offline {
             painter.circle_filled(pos2(rect.right() - 14.0, rect.center().y), 4.0, color);
+        }
+
+        if let Some(addr) = update_addr {
+            if self.remote_updates.iter().any(|job| job.addr == addr) {
+                widgets::place(ui, update_rect, egui::Spinner::new().size(14.0))
+                    .on_hover_text(format!("Updating Computer Link on {name}…"));
+            } else {
+                let label = format!("Update Computer Link on {name}");
+                let button = Button::icon_only(Icon::Update, &label).height(update_size);
+                if widgets::place(ui, update_rect, button).clicked() {
+                    self.start_remote_update(addr, name, ui.ctx());
+                    return;
+                }
+            }
         }
 
         let response = response.on_hover_cursor(CursorIcon::PointingHand);
@@ -1083,14 +1139,6 @@ impl Gui {
                         && ui.add(Button::new("Power…").height(38.0)).clicked()
                     {
                         self.open_power_dialog(target.clone(), device);
-                    }
-                    if !self.terminal.open
-                        && ui
-                            .add(Button::new("Terminal").icon(Icon::Terminal).height(38.0))
-                            .on_hover_text("Open an SSH terminal for the selected computer")
-                            .clicked()
-                    {
-                        self.terminal.open = true;
                     }
                     ui.add(widgets::switch(&mut self.view_only, "View only"))
                         .on_hover_text("Watch without sending keyboard or mouse input");
@@ -1779,7 +1827,98 @@ fn keep_together(ui: &mut Ui, width: f32) {
 
 #[cfg(test)]
 mod tests {
-    use super::headline;
+    use super::*;
+    use std::time::Duration;
+
+    #[test]
+    fn sidebar_update_targets_its_row_without_selecting_it() {
+        let ctx = egui::Context::default();
+        let mut app = Gui::new(&eframe::CreationContext::_new_kittest(ctx.clone())).unwrap();
+        app.selection.device = "selected".into();
+        let (endpoint, _) = app
+            .rt
+            .block_on(async { crate::net::test_server("127.0.0.1:0".parse().unwrap()).unwrap() });
+        let addr = endpoint.local_addr().unwrap();
+        app.remote_port = addr.port();
+        let server = app.rt.spawn(async move {
+            let conn = endpoint.accept().await.unwrap().await.unwrap();
+            let (mut send, mut recv) = conn.accept_bi().await.unwrap();
+            let hello = crate::proto::read_msg::<crate::proto::Hello>(&mut recv)
+                .await
+                .unwrap()
+                .unwrap();
+            assert!(matches!(hello.request, crate::proto::Request::Update));
+            let reply = crate::proto::Reply::Updated(Some("cafed00d".into()));
+            crate::proto::write_msg(&mut send, &reply).await.unwrap();
+            send.finish().unwrap();
+            let _ = send.stopped().await;
+        });
+        let device = Device {
+            node: Node {
+                host_name: "workshop".into(),
+                tailscale_ips: vec![addr.ip()],
+                online: true,
+                ..Node::default()
+            },
+            app: AppState::Ready,
+            lan: None,
+            commit: None,
+            can_update: true,
+        };
+
+        let mut button = egui::Pos2::ZERO;
+        for pressed in [None, Some(true), Some(false)] {
+            let events = pressed.map_or_else(Vec::new, |pressed| {
+                vec![
+                    egui::Event::PointerMoved(button),
+                    egui::Event::PointerButton {
+                        pos: button,
+                        button: egui::PointerButton::Primary,
+                        pressed,
+                        modifiers: Default::default(),
+                    },
+                ]
+            });
+            let mut output = ctx.run_ui(
+                egui::RawInput {
+                    screen_rect: Some(Rect::from_min_size(
+                        egui::Pos2::ZERO,
+                        vec2(RAIL_WIDTH, 120.0),
+                    )),
+                    events,
+                    ..Default::default()
+                },
+                |ui| {
+                    button = pos2(ui.max_rect().right() - 37.0, ui.cursor().top() + 21.0);
+                    app.device_row(ui, &device, Some(addr.port()));
+                },
+            );
+            output.textures_delta.clear();
+        }
+        assert_eq!(app.selection.device, "selected");
+        assert_eq!(app.remote_updates.len(), 1);
+        assert_eq!(app.remote_updates[0].addr, addr);
+
+        app.rt.block_on(async {
+            tokio::time::timeout(Duration::from_secs(5), server)
+                .await
+                .unwrap()
+                .unwrap();
+        });
+        // Wait for the request's task to pass the reply back to the launcher.
+        let deadline = std::time::Instant::now() + Duration::from_secs(1);
+        while !app.remote_updates.is_empty() && std::time::Instant::now() < deadline {
+            app.poll_remote_updates();
+            std::thread::yield_now();
+        }
+        assert!(
+            app.log
+                .lock()
+                .unwrap()
+                .iter()
+                .any(|line| line == "workshop: installed Computer Link cafed00")
+        );
+    }
 
     #[test]
     fn headline_drops_error_causes() {

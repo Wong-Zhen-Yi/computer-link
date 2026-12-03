@@ -19,6 +19,7 @@
 //!   ([`fullscreen_app`]). It waits until that ends.
 
 use std::collections::HashSet;
+use std::net::SocketAddr;
 use std::path::PathBuf;
 use std::sync::mpsc::{self, Receiver, TryRecvError};
 use std::time::{Duration, Instant, SystemTime};
@@ -37,6 +38,12 @@ const CHECK_EVERY: Duration = Duration::from_secs(4 * 60 * 60);
 /// How often it looks at its program file and the checkout's remote branch,
 /// which costs only a few file reads.
 const LOOK_EVERY: Duration = Duration::from_secs(3);
+
+pub(super) struct RemoteUpdate {
+    pub addr: SocketAddr,
+    name: String,
+    job: tokio::sync::oneshot::Receiver<Result<Option<String>>>,
+}
 
 /// What the launcher watches to update by itself.
 #[derive(Default)]
@@ -176,6 +183,45 @@ fn fullscreen_app() -> bool {
 }
 
 impl Gui {
+    pub(super) fn start_remote_update(
+        &mut self,
+        addr: SocketAddr,
+        name: &str,
+        ctx: &egui::Context,
+    ) {
+        let (done, job) = tokio::sync::oneshot::channel();
+        let ctx = ctx.clone();
+        self.rt.spawn(async move {
+            let _ = done.send(crate::client::request_update(addr).await);
+            ctx.request_repaint();
+        });
+        self.remote_updates.push(RemoteUpdate {
+            addr,
+            name: name.to_owned(),
+            job,
+        });
+        push_log(&self.log, format!("Updating Computer Link on {name}…"));
+    }
+
+    pub(super) fn poll_remote_updates(&mut self) {
+        use tokio::sync::oneshot::error::TryRecvError;
+
+        self.remote_updates.retain_mut(|update| {
+            let name = &update.name;
+            let message = match update.job.try_recv() {
+                Err(TryRecvError::Empty) => return true,
+                Err(TryRecvError::Closed) => format!("{name}: update request ended unexpectedly"),
+                Ok(Err(e)) => format!("{name}: {e:#}"),
+                Ok(Ok(None)) => format!("{name}: Computer Link is up to date"),
+                Ok(Ok(Some(commit))) => {
+                    format!("{name}: installed Computer Link {}", update::short(&commit))
+                }
+            };
+            push_log(&self.log, message);
+            false
+        });
+    }
+
     /// Whether the program file was replaced, so new sessions can't start
     /// until the launcher restarts.
     pub(super) fn update_installed(&self) -> bool {
@@ -190,7 +236,10 @@ impl Gui {
         if matches!(self.host, crate::hosting::State::Busy(_)) {
             return false;
         }
-        if self.open_sessions() > 0 || self.backups.running().is_some() {
+        if self.open_sessions() > 0
+            || self.backups.running().is_some()
+            || !self.remote_updates.is_empty()
+        {
             return false;
         }
         let fullscreen = fullscreen_app();
@@ -210,6 +259,7 @@ impl Gui {
     pub(super) fn idle_for_restart(&mut self) -> bool {
         self.open_sessions() == 0
             && self.backups.running().is_none()
+            && self.remote_updates.is_empty()
             && !matches!(self.updates, Updates::Building { .. })
     }
 

@@ -378,15 +378,16 @@ compositor can still decline the focus request. The client mutes through a
 muted` or `audio unmuted`, which `interpret_session` reads to label the button,
 so Ctrl+Alt+M in the window and the launcher's button stay in step.
 
-The launcher's Terminal pane runs the local OpenSSH client in an
-`egui_xterm` pseudo-terminal. The selected device must be an online peer
-from the owned Tailscale device list. SSH connects to its Tailscale IP with
-strict host-key checking and uses the SSH configuration for that address,
-with an optional username override. The SSH session has its own lifecycle
-and stays on its original device when the workspace selection changes.
-Automatic launcher restarts wait for the SSH client to exit. The pane
-keeps the final output visible after the client exits and drops the
-pseudo-terminal on Disconnect or launcher exit.
+The launcher's Terminal sidebar opens by default and saves its visibility
+in launcher preferences. When visible, it starts the local OpenSSH client
+in an `egui_xterm` pseudo-terminal on selection of an online peer from the
+owned Tailscale device list. SSH uses strict host-key checking and the SSH
+configuration for the peer's Tailscale IP. An active SSH session stays on
+its original device when the workspace selection changes and continues to
+receive output while the sidebar is hidden. Automatic launcher restarts
+wait for SSH to exit. The sidebar keeps the final output after the client
+exits and drops the pseudo-terminal on Disconnect or launcher exit. A
+failed or ended connection can be retried from the sidebar header.
 
 The header's Ethernet and Wi-Fi readouts cover every Computer Link process,
 since the host, each session, file transfer and sync run separately. `net`
@@ -561,6 +562,21 @@ icon are released, and starts the new program with the same arguments:
 detached process on Windows. A supervisor older than this does not do this,
 so the first move onto it needs **Stop hosting**, then **Start hosting**. Errors are printed and the launcher
 opens anyway. Only a failure to start the new program stops `cl`.
+
+### Updating another computer
+
+A Tailscale probe appends the remote update capability after `RouteNote`.
+Older hosts omit the flag, and older clients still read the build and route
+extensions. The device row sends `Request::Update` to a capable host at the
+probed port. The request uses the same Tailscale owner check as desktop
+connections and is refused over LAN.
+
+The request carries no update source or commit. The host fetches its own
+configured upstream and holds the existing update lock through fetch, build,
+and install. It sends the installed commit, already-current status, or a
+failure for the launcher's Activity log. The updater replaces the executable
+and leaves the background supervisor to switch versions when idle. Remote
+updates do not run `cl config` on the host.
 
 ## Old names
 

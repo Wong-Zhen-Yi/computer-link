@@ -210,6 +210,14 @@ for example when you double-click Computer Link, and with `cl --skip-checks` or
 to update from. `cl update` says which one is missing. To reclaim the space,
 delete `target/update` and run `git worktree prune`.
 
+To update another computer, click the arrow-into-tray icon beside its status
+dot in the device list. The host must be reachable over Tailscale and running
+a version that supports remote updates. Update older hosts locally once to
+enable the button. The target builds from its own Git checkout and reports the
+result in **Activity**. A background host switches to the installed version
+when no desktop session is active. If you started hosting with `cl host`, restart
+that process to use the new version.
+
 ## Use
 
 Only one launcher opens per login. Opening Computer Link again brings the open launcher
@@ -275,14 +283,16 @@ window acts on it.
   default. The mouse starts uncaptured. Hover **Connect** for the session
   window's shortcuts, which the **Sessions** heading also lists while a
   desktop session is open.
-- **Terminal.** Select an online Tailscale computer and click **Terminal** in
-  its connection controls. The SSH panel opens to the right, or fills the
-  workspace in a narrow window. Enter an SSH username or leave it blank to
-  use OpenSSH's defaults for the displayed Tailscale IP. The remote computer
-  needs an SSH server, and its host key must already be trusted by the local
-  OpenSSH client. Desktop hosting is optional. The terminal stays connected
-  to the computer named in the panel if you switch devices. Use
-  **Disconnect** to end the shell.
+- **Terminal.** The right sidebar opens by default and starts SSH when an
+  online Tailscale computer is selected and no shell is running. The
+  **Terminal** button at the top right shows or hides it. The launcher
+  remembers your choice between restarts. In a narrow window, the terminal
+  fills the workspace. SSH uses the local OpenSSH configuration for the
+  displayed Tailscale IP, including the username. The remote computer needs
+  an SSH server and a host key that OpenSSH already trusts. Desktop hosting
+  is optional. An open shell stays on the computer named in the sidebar
+  while you hide it or select another device. Use **Disconnect** to end the
+  shell or **Connect SSH** to try again.
 - **CPU and GPU meters.** While the selected computer is hosting, its header
   shows CPU and GPU usage and temperature, updated every two seconds over the
   same route as the screen. A temperature turns amber when it runs hot (85 °C

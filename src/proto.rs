@@ -28,7 +28,8 @@
 //! follow the first (`read_msg_with2`); the first then can't grow any more,
 //! since a reader that knows both takes the bytes after it as the second.
 //! The `Hello` of a probe carries `Viewer` then `RouteNote`, and the probe's
-//! `Reply::Info` carries `HostBuild` then `RouteNote`.
+//! `Reply::Info` carries `HostBuild`, `RouteNote`, then an optional remote
+//! update capability flag (false when missing).
 //!
 //! Audio travels as QUIC datagrams: an 8-byte timestamp followed by one Opus
 //! packet.
@@ -145,6 +146,8 @@ pub enum Request {
     LanLoad {
         ticket: LanTicket,
     },
+    /// Runs the host's own updater. Accepted only over Tailscale.
+    Update,
 }
 
 #[derive(Debug, Serialize, Deserialize)]
@@ -171,6 +174,8 @@ pub enum Reply {
     PerformanceSaved,
     /// Accepts a `Load`: `HostLoad` messages follow on the same stream.
     Load,
+    /// The installed commit, or `None` if the host was already current.
+    Updated(Option<String>),
 }
 
 #[derive(Debug, Clone, Copy, Serialize, Deserialize)]
@@ -621,13 +626,31 @@ where
     E2: DeserializeOwned + Default,
 {
     let (msg, rest) = postcard::take_from_bytes(body).context("malformed message")?;
-    let (first, rest) = postcard::take_from_bytes(rest).unwrap_or((E1::default(), &[]));
-    let second = if rest.is_empty() {
-        E2::default()
-    } else {
-        postcard::from_bytes(rest).unwrap_or_default()
-    };
+    let (first, rest) = take_extension(rest);
+    let (second, _) = take_extension(rest);
     Ok((msg, first, second))
+}
+
+pub async fn read_probe_reply(
+    recv: &mut quinn::RecvStream,
+) -> Result<Option<(Reply, HostBuild, RouteNote, bool)>> {
+    read_frame(recv)
+        .await?
+        .as_deref()
+        .map(split_probe_reply)
+        .transpose()
+}
+
+fn split_probe_reply(body: &[u8]) -> Result<(Reply, HostBuild, RouteNote, bool)> {
+    let (reply, rest) = postcard::take_from_bytes(body).context("malformed message")?;
+    let (build, rest) = take_extension(rest);
+    let (route_note, rest) = take_extension(rest);
+    let (can_update, _) = take_extension(rest);
+    Ok((reply, build, route_note, can_update))
+}
+
+fn take_extension<E: DeserializeOwned + Default>(rest: &[u8]) -> (E, &[u8]) {
+    postcard::take_from_bytes(rest).unwrap_or((E::default(), &[]))
 }
 
 fn split_ext<T: DeserializeOwned, E: DeserializeOwned + Default>(body: &[u8]) -> Result<(T, E)> {
@@ -811,6 +834,34 @@ mod tests {
         let (_, build, note): (Reply, HostBuild, RouteNote) = split_ext2(&plain).unwrap();
         assert_eq!(build.commit, None);
         assert_eq!(note.choice, None);
+    }
+
+    #[test]
+    fn probe_update_capability_preserves_build_and_route_for_older_peers() {
+        let build = HostBuild {
+            commit: Some("af5f0b8".into()),
+        };
+        let choice = crate::routes::Choice {
+            route: crate::lan::Route::Lan,
+            changed_ms: 1_700_000_000_000,
+        };
+        let note = RouteNote {
+            choice: Some(choice),
+        };
+        let mut body = postcard::to_stdvec(&Reply::Refused("x".into())).unwrap();
+        body.extend(postcard::to_stdvec(&(&build, note)).unwrap());
+        let (_, _, old_note, can_update) = split_probe_reply(&body).unwrap();
+        assert_eq!(old_note.choice, Some(choice));
+        assert!(!can_update);
+
+        body.extend(postcard::to_stdvec(&true).unwrap());
+        let (_, old_build, old_note): (Reply, HostBuild, RouteNote) = split_ext2(&body).unwrap();
+        assert_eq!(old_build.commit, build.commit);
+        assert_eq!(old_note.choice, Some(choice));
+        let (_, new_build, new_note, can_update) = split_probe_reply(&body).unwrap();
+        assert_eq!(new_build.commit, build.commit);
+        assert_eq!(new_note.choice, Some(choice));
+        assert!(can_update);
     }
 
     #[test]

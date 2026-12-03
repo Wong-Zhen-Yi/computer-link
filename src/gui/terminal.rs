@@ -13,7 +13,7 @@ use crate::tailnet::{Node, is_tailnet_ip};
 #[derive(Default)]
 pub(super) struct Pane {
     pub(super) open: bool,
-    user: String,
+    selected_ip: Option<IpAddr>,
     error: Option<String>,
     session: Option<Session>,
 }
@@ -23,9 +23,42 @@ struct Session {
     title: String,
     terminal: TerminalRuntime<PtyBackend>,
     focus: Option<egui::Id>,
+    size: egui::Vec2,
 }
 
 impl Pane {
+    pub(super) fn new(open: bool) -> Self {
+        Self {
+            open,
+            ..Self::default()
+        }
+    }
+
+    pub(super) fn toggle(&mut self, ctx: &egui::Context) {
+        self.open = !self.open;
+        if !self.open
+            && let Some(focus) = self.session.as_mut().and_then(|s| s.focus.take())
+        {
+            ctx.memory_mut(|m| m.surrender_focus(focus));
+        }
+    }
+
+    pub(super) fn poll_hidden(&mut self, ui: &mut Ui) {
+        if !self.open
+            && let Some(session) = &mut self.session
+        {
+            // Keep draining the PTY at its last visible size, even while hidden.
+            let rect = egui::Rect::from_min_size(ui.cursor().min, session.size);
+            let mut hidden = ui.new_child(
+                egui::UiBuilder::new()
+                    .id_salt("hidden_terminal")
+                    .max_rect(rect)
+                    .invisible(),
+            );
+            session.terminal.show(&mut hidden);
+        }
+    }
+
     pub(super) fn running(&mut self) -> bool {
         self.session
             .as_mut()
@@ -40,96 +73,83 @@ impl Pane {
     }
 
     pub(super) fn show(&mut self, ui: &mut Ui, node: Option<&Node>) {
+        let target = node
+            .filter(|node| node.online)
+            .and_then(|node| terminal_ip(node).map(|ip| (node.short_name(), ip)));
+        let mut running = self.running();
+        if let Some((name, ip)) = target
+            && self.selected_ip.replace(ip) != Some(ip)
+            && !running
+        {
+            self.connect(ui.ctx(), name, ip);
+            running = self.session.is_some();
+        }
+
         let height = ui.available_height();
-        let running = self.running();
         widgets::card(ui, Some(height), |ui| {
-            let mut reset = false;
             widgets::card_header(
                 ui,
                 Some(Icon::Terminal),
                 "Terminal",
                 |ui| {
+                    if ui
+                        .add(Button::icon_only(Icon::Close, "Hide terminal sidebar").height(26.0))
+                        .clicked()
+                    {
+                        self.toggle(ui.ctx());
+                    }
                     if running {
-                        reset = ui
-                            .add(Button::new("Disconnect").kind(Kind::Danger).height(26.0))
-                            .clicked();
-                    } else {
                         if ui
-                            .add(Button::icon_only(Icon::Close, "Close terminal").height(26.0))
+                            .add(Button::new("Disconnect").kind(Kind::Danger).height(26.0))
                             .clicked()
                         {
-                            self.open = false;
-                            reset = true;
+                            self.session = None;
                         }
-                        if self.session.is_some() {
-                            reset |= ui.add(Button::new("New session").height(26.0)).clicked();
-                        }
+                    } else if let Some((name, ip)) = target
+                        && ui.add(Button::new("Connect SSH").height(26.0)).clicked()
+                    {
+                        self.connect(ui.ctx(), name, ip);
                     }
                 },
                 |_| {},
             );
-            if reset {
-                self.session = None;
-                self.error = None;
-            }
-            if let Some(session) = &mut self.session {
-                session.show(ui);
-            } else if self.open {
-                self.setup(ui, node);
+            if self.open {
+                if let Some(session) = &mut self.session {
+                    session.show(ui);
+                } else {
+                    self.status(ui, target);
+                }
             }
         });
     }
 
-    fn setup(&mut self, ui: &mut Ui, node: Option<&Node>) {
-        let target = node
-            .filter(|node| node.online)
-            .and_then(|node| terminal_ip(node).map(|ip| (node.short_name(), ip)));
-        egui::ScrollArea::vertical().show(ui, |ui| {
-            egui::Frame::new().inner_margin(14.0).show(ui, |ui| {
-                ui.spacing_mut().item_spacing.y = 8.0;
-                let Some((name, ip)) = target else {
-                    ui.weak("Select an online Tailscale computer to open an SSH terminal.");
-                    return;
-                };
-                ui.label(RichText::new(name).font(theme::semibold(15.0)));
-                ui.label(RichText::new(ip.to_string()).font(theme::mono(12.0)).weak());
-                ui.add_space(4.0);
-                ui.label("SSH username");
-                ui.add(
-                    egui::TextEdit::singleline(&mut self.user)
-                        .hint_text("Use SSH default")
-                        .desired_width(220.0),
-                );
-                if ui
-                    .add(Button::new("Open SSH terminal").kind(Kind::Primary))
-                    .clicked()
-                {
-                    match Session::start(ui.ctx(), name, ip, self.user.trim()) {
-                        Ok(session) => {
-                            self.session = Some(session);
-                            self.error = None;
-                            ui.ctx().request_repaint();
-                        }
-                        Err(error) => self.error = Some(format!("Could not start SSH. {error:#}")),
-                    }
-                }
-                if let Some(error) = &self.error {
-                    ui.colored_label(theme::RED, error);
-                } else {
-                    ui.weak("The remote computer needs an SSH server and a trusted host key.");
-                }
-            });
+    fn connect(&mut self, ctx: &egui::Context, name: &str, ip: IpAddr) {
+        self.error = None;
+        self.session = match Session::start(ctx, name, ip) {
+            Ok(session) => Some(session),
+            Err(error) => {
+                self.error = Some(format!("Could not start SSH to {name}. {error:#}"));
+                None
+            }
+        };
+        ctx.request_repaint();
+    }
+
+    fn status(&self, ui: &mut Ui, target: Option<(&str, IpAddr)>) {
+        egui::Frame::new().inner_margin(14.0).show(ui, |ui| {
+            if let Some(error) = &self.error {
+                ui.colored_label(theme::RED, error);
+            } else if target.is_some() {
+                ui.weak("SSH disconnected.");
+            } else {
+                ui.weak("Select an online Tailscale computer to open a terminal.");
+            }
         });
     }
 }
 
 impl Session {
-    fn start(ctx: &egui::Context, name: &str, ip: IpAddr, user: &str) -> anyhow::Result<Self> {
-        anyhow::ensure!(
-            user.bytes()
-                .all(|c| c.is_ascii_alphanumeric() || b"._@-".contains(&c)),
-            "Use letters, numbers, periods, underscores, @ or hyphens for the username."
-        );
+    fn start(ctx: &egui::Context, name: &str, ip: IpAddr) -> anyhow::Result<Self> {
         let ctx = ctx.clone();
         let config = TerminalConfig {
             font_size: 13.0,
@@ -138,7 +158,7 @@ impl Session {
             ..TerminalConfig::default()
         };
         let pty = PtyBackend::spawn_with_repaint(
-            ssh_config(ip, user),
+            ssh_config(ip),
             Box::new(move || {
                 ctx.request_repaint();
             }),
@@ -147,6 +167,7 @@ impl Session {
             title: format!("{name} · {ip}"),
             terminal: TerminalRuntime::with_config(pty, config),
             focus: None,
+            size: egui::vec2(320.0, 400.0),
         })
     }
 
@@ -167,10 +188,8 @@ impl Session {
             .inner_margin(6.0)
             .fill(theme::BG)
             .show(ui, |ui| {
+                self.size = ui.available_size();
                 let response = self.terminal.show(ui).response;
-                if self.focus.is_none() {
-                    response.request_focus();
-                }
                 self.focus = Some(response.id);
             });
     }
@@ -183,7 +202,7 @@ fn terminal_ip(node: &Node) -> Option<IpAddr> {
         .find(|&ip| is_tailnet_ip(ip))
 }
 
-fn ssh_config(ip: IpAddr, user: &str) -> PtyConfig {
+fn ssh_config(ip: IpAddr) -> PtyConfig {
     let ip = ip.to_string();
     let mut args: Vec<_> = [
         "-tt",
@@ -205,9 +224,6 @@ fn ssh_config(ip: IpAddr, user: &str) -> PtyConfig {
     .map(str::to_owned)
     .into();
     args.push(format!("-oHostName={ip}"));
-    if !user.is_empty() {
-        args.extend(["-l".to_owned(), user.to_owned()]);
-    }
     args.extend(["--".to_owned(), ip]);
     PtyConfig {
         shell: Some("ssh".into()),

@@ -587,6 +587,7 @@ pub struct Probed {
     pub info: proto::HostInfo,
     /// The git commit the host runs, `None` from older hosts.
     pub commit: Option<String>,
+    pub can_update: bool,
     /// The interface label for a probe that used a saved LAN pairing.
     pub lan_label: Option<&'static str>,
 }
@@ -650,22 +651,44 @@ async fn ask_probe(
         }
         None => proto::write_msg(&mut send, &hello).await?,
     }
-    let reply =
-        proto::read_msg_with2::<Reply, proto::HostBuild, proto::RouteNote>(&mut recv).await?;
+    let reply = proto::read_probe_reply(&mut recv).await?;
     conn.close(0u32.into(), b"probe done");
     match reply {
-        Some((Reply::Info(info), build, note)) => {
+        Some((Reply::Info(info), build, note, can_update)) => {
             if let Some(peer) = peer {
                 crate::routes::exchange(peer.to_owned(), note.choice).await;
             }
             Ok(Probed {
                 info,
                 commit: build.commit,
+                can_update,
                 lan_label: None,
             })
         }
-        Some((Reply::Refused(why), _, _)) => bail!(why),
+        Some((Reply::Refused(why), ..)) => bail!(why),
         _ => bail!("unexpected reply"),
+    }
+}
+
+pub(crate) async fn request_update(addr: SocketAddr) -> Result<Option<String>> {
+    let endpoint = net::client()?;
+    let conn = open(&endpoint, addr).await?;
+    let (mut send, mut recv) = conn.open_bi().await?;
+    proto::write_msg(
+        &mut send,
+        &Hello {
+            version: proto::VERSION,
+            request: Request::Update,
+        },
+    )
+    .await?;
+    send.finish()?;
+    let reply = proto::read_msg::<Reply>(&mut recv).await;
+    conn.close(0u32.into(), b"update request done");
+    match reply {
+        Ok(Some(Reply::Updated(commit))) => Ok(commit),
+        Ok(Some(Reply::Refused(reason))) => bail!("{reason}"),
+        _ => bail!("the host did not confirm the update. Check its running version"),
     }
 }
 

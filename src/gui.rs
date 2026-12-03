@@ -136,6 +136,7 @@ struct Device {
     /// The git commit its host reported, `None` before it answers or from
     /// hosts that don't report one.
     commit: Option<String>,
+    can_update: bool,
 }
 
 impl Device {
@@ -533,6 +534,7 @@ struct Gui {
     notice: Option<String>,
     /// "Check for updates" and the update it may be installing.
     updates: updates::Updates,
+    remote_updates: Vec<updates::RemoteUpdate>,
     /// What the launcher watches to update by itself.
     update_watch: updates::Watch,
     /// Data every Computer Link process on this computer moves.
@@ -589,7 +591,7 @@ impl Gui {
             #[cfg(any(target_os = "linux", windows))]
             last_host_poll: None,
             sessions: Vec::new(),
-            terminal: terminal::Pane::default(),
+            terminal: terminal::Pane::new(stored("terminal_open").as_deref() != Some("false")),
             outgoing: Vec::new(),
             send_folders: stored("send_folders")
                 .and_then(|json| serde_json::from_str(&json).ok())
@@ -615,6 +617,7 @@ impl Gui {
             save_preferences: true,
             notice,
             updates: updates::Updates::default(),
+            remote_updates: Vec::new(),
             update_watch: updates::Watch::default(),
             meter: traffic::Meter::default(),
             links: Vec::new(),
@@ -674,6 +677,7 @@ impl Gui {
                             },
                             lan: None,
                             commit: None,
+                            can_update: false,
                         })
                         .collect();
                     (Some(status.self_node.clone()), devices, None)
@@ -690,6 +694,7 @@ impl Gui {
                         app: AppState::Offline,
                         lan: None,
                         commit: None,
+                        can_update: false,
                     });
                 }
             }
@@ -712,6 +717,7 @@ impl Gui {
                         d.app = old.app.clone();
                         d.lan = old.lan;
                         d.commit = old.commit.clone();
+                        d.can_update = old.can_update;
                     }
                 }
                 if me.is_some() {
@@ -731,7 +737,7 @@ impl Gui {
                     let endpoint = endpoint.clone();
                     let saved = saved.iter().find(|s| s.matches(&name)).cloned();
                     tokio::spawn(async move {
-                        let (mut app, mut commit) = match (tailnet, endpoint) {
+                        let (mut app, mut commit, can_update) = match (tailnet, endpoint) {
                             (Some(ip), Some(endpoint)) => {
                                 let addr = SocketAddr::new(ip, port);
                                 let answer = tokio::time::timeout(
@@ -741,8 +747,8 @@ impl Gui {
                                 .await;
                                 hosting_state(answer, true)
                             }
-                            (Some(_), None) => (AppState::NotHosting, None),
-                            (None, _) => (AppState::Offline, None),
+                            (Some(_), None) => (AppState::NotHosting, None, false),
+                            (None, _) => (AppState::Offline, None, false),
                         };
                         let mut lan = None;
                         if !matches!(app, AppState::Ready | AppState::Busy)
@@ -758,17 +764,17 @@ impl Gui {
                                 .ok()
                                 .and_then(|answer| answer.as_ref().ok())
                                 .and_then(|probed| probed.lan_label);
-                            let (over_lan, lan_commit) = hosting_state(answer, false);
+                            let (over_lan, lan_commit, _) = hosting_state(answer, false);
                             if matches!(over_lan, AppState::Ready | AppState::Busy) {
                                 (app, commit) = (over_lan, lan_commit);
                             }
                         }
-                        (name, app, lan, commit)
+                        (name, app, lan, commit, can_update)
                     })
                 })
                 .collect();
             for probe in probes {
-                if let Ok((name, app, lan, commit)) = probe.await {
+                if let Ok((name, app, lan, commit, can_update)) = probe.await {
                     if let Some(d) = state
                         .lock()
                         .unwrap()
@@ -779,6 +785,7 @@ impl Gui {
                         d.app = app;
                         d.lan = lan;
                         d.commit = commit;
+                        d.can_update = can_update;
                     }
                     ctx.request_repaint();
                 }
@@ -789,14 +796,14 @@ impl Gui {
         fn hosting_state(
             answer: Result<Result<client::Probed>, tokio::time::error::Elapsed>,
             tailnet: bool,
-        ) -> (AppState, Option<String>) {
+        ) -> (AppState, Option<String>, bool) {
             match answer {
-                Ok(Ok(p)) if p.info.busy => (AppState::Busy, p.commit),
-                Ok(Ok(p)) => (AppState::Ready, p.commit),
+                Ok(Ok(p)) if p.info.busy => (AppState::Busy, p.commit, p.can_update),
+                Ok(Ok(p)) => (AppState::Ready, p.commit, p.can_update),
                 Ok(Err(e)) if tailnet && e.to_string().contains("refused") => {
-                    (AppState::Refused(format!("{e:#}")), None)
+                    (AppState::Refused(format!("{e:#}")), None, false)
                 }
-                _ => (AppState::NotHosting, None),
+                _ => (AppState::NotHosting, None, false),
             }
         }
         fn finish(state: &Mutex<Tailnet>, ctx: &egui::Context, f: impl FnOnce(&mut Tailnet)) {
@@ -1092,6 +1099,7 @@ impl eframe::App for Gui {
         storage.set_string("remote_port", self.remote_port.to_string());
         storage.set_string("decoder", self.decoder.clone());
         storage.set_string("debug_logs", self.debug_logs.to_string());
+        storage.set_string("terminal_open", self.terminal.open.to_string());
         if let Ok(json) = serde_json::to_string(&self.send_folders) {
             storage.set_string("send_folders", json);
         }
@@ -1106,6 +1114,7 @@ impl eframe::App for Gui {
         #[cfg(any(target_os = "linux", windows))]
         self.poll_host(&ctx);
         self.poll_updates(&ctx);
+        self.poll_remote_updates();
         if self
             .links_read
             .is_none_or(|at| at.elapsed() >= Duration::from_secs(5))
@@ -1375,7 +1384,22 @@ mod tests {
     use super::*;
 
     #[test]
-    fn terminal_button_opens_a_right_pane_and_fits_a_narrow_window() {
+    fn terminal_toolbar_toggle_restores_the_sidebar_preference() {
+        #[derive(Default)]
+        struct Storage(HashMap<String, String>);
+        impl eframe::Storage for Storage {
+            fn get_string(&self, key: &str) -> Option<String> {
+                self.0.get(key).cloned()
+            }
+            fn set_string(&mut self, key: &str, value: String) {
+                self.0.insert(key.into(), value);
+            }
+            fn remove_string(&mut self, key: &str) {
+                self.0.remove(key);
+            }
+            fn flush(&mut self) {}
+        }
+
         let ctx = egui::Context::default();
         let mut app = Gui::new(&eframe::CreationContext::_new_kittest(ctx.clone())).unwrap();
         app.last_refresh = Some(Instant::now());
@@ -1396,40 +1420,62 @@ mod tests {
             output.textures_delta.clear();
             output
         };
-        let find = |output: &egui::FullOutput, label| {
+        let find = |output: &egui::FullOutput, label, in_header: bool| {
             output.shapes.iter().find_map(|shape| match &shape.shape {
-                egui::Shape::Text(t) if t.galley.job.text == label => {
+                egui::Shape::Text(t)
+                    if t.galley.job.text == label && (t.pos.y < 48.0) == in_header =>
+                {
                     Some(t.pos + t.galley.size() / 2.0)
                 }
                 _ => None,
             })
         };
+        let toggle = |app: &mut Gui, frame: &mut eframe::Frame, width| {
+            let output = render(app, frame, width, vec![]);
+            let button = find(&output, "Terminal", true).expect("Terminal toggle in the header");
+            for pressed in [true, false] {
+                render(
+                    app,
+                    frame,
+                    width,
+                    vec![
+                        egui::Event::PointerMoved(button),
+                        egui::Event::PointerButton {
+                            pos: button,
+                            button: egui::PointerButton::Primary,
+                            pressed,
+                            modifiers: Default::default(),
+                        },
+                    ],
+                );
+            }
+        };
+        let restored_visibility = |app: &mut Gui| {
+            let mut storage = Storage::default();
+            eframe::App::save(app, &mut storage);
+            let mut cc = eframe::CreationContext::_new_kittest(egui::Context::default());
+            cc.storage = Some(&storage);
+            Gui::new(&cc).unwrap().terminal.open
+        };
+
         let output = render(&mut app, &mut frame, 1600.0, vec![]);
-        let button = find(&output, "Terminal").expect("Terminal button");
-        for pressed in [true, false] {
-            render(
-                &mut app,
-                &mut frame,
-                1600.0,
-                vec![
-                    egui::Event::PointerMoved(button),
-                    egui::Event::PointerButton {
-                        pos: button,
-                        button: egui::PointerButton::Primary,
-                        pressed,
-                        modifiers: Default::default(),
-                    },
-                ],
-            );
-        }
-        let output = render(&mut app, &mut frame, 1600.0, vec![]);
-        let title = find(&output, "Terminal").expect("Terminal pane");
+        let title = find(&output, "Terminal", false).expect("Terminal pane");
         assert!(title.x > 1100.0, "terminal should be on the right");
-        assert!(find(&output, "Screen").is_some());
+        assert!(find(&output, "Screen", false).is_some());
+        assert!(restored_visibility(&mut app));
+        toggle(&mut app, &mut frame, 1600.0);
+        assert!(!app.terminal.open);
+        toggle(&mut app, &mut frame, 1600.0);
+        assert!(app.terminal.open);
 
         let output = render(&mut app, &mut frame, 560.0, vec![]);
-        assert!(find(&output, "Terminal").unwrap().x < 560.0);
-        assert!(find(&output, "Screen").is_none());
+        assert!(find(&output, "Terminal", false).unwrap().x < 560.0);
+        assert!(find(&output, "Screen", false).is_none());
+        toggle(&mut app, &mut frame, 560.0);
+        let output = render(&mut app, &mut frame, 560.0, vec![]);
+        assert!(find(&output, "Terminal", false).is_none());
+        assert!(find(&output, "Screen", false).is_some());
+        assert!(!restored_visibility(&mut app));
     }
 
     #[test]
@@ -1450,6 +1496,7 @@ mod tests {
                     app: AppState::Offline,
                     lan: None,
                     commit: None,
+                    can_update: false,
                 })
                 .collect();
         }

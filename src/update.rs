@@ -305,6 +305,21 @@ impl Source {
         }
         Ok(built)
     }
+
+    /// Builds and installs an update while the caller holds the update lock.
+    fn build_and_install(&self, dir: &Path, commit: &str, output: &Output) -> Result<PathBuf> {
+        let targets = targets()?;
+        #[cfg(windows)]
+        for target in &targets {
+            remove_old_copies(target);
+        }
+        let built = self.build(dir, commit, output)?;
+        install_all(&built, &targets)?;
+        targets
+            .into_iter()
+            .next()
+            .context("cannot find the Computer Link program")
+    }
 }
 
 /// Takes `update.lock`, so two programs don't update at once. `None` when
@@ -522,21 +537,32 @@ pub fn install_from_launcher(
     let dir = crate::settings::data_dir()?;
     let _lock = lock(&dir)?
         .context("another copy of Computer Link is updating. Try again once it has finished")?;
-    let targets = targets()?;
-    #[cfg(windows)]
-    for target in &targets {
-        remove_old_copies(target);
-    }
     let output = Output::Lines(Arc::new(progress));
-    let built = source.build(&dir, commit, &output)?;
-    install_all(&built, &targets)?;
+    let exe = source.build_and_install(&dir, commit, &output)?;
     log::info!("installed {} from the launcher", short(commit));
-    let exe = targets
-        .into_iter()
-        .next()
-        .context("cannot find the Computer Link program")?;
     reconfigure(&exe, &output);
     Ok(exe)
+}
+
+/// Checks and installs from the host's configured upstream under one lock.
+pub(crate) fn from_remote(program: &Program) -> Result<Option<String>> {
+    let source = Source::locate()?;
+    let dir = crate::settings::data_dir()?;
+    let _lock = lock(&dir)?
+        .context("another copy of Computer Link is updating. Try again once it has finished")?;
+    if program.replaced() {
+        bail!("an update is already installed. Try again after the host restarts");
+    }
+    let (tracking, upstream) = source.fetch()?;
+    match source.plan(&upstream, None, Mode::Now) {
+        Plan::Current => return Ok(None),
+        Plan::Ahead => bail!("this build has commits that aren't on {tracking}"),
+        Plan::FailedBefore | Plan::Build => {}
+    }
+    let output = Output::Lines(Arc::new(|line| log::debug!("remote update: {line}")));
+    source.build_and_install(&dir, &upstream, &output)?;
+    log::info!("installed {} by remote request", short(&upstream));
+    Ok(Some(upstream))
 }
 
 /// Whether building `commit` failed before, so the launcher doesn't build
