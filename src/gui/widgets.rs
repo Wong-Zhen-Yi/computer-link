@@ -12,6 +12,7 @@ use super::theme;
 #[derive(Clone, Copy, PartialEq, Eq)]
 pub enum Icon {
     Monitor,
+    Terminal,
     Laptop,
     Search,
     Refresh,
@@ -54,6 +55,10 @@ pub fn paint_icon(painter: &Painter, rect: Rect, icon: Icon, color: Color32) {
         painter.circle_stroke(at(x, y), r * unit, stroke);
     };
     match icon {
+        Icon::Terminal => {
+            path(&[(4.0, 6.0), (10.0, 12.0), (4.0, 18.0)]);
+            path(&[(13.0, 18.0), (21.0, 18.0)]);
+        }
         Icon::Monitor => {
             boxed(3.0, 4.0, 18.0, 12.0);
             path(&[(8.0, 20.0), (16.0, 20.0)]);

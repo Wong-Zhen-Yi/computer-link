@@ -275,6 +275,14 @@ window acts on it.
   default. The mouse starts uncaptured. Hover **Connect** for the session
   window's shortcuts, which the **Sessions** heading also lists while a
   desktop session is open.
+- **Terminal.** Select an online Tailscale computer and click **Terminal** in
+  its connection controls. The SSH panel opens to the right, or fills the
+  workspace in a narrow window. Enter an SSH username or leave it blank to
+  use OpenSSH's defaults for the displayed Tailscale IP. The remote computer
+  needs an SSH server, and its host key must already be trusted by the local
+  OpenSSH client. Desktop hosting is optional. The terminal stays connected
+  to the computer named in the panel if you switch devices. Use
+  **Disconnect** to end the shell.
 - **CPU and GPU meters.** While the selected computer is hosting, its header
   shows CPU and GPU usage and temperature, updated every two seconds over the
   same route as the screen. A temperature turns amber when it runs hot (85 °C

@@ -406,7 +406,10 @@ impl Gui {
         }
         // Checked every LOOK_EVERY, so a new window never opens over a game
         // or a remote session.
-        if matches!(self.updates, Updates::Installed(_)) && self.update_watch.idle {
+        if matches!(self.updates, Updates::Installed(_))
+            && self.update_watch.idle
+            && !self.terminal.running()
+        {
             self.restart_for_update(ctx);
         }
     }
@@ -417,6 +420,7 @@ impl Gui {
             .map(|s| s.proc.running())
             .filter(|&running| running)
             .count()
+            + usize::from(self.terminal.running())
     }
 
     fn restart_for_update(&mut self, ctx: &egui::Context) {

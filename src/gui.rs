@@ -19,6 +19,7 @@ mod power;
 mod screen;
 mod setup;
 mod syncing;
+mod terminal;
 mod theme;
 mod updates;
 mod view;
@@ -498,6 +499,7 @@ struct Gui {
     #[cfg(any(target_os = "linux", windows))]
     last_host_poll: Option<Instant>,
     sessions: Vec<Session>,
+    terminal: terminal::Pane,
     /// Files and folders dropped on the launcher, waiting for a device to
     /// send them to. Folders are synced (`cl sync`).
     outgoing: Vec<PathBuf>,
@@ -587,6 +589,7 @@ impl Gui {
             #[cfg(any(target_os = "linux", windows))]
             last_host_poll: None,
             sessions: Vec::new(),
+            terminal: terminal::Pane::default(),
             outgoing: Vec::new(),
             send_folders: stored("send_folders")
                 .and_then(|json| serde_json::from_str(&json).ok())
@@ -1370,6 +1373,64 @@ impl Gui {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn terminal_button_opens_a_right_pane_and_fits_a_narrow_window() {
+        let ctx = egui::Context::default();
+        let mut app = Gui::new(&eframe::CreationContext::_new_kittest(ctx.clone())).unwrap();
+        app.last_refresh = Some(Instant::now());
+        app.tailnet.lock().unwrap().port = Some(app.remote_port);
+        let mut frame = eframe::Frame::_new_kittest();
+        let render = |app: &mut Gui, frame: &mut eframe::Frame, width, events| {
+            let mut output = ctx.run_ui(
+                egui::RawInput {
+                    screen_rect: Some(egui::Rect::from_min_size(
+                        egui::Pos2::ZERO,
+                        egui::vec2(width, 850.0),
+                    )),
+                    events,
+                    ..Default::default()
+                },
+                |ui| eframe::App::ui(app, ui, frame),
+            );
+            output.textures_delta.clear();
+            output
+        };
+        let find = |output: &egui::FullOutput, label| {
+            output.shapes.iter().find_map(|shape| match &shape.shape {
+                egui::Shape::Text(t) if t.galley.job.text == label => {
+                    Some(t.pos + t.galley.size() / 2.0)
+                }
+                _ => None,
+            })
+        };
+        let output = render(&mut app, &mut frame, 1600.0, vec![]);
+        let button = find(&output, "Terminal").expect("Terminal button");
+        for pressed in [true, false] {
+            render(
+                &mut app,
+                &mut frame,
+                1600.0,
+                vec![
+                    egui::Event::PointerMoved(button),
+                    egui::Event::PointerButton {
+                        pos: button,
+                        button: egui::PointerButton::Primary,
+                        pressed,
+                        modifiers: Default::default(),
+                    },
+                ],
+            );
+        }
+        let output = render(&mut app, &mut frame, 1600.0, vec![]);
+        let title = find(&output, "Terminal").expect("Terminal pane");
+        assert!(title.x > 1100.0, "terminal should be on the right");
+        assert!(find(&output, "Screen").is_some());
+
+        let output = render(&mut app, &mut frame, 560.0, vec![]);
+        assert!(find(&output, "Terminal").unwrap().x < 560.0);
+        assert!(find(&output, "Screen").is_none());
+    }
 
     #[test]
     fn workspace_selection_keeps_queued_files() {

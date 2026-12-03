@@ -18,6 +18,8 @@ use crate::{hosting, load, media, traffic};
 const RAIL_WIDTH: f32 = 292.0;
 /// Narrower than this, the sidebar folds into the main column.
 const SIDEBAR_FROM: f32 = 820.0;
+/// Minimum workspace width for the screen and terminal to sit side by side.
+const TERMINAL_SPLIT_FROM: f32 = 940.0;
 const GAP: f32 = 14.0;
 const SESSION_ROW: f32 = 52.0;
 /// The device filter's id, so the list's arrow keys know when it has focus.
@@ -223,6 +225,24 @@ impl Gui {
                     .inner_margin(Margin::symmetric(20, 16)),
             )
             .show(ui, |ui| {
+                if self.terminal.open {
+                    let target = (!self.manual_target)
+                        .then_some(self.selection.device.as_str())
+                        .and_then(|name| net.devices.iter().find(|d| d.node.short_name() == name))
+                        .map(|d| &d.node);
+                    let width = ui.available_width();
+                    if width < TERMINAL_SPLIT_FROM {
+                        self.terminal.show(ui, target);
+                        return;
+                    }
+                    egui::Panel::right("terminal_pane")
+                        .exact_size((width * 0.27).clamp(320.0, 560.0) + GAP)
+                        .frame(egui::Frame::new().outer_margin(Margin {
+                            left: GAP as i8,
+                            ..Margin::ZERO
+                        }))
+                        .show(ui, |ui| self.terminal.show(ui, target));
+                }
                 egui::ScrollArea::vertical()
                     .id_salt("workspace")
                     .auto_shrink(false)
@@ -490,7 +510,9 @@ impl Gui {
                             .desired_width(width),
                     );
                     widgets::key(ui, "Ctrl K");
-                    if ui.input_mut(|i| i.consume_key(egui::Modifiers::COMMAND, egui::Key::K)) {
+                    if !self.terminal.has_focus(ui.ctx())
+                        && ui.input_mut(|i| i.consume_key(egui::Modifiers::COMMAND, egui::Key::K))
+                    {
                         search.request_focus();
                     }
                     let enter =
@@ -1061,6 +1083,14 @@ impl Gui {
                         && ui.add(Button::new("Power…").height(38.0)).clicked()
                     {
                         self.open_power_dialog(target.clone(), device);
+                    }
+                    if !self.terminal.open
+                        && ui
+                            .add(Button::new("Terminal").icon(Icon::Terminal).height(38.0))
+                            .on_hover_text("Open an SSH terminal for the selected computer")
+                            .clicked()
+                    {
+                        self.terminal.open = true;
                     }
                     ui.add(widgets::switch(&mut self.view_only, "View only"))
                         .on_hover_text("Watch without sending keyboard or mouse input");

@@ -35,6 +35,7 @@ input tests. Not yet tested between two machines.
 | `src/launcher.rs`, `src/terminal.rs` | Single-instance launcher, `cl restart` and the restart-if-idle of a plain `cl`, and adding the `cl` terminal command when the launcher opens |
 | `src/update.rs`, `build.rs` | Updating from GitHub before a plain `cl` opens the launcher, `cl update`, and the launcher's Check for updates; `cl config` after each install; `Program`, which the launcher and background host watch to restart onto a new install |
 | `src/gui.rs` | Launcher state: device probing, host control, outgoing session processes and settings changes |
+| `src/gui/terminal.rs` | The Terminal pane and its interactive OpenSSH process |
 | `src/gui/` | Launcher window: layout, the device list and its keyboard navigation, the narrow window's Device menu and the activity bar's error headlines (`view.rs`), the Screen card with the selected device's preview and the send controls (`screen.rs`), the Host settings modal (`dialogs.rs`), Check for updates (`updates.rs`), colours and fonts (`theme.rs`, which the Chrome extension's `popup.css` copies), painted controls and icons, and the dialog frame and title row every dialog shares (`widgets.rs`) |
 | `src/hosting.rs`, `src/settings.rs` | Background host supervision, local control, startup registration and shared settings |
 | `src/hosting/windows.rs`, `src/tray.rs` | Windows background hosting: Run-key startup (Task Manager's Startup apps), named-pipe control, a job object for the managed host, and the tray icon |
@@ -376,6 +377,16 @@ compositor can still decline the focus request. The client mutes through a
 `volume` element in its audio pipeline and logs `audio
 muted` or `audio unmuted`, which `interpret_session` reads to label the button,
 so Ctrl+Alt+M in the window and the launcher's button stay in step.
+
+The launcher's Terminal pane runs the local OpenSSH client in an
+`egui_xterm` pseudo-terminal. The selected device must be an online peer
+from the owned Tailscale device list. SSH connects to its Tailscale IP with
+strict host-key checking and uses the SSH configuration for that address,
+with an optional username override. The SSH session has its own lifecycle
+and stays on its original device when the workspace selection changes.
+Automatic launcher restarts wait for the SSH client to exit. The pane
+keeps the final output visible after the client exits and drops the
+pseudo-terminal on Disconnect or launcher exit.
 
 The header's Ethernet and Wi-Fi readouts cover every Computer Link process,
 since the host, each session, file transfer and sync run separately. `net`
