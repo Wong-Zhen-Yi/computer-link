@@ -318,11 +318,28 @@ pub fn link_for(
     } else {
         remote
     };
-    let local = source_address(target)?;
+    medium_at(source_address(target)?, links)
+}
+
+fn medium_at(local: IpAddr, links: &[Link]) -> Option<Medium> {
     links
         .iter()
         .find(|l| IpAddr::V4(l.ip) == local)
         .map(|l| l.medium)
+}
+
+/// Labels a direct connection using the interface its endpoint was bound to.
+pub(crate) fn bound_link_label(endpoint: &quinn::Endpoint) -> &'static str {
+    let local = endpoint.local_addr().ok().map(|addr| addr.ip());
+    direct_link_label(local, &interface_links())
+}
+
+fn direct_link_label(local: Option<IpAddr>, links: &[Link]) -> &'static str {
+    match local.and_then(|ip| medium_at(ip, links)) {
+        Some(Medium::WiFi) => "Wi-Fi",
+        Some(Medium::Ethernet) => "Ethernet",
+        None => "LAN",
+    }
 }
 
 /// The local address the system would send from to reach `remote`.
@@ -381,10 +398,16 @@ pub struct Link {
 /// virtual ones (Tailscale, containers, VPNs) where the system says which
 /// those are.
 pub fn links() -> Vec<Link> {
+    let mut found = interface_links();
+    found.dedup_by(|a, b| a.name == b.name);
+    found
+}
+
+fn interface_links() -> Vec<Link> {
     let Ok(interfaces) = if_addrs::get_if_addrs() else {
         return Vec::new();
     };
-    let mut found: Vec<Link> = interfaces
+    interfaces
         .into_iter()
         .filter_map(|i| {
             let if_addrs::IfAddr::V4(v4) = i.addr else {
@@ -399,9 +422,7 @@ pub fn links() -> Vec<Link> {
                 ip: v4.ip,
             })
         })
-        .collect();
-    found.dedup_by(|a, b| a.name == b.name);
-    found
+        .collect()
 }
 
 #[cfg(target_os = "linux")]
@@ -527,6 +548,31 @@ mod tests {
             link_for(Ipv4Addr::LOCALHOST.into(), &HashMap::new(), &links),
             None
         );
+    }
+
+    #[test]
+    fn bound_address_identifies_the_link_when_both_adapters_are_connected() {
+        let wired = Ipv4Addr::new(10, 77, 0, 1);
+        let wireless = Ipv4Addr::new(192, 168, 1, 7);
+        let links = [
+            Link {
+                name: "eth0".into(),
+                ip: wired,
+                medium: Medium::Ethernet,
+            },
+            Link {
+                name: "wlan0".into(),
+                ip: wireless,
+                medium: Medium::WiFi,
+            },
+        ];
+        assert_eq!(direct_link_label(Some(wireless.into()), &links), "Wi-Fi");
+        assert_eq!(direct_link_label(Some(wired.into()), &links), "Ethernet");
+        assert_eq!(
+            direct_link_label(Some(Ipv4Addr::UNSPECIFIED.into()), &links),
+            "LAN"
+        );
+        assert_eq!(direct_link_label(None, &links), "LAN");
     }
 
     #[test]

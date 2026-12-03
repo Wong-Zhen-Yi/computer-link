@@ -384,12 +384,12 @@ fn features() -> Vec<Feature> {
         Feature {
             name: "Desktop hosting",
             elements: host,
-            ready: format!("ready, encoding with {encoder}"),
+            ready: format!("ready, preferred encoder {encoder}"),
         },
         Feature {
             name: "Viewing",
             elements: view,
-            ready: format!("ready, decoding with {decoder}"),
+            ready: format!("ready, preferred decoder {decoder}"),
         },
         Feature {
             name: "Video playback",
@@ -651,9 +651,11 @@ mod linux {
             "glimagesink" => &["gstreamer1.0-gl"],
             "x264enc" => &["gstreamer1.0-plugins-ugly"],
             "avdec_h264" => &["gstreamer1.0-libav"],
-            "h264parse" | "openh264enc" | "openh264dec" | "nvh264enc" | "nvh264dec" => {
-                &["gstreamer1.0-plugins-bad"]
-            }
+            "h264parse" | "openh264enc" | "openh264dec" | "nvh264enc" | "nvautogpuh264enc"
+            | "nvh264dec" | "vah264lpenc" | "vah264enc" | "vah264dec" | "qsvh264enc"
+            | "qsvh264dec" | "v4l2slh264dec" | "vulkanh264enc" | "vulkanh264dec"
+            | "vulkanupload" | "vulkandownload" => &["gstreamer1.0-plugins-bad"],
+            "v4l2h264dec" => &["gstreamer1.0-plugins-good"],
             "queue" => &["libgstreamer1.0-0"],
             _ => &["gstreamer1.0-plugins-base"],
         }

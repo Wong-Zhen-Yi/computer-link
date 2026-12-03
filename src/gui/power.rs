@@ -171,7 +171,7 @@ impl Gui {
                 .devices
                 .iter()
                 .find(|d| d.node.short_name() == dialog.name)
-                .map(|d| d.node.online && !d.lan);
+                .map(|d| d.node.online && d.lan.is_none());
             let others: Vec<String> = t
                 .devices
                 .iter()

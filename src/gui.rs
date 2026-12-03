@@ -35,6 +35,7 @@ pub use setup::askpass;
 
 const REFRESH_EVERY: Duration = Duration::from_secs(15);
 const LOG_LINES: usize = 500;
+const LOCAL_NETWORK_LABEL: &str = "Local network";
 
 pub struct Launch {
     pub address: String,
@@ -129,9 +130,8 @@ enum AppState {
 struct Device {
     node: Node,
     app: AppState,
-    /// Answered over the LAN with a saved pairing, because Tailscale couldn't
-    /// reach it.
-    lan: bool,
+    /// The interface used by a saved LAN pairing when Tailscale couldn't reach it.
+    lan: Option<&'static str>,
     /// The git commit its host reported, `None` before it answers or from
     /// hosts that don't report one.
     commit: Option<String>,
@@ -367,7 +367,10 @@ fn interpret_session(s: &mut Status, msg: &str) {
         s.muted = msg == "audio muted";
     } else if msg.starts_with("no audio playback") {
         s.audio = false;
-    } else if msg == "connection timed out, reconnecting…" {
+    } else if matches!(
+        msg,
+        "connection timed out, reconnecting…" | "video playback failed, reconnecting…"
+    ) {
         s.text = "Reconnecting…".into();
         s.stats.clear();
         s.audio = false;
@@ -666,7 +669,7 @@ impl Gui {
                             } else {
                                 AppState::Offline
                             },
-                            lan: false,
+                            lan: None,
                             commit: None,
                         })
                         .collect();
@@ -682,7 +685,7 @@ impl Gui {
                     devices.push(Device {
                         node: host.node(),
                         app: AppState::Offline,
-                        lan: false,
+                        lan: None,
                         commit: None,
                     });
                 }
@@ -701,7 +704,7 @@ impl Gui {
                         .devices
                         .iter()
                         .find(|o| o.node.short_name() == d.node.short_name())
-                        && ((d.node.online && old.app != AppState::Offline) || old.lan)
+                        && ((d.node.online && old.app != AppState::Offline) || old.lan.is_some())
                     {
                         d.app = old.app.clone();
                         d.lan = old.lan;
@@ -738,7 +741,7 @@ impl Gui {
                             (Some(_), None) => (AppState::NotHosting, None),
                             (None, _) => (AppState::Offline, None),
                         };
-                        let mut lan = false;
+                        let mut lan = None;
                         if !matches!(app, AppState::Ready | AppState::Busy)
                             && let Some(saved) = saved
                         {
@@ -747,9 +750,14 @@ impl Gui {
                                 client::probe_lan(&saved, port, Some(&name)),
                             )
                             .await;
+                            lan = answer
+                                .as_ref()
+                                .ok()
+                                .and_then(|answer| answer.as_ref().ok())
+                                .and_then(|probed| probed.lan_label);
                             let (over_lan, lan_commit) = hosting_state(answer, false);
                             if matches!(over_lan, AppState::Ready | AppState::Busy) {
-                                (app, commit, lan) = (over_lan, lan_commit, true);
+                                (app, commit) = (over_lan, lan_commit);
                             }
                         }
                         (name, app, lan, commit)
@@ -1379,7 +1387,7 @@ mod tests {
                 .map(|name| Device {
                     node: node(name),
                     app: AppState::Offline,
-                    lan: false,
+                    lan: None,
                     commit: None,
                 })
                 .collect();
@@ -1440,13 +1448,20 @@ mod tests {
         app.last_refresh = Some(Instant::now());
         app.tailnet.lock().unwrap().port = Some(app.remote_port);
         for device in ["first", "second"] {
+            let mut status = Status::default();
+            interpret_session(
+                &mut status,
+                &format!(
+                    "connected to {device} (linux) over LAN: 1920x1080 at 60 fps, game profile"
+                ),
+            );
             app.sessions.push(Session {
                 device: device.into(),
-                mode: "Files",
+                mode: "Work / Game",
                 proc: Proc {
                     child: None,
                     stdin: None,
-                    status: Arc::default(),
+                    status: Arc::new(Mutex::new(status)),
                     exited: Some("Ended".into()),
                 },
             });
@@ -1467,6 +1482,10 @@ mod tests {
         };
         render(&mut app, vec![]);
         let output = render(&mut app, vec![]);
+        assert!(output.shapes.iter().any(|shape| matches!(
+            &shape.shape,
+            egui::Shape::Text(t) if t.galley.job.text == "Local network"
+        )));
         let buttons: Vec<_> = output
             .shapes
             .iter()

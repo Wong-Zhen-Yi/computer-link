@@ -10,7 +10,7 @@ use eframe::egui::{
 
 use super::syncing::SyncDialog;
 use super::widgets::{self, Button, Icon, Kind};
-use super::{Gui, Pick, backups, theme};
+use super::{Gui, LOCAL_NETWORK_LABEL, Pick, backups, theme};
 use crate::lan::Route;
 use crate::preview::{self, Status};
 
@@ -425,12 +425,17 @@ fn status_label(ui: &mut Ui, status: &Status, screen: [u32; 2]) {
     let small = |text: String, color| RichText::new(text).small().color(color);
     match status {
         Status::Live(via) => {
+            let route = if *via == "LAN" {
+                LOCAL_NETWORK_LABEL
+            } else {
+                via
+            };
             let size = if screen == [0, 0] {
                 String::new()
             } else {
                 format!(" · {}×{}", screen[0], screen[1])
             };
-            ui.label(small(format!("{via}{size} · 1 fps"), theme::MUTED));
+            ui.label(small(format!("{route}{size} · 1 fps"), theme::MUTED));
             widgets::dot(ui, theme::GREEN);
         }
         Status::Connecting => {

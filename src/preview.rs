@@ -166,7 +166,7 @@ pub struct Picture {
 pub enum Status {
     #[default]
     Connecting,
-    /// Pictures are arriving, over `LAN` or `Tailscale`.
+    /// Pictures are arriving, with the connection label.
     Live(&'static str),
     /// The last attempt failed. Another follows shortly.
     Failed(String),
@@ -318,7 +318,12 @@ async fn watch(
         Some(Reply::Refused(why)) => bail!("{why}"),
         _ => bail!(OLD_HOST),
     }
-    shared.lock().unwrap().status = Status::Live(opened.via);
+    let via = if opened.ticket.is_some() {
+        crate::traffic::bound_link_label(&opened.endpoint)
+    } else {
+        opened.via
+    };
+    shared.lock().unwrap().status = Status::Live(via);
     repaint();
 
     let mut last: Option<Arc<Vec<u8>>> = None;

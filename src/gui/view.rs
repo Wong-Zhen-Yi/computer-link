@@ -7,7 +7,9 @@ use eframe::egui::{
 };
 
 use super::widgets::{self, Button, Icon, Kind};
-use super::{AppState, Device, Gui, LoadWatch, Session, backups, screen, theme};
+use super::{
+    AppState, Device, Gui, LOCAL_NETWORK_LABEL, LoadWatch, Session, backups, screen, theme,
+};
 use crate::lan::Route;
 use crate::proto::HostLoad;
 use crate::tailnet::{self, Node};
@@ -725,7 +727,7 @@ impl Gui {
         );
         let os = os_name(&node.os);
         let detail_pos = pos2(x, rect.center().y + 9.0);
-        if device.lan {
+        if let Some(route) = device.lan {
             let drawn = widgets::text(
                 painter,
                 detail_pos,
@@ -739,7 +741,14 @@ impl Gui {
                 painter,
                 drawn.right_center(),
                 Align2::LEFT_CENTER,
-                "LAN only",
+                format!(
+                    "{} only",
+                    if route == "LAN" {
+                        LOCAL_NETWORK_LABEL
+                    } else {
+                        route
+                    }
+                ),
                 theme::regular(11.5),
                 theme::AMBER,
                 width - drawn.width(),
@@ -793,8 +802,8 @@ impl Gui {
         let address = node.ipv4().map(|ip| ip.to_string()).unwrap_or_default();
         let hover = match state {
             AppState::Refused(why) => format!("{address}\n{why}"),
-            _ if device.lan => format!(
-                "{address}\n{label} over the LAN. Tailscale can't reach it, \
+            _ if device.lan.is_some() => format!(
+                "{address}\n{label} over the local network. Tailscale can't reach it, \
                  so this uses the pairing saved the last time both were on Tailscale"
             ),
             _ => format!("{address}\n{label}"),
@@ -1603,7 +1612,8 @@ fn session_row(ui: &mut Ui, session: &mut Session, launcher_xid: Option<u32>) ->
     let badge = match status.route.as_str() {
         "" => None,
         "Tailscale" if status.relayed => Some(("Tailscale relay", theme::AMBER, theme::AMBER_SOFT)),
-        "LAN" => Some(("LAN", theme::GREEN, theme::GREEN_SOFT)),
+        "LAN" => Some((LOCAL_NETWORK_LABEL, theme::GREEN, theme::GREEN_SOFT)),
+        route @ ("Wi-Fi" | "Ethernet") => Some((route, theme::GREEN, theme::GREEN_SOFT)),
         route => Some((route, theme::MUTED, theme::RAISED)),
     };
     let badge_width = if badge.is_some() { 104.0 } else { 0.0 };

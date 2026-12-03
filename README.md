@@ -11,8 +11,8 @@ experimental, as are the Windows and macOS desktop hosts. See [docs/design.md](d
 ## How it works
 
 - The host captures the screen and system audio with GStreamer, encodes video as
-  H.264 (NVENC, VA-API, Quick Sync, AMF, Media Foundation or VideoToolbox when
-  available, x264 otherwise) and audio as Opus.
+  H.264 and audio as Opus. It tries NVIDIA NVENC first when available, then
+  other platform hardware encoders, then software.
 - Video, audio and input travel over one QUIC connection on UDP port 47820.
 - Only untagged devices signed in as the same Tailscale user get in, and the
   viewer likewise connects only to such devices. Devices pair over Tailscale.
@@ -578,6 +578,17 @@ older than 80 ms before sending, and shows the newest decoded frame
 immediately on the client. When the send queue fills, the host skips frames
 before copying their encoded data and requests a fresh keyframe.
 
+Direct LAN desktop sessions use an H.264 encoder target of at least
+30 Mbit/s, including with the legacy Video preset. The measured bitrate
+can be lower, especially when little on screen changes.
+
+The host and viewer choose hardware independently. On Linux, the host can use
+NVENC, VA-API, Intel Quick Sync or Vulkan Video. The viewer can also use NVDEC
+and Video4Linux2 decoding. If automatic playback fails, the viewer reconnects
+with the next decoder, using software if the hardware choices fail.
+`cl config --check` lists the candidates found on each machine. The connection
+log names the encoder and decoder selected for the session.
+
 On a direct cable, check that the link runs at gigabit
 (`cat /sys/class/net/<interface>/speed` should print `1000`). A link that falls
 back to 100 Mbit/s, usually because of a damaged cable or a loose plug, spends
@@ -685,8 +696,10 @@ it and uses it to connect back, so picking **LAN only** on either computer
 means LAN only in both directions. The newer choice wins. It reaches the other
 computer at the next device refresh (within about 15 seconds) when either
 computer is hosting. Backups use the choice for their computer, and Chrome
-sessions use the launcher's last choice. The connected line in **Sessions**
-shows whether the session uses the LAN or Tailscale.
+sessions use the launcher's last choice. **Sessions** and the **Screen**
+preview show **Tailscale** for tunneled connections. For direct connections,
+they show the viewer's interface type (**Wi-Fi** or **Ethernet**), or **Local
+network** when the interface type is unknown.
 
 The host listens on UDP 47820 on all its IPv4 addresses. A connection from a
 LAN address is accepted only with a single-use ticket that expires after 20
@@ -703,9 +716,10 @@ certificate and LAN key (`lan-hosts.json` in Computer Link's data folder,
 host (one of the computers lost its internet connection, or Tailscale isn't
 running), the viewer connects over the LAN with that saved pairing instead.
 This works for desktop sessions, `cl send` and folder sync, with **Auto** or
-**LAN only**. The launcher still lists such a host and marks it **LAN only**,
-and `cl devices` shows it too. Browsing the host's folders, power controls and
-phone pairing still need Tailscale.
+**LAN only**. The launcher still lists such a host and marks it **Wi-Fi only**,
+**Ethernet only**, or **Local network only** according to the viewer's
+interface. `cl devices` shows the host too. Browsing the host's folders, power
+controls and phone pairing still need Tailscale.
 
 The host keeps listening on the LAN while Tailscale is down, and a LAN session
 carries on when Tailscale drops. Pair each viewer once over Tailscale first: a

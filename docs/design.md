@@ -99,6 +99,10 @@ fallback shares the startup deadline so the host can reply within the client's
   both reach the host. The other connections are closed. Other addresses are
   refused. In `auto` mode the
   viewer falls back to an ordinary Tailscale session when no LAN path works.
+  For a direct LAN desktop session or preview, the viewer checks the
+  winning endpoint's bound address to label its interface **Wi-Fi** or
+  **Ethernet**. The launcher shows **Local network** if the interface type
+  is unknown.
 - The `LanPair` reply carries a `LanAccess` extension with a long-lived LAN
   key for the viewer's device (older viewers ignore it). The viewer saves the
   key with the host's addresses and certificate (`lan::saved`). When Tailscale
@@ -153,6 +157,14 @@ fallback shares the startup deadline so the host can reply within the client's
 - Video goes over one reliable QUIC stream, one length-prefixed H.264 access
   unit per frame. The design originally planned datagrams for video; a reliable
   stream avoids having to build loss recovery for multi-packet frames.
+  Encoder and decoder selection is local to each peer. The host prefers NVENC
+  and tries each candidate until it produces a frame. The viewer prefers
+  platform hardware decoders. A playback failure in automatic mode triggers
+  a reconnect with the next decoder so it receives a fresh stream and can
+  advertise the new decoder's frame-rate limit. Explicit overrides select
+  one element.
+  For direct LAN sessions, the host sets the H.264 encoder target to at least
+  30 Mbit/s. Tailscale sessions use the profile's target.
   `proto::VideoFrame` owns framing on both sides. The host reserves a queue
   slot before copying an encoded frame out of GStreamer, then hands that
   payload directly to Quinn along with its header.

@@ -53,12 +53,14 @@ pub fn format_candidates(candidates: &[&str]) -> String {
 pub fn codec_name(factory: &str) -> Option<&'static str> {
     Some(match factory {
         "nvh264enc" => "NVIDIA NVENC",
+        "nvautogpuh264enc" => "NVIDIA NVENC (automatic GPU selection)",
         "nvd3d11h264enc" => "NVIDIA NVENC (Direct3D 11)",
         "amfh264enc" => "AMD AMF",
         "qsvh264enc" => "Intel Quick Sync",
         "mfh264enc" => "Media Foundation",
         "vah264enc" => "VA-API",
         "vah264lpenc" => "VA-API (low power)",
+        "vulkanh264enc" | "vulkanh264dec" => "Vulkan Video",
         "vtenc_h264_hw" => "Apple VideoToolbox (hardware only)",
         "vtenc_h264" => "Apple VideoToolbox",
         "x264enc" => "x264 (software)",
@@ -66,6 +68,8 @@ pub fn codec_name(factory: &str) -> Option<&'static str> {
         "nvh264dec" => "NVIDIA NVDEC",
         "d3d11h264dec" => "Direct3D 11 (hardware)",
         "vah264dec" => "VA-API",
+        "qsvh264dec" => "Intel Quick Sync",
+        "v4l2slh264dec" | "v4l2h264dec" => "Video4Linux2",
         "vtdec_hw" => "Apple VideoToolbox (hardware only)",
         "vtdec" => "Apple VideoToolbox",
         "avdec_h264" => "FFmpeg (software)",
@@ -113,6 +117,7 @@ pub fn encoder_candidates() -> Vec<&'static str> {
         &[
             "nvd3d11h264enc",
             "nvh264enc",
+            "nvautogpuh264enc",
             "amfh264enc",
             "qsvh264enc",
             "mfh264enc",
@@ -124,14 +129,19 @@ pub fn encoder_candidates() -> Vec<&'static str> {
     } else {
         &[
             "nvh264enc",
+            "nvautogpuh264enc",
             "vah264lpenc",
             "vah264enc",
             "qsvh264enc",
+            "vulkanh264enc",
             "x264enc",
             "openh264enc",
         ]
     };
-    list.iter().copied().filter(|e| available(e)).collect()
+    list.iter()
+        .copied()
+        .filter(|e| available(e) && (*e != "vulkanh264enc" || available("vulkanupload")))
+        .collect()
 }
 
 /// The highest frame rate a viewer asks for. Capped at 60: the handshake can
@@ -165,13 +175,31 @@ pub fn session_fps(encoder: &str, profile: Profile, requested: u32) -> u32 {
 
 pub fn decoder_candidates() -> Vec<&'static str> {
     let list: &[&str] = if cfg!(target_os = "windows") {
-        &["d3d11h264dec", "nvh264dec", "avdec_h264", "openh264dec"]
+        &[
+            "d3d11h264dec",
+            "nvh264dec",
+            "qsvh264dec",
+            "avdec_h264",
+            "openh264dec",
+        ]
     } else if cfg!(target_os = "macos") {
         &["vtdec_hw", "vtdec", "avdec_h264", "openh264dec"]
     } else {
-        &["nvh264dec", "vah264dec", "avdec_h264", "openh264dec"]
+        &[
+            "nvh264dec",
+            "vah264dec",
+            "qsvh264dec",
+            "v4l2slh264dec",
+            "v4l2h264dec",
+            "vulkanh264dec",
+            "avdec_h264",
+            "openh264dec",
+        ]
     };
-    list.iter().copied().filter(|e| available(e)).collect()
+    list.iter()
+        .copied()
+        .filter(|e| available(e) && (*e != "vulkanh264dec" || available("vulkandownload")))
+        .collect()
 }
 
 fn video_sink() -> &'static str {
@@ -223,10 +251,10 @@ pub fn host_video(encoder: &str, fps: u32) -> String {
     } else {
         // NVENC takes the X server's BGRx directly and converts on the GPU.
         // Other encoders get NV12 so they produce a stream every decoder plays.
-        let convert = if encoder == "nvh264enc" {
-            "videoconvert"
-        } else {
-            "videoconvert n-threads=4 ! video/x-raw,format=NV12"
+        let convert = match encoder {
+            "nvh264enc" | "nvautogpuh264enc" => "videoconvert",
+            "vulkanh264enc" => "videoconvert n-threads=4 ! video/x-raw,format=NV12 ! vulkanupload",
+            _ => "videoconvert n-threads=4 ! video/x-raw,format=NV12",
         };
         format!(
             "ximagesrc name=cap use-damage=false show-pointer=true ! video/x-raw,framerate={fps}/1 \
@@ -254,10 +282,33 @@ pub fn host_preview(max_width: u32) -> String {
     )
 }
 
-/// Tunes an encoder for the profile. Unknown properties are skipped, so one
-/// table serves every encoder family.
-pub fn configure_encoder(enc: &gst::Element, factory: &str, profile: Profile, fps: u32) {
-    let kbps = profile.bitrate_kbps();
+#[derive(Clone, Copy)]
+pub struct EncoderSettings {
+    pub profile: Profile,
+    bitrate_kbps: u32,
+}
+
+impl EncoderSettings {
+    pub fn new(profile: Profile, direct_lan: bool) -> Self {
+        const LAN_MIN_BITRATE_KBPS: u32 = 30_000;
+        let bitrate_kbps = profile.bitrate_kbps();
+        Self {
+            profile,
+            bitrate_kbps: if direct_lan {
+                bitrate_kbps.max(LAN_MIN_BITRATE_KBPS)
+            } else {
+                bitrate_kbps
+            },
+        }
+    }
+}
+
+/// Tunes an encoder for the session using the properties its driver exposes.
+pub fn configure_encoder(enc: &gst::Element, factory: &str, settings: EncoderSettings, fps: u32) {
+    let EncoderSettings {
+        profile,
+        bitrate_kbps: kbps,
+    } = settings;
     let game = profile != Profile::Video;
     let kbps_s = kbps.to_string();
     // Room for two frames at the profile's rate (33 ms) limits bitrate spikes,
@@ -265,7 +316,7 @@ pub fn configure_encoder(enc: &gst::Element, factory: &str, profile: Profile, fp
     // the extra frames mostly repeat the screen and cost almost nothing.
     let vbv = (kbps * 2 / profile.fps()).to_string();
     match factory {
-        "nvh264enc" | "nvd3d11h264enc" => {
+        "nvh264enc" | "nvd3d11h264enc" | "nvautogpuh264enc" => {
             set(enc, "preset", if game { "p1" } else { "p4" });
             set(
                 enc,
@@ -291,6 +342,11 @@ pub fn configure_encoder(enc: &gst::Element, factory: &str, profile: Profile, fp
             set(enc, "b-frames", "0");
             set(enc, "key-int-max", "0");
             set(enc, "target-usage", if game { "7" } else { "4" });
+        }
+        "vulkanh264enc" => {
+            set(enc, "rate-control", "cbr");
+            set(enc, "bitrate", &kbps_s);
+            set(enc, "b-frames", "0");
         }
         "qsvh264enc" => {
             set(enc, "low-latency", "true");
@@ -367,6 +423,11 @@ pub fn host_audio(profile: Profile) -> Option<String> {
 
 /// H.264 from an appsrc named `src` to a video sink named `sink`.
 pub fn client_video(decoder: &str, profile: Profile) -> String {
+    let download = if decoder == "vulkanh264dec" {
+        " ! vulkandownload"
+    } else {
+        ""
+    };
     // A sink that waits for the display (vsync) would otherwise hold up the
     // decoder, and frames that arrive bunched together would stay queued in
     // front of it for the rest of the session. Every frame is still decoded,
@@ -380,7 +441,7 @@ pub fn client_video(decoder: &str, profile: Profile) -> String {
     format!(
         "appsrc name=src is-live=true format=time max-bytes=0 \
          caps=video/x-h264,stream-format=byte-stream,alignment=au \
-         ! h264parse ! {decoder} name=dec{newest} ! {} name=sink",
+         ! h264parse ! {decoder} name=dec{download}{newest} ! {} name=sink",
         video_sink()
     )
 }
@@ -419,10 +480,14 @@ pub fn configure_client_audio(pipe: &Pipe, profile: Profile) -> Result<()> {
 }
 
 pub fn set(el: &gst::Element, prop: &str, value: &str) {
-    if el.find_property(prop).is_some() {
-        el.set_property_from_str(prop, value);
-    } else {
+    let Some(spec) = el.find_property(prop) else {
         log::debug!("{} has no property {prop}", el.name());
+        return;
+    };
+    // Drivers can expose different enum values for the same property.
+    match gst::glib::Value::deserialize(value, spec.value_type()) {
+        Ok(value) => el.set_property(prop, value),
+        Err(_) => log::debug!("{} does not support {prop}={value}", el.name()),
     }
 }
 
@@ -504,6 +569,26 @@ impl Drop for Pipe {
 #[cfg(test)]
 mod element_tests {
     use crate::profile::Profile;
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn vulkan_video_pipelines_bridge_vulkan_images() {
+        let host = super::host_video("vulkanh264enc", 60);
+        assert!(host.contains("! vulkanupload ! vulkanh264enc name=enc !"));
+        let viewer = super::client_video("vulkanh264dec", Profile::Game);
+        assert!(viewer.contains("! vulkanh264dec name=dec ! vulkandownload !"));
+    }
+
+    #[test]
+    fn direct_lan_encoder_targets_at_least_30_mbit_per_second() {
+        for profile in [Profile::Work, Profile::Game, Profile::Video] {
+            assert!(super::EncoderSettings::new(profile, true).bitrate_kbps >= 30_000);
+            assert_eq!(
+                super::EncoderSettings::new(profile, false).bitrate_kbps,
+                profile.bitrate_kbps()
+            );
+        }
+    }
 
     #[test]
     fn lists_elements_and_skips_caps() {

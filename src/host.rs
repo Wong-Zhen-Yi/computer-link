@@ -331,7 +331,8 @@ async fn handle(
     let ip: IpAddr = incoming.remote_address().ip().to_canonical();
     // LAN viewers carry no identity; they must redeem a ticket or saved key
     // the host issued over Tailscale.
-    let peer = if matches!(ip, IpAddr::V4(ip) if lan::is_lan(ip)) {
+    let direct_lan = matches!(ip, IpAddr::V4(ip) if lan::is_lan(ip));
+    let peer = if direct_lan {
         None
     } else {
         // A tailnet address must also have reached the host's own Tailscale
@@ -567,7 +568,8 @@ async fn handle(
         return reply(&mut send, Reply::Refused("already in a session".into())).await;
     };
     log::info!("{device} requested {profile}");
-    let result = session(&conn, send, recv, profile, viewer, &shared, device).await;
+    let encoder_settings = media::EncoderSettings::new(profile, direct_lan);
+    let result = session(&conn, send, recv, encoder_settings, viewer, &shared, device).await;
     match &result {
         Ok(()) => conn.close(0u32.into(), b"desktop session ended"),
         Err(e) => {
@@ -720,7 +722,7 @@ struct Video {
 /// Tries each encoder in turn until one actually produces a frame.
 fn start_video(
     encoder: Option<String>,
-    profile: Profile,
+    settings: media::EncoderSettings,
     viewer: proto::Viewer,
     clock: Instant,
     frames: mpsc::Sender<VideoFrame>,
@@ -750,8 +752,8 @@ fn start_video(
         }
         // Leave time for each fallback, including x264, even when a GPU encoder stalls.
         let budget = (remaining / (encoders.len() - i) as u32).min(Duration::from_secs(4));
-        let fps = media::session_fps(enc, profile, viewer.max_fps);
-        match try_video(enc, profile, fps, clock, frames.clone(), budget, cancelled) {
+        let fps = media::session_fps(enc, settings.profile, viewer.max_fps);
+        match try_video(enc, settings, fps, clock, frames.clone(), budget, cancelled) {
             Ok(video) => return Ok(video),
             Err(e) => {
                 log::warn!("encoder {enc} did not work: {e:#}");
@@ -766,7 +768,7 @@ fn start_video(
 
 fn try_video(
     encoder: &str,
-    profile: Profile,
+    settings: media::EncoderSettings,
     fps: u32,
     clock: Instant,
     frames: mpsc::Sender<VideoFrame>,
@@ -775,7 +777,7 @@ fn try_video(
 ) -> Result<Video> {
     let deadline = Instant::now() + budget;
     let mut pipe = Pipe::parse(&media::host_video(encoder, fps))?;
-    media::configure_encoder(&pipe.get("enc")?, encoder, profile, fps);
+    media::configure_encoder(&pipe.get("enc")?, encoder, settings, fps);
     let sink = pipe
         .get("sink")?
         .downcast::<AppSink>()
@@ -1019,12 +1021,13 @@ impl Desktop {
     /// Starts capture, audio and input within the shared startup budget.
     async fn start(
         shared: &Shared,
-        profile: Profile,
+        encoder_settings: media::EncoderSettings,
         viewer: proto::Viewer,
         audio_out: AudioOut,
         closed: impl Future<Output = ()>,
     ) -> Startup {
         tokio::pin!(closed);
+        let profile = encoder_settings.profile;
         let clock = Instant::now();
         let (frames_tx, frames_rx) = mpsc::channel(4);
         let (audio_failed, audio_errors) = mpsc::unbounded_channel::<String>();
@@ -1035,7 +1038,14 @@ impl Desktop {
             move || {
                 // Dropping it on a failed start locks the desktop again.
                 let relock = seat::bring_forward();
-                let video = start_video(encoder, profile, viewer, clock, frames_tx, &cancelled)?;
+                let video = start_video(
+                    encoder,
+                    encoder_settings,
+                    viewer,
+                    clock,
+                    frames_tx,
+                    &cancelled,
+                )?;
                 if cancelled.load(Ordering::Acquire) {
                     bail!("session ended during startup");
                 }
@@ -1165,7 +1175,7 @@ async fn session(
     conn: &quinn::Connection,
     mut ctl_send: quinn::SendStream,
     mut ctl_recv: quinn::RecvStream,
-    profile: Profile,
+    encoder_settings: media::EncoderSettings,
     viewer: proto::Viewer,
     shared: &Shared,
     device: String,
@@ -1181,7 +1191,7 @@ async fn session(
     let closed = async {
         conn.closed().await;
     };
-    let mut desktop = match Desktop::start(shared, profile, viewer, audio, closed).await {
+    let mut desktop = match Desktop::start(shared, encoder_settings, viewer, audio, closed).await {
         Startup::Ready(desktop) => *desktop,
         Startup::Refused(why) => return reply(&mut ctl_send, Reply::Refused(why)).await,
         Startup::Closed => return Ok(()),

@@ -1,6 +1,6 @@
 //! The computer you sit at: shows the host's screen and sends it your input.
 
-use std::collections::HashMap;
+use std::collections::{HashMap, VecDeque};
 use std::net::{IpAddr, Ipv4Addr, SocketAddr};
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicI64, Ordering};
@@ -54,14 +54,17 @@ pub fn run(opts: Options) -> Result<()> {
         "a desktop connection needs a graphical session. Run `cl connect` from your desktop",
     )?;
     media::init()?;
-    let decoder = match &opts.decoder {
-        Some(d) if media::available(d) => d.clone(),
+    let decoders: VecDeque<String> = match &opts.decoder {
+        Some(d) if media::available(d) => VecDeque::from([d.clone()]),
         Some(d) => bail!("GStreamer element `{d}` is not installed"),
         None => media::decoder_candidates()
-            .first()
-            .context("no H.264 decoder found; install GStreamer's plugins (see README)")?
-            .to_string(),
+            .into_iter()
+            .map(String::from)
+            .collect(),
     };
+    let decoder = decoders
+        .front()
+        .context("no H.264 decoder found; install GStreamer's plugins (see README)")?;
 
     let rt = tokio::runtime::Runtime::new()?;
     let target = rt.block_on(locate(&opts.device, opts.port))?;
@@ -79,12 +82,12 @@ pub fn run(opts: Options) -> Result<()> {
 
     let profile = opts.profile.client_request();
     let viewer = proto::Viewer {
-        max_fps: media::viewer_fps(&decoder, profile),
+        max_fps: media::viewer_fps(decoder, profile),
         cursor: !opts.view_only,
     };
     let (conn, session, control, via, features) =
         rt.block_on(connect(&target, profile, viewer, opts.route))?;
-    announce(&session, via, &decoder);
+    announce(&session, via, decoder);
     log::info!(
         "Ctrl+Alt+G captures or releases the mouse, Ctrl+Alt+F toggles fullscreen, Ctrl+Alt+M mutes, \
          Ctrl+Alt+Q disconnects. \
@@ -106,7 +109,7 @@ pub fn run(opts: Options) -> Result<()> {
         conn,
         session,
         features,
-        decoder,
+        decoders,
         proxy: event_loop.create_proxy(),
         window: None,
         media: None,
@@ -345,7 +348,11 @@ async fn connect(
         },
     };
     let (conn, request, via) = match lan {
-        Some((_, conn, ticket)) => (conn, Request::LanSession { profile, ticket }, "LAN"),
+        Some((endpoint, conn, ticket)) => (
+            conn,
+            Request::LanSession { profile, ticket },
+            crate::traffic::bound_link_label(&endpoint),
+        ),
         None => (
             open(&tailnet, target.tailnet()?).await?,
             Request::Session { profile },
@@ -577,6 +584,8 @@ pub struct Probed {
     pub info: proto::HostInfo,
     /// The git commit the host runs, `None` from older hosts.
     pub commit: Option<String>,
+    /// The interface label for a probe that used a saved LAN pairing.
+    pub lan_label: Option<&'static str>,
 }
 
 /// Asks a host whether it's running and free, over the LAN with its saved
@@ -595,7 +604,12 @@ pub async fn probe_lan(saved: &SavedHost, port: u16, peer: Option<&str>) -> Resu
         Traffic::Desktop,
     )
     .await?;
-    let reply = ask_probe(&conn, Request::LanProbe { key: saved.key }, peer).await;
+    let reply = ask_probe(&conn, Request::LanProbe { key: saved.key }, peer)
+        .await
+        .map(|mut probed| {
+            probed.lan_label = Some(crate::traffic::bound_link_label(&endpoint));
+            probed
+        });
     endpoint.close(0u32.into(), b"probe done");
     reply
 }
@@ -644,6 +658,7 @@ async fn ask_probe(
             Ok(Probed {
                 info,
                 commit: build.commit,
+                lan_label: None,
             })
         }
         Some((Reply::Refused(why), _, _)) => bail!(why),
@@ -821,6 +836,7 @@ struct ClientMedia {
 enum UserEvent {
     Ended(String),
     StreamEnded(usize, String),
+    PlaybackFailed(usize, String),
     Reconnected(Box<Result<Connected>>),
     /// A dropped file was sent or failed.
     FileDone(usize),
@@ -878,7 +894,7 @@ struct App {
     session: Session,
     /// What the host supports for files dropped on the window.
     features: FileFeatures,
-    decoder: String,
+    decoders: VecDeque<String>,
     proxy: EventLoopProxy<UserEvent>,
     window: Option<Arc<Window>>,
     media: Option<ClientMedia>,
@@ -901,6 +917,10 @@ struct App {
 }
 
 impl App {
+    fn decoder(&self) -> &str {
+        &self.decoders[0]
+    }
+
     fn fail(&mut self, event_loop: &ActiveEventLoop, e: anyhow::Error) {
         self.conn.close(1u32.into(), b"client error");
         self.error = Some(e);
@@ -929,7 +949,7 @@ impl App {
         let playout = Arc::new(Playout::new(profile));
         let stats = Arc::new(Mutex::new(Stats::default()));
 
-        let mut video = Pipe::parse(&media::client_video(&self.decoder, profile))?;
+        let mut video = Pipe::parse(&media::client_video(self.decoder(), profile))?;
         media::configure_client_video(&video, profile)?;
         playout.attach(&video);
         let overlay = video
@@ -943,10 +963,7 @@ impl App {
         let proxy = self.proxy.clone();
         let id = self.conn.stable_id();
         video.start("video", move |e| {
-            let _ = proxy.send_event(UserEvent::StreamEnded(
-                id,
-                format!("video playback failed: {e}"),
-            ));
+            let _ = proxy.send_event(UserEvent::PlaybackFailed(id, e));
         })?;
 
         let audio: Option<Pipe> = if self.session.audio {
@@ -971,11 +988,14 @@ impl App {
         // A view-only viewer doesn't ask for pointer shapes.
         let pointer = (!self.opts.view_only).then(|| self.proxy.clone());
         self.rt.spawn(async move {
-            let reason = match receive_video(conn, video_src, playout, rx_stats, pointer).await {
-                Ok(()) => "the host ended the session".to_string(),
-                Err(e) => format!("{e:#}"),
+            let event = match receive_video(conn, video_src, playout, rx_stats, pointer).await {
+                Ok(()) => UserEvent::StreamEnded(id, "the host ended the session".into()),
+                Err(e) if e.is::<gst::FlowError>() => {
+                    UserEvent::PlaybackFailed(id, format!("{e:#}"))
+                }
+                Err(e) => UserEvent::StreamEnded(id, format!("{e:#}")),
             };
-            let _ = proxy.send_event(UserEvent::StreamEnded(id, reason));
+            let _ = proxy.send_event(event);
         });
 
         let (tx, rx) = mpsc::unbounded_channel();
@@ -1002,7 +1022,24 @@ impl App {
         Ok(())
     }
 
-    fn begin_reconnect(&mut self) {
+    fn playback_failed(&mut self, event_loop: &ActiveEventLoop, error: anyhow::Error) {
+        if self.decoders.len() == 1 {
+            return self.fail(
+                event_loop,
+                error.context(format!("decoder {} failed", self.decoder())),
+            );
+        }
+        let failed = self.decoders.pop_front().unwrap();
+        log::warn!(
+            "decoder {failed} failed: {error:#}. Trying {}",
+            self.decoder()
+        );
+        self.viewer.max_fps = media::viewer_fps(self.decoder(), self.opts.profile.client_request());
+        self.conn.close(0u32.into(), b"retrying video playback");
+        self.begin_reconnect("video playback failed");
+    }
+
+    fn begin_reconnect(&mut self, reason: &str) {
         self.reconnecting = true;
         self.input = None;
         self.files = None;
@@ -1012,7 +1049,7 @@ impl App {
         self.pointer = RemotePointer::default();
         self.set_captured(false);
         self.media = None;
-        log::info!("connection timed out, reconnecting…");
+        log::info!("{reason}, reconnecting…");
 
         let opts = self.opts.clone();
         let viewer = self.viewer;
@@ -1023,15 +1060,19 @@ impl App {
         });
     }
 
-    fn resume_connection(&mut self, connected: Connected) -> Result<()> {
+    fn resume_connection(&mut self, event_loop: &ActiveEventLoop, connected: Connected) {
         let (conn, session, control, via, features) = connected;
         self.conn = conn;
         self.session = session;
         self.features = features;
         self.reconnecting = false;
-        announce(&self.session, via, &self.decoder);
-        let window = self.window.clone().context("the viewer window closed")?;
-        self.start(&window)?;
+        announce(&self.session, via, self.decoder());
+        let Some(window) = self.window.clone() else {
+            return self.fail(event_loop, anyhow!("the viewer window closed"));
+        };
+        if let Err(e) = self.start(&window) {
+            return self.playback_failed(event_loop, e);
+        }
         if self.muted {
             self.set_muted(true);
         }
@@ -1042,7 +1083,6 @@ impl App {
             self.clipboard_focus.subscribe(),
             self.opts.view_only,
         );
-        Ok(())
     }
 
     fn set_captured(&mut self, on: bool) {
@@ -1231,14 +1271,14 @@ impl ApplicationHandler<UserEvent> for App {
             Ok(w) => Arc::new(w),
             Err(e) => return self.fail(event_loop, e.into()),
         };
-        if let Err(e) = self.start(&window) {
-            return self.fail(event_loop, e);
-        }
         let focused = window.has_focus();
         #[cfg(target_os = "linux")]
         let focused = focused || x11_window_focused(&window).unwrap_or(false);
         self.clipboard_focus.send_replace(focused);
-        self.window = Some(window);
+        self.window = Some(window.clone());
+        if let Err(e) = self.start(&window) {
+            self.playback_failed(event_loop, e);
+        }
     }
 
     fn user_event(&mut self, event_loop: &ActiveEventLoop, event: UserEvent) {
@@ -1256,17 +1296,18 @@ impl ApplicationHandler<UserEvent> for App {
                     self.conn.close_reason(),
                     Some(quinn::ConnectionError::TimedOut)
                 ) {
-                    self.begin_reconnect();
+                    self.begin_reconnect("connection timed out");
                 } else {
                     self.user_event(event_loop, UserEvent::Ended(reason));
                 }
             }
+            UserEvent::PlaybackFailed(id, reason)
+                if id == self.conn.stable_id() && !self.reconnecting =>
+            {
+                self.playback_failed(event_loop, anyhow!(reason));
+            }
             UserEvent::Reconnected(result) => match *result {
-                Ok(connected) => {
-                    if let Err(e) = self.resume_connection(connected) {
-                        self.fail(event_loop, e);
-                    }
-                }
+                Ok(connected) => self.resume_connection(event_loop, connected),
                 Err(e) => self.fail(event_loop, e),
             },
             UserEvent::Mute(on) => self.set_muted(on.unwrap_or(!self.muted)),
@@ -1284,7 +1325,10 @@ impl ApplicationHandler<UserEvent> for App {
                     w.set_title(&self.title());
                 }
             }
-            UserEvent::StreamEnded(..) | UserEvent::Pointer(..) | UserEvent::FileDone(_) => {}
+            UserEvent::StreamEnded(..)
+            | UserEvent::PlaybackFailed(..)
+            | UserEvent::Pointer(..)
+            | UserEvent::FileDone(_) => {}
         }
     }
 
@@ -1541,8 +1585,7 @@ async fn receive_video(
                 b.set_flags(gst::BufferFlags::DELTA_UNIT);
             }
         }
-        src.push_buffer(buffer)
-            .map_err(|e| anyhow!("video playback stopped: {e:?}"))?;
+        src.push_buffer(buffer).context("video playback stopped")?;
     }
     Ok(())
 }
