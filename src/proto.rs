@@ -28,8 +28,10 @@
 //! follow the first (`read_msg_with2`); the first then can't grow any more,
 //! since a reader that knows both takes the bytes after it as the second.
 //! The `Hello` of a probe carries `Viewer` then `RouteNote`, and the probe's
-//! `Reply::Info` carries `HostBuild`, `RouteNote`, then an optional remote
-//! update capability flag (false when missing).
+//! `Reply::Info` carries `HostBuild`, `RouteNote`, an optional remote update
+//! capability flag (false when missing), then the host's enabled linked apps
+//! (empty when missing). `Reply::Accepted` carries `FileFeatures`, then
+//! `InputFeatures`.
 //!
 //! Audio travels as QUIC datagrams: an 8-byte timestamp followed by one Opus
 //! packet.
@@ -148,6 +150,14 @@ pub enum Request {
     },
     /// Runs the host's own updater. Accepted only over Tailscale.
     Update,
+    /// Runs the linked app `app` (`linked`) on the host. Accepted only over
+    /// Tailscale. The host answers `Reply::Linked` or `Refused`. After
+    /// `Linked`, the client sends the payload (at most `linked::MAX_PAYLOAD`
+    /// bytes) and finishes its side. The host runs the app with the payload
+    /// on stdin and answers one `LinkedOutcome` (`read_large`).
+    Linked {
+        app: String,
+    },
 }
 
 #[derive(Debug, Serialize, Deserialize)]
@@ -177,6 +187,8 @@ pub enum Reply {
     /// The installed commit, or `None` when no build was needed. A trailing
     /// true flag means the installed program is waiting for the host to restart.
     Updated(Option<String>),
+    /// Accepts a `Linked` request: send the payload.
+    Linked,
 }
 
 #[derive(Debug, Clone, Copy, Serialize, Deserialize)]
@@ -353,6 +365,14 @@ pub struct FileFeatures {
     pub resume: bool,
 }
 
+/// The second extension on `Reply::Accepted`, after `FileFeatures`: which
+/// input features the host supports. Older hosts send none.
+#[derive(Debug, Default, Clone, Copy, Serialize, Deserialize)]
+pub struct InputFeatures {
+    /// The host types `Input::Text`.
+    pub text: bool,
+}
+
 /// The extension a sender appends to `Upload` when the host supports resuming.
 #[derive(Debug, Default, Clone, Copy, Serialize, Deserialize)]
 pub struct UploadResume {
@@ -446,7 +466,7 @@ pub enum MouseButton {
     Forward,
 }
 
-#[derive(Debug, Clone, Copy, Serialize, Deserialize)]
+#[derive(Debug, Clone, Serialize, Deserialize)]
 pub enum Input {
     /// Pointer position as a fraction of the host screen, 0.0 to 1.0.
     MouseAbs {
@@ -479,6 +499,11 @@ pub enum Input {
     /// hidden) or to leave it out again. Never sent to other hosts.
     DrawPointer {
         on: bool,
+    },
+    /// Types text on the host, independent of its keyboard layout. Only sent
+    /// to hosts whose `InputFeatures` allow it.
+    Text {
+        text: String,
     },
 }
 
@@ -595,6 +620,31 @@ async fn write_frame(send: &mut quinn::SendStream, body: Vec<u8>) -> Result<()> 
     Ok(())
 }
 
+/// Writes one message that may be larger than `MAX_MESSAGE`, up to
+/// `MAX_FRAME`, such as a `LinkedOutcome`.
+pub async fn write_large<T: Serialize>(send: &mut quinn::SendStream, msg: &T) -> Result<()> {
+    let body = postcard::to_stdvec(msg)?;
+    if body.len() > MAX_FRAME {
+        bail!("message too large ({} bytes)", body.len());
+    }
+    send.write_all(&(body.len() as u32).to_le_bytes()).await?;
+    send.write_all(&body).await?;
+    Ok(())
+}
+
+/// Reads a message written with `write_large`.
+pub async fn read_large<T: DeserializeOwned>(recv: &mut quinn::RecvStream) -> Result<T> {
+    let mut len = [0u8; 4];
+    recv.read_exact(&mut len).await?;
+    let len = u32::from_le_bytes(len) as usize;
+    if len > MAX_FRAME {
+        bail!("message too large ({len} bytes)");
+    }
+    let mut body = vec![0u8; len];
+    recv.read_exact(&mut body).await?;
+    postcard::from_bytes(&body).context("malformed message")
+}
+
 /// Reads one message. Returns `None` when the peer closed the stream cleanly.
 pub async fn read_msg<T: DeserializeOwned>(recv: &mut quinn::RecvStream) -> Result<Option<T>> {
     let Some(body) = read_frame(recv).await? else {
@@ -646,6 +696,8 @@ pub(crate) struct ProbeReply {
     pub build: HostBuild,
     pub route_note: RouteNote,
     pub can_update: bool,
+    /// The linked apps the host runs, empty from older hosts.
+    pub linked: Vec<String>,
 }
 
 pub(crate) async fn read_probe_reply(recv: &mut quinn::RecvStream) -> Result<Option<ProbeReply>> {
@@ -660,12 +712,14 @@ fn split_probe_reply(body: &[u8]) -> Result<ProbeReply> {
     let (reply, rest) = postcard::take_from_bytes(body).context("malformed message")?;
     let (build, rest) = take_extension(rest);
     let (route_note, rest) = take_extension(rest);
-    let (can_update, _) = take_extension(rest);
+    let (can_update, rest) = take_extension(rest);
+    let (linked, _) = take_extension(rest);
     Ok(ProbeReply {
         reply,
         build,
         route_note,
         can_update,
+        linked,
     })
 }
 
@@ -882,6 +936,81 @@ mod tests {
         assert_eq!(new.build.commit, build.commit);
         assert_eq!(new.route_note.choice, Some(choice));
         assert!(new.can_update);
+    }
+
+    #[test]
+    fn linked_app_messages_take_the_next_wire_tags() {
+        let hello = Hello {
+            version: VERSION,
+            request: Request::Linked { app: "w".into() },
+        };
+        assert_eq!(postcard::to_stdvec(&hello).unwrap(), [1, 21, 1, b'w']);
+        assert_eq!(postcard::to_stdvec(&Reply::Linked).unwrap(), [14]);
+        let text = Input::Text { text: "hi".into() };
+        assert_eq!(postcard::to_stdvec(&text).unwrap(), [7, 2, b'h', b'i']);
+        // Earlier input variants keep their tags.
+        let release = postcard::to_stdvec(&Input::ReleaseAll).unwrap();
+        assert_eq!(release, [5]);
+    }
+
+    #[test]
+    fn probe_linked_apps_follow_the_update_flag() {
+        let build = HostBuild {
+            commit: Some("af5f0b8".into()),
+        };
+        let note = RouteNote { choice: None };
+        let mut body = postcard::to_stdvec(&Reply::Refused("x".into())).unwrap();
+        body.extend(postcard::to_stdvec(&(&build, note, true)).unwrap());
+        // A host without linked apps support sends three extensions.
+        let older = split_probe_reply(&body).unwrap();
+        assert!(older.can_update);
+        assert!(older.linked.is_empty());
+
+        body.extend(postcard::to_stdvec(&vec!["whisper-flow".to_string()]).unwrap());
+        // Viewers that know two or three extensions still read them.
+        let (_, old_build, _): (Reply, HostBuild, RouteNote) = split_ext2(&body).unwrap();
+        assert_eq!(old_build.commit, build.commit);
+        let (_, rest) = postcard::take_from_bytes::<Reply>(&body).unwrap();
+        let (_, rest) = take_extension::<HostBuild>(rest);
+        let (_, rest) = take_extension::<RouteNote>(rest);
+        let (old_flag, _) = take_extension::<bool>(rest);
+        assert!(old_flag);
+        let new = split_probe_reply(&body).unwrap();
+        assert!(new.can_update);
+        assert_eq!(new.linked, ["whisper-flow"]);
+    }
+
+    #[test]
+    fn input_features_follow_file_features_on_accepted() {
+        let accepted = Reply::Accepted(Session {
+            host: HostInfo {
+                name: "h".into(),
+                os: "linux".into(),
+                busy: false,
+            },
+            profile: Profile::Work,
+            width: 1,
+            height: 1,
+            fps: 60,
+            encoder: "x264enc".into(),
+            audio: false,
+        });
+        let plain = postcard::to_stdvec(&accepted).unwrap();
+        let mut older = plain.clone();
+        older.extend(postcard::to_stdvec(&FileFeatures { resume: true }).unwrap());
+        let mut body = older.clone();
+        body.extend(postcard::to_stdvec(&InputFeatures { text: true }).unwrap());
+
+        // An older viewer reads the file features and ignores the rest.
+        let (_, files): (Reply, FileFeatures) = split_ext(&body).unwrap();
+        assert!(files.resume);
+        let (_, files, input): (Reply, FileFeatures, InputFeatures) = split_ext2(&body).unwrap();
+        assert!(files.resume && input.text);
+        // Older hosts send file features only, or nothing.
+        let (_, files, input): (Reply, FileFeatures, InputFeatures) = split_ext2(&older).unwrap();
+        assert!(files.resume && !input.text);
+        let (_, files, input): (Reply, FileFeatures, InputFeatures) = split_ext2(&plain).unwrap();
+        assert!(!files.resume && !input.text);
     }
 
     #[test]

@@ -34,9 +34,10 @@ mod traffic;
 mod transfer;
 #[cfg(windows)]
 mod tray;
+mod typing;
 mod update;
 
-use anyhow::Result;
+use anyhow::{Context, Result};
 #[cfg(target_os = "linux")]
 use clap::CommandFactory;
 use clap::{Parser, Subcommand};
@@ -193,6 +194,18 @@ enum Command {
     /// Serve Computer Link's tools to coding agents such as Claude Code and Codex, as an
     /// MCP server on stdin and stdout. `cl config` registers it with both.
     Mcp,
+    /// Run programs on your other devices for apps on this computer, and
+    /// choose which programs this computer runs for them.
+    Linked {
+        #[command(subcommand)]
+        command: linked::Command,
+    },
+    /// Type UTF-8 text from stdin into the focused desktop session window.
+    Type {
+        /// The app sending the text, as Computer Link's Linked apps list shows it.
+        #[arg(long)]
+        app: String,
+    },
     /// List your Tailscale devices and which ones are hosting.
     Devices {
         #[arg(long, default_value_t = proto::DEFAULT_PORT, value_parser = clap::value_parser!(u16).range(1..))]
@@ -422,6 +435,13 @@ fn run(cli: Cli) -> Result<()> {
         #[cfg(windows)]
         Command::WindowsSuspend => power::suspend_windows(),
         Command::Mcp => mcp::run(),
+        Command::Linked { command } => linked::run_command(command),
+        Command::Type { app } => {
+            let mut text = String::new();
+            std::io::Read::read_to_string(&mut std::io::stdin(), &mut text)
+                .context("stdin is not UTF-8 text")?;
+            tokio::runtime::Runtime::new()?.block_on(typing::send(&typing::endpoint(), &app, &text))
+        }
         Command::Devices { port } => tokio::runtime::Runtime::new()?.block_on(devices(port)),
     }
 }

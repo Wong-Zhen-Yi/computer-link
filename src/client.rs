@@ -27,7 +27,8 @@ use crate::media::{self, Pipe};
 use crate::net::Traffic;
 use crate::profile::Profile;
 use crate::proto::{
-    self, FileFeatures, Hello, Input, MouseButton, Reply, Request, Session, VideoFrame,
+    self, FileFeatures, Hello, Input, InputFeatures, MouseButton, Reply, Request, Session,
+    VideoFrame,
 };
 use crate::tailnet::{self, Path};
 use crate::{clipboard, net, performance, transfer};
@@ -88,7 +89,7 @@ pub fn run(opts: Options) -> Result<()> {
         max_fps: media::viewer_fps(decoder, profile),
         cursor: !opts.view_only,
     };
-    let (conn, session, control, via, features) =
+    let (conn, session, control, via, (features, input_features)) =
         rt.block_on(connect(&target, profile, viewer, opts.route))?;
     announce(&session, via, decoder);
     log::info!(
@@ -107,11 +108,29 @@ pub fn run(opts: Options) -> Result<()> {
         }
     });
     read_commands(event_loop.create_proxy());
+    // Other apps on this computer type into the session while its window is
+    // focused (`cl type`).
+    let typing = event_loop.create_proxy();
+    rt.spawn(crate::typing::follow_focus(
+        clipboard_focus.subscribe(),
+        move |text| {
+            let proxy = typing.clone();
+            async move {
+                let (reply, answer) = tokio::sync::oneshot::channel();
+                let closed = || "the viewer closed".to_string();
+                proxy
+                    .send_event(UserEvent::Type(text, reply))
+                    .map_err(|_| closed())?;
+                answer.await.map_err(|_| closed())?
+            }
+        },
+    ));
     let mut app = App {
         rt,
         conn,
         session,
         features,
+        input_features,
         decoders,
         proxy: event_loop.create_proxy(),
         window: None,
@@ -159,7 +178,7 @@ type Connected = (
     Session,
     Control,
     &'static str,
-    FileFeatures,
+    (FileFeatures, InputFeatures),
 );
 
 fn attach_clipboard(
@@ -374,15 +393,15 @@ async fn connect(
     .await?;
     let reply = tokio::time::timeout(
         Duration::from_secs(15),
-        proto::read_msg_with::<Reply, FileFeatures>(&mut recv),
+        proto::read_msg_with2::<Reply, FileFeatures, InputFeatures>(&mut recv),
     )
     .await
     .context("the host did not start streaming in time")??;
     match reply {
-        Some((Reply::Accepted(session), features)) => {
-            Ok((conn, session, (send, recv), via, features))
+        Some((Reply::Accepted(session), files, input)) => {
+            Ok((conn, session, (send, recv), via, (files, input)))
         }
-        Some((Reply::Refused(why), _)) => bail!("the host refused: {why}"),
+        Some((Reply::Refused(why), _, _)) => bail!("the host refused: {why}"),
         _ => bail!("unexpected reply from the host"),
     }
 }
@@ -588,6 +607,8 @@ pub struct Probed {
     /// The git commit the host runs, `None` from older hosts.
     pub commit: Option<String>,
     pub can_update: bool,
+    /// The linked apps the host runs (`linked`), empty from older hosts.
+    pub linked: Vec<String>,
     /// The interface label for a probe that used a saved LAN pairing.
     pub lan_label: Option<&'static str>,
 }
@@ -659,6 +680,7 @@ async fn ask_probe(
             build,
             route_note,
             can_update,
+            linked,
         }) => {
             if let Some(peer) = peer {
                 crate::routes::exchange(peer.to_owned(), route_note.choice).await;
@@ -667,6 +689,7 @@ async fn ask_probe(
                 info,
                 commit: build.commit,
                 can_update,
+                linked,
                 lan_label: None,
             })
         }
@@ -736,6 +759,8 @@ pub struct Device {
     pub app: Option<String>,
     /// The git commit its host runs, when it is hosting and reports one.
     pub commit: Option<String>,
+    /// The linked apps its host runs over Tailscale (`linked`).
+    pub linked: Vec<String>,
 }
 
 /// Lists this account's devices, online ones first, and asks each online
@@ -793,23 +818,29 @@ pub async fn survey(port: u16) -> Result<Vec<Device>> {
                     } else {
                         "hosting, ready (LAN only)"
                     };
-                    return (Some(app.to_string()), p.commit);
+                    return (Some(app.to_string()), p.commit, Vec::new());
                 }
                 let Some(tailnet) = tailnet else {
-                    return (None, None);
+                    return (None, None, Vec::new());
                 };
                 match tailnet {
-                    Ok(Ok(p)) if p.info.busy => (Some("hosting, in a session".into()), p.commit),
-                    Ok(Ok(p)) => (Some("hosting, ready".into()), p.commit),
-                    Ok(Err(e)) => (Some(format!("not hosting ({e})")), None),
-                    Err(_) => (Some("not hosting".into()), None),
+                    Ok(Ok(p)) => {
+                        let state = if p.info.busy {
+                            "hosting, in a session"
+                        } else {
+                            "hosting, ready"
+                        };
+                        (Some(state.into()), p.commit, p.linked)
+                    }
+                    Ok(Err(e)) => (Some(format!("not hosting ({e})")), None, Vec::new()),
+                    Err(_) => (Some("not hosting".into()), None, Vec::new()),
                 }
             })
         })
         .collect();
     let mut devices = Vec::with_capacity(peers.len());
     for (p, probe) in peers.iter().zip(probes) {
-        let (app, commit) = probe.await.context("probe task panicked")?;
+        let (app, commit, linked) = probe.await.context("probe task panicked")?;
         devices.push(Device {
             name: p.short_name().to_string(),
             os: p.os.clone(),
@@ -822,6 +853,7 @@ pub async fn survey(port: u16) -> Result<Vec<Device>> {
             },
             app,
             commit,
+            linked,
         });
     }
     endpoint.wait_idle().await;
@@ -924,6 +956,8 @@ enum UserEvent {
     Pointer(usize, proto::Cursor),
     #[cfg(target_os = "linux")]
     RefreshStatsBorder(usize, Option<performance::Sample>),
+    /// Text another app asked to type into the session (`typing`).
+    Type(String, tokio::sync::oneshot::Sender<Result<(), String>>),
 }
 
 /// The host's pointer, drawn as this window's cursor when the host sends its
@@ -1009,6 +1043,8 @@ struct App {
     session: Session,
     /// What the host supports for files dropped on the window.
     features: FileFeatures,
+    /// What the host supports for typed text (`Input::Text`).
+    input_features: InputFeatures,
     decoders: VecDeque<String>,
     proxy: EventLoopProxy<UserEvent>,
     window: Option<Arc<Window>>,
@@ -1040,6 +1076,29 @@ impl App {
         self.conn.close(1u32.into(), b"client error");
         self.error = Some(e);
         event_loop.exit();
+    }
+
+    /// Types text from another app on the host, in pieces that fit a message.
+    fn type_text(&self, text: &str) -> Result<(), String> {
+        if self.opts.view_only {
+            return Err("the focused session is view-only".into());
+        }
+        if !self.input_features.text {
+            return Err(format!(
+                "{} runs an older Computer Link that can't type text; update it there",
+                self.session.host.name
+            ));
+        }
+        let tx = match &self.input {
+            Some(tx) if !self.reconnecting => tx,
+            _ => return Err("the focused session is reconnecting".into()),
+        };
+        for piece in crate::typing::pieces(text, 16 * 1024) {
+            let text = piece.to_string();
+            tx.send(Input::Text { text })
+                .map_err(|_| "the focused session has ended".to_string())?;
+        }
+        Ok(())
     }
 
     fn send(&self, msg: Input) {
@@ -1209,10 +1268,11 @@ impl App {
     }
 
     fn resume_connection(&mut self, event_loop: &ActiveEventLoop, connected: Connected) {
-        let (conn, session, control, via, features) = connected;
+        let (conn, session, control, via, (features, input_features)) = connected;
         self.conn = conn;
         self.session = session;
         self.features = features;
+        self.input_features = input_features;
         self.reconnecting = false;
         announce(&self.session, via, self.decoder());
         let Some(window) = self.window.clone() else {
@@ -1496,6 +1556,9 @@ impl ApplicationHandler<UserEvent> for App {
                 {
                     media.update_stats_border(window.inner_size(), sample);
                 }
+            }
+            UserEvent::Type(text, reply) => {
+                let _ = reply.send(self.type_text(&text));
             }
             UserEvent::StreamEnded(..)
             | UserEvent::PlaybackFailed(..)

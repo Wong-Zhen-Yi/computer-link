@@ -8,16 +8,253 @@
 
 use std::collections::BTreeMap;
 use std::fs::{self, OpenOptions};
+use std::io::{Read, Write};
+use std::net::SocketAddr;
 use std::path::{Path, PathBuf};
 use std::process::Stdio;
 use std::time::Duration;
 
-use anyhow::{Context, Result, bail};
+use anyhow::{Context, Result, bail, ensure};
 use serde::{Deserialize, Serialize};
 use tokio::io::AsyncWriteExt;
 
-use crate::proto::LinkedOutcome;
+use crate::proto::{self, Hello, LinkedOutcome, Reply, Request};
 use crate::settings::{atomic_write, data_dir};
+use crate::{client, net};
+
+/// The exit code of `cl linked run` when no host can run the app
+/// (`EX_UNAVAILABLE`), so callers can fall back to running it themselves.
+pub const UNAVAILABLE: i32 = 69;
+
+#[derive(clap::Subcommand)]
+pub enum Command {
+    /// List the online devices that run a linked app for this computer.
+    Devices {
+        /// The linked app's name, e.g. whisper-flow.
+        #[arg(long)]
+        app: String,
+        /// Print a JSON array of {"name", "address", "os"}.
+        #[arg(long)]
+        json: bool,
+        #[arg(long, default_value_t = proto::DEFAULT_PORT, value_parser = clap::value_parser!(u16).range(1..))]
+        port: u16,
+    },
+    /// Run a linked app on another device, with stdin as its input. Prints its
+    /// output and exits with its exit code, or with 69 when no device can run it.
+    Run {
+        #[arg(long)]
+        app: String,
+        /// The device to use. Without it, the first online device that runs
+        /// the app is used.
+        #[arg(long)]
+        device: Option<String>,
+        #[arg(long, default_value_t = proto::DEFAULT_PORT, value_parser = clap::value_parser!(u16).range(1..))]
+        port: u16,
+    },
+    /// Let your other devices run a program on this computer as a linked app.
+    Register {
+        #[arg(long)]
+        app: String,
+        /// Register it turned off, or turn off an app already registered.
+        #[arg(long)]
+        disable: bool,
+        /// The program and its arguments, after `--`. Can be left out to turn
+        /// an app already registered on or off.
+        #[arg(last = true)]
+        command: Vec<String>,
+    },
+    /// List the linked apps this computer runs, and the apps that may type
+    /// into a focused viewer.
+    List,
+}
+
+pub fn run_command(command: Command) -> Result<()> {
+    match command {
+        Command::Devices { app, json, port } => {
+            quiet();
+            let hosts = tokio::runtime::Runtime::new()?.block_on(offering(&app, port))?;
+            if json {
+                println!("{}", serde_json::to_string(&hosts)?);
+            } else if hosts.is_empty() {
+                println!("No online device runs {app} for this computer.");
+            } else {
+                for h in hosts {
+                    println!("{:<20} {:<8} {}", h.name, h.os, h.address);
+                }
+            }
+            Ok(())
+        }
+        Command::Run { app, device, port } => {
+            quiet();
+            let mut payload = Vec::new();
+            std::io::stdin()
+                .read_to_end(&mut payload)
+                .context("could not read stdin")?;
+            let result = tokio::runtime::Runtime::new()?.block_on(run_remote(
+                &app,
+                device.as_deref(),
+                port,
+                payload,
+            ));
+            match result {
+                Ok(outcome) => {
+                    std::io::stdout().write_all(&outcome.stdout)?;
+                    std::io::stdout().flush()?;
+                    std::io::stderr().write_all(&outcome.stderr)?;
+                    std::process::exit(outcome.code);
+                }
+                Err(e) => {
+                    eprintln!("cl linked run: {e:#}");
+                    std::process::exit(UNAVAILABLE);
+                }
+            }
+        }
+        Command::Register {
+            app,
+            disable,
+            command,
+        } => {
+            ensure!(!app.trim().is_empty(), "the app needs a name");
+            let path = Registry::path()?;
+            Registry::update(&path, |r| match r.apps.get_mut(&app) {
+                Some(existing) => {
+                    if !command.is_empty() {
+                        existing.command = command;
+                    }
+                    existing.enabled = !disable;
+                    Ok(())
+                }
+                None if command.is_empty() => {
+                    bail!("give the program to run after `--`, e.g. `-- /usr/bin/prog arg`")
+                }
+                None => {
+                    r.apps.insert(
+                        app.clone(),
+                        App {
+                            command,
+                            enabled: !disable,
+                        },
+                    );
+                    Ok(())
+                }
+            })??;
+            let state = if disable { "off" } else { "on" };
+            println!("Linked app {app} is {state} in {}", path.display());
+            Ok(())
+        }
+        Command::List => {
+            let registry = Registry::load_from(&Registry::path()?)?;
+            if registry.apps.is_empty() {
+                println!("This computer runs no linked apps.");
+            }
+            for (name, app) in &registry.apps {
+                let state = if app.enabled { "on " } else { "off" };
+                println!("app    {state} {name}: {}", app.command.join(" "));
+            }
+            for (name, allowed) in &registry.senders {
+                let state = if *allowed { "on " } else { "off" };
+                println!("sender {state} {name}");
+            }
+            Ok(())
+        }
+    }
+}
+
+/// Keeps progress messages out of output another program reads.
+fn quiet() {
+    if std::env::var_os("RUST_LOG").is_none() {
+        log::set_max_level(log::LevelFilter::Error);
+    }
+}
+
+/// An online device that runs a linked app, as `cl linked devices --json`
+/// prints it.
+#[derive(Debug, Serialize)]
+pub struct Offering {
+    pub name: String,
+    pub address: String,
+    pub os: String,
+}
+
+/// The online devices whose hosts run `app`, in `client::survey` order.
+pub async fn offering(app: &str, port: u16) -> Result<Vec<Offering>> {
+    Ok(client::survey(port)
+        .await?
+        .into_iter()
+        .filter(|d| d.online && d.linked.iter().any(|a| a == app))
+        .filter_map(|d| {
+            Some(Offering {
+                address: d.address?.to_string(),
+                name: d.name,
+                os: d.os,
+            })
+        })
+        .collect())
+}
+
+/// Runs `app` on `device`, or on the first device that runs it.
+async fn run_remote(
+    app: &str,
+    device: Option<&str>,
+    port: u16,
+    payload: Vec<u8>,
+) -> Result<LinkedOutcome> {
+    ensure!(
+        payload.len() <= MAX_PAYLOAD,
+        "the input is larger than {} MB",
+        MAX_PAYLOAD >> 20
+    );
+    let addr = match device {
+        Some(device) => client::resolve(device, port).await?.0,
+        None => {
+            let first = offering(app, port)
+                .await?
+                .into_iter()
+                .next()
+                .with_context(|| format!("no online device runs {app} for this computer"))?;
+            SocketAddr::new(first.address.parse()?, port)
+        }
+    };
+    request(addr, app, payload).await
+}
+
+/// Asks the host at `addr` to run `app` with `payload` on its stdin.
+pub async fn request(addr: SocketAddr, app: &str, payload: Vec<u8>) -> Result<LinkedOutcome> {
+    let endpoint = net::client()?;
+    let conn = client::open(&endpoint, addr).await?;
+    let result = async {
+        let (mut send, mut recv) = conn.open_bi().await?;
+        let hello = Hello {
+            version: proto::VERSION,
+            request: Request::Linked {
+                app: app.to_string(),
+            },
+        };
+        proto::write_msg(&mut send, &hello).await?;
+        let reply = tokio::time::timeout(Duration::from_secs(15), proto::read_msg(&mut recv))
+            .await
+            .context("the host did not answer")??;
+        match reply {
+            Some(Reply::Linked) => {}
+            Some(Reply::Refused(why)) => bail!("the host refused: {why}"),
+            Some(_) => bail!("the host sent an unexpected reply"),
+            None => bail!("the host does not run linked apps; update Computer Link there"),
+        }
+        send.write_all(&payload).await?;
+        send.finish()?;
+        let outcome: Result<LinkedOutcome, String> = tokio::time::timeout(
+            RUN_TIMEOUT + Duration::from_secs(60),
+            proto::read_large(&mut recv),
+        )
+        .await
+        .context("the host did not finish in time")??;
+        outcome.map_err(|e| anyhow::anyhow!("the host could not run {app}: {e}"))
+    }
+    .await;
+    conn.close(0u32.into(), b"linked app done");
+    endpoint.wait_idle().await;
+    result
+}
 
 /// The registry's file name in Computer Link's data folder.
 pub const FILE: &str = "linked-apps.json";
@@ -226,7 +463,7 @@ mod tests {
         let read = Registry::load_from(&path).unwrap();
         assert_eq!(read.enabled_apps(), ["whisper-flow"]);
         assert_eq!(read.apps["whisper-flow"].command, ["/abs/prog", "arg"]);
-        assert_eq!(read.senders["Whisper flow"], false);
+        assert!(!read.senders["Whisper flow"]);
     }
 
     #[test]
@@ -236,10 +473,7 @@ mod tests {
         assert!(Registry::update(&path, |r| r.allow_sender("Whisper flow")).unwrap());
         Registry::update(&path, |r| r.senders.insert("Whisper flow".into(), false)).unwrap();
         assert!(!Registry::update(&path, |r| r.allow_sender("Whisper flow")).unwrap());
-        assert_eq!(
-            Registry::load_from(&path).unwrap().senders["Whisper flow"],
-            false
-        );
+        assert!(!Registry::load_from(&path).unwrap().senders["Whisper flow"]);
     }
 
     #[tokio::test]
