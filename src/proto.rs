@@ -313,6 +313,15 @@ pub struct Session {
     pub audio: bool,
 }
 
+/// The host's answer once a linked app has run (`Request::Linked`), written
+/// with `write_large` so the output can exceed `MAX_MESSAGE`.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct LinkedOutcome {
+    pub code: i32,
+    pub stdout: Vec<u8>,
+    pub stderr: Vec<u8>,
+}
+
 /// Starts each file stream: a bidirectional stream the client opens on a
 /// `Files` or desktop session connection. Exactly `bytes` raw bytes follow,
 /// then the client finishes the stream and the host answers `UploadReply`.
