@@ -32,6 +32,9 @@ use crate::proto::{
 use crate::tailnet::{self, Path};
 use crate::{clipboard, net, performance, transfer};
 
+#[cfg(target_os = "linux")]
+mod stats_border;
+
 #[derive(Clone)]
 pub struct Options {
     pub device: String,
@@ -830,6 +833,24 @@ struct ClientMedia {
     /// The audio pipeline's `volume` element, for muting.
     volume: Option<gst::Element>,
     overlay: gstreamer_video::VideoOverlay,
+    #[cfg(target_os = "linux")]
+    stats_border: Option<stats_border::StatsBorder>,
+}
+
+#[cfg(target_os = "linux")]
+impl ClientMedia {
+    fn update_stats_border(
+        &mut self,
+        size: PhysicalSize<u32>,
+        sample: Option<performance::Sample>,
+    ) {
+        if let Some(border) = &mut self.stats_border
+            && let Err(e) = border.update(size, sample)
+        {
+            log::debug!("could not update stats in the video border: {e:#}");
+            self.stats_border = None;
+        }
+    }
 }
 
 #[derive(Debug)]
@@ -846,6 +867,8 @@ enum UserEvent {
     Show(Option<u32>),
     /// The host's pointer changed shape.
     Pointer(usize, proto::Cursor),
+    #[cfg(target_os = "linux")]
+    RefreshStatsBorder(usize, Option<performance::Sample>),
 }
 
 /// The host's pointer, drawn as this window's cursor when the host sends its
@@ -952,8 +975,22 @@ impl App {
         let mut video = Pipe::parse(&media::client_video(self.decoder(), profile))?;
         media::configure_client_video(&video, profile)?;
         playout.attach(&video);
-        let overlay = video
-            .get("sink")?
+        let sink = video.get("sink")?;
+        let id = self.conn.stable_id();
+        #[cfg(target_os = "linux")]
+        let stats_border = match x11_window_id(window).and_then(|parent| {
+            let proxy = self.proxy.clone();
+            stats_border::StatsBorder::new(parent, &sink, move || {
+                let _ = proxy.send_event(UserEvent::RefreshStatsBorder(id, None));
+            })
+        }) {
+            Ok(border) => Some(border),
+            Err(e) => {
+                log::debug!("could not show stats in the video border: {e:#}");
+                None
+            }
+        };
+        let overlay = sink
             .dynamic_cast::<gstreamer_video::VideoOverlay>()
             .map_err(|_| anyhow!("video sink cannot draw into a window"))?;
         // SAFETY: the window outlives the pipeline; both are dropped together
@@ -961,7 +998,6 @@ impl App {
         unsafe { overlay.set_window_handle(handle) };
         let video_src = appsrc(&video)?;
         let proxy = self.proxy.clone();
-        let id = self.conn.stable_id();
         video.start("video", move |e| {
             let _ = proxy.send_event(UserEvent::PlaybackFailed(id, e));
         })?;
@@ -1010,7 +1046,12 @@ impl App {
             rx,
             self.proxy.clone(),
         ));
-        self.rt.spawn(report(self.conn.clone(), stats));
+        self.rt.spawn(report(
+            self.conn.clone(),
+            stats,
+            #[cfg(target_os = "linux")]
+            self.proxy.clone(),
+        ));
 
         let volume = audio.as_ref().and_then(|a| a.get("vol").ok());
         self.media = Some(ClientMedia {
@@ -1018,6 +1059,8 @@ impl App {
             _audio: audio,
             volume,
             overlay,
+            #[cfg(target_os = "linux")]
+            stats_border,
         });
         Ok(())
     }
@@ -1325,6 +1368,15 @@ impl ApplicationHandler<UserEvent> for App {
                     w.set_title(&self.title());
                 }
             }
+            #[cfg(target_os = "linux")]
+            UserEvent::RefreshStatsBorder(id, sample) => {
+                if id == self.conn.stable_id()
+                    && !self.reconnecting
+                    && let (Some(window), Some(media)) = (&self.window, &mut self.media)
+                {
+                    media.update_stats_border(window.inner_size(), sample);
+                }
+            }
             UserEvent::StreamEnded(..)
             | UserEvent::PlaybackFailed(..)
             | UserEvent::Pointer(..)
@@ -1340,7 +1392,11 @@ impl ApplicationHandler<UserEvent> for App {
                 event_loop.exit();
             }
             WindowEvent::Resized(_) | WindowEvent::RedrawRequested => {
-                if let Some(m) = &self.media {
+                if let Some(m) = &mut self.media {
+                    #[cfg(target_os = "linux")]
+                    if let WindowEvent::Resized(size) = event {
+                        m.update_stats_border(size, None);
+                    }
                     m.overlay.expose();
                 }
             }
@@ -1655,7 +1711,11 @@ async fn send_dropped(
 }
 
 /// Reports connection health and saves the same measurements locally.
-async fn report(conn: quinn::Connection, stats: Arc<Mutex<Stats>>) {
+async fn report(
+    conn: quinn::Connection,
+    stats: Arc<Mutex<Stats>>,
+    #[cfg(target_os = "linux")] proxy: EventLoopProxy<UserEvent>,
+) {
     const EVERY: Duration = Duration::from_secs(5);
     let performance_log = performance::Log::local().ok();
     let destination = crate::settings::Settings::read()
@@ -1686,6 +1746,11 @@ async fn report(conn: quinn::Connection, stats: Arc<Mutex<Stats>>) {
             frame_jitter_avg_ms: late_sum_ns as f64 / frames.max(1) as f64 / 1e6,
             frame_jitter_max_ms: late_max_ns as f64 / 1e6,
         };
+        #[cfg(target_os = "linux")]
+        let _ = proxy.send_event(UserEvent::RefreshStatsBorder(
+            conn.stable_id(),
+            Some(sample),
+        ));
         log::info!(
             "{:.0} fps, {:.1} Mbit/s, round trip {:.1} ms, frame jitter avg {:.1} ms / max {:.1} ms",
             sample.received_fps,

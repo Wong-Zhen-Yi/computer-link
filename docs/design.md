@@ -218,6 +218,11 @@ round-trip time, average and maximum jitter, and the viewer build. The
 record has no wall-clock timestamp, session identifier, or peer or user
 data. It stays in the local application data directory.
 
+The Linux viewer also sends that sample to its window event loop. It fits
+received FPS, video bitrate, and round-trip time in the bottom or left black
+bar using the negotiated video dimensions. The X11 label passes input
+through and hides when the video leaves too little room.
+
 The first sample creates `performance.jsonl` if needed, and `cl performance`
 prints the path. Viewer processes share a file lock when writing. At the
 256 KiB limit the writer replaces the file atomically with the newest half
