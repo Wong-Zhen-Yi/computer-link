@@ -1,0 +1,35 @@
+# Computer Link harness design
+
+The launcher in `src/gui/` uses the Rust hosting and viewer code for
+desktop sessions and the transfer and sync modules for files. `src/lib.rs`
+also exposes native CLI entry points for those operations. `src/mcp.rs`
+serves the launcher actions over newline-delimited JSON-RPC on stdio.
+Inspecting its metadata is a local operation.
+
+The Python harness wraps four local, read-only interfaces.
+
+| Harness command | Native source |
+| --- | --- |
+| `backend version` | `cl --version` |
+| `backend capabilities` | `cl mcp`, using initialize and tools/list |
+| `performance path` | `cl performance` |
+| `performance recent` | Native performance JSONL, resolved by `cl performance` or supplied explicitly |
+| `system check` | `cl config --check`, parsed from the `[tag] name detail` lines `config::line` prints |
+
+`cl config --check` exits nonzero when it reports a problem. The harness
+treats that as data, cross-checks the exit code against the parsed `FAIL`
+lines, and only fails when the two disagree or nothing parses. `--strict`
+turns a reported problem into exit status 2.
+
+Backend discovery prefers the explicit option or environment override, then
+the installed executables on PATH. The process wrapper bounds each invocation
+and preserves backend diagnostics on failure. MCP tool descriptions describe
+the installed server. The harness has no tool-call command.
+
+The performance log is append-only between rotations. Read its complete
+records in file order and retain the requested number of recent records.
+The performance reader has no project state or edits to persist. The REPL
+reuses output and backend options for its lifetime. Undo, redo, and dry run
+have no corresponding operation. Desktop rendering requires a live viewer
+and is outside the harness scope. Reports use JSON on stdout for inspection
+or redirection to a file.
