@@ -108,6 +108,17 @@ pub fn test_server(listen: SocketAddr) -> Result<(quinn::Endpoint, CertificateDe
     Ok((server(listen, identity)?, cert))
 }
 
+/// How long `settle` gives closed connections to send their close frames.
+const CLOSE_GRACE: Duration = Duration::from_millis(25);
+
+/// Lets connections closed on `endpoint` tell their peers, without waiting
+/// out QUIC's drain period (three probe timeouts, about 100 ms on a fast
+/// path), which only matters for an endpoint that keeps running. For
+/// commands that exit right after a short exchange.
+pub async fn settle(endpoint: &quinn::Endpoint) {
+    let _ = tokio::time::timeout(CLOSE_GRACE, endpoint.wait_idle()).await;
+}
+
 pub fn client() -> Result<quinn::Endpoint> {
     client_for(Traffic::Desktop)
 }

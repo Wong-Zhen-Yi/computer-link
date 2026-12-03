@@ -694,12 +694,13 @@ cl linked run --app whisper-flow --device studio < recording.wav
 ```
 
 `cl linked devices` lists the online computers whose host runs the app, and
-prints `[]` when there are none. `cl linked run` sends stdin (up to 256 MB) to
-the named device, or to the first computer that runs the app, and waits up to
-10 minutes. It writes the program's stdout and stderr to its own and exits with
-the program's exit code. When no computer can run the app, or the connection
-fails, it exits with **69** and gives the reason on stderr. Each output stream
-is cut at 7 MB.
+prints `[]` when there are none. It asks only the computers Tailscale
+reports online, so it answers within about 3 s even when some don't reply.
+`cl linked run` sends stdin (up to 256 MB) to the named device, or to the first
+computer that runs the app, and waits up to 10 minutes. It writes the program's
+stdout and stderr to its own and exits with the program's exit code. When no
+computer can run the app, or the connection fails, it exits with **69** and
+gives the reason on stderr. Each output stream is cut at 7 MB.
 
 ### Typing into a session
 

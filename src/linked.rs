@@ -18,9 +18,10 @@ use anyhow::{Context, Result, bail, ensure};
 use serde::{Deserialize, Serialize};
 use tokio::io::AsyncWriteExt;
 
+use crate::lan::saved;
 use crate::proto::{self, Hello, LinkedOutcome, Reply, Request};
 use crate::settings::{atomic_write, data_dir};
-use crate::{client, net};
+use crate::{client, net, tailnet};
 
 /// The exit code of `cl linked run` when no host can run the app
 /// (`EX_UNAVAILABLE`), so callers can fall back to running it themselves.
@@ -176,20 +177,78 @@ pub struct Offering {
     pub os: String,
 }
 
-/// The online devices whose hosts run `app`, in `client::survey` order.
+/// How long `offering` waits for each host's answer.
+const PROBE_WAIT: Duration = Duration::from_secs(3);
+
+/// The online devices whose hosts run `app`, sorted by name.
+///
+/// Only hosts Tailscale reports online are asked. A host reached through a
+/// saved LAN pairing can't run linked apps (`Request::Linked` needs a
+/// Tailscale identity), so asking it would only wait out its timeout.
 pub async fn offering(app: &str, port: u16) -> Result<Vec<Offering>> {
-    Ok(client::survey(port)
-        .await?
-        .into_iter()
-        .filter(|d| d.online && d.linked.iter().any(|a| a == app))
-        .filter_map(|d| {
-            Some(Offering {
-                address: d.address?.to_string(),
-                name: d.name,
-                os: d.os,
-            })
-        })
-        .collect())
+    let status = match tailnet::status().await {
+        Ok(status) => status,
+        // As before, a viewer with saved LAN pairings lists no devices
+        // instead of failing while Tailscale is down.
+        Err(e) if !saved::saved_hosts().is_empty() => {
+            log::warn!("{e:#}");
+            return Ok(Vec::new());
+        }
+        Err(e) => return Err(e),
+    };
+    let endpoint = net::client()?;
+    let probing = endpoint.clone();
+    let offers = offering_from(&status, app, port, move |addr| {
+        let endpoint = probing.clone();
+        async move {
+            match tokio::time::timeout(PROBE_WAIT, client::probe(&endpoint, addr, None)).await {
+                Ok(Ok(probed)) => probed.linked,
+                Ok(Err(e)) => {
+                    log::debug!("{addr} is not hosting: {e:#}");
+                    Vec::new()
+                }
+                Err(_) => Vec::new(),
+            }
+        }
+    })
+    .await;
+    net::settle(&endpoint).await;
+    Ok(offers)
+}
+
+/// Asks each online host of this user in `status`, through `probe`, which
+/// linked apps it runs, and lists those that run `app`.
+async fn offering_from<F, Fut>(
+    status: &tailnet::Status,
+    app: &str,
+    port: u16,
+    probe: F,
+) -> Vec<Offering>
+where
+    F: Fn(SocketAddr) -> Fut,
+    Fut: Future<Output = Vec<String>> + Send + 'static,
+{
+    let mut hosts: Vec<_> = status
+        .hosts()
+        .filter(|n| n.online)
+        .filter_map(|n| Some((n, n.ipv4()?)))
+        .collect();
+    hosts.sort_by(|(a, _), (b, _)| a.short_name().cmp(b.short_name()));
+    let asks: Vec<_> = hosts
+        .iter()
+        .map(|(_, ip)| tokio::spawn(probe(SocketAddr::new(*ip, port))))
+        .collect();
+    let mut offers = Vec::new();
+    for ((node, ip), ask) in hosts.into_iter().zip(asks) {
+        if ask.await.is_ok_and(|apps| apps.iter().any(|a| a == app)) {
+            offers.push(Offering {
+                name: node.short_name().to_string(),
+                address: ip.to_string(),
+                os: node.os.clone(),
+            });
+        }
+    }
+    offers
 }
 
 /// Runs `app` on `device`, or on the first device that runs it.
@@ -231,17 +290,37 @@ pub async fn request(addr: SocketAddr, app: &str, payload: Vec<u8>) -> Result<Li
             },
         };
         proto::write_msg(&mut send, &hello).await?;
-        let reply = tokio::time::timeout(Duration::from_secs(15), proto::read_msg(&mut recv))
-            .await
-            .context("the host did not answer")??;
-        match reply {
+        // The payload follows the hello without waiting a round trip for the
+        // host's answer. A host that refuses stops reading, which ends the
+        // upload early; its answer says why.
+        let upload = async {
+            send.write_all(&payload).await?;
+            send.finish()?;
+            anyhow::Ok(())
+        };
+        tokio::pin!(upload);
+        let mut uploaded = None;
+        let reply = {
+            let answer = tokio::time::timeout(Duration::from_secs(15), proto::read_msg(&mut recv));
+            tokio::pin!(answer);
+            loop {
+                tokio::select! {
+                    done = &mut upload, if uploaded.is_none() => uploaded = Some(done),
+                    reply = &mut answer => break reply,
+                }
+            }
+        };
+        match reply.context("the host did not answer")?? {
             Some(Reply::Linked) => {}
             Some(Reply::Refused(why)) => bail!("the host refused: {why}"),
             Some(_) => bail!("the host sent an unexpected reply"),
             None => bail!("the host does not run linked apps; update Computer Link there"),
         }
-        send.write_all(&payload).await?;
-        send.finish()?;
+        match uploaded {
+            Some(done) => done,
+            None => upload.await,
+        }
+        .context("could not send the input")?;
         let outcome: Result<LinkedOutcome, String> = tokio::time::timeout(
             RUN_TIMEOUT + Duration::from_secs(60),
             proto::read_large(&mut recv),
@@ -252,7 +331,7 @@ pub async fn request(addr: SocketAddr, app: &str, payload: Vec<u8>) -> Result<Li
     }
     .await;
     conn.close(0u32.into(), b"linked app done");
-    endpoint.wait_idle().await;
+    net::settle(&endpoint).await;
     result
 }
 
@@ -474,6 +553,52 @@ mod tests {
         Registry::update(&path, |r| r.senders.insert("Whisper flow".into(), false)).unwrap();
         assert!(!Registry::update(&path, |r| r.allow_sender("Whisper flow")).unwrap());
         assert!(!Registry::load_from(&path).unwrap().senders["Whisper flow"]);
+    }
+
+    #[tokio::test]
+    async fn offering_asks_only_online_owned_hosts_and_lists_those_running_the_app() {
+        let json = r#"{"BackendState":"Running","Self":{"HostName":"me","UserID":7,"TailscaleIPs":["100.86.235.1"],"Online":true},
+            "Peer":{
+              "a":{"HostName":"zeta","OS":"linux","UserID":7,"TailscaleIPs":["100.86.235.2"],"Online":true},
+              "b":{"HostName":"alpha","OS":"windows","UserID":7,"TailscaleIPs":["100.86.235.3"],"Online":true},
+              "c":{"HostName":"plain","OS":"linux","UserID":7,"TailscaleIPs":["100.86.235.4"],"Online":true},
+              "d":{"HostName":"asleep","OS":"windows","UserID":7,"TailscaleIPs":["100.86.235.5"],"Online":false},
+              "e":{"HostName":"server","OS":"linux","UserID":7,"Tags":["tag:server"],"TailscaleIPs":["100.86.235.6"],"Online":true},
+              "f":{"HostName":"theirs","OS":"linux","UserID":8,"TailscaleIPs":["100.86.235.7"],"Online":true},
+              "g":{"HostName":"pixel","OS":"android","UserID":7,"TailscaleIPs":["100.86.235.8"],"Online":true}}}"#;
+        let status: crate::tailnet::Status = serde_json::from_str(json).unwrap();
+        let asked = std::sync::Arc::new(std::sync::Mutex::new(Vec::new()));
+        let record = asked.clone();
+        let offers = offering_from(&status, "whisper-flow", 47820, move |addr: SocketAddr| {
+            record.lock().unwrap().push(addr);
+            async move {
+                match addr.ip().to_string().as_str() {
+                    "100.86.235.2" | "100.86.235.3" => vec!["whisper-flow".to_string()],
+                    "100.86.235.4" => vec!["something-else".to_string()],
+                    _ => Vec::new(),
+                }
+            }
+        })
+        .await;
+
+        let listed: Vec<_> = offers
+            .iter()
+            .map(|o| (o.name.as_str(), o.address.as_str(), o.os.as_str()))
+            .collect();
+        assert_eq!(
+            listed,
+            [
+                ("alpha", "100.86.235.3", "windows"),
+                ("zeta", "100.86.235.2", "linux")
+            ]
+        );
+        let mut asked = asked.lock().unwrap().clone();
+        asked.sort();
+        let expected: Vec<SocketAddr> = ["100.86.235.2", "100.86.235.3", "100.86.235.4"]
+            .iter()
+            .map(|ip| SocketAddr::new(ip.parse().unwrap(), 47820))
+            .collect();
+        assert_eq!(asked, expected, "only online, untagged hosts of this user");
     }
 
     #[tokio::test]
