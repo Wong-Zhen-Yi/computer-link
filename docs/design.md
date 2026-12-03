@@ -18,7 +18,7 @@ or tablets.
 | 2. Control: keyboard, mouse, device list, tailnet identity check | Done on Linux X11 |
 | 3. Sound and desktop presets | Done on Linux |
 | 4. Windows host and client | Code written, never built or run |
-| 5. macOS host and client | Code written, never built or run; no desktop audio |
+| 5. macOS host and client | Apple Silicon viewer tested with a Linux host; macOS hosting experimental, no desktop audio capture |
 | 6. Clipboard, file transfer, controllers, Wayland | Desktop text clipboard sync, viewer-to-host file transfer and one-way folder sync (push and pull) implemented. Controllers and Wayland pending |
 | App window (launcher GUI) | Done on Linux X11 |
 | Background hosting | Implemented for Linux X11, with two-device verification pending |
@@ -85,7 +85,12 @@ Per-platform pipelines (`src/media.rs`):
 
 The host tries available encoders after accepting a desktop request. Encoder
 fallback shares the startup deadline so the host can reply within the client's
-15-second window.
+15-second window. When falling back to OpenH264, the host converts frames to
+I420, the format required by that encoder. On macOS the capture source is
+asked for NV12 and square pixels: left alone it picks UYVY, which costs a CPU
+conversion of every Retina frame, and reports a pixel aspect ratio that breaks
+scaling. The 1 fps preview asks the source for 1 fps instead of dropping frames
+after capture.
 
 ## Connection
 
@@ -877,7 +882,6 @@ See the [automatic background hosting spec and acceptance checks](always-on-host
   control have been tuned.
 - Multi-monitor Linux hosts stream the whole X screen.
 - Login screens, Windows administrator prompts and Wayland need extra work.
-- macOS requires screen recording and accessibility permission, and must be
-  built and tested on a Mac.
+- macOS hosting requires Screen Recording and Accessibility permissions.
 - Simulated wheel clicks (for example from `xdotool`) scroll twice because winit
   reports both press and release; real mouse wheels are unaffected.

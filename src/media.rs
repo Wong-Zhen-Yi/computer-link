@@ -225,6 +225,12 @@ fn audio_sink() -> &'static str {
 /// Screen capture through `encoder` into an appsink named `sink`.
 /// The capture element is named `cap` and the encoder `enc`.
 pub fn host_video(encoder: &str, fps: u32) -> String {
+    // OpenH264's sink accepts only planar I420.
+    let raw_format = if encoder == "openh264enc" {
+        "I420"
+    } else {
+        "NV12"
+    };
     // Never queue raw frames: if the encoder falls behind, drop the old one.
     let leaky = "queue max-size-buffers=1 max-size-bytes=0 max-size-time=0 leaky=downstream";
     let out = "h264parse config-interval=-1 ! video/x-h264,stream-format=byte-stream,alignment=au \
@@ -235,26 +241,32 @@ pub fn host_video(encoder: &str, fps: u32) -> String {
             "nvd3d11h264enc" | "amfh264enc" | "qsvh264enc" | "mfh264enc"
         );
         let convert = if gpu {
-            "d3d11convert ! video/x-raw(memory:D3D11Memory),format=NV12"
+            "d3d11convert ! video/x-raw(memory:D3D11Memory),format=NV12".to_string()
         } else {
-            "d3d11download ! videoconvert ! video/x-raw,format=NV12"
+            format!("d3d11download ! videoconvert ! video/x-raw,format={raw_format}")
         };
         format!(
             "d3d11screencapturesrc name=cap show-cursor=true ! video/x-raw(memory:D3D11Memory),framerate={fps}/1 \
              ! {leaky} ! {convert} ! {encoder} name=enc ! {out}"
         )
     } else if cfg!(target_os = "macos") {
+        // ScreenCaptureKit hands out NV12 itself, which spares a CPU conversion
+        // of every Retina frame (it picks UYVY otherwise), so `videoconvert`
+        // only works for OpenH264. The source reports a bogus pixel aspect
+        // ratio unless one is asked for.
         format!(
-            "avfvideosrc name=cap capture-screen=true capture-screen-cursor=true ! video/x-raw,framerate={fps}/1 \
-             ! {leaky} ! videoconvert ! video/x-raw,format=NV12 ! {encoder} name=enc ! {out}"
+            "avfvideosrc name=cap capture-screen=true capture-screen-cursor=true \
+             ! video/x-raw,format=NV12,framerate={fps}/1,pixel-aspect-ratio=1/1 \
+             ! {leaky} ! videoconvert ! video/x-raw,format={raw_format} ! {encoder} name=enc ! {out}"
         )
     } else {
         // NVENC takes the X server's BGRx directly and converts on the GPU.
-        // Other encoders get NV12 so they produce a stream every decoder plays.
         let convert = match encoder {
-            "nvh264enc" | "nvautogpuh264enc" => "videoconvert",
-            "vulkanh264enc" => "videoconvert n-threads=4 ! video/x-raw,format=NV12 ! vulkanupload",
-            _ => "videoconvert n-threads=4 ! video/x-raw,format=NV12",
+            "nvh264enc" | "nvautogpuh264enc" => "videoconvert".to_string(),
+            "vulkanh264enc" => {
+                "videoconvert n-threads=4 ! video/x-raw,format=NV12 ! vulkanupload".to_string()
+            }
+            _ => format!("videoconvert n-threads=4 ! video/x-raw,format={raw_format}"),
         };
         format!(
             "ximagesrc name=cap use-damage=false show-pointer=true ! video/x-raw,framerate={fps}/1 \
@@ -270,8 +282,10 @@ pub fn host_preview(max_width: u32) -> String {
         "d3d11screencapturesrc show-cursor=true ! video/x-raw(memory:D3D11Memory),framerate=1/1 \
          ! d3d11download"
     } else if cfg!(target_os = "macos") {
+        // Capture once a second rather than dropping frames afterwards, and
+        // ask for a pixel aspect ratio: the source's own makes videoscale fail.
         "avfvideosrc capture-screen=true capture-screen-cursor=true \
-         ! videorate drop-only=true max-rate=1"
+         ! video/x-raw,format=NV12,framerate=1/1,pixel-aspect-ratio=1/1"
     } else {
         "ximagesrc use-damage=false show-pointer=true ! video/x-raw,framerate=1/1"
     };
@@ -569,6 +583,22 @@ impl Drop for Pipe {
 #[cfg(test)]
 mod element_tests {
     use crate::profile::Profile;
+
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn mac_capture_asks_for_nv12_and_square_pixels() {
+        let host = super::host_video("vtenc_h264_hw", 60);
+        assert!(host.contains("format=NV12,framerate=60/1,pixel-aspect-ratio=1/1"));
+        let preview = super::host_preview(1280);
+        assert!(preview.contains("framerate=1/1,pixel-aspect-ratio=1/1"));
+        assert!(!preview.contains("videorate"));
+    }
+
+    #[test]
+    fn host_converts_to_i420_for_openh264() {
+        let host = super::host_video("openh264enc", 60);
+        assert!(host.contains("! video/x-raw,format=I420 ! openh264enc name=enc !"));
+    }
 
     #[cfg(target_os = "linux")]
     #[test]

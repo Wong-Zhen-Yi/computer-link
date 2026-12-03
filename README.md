@@ -850,9 +850,12 @@ development packages (1.26 or newer) from gstreamer.freedesktop.org, add
 `C:\gstreamer\1.0\msvc_x86_64\lib\pkgconfig`, install `pkg-config`, then
 `cargo build --release`. Allow `computer-link.exe` through Windows Firewall when asked.
 
-**macOS** (untested): `brew install gstreamer pkg-config`, then
-`cargo build --release`. The host needs Screen Recording and Accessibility
-permission. Desktop audio capture is not implemented on macOS yet.
+**macOS**: `brew install gstreamer pkg-config`, then `cargo build --release`
+on your Mac to build for its architecture. Open the launcher with
+`./target/release/computer-link gui`. The viewer has been tested on Apple
+Silicon with VideoToolbox H.264 decoding. Only Macs that share their own desktop
+need Screen Recording and Accessibility permissions. Desktop audio capture
+is not implemented on macOS yet.
 
 ## Tests
 
