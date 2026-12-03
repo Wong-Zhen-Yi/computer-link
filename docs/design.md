@@ -824,8 +824,11 @@ every request, so `cl linked register` and the launcher's switches apply at once
 
 The probe's `Reply::Info` carries the enabled app names as a fourth extension
 after the update flag. Older viewers stop reading before it, and older hosts
-send none, which reads as an empty list. `cl linked devices` and the launcher
-take the names from `client::survey` and the launcher's own probes.
+send none, which reads as an empty list. The launcher takes the names from its
+own probes. `cl linked devices` (`linked::offering`) probes only the hosts
+Tailscale reports online, concurrently, with a 3 s limit each. It skips the
+LAN fallback `client::survey` uses, since a host reached only over the LAN
+can't run linked apps and would only cost its connect timeout.
 
 A run is one connection over Tailscale, accepted with the same identity check
 as other requests. LAN tickets aren't accepted for it yet.
@@ -833,8 +836,10 @@ as other requests. LAN tickets aren't accepted for it yet.
 1. The client sends `Hello` with `Request::Linked { app }` (tag 21).
 2. The host refuses an unknown or disabled app with `Refused`, or answers
    `Reply::Linked` (tag 14).
-3. The client streams the payload and finishes its send side. The host reads
-   up to 256 MB within 10 minutes.
+3. The client streams the payload right after the hello, without waiting for
+   the answer, and finishes its send side. A host that refuses stops reading,
+   which ends the upload; the client reports the refusal. The host reads up
+   to 256 MB within 10 minutes.
 4. The host runs the command with the payload on stdin (`kill_on_drop`, a
    10-minute limit, no console window on Windows) and answers one
    `Result<LinkedOutcome, String>` with `write_large`. That frame can be up to
@@ -846,6 +851,13 @@ as other requests. LAN tickets aren't accepted for it yet.
 when no host is found, the host refuses, the connection fails or the host
 reports `Err`. That lets callers fall back to local work. An older host fails
 to decode tag 21 and drops the connection, which also gives 69.
+
+`cl linked run --device` resolves the name with one `tailscale status` call and
+no probes, and checks that the device is one of the user's own before it
+connects. After the outcome it closes the connection and exits after a 25 ms
+grace (`net::settle`) instead of waiting out QUIC's drain period. The host
+doesn't depend on the close: it ends the run once the viewer has acknowledged
+the whole outcome.
 
 ### Typing from other apps
 
