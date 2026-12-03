@@ -277,7 +277,7 @@ impl Gui {
         self.sync_window(&ctx);
         self.folder_window(&ctx);
         self.setup_window(&ctx);
-        #[cfg(target_os = "linux")]
+        #[cfg(any(target_os = "linux", windows))]
         self.internet_sharing.show(&ctx);
         let offered: Vec<_> = net
             .devices
@@ -388,7 +388,7 @@ impl Gui {
             {
                 self.linked_apps.open();
             }
-            #[cfg(target_os = "linux")]
+            #[cfg(any(target_os = "linux", windows))]
             if self.launcher.is_some() && ui.button("Internet sharing…").clicked() {
                 self.internet_sharing.open(ui.ctx());
             }

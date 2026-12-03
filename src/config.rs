@@ -22,6 +22,8 @@ use linux as os;
 use other as os;
 #[cfg(windows)]
 use windows as os;
+#[cfg(windows)]
+pub(crate) use windows::encoded_command;
 
 pub struct Options {
     pub check_only: bool,
@@ -1305,18 +1307,23 @@ mod windows {
         .map(|rule| rule.to_lowercase())
     }
 
+    /// Encodes a script for `powershell -EncodedCommand`.
+    pub(crate) fn encoded_command(script: &str) -> String {
+        base64(
+            &script
+                .encode_utf16()
+                .flat_map(u16::to_le_bytes)
+                .collect::<Vec<u8>>(),
+        )
+    }
+
     /// Runs `line` in an elevated Command Prompt after Windows asks for permission.
     fn elevated(question: &str, shown: &str, line: &str) -> Fix {
         let script = format!(
             "$p = Start-Process -FilePath cmd.exe -Verb RunAs -Wait -PassThru -ArgumentList '/c', '{}'; exit $p.ExitCode",
             line.replace('\'', "''")
         );
-        let encoded = base64(
-            &script
-                .encode_utf16()
-                .flat_map(u16::to_le_bytes)
-                .collect::<Vec<u8>>(),
-        );
+        let encoded = encoded_command(&script);
         let mut fix = Fix::new(
             question,
             "powershell",

@@ -14,7 +14,7 @@ use eframe::egui;
 mod backups;
 mod dialogs;
 mod folders;
-#[cfg(target_os = "linux")]
+#[cfg(any(target_os = "linux", windows))]
 mod internet_sharing;
 mod linked_apps;
 mod phone;
@@ -527,7 +527,7 @@ struct Gui {
     /// The Setup dialog and the `cl config` run it shows.
     setup: setup::Setup,
     show_setup: bool,
-    #[cfg(target_os = "linux")]
+    #[cfg(any(target_os = "linux", windows))]
     internet_sharing: internet_sharing::Sharing,
     /// `cl host`, where there is no background host to start.
     #[cfg(not(any(target_os = "linux", windows)))]
@@ -619,7 +619,7 @@ impl Gui {
             picking: None,
             setup: setup::Setup::default(),
             show_setup: false,
-            #[cfg(target_os = "linux")]
+            #[cfg(any(target_os = "linux", windows))]
             internet_sharing: internet_sharing::Sharing::default(),
             #[cfg(not(any(target_os = "linux", windows)))]
             foreground_host: None,

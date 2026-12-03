@@ -767,16 +767,30 @@ command may still be running.
 
 ## Share internet over Ethernet
 
-On Linux with NetworkManager, open the launcher's gear menu, choose
-**Internet sharing…**, and turn on the switch for the Ethernet port connected
-to your client. Use a direct cable or an isolated switch and leave the client's
-IPv4 settings on automatic (DHCP). The sharing computer uses its existing
-internet connection, such as Wi-Fi, as the uplink.
+On Linux with NetworkManager, or on Windows, open the launcher's gear menu,
+choose **Internet sharing…**, and turn on the switch for the Ethernet port
+connected to the other computer. Use a direct cable or an isolated switch and
+leave the other computer's IPv4 settings on automatic (DHCP). The sharing
+computer uses its existing internet connection, such as Wi-Fi, as the uplink.
+Either computer can share, whichever OS it runs. The switch refuses a port that
+already has a default gateway, because that port is where this computer gets
+its own internet.
 
-NetworkManager saves the setting and starts sharing when the port is available,
-including after reboot and while Computer Link is closed. Turn the same switch
-off to stop sharing and remove the saved profile. NetworkManager must be able
-to manage the port, and its IPv4 sharing support requires `dnsmasq`.
+On Linux, NetworkManager saves the setting and starts sharing when the port is
+available, including after reboot and while Computer Link is closed. Turn the
+same switch off to stop sharing and remove the saved profile. NetworkManager
+must be able to manage the port, and its IPv4 sharing support requires
+`dnsmasq`.
+
+On Windows, the switch uses Internet Connection Sharing. Windows asks for
+administrator permission on each change. It shares the connection that
+currently carries this computer's default route, gives the Ethernet port the
+address 192.168.137.1, and hands out 192.168.137.x addresses. Windows shares
+with only one port at a time, so turning on a second port moves sharing there.
+Computer Link also turns on ICS's setting to keep sharing on after reboot.
+If you later switch this computer's uplink, for example from Wi-Fi to another
+network adapter, turn the switch off and on again to share the new one.
+Turning the switch off sets the port back to automatic addressing.
 
 ## LAN sessions
 

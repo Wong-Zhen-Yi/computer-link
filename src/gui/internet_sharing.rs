@@ -1,19 +1,29 @@
-//! Persistent IPv4 sharing on a dedicated Ethernet port through NetworkManager.
+//! Persistent IPv4 sharing on a dedicated Ethernet port: NetworkManager on
+//! Linux, Internet Connection Sharing on Windows.
 
-use std::process::Command;
 use std::thread;
 
-use anyhow::{Context, Result, bail, ensure};
+use anyhow::Result;
 use eframe::egui;
 use tokio::sync::oneshot;
 
 use super::{theme, widgets};
 
-const PROFILE_PREFIX: &str = "Computer Link LAN sharing - ";
+#[cfg(target_os = "linux")]
+mod linux;
+#[cfg(target_os = "linux")]
+use linux as os;
+#[cfg(windows)]
+mod windows;
+#[cfg(windows)]
+use windows as os;
 
+/// An Ethernet port that can share this computer's internet connection.
 struct Port {
     name: String,
-    profile: Option<String>,
+    /// Sharing is switched on and saved for this port.
+    shared: bool,
+    /// Sharing is running on this port now.
     active: bool,
 }
 
@@ -45,10 +55,10 @@ impl Sharing {
         self.error = None;
         self.job = Some(receive);
         thread::spawn(move || {
-            let change = change.map_or(Ok(()), |(name, enable)| set_sharing(&name, enable));
+            let change = change.map_or(Ok(()), |(name, enable)| os::set_sharing(&name, enable));
             let _ = send.send(Refresh {
                 change,
-                ports: ports(),
+                ports: os::ports(),
             });
             ctx.request_repaint();
         });
@@ -90,9 +100,12 @@ impl Sharing {
         let (close, dismissed) = widgets::dialog(ctx, "internet_sharing", 440.0, |ui| {
             let close = widgets::dialog_header(ui, "Internet sharing", true);
             ui.label("Share this computer’s IPv4 internet connection over Ethernet. Use a direct cable or an isolated switch, and set clients to obtain an IP address automatically.");
+            if let Some(note) = os::NOTE {
+                ui.label(egui::RichText::new(note).color(theme::MUTED));
+            }
             ui.add_space(6.0);
             for port in &self.ports {
-                let mut enabled = port.profile.is_some();
+                let mut enabled = port.shared;
                 ui.horizontal(|ui| {
                     if ui
                         .add_enabled(!busy, widgets::switch(&mut enabled, &port.name))
@@ -100,7 +113,7 @@ impl Sharing {
                     {
                         change = Some((port.name.clone(), enabled));
                     }
-                    let status = match (port.profile.is_some(), port.active) {
+                    let status = match (port.shared, port.active) {
                         (true, true) => "Sharing",
                         (true, false) => "On · inactive",
                         (false, _) => "Off",
@@ -111,7 +124,7 @@ impl Sharing {
             if let Some(error) = &self.error {
                 ui.label(egui::RichText::new(error).color(theme::AMBER));
             } else if !busy && self.ports.is_empty() {
-                ui.label("No managed Ethernet ports found.");
+                ui.label(os::NO_PORTS);
             }
             if busy {
                 ui.spinner();
@@ -125,131 +138,4 @@ impl Sharing {
             self.refresh(ctx, change);
         }
     }
-}
-
-fn nmcli(args: &[&str]) -> Result<String> {
-    let output = Command::new("nmcli")
-        .env("LC_ALL", "C")
-        .args(["--wait", "15", "--escape", "no"])
-        .args(args)
-        .output()
-        .context("Could not run nmcli. Install NetworkManager to use internet sharing")?;
-    ensure!(
-        output.status.success(),
-        "{}",
-        String::from_utf8_lossy(&output.stderr).trim()
-    );
-    String::from_utf8(output.stdout).context("Invalid NetworkManager output")
-}
-
-fn ports() -> Result<Vec<Port>> {
-    let devices = nmcli(&["-t", "-f", "DEVICE,TYPE,STATE", "device", "status"])?;
-    let connections = nmcli(&["-t", "-f", "NAME,UUID,DEVICE", "connection", "show"])?;
-    let mut ports: Vec<_> = devices
-        .lines()
-        .filter_map(|line| {
-            let (name, details) = line.split_once(":ethernet:")?;
-            (details != "unmanaged").then(|| Port {
-                name: name.into(),
-                profile: None,
-                active: false,
-            })
-        })
-        .collect();
-
-    for line in connections.lines() {
-        let (identity, active_device) = line.rsplit_once(':').context("Missing active device")?;
-        let (profile_name, uuid) = identity
-            .rsplit_once(':')
-            .context("Missing connection UUID")?;
-        let Some(name) = profile_name.strip_prefix(PROFILE_PREFIX) else {
-            continue;
-        };
-        let settings = nmcli(&[
-            "-g",
-            "connection.interface-name,ipv4.method",
-            "connection",
-            "show",
-            "uuid",
-            uuid,
-        ])?;
-        if settings.lines().ne([name, "shared"]) {
-            continue;
-        }
-        if let Some(port) = ports.iter_mut().find(|port| port.name == name) {
-            ensure!(
-                port.profile.is_none(),
-                "Multiple sharing profiles for {name}"
-            );
-            port.profile = Some(uuid.into());
-            port.active = active_device == name;
-        } else {
-            // A saved profile can be switched off even with its adapter unplugged.
-            ports.push(Port {
-                name: name.into(),
-                profile: Some(uuid.into()),
-                active: false,
-            });
-        }
-    }
-    ports.sort_by(|a, b| a.name.cmp(&b.name));
-    Ok(ports)
-}
-
-fn set_sharing(name: &str, enabled: bool) -> Result<()> {
-    // Re-read before changing anything, so a stale dialog cannot apply an old state.
-    let port = ports()?
-        .into_iter()
-        .find(|port| port.name == name)
-        .context("Ethernet port is no longer available")?;
-    match (enabled, port.profile) {
-        (false, Some(uuid)) => {
-            nmcli(&["connection", "delete", "uuid", &uuid])?;
-        }
-        (true, None) => {
-            let details = nmcli(&[
-                "-g",
-                "WIRED-PROPERTIES.CARRIER,IP4.GATEWAY,IP6.GATEWAY",
-                "device",
-                "show",
-                name,
-            ])?;
-            let mut lines = details.lines();
-            let carrier = lines.next() == Some("on");
-            if lines.any(|gateway| !gateway.is_empty() && gateway != "--") {
-                bail!("{name} has a network gateway. Use a dedicated Ethernet port for sharing.");
-            }
-            nmcli(&[
-                "connection",
-                "add",
-                "type",
-                "ethernet",
-                "ifname",
-                name,
-                "con-name",
-                &format!("{PROFILE_PREFIX}{name}"),
-                "connection.autoconnect",
-                "yes",
-                "connection.autoconnect-priority",
-                "999",
-                "connection.autoconnect-retries",
-                "0",
-                "ipv4.method",
-                "shared",
-                "ipv6.method",
-                "disabled",
-            ])?;
-            if carrier {
-                let uuid = ports()?
-                    .into_iter()
-                    .find(|port| port.name == name)
-                    .and_then(|port| port.profile)
-                    .context("Could not find the saved sharing profile")?;
-                nmcli(&["connection", "up", "uuid", &uuid])
-                    .context("Sharing was saved, but could not start on this port")?;
-            }
-        }
-        _ => {}
-    }
-    Ok(())
 }
