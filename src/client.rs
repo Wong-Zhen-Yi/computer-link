@@ -759,8 +759,6 @@ pub struct Device {
     pub app: Option<String>,
     /// The git commit its host runs, when it is hosting and reports one.
     pub commit: Option<String>,
-    /// The linked apps its host runs over Tailscale (`linked`).
-    pub linked: Vec<String>,
 }
 
 /// Lists this account's devices, online ones first, and asks each online
@@ -818,10 +816,10 @@ pub async fn survey(port: u16) -> Result<Vec<Device>> {
                     } else {
                         "hosting, ready (LAN only)"
                     };
-                    return (Some(app.to_string()), p.commit, Vec::new());
+                    return (Some(app.to_string()), p.commit);
                 }
                 let Some(tailnet) = tailnet else {
-                    return (None, None, Vec::new());
+                    return (None, None);
                 };
                 match tailnet {
                     Ok(Ok(p)) => {
@@ -830,17 +828,17 @@ pub async fn survey(port: u16) -> Result<Vec<Device>> {
                         } else {
                             "hosting, ready"
                         };
-                        (Some(state.into()), p.commit, p.linked)
+                        (Some(state.into()), p.commit)
                     }
-                    Ok(Err(e)) => (Some(format!("not hosting ({e})")), None, Vec::new()),
-                    Err(_) => (Some("not hosting".into()), None, Vec::new()),
+                    Ok(Err(e)) => (Some(format!("not hosting ({e})")), None),
+                    Err(_) => (Some("not hosting".into()), None),
                 }
             })
         })
         .collect();
     let mut devices = Vec::with_capacity(peers.len());
     for (p, probe) in peers.iter().zip(probes) {
-        let (app, commit, linked) = probe.await.context("probe task panicked")?;
+        let (app, commit) = probe.await.context("probe task panicked")?;
         devices.push(Device {
             name: p.short_name().to_string(),
             os: p.os.clone(),
@@ -853,7 +851,6 @@ pub async fn survey(port: u16) -> Result<Vec<Device>> {
             },
             app,
             commit,
-            linked,
         });
     }
     endpoint.wait_idle().await;
