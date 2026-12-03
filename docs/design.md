@@ -61,6 +61,8 @@ input tests. Not yet tested between two machines.
 | `src/gui/syncing.rs` | The **Sync…** dialog: every `cl sync` option, a dry-run preview with `sync::once`, and the `cl sync` child it starts. `folders.rs` browses the host's folders for it as well as for sent files |
 | `src/gui/backups.rs` | Scheduled backups in the launcher: the saved list (`backups.json`), when each is due, running them with `sync::once`, and the Backups card |
 | `src/transfer.rs` | Sending files to a host's received-files folder or a folder the sender picks, over the LAN or Tailscale (`cl send`, drops on the session window or launcher), resuming interrupted large files, and listing a host's folders |
+| `src/linked.rs`, `src/gui/linked_apps.rs` | Linked apps: the registry (`linked-apps.json`), running a registered command for another device (`Request::Linked`), `cl linked`, and the launcher's Linked apps dialog |
+| `src/typing.rs` | `cl type` and the viewer's per-user local endpoint (Unix socket or named pipe), which it owns only while its window is focused |
 | `src/mcp.rs`, `src/agents.rs` | `cl mcp`, the MCP server for coding agents (JSON-RPC over stdio: devices, file sending, sessions, launcher), and registering it with Claude Code and Codex from `cl config` |
 
 ## Stack
@@ -810,6 +812,67 @@ launcher (`sync::once` on the launcher's runtime) rather than as a child
 update replaced the program file. The job is a push with no deletions, using
 the launcher's current route and remote port. `idle_for_update` counts a
 running backup as busy, so the launcher never restarts partway through one.
+
+## Linked apps
+
+A linked app is a command a host runs for the user's other devices
+(`linked.rs`). The registry, `linked-apps.json` in the data folder, maps app
+names to `{"command": [...], "enabled": bool}` under `apps`. Under `senders`
+it records which local apps may type into a focused viewer. Writers take
+`linked-apps.lock` and replace the file atomically. The host reads the file for
+every request, so `cl linked register` and the launcher's switches apply at once.
+
+The probe's `Reply::Info` carries the enabled app names as a fourth extension
+after the update flag. Older viewers stop reading before it, and older hosts
+send none, which reads as an empty list. `cl linked devices` and the launcher
+take the names from `client::survey` and the launcher's own probes.
+
+A run is one connection over Tailscale, accepted with the same identity check
+as other requests. LAN tickets aren't accepted for it yet.
+
+1. The client sends `Hello` with `Request::Linked { app }` (tag 21).
+2. The host refuses an unknown or disabled app with `Refused`, or answers
+   `Reply::Linked` (tag 14).
+3. The client streams the payload and finishes its send side. The host reads
+   up to 256 MB within 10 minutes.
+4. The host runs the command with the payload on stdin (`kill_on_drop`, a
+   10-minute limit, no console window on Windows) and answers one
+   `Result<LinkedOutcome, String>` with `write_large`. That frame can be up to
+   `MAX_FRAME` (16 MB) instead of `MAX_MESSAGE`. `LinkedOutcome` has the exit
+   code (-1 when a signal ended the program) and stdout and stderr, each cut at
+   7 MB. `Err` means the command couldn't start or ran too long.
+
+`cl linked run` exits with the command's code, and with 69 (`EX_UNAVAILABLE`)
+when no host is found, the host refuses, the connection fails or the host
+reports `Err`. That lets callers fall back to local work. An older host fails
+to decode tag 21 and drops the connection, which also gives 69.
+
+### Typing from other apps
+
+`Input::Text { text }` (tag 7) asks the host to type text with `enigo.text`,
+independent of the keyboard layout. `Input` is no longer `Copy`. Hosts
+advertise it in `InputFeatures { text }`, the second extension on
+`Reply::Accepted` after `FileFeatures`. Older viewers read `FileFeatures` and
+stop. Older hosts send no `InputFeatures`, so `text` reads as false and the
+viewer never sends `Text` to them. `FileFeatures` itself stays the same, since
+growing it would break the second extension.
+
+The viewer (`client.rs`) follows its window focus through the watch channel
+that clipboard sync already uses. While focused, it serves the per-user
+endpoint (`typing.rs`): `$XDG_RUNTIME_DIR/computer-link-type-<user>.sock`
+(the temporary folder without `XDG_RUNTIME_DIR`, mode 0600), or
+`\\.\pipe\computer-link-type-<user>` on Windows (first instance only, remote
+clients rejected). It closes the endpoint on losing focus. A newly focused
+viewer retries for about 2 s while the previous one lets go. On Unix, a closing
+viewer removes the socket file only if it is still its own (same inode).
+
+Requests and answers are a little-endian `u32` length plus JSON:
+`{"app","text"}` in, `{"Ok":null}` or `{"Err":reason}` out. The endpoint
+records an unknown sender as allowed, refuses a disabled one, and hands the
+text to the event loop (`UserEvent::Type`). The event loop refuses view-only
+sessions, sessions that are reconnecting, and hosts without
+`InputFeatures::text`. It sends `Input::Text` in pieces of at most 16 KB, cut on
+character boundaries.
 
 ## Coding agents (MCP)
 

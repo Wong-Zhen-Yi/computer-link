@@ -664,6 +664,61 @@ The master adds received samples to its own `performance.jsonl`. The viewer
 keeps its local log when the master is unreachable. Forwarding sends new
 samples as they arrive, with no replay of older records.
 
+## Linked apps
+
+Linked apps let a program on one computer hand work to another computer, with
+Computer Link carrying the data. For example, Whisper flow on a Windows laptop
+records audio and has a Linux PC with a GPU transcribe it. When no linked
+computer is online, the calling app can fall back to doing the work itself.
+
+On the computer that does the work, register the program. It receives the
+input on stdin, and what it writes to stdout and stderr goes back to the caller:
+
+```sh
+cl linked register --app whisper-flow -- /home/sam/bin/transcribe --model small
+cl linked register --app whisper-flow --disable   # turn it off; leave out --disable to turn it on
+cl linked list
+```
+
+The registry is `linked-apps.json` in Computer Link's data folder. The host
+reads it for every request, so changes apply without a restart. Hosts run only
+apps that are registered and turned on, and accept requests only from your own
+devices over Tailscale.
+
+On the computer that sends the work:
+
+```sh
+cl linked devices --app whisper-flow --json   # [{"name":"studio","address":"100.64.0.7","os":"linux"}]
+cl linked run --app whisper-flow < recording.wav > transcript.txt
+cl linked run --app whisper-flow --device studio < recording.wav
+```
+
+`cl linked devices` lists the online computers whose host runs the app, and
+prints `[]` when there are none. `cl linked run` sends stdin (up to 256 MB) to
+the named device, or to the first computer that runs the app, and waits up to
+10 minutes. It writes the program's stdout and stderr to its own and exits with
+the program's exit code. When no computer can run the app, or the connection
+fails, it exits with **69** and gives the reason on stderr. Each output stream
+is cut at 7 MB.
+
+### Typing into a session
+
+`cl type --app NAME` types UTF-8 text from stdin into the desktop session whose
+window is focused, as if it were typed on the host's keyboard but independent
+of the host's keyboard layout. It exits 0 once the session has the text.
+Otherwise it exits non-zero with the reason: no focused session, the app is
+turned off, the session is view-only, or the host runs a Computer Link version
+too old to type text.
+
+```sh
+echo "Hello from the laptop" | cl type --app "Whisper flow"
+```
+
+An app that types for the first time is added to the registry as allowed. The
+launcher's **Linked apps…** dialog (gear menu) turns each app this computer
+runs, and each app that may type, on or off. It also lists which of your
+devices run which linked apps.
+
 ## Coding agents
 
 `cl mcp` is a [Model Context Protocol](https://modelcontextprotocol.io) server
