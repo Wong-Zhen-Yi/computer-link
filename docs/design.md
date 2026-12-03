@@ -45,6 +45,7 @@ input tests. Not yet tested between two machines.
 | `src/lan.rs` | LAN addresses, connection routes and one-time session tickets |
 | `src/lan/saved.rs` | Saved LAN pairings: the host's lasting certificate and issued LAN keys, and the viewer's saved hosts, so the LAN works without Tailscale |
 | `src/power.rs`, `src/gui/power.rs` | Power requests, Wake-on-LAN broadcasts, and the launcher's per-device controls, including the **Wake** button that replaces **Connect** for an offline device with a saved MAC address, and the Power dialog's watch on the device list for the computer coming online or going offline afterwards |
+| `src/gui/internet_sharing.rs` | Linux launcher toggle for a dedicated Ethernet port. It reads and manages a persistent NetworkManager shared IPv4 profile per port through `nmcli`. NetworkManager provides DHCP, DNS and NAT and autoconnects after reboot. Turning sharing off deletes the profile. |
 | `src/phone.rs`, `src/phone/pairing.rs`, `src/gui/phone.rs`, `web/power/` | Tailscale HTTP power panel, browser enrollment and launcher pairing |
 | `src/proto.rs`, `src/profile.rs` | Wire framing and desktop presets |
 | `src/routes.rs` | The "Connect over" choice for each other computer (`routes.json`, shared by the launcher and the host process), swapped with that computer on every launcher probe (`RouteNote`) so both keep the newer one |
@@ -173,12 +174,13 @@ after capture.
   A gap of more than two seconds in the incoming stream resets that timer. Explicit overrides select
   one element.
   For direct LAN sessions, the host sets the H.264 encoder target to at least
-  30 Mbit/s. Tailscale sessions use the profile's target.
+  45 Mbit/s. Tailscale sessions use the profile's target.
   `proto::VideoFrame` owns framing on both sides. The host reserves a queue
   slot before copying an encoded frame out of GStreamer, then hands that
   payload directly to Quinn along with its header.
 - To keep delay from building up, the host bounds the queue between encoder and
-  network, uses a 1 MB QUIC send window, and drops a frame when it is older
+  network, uses a 256 KiB QUIC send window for direct LAN Work / Game sessions
+  (1 MiB for other desktop sessions), and drops a frame when it is older
   than the profile allows (80 ms for Work / Game and 400 ms for legacy desktop
   Video). After a drop
   it skips delta frames and forces a keyframe.
@@ -211,6 +213,8 @@ after capture.
   display would otherwise hold up decoding, and frames that arrived bunched
   together would stay queued for the rest of the session. The legacy desktop
   Video wire value still adds 120 ms of playout delay and shows every frame.
+- The OpenGL viewer applies a small contrast and saturation boost using
+  `glimagesink`'s GPU color balance. It adds no pipeline elements or queues.
 
 After a QUIC idle timeout, the viewer drops the old media pipelines, releases
 mouse capture, and retries the original connection options for up to 20

@@ -20,6 +20,10 @@ use crate::proto::ALPN;
 
 pub const CERT_NAME: &str = "ord";
 
+/// A short LAN round trip needs less room for outstanding desktop video.
+/// A keyframe larger than this still goes out in multiple writes.
+pub const LAN_DESKTOP_SEND_WINDOW: u64 = 256 * 1024;
+
 fn provider() -> Arc<CryptoProvider> {
     Arc::new(rustls::crypto::ring::default_provider())
 }

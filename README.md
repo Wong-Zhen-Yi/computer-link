@@ -608,9 +608,10 @@ older than 80 ms before sending, and shows the newest decoded frame
 immediately on the client. When the send queue fills, the host skips frames
 before copying their encoded data and requests a fresh keyframe.
 
-Direct LAN desktop sessions use an H.264 encoder target of at least
-30 Mbit/s, including with the legacy Video preset. The measured bitrate
-can be lower, especially when little on screen changes.
+Direct LAN desktop sessions target 45 Mbit/s for H.264, including with the
+legacy Video preset. The measured bitrate can be lower, especially when little
+on screen changes. On LAN, Work and Game also use a 256 KiB host send window
+to limit how much video can build up during brief network slowdowns.
 
 The host and viewer choose hardware independently. On Linux, the host can use
 NVENC, VA-API, Intel Quick Sync or Vulkan Video. The viewer can also use NVDEC
@@ -620,6 +621,9 @@ tries the next decoder after eight seconds of incoming video with no frames
 reaching the video sink.
 `cl config --check` lists the candidates found on each machine. The connection
 log names the encoder and decoder selected for the session.
+
+Viewers that use OpenGL apply a slight contrast and saturation boost through
+the video sink, without adding another frame queue.
 
 On a direct cable, check that the link runs at gigabit
 (`cat /sys/class/net/<interface>/speed` should print `1000`). A link that falls
@@ -705,6 +709,19 @@ the Tailscale IP. `timeout_seconds` defaults to 20 and accepts 1–120. The tool
 returns up to 32 KiB each of stdout and stderr, with flags indicating when
 either was truncated. On timeout the tool closes its SSH connection. The remote
 command may still be running.
+
+## Share internet over Ethernet
+
+On Linux with NetworkManager, open the launcher's gear menu, choose
+**Internet sharing…**, and turn on the switch for the Ethernet port connected
+to your client. Use a direct cable or an isolated switch and leave the client's
+IPv4 settings on automatic (DHCP). The sharing computer uses its existing
+internet connection, such as Wi-Fi, as the uplink.
+
+NetworkManager saves the setting and starts sharing when the port is available,
+including after reboot and while Computer Link is closed. Turn the same switch
+off to stop sharing and remove the saved profile. NetworkManager must be able
+to manage the port, and its IPv4 sharing support requires `dnsmasq`.
 
 ## LAN sessions
 

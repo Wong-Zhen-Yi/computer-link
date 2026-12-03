@@ -605,6 +605,9 @@ async fn handle(
         return reply(&mut send, Reply::Refused("already in a session".into())).await;
     };
     log::info!("{device} requested {profile}");
+    if direct_lan && profile.playout_delay_ms() == 0 {
+        conn.set_send_window(net::LAN_DESKTOP_SEND_WINDOW);
+    }
     let encoder_settings = media::EncoderSettings::new(profile, direct_lan);
     let began = std::time::Instant::now();
     let result = session(

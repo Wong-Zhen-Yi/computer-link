@@ -304,7 +304,7 @@ pub struct EncoderSettings {
 
 impl EncoderSettings {
     pub fn new(profile: Profile, direct_lan: bool) -> Self {
-        const LAN_MIN_BITRATE_KBPS: u32 = 30_000;
+        const LAN_MIN_BITRATE_KBPS: u32 = 45_000;
         let bitrate_kbps = profile.bitrate_kbps();
         Self {
             profile,
@@ -468,6 +468,11 @@ pub fn configure_client_video(pipe: &Pipe, profile: Profile) -> Result<()> {
     // Keyboard and mouse belong to our window, not the video sink.
     set(&sink, "handle-events", "false");
     set(&sink, "qos", "false");
+    if sink.factory().is_some_and(|f| f.name() == "glimagesink") {
+        // Use the sink's GPU color balance without adding a pipeline stage.
+        set(&sink, "contrast", "1.025");
+        set(&sink, "saturation", "1.04");
+    }
     let dec = pipe.get("dec")?;
     // Frame threading holds frames back; slice threading doesn't.
     set(&dec, "thread-type", "slice");
@@ -610,9 +615,12 @@ mod element_tests {
     }
 
     #[test]
-    fn direct_lan_encoder_targets_at_least_30_mbit_per_second() {
+    fn direct_lan_encoder_targets_45_mbit_per_second() {
         for profile in [Profile::Work, Profile::Game, Profile::Video] {
-            assert!(super::EncoderSettings::new(profile, true).bitrate_kbps >= 30_000);
+            assert_eq!(
+                super::EncoderSettings::new(profile, true).bitrate_kbps,
+                45_000
+            );
             assert_eq!(
                 super::EncoderSettings::new(profile, false).bitrate_kbps,
                 profile.bitrate_kbps()
@@ -637,6 +645,22 @@ mod element_tests {
         assert!(game.contains("leaky=downstream"));
         let video = super::client_video("avdec_h264", Profile::Video);
         assert!(!video.contains("leaky"));
+    }
+
+    #[test]
+    fn open_gl_viewer_applies_a_subtle_color_adjustment() -> anyhow::Result<()> {
+        super::init()?;
+        if !super::available("glimagesink") {
+            return Ok(());
+        }
+        use gstreamer::prelude::*;
+
+        let pipe = super::Pipe::parse("identity name=dec ! glimagesink name=sink")?;
+        super::configure_client_video(&pipe, Profile::Game)?;
+        let sink = pipe.get("sink")?;
+        assert_eq!(sink.property::<f64>("contrast"), 1.025);
+        assert_eq!(sink.property::<f64>("saturation"), 1.04);
+        Ok(())
     }
 
     #[test]

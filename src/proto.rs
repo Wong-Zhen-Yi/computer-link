@@ -950,11 +950,12 @@ mod tests {
         let (server, cert) = net::test_server(bind)?;
         let client = net::lan_client(bind, cert.to_vec(), Traffic::Desktop)?;
         let connect = client.connect(server.local_addr()?, net::CERT_NAME)?;
-        // Larger than the desktop send window, so the payload can't be sent
+        // Larger than the LAN desktop send window, so the payload can't be sent
         // in one write. Follow it with a small delta frame on the same stream.
         let data: Vec<u8> = (0..2 * 1024 * 1024).map(|i| (i % 251) as u8).collect();
         let writer = async {
             let conn = server.accept().await.context("test server closed")?.await?;
+            conn.set_send_window(net::LAN_DESKTOP_SEND_WINDOW);
             let mut send = conn.open_uni().await?;
             VideoFrame {
                 timestamp_us: 42,
