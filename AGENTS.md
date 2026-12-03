@@ -1,5 +1,9 @@
 # Repository Guidelines
 
+## Platform Support
+
+Every feature must work on Windows, Linux, and macOS unless the user explicitly narrows the scope. Use platform-specific implementations where needed to provide the same user-facing behavior. Verify each platform and report any verification gaps before calling the feature complete.
+
 ## Project Structure
 
 Computer Link (formerly Open Remote Desktop, ORD) is a Rust 2024 project that builds one `computer-link` binary, installed as `cl`, plus a legacy `ord` binary that only exists so copies from before the rename keep updating. Linux X11 is the primary target. `src/lib.rs` dispatches CLI commands, `src/gui/` contains launcher UI modules. Chrome extension code and icons live in `chrome-extension/`, and launcher mockups live in `design-prototypes/`. Consult `docs/design.md` for connection and protocol changes and `docs/always-on-hosting.md` for background host changes.
