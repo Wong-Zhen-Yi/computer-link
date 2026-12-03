@@ -745,6 +745,21 @@ viewer's device, its LAN addresses and its TLS certificate to an authorized
 viewer over Tailscale, and the viewer checks that certificate on the LAN
 connection. Other devices on the LAN cannot start a session.
 
+### Keep Wi-Fi connected alongside a direct Ethernet cable
+
+Wi-Fi can carry internet traffic while Computer Link uses the cable to reach
+the other computer. Computer Link tests the available LAN paths without
+changing adapter settings or the default internet route.
+
+If Windows disconnects Wi-Fi when the cable is connected, open Local Group
+Policy Editor and go to **Computer Configuration > Administrative Templates >
+Network > Windows Connection Manager**. Set **Minimize the number of
+simultaneous connections to the Internet or a Windows Domain** to **Disabled**
+to allow both connections. On Windows, use `Get-NetAdapter` to check that both
+adapters are up and `Find-NetRoute -RemoteIPAddress 1.1.1.1` to check which one
+carries general internet traffic. See [Microsoft's connection policy
+documentation](https://learn.microsoft.com/en-us/windows/client-management/mdm/policy-csp-admx-wcm#wcm_minimizeconnections).
+
 ### Without Tailscale
 
 Each time a viewer pairs over Tailscale, it saves the host's LAN addresses,
