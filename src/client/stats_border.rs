@@ -141,26 +141,19 @@ impl StatsBorder {
             format!("{:.1} Mbit/s", sample.video_mbit_per_sec),
             format!("RTT {:.1} ms", sample.rtt_ms),
         ];
-        let line = metrics.join("  |  ");
-        let text_width = |text: &str| text.len() as i32 * self.char_width;
-        let horizontal = (
-            text_width(&line) + 2 * PADDING,
-            self.line_height + 2 * PADDING,
+        let label = (
+            metrics
+                .iter()
+                .map(|text| text.len() as i32 * self.char_width)
+                .max()
+                .unwrap()
+                + 2 * PADDING,
+            self.line_height * metrics.len() as i32 + 2 * PADDING,
         );
-        let vertical = (
-            metrics.iter().map(|text| text_width(text)).max().unwrap() + 2 * PADDING,
-            self.line_height * 3 + 2 * PADDING,
-        );
-        let Some((x, y, stacked)) = placement(&video, (width, height), horizontal, vertical) else {
+        let Some((x, y)) = placement(&video, (width, height), label) else {
             return self.hide();
         };
-        let lines = if stacked {
-            metrics.as_slice()
-        } else {
-            std::slice::from_ref(&line)
-        };
-        let (width, height) = if stacked { vertical } else { horizontal };
-        self.paint(x, y, width.try_into()?, height.try_into()?, lines)
+        self.paint(x, y, label.0.try_into()?, label.1.try_into()?, &metrics)
     }
 
     fn paint(&mut self, x: i32, y: i32, width: u16, height: u16, lines: &[String]) -> Result<()> {
@@ -221,24 +214,18 @@ impl StatsBorder {
     }
 }
 
-fn placement(
-    video: &VideoRectangle,
-    window: (i32, i32),
-    horizontal: (i32, i32),
-    vertical: (i32, i32),
-) -> Option<(i32, i32, bool)> {
+fn placement(video: &VideoRectangle, window: (i32, i32), label: (i32, i32)) -> Option<(i32, i32)> {
     let (width, height) = window;
-    let bottom = video.y + video.h;
-    let (w, h) = horizontal;
-    if width >= w && height - bottom >= h + 2 * PADDING {
-        return Some(((width - w) / 2, bottom + (height - bottom - h) / 2, false));
+    let (label_width, label_height) = label;
+    let right = video.x + video.w;
+    let bar_width = width - right;
+    if bar_width < label_width + 2 * PADDING || height < label_height {
+        return None;
     }
-
-    let (w, h) = vertical;
-    if video.x >= w + 2 * PADDING && height >= h {
-        return Some(((video.x - w) / 2, (height - h) / 2, true));
-    }
-    None
+    Some((
+        right + (bar_width - label_width) / 2,
+        (height - label_height) / 2,
+    ))
 }
 
 #[cfg(test)]
@@ -248,24 +235,21 @@ mod tests {
     use super::placement;
 
     #[test]
-    fn uses_the_bottom_or_left_bar_when_the_stats_fit() {
+    fn stacks_stats_in_the_right_bar_only() {
         let wide_video = VideoRectangle::new(0, 75, 800, 450);
-        assert_eq!(
-            placement(&wide_video, (800, 600), (240, 20), (100, 52)),
-            Some((280, 552, false))
-        );
+        assert_eq!(placement(&wide_video, (800, 600), (100, 52)), None);
 
         let tall_video = VideoRectangle::new(175, 0, 450, 600);
         assert_eq!(
-            placement(&tall_video, (800, 600), (240, 20), (100, 52)),
-            Some((37, 274, true))
+            placement(&tall_video, (800, 600), (100, 52)),
+            Some((662, 274))
         );
     }
 
     #[test]
     fn hides_stats_when_the_video_leaves_no_usable_bar() {
-        let video = VideoRectangle::new(0, 2, 800, 450);
-        assert_eq!(placement(&video, (800, 455), (240, 20), (100, 52)), None);
+        let video = VideoRectangle::new(10, 0, 800, 450);
+        assert_eq!(placement(&video, (820, 450), (100, 52)), None);
     }
 }
 
@@ -326,7 +310,7 @@ fn renders_stats_in_x11_video_bars_and_passes_pointer_input_through() -> Result<
         frame_jitter_max_ms: 4.0,
     };
 
-    for (width, height) in [(800, 600), (1100, 450), (800, 450)] {
+    for (width, height) in [(1100, 450), (800, 600), (800, 450)] {
         conn.configure_window(
             parent,
             &ConfigureWindowAux::new().width(width).height(height),
@@ -334,17 +318,18 @@ fn renders_stats_in_x11_video_bars_and_passes_pointer_input_through() -> Result<
         .check()?;
         border.update(PhysicalSize::new(width, height), Some(sample))?;
         let attributes = border.conn.get_window_attributes(border.window)?.reply()?;
-        if width == 800 && height == 450 {
+        if width == 800 {
             assert_eq!(attributes.map_state, MapState::UNMAPPED);
             continue;
         }
         assert_eq!(attributes.map_state, MapState::VIEWABLE);
         let geometry = border.conn.get_geometry(border.window)?.reply()?;
-        if width == 800 {
-            assert!(geometry.y >= 525);
-        } else {
-            assert!(i32::from(geometry.x) + i32::from(geometry.width) <= 150);
-        }
+        assert!(geometry.x >= 950);
+        assert!(i32::from(geometry.x) + i32::from(geometry.width) <= 1100);
+        assert_eq!(
+            i32::from(geometry.height),
+            3 * border.line_height + 2 * PADDING
+        );
 
         let image = border
             .conn
