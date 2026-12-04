@@ -303,6 +303,11 @@ pub struct EncoderSettings {
 }
 
 impl EncoderSettings {
+    /// The bitrate the session starts at and never goes above.
+    pub fn bitrate_kbps(&self) -> u32 {
+        self.bitrate_kbps
+    }
+
     pub fn new(profile: Profile, direct_lan: bool) -> Self {
         const LAN_MIN_BITRATE_KBPS: u32 = 45_000;
         let bitrate_kbps = profile.bitrate_kbps();
@@ -317,104 +322,151 @@ impl EncoderSettings {
     }
 }
 
-/// Tunes an encoder for the session using the properties its driver exposes.
-pub fn configure_encoder(enc: &gst::Element, factory: &str, settings: EncoderSettings, fps: u32) {
+/// Every encoder `encoder_tuning` knows how to tune.
+pub const ENCODERS: &[&str] = &[
+    "nvh264enc",
+    "nvd3d11h264enc",
+    "nvautogpuh264enc",
+    "vah264enc",
+    "vah264lpenc",
+    "vulkanh264enc",
+    "qsvh264enc",
+    "amfh264enc",
+    "mfh264enc",
+    "vtenc_h264_hw",
+    "vtenc_h264",
+    "x264enc",
+    "openh264enc",
+];
+
+/// The properties that tune one encoder for a session.
+pub struct EncoderTuning {
+    pub props: Vec<(&'static str, String)>,
+}
+
+/// The rate-control properties for `kbps`: the bitrate and, where the encoder
+/// exposes one, a frame-size limit (VBV / CPB) of two frames. A larger limit
+/// lets a keyframe take several frame times to send, which shows up as delay.
+/// QSV, AMF, Vulkan, Media Foundation and VideoToolbox expose no such limit.
+pub fn bitrate_props(factory: &str, kbps: u32, fps: u32) -> Vec<(&'static str, String)> {
+    let fps = fps.max(1);
+    let two_frames_kbit = (kbps * 2 / fps).to_string();
+    let kbps_s = kbps.to_string();
+    match factory {
+        "nvh264enc" | "nvd3d11h264enc" | "nvautogpuh264enc" => {
+            vec![("bitrate", kbps_s), ("vbv-buffer-size", two_frames_kbit)]
+        }
+        "vah264enc" | "vah264lpenc" => vec![("bitrate", kbps_s), ("cpb-size", two_frames_kbit)],
+        "x264enc" => vec![
+            ("bitrate", kbps_s),
+            ("vbv-buf-capacity", (2000 / fps).to_string()),
+        ],
+        "openh264enc" => vec![("bitrate", (kbps * 1000).to_string())],
+        f if ENCODERS.contains(&f) => vec![("bitrate", kbps_s)],
+        _ => Vec::new(),
+    }
+}
+
+/// How to tune `factory` for the session, using the properties its driver
+/// exposes.
+pub fn encoder_tuning(factory: &str, settings: EncoderSettings) -> EncoderTuning {
     let EncoderSettings {
         profile,
         bitrate_kbps: kbps,
     } = settings;
     let game = profile != Profile::Video;
-    let kbps_s = kbps.to_string();
-    // Room for two frames at the profile's rate (33 ms) limits bitrate spikes,
-    // which become delay. It stays the same at a higher capture rate, where
-    // the extra frames mostly repeat the screen and cost almost nothing.
-    let vbv = (kbps * 2 / profile.fps()).to_string();
-    match factory {
-        "nvh264enc" | "nvd3d11h264enc" | "nvautogpuh264enc" => {
-            set(enc, "preset", if game { "p1" } else { "p4" });
-            set(
-                enc,
+    let p = |pairs: &[(&'static str, &str)]| -> Vec<(&'static str, String)> {
+        pairs.iter().map(|(n, v)| (*n, v.to_string())).collect()
+    };
+    let mut props = match factory {
+        "nvh264enc" | "nvd3d11h264enc" | "nvautogpuh264enc" => p(&[
+            ("preset", if game { "p1" } else { "p4" }),
+            (
                 "tune",
                 if game {
                     "ultra-low-latency"
                 } else {
                     "low-latency"
                 },
-            );
-            set(enc, "rc-mode", "cbr");
-            set(enc, "bitrate", &kbps_s);
-            set(enc, "vbv-buffer-size", &vbv);
-            set(enc, "gop-size", "-1");
-            set(enc, "bframes", "0");
-            set(enc, "rc-lookahead", "0");
-            set(enc, "zerolatency", "true");
-            set(enc, "aud", "false");
-        }
-        "vah264enc" | "vah264lpenc" => {
-            set(enc, "rate-control", "cbr");
-            set(enc, "bitrate", &kbps_s);
-            set(enc, "b-frames", "0");
-            set(enc, "key-int-max", "0");
-            set(enc, "target-usage", if game { "7" } else { "4" });
-        }
-        "vulkanh264enc" => {
-            set(enc, "rate-control", "cbr");
-            set(enc, "bitrate", &kbps_s);
-            set(enc, "b-frames", "0");
-        }
-        "qsvh264enc" => {
-            set(enc, "low-latency", "true");
-            set(enc, "rate-control", "cbr");
-            set(enc, "bitrate", &kbps_s);
-            set(enc, "b-frames", "0");
-            set(enc, "target-usage", if game { "7" } else { "4" });
-        }
-        "amfh264enc" => {
-            set(
-                enc,
+            ),
+            ("rc-mode", "cbr"),
+            ("gop-size", "-1"),
+            ("bframes", "0"),
+            ("rc-lookahead", "0"),
+            ("zerolatency", "true"),
+            ("aud", "false"),
+        ]),
+        "vah264enc" | "vah264lpenc" => p(&[
+            ("rate-control", "cbr"),
+            ("b-frames", "0"),
+            ("key-int-max", "0"),
+            ("target-usage", if game { "7" } else { "4" }),
+        ]),
+        "vulkanh264enc" => p(&[("rate-control", "cbr"), ("b-frames", "0")]),
+        "qsvh264enc" => p(&[
+            ("low-latency", "true"),
+            ("rate-control", "cbr"),
+            ("b-frames", "0"),
+            ("target-usage", if game { "7" } else { "4" }),
+        ]),
+        "amfh264enc" => p(&[
+            (
                 "usage",
                 if game {
                     "ultra-low-latency"
                 } else {
                     "low-latency"
                 },
-            );
-            set(enc, "rate-control", "cbr");
-            set(enc, "bitrate", &kbps_s);
-            set(enc, "preset", if game { "speed" } else { "balanced" });
-        }
-        "mfh264enc" => {
-            set(enc, "low-latency", "true");
-            set(enc, "rc-mode", "cbr");
-            set(enc, "bitrate", &kbps_s);
-            set(enc, "bframes", "0");
-        }
-        "vtenc_h264_hw" | "vtenc_h264" => {
-            set(enc, "realtime", "true");
-            set(enc, "allow-frame-reordering", "false");
-            set(enc, "bitrate", &kbps_s);
-            set(enc, "max-keyframe-interval", "0");
-        }
-        "x264enc" => {
-            set(enc, "tune", "zerolatency");
-            set(
-                enc,
-                "speed-preset",
-                if game { "ultrafast" } else { "veryfast" },
-            );
-            set(enc, "bitrate", &kbps_s);
-            set(enc, "vbv-buf-capacity", &(2000 / fps).to_string());
-            set(enc, "key-int-max", "0");
-            set(enc, "bframes", "0");
-        }
-        "openh264enc" => {
-            set(enc, "bitrate", &(kbps * 1000).to_string());
-            set(enc, "rate-control", "bitrate");
-            set(enc, "complexity", "low");
-            set(enc, "gop-size", "0");
-        }
-        _ => {}
-    }
+            ),
+            ("rate-control", "cbr"),
+            ("preset", if game { "speed" } else { "balanced" }),
+        ]),
+        "mfh264enc" => p(&[
+            ("low-latency", "true"),
+            ("rc-mode", "cbr"),
+            ("bframes", "0"),
+        ]),
+        "vtenc_h264_hw" | "vtenc_h264" => p(&[
+            ("realtime", "true"),
+            ("allow-frame-reordering", "false"),
+            ("max-keyframe-interval", "0"),
+        ]),
+        "x264enc" => p(&[
+            ("tune", "zerolatency"),
+            ("speed-preset", if game { "ultrafast" } else { "veryfast" }),
+            ("key-int-max", "0"),
+            ("bframes", "0"),
+        ]),
+        "openh264enc" => p(&[
+            ("rate-control", "bitrate"),
+            ("complexity", "low"),
+            ("gop-size", "0"),
+        ]),
+        _ => Vec::new(),
+    };
+    // The frame-size limit follows the profile's rate rather than the capture
+    // rate, so it holds the same 33 ms when a viewer asks for fewer frames.
+    props.extend(bitrate_props(factory, kbps, profile.fps()));
+    EncoderTuning { props }
+}
+
+/// Tunes an encoder for the session. Returns the properties this build of the
+/// encoder doesn't have or rejected, so the caller can report them.
+pub fn configure_encoder(
+    enc: &gst::Element,
+    factory: &str,
+    settings: EncoderSettings,
+) -> Vec<&'static str> {
+    apply(enc, &encoder_tuning(factory, settings).props)
+}
+
+/// Sets each property, returning the ones the element ignored.
+pub fn apply(el: &gst::Element, props: &[(&'static str, String)]) -> Vec<&'static str> {
+    props
+        .iter()
+        .filter(|(name, value)| !set(el, name, value))
+        .map(|(name, _)| *name)
+        .collect()
 }
 
 /// Captures what the computer is playing (not the microphone) as Opus.
@@ -481,8 +533,11 @@ pub fn configure_client_video(pipe: &Pipe, profile: Profile) -> Result<()> {
 }
 
 pub fn client_audio() -> String {
+    // Sound that can't be played yet waits here. Keep only the newest 60 ms:
+    // without a limit, any stall leaves a backlog that plays late for the rest
+    // of the session.
     format!(
-        "appsrc name=src is-live=true format=time \
+        "appsrc name=src is-live=true format=time max-time=60000000 max-bytes=0 leaky-type=downstream \
          caps=audio/x-opus,channel-mapping-family=0,channels=2,rate=48000 \
          ! opusdec plc=true ! audioconvert ! audioresample ! volume name=vol ! {} name=sink",
         audio_sink()
@@ -498,15 +553,23 @@ pub fn configure_client_audio(pipe: &Pipe, profile: Profile) -> Result<()> {
     Ok(())
 }
 
-pub fn set(el: &gst::Element, prop: &str, value: &str) {
+/// Sets a property from its text form. Returns false, and logs why, when the
+/// element has no such property or rejects the value.
+pub fn set(el: &gst::Element, prop: &str, value: &str) -> bool {
     let Some(spec) = el.find_property(prop) else {
         log::debug!("{} has no property {prop}", el.name());
-        return;
+        return false;
     };
     // Drivers can expose different enum values for the same property.
     match gst::glib::Value::deserialize(value, spec.value_type()) {
-        Ok(value) => el.set_property(prop, value),
-        Err(_) => log::debug!("{} does not support {prop}={value}", el.name()),
+        Ok(value) => {
+            el.set_property(prop, value);
+            true
+        }
+        Err(_) => {
+            log::debug!("{} does not support {prop}={value}", el.name());
+            false
+        }
     }
 }
 
@@ -626,6 +689,73 @@ mod element_tests {
                 profile.bitrate_kbps()
             );
         }
+    }
+
+    fn prop<'a>(tuning: &'a super::EncoderTuning, name: &str) -> Option<&'a str> {
+        tuning
+            .props
+            .iter()
+            .find(|(n, _)| *n == name)
+            .map(|(_, v)| v.as_str())
+    }
+
+    #[test]
+    fn encoders_with_a_frame_size_limit_hold_two_frames_at_most() {
+        // 30 Mbit/s at 60 fps: two frames are 1000 kbit, or 33 ms.
+        let settings = super::EncoderSettings::new(Profile::Game, false);
+        for (encoder, name, value) in [
+            ("nvh264enc", "vbv-buffer-size", "1000"),
+            ("nvd3d11h264enc", "vbv-buffer-size", "1000"),
+            ("vah264enc", "cpb-size", "1000"),
+            ("vah264lpenc", "cpb-size", "1000"),
+            ("x264enc", "vbv-buf-capacity", "33"),
+        ] {
+            let tuning = super::encoder_tuning(encoder, settings);
+            assert_eq!(prop(&tuning, name), Some(value), "{encoder}");
+        }
+    }
+
+    #[test]
+    fn every_known_encoder_gets_a_bitrate_and_unknown_ones_nothing() {
+        let settings = super::EncoderSettings::new(Profile::Game, false);
+        for encoder in super::ENCODERS {
+            let tuning = super::encoder_tuning(encoder, settings);
+            assert!(
+                tuning.props.iter().any(|(n, _)| n.contains("bitrate")),
+                "{encoder} has no bitrate"
+            );
+        }
+        assert!(super::encoder_tuning("unknown", settings).props.is_empty());
+    }
+
+    #[test]
+    fn changing_the_bitrate_rescales_the_frame_size_limit() {
+        let props = super::bitrate_props("nvh264enc", 15_000, 60);
+        assert!(props.contains(&("bitrate", "15000".to_string())));
+        assert!(props.contains(&("vbv-buffer-size", "500".to_string())));
+        let props = super::bitrate_props("openh264enc", 15_000, 60);
+        assert_eq!(props, vec![("bitrate", "15000000".to_string())]);
+    }
+
+    #[test]
+    fn configuring_reports_properties_the_encoder_lacks() -> anyhow::Result<()> {
+        super::init()?;
+        // identity has none of x264enc's properties.
+        let pipe = super::Pipe::parse("fakesrc ! identity name=enc ! fakesink")?;
+        let settings = super::EncoderSettings::new(Profile::Game, false);
+        let ignored = super::configure_encoder(&pipe.get("enc")?, "x264enc", settings);
+        assert!(ignored.contains(&"vbv-buf-capacity"));
+        assert!(ignored.contains(&"bitrate"));
+        Ok(())
+    }
+
+    #[test]
+    fn viewer_audio_keeps_at_most_60_ms_waiting_and_drops_the_oldest() {
+        super::init().unwrap();
+        let audio = super::client_audio();
+        assert!(audio.starts_with("appsrc "));
+        assert!(audio.contains(" max-time=60000000 "), "{audio}");
+        assert!(audio.contains(" leaky-type=downstream "), "{audio}");
     }
 
     #[test]

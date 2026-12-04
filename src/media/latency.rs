@@ -133,7 +133,6 @@ fn game_latency() {
         &host.get("enc").unwrap(),
         &encoder,
         EncoderSettings::new(Profile::Game, true),
-        60,
     );
     let f = frames.clone();
     host.get("cap")
