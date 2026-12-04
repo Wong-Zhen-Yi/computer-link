@@ -40,7 +40,8 @@ input tests. Not yet tested between two machines.
 | `src/gui/` | Launcher window: layout, the device list and its keyboard navigation, the narrow window's Device menu and the activity bar's error headlines (`view.rs`), the Screen card with the selected device's preview and the send controls (`screen.rs`), the Host settings modal (`dialogs.rs`), Check for updates (`updates.rs`), colours and fonts (`theme.rs`, which the Chrome extension's `popup.css` copies), painted controls and icons, and the dialog frame and title row every dialog shares (`widgets.rs`) |
 | `src/hosting.rs`, `src/settings.rs` | Background host supervision, local control, startup registration and shared settings |
 | `src/hosting/windows.rs`, `src/tray.rs` | Windows background hosting: Run-key startup (Task Manager's Startup apps), named-pipe control, a job object for the managed host, and the tray icon |
-| `src/tailnet.rs`, `src/net.rs` | Tailscale identity and QUIC transport |
+| `src/tailnet.rs`, `src/net.rs` | Tailscale identity, serialized CLI calls (`status`, `debug prefs`, `up`/`down`/`set`/`login`) and QUIC transport |
+| `src/gui/tailscale.rs` | Launcher dialog (opened from the header Tailscale chip or gear menu) that reads Tailscale status and preferences and applies changes through the Tailscale CLI on Linux, Windows and macOS (with Linux `sudo -A` askpass fallback when needed) |
 | `src/traffic.rs` | Counting the bytes every QUIC socket sends to and receives from each address, sharing each process's totals with the launcher, and working out which Ethernet or Wi-Fi link they went over for the header |
 | `src/lan.rs` | LAN addresses, connection routes and one-time session tickets |
 | `src/lan/saved.rs` | Saved LAN pairings: the host's lasting certificate and issued LAN keys, and the viewer's saved hosts, so the LAN works without Tailscale |
@@ -53,6 +54,7 @@ input tests. Not yet tested between two machines.
 | `src/pacer.rs` | Video latency policy, with no I/O: the host's `Pacer` (which frames go out, cancelling frames that went stale on the wire, keyframe requests and retries, bitrate) and the viewer's `Receiver` (which frames reach the decoder, queueing delay for `Feedback`). Its tests drive both over a simulated link |
 | `src/framelink.rs` | Desktop video on the wire: a QUIC stream per frame that the host can cancel, the pointer-shape stream, and the viewer's feedback datagrams |
 | `src/performance.rs` | Local viewer performance log |
+| `src/tailscale_log.rs` | Shared `tailscale-cli.jsonl` diagnostic log of every Tailscale CLI call, across processes |
 | `src/stages.rs` | Per-frame stage timing: the host's capture-to-encoder clock, matching frames by PTS through a pipeline stage, and the viewer's per-sample stage averages |
 | `src/cursor.rs` | The X11 host's pointer shape (XFIXES), sent to a viewer that draws the pointer itself |
 | `src/screen.rs` | Linux: `clxshmsrc`, the GStreamer element that captures the X11 screen for sessions and previews through a zero-copy MIT-SHM buffer ring without grabbing the X server (which held up games on the host). It tracks root resizes via `StructureNotify` and caches cursor images via XFIXES notifications so steady-state capture avoids per-frame geometry and cursor-image round trips. `media` falls back to `ximagesrc` on displays without MIT-SHM or a 32-bit BGRx screen |

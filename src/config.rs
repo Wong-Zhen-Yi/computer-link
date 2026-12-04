@@ -18,7 +18,9 @@ use crate::{media, tailnet};
 
 #[cfg(target_os = "linux")]
 use linux as os;
-#[cfg(not(any(target_os = "linux", windows)))]
+#[cfg(target_os = "macos")]
+use macos as os;
+#[cfg(not(any(target_os = "linux", windows, target_os = "macos")))]
 use other as os;
 #[cfg(windows)]
 use windows as os;
@@ -471,8 +473,30 @@ enum Tailscale {
     /// The Tailscale service isn't answering.
     Stopped(String),
     /// Tailscale runs but isn't connected, with its state.
-    SignedOut(String),
+    SignedOut {
+        state: String,
+        #[cfg_attr(not(target_os = "linux"), allow(dead_code))]
+        operator: bool,
+    },
+    /// Tailscale is connected, but `--shields-up` blocks incoming connections.
+    ShieldsUp {
+        detail: String,
+        #[cfg_attr(not(target_os = "linux"), allow(dead_code))]
+        operator: bool,
+    },
     Ready(String),
+}
+
+fn current_user_is_operator(prefs: Option<&tailnet::Prefs>) -> bool {
+    let Some(operator) = prefs
+        .map(|p| p.operator_user.as_str())
+        .filter(|s| !s.is_empty())
+    else {
+        return false;
+    };
+    std::env::var("USER")
+        .or_else(|_| std::env::var("LOGNAME"))
+        .is_ok_and(|user| user == operator)
 }
 
 async fn tailscale_state() -> Tailscale {
@@ -488,26 +512,46 @@ async fn tailscale_state() -> Tailscale {
     match tailnet::backend_state().await {
         Err(e) => Tailscale::Stopped(format!("{e:#}")),
         Ok(state) if state == "Running" => match tailnet::status().await {
-            Ok(status) => Tailscale::Ready(format!(
-                "signed in as {} ({})",
-                status.self_node.short_name(),
-                status
-                    .self_node
-                    .ipv4()
-                    .map(|ip| ip.to_string())
-                    .unwrap_or_default()
-            )),
-            Err(e) => Tailscale::SignedOut(format!("{e:#}")),
+            Ok(status) => {
+                let detail = format!(
+                    "signed in as {} ({})",
+                    status.self_node.short_name(),
+                    status
+                        .self_node
+                        .ipv4()
+                        .map(|ip| ip.to_string())
+                        .unwrap_or_default()
+                );
+                let prefs = tailnet::prefs().await.ok();
+                if prefs.as_ref().is_some_and(|p| p.shields_up) {
+                    Tailscale::ShieldsUp {
+                        detail,
+                        operator: current_user_is_operator(prefs.as_ref()),
+                    }
+                } else {
+                    Tailscale::Ready(detail)
+                }
+            }
+            Err(e) => Tailscale::SignedOut {
+                state: format!("{e:#}"),
+                operator: false,
+            },
         },
-        Ok(state) => Tailscale::SignedOut(state),
+        Ok(state) => {
+            let prefs = tailnet::prefs().await.ok();
+            Tailscale::SignedOut {
+                state,
+                operator: current_user_is_operator(prefs.as_ref()),
+            }
+        }
     }
 }
 
 async fn tailscale(setup: &mut Setup) {
     const NAME: &str = "Tailscale";
     let mut reported = false;
-    // Installing can be followed by starting the service and signing in.
-    for _ in 0..3 {
+    // Installing can be followed by starting the service, signing in, and turning off Shields Up.
+    for _ in 0..4 {
         let state = tailscale_state().await;
         let problem = match &state {
             Tailscale::Ready(detail) => {
@@ -521,7 +565,10 @@ async fn tailscale(setup: &mut Setup) {
             }
             Tailscale::Missing => "not installed".to_string(),
             Tailscale::Stopped(e) => format!("not running: {e}"),
-            Tailscale::SignedOut(state) => format!("not connected (state: {state})"),
+            Tailscale::SignedOut { state, .. } => format!("not connected (state: {state})"),
+            Tailscale::ShieldsUp { detail, .. } => {
+                format!("{detail}, but blocking incoming connections (--shields-up is on)")
+            }
         };
         if reported {
             setup.say(format!("Tailscale is {problem}."));
@@ -710,7 +757,17 @@ mod linux {
 
     pub fn tailscale_fix(setup: &Setup, state: &Tailscale) -> Option<Fix> {
         let bin = crate::tailnet::tailscale_bin();
-        let bin = bin.to_string_lossy();
+        let bin_str = bin.to_string_lossy();
+        let cli_fix = |question: &str, operator: bool, args: &[&str]| {
+            if operator {
+                Fix::new(question, &bin, args)
+            } else {
+                let mut sudo_args = Vec::with_capacity(args.len() + 1);
+                sudo_args.push(bin_str.as_ref());
+                sudo_args.extend_from_slice(args);
+                Fix::new(question, "sudo", &sudo_args)
+            }
+        };
         match state {
             Tailscale::Missing if find_program("curl").is_some() => Some(Fix::shell(
                 "Install Tailscale with its official install script?",
@@ -729,14 +786,19 @@ mod linux {
                 setup.say("Start the tailscaled service.");
                 None
             }
-            Tailscale::SignedOut(state) if state == "NeedsLogin" => Some(Fix::new(
+            Tailscale::SignedOut { state, operator } if state == "NeedsLogin" => Some(cli_fix(
                 "Sign in to Tailscale now? It prints a link to open in your browser.",
-                "sudo",
-                &[&bin, "login"],
+                *operator,
+                &["login"],
             )),
-            Tailscale::SignedOut(_) => {
-                Some(Fix::new("Connect Tailscale now?", "sudo", &[&bin, "up"]))
+            Tailscale::SignedOut { operator, .. } => {
+                Some(cli_fix("Connect Tailscale now?", *operator, &["up"]))
             }
+            Tailscale::ShieldsUp { operator, .. } => Some(cli_fix(
+                "Allow incoming Tailscale connections?",
+                *operator,
+                &["set", "--shields-up=false"],
+            )),
             Tailscale::Ready(_) => None,
         }
     }
@@ -1028,10 +1090,20 @@ mod windows {
                 setup.say("Open Tailscale from the Start menu.");
                 None
             }
-            Tailscale::SignedOut(_) => Some(Fix::new(
+            Tailscale::SignedOut { state, .. } if state == "NeedsLogin" => Some(Fix::new(
                 "Sign in to Tailscale now? It opens your browser.",
                 crate::tailnet::tailscale_bin(),
                 &["up"],
+            )),
+            Tailscale::SignedOut { .. } => Some(Fix::new(
+                "Connect Tailscale now?",
+                crate::tailnet::tailscale_bin(),
+                &["up"],
+            )),
+            Tailscale::ShieldsUp { .. } => Some(Fix::new(
+                "Allow incoming Tailscale connections?",
+                crate::tailnet::tailscale_bin(),
+                &["set", "--shields-up=false"],
             )),
             Tailscale::Ready(_) => None,
         }
@@ -1459,8 +1531,58 @@ mod windows {
     }
 }
 
-/// macOS and other systems: checks only, with hints.
-#[cfg(not(any(target_os = "linux", windows)))]
+#[cfg(target_os = "macos")]
+mod macos {
+    use std::path::Path;
+
+    use super::{Fix, Setup, Tailscale};
+
+    pub const HARDWARE_HINT: &str = "No hardware encoder found.";
+
+    pub fn gstreamer_fix(setup: &Setup, missing: &[String]) -> Option<Fix> {
+        setup.say(format!(
+            "Install the GStreamer plugins that provide {}.",
+            missing.join(", ")
+        ));
+        None
+    }
+
+    pub fn tailscale_fix(setup: &Setup, state: &Tailscale) -> Option<Fix> {
+        match state {
+            Tailscale::Missing => {
+                setup.say("Install Tailscale from https://tailscale.com/download/mac");
+                None
+            }
+            Tailscale::Stopped(_) => {
+                if Path::new("/Applications/Tailscale.app").exists() {
+                    Some(Fix::new("Open Tailscale?", "open", &["-a", "Tailscale"]))
+                } else {
+                    setup.say("Open Tailscale from Applications.");
+                    None
+                }
+            }
+            Tailscale::SignedOut { state, .. } if state == "NeedsLogin" => Some(Fix::new(
+                "Sign in to Tailscale now? It opens your browser.",
+                crate::tailnet::tailscale_bin(),
+                &["login"],
+            )),
+            Tailscale::SignedOut { .. } => Some(Fix::new(
+                "Connect Tailscale now?",
+                crate::tailnet::tailscale_bin(),
+                &["up"],
+            )),
+            Tailscale::ShieldsUp { .. } => Some(Fix::new(
+                "Allow incoming Tailscale connections?",
+                crate::tailnet::tailscale_bin(),
+                &["set", "--shields-up=false"],
+            )),
+            Tailscale::Ready(_) => None,
+        }
+    }
+}
+
+/// Other Unix systems: checks only, with hints.
+#[cfg(not(any(target_os = "linux", windows, target_os = "macos")))]
 mod other {
     use super::{Fix, Setup, Tailscale};
 
@@ -1474,8 +1596,13 @@ mod other {
         None
     }
 
-    pub fn tailscale_fix(setup: &Setup, _: &Tailscale) -> Option<Fix> {
-        setup.say("Install Tailscale and sign in from its menu.");
+    pub fn tailscale_fix(setup: &Setup, state: &Tailscale) -> Option<Fix> {
+        match state {
+            Tailscale::ShieldsUp { .. } => {
+                setup.say("Run `tailscale set --shields-up=false` to allow incoming connections.");
+            }
+            _ => setup.say("Install Tailscale and sign in from its menu."),
+        }
         None
     }
 }

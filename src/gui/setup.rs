@@ -173,7 +173,7 @@ impl eframe::App for Askpass {
 /// Writes the script `sudo` runs as its askpass helper: this program's
 /// hidden `askpass` command.
 #[cfg(target_os = "linux")]
-fn askpass_script(exe: &std::path::Path) -> Result<tempfile::TempPath> {
+pub(super) fn askpass_script(exe: &std::path::Path) -> Result<tempfile::TempPath> {
     use std::io::Write;
     use std::os::unix::fs::PermissionsExt;
     let mut file = tempfile::Builder::new()
@@ -292,6 +292,9 @@ impl Gui {
                 } else if cfg!(windows) {
                     "Installs this build and fixes what is missing. System changes ask for \
                      administrator permission. A running host is left alone."
+                } else if cfg!(target_os = "macos") {
+                    "Fixes what Computer Link can set up, including connecting Tailscale \
+                     and allowing incoming connections."
                 } else {
                     "Fixes what Computer Link can set up by itself."
                 };

@@ -21,6 +21,7 @@ mod power;
 mod screen;
 mod setup;
 mod syncing;
+mod tailscale;
 mod terminal;
 mod theme;
 mod updates;
@@ -155,6 +156,7 @@ impl Device {
 struct Tailnet {
     me: Option<Node>,
     error: Option<String>,
+    shields_up: bool,
     devices: Vec<Device>,
     port: Option<u16>,
     refreshing: bool,
@@ -546,6 +548,8 @@ struct Gui {
     /// The Setup dialog and the `cl config` run it shows.
     setup: setup::Setup,
     show_setup: bool,
+    /// Configure Tailscale through its CLI.
+    tailscale: tailscale::Dialog,
     #[cfg(any(target_os = "linux", windows))]
     internet_sharing: internet_sharing::Sharing,
     /// `cl host`, where there is no background host to start.
@@ -637,6 +641,7 @@ impl Gui {
             picking: None,
             setup: setup::Setup::default(),
             show_setup: false,
+            tailscale: tailscale::Dialog::default(),
             #[cfg(any(target_os = "linux", windows))]
             internet_sharing: internet_sharing::Sharing::default(),
             #[cfg(not(any(target_os = "linux", windows)))]
@@ -716,6 +721,7 @@ impl Gui {
                 }
                 Err(e) => (None, Vec::new(), Some(format!("{e:#}"))),
             };
+            let shields_up = tailnet::prefs().await.ok().is_some_and(|p| p.shields_up);
             let saved = tokio::task::spawn_blocking(saved::saved_hosts)
                 .await
                 .unwrap_or_default();
@@ -756,6 +762,7 @@ impl Gui {
                     t.me = me;
                 }
                 t.error = error;
+                t.shields_up = shields_up;
                 t.devices = devices.clone();
             }
             ctx.request_repaint();
@@ -1796,5 +1803,81 @@ mod tests {
             stopped: true,
         };
         assert_eq!(proc.display_state(false, &status), "Stopped");
+    }
+
+    #[test]
+    fn clicking_tailscale_chip_opens_tailscale_dialog() {
+        let ctx = egui::Context::default();
+        let mut app = Gui::new(&eframe::CreationContext::_new_kittest(ctx.clone())).unwrap();
+        app.last_refresh = Some(Instant::now());
+        {
+            let mut tailnet = app.tailnet.lock().unwrap();
+            tailnet.port = Some(app.remote_port);
+            tailnet.me = Some(
+                serde_json::from_value(serde_json::json!({
+                    "HostName": "macbook",
+                    "OS": "macOS",
+                    "TailscaleIPs": ["100.78.134.53"]
+                }))
+                .unwrap(),
+            );
+            tailnet.shields_up = true;
+        }
+        let mut frame = eframe::Frame::_new_kittest();
+        let mut render = |app: &mut Gui, events| {
+            let input = egui::RawInput {
+                screen_rect: Some(egui::Rect::from_min_size(
+                    egui::Pos2::ZERO,
+                    egui::vec2(1380.0, 850.0),
+                )),
+                events,
+                ..Default::default()
+            };
+            let mut output = ctx.run_ui(input, |ui| eframe::App::ui(app, ui, &mut frame));
+            output.textures_delta.clear();
+            output
+        };
+        render(&mut app, vec![]);
+        let output = render(&mut app, vec![]);
+        let chip = output
+            .shapes
+            .iter()
+            .find_map(|shape| match &shape.shape {
+                egui::Shape::Text(t) if t.galley.job.text == "Incoming blocked" => {
+                    Some(t.pos + egui::vec2(3.0, 3.0))
+                }
+                _ => None,
+            })
+            .expect("Tailscale chip should warn when Shields Up is on");
+        for pressed in [true, false] {
+            render(
+                &mut app,
+                vec![
+                    egui::Event::PointerMoved(chip),
+                    egui::Event::PointerButton {
+                        pos: chip,
+                        button: egui::PointerButton::Primary,
+                        pressed,
+                        modifiers: Default::default(),
+                    },
+                ],
+            );
+        }
+        render(&mut app, vec![]);
+        let output = render(&mut app, vec![]);
+        let texts: Vec<&str> = output
+            .shapes
+            .iter()
+            .filter_map(|shape| match &shape.shape {
+                egui::Shape::Text(t) => Some(t.galley.job.text.as_str()),
+                _ => None,
+            })
+            .collect();
+        assert!(
+            texts
+                .iter()
+                .any(|t| t.contains("Configure Tailscale on this computer")),
+            "chip={chip:?}, texts={texts:?}"
+        );
     }
 }

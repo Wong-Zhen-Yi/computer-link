@@ -36,7 +36,7 @@ or `FAIL` (Computer Link needs it).
 | Check | What `cl config` does |
 | --- | --- |
 | GStreamer plugins for hosting and viewing | Installs missing plugins with `apt-get` on Debian and Ubuntu, or `winget` on Windows |
-| Tailscale | Installs it, starts its service and signs in |
+| Tailscale | Installs it, starts its service, signs in and turns off Shields Up (`--shields-up=false`) so incoming connections are allowed |
 | Firewall | Allows UDP 47820 for desktop sessions and file transfers and TCP 47820 for the phone power panel on Tailscale in ufw. On Windows, also allows desktop and file traffic from the LAN |
 | Computer Link install (Linux) | Installs a per-user copy, the `cl` terminal command and hosting at X11 sign-in |
 | Background host (Linux) | Reports its state. After an update, offers to restart it on the new version |
@@ -61,6 +61,16 @@ a session. On Linux, system changes ask for your password in a Computer Link
 window (as `sudo`'s askpass helper); on Windows they ask for administrator
 permission. The dialog also takes Chrome's user data folder (Linux) and has
 **Uninstall…**, which runs `cl uninstall --yes` after you confirm.
+
+Clicking the Tailscale pill in the top bar (or **Tailscale…** in the gear menu)
+opens Tailscale configuration powered by the Tailscale CLI on Linux, Windows
+and macOS. It shows live connection state, account, health warnings and whether
+Shields Up is blocking incoming connections, with one-click **Configure for
+Computer Link** (`tailscale set --shields-up=false` and `tailscale up`) plus
+toggles for connecting, allowing incoming connections, MagicDNS
+(`--accept-dns`), subnet routes (`--accept-routes`) and turning off an active
+exit node. On Linux, changes run directly when your account is the Tailscale
+operator and fall back to `sudo -A` with the password prompt otherwise.
 
 **Linux X11** — After building, run `./target/release/computer-link config` from your X11
 session. Open a new terminal and run `cl` to open the launcher. If the terminal
@@ -688,6 +698,25 @@ exchange the other measurements. Forwarding applies to new viewer sessions.
 The master adds received samples to its own `performance.jsonl`. The viewer
 keeps its local log when the master is unreachable. Forwarding sends new
 samples as they arrive, with no replay of older records.
+
+### Tailscale CLI log
+
+Every Computer Link process (the launcher, the host, `cl connect` and `cl mcp`)
+appends one line per Tailscale command-line call to `tailscale-cli.jsonl` in
+Computer Link's data directory (`~/Library/Application Support/computer-link`
+on macOS, `${XDG_DATA_HOME:-$HOME/.local/share}/computer-link` on Linux,
+`%APPDATA%\computer-link\data` on Windows). Each line has the UTC time, the
+process ID and command, the Tailscale arguments, how long the call waited for
+another call in the same process (`waited_ms`) and how long it ran (`ms`),
+whether it worked and its error, and the Tailscale state a status call
+returned (`state`, plus `state_was` when it changed). Calls from different
+processes that overlap show up as close `utc` times with different `pid`s. At
+1 MiB the file moves to `tailscale-cli.1.jsonl` and a new one starts.
+
+Each process's own log also warns about calls that fail or take over 2 s, and
+about more than 20 calls in a minute. This is useful on macOS, where the
+`tailscale` command is the Tailscale app itself and every call asks macOS to
+start the Tailscale VPN, even after you turned it off.
 
 ## Coding agents
 

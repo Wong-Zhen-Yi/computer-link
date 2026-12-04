@@ -7,9 +7,20 @@
 use std::collections::HashMap;
 use std::net::IpAddr;
 use std::path::PathBuf;
+use std::time::Duration;
 
 use anyhow::{Context, Result, bail};
-use serde::Deserialize;
+use serde::{Deserialize, Deserializer};
+
+/// Deserializes a JSON `null` as `T::default()` so fields like `TailscaleIPs: null`
+/// or `Health: null` while Tailscale is starting or stopped still parse cleanly.
+fn null_as_default<'de, D, T>(deserializer: D) -> std::result::Result<T, D::Error>
+where
+    D: Deserializer<'de>,
+    T: Default + Deserialize<'de>,
+{
+    Ok(Option::<T>::deserialize(deserializer)?.unwrap_or_default())
+}
 
 #[derive(Debug, Clone, Default, Deserialize)]
 #[serde(rename_all = "PascalCase")]
@@ -24,7 +35,7 @@ pub struct Node {
     pub os: String,
     #[serde(rename = "UserID", default)]
     pub user_id: u64,
-    #[serde(rename = "TailscaleIPs", default)]
+    #[serde(rename = "TailscaleIPs", default, deserialize_with = "null_as_default")]
     pub tailscale_ips: Vec<IpAddr>,
     #[serde(default)]
     pub online: bool,
@@ -229,29 +240,216 @@ pub fn tailscale_bin() -> PathBuf {
                 }
             }
         }
-        return "tailscale.exe".into();
+        "tailscale.exe".into()
     }
     #[cfg(not(windows))]
     "tailscale".into()
 }
 
-async fn run_bounded(args: &[&str]) -> Result<Vec<u8>> {
+/// Preferences returned by `tailscale debug prefs`.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Deserialize)]
+#[serde(rename_all = "PascalCase")]
+pub struct Prefs {
+    #[serde(default)]
+    pub want_running: bool,
+    #[serde(default)]
+    pub logged_out: bool,
+    #[serde(default)]
+    pub shields_up: bool,
+    #[serde(rename = "CorpDNS", default)]
+    pub corp_dns: bool,
+    #[serde(default)]
+    pub route_all: bool,
+    #[serde(rename = "ExitNodeID", default)]
+    pub exit_node_id: String,
+    #[serde(rename = "ExitNodeIP", default)]
+    pub exit_node_ip: String,
+    #[serde(rename = "ExitNodeAllowLANAccess", default)]
+    pub exit_node_allow_lan_access: bool,
+    #[serde(default)]
+    pub operator_user: String,
+    #[serde(default)]
+    pub config: Option<PrefsConfig>,
+}
+
+impl Prefs {
+    /// The configured exit node IP or ID, if one is active.
+    pub fn exit_node(&self) -> Option<&str> {
+        if !self.exit_node_ip.is_empty() {
+            Some(&self.exit_node_ip)
+        } else if !self.exit_node_id.is_empty() {
+            Some(&self.exit_node_id)
+        } else {
+            None
+        }
+    }
+
+    /// The Tailscale account's login or display name, if recorded.
+    pub fn account(&self) -> Option<&str> {
+        let user = self.config.as_ref()?.user_profile.as_ref()?;
+        if !user.login_name.is_empty() {
+            Some(&user.login_name)
+        } else if !user.display_name.is_empty() {
+            Some(&user.display_name)
+        } else {
+            None
+        }
+    }
+}
+
+#[derive(Debug, Clone, Default, PartialEq, Eq, Deserialize)]
+#[serde(rename_all = "PascalCase")]
+pub struct PrefsConfig {
+    #[serde(default)]
+    pub user_profile: Option<PrefsUser>,
+}
+
+#[derive(Debug, Clone, Default, PartialEq, Eq, Deserialize)]
+#[serde(rename_all = "PascalCase")]
+pub struct PrefsUser {
+    #[serde(default)]
+    pub login_name: String,
+    #[serde(default)]
+    pub display_name: String,
+}
+
+/// Tailscale's current status and preferences, even when stopped or signed out.
+#[derive(Debug, Clone, Default)]
+pub struct Snapshot {
+    pub backend_state: String,
+    pub self_node: Node,
+    pub auth_url: String,
+    pub health: Vec<String>,
+    pub prefs: Option<Prefs>,
+}
+
+impl Snapshot {
+    pub fn running(&self) -> bool {
+        self.backend_state == "Running"
+    }
+
+    pub fn needs_login(&self) -> bool {
+        self.backend_state == "NeedsLogin"
+    }
+
+    pub fn shields_up(&self) -> bool {
+        self.prefs.as_ref().is_some_and(|p| p.shields_up)
+    }
+
+    /// Whether Tailscale currently blocks Computer Link from connecting or hosting.
+    pub fn needs_computer_link_setup(&self) -> bool {
+        !self.running() || self.shields_up()
+    }
+}
+
+/// Serializes `tailscale` CLI invocations in this process. Standalone Tailscale
+/// on macOS uses a single NEVPN IPC channel and rejects concurrent CLI calls
+/// with `IPC is already established`.
+static CLI_LOCK: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
+
+/// Runs the Tailscale CLI with `args` under [`CLI_LOCK`], returning stdout on success.
+pub async fn run_cli(args: &[&str], timeout: Duration) -> Result<Vec<u8>> {
+    let call = crate::tailscale_log::Call::begin(args);
+    let _guard = CLI_LOCK.lock().await;
+    let call = call.started();
+    let result = run_locked(args, timeout).await;
+    call.finish(&result);
+    result
+}
+
+async fn run_locked(args: &[&str], timeout: Duration) -> Result<Vec<u8>> {
     let mut command = tokio::process::Command::new(tailscale_bin());
     #[cfg(windows)]
     command.creation_flags(crate::CREATE_NO_WINDOW);
     let child = command.args(args).kill_on_drop(true).output();
-    let out = tokio::time::timeout(std::time::Duration::from_secs(3), child)
+    let out = tokio::time::timeout(timeout, child)
         .await
         .context("Tailscale did not respond")?
         .context("could not run Tailscale. Make sure Tailscale is installed on this computer")?;
     if !out.status.success() {
-        bail!(
-            "tailscale {}: {}",
-            args.join(" "),
-            String::from_utf8_lossy(&out.stderr).trim()
-        );
+        let stderr = String::from_utf8_lossy(&out.stderr);
+        let stdout = String::from_utf8_lossy(&out.stdout);
+        let detail = if !stderr.trim().is_empty() {
+            stderr.trim()
+        } else {
+            stdout.trim()
+        };
+        bail!("tailscale {}: {detail}", args.join(" "));
     }
     Ok(out.stdout)
+}
+
+async fn run_bounded(args: &[&str]) -> Result<Vec<u8>> {
+    run_cli(args, Duration::from_secs(3)).await
+}
+
+/// Reads local Tailscale preferences (`tailscale debug prefs`).
+pub async fn prefs() -> Result<Prefs> {
+    let raw = run_bounded(&["debug", "prefs"]).await?;
+    parse_prefs(&raw)
+}
+
+fn parse_prefs(raw: &[u8]) -> Result<Prefs> {
+    serde_json::from_slice(raw).context("unexpected `tailscale debug prefs` output")
+}
+
+/// Reads Tailscale status and preferences regardless of whether it is running.
+pub async fn snapshot() -> Result<Snapshot> {
+    let raw = run_bounded(&["status", "--json", "--peers=false"]).await?;
+    let mut snap = parse_snapshot(&raw)?;
+    snap.prefs = prefs().await.ok();
+    Ok(snap)
+}
+
+fn parse_snapshot(raw: &[u8]) -> Result<Snapshot> {
+    #[derive(Deserialize)]
+    #[serde(rename_all = "PascalCase")]
+    struct RawSnapshot {
+        #[serde(default)]
+        backend_state: String,
+        #[serde(rename = "Self", default)]
+        self_node: Node,
+        #[serde(rename = "AuthURL", default)]
+        auth_url: String,
+        #[serde(default, deserialize_with = "null_as_default")]
+        health: Vec<String>,
+    }
+    let mut parsed: RawSnapshot =
+        serde_json::from_slice(raw).context("unexpected `tailscale status` output")?;
+    parsed.self_node.is_self = true;
+    Ok(Snapshot {
+        backend_state: parsed.backend_state,
+        self_node: parsed.self_node,
+        auth_url: parsed.auth_url,
+        health: parsed.health,
+        prefs: None,
+    })
+}
+
+/// Whether a failed Tailscale CLI error indicates root/operator permission is
+/// required (used on Linux to prompt with `sudo` or suggest `--operator`).
+#[cfg_attr(not(target_os = "linux"), allow(dead_code))]
+pub fn needs_elevation(error: &str) -> bool {
+    let lower = error.to_ascii_lowercase();
+    [
+        "access denied",
+        "requires root",
+        "must be run as root",
+        "permission denied",
+        "--operator",
+    ]
+    .iter()
+    .any(|needle| lower.contains(needle))
+}
+
+/// Extracts the first `https://` URL from Tailscale CLI output (for login prompts).
+pub fn extract_url(text: &str) -> Option<String> {
+    text.split_whitespace().find_map(|token| {
+        let trimmed = token.trim_matches(|c: char| matches!(c, '"' | '\'' | '<' | '>' | '(' | ')'));
+        trimmed
+            .starts_with("https://")
+            .then(|| trimmed.trim_end_matches(['.', ',', ';']).to_owned())
+    })
 }
 
 pub async fn status() -> Result<Status> {
@@ -465,5 +663,40 @@ mod tests {
         assert!(owned("me"));
         assert!(!owned("server"));
         assert!(!owned("theirs"));
+    }
+
+    #[test]
+    fn parses_snapshot_and_prefs_with_null_fields() {
+        let status_json = br#"{"BackendState":"Stopped","AuthURL":"https://login.tailscale.com/a/abc123","Health":null,"Self":{"HostName":"mac","OS":"macOS","TailscaleIPs":null}}"#;
+        let snap = parse_snapshot(status_json).unwrap();
+        assert_eq!(snap.backend_state, "Stopped");
+        assert!(!snap.running());
+        assert!(snap.self_node.tailscale_ips.is_empty());
+        assert!(snap.health.is_empty());
+        assert_eq!(snap.auth_url, "https://login.tailscale.com/a/abc123");
+
+        let prefs_json = br#"{"CorpDNS":false,"WantRunning":false,"LoggedOut":false,"ShieldsUp":true,"RouteAll":true,"ExitNodeID":"n123","ExitNodeAllowLANAccess":true,"OperatorUser":"wong","Config":{"UserProfile":{"LoginName":"me@example.com","DisplayName":"Me"}}}"#;
+        let prefs = parse_prefs(prefs_json).unwrap();
+        assert!(prefs.shields_up);
+        assert!(!prefs.corp_dns);
+        assert!(prefs.route_all);
+        assert_eq!(prefs.exit_node(), Some("n123"));
+        assert!(prefs.exit_node_allow_lan_access);
+        assert_eq!(prefs.account(), Some("me@example.com"));
+        assert_eq!(prefs.operator_user, "wong");
+    }
+
+    #[test]
+    fn detects_elevation_and_extracts_login_urls() {
+        assert!(needs_elevation(
+            "tailscale set --shields-up=false: Access denied: set access denied; use --operator=$USER"
+        ));
+        assert!(needs_elevation("must be run as root"));
+        assert!(!needs_elevation("Tailscale is stopped."));
+        assert_eq!(
+            extract_url("To authenticate, visit:\n\thttps://login.tailscale.com/a/1234abcd.\n"),
+            Some("https://login.tailscale.com/a/1234abcd".into())
+        );
+        assert_eq!(extract_url("no link here"), None);
     }
 }

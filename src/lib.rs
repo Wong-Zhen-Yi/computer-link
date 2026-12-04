@@ -33,6 +33,7 @@ mod settings;
 mod stages;
 mod sync;
 mod tailnet;
+mod tailscale_log;
 mod terminal;
 mod traffic;
 mod transfer;

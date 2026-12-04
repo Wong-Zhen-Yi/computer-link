@@ -52,6 +52,7 @@ const SHORTCUTS: &str = "In the session window: Ctrl+Alt+G captures or releases 
 struct Network {
     me: Option<Node>,
     error: Option<String>,
+    shields_up: bool,
     devices: Vec<Device>,
     refreshing: bool,
     probe_port: Option<u16>,
@@ -183,6 +184,7 @@ impl Gui {
             Network {
                 me: t.me.clone(),
                 error: t.error.clone(),
+                shields_up: t.shields_up,
                 devices: t.devices.clone(),
                 refreshing: t.refreshing,
                 probe_port: t.port,
@@ -277,6 +279,9 @@ impl Gui {
         self.sync_window(&ctx);
         self.folder_window(&ctx);
         self.setup_window(&ctx);
+        if self.tailscale.show(self.rt.handle(), &ctx) {
+            self.refresh(ctx.clone(), true);
+        }
         #[cfg(any(target_os = "linux", windows))]
         self.internet_sharing.show(&ctx);
         self.power_window(&ctx);
@@ -347,7 +352,9 @@ impl Gui {
                         if net.refreshing {
                             ui.add(egui::Spinner::new().size(14.0));
                         }
-                        tailscale_chip(ui, net, width);
+                        if tailscale_chip(ui, net, width) {
+                            self.tailscale.open(self.rt.handle(), ui.ctx());
+                        }
                         for medium in [traffic::Medium::WiFi, traffic::Medium::Ethernet] {
                             link_chip(ui, medium, &self.meter, &self.links, width);
                         }
@@ -363,6 +370,7 @@ impl Gui {
         let button = Button::icon_only(Icon::Gear, "Setup and app options").height(26.0);
         let response = ui.add(button);
         let mut setup = false;
+        let mut tailscale = false;
         let mut restart = false;
         egui::Popup::menu(&response).show(|ui| {
             ui.set_min_width(220.0);
@@ -372,6 +380,15 @@ impl Gui {
                 .clicked()
             {
                 setup = true;
+            }
+            if ui
+                .button("Tailscale…")
+                .on_hover_text(
+                    "Connect, sign in, or change Tailscale settings via the Tailscale CLI",
+                )
+                .clicked()
+            {
+                tailscale = true;
             }
             #[cfg(any(target_os = "linux", windows))]
             if self.launcher.is_some() && ui.button("Internet sharing…").clicked() {
@@ -402,6 +419,9 @@ impl Gui {
         });
         if setup {
             self.open_setup(ui.ctx());
+        }
+        if tailscale {
+            self.tailscale.open(self.rt.handle(), ui.ctx());
         }
         if restart {
             self.restart_app();
@@ -1293,11 +1313,19 @@ impl Gui {
     }
 }
 
-/// Whether Tailscale is connected and as whom. Narrower than 1000 points it
-/// leaves out the address, and narrower than 700 the "Tailscale" label.
-fn tailscale_chip(ui: &mut Ui, net: &Network, width: f32) {
-    let response = egui::Frame::new()
-        .stroke(Stroke::new(1.0, theme::LINE_STRONG))
+/// Whether Tailscale is connected and as whom. Clicking it opens the
+/// Tailscale configuration dialog. Narrower than 1000 points it leaves out
+/// the address, and narrower than 700 the "Tailscale" label.
+fn tailscale_chip(ui: &mut Ui, net: &Network, width: f32) -> bool {
+    let frame = egui::Frame::new()
+        .stroke(Stroke::new(
+            1.0,
+            if net.shields_up && net.error.is_none() {
+                theme::AMBER
+            } else {
+                theme::LINE_STRONG
+            },
+        ))
         .corner_radius(14.0)
         .inner_margin(Margin::symmetric(10, 4))
         .show(ui, |ui| {
@@ -1309,25 +1337,53 @@ fn tailscale_chip(ui: &mut Ui, net: &Network, width: f32) {
                     ui.scope(|ui| {
                         ui.set_max_width(width);
                         let text = RichText::new(error).small().color(theme::RED);
-                        ui.add(egui::Label::new(text).truncate())
-                            .on_hover_text(error);
+                        ui.add(egui::Label::new(text).truncate().selectable(false));
                     });
                     widgets::dot(ui, theme::RED);
+                }
+                (Some(me), None) if net.shields_up => {
+                    ui.add(
+                        egui::Label::new(
+                            RichText::new("Incoming blocked")
+                                .small()
+                                .color(theme::AMBER),
+                        )
+                        .selectable(false),
+                    );
+                    let name = RichText::new(me.short_name()).font(theme::semibold(12.0));
+                    ui.add(egui::Label::new(name).truncate().selectable(false));
+                    if width >= 700.0 {
+                        ui.add(
+                            egui::Label::new(
+                                RichText::new("Tailscale").small().color(theme::MUTED),
+                            )
+                            .selectable(false),
+                        );
+                    }
+                    widgets::dot(ui, theme::AMBER);
                 }
                 (Some(me), None) => {
                     if width >= 1000.0
                         && let Some(ip) = me.ipv4()
                     {
-                        ui.label(
-                            RichText::new(ip.to_string())
-                                .monospace()
-                                .color(theme::MUTED),
+                        ui.add(
+                            egui::Label::new(
+                                RichText::new(ip.to_string())
+                                    .monospace()
+                                    .color(theme::MUTED),
+                            )
+                            .selectable(false),
                         );
                     }
                     let name = RichText::new(me.short_name()).font(theme::semibold(12.0));
-                    ui.add(egui::Label::new(name).truncate());
+                    ui.add(egui::Label::new(name).truncate().selectable(false));
                     if width >= 700.0 {
-                        ui.label(RichText::new("Tailscale").small().color(theme::MUTED));
+                        ui.add(
+                            egui::Label::new(
+                                RichText::new("Tailscale").small().color(theme::MUTED),
+                            )
+                            .selectable(false),
+                        );
                     }
                     widgets::dot(ui, theme::GREEN);
                 }
@@ -1335,19 +1391,34 @@ fn tailscale_chip(ui: &mut Ui, net: &Network, width: f32) {
                     let text = RichText::new("Checking Tailscale…")
                         .small()
                         .color(theme::MUTED);
-                    ui.label(text);
+                    ui.add(egui::Label::new(text).selectable(false));
                     widgets::dot(ui, theme::AMBER);
                 }
             });
-        })
-        .response;
-    if let (Some(me), None) = (&net.me, &net.error) {
-        let ip = me.ipv4().map(|ip| format!(" at {ip}")).unwrap_or_default();
-        response.on_hover_text(format!(
-            "Tailscale is connected: this is {}{ip}",
+        });
+    let response = ui
+        .interact(
+            frame.response.rect,
+            ui.scope_id().with("tailscale_chip"),
+            Sense::click(),
+        )
+        .on_hover_cursor(CursorIcon::PointingHand);
+    let hover = match (&net.me, &net.error) {
+        (_, Some(error)) => format!("{error}\nClick to configure Tailscale."),
+        (Some(me), None) if net.shields_up => format!(
+            "Tailscale is connected as {}, but Shields Up is blocking incoming connections. Click to configure Tailscale.",
             me.short_name()
-        ));
-    }
+        ),
+        (Some(me), None) => {
+            let ip = me.ipv4().map(|ip| format!(" at {ip}")).unwrap_or_default();
+            format!(
+                "Tailscale is connected: this is {}{ip}. Click to configure Tailscale.",
+                me.short_name()
+            )
+        }
+        (None, None) => "Click to configure Tailscale.".to_owned(),
+    };
+    response.on_hover_text(hover).clicked()
 }
 
 /// A rate in bits a second as `850k`, `12.3M` or `1.25G`, for a narrow
