@@ -242,6 +242,12 @@ per-stage times (`performance::Stages`, gathered by `stages::StageStats`):
 the host's encode and queue times from `HostTimings`, the time each frame's
 bytes took to arrive after its header, and decode time from pushing a frame
 into the playback pipeline until its picture reaches the video sink. The
+host queue time is taken when the frame is handed to QUIC, so waiting on QUIC
+flow control shows up in neither host queue nor transfer; transfer starts once
+the header has arrived, so it leaves out one-way network delay (the round-trip
+time covers that). Forwarded samples keep the `Sample` encoding older builds
+expect and carry `Stages` as the fourth `Hello` extension
+(`proto::HelloExtensions`). The
 record has no wall-clock timestamp, session identifier, or peer or user
 data. It stays in the local application data directory.
 

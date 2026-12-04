@@ -16,9 +16,7 @@ use tokio::task::JoinSet;
 
 use crate::media::{self, Pipe};
 use crate::profile::Profile;
-use crate::proto::{
-    self, ClientControl, Hello, HostInfo, Input, MouseButton, Reply, Request, VideoFrame,
-};
+use crate::proto::{self, ClientControl, HostInfo, Input, MouseButton, Reply, Request, VideoFrame};
 use crate::{
     clipboard, cursor, hosting, lan, linked, net, power, preview, seat, stages, sync, tailnet,
     transfer, update,
@@ -361,18 +359,13 @@ async fn handle(
             }
         }
     };
-    let (conn, mut send, recv, (hello, viewer, route_note, media_features)) =
+    let (conn, mut send, recv, (hello, extensions)) =
         tokio::time::timeout(Duration::from_secs(5), async {
             let conn = incoming.await?;
             let (send, mut recv) = conn.accept_bi().await?;
-            let hello = proto::read_msg_with3::<
-                Hello,
-                proto::Viewer,
-                proto::RouteNote,
-                proto::MediaFeatures,
-            >(&mut recv)
-            .await?
-            .context("client sent no hello")?;
+            let hello = proto::read_hello(&mut recv)
+                .await?
+                .context("client sent no hello")?;
             anyhow::Ok((conn, send, recv, hello))
         })
         .await
@@ -391,7 +384,7 @@ async fn handle(
     }
     let (profile, device) = match (peer, hello.request) {
         (Some(peer), Request::Probe) => {
-            let choice = crate::routes::exchange(peer.device, route_note.choice).await;
+            let choice = crate::routes::exchange(peer.device, extensions.route_note.choice).await;
             let note = proto::RouteNote { choice };
             let linked = tokio::task::spawn_blocking(|| linked::Registry::load().enabled_apps())
                 .await
@@ -407,6 +400,10 @@ async fn handle(
             return serve_linked(send, recv, peer.device, app).await;
         }
         (Some(_), Request::Performance { build, sample }) => {
+            let sample = crate::performance::Sample {
+                stages: extensions.stages,
+                ..sample
+            };
             let result =
                 tokio::task::spawn_blocking(move || crate::performance::receive(&build, sample))
                     .await?;
@@ -580,7 +577,8 @@ async fn handle(
         (None, Request::LanProbe { key }) => {
             return match shared.lan.device_for(&key) {
                 Some(device) => {
-                    let choice = crate::routes::exchange(device, route_note.choice).await;
+                    let choice =
+                        crate::routes::exchange(device, extensions.route_note.choice).await;
                     let note = proto::RouteNote { choice };
                     reply_with(&mut send, Reply::Info(shared.info()), (build(), note)).await
                 }
@@ -627,8 +625,8 @@ async fn handle(
         send,
         recv,
         encoder_settings,
-        viewer,
-        media_features.timings,
+        extensions.viewer,
+        extensions.media.timings,
         &shared,
         &device,
     )
@@ -1731,7 +1729,7 @@ mod local_host_smoke {
         let (mut send, mut recv) = conn.open_bi().await?;
         proto::write_msg(
             &mut send,
-            &Hello {
+            &proto::Hello {
                 version: proto::VERSION,
                 request,
             },

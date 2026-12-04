@@ -666,9 +666,9 @@ and keep Computer Link hosting enabled. On each other viewing computer,
 run `cl performance forward <master-device>` with the master's Tailscale
 name or IP address. Use `--port` if the master hosts on a custom port.
 Both computers must run a version that supports forwarding and be signed
-in to Tailscale as the same user. Samples now carry stage times, so the master
-and the viewer need to run versions from the same side of that change for
-forwarded samples to arrive. Forwarding applies to new viewer sessions.
+in to Tailscale as the same user. Forwarded samples include the stage times
+when both computers run a version that records them; older versions still
+exchange the other measurements. Forwarding applies to new viewer sessions.
 
 The master adds received samples to its own `performance.jsonl`. The viewer
 keeps its local log when the master is unreachable. Forwarding sends new

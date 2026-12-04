@@ -33,7 +33,9 @@
 //! capability flag (false when missing), then the host's enabled linked apps
 //! (empty when missing). `Reply::Accepted` carries `FileFeatures`, then
 //! `InputFeatures`, then `MediaFeatures`. A desktop session's `Hello` carries
-//! `Viewer`, an empty `RouteNote`, then `MediaFeatures`.
+//! `Viewer`, an empty `RouteNote`, then `MediaFeatures`; a forwarded
+//! performance sample's `Hello` carries empty ones of those, then the
+//! sample's `Stages` (`HelloExtensions`).
 //!
 //! Audio travels as QUIC datagrams: an 8-byte timestamp followed by one Opus
 //! packet.
@@ -759,6 +761,55 @@ where
     Ok((msg, first, second, third))
 }
 
+/// Everything a `Hello` can carry after its body, each falling back to its
+/// default when the peer sent none: `Viewer`, `RouteNote`, `MediaFeatures`,
+/// then a forwarded performance sample's `Stages`.
+#[derive(Debug, Default, Clone, Copy)]
+pub struct HelloExtensions {
+    pub viewer: Viewer,
+    pub route_note: RouteNote,
+    pub media: MediaFeatures,
+    pub stages: crate::performance::Stages,
+}
+
+/// Reads a connection's `Hello` and its extensions.
+pub async fn read_hello(recv: &mut quinn::RecvStream) -> Result<Option<(Hello, HelloExtensions)>> {
+    let Some(body) = read_frame(recv).await? else {
+        return Ok(None);
+    };
+    Ok(Some(split_hello(&body)?))
+}
+
+fn split_hello(body: &[u8]) -> Result<(Hello, HelloExtensions)> {
+    let (hello, rest) = postcard::take_from_bytes(body).context("malformed message")?;
+    let (viewer, rest) = take_extension(rest);
+    let (route_note, rest) = take_extension(rest);
+    let (media, rest) = take_extension(rest);
+    let (stages, _) = take_extension(rest);
+    Ok((
+        hello,
+        HelloExtensions {
+            viewer,
+            route_note,
+            media,
+            stages,
+        },
+    ))
+}
+
+/// The extensions a performance forwarder appends to its `Hello`: the slots
+/// before `Stages` left empty.
+pub fn performance_extensions(
+    stages: crate::performance::Stages,
+) -> (Viewer, RouteNote, MediaFeatures, crate::performance::Stages) {
+    (
+        Viewer::default(),
+        RouteNote::default(),
+        MediaFeatures::default(),
+        stages,
+    )
+}
+
 pub(crate) struct ProbeReply {
     pub reply: Reply,
     pub build: HostBuild,
@@ -886,15 +937,42 @@ mod tests {
 
     #[tokio::test]
     async fn video_frames_without_timings_keep_the_old_13_byte_header() {
-        // An older viewer reads exactly this layout.
-        let mut header = [0u8; 13];
-        header[0..4].copy_from_slice(&3000u32.to_le_bytes());
-        header[4..12].copy_from_slice(&16_667u64.to_le_bytes());
         let got = video_round_trip(vec![frame(16_667, None)], false).await;
         assert_eq!(got.len(), 1);
         assert_eq!(got[0].timestamp_us, 16_667);
         assert_eq!(got[0].host, None);
-        assert_eq!(VideoHeader::SIZE, header.len());
+
+        // An older viewer reads exactly this layout: length, timestamp,
+        // keyframe flag, then the payload.
+        let (server, _) = crate::net::test_server("127.0.0.1:0".parse().unwrap()).unwrap();
+        let addr = server.local_addr().unwrap();
+        let host = tokio::spawn(async move {
+            let conn = server.accept().await.unwrap().await.unwrap();
+            let mut out = conn.open_uni().await.unwrap();
+            frame(16_667, None).write(&mut out).await.unwrap();
+            out.finish().unwrap();
+            conn.closed().await;
+        });
+        let client = crate::net::client().unwrap();
+        let conn = client
+            .connect(addr, crate::net::CERT_NAME)
+            .unwrap()
+            .await
+            .unwrap();
+        let bytes = conn
+            .accept_uni()
+            .await
+            .unwrap()
+            .read_to_end(1 << 20)
+            .await
+            .unwrap();
+        conn.close(0u32.into(), b"");
+        let _ = host.await;
+        let mut header = vec![0xb8, 0x0b, 0, 0]; // 3000
+        header.extend([0x1b, 0x41, 0, 0, 0, 0, 0, 0]); // 16667
+        header.push(0); // delta frame
+        assert_eq!(&bytes[..13], header.as_slice());
+        assert_eq!(bytes.len(), 13 + 3000);
     }
 
     fn session_hello() -> Hello {
@@ -910,6 +988,46 @@ mod tests {
         let mut body = postcard::to_stdvec(msg).unwrap();
         body.extend(postcard::to_stdvec(ext).unwrap());
         body
+    }
+
+    #[test]
+    fn forwarded_samples_carry_stage_times_without_changing_the_sample() {
+        let sample = crate::performance::Sample {
+            received_fps: 60.0,
+            video_mbit_per_sec: 30.0,
+            rtt_ms: 2.0,
+            frame_jitter_avg_ms: 0.2,
+            frame_jitter_max_ms: 0.5,
+            stages: crate::performance::Stages {
+                encode_ms: Some(3.4),
+                decode_avg_ms: Some(2.5),
+                ..Default::default()
+            },
+        };
+        let hello = Hello {
+            version: VERSION,
+            request: Request::Performance {
+                build: "0.1.0".into(),
+                sample,
+            },
+        };
+        // The sample's own bytes are what older builds send and expect:
+        // five f64s, with the stage times in an extension.
+        let old = postcard::to_stdvec(&hello).unwrap();
+        assert_eq!(old.len(), 1 + 1 + 1 + 5 + 5 * 8);
+        let new = body(&hello, &performance_extensions(sample.stages));
+
+        let (_, ext) = split_hello(&new).unwrap();
+        assert_eq!(ext.stages, sample.stages);
+        let (read, ext) = split_hello(&old).unwrap();
+        assert_eq!(ext.stages, crate::performance::Stages::default());
+        assert!(matches!(read.request, Request::Performance { .. }));
+        // An older master still reads the request.
+        let (read, _, _): (Hello, Viewer, RouteNote) = split_ext2(&new).unwrap();
+        assert!(matches!(
+            read.request,
+            Request::Performance { sample, .. } if sample.rtt_ms == 2.0
+        ));
     }
 
     #[test]
@@ -944,13 +1062,13 @@ mod tests {
         assert!(seen.cursor);
 
         // The viewer learns from `Accepted` whether the host appends them.
-        let accepted = Reply::Refused(String::new());
+        let reply = Reply::Refused(String::new());
         let features = (FileFeatures { resume: true }, InputFeatures { text: true });
         let new_reply = body(
-            &accepted,
+            &reply,
             &(features.0, features.1, MediaFeatures { timings: true }),
         );
-        let old_reply = body(&accepted, &features);
+        let old_reply = body(&reply, &features);
         let (_, _, input, media): (Reply, FileFeatures, InputFeatures, MediaFeatures) =
             split_ext3(&new_reply).unwrap();
         assert!(media.timings && input.text);

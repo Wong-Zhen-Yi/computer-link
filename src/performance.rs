@@ -67,7 +67,7 @@ pub async fn forward(destination: SocketAddr, sample: Sample) -> Result<()> {
         let endpoint = net::client()?;
         let conn = client::open(&endpoint, destination).await?;
         let (mut send, mut recv) = conn.open_bi().await?;
-        proto::write_msg(
+        proto::write_msg_with(
             &mut send,
             &Hello {
                 version: proto::VERSION,
@@ -76,6 +76,7 @@ pub async fn forward(destination: SocketAddr, sample: Sample) -> Result<()> {
                     sample,
                 },
             },
+            &proto::performance_extensions(sample.stages),
         )
         .await?;
         send.finish()?;
@@ -119,6 +120,7 @@ pub fn receive(build: &str, sample: Sample) -> Result<()> {
             sample.frame_jitter_max_ms
         ]
         .into_iter()
+        .chain(sample.stages.values().into_iter().flatten())
         .all(|number| (0.0..=1e9).contains(&number)),
         "invalid performance measurements"
     );
@@ -132,6 +134,9 @@ pub struct Sample {
     pub rtt_ms: f64,
     pub frame_jitter_avg_ms: f64,
     pub frame_jitter_max_ms: f64,
+    /// Not part of the sample's own encoding, which older builds expect to
+    /// stay five numbers. Forwarding sends it as a `Hello` extension.
+    #[serde(skip)]
     pub stages: Stages,
 }
 
@@ -162,6 +167,24 @@ impl Stages {
         decode_avg_ms: None,
         decode_max_ms: None,
     };
+}
+
+impl Stages {
+    /// Every stage time with its `performance.jsonl` key.
+    fn named(&self) -> [(&'static str, Option<f64>); 6] {
+        [
+            ("encode_ms", self.encode_ms),
+            ("host_queue_ms", self.host_queue_ms),
+            ("transfer_avg_ms", self.transfer_avg_ms),
+            ("transfer_max_ms", self.transfer_max_ms),
+            ("decode_avg_ms", self.decode_avg_ms),
+            ("decode_max_ms", self.decode_max_ms),
+        ]
+    }
+
+    fn values(&self) -> [Option<f64>; 6] {
+        self.named().map(|(_, value)| value)
+    }
 }
 
 impl Sample {
@@ -236,15 +259,7 @@ impl Log {
             "frame_jitter_avg_ms": round(sample.frame_jitter_avg_ms),
             "frame_jitter_max_ms": round(sample.frame_jitter_max_ms),
         });
-        let s = sample.stages;
-        for (key, value) in [
-            ("encode_ms", s.encode_ms),
-            ("host_queue_ms", s.host_queue_ms),
-            ("transfer_avg_ms", s.transfer_avg_ms),
-            ("transfer_max_ms", s.transfer_max_ms),
-            ("decode_avg_ms", s.decode_avg_ms),
-            ("decode_max_ms", s.decode_max_ms),
-        ] {
+        for (key, value) in sample.stages.named() {
             if let Some(value) = value {
                 record[key] = round(value).into();
             }

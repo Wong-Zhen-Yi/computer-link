@@ -144,7 +144,7 @@ impl StatsBorder {
         let stages = sample.stages;
         for (name, ms) in [
             ("encode", stages.encode_ms),
-            ("queue", stages.host_queue_ms),
+            ("host queue", stages.host_queue_ms),
             ("transfer", stages.transfer_avg_ms),
             ("decode", stages.decode_avg_ms),
         ] {
