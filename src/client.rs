@@ -31,7 +31,7 @@ use crate::proto::{
     VideoFrame,
 };
 use crate::tailnet::{self, Path};
-use crate::{clipboard, net, performance, transfer};
+use crate::{clipboard, net, performance, stages, transfer};
 
 #[cfg(target_os = "linux")]
 mod stats_border;
@@ -89,7 +89,7 @@ pub fn run(opts: Options) -> Result<()> {
         max_fps: media::viewer_fps(decoder, profile),
         cursor: !opts.view_only,
     };
-    let (conn, session, control, via, (features, input_features)) =
+    let (conn, session, control, via, (features, input_features, media_features)) =
         rt.block_on(connect(&target, profile, viewer, opts.route))?;
     announce(&session, via, decoder);
     log::info!(
@@ -131,6 +131,7 @@ pub fn run(opts: Options) -> Result<()> {
         session,
         features,
         input_features,
+        media_features,
         decoders,
         proxy: event_loop.create_proxy(),
         window: None,
@@ -178,7 +179,7 @@ type Connected = (
     Session,
     Control,
     &'static str,
-    (FileFeatures, InputFeatures),
+    (FileFeatures, InputFeatures, proto::MediaFeatures),
 );
 
 fn attach_clipboard(
@@ -388,20 +389,26 @@ async fn connect(
             version: proto::VERSION,
             request,
         },
-        &viewer,
+        &(
+            viewer,
+            proto::RouteNote::default(),
+            proto::MediaFeatures { timings: true },
+        ),
     )
     .await?;
     let reply = tokio::time::timeout(
         Duration::from_secs(15),
-        proto::read_msg_with2::<Reply, FileFeatures, InputFeatures>(&mut recv),
+        proto::read_msg_with3::<Reply, FileFeatures, InputFeatures, proto::MediaFeatures>(
+            &mut recv,
+        ),
     )
     .await
     .context("the host did not start streaming in time")??;
     match reply {
-        Some((Reply::Accepted(session), files, input)) => {
-            Ok((conn, session, (send, recv), via, (files, input)))
+        Some((Reply::Accepted(session), files, input, media)) => {
+            Ok((conn, session, (send, recv), via, (files, input, media)))
         }
-        Some((Reply::Refused(why), _, _)) => bail!("the host refused: {why}"),
+        Some((Reply::Refused(why), _, _, _)) => bail!("the host refused: {why}"),
         _ => bail!("unexpected reply from the host"),
     }
 }
@@ -909,6 +916,7 @@ struct Stats {
     bytes: u64,
     late_sum_ns: u64,
     late_max_ns: u64,
+    stages: stages::StageStats,
 }
 
 struct ClientMedia {
@@ -1042,6 +1050,8 @@ struct App {
     features: FileFeatures,
     /// What the host supports for typed text (`Input::Text`).
     input_features: InputFeatures,
+    /// Whether the host appends its stage times to video frames.
+    media_features: proto::MediaFeatures,
     decoders: VecDeque<String>,
     proxy: EventLoopProxy<UserEvent>,
     window: Option<Arc<Window>>,
@@ -1136,6 +1146,26 @@ impl App {
                     },
                 );
         }
+        // Decode time: from handing a frame to the pipeline until its picture
+        // reaches the sink.
+        let decoding = Arc::new(Mutex::new(stages::Pending::default()));
+        {
+            let decoding = decoding.clone();
+            let stats = stats.clone();
+            sink.static_pad("sink")
+                .context("video sink has no input pad")?
+                .add_probe(gst::PadProbeType::BUFFER, move |_, info| {
+                    if let Some(pts) = info.buffer().and_then(|b| b.pts())
+                        && let Some(took) = decoding
+                            .lock()
+                            .unwrap()
+                            .finish(pts.nseconds(), Instant::now())
+                    {
+                        stats.lock().unwrap().stages.decoded(took);
+                    }
+                    gst::PadProbeReturn::Ok
+                });
+        }
         let id = self.conn.stable_id();
         #[cfg(target_os = "linux")]
         let stats_border = match x11_window_id(window).and_then(|parent| {
@@ -1183,15 +1213,18 @@ impl App {
         let rx_stats = stats.clone();
         // A view-only viewer doesn't ask for pointer shapes.
         let pointer = (!self.opts.view_only).then(|| self.proxy.clone());
+        let timings = self.media_features.timings;
         self.rt.spawn(async move {
-            let event =
-                match receive_video(conn, video_src, playout, rx_stats, pointer, progress).await {
-                    Ok(()) => UserEvent::StreamEnded(id, "the host ended the session".into()),
-                    Err(e) if e.is::<gst::FlowError>() || e.is::<PlaybackStalled>() => {
-                        UserEvent::PlaybackFailed(id, format!("{e:#}"))
-                    }
-                    Err(e) => UserEvent::StreamEnded(id, format!("{e:#}")),
-                };
+            let received = receive_video(
+                conn, video_src, playout, rx_stats, timings, decoding, pointer, progress,
+            );
+            let event = match received.await {
+                Ok(()) => UserEvent::StreamEnded(id, "the host ended the session".into()),
+                Err(e) if e.is::<gst::FlowError>() || e.is::<PlaybackStalled>() => {
+                    UserEvent::PlaybackFailed(id, format!("{e:#}"))
+                }
+                Err(e) => UserEvent::StreamEnded(id, format!("{e:#}")),
+            };
             let _ = proxy.send_event(event);
         });
 
@@ -1265,11 +1298,12 @@ impl App {
     }
 
     fn resume_connection(&mut self, event_loop: &ActiveEventLoop, connected: Connected) {
-        let (conn, session, control, via, (features, input_features)) = connected;
+        let (conn, session, control, via, (features, input_features, media_features)) = connected;
         self.conn = conn;
         self.session = session;
         self.features = features;
         self.input_features = input_features;
+        self.media_features = media_features;
         self.reconnecting = false;
         announce(&self.session, via, self.decoder());
         let Some(window) = self.window.clone() else {
@@ -1790,11 +1824,14 @@ fn start_audio(profile: Profile, playout: &Playout) -> Result<(Pipe, AppSrc)> {
     Ok((pipe, src))
 }
 
+#[allow(clippy::too_many_arguments)]
 async fn receive_video(
     conn: quinn::Connection,
     src: AppSrc,
     playout: Arc<Playout>,
     stats: Arc<Mutex<Stats>>,
+    timings: bool,
+    decoding: Arc<Mutex<stages::Pending>>,
     pointer: Option<EventLoopProxy<UserEvent>>,
     progress: Option<PlaybackWatch>,
 ) -> Result<()> {
@@ -1803,7 +1840,7 @@ async fn receive_video(
     if let Some(proxy) = pointer {
         tokio::spawn(receive_pointer(conn.clone(), proxy));
     }
-    while let Some(frame) = VideoFrame::read(&mut recv).await? {
+    while let Some(frame) = VideoFrame::read(&mut recv, timings).await? {
         if progress
             .as_ref()
             .is_some_and(|p| p.lock().unwrap().input(Instant::now()))
@@ -1818,7 +1855,12 @@ async fn receive_video(
             stats.bytes += frame.data.len() as u64;
             stats.late_sum_ns += late;
             stats.late_max_ns = stats.late_max_ns.max(late);
+            stats.stages.received(frame.host, frame.transfer);
         }
+        decoding
+            .lock()
+            .unwrap()
+            .start(pts.nseconds(), Instant::now());
 
         let mut buffer = gst::Buffer::from_mut_slice(frame.data);
         {
@@ -1922,6 +1964,7 @@ async fn report(
             bytes,
             late_sum_ns,
             late_max_ns,
+            mut stages,
         } = std::mem::take(&mut *stats.lock().unwrap());
         let now = tokio::time::Instant::now();
         let secs = (now - last).as_secs_f64();
@@ -1932,20 +1975,14 @@ async fn report(
             rtt_ms: conn.rtt().as_secs_f64() * 1000.0,
             frame_jitter_avg_ms: late_sum_ns as f64 / frames.max(1) as f64 / 1e6,
             frame_jitter_max_ms: late_max_ns as f64 / 1e6,
+            stages: stages.take(),
         };
         #[cfg(target_os = "linux")]
         let _ = proxy.send_event(UserEvent::RefreshStatsBorder(
             conn.stable_id(),
             Some(sample),
         ));
-        log::info!(
-            "{:.0} fps, {:.1} Mbit/s, round trip {:.1} ms, frame jitter avg {:.1} ms / max {:.1} ms",
-            sample.received_fps,
-            sample.video_mbit_per_sec,
-            sample.rtt_ms,
-            sample.frame_jitter_avg_ms,
-            sample.frame_jitter_max_ms,
-        );
+        log::info!("{}", sample.describe());
         if let Some(log) = performance_log.clone() {
             let _ = tokio::task::spawn_blocking(move || {
                 if log.record(sample).is_err() {

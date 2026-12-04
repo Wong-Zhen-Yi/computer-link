@@ -27,6 +27,7 @@ mod proto;
 mod routes;
 mod seat;
 mod settings;
+mod stages;
 mod sync;
 mod tailnet;
 mod terminal;

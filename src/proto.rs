@@ -24,19 +24,22 @@
 //! Some messages carry an optional extension after their postcard body, inside
 //! the same length-prefixed frame (`write_msg_with`). Older peers stop reading
 //! at the end of the message they know, so they ignore it, and a reader falls
-//! back to the extension's default when it is missing. A second extension can
-//! follow the first (`read_msg_with2`); the first then can't grow any more,
-//! since a reader that knows both takes the bytes after it as the second.
+//! back to the extension's default when it is missing. Further extensions can
+//! follow the first (`read_msg_with3` reads up to three); every one but the
+//! last then can't grow any more, since a reader that knows the next one
+//! takes the bytes after it as that one.
 //! The `Hello` of a probe carries `Viewer` then `RouteNote`, and the probe's
 //! `Reply::Info` carries `HostBuild`, `RouteNote`, an optional remote update
 //! capability flag (false when missing), then the host's enabled linked apps
 //! (empty when missing). `Reply::Accepted` carries `FileFeatures`, then
-//! `InputFeatures`.
+//! `InputFeatures`, then `MediaFeatures`. A desktop session's `Hello` carries
+//! `Viewer`, an empty `RouteNote`, then `MediaFeatures`.
 //!
 //! Audio travels as QUIC datagrams: an 8-byte timestamp followed by one Opus
 //! packet.
 
 use std::net::Ipv4Addr;
+use std::time::{Duration, Instant};
 
 use anyhow::{Context, Result, bail};
 use serde::{Deserialize, Serialize, de::DeserializeOwned};
@@ -373,6 +376,15 @@ pub struct InputFeatures {
     pub text: bool,
 }
 
+/// The third extension on a desktop session's `Hello` (after `Viewer` and an
+/// empty `RouteNote`) and on `Reply::Accepted` (after `InputFeatures`). The
+/// viewer asks for `timings`, and the host answers whether it appends
+/// `HostTimings` to every video frame header. Older peers send none.
+#[derive(Debug, Default, Clone, Copy, Serialize, Deserialize)]
+pub struct MediaFeatures {
+    pub timings: bool,
+}
+
 /// The extension a sender appends to `Upload` when the host supports resuming.
 #[derive(Debug, Default, Clone, Copy, Serialize, Deserialize)]
 pub struct UploadResume {
@@ -513,10 +525,31 @@ pub struct VideoFrame {
     pub timestamp_us: u64,
     pub keyframe: bool,
     pub data: Vec<u8>,
+    /// How long the frame spent on the host, sent only when both sides
+    /// agreed on `MediaFeatures::timings`.
+    pub host: Option<HostTimings>,
+    /// On the viewer: how long the frame's bytes took to arrive once its
+    /// header had, about the time it spent crossing the network.
+    pub transfer: Duration,
+}
+
+/// A frame's host-side stage times, appended to its header when negotiated.
+#[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
+pub struct HostTimings {
+    /// From screen capture until the encoder handed the frame over.
+    pub encode_us: u32,
+    /// From the encoder until the frame was written to the video stream.
+    pub queue_us: u32,
+}
+
+impl HostTimings {
+    const SIZE: usize = 8;
 }
 
 impl VideoFrame {
-    pub async fn read(recv: &mut quinn::RecvStream) -> Result<Option<Self>> {
+    /// Reads the next frame. `timings` says whether the host agreed to append
+    /// `HostTimings` to each header.
+    pub async fn read(recv: &mut quinn::RecvStream, timings: bool) -> Result<Option<Self>> {
         let mut header = [0; VideoHeader::SIZE];
         match recv.read_exact(&mut header).await {
             Ok(()) => {}
@@ -527,12 +560,25 @@ impl VideoFrame {
         if header.len as usize > MAX_FRAME {
             bail!("video frame too large ({} bytes)", header.len);
         }
+        let host = if timings {
+            let mut b = [0; HostTimings::SIZE];
+            recv.read_exact(&mut b).await?;
+            Some(HostTimings {
+                encode_us: u32::from_le_bytes(b[0..4].try_into().unwrap()),
+                queue_us: u32::from_le_bytes(b[4..8].try_into().unwrap()),
+            })
+        } else {
+            None
+        };
+        let started = Instant::now();
         let mut data = vec![0; header.len as usize];
         recv.read_exact(&mut data).await?;
         Ok(Some(Self {
             timestamp_us: header.timestamp_us,
             keyframe: header.keyframe,
             data,
+            host,
+            transfer: started.elapsed(),
         }))
     }
 
@@ -547,10 +593,12 @@ impl VideoFrame {
         };
         // Hand ownership of the payload to Quinn's send buffer. Writing a
         // borrowed slice would copy it while holding the connection lock.
-        let mut chunks = [
-            bytes::Bytes::copy_from_slice(&header.encode()),
-            self.data.into(),
-        ];
+        let mut head = header.encode().to_vec();
+        if let Some(t) = self.host {
+            head.extend_from_slice(&t.encode_us.to_le_bytes());
+            head.extend_from_slice(&t.queue_us.to_le_bytes());
+        }
+        let mut chunks = [bytes::Bytes::from(head), self.data.into()];
         send.write_all_chunks(&mut chunks).await?;
         Ok(())
     }
@@ -666,19 +714,8 @@ pub async fn read_msg_with<T: DeserializeOwned, E: DeserializeOwned + Default>(
     Ok(Some(split_ext(&body)?))
 }
 
-/// Like `read_msg_with`, with a second extension after the first.
-pub async fn read_msg_with2<T, E1, E2>(recv: &mut quinn::RecvStream) -> Result<Option<(T, E1, E2)>>
-where
-    T: DeserializeOwned,
-    E1: DeserializeOwned + Default,
-    E2: DeserializeOwned + Default,
-{
-    let Some(body) = read_frame(recv).await? else {
-        return Ok(None);
-    };
-    Ok(Some(split_ext2(&body)?))
-}
-
+/// How an older peer that knows two extensions reads a message.
+#[cfg(test)]
 fn split_ext2<T, E1, E2>(body: &[u8]) -> Result<(T, E1, E2)>
 where
     T: DeserializeOwned,
@@ -689,6 +726,37 @@ where
     let (first, rest) = take_extension(rest);
     let (second, _) = take_extension(rest);
     Ok((msg, first, second))
+}
+
+/// Reads one message and up to three extensions after it, each falling back
+/// to its default when an older peer sent none.
+pub async fn read_msg_with3<T, E1, E2, E3>(
+    recv: &mut quinn::RecvStream,
+) -> Result<Option<(T, E1, E2, E3)>>
+where
+    T: DeserializeOwned,
+    E1: DeserializeOwned + Default,
+    E2: DeserializeOwned + Default,
+    E3: DeserializeOwned + Default,
+{
+    let Some(body) = read_frame(recv).await? else {
+        return Ok(None);
+    };
+    Ok(Some(split_ext3(&body)?))
+}
+
+fn split_ext3<T, E1, E2, E3>(body: &[u8]) -> Result<(T, E1, E2, E3)>
+where
+    T: DeserializeOwned,
+    E1: DeserializeOwned + Default,
+    E2: DeserializeOwned + Default,
+    E3: DeserializeOwned + Default,
+{
+    let (msg, rest) = postcard::take_from_bytes(body).context("malformed message")?;
+    let (first, rest) = take_extension(rest);
+    let (second, rest) = take_extension(rest);
+    let (third, _) = take_extension(rest);
+    Ok((msg, first, second, third))
 }
 
 pub(crate) struct ProbeReply {
@@ -757,6 +825,143 @@ async fn read_frame(recv: &mut quinn::RecvStream) -> Result<Option<Vec<u8>>> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// Sends `frames` over a real QUIC stream and reads them back, reading
+    /// stage timings only when `timings` was negotiated.
+    async fn video_round_trip(frames: Vec<VideoFrame>, timings: bool) -> Vec<VideoFrame> {
+        let (server, _) = crate::net::test_server("127.0.0.1:0".parse().unwrap()).unwrap();
+        let addr = server.local_addr().unwrap();
+        let host = tokio::spawn(async move {
+            let conn = server.accept().await.unwrap().await.unwrap();
+            let mut out = conn.open_uni().await.unwrap();
+            for frame in frames {
+                frame.write(&mut out).await.unwrap();
+            }
+            out.finish().unwrap();
+            conn.closed().await;
+        });
+        let client = crate::net::client().unwrap();
+        let conn = client
+            .connect(addr, crate::net::CERT_NAME)
+            .unwrap()
+            .await
+            .unwrap();
+        let mut recv = conn.accept_uni().await.unwrap();
+        let mut got = Vec::new();
+        while let Some(frame) = VideoFrame::read(&mut recv, timings).await.unwrap() {
+            got.push(frame);
+        }
+        conn.close(0u32.into(), b"");
+        let _ = host.await;
+        got
+    }
+
+    fn frame(timestamp_us: u64, host: Option<HostTimings>) -> VideoFrame {
+        VideoFrame {
+            timestamp_us,
+            keyframe: timestamp_us == 0,
+            data: vec![7; 3000],
+            host,
+            transfer: Duration::ZERO,
+        }
+    }
+
+    #[tokio::test]
+    async fn video_frames_carry_host_stage_timings_when_negotiated() {
+        let timings = HostTimings {
+            encode_us: 4_812,
+            queue_us: 133,
+        };
+        let got = video_round_trip(
+            vec![frame(0, Some(timings)), frame(16_667, Some(timings))],
+            true,
+        )
+        .await;
+        assert_eq!(got.len(), 2);
+        assert_eq!(got[1].timestamp_us, 16_667);
+        assert!(got[0].keyframe && !got[1].keyframe);
+        assert_eq!(got[1].data, vec![7; 3000]);
+        assert_eq!(got[1].host, Some(timings));
+    }
+
+    #[tokio::test]
+    async fn video_frames_without_timings_keep_the_old_13_byte_header() {
+        // An older viewer reads exactly this layout.
+        let mut header = [0u8; 13];
+        header[0..4].copy_from_slice(&3000u32.to_le_bytes());
+        header[4..12].copy_from_slice(&16_667u64.to_le_bytes());
+        let got = video_round_trip(vec![frame(16_667, None)], false).await;
+        assert_eq!(got.len(), 1);
+        assert_eq!(got[0].timestamp_us, 16_667);
+        assert_eq!(got[0].host, None);
+        assert_eq!(VideoHeader::SIZE, header.len());
+    }
+
+    fn session_hello() -> Hello {
+        Hello {
+            version: VERSION,
+            request: Request::Session {
+                profile: Profile::Game,
+            },
+        }
+    }
+
+    fn body<T: Serialize, E: Serialize>(msg: &T, ext: &E) -> Vec<u8> {
+        let mut body = postcard::to_stdvec(msg).unwrap();
+        body.extend(postcard::to_stdvec(ext).unwrap());
+        body
+    }
+
+    #[test]
+    fn stage_timings_are_used_only_when_both_sides_ask() {
+        let viewer = Viewer {
+            max_fps: 60,
+            cursor: true,
+        };
+        let new_hello = body(
+            &session_hello(),
+            &(
+                viewer,
+                RouteNote::default(),
+                MediaFeatures { timings: true },
+            ),
+        );
+        let old_hello = body(&session_hello(), &viewer);
+
+        // A new host sees which viewers ask for timings.
+        let (_, seen, _, media): (Hello, Viewer, RouteNote, MediaFeatures) =
+            split_ext3(&new_hello).unwrap();
+        assert!(media.timings);
+        assert_eq!(seen.max_fps, 60);
+        let (_, seen, _, media): (Hello, Viewer, RouteNote, MediaFeatures) =
+            split_ext3(&old_hello).unwrap();
+        assert!(!media.timings);
+        assert!(seen.cursor);
+
+        // An older host still reads the viewer's frame-rate and pointer wishes.
+        let (_, seen, _): (Hello, Viewer, RouteNote) = split_ext2(&new_hello).unwrap();
+        assert_eq!(seen.max_fps, 60);
+        assert!(seen.cursor);
+
+        // The viewer learns from `Accepted` whether the host appends them.
+        let accepted = Reply::Refused(String::new());
+        let features = (FileFeatures { resume: true }, InputFeatures { text: true });
+        let new_reply = body(
+            &accepted,
+            &(features.0, features.1, MediaFeatures { timings: true }),
+        );
+        let old_reply = body(&accepted, &features);
+        let (_, _, input, media): (Reply, FileFeatures, InputFeatures, MediaFeatures) =
+            split_ext3(&new_reply).unwrap();
+        assert!(media.timings && input.text);
+        let (_, _, _, media): (Reply, FileFeatures, InputFeatures, MediaFeatures) =
+            split_ext3(&old_reply).unwrap();
+        assert!(!media.timings);
+        // An older viewer still sees the host's file and input features.
+        let (_, files, input): (Reply, FileFeatures, InputFeatures) =
+            split_ext2(&new_reply).unwrap();
+        assert!(files.resume && input.text);
+    }
 
     #[test]
     fn desktop_profile_wire_values_are_unchanged() {
@@ -1099,6 +1304,8 @@ mod tests {
                 timestamp_us: 42,
                 keyframe: true,
                 data: data.clone(),
+                host: None,
+                transfer: Duration::ZERO,
             }
             .write(&mut send)
             .await?;
@@ -1106,6 +1313,8 @@ mod tests {
                 timestamp_us: 43,
                 keyframe: false,
                 data: vec![7, 8],
+                host: None,
+                transfer: Duration::ZERO,
             }
             .write(&mut send)
             .await?;
@@ -1124,14 +1333,14 @@ mod tests {
             recv.read_exact(&mut received).await?;
             assert_eq!(received, data);
 
-            let frame = VideoFrame::read(&mut recv)
+            let frame = VideoFrame::read(&mut recv, false)
                 .await?
                 .context("missing delta frame")?;
             assert_eq!(
                 (frame.timestamp_us, frame.keyframe, frame.data),
                 (43, false, vec![7, 8])
             );
-            assert!(VideoFrame::read(&mut recv).await?.is_none());
+            assert!(VideoFrame::read(&mut recv, false).await?.is_none());
             Ok(())
         };
         tokio::time::timeout(std::time::Duration::from_secs(10), async {

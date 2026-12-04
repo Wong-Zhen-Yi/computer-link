@@ -132,6 +132,65 @@ pub struct Sample {
     pub rtt_ms: f64,
     pub frame_jitter_avg_ms: f64,
     pub frame_jitter_max_ms: f64,
+    pub stages: Stages,
+}
+
+/// Where each frame's time went, averaged over a sample. A stage is `None`
+/// when nothing measured it: the host stages need a host that sends
+/// `HostTimings`.
+#[derive(Debug, Default, Clone, Copy, PartialEq, Serialize, Deserialize)]
+pub struct Stages {
+    /// Screen capture until the host's encoder handed the frame over.
+    pub encode_ms: Option<f64>,
+    /// Encoder output until the host wrote the frame to the network.
+    pub host_queue_ms: Option<f64>,
+    /// Time for a frame's bytes to arrive once its header had.
+    pub transfer_avg_ms: Option<f64>,
+    pub transfer_max_ms: Option<f64>,
+    /// Handing the frame to the decoder until the picture reached the sink.
+    pub decode_avg_ms: Option<f64>,
+    pub decode_max_ms: Option<f64>,
+}
+
+#[cfg(test)]
+impl Stages {
+    pub const NONE: Self = Self {
+        encode_ms: None,
+        host_queue_ms: None,
+        transfer_avg_ms: None,
+        transfer_max_ms: None,
+        decode_avg_ms: None,
+        decode_max_ms: None,
+    };
+}
+
+impl Sample {
+    /// The session log line. The launcher reads the fps, Mbit/s and round
+    /// trip parts from it (`gui::interpret_session`), so keep those first.
+    pub fn describe(&self) -> String {
+        let mut line = format!(
+            "{:.0} fps, {:.1} Mbit/s, round trip {:.1} ms, frame jitter avg {:.1} ms / max {:.1} ms",
+            self.received_fps,
+            self.video_mbit_per_sec,
+            self.rtt_ms,
+            self.frame_jitter_avg_ms,
+            self.frame_jitter_max_ms,
+        );
+        let s = &self.stages;
+        if let Some(ms) = s.encode_ms {
+            line += &format!(", encode {ms:.1} ms");
+        }
+        if let Some(ms) = s.host_queue_ms {
+            line += &format!(", host queue {ms:.1} ms");
+        }
+        if let (Some(avg), Some(max)) = (s.transfer_avg_ms, s.transfer_max_ms) {
+            line += &format!(", transfer {avg:.1} ms / max {max:.1} ms");
+        }
+        if let (Some(avg), Some(max)) = (s.decode_avg_ms, s.decode_max_ms) {
+            line += &format!(", decode {avg:.1} ms / max {max:.1} ms");
+        }
+        line
+    }
 }
 
 #[derive(Clone)]
@@ -169,14 +228,28 @@ impl Log {
             Err(TryLockError::Error(e)) => return Err(e.into()),
         }
         let round = |value: f64| (value * 10.0).round() / 10.0;
-        let mut line = serde_json::to_vec(&serde_json::json!({
+        let mut record = serde_json::json!({
             "build": build,
             "received_fps": round(sample.received_fps),
             "video_mbit_per_sec": round(sample.video_mbit_per_sec),
             "rtt_ms": round(sample.rtt_ms),
             "frame_jitter_avg_ms": round(sample.frame_jitter_avg_ms),
             "frame_jitter_max_ms": round(sample.frame_jitter_max_ms),
-        }))?;
+        });
+        let s = sample.stages;
+        for (key, value) in [
+            ("encode_ms", s.encode_ms),
+            ("host_queue_ms", s.host_queue_ms),
+            ("transfer_avg_ms", s.transfer_avg_ms),
+            ("transfer_max_ms", s.transfer_max_ms),
+            ("decode_avg_ms", s.decode_avg_ms),
+            ("decode_max_ms", s.decode_max_ms),
+        ] {
+            if let Some(value) = value {
+                record[key] = round(value).into();
+            }
+        }
+        let mut line = serde_json::to_vec(&record)?;
         line.push(b'\n');
 
         let mut file = match OpenOptions::new().read(true).write(true).open(&self.path) {
@@ -225,7 +298,71 @@ mod tests {
         rtt_ms: 9.04,
         frame_jitter_avg_ms: 1.0,
         frame_jitter_max_ms: 3.0,
+        stages: Stages::NONE,
     };
+
+    const STAGES: Stages = Stages {
+        encode_ms: Some(4.81),
+        host_queue_ms: Some(0.24),
+        transfer_avg_ms: Some(1.23),
+        transfer_max_ms: Some(7.71),
+        decode_avg_ms: Some(1.62),
+        decode_max_ms: Some(2.34),
+    };
+
+    #[test]
+    fn records_stage_times_when_the_session_measured_them() {
+        let dir = tempfile::tempdir().unwrap();
+        let log = Log {
+            path: dir.path().join("performance.jsonl"),
+        };
+        log.record(Sample {
+            stages: STAGES,
+            ..SAMPLE
+        })
+        .unwrap();
+        let line: serde_json::Value =
+            serde_json::from_str(&fs::read_to_string(&log.path).unwrap()).unwrap();
+        assert_eq!(line["encode_ms"], 4.8);
+        assert_eq!(line["host_queue_ms"], 0.2);
+        assert_eq!(line["transfer_avg_ms"], 1.2);
+        assert_eq!(line["transfer_max_ms"], 7.7);
+        assert_eq!(line["decode_avg_ms"], 1.6);
+        assert_eq!(line["decode_max_ms"], 2.3);
+        assert_eq!(line["rtt_ms"], 9.0);
+    }
+
+    #[test]
+    fn describes_a_sample_for_the_session_log() {
+        assert_eq!(
+            SAMPLE.describe(),
+            "60 fps, 12.0 Mbit/s, round trip 9.0 ms, frame jitter avg 1.0 ms / max 3.0 ms"
+        );
+        // A host that sends no timings leaves out the host stages only.
+        let viewer_only = Stages {
+            encode_ms: None,
+            host_queue_ms: None,
+            ..STAGES
+        };
+        assert_eq!(
+            Sample {
+                stages: viewer_only,
+                ..SAMPLE
+            }
+            .describe(),
+            "60 fps, 12.0 Mbit/s, round trip 9.0 ms, frame jitter avg 1.0 ms / max 3.0 ms, \
+             transfer 1.2 ms / max 7.7 ms, decode 1.6 ms / max 2.3 ms"
+        );
+        assert_eq!(
+            Sample {
+                stages: STAGES,
+                ..SAMPLE
+            }
+            .describe(),
+            "60 fps, 12.0 Mbit/s, round trip 9.0 ms, frame jitter avg 1.0 ms / max 3.0 ms, \
+             encode 4.8 ms, host queue 0.2 ms, transfer 1.2 ms / max 7.7 ms, decode 1.6 ms / max 2.3 ms"
+        );
+    }
 
     #[test]
     fn creates_log_automatically_with_only_performance_fields() {

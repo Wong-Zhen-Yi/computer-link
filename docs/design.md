@@ -51,6 +51,7 @@ input tests. Not yet tested between two machines.
 | `src/routes.rs` | The "Connect over" choice for each other computer (`routes.json`, shared by the launcher and the host process), swapped with that computer on every launcher probe (`RouteNote`) so both keep the newer one |
 | `src/media.rs`, `src/host.rs`, `src/client.rs` | Desktop capture, audio, input and playback |
 | `src/performance.rs` | Local viewer performance log |
+| `src/stages.rs` | Per-frame stage timing: the host's capture-to-encoder clock, matching frames by PTS through a pipeline stage, and the viewer's per-sample stage averages |
 | `src/cursor.rs` | The X11 host's pointer shape (XFIXES), sent to a viewer that draws the pointer itself |
 | `src/seat.rs` | Linux: for a desktop session, brings a desktop that a screen locker switched away from back on screen through logind (`loginctl activate`), only when the seat shows a greeter or lock-screen session, and locks it again when the session ends. An `unlocked-session` marker in the control folder lets the supervisor (when its child exits) or the next host (at startup) lock it after a crash |
 | `src/preview.rs` | The screen preview: the host's one-JPEG-a-second capture (`Request::Preview`, `LanPreview`) and the launcher's viewer, which reconnects, idles while hidden and scales pictures to fit |
@@ -167,6 +168,13 @@ after capture.
 - Video goes over one reliable QUIC stream, one length-prefixed H.264 access
   unit per frame. The design originally planned datagrams for video; a reliable
   stream avoids having to build loss recovery for multi-packet frames.
+  Each frame has a 13-byte header (length, host timestamp, keyframe flag).
+  When the viewer asks for `MediaFeatures::timings` in its session `Hello`
+  and the host agrees in `Reply::Accepted`, the header grows by eight bytes of
+  `HostTimings`: capture-to-encoder-output time (`stages::HostClock`, matched
+  by PTS, allowing for nvh264enc's rebased output timestamps) and the wait
+  before the frame was written. Older peers on either side send no
+  `MediaFeatures`, so the header stays at 13 bytes.
   Encoder and decoder selection is local to each peer. The host prefers NVENC
   and tries each candidate until it produces a frame. The viewer prefers
   platform hardware decoders. A playback failure in automatic mode triggers
@@ -229,12 +237,16 @@ connection are ignored during recovery. A normal disconnect ends the viewer.
 The viewer takes a snapshot of its received video frame and byte counts and
 frame arrival jitter about every five seconds. The same snapshot supplies
 the terminal summary and a JSON line with video rates, QUIC
-round-trip time, average and maximum jitter, and the viewer build. The
+round-trip time, average and maximum jitter, the viewer build, and the
+per-stage times (`performance::Stages`, gathered by `stages::StageStats`):
+the host's encode and queue times from `HostTimings`, the time each frame's
+bytes took to arrive after its header, and decode time from pushing a frame
+into the playback pipeline until its picture reaches the video sink. The
 record has no wall-clock timestamp, session identifier, or peer or user
 data. It stays in the local application data directory.
 
 The Linux viewer also sends that sample to its window event loop. It stacks
-received FPS, video bitrate, and round-trip time in the right black border
+received FPS, video bitrate, round-trip time and any measured stage times in the right black border
 using the negotiated video dimensions. The initial window size leaves room
 on both sides of the centered picture. The X11 label passes input through
 and hides when the video leaves too little room.

@@ -20,8 +20,8 @@ use crate::proto::{
     self, ClientControl, Hello, HostInfo, Input, MouseButton, Reply, Request, VideoFrame,
 };
 use crate::{
-    clipboard, cursor, hosting, lan, linked, net, power, preview, seat, sync, tailnet, transfer,
-    update,
+    clipboard, cursor, hosting, lan, linked, net, power, preview, seat, stages, sync, tailnet,
+    transfer, update,
 };
 
 pub struct Options {
@@ -361,13 +361,18 @@ async fn handle(
             }
         }
     };
-    let (conn, mut send, recv, (hello, viewer, route_note)) =
+    let (conn, mut send, recv, (hello, viewer, route_note, media_features)) =
         tokio::time::timeout(Duration::from_secs(5), async {
             let conn = incoming.await?;
             let (send, mut recv) = conn.accept_bi().await?;
-            let hello = proto::read_msg_with2::<Hello, proto::Viewer, proto::RouteNote>(&mut recv)
-                .await?
-                .context("client sent no hello")?;
+            let hello = proto::read_msg_with3::<
+                Hello,
+                proto::Viewer,
+                proto::RouteNote,
+                proto::MediaFeatures,
+            >(&mut recv)
+            .await?
+            .context("client sent no hello")?;
             anyhow::Ok((conn, send, recv, hello))
         })
         .await
@@ -623,6 +628,7 @@ async fn handle(
         recv,
         encoder_settings,
         viewer,
+        media_features.timings,
         &shared,
         &device,
     )
@@ -893,6 +899,7 @@ fn try_video(
         waiting: Arc::new(AtomicBool::new(false)),
         sink: sink.clone(),
     };
+    let stages = time_stages(&pipe);
 
     let (ready_tx, ready_rx) = std::sync::mpsc::sync_channel::<Result<(u32, u32), String>>(2);
     let mut first = Some(ready_tx);
@@ -924,11 +931,22 @@ fn try_video(
                     }
                     Err(mpsc::error::TrySendError::Closed(())) => return Ok(gst::FlowSuccess::Ok),
                 };
+                let encode = buffer.pts().and_then(|pts| {
+                    stages
+                        .lock()
+                        .unwrap()
+                        .encoded(pts.nseconds(), Instant::now())
+                });
                 let map = buffer.map_readable().map_err(|_| gst::FlowError::Error)?;
                 slot.send(VideoFrame {
                     timestamp_us: clock.elapsed().as_micros() as u64,
                     keyframe,
                     data: map.as_slice().to_vec(),
+                    host: encode.map(|d| proto::HostTimings {
+                        encode_us: micros(d),
+                        queue_us: 0,
+                    }),
+                    transfer: Duration::ZERO,
                 });
                 Ok(gst::FlowSuccess::Ok)
             })
@@ -964,6 +982,39 @@ fn try_video(
         height,
         errors: error_rx,
     })
+}
+
+/// Times frames from the capture element to the encoder's output for the
+/// viewer's stats (`stages::HostClock`).
+fn time_stages(pipe: &Pipe) -> Arc<Mutex<stages::HostClock>> {
+    let clock = Arc::new(Mutex::new(stages::HostClock::default()));
+    let probe = |element: &str, on_buffer: Box<dyn Fn(u64) + Send + Sync>, pad: &str| {
+        if let Some(pad) = pipe.get(element).ok().and_then(|e| e.static_pad(pad)) {
+            pad.add_probe(gst::PadProbeType::BUFFER, move |_, info| {
+                if let Some(pts) = info.buffer().and_then(|b| b.pts()) {
+                    on_buffer(pts.nseconds());
+                }
+                gst::PadProbeReturn::Ok
+            });
+        }
+    };
+    let c = clock.clone();
+    probe(
+        "cap",
+        Box::new(move |pts| c.lock().unwrap().captured(pts, Instant::now())),
+        "src",
+    );
+    let c = clock.clone();
+    probe(
+        "enc",
+        Box::new(move |pts| c.lock().unwrap().encoder_input(pts)),
+        "sink",
+    );
+    clock
+}
+
+fn micros(d: Duration) -> u32 {
+    u32::try_from(d.as_micros()).unwrap_or(u32::MAX)
 }
 
 /// Receives each Opus packet with its session timestamp.
@@ -1044,6 +1095,10 @@ impl Frames {
                 continue;
             }
             self.skipping = false;
+            let mut frame = frame;
+            if let Some(t) = &mut frame.host {
+                t.queue_us = micros(age);
+            }
             return Some(frame);
         }
     }
@@ -1278,12 +1333,14 @@ impl Desktop {
     }
 }
 
+#[allow(clippy::too_many_arguments)]
 async fn session(
     conn: &quinn::Connection,
     mut ctl_send: quinn::SendStream,
     mut ctl_recv: quinn::RecvStream,
     encoder_settings: media::EncoderSettings,
     viewer: proto::Viewer,
+    timings: bool,
     shared: &Shared,
     device: &str,
 ) -> Result<()> {
@@ -1310,7 +1367,11 @@ async fn session(
             proto::write_msg_with(
                 &mut ctl_send,
                 &accepted,
-                &(transfer::FEATURES, proto::InputFeatures { text: true }),
+                &(
+                    transfer::FEATURES,
+                    proto::InputFeatures { text: true },
+                    proto::MediaFeatures { timings },
+                ),
             ),
         )
         .await??;
@@ -1335,7 +1396,10 @@ async fn session(
         };
         let capture = pointer.as_ref().map(|p| p.capture.clone());
         let writer = async {
-            while let Some(frame) = frames.next().await {
+            while let Some(mut frame) = frames.next().await {
+                if !timings {
+                    frame.host = None;
+                }
                 frame.write(&mut out).await?;
             }
             anyhow::Ok(())
@@ -1634,7 +1698,7 @@ mod local_host_smoke {
                     assert!(matches!(busy, Reply::Refused(reason) if reason.contains("already in a session")));
                 }
                 let mut video = conn.accept_uni().await?;
-                let frame = tokio::time::timeout(Duration::from_secs(3), VideoFrame::read(&mut video))
+                let frame = tokio::time::timeout(Duration::from_secs(3), VideoFrame::read(&mut video, false))
                     .await??
                     .context("host closed video before sending a frame")?;
                 assert!(!frame.data.is_empty());

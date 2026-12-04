@@ -595,7 +595,13 @@ session plays the host's sound. Muting only silences this computer; the host
 keeps playing. The window title shows "muted" while it is on.
 
 The client prints frame rate, bitrate, round-trip time and frame jitter every
-five seconds, and warns if Tailscale is relaying traffic instead of connecting
+five seconds, followed by where each frame's time went: `encode` (screen
+capture until the host's encoder finished), `host queue` (waiting on the host
+before sending), `transfer` (how long the frame's bytes took to arrive) and
+`decode` (until the picture reached the video sink). The host stages appear
+only when both computers run a version that sends them. Comparing these
+numbers shows which part of the path a laggy session is losing time in. The
+client also warns if Tailscale is relaying traffic instead of connecting
 directly (relayed traffic adds delay, which matters most for gaming).
 
 If an established desktop connection times out, the viewer keeps its window
@@ -647,7 +653,9 @@ find the `performance.jsonl` file.
 
 The app saves one row about every five seconds while streaming. Each row
 contains the viewer build, received video frame rate and bitrate, network
-round-trip time, and average and maximum frame arrival jitter. The file
+round-trip time, average and maximum frame arrival jitter, and the stage times
+above when they were measured (`encode_ms`, `host_queue_ms`,
+`transfer_avg_ms`, `transfer_max_ms`, `decode_avg_ms`, `decode_max_ms`). The file
 contains no timestamps, session IDs, names, addresses, input events, or
 screen, audio, clipboard, or file contents. Computer Link stores the file
 locally for you to share if you choose. At 256 KiB, the app discards the oldest
@@ -658,7 +666,9 @@ and keep Computer Link hosting enabled. On each other viewing computer,
 run `cl performance forward <master-device>` with the master's Tailscale
 name or IP address. Use `--port` if the master hosts on a custom port.
 Both computers must run a version that supports forwarding and be signed
-in to Tailscale as the same user. Forwarding applies to new viewer sessions.
+in to Tailscale as the same user. Samples now carry stage times, so the master
+and the viewer need to run versions from the same side of that change for
+forwarded samples to arrive. Forwarding applies to new viewer sessions.
 
 The master adds received samples to its own `performance.jsonl`. The viewer
 keeps its local log when the master is unreachable. Forwarding sends new

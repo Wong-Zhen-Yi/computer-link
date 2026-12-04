@@ -136,11 +136,22 @@ impl StatsBorder {
             true,
         );
 
-        let metrics = [
+        let mut metrics = vec![
             format!("{:.0} fps", sample.received_fps),
             format!("{:.1} Mbit/s", sample.video_mbit_per_sec),
             format!("RTT {:.1} ms", sample.rtt_ms),
         ];
+        let stages = sample.stages;
+        for (name, ms) in [
+            ("encode", stages.encode_ms),
+            ("queue", stages.host_queue_ms),
+            ("transfer", stages.transfer_avg_ms),
+            ("decode", stages.decode_avg_ms),
+        ] {
+            if let Some(ms) = ms {
+                metrics.push(format!("{name} {ms:.1} ms"));
+            }
+        }
         let label = (
             metrics
                 .iter()
@@ -327,6 +338,7 @@ fn renders_stats_in_x11_video_bars_and_passes_pointer_input_through() -> Result<
         rtt_ms: 14.0,
         frame_jitter_avg_ms: 1.0,
         frame_jitter_max_ms: 4.0,
+        stages: crate::performance::Stages::NONE,
     };
 
     for (width, height) in [(1100, 450), (800, 600), (800, 450)] {
