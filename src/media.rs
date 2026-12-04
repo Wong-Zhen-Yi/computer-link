@@ -676,3 +676,6 @@ mod element_tests {
         assert_eq!(super::session_fps("vah264enc", Profile::Game, 1000), 60);
     }
 }
+
+#[cfg(test)]
+mod latency; // [DEBUG-g4me]
