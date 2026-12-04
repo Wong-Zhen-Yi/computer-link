@@ -18,18 +18,22 @@ The Python harness wraps four local, read-only interfaces.
 
 `cl config --check` exits nonzero when it reports a problem. The harness
 treats that as data, cross-checks the exit code against the parsed `FAIL`
-lines, and only fails when the two disagree or nothing parses. `--strict`
-turns a reported problem into exit status 2.
+lines, and only fails when the two disagree, nothing parses, or the report
+stops before its final verdict (the native error from stderr is kept).
+`--strict` turns a reported problem into exit status 2.
 
 Backend discovery prefers the explicit option or environment override, then
-the installed executables on PATH. The process wrapper bounds each invocation
+the installed executables on PATH. On Windows the fallback is the `cl.cmd`
+shim, resolved to the `computer-link.exe` beside it, because a bare `cl` can
+be the Visual C++ compiler. The process wrapper bounds each invocation
 and preserves backend diagnostics on failure. MCP tool descriptions describe
 the installed server. The harness has no tool-call command.
 
 The performance log is append-only between rotations. Read its complete
 records in file order and retain the requested number of recent records.
 The performance reader has no project state or edits to persist. The REPL
-reuses output and backend options for its lifetime. Undo, redo, and dry run
+reuses output and backend options for its lifetime, keeps its history in
+memory, and with piped input exits with the status of the last failed command. Undo, redo, and dry run
 have no corresponding operation. Desktop rendering requires a live viewer
 and is outside the harness scope. Reports use JSON on stdout for inspection
 or redirection to a file.

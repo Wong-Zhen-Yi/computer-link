@@ -131,6 +131,45 @@ def test_check_rejects_empty_report(monkeypatch):
 
 
 def test_check_rejects_exit_code_that_contradicts_report(monkeypatch):
-    _fake_status(monkeypatch, 0, CHECK_REPORT)
+    _fake_status(monkeypatch, 0, CHECK_REPORT + "\nComputer Link is ready.\n")
     with pytest.raises(backend.BackendError, match="disagrees"):
         system.check(Path("computer-link"))
+
+
+def test_check_reports_native_error_when_report_stops_early(monkeypatch):
+    partial = "[ ok ] Desktop session    X11 (:0.0)\n[FAIL] Install            missing\n"
+    _fake_status(monkeypatch, 1, partial, "[ERROR] invalid Computer Link host settings\n")
+    with pytest.raises(backend.BackendError, match="stopped early.*invalid Computer Link host"):
+        system.check(Path("computer-link"))
+
+
+def test_windows_cl_fallback_uses_computer_link_shim(monkeypatch, tmp_path):
+    (tmp_path / "computer-link.exe").write_text("")
+    found = {"cl.cmd": str(tmp_path / "cl.cmd"), "cl": r"C:\VS\cl.exe"}
+    monkeypatch.setattr(backend, "COMMAND_SHIM", "cl.cmd")
+    monkeypatch.setattr(backend.shutil, "which", found.get)
+    assert backend.find_backend(None) == (tmp_path / "computer-link.exe").resolve()
+
+
+def test_repl_splits_windows_paths_literally(monkeypatch):
+    from cli_anything.computer_link import computer_link_cli as cli
+
+    monkeypatch.setattr(cli, "WINDOWS", True)
+    assert cli.split_line(r'performance recent --file C:\Users\Sam\p.jsonl') == [
+        "performance", "recent", "--file", r"C:\Users\Sam\p.jsonl",
+    ]
+    assert cli.split_line(r'--backend "C:\Program Files\cl\computer-link.exe"') == [
+        "--backend", r"C:\Program Files\cl\computer-link.exe",
+    ]
+
+
+def test_repl_skin_can_keep_history_in_memory(tmp_path, monkeypatch):
+    from cli_anything.computer_link.utils.repl_skin import ReplSkin
+
+    monkeypatch.setenv("HOME", str(tmp_path))
+    monkeypatch.setattr(Path, "home", lambda: tmp_path)
+    skin = ReplSkin("computer_link", history_file="")
+    pytest.importorskip("prompt_toolkit")
+    from prompt_toolkit.history import InMemoryHistory
+    assert isinstance(skin.create_prompt_session().history, InMemoryHistory)
+    assert list(tmp_path.iterdir()) == []

@@ -100,16 +100,32 @@ class TestCLISubprocess:
         assert fixture.read_bytes() == contents
         print(f"Performance report: {report}")
 
-    def test_default_repl_keeps_options_and_continues_after_usage_error(self, native):
+    def test_default_repl_keeps_options_and_reports_usage_errors(self, native):
         result = self._run(
             "--json", "--backend", str(native),
             stdin="backend version\n--json\nrepl\nperformance path\nexit\n",
+            check=False,
         )
+        assert result.returncode == 2
         version, path = [json.loads(line) for line in result.stdout.splitlines()]
         assert "version" in version
         assert Path(path["path"]).name == "performance.jsonl"
         assert "Enter a command" in result.stderr
         assert "Already inside the REPL" in result.stderr
+
+    def test_piped_repl_exits_with_failing_command_status(self, tmp_path):
+        result = self._run(
+            "--json", "--backend", str(tmp_path / "missing"),
+            stdin="backend version\nexit\n", check=False,
+        )
+        assert result.returncode == 1
+        assert "not found" in json.loads(result.stdout)["error"]
+
+    def test_repl_help_lists_commands(self, native):
+        result = self._run("--backend", str(native), stdin="help\nhelp system\n")
+        assert "performance" in result.stdout
+        assert "check" in result.stdout
+        assert "No such command" not in result.stderr
 
     def test_native_system_check_in_isolated_home(self, native, tmp_path, monkeypatch):
         # `cl config --check` changes nothing; isolating HOME and XDG keeps it

@@ -38,6 +38,14 @@ def check(executable: Path) -> dict[str, Any]:
     if not items:
         detail = result.stderr.strip() or result.stdout.strip()
         raise BackendError(f"Computer Link printed no check results. {detail}".rstrip())
+    # A finished report ends with a verdict: "Computer Link is ready" on stdout
+    # or "needs attention: ..." on stderr (src/config.rs, `run`). Without one the
+    # check stopped early, and stderr says why.
+    if "Computer Link is ready" not in result.stdout and "needs attention:" not in result.stderr:
+        detail = result.stderr.strip()
+        raise BackendError(
+            f"Computer Link's check stopped early with code {result.returncode}. {detail}".rstrip()
+        )
     problems = [item["name"] for item in items if item["status"] == "problem"]
     warnings = [item["name"] for item in items if item["status"] == "warning"]
     if bool(result.returncode) != bool(problems):

@@ -1,6 +1,7 @@
 """Run the native Computer Link CLI and inspect its local MCP server."""
 
 import json
+import os
 from pathlib import Path
 import shutil
 import subprocess
@@ -11,11 +12,21 @@ class BackendError(RuntimeError):
     """A process or protocol failure in the native backend."""
 
 
+# On Windows a bare `cl` can resolve to the Visual C++ compiler (`cl.exe`), so
+# look only for the `cl.cmd` shim that Computer Link writes (README "Use").
+COMMAND_SHIM = "cl.cmd" if os.name == "nt" else "cl"
+
+
 def find_backend(program: str | None) -> Path:
     """Resolve an explicit executable or find the application on PATH."""
-    for candidate in (program,) if program else ("computer-link", "cl"):
+    for candidate in (program,) if program else ("computer-link", COMMAND_SHIM):
         if match := shutil.which(candidate):
-            return Path(match).resolve()
+            found = Path(match).resolve()
+            if not program and found.suffix.lower() == ".cmd":
+                # `cl.cmd` sits next to the program; run that, not the wrapper.
+                program_file = found.with_name("computer-link.exe")
+                return program_file if program_file.is_file() else found
+            return found
     if program:
         raise BackendError(f"Computer Link executable not found: {program}")
     raise BackendError(

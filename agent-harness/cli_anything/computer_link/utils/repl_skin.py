@@ -118,7 +118,8 @@ class ReplSkin:
             software: Software name (e.g., "gimp", "shotcut", "blender").
             version: CLI version string.
             history_file: Path for persistent command history.
-                         Defaults to ~/.cli-anything-<software>/history
+                         Defaults to ~/.cli-anything-<software>/history.
+                         An empty string keeps history in memory only.
             skill_path: Path to the SKILL.md file for agent discovery.
                         Auto-detected from the repo-root skills/ tree when present,
                         otherwise from the package's skills/ directory.
@@ -491,14 +492,14 @@ class ReplSkin:
         """
         try:
             from prompt_toolkit import PromptSession
-            from prompt_toolkit.history import FileHistory
+            from prompt_toolkit.history import FileHistory, InMemoryHistory
             from prompt_toolkit.auto_suggest import AutoSuggestFromHistory
             from prompt_toolkit.formatted_text import FormattedText
 
             style = self.get_prompt_style()
 
             session = PromptSession(
-                history=FileHistory(self.history_file),
+                history=FileHistory(self.history_file) if self.history_file else InMemoryHistory(),
                 auto_suggest=AutoSuggestFromHistory(),
                 style=style,
                 enable_history_search=True,

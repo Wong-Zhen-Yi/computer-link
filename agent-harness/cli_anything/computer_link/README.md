@@ -17,7 +17,8 @@ python3 -m venv .venv
 ```
 
 The harness finds the backend from `--backend`, then `COMPUTER_LINK_BACKEND`,
-then `computer-link` or `cl` on `PATH`.
+then `computer-link` or `cl` on `PATH` (`cl.cmd` on Windows, so the Visual C++
+compiler is never picked up).
 
 ## Usage
 
@@ -40,6 +41,10 @@ exit with status 1.
 | `performance recent [--limit N] [--file PATH]` | Last N complete samples, oldest first | the performance JSONL |
 | `system check [--strict]` | Parsed setup report: dependencies, encoders, Tailscale, LAN, install, MCP registration | `cl config --check` |
 | `repl` | Read commands interactively or from piped stdin | — |
+
+In the REPL, `help` lists the commands and `help COMMAND` shows one command's
+options. History stays in memory. With piped stdin the REPL keeps going after
+a failed command and exits with the status of the last one that failed.
 
 `system check` returns `ready`, `exit_code`, `problems`, `warnings` and
 `items` (each with `status` of `ok`, `note`, `warning` or `problem`, plus

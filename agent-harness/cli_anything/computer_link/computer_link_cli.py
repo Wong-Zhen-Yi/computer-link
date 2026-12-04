@@ -4,6 +4,7 @@ from collections.abc import Callable
 from contextvars import ContextVar
 from dataclasses import dataclass
 import json
+import os
 from pathlib import Path
 import shlex
 import sys
@@ -23,6 +24,19 @@ from cli_anything.computer_link.utils.repl_skin import ReplSkin
 
 # Set while the REPL dispatches a line, so a line can't open a nested REPL.
 _IN_REPL: ContextVar[bool] = ContextVar("in_repl", default=False)
+
+
+WINDOWS = os.name == "nt"
+
+
+def split_line(line: str) -> list[str]:
+    """Split a REPL line into arguments, keeping backslashes in Windows paths."""
+    if not WINDOWS:
+        return shlex.split(line)
+    lexer = shlex.shlex(line, posix=True)
+    lexer.whitespace_split = True
+    lexer.escape = ""
+    return list(lexer)
 
 
 @dataclass(frozen=True)
@@ -140,7 +154,8 @@ def repl(options: Options) -> None:
     if _IN_REPL.get():
         raise click.UsageError("Already inside the REPL.")
     interactive = sys.stdin.isatty() and sys.stdout.isatty() and not options.json_output
-    skin = ReplSkin("computer_link", version="0.1.0") if interactive else None
+    # An empty history file keeps history in memory: the harness writes nothing.
+    skin = ReplSkin("computer_link", version="0.1.0", history_file="") if interactive else None
     session = None
     if skin:
         skin.print_banner()
@@ -151,6 +166,7 @@ def repl(options: Options) -> None:
             "performance path": "Locate the performance log",
             "performance recent": "Read the latest performance samples",
             "system check": "Report dependencies, encoders and setup state",
+            "help [command]": "Show help for a command",
             "exit": "Close the REPL",
         })
 
@@ -158,13 +174,15 @@ def repl(options: Options) -> None:
     if options.backend:
         defaults.extend(["--backend", options.backend])
 
+    # Piped input exits with the status of the last command that failed.
+    status = 0
     while True:
         try:
             line = skin.get_input(session) if skin else input()
         except (EOFError, KeyboardInterrupt):
             break
         try:
-            args = shlex.split(line)
+            args = split_line(line)
         except ValueError as exc:
             click.echo(f"Error: {exc}", err=True)
             continue
@@ -172,18 +190,28 @@ def repl(options: Options) -> None:
             break
         if not args:
             continue
+        if args[0] == "help":
+            args = [*args[1:], "--help"]
         token = _IN_REPL.set(True)
         try:
-            cli.main([*defaults, *args], "cli-anything-computer-link", standalone_mode=False)
+            code = cli.main(
+                [*defaults, *args], "cli-anything-computer-link", standalone_mode=False
+            )
         except click.ClickException as exc:
             exc.show()
+            code = exc.exit_code
         except click.Abort:
             click.echo("Aborted.", err=True)
+            code = 1
         finally:
             _IN_REPL.reset(token)
+        if isinstance(code, int) and code:
+            status = code
 
     if skin:
         skin.print_goodbye()
+    elif status:
+        raise click.exceptions.Exit(status)
 
 
 def main() -> None:
