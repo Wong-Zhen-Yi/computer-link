@@ -38,3 +38,17 @@ Running `computer-link config` (without `--check`) installs the build as `~/.loc
 - When behaviour changes, update `README.md` (user-facing) and `docs/design.md` (code table and connection design).
 - Direct LAN sessions and file transfers need a credential the host issued over Tailscale: a single-use ticket or a saved per-device LAN key. Never accept LAN connections without one, but don't make the LAN path depend on Tailscale being reachable at connect time.
 - The project was called Open Remote Desktop (ORD). Names other machines see keep the old spelling on purpose: the ALPN `ord/1`, the certificate name `ord`, the `x-ord-power-agent` header and the `.ord-` partial file prefix. Code that migrated installs from before the rename has been removed; don't add it back.
+
+## Agent skills
+
+### Issue tracker
+
+Use GitHub Issues for specs and tickets. See `docs/agents/issue-tracker.md`.
+
+### Triage labels
+
+Use the default triage labels. See `docs/agents/triage-labels.md`.
+
+### Domain docs
+
+Use the single-context layout. See `docs/agents/domain.md`.
