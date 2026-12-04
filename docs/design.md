@@ -458,6 +458,18 @@ behind sees **Update to** and builds without waiting for `CHECK_EVERY`.
 Only an authorized desktop request holding the session slot starts capture and
 input. Session workers clean up before releasing that slot.
 
+One viewer uses a desktop at a time, and the newest one wins. A desktop
+request that finds the slot taken (`Shared::take_over`) closes the holder's
+connection with the `proto::TAKEN_OVER` close code and a reason naming the new
+device, then waits up to `TAKEOVER_WAIT` (4 s) for that session to release the
+slot. The wait comes out of `START_BUDGET`, which starts when the request
+arrives, so the viewer's 15 s reply timeout still holds. If the old session
+doesn't end in time, the request is refused. A viewer closed with
+`TAKEN_OVER` ends with that reason (`session ended: <device> took over this
+desktop`) and doesn't reconnect, so two viewers can't keep taking the desktop
+back from each other. Viewers that retry after a failed decoder or a timeout
+take over their own stale session the same way.
+
 On Windows (`hosting/windows.rs`) the same supervisor and `host --managed` pair
 starts from a `CurrentVersion\Run` value (`background-host --login`). The
 supervisor frees the console it is started with and shows a tray icon

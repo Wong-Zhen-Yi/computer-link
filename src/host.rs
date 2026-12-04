@@ -31,6 +31,9 @@ pub struct Options {
 }
 
 const START_BUDGET: Duration = Duration::from_secs(12);
+/// How long a new viewer waits for the session it is taking over to end.
+/// It comes out of `START_BUDGET`, since both run before the reply.
+const TAKEOVER_WAIT: Duration = Duration::from_secs(4);
 const REFRESH: Duration = Duration::from_secs(10);
 /// How often the host drops saved LAN keys of devices that left the tailnet.
 const REVOKE_EVERY: Duration = Duration::from_secs(60);
@@ -102,7 +105,7 @@ async fn listen(
         let shared = Arc::new(Shared {
             port: opts.port,
             tailnet: Mutex::new(Err("starting".into())),
-            busy: AtomicBool::new(false),
+            slot: watch::channel(None).0,
             in_session: watch::channel(false).0,
             encoder: opts.encoder.clone(),
             state: state.clone(),
@@ -241,7 +244,8 @@ struct Shared {
     port: u16,
     /// The host's Tailscale identity, or why it has none right now.
     tailnet: Mutex<Result<Identity, String>>,
-    busy: AtomicBool,
+    /// The viewer holding the single desktop session slot.
+    slot: watch::Sender<Option<Holder>>,
     /// True while a desktop session is active, so screen previews pause capture.
     in_session: watch::Sender<bool>,
     encoder: Option<String>,
@@ -284,8 +288,15 @@ impl Shared {
             *current = next;
             changed
         };
-        if changed && !self.busy.load(Ordering::Acquire) {
-            self.ready();
+        if changed {
+            // Under the slot's lock, so a session starting meanwhile isn't
+            // shown as ready.
+            self.slot.send_if_modified(|holder| {
+                if holder.is_none() {
+                    self.ready();
+                }
+                false
+            });
         }
     }
 
@@ -293,7 +304,7 @@ impl Shared {
         HostInfo {
             name: self.name(),
             os: std::env::consts::OS.to_string(),
-            busy: self.busy.load(Ordering::Relaxed),
+            busy: self.slot.borrow().is_some(),
         }
     }
 
@@ -310,13 +321,56 @@ impl Shared {
     }
 
     /// Takes the single desktop session slot, if it is free.
-    fn claim(&self, device: &str) -> Option<BusyGuard<'_>> {
-        if self.busy.swap(true, Ordering::AcqRel) {
-            return None;
+    fn claim(&self, device: &str, conn: &quinn::Connection) -> Option<BusyGuard<'_>> {
+        static NEXT: AtomicU64 = AtomicU64::new(1);
+        let id = NEXT.fetch_add(1, Ordering::Relaxed);
+        let claimed = self.slot.send_if_modified(|holder| {
+            if holder.is_some() {
+                return false;
+            }
+            *holder = Some(Holder {
+                id,
+                device: device.to_string(),
+                conn: conn.clone(),
+            });
+            self.in_session.send_replace(true);
+            publish(&self.state, hosting::State::Busy(device.to_string()));
+            true
+        });
+        claimed.then_some(BusyGuard { shared: self, id })
+    }
+
+    /// Takes the desktop session slot, first ending the session that holds
+    /// it. One viewer at a time: the newest one wins.
+    async fn take_over(
+        &self,
+        device: &str,
+        conn: &quinn::Connection,
+    ) -> Result<BusyGuard<'_>, String> {
+        let deadline = tokio::time::Instant::now() + TAKEOVER_WAIT;
+        let mut slot = self.slot.subscribe();
+        loop {
+            if let Some(guard) = self.claim(device, conn) {
+                return Ok(guard);
+            }
+            let holder = slot
+                .borrow_and_update()
+                .as_ref()
+                .map(|h| (h.device.clone(), h.conn.clone()));
+            if let Some((previous, old)) = holder {
+                log::info!("{device} is taking over the desktop from {previous}");
+                let why = format!("{device} took over this desktop");
+                old.close(proto::TAKEN_OVER.into(), why.as_bytes());
+            }
+            // The guard `wait_for` returns holds the slot's read lock, so it
+            // must be gone before the next `claim`.
+            let freed = tokio::time::timeout_at(deadline, slot.wait_for(Option::is_none))
+                .await
+                .is_ok_and(|freed| freed.is_ok());
+            if !freed {
+                return Err("the session already running didn't end in time; try again".into());
+            }
         }
-        self.in_session.send_replace(true);
-        publish(&self.state, hosting::State::Busy(device.to_string()));
-        Some(BusyGuard(self))
     }
 
     /// The device a LAN ticket or saved LAN key belongs to.
@@ -327,12 +381,30 @@ impl Shared {
     }
 }
 
-struct BusyGuard<'a>(&'a Shared);
+/// The viewer in the desktop session, so a newer viewer can end its session.
+struct Holder {
+    id: u64,
+    device: String,
+    conn: quinn::Connection,
+}
+
+struct BusyGuard<'a> {
+    shared: &'a Shared,
+    id: u64,
+}
+
 impl Drop for BusyGuard<'_> {
     fn drop(&mut self) {
-        self.0.in_session.send_replace(false);
-        self.0.ready();
-        self.0.busy.store(false, Ordering::Release);
+        let shared = self.shared;
+        shared.slot.send_if_modified(|holder| {
+            if holder.as_ref().is_none_or(|h| h.id != self.id) {
+                return false;
+            }
+            *holder = None;
+            shared.in_session.send_replace(false);
+            shared.ready();
+            true
+        });
     }
 }
 
@@ -621,17 +693,19 @@ async fn handle(
             .await;
         }
     };
-    let Some(_busy) = shared.claim(&device) else {
-        return reply(&mut send, Reply::Refused("already in a session".into())).await;
+    let began = Instant::now();
+    let _busy = match shared.take_over(&device, &conn).await {
+        Ok(guard) => guard,
+        Err(why) => return reply(&mut send, Reply::Refused(why)).await,
     };
     log::info!("{device} requested {profile}");
     if direct_lan && profile.playout_delay_ms() == 0 {
         conn.set_send_window(net::LAN_DESKTOP_SEND_WINDOW);
     }
     let encoder_settings = media::EncoderSettings::new(profile, direct_lan);
-    let began = std::time::Instant::now();
     let result = session(
         &conn,
+        began,
         send,
         recv,
         encoder_settings,
@@ -645,6 +719,10 @@ async fn handle(
     match &result {
         Ok(()) => {
             let reason = match conn.close_reason() {
+                // Only a takeover closes the connection from this side first.
+                Some(quinn::ConnectionError::LocallyClosed) => {
+                    "another viewer took over the desktop".into()
+                }
                 Some(quinn::ConnectionError::ApplicationClosed(close)) => {
                     format!(
                         "viewer closed the connection ({:?})",
@@ -1290,9 +1368,11 @@ enum Startup {
 }
 
 impl Desktop {
-    /// Starts capture, audio and input within the shared startup budget.
+    /// Starts capture, audio and input within the startup budget that began
+    /// at `clock`, when the viewer asked.
     async fn start(
         shared: &Shared,
+        clock: Instant,
         encoder_settings: media::EncoderSettings,
         viewer: proto::Viewer,
         audio_out: AudioOut,
@@ -1300,7 +1380,6 @@ impl Desktop {
     ) -> Startup {
         tokio::pin!(closed);
         let profile = encoder_settings.profile;
-        let clock = Instant::now();
         let (frames_tx, frames_rx) = mpsc::channel(4);
         let (audio_failed, audio_errors) = mpsc::unbounded_channel::<String>();
         let cancelled = Arc::new(AtomicBool::new(false));
@@ -1455,6 +1534,7 @@ impl Desktop {
 #[allow(clippy::too_many_arguments)]
 async fn session(
     conn: &quinn::Connection,
+    clock: Instant,
     mut ctl_send: quinn::SendStream,
     mut ctl_recv: quinn::RecvStream,
     encoder_settings: media::EncoderSettings,
@@ -1474,11 +1554,12 @@ async fn session(
     let closed = async {
         conn.closed().await;
     };
-    let mut desktop = match Desktop::start(shared, encoder_settings, viewer, audio, closed).await {
-        Startup::Ready(desktop) => *desktop,
-        Startup::Refused(why) => return reply(&mut ctl_send, Reply::Refused(why)).await,
-        Startup::Closed => return Ok(()),
-    };
+    let mut desktop =
+        match Desktop::start(shared, clock, encoder_settings, viewer, audio, closed).await {
+            Startup::Ready(desktop) => *desktop,
+            Startup::Refused(why) => return reply(&mut ctl_send, Reply::Refused(why)).await,
+            Startup::Closed => return Ok(()),
+        };
     let result = async {
         let accepted = Reply::Accepted(desktop.accepted.clone());
         tokio::time::timeout_at(
@@ -1597,7 +1678,13 @@ async fn session(
         };
         // A client hanging up shows up first as a failed read on some stream.
         match (result, conn.close_reason()) {
-            (Err(_), Some(quinn::ConnectionError::ApplicationClosed(_))) => Ok(()),
+            (
+                Err(_),
+                Some(
+                    quinn::ConnectionError::ApplicationClosed(_)
+                    | quinn::ConnectionError::LocallyClosed,
+                ),
+            ) => Ok(()),
             (r, _) => r,
         }
     }
@@ -2175,10 +2262,21 @@ mod local_host_smoke {
                     }
                     other => bail!("desktop rejected: {other:?}"),
                 }
-                if cycle == 0 {
-                    let (_, _, busy) = desktop_request(&endpoint, addr, Profile::Game).await?;
-                    assert!(matches!(busy, Reply::Refused(reason) if reason.contains("already in a session")));
-                }
+                // A second viewer takes the desktop over and the first one
+                // hears why.
+                let (conn, _control) = if cycle == 0 {
+                    let second = net::client()?;
+                    let (taker, control, reply) = desktop_request(&second, addr, profile).await?;
+                    assert!(matches!(reply, Reply::Accepted(_)), "{reply:?}");
+                    let closed = tokio::time::timeout(Duration::from_secs(5), conn.closed()).await?;
+                    assert!(
+                        matches!(&closed, quinn::ConnectionError::ApplicationClosed(c) if c.error_code == proto::TAKEN_OVER.into()),
+                        "{closed:?}"
+                    );
+                    (taker, control)
+                } else {
+                    (conn, _control)
+                };
                 let (mut video, _) = crate::framelink::accept(conn.clone(), false);
                 let (_, frame) = tokio::time::timeout(Duration::from_secs(3), video.next())
                     .await??

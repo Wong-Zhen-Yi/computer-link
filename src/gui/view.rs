@@ -1055,7 +1055,8 @@ impl Gui {
             .iter()
             .find(|d| !manual && d.node.short_name() == target);
         let state = device.map(|d| d.state(self.remote_port, net.probe_port));
-        let can_connect = manual || matches!(state, Some(AppState::Ready));
+        // Connecting to a busy host takes its desktop over from the viewer there.
+        let can_connect = manual || matches!(state, Some(AppState::Ready | AppState::Busy));
         let can_share = manual
             || (net.probe_port == Some(self.remote_port)
                 && matches!(state, Some(AppState::Ready | AppState::Busy)));
@@ -1135,12 +1136,13 @@ impl Gui {
                             self.wake_device(target.clone(), device);
                         }
                     } else {
-                        let connect = Button::new("Connect")
+                        let busy = matches!(state, Some(AppState::Busy));
+                        let label = if busy { "Take over" } else { "Connect" };
+                        let connect = Button::new(label)
                             .icon(Icon::Arrow)
                             .kind(Kind::Primary)
                             .height(38.0);
                         let why = match state {
-                            Some(AppState::Busy) => "Another session is using this desktop",
                             Some(AppState::Checking) => "Checking whether this device is hosting",
                             Some(AppState::Offline) => {
                                 "This device is offline. Set up Wake-on-LAN under Power… to wake \
@@ -1150,9 +1152,15 @@ impl Gui {
                             Some(_) => "Start hosting on that device and check the remote port",
                             None => "Select a device",
                         };
+                        let hover = if busy {
+                            "Another computer is in a session on this desktop. Connecting ends \
+                             that session"
+                        } else {
+                            SHORTCUTS
+                        };
                         if ui
                             .add_enabled(ready, connect)
-                            .on_hover_text(SHORTCUTS)
+                            .on_hover_text(hover)
                             .on_disabled_hover_text(why)
                             .clicked()
                         {

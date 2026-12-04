@@ -1638,13 +1638,18 @@ impl ApplicationHandler<UserEvent> for App {
             UserEvent::StreamEnded(id, reason)
                 if id == self.conn.stable_id() && !self.reconnecting =>
             {
-                if matches!(
-                    self.conn.close_reason(),
-                    Some(quinn::ConnectionError::TimedOut)
-                ) {
-                    self.begin_reconnect("connection timed out");
-                } else {
-                    self.user_event(event_loop, UserEvent::Ended(reason));
+                match self.conn.close_reason() {
+                    Some(quinn::ConnectionError::TimedOut) => {
+                        self.begin_reconnect("connection timed out")
+                    }
+                    // Another viewer took the desktop: don't take it back.
+                    Some(quinn::ConnectionError::ApplicationClosed(close))
+                        if close.error_code == proto::TAKEN_OVER.into() =>
+                    {
+                        let why = String::from_utf8_lossy(&close.reason).into_owned();
+                        self.user_event(event_loop, UserEvent::Ended(why));
+                    }
+                    _ => self.user_event(event_loop, UserEvent::Ended(reason)),
                 }
             }
             UserEvent::PlaybackFailed(id, reason)
