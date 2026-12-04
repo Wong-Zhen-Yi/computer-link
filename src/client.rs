@@ -488,11 +488,11 @@ pub(crate) async fn open_lan(
     }
 }
 
-/// How much longer the other LAN paths get once the first answers, so a
-/// quicker one (a cable next to Wi-Fi) still wins when it answers a little later.
 /// Stream priority for keyboard and mouse input. Higher goes first.
 const INPUT_PRIORITY: i32 = 10;
 
+/// How much longer the other LAN paths get once the first answers, so a
+/// quicker one (a cable next to Wi-Fi) still wins when it answers a little later.
 const LAN_GRACE: Duration = Duration::from_millis(150);
 
 /// Races a QUIC connection to every host address on a subnet this computer
@@ -1218,7 +1218,7 @@ impl App {
         let timings = self.media_features.timings;
         self.rt.spawn(async move {
             let received = receive_video(
-                conn, video_src, playout, rx_stats, timings, decoding, pointer, progress,
+                conn, video_src, playout, rx_stats, timings, decoding, pointer, progress, profile,
             );
             let event = match received.await {
                 Ok(()) => UserEvent::StreamEnded(id, "the host ended the session".into()),
@@ -1836,6 +1836,7 @@ async fn receive_video(
     decoding: Arc<Mutex<stages::Pending>>,
     pointer: Option<EventLoopProxy<UserEvent>>,
     progress: Option<PlaybackWatch>,
+    profile: Profile,
 ) -> Result<()> {
     let (mut frames, shapes) = framelink::accept(conn.clone(), timings);
     if let Some(proxy) = pointer {
@@ -1844,7 +1845,7 @@ async fn receive_video(
     // Decides which frames reach the decoder, and reports queueing delay to
     // the host's pacer every 50 ms.
     let started = Instant::now();
-    let receiver = Arc::new(Mutex::new(pacer::Receiver::default()));
+    let receiver = Arc::new(Mutex::new(pacer::Receiver::new(profile)));
     let reporter = tokio::spawn({
         let conn = conn.clone();
         let receiver = receiver.clone();
@@ -1986,7 +1987,7 @@ async fn send_input(conn: quinn::Connection, mut rx: mpsc::UnboundedReceiver<Inp
         let mut send = conn.open_uni().await?;
         // Input goes ahead of anything else this viewer sends, such as files
         // dropped on the window.
-        send.set_priority(INPUT_PRIORITY)?;
+        let _ = send.set_priority(INPUT_PRIORITY);
         while let Some(first) = rx.recv().await {
             let mut queued = vec![first];
             while let Ok(msg) = rx.try_recv() {

@@ -369,7 +369,7 @@ pub fn bitrate_props(factory: &str, kbps: u32, fps: u32) -> Vec<(&'static str, S
 
 /// How to tune `factory` for the session, using the properties its driver
 /// exposes.
-pub fn encoder_tuning(factory: &str, settings: EncoderSettings, fps: u32) -> EncoderTuning {
+pub fn encoder_tuning(factory: &str, settings: EncoderSettings) -> EncoderTuning {
     let EncoderSettings {
         profile,
         bitrate_kbps: kbps,
@@ -444,7 +444,9 @@ pub fn encoder_tuning(factory: &str, settings: EncoderSettings, fps: u32) -> Enc
         ]),
         _ => Vec::new(),
     };
-    props.extend(bitrate_props(factory, kbps, fps));
+    // The frame-size limit follows the profile's rate rather than the capture
+    // rate, so it holds the same 33 ms when a viewer asks for fewer frames.
+    props.extend(bitrate_props(factory, kbps, profile.fps()));
     EncoderTuning { props }
 }
 
@@ -454,9 +456,8 @@ pub fn configure_encoder(
     enc: &gst::Element,
     factory: &str,
     settings: EncoderSettings,
-    fps: u32,
 ) -> Vec<&'static str> {
-    apply(enc, &encoder_tuning(factory, settings, fps).props)
+    apply(enc, &encoder_tuning(factory, settings).props)
 }
 
 /// Sets each property, returning the ones the element ignored.
@@ -709,26 +710,22 @@ mod element_tests {
             ("vah264lpenc", "cpb-size", "1000"),
             ("x264enc", "vbv-buf-capacity", "33"),
         ] {
-            let tuning = super::encoder_tuning(encoder, settings, 60);
+            let tuning = super::encoder_tuning(encoder, settings);
             assert_eq!(prop(&tuning, name), Some(value), "{encoder}");
         }
     }
 
     #[test]
-    fn every_known_encoder_is_tuned_for_constant_bitrate_without_b_frames() {
+    fn every_known_encoder_gets_a_bitrate_and_unknown_ones_nothing() {
         let settings = super::EncoderSettings::new(Profile::Game, false);
         for encoder in super::ENCODERS {
-            let tuning = super::encoder_tuning(encoder, settings, 60);
+            let tuning = super::encoder_tuning(encoder, settings);
             assert!(
                 tuning.props.iter().any(|(n, _)| n.contains("bitrate")),
                 "{encoder} has no bitrate"
             );
         }
-        assert!(
-            super::encoder_tuning("unknown", settings, 60)
-                .props
-                .is_empty()
-        );
+        assert!(super::encoder_tuning("unknown", settings).props.is_empty());
     }
 
     #[test]
@@ -746,7 +743,7 @@ mod element_tests {
         // identity has none of x264enc's properties.
         let pipe = super::Pipe::parse("fakesrc ! identity name=enc ! fakesink")?;
         let settings = super::EncoderSettings::new(Profile::Game, false);
-        let ignored = super::configure_encoder(&pipe.get("enc")?, "x264enc", settings, 60);
+        let ignored = super::configure_encoder(&pipe.get("enc")?, "x264enc", settings);
         assert!(ignored.contains(&"vbv-buf-capacity"));
         assert!(ignored.contains(&"bitrate"));
         Ok(())

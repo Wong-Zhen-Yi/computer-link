@@ -885,7 +885,7 @@ fn try_video(
     let deadline = Instant::now() + budget;
     let mut pipe = Pipe::parse(&media::host_video(encoder, fps))?;
     let enc = pipe.get("enc")?;
-    let ignored = media::configure_encoder(&enc, encoder, settings, fps);
+    let ignored = media::configure_encoder(&enc, encoder, settings);
     if !ignored.is_empty() {
         log::info!("{encoder} ignored {}", ignored.join(", "));
     }
@@ -1064,13 +1064,34 @@ fn start_audio(
     }
 }
 
+/// The running encoder, for bitrate changes.
+struct Encoder {
+    element: gst::Element,
+    factory: String,
+    profile: Profile,
+}
+
+impl Encoder {
+    fn set_bitrate(&self, kbps: u32) {
+        let props = media::bitrate_props(&self.factory, kbps, self.profile.fps());
+        let ignored = media::apply(&self.element, &props);
+        if ignored.is_empty() {
+            log::debug!("video bitrate now {kbps} kbit/s");
+        } else {
+            log::debug!(
+                "{} ignored {} for {kbps} kbit/s",
+                self.factory,
+                ignored.join(", ")
+            );
+        }
+    }
+}
+
 /// Encoded frames on their way to the viewer, paced by `pacer::Pacer`.
 struct VideoOut {
     frames: mpsc::Receiver<EncodedFrame>,
     keyframes: Keyframes,
-    enc: gst::Element,
-    encoder: String,
-    fps: u32,
+    encoder: Encoder,
     clock: Instant,
     config: pacer::Config,
 }
@@ -1119,13 +1140,7 @@ impl VideoOut {
                     }
                     pacer::Action::Reset { id } => link.reset(id),
                     pacer::Action::RequestKeyframe => self.keyframes.request(),
-                    pacer::Action::SetBitrate(kbps) => {
-                        log::debug!("video bitrate now {kbps} kbit/s");
-                        media::apply(
-                            &self.enc,
-                            &media::bitrate_props(&self.encoder, kbps, self.fps),
-                        );
-                    }
+                    pacer::Action::SetBitrate(kbps) => self.encoder.set_bitrate(kbps),
                 }
             }
         }
@@ -1289,9 +1304,11 @@ impl Desktop {
             video: VideoOut {
                 frames: frames_rx,
                 keyframes: keyframes.clone(),
-                enc,
-                encoder: encoder.clone(),
-                fps,
+                encoder: Encoder {
+                    element: enc,
+                    factory: encoder.clone(),
+                    profile,
+                },
                 clock,
                 config: pacer::Config::new(profile, encoder_settings.bitrate_kbps()),
             },

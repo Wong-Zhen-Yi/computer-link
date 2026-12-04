@@ -35,7 +35,9 @@ impl Sender {
         let (frames, mut queued) =
             mpsc::unbounded_channel::<(u64, VideoFrame, oneshot::Receiver<()>)>();
         let (delivered_tx, delivered) = mpsc::unbounded_channel();
-        // One task opens the streams so their order matches the frames'.
+        // One task opens each stream and hands its frame to Quinn before the
+        // next, so Quinn queues the frames in order; waiting for the viewer's
+        // acknowledgement happens on the side.
         tokio::spawn(async move {
             while let Some((id, frame, mut cancel)) = queued.recv().await {
                 if cancel.try_recv().is_ok() {
@@ -44,7 +46,9 @@ impl Sender {
                 let Ok(out) = conn.open_uni().await else {
                     return;
                 };
-                tokio::spawn(write_frame(out, id, frame, cancel, delivered_tx.clone()));
+                if let Some(out) = write_frame(out, id, frame, &mut cancel).await {
+                    tokio::spawn(acknowledged(out, id, cancel, delivered_tx.clone()));
+                }
             }
         });
         Self {
@@ -85,13 +89,14 @@ async fn cancelled(cancel: &mut oneshot::Receiver<()>) {
     }
 }
 
+/// Writes the frame and finishes its stream. Returns the stream to wait on, or
+/// `None` if the frame was cancelled or the stream failed.
 async fn write_frame(
     mut out: quinn::SendStream,
     id: u64,
     frame: VideoFrame,
-    mut cancel: oneshot::Receiver<()>,
-    delivered: mpsc::UnboundedSender<u64>,
-) {
+    cancel: &mut oneshot::Receiver<()>,
+) -> Option<quinn::SendStream> {
     let mut head = [0u8; 9];
     head[0] = VIDEO;
     head[1..].copy_from_slice(&id.to_le_bytes());
@@ -103,26 +108,36 @@ async fn write_frame(
     };
     let written = tokio::select! {
         biased;
-        _ = cancelled(&mut cancel) => None,
+        _ = cancelled(cancel) => None,
         result = write => Some(result),
     };
     match written {
         None => {
             let _ = out.reset(0u32.into());
-            return;
+            None
         }
         Some(Err(e)) => {
             log::debug!("video frame {id} not sent: {e:#}");
-            return;
+            None
         }
-        Some(Ok(())) => {}
+        Some(Ok(())) => Some(out),
     }
-    let acknowledged = tokio::select! {
+}
+
+/// Reports frame `id` once the viewer acknowledged all of it, unless it is
+/// cancelled first.
+async fn acknowledged(
+    mut out: quinn::SendStream,
+    id: u64,
+    mut cancel: oneshot::Receiver<()>,
+    delivered: mpsc::UnboundedSender<u64>,
+) {
+    let stopped = tokio::select! {
         biased;
         _ = cancelled(&mut cancel) => None,
         stopped = out.stopped() => Some(stopped),
     };
-    match acknowledged {
+    match stopped {
         None => {
             let _ = out.reset(0u32.into());
         }

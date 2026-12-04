@@ -95,6 +95,9 @@ pub struct Pacer {
     /// Delta frames are useless until a keyframe arrives.
     waiting_keyframe: bool,
     last_request: Option<Duration>,
+    /// When the last keyframe went out. The viewer's reports from before it
+    /// arrived still ask for one.
+    last_keyframe: Option<Duration>,
     in_flight: VecDeque<InFlight>,
     kbps: u32,
     last_cut: Option<Duration>,
@@ -109,6 +112,7 @@ impl Pacer {
             last_seq: None,
             waiting_keyframe: false,
             last_request: None,
+            last_keyframe: None,
             in_flight: VecDeque::new(),
             kbps: config.max_kbps,
             last_cut: None,
@@ -128,8 +132,9 @@ impl Pacer {
         self.last_seq = Some(frame.seq);
         if frame.keyframe {
             self.waiting_keyframe = false;
+            self.last_keyframe = Some(now);
             // Nothing before a keyframe is needed to decode what follows.
-            actions.extend(self.in_flight.drain(..).map(|f| Action::Reset { id: f.id }));
+            self.cancel_in_flight(&mut actions);
         } else if gap {
             self.need_keyframe(now, &mut actions);
         }
@@ -152,7 +157,10 @@ impl Pacer {
     /// The viewer reported.
     pub fn feedback(&mut self, now: Duration, feedback: Feedback) -> Vec<Action> {
         let mut actions = self.tick(now);
-        if feedback.need_keyframe {
+        let keyframe_on_its_way = self
+            .last_keyframe
+            .is_some_and(|at| now.saturating_sub(at) < self.rtt + FEEDBACK_EVERY);
+        if feedback.need_keyframe && !keyframe_on_its_way {
             self.need_keyframe(now, &mut actions);
         }
         if feedback.queue_delay > HIGH_DELAY {
@@ -173,13 +181,17 @@ impl Pacer {
             .is_some_and(|f| now.saturating_sub(f.sent) > deadline)
         {
             // The oldest frame is stale, and every later delta depends on it.
-            actions.extend(self.in_flight.drain(..).map(|f| Action::Reset { id: f.id }));
+            self.cancel_in_flight(&mut actions);
             self.cut(now, 0.7, &mut actions);
             self.need_keyframe(now, &mut actions);
         } else if self.waiting_keyframe {
             self.request_keyframe(now, &mut actions);
         }
         actions
+    }
+
+    fn cancel_in_flight(&mut self, actions: &mut Vec<Action>) {
+        actions.extend(self.in_flight.drain(..).map(|f| Action::Reset { id: f.id }));
     }
 
     /// Lowers the bitrate, at most once per round trip so a cut can take
@@ -265,8 +277,10 @@ impl WindowMin {
 
 /// The viewer's side: decides which frames go to the decoder and measures
 /// queueing delay for `Feedback`. Times are the viewer's own.
-#[derive(Default)]
 pub struct Receiver {
+    /// Frames waiting for the decoder before skipping to a keyframe. None
+    /// with playout delay, where frames wait for their time on purpose.
+    backlog_limit: Option<usize>,
     last: Option<u64>,
     waiting_keyframe: bool,
     floor: WindowMin,
@@ -276,6 +290,17 @@ pub struct Receiver {
 }
 
 impl Receiver {
+    pub fn new(profile: Profile) -> Self {
+        Self {
+            backlog_limit: (profile.playout_delay_ms() == 0).then_some(DECODE_BACKLOG),
+            last: None,
+            waiting_keyframe: false,
+            floor: WindowMin::default(),
+            least: None,
+            last_report: None,
+        }
+    }
+
     /// Frame `id`, encoded at `encoded` on the host's clock, arrived at `now`
     /// with `backlog` frames still waiting for the decoder. Returns whether to
     /// decode it.
@@ -293,7 +318,8 @@ impl Receiver {
         self.least = Some(self.least.map_or(delay, |l| l.min(delay)));
 
         let follows = self.last.is_some_and(|last| id == last + 1);
-        if !keyframe && (self.waiting_keyframe || !follows || backlog >= DECODE_BACKLOG) {
+        let behind = self.backlog_limit.is_some_and(|limit| backlog >= limit);
+        if !keyframe && (self.waiting_keyframe || !follows || behind) {
             // Undecodable, or the decoder is behind: skip to a keyframe.
             self.waiting_keyframe = true;
             return false;
@@ -361,9 +387,15 @@ mod tests {
         remaining: f64,
     }
 
+    /// What reaches the viewer on a stream: the frame (keyframe flag and when
+    /// it was encoded), or `None` when the host reset the stream.
+    type Landing = Option<(bool, Duration)>;
+
     /// One session over a bottleneck link: an encoder at 60 fps, the pacer,
     /// a first-in first-out link of `capacity` bits per second and `one_way`
     /// delay, and the viewer's `Receiver`, stepped one millisecond at a time.
+    /// The viewer reads frames in the order they were sent, as `framelink`
+    /// does, so a frame that needs a retransmit holds back the ones after it.
     struct Sim {
         now: Duration,
         pacer: Pacer,
@@ -374,8 +406,14 @@ mod tests {
         want_keyframe: bool,
         seq: u64,
         queue: VecDeque<Packet>,
-        /// (arrives at, id, keyframe, encoded at)
-        in_air: Vec<(Duration, u64, bool, Duration)>,
+        /// (arrives at, id, what arrives)
+        in_air: Vec<(Duration, u64, Landing)>,
+        /// Frames sent, in stream order, that the viewer hasn't read yet.
+        streams: VecDeque<u64>,
+        landed: std::collections::HashMap<u64, Landing>,
+        /// Every frame whose id leaves this remainder loses a packet and
+        /// arrives a retransmit later.
+        lose_every: Option<u64>,
         acks: Vec<(Duration, u64)>,
         feedback: Vec<(Duration, Feedback)>,
         /// (shown at, glass-to-glass delay)
@@ -392,7 +430,7 @@ mod tests {
             Self {
                 now: Duration::ZERO,
                 pacer,
-                receiver: Receiver::default(),
+                receiver: Receiver::new(Profile::Game),
                 capacity: capacity_mbit * 1e6,
                 one_way: MS * one_way_ms as u32,
                 kbps: 30_000,
@@ -400,6 +438,9 @@ mod tests {
                 seq: 0,
                 queue: VecDeque::new(),
                 in_air: Vec::new(),
+                streams: VecDeque::new(),
+                landed: Default::default(),
+                lose_every: None,
                 acks: Vec::new(),
                 feedback: Vec::new(),
                 shown: Vec::new(),
@@ -413,6 +454,7 @@ mod tests {
                 match action {
                     Action::Send { id } => {
                         let (keyframe, bytes) = frame.expect("only new frames are sent");
+                        self.streams.push_back(id);
                         self.queue.push_back(Packet {
                             id,
                             keyframe,
@@ -420,7 +462,10 @@ mod tests {
                             remaining: bytes as f64,
                         });
                     }
-                    Action::Reset { id } => self.queue.retain(|p| p.id != id),
+                    Action::Reset { id } => {
+                        self.queue.retain(|p| p.id != id);
+                        self.in_air.push((self.now + self.one_way, id, None));
+                    }
                     Action::RequestKeyframe => self.want_keyframe = true,
                     Action::SetBitrate(kbps) => self.kbps = kbps,
                 }
@@ -462,15 +507,40 @@ mod tests {
                 budget -= sent;
                 if head.remaining <= 0.0 {
                     let p = self.queue.pop_front().unwrap();
-                    self.in_air
-                        .push((self.now + self.one_way, p.id, p.keyframe, p.encoded));
+                    let lost = self.lose_every.is_some_and(|n| p.id % n == n - 1);
+                    // A lost packet is noticed about a round trip later and
+                    // sent again.
+                    let retransmit = if lost {
+                        self.one_way * 3 + 5 * MS
+                    } else {
+                        Duration::ZERO
+                    };
+                    self.in_air.push((
+                        self.now + self.one_way + retransmit,
+                        p.id,
+                        Some((p.keyframe, p.encoded)),
+                    ));
                 }
             }
 
             let now = self.now;
             let (arrived, rest): (Vec<_>, Vec<_>) = self.in_air.drain(..).partition(|a| a.0 <= now);
             self.in_air = rest;
-            for (_, id, keyframe, encoded) in arrived {
+            for (_, id, frame) in arrived {
+                // A reset that follows a frame already read changes nothing.
+                if self.streams.contains(&id) {
+                    self.landed.entry(id).or_insert(frame);
+                }
+            }
+            while let Some(frame) = self
+                .streams
+                .front()
+                .and_then(|id| self.landed.remove(id).map(|f| (*id, f)))
+            {
+                self.streams.pop_front();
+                let (id, Some((keyframe, encoded))) = frame else {
+                    continue;
+                };
                 if self.receiver.arrived(now, id, keyframe, encoded, 0) {
                     self.shown.push((now, now - encoded));
                 }
@@ -552,6 +622,56 @@ mod tests {
         assert!(kbps >= 27_000, "averaged {kbps} kbit/s");
         let (_, p95) = sim.shown_since(Duration::from_secs(14));
         assert!(p95 < 20 * MS, "95th percentile delay {p95:?}");
+    }
+
+    #[test]
+    fn occasional_packet_loss_neither_storms_keyframes_nor_cuts_the_bitrate() {
+        let mut sim = Sim::new(100.0, 5);
+        sim.lose_every = Some(50);
+        sim.run(10_000);
+        let (shown, p95) = sim.shown_since(Duration::from_secs(2));
+        assert!(shown >= 470, "only {shown} of 480 frames shown in 8 s");
+        // The retransmits really happened.
+        let worst = sim.shown.iter().map(|s| s.1).max().unwrap();
+        assert!(worst >= 20 * MS, "worst delay {worst:?}");
+        assert!(p95 < 30 * MS, "95th percentile delay {p95:?}");
+        assert_eq!(sim.keyframes, 1);
+        assert!(sim.bitrate_since(Duration::from_secs(2)) >= 27_000);
+    }
+
+    #[test]
+    fn a_keyframe_request_sent_before_the_keyframe_arrived_is_not_repeated() {
+        let mut p = pacer();
+        p.round_trip(20 * MS);
+        p.encoded(Duration::ZERO, frame(0, true));
+        p.delivered(0);
+        let lost = p.encoded(16 * MS, frame(2, false));
+        assert!(lost.contains(&Action::RequestKeyframe));
+        assert_eq!(sent(&p.encoded(33 * MS, frame(3, true))), [3]);
+        // The viewer reported before the keyframe reached it.
+        let late = Feedback {
+            queue_delay: Duration::ZERO,
+            need_keyframe: true,
+        };
+        assert!(!p.feedback(45 * MS, late).contains(&Action::RequestKeyframe));
+        assert_eq!(sent(&p.encoded(50 * MS, frame(4, false))), [4]);
+        // Much later, the viewer really is missing a keyframe.
+        assert!(
+            p.feedback(400 * MS, late)
+                .contains(&Action::RequestKeyframe)
+        );
+    }
+
+    #[test]
+    fn a_viewer_with_playout_delay_never_skips_for_a_full_decoder_queue() {
+        let mut game = Receiver::new(Profile::Game);
+        let mut video = Receiver::new(Profile::Video);
+        for r in [&mut game, &mut video] {
+            assert!(r.arrived(Duration::ZERO, 0, true, Duration::ZERO, 0));
+        }
+        let at = 16 * MS;
+        assert!(!game.arrived(at, 1, false, at, DECODE_BACKLOG));
+        assert!(video.arrived(at, 1, false, at, 8));
     }
 
     #[test]

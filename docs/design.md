@@ -206,7 +206,9 @@ after capture.
   - The `Pacer` sends each frame unless it is waiting for a keyframe. A gap
     or a viewer report of `need_keyframe` starts that wait. While waiting it
     asks the encoder for a keyframe, and asks again every 100 ms until one
-    comes. A request can be lost: NVENC runs with an infinite GOP.
+    comes. A request can be lost: NVENC runs with an infinite GOP. The viewer
+    keeps asking until the keyframe reaches it, so for one round trip plus
+    50 ms after a keyframe goes out, the pacer ignores its `need_keyframe`.
   - A keyframe resets every older frame still on the wire.
   - When a frame isn't acknowledged within the profile's limit plus one round
     trip (80 ms for Work / Game, 400 ms for legacy Video), the pacer resets
@@ -222,8 +224,13 @@ after capture.
     of it. `media::bitrate_props` turns a rate into encoder properties,
     rescaling the two-frame VBV / CPB with it.
   - The viewer's `Receiver` passes a frame to the decoder only when it follows
-    the last one decoded or is a keyframe. It skips to the next keyframe when
-    three frames are already waiting in the decoder's appsrc.
+    the last one decoded or is a keyframe. Without playout delay, it skips to
+    the next keyframe when three frames are already waiting in the decoder's
+    appsrc. The legacy Video preset holds frames on purpose, so it never
+    skips for that.
+  - The host opens each frame's stream and hands the whole frame to Quinn
+    before the next, so Quinn queues frames in order. A separate task waits
+    for each frame's acknowledgement.
   - The host's QUIC send window stays 256 KiB for direct LAN Work / Game
     sessions and 1 MiB for other desktop sessions.
 - Audio uses QUIC datagrams: 10 ms Opus packets, with loss concealed by the
@@ -1015,6 +1022,18 @@ See the [automatic background hosting spec and acceptance checks](always-on-host
 - Latency will trail Moonlight until the pacer's thresholds have been tuned on
   real networks. A lost packet still holds back the frames after it for one
   retransmit, since they depend on it.
+- Queueing delay is measured against the least-delayed frame of the last 10 to
+  20 seconds. A queue that is already standing when the session starts counts
+  as zero until a less-delayed frame arrives. Only the stale-frame rule (80 ms
+  plus a round trip) catches it before then.
+- Bitrate changes during a session haven't been tried on real hardware.
+  `gst-inspect-1.0` lists `nvh264enc` and `x264enc`'s bitrate as changeable
+  while playing. VA-API, Quick Sync, AMF, Media Foundation, VideoToolbox,
+  Vulkan and OpenH264 haven't been checked. The host logs, at
+  debug level, any property an encoder ignored.
+- The viewer reads each stream's kind byte in order. If the first packet of a
+  frame's stream is lost, the pointer-shape stream (opened once, at the start)
+  and later frames wait one retransmit for it.
 - Multi-monitor Linux hosts stream the whole X screen.
 - Login screens, Windows administrator prompts and Wayland need extra work.
 - macOS hosting requires Screen Recording and Accessibility permissions.
