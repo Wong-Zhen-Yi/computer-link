@@ -3,7 +3,7 @@
 use std::collections::{HashMap, VecDeque};
 use std::net::{IpAddr, Ipv4Addr, SocketAddr};
 use std::path::PathBuf;
-use std::sync::atomic::{AtomicI64, Ordering};
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
@@ -107,6 +107,7 @@ pub fn run(opts: Options) -> Result<()> {
         }
     });
     read_commands(event_loop.create_proxy());
+    let video_size = Arc::new(AtomicU64::new(pack_size(session.width, session.height)));
     let mut app = App {
         rt,
         conn,
@@ -123,6 +124,8 @@ pub fn run(opts: Options) -> Result<()> {
         captured: false,
         fullscreen: false,
         modifiers: ModifiersState::empty(),
+        sent_shortcut_mods: ShortcutModifiers::default(),
+        video_size,
         scroll: (0.0, 0.0),
         motion: (0.0, 0.0),
         clipboard_focus,
@@ -844,13 +847,41 @@ pub async fn survey(port: u16) -> Result<Vec<Device>> {
     Ok(devices)
 }
 
+/// Sliding minimum over the last 10 to 20 seconds so slow clock drift between
+/// host and viewer never makes jitter readings climb indefinitely.
+#[derive(Default)]
+struct OffsetWindow {
+    started_ns: Option<u64>,
+    current: Option<i64>,
+    previous: Option<i64>,
+}
+
+impl OffsetWindow {
+    const SPAN_NS: u64 = 10 * 1_000_000_000;
+
+    fn add(&mut self, now_ns: u64, offset: i64) -> i64 {
+        let started = *self.started_ns.get_or_insert(now_ns);
+        if now_ns.saturating_sub(started) >= Self::SPAN_NS {
+            self.started_ns = Some(now_ns);
+            self.previous = self.current.take();
+        }
+        let current = self.current.map_or(offset, |c| c.min(offset));
+        self.current = Some(current);
+        self.previous.map_or(current, |p| p.min(current))
+    }
+}
+
 /// Maps the host's timestamps onto this computer's clock, so audio and video
 /// line up and (in the video profile) play at an even pace.
 struct Playout {
     clock: gst::Clock,
     base: gst::ClockTime,
-    /// Smallest (local arrival - host timestamp) seen: the least-delayed packet.
-    offset_ns: AtomicI64,
+    /// Shared sliding-window minimum (local arrival - host timestamp) for A/V
+    /// timeline alignment without unbounded clock-drift growth.
+    shared: Mutex<OffsetWindow>,
+    /// Video-only sliding-window minimum so tiny audio datagrams don't skew
+    /// reported video arrival jitter.
+    video: Mutex<OffsetWindow>,
     delay_ns: i64,
 }
 
@@ -861,7 +892,8 @@ impl Playout {
         Self {
             clock,
             base,
-            offset_ns: AtomicI64::new(i64::MAX),
+            shared: Mutex::new(OffsetWindow::default()),
+            video: Mutex::new(OffsetWindow::default()),
             delay_ns: profile.playout_delay_ms() as i64 * 1_000_000,
         }
     }
@@ -872,21 +904,90 @@ impl Playout {
         pipe.pipeline.set_base_time(self.base);
     }
 
-    /// Returns the presentation time and how late this packet arrived compared
-    /// with the fastest one so far.
-    fn stamp(&self, host_us: u64) -> (gst::ClockTime, u64) {
-        let now = self.clock.time().nseconds() as i64;
+    /// Presentation time for an audio packet.
+    fn stamp_audio(&self, host_us: u64) -> gst::ClockTime {
+        let now_ns = self.clock.time().nseconds();
         let host = host_us as i64 * 1000;
-        let offset = now - host;
-        let best = self
-            .offset_ns
-            .fetch_min(offset, Ordering::Relaxed)
-            .min(offset);
+        let offset = now_ns as i64 - host;
+        let best = self.shared.lock().unwrap().add(now_ns, offset);
+        let pts = host + best + self.delay_ns - self.base.nseconds() as i64;
+        gst::ClockTime::from_nseconds(pts.max(0) as u64)
+    }
+
+    /// Returns the presentation time and how late this video frame arrived
+    /// compared with the fastest recent video frame.
+    fn stamp_video(&self, host_us: u64) -> (gst::ClockTime, u64) {
+        let now_ns = self.clock.time().nseconds();
+        let host = host_us as i64 * 1000;
+        let offset = now_ns as i64 - host;
+        let best = self.shared.lock().unwrap().add(now_ns, offset);
+        let video_best = self.video.lock().unwrap().add(now_ns, offset);
         let pts = host + best + self.delay_ns - self.base.nseconds() as i64;
         (
             gst::ClockTime::from_nseconds(pts.max(0) as u64),
-            (offset - best) as u64,
+            offset.saturating_sub(video_best).max(0) as u64,
         )
+    }
+}
+
+fn pack_size(width: u32, height: u32) -> u64 {
+    (u64::from(width) << 32) | u64::from(height)
+}
+
+fn unpack_size(packed: u64) -> (u32, u32) {
+    ((packed >> 32) as u32, packed as u32)
+}
+
+/// Tracks which Ctrl/Alt keys were forwarded to the host so local `Ctrl+Alt+*`
+/// shortcuts immediately release them on the host instead of leaving modifiers
+/// held down in-game.
+#[derive(Default)]
+struct ShortcutModifiers {
+    held: [bool; 4],
+}
+
+impl ShortcutModifiers {
+    const KEYS: [KeyCode; 4] = [
+        KeyCode::ControlLeft,
+        KeyCode::ControlRight,
+        KeyCode::AltLeft,
+        KeyCode::AltRight,
+    ];
+
+    fn index(code: KeyCode) -> Option<usize> {
+        Self::KEYS.iter().position(|&k| k == code)
+    }
+
+    /// Records a physical key transition. Returns `false` if this key-up was
+    /// already synthesized when a local shortcut fired.
+    fn observe(&mut self, code: KeyCode, down: bool) -> bool {
+        let Some(i) = Self::index(code) else {
+            return true;
+        };
+        if down {
+            self.held[i] = true;
+            true
+        } else if self.held[i] {
+            self.held[i] = false;
+            true
+        } else {
+            false
+        }
+    }
+
+    /// Returns the modifier keys currently held on the host and marks them released.
+    fn take_held(&mut self) -> Vec<KeyCode> {
+        let mut out = Vec::new();
+        for (i, &code) in Self::KEYS.iter().enumerate() {
+            if std::mem::take(&mut self.held[i]) {
+                out.push(code);
+            }
+        }
+        out
+    }
+
+    fn clear(&mut self) {
+        self.held = [false; 4];
     }
 }
 
@@ -1039,6 +1140,10 @@ struct App {
     captured: bool,
     fullscreen: bool,
     modifiers: ModifiersState,
+    sent_shortcut_mods: ShortcutModifiers,
+    /// Current negotiated video size (`(width << 32) | height`), updated from
+    /// sink caps so `to_host` follows mid-session host resolution changes.
+    video_size: Arc<AtomicU64>,
     scroll: (f64, f64),
     motion: (f64, f64),
     clipboard_focus: watch::Sender<bool>,
@@ -1087,17 +1192,32 @@ impl App {
         media::configure_client_video(&video, profile)?;
         playout.attach(&video);
         let sink = video.get("sink")?;
+        let sink_pad = sink
+            .static_pad("sink")
+            .context("video sink has no input pad")?;
+        self.video_size.store(
+            pack_size(self.session.width, self.session.height),
+            Ordering::Relaxed,
+        );
+        {
+            let video_size = self.video_size.clone();
+            sink_pad.connect_notify(Some("caps"), move |pad, _| {
+                if let Some(caps) = pad.current_caps()
+                    && let Ok(info) = gstreamer_video::VideoInfo::from_caps(&caps)
+                {
+                    video_size.store(pack_size(info.width(), info.height()), Ordering::Relaxed);
+                }
+            });
+        }
         let progress = self.opts.decoder.is_none().then(PlaybackWatch::default);
         if let Some(progress) = progress.clone() {
-            sink.static_pad("sink")
-                .context("video sink has no input pad")?
-                .add_probe(
-                    gst::PadProbeType::BUFFER | gst::PadProbeType::BUFFER_LIST,
-                    move |_, _| {
-                        progress.lock().unwrap().output();
-                        gst::PadProbeReturn::Ok
-                    },
-                );
+            sink_pad.add_probe(
+                gst::PadProbeType::BUFFER | gst::PadProbeType::BUFFER_LIST,
+                move |_, _| {
+                    progress.lock().unwrap().output();
+                    gst::PadProbeReturn::Ok
+                },
+            );
         }
         // Decode time: from handing a frame to the pipeline until its picture
         // reaches the sink.
@@ -1105,19 +1225,17 @@ impl App {
         {
             let decoding = decoding.clone();
             let stats = stats.clone();
-            sink.static_pad("sink")
-                .context("video sink has no input pad")?
-                .add_probe(gst::PadProbeType::BUFFER, move |_, info| {
-                    if let Some(pts) = info.buffer().and_then(|b| b.pts())
-                        && let Some(took) = decoding
-                            .lock()
-                            .unwrap()
-                            .finish(pts.nseconds(), Instant::now())
-                    {
-                        stats.lock().unwrap().stages.decoded(took);
-                    }
-                    gst::PadProbeReturn::Ok
-                });
+            sink_pad.add_probe(gst::PadProbeType::BUFFER, move |_, info| {
+                if let Some(pts) = info.buffer().and_then(|b| b.pts())
+                    && let Some(took) = decoding
+                        .lock()
+                        .unwrap()
+                        .finish(pts.nseconds(), Instant::now())
+                {
+                    stats.lock().unwrap().stages.decoded(took);
+                }
+                gst::PadProbeReturn::Ok
+            });
         }
         let id = self.conn.stable_id();
         #[cfg(target_os = "linux")]
@@ -1234,6 +1352,7 @@ impl App {
         self.input = None;
         self.files = None;
         self.sending = 0;
+        self.sent_shortcut_mods.clear();
         self.scroll = (0.0, 0.0);
         self.motion = (0.0, 0.0);
         self.pointer = RemotePointer::default();
@@ -1405,7 +1524,12 @@ impl App {
     /// black bars that keep the picture's shape.
     fn to_host(&self, pos: PhysicalPosition<f64>) -> Option<(f32, f32)> {
         let size = self.window.as_ref()?.inner_size();
-        let (vw, vh) = (self.session.width as f64, self.session.height as f64);
+        let (w, h) = unpack_size(self.video_size.load(Ordering::Relaxed));
+        let (vw, vh) = if w > 0 && h > 0 {
+            (w as f64, h as f64)
+        } else {
+            (self.session.width as f64, self.session.height as f64)
+        };
         let scale = (size.width as f64 / vw).min(size.height as f64 / vh);
         let (dw, dh) = (vw * scale, vh * scale);
         let x = (pos.x - (size.width as f64 - dw) / 2.0) / dw;
@@ -1418,16 +1542,32 @@ impl App {
         if !(self.modifiers.control_key() && self.modifiers.alt_key()) {
             return false;
         }
+        let release_mods = |app: &mut Self| {
+            for key in app.sent_shortcut_mods.take_held() {
+                app.send(Input::Key {
+                    code: key,
+                    down: false,
+                });
+            }
+        };
         match code {
-            KeyCode::KeyG => self.set_captured(!self.captured),
+            KeyCode::KeyG => {
+                release_mods(self);
+                self.set_captured(!self.captured);
+            }
             KeyCode::KeyF => {
+                release_mods(self);
                 self.fullscreen = !self.fullscreen;
                 if let Some(w) = &self.window {
                     w.set_fullscreen(self.fullscreen.then_some(Fullscreen::Borderless(None)));
                 }
             }
-            KeyCode::KeyM => self.set_muted(!self.muted),
+            KeyCode::KeyM => {
+                release_mods(self);
+                self.set_muted(!self.muted);
+            }
             KeyCode::KeyQ => {
+                self.sent_shortcut_mods.clear();
                 self.send(Input::ReleaseAll);
                 self.conn.close(0u32.into(), b"bye");
                 event_loop.exit();
@@ -1567,6 +1707,7 @@ impl ApplicationHandler<UserEvent> for App {
                 self.clipboard_focus.send_replace(focused);
                 if !focused {
                     self.modifiers = ModifiersState::empty();
+                    self.sent_shortcut_mods.clear();
                     self.send(Input::ReleaseAll);
                     if self.captured {
                         self.set_captured(false);
@@ -1598,6 +1739,9 @@ impl ApplicationHandler<UserEvent> for App {
                     return;
                 }
                 if down && self.shortcut(event_loop, code) {
+                    return;
+                }
+                if !self.sent_shortcut_mods.observe(code, down) {
                     return;
                 }
                 self.send(Input::Key { code, down });
@@ -1769,8 +1913,35 @@ fn start_audio(profile: Profile, playout: &Playout) -> Result<(Pipe, AppSrc)> {
     media::configure_client_audio(&pipe, profile)?;
     playout.attach(&pipe);
     let src = appsrc(&pipe)?;
+    attach_audio_gap_bridge(&src)?;
     pipe.start("audio", |e| log::warn!("audio playback stopped: {e}"))?;
     Ok((pipe, src))
+}
+
+/// Converts empty `GAP`-flagged buffers pushed into the audio `appsrc` into
+/// downstream `GST_EVENT_GAP` events on `appsrc`'s streaming thread so
+/// `opusdec plc=true` runs packet loss concealment in exact packet order.
+fn attach_audio_gap_bridge(src: &AppSrc) -> Result<()> {
+    let pad = src
+        .static_pad("src")
+        .context("audio appsrc has no src pad")?;
+    pad.add_probe(gst::PadProbeType::BUFFER, |pad, info| {
+        let Some(buffer) = info.buffer() else {
+            return gst::PadProbeReturn::Ok;
+        };
+        if !buffer.flags().contains(gst::BufferFlags::GAP) || buffer.size() != 0 {
+            return gst::PadProbeReturn::Ok;
+        }
+        if let Some(pts) = buffer.pts() {
+            let mut gap = gst::event::Gap::builder(pts);
+            if let Some(dur) = buffer.duration() {
+                gap = gap.duration(dur);
+            }
+            pad.push_event(gap.build());
+        }
+        gst::PadProbeReturn::Drop
+    });
+    Ok(())
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -1835,7 +2006,7 @@ async fn receive_video(
         {
             return Err(PlaybackStalled.into());
         }
-        let (pts, late) = playout.stamp(frame.timestamp_us);
+        let (pts, late) = playout.stamp_video(frame.timestamp_us);
 
         {
             let mut stats = stats.lock().unwrap();
@@ -1907,13 +2078,56 @@ async fn receive_pointer(
     }
 }
 
+/// Opus packet frame duration sent by the host (`opusenc frame-size=10`).
+const AUDIO_FRAME_US: u64 = 10_000;
+/// Maximum consecutive missing audio packets to conceal with PLC.
+const MAX_PLC_FRAMES: u64 = 6;
+
+/// How many 10 ms Opus packets were lost between `prev_ts` and `ts`, or `None`
+/// if the packet is out of order/duplicate (`ts <= prev_ts`).
+fn missing_audio_frames(prev_ts: u64, ts: u64) -> Option<u64> {
+    if ts <= prev_ts {
+        return None;
+    }
+    let delta = ts - prev_ts;
+    // Ignore normal pacing jitter (< 1.5 frames) and long silences (> 200 ms).
+    if !(15_000..=200_000).contains(&delta) {
+        return Some(0);
+    }
+    let missing = ((delta + AUDIO_FRAME_US / 2) / AUDIO_FRAME_US).saturating_sub(1);
+    Some(missing.min(MAX_PLC_FRAMES))
+}
+
 async fn receive_audio(conn: quinn::Connection, src: AppSrc, playout: Arc<Playout>) {
+    let mut prev_ts: Option<u64> = None;
     while let Ok(datagram) = conn.read_datagram().await {
         let Some((ts, opus)) = proto::decode_audio(&datagram) else {
             continue;
         };
+        if let Some(prev) = prev_ts {
+            let Some(missing) = missing_audio_frames(prev, ts) else {
+                continue;
+            };
+            if missing > 0 {
+                let mut gap = gst::Buffer::new();
+                {
+                    let b = gap.get_mut().unwrap();
+                    b.set_pts(playout.stamp_audio(prev + AUDIO_FRAME_US));
+                    b.set_duration(gst::ClockTime::from_useconds(missing * AUDIO_FRAME_US));
+                    b.set_flags(gst::BufferFlags::GAP);
+                }
+                if src.push_buffer(gap).is_err() {
+                    break;
+                }
+            }
+        }
+        prev_ts = Some(ts);
         let mut buffer = gst::Buffer::from_slice(opus.to_vec());
-        buffer.get_mut().unwrap().set_pts(playout.stamp(ts).0);
+        {
+            let b = buffer.get_mut().unwrap();
+            b.set_pts(playout.stamp_audio(ts));
+            b.set_duration(gst::ClockTime::from_useconds(AUDIO_FRAME_US));
+        }
         if src.push_buffer(buffer).is_err() {
             break;
         }
@@ -1949,9 +2163,8 @@ async fn send_input(conn: quinn::Connection, mut rx: mpsc::UnboundedReceiver<Inp
             while let Ok(msg) = rx.try_recv() {
                 queued.push(msg);
             }
-            for msg in merge_motion(queued) {
-                proto::write_msg(&mut send, &msg).await?;
-            }
+            let merged = merge_motion(queued);
+            proto::write_msgs(&mut send, &merged).await?;
         }
         anyhow::Ok(())
     };
@@ -2178,6 +2391,127 @@ mod tests {
             .await
             .unwrap();
         assert_eq!(opened[0].0, "cable");
+    }
+
+    #[test]
+    fn offset_window_tracks_clock_drift_without_unbounded_jitter() {
+        let mut w = OffsetWindow::default();
+        let sec = 1_000_000_000u64;
+        // Clock drifts upward by 1 ms every second for 30 seconds.
+        for s in 0..=30 {
+            let offset = (s as i64) * 1_000_000;
+            let best = w.add(s * sec, offset);
+            let jitter_ms = (offset - best) / 1_000_000;
+            // Sliding 10-20 s window keeps drift-induced error bounded instead
+            // of climbing linearly forever.
+            assert!(jitter_ms <= 20, "at {s}s jitter was {jitter_ms} ms");
+        }
+        // At 30 s, floor has moved well past 0.
+        let floor_ms = w.add(30 * sec, 30_000_000) / 1_000_000;
+        assert!(floor_ms >= 10, "floor stayed stale at {floor_ms} ms");
+    }
+
+    #[test]
+    fn detects_missing_and_out_of_order_audio_packets() {
+        assert_eq!(missing_audio_frames(100_000, 100_000), None);
+        assert_eq!(missing_audio_frames(100_000, 90_000), None);
+        assert_eq!(missing_audio_frames(100_000, 110_000), Some(0));
+        assert_eq!(missing_audio_frames(100_000, 114_000), Some(0));
+        assert_eq!(missing_audio_frames(100_000, 120_000), Some(1));
+        assert_eq!(missing_audio_frames(100_000, 140_000), Some(3));
+        assert_eq!(missing_audio_frames(100_000, 200_000), Some(MAX_PLC_FRAMES));
+        assert_eq!(missing_audio_frames(100_000, 500_000), Some(0));
+    }
+
+    #[test]
+    fn shortcut_modifiers_release_held_keys_and_suppress_duplicate_keyups() {
+        let mut mods = ShortcutModifiers::default();
+        assert!(mods.observe(KeyCode::ControlLeft, true));
+        assert!(mods.observe(KeyCode::AltLeft, true));
+        // Shortcut fires: only held Ctrl/Alt keys are released.
+        assert_eq!(
+            mods.take_held(),
+            vec![KeyCode::ControlLeft, KeyCode::AltLeft]
+        );
+        // Physical releases afterwards are suppressed since host already got them.
+        assert!(!mods.observe(KeyCode::ControlLeft, false));
+        assert!(!mods.observe(KeyCode::AltLeft, false));
+        // Unrelated keys always pass through.
+        assert!(mods.observe(KeyCode::KeyW, true));
+        assert!(mods.observe(KeyCode::KeyW, false));
+    }
+
+    #[test]
+    fn audio_gap_bridge_triggers_opus_packet_loss_concealment() -> Result<()> {
+        use gstreamer_app::AppSink;
+
+        media::init()?;
+        // Encode 10 real 10 ms Opus frames using GStreamer.
+        let enc = Pipe::parse(
+            "audiotestsrc num-buffers=10 samplesperbuffer=480 \
+             ! audio/x-raw,rate=48000,channels=2 \
+             ! opusenc frame-size=10 ! appsink name=sink sync=false",
+        )?;
+        let enc_sink: AppSink = enc.get("sink")?.downcast().unwrap();
+        enc.pipeline.set_state(gst::State::Playing)?;
+        let mut packets = Vec::new();
+        while let Some(sample) = enc_sink.try_pull_sample(gst::ClockTime::from_seconds(2)) {
+            let map = sample.buffer().unwrap().map_readable()?;
+            packets.push(map.as_slice().to_vec());
+        }
+        drop(enc);
+        assert!(packets.len() >= 10);
+        packets.truncate(10);
+
+        // Decode with our GAP bridge, dropping packets 4 and 5 (20 ms gap).
+        let dec_pipe = Pipe::parse(
+            "appsrc name=src format=time \
+             caps=audio/x-opus,channel-mapping-family=0,channels=2,rate=48000 \
+             ! opusdec name=dec plc=true ! fakesink sync=false",
+        )?;
+        let src = appsrc(&dec_pipe)?;
+        attach_audio_gap_bridge(&src)?;
+        dec_pipe.pipeline.set_state(gst::State::Playing)?;
+
+        for (i, data) in packets.into_iter().enumerate() {
+            if i == 4 || i == 5 {
+                continue;
+            }
+            if i == 6 {
+                let mut gap = gst::Buffer::new();
+                {
+                    let b = gap.get_mut().unwrap();
+                    b.set_pts(gst::ClockTime::from_mseconds(40));
+                    b.set_duration(gst::ClockTime::from_mseconds(20));
+                    b.set_flags(gst::BufferFlags::GAP);
+                }
+                src.push_buffer(gap)?;
+            }
+            let mut buf = gst::Buffer::from_slice(data);
+            {
+                let b = buf.get_mut().unwrap();
+                b.set_pts(gst::ClockTime::from_mseconds(i as u64 * 10));
+                b.set_duration(gst::ClockTime::from_mseconds(10));
+            }
+            src.push_buffer(buf)?;
+        }
+        src.end_of_stream()?;
+        let bus = dec_pipe.pipeline.bus().unwrap();
+        let _ = bus.timed_pop_filtered(
+            gst::ClockTime::from_seconds(5),
+            &[gst::MessageType::Eos, gst::MessageType::Error],
+        );
+
+        let dec = dec_pipe.get("dec")?;
+        let stats: gst::Structure = dec.property("stats");
+        let num_gap = stats.get::<u64>("num-gap")?;
+        let plc_samples = stats.get::<u64>("plc-num-samples")?;
+        assert!(num_gap >= 1, "expected GAP event to reach opusdec: {stats}");
+        assert!(
+            plc_samples > 0,
+            "expected opusdec to conceal lost samples: {stats}"
+        );
+        Ok(())
     }
 
     #[tokio::test]

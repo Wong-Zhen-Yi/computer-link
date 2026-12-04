@@ -634,6 +634,25 @@ pub async fn write_msg<T: Serialize>(send: &mut quinn::SendStream, msg: &T) -> R
     write_frame(send, postcard::to_stdvec(msg)?).await
 }
 
+/// Writes several messages in one length-prefixed write, keeping the exact same
+/// wire framing as repeated `write_msg` calls without per-message stream writes.
+pub async fn write_msgs<T: Serialize>(send: &mut quinn::SendStream, msgs: &[T]) -> Result<()> {
+    if msgs.is_empty() {
+        return Ok(());
+    }
+    let mut buf = Vec::with_capacity(msgs.len() * 16);
+    for msg in msgs {
+        let body = postcard::to_stdvec(msg)?;
+        if body.len() > MAX_MESSAGE {
+            bail!("message too large ({} bytes)", body.len());
+        }
+        buf.extend_from_slice(&(body.len() as u32).to_le_bytes());
+        buf.extend_from_slice(&body);
+    }
+    send.write_all(&buf).await?;
+    Ok(())
+}
+
 /// Writes `msg` with `ext` appended in the same frame. Older readers ignore `ext`.
 pub async fn write_msg_with<T: Serialize, E: Serialize>(
     send: &mut quinn::SendStream,
@@ -1408,6 +1427,51 @@ mod tests {
             Ok(())
         };
         tokio::time::timeout(std::time::Duration::from_secs(10), async {
+            tokio::try_join!(writer, reader)?;
+            anyhow::Ok(())
+        })
+        .await?
+    }
+
+    #[tokio::test]
+    async fn write_msgs_matches_repeated_read_msg_framing() -> Result<()> {
+        use crate::net;
+        let (server, _) = net::test_server("127.0.0.1:0".parse()?)?;
+        let addr = server.local_addr()?;
+        let client = net::client()?;
+        let connect = client.connect(addr, net::CERT_NAME)?;
+
+        let sent = vec![
+            Input::MouseRel { dx: 12, dy: -5 },
+            Input::Button {
+                button: MouseButton::Left,
+                down: true,
+            },
+            Input::Key {
+                code: KeyCode::KeyW,
+                down: true,
+            },
+        ];
+        let expected = sent.clone();
+        let writer = async {
+            let conn = server.accept().await.context("test server closed")?.await?;
+            let mut send = conn.open_uni().await?;
+            write_msgs(&mut send, &sent).await?;
+            send.finish()?;
+            send.stopped().await?;
+            anyhow::Ok(())
+        };
+        let reader = async {
+            let conn = connect.await?;
+            let mut recv = conn.accept_uni().await?;
+            let mut got = Vec::new();
+            while let Some(msg) = read_msg::<Input>(&mut recv).await? {
+                got.push(msg);
+            }
+            assert_eq!(got, expected);
+            anyhow::Ok(())
+        };
+        tokio::time::timeout(std::time::Duration::from_secs(5), async {
             tokio::try_join!(writer, reader)?;
             anyhow::Ok(())
         })

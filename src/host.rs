@@ -2,14 +2,14 @@
 
 use std::collections::HashSet;
 use std::net::{IpAddr, Ipv4Addr, SocketAddr};
-use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::{Arc, Mutex};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::{Arc, Condvar, Mutex};
 use std::time::{Duration, Instant};
 
 use anyhow::{Context, Result, anyhow, bail};
-#[cfg(not(target_os = "linux"))]
+#[cfg(not(any(target_os = "linux", windows)))]
 use enigo::{Axis, Coordinate, Direction, Enigo, Keyboard, Mouse};
-#[cfg(target_os = "linux")]
+#[cfg(any(target_os = "linux", windows))]
 use enigo::{Enigo, Keyboard};
 use gstreamer as gst;
 use gstreamer::prelude::*;
@@ -797,7 +797,18 @@ struct Video {
     fps: u32,
     width: u32,
     height: u32,
+    /// Tracks the current negotiated capture dimensions (packed as `(w << 32) | h`)
+    /// so input injection follows mid-session resolution changes.
+    screen: Arc<AtomicU64>,
     errors: mpsc::UnboundedReceiver<String>,
+}
+
+fn pack_size(width: u32, height: u32) -> u64 {
+    (u64::from(width) << 32) | u64::from(height)
+}
+
+fn unpack_size(packed: u64) -> (u32, u32) {
+    ((packed >> 32) as u32, packed as u32)
 }
 
 /// Tries each encoder in turn until one actually produces a frame.
@@ -872,18 +883,27 @@ fn try_video(
 
     let (ready_tx, ready_rx) = std::sync::mpsc::sync_channel::<Result<(u32, u32), String>>(2);
     let mut first = Some(ready_tx);
+    let screen = Arc::new(AtomicU64::new(0));
+    let screen_cb = screen.clone();
+    let mut last_size = (0u32, 0u32);
     let mut seq = 0u64;
     sink.set_callbacks(
         AppSinkCallbacks::builder()
             .new_sample(move |sink| {
                 let sample = sink.pull_sample().map_err(|_| gst::FlowError::Eos)?;
+                let size = sample.caps().and_then(|c| c.structure(0)).and_then(|s| {
+                    Some((
+                        s.get::<i32>("width").ok()?.try_into().ok()?,
+                        s.get::<i32>("height").ok()?.try_into().ok()?,
+                    ))
+                });
+                if let Some((w, h)) = size
+                    && (w, h) != last_size
+                {
+                    last_size = (w, h);
+                    screen_cb.store(pack_size(w, h), Ordering::Relaxed);
+                }
                 if let Some(tx) = first.take() {
-                    let size = sample.caps().and_then(|c| c.structure(0)).and_then(|s| {
-                        Some((
-                            s.get::<i32>("width").ok()? as u32,
-                            s.get::<i32>("height").ok()? as u32,
-                        ))
-                    });
                     let _ = tx
                         .try_send(size.ok_or_else(|| "encoder reported no frame size".to_string()));
                 }
@@ -940,6 +960,7 @@ fn try_video(
             break size.map_err(anyhow::Error::msg)?;
         }
     };
+    screen.store(pack_size(width, height), Ordering::Relaxed);
     Ok(Video {
         _pipe: pipe,
         keyframes,
@@ -948,6 +969,7 @@ fn try_video(
         fps,
         width,
         height,
+        screen,
         errors: error_rx,
     })
 }
@@ -1060,11 +1082,83 @@ impl Encoder {
     }
 }
 
+#[derive(Default)]
+struct EncoderPending {
+    keyframe: bool,
+    bitrate: Option<u32>,
+    stopped: bool,
+}
+
+/// Runs synchronous GStreamer encoder control calls (`UpstreamForceKeyUnit` and
+/// runtime `bitrate` updates) on a dedicated OS thread so Tokio workers never
+/// block on GStreamer locks while serving QUIC and input.
+struct EncoderControl {
+    state: Arc<(Mutex<EncoderPending>, Condvar)>,
+    thread: Option<std::thread::JoinHandle<()>>,
+}
+
+impl EncoderControl {
+    fn start(keyframes: Keyframes, encoder: Encoder) -> Self {
+        let state = Arc::new((Mutex::new(EncoderPending::default()), Condvar::new()));
+        let worker = state.clone();
+        let thread = std::thread::Builder::new()
+            .name("encoder-ctl".into())
+            .spawn(move || {
+                let (lock, cvar) = &*worker;
+                loop {
+                    let (keyframe, bitrate) = {
+                        let mut pending = lock.lock().unwrap();
+                        while !pending.stopped && !pending.keyframe && pending.bitrate.is_none() {
+                            pending = cvar.wait(pending).unwrap();
+                        }
+                        if pending.stopped {
+                            return;
+                        }
+                        (
+                            std::mem::take(&mut pending.keyframe),
+                            pending.bitrate.take(),
+                        )
+                    };
+                    if let Some(kbps) = bitrate {
+                        encoder.set_bitrate(kbps);
+                    }
+                    if keyframe {
+                        keyframes.request();
+                    }
+                }
+            })
+            .ok();
+        Self { state, thread }
+    }
+
+    fn request_keyframe(&self) {
+        let (lock, cvar) = &*self.state;
+        lock.lock().unwrap().keyframe = true;
+        cvar.notify_one();
+    }
+
+    fn set_bitrate(&self, kbps: u32) {
+        let (lock, cvar) = &*self.state;
+        lock.lock().unwrap().bitrate = Some(kbps);
+        cvar.notify_one();
+    }
+}
+
+impl Drop for EncoderControl {
+    fn drop(&mut self) {
+        let (lock, cvar) = &*self.state;
+        lock.lock().unwrap().stopped = true;
+        cvar.notify_one();
+        if let Some(thread) = self.thread.take() {
+            let _ = thread.join();
+        }
+    }
+}
+
 /// Encoded frames on their way to the viewer, paced by `pacer::Pacer`.
 struct VideoOut {
     frames: mpsc::Receiver<EncodedFrame>,
-    keyframes: Keyframes,
-    encoder: Encoder,
+    control: EncoderControl,
     clock: Instant,
     config: pacer::Config,
 }
@@ -1112,8 +1206,8 @@ impl VideoOut {
                         }
                     }
                     pacer::Action::Reset { id } => link.reset(id),
-                    pacer::Action::RequestKeyframe => self.keyframes.request(),
-                    pacer::Action::SetBitrate(kbps) => self.encoder.set_bitrate(kbps),
+                    pacer::Action::RequestKeyframe => self.control.request_keyframe(),
+                    pacer::Action::SetBitrate(kbps) => self.control.set_bitrate(kbps),
                 }
             }
         }
@@ -1263,24 +1357,27 @@ impl Desktop {
             fps,
             width,
             height,
+            screen,
             errors,
         } = video;
 
-        let screen = (width, height);
         let (input, input_rx) = mpsc::channel::<Input>(128);
         let (ready, input_ready) = oneshot::channel();
         let injector = std::thread::spawn({
             let cancelled = cancelled.clone();
             move || inject(input_rx, screen, ready, cancelled)
         });
+        let encoder_control = EncoderControl::start(
+            keyframes.clone(),
+            Encoder {
+                element: enc,
+                factory: encoder.clone(),
+            },
+        );
         let desktop = Desktop {
             video: VideoOut {
                 frames: frames_rx,
-                keyframes: keyframes.clone(),
-                encoder: Encoder {
-                    element: enc,
-                    factory: encoder.clone(),
-                },
+                control: encoder_control,
                 clock,
                 config: pacer::Config::new(profile, encoder_settings.bitrate_kbps()),
             },
@@ -1333,6 +1430,7 @@ impl Desktop {
     /// Stops capture and waits for the injector to release held keys.
     async fn stop(self) {
         let Desktop {
+            video,
             pipes,
             cancelled,
             input,
@@ -1344,6 +1442,7 @@ impl Desktop {
         cancelled.store(true, Ordering::Release);
         drop(input);
         let _ = tokio::task::spawn_blocking(move || {
+            drop(video);
             drop(pointer);
             drop(pipes);
             let _ = injector.join();
@@ -1531,9 +1630,13 @@ impl Injector {
         Ok(Self { conn, enigo: None })
     }
 
-    fn move_abs(&mut self, px: i32, py: i32) -> Result<(), ()> {
+    fn move_abs(&mut self, x: f32, y: f32, screen: (u32, u32)) -> Result<(), ()> {
         use x11rb::protocol::xproto::MOTION_NOTIFY_EVENT;
         use x11rb::protocol::xtest::ConnectionExt as _;
+        let w = screen.0.max(1) as f32;
+        let h = screen.1.max(1) as f32;
+        let px = (x.clamp(0.0, 1.0) * (w - 1.0)).round() as i32;
+        let py = (y.clamp(0.0, 1.0) * (h - 1.0)).round() as i32;
         let x = px.clamp(i16::MIN as i32, i16::MAX as i32) as i16;
         let y = py.clamp(i16::MIN as i32, i16::MAX as i32) as i16;
         self.conn
@@ -1668,12 +1771,170 @@ impl Injector {
     }
 }
 
-#[cfg(not(target_os = "linux"))]
+/// Windows input injector using batched `SendInput` for hot-path mouse,
+/// scroll, button and scancode key events, keeping `enigo` only for
+/// `Input::Text`. Sending raw `MOUSEEVENTF_MOVE` (without `MOUSEEVENTF_ABSOLUTE`)
+/// delivers true relative deltas to 3D/FPS games; `enigo`'s default converts
+/// relative moves into absolute coordinates, which breaks cursor-locked aiming.
+#[cfg(windows)]
+struct Injector {
+    pending: Vec<windows_sys::Win32::UI::Input::KeyboardAndMouse::INPUT>,
+    enigo: Option<Enigo>,
+}
+
+#[cfg(windows)]
+impl Injector {
+    fn new() -> Result<Self, String> {
+        Ok(Self {
+            pending: Vec::with_capacity(16),
+            enigo: None,
+        })
+    }
+
+    fn push_mouse(
+        &mut self,
+        dx: i32,
+        dy: i32,
+        mouse_data: u32,
+        flags: windows_sys::Win32::UI::Input::KeyboardAndMouse::MOUSE_EVENT_FLAGS,
+    ) {
+        use windows_sys::Win32::UI::Input::KeyboardAndMouse::{
+            INPUT, INPUT_0, INPUT_MOUSE, MOUSEINPUT,
+        };
+        self.pending.push(INPUT {
+            r#type: INPUT_MOUSE,
+            Anonymous: INPUT_0 {
+                mi: MOUSEINPUT {
+                    dx,
+                    dy,
+                    mouseData: mouse_data,
+                    dwFlags: flags,
+                    time: 0,
+                    dwExtraInfo: 0,
+                },
+            },
+        });
+    }
+
+    fn move_abs(&mut self, x: f32, y: f32, _screen: (u32, u32)) -> Result<(), ()> {
+        use windows_sys::Win32::UI::Input::KeyboardAndMouse::{
+            MOUSEEVENTF_ABSOLUTE, MOUSEEVENTF_MOVE,
+        };
+        let dx = (x.clamp(0.0, 1.0) * 65535.0).round() as i32;
+        let dy = (y.clamp(0.0, 1.0) * 65535.0).round() as i32;
+        self.push_mouse(dx, dy, 0, MOUSEEVENTF_MOVE | MOUSEEVENTF_ABSOLUTE);
+        Ok(())
+    }
+
+    fn move_rel(&mut self, dx: i32, dy: i32) -> Result<(), ()> {
+        use windows_sys::Win32::UI::Input::KeyboardAndMouse::MOUSEEVENTF_MOVE;
+        self.push_mouse(dx, dy, 0, MOUSEEVENTF_MOVE);
+        Ok(())
+    }
+
+    fn button(&mut self, button: MouseButton, down: bool) -> Result<(), ()> {
+        use windows_sys::Win32::UI::Input::KeyboardAndMouse::{
+            MOUSEEVENTF_LEFTDOWN, MOUSEEVENTF_LEFTUP, MOUSEEVENTF_MIDDLEDOWN, MOUSEEVENTF_MIDDLEUP,
+            MOUSEEVENTF_RIGHTDOWN, MOUSEEVENTF_RIGHTUP, MOUSEEVENTF_XDOWN, MOUSEEVENTF_XUP,
+        };
+        use windows_sys::Win32::UI::WindowsAndMessaging::{XBUTTON1, XBUTTON2};
+        let (flags, data) = match (button, down) {
+            (MouseButton::Left, true) => (MOUSEEVENTF_LEFTDOWN, 0),
+            (MouseButton::Left, false) => (MOUSEEVENTF_LEFTUP, 0),
+            (MouseButton::Right, true) => (MOUSEEVENTF_RIGHTDOWN, 0),
+            (MouseButton::Right, false) => (MOUSEEVENTF_RIGHTUP, 0),
+            (MouseButton::Middle, true) => (MOUSEEVENTF_MIDDLEDOWN, 0),
+            (MouseButton::Middle, false) => (MOUSEEVENTF_MIDDLEUP, 0),
+            (MouseButton::Back, true) => (MOUSEEVENTF_XDOWN, u32::from(XBUTTON1)),
+            (MouseButton::Back, false) => (MOUSEEVENTF_XUP, u32::from(XBUTTON1)),
+            (MouseButton::Forward, true) => (MOUSEEVENTF_XDOWN, u32::from(XBUTTON2)),
+            (MouseButton::Forward, false) => (MOUSEEVENTF_XUP, u32::from(XBUTTON2)),
+        };
+        self.push_mouse(0, 0, data, flags);
+        Ok(())
+    }
+
+    fn scroll(&mut self, dx: i32, dy: i32) -> Result<(), ()> {
+        use windows_sys::Win32::UI::Input::KeyboardAndMouse::{
+            MOUSEEVENTF_HWHEEL, MOUSEEVENTF_WHEEL,
+        };
+        use windows_sys::Win32::UI::WindowsAndMessaging::WHEEL_DELTA;
+        if dy != 0 {
+            let delta = (-dy).saturating_mul(WHEEL_DELTA as i32) as u32;
+            self.push_mouse(0, 0, delta, MOUSEEVENTF_WHEEL);
+        }
+        if dx != 0 {
+            let delta = dx.saturating_mul(WHEEL_DELTA as i32) as u32;
+            self.push_mouse(0, 0, delta, MOUSEEVENTF_HWHEEL);
+        }
+        Ok(())
+    }
+
+    fn key(&mut self, raw: u16, down: bool) -> Result<(), ()> {
+        use windows_sys::Win32::UI::Input::KeyboardAndMouse::{
+            INPUT, INPUT_0, INPUT_KEYBOARD, KEYBDINPUT, KEYEVENTF_EXTENDEDKEY, KEYEVENTF_KEYUP,
+            KEYEVENTF_SCANCODE,
+        };
+        let extended = matches!(raw & 0xFF00, 0xE000 | 0xE100);
+        let mut flags = KEYEVENTF_SCANCODE;
+        if extended {
+            flags |= KEYEVENTF_EXTENDEDKEY;
+        }
+        if !down {
+            flags |= KEYEVENTF_KEYUP;
+        }
+        self.pending.push(INPUT {
+            r#type: INPUT_KEYBOARD,
+            Anonymous: INPUT_0 {
+                ki: KEYBDINPUT {
+                    wVk: 0,
+                    wScan: raw & 0x00FF,
+                    dwFlags: flags,
+                    time: 0,
+                    dwExtraInfo: 0,
+                },
+            },
+        });
+        Ok(())
+    }
+
+    fn text(&mut self, text: &str) -> Result<(), ()> {
+        let _ = self.flush();
+        let enigo = match &mut self.enigo {
+            Some(enigo) => enigo,
+            None => {
+                let created = Enigo::new(&enigo::Settings::default()).map_err(|_| ())?;
+                self.enigo.insert(created)
+            }
+        };
+        enigo.text(text).map_err(|_| ())
+    }
+
+    fn flush(&mut self) -> Result<(), ()> {
+        use windows_sys::Win32::UI::Input::KeyboardAndMouse::{INPUT, SendInput};
+        if self.pending.is_empty() {
+            return Ok(());
+        }
+        let count = u32::try_from(self.pending.len()).map_err(|_| ())?;
+        // SAFETY: `pending` holds `count` valid `INPUT` records for the call.
+        let sent = unsafe {
+            SendInput(
+                count,
+                self.pending.as_ptr(),
+                std::mem::size_of::<INPUT>() as i32,
+            )
+        };
+        self.pending.clear();
+        if sent == count { Ok(()) } else { Err(()) }
+    }
+}
+
+#[cfg(not(any(target_os = "linux", windows)))]
 struct Injector {
     enigo: Enigo,
 }
 
-#[cfg(not(target_os = "linux"))]
+#[cfg(not(any(target_os = "linux", windows)))]
 impl Injector {
     fn new() -> Result<Self, String> {
         let settings = enigo::Settings {
@@ -1686,7 +1947,11 @@ impl Injector {
         Ok(Self { enigo })
     }
 
-    fn move_abs(&mut self, px: i32, py: i32) -> Result<(), ()> {
+    fn move_abs(&mut self, x: f32, y: f32, screen: (u32, u32)) -> Result<(), ()> {
+        let w = screen.0.max(1) as f32;
+        let h = screen.1.max(1) as f32;
+        let px = (x.clamp(0.0, 1.0) * (w - 1.0)).round() as i32;
+        let py = (y.clamp(0.0, 1.0) * (h - 1.0)).round() as i32;
         self.enigo
             .move_mouse(px, py, Coordinate::Abs)
             .map_err(|_| ())
@@ -1730,7 +1995,7 @@ impl Injector {
 /// Replays the client's keyboard and mouse on this computer.
 fn inject(
     mut rx: mpsc::Receiver<Input>,
-    screen: (u32, u32),
+    screen: Arc<AtomicU64>,
     ready: oneshot::Sender<Result<(), String>>,
     cancelled: Arc<AtomicBool>,
 ) {
@@ -1755,15 +2020,10 @@ fn inject(
         while let Ok(more) = rx.try_recv() {
             batch.push(more);
         }
+        let current_screen = unpack_size(screen.load(Ordering::Relaxed));
         for msg in crate::client::merge_motion(batch) {
             let result = match msg {
-                Input::MouseAbs { x, y } => {
-                    let w = screen.0.max(1) as f32;
-                    let h = screen.1.max(1) as f32;
-                    let px = (x.clamp(0.0, 1.0) * (w - 1.0)).round() as i32;
-                    let py = (y.clamp(0.0, 1.0) * (h - 1.0)).round() as i32;
-                    injector.move_abs(px, py)
-                }
+                Input::MouseAbs { x, y } => injector.move_abs(x, y, current_screen),
                 Input::MouseRel { dx, dy } => injector.move_rel(dx, dy),
                 Input::Button { button, down } => {
                     if down {
@@ -1817,7 +2077,7 @@ fn release(injector: &mut Injector, keys: &mut HashSet<u16>, buttons: &mut HashS
     }
 }
 
-#[cfg(not(target_os = "linux"))]
+#[cfg(not(any(target_os = "linux", windows)))]
 fn direction(down: bool) -> Direction {
     if down {
         Direction::Press
@@ -1826,7 +2086,7 @@ fn direction(down: bool) -> Direction {
     }
 }
 
-#[cfg(not(target_os = "linux"))]
+#[cfg(not(any(target_os = "linux", windows)))]
 fn to_enigo_button(b: MouseButton) -> enigo::Button {
     match b {
         MouseButton::Left => enigo::Button::Left,

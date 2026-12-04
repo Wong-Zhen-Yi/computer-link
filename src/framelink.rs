@@ -23,11 +23,27 @@ const VIDEO: u8 = 0;
 const POINTER: u8 = 1;
 /// Pointer shapes are small and go ahead of video.
 const POINTER_PRIORITY: i32 = 1;
-/// How long `Frames::next` waits for an out-of-order earlier frame before
-/// giving up and delivering the newer frame (which triggers a keyframe request).
-const REORDER_GRACE: Duration = Duration::from_millis(12);
-/// Maximum newer frames buffered while waiting for a missing earlier frame.
-const MAX_REORDER_AHEAD: usize = 2;
+/// Minimum time `Frames::next` waits for an out-of-order earlier frame before
+/// giving up and delivering a newer frame (which triggers a keyframe request).
+const MIN_REORDER_GRACE: Duration = Duration::from_millis(12);
+/// Upper bound on the reorder wait so a permanently stalled stream cannot build
+/// unbounded latency before requesting a keyframe.
+const MAX_REORDER_GRACE: Duration = Duration::from_millis(65);
+/// Margin added to one QUIC round trip to cover loss detection and ACK delay
+/// so a single lost packet can be retransmitted without forcing a keyframe.
+const REORDER_RTT_MARGIN: Duration = Duration::from_millis(15);
+
+/// How long to wait for a missing earlier frame and how many newer frames to
+/// buffer ahead for a connection with `rtt`.
+fn reorder_limits(rtt: Duration) -> (Duration, usize) {
+    let grace = rtt
+        .saturating_add(REORDER_RTT_MARGIN)
+        .clamp(MIN_REORDER_GRACE, MAX_REORDER_GRACE);
+    // Leave room for frames arriving at 60 fps during the grace window so the
+    // buffer count doesn't cut the RTT-scaled grace short.
+    let ahead = ((grace.as_millis() as usize) / 16 + 2).clamp(2, 6);
+    (grace, ahead)
+}
 
 /// Sends frames for the host, each on its own stream.
 pub struct Sender {
@@ -54,8 +70,13 @@ impl Sender {
                         u32::try_from(queued_at.elapsed().as_micros()).unwrap_or(u32::MAX);
                     t.queue_us = t.queue_us.saturating_add(wait_us);
                 }
-                let Ok(out) = conn.open_uni().await else {
-                    return;
+                let out = tokio::select! {
+                    biased;
+                    _ = cancelled(&mut cancel) => continue,
+                    opened = conn.open_uni() => match opened {
+                        Ok(out) => out,
+                        Err(_) => return,
+                    },
                 };
                 if let Some(out) = write_frame(out, id, frame, &mut cancel).await {
                     tokio::spawn(acknowledged(out, id, cancel, delivered_tx.clone()));
@@ -195,12 +216,17 @@ impl Frames {
     /// Returns the next frame ready to hand to the viewer without blocking, or
     /// `None` if we should wait for more stream events (optionally until
     /// `self.reorder_deadline`).
-    fn take_ready(&mut self, now: tokio::time::Instant) -> Option<(u64, VideoFrame)> {
+    fn take_ready(
+        &mut self,
+        now: tokio::time::Instant,
+        rtt: Duration,
+    ) -> Option<(u64, VideoFrame)> {
         self.prune_stale();
         if self.ready.is_empty() {
             self.reorder_deadline = None;
             return None;
         }
+        let (grace, max_ahead) = reorder_limits(rtt);
         let Some(last) = self.last_yielded else {
             // At session start, a smaller delta frame can finish reading before
             // the initial keyframe. Prefer a keyframe immediately, and otherwise
@@ -216,7 +242,7 @@ impl Frames {
                 self.reorder_deadline = None;
                 return Some((key_id, frame));
             }
-            let give_up = self.ready.len() > MAX_REORDER_AHEAD
+            let give_up = self.ready.len() > max_ahead
                 || self
                     .reorder_deadline
                     .is_some_and(|deadline| now >= deadline);
@@ -227,7 +253,7 @@ impl Frames {
                 self.reorder_deadline = None;
                 return Some((id, frame));
             }
-            self.reorder_deadline.get_or_insert(now + REORDER_GRACE);
+            self.reorder_deadline.get_or_insert(now + grace);
             return None;
         };
         let expected = last + 1;
@@ -251,7 +277,7 @@ impl Frames {
             return Some((key_id, frame));
         }
         let give_up = self.cancelled.contains(&expected)
-            || self.ready.len() > MAX_REORDER_AHEAD
+            || self.ready.len() > max_ahead
             || self
                 .reorder_deadline
                 .is_some_and(|deadline| now >= deadline);
@@ -263,7 +289,7 @@ impl Frames {
             self.reorder_deadline = None;
             return Some((id, frame));
         }
-        self.reorder_deadline.get_or_insert(now + REORDER_GRACE);
+        self.reorder_deadline.get_or_insert(now + grace);
         None
     }
 
@@ -289,7 +315,7 @@ impl Frames {
             while let Ok(event) = self.events.try_recv() {
                 self.apply(event);
             }
-            if let Some(frame) = self.take_ready(tokio::time::Instant::now()) {
+            if let Some(frame) = self.take_ready(tokio::time::Instant::now(), self.conn.rtt()) {
                 return Ok(Some(frame));
             }
             let event = match self.reorder_deadline {
@@ -593,5 +619,52 @@ mod tests {
         });
         assert_eq!(startup.next().await.unwrap().unwrap().0, 0);
         assert_eq!(startup.next().await.unwrap().unwrap().0, 1);
+    }
+
+    #[tokio::test]
+    async fn reorder_grace_scales_with_rtt_so_single_retransmits_land_in_order() {
+        let (host, viewer, _client) = connected().await;
+        let (_events_tx, events) = mpsc::channel(16);
+        let mut frames = Frames {
+            conn: viewer,
+            events,
+            ready: BTreeMap::new(),
+            cancelled: HashSet::new(),
+            last_yielded: None,
+            reorder_deadline: None,
+        };
+        drop(host);
+
+        let rtt = Duration::from_millis(25);
+        let (grace, ahead) = reorder_limits(rtt);
+        assert_eq!(grace, Duration::from_millis(40));
+        assert!(ahead >= 3);
+
+        let t0 = tokio::time::Instant::now();
+        frames.apply(StreamEvent::Frame(0, frame(0, true, 100)));
+        assert_eq!(frames.take_ready(t0, rtt).unwrap().0, 0);
+
+        // Frames 2 and 3 arrive while frame 1 is being retransmitted over a 25 ms RTT link.
+        frames.apply(StreamEvent::Frame(2, frame(2, false, 100)));
+        assert!(frames.take_ready(t0, rtt).is_none());
+        frames.apply(StreamEvent::Frame(3, frame(3, false, 100)));
+        // After 25 ms (past the old 12 ms cap, within the 40 ms RTT-scaled grace),
+        // we still wait for frame 1 instead of dropping it and forcing a keyframe.
+        assert!(
+            frames
+                .take_ready(t0 + Duration::from_millis(25), rtt)
+                .is_none()
+        );
+        // Frame 1 lands at 30 ms: all three deliver in order.
+        frames.apply(StreamEvent::Frame(1, frame(1, false, 100)));
+        let t1 = t0 + Duration::from_millis(30);
+        assert_eq!(frames.take_ready(t1, rtt).unwrap().0, 1);
+        assert_eq!(frames.take_ready(t1, rtt).unwrap().0, 2);
+        assert_eq!(frames.take_ready(t1, rtt).unwrap().0, 3);
+
+        // Once the scaled grace expires, we give up and yield the newer frame.
+        frames.apply(StreamEvent::Frame(5, frame(5, false, 100)));
+        assert!(frames.take_ready(t1, rtt).is_none());
+        assert_eq!(frames.take_ready(t1 + grace, rtt).unwrap().0, 5);
     }
 }

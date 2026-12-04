@@ -55,7 +55,7 @@ input tests. Not yet tested between two machines.
 | `src/performance.rs` | Local viewer performance log |
 | `src/stages.rs` | Per-frame stage timing: the host's capture-to-encoder clock, matching frames by PTS through a pipeline stage, and the viewer's per-sample stage averages |
 | `src/cursor.rs` | The X11 host's pointer shape (XFIXES), sent to a viewer that draws the pointer itself |
-| `src/screen.rs` | Linux: `clxshmsrc`, the GStreamer element that captures the X11 screen for sessions and previews through MIT-SHM. Unlike `ximagesrc` it never grabs the X server, which held up a game running on the host. `media` falls back to `ximagesrc` on displays without MIT-SHM or a 32-bit BGRx screen |
+| `src/screen.rs` | Linux: `clxshmsrc`, the GStreamer element that captures the X11 screen for sessions and previews through a zero-copy MIT-SHM buffer ring without grabbing the X server (which held up games on the host). It tracks root resizes via `StructureNotify` and caches cursor images via XFIXES notifications so steady-state capture avoids per-frame geometry and cursor-image round trips. `media` falls back to `ximagesrc` on displays without MIT-SHM or a 32-bit BGRx screen |
 | `src/seat.rs` | Linux: for a desktop session, brings a desktop that a screen locker switched away from back on screen through logind (`loginctl activate`), only when the seat shows a greeter or lock-screen session, and locks it again when the session ends. An `unlocked-session` marker in the control folder lets the supervisor (when its child exits) or the next host (at startup) lock it after a crash |
 | `src/preview.rs` | The screen preview: the host's one-JPEG-a-second capture (`Request::Preview`, `LanPreview`) and the launcher's viewer, which reconnects, idles while hidden and scales pictures to fit |
 | `src/load.rs` | The host's CPU and GPU usage and temperatures (`Request::Load`, `LanLoad`), streamed to the launcher's header meters every two seconds while someone watches |
@@ -174,9 +174,10 @@ after capture.
   equal priority (`send_fairness(false)`), so the oldest frame, which the next
   one needs to decode, goes out first. The viewer reads accepted streams
   concurrently (so a stalled stream cannot block pointer shapes or a recovery
-  keyframe), reorders slightly out-of-order frames by id for up to 12 ms,
-  skips cancelled streams, and jumps straight to any arriving keyframe when an
-  older delta is missing. Its stream limit is 512. Desktop QUIC connections
+  keyframe), reorders out-of-order frames by id with an RTT-scaled grace window
+  (`rtt + 15 ms`, clamped to 12–65 ms) so single lost packets can be retransmitted
+  without forcing a keyframe, skips cancelled streams, and jumps straight to any
+  arriving keyframe when an older delta is missing. Its stream limit is 512. Desktop QUIC connections
   use BBR congestion control, a 2 ms `max_ack_delay`, and enlarged OS UDP
   socket buffers (up to 4 MiB) so high-bitrate frame bursts do not overflow
   default kernel receive buffers. A stream
@@ -228,9 +229,12 @@ after capture.
     trip. Below 8 ms it rises by 1/40 of the session's starting bitrate every
     100 ms, no sooner than 500 ms after a cut. It never goes above the
     starting bitrate (30 Mbit/s, or 45 Mbit/s on direct LAN) or below a tenth
-    of it. Initial encoder setup sets the two-frame VBV / CPB limit, while
-    runtime `media::bitrate_props` updates only `bitrate` so hardware encoders
-    such as NVENC reconfigure in place without tearing down the session.
+    of it. Initial encoder setup sets the two-frame VBV / CPB limit (and
+    `constant-bit-rate=true` on VideoToolbox), while runtime
+    `media::bitrate_props` updates only `bitrate` so hardware encoders such as
+    NVENC reconfigure in place without tearing down the session. Keyframe
+    requests and runtime bitrate updates run on a dedicated coalescing control
+    thread so Tokio workers never block on GStreamer locks.
   - The viewer's `Receiver` passes a frame to the decoder only when it follows
     the last one decoded or is a keyframe. Without playout delay, it skips to
     the next keyframe when three frames are already waiting in the decoder's
@@ -242,17 +246,27 @@ after capture.
   - The host's QUIC send window stays 512 KiB for direct LAN Work / Game
     sessions and 1 MiB for other desktop sessions.
 - Audio uses QUIC datagrams: 10 ms Opus packets, with loss concealed by the
-  decoder. The viewer's audio appsrc keeps at most 60 ms and drops the oldest
-  sound. Its sink doesn't sync to the clock, so without a limit any stall
+  decoder. The viewer detects missing 10 ms packets from timestamp jumps (and
+  drops out-of-order packets) and injects serialized `GST_EVENT_GAP` events on
+  the audio `appsrc` streaming thread so `opusdec plc=true` actually runs packet
+  loss concealment. The viewer's audio appsrc keeps at most 60 ms and drops the
+  oldest sound. Its sink doesn't sync to the clock, so without a limit any stall
   left a backlog that played late for the rest of the session.
 - Input uses a client-to-host stream. Keys travel as physical key codes, so
-  games and keyboard layouts behave like a local keyboard. Absolute mouse
-  positions are sent as fractions of the host screen. A captured mouse sends
-  relative motion. Motion that piles up while the stream or host injector is
-  busy is merged into one move (`client::merge_motion`), never across a click,
-  key or text. On Linux X11, mouse, button, scroll and key injection goes
+  games and keyboard layouts behave like a local keyboard. Local `Ctrl+Alt`
+  shortcuts release any forwarded `Ctrl`/`Alt` keys on the host when triggered
+  so modifiers do not stay stuck in-game. Absolute mouse positions are sent as
+  fractions of the host screen, and both host injection and viewer coordinate
+  mapping track live negotiated caps across mid-session resolution changes. A
+  captured mouse sends relative motion. Motion that piles up while the stream or
+  host injector is busy is merged into one move (`client::merge_motion`), never
+  across a click, key or text, and queued input batches are written in a single
+  stream write. On Linux X11, mouse, button, scroll and key injection goes
   directly over `x11rb` XTEST with batched `flush()` (using `enigo` only for
-  `Input::Text`), avoiding per-event synchronous X11 round trips.
+  `Input::Text`), avoiding per-event synchronous X11 round trips. On Windows,
+  hot-path mouse, button, scroll and scancode key injection uses batched Win32
+  `SendInput` (with raw `MOUSEEVENTF_MOVE` for relative motion so cursor-locked
+  3D games receive true relative deltas), keeping `enigo` only for `Input::Text`.
   The input stream has a higher QUIC priority than anything else the viewer
   sends.
 - Pointer: an interactive viewer sets `Viewer::cursor`. An X11 host then
@@ -272,12 +286,15 @@ after capture.
   video. Programs that move the host's pointer themselves aren't followed:
   the viewer's cursor stays under the viewer's mouse.
 - Timing: every packet carries the host's session clock. The client maps it onto
-  its own clock using the least-delayed packet seen, so audio and video share a
-  timeline. Work / Game plays frames as soon as decoding finishes, through a
-  one-picture leaky queue between decoder and sink: a sink that waits for the
-  display would otherwise hold up decoding, and frames that arrived bunched
-  together would stay queued for the rest of the session. The legacy desktop
-  Video wire value still adds 120 ms of playout delay and shows every frame.
+  its own clock using a 10–20 s sliding-window minimum offset (`OffsetWindow`),
+  so audio and video share a timeline without long-term clock drift inflating
+  reported jitter (and video arrival jitter uses a video-only window so small
+  audio datagrams do not bias it). Work / Game plays frames as soon as decoding
+  finishes, through a one-picture leaky queue between decoder and sink: a sink
+  that waits for the display would otherwise hold up decoding, and frames that
+  arrived bunched together would stay queued for the rest of the session. The
+  legacy desktop Video wire value still adds 120 ms of playout delay and shows
+  every frame.
 - The OpenGL viewer applies a small contrast and saturation boost using
   `glimagesink`'s GPU color balance. It adds no pipeline elements or queues.
 

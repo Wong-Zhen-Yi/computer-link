@@ -34,15 +34,17 @@ glib::wrapper! {
 
 mod imp {
     use std::sync::atomic::{AtomicBool, Ordering};
-    use std::sync::{LazyLock, Mutex};
+    use std::sync::{Arc, LazyLock, Mutex};
 
     use gst_base::prelude::*;
     use gst_base::subclass::base_src::CreateSuccess;
     use gst_base::subclass::prelude::*;
     use x11rb::connection::Connection;
     use x11rb::protocol::shm::ConnectionExt as _;
-    use x11rb::protocol::xfixes::ConnectionExt as _;
-    use x11rb::protocol::xproto::{ConnectionExt as _, ImageFormat, ImageOrder};
+    use x11rb::protocol::xfixes::{self, ConnectionExt as _};
+    use x11rb::protocol::xproto::{
+        ChangeWindowAttributesAux, ConnectionExt as _, EventMask, ImageFormat, ImageOrder,
+    };
     use x11rb::rust_connection::RustConnection;
 
     use super::*;
@@ -72,8 +74,6 @@ mod imp {
         fps: Option<gst::Fraction>,
         /// The last frame captured, counted from the start of running time.
         last: Option<u64>,
-        /// Buffers of the negotiated frame size, reused.
-        pool: Option<gst::BufferPool>,
     }
 
     /// The pending wait for the next frame's time, so `unlock` can cut it short.
@@ -83,27 +83,111 @@ mod imp {
         flushing: bool,
     }
 
-    /// The X connection and the shared memory the screen is copied into.
+    /// Maximum SysV shared-memory slots attached at once per generation.
+    /// Steady state with the leaky 1-frame queue uses only 2-3 slots.
+    const MAX_SHM_SLOTS: usize = 8;
+
+    /// One System V shared memory segment attached to this process and the X
+    /// server, handed directly to GStreamer as a zero-copy buffer while leased.
+    struct ShmSlot {
+        seg: u32,
+        addr: *mut u8,
+        len: usize,
+        generation: u64,
+    }
+
+    // SAFETY: a `ShmSlot` is uniquely owned either by `ShmPool::free` or by
+    // a single `ShmLease`, never shared concurrently.
+    unsafe impl Send for ShmSlot {}
+
+    #[derive(Default)]
+    struct ShmPool {
+        generation: u64,
+        free: Vec<ShmSlot>,
+    }
+
+    /// A leased SHM buffer owned by a `gst::Buffer`. Returns the slot to the
+    /// pool on drop, or unmaps it locally if a resize/stop retired its generation.
+    struct ShmLease {
+        slot: Option<ShmSlot>,
+        pool: Arc<Mutex<ShmPool>>,
+    }
+
+    impl ShmLease {
+        fn seg(&self) -> u32 {
+            self.slot.as_ref().expect("slot present while leased").seg
+        }
+    }
+
+    impl AsRef<[u8]> for ShmLease {
+        fn as_ref(&self) -> &[u8] {
+            let slot = self.slot.as_ref().expect("slot present while leased");
+            // SAFETY: this lease uniquely owns `slot` until `Drop`, and the X
+            // server finished writing before `shm_get_image().reply()`.
+            unsafe { std::slice::from_raw_parts(slot.addr, slot.len) }
+        }
+    }
+
+    impl AsMut<[u8]> for ShmLease {
+        fn as_mut(&mut self) -> &mut [u8] {
+            let slot = self.slot.as_mut().expect("slot present while leased");
+            // SAFETY: this lease uniquely owns `slot` until `Drop`.
+            unsafe { std::slice::from_raw_parts_mut(slot.addr, slot.len) }
+        }
+    }
+
+    impl Drop for ShmLease {
+        fn drop(&mut self) {
+            let Some(slot) = self.slot.take() else {
+                return;
+            };
+            let mut pool = self.pool.lock().unwrap();
+            if slot.generation == pool.generation {
+                pool.free.push(slot);
+            } else {
+                // SAFETY: `detach` already bumped the generation and detached
+                // `slot.seg` on the X server; this lease was the last local
+                // reference to `slot.addr`.
+                unsafe { libc::shmdt(slot.addr.cast()) };
+            }
+        }
+    }
+
+    /// Cached XFIXES cursor image, refreshed only on `XfixesCursorNotify` so
+    /// frames don't pay a full cursor-image X11 round trip at 60 fps.
+    struct CachedCursor {
+        width: usize,
+        height: usize,
+        xhot: i32,
+        yhot: i32,
+        argb: Vec<u32>,
+        transparent: bool,
+    }
+
+    enum CaptureOutcome {
+        Buffer(gst::Buffer),
+        Resized,
+    }
+
+    /// The X connection and the shared-memory ring the screen is copied into.
     pub(super) struct X11 {
         conn: RustConnection,
         root: u32,
         /// Whether XFIXES can supply the pointer image.
         pointer: bool,
+        /// Whether root `StructureNotify` events are delivered so `get_geometry`
+        /// isn't needed on every frame.
+        structure_notify: bool,
+        /// Whether XFIXES cursor change events are delivered.
+        cursor_notify: bool,
+        resize_pending: bool,
+        cursor_dirty: bool,
+        cursor: Option<CachedCursor>,
         width: u16,
         height: u16,
-        shm: Option<Shm>,
+        shm_pool: Arc<Mutex<ShmPool>>,
+        attached_segs: Vec<u32>,
     }
-
-    /// A System V shared memory segment attached to this process and the X server.
-    struct Shm {
-        seg: u32,
-        addr: *mut u8,
-        len: usize,
-    }
-
-    // SAFETY: the mapping belongs to this struct alone and is only read while
-    // the `X11` mutex is held.
-    unsafe impl Send for Shm {}
 
     impl X11 {
         /// Connects to the display in `DISPLAY` and checks that its screen can
@@ -142,29 +226,59 @@ mod imp {
                 conn,
                 root,
                 pointer,
+                structure_notify: false,
+                cursor_notify: false,
+                resize_pending: true,
+                cursor_dirty: true,
+                cursor: None,
                 width: 0,
                 height: 0,
-                shm: None,
+                shm_pool: Arc::new(Mutex::new(ShmPool::default())),
+                attached_segs: Vec::new(),
             })
         }
 
-        /// Connects and attaches shared memory the size of the screen.
+        /// Connects, subscribes to root resize and cursor-change events, and
+        /// attaches the initial shared-memory buffer.
         fn open() -> anyhow::Result<Self> {
             let mut x11 = Self::connect()?;
+            x11.structure_notify = x11
+                .conn
+                .change_window_attributes(
+                    x11.root,
+                    &ChangeWindowAttributesAux::new().event_mask(EventMask::STRUCTURE_NOTIFY),
+                )
+                .map(|c| c.check().is_ok())
+                .unwrap_or(false);
+            if x11.pointer {
+                x11.cursor_notify = x11
+                    .conn
+                    .xfixes_select_cursor_input(x11.root, xfixes::CursorNotifyMask::DISPLAY_CURSOR)
+                    .map(|c| c.check().is_ok())
+                    .unwrap_or(false);
+            }
             x11.resize()?;
             Ok(x11)
         }
 
-        /// Follows the screen's size, attaching shared memory to match.
-        /// Returns whether it changed.
-        fn resize(&mut self) -> anyhow::Result<bool> {
-            let geometry = self.conn.get_geometry(self.root)?.reply()?;
-            if (geometry.width, geometry.height) == (self.width, self.height) && self.shm.is_some()
-            {
-                return Ok(false);
+        /// Drains pending X11 resize and cursor-change events without blocking.
+        fn drain_events(&mut self) {
+            while let Ok(Some(event)) = self.conn.poll_for_event() {
+                match event {
+                    x11rb::protocol::Event::ConfigureNotify(ev) if ev.window == self.root => {
+                        self.resize_pending = true;
+                    }
+                    x11rb::protocol::Event::XfixesCursorNotify(_) => {
+                        self.cursor_dirty = true;
+                    }
+                    _ => {}
+                }
             }
-            self.detach();
-            let len = geometry.width as usize * geometry.height as usize * 4;
+        }
+
+        /// Attaches one new SysV shared-memory slot for the current screen size.
+        fn alloc_slot(&mut self, generation: u64) -> anyhow::Result<ShmSlot> {
+            let len = self.width as usize * self.height as usize * 4;
             let seg = self.conn.generate_id()?;
             // SAFETY: plain System V calls. The segment is marked for removal
             // before anything can fail, so it goes away with its last user.
@@ -188,30 +302,189 @@ mod imp {
                     libc::shmdt(addr);
                     return Err(e.context("the X server could not attach shared memory"));
                 }
-                self.shm = Some(Shm {
+                self.attached_segs.push(seg);
+                Ok(ShmSlot {
                     seg,
                     addr: addr.cast(),
                     len,
-                });
+                    generation,
+                })
             }
+        }
+
+        /// Checks for a screen resize only when an event signaled one (or on
+        /// the first frame), avoiding a per-frame `get_geometry` round trip.
+        fn resize_if_needed(&mut self) -> anyhow::Result<bool> {
+            self.drain_events();
+            if !self.structure_notify || self.resize_pending || self.attached_segs.is_empty() {
+                self.resize_pending = false;
+                return self.resize();
+            }
+            Ok(false)
+        }
+
+        /// Follows the screen's size, resetting the shared-memory ring to match.
+        /// Returns whether the dimensions changed.
+        fn resize(&mut self) -> anyhow::Result<bool> {
+            let geometry = self.conn.get_geometry(self.root)?.reply()?;
+            if (geometry.width, geometry.height) == (self.width, self.height)
+                && !self.attached_segs.is_empty()
+            {
+                return Ok(false);
+            }
+            self.detach();
             self.width = geometry.width;
             self.height = geometry.height;
+            let generation = self.shm_pool.lock().unwrap().generation;
+            let slot = self.alloc_slot(generation)?;
+            self.shm_pool.lock().unwrap().free.push(slot);
             Ok(true)
         }
 
-        /// Releases the shared memory on both sides.
+        /// Detaches every active SHM segment on the X server and retires the
+        /// current generation. Any slot still held by a downstream GStreamer
+        /// buffer unmaps locally when that buffer drops.
         fn detach(&mut self) {
-            if let Some(shm) = self.shm.take() {
-                let _ = self.conn.shm_detach(shm.seg).map(|c| c.ignore_error());
-                // SAFETY: mapped by `resize` and no longer referenced.
-                unsafe { libc::shmdt(shm.addr.cast()) };
+            let old_free = {
+                let mut pool = self.shm_pool.lock().unwrap();
+                pool.generation = pool.generation.wrapping_add(1);
+                std::mem::take(&mut pool.free)
+            };
+            for seg in self.attached_segs.drain(..) {
+                let _ = self.conn.shm_detach(seg).map(|c| c.ignore_error());
+            }
+            for slot in old_free {
+                // SAFETY: detached above and no longer leased.
+                unsafe { libc::shmdt(slot.addr.cast()) };
             }
         }
 
-        /// Copies the screen into `out`, with the pointer drawn on when asked.
-        fn capture(&self, out: &mut [u8], pointer: bool) -> anyhow::Result<()> {
-            let shm = self.shm.as_ref().expect("attached by resize");
-            self.conn
+        /// Acquires a free SHM slot or allocates a new one up to `MAX_SHM_SLOTS`.
+        fn acquire_lease(&mut self) -> anyhow::Result<Option<ShmLease>> {
+            let (slot, generation) = {
+                let mut pool = self.shm_pool.lock().unwrap();
+                (pool.free.pop(), pool.generation)
+            };
+            if let Some(slot) = slot {
+                return Ok(Some(ShmLease {
+                    slot: Some(slot),
+                    pool: self.shm_pool.clone(),
+                }));
+            }
+            if self.attached_segs.len() < MAX_SHM_SLOTS {
+                let slot = self.alloc_slot(generation)?;
+                return Ok(Some(ShmLease {
+                    slot: Some(slot),
+                    pool: self.shm_pool.clone(),
+                }));
+            }
+            Ok(None)
+        }
+
+        /// Refreshes the cached cursor image via XFIXES, falling back to a fresh
+        /// X connection when Xorg refuses a cursor whose owner has exited.
+        fn refresh_cursor(&mut self) -> Option<(i32, i32)> {
+            let fetch = |conn: &RustConnection| {
+                conn.xfixes_get_cursor_image()
+                    .ok()
+                    .and_then(|c| c.reply().ok())
+            };
+            let image = fetch(&self.conn).or_else(|| {
+                let (fresh, _) = x11rb::connect(None).ok()?;
+                fresh.xfixes_query_version(4, 0).ok()?.reply().ok()?;
+                fetch(&fresh)
+            })?;
+            let pos = (i32::from(image.x), i32::from(image.y));
+            let transparent = image.cursor_image.iter().all(|&p| (p >> 24) == 0);
+            self.cursor = Some(CachedCursor {
+                width: image.width.into(),
+                height: image.height.into(),
+                xhot: image.xhot.into(),
+                yhot: image.yhot.into(),
+                argb: image.cursor_image,
+                transparent,
+            });
+            self.cursor_dirty = false;
+            Some(pos)
+        }
+
+        /// Draws the cached pointer into `frame` when visible, skipping all X11
+        /// pointer round trips when a game has hidden the cursor.
+        fn maybe_draw_pointer(&mut self, frame: &mut [u8]) {
+            self.drain_events();
+            let pos = if !self.cursor_notify || self.cursor_dirty || self.cursor.is_none() {
+                self.refresh_cursor()
+            } else if self.cursor.as_ref().is_some_and(|c| !c.transparent) {
+                self.conn
+                    .query_pointer(self.root)
+                    .ok()
+                    .and_then(|c| c.reply().ok())
+                    .map(|p| (i32::from(p.root_x), i32::from(p.root_y)))
+            } else {
+                None
+            };
+            if let (Some((x, y)), Some(cursor)) = (pos, &self.cursor)
+                && !cursor.transparent
+            {
+                draw_pointer(
+                    frame,
+                    self.width as usize * 4,
+                    self.width.into(),
+                    self.height.into(),
+                    &Pointer {
+                        left: x - cursor.xhot,
+                        top: y - cursor.yhot,
+                        width: cursor.width,
+                        height: cursor.height,
+                        argb: &cursor.argb,
+                    },
+                );
+            }
+        }
+
+        /// Captures the screen directly into a zero-copy SHM-backed buffer.
+        /// Returns `CaptureOutcome::Resized` if a mid-frame display resize
+        /// invalidated the current geometry and the caller should renegotiate.
+        fn capture_buffer(&mut self, pointer: bool) -> anyhow::Result<CaptureOutcome> {
+            if let Some(mut lease) = self.acquire_lease()? {
+                let got = self
+                    .conn
+                    .shm_get_image(
+                        self.root,
+                        0,
+                        0,
+                        self.width,
+                        self.height,
+                        !0,
+                        ImageFormat::Z_PIXMAP.into(),
+                        lease.seg(),
+                        0,
+                    )?
+                    .reply();
+                if let Err(e) = got {
+                    drop(lease);
+                    if self.resize()? {
+                        return Ok(CaptureOutcome::Resized);
+                    }
+                    return Err(e.into());
+                }
+                if pointer && self.pointer {
+                    self.maybe_draw_pointer(lease.as_mut());
+                }
+                return Ok(CaptureOutcome::Buffer(gst::Buffer::from_mut_slice(lease)));
+            }
+            // Fallback if every SHM slot is simultaneously held downstream:
+            // capture into a one-shot segment and detach it immediately.
+            let generation = self.shm_pool.lock().unwrap().generation;
+            let slot = self.alloc_slot(generation.wrapping_sub(1))?;
+            let seg = slot.seg;
+            self.attached_segs.pop();
+            let mut lease = ShmLease {
+                slot: Some(slot),
+                pool: self.shm_pool.clone(),
+            };
+            let got = self
+                .conn
                 .shm_get_image(
                     self.root,
                     0,
@@ -220,38 +493,25 @@ mod imp {
                     self.height,
                     !0,
                     ImageFormat::Z_PIXMAP.into(),
-                    shm.seg,
+                    seg,
                     0,
                 )?
-                .reply()?;
-            // SAFETY: the X server finished writing before it replied.
-            let screen = unsafe { std::slice::from_raw_parts(shm.addr, shm.len) };
-            anyhow::ensure!(
-                out.len() == screen.len(),
-                "a {} byte buffer for a {} byte screen",
-                out.len(),
-                screen.len()
-            );
-            out.copy_from_slice(screen);
-            if pointer
-                && self.pointer
-                && let Ok(image) = self.conn.xfixes_get_cursor_image()?.reply()
-            {
-                draw_pointer(
-                    out,
-                    self.width as usize * 4,
-                    self.width.into(),
-                    self.height.into(),
-                    &Pointer {
-                        left: image.x as i32 - image.xhot as i32,
-                        top: image.y as i32 - image.yhot as i32,
-                        width: image.width.into(),
-                        height: image.height.into(),
-                        argb: &image.cursor_image,
-                    },
-                );
+                .reply();
+            if let Err(e) = got {
+                let _ = self.conn.shm_detach(seg).map(|c| c.ignore_error());
+                drop(lease);
+                if self.resize()? {
+                    return Ok(CaptureOutcome::Resized);
+                }
+                return Err(e.into());
             }
-            Ok(())
+            if pointer && self.pointer {
+                self.maybe_draw_pointer(lease.as_mut());
+            }
+            let copy = lease.as_ref().to_vec();
+            let _ = self.conn.shm_detach(seg).map(|c| c.ignore_error());
+            drop(lease);
+            Ok(CaptureOutcome::Buffer(gst::Buffer::from_mut_slice(copy)))
         }
     }
 
@@ -401,16 +661,6 @@ mod imp {
             self.stream.lock().unwrap().last = Some(frame);
             Ok((period * frame, period))
         }
-
-        /// A pool of `len`-byte buffers for `caps`.
-        fn pool(&self, caps: &gst::Caps, len: usize) -> Result<gst::BufferPool, glib::BoolError> {
-            let pool = gst::BufferPool::new();
-            let mut config = pool.config();
-            config.set_params(Some(caps), len as u32, 2, 0);
-            pool.set_config(config)?;
-            pool.set_active(true)?;
-            Ok(pool)
-        }
     }
 
     impl BaseSrcImpl for ScreenSrc {
@@ -423,9 +673,6 @@ mod imp {
         }
 
         fn stop(&self) -> Result<(), gst::ErrorMessage> {
-            if let Some(pool) = self.stream.lock().unwrap().pool.take() {
-                let _ = pool.set_active(false);
-            }
             *self.x11.lock().unwrap() = None;
             Ok(())
         }
@@ -460,16 +707,7 @@ mod imp {
                 .ok()
                 .filter(|f| f.numer() > 0 && f.denom() > 0)
                 .ok_or_else(|| gst::loggable_error!(gst::CAT_RUST, "no frame rate in {caps}"))?;
-            let width = s.get::<i32>("width").unwrap_or(0).max(0) as usize;
-            let height = s.get::<i32>("height").unwrap_or(0).max(0) as usize;
-            let pool = self
-                .pool(caps, width * height * 4)
-                .map_err(|e| gst::loggable_error!(gst::CAT_RUST, "buffer pool: {e}"))?;
-            let mut timing = self.stream.lock().unwrap();
-            if let Some(old) = timing.pool.replace(pool) {
-                let _ = old.set_active(false);
-            }
-            timing.fps = Some(fps);
+            self.stream.lock().unwrap().fps = Some(fps);
             Ok(())
         }
 
@@ -500,36 +738,44 @@ mod imp {
                 .fps
                 .ok_or(gst::FlowError::NotNegotiated)?;
             let (pts, duration) = self.next_frame(fps)?;
-            let resized = {
-                let mut x11 = self.x11.lock().unwrap();
-                let x11 = x11.as_mut().ok_or(gst::FlowError::Flushing)?;
-                x11.resize()
-                    .map_err(|e| self.fail("following the screen size", e))?
-            };
-            if resized && !self.obj().negotiate() {
-                return Err(gst::FlowError::NotNegotiated);
-            }
-            let pool = self
-                .stream
-                .lock()
-                .unwrap()
-                .pool
-                .clone()
-                .ok_or(gst::FlowError::NotNegotiated)?;
-            let mut buffer = pool.acquire_buffer(None)?;
-            {
-                let buffer = buffer.get_mut().ok_or(gst::FlowError::Error)?;
-                {
-                    let mut map = buffer.map_writable().map_err(|_| gst::FlowError::Error)?;
-                    let x11 = self.x11.lock().unwrap();
-                    let x11 = x11.as_ref().ok_or(gst::FlowError::Flushing)?;
-                    x11.capture(&mut map, self.show_pointer.load(Ordering::Relaxed))
-                        .map_err(|e| self.fail("copying the screen", e))?;
+            let show_pointer = self.show_pointer.load(Ordering::Relaxed);
+            for attempt in 0..2 {
+                let resized = {
+                    let mut x11 = self.x11.lock().unwrap();
+                    let x11 = x11.as_mut().ok_or(gst::FlowError::Flushing)?;
+                    x11.resize_if_needed()
+                        .map_err(|e| self.fail("following the screen size", e))?
+                };
+                if resized && !self.obj().negotiate() {
+                    return Err(gst::FlowError::NotNegotiated);
                 }
-                buffer.set_pts(pts);
-                buffer.set_duration(duration);
+                let outcome = {
+                    let mut x11 = self.x11.lock().unwrap();
+                    let x11 = x11.as_mut().ok_or(gst::FlowError::Flushing)?;
+                    x11.capture_buffer(show_pointer)
+                        .map_err(|e| self.fail("copying the screen", e))?
+                };
+                match outcome {
+                    CaptureOutcome::Buffer(mut buffer) => {
+                        let b = buffer.get_mut().ok_or(gst::FlowError::Error)?;
+                        b.set_pts(pts);
+                        b.set_duration(duration);
+                        return Ok(CreateSuccess::NewBuffer(buffer));
+                    }
+                    CaptureOutcome::Resized if attempt == 0 => {
+                        if !self.obj().negotiate() {
+                            return Err(gst::FlowError::NotNegotiated);
+                        }
+                    }
+                    CaptureOutcome::Resized => {
+                        return Err(self.fail(
+                            "following the screen size",
+                            anyhow::anyhow!("screen resized repeatedly during capture"),
+                        ));
+                    }
+                }
             }
-            Ok(CreateSuccess::NewBuffer(buffer))
+            unreachable!()
         }
     }
 }

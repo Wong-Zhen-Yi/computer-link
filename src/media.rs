@@ -264,8 +264,10 @@ pub fn host_video(encoder: &str, fps: u32) -> String {
         )
     } else {
         // NVENC takes the X server's BGRx directly and converts on the GPU.
+        // `n-threads=4` is a no-op in passthrough and speeds up any driver that
+        // negotiates NV12 instead.
         let convert = match encoder {
-            "nvh264enc" | "nvautogpuh264enc" => "videoconvert".to_string(),
+            "nvh264enc" | "nvautogpuh264enc" => "videoconvert n-threads=4".to_string(),
             "vulkanh264enc" => {
                 "videoconvert n-threads=4 ! video/x-raw,format=NV12 ! vulkanupload".to_string()
             }
@@ -465,6 +467,7 @@ pub fn encoder_tuning(factory: &str, settings: EncoderSettings) -> EncoderTuning
         ]),
         "vtenc_h264_hw" | "vtenc_h264" => p(&[
             ("realtime", "true"),
+            ("constant-bit-rate", "true"),
             ("allow-frame-reordering", "false"),
             ("max-keyframe-interval", "0"),
         ]),
@@ -842,6 +845,19 @@ mod element_tests {
         // Higher requests are clamped.
         assert_eq!(super::session_fps("nvh264enc", Profile::Game, 120), 60);
         assert_eq!(super::session_fps("vah264enc", Profile::Game, 1000), 60);
+    }
+
+    #[test]
+    fn videotoolbox_enables_constant_bitrate() {
+        let settings = super::EncoderSettings::new(Profile::Game, false);
+        for encoder in ["vtenc_h264_hw", "vtenc_h264"] {
+            let tuning = super::encoder_tuning(encoder, settings);
+            assert_eq!(
+                prop(&tuning, "constant-bit-rate"),
+                Some("true"),
+                "{encoder}"
+            );
+        }
     }
 }
 
