@@ -173,8 +173,14 @@ after capture.
   sequence number, 8 bytes) and one `proto::VideoFrame`. The host opens the
   streams in frame order and turns off Quinn's round-robin between streams of
   equal priority (`send_fairness(false)`), so the oldest frame, which the next
-  one needs to decode, goes out first. The viewer reads them in the order it
-  accepts them and skips any the host reset. Its stream limit is 512. A stream
+  one needs to decode, goes out first. The viewer reads accepted streams
+  concurrently (so a stalled stream cannot block pointer shapes or a recovery
+  keyframe), reorders slightly out-of-order frames by id for up to 12 ms,
+  skips cancelled streams, and jumps straight to any arriving keyframe when an
+  older delta is missing. Its stream limit is 512. Desktop QUIC connections
+  use BBR congestion control, a 2 ms `max_ack_delay`, and enlarged OS UDP
+  socket buffers (up to 4 MiB) so high-bitrate frame bursts do not overflow
+  default kernel receive buffers. A stream
   per frame lets the host cancel a frame that is no longer worth sending:
   `reset` drops whatever of it is still queued in Quinn and stops
   retransmissions. A single stream couldn't take bytes back once written.
@@ -214,15 +220,18 @@ after capture.
     trip (80 ms for Work / Game, 400 ms for legacy Video), the pacer resets
     it and every later frame. It then cuts the bitrate to 70% and waits for
     a keyframe.
-  - Bitrate follows the viewer's `Feedback`, sent as a datagram every 50 ms.
+  - Bitrate follows the viewer's `Feedback`, sent as a datagram every 50 ms
+    (and immediately when the viewer begins waiting for a keyframe).
     The report carries the least queueing delay any frame met since the last
     one, measured against the smallest arrival offset of the last 10 to 20
-    seconds. Above 10 ms the bitrate drops to 80%, at most once per round
-    trip. Below 5 ms it rises by 1/40 of the session's starting bitrate every
+    seconds; an empty interval during a stall does not report 0 ms.
+    Above 15 ms the bitrate drops to 80%, at most once per round
+    trip. Below 8 ms it rises by 1/40 of the session's starting bitrate every
     100 ms, no sooner than 500 ms after a cut. It never goes above the
     starting bitrate (30 Mbit/s, or 45 Mbit/s on direct LAN) or below a tenth
-    of it. `media::bitrate_props` turns a rate into encoder properties,
-    rescaling the two-frame VBV / CPB with it.
+    of it. Initial encoder setup sets the two-frame VBV / CPB limit, while
+    runtime `media::bitrate_props` updates only `bitrate` so hardware encoders
+    such as NVENC reconfigure in place without tearing down the session.
   - The viewer's `Receiver` passes a frame to the decoder only when it follows
     the last one decoded or is a keyframe. Without playout delay, it skips to
     the next keyframe when three frames are already waiting in the decoder's
@@ -231,7 +240,7 @@ after capture.
   - The host opens each frame's stream and hands the whole frame to Quinn
     before the next, so Quinn queues frames in order. A separate task waits
     for each frame's acknowledgement.
-  - The host's QUIC send window stays 256 KiB for direct LAN Work / Game
+  - The host's QUIC send window stays 512 KiB for direct LAN Work / Game
     sessions and 1 MiB for other desktop sessions.
 - Audio uses QUIC datagrams: 10 ms Opus packets, with loss concealed by the
   decoder. The viewer's audio appsrc keeps at most 60 ms and drops the oldest
@@ -240,8 +249,11 @@ after capture.
 - Input uses a client-to-host stream. Keys travel as physical key codes, so
   games and keyboard layouts behave like a local keyboard. Absolute mouse
   positions are sent as fractions of the host screen. A captured mouse sends
-  relative motion. Motion that piles up while the stream is busy is merged
-  into one move (`client::merge_motion`), never across a click, key or text.
+  relative motion. Motion that piles up while the stream or host injector is
+  busy is merged into one move (`client::merge_motion`), never across a click,
+  key or text. On Linux X11, mouse, button, scroll and key injection goes
+  directly over `x11rb` XTEST with batched `flush()` (using `enigo` only for
+  `Input::Text`), avoiding per-event synchronous X11 round trips.
   The input stream has a higher QUIC priority than anything else the viewer
   sends.
 - Pointer: an interactive viewer sets `Viewer::cursor`. An X11 host then
@@ -320,7 +332,10 @@ The launcher's Screen card asks the selected host for `Request::Preview {
 max_width }` over Tailscale, or `LanPreview { ticket, max_width }` with a LAN
 ticket or saved key, along the same route as file sending
 (`transfer::open_route`). The host checks the same identity as for a session
-but doesn't take the session slot, and serves up to four previews at once. It
+but doesn't take the session slot, and serves up to four previews at once.
+While a desktop session is active, previews stop their capture pipeline and
+send length-0 unchanged keepalives every two seconds until the session ends, so
+they do not compete with gameplay for capture, CPU or bandwidth. It
 runs `media::host_preview`: the screen at 1 fps, scaled down with Lanczos to
 `max_width` (the launcher asks for 2560) and encoded as a 4:4:4 JPEG at
 quality 92, so coloured text stays sharp. It waits for the first picture

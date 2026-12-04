@@ -11,10 +11,12 @@ use std::time::Duration;
 use crate::profile::Profile;
 
 /// Queueing delay the viewer can see before the pacer lowers the bitrate.
-const HIGH_DELAY: Duration = Duration::from_millis(10);
+/// Leaves headroom for full-size gameplay frames (~96 KB at 45 Mbit/s) vs tiny
+/// idle frames on Wi-Fi so normal serialization variance doesn't trigger cuts.
+const HIGH_DELAY: Duration = Duration::from_millis(15);
 /// Queueing delay low enough to try a higher bitrate. It isn't zero because
 /// a bigger frame takes longer to cross a slow link even with nothing queued.
-const LOW_DELAY: Duration = Duration::from_millis(5);
+const LOW_DELAY: Duration = Duration::from_millis(8);
 /// How long the bitrate stays put after a cut before it may rise again.
 const HOLD_AFTER_CUT: Duration = Duration::from_millis(500);
 /// How often the bitrate may rise.
@@ -165,7 +167,7 @@ impl Pacer {
         }
         if feedback.queue_delay > HIGH_DELAY {
             self.cut(now, 0.8, &mut actions);
-        } else if feedback.queue_delay < LOW_DELAY {
+        } else if feedback.queue_delay < LOW_DELAY && !feedback.need_keyframe {
             self.raise(now, &mut actions);
         }
         actions
@@ -283,6 +285,9 @@ pub struct Receiver {
     backlog_limit: Option<usize>,
     last: Option<u64>,
     waiting_keyframe: bool,
+    /// Set when `waiting_keyframe` just became true so the caller can send a
+    /// feedback datagram immediately rather than waiting for the 50 ms tick.
+    urgent_keyframe: bool,
     floor: WindowMin,
     /// The least queueing delay since the last report.
     least: Option<Duration>,
@@ -295,6 +300,7 @@ impl Receiver {
             backlog_limit: (profile.playout_delay_ms() == 0).then_some(DECODE_BACKLOG),
             last: None,
             waiting_keyframe: false,
+            urgent_keyframe: false,
             floor: WindowMin::default(),
             least: None,
             last_report: None,
@@ -321,12 +327,31 @@ impl Receiver {
         let behind = self.backlog_limit.is_some_and(|limit| backlog >= limit);
         if !keyframe && (self.waiting_keyframe || !follows || behind) {
             // Undecodable, or the decoder is behind: skip to a keyframe.
+            if !self.waiting_keyframe {
+                self.urgent_keyframe = true;
+            }
             self.waiting_keyframe = true;
             return false;
         }
         self.waiting_keyframe = false;
+        self.urgent_keyframe = false;
         self.last = Some(id);
         true
+    }
+
+    /// Returns an immediate keyframe-request report when `arrived` just
+    /// entered `waiting_keyframe`, avoiding up to 50 ms wait for the periodic
+    /// feedback timer.
+    pub fn take_urgent_feedback(&mut self, now: Duration) -> Option<Feedback> {
+        if !self.urgent_keyframe {
+            return None;
+        }
+        self.urgent_keyframe = false;
+        self.last_report = Some(now);
+        Some(Feedback {
+            queue_delay: self.least.take().unwrap_or(LOW_DELAY),
+            need_keyframe: self.waiting_keyframe,
+        })
     }
 
     /// The report to send now, if one is due.
@@ -337,9 +362,17 @@ impl Receiver {
         if !due {
             return None;
         }
+        let queue_delay = match self.least.take() {
+            Some(delay) => delay,
+            // No frame arrived since the last report (a stall). Never report
+            // 0 ms, which would make the pacer raise the bitrate mid-stall.
+            // If we need a keyframe, report the neutral deadband value.
+            None if self.waiting_keyframe => LOW_DELAY,
+            None => return None,
+        };
         self.last_report = Some(now);
         Some(Feedback {
-            queue_delay: self.least.take().unwrap_or_default(),
+            queue_delay,
             need_keyframe: self.waiting_keyframe,
         })
     }
@@ -713,5 +746,50 @@ mod tests {
                 .contains(&Action::RequestKeyframe)
         );
         assert!(p.tick(150 * MS).contains(&Action::RequestKeyframe));
+    }
+
+    #[test]
+    fn a_stall_without_frames_never_reports_zero_delay() {
+        let mut r = Receiver::new(Profile::Game);
+        assert!(r.arrived(Duration::ZERO, 0, true, Duration::ZERO, 0));
+        assert!(r.feedback(50 * MS).is_some());
+        // No frame arrives during the next 50 ms: do not emit a fake 0 ms report.
+        assert_eq!(r.feedback(100 * MS), None);
+        // After a gap, urgent feedback fires right away, and a follow-up stall
+        // report keeps asking for a keyframe without reporting < LOW_DELAY.
+        assert!(!r.arrived(116 * MS, 2, false, 116 * MS, 0));
+        let urgent = r.take_urgent_feedback(116 * MS).unwrap();
+        assert!(urgent.need_keyframe);
+        assert_eq!(r.take_urgent_feedback(116 * MS), None);
+        let retry = r.feedback(170 * MS).unwrap();
+        assert!(retry.need_keyframe);
+        assert!(retry.queue_delay >= LOW_DELAY);
+
+        // Even if a keyframe request arrives with 0 ms delay after a cut,
+        // the pacer must not raise the bitrate while the viewer is missing frames.
+        let mut p = pacer();
+        p.encoded(Duration::ZERO, frame(0, true));
+        p.delivered(0);
+        let cut = p.feedback(
+            50 * MS,
+            Feedback {
+                queue_delay: 20 * MS,
+                need_keyframe: false,
+            },
+        );
+        assert!(cut.iter().any(|a| matches!(a, Action::SetBitrate(_))));
+        let after_hold = p.feedback(
+            700 * MS,
+            Feedback {
+                queue_delay: Duration::ZERO,
+                need_keyframe: true,
+            },
+        );
+        assert!(after_hold.contains(&Action::RequestKeyframe));
+        assert!(
+            !after_hold
+                .iter()
+                .any(|a| matches!(a, Action::SetBitrate(_)))
+        );
     }
 }

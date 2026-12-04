@@ -35,56 +35,139 @@ const STALL: Duration = Duration::from_secs(10);
 /// A preview nobody has looked at for this long closes its connection.
 const IDLE: Duration = Duration::from_secs(5);
 
+/// How often a paused preview sends an "unchanged" keepalive while a desktop
+/// session owns the screen, well below the viewer's `STALL` timeout.
+const PAUSED_KEEPALIVE: Duration = Duration::from_secs(2);
+
 // Host
 
 /// Captures the screen and sends it to the viewer on `send` until the
 /// connection closes. Refuses with a reason when the screen can't be captured.
+/// While `paused` is true (a desktop session is active), the preview stops its
+/// GStreamer pipeline and sends unchanged keepalives so it doesn't contend with
+/// game capture, CPU or network bandwidth.
 pub async fn serve(
     conn: quinn::Connection,
     mut send: quinn::SendStream,
     device: String,
     max_width: u32,
+    mut paused: watch::Receiver<bool>,
 ) -> Result<()> {
     let Ok(_slot) = SLOTS.try_acquire() else {
         return refuse(&mut send, "too many screen previews are open".into()).await;
     };
     let max_width = max_width.clamp(320, 3840);
     let (frames, mut latest) = watch::channel(Bytes::new());
-    let (errors, mut failed) = mpsc::unbounded_channel();
-    let pipe = match tokio::task::spawn_blocking(move || capture(max_width, frames, errors)).await?
-    {
-        Ok(pipe) => pipe,
-        Err(e) => return refuse(&mut send, format!("could not capture the screen: {e:#}")).await,
-    };
-    // Wait for the first picture, so the viewer hears why there is none.
-    let first_picture = async {
-        tokio::select! {
-            changed = latest.changed() => changed.map_err(|_| anyhow!("the capture stopped")),
-            Some(e) = failed.recv() => Err(anyhow!(e)),
+    let mut active: Option<(Pipe, mpsc::UnboundedReceiver<String>)> = None;
+
+    // When idle, verify capture produces a first picture before accepting so a
+    // broken capture arrives as a refusal. When a desktop session is already
+    // running, accept immediately and defer starting capture until it ends.
+    if !*paused.borrow_and_update() {
+        let (errors, mut failed) = mpsc::unbounded_channel();
+        let started = tokio::task::spawn_blocking({
+            let frames = frames.clone();
+            move || capture(max_width, frames, errors)
+        })
+        .await?;
+        let started_pipe = match started {
+            Ok(pipe) => pipe,
+            Err(e) => {
+                return refuse(&mut send, format!("could not capture the screen: {e:#}")).await;
+            }
+        };
+        let first_picture = async {
+            tokio::select! {
+                changed = latest.changed() => changed.map_err(|_| anyhow!("the capture stopped")),
+                Some(e) = failed.recv() => Err(anyhow!(e)),
+            }
+        };
+        let first = tokio::select! {
+            _ = conn.closed() => {
+                stop(started_pipe).await;
+                return Ok(());
+            }
+            result = tokio::time::timeout(FIRST_WITHIN, first_picture) => {
+                result.unwrap_or_else(|_| Err(anyhow!("no picture within {FIRST_WITHIN:?}")))
+            }
+        };
+        if let Err(e) = first {
+            stop(started_pipe).await;
+            return refuse(&mut send, format!("could not capture the screen: {e:#}")).await;
         }
-    };
-    let first = tokio::select! {
-        _ = conn.closed() => {
-            stop(pipe).await;
-            return Ok(());
-        }
-        result = tokio::time::timeout(FIRST_WITHIN, first_picture) => {
-            result.unwrap_or_else(|_| Err(anyhow!("no picture within {FIRST_WITHIN:?}")))
-        }
-    };
-    if let Err(e) = first {
-        stop(pipe).await;
-        return refuse(&mut send, format!("could not capture the screen: {e:#}")).await;
+        active = Some((started_pipe, failed));
     }
+
     let id = NEXT_PREVIEW.fetch_add(1, Ordering::Relaxed);
     log::info!("{device} is watching a preview of this screen (connection {id})");
     let result = async {
         proto::write_msg(&mut send, &Reply::Preview).await?;
         let mut last = Bytes::new();
         loop {
+            if *paused.borrow_and_update() {
+                if let Some((pipe, _failed)) = active.take() {
+                    stop(pipe).await;
+                    log::debug!("preview {id} paused capture during desktop session");
+                }
+                tokio::time::timeout(STALL, send.write_all(&[0; 4]))
+                    .await
+                    .context("the viewer stopped reading")??;
+                tokio::select! {
+                    changed = paused.changed() => {
+                        if changed.is_err() {
+                            return Ok(());
+                        }
+                    }
+                    _ = tokio::time::sleep(PAUSED_KEEPALIVE) => {}
+                    _ = conn.closed() => return Ok(()),
+                }
+                continue;
+            }
+            if active.is_none() {
+                let (errors, mut failed) = mpsc::unbounded_channel();
+                let started = tokio::task::spawn_blocking({
+                    let frames = frames.clone();
+                    move || capture(max_width, frames, errors)
+                })
+                .await?
+                .context("could not resume screen preview")?;
+                log::debug!("preview {id} resumed capture after desktop session");
+                let resumed = tokio::select! {
+                    result = tokio::time::timeout(FIRST_WITHIN, latest.changed()) => {
+                        match result {
+                            Ok(Ok(())) => Ok(true),
+                            Ok(Err(_)) => Err(anyhow!("the capture stopped")),
+                            Err(_) => Err(anyhow!("no picture within {FIRST_WITHIN:?}")),
+                        }
+                    }
+                    changed = paused.changed() => {
+                        if changed.is_err() {
+                            stop(started).await;
+                            return Ok(());
+                        }
+                        Ok(false)
+                    }
+                    Some(e) = failed.recv() => Err(anyhow!("the capture stopped: {e}")),
+                    _ = conn.closed() => {
+                        stop(started).await;
+                        return Ok(());
+                    }
+                };
+                match resumed {
+                    Ok(true) => active = Some((started, failed)),
+                    Ok(false) => {
+                        stop(started).await;
+                        continue;
+                    }
+                    Err(e) => {
+                        stop(started).await;
+                        return Err(e);
+                    }
+                }
+            }
             let jpeg = latest.borrow_and_update().clone();
             tokio::time::timeout(STALL, async {
-                if jpeg == last {
+                if jpeg.is_empty() || jpeg == last {
                     send.write_all(&[0; 4]).await
                 } else {
                     send.write_all(&(jpeg.len() as u32).to_le_bytes()).await?;
@@ -93,16 +176,26 @@ pub async fn serve(
             })
             .await
             .context("the viewer stopped reading")??;
-            last = jpeg;
+            if !jpeg.is_empty() {
+                last = jpeg;
+            }
+            let (_, failed) = active.as_mut().expect("active preview pipeline");
             tokio::select! {
                 changed = latest.changed() => changed.context("the capture stopped")?,
+                changed = paused.changed() => {
+                    if changed.is_err() {
+                        return Ok(());
+                    }
+                }
                 Some(e) = failed.recv() => bail!("the capture stopped: {e}"),
                 _ = conn.closed() => return Ok(()),
             }
         }
     }
     .await;
-    stop(pipe).await;
+    if let Some((pipe, _)) = active {
+        stop(pipe).await;
+    }
     match &result {
         _ if conn.close_reason().is_some() => {
             log::info!("{device} stopped watching this screen (connection {id})");
@@ -448,7 +541,14 @@ mod tests {
                 let Request::Preview { max_width } = hello.request else {
                     bail!("expected a preview request");
                 };
-                serve(conn, send, "test".into(), max_width).await
+                serve(
+                    conn,
+                    send,
+                    "test".into(),
+                    max_width,
+                    watch::channel(false).1,
+                )
+                .await
             });
 
             let endpoint = crate::net::client()?;
@@ -493,5 +593,44 @@ mod tests {
         let desc = media::host_preview(MAX_WIDTH);
         assert!(desc.contains("width=[1,2560]"));
         assert!(media::elements(&desc).contains(&"jpegenc".to_string()));
+    }
+
+    #[tokio::test]
+    async fn paused_preview_sends_unchanged_keepalive_without_capturing() -> Result<()> {
+        let (server, _) = crate::net::test_server("127.0.0.1:0".parse()?)?;
+        let addr = server.local_addr()?;
+        let (_pause_tx, pause_rx) = watch::channel(true);
+        let host = tokio::spawn(async move {
+            let conn = server.accept().await.context("no viewer")?.await?;
+            let (send, mut recv) = conn.accept_bi().await?;
+            let hello: Hello = proto::read_msg(&mut recv).await?.context("no hello")?;
+            let Request::Preview { max_width } = hello.request else {
+                bail!("expected a preview request");
+            };
+            serve(conn, send, "test".into(), max_width, pause_rx).await
+        });
+
+        let endpoint = crate::net::client()?;
+        let conn = crate::client::open(&endpoint, addr).await?;
+        let (mut send, mut recv) = conn.open_bi().await?;
+        proto::write_msg(
+            &mut send,
+            &Hello {
+                version: proto::VERSION,
+                request: Request::Preview { max_width: 1280 },
+            },
+        )
+        .await?;
+        let reply = proto::read_msg::<Reply>(&mut recv).await?;
+        assert!(matches!(reply, Some(Reply::Preview)), "{reply:?}");
+        let mut len = [0u8; 4];
+        tokio::time::timeout(Duration::from_secs(2), recv.read_exact(&mut len)).await??;
+        assert_eq!(u32::from_le_bytes(len), 0);
+
+        // Dropping the pause sender (e.g. host shutdown) must end `serve` cleanly.
+        drop(_pause_tx);
+        tokio::time::timeout(Duration::from_secs(2), host).await???;
+        conn.close(0u32.into(), b"done");
+        Ok(())
     }
 }

@@ -1863,13 +1863,22 @@ async fn receive_video(
     let _reporter = AbortOnDrop(reporter);
     while let Some((id, frame)) = frames.next().await? {
         let backlog = queued_frames(&src);
-        let decode = receiver.lock().unwrap().arrived(
-            started.elapsed(),
-            id,
-            frame.keyframe,
-            Duration::from_micros(frame.timestamp_us),
-            backlog,
-        );
+        let now = started.elapsed();
+        let (decode, urgent) = {
+            let mut r = receiver.lock().unwrap();
+            let decode = r.arrived(
+                now,
+                id,
+                frame.keyframe,
+                Duration::from_micros(frame.timestamp_us),
+                backlog,
+            );
+            let urgent = r.take_urgent_feedback(now);
+            (decode, urgent)
+        };
+        if let Some(feedback) = urgent {
+            framelink::send_feedback(&conn, feedback);
+        }
         if !decode {
             continue;
         }
@@ -1967,7 +1976,7 @@ async fn receive_audio(conn: quinn::Connection, src: AppSrc, playout: Arc<Playou
 /// Folds runs of pointer motion that piled up while the stream was busy into
 /// one move each, so a fast mouse can't build a backlog. Nothing moves across
 /// a click, key or any other input, so their order and positions hold.
-fn merge_motion(queued: impl IntoIterator<Item = Input>) -> Vec<Input> {
+pub(crate) fn merge_motion(queued: impl IntoIterator<Item = Input>) -> Vec<Input> {
     let mut out: Vec<Input> = Vec::new();
     for msg in queued {
         match (out.last_mut(), msg) {

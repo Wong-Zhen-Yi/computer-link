@@ -7,7 +7,10 @@ use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
 use anyhow::{Context, Result, anyhow, bail};
+#[cfg(not(target_os = "linux"))]
 use enigo::{Axis, Coordinate, Direction, Enigo, Keyboard, Mouse};
+#[cfg(target_os = "linux")]
+use enigo::{Enigo, Keyboard};
 use gstreamer as gst;
 use gstreamer::prelude::*;
 use gstreamer_app::{AppSink, AppSinkCallbacks};
@@ -100,6 +103,7 @@ async fn listen(
             port: opts.port,
             tailnet: Mutex::new(Err("starting".into())),
             busy: AtomicBool::new(false),
+            in_session: watch::channel(false).0,
             encoder: opts.encoder.clone(),
             state: state.clone(),
             tickets: Default::default(),
@@ -238,6 +242,8 @@ struct Shared {
     /// The host's Tailscale identity, or why it has none right now.
     tailnet: Mutex<Result<Identity, String>>,
     busy: AtomicBool,
+    /// True while a desktop session is active, so screen previews pause capture.
+    in_session: watch::Sender<bool>,
     encoder: Option<String>,
     state: watch::Sender<hosting::State>,
     program: Option<Arc<update::Program>>,
@@ -308,6 +314,7 @@ impl Shared {
         if self.busy.swap(true, Ordering::AcqRel) {
             return None;
         }
+        self.in_session.send_replace(true);
         publish(&self.state, hosting::State::Busy(device.to_string()));
         Some(BusyGuard(self))
     }
@@ -323,6 +330,7 @@ impl Shared {
 struct BusyGuard<'a>(&'a Shared);
 impl Drop for BusyGuard<'_> {
     fn drop(&mut self) {
+        self.0.in_session.send_replace(false);
         self.0.ready();
         self.0.busy.store(false, Ordering::Release);
     }
@@ -503,7 +511,14 @@ async fn handle(
             return accept_sync(conn, send, &shared, device, folder, subfolder).await;
         }
         (Some(peer), Request::Preview { max_width }) => {
-            return preview::serve(conn, send, peer.device, max_width).await;
+            return preview::serve(
+                conn,
+                send,
+                peer.device,
+                max_width,
+                shared.in_session.subscribe(),
+            )
+            .await;
         }
         (None, Request::LanPreview { ticket, max_width }) => {
             let Some(device) = shared.redeem(ticket) else {
@@ -513,7 +528,8 @@ async fn handle(
                 )
                 .await;
             };
-            return preview::serve(conn, send, device, max_width).await;
+            return preview::serve(conn, send, device, max_width, shared.in_session.subscribe())
+                .await;
         }
         (Some(_), Request::Load) => return crate::load::serve(conn, send).await,
         (None, Request::LanLoad { ticket }) => {
@@ -1068,12 +1084,11 @@ fn start_audio(
 struct Encoder {
     element: gst::Element,
     factory: String,
-    profile: Profile,
 }
 
 impl Encoder {
     fn set_bitrate(&self, kbps: u32) {
-        let props = media::bitrate_props(&self.factory, kbps, self.profile.fps());
+        let props = media::bitrate_props(&self.factory, kbps);
         let ignored = media::apply(&self.element, &props);
         if ignored.is_empty() {
             log::debug!("video bitrate now {kbps} kbit/s");
@@ -1307,7 +1322,6 @@ impl Desktop {
                 encoder: Encoder {
                     element: enc,
                     factory: encoder.clone(),
-                    profile,
                 },
                 clock,
                 config: pacer::Config::new(profile, encoder_settings.bitrate_kbps()),
@@ -1535,6 +1549,226 @@ async fn session(
     result
 }
 
+/// Platform input injector. On Linux X11, hot-path mouse/key/button events go
+/// straight over a persistent `x11rb` XTEST connection with batched `flush()`
+/// (avoiding `enigo`'s per-event `list_input_devices()` + `sync()` round trips),
+/// while `Input::Text` still uses `enigo`.
+#[cfg(target_os = "linux")]
+struct Injector {
+    conn: x11rb::rust_connection::RustConnection,
+    enigo: Option<Enigo>,
+}
+
+#[cfg(target_os = "linux")]
+impl Injector {
+    fn new() -> Result<Self, String> {
+        use x11rb::protocol::xtest::ConnectionExt as _;
+        let (conn, _) = x11rb::connect(None).map_err(|e| {
+            format!("cannot control the desktop's keyboard and mouse; check input permissions: {e}")
+        })?;
+        conn.xtest_get_version(2, 1)
+            .map_err(|e| format!("X11 XTEST extension unavailable: {e}"))?
+            .reply()
+            .map_err(|e| format!("X11 XTEST extension unavailable: {e}"))?;
+        Ok(Self { conn, enigo: None })
+    }
+
+    fn move_abs(&mut self, px: i32, py: i32) -> Result<(), ()> {
+        use x11rb::protocol::xproto::MOTION_NOTIFY_EVENT;
+        use x11rb::protocol::xtest::ConnectionExt as _;
+        let x = px.clamp(i16::MIN as i32, i16::MAX as i32) as i16;
+        let y = py.clamp(i16::MIN as i32, i16::MAX as i32) as i16;
+        self.conn
+            .xtest_fake_input(
+                MOTION_NOTIFY_EVENT,
+                0,
+                x11rb::CURRENT_TIME,
+                x11rb::NONE,
+                x,
+                y,
+                0,
+            )
+            .map_err(|_| ())?;
+        Ok(())
+    }
+
+    fn move_rel(&mut self, dx: i32, dy: i32) -> Result<(), ()> {
+        use x11rb::protocol::xproto::MOTION_NOTIFY_EVENT;
+        use x11rb::protocol::xtest::ConnectionExt as _;
+        let x = dx.clamp(i16::MIN as i32, i16::MAX as i32) as i16;
+        let y = dy.clamp(i16::MIN as i32, i16::MAX as i32) as i16;
+        self.conn
+            .xtest_fake_input(
+                MOTION_NOTIFY_EVENT,
+                1,
+                x11rb::CURRENT_TIME,
+                x11rb::NONE,
+                x,
+                y,
+                0,
+            )
+            .map_err(|_| ())?;
+        Ok(())
+    }
+
+    fn button(&mut self, button: MouseButton, down: bool) -> Result<(), ()> {
+        use x11rb::protocol::xproto::{BUTTON_PRESS_EVENT, BUTTON_RELEASE_EVENT};
+        use x11rb::protocol::xtest::ConnectionExt as _;
+        let type_ = if down {
+            BUTTON_PRESS_EVENT
+        } else {
+            BUTTON_RELEASE_EVENT
+        };
+        let detail = match button {
+            MouseButton::Left => 1,
+            MouseButton::Middle => 2,
+            MouseButton::Right => 3,
+            MouseButton::Back => 8,
+            MouseButton::Forward => 9,
+        };
+        self.conn
+            .xtest_fake_input(type_, detail, x11rb::CURRENT_TIME, x11rb::NONE, 0, 0, 0)
+            .map_err(|_| ())?;
+        Ok(())
+    }
+
+    fn scroll(&mut self, dx: i32, dy: i32) -> Result<(), ()> {
+        use x11rb::protocol::xproto::{BUTTON_PRESS_EVENT, BUTTON_RELEASE_EVENT};
+        use x11rb::protocol::xtest::ConnectionExt as _;
+        let click = |detail: u8, count: i32| -> Result<(), ()> {
+            for _ in 0..count.unsigned_abs().min(64) {
+                self.conn
+                    .xtest_fake_input(
+                        BUTTON_PRESS_EVENT,
+                        detail,
+                        x11rb::CURRENT_TIME,
+                        x11rb::NONE,
+                        0,
+                        0,
+                        0,
+                    )
+                    .map_err(|_| ())?;
+                self.conn
+                    .xtest_fake_input(
+                        BUTTON_RELEASE_EVENT,
+                        detail,
+                        x11rb::CURRENT_TIME,
+                        x11rb::NONE,
+                        0,
+                        0,
+                        0,
+                    )
+                    .map_err(|_| ())?;
+            }
+            Ok(())
+        };
+        if dy != 0 {
+            click(if dy > 0 { 5 } else { 4 }, dy)?;
+        }
+        if dx != 0 {
+            click(if dx > 0 { 7 } else { 6 }, dx)?;
+        }
+        Ok(())
+    }
+
+    fn key(&mut self, raw: u16, down: bool) -> Result<(), ()> {
+        use x11rb::protocol::xproto::{KEY_PRESS_EVENT, KEY_RELEASE_EVENT};
+        use x11rb::protocol::xtest::ConnectionExt as _;
+        let detail = u8::try_from(raw).map_err(|_| ())?;
+        let type_ = if down {
+            KEY_PRESS_EVENT
+        } else {
+            KEY_RELEASE_EVENT
+        };
+        self.conn
+            .xtest_fake_input(type_, detail, x11rb::CURRENT_TIME, x11rb::NONE, 0, 0, 0)
+            .map_err(|_| ())?;
+        Ok(())
+    }
+
+    fn text(&mut self, text: &str) -> Result<(), ()> {
+        let _ = self.flush();
+        let enigo = match &mut self.enigo {
+            Some(enigo) => enigo,
+            None => {
+                let settings = enigo::Settings {
+                    linux_delay: 0,
+                    ..Default::default()
+                };
+                let created = Enigo::new(&settings).map_err(|_| ())?;
+                self.enigo.insert(created)
+            }
+        };
+        enigo.text(text).map_err(|_| ())
+    }
+
+    fn flush(&mut self) -> Result<(), ()> {
+        use x11rb::connection::Connection as _;
+        self.conn.flush().map_err(|_| ())?;
+        while self.conn.poll_for_event().ok().flatten().is_some() {}
+        Ok(())
+    }
+}
+
+#[cfg(not(target_os = "linux"))]
+struct Injector {
+    enigo: Enigo,
+}
+
+#[cfg(not(target_os = "linux"))]
+impl Injector {
+    fn new() -> Result<Self, String> {
+        let settings = enigo::Settings {
+            linux_delay: 0,
+            ..Default::default()
+        };
+        let enigo = Enigo::new(&settings).map_err(|e| {
+            format!("cannot control the desktop's keyboard and mouse; check input permissions: {e}")
+        })?;
+        Ok(Self { enigo })
+    }
+
+    fn move_abs(&mut self, px: i32, py: i32) -> Result<(), ()> {
+        self.enigo
+            .move_mouse(px, py, Coordinate::Abs)
+            .map_err(|_| ())
+    }
+
+    fn move_rel(&mut self, dx: i32, dy: i32) -> Result<(), ()> {
+        self.enigo
+            .move_mouse(dx, dy, Coordinate::Rel)
+            .map_err(|_| ())
+    }
+
+    fn button(&mut self, button: MouseButton, down: bool) -> Result<(), ()> {
+        self.enigo
+            .button(to_enigo_button(button), direction(down))
+            .map_err(|_| ())
+    }
+
+    fn scroll(&mut self, dx: i32, dy: i32) -> Result<(), ()> {
+        if dy != 0 {
+            self.enigo.scroll(dy, Axis::Vertical).map_err(|_| ())?;
+        }
+        if dx != 0 {
+            self.enigo.scroll(dx, Axis::Horizontal).map_err(|_| ())?;
+        }
+        Ok(())
+    }
+
+    fn key(&mut self, raw: u16, down: bool) -> Result<(), ()> {
+        self.enigo.raw(raw, direction(down)).map_err(|_| ())
+    }
+
+    fn text(&mut self, text: &str) -> Result<(), ()> {
+        self.enigo.text(text).map_err(|_| ())
+    }
+
+    fn flush(&mut self) -> Result<(), ()> {
+        Ok(())
+    }
+}
+
 /// Replays the client's keyboard and mouse on this computer.
 fn inject(
     mut rx: mpsc::Receiver<Input>,
@@ -1542,16 +1776,10 @@ fn inject(
     ready: oneshot::Sender<Result<(), String>>,
     cancelled: Arc<AtomicBool>,
 ) {
-    let settings = enigo::Settings {
-        linux_delay: 0,
-        ..Default::default()
-    };
-    let mut enigo = match Enigo::new(&settings) {
-        Ok(enigo) => enigo,
+    let mut injector = match Injector::new() {
+        Ok(injector) => injector,
         Err(e) => {
-            let _ = ready.send(Err(format!(
-                "cannot control the desktop's keyboard and mouse; check input permissions: {e}"
-            )));
+            let _ = ready.send(Err(e));
             return;
         }
     };
@@ -1561,79 +1789,77 @@ fn inject(
     let mut keys: HashSet<u16> = HashSet::new();
     let mut buttons: HashSet<MouseButton> = HashSet::new();
 
-    while let Some(msg) = rx.blocking_recv() {
+    while let Some(first) = rx.blocking_recv() {
         if cancelled.load(Ordering::Acquire) {
             break;
         }
-        let result = match msg {
-            Input::MouseAbs { x, y } => {
-                let w = screen.0.max(1) as f32;
-                let h = screen.1.max(1) as f32;
-                let px = (x.clamp(0.0, 1.0) * (w - 1.0)).round() as i32;
-                let py = (y.clamp(0.0, 1.0) * (h - 1.0)).round() as i32;
-                enigo.move_mouse(px, py, Coordinate::Abs)
-            }
-            Input::MouseRel { dx, dy } => enigo.move_mouse(dx, dy, Coordinate::Rel),
-            Input::Button { button, down } => {
-                if down {
-                    buttons.insert(button)
-                } else {
-                    buttons.remove(&button)
-                };
-                enigo.button(to_enigo_button(button), direction(down))
-            }
-            Input::Scroll { dx, dy } => {
-                let v = if dy != 0 {
-                    enigo.scroll(dy, Axis::Vertical)
-                } else {
-                    Ok(())
-                };
-                v.and_then(|_| {
-                    if dx != 0 {
-                        enigo.scroll(dx, Axis::Horizontal)
+        let mut batch = vec![first];
+        while let Ok(more) = rx.try_recv() {
+            batch.push(more);
+        }
+        for msg in crate::client::merge_motion(batch) {
+            let result = match msg {
+                Input::MouseAbs { x, y } => {
+                    let w = screen.0.max(1) as f32;
+                    let h = screen.1.max(1) as f32;
+                    let px = (x.clamp(0.0, 1.0) * (w - 1.0)).round() as i32;
+                    let py = (y.clamp(0.0, 1.0) * (h - 1.0)).round() as i32;
+                    injector.move_abs(px, py)
+                }
+                Input::MouseRel { dx, dy } => injector.move_rel(dx, dy),
+                Input::Button { button, down } => {
+                    if down {
+                        buttons.insert(button)
                     } else {
+                        buttons.remove(&button)
+                    };
+                    injector.button(button, down)
+                }
+                Input::Scroll { dx, dy } => injector.scroll(dx, dy),
+                Input::Key { code, down } => match native_key(code) {
+                    Some(raw) => {
+                        if down {
+                            keys.insert(raw)
+                        } else {
+                            keys.remove(&raw)
+                        };
+                        injector.key(raw, down)
+                    }
+                    None => {
+                        log::debug!("no native mapping for an input key");
                         Ok(())
                     }
-                })
-            }
-            Input::Key { code, down } => match native_key(code) {
-                Some(raw) => {
-                    if down {
-                        keys.insert(raw)
-                    } else {
-                        keys.remove(&raw)
-                    };
-                    enigo.raw(raw, direction(down))
-                }
-                None => {
-                    log::debug!("no native mapping for an input key");
+                },
+                // Handled by the session, which owns the capture element.
+                Input::DrawPointer { .. } => Ok(()),
+                Input::Text { text } => injector.text(&text),
+                Input::ReleaseAll => {
+                    release(&mut injector, &mut keys, &mut buttons);
                     Ok(())
                 }
-            },
-            // Handled by the session, which owns the capture element.
-            Input::DrawPointer { .. } => Ok(()),
-            Input::Text { text } => enigo.text(&text),
-            Input::ReleaseAll => {
-                release(&mut enigo, &mut keys, &mut buttons);
-                Ok(())
+            };
+            if result.is_err() {
+                log::debug!("input injection failed");
             }
-        };
-        if result.is_err() {
-            log::debug!("input injection failed");
+        }
+        if injector.flush().is_err() {
+            log::debug!("input flush failed");
         }
     }
-    release(&mut enigo, &mut keys, &mut buttons);
+    release(&mut injector, &mut keys, &mut buttons);
+    let _ = injector.flush();
 }
 
-fn release(enigo: &mut Enigo, keys: &mut HashSet<u16>, buttons: &mut HashSet<MouseButton>) {
+fn release(injector: &mut Injector, keys: &mut HashSet<u16>, buttons: &mut HashSet<MouseButton>) {
     for raw in keys.drain() {
-        let _ = enigo.raw(raw, Direction::Release);
+        let _ = injector.key(raw, false);
     }
     for b in buttons.drain() {
-        let _ = enigo.button(to_enigo_button(b), Direction::Release);
+        let _ = injector.button(b, false);
     }
 }
 
+#[cfg(not(target_os = "linux"))]
 fn direction(down: bool) -> Direction {
     if down {
         Direction::Press
@@ -1642,6 +1868,7 @@ fn direction(down: bool) -> Direction {
     }
 }
 
+#[cfg(not(target_os = "linux"))]
 fn to_enigo_button(b: MouseButton) -> enigo::Button {
     match b {
         MouseButton::Left => enigo::Button::Left,

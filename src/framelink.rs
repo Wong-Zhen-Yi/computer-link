@@ -8,8 +8,9 @@
 //! frame order, so the viewer reads them in the order it accepts them; a
 //! stream the host reset is skipped.
 
-use std::collections::HashMap;
-use std::time::Duration;
+use std::collections::{BTreeMap, HashMap, HashSet};
+use std::sync::{Arc, Mutex};
+use std::time::{Duration, Instant};
 
 use anyhow::{Result, anyhow};
 use serde::{Deserialize, Serialize};
@@ -22,10 +23,15 @@ const VIDEO: u8 = 0;
 const POINTER: u8 = 1;
 /// Pointer shapes are small and go ahead of video.
 const POINTER_PRIORITY: i32 = 1;
+/// How long `Frames::next` waits for an out-of-order earlier frame before
+/// giving up and delivering the newer frame (which triggers a keyframe request).
+const REORDER_GRACE: Duration = Duration::from_millis(12);
+/// Maximum newer frames buffered while waiting for a missing earlier frame.
+const MAX_REORDER_AHEAD: usize = 2;
 
 /// Sends frames for the host, each on its own stream.
 pub struct Sender {
-    frames: mpsc::UnboundedSender<(u64, VideoFrame, oneshot::Receiver<()>)>,
+    frames: mpsc::UnboundedSender<(u64, VideoFrame, Instant, oneshot::Receiver<()>)>,
     cancels: HashMap<u64, oneshot::Sender<()>>,
     delivered: mpsc::UnboundedReceiver<u64>,
 }
@@ -33,15 +39,20 @@ pub struct Sender {
 impl Sender {
     pub fn new(conn: quinn::Connection) -> Self {
         let (frames, mut queued) =
-            mpsc::unbounded_channel::<(u64, VideoFrame, oneshot::Receiver<()>)>();
+            mpsc::unbounded_channel::<(u64, VideoFrame, Instant, oneshot::Receiver<()>)>();
         let (delivered_tx, delivered) = mpsc::unbounded_channel();
         // One task opens each stream and hands its frame to Quinn before the
         // next, so Quinn queues the frames in order; waiting for the viewer's
         // acknowledgement happens on the side.
         tokio::spawn(async move {
-            while let Some((id, frame, mut cancel)) = queued.recv().await {
+            while let Some((id, mut frame, queued_at, mut cancel)) = queued.recv().await {
                 if cancel.try_recv().is_ok() {
                     continue;
+                }
+                if let Some(t) = &mut frame.host {
+                    let wait_us =
+                        u32::try_from(queued_at.elapsed().as_micros()).unwrap_or(u32::MAX);
+                    t.queue_us = t.queue_us.saturating_add(wait_us);
                 }
                 let Ok(out) = conn.open_uni().await else {
                     return;
@@ -63,7 +74,7 @@ impl Sender {
         self.cancels.retain(|_, cancel| !cancel.is_closed());
         let (cancel, cancelled) = oneshot::channel();
         self.cancels.insert(id, cancel);
-        let _ = self.frames.send((id, frame, cancelled));
+        let _ = self.frames.send((id, frame, Instant::now(), cancelled));
     }
 
     /// Cancels frame `id`: whatever of it hasn't been sent never will be.
@@ -156,83 +167,223 @@ pub async fn open_pointer(conn: &quinn::Connection) -> Result<quinn::SendStream>
     Ok(out)
 }
 
-/// The viewer's video frames, in the order the host sent them.
+enum StreamEvent {
+    Frame(u64, VideoFrame),
+    Cancelled(u64),
+}
+
+/// The viewer's video frames, reordered by frame id when streams arrive slightly
+/// out of order, skipping cancelled frames and jumping straight to keyframes
+/// when an older delta frame is missing.
 pub struct Frames {
     conn: quinn::Connection,
-    streams: mpsc::Receiver<quinn::RecvStream>,
-    timings: bool,
+    events: mpsc::Receiver<StreamEvent>,
+    ready: BTreeMap<u64, VideoFrame>,
+    cancelled: HashSet<u64>,
+    last_yielded: Option<u64>,
+    reorder_deadline: Option<tokio::time::Instant>,
 }
 
 impl Frames {
+    fn prune_stale(&mut self) {
+        if let Some(last) = self.last_yielded {
+            self.ready.retain(|&id, _| id > last);
+            self.cancelled.retain(|&id| id > last);
+        }
+    }
+
+    /// Returns the next frame ready to hand to the viewer without blocking, or
+    /// `None` if we should wait for more stream events (optionally until
+    /// `self.reorder_deadline`).
+    fn take_ready(&mut self, now: tokio::time::Instant) -> Option<(u64, VideoFrame)> {
+        self.prune_stale();
+        if self.ready.is_empty() {
+            self.reorder_deadline = None;
+            return None;
+        }
+        let Some(last) = self.last_yielded else {
+            // At session start, a smaller delta frame can finish reading before
+            // the initial keyframe. Prefer a keyframe immediately, and otherwise
+            // wait briefly so we don't yield a delta first and drop the keyframe.
+            if let Some(key_id) = self
+                .ready
+                .iter()
+                .find_map(|(&id, frame)| frame.keyframe.then_some(id))
+            {
+                let frame = self.ready.remove(&key_id)?;
+                self.last_yielded = Some(key_id);
+                self.prune_stale();
+                self.reorder_deadline = None;
+                return Some((key_id, frame));
+            }
+            let give_up = self.ready.len() > MAX_REORDER_AHEAD
+                || self
+                    .reorder_deadline
+                    .is_some_and(|deadline| now >= deadline);
+            if give_up {
+                let (&id, _) = self.ready.first_key_value()?;
+                let frame = self.ready.remove(&id)?;
+                self.last_yielded = Some(id);
+                self.reorder_deadline = None;
+                return Some((id, frame));
+            }
+            self.reorder_deadline.get_or_insert(now + REORDER_GRACE);
+            return None;
+        };
+        let expected = last + 1;
+        if let Some(frame) = self.ready.remove(&expected) {
+            self.last_yielded = Some(expected);
+            self.reorder_deadline = None;
+            return Some((expected, frame));
+        }
+        // If an older delta frame is missing or stalled and a recovery keyframe
+        // has already arrived, jump straight to the newest keyframe.
+        if let Some(key_id) = self
+            .ready
+            .iter()
+            .rev()
+            .find_map(|(&id, frame)| frame.keyframe.then_some(id))
+        {
+            let frame = self.ready.remove(&key_id)?;
+            self.last_yielded = Some(key_id);
+            self.prune_stale();
+            self.reorder_deadline = None;
+            return Some((key_id, frame));
+        }
+        let give_up = self.cancelled.contains(&expected)
+            || self.ready.len() > MAX_REORDER_AHEAD
+            || self
+                .reorder_deadline
+                .is_some_and(|deadline| now >= deadline);
+        if give_up {
+            let (&id, _) = self.ready.first_key_value()?;
+            let frame = self.ready.remove(&id)?;
+            self.last_yielded = Some(id);
+            self.prune_stale();
+            self.reorder_deadline = None;
+            return Some((id, frame));
+        }
+        self.reorder_deadline.get_or_insert(now + REORDER_GRACE);
+        None
+    }
+
+    fn apply(&mut self, event: StreamEvent) {
+        match event {
+            StreamEvent::Frame(id, frame) => {
+                if self.last_yielded.is_none_or(|last| id > last) {
+                    self.ready.insert(id, frame);
+                }
+            }
+            StreamEvent::Cancelled(id) => {
+                if self.last_yielded.is_none_or(|last| id > last) {
+                    self.cancelled.insert(id);
+                }
+            }
+        }
+    }
+
     /// The next frame and its id. Frames the host cancelled are skipped.
     /// `None` once the host stops sending.
     pub async fn next(&mut self) -> Result<Option<(u64, VideoFrame)>> {
         loop {
-            let Some(mut recv) = self.streams.recv().await else {
-                return match self.conn.close_reason() {
-                    Some(reason) => Err(anyhow!(reason)),
-                    None => Ok(None),
-                };
+            while let Ok(event) = self.events.try_recv() {
+                self.apply(event);
+            }
+            if let Some(frame) = self.take_ready(tokio::time::Instant::now()) {
+                return Ok(Some(frame));
+            }
+            let event = match self.reorder_deadline {
+                Some(deadline) => tokio::select! {
+                    event = self.events.recv() => event,
+                    _ = tokio::time::sleep_until(deadline) => continue,
+                },
+                None => self.events.recv().await,
             };
-            let read = async {
-                let mut id = [0u8; 8];
-                recv.read_exact(&mut id).await?;
-                let frame = VideoFrame::read(&mut recv, self.timings).await?;
-                anyhow::Ok(frame.map(|f| (u64::from_le_bytes(id), f)))
-            };
-            match read.await {
-                Ok(Some(frame)) => return Ok(Some(frame)),
-                Ok(None) => {}
-                Err(e) => {
-                    if let Some(reason) = self.conn.close_reason() {
-                        return Err(anyhow!(reason));
+            match event {
+                Some(event) => self.apply(event),
+                None => {
+                    // Drain any remaining buffered frames before reporting EOF.
+                    self.prune_stale();
+                    if let Some((&id, _)) = self.ready.first_key_value() {
+                        let frame = self.ready.remove(&id).unwrap();
+                        self.last_yielded = Some(id);
+                        return Ok(Some((id, frame)));
                     }
-                    log::trace!("skipped a cancelled video frame: {e:#}");
+                    return match self.conn.close_reason() {
+                        Some(reason) => Err(anyhow!(reason)),
+                        None => Ok(None),
+                    };
                 }
             }
         }
     }
 }
 
-/// Sorts the host's streams for the viewer: video frames, in order, and the
-/// pointer-shape stream if the host opens one.
+/// Sorts the host's streams for the viewer: video frames, read concurrently so
+/// a stalled stream cannot block pointer shapes or a recovery keyframe, and
+/// the pointer-shape stream if the host opens one.
 pub fn accept(
     conn: quinn::Connection,
     timings: bool,
 ) -> (Frames, oneshot::Receiver<quinn::RecvStream>) {
-    let (video, streams) = mpsc::channel(256);
+    let (events_tx, events) = mpsc::channel(256);
     let (pointer, pointer_rx) = oneshot::channel();
+    let pointer = Arc::new(Mutex::new(Some(pointer)));
     tokio::spawn({
         let conn = conn.clone();
         async move {
-            let mut pointer = Some(pointer);
-            while let Ok(mut recv) = conn.accept_uni().await {
-                let mut kind = [0u8];
-                if recv.read_exact(&mut kind).await.is_err() {
-                    // Cancelled before anything was sent.
-                    continue;
-                }
-                match kind[0] {
-                    VIDEO => {
-                        if video.send(recv).await.is_err() {
-                            return;
-                        }
+            loop {
+                let mut recv = tokio::select! {
+                    _ = events_tx.closed() => return,
+                    accepted = conn.accept_uni() => match accepted {
+                        Ok(recv) => recv,
+                        Err(_) => return,
+                    },
+                };
+                let events_tx = events_tx.clone();
+                let pointer = pointer.clone();
+                tokio::spawn(async move {
+                    let mut kind = [0u8];
+                    if recv.read_exact(&mut kind).await.is_err() {
+                        // Cancelled before anything was sent.
+                        return;
                     }
-                    POINTER => {
-                        if let Some(pointer) = pointer.take() {
-                            let _ = pointer.send(recv);
+                    match kind[0] {
+                        VIDEO => {
+                            let mut id = [0u8; 8];
+                            if recv.read_exact(&mut id).await.is_err() {
+                                return;
+                            }
+                            let id = u64::from_le_bytes(id);
+                            let event = match VideoFrame::read(&mut recv, timings).await {
+                                Ok(Some(frame)) => StreamEvent::Frame(id, frame),
+                                Ok(None) => StreamEvent::Cancelled(id),
+                                Err(e) => {
+                                    log::trace!("skipped a cancelled video frame {id}: {e:#}");
+                                    StreamEvent::Cancelled(id)
+                                }
+                            };
+                            let _ = events_tx.send(event).await;
                         }
+                        POINTER => {
+                            if let Some(pointer) = pointer.lock().unwrap().take() {
+                                let _ = pointer.send(recv);
+                            }
+                        }
+                        other => log::debug!("ignored a stream of unknown kind {other}"),
                     }
-                    other => log::debug!("ignored a stream of unknown kind {other}"),
-                }
+                });
             }
         }
     });
     (
         Frames {
             conn,
-            streams,
-            timings,
+            events,
+            ready: BTreeMap::new(),
+            cancelled: HashSet::new(),
+            last_yielded: None,
+            reorder_deadline: None,
         },
         pointer_rx,
     )
@@ -372,5 +523,75 @@ mod tests {
             .unwrap()
             .unwrap();
         assert_eq!(got, sent);
+    }
+
+    #[tokio::test]
+    async fn reorders_slightly_out_of_order_frames_and_jumps_to_keyframes() {
+        let (host, viewer, _client) = connected().await;
+        let (events_tx, events) = mpsc::channel(16);
+        let mut frames = Frames {
+            conn: viewer,
+            events,
+            ready: BTreeMap::new(),
+            cancelled: HashSet::new(),
+            last_yielded: None,
+            reorder_deadline: None,
+        };
+        drop(host);
+        // Frame 0 arrives first.
+        events_tx
+            .send(StreamEvent::Frame(0, frame(0, true, 100)))
+            .await
+            .unwrap();
+        assert_eq!(frames.next().await.unwrap().unwrap().0, 0);
+
+        // Frame 2 arrives slightly ahead of Frame 1: `next()` waits briefly and
+        // delivers 1 then 2 in order once 1 lands.
+        events_tx
+            .send(StreamEvent::Frame(2, frame(2, false, 100)))
+            .await
+            .unwrap();
+        let tx = events_tx.clone();
+        tokio::spawn(async move {
+            tokio::time::sleep(Duration::from_millis(2)).await;
+            let _ = tx.send(StreamEvent::Frame(1, frame(1, false, 100))).await;
+        });
+        assert_eq!(frames.next().await.unwrap().unwrap().0, 1);
+        assert_eq!(frames.next().await.unwrap().unwrap().0, 2);
+
+        // Frame 3 is missing, Frame 4 (delta) and Frame 5 (keyframe) arrive:
+        // jumps straight to Frame 5 without waiting for Frame 3.
+        events_tx
+            .send(StreamEvent::Frame(4, frame(4, false, 100)))
+            .await
+            .unwrap();
+        events_tx
+            .send(StreamEvent::Frame(5, frame(5, true, 100)))
+            .await
+            .unwrap();
+        assert_eq!(frames.next().await.unwrap().unwrap().0, 5);
+
+        // Startup out-of-order: delta frame 1 finishes before keyframe 0.
+        // `Frames::next` waits briefly and delivers keyframe 0 first, then 1.
+        let (events_tx2, events2) = mpsc::channel(16);
+        let mut startup = Frames {
+            conn: frames.conn,
+            events: events2,
+            ready: BTreeMap::new(),
+            cancelled: HashSet::new(),
+            last_yielded: None,
+            reorder_deadline: None,
+        };
+        events_tx2
+            .send(StreamEvent::Frame(1, frame(1, false, 100)))
+            .await
+            .unwrap();
+        let tx = events_tx2.clone();
+        tokio::spawn(async move {
+            tokio::time::sleep(Duration::from_millis(2)).await;
+            let _ = tx.send(StreamEvent::Frame(0, frame(0, true, 100))).await;
+        });
+        assert_eq!(startup.next().await.unwrap().unwrap().0, 0);
+        assert_eq!(startup.next().await.unwrap().unwrap().0, 1);
     }
 }

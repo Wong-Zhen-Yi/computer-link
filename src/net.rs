@@ -20,9 +20,14 @@ use crate::proto::ALPN;
 
 pub const CERT_NAME: &str = "ord";
 
-/// A short LAN round trip needs less room for outstanding desktop video.
-/// A keyframe larger than this still goes out in multiple writes.
-pub const LAN_DESKTOP_SEND_WINDOW: u64 = 256 * 1024;
+/// A short LAN round trip needs less room for outstanding desktop video,
+/// while still fitting a keyframe plus a couple of delta frames during bursts.
+pub const LAN_DESKTOP_SEND_WINDOW: u64 = 512 * 1024;
+
+/// Target kernel UDP send/receive buffer size. A single 45 Mbit/s 60 fps frame
+/// is ~96 KB (keyframes up to ~192 KB), which overflows Windows's 64 KiB and
+/// Linux's default ~106 KiB usable UDP receive buffers at LAN line rate.
+const UDP_SOCKET_BUFFER_CANDIDATES: &[usize] = &[4 * 1024 * 1024, 2 * 1024 * 1024, 1024 * 1024];
 
 fn provider() -> Arc<CryptoProvider> {
     Arc::new(rustls::crypto::ring::default_provider())
@@ -57,8 +62,14 @@ fn transport(traffic: Traffic) -> Arc<quinn::TransportConfig> {
         // order they were written, not interleaved, so the oldest frame, which
         // the next one needs to decode, arrives first. A few hundred streams
         // cover frames still waiting to be read and cancelled ones.
+        let mut ack = quinn::AckFrequencyConfig::default();
+        ack.ack_eliciting_threshold(quinn::VarInt::from_u32(1))
+            .max_ack_delay(Some(Duration::from_millis(2)))
+            .reordering_threshold(quinn::VarInt::from_u32(1));
         t.send_fairness(false)
-            .max_concurrent_uni_streams(quinn::VarInt::from_u32(512));
+            .max_concurrent_uni_streams(quinn::VarInt::from_u32(512))
+            .congestion_controller_factory(Arc::new(quinn::congestion::BbrConfig::default()))
+            .ack_frequency_config(Some(ack));
     }
     Arc::new(t)
 }
@@ -77,7 +88,7 @@ pub fn server(listen: SocketAddr, (cert, key): (Vec<u8>, Vec<u8>)) -> Result<qui
     config.transport_config(transport(Traffic::Desktop));
     // A LAN connection is tied to the address that redeemed its ticket.
     config.migration(false);
-    std::net::UdpSocket::bind(listen)
+    udp_socket(listen)
         .and_then(|socket| endpoint(socket, Some(config)))
         .with_context(|| format!("could not listen on {listen}"))
 }
@@ -95,8 +106,9 @@ fn endpoint(
     )
 }
 
-/// What `quinn::Endpoint::client` does, on a counted socket.
-fn client_endpoint(bind: SocketAddr) -> std::io::Result<quinn::Endpoint> {
+/// Binds a UDP socket with enlarged kernel send/receive buffers so high-bitrate
+/// video frame bursts don't overflow the default OS receive buffer.
+fn udp_socket(bind: SocketAddr) -> std::io::Result<std::net::UdpSocket> {
     use socket2::{Domain, Protocol, Socket, Type};
     let socket = Socket::new(Domain::for_address(bind), Type::DGRAM, Some(Protocol::UDP))?;
     if bind.is_ipv6()
@@ -104,8 +116,23 @@ fn client_endpoint(bind: SocketAddr) -> std::io::Result<quinn::Endpoint> {
     {
         log::debug!("unable to make socket dual-stack: {e}");
     }
+    for &size in UDP_SOCKET_BUFFER_CANDIDATES {
+        if socket.set_recv_buffer_size(size).is_ok() {
+            break;
+        }
+    }
+    for &size in UDP_SOCKET_BUFFER_CANDIDATES {
+        if socket.set_send_buffer_size(size).is_ok() {
+            break;
+        }
+    }
     socket.bind(&bind.into())?;
-    endpoint(socket.into(), None)
+    Ok(socket.into())
+}
+
+/// What `quinn::Endpoint::client` does, on a counted socket.
+fn client_endpoint(bind: SocketAddr) -> std::io::Result<quinn::Endpoint> {
+    endpoint(udp_socket(bind)?, None)
 }
 
 /// A server with a throwaway certificate, for tests.
@@ -262,6 +289,25 @@ mod tests {
             assert_eq!(server_result.is_ok(), accepted, "{server_result:?}");
             assert_eq!(client_result.is_ok(), accepted, "{client_result:?}");
         }
+        Ok(())
+    }
+
+    #[test]
+    fn udp_socket_requests_large_kernel_buffers() -> Result<()> {
+        let std_sock = udp_socket(SocketAddr::from((Ipv4Addr::LOCALHOST, 0)))?;
+        let sock = socket2::SockRef::from(&std_sock);
+        // Must be larger than a single 45 Mbit/s 60 fps frame (~96 KB) so LAN
+        // bursts don't overflow the default OS receive buffer.
+        assert!(
+            sock.recv_buffer_size()? >= 256 * 1024,
+            "recv buffer was {} bytes",
+            sock.recv_buffer_size()?
+        );
+        assert!(
+            sock.send_buffer_size()? >= 256 * 1024,
+            "send buffer was {} bytes",
+            sock.send_buffer_size()?
+        );
         Ok(())
     }
 }

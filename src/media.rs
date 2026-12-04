@@ -344,27 +344,38 @@ pub struct EncoderTuning {
     pub props: Vec<(&'static str, String)>,
 }
 
-/// The rate-control properties for `kbps`: the bitrate and, where the encoder
-/// exposes one, a frame-size limit (VBV / CPB) of two frames. A larger limit
-/// lets a keyframe take several frame times to send, which shows up as delay.
-/// QSV, AMF, Vulkan, Media Foundation and VideoToolbox expose no such limit.
-pub fn bitrate_props(factory: &str, kbps: u32, fps: u32) -> Vec<(&'static str, String)> {
-    let fps = fps.max(1);
-    let two_frames_kbit = (kbps * 2 / fps).to_string();
-    let kbps_s = kbps.to_string();
+/// The runtime bitrate property for `kbps`.
+///
+/// Only `bitrate` is updated while the pipeline is playing: changing VBV/CPB
+/// buffer size (`vbv-buffer-size`, `cpb-size`, `vbv-buf-capacity`) at run time
+/// forces hardware encoders such as NVENC to tear down and recreate the session
+/// (~70 ms stall plus a forced keyframe on every adjustment).
+pub fn bitrate_props(factory: &str, kbps: u32) -> Vec<(&'static str, String)> {
     match factory {
-        "nvh264enc" | "nvd3d11h264enc" | "nvautogpuh264enc" => {
-            vec![("bitrate", kbps_s), ("vbv-buffer-size", two_frames_kbit)]
-        }
-        "vah264enc" | "vah264lpenc" => vec![("bitrate", kbps_s), ("cpb-size", two_frames_kbit)],
-        "x264enc" => vec![
-            ("bitrate", kbps_s),
-            ("vbv-buf-capacity", (2000 / fps).to_string()),
-        ],
         "openh264enc" => vec![("bitrate", (kbps * 1000).to_string())],
-        f if ENCODERS.contains(&f) => vec![("bitrate", kbps_s)],
+        f if ENCODERS.contains(&f) => vec![("bitrate", kbps.to_string())],
         _ => Vec::new(),
     }
+}
+
+/// The initial rate-control properties for `kbps`: the bitrate and, where the
+/// encoder exposes one, a frame-size limit (VBV / CPB) of two frames. A larger
+/// limit lets a keyframe take several frame times to send, which shows up as
+/// delay. QSV, AMF, Vulkan, Media Foundation and VideoToolbox expose no such
+/// limit.
+fn initial_rate_control_props(factory: &str, kbps: u32, fps: u32) -> Vec<(&'static str, String)> {
+    let fps = fps.max(1);
+    let two_frames_kbit = (kbps * 2 / fps).to_string();
+    let mut props = bitrate_props(factory, kbps);
+    match factory {
+        "nvh264enc" | "nvd3d11h264enc" | "nvautogpuh264enc" => {
+            props.push(("vbv-buffer-size", two_frames_kbit));
+        }
+        "vah264enc" | "vah264lpenc" => props.push(("cpb-size", two_frames_kbit)),
+        "x264enc" => props.push(("vbv-buf-capacity", (2000 / fps).to_string())),
+        _ => {}
+    }
+    props
 }
 
 /// How to tune `factory` for the session, using the properties its driver
@@ -446,7 +457,7 @@ pub fn encoder_tuning(factory: &str, settings: EncoderSettings) -> EncoderTuning
     };
     // The frame-size limit follows the profile's rate rather than the capture
     // rate, so it holds the same 33 ms when a viewer asks for fewer frames.
-    props.extend(bitrate_props(factory, kbps, profile.fps()));
+    props.extend(initial_rate_control_props(factory, kbps, profile.fps()));
     EncoderTuning { props }
 }
 
@@ -729,11 +740,12 @@ mod element_tests {
     }
 
     #[test]
-    fn changing_the_bitrate_rescales_the_frame_size_limit() {
-        let props = super::bitrate_props("nvh264enc", 15_000, 60);
-        assert!(props.contains(&("bitrate", "15000".to_string())));
-        assert!(props.contains(&("vbv-buffer-size", "500".to_string())));
-        let props = super::bitrate_props("openh264enc", 15_000, 60);
+    fn runtime_bitrate_updates_leave_vbv_alone() {
+        for encoder in ["nvh264enc", "nvd3d11h264enc", "vah264enc", "x264enc"] {
+            let props = super::bitrate_props(encoder, 15_000);
+            assert_eq!(props, vec![("bitrate", "15000".to_string())], "{encoder}");
+        }
+        let props = super::bitrate_props("openh264enc", 15_000);
         assert_eq!(props, vec![("bitrate", "15000000".to_string())]);
     }
 
