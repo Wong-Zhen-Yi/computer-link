@@ -12,7 +12,9 @@ experimental, as are the Windows and macOS desktop hosts. See [docs/design.md](d
 
 - The host captures the screen and system audio with GStreamer, encodes video as
   H.264 and audio as Opus. It tries NVIDIA NVENC first when available, then
-  other platform hardware encoders, then software.
+  other platform hardware encoders, then software. On Linux it copies the X11
+  screen through shared memory without grabbing the X server, so a game on the
+  host keeps its frame rate while it is streamed.
 - Video, audio and input travel over one QUIC connection on UDP port 47820.
 - Only untagged devices signed in as the same Tailscale user get in, and the
   viewer likewise connects only to such devices. Devices pair over Tailscale.

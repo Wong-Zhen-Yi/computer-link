@@ -24,6 +24,7 @@ enigo = "0.6.1"
 env_logger = "0.11.12"
 gstreamer = "0.25.4"
 gstreamer-app = "0.25.2"
+gstreamer-base = { version = "0.25.4", features = ["v1_18"] }
 gstreamer-video = "0.25.4"
 http-body-util = "0.1.5"
 hyper = { version = "1.13.0", features = ["client", "http1", "server"] }
@@ -50,7 +51,10 @@ toml_edit = "0.25.21"
 
 [target.'cfg(target_os = "linux")'.dependencies]
 libc = "0.2.191"
-x11rb = { version = "0.13.2", features = ["xfixes", "xtest"] }
+x11rb = { version = "0.13.2", features = ["shm", "xfixes", "xtest"] }
+
+[target.'cfg(target_os = "linux")'.dev-dependencies]
+x11rb = { version = "0.13.2", features = ["record"] }
 
 [target.'cfg(windows)'.dependencies]
 windows-registry = "0.6.1"

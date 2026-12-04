@@ -14,7 +14,10 @@ use gstreamer::prelude::*;
 use crate::profile::Profile;
 
 pub fn init() -> Result<()> {
-    gst::init().context("could not start GStreamer; is it installed?")
+    gst::init().context("could not start GStreamer; is it installed?")?;
+    #[cfg(target_os = "linux")]
+    crate::screen::register().context("could not register the screen capture element")?;
+    Ok(())
 }
 
 pub struct Capabilities {
@@ -268,8 +271,10 @@ pub fn host_video(encoder: &str, fps: u32) -> String {
             }
             _ => format!("videoconvert n-threads=4 ! video/x-raw,format={raw_format}"),
         };
+        // `clxshmsrc` (`screen`) rather than `ximagesrc`, which grabs the
+        // whole X server for every frame and so slows down the game itself.
         format!(
-            "ximagesrc name=cap use-damage=false show-pointer=true ! video/x-raw,framerate={fps}/1 \
+            "clxshmsrc name=cap show-pointer=true ! video/x-raw,framerate={fps}/1 \
              ! {leaky} ! {convert} ! {encoder} name=enc ! {out}"
         )
     }
@@ -287,7 +292,7 @@ pub fn host_preview(max_width: u32) -> String {
         "avfvideosrc capture-screen=true capture-screen-cursor=true \
          ! video/x-raw,format=NV12,framerate=1/1,pixel-aspect-ratio=1/1"
     } else {
-        "ximagesrc use-damage=false show-pointer=true ! video/x-raw,framerate=1/1"
+        "clxshmsrc show-pointer=true ! video/x-raw,framerate=1/1"
     };
     format!(
         "{src} ! videoscale method=lanczos ! videoconvert \

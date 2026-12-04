@@ -55,6 +55,7 @@ input tests. Not yet tested between two machines.
 | `src/performance.rs` | Local viewer performance log |
 | `src/stages.rs` | Per-frame stage timing: the host's capture-to-encoder clock, matching frames by PTS through a pipeline stage, and the viewer's per-sample stage averages |
 | `src/cursor.rs` | The X11 host's pointer shape (XFIXES), sent to a viewer that draws the pointer itself |
+| `src/screen.rs` | Linux: `clxshmsrc`, the GStreamer element that captures the X11 screen for sessions and previews. It copies the root window through MIT-SHM and, unlike `ximagesrc`, never sends `GrabServer`: `ximagesrc` grabs the whole X server around every frame, which held up the game and the compositor (on an NVIDIA X server, a windowed game fell from 59 to 39 fps and the screen redrew 20-30 times a second while the session reported 60 fps). It keeps `ximagesrc`'s `show-pointer` property and takes its frame rate from the caps filter after it |
 | `src/seat.rs` | Linux: for a desktop session, brings a desktop that a screen locker switched away from back on screen through logind (`loginctl activate`), only when the seat shows a greeter or lock-screen session, and locks it again when the session ends. An `unlocked-session` marker in the control folder lets the supervisor (when its child exits) or the next host (at startup) lock it after a crash |
 | `src/preview.rs` | The screen preview: the host's one-JPEG-a-second capture (`Request::Preview`, `LanPreview`) and the launcher's viewer, which reconnects, idles while hidden and scales pictures to fit |
 | `src/load.rs` | The host's CPU and GPU usage and temperatures (`Request::Load`, `LanLoad`), streamed to the launcher's header meters every two seconds while someone watches |
@@ -83,7 +84,7 @@ Per-platform pipelines (`src/media.rs`):
 
 | | Linux (X11) | Windows | macOS |
 | --- | --- | --- | --- |
-| Screen | `ximagesrc` | `d3d11screencapturesrc` | `avfvideosrc` |
+| Screen | `clxshmsrc` (`src/screen.rs`) | `d3d11screencapturesrc` | `avfvideosrc` |
 | Encode | NVENC, VA-API, QSV, x264 | NVENC, AMF, QSV, MF, x264 | VideoToolbox, x264 |
 | Audio | PulseAudio/PipeWire monitor | WASAPI loopback | none yet |
 | Decode | NVDEC, VA-API, libav | D3D11, NVDEC, libav | VideoToolbox, libav |
@@ -258,7 +259,7 @@ after capture.
   sends.
 - Pointer: an interactive viewer sets `Viewer::cursor`. An X11 host then
   watches the pointer through XFIXES (`cursor::Watcher`), turns
-  `show-pointer` off on `ximagesrc`, and opens the pointer-shape stream (kind
+  `show-pointer` off on `clxshmsrc`, and opens the pointer-shape stream (kind
   byte 1, priority above video). It sends
   `Cursor::Shape` the first time it sees an image (straight RGBA, scaled down
   by halves to fit in one message) and `Cursor::Show { id }` after that. The

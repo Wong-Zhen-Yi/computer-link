@@ -27,6 +27,8 @@ mod preview;
 mod profile;
 mod proto;
 mod routes;
+#[cfg(target_os = "linux")]
+mod screen;
 mod seat;
 mod settings;
 mod stages;

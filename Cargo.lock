@@ -817,6 +817,7 @@ dependencies = [
  "env_logger",
  "gstreamer",
  "gstreamer-app",
+ "gstreamer-base",
  "gstreamer-video",
  "http-body-util",
  "hyper",
