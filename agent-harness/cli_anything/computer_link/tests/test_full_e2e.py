@@ -121,6 +121,17 @@ class TestCLISubprocess:
         assert result.returncode == 1
         assert "not found" in json.loads(result.stdout)["error"]
 
+    def test_piped_repl_keeps_strict_check_status(self, native, tmp_path, monkeypatch):
+        monkeypatch.setenv("HOME", str(tmp_path))
+        for name in ("DATA", "CONFIG", "CACHE", "STATE"):
+            monkeypatch.setenv(f"XDG_{name}_HOME", str(tmp_path / name.lower()))
+        result = self._run(
+            "--json", "--backend", str(native),
+            stdin="system check --strict\nbackend version\n", check=False,
+        )
+        check = json.loads(result.stdout.splitlines()[0])
+        assert result.returncode == (2 if check["problems"] else 0)
+
     def test_repl_help_lists_commands(self, native):
         result = self._run("--backend", str(native), stdin="help\nhelp system\n")
         assert "performance" in result.stdout

@@ -173,3 +173,17 @@ def test_repl_skin_can_keep_history_in_memory(tmp_path, monkeypatch):
     from prompt_toolkit.history import InMemoryHistory
     assert isinstance(skin.create_prompt_session().history, InMemoryHistory)
     assert list(tmp_path.iterdir()) == []
+
+
+def test_repl_keeps_hash_in_windows_paths(monkeypatch):
+    from cli_anything.computer_link import computer_link_cli as cli
+
+    monkeypatch.setattr(cli, "WINDOWS", True)
+    assert cli.split_line(r"performance recent --file C:\d\#1.jsonl")[-1] == r"C:\d\#1.jsonl"
+
+
+def test_windows_cl_shim_without_computer_link_beside_it_is_ignored(monkeypatch, tmp_path):
+    monkeypatch.setattr(backend, "COMMAND_SHIM", "cl.cmd")
+    monkeypatch.setattr(backend.shutil, "which", {"cl.cmd": str(tmp_path / "cl.cmd")}.get)
+    with pytest.raises(backend.BackendError, match="cargo build --release"):
+        backend.find_backend(None)

@@ -20,13 +20,15 @@ COMMAND_SHIM = "cl.cmd" if os.name == "nt" else "cl"
 def find_backend(program: str | None) -> Path:
     """Resolve an explicit executable or find the application on PATH."""
     for candidate in (program,) if program else ("computer-link", COMMAND_SHIM):
-        if match := shutil.which(candidate):
-            found = Path(match).resolve()
-            if not program and found.suffix.lower() == ".cmd":
-                # `cl.cmd` sits next to the program; run that, not the wrapper.
-                program_file = found.with_name("computer-link.exe")
-                return program_file if program_file.is_file() else found
+        if not (match := shutil.which(candidate)):
+            continue
+        found = Path(match).resolve()
+        if program or candidate != "cl.cmd":
             return found
+        # Computer Link writes `cl.cmd` next to the program; run that, and skip
+        # any other tool's `cl.cmd`.
+        if (program_file := found.with_name("computer-link.exe")).is_file():
+            return program_file
     if program:
         raise BackendError(f"Computer Link executable not found: {program}")
     raise BackendError(

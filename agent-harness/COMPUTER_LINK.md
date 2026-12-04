@@ -32,8 +32,8 @@ the installed server. The harness has no tool-call command.
 The performance log is append-only between rotations. Read its complete
 records in file order and retain the requested number of recent records.
 The performance reader has no project state or edits to persist. The REPL
-reuses output and backend options for its lifetime, keeps its history in
-memory, and with piped input exits with the status of the last failed command. Undo, redo, and dry run
+reuses output and backend options for its lifetime and keeps its history in
+memory. With piped input it exits with the status of the last failed command. Undo, redo, and dry run
 have no corresponding operation. Desktop rendering requires a live viewer
 and is outside the harness scope. Reports use JSON on stdout for inspection
 or redirection to a file.

@@ -11,6 +11,10 @@ STATUS_BY_TAG = {" ok ": "ok", "    ": "note", "warn": "warning", "FAIL": "probl
 _ITEM = re.compile(r"^\[(?P<tag> ok |    |warn|FAIL)\] (?P<name>.{18}) ?(?P<detail>.*)$")
 _CONTINUATION = "       "
 
+# The verdict a finished report ends with (src/config.rs, `run`).
+READY_VERDICT = "Computer Link is ready"
+PROBLEM_VERDICT = "needs attention:"
+
 # GStreamer probing and the Tailscale query normally finish in a few seconds.
 CHECK_TIMEOUT = 60
 
@@ -38,10 +42,9 @@ def check(executable: Path) -> dict[str, Any]:
     if not items:
         detail = result.stderr.strip() or result.stdout.strip()
         raise BackendError(f"Computer Link printed no check results. {detail}".rstrip())
-    # A finished report ends with a verdict: "Computer Link is ready" on stdout
-    # or "needs attention: ..." on stderr (src/config.rs, `run`). Without one the
-    # check stopped early, and stderr says why.
-    if "Computer Link is ready" not in result.stdout and "needs attention:" not in result.stderr:
+    # A finished report ends with a verdict, on stdout when ready and on stderr
+    # otherwise. Without one the check stopped early, and stderr says why.
+    if READY_VERDICT not in result.stdout and PROBLEM_VERDICT not in result.stderr:
         detail = result.stderr.strip()
         raise BackendError(
             f"Computer Link's check stopped early with code {result.returncode}. {detail}".rstrip()

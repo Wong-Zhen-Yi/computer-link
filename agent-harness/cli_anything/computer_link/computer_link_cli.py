@@ -36,6 +36,7 @@ def split_line(line: str) -> list[str]:
     lexer = shlex.shlex(line, posix=True)
     lexer.whitespace_split = True
     lexer.escape = ""
+    lexer.commenters = ""
     return list(lexer)
 
 
