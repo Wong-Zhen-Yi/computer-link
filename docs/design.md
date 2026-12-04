@@ -75,7 +75,7 @@ input tests. Not yet tested between two machines.
 | Transport | QUIC (`quinn`) |
 | Client window | `winit`; GStreamer draws into it through `VideoOverlay` |
 | Launcher | `eframe`/`egui` (glow renderer); runs outgoing sessions as child processes |
-| Input injection | `enigo` (XTEST, `SendInput`, `CGEvent`) |
+| Input injection | Direct OS injection (`x11rb` XTEST, Win32 `SendInput`, CoreGraphics `CGEvent`); `enigo` for `Input::Text` on Linux/Windows |
 | Discovery | `tailscale status`, then a probe of the app's port |
 
 Per-platform pipelines (`src/media.rs`):
@@ -230,7 +230,7 @@ after capture.
     100 ms, no sooner than 500 ms after a cut. It never goes above the
     starting bitrate (30 Mbit/s, or 45 Mbit/s on direct LAN) or below a tenth
     of it. Initial encoder setup sets the two-frame VBV / CPB limit (and
-    `constant-bit-rate=true` on VideoToolbox), while runtime
+    `rate-control=cbr` on VideoToolbox for GStreamer 1.26+), while runtime
     `media::bitrate_props` updates only `bitrate` so hardware encoders such as
     NVENC reconfigure in place without tearing down the session. Keyframe
     requests and runtime bitrate updates run on a dedicated coalescing control
@@ -267,6 +267,10 @@ after capture.
   hot-path mouse, button, scroll and scancode key injection uses batched Win32
   `SendInput` (with raw `MOUSEEVENTF_MOVE` for relative motion so cursor-locked
   3D games receive true relative deltas), keeping `enigo` only for `Input::Text`.
+  On macOS, all mouse, scroll, keyboard and text injection posts directly through
+  CoreGraphics `CGEvent` in logical Quartz display points (`CGDisplayBounds`),
+  avoiding Retina coordinate scaling mismatches, background-thread AppKit calls,
+  and `enigo`'s accumulated `Drop` sleep during session teardown and takeover.
   The input stream has a higher QUIC priority than anything else the viewer
   sends.
 - Pointer: an interactive viewer sets `Viewer::cursor`. An X11 host then

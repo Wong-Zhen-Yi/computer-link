@@ -165,12 +165,11 @@ pub fn viewer_fps(decoder: &str, profile: Profile) -> u32 {
 
 /// The frame rate to capture at with `encoder` for a viewer that asked for
 /// `requested` (0 from viewers that don't say). Software encoders can't keep up
-/// beyond the profile's rate. Windows and macOS capture hasn't been tried
-/// faster yet.
+/// beyond the profile's rate. Windows capture hasn't been tried faster yet.
 pub fn session_fps(encoder: &str, profile: Profile, requested: u32) -> u32 {
     let base = profile.fps();
     let software = matches!(encoder, "x264enc" | "openh264enc" | "mfh264enc");
-    if software || !cfg!(target_os = "linux") {
+    if software || !cfg!(any(target_os = "linux", target_os = "macos")) {
         return base;
     }
     requested.clamp(base, HIGH_FPS)
@@ -253,14 +252,15 @@ pub fn host_video(encoder: &str, fps: u32) -> String {
              ! {leaky} ! {convert} ! {encoder} name=enc ! {out}"
         )
     } else if cfg!(target_os = "macos") {
-        // ScreenCaptureKit hands out NV12 itself, which spares a CPU conversion
-        // of every Retina frame (it picks UYVY otherwise), so `videoconvert`
-        // only works for OpenH264. The source reports a bogus pixel aspect
-        // ratio unless one is asked for.
+        // `avfvideosrc` (`AVCaptureScreenInput`) hands out NV12 itself, which
+        // spares a CPU conversion of every Retina frame (it picks UYVY
+        // otherwise). `videoconvert n-threads=4` is a no-op in passthrough and
+        // speeds up OpenH264's I420 conversion. The source reports a bogus
+        // pixel aspect ratio unless one is asked for.
         format!(
             "avfvideosrc name=cap capture-screen=true capture-screen-cursor=true \
              ! video/x-raw,format=NV12,framerate={fps}/1,pixel-aspect-ratio=1/1 \
-             ! {leaky} ! videoconvert ! video/x-raw,format={raw_format} ! {encoder} name=enc ! {out}"
+             ! {leaky} ! videoconvert n-threads=4 ! video/x-raw,format={raw_format} ! {encoder} name=enc ! {out}"
         )
     } else {
         // NVENC takes the X server's BGRx directly and converts on the GPU.
@@ -389,8 +389,10 @@ pub fn bitrate_props(factory: &str, kbps: u32) -> Vec<(&'static str, String)> {
 /// The initial rate-control properties for `kbps`: the bitrate and, where the
 /// encoder exposes one, a frame-size limit (VBV / CPB) of two frames. A larger
 /// limit lets a keyframe take several frame times to send, which shows up as
-/// delay. QSV, AMF, Vulkan, Media Foundation and VideoToolbox expose no such
-/// limit.
+/// delay. QSV, AMF, Vulkan, and Media Foundation expose no such limit;
+/// VideoToolbox sets `rate-control=cbr` on GStreamer 1.26+, which uses native
+/// CBR on Apple Silicon and emulates CBR with one-frame `data-rate-limits`
+/// elsewhere.
 fn initial_rate_control_props(factory: &str, kbps: u32, fps: u32) -> Vec<(&'static str, String)> {
     let fps = fps.max(1);
     let two_frames_kbit = (kbps * 2 / fps).to_string();
@@ -467,7 +469,7 @@ pub fn encoder_tuning(factory: &str, settings: EncoderSettings) -> EncoderTuning
         ]),
         "vtenc_h264_hw" | "vtenc_h264" => p(&[
             ("realtime", "true"),
-            ("constant-bit-rate", "true"),
+            ("rate-control", "cbr"),
             ("allow-frame-reordering", "false"),
             ("max-keyframe-interval", "0"),
         ]),
@@ -697,6 +699,7 @@ mod element_tests {
     fn mac_capture_asks_for_nv12_and_square_pixels() {
         let host = super::host_video("vtenc_h264_hw", 60);
         assert!(host.contains("format=NV12,framerate=60/1,pixel-aspect-ratio=1/1"));
+        assert!(host.contains("videoconvert n-threads=4"));
         let preview = super::host_preview(1280);
         assert!(preview.contains("framerate=1/1,pixel-aspect-ratio=1/1"));
         assert!(!preview.contains("videorate"));
@@ -852,11 +855,8 @@ mod element_tests {
         let settings = super::EncoderSettings::new(Profile::Game, false);
         for encoder in ["vtenc_h264_hw", "vtenc_h264"] {
             let tuning = super::encoder_tuning(encoder, settings);
-            assert_eq!(
-                prop(&tuning, "constant-bit-rate"),
-                Some("true"),
-                "{encoder}"
-            );
+            assert_eq!(prop(&tuning, "rate-control"), Some("cbr"), "{encoder}");
+            assert_eq!(prop(&tuning, "constant-bit-rate"), None, "{encoder}");
         }
     }
 }

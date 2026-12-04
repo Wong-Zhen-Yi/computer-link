@@ -7,7 +7,7 @@ use std::sync::{Arc, Condvar, Mutex};
 use std::time::{Duration, Instant};
 
 use anyhow::{Context, Result, anyhow, bail};
-#[cfg(not(any(target_os = "linux", windows)))]
+#[cfg(not(any(target_os = "linux", windows, target_os = "macos")))]
 use enigo::{Axis, Coordinate, Direction, Enigo, Keyboard, Mouse};
 #[cfg(any(target_os = "linux", windows))]
 use enigo::{Enigo, Keyboard};
@@ -2016,12 +2016,480 @@ impl Injector {
     }
 }
 
-#[cfg(not(any(target_os = "linux", windows)))]
+/// Maps a normalized `[0.0, 1.0]` pointer position into macOS Quartz global
+/// display coordinates (logical points rather than Retina backing pixels).
+#[cfg_attr(not(target_os = "macos"), allow(dead_code))]
+fn macos_abs_point(
+    x: f32,
+    y: f32,
+    origin_x: f64,
+    origin_y: f64,
+    width: f64,
+    height: f64,
+) -> (f64, f64) {
+    let w = width.max(1.0);
+    let h = height.max(1.0);
+    let px = origin_x + f64::from(x.clamp(0.0, 1.0)) * (w - 1.0);
+    let py = origin_y + f64::from(y.clamp(0.0, 1.0)) * (h - 1.0);
+    (px.round(), py.round())
+}
+
+/// Tracks macOS `CGEventFlags` from injected virtual keycodes, preserving
+/// left/right modifier bits independently so releasing one Shift/Ctrl/Alt/Cmd
+/// while the other side is still held keeps the modifier active.
+#[cfg_attr(not(target_os = "macos"), allow(dead_code))]
+#[derive(Default)]
+struct MacModifierFlags {
+    device_bits: u64,
+    fn_held: bool,
+}
+
+#[cfg_attr(not(target_os = "macos"), allow(dead_code))]
+impl MacModifierFlags {
+    const NON_COALESCED: u64 = 0x0000_0100;
+    const HID_MARKER: u64 = 0x2000_0000;
+
+    // Device-independent modifier flags (IOKit IOLLEvent.h / CGEventFlags).
+    const ALPHA_SHIFT: u64 = 0x0001_0000;
+    const SHIFT: u64 = 0x0002_0000;
+    const CONTROL: u64 = 0x0004_0000;
+    const ALTERNATE: u64 = 0x0008_0000;
+    const COMMAND: u64 = 0x0010_0000;
+    const NUMERIC_PAD: u64 = 0x0020_0000;
+    const HELP: u64 = 0x0040_0000;
+    const SECONDARY_FN: u64 = 0x0080_0000;
+
+    // Device-dependent left/right modifier bits (IOKit IOLLEvent.h).
+    const L_CONTROL: u64 = 0x0000_0001;
+    const L_SHIFT: u64 = 0x0000_0002;
+    const R_SHIFT: u64 = 0x0000_0004;
+    const L_COMMAND: u64 = 0x0000_0008;
+    const R_COMMAND: u64 = 0x0000_0010;
+    const L_ALT: u64 = 0x0000_0020;
+    const R_ALT: u64 = 0x0000_0040;
+    const ALPHA_SHIFT_STATELESS: u64 = 0x0000_0080;
+    const R_CONTROL: u64 = 0x0000_2000;
+
+    // macOS virtual keycodes (Carbon HIToolbox Events.h).
+    const VK_RIGHT_COMMAND: u16 = 0x36;
+    const VK_COMMAND: u16 = 0x37;
+    const VK_SHIFT: u16 = 0x38;
+    const VK_CAPS_LOCK: u16 = 0x39;
+    const VK_OPTION: u16 = 0x3A;
+    const VK_CONTROL: u16 = 0x3B;
+    const VK_RIGHT_SHIFT: u16 = 0x3C;
+    const VK_RIGHT_OPTION: u16 = 0x3D;
+    const VK_RIGHT_CONTROL: u16 = 0x3E;
+    const VK_FUNCTION: u16 = 0x3F;
+
+    fn flags(&self) -> u64 {
+        let mut out = Self::NON_COALESCED | Self::HID_MARKER | self.device_bits;
+        if self.device_bits & Self::ALPHA_SHIFT_STATELESS != 0 {
+            out |= Self::ALPHA_SHIFT;
+        }
+        if self.device_bits & (Self::L_SHIFT | Self::R_SHIFT) != 0 {
+            out |= Self::SHIFT;
+        }
+        if self.device_bits & (Self::L_CONTROL | Self::R_CONTROL) != 0 {
+            out |= Self::CONTROL;
+        }
+        if self.device_bits & (Self::L_ALT | Self::R_ALT) != 0 {
+            out |= Self::ALTERNATE;
+        }
+        if self.device_bits & (Self::L_COMMAND | Self::R_COMMAND) != 0 {
+            out |= Self::COMMAND;
+        }
+        if self.fn_held {
+            out |= Self::SECONDARY_FN;
+        }
+        out
+    }
+
+    fn update(&mut self, keycode: u16, down: bool) -> u64 {
+        let set_bit = |bits: &mut u64, mask: u64| {
+            if down {
+                *bits |= mask;
+            } else {
+                *bits &= !mask;
+            }
+        };
+        match keycode {
+            Self::VK_COMMAND => set_bit(&mut self.device_bits, Self::L_COMMAND),
+            Self::VK_RIGHT_COMMAND => set_bit(&mut self.device_bits, Self::R_COMMAND),
+            Self::VK_SHIFT => set_bit(&mut self.device_bits, Self::L_SHIFT),
+            Self::VK_RIGHT_SHIFT => set_bit(&mut self.device_bits, Self::R_SHIFT),
+            Self::VK_OPTION => set_bit(&mut self.device_bits, Self::L_ALT),
+            Self::VK_RIGHT_OPTION => set_bit(&mut self.device_bits, Self::R_ALT),
+            Self::VK_CONTROL => set_bit(&mut self.device_bits, Self::L_CONTROL),
+            Self::VK_RIGHT_CONTROL => set_bit(&mut self.device_bits, Self::R_CONTROL),
+            Self::VK_CAPS_LOCK if down => self.device_bits ^= Self::ALPHA_SHIFT_STATELESS,
+            Self::VK_FUNCTION => self.fn_held = down,
+            _ => {}
+        }
+        self.flags() | Self::transient_key_flags(keycode)
+    }
+
+    /// Flags macOS attaches to keypad, navigation, and function key events
+    /// without mutating persistent modifier state.
+    fn transient_key_flags(keycode: u16) -> u64 {
+        match keycode {
+            // Keypad keys.
+            0x41 | 0x43 | 0x45 | 0x4B | 0x4C | 0x4E | 0x51..=0x59 | 0x5B..=0x5C => {
+                Self::NUMERIC_PAD
+            }
+            // Help key.
+            0x72 => Self::SECONDARY_FN | Self::HELP,
+            // Arrow keys carry both SecondaryFn and NumericPad on macOS.
+            0x7B..=0x7E => Self::SECONDARY_FN | Self::NUMERIC_PAD,
+            // Function keys and Home/PageUp/ForwardDelete/End/PageDown.
+            0x40
+            | 0x47
+            | 0x4F
+            | 0x50
+            | 0x5A
+            | 0x60..=0x65
+            | 0x67
+            | 0x69..=0x6B
+            | 0x6D
+            | 0x6F
+            | 0x71
+            | 0x73..=0x7A => Self::SECONDARY_FN,
+            _ => 0,
+        }
+    }
+}
+
+#[cfg_attr(not(target_os = "macos"), allow(dead_code))]
+#[derive(Debug, PartialEq, Eq)]
+enum MacTextPiece {
+    Tab,
+    Return,
+    Utf16(Vec<u16>),
+}
+
+/// Splits text for macOS `CGEventKeyboardSetUnicodeString`, which truncates
+/// payloads past 20 UTF-16 code units and drops leading control characters.
+/// Never splits a UTF-16 surrogate pair across chunks.
+#[cfg_attr(not(target_os = "macos"), allow(dead_code))]
+fn macos_text_pieces(text: &str) -> Vec<MacTextPiece> {
+    const MAX_UTF16_UNITS: usize = 20;
+    let mut pieces = Vec::new();
+    let mut chunk: Vec<u16> = Vec::new();
+    let mut chars = text.chars().peekable();
+    while let Some(ch) = chars.next() {
+        match ch {
+            '\t' => {
+                if !chunk.is_empty() {
+                    pieces.push(MacTextPiece::Utf16(std::mem::take(&mut chunk)));
+                }
+                pieces.push(MacTextPiece::Tab);
+            }
+            '\r' => {
+                if chars.peek() == Some(&'\n') {
+                    chars.next();
+                }
+                if !chunk.is_empty() {
+                    pieces.push(MacTextPiece::Utf16(std::mem::take(&mut chunk)));
+                }
+                pieces.push(MacTextPiece::Return);
+            }
+            '\n' => {
+                if !chunk.is_empty() {
+                    pieces.push(MacTextPiece::Utf16(std::mem::take(&mut chunk)));
+                }
+                pieces.push(MacTextPiece::Return);
+            }
+            c => {
+                let mut buf = [0u16; 2];
+                let units = c.encode_utf16(&mut buf);
+                if chunk.len() + units.len() > MAX_UTF16_UNITS {
+                    pieces.push(MacTextPiece::Utf16(std::mem::take(&mut chunk)));
+                }
+                chunk.extend_from_slice(units);
+            }
+        }
+    }
+    if !chunk.is_empty() {
+        pieces.push(MacTextPiece::Utf16(chunk));
+    }
+    pieces
+}
+
+/// macOS input injector posting directly through CoreGraphics `CGEvent`.
+///
+/// Avoiding `enigo` on macOS removes its accumulated `20 ms`/event `Drop` sleep
+/// (which stalled session teardown and takeovers), queries logical Quartz point
+/// bounds instead of Retina video pixel dimensions, and avoids calling AppKit's
+/// `NSEvent` methods from this background thread.
+#[cfg(target_os = "macos")]
+struct Injector {
+    source: core_graphics::event_source::CGEventSource,
+    flags: MacModifierFlags,
+    pressed: u8,
+    cursor: Option<core_graphics::display::CGPoint>,
+    clicks: [(i64, Option<(Instant, f64, f64)>); 5],
+}
+
+#[cfg(target_os = "macos")]
+impl Injector {
+    const DOUBLE_CLICK_WINDOW: Duration = Duration::from_millis(500);
+    const DOUBLE_CLICK_SLOP_PT: f64 = 4.0;
+
+    fn new() -> Result<Self, String> {
+        #[link(name = "ApplicationServices", kind = "framework")]
+        unsafe extern "C" {
+            fn AXIsProcessTrusted() -> bool;
+        }
+        // SAFETY: `AXIsProcessTrusted` takes no arguments and is safe from any thread.
+        if !unsafe { AXIsProcessTrusted() } {
+            return Err(
+                "cannot control the desktop's keyboard and mouse; grant Accessibility permission in System Settings"
+                    .into(),
+            );
+        }
+        let source = core_graphics::event_source::CGEventSource::new(
+            core_graphics::event_source::CGEventSourceStateID::Private,
+        )
+        .map_err(|_| "cannot create macOS CoreGraphics event source".to_string())?;
+        Ok(Self {
+            source,
+            flags: MacModifierFlags::default(),
+            pressed: 0,
+            cursor: None,
+            clicks: [(0, None); 5],
+        })
+    }
+
+    fn button_index(button: MouseButton) -> usize {
+        match button {
+            MouseButton::Left => 0,
+            MouseButton::Right => 1,
+            MouseButton::Middle => 2,
+            MouseButton::Back => 3,
+            MouseButton::Forward => 4,
+        }
+    }
+
+    fn current_cursor(&self) -> core_graphics::display::CGPoint {
+        if let Ok(event) = core_graphics::event::CGEvent::new(self.source.clone()) {
+            return event.location();
+        }
+        self.cursor
+            .unwrap_or_else(|| core_graphics::display::CGPoint::new(0.0, 0.0))
+    }
+
+    fn motion_event_kind(
+        &self,
+    ) -> (
+        core_graphics::event::CGEventType,
+        core_graphics::event::CGMouseButton,
+        Option<i64>,
+    ) {
+        use core_graphics::event::{CGEventType, CGMouseButton};
+        if self.pressed & (1 << 0) != 0 {
+            (CGEventType::LeftMouseDragged, CGMouseButton::Left, None)
+        } else if self.pressed & (1 << 1) != 0 {
+            (CGEventType::RightMouseDragged, CGMouseButton::Right, None)
+        } else if self.pressed & (1 << 2) != 0 {
+            (
+                CGEventType::OtherMouseDragged,
+                CGMouseButton::Center,
+                Some(2),
+            )
+        } else if self.pressed & (1 << 3) != 0 {
+            (
+                CGEventType::OtherMouseDragged,
+                CGMouseButton::Center,
+                Some(3),
+            )
+        } else if self.pressed & (1 << 4) != 0 {
+            (
+                CGEventType::OtherMouseDragged,
+                CGMouseButton::Center,
+                Some(4),
+            )
+        } else {
+            (CGEventType::MouseMoved, CGMouseButton::Left, None)
+        }
+    }
+
+    fn post_motion(
+        &mut self,
+        dest: core_graphics::display::CGPoint,
+        dx: i64,
+        dy: i64,
+    ) -> Result<(), ()> {
+        use core_graphics::event::{CGEvent, CGEventFlags, CGEventTapLocation, EventField};
+        let (event_type, button, button_number) = self.motion_event_kind();
+        let event = CGEvent::new_mouse_event(self.source.clone(), event_type, dest, button)?;
+        if let Some(number) = button_number {
+            event.set_integer_value_field(EventField::MOUSE_EVENT_BUTTON_NUMBER, number);
+        }
+        event.set_integer_value_field(EventField::MOUSE_EVENT_DELTA_X, dx);
+        event.set_integer_value_field(EventField::MOUSE_EVENT_DELTA_Y, dy);
+        event.set_flags(CGEventFlags::from_bits_retain(self.flags.flags()));
+        event.post(CGEventTapLocation::HID);
+        self.cursor = Some(dest);
+        Ok(())
+    }
+
+    fn move_abs(&mut self, x: f32, y: f32, _screen: (u32, u32)) -> Result<(), ()> {
+        use core_graphics::display::{CGDisplay, CGPoint};
+        let bounds = CGDisplay::main().bounds();
+        let (px, py) = macos_abs_point(
+            x,
+            y,
+            bounds.origin.x,
+            bounds.origin.y,
+            bounds.size.width,
+            bounds.size.height,
+        );
+        let cur = self.current_cursor();
+        let dest = CGPoint::new(px, py);
+        let dx = (dest.x - cur.x).round() as i64;
+        let dy = (dest.y - cur.y).round() as i64;
+        self.post_motion(dest, dx, dy)
+    }
+
+    fn move_rel(&mut self, dx: i32, dy: i32) -> Result<(), ()> {
+        use core_graphics::display::{CGDisplay, CGPoint};
+        let cur = self.current_cursor();
+        let bounds = CGDisplay::main().bounds();
+        let max_x = bounds.origin.x + (bounds.size.width - 1.0).max(0.0);
+        let max_y = bounds.origin.y + (bounds.size.height - 1.0).max(0.0);
+        let dest = CGPoint::new(
+            (cur.x + f64::from(dx)).clamp(bounds.origin.x, max_x),
+            (cur.y + f64::from(dy)).clamp(bounds.origin.y, max_y),
+        );
+        self.post_motion(dest, i64::from(dx), i64::from(dy))
+    }
+
+    fn button(&mut self, button: MouseButton, down: bool) -> Result<(), ()> {
+        use core_graphics::event::{
+            CGEvent, CGEventFlags, CGEventTapLocation, CGEventType, CGMouseButton, EventField,
+        };
+        let idx = Self::button_index(button);
+        if down {
+            self.pressed |= 1 << idx;
+        } else {
+            self.pressed &= !(1 << idx);
+        }
+        let pos = self.current_cursor();
+        let click_state = if down {
+            let now = Instant::now();
+            let (count, last) = &mut self.clicks[idx];
+            let consecutive = last.is_some_and(|(at, lx, ly)| {
+                now.saturating_duration_since(at) < Self::DOUBLE_CLICK_WINDOW
+                    && (pos.x - lx).abs() <= Self::DOUBLE_CLICK_SLOP_PT
+                    && (pos.y - ly).abs() <= Self::DOUBLE_CLICK_SLOP_PT
+            });
+            *count = if consecutive { *count + 1 } else { 1 };
+            *last = Some((now, pos.x, pos.y));
+            *count
+        } else {
+            self.clicks[idx].0.max(1)
+        };
+        let (event_type, cg_button, button_number) = match (button, down) {
+            (MouseButton::Left, true) => (CGEventType::LeftMouseDown, CGMouseButton::Left, None),
+            (MouseButton::Left, false) => (CGEventType::LeftMouseUp, CGMouseButton::Left, None),
+            (MouseButton::Right, true) => (CGEventType::RightMouseDown, CGMouseButton::Right, None),
+            (MouseButton::Right, false) => (CGEventType::RightMouseUp, CGMouseButton::Right, None),
+            (MouseButton::Middle, true) => {
+                (CGEventType::OtherMouseDown, CGMouseButton::Center, Some(2))
+            }
+            (MouseButton::Middle, false) => {
+                (CGEventType::OtherMouseUp, CGMouseButton::Center, Some(2))
+            }
+            (MouseButton::Back, true) => {
+                (CGEventType::OtherMouseDown, CGMouseButton::Center, Some(3))
+            }
+            (MouseButton::Back, false) => {
+                (CGEventType::OtherMouseUp, CGMouseButton::Center, Some(3))
+            }
+            (MouseButton::Forward, true) => {
+                (CGEventType::OtherMouseDown, CGMouseButton::Center, Some(4))
+            }
+            (MouseButton::Forward, false) => {
+                (CGEventType::OtherMouseUp, CGMouseButton::Center, Some(4))
+            }
+        };
+        let event = CGEvent::new_mouse_event(self.source.clone(), event_type, pos, cg_button)?;
+        if let Some(number) = button_number {
+            event.set_integer_value_field(EventField::MOUSE_EVENT_BUTTON_NUMBER, number);
+        }
+        event.set_integer_value_field(EventField::MOUSE_EVENT_CLICK_STATE, click_state);
+        event.set_flags(CGEventFlags::from_bits_retain(self.flags.flags()));
+        event.post(CGEventTapLocation::HID);
+        self.cursor = Some(pos);
+        Ok(())
+    }
+
+    fn scroll(&mut self, dx: i32, dy: i32) -> Result<(), ()> {
+        use core_graphics::event::{CGEvent, CGEventFlags, CGEventTapLocation, ScrollEventUnit};
+        if dx == 0 && dy == 0 {
+            return Ok(());
+        }
+        let wheel_count = if dx != 0 { 2 } else { 1 };
+        let event = CGEvent::new_scroll_event(
+            self.source.clone(),
+            ScrollEventUnit::LINE,
+            wheel_count,
+            dy.saturating_neg(),
+            dx.saturating_neg(),
+            0,
+        )?;
+        event.set_flags(CGEventFlags::from_bits_retain(self.flags.flags()));
+        event.post(CGEventTapLocation::HID);
+        Ok(())
+    }
+
+    fn key(&mut self, raw: u16, down: bool) -> Result<(), ()> {
+        use core_graphics::event::{CGEvent, CGEventFlags, CGEventTapLocation};
+        let flags = self.flags.update(raw, down);
+        let event = CGEvent::new_keyboard_event(self.source.clone(), raw, down)?;
+        event.set_flags(CGEventFlags::from_bits_retain(flags));
+        event.post(CGEventTapLocation::HID);
+        Ok(())
+    }
+
+    fn text(&mut self, text: &str) -> Result<(), ()> {
+        use core_graphics::event::{CGEvent, CGEventFlags, CGEventTapLocation, KeyCode};
+        for piece in macos_text_pieces(text) {
+            match piece {
+                MacTextPiece::Tab => {
+                    self.key(KeyCode::TAB, true)?;
+                    self.key(KeyCode::TAB, false)?;
+                }
+                MacTextPiece::Return => {
+                    self.key(KeyCode::RETURN, true)?;
+                    self.key(KeyCode::RETURN, false)?;
+                }
+                MacTextPiece::Utf16(units) => {
+                    let down = CGEvent::new_keyboard_event(self.source.clone(), 0, true)?;
+                    down.set_string_from_utf16_unchecked(&units);
+                    down.set_flags(CGEventFlags::CGEventFlagNull);
+                    down.post(CGEventTapLocation::HID);
+
+                    let up = CGEvent::new_keyboard_event(self.source.clone(), 0, false)?;
+                    up.set_flags(CGEventFlags::CGEventFlagNull);
+                    up.post(CGEventTapLocation::HID);
+                }
+            }
+        }
+        Ok(())
+    }
+
+    fn flush(&mut self) -> Result<(), ()> {
+        Ok(())
+    }
+}
+
+#[cfg(not(any(target_os = "linux", windows, target_os = "macos")))]
 struct Injector {
     enigo: Enigo,
 }
 
-#[cfg(not(any(target_os = "linux", windows)))]
+#[cfg(not(any(target_os = "linux", windows, target_os = "macos")))]
 impl Injector {
     fn new() -> Result<Self, String> {
         let settings = enigo::Settings {
@@ -2164,7 +2632,7 @@ fn release(injector: &mut Injector, keys: &mut HashSet<u16>, buttons: &mut HashS
     }
 }
 
-#[cfg(not(any(target_os = "linux", windows)))]
+#[cfg(not(any(target_os = "linux", windows, target_os = "macos")))]
 fn direction(down: bool) -> Direction {
     if down {
         Direction::Press
@@ -2173,7 +2641,7 @@ fn direction(down: bool) -> Direction {
     }
 }
 
-#[cfg(not(any(target_os = "linux", windows)))]
+#[cfg(not(any(target_os = "linux", windows, target_os = "macos")))]
 fn to_enigo_button(b: MouseButton) -> enigo::Button {
     match b {
         MouseButton::Left => enigo::Button::Left,
@@ -2210,6 +2678,81 @@ mod tests {
         assert_eq!(native_key(KeyCode::KeyA), Some(38));
         assert_eq!(native_key(KeyCode::Enter), Some(36));
         assert_eq!(native_key(KeyCode::ArrowUp), Some(111));
+    }
+
+    #[test]
+    fn macos_abs_point_maps_into_logical_display_bounds() {
+        // 14" Retina display: 3024x1964 backing pixels, 1512x982 logical points.
+        assert_eq!(
+            macos_abs_point(0.0, 0.0, 0.0, 0.0, 1512.0, 982.0),
+            (0.0, 0.0)
+        );
+        assert_eq!(
+            macos_abs_point(1.0, 1.0, 0.0, 0.0, 1512.0, 982.0),
+            (1511.0, 981.0)
+        );
+        assert_eq!(
+            macos_abs_point(0.5, 0.5, 0.0, 0.0, 1512.0, 982.0),
+            (756.0, 491.0)
+        );
+        // Clamps out-of-range inputs and preserves non-zero display origin.
+        assert_eq!(
+            macos_abs_point(-0.5, 1.5, 100.0, 20.0, 1440.0, 900.0),
+            (100.0, 919.0)
+        );
+    }
+
+    #[test]
+    fn macos_modifier_flags_track_left_right_sides_and_transient_keys() {
+        let mut flags = MacModifierFlags::default();
+        // Holding both Shifts and releasing Left keeps Shift active.
+        let both = flags.update(MacModifierFlags::VK_SHIFT, true);
+        assert_ne!(both & MacModifierFlags::SHIFT, 0);
+        let both = flags.update(MacModifierFlags::VK_RIGHT_SHIFT, true);
+        assert_ne!(both & MacModifierFlags::L_SHIFT, 0);
+        assert_ne!(both & MacModifierFlags::R_SHIFT, 0);
+
+        let right_only = flags.update(MacModifierFlags::VK_SHIFT, false);
+        assert_ne!(right_only & MacModifierFlags::SHIFT, 0);
+        assert_eq!(right_only & MacModifierFlags::L_SHIFT, 0);
+        assert_ne!(right_only & MacModifierFlags::R_SHIFT, 0);
+
+        let none = flags.update(MacModifierFlags::VK_RIGHT_SHIFT, false);
+        assert_eq!(none & MacModifierFlags::SHIFT, 0);
+
+        // Arrow key carries SecondaryFn + NumericPad without sticking in persistent flags.
+        let arrow = flags.update(0x7E, true);
+        assert_ne!(arrow & MacModifierFlags::SECONDARY_FN, 0);
+        assert_ne!(arrow & MacModifierFlags::NUMERIC_PAD, 0);
+        assert_eq!(flags.flags() & MacModifierFlags::SECONDARY_FN, 0);
+        assert_eq!(flags.flags() & MacModifierFlags::NUMERIC_PAD, 0);
+
+        // Caps Lock toggles on key down only.
+        let caps_on = flags.update(MacModifierFlags::VK_CAPS_LOCK, true);
+        assert_ne!(caps_on & MacModifierFlags::ALPHA_SHIFT, 0);
+        let still_on = flags.update(MacModifierFlags::VK_CAPS_LOCK, false);
+        assert_ne!(still_on & MacModifierFlags::ALPHA_SHIFT, 0);
+        let caps_off = flags.update(MacModifierFlags::VK_CAPS_LOCK, true);
+        assert_eq!(caps_off & MacModifierFlags::ALPHA_SHIFT, 0);
+    }
+
+    #[test]
+    fn macos_text_pieces_chunk_at_20_utf16_units_without_splitting_surrogates() {
+        // 19 ASCII units + 1 emoji (2 UTF-16 units) must split before the emoji.
+        let text = format!("{}😀\tline2\r\nline3\n", "a".repeat(19));
+        let pieces = macos_text_pieces(&text);
+        assert_eq!(
+            pieces,
+            vec![
+                MacTextPiece::Utf16("a".repeat(19).encode_utf16().collect()),
+                MacTextPiece::Utf16("😀".encode_utf16().collect()),
+                MacTextPiece::Tab,
+                MacTextPiece::Utf16("line2".encode_utf16().collect()),
+                MacTextPiece::Return,
+                MacTextPiece::Utf16("line3".encode_utf16().collect()),
+                MacTextPiece::Return,
+            ]
+        );
     }
 }
 
