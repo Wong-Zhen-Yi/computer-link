@@ -20,7 +20,14 @@ pub fn register() -> Result<(), glib::BoolError> {
     gst::Element::register(None, "clxshmsrc", gst::Rank::NONE, ScreenSrc::static_type())
 }
 
+/// Whether `clxshmsrc` can capture this display: it needs MIT-SHM and a
+/// 32-bit BGRx screen.
+pub fn check() -> anyhow::Result<()> {
+    imp::X11::connect().map(drop)
+}
+
 glib::wrapper! {
+    /// The `clxshmsrc` element.
     pub struct ScreenSrc(ObjectSubclass<imp::ScreenSrc>)
         @extends gst_base::PushSrc, gst_base::BaseSrc, gst::Element, gst::Object;
 }
@@ -43,7 +50,7 @@ mod imp {
     pub struct ScreenSrc {
         show_pointer: AtomicBool,
         x11: Mutex<Option<X11>>,
-        timing: Mutex<Timing>,
+        stream: Mutex<Stream>,
         wait: Mutex<Wait>,
     }
 
@@ -52,18 +59,20 @@ mod imp {
             Self {
                 show_pointer: AtomicBool::new(true),
                 x11: Mutex::new(None),
-                timing: Mutex::new(Timing::default()),
+                stream: Mutex::new(Stream::default()),
                 wait: Mutex::new(Wait::default()),
             }
         }
     }
 
+    /// What negotiation settled and how far the stream has got.
     #[derive(Default)]
-    struct Timing {
+    struct Stream {
         /// Frames per second as a fraction, once negotiated.
         fps: Option<gst::Fraction>,
         /// The last frame captured, counted from the start of running time.
         last: Option<u64>,
+        /// Buffers of the negotiated frame size, reused.
         pool: Option<gst::BufferPool>,
     }
 
@@ -75,9 +84,11 @@ mod imp {
     }
 
     /// The X connection and the shared memory the screen is copied into.
-    struct X11 {
+    pub(super) struct X11 {
         conn: RustConnection,
         root: u32,
+        /// Whether XFIXES can supply the pointer image.
+        pointer: bool,
         width: u16,
         height: u16,
         shm: Option<Shm>,
@@ -95,12 +106,17 @@ mod imp {
     unsafe impl Send for Shm {}
 
     impl X11 {
-        fn open() -> anyhow::Result<Self> {
+        /// Connects to the display in `DISPLAY` and checks that its screen can
+        /// be copied as BGRx, without allocating anything yet.
+        pub fn connect() -> anyhow::Result<Self> {
             use anyhow::{Context, bail};
             let (conn, screen) = x11rb::connect(None).context("cannot open the X display")?;
             conn.shm_query_version()?
                 .reply()
                 .context("the X server has no MIT-SHM extension")?;
+            // XFIXES answers nothing until a connection says which version it
+            // speaks. Without it the pointer just can't be drawn.
+            let pointer = conn.xfixes_query_version(4, 0)?.reply().is_ok();
             let setup = conn.setup();
             let screen = &setup.roots[screen];
             let visual = screen
@@ -122,13 +138,19 @@ mod imp {
                 bail!("the screen's pixel format isn't 32-bit BGRx");
             }
             let root = screen.root;
-            let mut x11 = Self {
+            Ok(Self {
                 conn,
                 root,
+                pointer,
                 width: 0,
                 height: 0,
                 shm: None,
-            };
+            })
+        }
+
+        /// Connects and attaches shared memory the size of the screen.
+        fn open() -> anyhow::Result<Self> {
+            let mut x11 = Self::connect()?;
             x11.resize()?;
             Ok(x11)
         }
@@ -143,24 +165,25 @@ mod imp {
             }
             self.detach();
             let len = geometry.width as usize * geometry.height as usize * 4;
-            // SAFETY: plain System V calls; the segment is marked for removal
-            // once both sides have attached, so it can't outlive the process.
+            let seg = self.conn.generate_id()?;
+            // SAFETY: plain System V calls. The segment is marked for removal
+            // before anything can fail, so it goes away with its last user.
             unsafe {
                 let id = libc::shmget(libc::IPC_PRIVATE, len, libc::IPC_CREAT | 0o600);
                 if id < 0 {
                     anyhow::bail!("could not allocate {len} bytes of shared memory");
                 }
                 let addr = libc::shmat(id, std::ptr::null(), 0);
-                let seg = self.conn.generate_id()?;
+                if addr as isize == -1 {
+                    libc::shmctl(id, libc::IPC_RMID, std::ptr::null_mut());
+                    anyhow::bail!("could not map shared memory");
+                }
                 let attached = self
                     .conn
                     .shm_attach(seg, id as u32, false)
                     .map_err(anyhow::Error::from)
                     .and_then(|c| c.check().map_err(anyhow::Error::from));
                 libc::shmctl(id, libc::IPC_RMID, std::ptr::null_mut());
-                if addr as isize == -1 {
-                    anyhow::bail!("could not map shared memory");
-                }
                 if let Err(e) = attached {
                     libc::shmdt(addr);
                     return Err(e.context("the X server could not attach shared memory"));
@@ -176,6 +199,7 @@ mod imp {
             Ok(true)
         }
 
+        /// Releases the shared memory on both sides.
         fn detach(&mut self) {
             if let Some(shm) = self.shm.take() {
                 let _ = self.conn.shm_detach(shm.seg).map(|c| c.ignore_error());
@@ -202,9 +226,17 @@ mod imp {
                 .reply()?;
             // SAFETY: the X server finished writing before it replied.
             let screen = unsafe { std::slice::from_raw_parts(shm.addr, shm.len) };
-            let len = out.len().min(shm.len);
-            out[..len].copy_from_slice(&screen[..len]);
-            if pointer && let Ok(image) = self.conn.xfixes_get_cursor_image()?.reply() {
+            anyhow::ensure!(
+                out.len() == screen.len(),
+                "a {} byte buffer for a {} byte screen",
+                out.len(),
+                screen.len()
+            );
+            out.copy_from_slice(screen);
+            if pointer
+                && self.pointer
+                && let Ok(image) = self.conn.xfixes_get_cursor_image()?.reply()
+            {
                 draw_pointer(
                     out,
                     self.width as usize * 4,
@@ -319,25 +351,33 @@ mod imp {
     }
 
     impl ScreenSrc {
+        /// Posts a read error naming `what` failed.
         fn fail(&self, what: &str, e: anyhow::Error) -> gst::FlowError {
             gst::element_imp_error!(self, gst::ResourceError::Read, ["{what}: {e:#}"]);
             gst::FlowError::Error
         }
 
-        /// Waits for the next frame's time and returns its number and
-        /// timestamp, skipping frames that are already late.
-        fn next_frame(&self, fps: gst::Fraction) -> Result<(u64, gst::ClockTime), gst::FlowError> {
+        /// Waits for the next frame's time and returns its timestamp and
+        /// duration, skipping frames that are already late.
+        fn next_frame(
+            &self,
+            fps: gst::Fraction,
+        ) -> Result<(gst::ClockTime, gst::ClockTime), gst::FlowError> {
             let period = gst::ClockTime::SECOND
                 .mul_div_floor(fps.denom() as u64, fps.numer() as u64)
                 .unwrap_or(gst::ClockTime::SECOND)
                 .max(gst::ClockTime::from_nseconds(1));
             let obj = self.obj();
+            let last = self.stream.lock().unwrap().last;
             let (Some(clock), Some(base)) = (obj.clock(), obj.base_time()) else {
-                return Ok((0, gst::ClockTime::ZERO));
+                // Not running against a clock: keep the frame rate anyway.
+                std::thread::sleep(period.into());
+                let frame = last.map_or(0, |last| last + 1);
+                self.stream.lock().unwrap().last = Some(frame);
+                return Ok((period * frame, period));
             };
             let now = clock.time().saturating_sub(base);
             let due = now.nseconds() / period.nseconds();
-            let last = self.timing.lock().unwrap().last;
             let frame = match last {
                 Some(last) if due <= last => {
                     let frame = last + 1;
@@ -358,10 +398,11 @@ mod imp {
                 }
                 _ => due,
             };
-            self.timing.lock().unwrap().last = Some(frame);
-            Ok((frame, period * frame))
+            self.stream.lock().unwrap().last = Some(frame);
+            Ok((period * frame, period))
         }
 
+        /// A pool of `len`-byte buffers for `caps`.
         fn pool(&self, caps: &gst::Caps, len: usize) -> Result<gst::BufferPool, glib::BoolError> {
             let pool = gst::BufferPool::new();
             let mut config = pool.config();
@@ -377,12 +418,12 @@ mod imp {
             let x11 = X11::open()
                 .map_err(|e| gst::error_msg!(gst::ResourceError::OpenRead, ["{e:#}"]))?;
             *self.x11.lock().unwrap() = Some(x11);
-            *self.timing.lock().unwrap() = Timing::default();
+            *self.stream.lock().unwrap() = Stream::default();
             Ok(())
         }
 
         fn stop(&self) -> Result<(), gst::ErrorMessage> {
-            if let Some(pool) = self.timing.lock().unwrap().pool.take() {
+            if let Some(pool) = self.stream.lock().unwrap().pool.take() {
                 let _ = pool.set_active(false);
             }
             *self.x11.lock().unwrap() = None;
@@ -424,7 +465,7 @@ mod imp {
             let pool = self
                 .pool(caps, width * height * 4)
                 .map_err(|e| gst::loggable_error!(gst::CAT_RUST, "buffer pool: {e}"))?;
-            let mut timing = self.timing.lock().unwrap();
+            let mut timing = self.stream.lock().unwrap();
             if let Some(old) = timing.pool.replace(pool) {
                 let _ = old.set_active(false);
             }
@@ -453,12 +494,12 @@ mod imp {
             _buffer: Option<&mut gst::BufferRef>,
         ) -> Result<CreateSuccess, gst::FlowError> {
             let fps = self
-                .timing
+                .stream
                 .lock()
                 .unwrap()
                 .fps
                 .ok_or(gst::FlowError::NotNegotiated)?;
-            let (_, pts) = self.next_frame(fps)?;
+            let (pts, duration) = self.next_frame(fps)?;
             let resized = {
                 let mut x11 = self.x11.lock().unwrap();
                 let x11 = x11.as_mut().ok_or(gst::FlowError::Flushing)?;
@@ -469,7 +510,7 @@ mod imp {
                 return Err(gst::FlowError::NotNegotiated);
             }
             let pool = self
-                .timing
+                .stream
                 .lock()
                 .unwrap()
                 .pool
@@ -486,9 +527,7 @@ mod imp {
                         .map_err(|e| self.fail("copying the screen", e))?;
                 }
                 buffer.set_pts(pts);
-                buffer.set_duration(
-                    gst::ClockTime::SECOND.mul_div_floor(fps.denom() as u64, fps.numer() as u64),
-                );
+                buffer.set_duration(duration);
             }
             Ok(CreateSuccess::NewBuffer(buffer))
         }
@@ -500,8 +539,10 @@ pub struct Pointer<'a> {
     /// The image's top-left corner on the screen, which may be off it.
     pub left: i32,
     pub top: i32,
+    /// The image's size in pixels.
     pub width: usize,
     pub height: usize,
+    /// Row by row, `width` pixels each.
     pub argb: &'a [u32],
 }
 
@@ -678,19 +719,62 @@ mod xvfb {
         }
     }
 
-    #[test]
-    #[ignore = "needs Xvfb"]
-    fn captures_the_screen_without_grabbing_the_x_server() {
-        let _xvfb = Kill(
+    /// Xvfb runs on one display, which the element finds through `DISPLAY`,
+    /// so these tests take turns.
+    static DISPLAY_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
+
+    /// Starts Xvfb with a black 640x480 screen and points `DISPLAY` at it.
+    fn xvfb() -> Kill {
+        let xvfb = Kill(
             Command::new("Xvfb")
-                .args([DISPLAY, "-screen", "0", "640x480x24", "-nolisten", "tcp"])
+                .args([
+                    DISPLAY,
+                    "-screen",
+                    "0",
+                    "640x480x24",
+                    "-br",
+                    "-nolisten",
+                    "tcp",
+                ])
                 .spawn()
                 .expect("Xvfb is not installed"),
         );
         std::thread::sleep(Duration::from_millis(800));
-        // SAFETY: this ignored test runs alone.
+        // SAFETY: these ignored tests hold `DISPLAY_LOCK`.
         unsafe { std::env::set_var("DISPLAY", DISPLAY) };
         crate::media::init().unwrap();
+        xvfb
+    }
+
+    /// Runs `desc` (ending in an appsink named `sink`) for about a second and
+    /// returns its frames as (format, width, height, bytes).
+    fn frames(desc: &str) -> Vec<(String, i32, i32, Vec<u8>)> {
+        let pipe = crate::media::Pipe::parse(desc).unwrap();
+        let sink: AppSink = pipe.get("sink").unwrap().downcast().unwrap();
+        pipe.pipeline.set_state(gst::State::Playing).unwrap();
+        let started = Instant::now();
+        let mut frames = Vec::new();
+        while started.elapsed() < Duration::from_secs(1) {
+            let Some(sample) = sink.try_pull_sample(gst::ClockTime::from_mseconds(500)) else {
+                continue;
+            };
+            let s = sample.caps().unwrap().structure(0).unwrap().to_owned();
+            let map = sample.buffer().unwrap().map_readable().unwrap();
+            frames.push((
+                s.get::<&str>("format").unwrap().to_string(),
+                s.get::<i32>("width").unwrap(),
+                s.get::<i32>("height").unwrap(),
+                map.as_slice().to_vec(),
+            ));
+        }
+        frames
+    }
+
+    #[test]
+    #[ignore = "needs Xvfb"]
+    fn captures_the_screen_without_grabbing_the_x_server() {
+        let _turn = DISPLAY_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let _xvfb = xvfb();
         assert!(
             x11rb::connect(None)
                 .unwrap()
@@ -701,36 +785,42 @@ mod xvfb {
             "Xvfb has no RECORD extension"
         );
 
+        // The watcher does see grabs: ximagesrc makes one per frame.
         let grabs = Grabs::watch();
-        let pipe = crate::media::Pipe::parse(
-            "clxshmsrc name=cap ! video/x-raw,framerate=30/1 ! appsink name=sink sync=false",
-        )
-        .unwrap();
-        let sink: AppSink = pipe.get("sink").unwrap().downcast().unwrap();
-        pipe.pipeline.set_state(gst::State::Playing).unwrap();
-        let started = Instant::now();
-        let mut frames = 0;
-        let mut size = None;
-        while started.elapsed() < Duration::from_secs(1) {
-            let Some(sample) = sink.try_pull_sample(gst::ClockTime::from_mseconds(500)) else {
-                continue;
-            };
-            let s = sample.caps().unwrap().structure(0).unwrap().to_owned();
-            size = Some((
-                s.get::<&str>("format").unwrap().to_string(),
-                s.get::<i32>("width").unwrap(),
-                s.get::<i32>("height").unwrap(),
-            ));
-            assert_eq!(sample.buffer().unwrap().size(), 640 * 480 * 4);
-            frames += 1;
-        }
-        drop(pipe);
+        frames("ximagesrc use-damage=false ! videoconvert ! appsink name=sink sync=false");
+        assert!(grabs.stop() > 0, "the watcher saw no grabs from ximagesrc");
 
-        assert_eq!(size, Some(("BGRx".to_string(), 640, 480)));
-        assert!(
-            (25..=31).contains(&frames),
-            "{frames} frames in one second at 30 fps"
+        let grabs = Grabs::watch();
+        let frames = frames(
+            "clxshmsrc name=cap ! video/x-raw,framerate=30/1 ! appsink name=sink sync=false",
         );
+        assert!(
+            (25..=31).contains(&frames.len()),
+            "{} frames in one second at 30 fps",
+            frames.len()
+        );
+        for (format, width, height, bytes) in &frames {
+            assert_eq!((format.as_str(), *width, *height), ("BGRx", 640, 480));
+            assert_eq!(bytes.len(), 640 * 480 * 4);
+        }
         assert_eq!(grabs.stop(), 0, "the capture grabbed the X server");
+    }
+
+    #[test]
+    #[ignore = "needs Xvfb"]
+    fn draws_the_pointer_only_when_asked() {
+        let _turn = DISPLAY_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let _xvfb = xvfb();
+        let lit = |show: bool| {
+            let desc = format!(
+                "clxshmsrc show-pointer={show} ! video/x-raw,framerate=10/1 ! appsink name=sink sync=false"
+            );
+            let frames = frames(&desc);
+            let (_, _, _, last) = frames.last().expect("no frames");
+            last.chunks(4).filter(|p| p[..3] != [0, 0, 0]).count()
+        };
+        // Xvfb's pointer sits in the middle of its black screen.
+        assert!(lit(true) > 0, "no pointer in the picture");
+        assert_eq!(lit(false), 0, "pointer drawn although show-pointer is off");
     }
 }

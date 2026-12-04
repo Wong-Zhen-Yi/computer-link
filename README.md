@@ -978,6 +978,13 @@ passes mouse input through, run:
 xvfb-run -a -s '-screen 0 1280x800x24' cargo test --lib renders_stats_in_x11_video_bars -- --ignored
 ```
 
+To check that Linux screen capture never grabs the X server and draws the
+pointer only when asked, run:
+
+```sh
+cargo test --lib screen::xvfb -- --ignored --test-threads=1
+```
+
 To exercise desktop sessions end to end, start hosting on a second computer
 with an X11 desktop, then run:
 

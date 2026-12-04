@@ -271,13 +271,31 @@ pub fn host_video(encoder: &str, fps: u32) -> String {
             }
             _ => format!("videoconvert n-threads=4 ! video/x-raw,format={raw_format}"),
         };
-        // `clxshmsrc` (`screen`) rather than `ximagesrc`, which grabs the
-        // whole X server for every frame and so slows down the game itself.
         format!(
-            "clxshmsrc name=cap show-pointer=true ! video/x-raw,framerate={fps}/1 \
-             ! {leaky} ! {convert} ! {encoder} name=enc ! {out}"
+            "{} name=cap show-pointer=true ! video/x-raw,framerate={fps}/1 \
+             ! {leaky} ! {convert} ! {encoder} name=enc ! {out}",
+            x11_capture()
         )
     }
+}
+
+/// The X11 capture element: `clxshmsrc` (`screen`), or `ximagesrc` on a
+/// display it can't read. `ximagesrc` grabs the whole X server for every frame,
+/// which slows down a game running on the host.
+#[cfg(target_os = "linux")]
+fn x11_capture() -> &'static str {
+    match crate::screen::check() {
+        Ok(()) => "clxshmsrc",
+        Err(e) => {
+            log::warn!("capturing the screen with ximagesrc, which slows games down: {e:#}");
+            "ximagesrc use-damage=false"
+        }
+    }
+}
+
+#[cfg(not(target_os = "linux"))]
+fn x11_capture() -> &'static str {
+    unreachable!("only Linux captures X11")
 }
 
 /// The screen as one JPEG a second into an appsink named `sink`, scaled down
@@ -292,7 +310,10 @@ pub fn host_preview(max_width: u32) -> String {
         "avfvideosrc capture-screen=true capture-screen-cursor=true \
          ! video/x-raw,format=NV12,framerate=1/1,pixel-aspect-ratio=1/1"
     } else {
-        "clxshmsrc show-pointer=true ! video/x-raw,framerate=1/1"
+        &format!(
+            "{} show-pointer=true ! video/x-raw,framerate=1/1",
+            x11_capture()
+        )
     };
     format!(
         "{src} ! videoscale method=lanczos ! videoconvert \
