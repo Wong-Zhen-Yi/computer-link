@@ -279,12 +279,6 @@ impl Gui {
         self.setup_window(&ctx);
         #[cfg(any(target_os = "linux", windows))]
         self.internet_sharing.show(&ctx);
-        let offered: Vec<_> = net
-            .devices
-            .iter()
-            .map(|d| (d.node.short_name().to_string(), d.linked.clone()))
-            .collect();
-        self.linked_apps.show(&ctx, &offered);
         self.power_window(&ctx);
         self.phone_window(&ctx, net.me.as_ref());
     }
@@ -378,15 +372,6 @@ impl Gui {
                 .clicked()
             {
                 setup = true;
-            }
-            if ui
-                .button("Linked apps…")
-                .on_hover_text(
-                    "Programs this computer runs for your other devices, and apps that type into sessions",
-                )
-                .clicked()
-            {
-                self.linked_apps.open();
             }
             #[cfg(any(target_os = "linux", windows))]
             if self.launcher.is_some() && ui.button("Internet sharing…").clicked() {
@@ -1903,7 +1888,6 @@ mod tests {
             lan: None,
             commit: None,
             can_update: true,
-            linked: Vec::new(),
         };
 
         let mut button = egui::Pos2::ZERO;

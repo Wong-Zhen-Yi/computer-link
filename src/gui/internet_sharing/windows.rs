@@ -20,18 +20,26 @@ pub(super) const NOTE: Option<&str> = Some(
 pub(super) const NO_PORTS: &str = "No Ethernet ports found.";
 
 /// Lists physical Ethernet ports, one per line:
-/// GUID, shared, link up, has a default route, ICS running, name.
+/// GUID, shared, link up, carries this computer's internet connection (the
+/// lowest-metric IPv4 default route that isn't a VPN), ICS running, name.
 const LIST: &str = r#"
 $ErrorActionPreference = 'Stop'
 [Console]::OutputEncoding = [Text.Encoding]::UTF8
 $scope = (Get-ItemProperty 'HKLM:\SYSTEM\CurrentControlSet\Services\SharedAccess\Parameters' -ErrorAction SilentlyContinue).ScopeAddress
 if (-not $scope) { $scope = '192.168.137.1' }
 $running = [int]((Get-Service SharedAccess).Status -eq 'Running')
+$uplink = Get-NetRoute -AddressFamily IPv4 -DestinationPrefix 0.0.0.0/0 -ErrorAction SilentlyContinue |
+    Where-Object {
+        $a = Get-NetAdapter -InterfaceIndex $_.ifIndex -ErrorAction SilentlyContinue
+        $a -and $a.InterfaceDescription -notmatch 'Tailscale|WireGuard'
+    } |
+    Sort-Object { $_.RouteMetric + (Get-NetIPInterface -InterfaceIndex $_.ifIndex -AddressFamily IPv4).InterfaceMetric } |
+    Select-Object -First 1
 foreach ($a in @(Get-NetAdapter -Physical | Where-Object { $_.PhysicalMediaType -eq '802.3' })) {
     $t = Get-ItemProperty ('HKLM:\SYSTEM\CurrentControlSet\Services\Tcpip\Parameters\Interfaces\' + $a.InterfaceGuid) -ErrorAction SilentlyContinue
     $shared = [int]($null -ne $t -and $t.EnableDHCP -eq 0 -and @($t.IPAddress) -contains $scope)
     $up = [int]($a.Status -eq 'Up')
-    $gateway = [int]($null -ne (Get-NetRoute -InterfaceIndex $a.ifIndex -AddressFamily IPv4 -DestinationPrefix 0.0.0.0/0 -ErrorAction SilentlyContinue))
+    $gateway = [int]($null -ne $uplink -and $uplink.ifIndex -eq $a.ifIndex)
     "$($a.InterfaceGuid)`t$shared`t$up`t$gateway`t$running`t$($a.Name)"
 }
 "#;
@@ -154,6 +162,10 @@ fn parse(line: &str) -> Option<Adapter> {
     })
 }
 
+pub(super) fn warning(_shared: &[&str]) -> Option<String> {
+    None
+}
+
 pub(super) fn ports() -> Result<Vec<Port>> {
     Ok(adapters()?
         .into_iter()
@@ -175,7 +187,9 @@ pub(super) fn set_sharing(name: &str, enabled: bool) -> Result<()> {
         return Ok(());
     }
     if enabled && adapter.gateway {
-        bail!("{name} has a network gateway. Use a dedicated Ethernet port for sharing.");
+        bail!(
+            "{name} is this computer's internet connection. Use a dedicated Ethernet port for sharing."
+        );
     }
     ensure!(
         adapter

@@ -88,7 +88,7 @@ pub fn run(opts: Options) -> Result<()> {
         max_fps: media::viewer_fps(decoder, profile),
         cursor: !opts.view_only,
     };
-    let (conn, session, control, via, (features, input_features, media_features)) =
+    let (conn, session, control, via, (features, _, media_features)) =
         rt.block_on(connect(&target, profile, viewer, opts.route))?;
     announce(&session, via, decoder);
     log::info!(
@@ -107,29 +107,11 @@ pub fn run(opts: Options) -> Result<()> {
         }
     });
     read_commands(event_loop.create_proxy());
-    // Other apps on this computer type into the session while its window is
-    // focused (`cl type`).
-    let typing = event_loop.create_proxy();
-    rt.spawn(crate::typing::follow_focus(
-        clipboard_focus.subscribe(),
-        move |text| {
-            let proxy = typing.clone();
-            async move {
-                let (reply, answer) = tokio::sync::oneshot::channel();
-                let closed = || "the viewer closed".to_string();
-                proxy
-                    .send_event(UserEvent::Type(text, reply))
-                    .map_err(|_| closed())?;
-                answer.await.map_err(|_| closed())?
-            }
-        },
-    ));
     let mut app = App {
         rt,
         conn,
         session,
         features,
-        input_features,
         media_features,
         decoders,
         proxy: event_loop.create_proxy(),
@@ -616,8 +598,6 @@ pub struct Probed {
     /// The git commit the host runs, `None` from older hosts.
     pub commit: Option<String>,
     pub can_update: bool,
-    /// The linked apps the host runs (`linked`), empty from older hosts.
-    pub linked: Vec<String>,
     /// The interface label for a probe that used a saved LAN pairing.
     pub lan_label: Option<&'static str>,
 }
@@ -689,7 +669,6 @@ async fn ask_probe(
             build,
             route_note,
             can_update,
-            linked,
         }) => {
             if let Some(peer) = peer {
                 crate::routes::exchange(peer.to_owned(), route_note.choice).await;
@@ -698,7 +677,6 @@ async fn ask_probe(
                 info,
                 commit: build.commit,
                 can_update,
-                linked,
                 lan_label: None,
             })
         }
@@ -963,8 +941,6 @@ enum UserEvent {
     Pointer(usize, proto::Cursor),
     #[cfg(target_os = "linux")]
     RefreshStatsBorder(usize, Option<performance::Sample>),
-    /// Text another app asked to type into the session (`typing`).
-    Type(String, tokio::sync::oneshot::Sender<Result<(), String>>),
 }
 
 /// The host's pointer, drawn as this window's cursor when the host sends its
@@ -1050,8 +1026,6 @@ struct App {
     session: Session,
     /// What the host supports for files dropped on the window.
     features: FileFeatures,
-    /// What the host supports for typed text (`Input::Text`).
-    input_features: InputFeatures,
     /// Whether the host appends its stage times to video frames.
     media_features: proto::MediaFeatures,
     decoders: VecDeque<String>,
@@ -1085,29 +1059,6 @@ impl App {
         self.conn.close(1u32.into(), b"client error");
         self.error = Some(e);
         event_loop.exit();
-    }
-
-    /// Types text from another app on the host, in pieces that fit a message.
-    fn type_text(&self, text: &str) -> Result<(), String> {
-        if self.opts.view_only {
-            return Err("the focused session is view-only".into());
-        }
-        if !self.input_features.text {
-            return Err(format!(
-                "{} runs an older Computer Link that can't type text; update it there",
-                self.session.host.name
-            ));
-        }
-        let tx = match &self.input {
-            Some(tx) if !self.reconnecting => tx,
-            _ => return Err("the focused session is reconnecting".into()),
-        };
-        for piece in crate::typing::pieces(text, 16 * 1024) {
-            let text = piece.to_string();
-            tx.send(Input::Text { text })
-                .map_err(|_| "the focused session has ended".to_string())?;
-        }
-        Ok(())
     }
 
     fn send(&self, msg: Input) {
@@ -1300,11 +1251,10 @@ impl App {
     }
 
     fn resume_connection(&mut self, event_loop: &ActiveEventLoop, connected: Connected) {
-        let (conn, session, control, via, (features, input_features, media_features)) = connected;
+        let (conn, session, control, via, (features, _, media_features)) = connected;
         self.conn = conn;
         self.session = session;
         self.features = features;
-        self.input_features = input_features;
         self.media_features = media_features;
         self.reconnecting = false;
         announce(&self.session, via, self.decoder());
@@ -1589,9 +1539,6 @@ impl ApplicationHandler<UserEvent> for App {
                 {
                     media.update_stats_border(window.inner_size(), sample);
                 }
-            }
-            UserEvent::Type(text, reply) => {
-                let _ = reply.send(self.type_text(&text));
             }
             UserEvent::StreamEnded(..)
             | UserEvent::PlaybackFailed(..)

@@ -16,7 +16,6 @@ mod dialogs;
 mod folders;
 #[cfg(any(target_os = "linux", windows))]
 mod internet_sharing;
-mod linked_apps;
 mod phone;
 mod power;
 mod screen;
@@ -140,8 +139,6 @@ struct Device {
     /// hosts that don't report one.
     commit: Option<String>,
     can_update: bool,
-    /// The linked apps its host runs for this computer (`linked`).
-    linked: Vec<String>,
 }
 
 impl Device {
@@ -514,7 +511,6 @@ struct Gui {
     send_folders: HashMap<String, String>,
     /// Folders backed up to a host on a schedule while the launcher is open.
     backups: backups::Backups,
-    linked_apps: linked_apps::LinkedApps,
     wake_settings: HashMap<String, power::WakeSettings>,
     power_dialog: Option<power::Dialog>,
     phone_pairing: Option<phone::Pairing>,
@@ -608,7 +604,6 @@ impl Gui {
                 .and_then(|json| serde_json::from_str(&json).ok())
                 .unwrap_or_default(),
             backups: backups::Backups::default(),
-            linked_apps: linked_apps::LinkedApps::default(),
             wake_settings: stored("wake_settings")
                 .and_then(|json| serde_json::from_str(&json).ok())
                 .unwrap_or_default(),
@@ -692,7 +687,6 @@ impl Gui {
                             lan: None,
                             commit: None,
                             can_update: false,
-                            linked: Vec::new(),
                         })
                         .collect();
                     (Some(status.self_node.clone()), devices, None)
@@ -710,7 +704,6 @@ impl Gui {
                         lan: None,
                         commit: None,
                         can_update: false,
-                        linked: Vec::new(),
                     });
                 }
             }
@@ -734,7 +727,6 @@ impl Gui {
                         d.lan = old.lan;
                         d.commit = old.commit.clone();
                         d.can_update = old.can_update;
-                        d.linked = old.linked.clone();
                     }
                 }
                 if me.is_some() {
@@ -754,7 +746,7 @@ impl Gui {
                     let endpoint = endpoint.clone();
                     let saved = saved.iter().find(|s| s.matches(&name)).cloned();
                     tokio::spawn(async move {
-                        let (mut app, mut commit, can_update, linked) = match (tailnet, endpoint) {
+                        let (mut app, mut commit, can_update) = match (tailnet, endpoint) {
                             (Some(ip), Some(endpoint)) => {
                                 let addr = SocketAddr::new(ip, port);
                                 let answer = tokio::time::timeout(
@@ -764,8 +756,8 @@ impl Gui {
                                 .await;
                                 hosting_state(answer, true)
                             }
-                            (Some(_), None) => (AppState::NotHosting, None, false, Vec::new()),
-                            (None, _) => (AppState::Offline, None, false, Vec::new()),
+                            (Some(_), None) => (AppState::NotHosting, None, false),
+                            (None, _) => (AppState::Offline, None, false),
                         };
                         let mut lan = None;
                         if !matches!(app, AppState::Ready | AppState::Busy)
@@ -781,17 +773,17 @@ impl Gui {
                                 .ok()
                                 .and_then(|answer| answer.as_ref().ok())
                                 .and_then(|probed| probed.lan_label);
-                            let (over_lan, lan_commit, _, _) = hosting_state(answer, false);
+                            let (over_lan, lan_commit, _) = hosting_state(answer, false);
                             if matches!(over_lan, AppState::Ready | AppState::Busy) {
                                 (app, commit) = (over_lan, lan_commit);
                             }
                         }
-                        (name, app, lan, commit, can_update, linked)
+                        (name, app, lan, commit, can_update)
                     })
                 })
                 .collect();
             for probe in probes {
-                if let Ok((name, app, lan, commit, can_update, linked)) = probe.await {
+                if let Ok((name, app, lan, commit, can_update)) = probe.await {
                     if let Some(d) = state
                         .lock()
                         .unwrap()
@@ -803,7 +795,6 @@ impl Gui {
                         d.lan = lan;
                         d.commit = commit;
                         d.can_update = can_update;
-                        d.linked = linked;
                     }
                     ctx.request_repaint();
                 }
@@ -814,14 +805,14 @@ impl Gui {
         fn hosting_state(
             answer: Result<Result<client::Probed>, tokio::time::error::Elapsed>,
             tailnet: bool,
-        ) -> (AppState, Option<String>, bool, Vec<String>) {
+        ) -> (AppState, Option<String>, bool) {
             match answer {
-                Ok(Ok(p)) if p.info.busy => (AppState::Busy, p.commit, p.can_update, p.linked),
-                Ok(Ok(p)) => (AppState::Ready, p.commit, p.can_update, p.linked),
+                Ok(Ok(p)) if p.info.busy => (AppState::Busy, p.commit, p.can_update),
+                Ok(Ok(p)) => (AppState::Ready, p.commit, p.can_update),
                 Ok(Err(e)) if tailnet && e.to_string().contains("refused") => {
-                    (AppState::Refused(format!("{e:#}")), None, false, Vec::new())
+                    (AppState::Refused(format!("{e:#}")), None, false)
                 }
-                _ => (AppState::NotHosting, None, false, Vec::new()),
+                _ => (AppState::NotHosting, None, false),
             }
         }
         fn finish(state: &Mutex<Tailnet>, ctx: &egui::Context, f: impl FnOnce(&mut Tailnet)) {
@@ -1516,7 +1507,6 @@ mod tests {
                     lan: None,
                     commit: None,
                     can_update: false,
-                    linked: Vec::new(),
                 })
                 .collect();
         }

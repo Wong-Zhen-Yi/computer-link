@@ -30,8 +30,7 @@
 //! takes the bytes after it as that one.
 //! The `Hello` of a probe carries `Viewer` then `RouteNote`, and the probe's
 //! `Reply::Info` carries `HostBuild`, `RouteNote`, an optional remote update
-//! capability flag (false when missing), then the host's enabled linked apps
-//! (empty when missing). `Reply::Accepted` carries `FileFeatures`, then
+//! capability flag (false when missing). `Reply::Accepted` carries `FileFeatures`, then
 //! `InputFeatures`, then `MediaFeatures`. A desktop session's `Hello` carries
 //! `Viewer`, an empty `RouteNote`, then `MediaFeatures`; a forwarded
 //! performance sample's `Hello` carries empty ones of those, then the
@@ -155,12 +154,8 @@ pub enum Request {
     },
     /// Runs the host's own updater. Accepted only over Tailscale.
     Update,
-    /// Runs the linked app `app` (`linked`) on the host. Accepted only over
-    /// Tailscale. The host answers `Reply::Linked` or `Refused`. After
-    /// `Linked`, the client sends the payload (at most `linked::MAX_PAYLOAD`
-    /// bytes) and finishes its side. The host runs the app with the payload
-    /// on stdin and answers one `LinkedOutcome` (`read_large`).
-    Linked {
+    /// Retired linked-app request. Kept to reserve its wire tag; hosts refuse it.
+    RetiredLinked {
         app: String,
     },
 }
@@ -192,8 +187,8 @@ pub enum Reply {
     /// The installed commit, or `None` when no build was needed. A trailing
     /// true flag means the installed program is waiting for the host to restart.
     Updated(Option<String>),
-    /// Accepts a `Linked` request: send the payload.
-    Linked,
+    /// Retired linked-app reply. Kept to reserve its wire tag.
+    RetiredLinked,
 }
 
 #[derive(Debug, Clone, Copy, Serialize, Deserialize)]
@@ -328,15 +323,6 @@ pub struct Session {
     pub fps: u32,
     pub encoder: String,
     pub audio: bool,
-}
-
-/// The host's answer once a linked app has run (`Request::Linked`), written
-/// with `write_large` so the output can exceed `MAX_MESSAGE`.
-#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
-pub struct LinkedOutcome {
-    pub code: i32,
-    pub stdout: Vec<u8>,
-    pub stderr: Vec<u8>,
 }
 
 /// Starts each file stream: a bidirectional stream the client opens on a
@@ -670,31 +656,6 @@ async fn write_frame(send: &mut quinn::SendStream, body: Vec<u8>) -> Result<()> 
     Ok(())
 }
 
-/// Writes one message that may be larger than `MAX_MESSAGE`, up to
-/// `MAX_FRAME`, such as a `LinkedOutcome`.
-pub async fn write_large<T: Serialize>(send: &mut quinn::SendStream, msg: &T) -> Result<()> {
-    let body = postcard::to_stdvec(msg)?;
-    if body.len() > MAX_FRAME {
-        bail!("message too large ({} bytes)", body.len());
-    }
-    send.write_all(&(body.len() as u32).to_le_bytes()).await?;
-    send.write_all(&body).await?;
-    Ok(())
-}
-
-/// Reads a message written with `write_large`.
-pub async fn read_large<T: DeserializeOwned>(recv: &mut quinn::RecvStream) -> Result<T> {
-    let mut len = [0u8; 4];
-    recv.read_exact(&mut len).await?;
-    let len = u32::from_le_bytes(len) as usize;
-    if len > MAX_FRAME {
-        bail!("message too large ({len} bytes)");
-    }
-    let mut body = vec![0u8; len];
-    recv.read_exact(&mut body).await?;
-    postcard::from_bytes(&body).context("malformed message")
-}
-
 /// Reads one message. Returns `None` when the peer closed the stream cleanly.
 pub async fn read_msg<T: DeserializeOwned>(recv: &mut quinn::RecvStream) -> Result<Option<T>> {
     let Some(body) = read_frame(recv).await? else {
@@ -815,8 +776,6 @@ pub(crate) struct ProbeReply {
     pub build: HostBuild,
     pub route_note: RouteNote,
     pub can_update: bool,
-    /// The linked apps the host runs, empty from older hosts.
-    pub linked: Vec<String>,
 }
 
 pub(crate) async fn read_probe_reply(recv: &mut quinn::RecvStream) -> Result<Option<ProbeReply>> {
@@ -831,14 +790,13 @@ fn split_probe_reply(body: &[u8]) -> Result<ProbeReply> {
     let (reply, rest) = postcard::take_from_bytes(body).context("malformed message")?;
     let (build, rest) = take_extension(rest);
     let (route_note, rest) = take_extension(rest);
-    let (can_update, rest) = take_extension(rest);
-    let (linked, _) = take_extension(rest);
+    // Hosts that ran linked apps append their names after this; it's ignored.
+    let (can_update, _) = take_extension(rest);
     Ok(ProbeReply {
         reply,
         build,
         route_note,
         can_update,
-        linked,
     })
 }
 
@@ -1262,13 +1220,13 @@ mod tests {
     }
 
     #[test]
-    fn linked_app_messages_take_the_next_wire_tags() {
+    fn retired_linked_messages_keep_their_wire_tags() {
         let hello = Hello {
             version: VERSION,
-            request: Request::Linked { app: "w".into() },
+            request: Request::RetiredLinked { app: "w".into() },
         };
         assert_eq!(postcard::to_stdvec(&hello).unwrap(), [2, 21, 1, b'w']);
-        assert_eq!(postcard::to_stdvec(&Reply::Linked).unwrap(), [14]);
+        assert_eq!(postcard::to_stdvec(&Reply::RetiredLinked).unwrap(), [14]);
         let text = Input::Text { text: "hi".into() };
         assert_eq!(postcard::to_stdvec(&text).unwrap(), [7, 2, b'h', b'i']);
         // Earlier input variants keep their tags.
@@ -1277,30 +1235,18 @@ mod tests {
     }
 
     #[test]
-    fn probe_linked_apps_follow_the_update_flag() {
+    fn probe_ignores_linked_apps_from_older_hosts() {
         let build = HostBuild {
             commit: Some("af5f0b8".into()),
         };
         let note = RouteNote { choice: None };
         let mut body = postcard::to_stdvec(&Reply::Refused("x".into())).unwrap();
         body.extend(postcard::to_stdvec(&(&build, note, true)).unwrap());
-        // A host without linked apps support sends three extensions.
+        assert!(split_probe_reply(&body).unwrap().can_update);
+        body.extend(postcard::to_stdvec(&vec!["app".to_string()]).unwrap());
         let older = split_probe_reply(&body).unwrap();
         assert!(older.can_update);
-        assert!(older.linked.is_empty());
-
-        body.extend(postcard::to_stdvec(&vec!["whisper-flow".to_string()]).unwrap());
-        // Viewers that know two or three extensions still read them.
-        let (_, old_build, _): (Reply, HostBuild, RouteNote) = split_ext2(&body).unwrap();
-        assert_eq!(old_build.commit, build.commit);
-        let (_, rest) = postcard::take_from_bytes::<Reply>(&body).unwrap();
-        let (_, rest) = take_extension::<HostBuild>(rest);
-        let (_, rest) = take_extension::<RouteNote>(rest);
-        let (old_flag, _) = take_extension::<bool>(rest);
-        assert!(old_flag);
-        let new = split_probe_reply(&body).unwrap();
-        assert!(new.can_update);
-        assert_eq!(new.linked, ["whisper-flow"]);
+        assert_eq!(older.build.commit, build.commit);
     }
 
     #[test]

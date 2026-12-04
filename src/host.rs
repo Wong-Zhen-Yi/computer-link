@@ -21,8 +21,8 @@ use crate::media::{self, Pipe};
 use crate::profile::Profile;
 use crate::proto::{self, ClientControl, HostInfo, Input, MouseButton, Reply, Request, VideoFrame};
 use crate::{
-    clipboard, cursor, framelink, hosting, lan, linked, net, pacer, power, preview, seat, stages,
-    sync, tailnet, transfer, update,
+    clipboard, cursor, framelink, hosting, lan, net, pacer, power, preview, seat, stages, sync,
+    tailnet, transfer, update,
 };
 
 pub struct Options {
@@ -394,18 +394,12 @@ async fn handle(
         (Some(peer), Request::Probe) => {
             let choice = crate::routes::exchange(peer.device, extensions.route_note.choice).await;
             let note = proto::RouteNote { choice };
-            let linked = tokio::task::spawn_blocking(|| linked::Registry::load().enabled_apps())
-                .await
-                .unwrap_or_default();
             return reply_with(
                 &mut send,
                 Reply::Info(shared.info()),
-                (build(), note, shared.program.is_some(), linked),
+                (build(), note, shared.program.is_some()),
             )
             .await;
-        }
-        (Some(peer), Request::Linked { app }) => {
-            return serve_linked(send, recv, peer.device, app).await;
         }
         (Some(_), Request::Performance { build, sample }) => {
             let sample = crate::performance::Sample {
@@ -742,42 +736,6 @@ async fn accept_sync(
     .await
     .context("the viewer did not read the reply")??;
     sync::serve(conn, device, root).await;
-    Ok(())
-}
-
-/// Runs a linked app for `device`: accepts when this computer hosts `app`,
-/// reads the payload, runs the app with it and sends back the outcome.
-async fn serve_linked(
-    mut send: quinn::SendStream,
-    mut recv: quinn::RecvStream,
-    device: String,
-    app: String,
-) -> Result<()> {
-    let registry = tokio::task::spawn_blocking(linked::Registry::load).await?;
-    if let Err(e) = registry.command(&app) {
-        log::info!("refused linked app `{app}` for {device}: {e:#}");
-        return reply(&mut send, Reply::Refused(format!("{e:#}"))).await;
-    }
-    proto::write_msg(&mut send, &Reply::Linked).await?;
-    let payload = tokio::time::timeout(linked::RUN_TIMEOUT, recv.read_to_end(linked::MAX_PAYLOAD))
-        .await
-        .context("the viewer did not send the payload in time")?
-        .context("could not read the payload")?;
-    log::info!(
-        "{device} runs linked app `{app}` with {} bytes",
-        payload.len()
-    );
-    let outcome = linked::run(&registry, &app, payload)
-        .await
-        .map_err(|e| format!("{e:#}"));
-    match &outcome {
-        Ok(o) => log::info!("linked app `{app}` exited with {}", o.code),
-        Err(e) => log::warn!("linked app `{app}` failed: {e}"),
-    }
-    proto::write_large(&mut send, &outcome).await?;
-    send.finish()?;
-    // Wait for the viewer to read the outcome before the connection closes.
-    let _ = tokio::time::timeout(Duration::from_secs(30), send.stopped()).await;
     Ok(())
 }
 

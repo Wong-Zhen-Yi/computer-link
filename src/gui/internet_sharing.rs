@@ -121,6 +121,15 @@ impl Sharing {
                     ui.label(egui::RichText::new(status).color(theme::MUTED));
                 });
             }
+            let shared: Vec<_> = self
+                .ports
+                .iter()
+                .filter(|port| port.shared)
+                .map(|port| port.name.as_str())
+                .collect();
+            if let Some(warning) = os::warning(&shared) {
+                ui.label(egui::RichText::new(warning).color(theme::AMBER));
+            }
             if let Some(error) = &self.error {
                 ui.label(egui::RichText::new(error).color(theme::AMBER));
             } else if !busy && self.ports.is_empty() {

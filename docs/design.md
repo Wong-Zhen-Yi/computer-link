@@ -45,7 +45,7 @@ input tests. Not yet tested between two machines.
 | `src/lan.rs` | LAN addresses, connection routes and one-time session tickets |
 | `src/lan/saved.rs` | Saved LAN pairings: the host's lasting certificate and issued LAN keys, and the viewer's saved hosts, so the LAN works without Tailscale |
 | `src/power.rs`, `src/gui/power.rs` | Power requests, Wake-on-LAN broadcasts, and the launcher's per-device controls, including the **Wake** button that replaces **Connect** for an offline device with a saved MAC address, and the Power dialog's watch on the device list for the computer coming online or going offline afterwards |
-| `src/gui/internet_sharing.rs`, `src/gui/internet_sharing/{linux,windows}.rs` | Launcher toggle that shares internet on a dedicated Ethernet port. Linux: reads and manages a persistent NetworkManager shared IPv4 profile per port through `nmcli`. NetworkManager provides DHCP, DNS and NAT and autoconnects after reboot, and turning sharing off deletes the profile. Windows: Internet Connection Sharing through the `HNetCfg.HNetShare` COM object in an elevated PowerShell. The uplink is the adapter with the lowest-metric IPv4 default route (not Tailscale). It sets `EnableRebootPersistConnection` and starts the SharedAccess service automatically. Status is read without elevation: a port is shared when its saved TCP/IP settings hold the ICS scope address. Both refuse a port that has a default gateway. |
+| `src/gui/internet_sharing.rs`, `src/gui/internet_sharing/{linux,windows}.rs` | Launcher toggle that shares internet on a dedicated Ethernet port. Linux: reads and manages a persistent NetworkManager shared IPv4 profile per port through `nmcli`. NetworkManager provides DHCP, DNS and NAT and autoconnects after reboot, and turning sharing off deletes the profile. Windows: Internet Connection Sharing through the `HNetCfg.HNetShare` COM object in an elevated PowerShell. The uplink is the adapter with the lowest-metric IPv4 default route (not Tailscale). It sets `EnableRebootPersistConnection` and starts the SharedAccess service automatically. Status is read without elevation: a port is shared when its saved TCP/IP settings hold the ICS scope address. Both refuse only the port that carries the preferred non-VPN IPv4 default route, so a port with a backup gateway can still be shared. On Linux the dialog warns when ufw is on with its default forward policy, which drops the shared traffic. |
 | `src/phone.rs`, `src/phone/pairing.rs`, `src/gui/phone.rs`, `web/power/` | Tailscale HTTP power panel, browser enrollment and launcher pairing |
 | `src/proto.rs`, `src/profile.rs` | Wire framing and desktop presets |
 | `src/routes.rs` | The "Connect over" choice for each other computer (`routes.json`, shared by the launcher and the host process), swapped with that computer on every launcher probe (`RouteNote`) so both keep the newer one |
@@ -65,8 +65,6 @@ input tests. Not yet tested between two machines.
 | `src/gui/syncing.rs` | The **Sync…** dialog: every `cl sync` option, a dry-run preview with `sync::once`, and the `cl sync` child it starts. `folders.rs` browses the host's folders for it as well as for sent files |
 | `src/gui/backups.rs` | Scheduled backups in the launcher: the saved list (`backups.json`), when each is due, running them with `sync::once`, and the Backups card |
 | `src/transfer.rs` | Sending files to a host's received-files folder or a folder the sender picks, over the LAN or Tailscale (`cl send`, drops on the session window or launcher), resuming interrupted large files, and listing a host's folders |
-| `src/linked.rs`, `src/gui/linked_apps.rs` | Linked apps: the registry (`linked-apps.json`), running a registered command for another device (`Request::Linked`), `cl linked`, and the launcher's Linked apps dialog |
-| `src/typing.rs` | `cl type` and the viewer's per-user local endpoint (Unix socket or named pipe), which it owns only while its window is focused |
 | `src/mcp.rs`, `src/agents.rs` | `cl mcp`, the MCP server for coding agents (JSON-RPC over stdio: devices, file sending, sessions, launcher), and registering it with Claude Code and Codex from `cl config` |
 
 ## Stack
@@ -890,79 +888,6 @@ launcher (`sync::once` on the launcher's runtime) rather than as a child
 update replaced the program file. The job is a push with no deletions, using
 the launcher's current route and remote port. `idle_for_update` counts a
 running backup as busy, so the launcher never restarts partway through one.
-
-## Linked apps
-
-A linked app is a command a host runs for the user's other devices
-(`linked.rs`). The registry, `linked-apps.json` in the data folder, maps app
-names to `{"command": [...], "enabled": bool}` under `apps`. Under `senders`
-it records which local apps may type into a focused viewer. Writers take
-`linked-apps.lock` and replace the file atomically. The host reads the file for
-every request, so `cl linked register` and the launcher's switches apply at once.
-
-The probe's `Reply::Info` carries the enabled app names as a fourth extension
-after the update flag. Older viewers stop reading before it, and older hosts
-send none, which reads as an empty list. The launcher takes the names from its
-own probes. `cl linked devices` (`linked::offering`) probes only the hosts
-Tailscale reports online, concurrently, with a 3 s limit each. It skips the
-LAN fallback `client::survey` uses, since a host reached only over the LAN
-can't run linked apps and would only cost its connect timeout.
-
-A run is one connection over Tailscale, accepted with the same identity check
-as other requests. LAN tickets aren't accepted for it yet.
-
-1. The client sends `Hello` with `Request::Linked { app }` (tag 21).
-2. The host refuses an unknown or disabled app with `Refused`, or answers
-   `Reply::Linked` (tag 14).
-3. The client streams the payload right after the hello, without waiting for
-   the answer, and finishes its send side. A host that refuses stops reading,
-   which ends the upload; the client reports the refusal. The host reads up
-   to 256 MB within 10 minutes.
-4. The host runs the command with the payload on stdin (`kill_on_drop`, a
-   10-minute limit, no console window on Windows) and answers one
-   `Result<LinkedOutcome, String>` with `write_large`. That frame can be up to
-   `MAX_FRAME` (16 MB) instead of `MAX_MESSAGE`. `LinkedOutcome` has the exit
-   code (-1 when a signal ended the program) and stdout and stderr, each cut at
-   7 MB. `Err` means the command couldn't start or ran too long.
-
-`cl linked run` exits with the command's code, and with 69 (`EX_UNAVAILABLE`)
-when no host is found, the host refuses, the connection fails or the host
-reports `Err`. That lets callers fall back to local work. An older host fails
-to decode tag 21 and drops the connection, which also gives 69.
-
-`cl linked run --device` resolves the name with one `tailscale status` call and
-no probes, and checks that the device is one of the user's own before it
-connects. After the outcome it closes the connection and exits after a 25 ms
-grace (`net::settle`) instead of waiting out QUIC's drain period. The host
-doesn't depend on the close: it ends the run once the viewer has acknowledged
-the whole outcome.
-
-### Typing from other apps
-
-`Input::Text { text }` (tag 7) asks the host to type text with `enigo.text`,
-independent of the keyboard layout. `Input` is no longer `Copy`. Hosts
-advertise it in `InputFeatures { text }`, the second extension on
-`Reply::Accepted` after `FileFeatures`. Older viewers read `FileFeatures` and
-stop. Older hosts send no `InputFeatures`, so `text` reads as false and the
-viewer never sends `Text` to them. `FileFeatures` itself stays the same, since
-growing it would break the second extension.
-
-The viewer (`client.rs`) follows its window focus through the watch channel
-that clipboard sync already uses. While focused, it serves the per-user
-endpoint (`typing.rs`): `$XDG_RUNTIME_DIR/computer-link-type-<user>.sock`
-(the temporary folder without `XDG_RUNTIME_DIR`, mode 0600), or
-`\\.\pipe\computer-link-type-<user>` on Windows (first instance only, remote
-clients rejected). It closes the endpoint on losing focus. A newly focused
-viewer retries for about 2 s while the previous one lets go. On Unix, a closing
-viewer removes the socket file only if it is still its own (same inode).
-
-Requests and answers are a little-endian `u32` length plus JSON:
-`{"app","text"}` in, `{"Ok":null}` or `{"Err":reason}` out. The endpoint
-records an unknown sender as allowed, refuses a disabled one, and hands the
-text to the event loop (`UserEvent::Type`). The event loop refuses view-only
-sessions, sessions that are reconnecting, and hosts without
-`InputFeatures::text`. It sends `Input::Text` in pieces of at most 16 KB, cut on
-character boundaries.
 
 ## Coding agents (MCP)
 
