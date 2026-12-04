@@ -50,7 +50,7 @@ use winit::keyboard::KeyCode;
 use crate::profile::Profile;
 
 /// Desktop protocol version. New requests use appended variants.
-pub const VERSION: u32 = 1;
+pub const VERSION: u32 = 2;
 pub const ALPN: &[u8] = b"ord/1";
 pub const DEFAULT_PORT: u16 = 47820;
 const MAX_MESSAGE: usize = 64 * 1024;
@@ -480,7 +480,7 @@ pub enum MouseButton {
     Forward,
 }
 
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub enum Input {
     /// Pointer position as a fraction of the host screen, 0.0 to 1.0.
     MouseAbs {
@@ -1091,7 +1091,7 @@ mod tests {
                 version: VERSION,
                 request: Request::Session { profile },
             };
-            assert_eq!(postcard::to_stdvec(&hello).unwrap(), [1, 1, value as u8]);
+            assert_eq!(postcard::to_stdvec(&hello).unwrap(), [2, 1, value as u8]);
         }
         // An older viewer's library request still reads as `Library`.
         let old: Hello = postcard::from_bytes(&[1, 2, 0]).unwrap();
@@ -1100,12 +1100,12 @@ mod tests {
             version: VERSION,
             request: Request::Files,
         };
-        assert_eq!(postcard::to_stdvec(&hello).unwrap(), [1, 6]);
+        assert_eq!(postcard::to_stdvec(&hello).unwrap(), [2, 6]);
         let hello = Hello {
             version: VERSION,
             request: Request::FilesTo { folder: None },
         };
-        assert_eq!(postcard::to_stdvec(&hello).unwrap(), [1, 7, 0]);
+        assert_eq!(postcard::to_stdvec(&hello).unwrap(), [2, 7, 0]);
         assert_eq!(Profile::Work.client_request(), Profile::Game);
         assert_eq!(Profile::Game.client_request(), Profile::Game);
         for profile in [Profile::Work, Profile::Game] {
@@ -1125,12 +1125,12 @@ mod tests {
             version: VERSION,
             request: Request::Power(Power::Sleep),
         };
-        assert_eq!(postcard::to_stdvec(&hello).unwrap(), [1, 11, 0]);
+        assert_eq!(postcard::to_stdvec(&hello).unwrap(), [2, 11, 0]);
         let hello = Hello {
             version: VERSION,
             request: Request::Power(Power::Restart),
         };
-        assert_eq!(postcard::to_stdvec(&hello).unwrap(), [1, 11, 3]);
+        assert_eq!(postcard::to_stdvec(&hello).unwrap(), [2, 11, 3]);
         assert_eq!(postcard::to_stdvec(&Reply::PowerAccepted).unwrap(), [9]);
         let hello = Hello {
             version: VERSION,
@@ -1139,23 +1139,23 @@ mod tests {
                 subfolder: None,
             },
         };
-        assert_eq!(postcard::to_stdvec(&hello).unwrap(), [1, 12, 0, 0]);
+        assert_eq!(postcard::to_stdvec(&hello).unwrap(), [2, 12, 0, 0]);
         let hello = Hello {
             version: VERSION,
             request: Request::Preview { max_width: 5 },
         };
-        assert_eq!(postcard::to_stdvec(&hello).unwrap(), [1, 15, 5]);
+        assert_eq!(postcard::to_stdvec(&hello).unwrap(), [2, 15, 5]);
         assert_eq!(postcard::to_stdvec(&Reply::Preview).unwrap(), [10]);
         let hello = Hello {
             version: VERSION,
             request: Request::Load,
         };
-        assert_eq!(postcard::to_stdvec(&hello).unwrap(), [1, 18]);
+        assert_eq!(postcard::to_stdvec(&hello).unwrap(), [2, 18]);
         let hello = Hello {
             version: VERSION,
             request: Request::LanLoad { ticket: [7; 32] },
         };
-        assert_eq!(postcard::to_stdvec(&hello).unwrap()[..3], [1, 19, 7]);
+        assert_eq!(postcard::to_stdvec(&hello).unwrap()[..3], [2, 19, 7]);
         assert_eq!(postcard::to_stdvec(&Reply::Load).unwrap(), [12]);
     }
 
@@ -1169,7 +1169,7 @@ mod tests {
         };
         assert_eq!(
             postcard::to_stdvec(&hello).unwrap(),
-            [1, 11, 2, 2, 17, 34, 51, 68, 85]
+            [2, 11, 2, 2, 17, 34, 51, 68, 85]
         );
     }
 
@@ -1267,7 +1267,7 @@ mod tests {
             version: VERSION,
             request: Request::Linked { app: "w".into() },
         };
-        assert_eq!(postcard::to_stdvec(&hello).unwrap(), [1, 21, 1, b'w']);
+        assert_eq!(postcard::to_stdvec(&hello).unwrap(), [2, 21, 1, b'w']);
         assert_eq!(postcard::to_stdvec(&Reply::Linked).unwrap(), [14]);
         let text = Input::Text { text: "hi".into() };
         assert_eq!(postcard::to_stdvec(&text).unwrap(), [7, 2, b'h', b'i']);

@@ -8,6 +8,7 @@ mod client;
 mod clipboard;
 mod config;
 mod cursor;
+mod framelink;
 mod gui;
 mod host;
 mod hosting;
@@ -18,6 +19,8 @@ mod load;
 mod mcp;
 mod media;
 mod net;
+mod pacer;
+
 mod performance;
 mod phone;
 mod power;

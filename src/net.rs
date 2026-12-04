@@ -52,6 +52,14 @@ fn transport(traffic: Traffic) -> Arc<quinn::TransportConfig> {
         })
         .datagram_receive_buffer_size(Some(512 * 1024))
         .datagram_send_buffer_size(256 * 1024);
+    if traffic == Traffic::Desktop {
+        // Every video frame has its own stream (`framelink`). Send them in the
+        // order they were written, not interleaved, so the oldest frame, which
+        // the next one needs to decode, arrives first. A few hundred streams
+        // cover frames still waiting to be read and cancelled ones.
+        t.send_fairness(false)
+            .max_concurrent_uni_streams(quinn::VarInt::from_u32(512));
+    }
     Arc::new(t)
 }
 

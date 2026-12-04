@@ -609,12 +609,21 @@ open and tries to reconnect for up to 20 seconds. Closing the window or
 pressing Ctrl+Alt+Q ends the session, including during reconnection.
 
 Both `--profile work` and `--profile game` select the same preset. It captures
-at 60 fps, targets 30 Mbit/s for H.264 and 128 kbit/s for Opus, drops frames
-older than 80 ms before sending, and shows the newest decoded frame
-immediately on the client. When the send queue fills, the host skips frames
-before copying their encoded data and requests a fresh keyframe.
+at 60 fps, starts at 30 Mbit/s for H.264 and 128 kbit/s for Opus, and shows
+the newest decoded frame immediately on the client. Each video frame goes on
+its own QUIC stream. A frame the viewer hasn't received 80 ms (plus one round
+trip) after it was encoded is cancelled, and the host asks for a fresh
+keyframe, repeating the request until one arrives. The viewer reports how much
+video is queued on the way every 50 ms. The host lowers the bitrate when
+frames start queueing and raises it again, up to the starting rate, once the
+path is clear. Sound waiting to play is capped at 60 ms, and mouse movement
+that piles up is merged, so neither can fall behind for the rest of a session.
 
-Direct LAN desktop sessions target 45 Mbit/s for H.264, including with the
+This build uses desktop protocol version 2. Both computers need it: an older
+build refuses its requests (sessions, power, files, previews and remote
+updates) with a version-mismatch error until it updates itself.
+
+Direct LAN desktop sessions start at 45 Mbit/s for H.264, including with the
 legacy Video preset. The measured bitrate can be lower, especially when little
 on screen changes. On LAN, Work and Game also use a 256 KiB host send window
 to limit how much video can build up during brief network slowdowns.

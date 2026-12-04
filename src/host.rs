@@ -18,8 +18,8 @@ use crate::media::{self, Pipe};
 use crate::profile::Profile;
 use crate::proto::{self, ClientControl, HostInfo, Input, MouseButton, Reply, Request, VideoFrame};
 use crate::{
-    clipboard, cursor, hosting, lan, linked, net, power, preview, seat, stages, sync, tailnet,
-    transfer, update,
+    clipboard, cursor, framelink, hosting, lan, linked, net, pacer, power, preview, seat, stages,
+    sync, tailnet, transfer, update,
 };
 
 pub struct Options {
@@ -791,38 +791,34 @@ async fn reply_with(
     .await?
 }
 
-/// Drops delta frames until the next keyframe, and asks the encoder for one.
-/// Needed whenever a frame is skipped, since later frames depend on it.
+/// Asks the encoder for a keyframe. The pacer decides when, and asks again
+/// if the encoder missed a request.
 #[derive(Clone)]
-struct KeyframeGate {
-    waiting: Arc<AtomicBool>,
+struct Keyframes {
     sink: AppSink,
 }
 
-impl KeyframeGate {
+impl Keyframes {
     fn request(&self) {
-        if !self.waiting.swap(true, Ordering::AcqRel) {
-            let event = gstreamer_video::UpstreamForceKeyUnitEvent::builder()
-                .all_headers(true)
-                .build();
-            self.sink.send_event(event);
-        }
+        let event = gstreamer_video::UpstreamForceKeyUnitEvent::builder()
+            .all_headers(true)
+            .build();
+        self.sink.send_event(event);
     }
+}
 
-    /// Returns false if this frame must be skipped.
-    fn admit(&self, keyframe: bool) -> bool {
-        if keyframe {
-            self.waiting.store(false, Ordering::Release);
-            true
-        } else {
-            !self.waiting.load(Ordering::Acquire)
-        }
-    }
+/// A frame from the encoder, numbered so the pacer notices frames dropped on
+/// the way (`pacer::Encoded::seq`).
+struct EncodedFrame {
+    seq: u64,
+    frame: VideoFrame,
 }
 
 struct Video {
     _pipe: Pipe,
-    gate: KeyframeGate,
+    keyframes: Keyframes,
+    /// The encoder element, for bitrate changes.
+    enc: gst::Element,
     encoder: String,
     fps: u32,
     width: u32,
@@ -836,7 +832,7 @@ fn start_video(
     settings: media::EncoderSettings,
     viewer: proto::Viewer,
     clock: Instant,
-    frames: mpsc::Sender<VideoFrame>,
+    frames: mpsc::Sender<EncodedFrame>,
     cancelled: &AtomicBool,
 ) -> Result<Video> {
     media::init()?;
@@ -882,26 +878,27 @@ fn try_video(
     settings: media::EncoderSettings,
     fps: u32,
     clock: Instant,
-    frames: mpsc::Sender<VideoFrame>,
+    frames: mpsc::Sender<EncodedFrame>,
     budget: Duration,
     cancelled: &AtomicBool,
 ) -> Result<Video> {
     let deadline = Instant::now() + budget;
     let mut pipe = Pipe::parse(&media::host_video(encoder, fps))?;
-    media::configure_encoder(&pipe.get("enc")?, encoder, settings, fps);
+    let enc = pipe.get("enc")?;
+    let ignored = media::configure_encoder(&enc, encoder, settings, fps);
+    if !ignored.is_empty() {
+        log::info!("{encoder} ignored {}", ignored.join(", "));
+    }
     let sink = pipe
         .get("sink")?
         .downcast::<AppSink>()
         .map_err(|_| anyhow!("sink is not an appsink"))?;
-    let gate = KeyframeGate {
-        waiting: Arc::new(AtomicBool::new(false)),
-        sink: sink.clone(),
-    };
+    let keyframes = Keyframes { sink: sink.clone() };
     let stages = time_stages(&pipe);
 
     let (ready_tx, ready_rx) = std::sync::mpsc::sync_channel::<Result<(u32, u32), String>>(2);
     let mut first = Some(ready_tx);
-    let cb_gate = gate.clone();
+    let mut seq = 0u64;
     sink.set_callbacks(
         AppSinkCallbacks::builder()
             .new_sample(move |sink| {
@@ -918,16 +915,11 @@ fn try_video(
                 }
                 let buffer = sample.buffer().ok_or(gst::FlowError::Error)?;
                 let keyframe = !buffer.flags().contains(gst::BufferFlags::DELTA_UNIT);
-                if !cb_gate.admit(keyframe) {
+                seq += 1;
+                // A full queue drops the frame here; the gap in `seq` tells the
+                // pacer to wait for a keyframe.
+                let Ok(slot) = frames.try_reserve() else {
                     return Ok(gst::FlowSuccess::Ok);
-                }
-                let slot = match frames.try_reserve() {
-                    Ok(slot) => slot,
-                    Err(mpsc::error::TrySendError::Full(())) => {
-                        cb_gate.request();
-                        return Ok(gst::FlowSuccess::Ok);
-                    }
-                    Err(mpsc::error::TrySendError::Closed(())) => return Ok(gst::FlowSuccess::Ok),
                 };
                 let encode = buffer.pts().and_then(|pts| {
                     stages
@@ -936,15 +928,18 @@ fn try_video(
                         .encoded(pts.nseconds(), Instant::now())
                 });
                 let map = buffer.map_readable().map_err(|_| gst::FlowError::Error)?;
-                slot.send(VideoFrame {
-                    timestamp_us: clock.elapsed().as_micros() as u64,
-                    keyframe,
-                    data: map.as_slice().to_vec(),
-                    host: encode.map(|d| proto::HostTimings {
-                        encode_us: micros(d),
-                        queue_us: 0,
-                    }),
-                    transfer: Duration::ZERO,
+                slot.send(EncodedFrame {
+                    seq,
+                    frame: VideoFrame {
+                        timestamp_us: clock.elapsed().as_micros() as u64,
+                        keyframe,
+                        data: map.as_slice().to_vec(),
+                        host: encode.map(|d| proto::HostTimings {
+                            encode_us: micros(d),
+                            queue_us: 0,
+                        }),
+                        transfer: Duration::ZERO,
+                    },
                 });
                 Ok(gst::FlowSuccess::Ok)
             })
@@ -973,7 +968,8 @@ fn try_video(
     };
     Ok(Video {
         _pipe: pipe,
-        gate,
+        keyframes,
+        enc,
         encoder: encoder.to_string(),
         fps,
         width,
@@ -1068,36 +1064,70 @@ fn start_audio(
     }
 }
 
-/// Encoded frames, with the delay limit applied.
-struct Frames {
-    rx: mpsc::Receiver<VideoFrame>,
-    gate: KeyframeGate,
+/// Encoded frames on their way to the viewer, paced by `pacer::Pacer`.
+struct VideoOut {
+    frames: mpsc::Receiver<EncodedFrame>,
+    keyframes: Keyframes,
+    enc: gst::Element,
+    encoder: String,
+    fps: u32,
     clock: Instant,
-    max_age: Duration,
-    skipping: bool,
+    config: pacer::Config,
 }
 
-impl Frames {
-    /// The next frame worth sending. Frames that waited too long are dropped,
-    /// along with later delta frames, until a fresh keyframe arrives.
-    async fn next(&mut self) -> Option<VideoFrame> {
+impl VideoOut {
+    /// Sends frames until the encoder stops, each on its own stream, and
+    /// carries out the pacer's decisions: cancelling frames that went stale
+    /// on the wire, asking for keyframes and changing the bitrate.
+    async fn stream(&mut self, conn: &quinn::Connection, timings: bool) -> Result<()> {
+        let mut pacer = pacer::Pacer::new(self.config);
+        let mut link = framelink::Sender::new(conn.clone());
+        let mut tick = tokio::time::interval(Duration::from_millis(5));
+        tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
         loop {
-            let frame = self.rx.recv().await?;
-            let age = self
-                .clock
-                .elapsed()
-                .saturating_sub(Duration::from_micros(frame.timestamp_us));
-            if age > self.max_age || (self.skipping && !frame.keyframe) {
-                self.skipping = true;
-                self.gate.request();
-                continue;
+            let (actions, mut frame) = tokio::select! {
+                encoded = self.frames.recv() => {
+                    let Some(EncodedFrame { seq, mut frame }) = encoded else {
+                        return Ok(());
+                    };
+                    let now = self.clock.elapsed();
+                    pacer.round_trip(conn.rtt());
+                    if !timings {
+                        frame.host = None;
+                    } else if let Some(t) = &mut frame.host {
+                        let age = now.saturating_sub(Duration::from_micros(frame.timestamp_us));
+                        t.queue_us = micros(age);
+                    }
+                    let info = pacer::Encoded { seq, keyframe: frame.keyframe };
+                    (pacer.encoded(now, info), Some(frame))
+                }
+                id = link.delivered() => {
+                    pacer.delivered(id);
+                    continue;
+                }
+                feedback = framelink::read_feedback(conn) => {
+                    (pacer.feedback(self.clock.elapsed(), feedback?), None)
+                }
+                _ = tick.tick() => (pacer.tick(self.clock.elapsed()), None),
+            };
+            for action in actions {
+                match action {
+                    pacer::Action::Send { id } => {
+                        if let Some(frame) = frame.take() {
+                            link.send(id, frame);
+                        }
+                    }
+                    pacer::Action::Reset { id } => link.reset(id),
+                    pacer::Action::RequestKeyframe => self.keyframes.request(),
+                    pacer::Action::SetBitrate(kbps) => {
+                        log::debug!("video bitrate now {kbps} kbit/s");
+                        media::apply(
+                            &self.enc,
+                            &media::bitrate_props(&self.encoder, kbps, self.fps),
+                        );
+                    }
+                }
             }
-            self.skipping = false;
-            let mut frame = frame;
-            if let Some(t) = &mut frame.host {
-                t.queue_us = micros(age);
-            }
-            return Some(frame);
         }
     }
 }
@@ -1121,8 +1151,8 @@ impl Failures {
 
 /// A running desktop capture and input injector.
 struct Desktop {
-    frames: Frames,
-    gate: KeyframeGate,
+    video: VideoOut,
+    keyframes: Keyframes,
     input: mpsc::Sender<Input>,
     failures: Failures,
     accepted: proto::Session,
@@ -1239,7 +1269,8 @@ impl Desktop {
         };
         let Video {
             _pipe: video_pipe,
-            gate,
+            keyframes,
+            enc,
             encoder,
             fps,
             width,
@@ -1255,14 +1286,16 @@ impl Desktop {
             move || inject(input_rx, screen, ready, cancelled)
         });
         let desktop = Desktop {
-            frames: Frames {
-                rx: frames_rx,
-                gate: gate.clone(),
+            video: VideoOut {
+                frames: frames_rx,
+                keyframes: keyframes.clone(),
+                enc,
+                encoder: encoder.clone(),
+                fps,
                 clock,
-                max_age: Duration::from_millis(profile.max_send_age_ms()),
-                skipping: false,
+                config: pacer::Config::new(profile, encoder_settings.bitrate_kbps()),
             },
-            gate,
+            keyframes,
             input,
             failures: Failures {
                 video: errors,
@@ -1375,40 +1408,29 @@ async fn session(
         .await??;
 
         let Desktop {
-            frames,
-            gate,
+            video,
+            keyframes,
             input,
             failures,
             pointer,
             ..
         } = &mut desktop;
-        // The viewer takes the first stream the host opens as video and the
-        // second as pointer shapes.
-        let mut out = conn.open_uni().await?;
         let mut shapes_out = match pointer {
             Some(_) => {
                 log::info!("the viewer draws the pointer");
-                Some(conn.open_uni().await?)
+                Some(framelink::open_pointer(conn).await?)
             }
             None => None,
         };
         let capture = pointer.as_ref().map(|p| p.capture.clone());
-        let writer = async {
-            while let Some(mut frame) = frames.next().await {
-                if !timings {
-                    frame.host = None;
-                }
-                frame.write(&mut out).await?;
-            }
-            anyhow::Ok(())
-        };
+        let writer = video.stream(conn, timings);
 
         let control = async {
             // An older viewer drops the reply half once it has read Accepted.
             let _ = proto::write_msg(&mut ctl_send, &proto::HostControl::ClipboardAvailable).await;
             while let Some(msg) = proto::read_msg::<ClientControl>(&mut ctl_recv).await? {
                 match msg {
-                    ClientControl::RequestKeyframe => gate.request(),
+                    ClientControl::RequestKeyframe => keyframes.request(),
                     ClientControl::EnableClipboard => {
                         let result = match clipboard::Sync::start(clipboard::Side::Host) {
                             Ok(mut clipboard) => {
@@ -1695,8 +1717,8 @@ mod local_host_smoke {
                     let (_, _, busy) = desktop_request(&endpoint, addr, Profile::Game).await?;
                     assert!(matches!(busy, Reply::Refused(reason) if reason.contains("already in a session")));
                 }
-                let mut video = conn.accept_uni().await?;
-                let frame = tokio::time::timeout(Duration::from_secs(3), VideoFrame::read(&mut video, false))
+                let (mut video, _) = crate::framelink::accept(conn.clone(), false);
+                let (_, frame) = tokio::time::timeout(Duration::from_secs(3), video.next())
                     .await??
                     .context("host closed video before sending a frame")?;
                 assert!(!frame.data.is_empty());

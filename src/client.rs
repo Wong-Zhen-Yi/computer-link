@@ -28,10 +28,9 @@ use crate::net::Traffic;
 use crate::profile::Profile;
 use crate::proto::{
     self, FileFeatures, Hello, Input, InputFeatures, MouseButton, Reply, Request, Session,
-    VideoFrame,
 };
 use crate::tailnet::{self, Path};
-use crate::{clipboard, net, performance, stages, transfer};
+use crate::{clipboard, framelink, net, pacer, performance, stages, transfer};
 
 #[cfg(target_os = "linux")]
 mod stats_border;
@@ -491,6 +490,9 @@ pub(crate) async fn open_lan(
 
 /// How much longer the other LAN paths get once the first answers, so a
 /// quicker one (a cable next to Wi-Fi) still wins when it answers a little later.
+/// Stream priority for keyboard and mouse input. Higher goes first.
+const INPUT_PRIORITY: i32 = 10;
+
 const LAN_GRACE: Duration = Duration::from_millis(150);
 
 /// Races a QUIC connection to every host address on a subnet this computer
@@ -1835,12 +1837,41 @@ async fn receive_video(
     pointer: Option<EventLoopProxy<UserEvent>>,
     progress: Option<PlaybackWatch>,
 ) -> Result<()> {
-    let mut recv = conn.accept_uni().await.context("waiting for video")?;
-    // A host that sends pointer shapes opens their stream next.
+    let (mut frames, shapes) = framelink::accept(conn.clone(), timings);
     if let Some(proxy) = pointer {
-        tokio::spawn(receive_pointer(conn.clone(), proxy));
+        tokio::spawn(receive_pointer(conn.clone(), shapes, proxy));
     }
-    while let Some(frame) = VideoFrame::read(&mut recv, timings).await? {
+    // Decides which frames reach the decoder, and reports queueing delay to
+    // the host's pacer every 50 ms.
+    let started = Instant::now();
+    let receiver = Arc::new(Mutex::new(pacer::Receiver::default()));
+    let reporter = tokio::spawn({
+        let conn = conn.clone();
+        let receiver = receiver.clone();
+        async move {
+            let mut tick = tokio::time::interval(Duration::from_millis(50));
+            loop {
+                tick.tick().await;
+                let feedback = receiver.lock().unwrap().feedback(started.elapsed());
+                if let Some(feedback) = feedback {
+                    framelink::send_feedback(&conn, feedback);
+                }
+            }
+        }
+    });
+    let _reporter = AbortOnDrop(reporter);
+    while let Some((id, frame)) = frames.next().await? {
+        let backlog = queued_frames(&src);
+        let decode = receiver.lock().unwrap().arrived(
+            started.elapsed(),
+            id,
+            frame.keyframe,
+            Duration::from_micros(frame.timestamp_us),
+            backlog,
+        );
+        if !decode {
+            continue;
+        }
         if progress
             .as_ref()
             .is_some_and(|p| p.lock().unwrap().input(Instant::now()))
@@ -1875,8 +1906,29 @@ async fn receive_video(
     Ok(())
 }
 
-async fn receive_pointer(conn: quinn::Connection, proxy: EventLoopProxy<UserEvent>) {
-    let Ok(mut recv) = conn.accept_uni().await else {
+/// Frames waiting in `src` for the decoder. GStreamer before 1.20 can't say.
+fn queued_frames(src: &AppSrc) -> usize {
+    if src.find_property("current-level-buffers").is_none() {
+        return 0;
+    }
+    src.property::<u64>("current-level-buffers") as usize
+}
+
+/// Aborts a task when dropped.
+struct AbortOnDrop(tokio::task::JoinHandle<()>);
+
+impl Drop for AbortOnDrop {
+    fn drop(&mut self) {
+        self.0.abort();
+    }
+}
+
+async fn receive_pointer(
+    conn: quinn::Connection,
+    shapes: tokio::sync::oneshot::Receiver<quinn::RecvStream>,
+    proxy: EventLoopProxy<UserEvent>,
+) {
+    let Ok(mut recv) = shapes.await else {
         return;
     };
     loop {
@@ -1911,11 +1963,38 @@ async fn receive_audio(conn: quinn::Connection, src: AppSrc, playout: Arc<Playou
     }
 }
 
+/// Folds runs of pointer motion that piled up while the stream was busy into
+/// one move each, so a fast mouse can't build a backlog. Nothing moves across
+/// a click, key or any other input, so their order and positions hold.
+fn merge_motion(queued: impl IntoIterator<Item = Input>) -> Vec<Input> {
+    let mut out: Vec<Input> = Vec::new();
+    for msg in queued {
+        match (out.last_mut(), msg) {
+            (Some(Input::MouseRel { dx, dy }), Input::MouseRel { dx: x, dy: y }) => {
+                *dx = dx.saturating_add(x);
+                *dy = dy.saturating_add(y);
+            }
+            (Some(last @ Input::MouseAbs { .. }), msg @ Input::MouseAbs { .. }) => *last = msg,
+            (_, msg) => out.push(msg),
+        }
+    }
+    out
+}
+
 async fn send_input(conn: quinn::Connection, mut rx: mpsc::UnboundedReceiver<Input>) {
     let result = async {
         let mut send = conn.open_uni().await?;
-        while let Some(msg) = rx.recv().await {
-            proto::write_msg(&mut send, &msg).await?;
+        // Input goes ahead of anything else this viewer sends, such as files
+        // dropped on the window.
+        send.set_priority(INPUT_PRIORITY)?;
+        while let Some(first) = rx.recv().await {
+            let mut queued = vec![first];
+            while let Ok(msg) = rx.try_recv() {
+                queued.push(msg);
+            }
+            for msg in merge_motion(queued) {
+                proto::write_msg(&mut send, &msg).await?;
+            }
         }
         anyhow::Ok(())
     };
@@ -2002,6 +2081,54 @@ async fn report(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn pointer_motion_waiting_to_be_sent_is_merged() {
+        let queued = vec![
+            Input::MouseRel { dx: 3, dy: -1 },
+            Input::MouseRel { dx: 4, dy: 2 },
+            Input::MouseRel { dx: -1, dy: 0 },
+            Input::MouseAbs { x: 0.1, y: 0.2 },
+            Input::MouseAbs { x: 0.3, y: 0.4 },
+        ];
+        assert_eq!(
+            merge_motion(queued),
+            vec![
+                Input::MouseRel { dx: 6, dy: 1 },
+                Input::MouseAbs { x: 0.3, y: 0.4 },
+            ]
+        );
+    }
+
+    #[test]
+    fn merging_never_moves_motion_across_clicks_or_keys() {
+        let click = |down| Input::Button {
+            button: MouseButton::Left,
+            down,
+        };
+        let queued = vec![
+            Input::MouseRel { dx: 1, dy: 1 },
+            click(true),
+            Input::MouseRel { dx: 2, dy: 2 },
+            Input::MouseRel { dx: 3, dy: 3 },
+            click(false),
+            Input::MouseAbs { x: 0.5, y: 0.5 },
+            Input::Text { text: "a".into() },
+            Input::MouseAbs { x: 0.6, y: 0.6 },
+        ];
+        assert_eq!(
+            merge_motion(queued),
+            vec![
+                Input::MouseRel { dx: 1, dy: 1 },
+                click(true),
+                Input::MouseRel { dx: 5, dy: 5 },
+                click(false),
+                Input::MouseAbs { x: 0.5, y: 0.5 },
+                Input::Text { text: "a".into() },
+                Input::MouseAbs { x: 0.6, y: 0.6 },
+            ]
+        );
+    }
 
     #[test]
     fn playback_stall_requires_sustained_input_without_output() {

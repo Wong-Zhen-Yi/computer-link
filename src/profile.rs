@@ -25,8 +25,9 @@ impl Profile {
         }
     }
 
-    /// A frame older than this when it reaches the network is dropped, and the
-    /// encoder is asked for a fresh keyframe, so delay can't pile up.
+    /// A frame the viewer hasn't received this long (plus a round trip) after
+    /// it was encoded is cancelled, and the encoder is asked for a fresh
+    /// keyframe, so delay can't pile up (`pacer::Pacer`).
     pub fn max_send_age_ms(self) -> u64 {
         match self {
             Profile::Work | Profile::Game => 80,

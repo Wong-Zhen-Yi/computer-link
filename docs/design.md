@@ -50,6 +50,8 @@ input tests. Not yet tested between two machines.
 | `src/proto.rs`, `src/profile.rs` | Wire framing and desktop presets |
 | `src/routes.rs` | The "Connect over" choice for each other computer (`routes.json`, shared by the launcher and the host process), swapped with that computer on every launcher probe (`RouteNote`) so both keep the newer one |
 | `src/media.rs`, `src/host.rs`, `src/client.rs` | Desktop capture, audio, input and playback |
+| `src/pacer.rs` | Video latency policy, with no I/O: the host's `Pacer` (which frames go out, cancelling frames that went stale on the wire, keyframe requests and retries, bitrate) and the viewer's `Receiver` (which frames reach the decoder, queueing delay for `Feedback`). Its tests drive both over a simulated link |
+| `src/framelink.rs` | Desktop video on the wire: a QUIC stream per frame that the host can cancel, the pointer-shape stream, and the viewer's feedback datagrams |
 | `src/performance.rs` | Local viewer performance log |
 | `src/stages.rs` | Per-frame stage timing: the host's capture-to-encoder clock, matching frames by PTS through a pipeline stage, and the viewer's per-sample stage averages |
 | `src/cursor.rs` | The X11 host's pointer shape (XFIXES), sent to a viewer that draws the pointer itself |
@@ -165,9 +167,18 @@ after capture.
   fingerprint of the last remote clipboard write so viewers skip remote text
   when choosing which local copies to send. The host orders concurrent updates.
   Older builds can still connect using the original handshake.
-- Video goes over one reliable QUIC stream, one length-prefixed H.264 access
-  unit per frame. The design originally planned datagrams for video; a reliable
-  stream avoids having to build loss recovery for multi-packet frames.
+- Video: every H.264 access unit goes on its own reliable QUIC uni stream
+  (`framelink`). Each stream the host opens starts with a kind byte (0 video,
+  1 pointer shapes). A video stream then carries the frame's id (the encoder's
+  sequence number, 8 bytes) and one `proto::VideoFrame`. The host opens the
+  streams in frame order and turns off Quinn's round-robin between streams of
+  equal priority (`send_fairness(false)`), so the oldest frame, which the next
+  one needs to decode, goes out first. The viewer reads them in the order it
+  accepts them and skips any the host reset. Its stream limit is 512. A stream
+  per frame lets the host cancel a frame that is no longer worth sending:
+  `reset` drops whatever of it is still queued in Quinn and stops
+  retransmissions. A single stream couldn't take bytes back once written.
+  Changing this framing raised `proto::VERSION` to 2.
   Each frame has a 13-byte header (length, host timestamp, keyframe flag).
   When the viewer asks for `MediaFeatures::timings` in its session `Hello`
   and the host agrees in `Reply::Accepted`, the header grows by eight bytes of
@@ -188,22 +199,48 @@ after capture.
   `proto::VideoFrame` owns framing on both sides. The host reserves a queue
   slot before copying an encoded frame out of GStreamer, then hands that
   payload directly to Quinn along with its header.
-- To keep delay from building up, the host bounds the queue between encoder and
-  network, uses a 256 KiB QUIC send window for direct LAN Work / Game sessions
-  (1 MiB for other desktop sessions), and drops a frame when it is older
-  than the profile allows (80 ms for Work / Game and 400 ms for legacy desktop
-  Video). After a drop
-  it skips delta frames and forces a keyframe.
+- Latency policy lives in `pacer.rs`. It has no I/O: `host::VideoOut` and the
+  viewer's `receive_video` feed it events and carry out its decisions.
+  - The appsink callback numbers every encoded frame. A frame dropped because
+    the four-frame queue to the network is full leaves a gap in the numbers.
+  - The `Pacer` sends each frame unless it is waiting for a keyframe. A gap
+    or a viewer report of `need_keyframe` starts that wait. While waiting it
+    asks the encoder for a keyframe, and asks again every 100 ms until one
+    comes. A request can be lost: NVENC runs with an infinite GOP.
+  - A keyframe resets every older frame still on the wire.
+  - When a frame isn't acknowledged within the profile's limit plus one round
+    trip (80 ms for Work / Game, 400 ms for legacy Video), the pacer resets
+    it and every later frame. It then cuts the bitrate to 70% and waits for
+    a keyframe.
+  - Bitrate follows the viewer's `Feedback`, sent as a datagram every 50 ms.
+    The report carries the least queueing delay any frame met since the last
+    one, measured against the smallest arrival offset of the last 10 to 20
+    seconds. Above 10 ms the bitrate drops to 80%, at most once per round
+    trip. Below 5 ms it rises by 1/40 of the session's starting bitrate every
+    100 ms, no sooner than 500 ms after a cut. It never goes above the
+    starting bitrate (30 Mbit/s, or 45 Mbit/s on direct LAN) or below a tenth
+    of it. `media::bitrate_props` turns a rate into encoder properties,
+    rescaling the two-frame VBV / CPB with it.
+  - The viewer's `Receiver` passes a frame to the decoder only when it follows
+    the last one decoded or is a keyframe. It skips to the next keyframe when
+    three frames are already waiting in the decoder's appsrc.
+  - The host's QUIC send window stays 256 KiB for direct LAN Work / Game
+    sessions and 1 MiB for other desktop sessions.
 - Audio uses QUIC datagrams: 10 ms Opus packets, with loss concealed by the
-  decoder.
+  decoder. The viewer's audio appsrc keeps at most 60 ms and drops the oldest
+  sound. Its sink doesn't sync to the clock, so without a limit any stall
+  left a backlog that played late for the rest of the session.
 - Input uses a client-to-host stream. Keys travel as physical key codes, so
   games and keyboard layouts behave like a local keyboard. Absolute mouse
   positions are sent as fractions of the host screen. A captured mouse sends
-  relative motion.
+  relative motion. Motion that piles up while the stream is busy is merged
+  into one move (`client::merge_motion`), never across a click, key or text.
+  The input stream has a higher QUIC priority than anything else the viewer
+  sends.
 - Pointer: an interactive viewer sets `Viewer::cursor`. An X11 host then
   watches the pointer through XFIXES (`cursor::Watcher`), turns
-  `show-pointer` off on `ximagesrc`, and opens a second uni stream right after
-  the video stream (the viewer accepts them in that order). It sends
+  `show-pointer` off on `ximagesrc`, and opens the pointer-shape stream (kind
+  byte 1, priority above video). It sends
   `Cursor::Shape` the first time it sees an image (straight RGBA, scaled down
   by halves to fit in one message) and `Cursor::Show { id }` after that. The
   viewer makes each shape its window cursor, so the pointer moves as fast as
@@ -975,8 +1012,9 @@ See the [automatic background hosting spec and acceptance checks](always-on-host
 
 ## Known limits
 
-- Latency will trail Moonlight until frame pacing, loss recovery and bitrate
-  control have been tuned.
+- Latency will trail Moonlight until the pacer's thresholds have been tuned on
+  real networks. A lost packet still holds back the frames after it for one
+  retransmit, since they depend on it.
 - Multi-monitor Linux hosts stream the whole X screen.
 - Login screens, Windows administrator prompts and Wayland need extra work.
 - macOS hosting requires Screen Recording and Accessibility permissions.
