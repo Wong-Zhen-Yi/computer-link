@@ -684,6 +684,10 @@ impl Drop for Pipe {
     fn drop(&mut self) {
         self.stop.store(true, Ordering::Relaxed);
         let _ = self.pipeline.set_state(gst::State::Null);
+        if let Some(bus) = self.pipeline.bus() {
+            // Wake `bus.timed_pop` immediately instead of waiting out its poll timeout.
+            bus.set_flushing(true);
+        }
         if let Some(w) = self.watcher.take() {
             let _ = w.join();
         }

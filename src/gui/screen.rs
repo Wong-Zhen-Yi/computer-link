@@ -85,6 +85,7 @@ impl Gui {
         ui: &mut Ui,
         available: bool,
         can_connect: bool,
+        busy: bool,
         height: f32,
         unavailable: &str,
     ) {
@@ -140,9 +141,14 @@ impl Gui {
                 ui.allocate_exact_size(vec2(ui.available_width(), picture), Sense::click());
             self.paint_screen(ui, rect, &target, available, unavailable, status.as_ref());
             if shown && can_connect {
+                let hover = if busy {
+                    "Double-click to take over"
+                } else {
+                    "Double-click to connect"
+                };
                 let response = response
                     .on_hover_cursor(CursorIcon::PointingHand)
-                    .on_hover_text("Double-click to connect");
+                    .on_hover_text(hover);
                 if response.double_clicked() {
                     self.connect(&ctx, target.clone(), target.clone());
                 }

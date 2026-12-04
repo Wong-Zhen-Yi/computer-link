@@ -2,7 +2,7 @@
 
 use std::collections::HashSet;
 use std::net::{IpAddr, Ipv4Addr, SocketAddr};
-use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, Condvar, Mutex};
 use std::time::{Duration, Instant};
 
@@ -107,6 +107,8 @@ async fn listen(
             tailnet: Mutex::new(Err("starting".into())),
             slot: watch::channel(None).0,
             in_session: watch::channel(false).0,
+            takeover_waiters: AtomicUsize::new(0),
+            relock: Arc::new(Mutex::new(None)),
             encoder: opts.encoder.clone(),
             state: state.clone(),
             tickets: Default::default(),
@@ -248,6 +250,11 @@ struct Shared {
     slot: watch::Sender<Option<Holder>>,
     /// True while a desktop session is active, so screen previews pause capture.
     in_session: watch::Sender<bool>,
+    /// Viewers waiting in `take_over` to claim the desktop session slot.
+    takeover_waiters: AtomicUsize,
+    /// A desktop unlock (`seat::Relock`) handed directly to an incoming
+    /// takeover so the screen doesn't relock between sessions.
+    relock: Arc<Mutex<Option<seat::Relock>>>,
     encoder: Option<String>,
     state: watch::Sender<hosting::State>,
     program: Option<Arc<update::Program>>,
@@ -340,35 +347,79 @@ impl Shared {
         claimed.then_some(BusyGuard { shared: self, id })
     }
 
+    fn takeover_waiting(&self) -> bool {
+        self.takeover_waiters.load(Ordering::Acquire) > 0
+    }
+
+    fn stash_relock(&self, relock: Option<seat::Relock>) {
+        if let Some(relock) = relock {
+            let previous = self.relock.lock().unwrap().replace(relock);
+            drop(previous);
+        }
+    }
+
+    fn release_unused_relock(&self) {
+        let orphan = {
+            let holder = self.slot.borrow();
+            if holder.is_none() && !self.takeover_waiting() {
+                self.relock.lock().unwrap().take()
+            } else {
+                None
+            }
+        };
+        if let Some(relock) = orphan {
+            drop_relock_async(relock);
+        }
+    }
+
     /// Takes the desktop session slot, first ending the session that holds
     /// it. One viewer at a time: the newest one wins.
-    async fn take_over(
+    async fn take_over(&self, device: &str, conn: &quinn::Connection) -> TakeOver<'_> {
+        self.take_over_within(device, conn, TAKEOVER_WAIT).await
+    }
+
+    async fn take_over_within(
         &self,
         device: &str,
         conn: &quinn::Connection,
-    ) -> Result<BusyGuard<'_>, String> {
-        let deadline = tokio::time::Instant::now() + TAKEOVER_WAIT;
+        wait: Duration,
+    ) -> TakeOver<'_> {
+        let _waiting = TakeoverWaiter::enter(self);
+        let deadline = tokio::time::Instant::now() + wait;
         let mut slot = self.slot.subscribe();
+        let mut last_closed: Option<u64> = None;
         loop {
+            if conn.close_reason().is_some() {
+                return TakeOver::Closed;
+            }
             if let Some(guard) = self.claim(device, conn) {
-                return Ok(guard);
+                return TakeOver::Claimed(guard);
             }
             let holder = slot
                 .borrow_and_update()
                 .as_ref()
-                .map(|h| (h.device.clone(), h.conn.clone()));
-            if let Some((previous, old)) = holder {
+                .map(|h| (h.id, h.device.clone(), h.conn.clone()));
+            let Some((id, previous, old)) = holder else {
+                continue;
+            };
+            if last_closed != Some(id) {
                 log::info!("{device} is taking over the desktop from {previous}");
                 let why = format!("{device} took over this desktop");
                 old.close(proto::TAKEN_OVER.into(), why.as_bytes());
+                last_closed = Some(id);
             }
-            // The guard `wait_for` returns holds the slot's read lock, so it
-            // must be gone before the next `claim`.
-            let freed = tokio::time::timeout_at(deadline, slot.wait_for(Option::is_none))
-                .await
-                .is_ok_and(|freed| freed.is_ok());
-            if !freed {
-                return Err("the session already running didn't end in time; try again".into());
+            // Wait for any change to the slot rather than strictly `None`, so
+            // if a third viewer sneaks in before us we close it too instead of
+            // sitting until the timeout.
+            tokio::select! {
+                _ = conn.closed() => return TakeOver::Closed,
+                changed = tokio::time::timeout_at(deadline, slot.changed()) => {
+                    if !matches!(changed, Ok(Ok(()))) {
+                        return TakeOver::Refused(
+                            "the session already running didn't end in time; try again".into(),
+                        );
+                    }
+                }
             }
         }
     }
@@ -378,6 +429,40 @@ impl Shared {
         self.tickets
             .redeem(ticket)
             .or_else(|| self.lan.device_for(&ticket))
+    }
+}
+
+enum TakeOver<'a> {
+    Claimed(BusyGuard<'a>),
+    Refused(String),
+    Closed,
+}
+
+struct TakeoverWaiter<'a> {
+    shared: &'a Shared,
+}
+
+impl<'a> TakeoverWaiter<'a> {
+    fn enter(shared: &'a Shared) -> Self {
+        shared.takeover_waiters.fetch_add(1, Ordering::AcqRel);
+        Self { shared }
+    }
+}
+
+impl Drop for TakeoverWaiter<'_> {
+    fn drop(&mut self) {
+        self.shared.takeover_waiters.fetch_sub(1, Ordering::AcqRel);
+        self.shared.release_unused_relock();
+    }
+}
+
+fn drop_relock_async(relock: seat::Relock) {
+    if let Ok(handle) = tokio::runtime::Handle::try_current() {
+        handle.spawn_blocking(move || drop(relock));
+    } else {
+        let _ = std::thread::Builder::new()
+            .name("relock".into())
+            .spawn(move || drop(relock));
     }
 }
 
@@ -396,6 +481,7 @@ struct BusyGuard<'a> {
 impl Drop for BusyGuard<'_> {
     fn drop(&mut self) {
         let shared = self.shared;
+        let mut orphan = None;
         shared.slot.send_if_modified(|holder| {
             if holder.as_ref().is_none_or(|h| h.id != self.id) {
                 return false;
@@ -403,8 +489,14 @@ impl Drop for BusyGuard<'_> {
             *holder = None;
             shared.in_session.send_replace(false);
             shared.ready();
+            if !shared.takeover_waiting() {
+                orphan = shared.relock.lock().unwrap().take();
+            }
             true
         });
+        if let Some(relock) = orphan {
+            drop_relock_async(relock);
+        }
     }
 }
 
@@ -695,8 +787,9 @@ async fn handle(
     };
     let began = Instant::now();
     let _busy = match shared.take_over(&device, &conn).await {
-        Ok(guard) => guard,
-        Err(why) => return reply(&mut send, Reply::Refused(why)).await,
+        TakeOver::Claimed(guard) => guard,
+        TakeOver::Refused(why) => return reply(&mut send, Reply::Refused(why)).await,
+        TakeOver::Closed => return Ok(()),
     };
     log::info!("{device} requested {profile}");
     if direct_lan && profile.playout_delay_ms() == 0 {
@@ -1384,11 +1477,17 @@ impl Desktop {
         let (audio_failed, audio_errors) = mpsc::unbounded_channel::<String>();
         let cancelled = Arc::new(AtomicBool::new(false));
         let encoder = shared.encoder.clone();
+        let relock_slot = shared.relock.clone();
         let mut startup = tokio::task::spawn_blocking({
             let cancelled = cancelled.clone();
             move || {
+                // Reuse an unlock handed across a takeover, or unlock if locked.
                 // Dropping it on a failed start locks the desktop again.
-                let relock = seat::bring_forward();
+                let relock = relock_slot
+                    .lock()
+                    .unwrap()
+                    .take()
+                    .or_else(seat::bring_forward);
                 let video = start_video(
                     encoder,
                     encoder_settings,
@@ -1486,7 +1585,7 @@ impl Desktop {
         let input_ready = tokio::select! {
             result = tokio::time::timeout_at(deadline, input_ready) => result,
             _ = &mut closed => {
-                desktop.stop().await;
+                desktop.stop(shared).await;
                 return Startup::Closed;
             }
         };
@@ -1496,7 +1595,7 @@ impl Desktop {
             _ => Some("keyboard and mouse initialization timed out".into()),
         };
         if let Some(issue) = issue {
-            desktop.stop().await;
+            desktop.stop(shared).await;
             return Startup::Refused(issue);
         }
         log::info!(
@@ -1507,7 +1606,9 @@ impl Desktop {
     }
 
     /// Stops capture and waits for the injector to release held keys.
-    async fn stop(self) {
+    /// Hands `relock` to `shared` when another viewer is taking over so the
+    /// desktop stays unlocked across the handoff.
+    async fn stop(self, shared: &Shared) {
         let Desktop {
             video,
             pipes,
@@ -1520,6 +1621,12 @@ impl Desktop {
         } = self;
         cancelled.store(true, Ordering::Release);
         drop(input);
+        let relock = if shared.takeover_waiting() {
+            shared.stash_relock(relock);
+            None
+        } else {
+            relock
+        };
         let _ = tokio::task::spawn_blocking(move || {
             drop(video);
             drop(pointer);
@@ -1689,7 +1796,7 @@ async fn session(
         }
     }
     .await;
-    desktop.stop().await;
+    desktop.stop(shared).await;
     result
 }
 
@@ -2753,6 +2860,171 @@ mod tests {
                 MacTextPiece::Return,
             ]
         );
+    }
+
+    fn test_shared() -> Arc<Shared> {
+        Arc::new(Shared {
+            port: proto::DEFAULT_PORT,
+            tailnet: Mutex::new(Err("test".into())),
+            slot: watch::channel(None).0,
+            in_session: watch::channel(false).0,
+            takeover_waiters: AtomicUsize::new(0),
+            relock: Arc::new(Mutex::new(None)),
+            encoder: None,
+            state: watch::channel(hosting::State::Starting).0,
+            program: None,
+            tickets: Default::default(),
+            lan: Arc::new(lan::saved::HostKeys::ephemeral()),
+        })
+    }
+
+    async fn loopback_pair(
+        server: &quinn::Endpoint,
+        client: &quinn::Endpoint,
+    ) -> Result<(quinn::Connection, quinn::Connection)> {
+        let addr = server.local_addr()?;
+        let accept = tokio::spawn({
+            let server = server.clone();
+            async move { anyhow::Ok(server.accept().await.context("no client")?.await?) }
+        });
+        let viewer = crate::client::open(client, addr).await?;
+        let host = accept.await??;
+        Ok((host, viewer))
+    }
+
+    #[tokio::test]
+    async fn takeover_closes_previous_viewer_and_claims_slot() -> Result<()> {
+        let (server, _) = net::test_server("127.0.0.1:0".parse()?)?;
+        let client = net::client()?;
+        let shared = test_shared();
+
+        let (host_a, viewer_a) = loopback_pair(&server, &client).await?;
+        let (host_b, _viewer_b) = loopback_pair(&server, &client).await?;
+
+        let guard_a = shared.claim("alpha", &host_a).expect("slot free");
+        let releaser = async move {
+            let _ = host_a.closed().await;
+            drop(guard_a);
+        };
+        let ((), outcome) = tokio::join!(
+            releaser,
+            shared.take_over_within("beta", &host_b, Duration::from_secs(2)),
+        );
+        let guard_b = match outcome {
+            TakeOver::Claimed(guard) => guard,
+            TakeOver::Refused(why) => bail!("unexpected refusal: {why}"),
+            TakeOver::Closed => bail!("unexpected close"),
+        };
+
+        let closed = tokio::time::timeout(Duration::from_secs(2), viewer_a.closed()).await?;
+        assert!(
+            matches!(
+                &closed,
+                quinn::ConnectionError::ApplicationClosed(c)
+                    if c.error_code == proto::TAKEN_OVER.into()
+                        && c.reason.as_ref() == b"beta took over this desktop"
+            ),
+            "{closed:?}"
+        );
+        assert_eq!(
+            shared.slot.borrow().as_ref().map(|h| h.device.as_str()),
+            Some("beta")
+        );
+        drop(guard_b);
+        assert!(shared.slot.borrow().is_none());
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn takeover_closes_interloper_that_claims_slot_mid_wait() -> Result<()> {
+        let (server, _) = net::test_server("127.0.0.1:0".parse()?)?;
+        let client = net::client()?;
+        let shared = test_shared();
+
+        let (host_a, _viewer_a) = loopback_pair(&server, &client).await?;
+        let (host_b, _viewer_b) = loopback_pair(&server, &client).await?;
+        let (host_c, viewer_c) = loopback_pair(&server, &client).await?;
+
+        let guard_a = shared.claim("alpha", &host_a).expect("slot free");
+        let race = async {
+            // Once beta closes alpha, release alpha and immediately let gamma
+            // take the slot before beta claims it.
+            let _ = host_a.closed().await;
+            drop(guard_a);
+            if let Some(guard_c) = shared.claim("gamma", &host_c) {
+                let _ = host_c.closed().await;
+                drop(guard_c);
+            }
+        };
+        let ((), outcome) = tokio::join!(
+            race,
+            shared.take_over_within("beta", &host_b, Duration::from_secs(2)),
+        );
+        let guard_b = match outcome {
+            TakeOver::Claimed(guard) => guard,
+            TakeOver::Refused(why) => bail!("timed out instead of closing interloper: {why}"),
+            TakeOver::Closed => bail!("unexpected close"),
+        };
+
+        // If gamma won the intermediate race, beta must have closed it with TAKEN_OVER.
+        if let Some(closed) = viewer_c.close_reason() {
+            assert!(
+                matches!(
+                    &closed,
+                    quinn::ConnectionError::ApplicationClosed(c)
+                        if c.error_code == proto::TAKEN_OVER.into()
+                ),
+                "{closed:?}"
+            );
+        }
+        drop(guard_b);
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn takeover_aborts_when_incoming_viewer_closes() -> Result<()> {
+        let (server, _) = net::test_server("127.0.0.1:0".parse()?)?;
+        let client = net::client()?;
+        let shared = test_shared();
+
+        let (host_a, _viewer_a) = loopback_pair(&server, &client).await?;
+        let (host_b, viewer_b) = loopback_pair(&server, &client).await?;
+
+        let _guard_a = shared.claim("alpha", &host_a).expect("slot free");
+        let started = Instant::now();
+        let closer = tokio::spawn(async move {
+            tokio::time::sleep(Duration::from_millis(40)).await;
+            viewer_b.close(0u32.into(), b"never mind");
+        });
+
+        let outcome = shared
+            .take_over_within("beta", &host_b, Duration::from_secs(4))
+            .await;
+        closer.await?;
+        assert!(matches!(outcome, TakeOver::Closed));
+        assert!(started.elapsed() < Duration::from_secs(2));
+        assert!(!shared.takeover_waiting());
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn takeover_times_out_when_previous_session_does_not_end() -> Result<()> {
+        let (server, _) = net::test_server("127.0.0.1:0".parse()?)?;
+        let client = net::client()?;
+        let shared = test_shared();
+
+        let (host_a, _viewer_a) = loopback_pair(&server, &client).await?;
+        let (host_b, _viewer_b) = loopback_pair(&server, &client).await?;
+
+        let _guard_a = shared.claim("alpha", &host_a).expect("slot free");
+        let outcome = shared
+            .take_over_within("beta", &host_b, Duration::from_millis(120))
+            .await;
+        assert!(
+            matches!(outcome, TakeOver::Refused(ref why) if why.contains("didn't end in time"))
+        );
+        assert!(!shared.takeover_waiting());
+        Ok(())
     }
 }
 

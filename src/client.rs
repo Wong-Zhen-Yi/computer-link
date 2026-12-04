@@ -392,6 +392,10 @@ async fn connect(
         Some((Reply::Accepted(session), files, input, media)) => {
             Ok((conn, session, (send, recv), via, (files, input, media)))
         }
+        Some((Reply::Refused(why), _, _, _)) if why == "already in a session" => bail!(
+            "the host refused: already in a session \
+             (update Computer Link on the host to support taking over active sessions)"
+        ),
         Some((Reply::Refused(why), _, _, _)) => bail!("the host refused: {why}"),
         _ => bail!("unexpected reply from the host"),
     }
@@ -1578,6 +1582,24 @@ impl App {
     }
 }
 
+/// Returns the takeover reason when the host closed `conn` with
+/// `proto::TAKEN_OVER`, or `None` for any other close reason.
+fn taken_over_reason(conn: &quinn::Connection) -> Option<String> {
+    match conn.close_reason() {
+        Some(quinn::ConnectionError::ApplicationClosed(close))
+            if close.error_code == proto::TAKEN_OVER.into() =>
+        {
+            let why = String::from_utf8_lossy(&close.reason).into_owned();
+            Some(if why.is_empty() {
+                "another viewer took over this desktop".into()
+            } else {
+                why
+            })
+        }
+        _ => None,
+    }
+}
+
 fn initial_window_size(video: PhysicalSize<u32>, monitor: PhysicalSize<u32>) -> PhysicalSize<u32> {
     let max_width = monitor.width as f64 * 0.9;
     // The sink centers the video, so the right stats border needs an equal
@@ -1638,24 +1660,27 @@ impl ApplicationHandler<UserEvent> for App {
             UserEvent::StreamEnded(id, reason)
                 if id == self.conn.stable_id() && !self.reconnecting =>
             {
-                match self.conn.close_reason() {
-                    Some(quinn::ConnectionError::TimedOut) => {
-                        self.begin_reconnect("connection timed out")
-                    }
+                if let Some(why) = taken_over_reason(&self.conn) {
                     // Another viewer took the desktop: don't take it back.
-                    Some(quinn::ConnectionError::ApplicationClosed(close))
-                        if close.error_code == proto::TAKEN_OVER.into() =>
-                    {
-                        let why = String::from_utf8_lossy(&close.reason).into_owned();
-                        self.user_event(event_loop, UserEvent::Ended(why));
-                    }
-                    _ => self.user_event(event_loop, UserEvent::Ended(reason)),
+                    self.user_event(event_loop, UserEvent::Ended(why));
+                } else if matches!(
+                    self.conn.close_reason(),
+                    Some(quinn::ConnectionError::TimedOut)
+                ) {
+                    self.begin_reconnect("connection timed out");
+                } else {
+                    self.user_event(event_loop, UserEvent::Ended(reason));
                 }
             }
             UserEvent::PlaybackFailed(id, reason)
                 if id == self.conn.stable_id() && !self.reconnecting =>
             {
-                self.playback_failed(event_loop, anyhow!(reason));
+                if let Some(why) = taken_over_reason(&self.conn) {
+                    // Teardown errors after a takeover must not reconnect and steal it back.
+                    self.user_event(event_loop, UserEvent::Ended(why));
+                } else {
+                    self.playback_failed(event_loop, anyhow!(reason));
+                }
             }
             UserEvent::Reconnected(result) => match *result {
                 Ok(connected) => self.resume_connection(event_loop, connected),
@@ -2516,6 +2541,39 @@ mod tests {
             plc_samples > 0,
             "expected opusdec to conceal lost samples: {stats}"
         );
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn taken_over_reason_extracts_message_only_for_takeover_close_code() -> Result<()> {
+        let (server, _) = net::test_server("127.0.0.1:0".parse()?)?;
+        let addr = server.local_addr()?;
+        let client_ep = net::client()?;
+
+        let accept = tokio::spawn({
+            let server = server.clone();
+            async move { anyhow::Ok(server.accept().await.context("no client")?.await?) }
+        });
+        let conn = open(&client_ep, addr).await?;
+        let server_conn = accept.await??;
+        assert_eq!(taken_over_reason(&conn), None);
+
+        server_conn.close(proto::TAKEN_OVER.into(), b"macbook took over this desktop");
+        let _ = conn.closed().await;
+        assert_eq!(
+            taken_over_reason(&conn).as_deref(),
+            Some("macbook took over this desktop")
+        );
+
+        let accept = tokio::spawn({
+            let server = server.clone();
+            async move { anyhow::Ok(server.accept().await.context("no client")?.await?) }
+        });
+        let conn = open(&client_ep, addr).await?;
+        let server_conn = accept.await??;
+        server_conn.close(0u32.into(), b"desktop session ended");
+        let _ = conn.closed().await;
+        assert_eq!(taken_over_reason(&conn), None);
         Ok(())
     }
 

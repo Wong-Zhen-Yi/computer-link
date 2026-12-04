@@ -1094,7 +1094,8 @@ impl Gui {
             }
             _ => format!("{target} isn't hosting on port {}", self.remote_port),
         };
-        self.screen_card(ui, can_share, can_connect, height, &why);
+        let busy = matches!(state, Some(AppState::Busy));
+        self.screen_card(ui, can_share, can_connect, busy, height, &why);
         ui.add_space(GAP - ui.spacing().item_spacing.y);
         if !self.backups.list.is_empty() {
             self.backups_card(ui);
@@ -1623,10 +1624,7 @@ fn device_summary(
 fn session_row(ui: &mut Ui, session: &mut Session, launcher_xid: Option<u32>) -> bool {
     let running = session.proc.running();
     let status = session.proc.status();
-    let state = match (&session.proc.exited, running) {
-        (Some(why), false) => why.clone(),
-        _ => status.text.clone(),
-    };
+    let state = session.proc.display_state(running, &status);
     let waiting = state.starts_with("Connecting") || state.starts_with("No shared");
     let (rect, response) = widgets::row(ui, SESSION_ROW, Sense::hover());
     let painter = ui.painter();

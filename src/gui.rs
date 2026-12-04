@@ -167,6 +167,8 @@ struct Proc {
     stdin: Option<ChildStdin>,
     status: Arc<Mutex<Status>>,
     exited: Option<String>,
+    /// Set when the user stopped this process from the launcher.
+    stopped: bool,
 }
 
 #[derive(Clone, Default)]
@@ -242,6 +244,7 @@ impl Proc {
             stdin,
             status,
             exited: None,
+            stopped: false,
         })
     }
 
@@ -280,6 +283,25 @@ impl Proc {
         self.status.lock().unwrap().clone()
     }
 
+    fn display_state(&self, running: bool, status: &Status) -> String {
+        if running {
+            return status.text.clone();
+        }
+        if self.stopped {
+            return self.exited.clone().unwrap_or_else(|| "Stopped".into());
+        }
+        // Check live status even after exit so the last log line (such as a
+        // refusal error or "session ended: <device> took over this desktop")
+        // is shown even if the reader thread delivers it after `try_wait`.
+        if let Some(error) = &status.error {
+            return error.clone();
+        }
+        if status.text.starts_with("Ended: ") {
+            return status.text.clone();
+        }
+        self.exited.clone().unwrap_or_else(|| status.text.clone())
+    }
+
     fn running(&mut self) -> bool {
         if self.exited.is_some() {
             return false;
@@ -311,6 +333,7 @@ impl Proc {
         let Some(mut child) = self.child.take() else {
             return;
         };
+        self.stopped = true;
         self.exited.get_or_insert_with(|| "Stopped".into());
         self.stdin = None;
         std::thread::spawn(move || {
@@ -1581,6 +1604,7 @@ mod tests {
                     stdin: None,
                     status: Arc::new(Mutex::new(status)),
                     exited: Some("Ended".into()),
+                    stopped: false,
                 },
             });
         }
@@ -1728,5 +1752,49 @@ mod tests {
             ("ERROR", "bad")
         );
         assert_eq!(split_log_line("plain"), ("", "plain"));
+    }
+
+    #[test]
+    fn session_display_state_preserves_takeover_reason_and_late_errors() {
+        let mut status = Status::default();
+        interpret_session(&mut status, "session ended: macbook took over this desktop");
+        let proc = Proc {
+            child: None,
+            stdin: None,
+            status: Arc::new(Mutex::new(status.clone())),
+            exited: Some("Ended".into()),
+            stopped: false,
+        };
+        assert_eq!(
+            proc.display_state(false, &status),
+            "Ended: macbook took over this desktop"
+        );
+
+        // A late error parsed after `try_wait` cached "Stopped (1)" still wins.
+        let late_error = Status {
+            error: Some("the host refused: already in a session".into()),
+            ..Default::default()
+        };
+        let proc = Proc {
+            child: None,
+            stdin: None,
+            status: Arc::new(Mutex::new(late_error.clone())),
+            exited: Some("Stopped (exit status: 1)".into()),
+            stopped: false,
+        };
+        assert_eq!(
+            proc.display_state(false, &late_error),
+            "the host refused: already in a session"
+        );
+
+        // Manually stopping from the launcher still displays "Stopped".
+        let proc = Proc {
+            child: None,
+            stdin: None,
+            status: Arc::new(Mutex::new(status.clone())),
+            exited: Some("Stopped".into()),
+            stopped: true,
+        };
+        assert_eq!(proc.display_state(false, &status), "Stopped");
     }
 }
