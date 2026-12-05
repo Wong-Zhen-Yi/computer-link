@@ -24,6 +24,11 @@ pub const CERT_NAME: &str = "ord";
 /// while still fitting a keyframe plus a couple of delta frames during bursts.
 pub const LAN_DESKTOP_SEND_WINDOW: u64 = 512 * 1024;
 
+/// How much a file or sync connection keeps unacknowledged. Nothing on it is
+/// urgent, and 1 MB per round trip would cap a transfer at 20 MB/s over a
+/// 50 ms Tailscale path.
+pub const FILES_SEND_WINDOW: u64 = 32 * 1024 * 1024;
+
 /// Target kernel UDP send/receive buffer size. A single 45 Mbit/s 60 fps frame
 /// is ~96 KB (keyframes up to ~192 KB), which overflows Windows's 64 KiB and
 /// Linux's default ~106 KiB usable UDP receive buffers at LAN line rate.
@@ -51,9 +56,7 @@ fn transport(traffic: Traffic) -> Arc<quinn::TransportConfig> {
         // drops frames instead of queueing seconds of video.
         .send_window(match traffic {
             Traffic::Desktop => 1024 * 1024,
-            // Nothing on a file connection is urgent, and 1 MB per round trip
-            // would cap an upload at 20 MB/s over a 50 ms Tailscale path.
-            Traffic::Files => 32 * 1024 * 1024,
+            Traffic::Files => FILES_SEND_WINDOW,
         })
         .datagram_receive_buffer_size(Some(512 * 1024))
         .datagram_send_buffer_size(256 * 1024);

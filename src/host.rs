@@ -926,6 +926,9 @@ async fn accept_files(
         // `reply` waits for the refusal to arrive before the connection closes.
         Err(e) => return reply(&mut send, Reply::Refused(format!("{e:#}"))).await,
     };
+    // The host's endpoint uses the desktop transport. Replies and folder
+    // listings flow from here, so give them the file connection's window.
+    conn.set_send_window(net::FILES_SEND_WINDOW);
     // Viewers that know `FileFeatures` read it after the reply; others ignore it.
     tokio::time::timeout(Duration::from_secs(2), async {
         proto::write_msg_with(&mut send, &response, &transfer::FEATURES).await?;
@@ -954,6 +957,10 @@ async fn accept_sync(
         Err(e) => return reply(&mut send, Reply::Refused(format!("{e:#}"))).await,
     };
     log::info!("{device} is syncing {}", root.display());
+    // Pulled files flow from here. The host's endpoint uses the desktop
+    // transport, whose 1 MB window would cap a pull at about 1 MB per round
+    // trip, so give it the file connection's window.
+    conn.set_send_window(net::FILES_SEND_WINDOW);
     let response = Reply::Files {
         host: shared.name(),
         folder: root.display().to_string(),

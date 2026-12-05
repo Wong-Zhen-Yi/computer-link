@@ -855,8 +855,13 @@ window) never reconnects, but the part is kept, so dropping the file again
 continues it.
 
 File connections use `net::Traffic::Files`, which allows 32 MB unacknowledged
-instead of the desktop's 1 MB. That window is what caps an upload over a
-high-latency Tailscale path, at about 1 MB per round trip.
+(`net::FILES_SEND_WINDOW`) instead of the desktop's 1 MB. That window is what
+caps a transfer over a high-latency Tailscale path, at about 1 MB per round
+trip. The host's endpoint is built with the desktop transport, so once it has
+accepted a file or sync connection (`Files`, `FilesTo`, `LanFiles`, `Sync`,
+`LanSync`) it raises that connection's send window to the same 32 MB. Pulled
+files and folder listings flow from the host, and would otherwise be capped
+at 1 MB per round trip.
 
 ## Folder sync
 
