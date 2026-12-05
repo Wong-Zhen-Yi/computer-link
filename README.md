@@ -37,7 +37,7 @@ or `FAIL` (Computer Link needs it).
 | --- | --- |
 | GStreamer plugins for hosting and viewing | Installs missing plugins with `apt-get` on Debian and Ubuntu, or `winget` on Windows |
 | Tailscale | Installs it, starts its service, signs in and turns off Shields Up (`--shields-up=false`) so incoming connections are allowed |
-| Firewall | Allows UDP 47820 for desktop sessions and file transfers and TCP 47820 for the phone power panel on Tailscale in ufw. On Windows, also allows desktop and file traffic from the LAN |
+| Firewall | Allows UDP 47820 for desktop sessions and file transfers and TCP 47820 for the phone power panel on Tailscale in ufw, and UDP 47820 from private and link-local addresses (10.0.0.0/8, 172.16.0.0/12, 192.168.0.0/16, 169.254.0.0/16) for direct LAN sessions. On Windows, also allows desktop and file traffic from the LAN |
 | Computer Link install (Linux) | Installs a per-user copy, the `cl` terminal command and hosting at X11 sign-in |
 | Background host (Linux) | Reports its state. After an update, offers to restart it on the new version |
 | Phone power (Linux and Windows) | Registers a separate power service at sign-in and starts it from a desktop session |
@@ -881,7 +881,8 @@ only the received-files folder.
 
 Both computers need this Computer Link build. The host's firewall must let UDP 47820 in
 from the LAN. On Windows, run `cl config` again to update Computer Link's rule. With ufw
-on Linux, allow the port from your LAN, for example
+on Linux, `cl config` offers rules that allow the port from private and
+link-local addresses. To allow only your own subnet instead, add a rule such as
 `sudo ufw allow from 192.168.1.0/24 to any port 47820 proto udp`.
 
 ## Chrome extension on Linux and Windows

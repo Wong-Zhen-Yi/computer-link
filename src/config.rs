@@ -916,6 +916,98 @@ mod linux {
                 setup.fixed(NAME, ready);
             }
         }
+        lan_firewall(setup, port, rules.as_deref());
+    }
+
+    /// The private and link-local ranges direct LAN sessions come from.
+    const LAN_RANGES: [&str; 4] = [
+        "10.0.0.0/8",
+        "172.16.0.0/12",
+        "192.168.0.0/16",
+        "169.254.0.0/16",
+    ];
+
+    /// Checks that ufw lets direct LAN sessions and file transfers in, and
+    /// offers rules for the ranges it blocks. `rules` is `ufw status`, when
+    /// it could be read without a password.
+    fn lan_firewall(setup: &mut Setup, port: u16, rules: Option<&str>) {
+        const NAME: &str = "Firewall (LAN)";
+        let ready = format!("ufw allows UDP {port} from the LAN");
+        let missing = match rules {
+            Some(rules) => lan_ranges_blocked(rules, port),
+            None => LAN_RANGES.to_vec(),
+        };
+        if missing.is_empty() {
+            setup.report(Mark::Ready, NAME, ready);
+            return;
+        }
+        // A warning, not a problem: without the LAN path, sessions still
+        // work over Tailscale.
+        let problem = match rules {
+            Some(_) => format!(
+                "ufw blocks UDP {port} from {}, so direct LAN sessions fall back to Tailscale",
+                missing.join(", ")
+            ),
+            None => format!("ufw is on. Make sure it allows UDP {port} from your LAN"),
+        };
+        setup.report(Mark::Warning, NAME, problem);
+        let fix = Fix::shell(
+            format!("Allow UDP {port} from private and link-local addresses in ufw?"),
+            &lan_rule_commands(&missing, port),
+        );
+        if setup.offer(&fix) {
+            setup.fixed(NAME, ready);
+        }
+    }
+
+    /// The LAN ranges that no IPv4 rule in `ufw status` output allows UDP
+    /// `port` from. A rule allowing the port from anywhere covers them all.
+    fn lan_ranges_blocked(rules: &str, port: u16) -> Vec<&'static str> {
+        let udp = format!("{port}/udp");
+        let any = port.to_string();
+        let mut sources = Vec::new();
+        for line in rules.lines() {
+            // Drop the comment ufw prints after `#`.
+            let line = line.split('#').next().unwrap_or("");
+            if line.contains("(v6)") {
+                continue;
+            }
+            let words: Vec<&str> = line.split_whitespace().collect();
+            // To [on <interface>] ALLOW [IN] From
+            let Some(allow) = words.iter().position(|w| *w == "ALLOW") else {
+                continue;
+            };
+            if allow != 1 || !(words[0] == udp || words[0] == any) {
+                continue;
+            }
+            let from = words[allow + 1..]
+                .iter()
+                .find(|w| **w != "IN")
+                .copied()
+                .unwrap_or("");
+            sources.push(from.to_string());
+        }
+        if sources.iter().any(|s| s == "Anywhere") {
+            return Vec::new();
+        }
+        LAN_RANGES
+            .into_iter()
+            .filter(|range| !sources.iter().any(|s| s == range))
+            .collect()
+    }
+
+    /// The shell line that adds an allow rule for each of `ranges`.
+    fn lan_rule_commands(ranges: &[&str], port: u16) -> String {
+        ranges
+            .iter()
+            .map(|range| {
+                format!(
+                    "sudo ufw allow from {range} to any port {port} proto udp \
+                     comment 'Computer Link LAN'"
+                )
+            })
+            .collect::<Vec<_>>()
+            .join(" && ")
     }
 
     /// Returns whether the installed copy was replaced.
@@ -1026,6 +1118,60 @@ mod linux {
         super::unregister_agents();
         println!("Your preferences and shared folders are kept.");
         Ok(())
+    }
+
+    #[cfg(test)]
+    mod tests {
+        use super::*;
+
+        const STATUS: &str = "Status: active
+
+To                         Action      From
+--                         ------      ----
+47820/udp on tailscale0    ALLOW       Anywhere                   # Computer Link
+47820/tcp on tailscale0    ALLOW       Anywhere                   # Computer Link phone power
+47820/udp                  ALLOW       192.168.0.0/16             # Computer Link LAN
+47820/udp                  ALLOW       10.0.0.0/8
+22/tcp                     ALLOW       172.16.0.0/12
+47820/udp (v6) on tailscale0 ALLOW     Anywhere (v6)
+";
+
+        #[test]
+        fn finds_the_lan_ranges_ufw_blocks() {
+            // Rules on tailscale0 and for other ports don't count.
+            assert_eq!(
+                lan_ranges_blocked(STATUS, 47820),
+                ["172.16.0.0/12", "169.254.0.0/16"]
+            );
+            assert_eq!(lan_ranges_blocked(STATUS, 47821), LAN_RANGES);
+            assert_eq!(lan_ranges_blocked("Status: active\n", 47820), LAN_RANGES);
+        }
+
+        #[test]
+        fn a_rule_from_anywhere_covers_the_lan() {
+            for rule in [
+                "47820/udp                  ALLOW       Anywhere",
+                "47820                      ALLOW IN    Anywhere",
+            ] {
+                assert!(lan_ranges_blocked(rule, 47820).is_empty(), "{rule}");
+            }
+            // An IPv6-only rule doesn't let IPv4 LAN traffic in.
+            let v6 = "47820/udp (v6)             ALLOW       Anywhere (v6)";
+            assert_eq!(lan_ranges_blocked(v6, 47820), LAN_RANGES);
+            // Nor does a TCP rule.
+            let tcp = "47820/tcp                  ALLOW       Anywhere";
+            assert_eq!(lan_ranges_blocked(tcp, 47820), LAN_RANGES);
+        }
+
+        #[test]
+        fn offers_one_rule_per_missing_range() {
+            assert_eq!(
+                lan_rule_commands(&["10.0.0.0/8", "169.254.0.0/16"], 47820),
+                "sudo ufw allow from 10.0.0.0/8 to any port 47820 proto udp \
+                 comment 'Computer Link LAN' && sudo ufw allow from 169.254.0.0/16 to any \
+                 port 47820 proto udp comment 'Computer Link LAN'"
+            );
+        }
     }
 }
 
