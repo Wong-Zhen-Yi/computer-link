@@ -79,17 +79,20 @@ pub fn addresses() -> Vec<(String, Ipv4Addr, u8)> {
     found
 }
 
+/// The network address of `ip` in a subnet with `prefix` bits (capped at 32).
+pub fn network(ip: Ipv4Addr, prefix: u8) -> Ipv4Addr {
+    let mask = u32::MAX
+        .checked_shl(32 - u32::from(prefix.min(32)))
+        .unwrap_or(0);
+    (u32::from(ip) & mask).into()
+}
+
 /// Pairs each local address with the host addresses on the same subnet.
 pub fn routes(local: &[(Ipv4Addr, u8)], host: &[Ipv4Addr]) -> Vec<(Ipv4Addr, Ipv4Addr)> {
     let mut out = Vec::new();
     for &(mine, prefix) in local {
-        let mask = u32::MAX
-            .checked_shl(32 - u32::from(prefix.min(32)))
-            .unwrap_or(0);
         for &theirs in host {
-            if theirs != mine
-                && is_lan(theirs)
-                && u32::from(mine) & mask == u32::from(theirs) & mask
+            if theirs != mine && is_lan(theirs) && network(mine, prefix) == network(theirs, prefix)
             {
                 out.push((mine, theirs));
             }

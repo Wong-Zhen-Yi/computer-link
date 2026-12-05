@@ -58,6 +58,15 @@ enum Source {
 }
 
 impl Source {
+    /// How long a viewer from here has to finish the handshake and send
+    /// `Hello`. A LAN viewer carries no identity until then.
+    fn hello_wait(self) -> Duration {
+        match self {
+            Source::Lan => LAN_HELLO_WAIT,
+            _ => TAILNET_HELLO_WAIT,
+        }
+    }
+
     fn of(ip: IpAddr) -> Self {
         let ip = ip.to_canonical();
         match ip {
@@ -144,7 +153,7 @@ async fn listen(
             tickets: Default::default(),
             lan: lan_keys.clone(),
             program: program.clone(),
-            authorized: tailnet::Authorized::new(tailnet::Authorized::TTL),
+            authorized: tailnet::Authorized::default(),
         });
         shared.set_identity(identity(opts.port).await);
         let mut workers = JoinSet::new();
@@ -158,8 +167,8 @@ async fn listen(
                 _ = &mut monitor => break false,
                 incoming = endpoint.accept() => {
                     let Some(incoming) = incoming else { break false; };
-                    let slots = match Source::of(incoming.remote_address().ip()) {
-                        // `handle` would refuse it too; don't spend a slot on it.
+                    let source = Source::of(incoming.remote_address().ip());
+                    let slots = match source {
                         Source::Other => {
                             incoming.refuse();
                             continue;
@@ -190,7 +199,7 @@ async fn listen(
                     }
                     let shared = shared.clone();
                     workers.spawn(async move {
-                        if let Err(e) = handle(incoming, shared, slot).await {
+                        if let Err(e) = handle(incoming, source, shared, slot).await {
                             log::debug!("connection ended: {e:#}");
                         }
                     });
@@ -567,13 +576,14 @@ impl Drop for BusyGuard<'_> {
 
 async fn handle(
     incoming: quinn::Incoming,
+    source: Source,
     shared: Arc<Shared>,
     slot: tokio::sync::OwnedSemaphorePermit,
 ) -> Result<()> {
     let ip: IpAddr = incoming.remote_address().ip().to_canonical();
     // LAN viewers carry no identity; they must redeem a ticket or saved key
     // the host issued over Tailscale.
-    let direct_lan = matches!(ip, IpAddr::V4(ip) if lan::is_lan(ip));
+    let direct_lan = source == Source::Lan;
     let peer = if direct_lan {
         None
     } else {
@@ -581,13 +591,13 @@ async fn handle(
         // address. Anything else had its source forged on another network.
         let arrived = incoming.local_ip().map(|ip| ip.to_canonical());
         let owner = shared.tailnet_owner().filter(|(_, mine)| {
-            tailnet::is_tailnet_ip(ip) && arrived.is_none_or(|arrived| arrived == *mine)
+            source == Source::Tailnet && arrived.is_none_or(|arrived| arrived == *mine)
         });
         let Some((owner, _)) = owner else {
             incoming.refuse();
             return Ok(());
         };
-        match tailnet::authorize_cached(&shared.authorized, ip, owner).await {
+        match shared.authorized.authorize(ip, owner).await {
             Ok(peer) => Some(peer),
             Err(e) => {
                 log::debug!("refused {ip}: {e:#}");
@@ -596,21 +606,17 @@ async fn handle(
             }
         }
     };
-    let hello_wait = if direct_lan {
-        LAN_HELLO_WAIT
-    } else {
-        TAILNET_HELLO_WAIT
-    };
-    let (conn, mut send, recv, (hello, extensions)) = tokio::time::timeout(hello_wait, async {
-        let conn = incoming.await?;
-        let (send, mut recv) = conn.accept_bi().await?;
-        let hello = proto::read_hello(&mut recv)
-            .await?
-            .context("client sent no hello")?;
-        anyhow::Ok((conn, send, recv, hello))
-    })
-    .await
-    .context("handshake or hello timed out")??;
+    let (conn, mut send, recv, (hello, extensions)) =
+        tokio::time::timeout(source.hello_wait(), async {
+            let conn = incoming.await?;
+            let (send, mut recv) = conn.accept_bi().await?;
+            let hello = proto::read_hello(&mut recv)
+                .await?
+                .context("client sent no hello")?;
+            anyhow::Ok((conn, send, recv, hello))
+        })
+        .await
+        .context("handshake or hello timed out")??;
     drop(slot);
     if hello.version != proto::VERSION {
         return reply(
@@ -2975,7 +2981,7 @@ mod tests {
             program: None,
             tickets: Default::default(),
             lan: Arc::new(lan::saved::HostKeys::ephemeral()),
-            authorized: tailnet::Authorized::new(tailnet::Authorized::TTL),
+            authorized: tailnet::Authorized::default(),
         })
     }
 

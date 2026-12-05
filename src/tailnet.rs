@@ -362,7 +362,7 @@ pub async fn run_cli(args: &[&str], timeout: Duration) -> Result<Vec<u8>> {
     let result = run_locked(args, timeout).await;
     #[cfg(target_os = "macos")]
     drop(guard);
-    call.finish(&result).await;
+    call.finish(&result);
     result
 }
 
@@ -527,8 +527,8 @@ pub async fn authorize(ip: IpAddr, owner: u64) -> Result<Peer> {
 /// whenever its own identity changes and after each pass that revokes saved
 /// LAN keys, and an answer that was being looked up across a clear is
 /// dropped rather than kept.
+#[derive(Default)]
 pub struct Authorized {
-    ttl: Duration,
     state: Mutex<AuthorizedState>,
 }
 
@@ -547,52 +547,47 @@ struct Remembered {
 
 impl Authorized {
     /// How long a `whois` answer is trusted.
-    pub const TTL: Duration = Duration::from_secs(30);
+    const TTL: Duration = Duration::from_secs(30);
 
-    pub fn new(ttl: Duration) -> Self {
-        Self {
-            ttl,
-            state: Mutex::default(),
+    /// [`authorize`], answered from memory when `ip` was looked up recently.
+    pub async fn authorize(&self, ip: IpAddr, owner: u64) -> Result<Peer> {
+        if let Some(peer) = self.get(ip, owner, Instant::now()) {
+            return Ok(peer);
         }
+        let generation = self.generation();
+        let peer = authorize(ip, owner).await?;
+        self.remember(generation, ip, owner, peer.clone(), Instant::now());
+        Ok(peer)
     }
 
     /// The peer remembered for `ip` under `owner`, unless it has expired.
-    pub fn get(&self, ip: IpAddr, owner: u64, now: Instant) -> Option<Peer> {
+    fn get(&self, ip: IpAddr, owner: u64, now: Instant) -> Option<Peer> {
         let mut state = self.state.lock().unwrap();
-        let fresh = state
-            .entries
-            .get(&ip)
-            .is_some_and(|r| r.owner == owner && now.saturating_duration_since(r.at) < self.ttl);
-        if !fresh {
-            state.entries.remove(&ip);
-            return None;
+        match state.entries.get(&ip) {
+            Some(r) if r.owner == owner && now.saturating_duration_since(r.at) < Self::TTL => {
+                return Some(r.peer.clone());
+            }
+            _ => {}
         }
-        state.entries.get(&ip).map(|r| r.peer.clone())
+        state.entries.remove(&ip);
+        None
     }
 
     /// Where a lookup starts: pass it to [`Authorized::remember`].
-    pub fn generation(&self) -> u64 {
+    fn generation(&self) -> u64 {
         self.state.lock().unwrap().generation
     }
 
     /// Keeps `peer` for `ip`, unless the cache was cleared since
     /// `generation`. Returns whether it was kept.
-    pub fn remember(
-        &self,
-        generation: u64,
-        ip: IpAddr,
-        owner: u64,
-        peer: Peer,
-        now: Instant,
-    ) -> bool {
+    fn remember(&self, generation: u64, ip: IpAddr, owner: u64, peer: Peer, now: Instant) -> bool {
         let mut state = self.state.lock().unwrap();
         if state.generation != generation {
             return false;
         }
-        let ttl = self.ttl;
         state
             .entries
-            .retain(|_, r| now.saturating_duration_since(r.at) < ttl);
+            .retain(|_, r| now.saturating_duration_since(r.at) < Self::TTL);
         state.entries.insert(
             ip,
             Remembered {
@@ -610,18 +605,6 @@ impl Authorized {
         state.generation += 1;
         state.entries.clear();
     }
-}
-
-/// [`authorize`], answered from `cache` when it looked `ip` up recently.
-/// Only successful answers are kept.
-pub async fn authorize_cached(cache: &Authorized, ip: IpAddr, owner: u64) -> Result<Peer> {
-    if let Some(peer) = cache.get(ip, owner, Instant::now()) {
-        return Ok(peer);
-    }
-    let generation = cache.generation();
-    let peer = authorize(ip, owner).await?;
-    cache.remember(generation, ip, owner, peer.clone(), Instant::now());
-    Ok(peer)
 }
 
 /// Tailscale's address ranges: 100.64.0.0/10 and fd7a:115c:a1e0::/48.
@@ -718,7 +701,7 @@ mod tests {
 
     #[test]
     fn authorized_answers_expire() {
-        let cache = Authorized::new(Duration::from_secs(30));
+        let cache = Authorized::default();
         let ip: IpAddr = "100.64.0.20".parse().unwrap();
         let t0 = Instant::now();
         assert!(cache.get(ip, 7, t0).is_none());
@@ -737,7 +720,7 @@ mod tests {
 
     #[test]
     fn clearing_forgets_answers_and_lookups_in_flight() {
-        let cache = Authorized::new(Authorized::TTL);
+        let cache = Authorized::default();
         let (a, b): (IpAddr, IpAddr) = (
             "100.64.0.20".parse().unwrap(),
             "100.64.0.21".parse().unwrap(),

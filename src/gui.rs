@@ -828,17 +828,14 @@ impl Gui {
                 .collect();
             for probe in probes {
                 if let Ok((name, app, lan, commit, can_update)) = probe.await {
+                    if let Some(d) = Arc::make_mut(&mut state.lock().unwrap().devices)
+                        .iter_mut()
+                        .find(|d| d.node.short_name() == name)
                     {
-                        let mut t = state.lock().unwrap();
-                        if let Some(d) = Arc::make_mut(&mut t.devices)
-                            .iter_mut()
-                            .find(|d| d.node.short_name() == name)
-                        {
-                            d.app = app;
-                            d.lan = lan;
-                            d.commit = commit;
-                            d.can_update = can_update;
-                        }
+                        d.app = app;
+                        d.lan = lan;
+                        d.commit = commit;
+                        d.can_update = can_update;
                     }
                     ctx.request_repaint();
                 }

@@ -937,46 +937,41 @@ mod linux {
             return;
         }
         let ready = format!("ufw allows UDP {port} from the LAN");
-        let Some(rules) = rules else {
-            // Without the rules, adding any might widen a narrower policy the
-            // user chose, so `--yes` doesn't add them: only an answer does.
-            let missing = subnets(&addresses);
-            setup.report(
-                Mark::Warning,
-                NAME,
-                format!(
+        let (missing, problem) = match rules {
+            Some(rules) => {
+                let missing = uncovered_subnets(rules, port, &addresses);
+                let problem = format!(
+                    "ufw blocks UDP {port} from {}, so direct LAN sessions from there fall back \
+                     to Tailscale",
+                    missing.join(", ")
+                );
+                (missing, problem)
+            }
+            None => {
+                let missing = subnets(&addresses);
+                let problem = format!(
                     "ufw is on. Make sure it allows UDP {port} from {}",
                     missing.join(", ")
-                ),
-            );
-            let fix = lan_fix(&missing, port);
-            if setup.yes {
-                setup.say(format!(
-                    "To fix, if ufw doesn't allow it yet: {}",
-                    fix.shown
-                ));
-            } else if setup.offer(&fix) {
-                setup.fixed(NAME, ready);
+                );
+                (missing, problem)
             }
-            return;
         };
-        let missing = uncovered_subnets(rules, port, &addresses);
         if missing.is_empty() {
             setup.report(Mark::Ready, NAME, ready);
             return;
         }
         // A warning, not a problem: without the LAN path, sessions still
         // work over Tailscale.
-        setup.report(
-            Mark::Warning,
-            NAME,
-            format!(
-                "ufw blocks UDP {port} from {}, so direct LAN sessions from there fall back \
-                 to Tailscale",
-                missing.join(", ")
-            ),
-        );
-        if setup.offer(&lan_fix(&missing, port)) {
+        setup.report(Mark::Warning, NAME, problem);
+        let fix = lan_fix(&missing, port);
+        if rules.is_none() && setup.yes {
+            // Without the rules, adding any might widen a narrower policy the
+            // user chose, so `--yes` doesn't add them: only an answer does.
+            setup.say(format!(
+                "To fix, if ufw doesn't allow it yet: {}",
+                fix.shown
+            ));
+        } else if setup.offer(&fix) {
             setup.fixed(NAME, ready);
         }
     }
@@ -1003,9 +998,7 @@ mod linux {
 
     /// `net` with the host bits cleared.
     fn network((ip, prefix): Net) -> Net {
-        let prefix = prefix.min(32);
-        let mask = u32::MAX.checked_shl(32 - u32::from(prefix)).unwrap_or(0);
-        ((u32::from(ip) & mask).into(), prefix)
+        (crate::lan::network(ip, prefix), prefix.min(32))
     }
 
     /// Whether one of the two subnets contains the other.
@@ -1020,19 +1013,21 @@ mod linux {
     /// an address's subnet counts, so a rule the user narrowed to their own
     /// subnet or to one viewer is respected rather than widened.
     fn uncovered_subnets(rules: &str, port: u16, addresses: &[Net]) -> Vec<String> {
-        let allows = udp_allows(rules, port);
         let open = rules
             .lines()
             .any(|line| line.trim_start().starts_with("Default: allow (incoming)"));
+        if open {
+            return Vec::new();
+        }
+        let allows = udp_allows(rules, port);
         let missing: Vec<Net> = addresses
             .iter()
             .copied()
             .filter(|&(ip, prefix)| {
-                !open
-                    && !allows.iter().any(|allow| {
-                        allow.to.is_none_or(|to| overlap(to, (ip, 32)))
-                            && overlap(allow.from, (ip, prefix))
-                    })
+                !allows.iter().any(|allow| {
+                    allow.to.is_none_or(|to| overlap(to, (ip, 32)))
+                        && overlap(allow.from, (ip, prefix))
+                })
             })
             .collect();
         subnets(&missing)
@@ -1040,7 +1035,6 @@ mod linux {
 
     /// An IPv4 rule that lets UDP to the port in: from `from`, to `to` (any
     /// address of this computer when unset).
-    #[derive(Debug, PartialEq)]
     struct Allow {
         to: Option<Net>,
         from: Net,
@@ -1061,11 +1055,7 @@ mod linux {
             let Some(allow) = words.iter().position(|w| *w == "ALLOW") else {
                 continue;
             };
-            let to_words = &words[..allow];
-            if to_words.is_empty() || to_words.len() > 2 || to_words.contains(&"on") {
-                continue;
-            }
-            let (to, ports) = match to_words {
+            let (to, ports) = match &words[..allow] {
                 [one] => match parse_net(one) {
                     Some(net) => (Some(net), None),
                     None => (None, Some(*one)),

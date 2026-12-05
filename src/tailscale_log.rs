@@ -81,9 +81,9 @@ impl Call {
 
 impl Running {
     /// Notes the call and appends its line to the shared log. The file write
-    /// runs on Tokio's blocking pool, so a slow disk doesn't hold up an async
-    /// worker.
-    pub async fn finish(self, result: &Result<Vec<u8>>) {
+    /// runs on Tokio's blocking pool and isn't waited for, so a slow disk
+    /// holds up neither an async worker nor the caller.
+    pub fn finish(self, result: &Result<Vec<u8>>) {
         let took = self.started.elapsed();
         let backend = match result {
             Ok(stdout) if self.args.starts_with("status") => backend_state(stdout),
@@ -100,12 +100,11 @@ impl Running {
             previous: previous.as_deref(),
         };
         let line = record.line();
-        let written = tokio::task::spawn_blocking(move || append(&line))
-            .await
-            .unwrap_or_else(|e| Err(e.into()));
-        if let Err(e) = written {
-            log::debug!("could not write the Tailscale CLI log: {e:#}");
-        }
+        tokio::task::spawn_blocking(move || {
+            if let Err(e) = append(&line) {
+                log::debug!("could not write the Tailscale CLI log: {e:#}");
+            }
+        });
     }
 }
 
