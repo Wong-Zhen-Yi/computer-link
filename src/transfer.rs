@@ -115,7 +115,22 @@ pub(crate) fn resolve_in(home: &Path, path: &str) -> Result<PathBuf> {
         Some(rest) if rest.is_empty() || rest.starts_with(['/', '\\']) => {
             home.join(rest.trim_start_matches(['/', '\\']))
         }
-        _ => home.join(path),
+        _ => {
+            #[cfg(windows)]
+            {
+                // A bare Windows drive like `D:` is drive-relative unless given a root slash.
+                let bytes = path.as_bytes();
+                if bytes.len() == 2 && bytes[0].is_ascii_alphabetic() && bytes[1] == b':' {
+                    PathBuf::from(format!("{path}\\"))
+                } else {
+                    home.join(path)
+                }
+            }
+            #[cfg(not(windows))]
+            {
+                home.join(path)
+            }
+        }
     };
     ensure!(dir.is_dir(), "there is no folder {}", dir.display());
     let dir = dir
@@ -125,7 +140,7 @@ pub(crate) fn resolve_in(home: &Path, path: &str) -> Result<PathBuf> {
 }
 
 /// Drops the `\\?\` prefix `canonicalize` adds on Windows, where it is safe.
-fn simplify(path: PathBuf) -> PathBuf {
+pub(crate) fn simplify(path: PathBuf) -> PathBuf {
     #[cfg(windows)]
     if let Some(plain) = path.to_str().and_then(|p| p.strip_prefix(r"\\?\"))
         && !plain.starts_with("UNC\\")
@@ -133,6 +148,172 @@ fn simplify(path: PathBuf) -> PathBuf {
         return PathBuf::from(plain);
     }
     path
+}
+
+/// Mounted drives and volumes on this computer, for switching drives in the
+/// remote folder browser.
+fn mounted_drives() -> Vec<PathBuf> {
+    #[cfg(windows)]
+    {
+        // SAFETY: `GetLogicalDrives` takes no arguments and returns a bitmask
+        // of present drive letters (bit 0 = A:, ..., bit 25 = Z:).
+        let mask = unsafe { windows_sys::Win32::Storage::FileSystem::GetLogicalDrives() };
+        (0..26u32)
+            .filter(|i| mask & (1 << i) != 0)
+            .map(|i| PathBuf::from(format!("{}:\\", (b'A' + i as u8) as char)))
+            .filter(|root| root.is_dir())
+            .collect()
+    }
+    #[cfg(target_os = "macos")]
+    {
+        let mut drives = vec![PathBuf::from("/")];
+        if let Ok(entries) = std::fs::read_dir("/Volumes") {
+            let mut extra: Vec<PathBuf> = entries
+                .filter_map(|e| e.ok())
+                .filter_map(|e| {
+                    let name = e.file_name().into_string().ok()?;
+                    if name.starts_with('.') {
+                        return None;
+                    }
+                    let path = e.path();
+                    if !path.is_dir() {
+                        return None;
+                    }
+                    // Skip the symlink macOS places in `/Volumes` for the boot volume `/`.
+                    if std::fs::canonicalize(&path).ok().as_deref() == Some(Path::new("/")) {
+                        return None;
+                    }
+                    Some(path)
+                })
+                .collect();
+            extra.sort_by_key(|p| p.to_string_lossy().to_lowercase());
+            drives.extend(extra);
+        }
+        drives
+    }
+    #[cfg(target_os = "linux")]
+    {
+        let mut drives = vec![PathBuf::from("/")];
+        if let Ok(text) = std::fs::read_to_string("/proc/mounts") {
+            for mount in parse_proc_mounts(&text) {
+                if mount.is_dir() && !drives.contains(&mount) {
+                    drives.push(mount);
+                }
+            }
+        }
+        drives
+    }
+    #[cfg(not(any(windows, target_os = "macos", target_os = "linux")))]
+    {
+        vec![PathBuf::from("/")]
+    }
+}
+
+#[cfg(target_os = "linux")]
+fn parse_proc_mounts(text: &str) -> Vec<PathBuf> {
+    let mut mounts = Vec::new();
+    for line in text.lines() {
+        let mut parts = line.split_whitespace();
+        let Some(_source) = parts.next() else {
+            continue;
+        };
+        let Some(raw_point) = parts.next() else {
+            continue;
+        };
+        let Some(fs_type) = parts.next() else {
+            continue;
+        };
+        if is_virtual_fs(fs_type) {
+            continue;
+        }
+        let point = unescape_mount_field(raw_point);
+        if is_user_mount_point(&point) {
+            let path = PathBuf::from(point);
+            if !mounts.contains(&path) {
+                mounts.push(path);
+            }
+        }
+    }
+    mounts.sort_by_key(|p| p.to_string_lossy().to_lowercase());
+    mounts
+}
+
+#[cfg(target_os = "linux")]
+fn is_virtual_fs(fs_type: &str) -> bool {
+    matches!(
+        fs_type,
+        "proc"
+            | "sysfs"
+            | "tmpfs"
+            | "devtmpfs"
+            | "devpts"
+            | "cgroup"
+            | "cgroup2"
+            | "pstore"
+            | "securityfs"
+            | "debugfs"
+            | "tracefs"
+            | "configfs"
+            | "fusectl"
+            | "mqueue"
+            | "hugetlbfs"
+            | "autofs"
+            | "rpc_pipefs"
+            | "overlay"
+            | "squashfs"
+            | "nsfs"
+            | "efivarfs"
+            | "bpf"
+            | "ramfs"
+            | "binfmt_misc"
+            | "fuse.portal"
+            | "fuse.gvfsd-fuse"
+            | "fuse.snapfuse"
+    )
+}
+
+#[cfg(target_os = "linux")]
+fn is_user_mount_point(point: &str) -> bool {
+    if !point.starts_with('/') || point == "/" {
+        return false;
+    }
+    if point.starts_with("/media/")
+        || point.starts_with("/run/media/")
+        || point.starts_with("/mnt/")
+    {
+        return true;
+    }
+    const SYSTEM: &[&str] = &[
+        "/boot", "/efi", "/dev", "/proc", "/sys", "/run", "/tmp", "/var", "/usr", "/lib", "/lib64",
+        "/etc", "/opt", "/snap", "/nix", "/home", "/root",
+    ];
+    !SYSTEM
+        .iter()
+        .any(|prefix| point == *prefix || point.starts_with(&format!("{prefix}/")))
+}
+
+#[cfg(target_os = "linux")]
+fn unescape_mount_field(field: &str) -> String {
+    let mut out = Vec::with_capacity(field.len());
+    let bytes = field.as_bytes();
+    let mut i = 0;
+    while i < bytes.len() {
+        if bytes[i] == b'\\'
+            && i + 3 < bytes.len()
+            && bytes[i + 1..i + 4]
+                .iter()
+                .all(|b| (b'0'..=b'7').contains(b))
+        {
+            let oct =
+                ((bytes[i + 1] - b'0') << 6) | ((bytes[i + 2] - b'0') << 3) | (bytes[i + 3] - b'0');
+            out.push(oct);
+            i += 4;
+        } else {
+            out.push(bytes[i]);
+            i += 1;
+        }
+    }
+    String::from_utf8_lossy(&out).into_owned()
 }
 
 /// Most folder names one `FolderList` carries, so it fits in one message.
@@ -169,6 +350,7 @@ pub fn list_folders(path: Option<&str>) -> Result<FolderList> {
     ]
     .into_iter()
     .flatten()
+    .chain(mounted_drives())
     {
         let place = place.display().to_string();
         if !places.contains(&place) {
@@ -1595,5 +1777,40 @@ mod tests {
         assert_eq!(size(512), "512 B");
         assert_eq!(size(1536), "1.5 KB");
         assert_eq!(size(5 * 1024 * 1024 * 1024), "5.0 GB");
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn parses_user_mounts_from_proc_mounts() {
+        let sample = "\
+/dev/nvme0n1p2 / ext4 rw,relatime 0 0
+proc /proc proc rw,nosuid,nodev,noexec,relatime 0 0
+tmpfs /run tmpfs rw,nosuid,nodev 0 0
+/dev/nvme0n1p1 /boot/efi vfat rw 0 0
+/dev/sda1 /media/me/My\\040Drive exfat rw 0 0
+/dev/sdb1 /mnt/backup ext4 rw 0 0
+/dev/sdc1 /data btrfs rw 0 0
+portal /run/user/1000/doc fuse.portal rw 0 0
+";
+        let mounts = parse_proc_mounts(sample);
+        assert_eq!(
+            mounts,
+            vec![
+                PathBuf::from("/data"),
+                PathBuf::from("/media/me/My Drive"),
+                PathBuf::from("/mnt/backup"),
+            ]
+        );
+    }
+
+    #[test]
+    fn list_folders_includes_mounted_drives() -> Result<()> {
+        let list = list_folders(None)?;
+        let drives = mounted_drives();
+        assert!(!drives.is_empty());
+        for drive in drives {
+            assert!(list.places.contains(&drive.display().to_string()));
+        }
+        Ok(())
     }
 }

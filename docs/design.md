@@ -179,6 +179,13 @@ after capture.
   fingerprint of the last remote clipboard write so viewers skip remote text
   when choosing which local copies to send. The host orders concurrent updates.
   Older builds can still connect using the original handshake.
+- Always-on background clipboard sync: each running host also watches local
+  plain-text clipboard changes via `clipboard::Watcher` and pushes new local
+  copies (up to 63 KiB) to the user's other online hosting devices over
+  Tailscale (`Request::Clipboard`) or saved LAN pairings
+  (`Request::LanClipboard`). Receiving hosts verify ownership, check
+  `Settings::clipboard_sync`, apply the text through the shared origin lock so
+  it is never re-broadcast, and answer `Reply::Clipboard`.
 - Video: every H.264 access unit goes on its own reliable QUIC uni stream
   (`framelink`). Each stream the host opens starts with a kind byte (0 video,
   1 pointer shapes, 2 gamepad rumble). A video stream then carries the frame's id (the encoder's

@@ -499,6 +499,8 @@ enum Pick {
     Folder,
     /// The sync dialog's folder on this computer.
     SyncFolder,
+    /// Where received files are saved on this computer.
+    ReceivedFolder,
 }
 
 /// The device the workspace shows.
@@ -896,6 +898,9 @@ impl Gui {
             }
             if edit.received != previous.received {
                 settings.received.clone_from(&edit.received);
+            }
+            if edit.clipboard_sync != previous.clipboard_sync {
+                settings.clipboard_sync = edit.clipboard_sync;
             }
             Ok(())
         }) {
@@ -1331,7 +1336,7 @@ impl Gui {
                 return;
             }
             Some(path) => match path.canonicalize() {
-                Ok(path) if path.is_dir() => Some(path),
+                Ok(path) if path.is_dir() => Some(crate::transfer::simplify(path)),
                 _ => {
                     self.notice = Some("The folder is unavailable.".into());
                     return;
@@ -1373,6 +1378,12 @@ impl Gui {
                     .await
                     .into_iter()
                     .collect(),
+                Pick::ReceivedFolder => dialog
+                    .set_title("Folder for received files")
+                    .pick_folder()
+                    .await
+                    .into_iter()
+                    .collect(),
             };
             let _ = done.send(chosen.iter().map(|f| f.path().to_path_buf()).collect());
             ctx.request_repaint();
@@ -1403,6 +1414,11 @@ impl Gui {
             Pick::SyncFolder => {
                 if let (Some(dialog), Some(path)) = (&mut self.sync_dialog, paths.first()) {
                     dialog.local = path.display().to_string();
+                }
+            }
+            Pick::ReceivedFolder => {
+                if let Some(path) = paths.into_iter().next() {
+                    self.set_received(Some(path));
                 }
             }
         }

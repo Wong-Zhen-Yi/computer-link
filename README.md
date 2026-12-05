@@ -498,12 +498,19 @@ Run `cl config` on the relay if its firewall blocks TCP access to the host port.
 
 ### Clipboard sync
 
-With an interactive session open, copy text in a local app, then focus the
-session window to send the copy to that host. Text copied on the host reaches
-the local clipboard even if you switch away before it arrives. Computer Link
-keeps copies received from a host from being forwarded to another session.
-Sync works over LAN and Tailscale when both ends support it and shares plain
-text up to 63 KiB. View-only sessions keep their clipboards separate.
+While hosting, Computer Link keeps plain-text copies (up to 63 KiB) synced in
+the background across all of your online hosting devices, even when the launcher
+window is closed. Local copies are pushed over Tailscale (or saved LAN pairings
+when Tailscale is unavailable), and copies received from another device are
+fingerprinted so they are never relayed back in a loop. You can turn background
+clipboard sync off per computer under **Settings → Sync clipboard across
+devices**.
+
+During an interactive desktop session, clipboard sync also runs directly over
+the session stream: copy text in a local app, then focus the session window to
+send the copy to that host. Text copied on the host reaches the local clipboard
+even if you switch away before it arrives. View-only sessions keep their
+session clipboards separate.
 
 ### File transfer
 
@@ -527,11 +534,15 @@ use the saved pairing when Tailscale can't reach the host (see
 
 The host saves received files in its Downloads folder (`XDG_DOWNLOAD_DIR` on
 Linux). To choose another folder, open **Settings → Received files** in
-the host's launcher, enter an absolute path and click **Use folder**. **Use
-Downloads** switches back. The change applies to the next file, without
-restarting the host. If the chosen folder goes missing (for example, an
-unplugged drive), transfers fail instead of recreating it. Without `--to` (or a
-folder chosen in the launcher), files go to this folder. It never replaces an existing file: a second `report.pdf` is saved as
+the host's launcher, click **Browse…** (or enter an absolute path and click
+**Use folder**). **Use Downloads** switches back. In the launcher's remote
+folder browser (**Choose…**), shortcut buttons list the host's home, Downloads,
+received-files folder, and mounted drives (drive letters on Windows, `/Volumes`
+on macOS, and mounted drives on Linux) so you can switch drives directly. The
+change applies to the next file, without restarting the host. If the chosen
+folder goes missing (for example, an unplugged drive), transfers fail instead
+of recreating it. Without `--to` (or a folder chosen in the launcher), files go
+to this folder. It never replaces an existing file: a second `report.pdf` is saved as
 `report (1).pdf`. Characters that aren't valid in file names on Windows are
 replaced with `_`. `cl send` takes files only; to copy a folder, use
 `cl sync` (below). Files go one way, from the viewer to the host. Files are accepted only from your own Tailscale devices,

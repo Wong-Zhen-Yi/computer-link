@@ -126,9 +126,12 @@ impl Gui {
                         go = Some(list.parent.clone());
                     }
                     for place in &list.places {
-                        let button = Button::new(place_name(place))
-                            .kind(Kind::Ghost)
-                            .height(26.0);
+                        let kind = if list.path == *place {
+                            Kind::Outline
+                        } else {
+                            Kind::Ghost
+                        };
+                        let button = Button::new(place_name(place)).kind(kind).height(26.0);
                         if ui
                             .add_enabled(!loading, button)
                             .on_hover_text(place)
@@ -294,6 +297,10 @@ mod tests {
         assert_eq!(join(r"C:\", "Users"), r"C:\Users");
         assert_eq!(place_name("/home/me/Downloads"), "Downloads");
         assert_eq!(place_name(r"C:\Users\me"), "me");
+        assert_eq!(place_name(r"C:\"), "C:");
+        assert_eq!(place_name(r"D:\"), "D:");
+        assert_eq!(place_name("/Volumes/External"), "External");
+        assert_eq!(place_name("/mnt/data"), "data");
         assert_eq!(place_name("/"), "/");
     }
 }

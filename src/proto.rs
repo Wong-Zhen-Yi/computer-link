@@ -161,6 +161,15 @@ pub enum Request {
     RetiredLinked {
         app: String,
     },
+    /// Pushes plain-text clipboard contents from another device of the same user.
+    Clipboard {
+        text: String,
+    },
+    /// Like `Clipboard`, over a direct LAN connection with a saved LAN key.
+    LanClipboard {
+        ticket: LanTicket,
+        text: String,
+    },
 }
 
 #[derive(Debug, Serialize, Deserialize)]
@@ -192,6 +201,8 @@ pub enum Reply {
     Updated(Option<String>),
     /// Retired linked-app reply. Kept to reserve its wire tag.
     RetiredLinked,
+    /// Accepts a `Clipboard` or `LanClipboard` push.
+    Clipboard,
 }
 
 #[derive(Debug, Clone, Copy, Serialize, Deserialize)]
@@ -210,7 +221,8 @@ pub struct FolderList {
     pub parent: Option<String>,
     /// Names of the folders inside, sorted. Cut short in very large folders.
     pub folders: Vec<String>,
-    /// The host's Downloads folder and its received-files folder, as shortcuts.
+    /// The host's home, Downloads, received-files folder, and mounted drives,
+    /// as shortcuts.
     pub places: Vec<String>,
 }
 

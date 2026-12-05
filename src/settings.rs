@@ -22,6 +22,9 @@ pub struct Settings {
     pub received: Option<PathBuf>,
     pub performance_master: bool,
     pub performance_destination: Option<SocketAddr>,
+    /// Keep plain-text clipboard synced across your online hosting devices in
+    /// the background, even when the launcher is closed.
+    pub clipboard_sync: bool,
 }
 
 impl Default for Settings {
@@ -33,6 +36,7 @@ impl Default for Settings {
             received: None,
             performance_master: false,
             performance_destination: None,
+            clipboard_sync: true,
         }
     }
 }
@@ -105,4 +109,15 @@ pub fn atomic_write(path: &Path, write: impl FnOnce(&mut fs::File) -> Result<()>
     file.persist(path)
         .with_context(|| format!("could not write {}", path.display()))?;
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn older_settings_default_clipboard_sync_to_enabled() {
+        let parsed: Settings = serde_json::from_str(r#"{"port":9090}"#).unwrap();
+        assert!(parsed.clipboard_sync);
+    }
 }
