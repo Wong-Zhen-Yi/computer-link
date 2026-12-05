@@ -874,7 +874,10 @@ device from your tailnet (or tagging it, or signing it in as another user)
 revokes its LAN key within a minute of the host next being on Tailscale, so
 remove a lost or stolen device in the Tailscale admin console. Signing the
 host in to a different Tailscale user forgets every key. To revoke every saved
-pairing at once, delete `lan-host.json` on the host and restart hosting.
+pairing at once, delete `lan-host.json` on the host and restart hosting. Treat a
+saved LAN key like a password for the host: besides desktop sessions, it lets
+that device send and sync files into any folder the host user can write, not
+only the received-files folder.
 
 Both computers need this Computer Link build. The host's firewall must let UDP 47820 in
 from the LAN. On Windows, run `cl config` again to update Computer Link's rule. With ufw

@@ -40,8 +40,19 @@ impl Credential {
     }
 
     fn matches(&self, token: &str, address: SocketAddr, owner: u64, now: i64) -> bool {
-        self.address == address && self.owner == owner && self.expires > now && self.token == token
+        self.address == address
+            && self.owner == owner
+            && self.expires > now
+            && same_secret(&self.token, token)
     }
+}
+
+/// Compares two secrets without the time taken revealing how much of a guess
+/// was right: it compares their SHA-256 digests, so an early mismatch tells a
+/// guesser nothing about the secret itself.
+fn same_secret(a: &str, b: &str) -> bool {
+    let digest = |s: &str| ring::digest::digest(&ring::digest::SHA256, s.as_bytes());
+    digest(a).as_ref() == digest(b).as_ref()
 }
 
 fn token() -> Result<String> {
@@ -184,6 +195,15 @@ impl Store {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn secrets_match_only_when_identical() {
+        let token = "ab".repeat(32);
+        assert!(same_secret(&token, &token.clone()));
+        assert!(!same_secret(&token, &"ab".repeat(31)));
+        assert!(!same_secret(&token, &format!("ac{}", "ab".repeat(31))));
+        assert!(!same_secret(&token, ""));
+    }
 
     #[test]
     fn enrollment_is_single_use_and_bound_to_the_relay_and_owner() -> Result<()> {

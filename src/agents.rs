@@ -233,13 +233,47 @@ fn read_optional(path: &Path) -> Result<String> {
     }
 }
 
-/// Replaces `path` in one step, so the agent never reads half a file.
+/// Replaces `path` in one step, so the agent never reads half a file. The
+/// new file keeps the old one's permissions, since an agent's config can hold
+/// API keys. A new file in a hidden folder such as `~/.codex` is readable
+/// only by this account.
 fn write_atomic(path: &Path, text: &str) -> Result<()> {
+    use std::io::Write;
     let dir = path.parent().context("the config file has no folder")?;
     fs::create_dir_all(dir)?;
-    let temp = dir.join(format!(".config.toml.computer-link-{}", std::process::id()));
-    fs::write(&temp, text).with_context(|| format!("could not write {}", temp.display()))?;
-    fs::rename(&temp, path).with_context(|| format!("could not replace {}", path.display()))
+    let old = fs::metadata(path).ok().map(|meta| meta.permissions());
+    let mut builder = tempfile::Builder::new();
+    builder.prefix(".config.toml.computer-link-");
+    #[cfg(unix)]
+    if old.is_none() {
+        use std::os::unix::fs::PermissionsExt;
+        // 0o666 leaves the umask in charge, as `fs::write` would.
+        let mode = if in_hidden_folder(dir) { 0o600 } else { 0o666 };
+        builder.permissions(fs::Permissions::from_mode(mode));
+    }
+    let mut temp = builder
+        .tempfile_in(dir)
+        .with_context(|| format!("could not write a file in {}", dir.display()))?;
+    temp.write_all(text.as_bytes())
+        .and_then(|()| temp.flush())
+        .with_context(|| format!("could not write {}", temp.path().display()))?;
+    if let Some(permissions) = old {
+        fs::set_permissions(temp.path(), permissions)
+            .with_context(|| format!("could not set permissions on {}", temp.path().display()))?;
+    }
+    temp.persist(path)
+        .with_context(|| format!("could not replace {}", path.display()))?;
+    Ok(())
+}
+
+/// Whether `dir` is, or is inside, a folder whose name starts with a dot.
+#[cfg(unix)]
+fn in_hidden_folder(dir: &Path) -> bool {
+    dir.components().any(|c| {
+        c.as_os_str()
+            .to_str()
+            .is_some_and(|name| name.starts_with('.') && name != "." && name != "..")
+    })
 }
 
 fn run(program: &Path, args: &[&str]) -> Result<()> {
@@ -378,6 +412,42 @@ mod tests {
     use super::*;
 
     const EXE: &str = "/home/u/.local/share/computer-link/bin/computer-link";
+
+    #[cfg(unix)]
+    #[test]
+    fn replacing_a_config_keeps_its_permissions() -> Result<()> {
+        use std::os::unix::fs::PermissionsExt;
+        let mode = |path: &Path| fs::metadata(path).unwrap().permissions().mode() & 0o777;
+        let dir = tempfile::tempdir()?;
+
+        let existing = dir.path().join("config.toml");
+        fs::write(&existing, "old")?;
+        fs::set_permissions(&existing, fs::Permissions::from_mode(0o640))?;
+        write_atomic(&existing, "new")?;
+        assert_eq!(fs::read_to_string(&existing)?, "new");
+        assert_eq!(mode(&existing), 0o640);
+
+        let hidden = dir.path().join(".codex").join("config.toml");
+        write_atomic(&hidden, "fresh")?;
+        assert_eq!(fs::read_to_string(&hidden)?, "fresh");
+        assert_eq!(mode(&hidden), 0o600);
+
+        // Nothing left behind but the config files.
+        let names: Vec<_> = fs::read_dir(dir.path())?
+            .map(|e| e.unwrap().file_name().into_string().unwrap())
+            .collect();
+        assert_eq!(names.len(), 2, "{names:?}");
+        Ok(())
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn hidden_folders_are_found_anywhere_in_the_path() {
+        assert!(in_hidden_folder(Path::new("/home/u/.codex")));
+        assert!(in_hidden_folder(Path::new("/home/u/.config/codex")));
+        assert!(!in_hidden_folder(Path::new("/srv/codex")));
+        assert!(!in_hidden_folder(Path::new("./codex/../x")));
+    }
 
     #[test]
     fn codex_registration_keeps_the_rest_of_the_file() {

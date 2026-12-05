@@ -102,7 +102,9 @@ fn parse_user_dirs(text: &str, home: &Path) -> Option<PathBuf> {
 }
 
 /// Turns a folder another device named into an existing folder here. `~`
-/// and relative paths start at the home folder. Nothing is created.
+/// and relative paths start at the home folder. Absolute paths are accepted
+/// as they are, so the folder can be anywhere this user can write, outside
+/// the home folder too. Nothing is created.
 pub fn chosen_folder(path: &str) -> Result<PathBuf> {
     resolve_in(&home()?, path)
 }
