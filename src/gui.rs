@@ -157,7 +157,9 @@ struct Tailnet {
     me: Option<Node>,
     error: Option<String>,
     shields_up: bool,
-    devices: Vec<Device>,
+    /// Shared with each frame's snapshot, so drawing doesn't copy the list.
+    /// Changes go through `Arc::make_mut`.
+    devices: Arc<Vec<Device>>,
     port: Option<u16>,
     refreshing: bool,
 }
@@ -173,7 +175,7 @@ struct Proc {
     stopped: bool,
 }
 
-#[derive(Clone, Default)]
+#[derive(Clone, Default, PartialEq)]
 struct Status {
     /// The most relevant recent line, already interpreted for display.
     text: String,
@@ -230,14 +232,15 @@ impl Proc {
                 for line in BufReader::new(stream).lines().map_while(Result::ok) {
                     let (level, msg) = split_log_line(&line);
                     push_log(&log, format!("{label}: {msg}"));
-                    {
-                        let mut s = status.lock().unwrap();
-                        if level == "ERROR" {
-                            s.error = Some(msg.to_string());
-                        }
-                        interpret(&mut s, msg);
+                    let changed = apply_line(&mut status.lock().unwrap(), level, msg, interpret);
+                    // A chatty child (debug logs) would otherwise repaint the
+                    // whole window for every line. Only a status change
+                    // shows at once; new log lines wait for one repaint.
+                    if changed {
+                        ctx.request_repaint();
+                    } else {
+                        ctx.request_repaint_after(Duration::from_millis(100));
                     }
-                    ctx.request_repaint();
                 }
             });
         }
@@ -362,6 +365,17 @@ impl Drop for Proc {
     fn drop(&mut self) {
         self.stop();
     }
+}
+
+/// Folds one of a child's log lines into its status. Returns whether the
+/// status shown changed.
+fn apply_line(s: &mut Status, level: &str, msg: &str, interpret: fn(&mut Status, &str)) -> bool {
+    let before = s.clone();
+    if level == "ERROR" {
+        s.error = Some(msg.to_string());
+    }
+    interpret(s, msg);
+    *s != before
 }
 
 /// `[2026-11-29T01:25:43Z INFO ] message` → ("INFO", "message").
@@ -685,7 +699,7 @@ impl Gui {
             }
             if s.port != Some(port) {
                 s.port = Some(port);
-                for device in &mut s.devices {
+                for device in Arc::make_mut(&mut s.devices) {
                     if device.node.online {
                         device.app = AppState::Checking;
                     }
@@ -763,7 +777,7 @@ impl Gui {
                 }
                 t.error = error;
                 t.shields_up = shields_up;
-                t.devices = devices.clone();
+                t.devices = Arc::new(devices.clone());
             }
             ctx.request_repaint();
 
@@ -814,17 +828,17 @@ impl Gui {
                 .collect();
             for probe in probes {
                 if let Ok((name, app, lan, commit, can_update)) = probe.await {
-                    if let Some(d) = state
-                        .lock()
-                        .unwrap()
-                        .devices
-                        .iter_mut()
-                        .find(|d| d.node.short_name() == name)
                     {
-                        d.app = app;
-                        d.lan = lan;
-                        d.commit = commit;
-                        d.can_update = can_update;
+                        let mut t = state.lock().unwrap();
+                        if let Some(d) = Arc::make_mut(&mut t.devices)
+                            .iter_mut()
+                            .find(|d| d.node.short_name() == name)
+                        {
+                            d.app = app;
+                            d.lan = lan;
+                            d.commit = commit;
+                            d.can_update = can_update;
+                        }
                     }
                     ctx.request_repaint();
                 }
@@ -1519,6 +1533,26 @@ mod tests {
     }
 
     #[test]
+    fn only_lines_that_change_the_status_count_as_changes() {
+        let mut status = Status::default();
+        let stats = "60 fps, 12 Mbit/s, round trip 4.0 ms";
+        assert!(apply_line(&mut status, "INFO", stats, interpret_session));
+        assert!(!apply_line(&mut status, "INFO", stats, interpret_session));
+        assert!(!apply_line(
+            &mut status,
+            "DEBUG",
+            "video bitrate now 30000 kbit/s",
+            interpret_session
+        ));
+        assert!(apply_line(
+            &mut status,
+            "ERROR",
+            "decoder failed",
+            interpret_session
+        ));
+    }
+
+    #[test]
     fn workspace_selection_keeps_queued_files() {
         let ctx = egui::Context::default();
         let mut app = Gui::new(&eframe::CreationContext::_new_kittest(ctx.clone())).unwrap();
@@ -1538,7 +1572,8 @@ mod tests {
                     commit: None,
                     can_update: false,
                 })
-                .collect();
+                .collect::<Vec<_>>()
+                .into();
         }
         let mut frame = eframe::Frame::_new_kittest();
         let render = |app: &mut Gui, frame: &mut eframe::Frame, width, events| {

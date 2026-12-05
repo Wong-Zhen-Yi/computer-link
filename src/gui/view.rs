@@ -2,6 +2,7 @@
 //! controls and screen (`screen`), outgoing sessions and the activity bar.
 
 use std::net::SocketAddr;
+use std::sync::Arc;
 
 use eframe::egui::{
     self, Align, Align2, Color32, CornerRadius, CursorIcon, Layout, Margin, Rect, RichText, Role,
@@ -53,7 +54,7 @@ struct Network {
     me: Option<Node>,
     error: Option<String>,
     shields_up: bool,
-    devices: Vec<Device>,
+    devices: Arc<Vec<Device>>,
     refreshing: bool,
     probe_port: Option<u16>,
 }
