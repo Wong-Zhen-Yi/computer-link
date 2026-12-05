@@ -407,15 +407,18 @@ While the selected host is hosting, the launcher's header asks it for
 saved key, along the same route as the preview (`transfer::open_route`). The
 host checks the same identity as for a preview, doesn't take the session
 slot, and serves up to eight watchers at once. It answers `Reply::Load`, then
-sends a `HostLoad` (CPU and GPU percent and °C, each optional) on the control
-stream half a second later and every two seconds after that, measuring only
-while a watcher is connected. CPU usage is the busy share of `/proc/stat`
+sends each `HostLoad` (CPU and GPU percent and °C, each optional) on the
+control stream. One measuring task (`load::Feed`) serves every watcher: the
+first watcher starts it, it measures half a second later and every two
+seconds after that, and it stops when the last watcher leaves, so
+`nvidia-smi` runs at most once per reading however many launchers watch. A
+watcher that joins a running feed gets the latest reading at once. CPU usage is the busy share of `/proc/stat`
 (idle and I/O wait count as idle) or `GetSystemTimes` between readings. The
 CPU temperature is the Linux `coretemp` package or `k10temp` `Tdie`/`Tctl`
 sensor, falling back to a CPU thermal zone; Windows reports none. GPU
 readings take the busiest and hottest of `nvidia-smi`'s GPUs and `amdgpu`'s
 `gpu_busy_percent` and hwmon sensor; a host where `nvidia-smi` fails stops
-trying it for that connection. The viewer (`load::Watcher`) reconnects with
+trying it until the feed restarts. The viewer (`load::Watcher`) reconnects with
 backoff up to 30 seconds, which keeps an older host that drops the unknown
 request cheap, hides readings older than 7 seconds, and disconnects when the
 header hasn't been drawn for 5 seconds.

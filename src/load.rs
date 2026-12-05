@@ -4,18 +4,21 @@
 //! A `Load` or `LanLoad` connection asks the host to measure about every two
 //! seconds and send each reading as a `HostLoad` on the control stream. The
 //! host measures only while someone watches, and like previews it doesn't take
-//! the desktop session slot.
+//! the desktop session slot. Every watcher shares one measuring task
+//! ([`Feed`]), so `nvidia-smi` runs at most once per reading however many
+//! launchers are watching.
 //!
 //! CPU usage comes from `/proc/stat` on Linux and `GetSystemTimes` on Windows,
 //! and the CPU temperature from the kernel's hardware monitors on Linux. GPU
 //! readings come from `nvidia-smi` for NVIDIA GPUs, and from the `amdgpu`
 //! driver on Linux. Whatever a host can't measure is left out.
 
-use std::sync::{Arc, Mutex};
+use std::future::Future;
+use std::sync::{Arc, Mutex, Weak};
 use std::time::{Duration, Instant};
 
 use anyhow::{Context, Result, bail};
-use tokio::sync::{Semaphore, oneshot};
+use tokio::sync::{Semaphore, oneshot, watch};
 
 use crate::lan::Route;
 use crate::proto::{self, Hello, HostLoad, Reply, Request};
@@ -48,30 +51,104 @@ pub async fn serve(conn: quinn::Connection, mut send: quinn::SendStream) -> Resu
         })
         .await?;
     };
-    let mut meter = Meter::new().await;
+    let feed = Feed::shared(&MEASURING, FIRST_AFTER, EVERY, Meter::new);
+    let mut readings = feed.readings.clone();
     let result = async {
         proto::write_msg(&mut send, &Reply::Load).await?;
-        let mut wait = FIRST_AFTER;
         loop {
+            // A watcher that joins a running feed gets its latest reading at
+            // once instead of waiting for the next.
+            let latest = *readings.borrow_and_update();
+            if let Some(load) = latest {
+                tokio::time::timeout(STALL, proto::write_msg(&mut send, &load))
+                    .await
+                    .context("the viewer stopped reading")??;
+            }
             tokio::select! {
-                _ = tokio::time::sleep(wait) => {}
+                changed = readings.changed() => {
+                    if changed.is_err() {
+                        bail!("the host stopped measuring");
+                    }
+                }
                 _ = conn.closed() => return Ok(()),
             }
-            wait = EVERY;
-            let load = meter.read().await;
-            tokio::time::timeout(STALL, proto::write_msg(&mut send, &load))
-                .await
-                .context("the viewer stopped reading")??;
         }
     }
     .await;
+    drop(feed);
     if conn.close_reason().is_some() {
         return Ok(());
     }
     result
 }
 
-/// What the host measures with, found once per viewer.
+/// The feed every load watcher on this host shares.
+static MEASURING: Mutex<Weak<Feed<HostLoad>>> = Mutex::new(Weak::new());
+
+/// Readings taken by one background task and shared by every watcher. The
+/// task starts with the first watcher and stops when the last one drops its
+/// `Arc`.
+struct Feed<T> {
+    readings: watch::Receiver<Option<T>>,
+    task: tokio::task::JoinHandle<()>,
+}
+
+impl<T: Send + Sync + 'static> Feed<T> {
+    /// The running feed in `slot`, or a new one that takes a reading after
+    /// `first_after` and then every `every`. `start` makes the reader, once,
+    /// inside the feed's task.
+    fn shared<S, R, F>(
+        slot: &Mutex<Weak<Feed<T>>>,
+        first_after: Duration,
+        every: Duration,
+        start: S,
+    ) -> Arc<Feed<T>>
+    where
+        S: FnOnce() -> R + Send + 'static,
+        R: Future<Output = F> + Send,
+        F: Reader<T>,
+    {
+        let mut slot = slot.lock().unwrap();
+        if let Some(feed) = slot.upgrade() {
+            return feed;
+        }
+        let (tx, readings) = watch::channel(None);
+        let task = tokio::spawn(async move {
+            let mut reader = start().await;
+            let mut wait = first_after;
+            loop {
+                tokio::time::sleep(wait).await;
+                wait = every;
+                let reading = reader.read().await;
+                if tx.send(Some(reading)).is_err() {
+                    return;
+                }
+            }
+        });
+        let feed = Arc::new(Feed { readings, task });
+        *slot = Arc::downgrade(&feed);
+        feed
+    }
+}
+
+impl<T> Drop for Feed<T> {
+    fn drop(&mut self) {
+        self.task.abort();
+    }
+}
+
+/// Takes one reading for a [`Feed`].
+trait Reader<T>: Send + 'static {
+    fn read(&mut self) -> impl Future<Output = T> + Send;
+}
+
+impl Reader<HostLoad> for Meter {
+    fn read(&mut self) -> impl Future<Output = HostLoad> + Send {
+        Meter::read(self)
+    }
+}
+
+/// What the host measures with, found once per feed.
 struct Meter {
     cpu: Option<CpuTimes>,
     cpu_sensor: Option<std::path::PathBuf>,
@@ -590,6 +667,82 @@ mod tests {
             meter.read().await
         });
         assert!(load.cpu_percent.is_some_and(|p| p <= 100), "{load:?}");
+    }
+
+    /// Counts its readings, and says which one each was.
+    struct Counting(Arc<std::sync::atomic::AtomicUsize>);
+
+    impl Reader<usize> for Counting {
+        fn read(&mut self) -> impl Future<Output = usize> + Send {
+            let n = self.0.fetch_add(1, std::sync::atomic::Ordering::SeqCst) + 1;
+            async move { n }
+        }
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn watchers_share_one_feed_that_stops_with_the_last() {
+        use std::sync::atomic::{AtomicUsize, Ordering::SeqCst};
+        static SLOT: Mutex<Weak<Feed<usize>>> = Mutex::new(Weak::new());
+        const FIRST: Duration = Duration::from_millis(10);
+        const EVERY: Duration = Duration::from_millis(50);
+        let reads = Arc::new(AtomicUsize::new(0));
+        let starts = Arc::new(AtomicUsize::new(0));
+        let start = || {
+            let (reads, starts) = (reads.clone(), starts.clone());
+            move || {
+                starts.fetch_add(1, SeqCst);
+                async move { Counting(reads) }
+            }
+        };
+
+        let first = Feed::shared(&SLOT, FIRST, EVERY, start());
+        let second = Feed::shared(&SLOT, FIRST, EVERY, start());
+        assert!(
+            Arc::ptr_eq(&first, &second),
+            "the second watcher joins the feed"
+        );
+        let (mut a, mut b) = (first.readings.clone(), second.readings.clone());
+        tokio::time::timeout(Duration::from_secs(2), a.changed())
+            .await
+            .unwrap()
+            .unwrap();
+        tokio::time::timeout(Duration::from_secs(2), b.changed())
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(*a.borrow(), *b.borrow(), "both see the same reading");
+
+        // Two watchers, one reader: about one reading per period, not two.
+        tokio::time::sleep(Duration::from_millis(300)).await;
+        let taken = reads.load(SeqCst);
+        assert!((2..=9).contains(&taken), "{taken} readings in ~310 ms");
+        assert_eq!(starts.load(SeqCst), 1);
+
+        // The last watcher leaving stops the measuring.
+        drop(first);
+        assert!(
+            SLOT.lock().unwrap().upgrade().is_some(),
+            "one watcher is left"
+        );
+        drop(second);
+        assert!(SLOT.lock().unwrap().upgrade().is_none());
+        tokio::time::sleep(Duration::from_millis(20)).await;
+        let stopped_at = reads.load(SeqCst);
+        tokio::time::sleep(Duration::from_millis(200)).await;
+        assert_eq!(
+            reads.load(SeqCst),
+            stopped_at,
+            "no readings after the last watcher"
+        );
+
+        // The next watcher starts a new feed.
+        let third = Feed::shared(&SLOT, FIRST, EVERY, start());
+        tokio::time::timeout(Duration::from_secs(2), third.readings.clone().changed())
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(starts.load(SeqCst), 2);
+        drop(third);
     }
 
     #[test]
