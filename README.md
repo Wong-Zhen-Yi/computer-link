@@ -32,15 +32,20 @@ experimental, as are the Windows and macOS desktop hosts. See [docs/design.md](d
   to Tailscale as the same user as the host can view and control its desktop,
   send and sync files into any folder the host user can write, list its
   folders, and sleep, restart, shut down or update it.
-- **A saved LAN key means the same.** A device that has paired with the host
-  keeps a LAN key, which allows desktop sessions and file writes over the LAN
-  even while Tailscale is down. See [LAN sessions](#lan-sessions) for how to
-  revoke keys.
-- **Installing turns on hosting and automatic updates.** `cl config` enables
-  the background host at sign-in, so the computer can be controlled as above
-  whenever you are signed in. A build from a git clone also updates itself:
-  the launcher fetches the GitHub `master` branch, builds new commits and
-  installs them by itself (see [Updates](#updates)).
+- **A saved LAN key grants desktop control and file access.** A device that
+  has paired with the host keeps a LAN key, which works over the LAN even
+  while Tailscale is down. It allows desktop sessions, the screen preview and
+  load meters, seeing that the host is up, and sending, syncing and deleting
+  files in any folder the host user can write. Sleep, restart, shut down,
+  remote updates, browsing the host's folders and pairing need Tailscale. See
+  [LAN sessions](#lan-sessions) for how to revoke keys.
+- **Installing turns on hosting and automatic updates.** On Linux and Windows,
+  `cl config` enables the background host at sign-in, so the computer can be
+  controlled as above whenever you are signed in. macOS has no background
+  host: it hosts only while you run **Start hosting** or `cl host`. A build
+  from a git clone also updates itself: the launcher fetches the GitHub
+  `master` branch, builds new commits and installs them by itself (see
+  [Updates](#updates)).
 
 ## Set up
 
@@ -53,7 +58,7 @@ or `FAIL` (Computer Link needs it).
 | --- | --- |
 | GStreamer plugins for hosting and viewing | Installs missing plugins with `apt-get` on Debian and Ubuntu, or `winget` on Windows |
 | Tailscale | Installs it, starts its service, signs in and turns off Shields Up (`--shields-up=false`) so incoming connections are allowed |
-| Firewall | Allows UDP 47820 for desktop sessions and file transfers and TCP 47820 for the phone power panel on Tailscale in ufw, and UDP 47820 from private and link-local addresses (10.0.0.0/8, 172.16.0.0/12, 192.168.0.0/16, 169.254.0.0/16) for direct LAN sessions. On Windows, also allows desktop and file traffic from the LAN |
+| Firewall | Allows UDP 47820 for desktop sessions and file transfers and TCP 47820 for the phone power panel on Tailscale in ufw. For direct LAN sessions, also allows UDP 47820 from each of this computer's LAN subnets that no ufw rule lets in yet. On Windows, also allows desktop and file traffic from the LAN |
 | Computer Link install (Linux) | Installs a per-user copy, the `cl` terminal command and hosting at X11 sign-in |
 | Background host (Linux) | Reports its state. After an update, offers to restart it on the new version |
 | Phone power (Linux and Windows) | Registers a separate power service at sign-in and starts it from a desktop session |
@@ -74,8 +79,11 @@ leaves a running background host alone instead of offering to restart it.
 
 - **Autostart**: the background host at sign-in (XDG Autostart on Linux,
   Task Manager's Startup apps on Windows) and the phone power service.
-- **`cl` on your PATH**: a per-user copy of Computer Link and the `cl` command
-  (`~/.local/bin/cl` on Linux; `cl.cmd` and a user Path entry on Windows).
+- **`cl` on your PATH**: on Linux, a per-user copy of Computer Link in
+  `~/.local/share/computer-link/bin` and the `cl` command at `~/.local/bin/cl`;
+  on Windows, `cl.cmd` and a user Path entry; on macOS, `~/.local/bin/cl` and
+  a line adding `~/.local/bin` to your login profile (`~/.zprofile` for zsh),
+  added when the launcher opens.
 - **MCP registrations**: Computer Link's MCP server in Claude Code and Codex,
   when they are installed.
 - **Chrome native host**: the companion registration for the Chrome extension,
@@ -912,9 +920,12 @@ only the received-files folder.
 
 Both computers need this Computer Link build. The host's firewall must let UDP 47820 in
 from the LAN. On Windows, run `cl config` again to update Computer Link's rule. With ufw
-on Linux, `cl config` offers rules that allow the port from private and
-link-local addresses. To allow only your own subnet instead, add a rule such as
-`sudo ufw allow from 192.168.1.0/24 to any port 47820 proto udp`.
+on Linux, `cl config` checks each of the host's LAN subnets and offers a rule
+such as `sudo ufw allow from 192.168.1.0/24 to any port 47820 proto udp` for
+each one that no rule lets in. Any rule that already allows the port from part
+of a subnet counts, so a narrower rule you made yourself (one viewer's address,
+for example) is left as it is. When ufw's rules can't be read without a
+password, `cl config --yes` and the launcher's **Set up** only print the rule.
 
 ## Chrome extension on Linux and Windows
 

@@ -26,8 +26,8 @@ or tablets.
 Linux X11 is the primary, tested platform (Ryzen 5 5600, RTX 3060, XFCE on
 X11), including sessions to itself through its Tailscale address and a host
 on a virtual display for input tests. The macOS viewer has been tested on
-Apple Silicon with a Linux host. The Windows and macOS hosts are experimental
-and only partly tested.
+Apple Silicon with a Linux host. macOS hosting is experimental and only
+partly tested. The Windows host and client are experimental and untested.
 
 ## Code
 

@@ -418,7 +418,10 @@ mod tests {
     fn replacing_a_config_keeps_its_permissions() -> Result<()> {
         use std::os::unix::fs::PermissionsExt;
         let mode = |path: &Path| fs::metadata(path).unwrap().permissions().mode() & 0o777;
-        let dir = tempfile::tempdir()?;
+        // `tempdir()` names start with `.tmp`, which would make every file
+        // in it look hidden.
+        let dir = tempfile::Builder::new().prefix("cl-agents").tempdir()?;
+        assert!(!in_hidden_folder(dir.path()), "{}", dir.path().display());
 
         let existing = dir.path().join("config.toml");
         fs::write(&existing, "old")?;
@@ -432,11 +435,18 @@ mod tests {
         assert_eq!(fs::read_to_string(&hidden)?, "fresh");
         assert_eq!(mode(&hidden), 0o600);
 
+        // A new file elsewhere gets what `fs::write` would give it.
+        let plain = dir.path().join("codex").join("config.toml");
+        write_atomic(&plain, "fresh")?;
+        let reference = dir.path().join("codex").join("reference");
+        fs::write(&reference, "")?;
+        assert_eq!(mode(&plain), mode(&reference));
+
         // Nothing left behind but the config files.
         let names: Vec<_> = fs::read_dir(dir.path())?
             .map(|e| e.unwrap().file_name().into_string().unwrap())
             .collect();
-        assert_eq!(names.len(), 2, "{names:?}");
+        assert_eq!(names.len(), 3, "{names:?}");
         Ok(())
     }
 
