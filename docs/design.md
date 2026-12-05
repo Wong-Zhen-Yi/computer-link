@@ -45,6 +45,7 @@ partly tested. The Windows host and client are experimental and untested.
 | `src/tailnet.rs`, `src/net.rs` | Tailscale identity, CLI calls (`status`, `whois`, `debug prefs`, `up`/`down`/`set`/`login`, serialized only on macOS, where the CLI rejects concurrent calls) and QUIC transport |
 | `src/gui/tailscale.rs` | Launcher dialog (opened from the header Tailscale chip or gear menu) that reads Tailscale status and preferences and applies changes through the Tailscale CLI on Linux, Windows and macOS (with Linux `sudo -A` askpass fallback when needed) |
 | `src/traffic.rs` | Counting the bytes every QUIC socket sends to and receives from each address, sharing each process's totals with the launcher, and working out which Ethernet or Wi-Fi link they went over for the header |
+| `src/config.rs` | `cl config`: the shared check flow and per-OS setup. On Linux the firewall step reads `ufw status verbose` once, and one pure function (`linux::verdicts`) turns it, the port and the LAN addresses into three verdicts: UDP on Tailscale, TCP on Tailscale (phone power) and the LAN subnets ufw doesn't let UDP in from. It reads the default incoming policy and the IPv4 incoming rules in order (allow, limit, deny, reject; ports, lists and ranges; protocol; interface; destination; source), and for each source the first matching rule decides. Traffic counts as let in when some of its sources are, so a narrower rule is respected rather than widened. When it can't tell whether a rule applies, an allow doesn't count and a deny does |
 | `src/lan.rs` | LAN addresses, connection routes and one-time session tickets |
 | `src/lan/saved.rs` | Saved LAN pairings: the host's lasting certificate and issued LAN keys, and the viewer's saved hosts, so the LAN works without Tailscale |
 | `src/power.rs`, `src/gui/power.rs` | Power requests, Wake-on-LAN broadcasts, and the launcher's per-device controls, including the **Wake** button that replaces **Connect** for an offline device with a saved MAC address, and the Power dialog's watch on the device list for the computer coming online or going offline afterwards |
@@ -1006,6 +1007,11 @@ name is left alone, both when registering and on `cl uninstall`.
   is cleared whenever the host's own Tailscale identity changes and after
   each once-a-minute pass that revokes departed devices' LAN keys, and an
   answer that was being looked up across a clear is dropped.
+- On Linux with ufw on, `cl config` checks that ufw lets UDP and TCP on the
+  port in on `tailscale0` and UDP in from each LAN subnet, with one reader of
+  `ufw status verbose` for all three (`config::linux::verdicts`), and offers
+  rules only for traffic that reader says ufw blocks. It never reports
+  blocked traffic as allowed: rules it can't place count against, not for.
 - The client connects only to Tailscale addresses (100.64.0.0/10,
   fd7a:115c:a1e0::/48) of untagged devices signed in as its own Tailscale user
   (`client::resolve`, `Status::owns`), and accepts the host's self-signed

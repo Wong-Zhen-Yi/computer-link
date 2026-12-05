@@ -58,7 +58,7 @@ or `FAIL` (Computer Link needs it).
 | --- | --- |
 | GStreamer plugins for hosting and viewing | Installs missing plugins with `apt-get` on Debian and Ubuntu, or `winget` on Windows |
 | Tailscale | Installs it, starts its service, signs in and turns off Shields Up (`--shields-up=false`) so incoming connections are allowed |
-| Firewall | Allows UDP 47820 for desktop sessions and file transfers and TCP 47820 for the phone power panel on Tailscale in ufw. For direct LAN sessions, also allows UDP 47820 from each of this computer's LAN subnets that no ufw rule lets in yet. On Windows, also allows desktop and file traffic from the LAN |
+| Firewall | Allows UDP 47820 for desktop sessions and file transfers and TCP 47820 for the phone power panel on Tailscale in ufw, when ufw's rules don't let them in yet. For direct LAN sessions, also allows UDP 47820 from each of this computer's LAN subnets that ufw doesn't let in yet (see [What the ufw check counts as allowed](#what-the-ufw-check-counts-as-allowed)). On Windows, also allows desktop and file traffic from the LAN |
 | Computer Link install (Linux) | Installs a per-user copy, the `cl` terminal command and hosting at X11 sign-in |
 | Background host (Linux) | Reports its state. After an update, offers to restart it on the new version |
 | Phone power (Linux and Windows) | Registers a separate power service at sign-in and starts it from a desktop session |
@@ -923,10 +923,36 @@ Both computers need this Computer Link build. The host's firewall must let UDP 4
 from the LAN. On Windows, run `cl config` again to update Computer Link's rule. With ufw
 on Linux, `cl config` checks each of the host's LAN subnets and offers a rule
 such as `sudo ufw allow from 192.168.1.0/24 to any port 47820 proto udp` for
-each one that no rule lets in. Any rule that already allows the port from part
+each one that ufw doesn't let in. A rule that already allows the port from part
 of a subnet counts, so a narrower rule you made yourself (one viewer's address,
 for example) is left as it is. When ufw's rules can't be read without a
 password, `cl config --yes` and the launcher's **Set up** only print the rule.
+
+### What the ufw check counts as allowed
+
+`cl config` reads `sudo ufw status verbose` once and judges UDP 47820 and TCP
+47820 on `tailscale0` (from any Tailscale address) and UDP 47820 from each LAN
+subnet the way ufw does: the first IPv4 rule that matches the traffic decides,
+and the default incoming policy decides when none does. So:
+
+- A default `allow (incoming)` policy counts, unless a `DENY` or `REJECT` rule
+  above catches the traffic.
+- `ALLOW` and `LIMIT` rules count. A `DENY` or `REJECT` rule above them wins.
+- Rules for a single port, a port list (`22,47820/udp`), a range
+  (`47000:48000/udp`), or no port at all (`Anywhere on tailscale0`, or
+  `ALLOW IN from 192.168.1.0/24`) count, for the protocol they name or both.
+- A rule that isn't limited to an interface counts for Tailscale and the LAN.
+  A rule limited to `tailscale0` counts only for Tailscale. An allow rule
+  limited to another interface doesn't count for the LAN, because the check
+  can't tell which interface a subnet is on, but a deny rule there does.
+- IPv6 (`(v6)`) rules, outgoing rules and routed rules don't count.
+- An allow rule for one destination address of this computer counts for the
+  LAN address it names. For Tailscale it doesn't, because the check doesn't
+  know this computer's Tailscale address, so **Set up** may offer a rule even
+  though yours already works. Allow rules limited to a source port don't count.
+
+When the check can't tell whether a rule applies, it reports the traffic as
+blocked rather than allowed.
 
 ## Chrome extension on Linux and Windows
 
