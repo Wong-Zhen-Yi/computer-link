@@ -42,7 +42,7 @@ partly tested. The Windows host and client are experimental and untested.
 | `src/gui/` | Launcher window: layout, the device list and its keyboard navigation, the narrow window's Device menu and the activity bar's error headlines (`view.rs`), the Screen card with the selected device's preview and the send controls (`screen.rs`), the Host settings modal (`dialogs.rs`), Check for updates (`updates.rs`), colours and fonts (`theme.rs`, which the Chrome extension's `popup.css` copies), painted controls and icons, and the dialog frame and title row every dialog shares (`widgets.rs`) |
 | `src/hosting.rs`, `src/settings.rs` | Background host supervision, local control, startup registration and shared settings |
 | `src/hosting/windows.rs`, `src/tray.rs` | Windows background hosting: Run-key startup (Task Manager's Startup apps), named-pipe control, a job object for the managed host, and the tray icon |
-| `src/tailnet.rs`, `src/net.rs` | Tailscale identity, serialized CLI calls (`status`, `debug prefs`, `up`/`down`/`set`/`login`) and QUIC transport |
+| `src/tailnet.rs`, `src/net.rs` | Tailscale identity, CLI calls (`status`, `whois`, `debug prefs`, `up`/`down`/`set`/`login`, serialized only on macOS, where the CLI rejects concurrent calls) and QUIC transport |
 | `src/gui/tailscale.rs` | Launcher dialog (opened from the header Tailscale chip or gear menu) that reads Tailscale status and preferences and applies changes through the Tailscale CLI on Linux, Windows and macOS (with Linux `sudo -A` askpass fallback when needed) |
 | `src/traffic.rs` | Counting the bytes every QUIC socket sends to and receives from each address, sharing each process's totals with the launcher, and working out which Ethernet or Wi-Fi link they went over for the header |
 | `src/lan.rs` | LAN addresses, connection routes and one-time session tickets |
@@ -1000,6 +1000,12 @@ name is left alone, both when registering and on `cl uninstall`.
   untagged and signed in as the host's own user. The connection must also
   have been sent to the host's own Tailscale address (`Incoming::local_ip`),
   so a Tailscale source address forged on the LAN is refused before `whois`.
+  A successful `whois` answer is kept for 30 seconds per source address
+  (`tailnet::Authorized`), so a device's probe, preview, load and session
+  connections in a row cost one lookup. Failures are never kept. The cache
+  is cleared whenever the host's own Tailscale identity changes and after
+  each once-a-minute pass that revokes departed devices' LAN keys, and an
+  answer that was being looked up across a clear is dropped.
 - The client connects only to Tailscale addresses (100.64.0.0/10,
   fd7a:115c:a1e0::/48) of untagged devices signed in as its own Tailscale user
   (`client::resolve`, `Status::owns`), and accepts the host's self-signed

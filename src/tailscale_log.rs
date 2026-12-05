@@ -49,13 +49,13 @@ static STATE: Mutex<State> = Mutex::new(State {
     failing: false,
 });
 
-/// One Tailscale CLI call: created before waiting for the CLI lock.
+/// One Tailscale CLI call: created before waiting for the CLI lock (macOS).
 pub struct Call {
     args: String,
     queued: Instant,
 }
 
-/// A call that holds the CLI lock and is about to run.
+/// A call that is about to run, holding the CLI lock on macOS.
 pub struct Running {
     args: String,
     waited: Duration,
@@ -80,7 +80,10 @@ impl Call {
 }
 
 impl Running {
-    pub fn finish(self, result: &Result<Vec<u8>>) {
+    /// Notes the call and appends its line to the shared log. The file write
+    /// runs on Tokio's blocking pool, so a slow disk doesn't hold up an async
+    /// worker.
+    pub async fn finish(self, result: &Result<Vec<u8>>) {
         let took = self.started.elapsed();
         let backend = match result {
             Ok(stdout) if self.args.starts_with("status") => backend_state(stdout),
@@ -96,7 +99,11 @@ impl Running {
             backend: backend.as_deref(),
             previous: previous.as_deref(),
         };
-        if let Err(e) = append(&record.line()) {
+        let line = record.line();
+        let written = tokio::task::spawn_blocking(move || append(&line))
+            .await
+            .unwrap_or_else(|e| Err(e.into()));
+        if let Err(e) = written {
             log::debug!("could not write the Tailscale CLI log: {e:#}");
         }
     }

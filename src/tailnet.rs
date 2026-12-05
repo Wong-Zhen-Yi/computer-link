@@ -7,7 +7,8 @@
 use std::collections::HashMap;
 use std::net::IpAddr;
 use std::path::PathBuf;
-use std::time::Duration;
+use std::sync::Mutex;
+use std::time::{Duration, Instant};
 
 use anyhow::{Context, Result, bail};
 use serde::{Deserialize, Deserializer};
@@ -344,16 +345,24 @@ impl Snapshot {
 
 /// Serializes `tailscale` CLI invocations in this process. Standalone Tailscale
 /// on macOS uses a single NEVPN IPC channel and rejects concurrent CLI calls
-/// with `IPC is already established`.
+/// with `IPC is already established`. On Linux and Windows the CLI talks to
+/// `tailscaled`'s LocalAPI, which serves concurrent calls, so calls there
+/// don't wait for each other (the host's per-connection `whois` would
+/// otherwise queue behind `status` and other connections).
+#[cfg(target_os = "macos")]
 static CLI_LOCK: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
 
-/// Runs the Tailscale CLI with `args` under [`CLI_LOCK`], returning stdout on success.
+/// Runs the Tailscale CLI with `args`, under [`CLI_LOCK`] on macOS, returning
+/// stdout on success.
 pub async fn run_cli(args: &[&str], timeout: Duration) -> Result<Vec<u8>> {
     let call = crate::tailscale_log::Call::begin(args);
-    let _guard = CLI_LOCK.lock().await;
+    #[cfg(target_os = "macos")]
+    let guard = CLI_LOCK.lock().await;
     let call = call.started();
     let result = run_locked(args, timeout).await;
-    call.finish(&result);
+    #[cfg(target_os = "macos")]
+    drop(guard);
+    call.finish(&result).await;
     result
 }
 
@@ -512,6 +521,109 @@ pub async fn authorize(ip: IpAddr, owner: u64) -> Result<Peer> {
     })
 }
 
+/// Recent successful [`authorize`] answers by source address, so a device
+/// that opens several connections in a row (probe, preview, load, session)
+/// costs one `tailscale whois`. Failures are never kept. The host clears it
+/// whenever its own identity changes and after each pass that revokes saved
+/// LAN keys, and an answer that was being looked up across a clear is
+/// dropped rather than kept.
+pub struct Authorized {
+    ttl: Duration,
+    state: Mutex<AuthorizedState>,
+}
+
+#[derive(Default)]
+struct AuthorizedState {
+    /// Raised by every [`Authorized::clear`].
+    generation: u64,
+    entries: HashMap<IpAddr, Remembered>,
+}
+
+struct Remembered {
+    owner: u64,
+    peer: Peer,
+    at: Instant,
+}
+
+impl Authorized {
+    /// How long a `whois` answer is trusted.
+    pub const TTL: Duration = Duration::from_secs(30);
+
+    pub fn new(ttl: Duration) -> Self {
+        Self {
+            ttl,
+            state: Mutex::default(),
+        }
+    }
+
+    /// The peer remembered for `ip` under `owner`, unless it has expired.
+    pub fn get(&self, ip: IpAddr, owner: u64, now: Instant) -> Option<Peer> {
+        let mut state = self.state.lock().unwrap();
+        let fresh = state
+            .entries
+            .get(&ip)
+            .is_some_and(|r| r.owner == owner && now.saturating_duration_since(r.at) < self.ttl);
+        if !fresh {
+            state.entries.remove(&ip);
+            return None;
+        }
+        state.entries.get(&ip).map(|r| r.peer.clone())
+    }
+
+    /// Where a lookup starts: pass it to [`Authorized::remember`].
+    pub fn generation(&self) -> u64 {
+        self.state.lock().unwrap().generation
+    }
+
+    /// Keeps `peer` for `ip`, unless the cache was cleared since
+    /// `generation`. Returns whether it was kept.
+    pub fn remember(
+        &self,
+        generation: u64,
+        ip: IpAddr,
+        owner: u64,
+        peer: Peer,
+        now: Instant,
+    ) -> bool {
+        let mut state = self.state.lock().unwrap();
+        if state.generation != generation {
+            return false;
+        }
+        let ttl = self.ttl;
+        state
+            .entries
+            .retain(|_, r| now.saturating_duration_since(r.at) < ttl);
+        state.entries.insert(
+            ip,
+            Remembered {
+                owner,
+                peer,
+                at: now,
+            },
+        );
+        true
+    }
+
+    /// Forgets every answer, including lookups still running.
+    pub fn clear(&self) {
+        let mut state = self.state.lock().unwrap();
+        state.generation += 1;
+        state.entries.clear();
+    }
+}
+
+/// [`authorize`], answered from `cache` when it looked `ip` up recently.
+/// Only successful answers are kept.
+pub async fn authorize_cached(cache: &Authorized, ip: IpAddr, owner: u64) -> Result<Peer> {
+    if let Some(peer) = cache.get(ip, owner, Instant::now()) {
+        return Ok(peer);
+    }
+    let generation = cache.generation();
+    let peer = authorize(ip, owner).await?;
+    cache.remember(generation, ip, owner, peer.clone(), Instant::now());
+    Ok(peer)
+}
+
 /// Tailscale's address ranges: 100.64.0.0/10 and fd7a:115c:a1e0::/48.
 pub fn is_tailnet_ip(ip: IpAddr) -> bool {
     match ip {
@@ -595,6 +707,55 @@ impl AddressChanges {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn peer(device: &str) -> Peer {
+        Peer {
+            device: device.into(),
+            node: format!("n-{device}"),
+            login: "alice@example.com".into(),
+        }
+    }
+
+    #[test]
+    fn authorized_answers_expire() {
+        let cache = Authorized::new(Duration::from_secs(30));
+        let ip: IpAddr = "100.64.0.20".parse().unwrap();
+        let t0 = Instant::now();
+        assert!(cache.get(ip, 7, t0).is_none());
+        assert!(cache.remember(cache.generation(), ip, 7, peer("pc"), t0));
+        let hit = cache.get(ip, 7, t0 + Duration::from_secs(29)).unwrap();
+        assert_eq!(hit.device, "pc");
+        // Another owner on the host never gets the answer.
+        assert!(cache.get(ip, 8, t0 + Duration::from_secs(1)).is_none());
+        assert!(cache.remember(cache.generation(), ip, 7, peer("pc"), t0));
+        assert!(cache.get(ip, 7, t0 + Duration::from_secs(30)).is_none());
+        assert!(
+            cache.get(ip, 7, t0).is_none(),
+            "an expired answer is dropped"
+        );
+    }
+
+    #[test]
+    fn clearing_forgets_answers_and_lookups_in_flight() {
+        let cache = Authorized::new(Authorized::TTL);
+        let (a, b): (IpAddr, IpAddr) = (
+            "100.64.0.20".parse().unwrap(),
+            "100.64.0.21".parse().unwrap(),
+        );
+        let now = Instant::now();
+        assert!(cache.remember(cache.generation(), a, 7, peer("pc"), now));
+        // A lookup for `b` starts, then the host's identity changes.
+        let started = cache.generation();
+        cache.clear();
+        assert!(cache.get(a, 7, now).is_none());
+        assert!(
+            !cache.remember(started, b, 7, peer("mac"), now),
+            "an answer looked up before the clear isn't kept"
+        );
+        assert!(cache.get(b, 7, now).is_none());
+        assert!(cache.remember(cache.generation(), b, 7, peer("mac"), now));
+        assert_eq!(cache.get(b, 7, now).unwrap().device, "mac");
+    }
 
     #[test]
     fn tailnet_ranges() {

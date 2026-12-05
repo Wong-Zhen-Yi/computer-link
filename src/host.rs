@@ -144,6 +144,7 @@ async fn listen(
             tickets: Default::default(),
             lan: lan_keys.clone(),
             program: program.clone(),
+            authorized: tailnet::Authorized::new(tailnet::Authorized::TTL),
         });
         shared.set_identity(identity(opts.port).await);
         let mut workers = JoinSet::new();
@@ -278,7 +279,12 @@ async fn follow_tailscale(shared: Arc<Shared>) {
         if online && revoked.is_none_or(|at| at.elapsed() >= REVOKE_EVERY) {
             revoked = Some(Instant::now());
             match tailnet::status().await {
-                Ok(status) => shared.lan.revoke_departed(&status),
+                Ok(status) => {
+                    shared.lan.revoke_departed(&status);
+                    // A device removed, tagged or moved to another user in
+                    // the last minute loses its cached answer too.
+                    shared.authorized.clear();
+                }
                 Err(e) => log::debug!("could not check saved LAN pairings: {e:#}"),
             }
         }
@@ -316,6 +322,9 @@ struct Shared {
     /// The certificate LAN viewers verify, and the keys saved by viewers that
     /// paired before, which work without Tailscale.
     lan: Arc<lan::saved::HostKeys>,
+    /// Recent `tailscale whois` answers, cleared when the identity changes
+    /// and after each revocation pass.
+    authorized: tailnet::Authorized,
 }
 
 impl Shared {
@@ -350,6 +359,8 @@ impl Shared {
             changed
         };
         if changed {
+            // A different user, device or address: no earlier answer holds.
+            self.authorized.clear();
             // Under the slot's lock, so a session starting meanwhile isn't
             // shown as ready.
             self.slot.send_if_modified(|holder| {
@@ -576,7 +587,7 @@ async fn handle(
             incoming.refuse();
             return Ok(());
         };
-        match tailnet::authorize(ip, owner).await {
+        match tailnet::authorize_cached(&shared.authorized, ip, owner).await {
             Ok(peer) => Some(peer),
             Err(e) => {
                 log::debug!("refused {ip}: {e:#}");
@@ -2964,6 +2975,7 @@ mod tests {
             program: None,
             tickets: Default::default(),
             lan: Arc::new(lan::saved::HostKeys::ephemeral()),
+            authorized: tailnet::Authorized::new(tailnet::Authorized::TTL),
         })
     }
 

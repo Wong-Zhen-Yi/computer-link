@@ -746,7 +746,8 @@ Computer Link's data directory (`~/Library/Application Support/computer-link`
 on macOS, `${XDG_DATA_HOME:-$HOME/.local/share}/computer-link` on Linux,
 `%APPDATA%\computer-link\data` on Windows). Each line has the UTC time, the
 process ID and command, the Tailscale arguments, how long the call waited for
-another call in the same process (`waited_ms`) and how long it ran (`ms`),
+another call in the same process (`waited_ms`, macOS only, where calls run one
+at a time) and how long it ran (`ms`),
 whether it worked and its error, and the Tailscale state a status call
 returned (`state`, plus `state_was` when it changed). Calls from different
 processes that overlap show up as close `utc` times with different `pid`s. At
