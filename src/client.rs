@@ -43,7 +43,15 @@ pub struct Options {
     pub profile: Profile,
     pub decoder: Option<String>,
     pub view_only: bool,
+    pub fullscreen: bool,
     pub route: Route,
+}
+
+/// Whether a desktop session should open in fullscreen. Game sessions start
+/// fullscreen by default unless `--windowed` is passed; other modes start
+/// windowed unless `--fullscreen` is passed.
+pub(crate) fn default_fullscreen(profile: Profile, fullscreen: bool, windowed: bool) -> bool {
+    fullscreen || (!windowed && profile == Profile::Game)
 }
 
 pub fn run(opts: Options) -> Result<()> {
@@ -109,6 +117,8 @@ pub fn run(opts: Options) -> Result<()> {
     });
     read_commands(event_loop.create_proxy());
     let video_size = Arc::new(AtomicU64::new(pack_size(session.width, session.height)));
+    let capture = MouseCapture::new(session.profile, opts.view_only);
+    let fullscreen = opts.fullscreen;
     let mut app = App {
         rt,
         conn,
@@ -124,8 +134,8 @@ pub fn run(opts: Options) -> Result<()> {
         gamepad: None,
         files: None,
         sending: 0,
-        captured: false,
-        fullscreen: false,
+        capture,
+        fullscreen,
         modifiers: ModifiersState::empty(),
         sent_shortcut_mods: ShortcutModifiers::default(),
         video_size,
@@ -1141,6 +1151,122 @@ impl std::fmt::Display for PlaybackStalled {
 
 impl std::error::Error for PlaybackStalled {}
 
+/// Tracks whether this session wants relative mouse capture (automatic in
+/// interactive `Game` mode, toggled with `Ctrl+Alt+G`) separately from whether
+/// the OS cursor grab is currently active.
+///
+/// Separating intent from active grab lets Game sessions release the pointer on
+/// focus loss (such as Alt+Tab or a macOS fullscreen Space transition) and
+/// re-capture automatically on focus regain, while keeping `MouseAbs` off the
+/// wire whenever capture is active or waiting for the window to map.
+struct MouseCapture {
+    auto_capture: bool,
+    view_only: bool,
+    want: bool,
+    active: bool,
+    focused: bool,
+}
+
+impl MouseCapture {
+    fn new(profile: Profile, view_only: bool) -> Self {
+        let auto_capture = profile == Profile::Game && !view_only;
+        Self {
+            auto_capture,
+            view_only,
+            want: auto_capture,
+            active: false,
+            focused: false,
+        }
+    }
+
+    fn is_active(&self) -> bool {
+        self.active
+    }
+
+    fn wants_capture(&self) -> bool {
+        self.want && !self.view_only
+    }
+
+    /// Whether `CursorMoved` may send `Input::MouseAbs`. Suppressed while
+    /// capture is active or pending so FPS games never receive an absolute jump
+    /// that causes rapid camera spinning.
+    fn allow_absolute(&self) -> bool {
+        !self.active && !self.wants_capture()
+    }
+
+    /// Whether `DeviceEvent::MouseMotion` may send `Input::MouseRel`.
+    fn allow_relative(&self) -> bool {
+        self.active && self.focused && !self.view_only
+    }
+
+    /// Handles a manual `Ctrl+Alt+G` toggle. Returns the desired grab state if
+    /// capture is allowed in this session.
+    fn toggle(&mut self) -> Option<bool> {
+        if self.view_only {
+            return None;
+        }
+        self.want = !self.want;
+        Some(self.want)
+    }
+
+    /// Records window focus changes. Returns whether the OS grab should be
+    /// engaged (`Some(true)`), released (`Some(false)`), or left unchanged.
+    fn set_focused(&mut self, focused: bool) -> Option<bool> {
+        self.focused = focused;
+        if !focused {
+            if !self.auto_capture {
+                self.want = false;
+            }
+            return self.active.then_some(false);
+        }
+        (self.wants_capture() && !self.active).then_some(true)
+    }
+
+    /// Whether a pending capture should be retried (e.g. after the window maps
+    /// on X11 or finishes a fullscreen transition).
+    fn should_retry_grab(&self, reconnecting: bool) -> bool {
+        !reconnecting && self.focused && self.wants_capture() && !self.active
+    }
+
+    fn can_grab(&self, reconnecting: bool) -> bool {
+        !reconnecting && !self.view_only && self.focused
+    }
+
+    fn set_active(&mut self, active: bool) {
+        self.active = active;
+    }
+}
+
+/// Accumulates fractional relative pointer deltas and returns whole-unit steps
+/// to send as `Input::MouseRel`, ignoring non-finite values.
+fn accumulate_relative_motion(pending: &mut (f64, f64), delta: (f64, f64)) -> Option<(i32, i32)> {
+    if !delta.0.is_finite() || !delta.1.is_finite() {
+        return None;
+    }
+    pending.0 += delta.0;
+    pending.1 += delta.1;
+    let (dx, dy) = (pending.0.trunc(), pending.1.trunc());
+    pending.0 -= dx;
+    pending.1 -= dy;
+    if dx != 0.0 || dy != 0.0 {
+        Some((dx as i32, dy as i32))
+    } else {
+        None
+    }
+}
+
+/// Moves the local pointer to the center of `window` before locking it so
+/// Windows `ClipCursor` and macOS `CGAssociateMouseAndMouseCursorPosition`
+/// never freeze the pointer outside the viewer window.
+fn center_cursor(window: &Window) {
+    let size = window.inner_size();
+    if size.width > 0 && size.height > 0 {
+        let center =
+            PhysicalPosition::new(f64::from(size.width) / 2.0, f64::from(size.height) / 2.0);
+        let _ = window.set_cursor_position(center);
+    }
+}
+
 struct App {
     rt: tokio::runtime::Runtime,
     conn: quinn::Connection,
@@ -1160,7 +1286,7 @@ struct App {
     files: Option<mpsc::UnboundedSender<PathBuf>>,
     /// Dropped files not yet sent.
     sending: usize,
-    captured: bool,
+    capture: MouseCapture,
     fullscreen: bool,
     modifiers: ModifiersState,
     sent_shortcut_mods: ShortcutModifiers,
@@ -1184,6 +1310,7 @@ impl App {
     }
 
     fn fail(&mut self, event_loop: &ActiveEventLoop, e: anyhow::Error) {
+        self.set_captured(false);
         self.conn.close(1u32.into(), b"client error");
         self.error = Some(e);
         event_loop.exit();
@@ -1439,6 +1566,9 @@ impl App {
         if self.muted {
             self.set_muted(true);
         }
+        if self.capture.should_retry_grab(self.reconnecting) {
+            self.set_captured(true);
+        }
         window.set_title(&self.title());
         attach_clipboard(
             &self.rt,
@@ -1448,31 +1578,60 @@ impl App {
         );
     }
 
-    fn set_captured(&mut self, on: bool) {
-        if on && self.reconnecting {
-            return;
+    fn set_captured(&mut self, on: bool) -> bool {
+        if on && !self.capture.can_grab(self.reconnecting) {
+            return false;
         }
         let Some(window) = self.window.clone() else {
-            return;
+            self.capture.set_active(false);
+            return false;
         };
+        self.motion = (0.0, 0.0);
         if on {
+            center_cursor(&window);
+            // Hide the local cursor before grabbing so XWayland sees the hidden
+            // pointer at grab time and activates pointer lock immediately.
+            window.set_cursor_visible(false);
             let grabbed = window
                 .set_cursor_grab(CursorGrabMode::Locked)
                 .or_else(|_| window.set_cursor_grab(CursorGrabMode::Confined));
             if let Err(e) = grabbed {
-                log::warn!("could not capture the mouse: {e}");
-                return;
+                self.capture.set_active(false);
+                self.show_pointer();
+                log::debug!("could not capture the mouse yet: {e}");
+                return false;
             }
         } else {
             let _ = window.set_cursor_grab(CursorGrabMode::None);
         }
-        self.captured = on;
+        self.capture.set_active(on);
         self.show_pointer();
         // With our own cursor hidden, the host draws its pointer into the video.
         if self.pointer.forwarded {
             self.send(Input::DrawPointer { on });
         }
         window.set_title(&self.title());
+        true
+    }
+
+    fn toggle_fullscreen(&mut self) {
+        let Some(window) = self.window.clone() else {
+            return;
+        };
+        let on = window.fullscreen().is_none();
+        self.fullscreen = on;
+        // Release the OS cursor grab before changing window geometry/Space so
+        // Windows ClipCursor and macOS fullscreen transitions don't stick.
+        let was_captured = self.capture.is_active();
+        if was_captured {
+            self.set_captured(false);
+        }
+        window.set_fullscreen(on.then_some(Fullscreen::Borderless(None)));
+        if (was_captured || self.capture.wants_capture())
+            && self.capture.should_retry_grab(self.reconnecting)
+        {
+            self.set_captured(true);
+        }
     }
 
     /// Takes a pointer shape from the host and shows it.
@@ -1507,7 +1666,7 @@ impl App {
         }
         if !self.pointer.forwarded {
             self.pointer.forwarded = true;
-            if self.captured {
+            if self.capture.is_active() {
                 self.send(Input::DrawPointer { on: true });
             }
         }
@@ -1520,7 +1679,7 @@ impl App {
     /// arrives the cursor is the ordinary one.
     fn show_pointer(&self) {
         let Some(window) = &self.window else { return };
-        if self.captured {
+        if self.capture.is_active() {
             window.set_cursor_visible(false);
             return;
         }
@@ -1553,8 +1712,10 @@ impl App {
 
     fn title(&self) -> String {
         let s = &self.session;
-        let hint = if self.captured {
+        let hint = if self.capture.is_active() {
             " — mouse captured, Ctrl+Alt+G releases"
+        } else if s.profile == Profile::Game && !self.opts.view_only {
+            " — mouse uncaptured, Ctrl+Alt+G captures"
         } else {
             ""
         };
@@ -1606,14 +1767,13 @@ impl App {
         match code {
             KeyCode::KeyG => {
                 release_mods(self);
-                self.set_captured(!self.captured);
+                if let Some(on) = self.capture.toggle() {
+                    self.set_captured(on);
+                }
             }
             KeyCode::KeyF => {
                 release_mods(self);
-                self.fullscreen = !self.fullscreen;
-                if let Some(w) = &self.window {
-                    w.set_fullscreen(self.fullscreen.then_some(Fullscreen::Borderless(None)));
-                }
+                self.toggle_fullscreen();
             }
             KeyCode::KeyM => {
                 release_mods(self);
@@ -1621,6 +1781,7 @@ impl App {
             }
             KeyCode::KeyQ => {
                 self.sent_shortcut_mods.clear();
+                self.set_captured(false);
                 self.send(Input::ReleaseAll);
                 self.conn.close(0u32.into(), b"bye");
                 event_loop.exit();
@@ -1681,9 +1842,18 @@ impl ApplicationHandler<UserEvent> for App {
             let m = monitor.size();
             size = initial_window_size(size, m);
         }
-        let attrs = Window::default_attributes()
+        let mut attrs = Window::default_attributes()
             .with_title(self.title())
             .with_inner_size(size);
+        #[cfg(target_os = "macos")]
+        if self.session.profile == Profile::Game {
+            use winit::platform::macos::WindowAttributesExtMacOS;
+            // Suppress macOS menu bar and Dock hover popups during fullscreen gameplay.
+            attrs = attrs.with_borderless_game(true);
+        }
+        if self.fullscreen {
+            attrs = attrs.with_fullscreen(Some(Fullscreen::Borderless(None)));
+        }
         let window = match event_loop.create_window(attrs) {
             Ok(w) => Arc::new(w),
             Err(e) => return self.fail(event_loop, e.into()),
@@ -1692,9 +1862,14 @@ impl ApplicationHandler<UserEvent> for App {
         #[cfg(target_os = "linux")]
         let focused = focused || x11_window_focused(&window).unwrap_or(false);
         self.clipboard_focus.send_replace(focused);
+        let grab_now = self.capture.set_focused(focused);
         self.window = Some(window.clone());
         if let Err(e) = self.start(&window) {
             self.playback_failed(event_loop, e);
+            return;
+        }
+        if grab_now == Some(true) {
+            self.set_captured(true);
         }
     }
 
@@ -1702,6 +1877,7 @@ impl ApplicationHandler<UserEvent> for App {
         match event {
             UserEvent::Ended(reason) => {
                 log::info!("session ended: {reason}");
+                self.set_captured(false);
                 self.send(Input::ReleaseAll);
                 self.conn.close(0u32.into(), b"bye");
                 event_loop.exit();
@@ -1769,6 +1945,7 @@ impl ApplicationHandler<UserEvent> for App {
     fn window_event(&mut self, event_loop: &ActiveEventLoop, _id: WindowId, event: WindowEvent) {
         match event {
             WindowEvent::CloseRequested => {
+                self.set_captured(false);
                 self.send(Input::ReleaseAll);
                 self.conn.close(0u32.into(), b"bye");
                 event_loop.exit();
@@ -1781,16 +1958,22 @@ impl ApplicationHandler<UserEvent> for App {
                     }
                     m.overlay.expose();
                 }
+                if matches!(event, WindowEvent::Resized(_))
+                    && self.capture.should_retry_grab(self.reconnecting)
+                {
+                    self.set_captured(true);
+                }
             }
             WindowEvent::Focused(focused) => {
                 self.clipboard_focus.send_replace(focused);
+                let grab_change = self.capture.set_focused(focused);
                 if !focused {
                     self.modifiers = ModifiersState::empty();
                     self.sent_shortcut_mods.clear();
                     self.send(Input::ReleaseAll);
-                    if self.captured {
-                        self.set_captured(false);
-                    }
+                }
+                if let Some(on) = grab_change {
+                    self.set_captured(on);
                 }
             }
             WindowEvent::ModifiersChanged(m) => self.modifiers = m.state(),
@@ -1825,13 +2008,21 @@ impl ApplicationHandler<UserEvent> for App {
                 }
                 self.send(Input::Key { code, down });
             }
-            WindowEvent::CursorMoved { position, .. } if !self.captured => {
-                if let Some((x, y)) = self.to_host(position) {
+            WindowEvent::CursorMoved { position, .. } => {
+                if self.capture.should_retry_grab(self.reconnecting) {
+                    self.set_captured(true);
+                }
+                if self.capture.allow_absolute()
+                    && let Some((x, y)) = self.to_host(position)
+                {
                     self.send(Input::MouseAbs { x, y });
                 }
             }
             WindowEvent::MouseInput { state, button, .. } => {
                 let down = state == ElementState::Pressed;
+                if down && self.capture.should_retry_grab(self.reconnecting) {
+                    self.set_captured(true);
+                }
                 let button = match button {
                     winit::event::MouseButton::Left => MouseButton::Left,
                     winit::event::MouseButton::Right => MouseButton::Right,
@@ -1866,24 +2057,17 @@ impl ApplicationHandler<UserEvent> for App {
 
     fn device_event(&mut self, _event_loop: &ActiveEventLoop, _id: DeviceId, event: DeviceEvent) {
         if let DeviceEvent::MouseMotion { delta } = event {
-            if !self.captured {
+            if !self.capture.allow_relative() {
                 return;
             }
-            self.motion.0 += delta.0;
-            self.motion.1 += delta.1;
-            let (dx, dy) = (self.motion.0.trunc(), self.motion.1.trunc());
-            self.motion.0 -= dx;
-            self.motion.1 -= dy;
-            if dx != 0.0 || dy != 0.0 {
-                self.send(Input::MouseRel {
-                    dx: dx as i32,
-                    dy: dy as i32,
-                });
+            if let Some((dx, dy)) = accumulate_relative_motion(&mut self.motion, delta) {
+                self.send(Input::MouseRel { dx, dy });
             }
         }
     }
 
     fn exiting(&mut self, _event_loop: &ActiveEventLoop) {
+        self.set_captured(false);
         self.clipboard_focus.send_replace(false);
         self.gamepad = None;
         // Stop playback before the window it draws into goes away.
@@ -2743,5 +2927,115 @@ mod tests {
             .await
             .unwrap_err();
         assert_eq!(err.to_string(), "second did not answer");
+    }
+
+    #[test]
+    fn game_mode_captures_mouse_automatically_and_recaptures_on_refocus() {
+        let mut cap = MouseCapture::new(Profile::Game, false);
+        assert!(cap.wants_capture());
+        assert!(!cap.is_active());
+        // Never leak absolute pointer coordinates while Game capture is pending.
+        assert!(!cap.allow_absolute());
+        assert!(!cap.allow_relative());
+
+        // Focusing engages capture; if the first grab fails (e.g. X11 not mapped),
+        // retry stays armed while MouseAbs stays suppressed.
+        assert_eq!(cap.set_focused(true), Some(true));
+        assert!(cap.should_retry_grab(false));
+        assert!(!cap.allow_absolute());
+
+        cap.set_active(true);
+        assert!(!cap.should_retry_grab(false));
+        assert!(cap.allow_relative());
+        assert!(!cap.allow_absolute());
+
+        // Losing focus releases OS grab without clearing Game mode capture intent.
+        assert_eq!(cap.set_focused(false), Some(false));
+        cap.set_active(false);
+        assert!(!cap.allow_relative());
+        assert!(cap.wants_capture());
+
+        // Returning focus automatically re-captures.
+        assert_eq!(cap.set_focused(true), Some(true));
+        cap.set_active(true);
+        assert!(cap.allow_relative());
+
+        // Manual Ctrl+Alt+G releases capture and allows desktop MouseAbs until toggled again.
+        assert_eq!(cap.toggle(), Some(false));
+        cap.set_active(false);
+        assert!(!cap.wants_capture());
+        assert!(cap.allow_absolute());
+        assert!(!cap.allow_relative());
+        assert_eq!(cap.set_focused(true), None);
+
+        // Toggling back on restores capture.
+        assert_eq!(cap.toggle(), Some(true));
+        cap.set_active(true);
+        assert!(cap.allow_relative());
+    }
+
+    #[test]
+    fn work_mode_starts_uncaptured_and_releases_on_focus_loss() {
+        let mut cap = MouseCapture::new(Profile::Work, false);
+        assert!(!cap.wants_capture());
+        assert!(cap.allow_absolute());
+        assert!(!cap.allow_relative());
+        assert_eq!(cap.set_focused(true), None);
+
+        // Manual Ctrl+Alt+G captures relative mouse in Work mode.
+        assert_eq!(cap.toggle(), Some(true));
+        cap.set_active(true);
+        assert!(cap.allow_relative());
+        assert!(!cap.allow_absolute());
+
+        // Losing focus ends manual capture in Work mode.
+        assert_eq!(cap.set_focused(false), Some(false));
+        cap.set_active(false);
+        assert!(!cap.wants_capture());
+        assert_eq!(cap.set_focused(true), None);
+        assert!(cap.allow_absolute());
+    }
+
+    #[test]
+    fn view_only_game_session_never_captures_mouse() {
+        let mut cap = MouseCapture::new(Profile::Game, true);
+        assert!(!cap.wants_capture());
+        assert_eq!(cap.set_focused(true), None);
+        assert_eq!(cap.toggle(), None);
+        assert!(!cap.can_grab(false));
+        assert!(!cap.allow_relative());
+    }
+
+    #[test]
+    fn relative_motion_accumulator_preserves_fractions_and_ignores_non_finite() {
+        let mut pending = (0.0, 0.0);
+        assert_eq!(accumulate_relative_motion(&mut pending, (0.4, -0.6)), None);
+        assert_eq!(
+            accumulate_relative_motion(&mut pending, (0.7, -0.5)),
+            Some((1, -1))
+        );
+        assert_eq!(
+            accumulate_relative_motion(&mut pending, (f64::NAN, 10.0)),
+            None
+        );
+        assert_eq!(
+            accumulate_relative_motion(&mut pending, (f64::INFINITY, 0.0)),
+            None
+        );
+        assert_eq!(
+            accumulate_relative_motion(&mut pending, (2.0, -3.0)),
+            Some((2, -3))
+        );
+    }
+
+    #[test]
+    fn fullscreen_defaults_on_for_game_mode_and_respects_overrides() {
+        assert!(!default_fullscreen(Profile::Work, false, false));
+        assert!(default_fullscreen(Profile::Work, true, false));
+        assert!(!default_fullscreen(Profile::Work, false, true));
+
+        assert!(default_fullscreen(Profile::Game, false, false));
+        assert!(default_fullscreen(Profile::Game, true, false));
+        assert!(!default_fullscreen(Profile::Game, false, true));
     }
 }

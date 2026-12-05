@@ -336,9 +336,11 @@ window acts on it.
   **Connect over** picks **Auto** (the default: LAN when possible, otherwise
   Tailscale), **LAN only** or **Tailscale only**. **Advanced** holds the
   remote port and decoder, and its heading names either one when it isn't the
-  default. The mouse starts uncaptured. Hover **Connect** for the session
-  window's shortcuts, which the **Sessions** heading also lists while a
-  desktop session is open.
+  default. Work sessions open windowed with the mouse uncaptured; Game sessions
+  open in borderless fullscreen (with a **Fullscreen** switch in the launcher)
+  and capture the mouse automatically for relative 3D aiming. Hover **Connect**
+  for the session window's shortcuts, which the **Sessions** heading also lists
+  while a desktop session is open.
 - **Terminal.** The right sidebar opens by default and starts SSH when an
   online Tailscale computer is selected and no shell is running. The
   **Terminal** button at the top right shows or hides it. The launcher
@@ -681,7 +683,12 @@ saved per device.
   VA-API/QSV, `speed` on AMF, `ultrafast` on x264), holds a tight 2-frame VBV,
   keeps a ~15% bandwidth headroom margin so queues stay empty, recovers
   quickly on stalls (60 ms stale-frame age and at most 60 ms viewer reorder
-  grace), and forwards up to four game controllers with rumble feedback.
+  grace), starts in borderless fullscreen by default (`--windowed` or the
+  launcher's **Fullscreen** switch overrides this), captures the mouse
+  automatically so first-person and 3D games receive true relative deltas
+  instead of absolute jumps (`Ctrl+Alt+G` releases or re-captures anytime, and
+  Alt+Tab releases while unfocused and re-captures when returning), and
+  forwards up to four game controllers with rumble feedback.
 
 Game controller forwarding runs automatically during interactive Game sessions
 (off in `--view-only` and Work mode). Plugged-in controllers are read on Linux,
@@ -734,7 +741,9 @@ about 5 ms sending each frame of motion instead of half a millisecond.
 
 Options: `--port` on every command, `cl host --encoder x264enc` and
 `cl connect --decoder avdec_h264` to force an element, `cl connect --view-only`
-to watch without sending input. `RUST_LOG=computer_link=debug` shows more detail.
+to watch without sending input, and `cl connect --fullscreen` / `--windowed`
+to override whether a session starts fullscreen. `RUST_LOG=computer_link=debug`
+shows more detail.
 
 ### Performance logging
 

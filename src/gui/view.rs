@@ -1214,12 +1214,18 @@ impl Gui {
                             (
                                 Profile::Game,
                                 "Game",
-                                "Lowest input-to-photon latency with tight queue limits, fast recovery, and game controller forwarding",
+                                "Lowest input-to-photon latency, borderless fullscreen with captured relative mouse for 3D games, and game controller forwarding",
                             ),
                         ],
                     );
                     if mode != previous_mode {
                         self.set_profile_for(&target, mode);
+                    }
+                    if mode == Profile::Game {
+                        ui.add(widgets::switch(&mut self.game_fullscreen, "Fullscreen"))
+                            .on_hover_text(
+                                "Start Game sessions in borderless fullscreen (Ctrl+Alt+F toggles anytime)",
+                            );
                     }
                     keep_together(ui, 340.0);
                     ui.label(RichText::new("Connect over").color(theme::MUTED))

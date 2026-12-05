@@ -296,12 +296,26 @@ after capture.
   games and keyboard layouts behave like a local keyboard. Local `Ctrl+Alt`
   shortcuts release any forwarded `Ctrl`/`Alt` keys on the host when triggered
   so modifiers do not stay stuck in-game. Absolute mouse positions are sent as
-  fractions of the host screen, and both host injection and viewer coordinate
-  mapping track live negotiated caps across mid-session resolution changes. A
-  captured mouse sends relative motion. Motion that piles up while the stream or
-  host injector is busy is merged into one move (`client::merge_motion`), never
-  across a click, key or text, and queued input batches are written in a single
-  stream write. On Linux X11, mouse, button, scroll and key injection goes
+  fractions of the host screen in Work mode (and when capture is released), and
+  both host injection and viewer coordinate mapping track live negotiated caps
+  across mid-session resolution changes. A captured mouse sends relative motion
+  (`Input::MouseRel`). Interactive `Game` sessions enable mouse capture
+  automatically and open in borderless fullscreen by default (with
+  `with_borderless_game(true)` on macOS to suppress menu bar and Dock hover
+  popups; `--windowed` / `--fullscreen` and the launcher's Game **Fullscreen**
+  switch override the initial window state, and `Ctrl+Alt+F` toggles against the
+  window's live fullscreen state). Capture intent is tracked separately from the
+  active OS pointer grab (`client::MouseCapture`) so Game sessions never leak
+  `Input::MouseAbs` into FPS games while waiting for focus or window mapping,
+  release the OS grab cleanly on focus loss and exit, and re-capture
+  automatically on refocus unless the user manually released capture with
+  `Ctrl+Alt+G`. Before grabbing, the viewer centers the pointer inside the
+  window (so Windows `ClipCursor` and macOS mouse disassociation never lock the
+  pointer outside the viewer) and hides the cursor before calling
+  `set_cursor_grab` (so XWayland activates pointer lock immediately). Motion
+  that piles up while the stream or host injector is busy is merged into one
+  move (`client::merge_motion`), never across a click, key or text, and queued
+  input batches are written in a single stream write. On Linux X11, mouse, button, scroll and key injection goes
   directly over `x11rb` XTEST with batched `flush()` (using `enigo` only for
   `Input::Text`), avoiding per-event synchronous X11 round trips. On Windows,
   hot-path mouse, button, scroll and scancode key injection uses batched Win32

@@ -112,6 +112,12 @@ enum Command {
         /// Watch without keyboard input, mouse input or clipboard sync.
         #[arg(long)]
         view_only: bool,
+        /// Start the session window in borderless fullscreen (default in Game mode).
+        #[arg(long, conflicts_with = "windowed")]
+        fullscreen: bool,
+        /// Keep the session window in a regular window (overrides Game mode's fullscreen default).
+        #[arg(long, conflicts_with = "fullscreen")]
+        windowed: bool,
         /// How to reach the host: over a shared LAN when possible (auto), the
         /// LAN only, or Tailscale only. Devices always pair over Tailscale.
         #[arg(long, value_enum, default_value_t = lan::Route::Auto)]
@@ -377,6 +383,8 @@ fn run(cli: Cli) -> Result<()> {
             port,
             decoder,
             view_only,
+            fullscreen,
+            windowed,
             via,
         } => client::run(client::Options {
             device,
@@ -384,6 +392,7 @@ fn run(cli: Cli) -> Result<()> {
             profile,
             decoder,
             view_only,
+            fullscreen: client::default_fullscreen(profile, fullscreen, windowed),
             route: via,
         }),
         Command::Performance { command } => performance::configure(command),
@@ -475,4 +484,65 @@ async fn devices(port: u16) -> Result<()> {
         );
     }
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn connect_parses_fullscreen_and_windowed_flags() {
+        let cli = Cli::try_parse_from(["cl", "connect", "room-pc", "--profile", "game"]).unwrap();
+        let Some(Command::Connect {
+            profile,
+            fullscreen,
+            windowed,
+            ..
+        }) = cli.command
+        else {
+            panic!("expected connect command");
+        };
+        assert_eq!(profile, Profile::Game);
+        assert!(!fullscreen);
+        assert!(!windowed);
+        assert!(client::default_fullscreen(profile, fullscreen, windowed));
+
+        let cli = Cli::try_parse_from([
+            "cl",
+            "connect",
+            "room-pc",
+            "--profile",
+            "game",
+            "--windowed",
+        ])
+        .unwrap();
+        let Some(Command::Connect {
+            profile,
+            fullscreen,
+            windowed,
+            ..
+        }) = cli.command
+        else {
+            panic!("expected connect command");
+        };
+        assert!(!client::default_fullscreen(profile, fullscreen, windowed));
+
+        let cli = Cli::try_parse_from(["cl", "connect", "room-pc", "--fullscreen"]).unwrap();
+        let Some(Command::Connect {
+            profile,
+            fullscreen,
+            windowed,
+            ..
+        }) = cli.command
+        else {
+            panic!("expected connect command");
+        };
+        assert_eq!(profile, Profile::Work);
+        assert!(client::default_fullscreen(profile, fullscreen, windowed));
+
+        assert!(
+            Cli::try_parse_from(["cl", "connect", "room-pc", "--fullscreen", "--windowed"])
+                .is_err()
+        );
+    }
 }

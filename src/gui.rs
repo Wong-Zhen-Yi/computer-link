@@ -526,6 +526,8 @@ struct Gui {
     host_settings: bool,
     selection: Selection,
     view_only: bool,
+    /// Whether Game mode sessions start in borderless fullscreen.
+    game_fullscreen: bool,
     /// Per-device remote mode (`Work` or `Game`), keyed by lowercase device name.
     profiles: HashMap<String, Profile>,
     /// Fallback mode for devices without a saved choice yet.
@@ -625,6 +627,7 @@ impl Gui {
             host_settings: false,
             selection: Selection::default(),
             view_only: stored("view_only").as_deref() == Some("true"),
+            game_fullscreen: stored("game_fullscreen").as_deref() != Some("false"),
             profiles: stored("profiles")
                 .and_then(|json| serde_json::from_str(&json).ok())
                 .unwrap_or_default(),
@@ -975,7 +978,7 @@ impl Gui {
         };
     }
 
-    fn connect(&mut self, ctx: &egui::Context, target: String, label: String) {
+    fn connect_args(&self, target: String) -> (Profile, Vec<String>) {
         let profile = self.profile_for(&target);
         let via = format!("--via={}", self.route_to(&target).as_arg());
         let mut args = vec![
@@ -993,7 +996,19 @@ impl Gui {
         if self.view_only {
             args.push("--view-only".into());
         }
+        if profile == Profile::Game {
+            args.push(if self.game_fullscreen {
+                "--fullscreen".into()
+            } else {
+                "--windowed".into()
+            });
+        }
         args.push(via);
+        (profile, args)
+    }
+
+    fn connect(&mut self, ctx: &egui::Context, target: String, label: String) {
+        let (profile, args) = self.connect_args(target);
         self.open_process(&args, label, profile.label(), "Connecting…", ctx);
     }
 
@@ -1164,6 +1179,7 @@ impl eframe::App for Gui {
             return;
         }
         storage.set_string("view_only", self.view_only.to_string());
+        storage.set_string("game_fullscreen", self.game_fullscreen.to_string());
         storage.set_string("profile", self.default_profile.as_arg().into());
         if let Ok(json) = serde_json::to_string(&self.profiles) {
             storage.set_string("profiles", json);
@@ -1775,6 +1791,57 @@ mod tests {
         let restored = Gui::new(&cc).unwrap();
         assert_eq!(restored.profile_for("room-pc"), Profile::Game);
         assert_eq!(restored.profile_for("macbook"), Profile::Work);
+        assert!(restored.game_fullscreen);
+    }
+
+    #[test]
+    fn game_fullscreen_preference_persists_and_shapes_connect_args() {
+        #[derive(Default)]
+        struct Storage(HashMap<String, String>);
+        impl eframe::Storage for Storage {
+            fn get_string(&self, key: &str) -> Option<String> {
+                self.0.get(key).cloned()
+            }
+            fn set_string(&mut self, key: &str, value: String) {
+                self.0.insert(key.into(), value);
+            }
+            fn remove_string(&mut self, key: &str) {
+                self.0.remove(key);
+            }
+            fn flush(&mut self) {}
+        }
+
+        let ctx = egui::Context::default();
+        let mut app = Gui::new(&eframe::CreationContext::_new_kittest(ctx)).unwrap();
+        assert!(app.game_fullscreen);
+
+        // Work mode passes neither --fullscreen nor --windowed.
+        let (work_profile, work_args) = app.connect_args("macbook".into());
+        assert_eq!(work_profile, Profile::Work);
+        assert!(
+            !work_args
+                .iter()
+                .any(|a| a == "--fullscreen" || a == "--windowed")
+        );
+
+        // Game mode defaults to --fullscreen.
+        app.set_profile_for("room-pc", Profile::Game);
+        let (game_profile, game_args) = app.connect_args("room-pc".into());
+        assert_eq!(game_profile, Profile::Game);
+        assert!(game_args.iter().any(|a| a == "--fullscreen"));
+
+        // Turning off Game fullscreen persists and passes --windowed.
+        app.game_fullscreen = false;
+        let (_, windowed_args) = app.connect_args("room-pc".into());
+        assert!(windowed_args.iter().any(|a| a == "--windowed"));
+        assert!(!windowed_args.iter().any(|a| a == "--fullscreen"));
+
+        let mut storage = Storage::default();
+        eframe::App::save(&mut app, &mut storage);
+        let mut cc = eframe::CreationContext::_new_kittest(egui::Context::default());
+        cc.storage = Some(&storage);
+        let restored = Gui::new(&cc).unwrap();
+        assert!(!restored.game_fullscreen);
     }
 
     #[test]
