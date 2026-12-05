@@ -27,8 +27,10 @@ const POINTER_PRIORITY: i32 = 1;
 /// giving up and delivering a newer frame (which triggers a keyframe request).
 const MIN_REORDER_GRACE: Duration = Duration::from_millis(12);
 /// Upper bound on the reorder wait so a permanently stalled stream cannot build
-/// unbounded latency before requesting a keyframe.
-const MAX_REORDER_GRACE: Duration = Duration::from_millis(65);
+/// unbounded latency before requesting a keyframe. High enough to absorb a
+/// single QUIC retransmission on relayed/hotspot paths (50–135 ms RTT) while
+/// still jumping immediately to any arriving recovery keyframe.
+const MAX_REORDER_GRACE: Duration = Duration::from_millis(150);
 /// Margin added to one QUIC round trip to cover loss detection and ACK delay
 /// so a single lost packet can be retransmitted without forcing a keyframe.
 const REORDER_RTT_MARGIN: Duration = Duration::from_millis(15);
@@ -41,7 +43,7 @@ fn reorder_limits(rtt: Duration) -> (Duration, usize) {
         .clamp(MIN_REORDER_GRACE, MAX_REORDER_GRACE);
     // Leave room for frames arriving at 60 fps during the grace window so the
     // buffer count doesn't cut the RTT-scaled grace short.
-    let ahead = ((grace.as_millis() as usize) / 16 + 2).clamp(2, 6);
+    let ahead = ((grace.as_millis() as usize) / 16 + 2).clamp(2, 12);
     (grace, ahead)
 }
 
@@ -666,5 +668,48 @@ mod tests {
         frames.apply(StreamEvent::Frame(5, frame(5, false, 100)));
         assert!(frames.take_ready(t1, rtt).is_none());
         assert_eq!(frames.take_ready(t1 + grace, rtt).unwrap().0, 5);
+    }
+
+    #[tokio::test]
+    async fn reorder_grace_covers_high_rtt_hotspot_retransmits() {
+        let (host, viewer, _client) = connected().await;
+        let (_events_tx, events) = mpsc::channel(16);
+        let mut frames = Frames {
+            conn: viewer,
+            events,
+            ready: BTreeMap::new(),
+            cancelled: HashSet::new(),
+            last_yielded: None,
+            reorder_deadline: None,
+        };
+        drop(host);
+
+        let rtt = Duration::from_millis(90);
+        let (grace, ahead) = reorder_limits(rtt);
+        assert_eq!(grace, Duration::from_millis(105));
+        assert!(ahead >= 8);
+        assert_eq!(
+            reorder_limits(Duration::from_millis(250)),
+            (MAX_REORDER_GRACE, 11)
+        );
+
+        let t0 = tokio::time::Instant::now();
+        frames.apply(StreamEvent::Frame(0, frame(0, true, 100)));
+        assert_eq!(frames.take_ready(t0, rtt).unwrap().0, 0);
+
+        // Six newer frames arrive over ~95 ms while frame 1 is retransmitted.
+        for id in 2..=7 {
+            frames.apply(StreamEvent::Frame(id, frame(id, false, 100)));
+            assert!(
+                frames
+                    .take_ready(t0 + Duration::from_millis((id - 1) * 15), rtt)
+                    .is_none()
+            );
+        }
+        frames.apply(StreamEvent::Frame(1, frame(1, false, 100)));
+        let t1 = t0 + Duration::from_millis(95);
+        for id in 1..=7 {
+            assert_eq!(frames.take_ready(t1, rtt).unwrap().0, id);
+        }
     }
 }

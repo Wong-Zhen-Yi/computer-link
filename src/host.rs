@@ -795,7 +795,8 @@ async fn handle(
     if direct_lan && profile.playout_delay_ms() == 0 {
         conn.set_send_window(net::LAN_DESKTOP_SEND_WINDOW);
     }
-    let encoder_settings = media::EncoderSettings::new(profile, direct_lan);
+    let encoder_settings =
+        media::EncoderSettings::new(profile, direct_lan).for_path(direct_lan, conn.rtt());
     let result = session(
         &conn,
         began,
@@ -1340,6 +1341,7 @@ impl VideoOut {
     /// on the wire, asking for keyframes and changing the bitrate.
     async fn stream(&mut self, conn: &quinn::Connection, timings: bool) -> Result<()> {
         let mut pacer = pacer::Pacer::new(self.config);
+        pacer.round_trip(conn.rtt());
         let mut link = framelink::Sender::new(conn.clone());
         let mut tick = tokio::time::interval(Duration::from_millis(5));
         tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
@@ -1365,9 +1367,13 @@ impl VideoOut {
                     continue;
                 }
                 feedback = framelink::read_feedback(conn) => {
+                    pacer.round_trip(conn.rtt());
                     (pacer.feedback(self.clock.elapsed(), feedback?), None)
                 }
-                _ = tick.tick() => (pacer.tick(self.clock.elapsed()), None),
+                _ = tick.tick() => {
+                    pacer.round_trip(conn.rtt());
+                    (pacer.tick(self.clock.elapsed()), None)
+                }
             };
             for action in actions {
                 match action {
@@ -1557,7 +1563,8 @@ impl Desktop {
                 frames: frames_rx,
                 control: encoder_control,
                 clock,
-                config: pacer::Config::new(profile, encoder_settings.bitrate_kbps()),
+                config: pacer::Config::new(profile, encoder_settings.bitrate_kbps())
+                    .with_initial_kbps(encoder_settings.initial_bitrate_kbps()),
             },
             keyframes,
             input,

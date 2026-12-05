@@ -177,8 +177,9 @@ after capture.
   one needs to decode, goes out first. The viewer reads accepted streams
   concurrently (so a stalled stream cannot block pointer shapes or a recovery
   keyframe), reorders out-of-order frames by id with an RTT-scaled grace window
-  (`rtt + 15 ms`, clamped to 12–65 ms) so single lost packets can be retransmitted
-  without forcing a keyframe, skips cancelled streams, and jumps straight to any
+  (`rtt + 15 ms`, clamped to 12–150 ms, buffering up to 12 frames ahead) so
+  single lost packets can be retransmitted without forcing a keyframe even over
+  relayed or hotspot links, skips cancelled streams, and jumps straight to any
   arriving keyframe when an older delta is missing. Its stream limit is 512. Desktop QUIC connections
   use BBR congestion control, a 2 ms `max_ack_delay`, and enlarged OS UDP
   socket buffers (up to 4 MiB) so high-bitrate frame bursts do not overflow
@@ -215,32 +216,48 @@ after capture.
     or a viewer report of `need_keyframe` starts that wait. While waiting it
     asks the encoder for a keyframe, and asks again every 100 ms until one
     comes. A request can be lost: NVENC runs with an infinite GOP. The viewer
-    keeps asking until the keyframe reaches it, so for one round trip plus
-    50 ms after a keyframe goes out, the pacer ignores its `need_keyframe`.
+    keeps asking until the keyframe reaches it, so for one round trip plus a
+    retransmission allowance (up to 120 ms) and 50 ms after a keyframe goes
+    out, the pacer ignores its `need_keyframe`.
   - A keyframe resets every older frame still on the wire.
   - When a frame isn't acknowledged within the profile's limit plus one round
-    trip (80 ms for Work / Game, 400 ms for legacy Video), the pacer resets
-    it and every later frame. It then cuts the bitrate to 70% and waits for
-    a keyframe.
+    trip and a retransmission allowance (`min(rtt, 120 ms)` — 80 ms base for
+    Work / Game, 400 ms for legacy Video), the pacer resets it and every later
+    frame. It then cuts the bitrate to 60% and waits for a keyframe.
   - Bitrate follows the viewer's `Feedback`, sent as a datagram every 50 ms
     (and immediately when the viewer begins waiting for a keyframe).
     The report carries the least queueing delay any frame met since the last
     one, measured against the smallest arrival offset of the last 10 to 20
     seconds; an empty interval during a stall does not report 0 ms.
-    Above 15 ms the bitrate drops to 80%, at most once per round
-    trip. Below 8 ms it rises by 1/40 of the session's starting bitrate every
+    On low-RTT links the queueing thresholds are 15 ms (cut to 80%, at most
+    once per round trip) and 8 ms (raise). On higher-RTT links (WAN, mobile
+    hotspots, relayed Tailscale) the high threshold scales with RTT
+    (`max(15 ms, 0.4 × rtt)`, capped at 45 ms, with the raise threshold at
+    half that), and moderate delay above 30 ms RTT requires two consecutive
+    reports before cutting so single radio/relay scheduling spikes do not
+    crush the bitrate while severe delay (`> 2×` threshold) still cuts
+    immediately. Below the raise threshold it climbs proportionally
+    (`kbps / 15`, clamped between 100 kbit/s and 1/40 of the ceiling) every
     100 ms, no sooner than 500 ms after a cut. It never goes above the
-    starting bitrate (30 Mbit/s, or 45 Mbit/s on direct LAN) or below a tenth
-    of it. Initial encoder setup sets the two-frame VBV / CPB limit (and
-    `rate-control=cbr` on VideoToolbox for GStreamer 1.26+), while runtime
+    ceiling (30 Mbit/s, or 45 Mbit/s on direct LAN) or below 1 Mbit/s.
+    Non-LAN connections whose handshake RTT is at least 30 ms start at
+    12 Mbit/s (keeping VBV sized for the 30 Mbit/s ceiling) so slow hotspots
+    don't stall on startup while fast WAN paths climb smoothly to 30 Mbit/s.
+    Initial encoder setup sets the two-frame VBV / CPB limit (NVENC uses
+    `preset=p3` with `spatial-aq=true`, and VideoToolbox sets
+    `rate-control=cbr` on GStreamer 1.26+, falling back to
+    `constant-bit-rate=true` on older builds), while runtime
     `media::bitrate_props` updates only `bitrate` so hardware encoders such as
     NVENC reconfigure in place without tearing down the session. Keyframe
     requests and runtime bitrate updates run on a dedicated coalescing control
     thread so Tokio workers never block on GStreamer locks.
   - The viewer's `Receiver` passes a frame to the decoder only when it follows
     the last one decoded or is a keyframe. Without playout delay, it skips to
-    the next keyframe when three frames are already waiting in the decoder's
-    appsrc. The legacy Video preset holds frames on purpose, so it never
+    the next keyframe when 12 frames are already waiting in the decoder's
+    appsrc, high enough to absorb multi-frame bursts from reorder flushes or
+    jittery cellular/relayed delivery without triggering false keyframe
+    storms while the leaky queue before the sink keeps only the newest
+    picture. The legacy Video preset holds frames on purpose, so it never
     skips for that.
   - The host opens each frame's stream and hands the whole frame to Quinn
     before the next, so Quinn queues frames in order. A separate task waits

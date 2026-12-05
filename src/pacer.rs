@@ -10,13 +10,28 @@ use std::time::Duration;
 
 use crate::profile::Profile;
 
-/// Queueing delay the viewer can see before the pacer lowers the bitrate.
-/// Leaves headroom for full-size gameplay frames (~96 KB at 45 Mbit/s) vs tiny
-/// idle frames on Wi-Fi so normal serialization variance doesn't trigger cuts.
+/// Queueing delay the viewer can see before the pacer lowers the bitrate on a
+/// low-RTT link. Leaves headroom for full-size gameplay frames (~96 KB at
+/// 45 Mbit/s) vs tiny idle frames on Wi-Fi so normal serialization variance
+/// doesn't trigger cuts. On higher-RTT links (WAN, mobile hotspots, relayed
+/// Tailscale) the threshold scales up with RTT so normal radio/relay jitter
+/// doesn't crush the bitrate.
 const HIGH_DELAY: Duration = Duration::from_millis(15);
-/// Queueing delay low enough to try a higher bitrate. It isn't zero because
-/// a bigger frame takes longer to cross a slow link even with nothing queued.
+/// Ceiling on the RTT-scaled high-delay threshold so real bufferbloat is still
+/// caught quickly on high-RTT links.
+const MAX_HIGH_DELAY: Duration = Duration::from_millis(45);
+/// Queueing delay low enough to try a higher bitrate on a low-RTT link. It
+/// isn't zero because a bigger frame takes longer to cross a slow link even
+/// with nothing queued.
 const LOW_DELAY: Duration = Duration::from_millis(8);
+/// Round-trip time above which moderate queueing delay requires two consecutive
+/// reports before cutting bitrate, avoiding false cuts from single cellular or
+/// relay scheduling spikes.
+const JITTER_DEBOUNCE_RTT: Duration = Duration::from_millis(30);
+/// Cap on the extra retransmission allowance added to `max_age + rtt` when
+/// deciding whether an in-flight frame is stale, and to the in-flight keyframe
+/// suppression window.
+const MAX_RETRANSMIT_ALLOWANCE: Duration = Duration::from_millis(120);
 /// How long the bitrate stays put after a cut before it may rise again.
 const HOLD_AFTER_CUT: Duration = Duration::from_millis(500);
 /// How often the bitrate may rise.
@@ -24,18 +39,24 @@ const RAISE_EVERY: Duration = Duration::from_millis(100);
 /// How often the viewer reports.
 const FEEDBACK_EVERY: Duration = Duration::from_millis(50);
 /// Frames waiting for the decoder before the viewer starts skipping to the
-/// next keyframe rather than fall further behind.
-pub const DECODE_BACKLOG: usize = 3;
+/// next keyframe rather than fall further behind. Large enough to absorb a
+/// burst of frames arriving together from a jittery link or reorder flush
+/// (which a hardware decoder drains in milliseconds while the leaky queue
+/// keeps only the newest picture) without triggering false keyframe storms.
+pub const DECODE_BACKLOG: usize = 12;
 
 /// The limits a session's video is held to.
 #[derive(Debug, Clone, Copy)]
 pub struct Config {
-    /// A frame not delivered this long (plus a round trip) after it was
-    /// encoded is cancelled.
+    /// A frame not delivered this long (plus round-trip allowances) after it
+    /// was encoded is cancelled.
     pub max_age: Duration,
     /// How long to wait for a requested keyframe before asking again.
     pub keyframe_retry: Duration,
-    /// The bitrate the session starts at and never exceeds.
+    /// The bitrate the session starts at. Usually `max_kbps`, or lower on
+    /// high-RTT non-LAN links so startup doesn't flood a slow connection.
+    pub initial_kbps: u32,
+    /// The bitrate the session never exceeds.
     pub max_kbps: u32,
     /// The bitrate is never cut below this.
     pub min_kbps: u32,
@@ -46,9 +67,17 @@ impl Config {
         Self {
             max_age: Duration::from_millis(profile.max_send_age_ms()),
             keyframe_retry: Duration::from_millis(100),
+            initial_kbps: max_kbps,
             max_kbps,
-            min_kbps: (max_kbps / 10).max(1_500).min(max_kbps),
+            min_kbps: 1_000.min(max_kbps),
         }
+    }
+
+    /// Starts the session at `initial_kbps` (clamped to `[min_kbps, max_kbps]`)
+    /// while still allowing the pacer to climb up to `max_kbps`.
+    pub fn with_initial_kbps(mut self, initial_kbps: u32) -> Self {
+        self.initial_kbps = initial_kbps.clamp(self.min_kbps, self.max_kbps);
+        self
     }
 }
 
@@ -104,6 +133,9 @@ pub struct Pacer {
     kbps: u32,
     last_cut: Option<Duration>,
     last_raise: Duration,
+    /// Consecutive feedback intervals above `high_delay`, used to ignore
+    /// single-interval jitter spikes on high-RTT links.
+    high_delay_streak: u8,
 }
 
 impl Pacer {
@@ -116,10 +148,27 @@ impl Pacer {
             last_request: None,
             last_keyframe: None,
             in_flight: VecDeque::new(),
-            kbps: config.max_kbps,
+            kbps: config.initial_kbps.clamp(config.min_kbps, config.max_kbps),
             last_cut: None,
             last_raise: Duration::ZERO,
+            high_delay_streak: 0,
         }
+    }
+
+    /// RTT-scaled queueing delay thresholds `(low, high)`. Low-RTT LAN/Wi-Fi
+    /// keeps the tight 8/15 ms thresholds; high-RTT cellular/relayed paths
+    /// scale up (capped at 22.5/45 ms) to tolerate normal link jitter.
+    fn delay_thresholds(&self) -> (Duration, Duration) {
+        let high = HIGH_DELAY.max((self.rtt * 2) / 5).min(MAX_HIGH_DELAY);
+        let low = LOW_DELAY.max(high / 2);
+        (low, high)
+    }
+
+    /// Extra time beyond one RTT so a single lost packet can be retransmitted
+    /// (and a keyframe can finish crossing a slow link) without aborting the
+    /// whole pipeline.
+    fn retransmit_allowance(&self) -> Duration {
+        self.rtt.min(MAX_RETRANSMIT_ALLOWANCE)
     }
 
     /// The connection's current round-trip time.
@@ -159,16 +208,27 @@ impl Pacer {
     /// The viewer reported.
     pub fn feedback(&mut self, now: Duration, feedback: Feedback) -> Vec<Action> {
         let mut actions = self.tick(now);
+        let keyframe_window = self.rtt + self.retransmit_allowance() + FEEDBACK_EVERY;
         let keyframe_on_its_way = self
             .last_keyframe
-            .is_some_and(|at| now.saturating_sub(at) < self.rtt + FEEDBACK_EVERY);
+            .is_some_and(|at| now.saturating_sub(at) < keyframe_window);
         if feedback.need_keyframe && !keyframe_on_its_way {
             self.need_keyframe(now, &mut actions);
         }
-        if feedback.queue_delay > HIGH_DELAY {
-            self.cut(now, 0.8, &mut actions);
-        } else if feedback.queue_delay < LOW_DELAY && !feedback.need_keyframe {
-            self.raise(now, &mut actions);
+        let (low_delay, high_delay) = self.delay_thresholds();
+        if feedback.queue_delay > high_delay {
+            self.high_delay_streak = self.high_delay_streak.saturating_add(1);
+            let immediate = self.rtt <= JITTER_DEBOUNCE_RTT
+                || feedback.queue_delay > high_delay.saturating_mul(2);
+            if immediate || self.high_delay_streak >= 2 {
+                self.high_delay_streak = 0;
+                self.cut(now, 0.8, &mut actions);
+            }
+        } else {
+            self.high_delay_streak = 0;
+            if feedback.queue_delay < low_delay && !feedback.need_keyframe {
+                self.raise(now, &mut actions);
+            }
         }
         actions
     }
@@ -176,7 +236,7 @@ impl Pacer {
     /// Called regularly (every few milliseconds) and before every event.
     pub fn tick(&mut self, now: Duration) -> Vec<Action> {
         let mut actions = Vec::new();
-        let deadline = self.config.max_age + self.rtt;
+        let deadline = self.config.max_age + self.rtt + self.retransmit_allowance();
         if self
             .in_flight
             .front()
@@ -184,7 +244,8 @@ impl Pacer {
         {
             // The oldest frame is stale, and every later delta depends on it.
             self.cancel_in_flight(&mut actions);
-            self.cut(now, 0.7, &mut actions);
+            self.high_delay_streak = 0;
+            self.cut(now, 0.6, &mut actions);
             self.need_keyframe(now, &mut actions);
         } else if self.waiting_keyframe {
             self.request_keyframe(now, &mut actions);
@@ -221,7 +282,8 @@ impl Pacer {
             return;
         }
         self.last_raise = now;
-        let step = self.config.max_kbps / 40;
+        let max_step = (self.config.max_kbps / 40).max(100);
+        let step = (self.kbps / 15).clamp(100, max_step);
         let kbps = (self.kbps + step).min(self.config.max_kbps);
         self.set(kbps, actions);
     }
@@ -447,6 +509,9 @@ mod tests {
         /// Every frame whose id leaves this remainder loses a packet and
         /// arrives a retransmit later.
         lose_every: Option<u64>,
+        /// Optional one-way delay jitter (in ms) added periodically as a
+        /// deterministic bursty hotspot/relay pattern.
+        jitter_ms: u64,
         acks: Vec<(Duration, u64)>,
         feedback: Vec<(Duration, Feedback)>,
         /// (shown at, glass-to-glass delay)
@@ -458,7 +523,15 @@ mod tests {
 
     impl Sim {
         fn new(capacity_mbit: f64, one_way_ms: u64) -> Self {
-            let mut pacer = pacer();
+            Self::with_config(
+                capacity_mbit,
+                one_way_ms,
+                Config::new(Profile::Game, 30_000),
+            )
+        }
+
+        fn with_config(capacity_mbit: f64, one_way_ms: u64, config: Config) -> Self {
+            let mut pacer = Pacer::new(config);
             pacer.round_trip(MS * (2 * one_way_ms) as u32);
             Self {
                 now: Duration::ZERO,
@@ -466,7 +539,7 @@ mod tests {
                 receiver: Receiver::new(Profile::Game),
                 capacity: capacity_mbit * 1e6,
                 one_way: MS * one_way_ms as u32,
-                kbps: 30_000,
+                kbps: config.initial_kbps,
                 want_keyframe: true,
                 seq: 0,
                 queue: VecDeque::new(),
@@ -474,6 +547,7 @@ mod tests {
                 streams: VecDeque::new(),
                 landed: Default::default(),
                 lose_every: None,
+                jitter_ms: 0,
                 acks: Vec::new(),
                 feedback: Vec::new(),
                 shown: Vec::new(),
@@ -548,8 +622,14 @@ mod tests {
                     } else {
                         Duration::ZERO
                     };
+                    // Periodic 60 ms radio/relay scheduling spikes every ~700 ms.
+                    let jitter = if self.jitter_ms > 0 && (self.now.as_millis() as u64 % 700) < 60 {
+                        MS * self.jitter_ms as u32
+                    } else {
+                        Duration::ZERO
+                    };
                     self.in_air.push((
-                        self.now + self.one_way + retransmit,
+                        self.now + self.one_way + retransmit + jitter,
                         p.id,
                         Some((p.keyframe, p.encoded)),
                     ));
@@ -704,7 +784,67 @@ mod tests {
         }
         let at = 16 * MS;
         assert!(!game.arrived(at, 1, false, at, DECODE_BACKLOG));
-        assert!(video.arrived(at, 1, false, at, 8));
+        assert!(video.arrived(at, 1, false, at, DECODE_BACKLOG + 4));
+    }
+
+    #[test]
+    fn a_slow_hotspot_adapts_below_three_mbit_without_keyframe_storms() {
+        // 2 Mbit/s hotspot with 60 ms RTT (30 ms one-way), starting gently at 12 Mbit/s.
+        let config = Config::new(Profile::Game, 30_000).with_initial_kbps(12_000);
+        let mut sim = Sim::with_config(2.0, 30, config);
+        sim.run(12_000);
+        let (shown, p95) = sim.shown_since(Duration::from_secs(6));
+        assert!(shown >= 330, "only {shown} of 360 frames shown in 6 s");
+        assert!(p95 < 110 * MS, "95th percentile delay {p95:?}");
+        let kbps = sim.bitrate_since(Duration::from_secs(6));
+        assert!((1_000..=2_200).contains(&kbps), "averaged {kbps} kbit/s");
+    }
+
+    #[test]
+    fn a_jittery_hotspot_keeps_high_quality_and_survives_packet_loss() {
+        // 10 Mbit/s hotspot over DERP: 50 ms base RTT (25 ms one-way), periodic
+        // 25 ms one-way scheduling spikes, and 2% packet loss.
+        let config = Config::new(Profile::Game, 30_000).with_initial_kbps(12_000);
+        let mut sim = Sim::with_config(10.0, 25, config);
+        sim.jitter_ms = 25;
+        sim.lose_every = Some(50);
+        sim.run(12_000);
+        let (shown, p95) = sim.shown_since(Duration::from_secs(4));
+        assert!(shown >= 450, "only {shown} of 480 frames shown in 8 s");
+        assert!(p95 < 110 * MS, "95th percentile delay {p95:?}");
+        let kbps = sim.bitrate_since(Duration::from_secs(4));
+        assert!(
+            kbps >= 6_000,
+            "jittery 10 Mbit/s link collapsed to {kbps} kbit/s"
+        );
+    }
+
+    #[test]
+    fn a_fast_high_rtt_link_climbs_from_conservative_start_to_full_bitrate() {
+        let config = Config::new(Profile::Game, 30_000).with_initial_kbps(12_000);
+        let mut sim = Sim::with_config(100.0, 30, config);
+        sim.run(6_000);
+        let (shown, _) = sim.shown_since(Duration::ZERO);
+        assert!(shown >= 355, "only {shown} of 360 frames shown");
+        assert_eq!(sim.keyframes, 1);
+        assert!(
+            sim.bitrate_since(Duration::from_secs(4)) >= 28_000,
+            "averaged {} kbit/s",
+            sim.bitrate_since(Duration::from_secs(4))
+        );
+    }
+
+    #[test]
+    fn a_burst_of_arriving_frames_does_not_falsely_trigger_a_keyframe() {
+        let mut r = Receiver::new(Profile::Game);
+        assert!(r.arrived(Duration::ZERO, 0, true, Duration::ZERO, 0));
+        // Six frames arriving in one reorder/radio burst sit briefly in appsrc
+        // before the hardware decoder drains them.
+        for i in 1..=6 {
+            let at = 16 * MS * i as u32;
+            assert!(r.arrived(at, i, false, at, i as usize));
+            assert_eq!(r.take_urgent_feedback(at), None);
+        }
     }
 
     #[test]
