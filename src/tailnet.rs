@@ -12,6 +12,7 @@ use std::time::{Duration, Instant};
 
 use anyhow::{Context, Result, bail};
 use serde::{Deserialize, Deserializer};
+use tokio::sync::watch;
 
 /// Deserializes a JSON `null` as `T::default()` so fields like `TailscaleIPs: null`
 /// or `Health: null` while Tailscale is starting or stopped still parse cleanly.
@@ -523,10 +524,13 @@ pub async fn authorize(ip: IpAddr, owner: u64) -> Result<Peer> {
 
 /// Recent successful [`authorize`] answers by source address, so a device
 /// that opens several connections in a row (probe, preview, load, session)
-/// costs one `tailscale whois`. Failures are never kept. The host clears it
-/// whenever its own identity changes and after each pass that revokes saved
-/// LAN keys, and an answer that was being looked up across a clear is
-/// dropped rather than kept.
+/// costs one `tailscale whois`. Connections that arrive while a lookup for
+/// the same address and owner is still running wait for its answer instead
+/// of starting their own. Failures are never kept: a failed, timed-out or
+/// cancelled lookup refuses everyone waiting on it, and the next connection
+/// looks up again. The host clears it whenever its own identity changes and
+/// after each pass that revokes saved LAN keys. A lookup running across a
+/// clear is detached: its answer isn't kept or given to later callers.
 #[derive(Default)]
 pub struct Authorized {
     state: Mutex<AuthorizedState>,
@@ -537,6 +541,10 @@ struct AuthorizedState {
     /// Raised by every [`Authorized::clear`].
     generation: u64,
     entries: HashMap<IpAddr, Remembered>,
+    /// Lookups still running, by source address and owner.
+    lookups: HashMap<(IpAddr, u64), Lookup>,
+    /// Numbers lookups, so a finished one only removes its own entry.
+    next_lookup: u64,
 }
 
 struct Remembered {
@@ -545,19 +553,113 @@ struct Remembered {
     at: Instant,
 }
 
+/// What a shared lookup hands its waiters. `None` until it finishes.
+type Answer = Option<std::result::Result<Peer, String>>;
+
+struct Lookup {
+    id: u64,
+    answer: watch::Receiver<Answer>,
+}
+
+/// How a caller of [`Authorized::authorize_with`] gets its answer.
+enum Start {
+    Remembered(Peer),
+    Wait(watch::Receiver<Answer>),
+    Lead(Leading),
+}
+
+/// The caller running a shared lookup. Dropping it before
+/// [`Authorized::finish`] (the caller was cancelled) refuses its waiters.
+struct Leading {
+    key: (IpAddr, u64),
+    id: u64,
+    generation: u64,
+    answer: watch::Sender<Answer>,
+}
+
 impl Authorized {
     /// How long a `whois` answer is trusted.
     const TTL: Duration = Duration::from_secs(30);
 
-    /// [`authorize`], answered from memory when `ip` was looked up recently.
+    /// [`authorize`], answered from memory when `ip` was looked up recently,
+    /// or by a lookup for `ip` that is already running.
     pub async fn authorize(&self, ip: IpAddr, owner: u64) -> Result<Peer> {
-        if let Some(peer) = self.get(ip, owner, Instant::now()) {
-            return Ok(peer);
+        self.authorize_with(ip, owner, Instant::now, authorize(ip, owner))
+            .await
+    }
+
+    /// [`Authorized::authorize`] with the clock and the `whois` lookup
+    /// passed in, so tests can control both. `lookup` runs only if no answer
+    /// is remembered and no lookup is already running.
+    async fn authorize_with(
+        &self,
+        ip: IpAddr,
+        owner: u64,
+        now: impl Fn() -> Instant,
+        lookup: impl Future<Output = Result<Peer>>,
+    ) -> Result<Peer> {
+        let leading = match self.start(ip, owner, now()) {
+            Start::Remembered(peer) => return Ok(peer),
+            Start::Wait(mut answer) => {
+                return match answer.wait_for(Option::is_some).await {
+                    Ok(answer) => answer.clone().unwrap().map_err(|e| anyhow::anyhow!(e)),
+                    Err(_) => bail!("the Tailscale lookup for {ip} was cancelled"),
+                };
+            }
+            Start::Lead(leading) => leading,
+        };
+        let guard = Detach {
+            cache: self,
+            leading: &leading,
+        };
+        let result = lookup.await;
+        let shared = result
+            .as_ref()
+            .map(Peer::clone)
+            .map_err(|e| format!("{e:#}"));
+        self.finish(&leading, &shared, now());
+        drop(guard);
+        leading.answer.send_replace(Some(shared));
+        result
+    }
+
+    /// Answers from memory, joins a running lookup, or registers a new one.
+    fn start(&self, ip: IpAddr, owner: u64, now: Instant) -> Start {
+        if let Some(peer) = self.get(ip, owner, now) {
+            return Start::Remembered(peer);
         }
-        let generation = self.generation();
-        let peer = authorize(ip, owner).await?;
-        self.remember(generation, ip, owner, peer.clone(), Instant::now());
-        Ok(peer)
+        let mut state = self.state.lock().unwrap();
+        let key = (ip, owner);
+        if let Some(lookup) = state.lookups.get(&key) {
+            return Start::Wait(lookup.answer.clone());
+        }
+        let id = state.next_lookup;
+        state.next_lookup += 1;
+        let (answer, receiver) = watch::channel(None);
+        state.lookups.insert(
+            key,
+            Lookup {
+                id,
+                answer: receiver,
+            },
+        );
+        Start::Lead(Leading {
+            key,
+            id,
+            generation: state.generation,
+            answer,
+        })
+    }
+
+    /// Ends `leading`'s lookup and keeps a successful answer, unless the
+    /// cache was cleared since it started.
+    fn finish(&self, leading: &Leading, answer: &std::result::Result<Peer, String>, now: Instant) {
+        let mut state = self.state.lock().unwrap();
+        state.end(leading);
+        if let Ok(peer) = answer {
+            let (ip, owner) = leading.key;
+            state.keep(leading.generation, ip, owner, peer.clone(), now);
+        }
     }
 
     /// The peer remembered for `ip` under `owner`, unless it has expired.
@@ -574,21 +676,49 @@ impl Authorized {
     }
 
     /// Where a lookup starts: pass it to [`Authorized::remember`].
+    #[cfg(test)]
     fn generation(&self) -> u64 {
         self.state.lock().unwrap().generation
     }
 
     /// Keeps `peer` for `ip`, unless the cache was cleared since
     /// `generation`. Returns whether it was kept.
+    #[cfg(test)]
     fn remember(&self, generation: u64, ip: IpAddr, owner: u64, peer: Peer, now: Instant) -> bool {
         let mut state = self.state.lock().unwrap();
-        if state.generation != generation {
+        state.keep(generation, ip, owner, peer, now)
+    }
+
+    /// Forgets every answer and detaches lookups still running.
+    pub fn clear(&self) {
+        let mut state = self.state.lock().unwrap();
+        state.generation += 1;
+        state.entries.clear();
+        state.lookups.clear();
+    }
+}
+
+impl AuthorizedState {
+    /// Removes `leading`'s lookup, unless a clear already detached it.
+    fn end(&mut self, leading: &Leading) {
+        if self
+            .lookups
+            .get(&leading.key)
+            .is_some_and(|l| l.id == leading.id)
+        {
+            self.lookups.remove(&leading.key);
+        }
+    }
+
+    /// Keeps `peer` for `ip`, unless the cache was cleared since
+    /// `generation`. Returns whether it was kept.
+    fn keep(&mut self, generation: u64, ip: IpAddr, owner: u64, peer: Peer, now: Instant) -> bool {
+        if self.generation != generation {
             return false;
         }
-        state
-            .entries
-            .retain(|_, r| now.saturating_duration_since(r.at) < Self::TTL);
-        state.entries.insert(
+        self.entries
+            .retain(|_, r| now.saturating_duration_since(r.at) < Authorized::TTL);
+        self.entries.insert(
             ip,
             Remembered {
                 owner,
@@ -598,12 +728,19 @@ impl Authorized {
         );
         true
     }
+}
 
-    /// Forgets every answer, including lookups still running.
-    pub fn clear(&self) {
-        let mut state = self.state.lock().unwrap();
-        state.generation += 1;
-        state.entries.clear();
+/// Removes a running lookup if its leader is dropped mid-lookup, so the next
+/// connection starts a fresh one. Dropping the leader's sender with it
+/// refuses everyone waiting.
+struct Detach<'a> {
+    cache: &'a Authorized,
+    leading: &'a Leading,
+}
+
+impl Drop for Detach<'_> {
+    fn drop(&mut self) {
+        self.cache.state.lock().unwrap().end(self.leading);
     }
 }
 
@@ -697,6 +834,217 @@ mod tests {
             node: format!("n-{device}"),
             login: "alice@example.com".into(),
         }
+    }
+
+    /// A fake `whois` that counts lookups and answers only when the test
+    /// says so.
+    #[derive(Default)]
+    struct Whois {
+        calls: std::sync::atomic::AtomicUsize,
+        answer: tokio::sync::Notify,
+    }
+
+    impl Whois {
+        fn calls(&self) -> usize {
+            self.calls.load(std::sync::atomic::Ordering::SeqCst)
+        }
+
+        /// A lookup that waits for [`Whois::answer`], then returns `outcome`.
+        async fn lookup(&self, outcome: Result<Peer>) -> Result<Peer> {
+            self.calls.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+            self.answer.notified().await;
+            outcome
+        }
+
+        /// A lookup that returns `outcome` at once.
+        async fn answered(&self, outcome: Result<Peer>) -> Result<Peer> {
+            self.calls.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+            outcome
+        }
+    }
+
+    /// Lets the futures joined with the test run until they block.
+    async fn settle() {
+        for _ in 0..10 {
+            tokio::task::yield_now().await;
+        }
+    }
+
+    #[tokio::test]
+    async fn concurrent_callers_share_one_lookup() {
+        let cache = Authorized::default();
+        let whois = Whois::default();
+        let ip: IpAddr = "100.64.0.20".parse().unwrap();
+        let call = || cache.authorize_with(ip, 7, Instant::now, whois.lookup(Ok(peer("pc"))));
+        let (a, b, c, ()) = tokio::join!(call(), call(), call(), async {
+            settle().await;
+            whois.answer.notify_waiters();
+        });
+        assert_eq!(whois.calls(), 1);
+        for result in [a, b, c] {
+            assert_eq!(result.unwrap().device, "pc");
+        }
+    }
+
+    #[tokio::test]
+    async fn a_failed_shared_lookup_refuses_every_waiter_and_is_not_kept() {
+        let cache = Authorized::default();
+        let whois = Whois::default();
+        let ip: IpAddr = "100.64.0.20".parse().unwrap();
+        let call = || {
+            let failed = Err(anyhow::anyhow!("tailscale whois: no such peer"));
+            cache.authorize_with(ip, 7, Instant::now, whois.lookup(failed))
+        };
+        let (a, b, c, ()) = tokio::join!(call(), call(), call(), async {
+            settle().await;
+            whois.answer.notify_waiters();
+        });
+        assert_eq!(whois.calls(), 1);
+        for result in [a, b, c] {
+            assert!(result.unwrap_err().to_string().contains("no such peer"));
+        }
+        let next = cache
+            .authorize_with(ip, 7, Instant::now, whois.answered(Ok(peer("pc"))))
+            .await;
+        assert_eq!(next.unwrap().device, "pc");
+        assert_eq!(whois.calls(), 2, "the failure wasn't remembered");
+    }
+
+    #[tokio::test]
+    async fn a_cancelled_shared_lookup_refuses_its_waiters() {
+        let cache = Authorized::default();
+        let whois = Whois::default();
+        let ip: IpAddr = "100.64.0.20".parse().unwrap();
+        let mut leader =
+            Box::pin(cache.authorize_with(ip, 7, Instant::now, whois.lookup(Ok(peer("pc")))));
+        tokio::select! { _ = &mut leader => unreachable!(), () = settle() => {} }
+        let waiter = cache.authorize_with(ip, 7, Instant::now, whois.lookup(Ok(peer("pc"))));
+        tokio::pin!(waiter);
+        tokio::select! { _ = &mut waiter => unreachable!(), () = settle() => {} }
+        // The leader is dropped mid-lookup, the way a timed-out handshake
+        // drops it.
+        drop(leader);
+        let waiter = waiter.await;
+        assert!(waiter.is_err());
+        assert_eq!(whois.calls(), 1);
+        let next = cache
+            .authorize_with(ip, 7, Instant::now, whois.answered(Ok(peer("pc"))))
+            .await;
+        assert_eq!(next.unwrap().device, "pc");
+        assert_eq!(whois.calls(), 2);
+    }
+
+    #[tokio::test]
+    async fn a_lookup_running_across_a_clear_is_not_kept() {
+        let cache = Authorized::default();
+        let whois = Whois::default();
+        let ip: IpAddr = "100.64.0.20".parse().unwrap();
+        let (before, ()) = tokio::join!(
+            cache.authorize_with(ip, 7, Instant::now, whois.lookup(Ok(peer("pc")))),
+            async {
+                settle().await;
+                cache.clear();
+                whois.answer.notify_waiters();
+            }
+        );
+        assert_eq!(before.unwrap().device, "pc");
+        let after = cache
+            .authorize_with(ip, 7, Instant::now, whois.answered(Ok(peer("pc"))))
+            .await;
+        assert!(after.is_ok());
+        assert_eq!(
+            whois.calls(),
+            2,
+            "the answer from before the clear wasn't kept"
+        );
+    }
+
+    #[tokio::test]
+    async fn callers_after_a_clear_do_not_join_the_old_lookup() {
+        let cache = Authorized::default();
+        let (old, new) = (Whois::default(), Whois::default());
+        let ip: IpAddr = "100.64.0.20".parse().unwrap();
+        let (before, after, ()) = tokio::join!(
+            cache.authorize_with(ip, 7, Instant::now, old.lookup(Ok(peer("old")))),
+            async {
+                settle().await;
+                cache.clear();
+                cache
+                    .authorize_with(ip, 7, Instant::now, new.lookup(Ok(peer("new"))))
+                    .await
+            },
+            async {
+                settle().await;
+                settle().await;
+                old.answer.notify_waiters();
+                settle().await;
+                new.answer.notify_waiters();
+            }
+        );
+        assert_eq!(before.unwrap().device, "old");
+        assert_eq!(after.unwrap().device, "new");
+        assert_eq!((old.calls(), new.calls()), (1, 1));
+    }
+
+    #[tokio::test]
+    async fn different_addresses_look_up_independently() {
+        let cache = Authorized::default();
+        let (slow, fast) = (Whois::default(), Whois::default());
+        let (a, b): (IpAddr, IpAddr) = (
+            "100.64.0.20".parse().unwrap(),
+            "100.64.0.21".parse().unwrap(),
+        );
+        let held = cache.authorize_with(a, 7, Instant::now, slow.lookup(Ok(peer("pc"))));
+        tokio::pin!(held);
+        tokio::select! { _ = &mut held => unreachable!(), () = settle() => {} }
+        let other = cache
+            .authorize_with(b, 7, Instant::now, fast.answered(Ok(peer("mac"))))
+            .await;
+        assert_eq!(other.unwrap().device, "mac", "b doesn't wait behind a");
+        assert_eq!((slow.calls(), fast.calls()), (1, 1));
+    }
+
+    #[tokio::test]
+    async fn a_remembered_answer_expires_after_30_seconds() {
+        let cache = Authorized::default();
+        let whois = Whois::default();
+        let ip: IpAddr = "100.64.0.20".parse().unwrap();
+        let t0 = Instant::now();
+        let clock = std::cell::Cell::new(t0);
+        let call = || cache.authorize_with(ip, 7, || clock.get(), whois.answered(Ok(peer("pc"))));
+        call().await.unwrap();
+        clock.set(t0 + Duration::from_secs(29));
+        call().await.unwrap();
+        assert_eq!(whois.calls(), 1);
+        clock.set(t0 + Duration::from_secs(30));
+        call().await.unwrap();
+        assert_eq!(whois.calls(), 2);
+    }
+
+    #[tokio::test]
+    async fn another_owner_never_gets_an_answer_for_a_different_owner() {
+        let cache = Authorized::default();
+        let whois = Whois::default();
+        let ip: IpAddr = "100.64.0.20".parse().unwrap();
+        let refused = || Err(anyhow::anyhow!("belongs to someone else"));
+        // Not from a running lookup...
+        let (mine, theirs, ()) = tokio::join!(
+            cache.authorize_with(ip, 7, Instant::now, whois.lookup(Ok(peer("pc")))),
+            cache.authorize_with(ip, 8, Instant::now, whois.lookup(refused())),
+            async {
+                settle().await;
+                whois.answer.notify_waiters();
+            }
+        );
+        assert!(mine.is_ok());
+        assert!(theirs.is_err());
+        assert_eq!(whois.calls(), 2);
+        // ...nor from memory.
+        let theirs = cache
+            .authorize_with(ip, 8, Instant::now, whois.answered(refused()))
+            .await;
+        assert!(theirs.is_err());
+        assert_eq!(whois.calls(), 3);
     }
 
     #[test]

@@ -1002,10 +1002,16 @@ name is left alone, both when registering and on `cl uninstall`.
   so a Tailscale source address forged on the LAN is refused before `whois`.
   A successful `whois` answer is kept for 30 seconds per source address
   (`tailnet::Authorized`), so a device's probe, preview, load and session
-  connections in a row cost one lookup. Failures are never kept. The cache
-  is cleared whenever the host's own Tailscale identity changes and after
-  each once-a-minute pass that revokes departed devices' LAN keys, and an
-  answer that was being looked up across a clear is dropped.
+  connections in a row cost one lookup. Connections that arrive while a
+  lookup for the same source address and owner is still running wait for
+  that one answer instead of starting their own, so a burst costs one
+  `whois` and holds no extra Tailscale processes. Failures are never kept: a
+  failed, timed-out or cancelled lookup refuses every connection waiting on
+  it, and the next connection looks up again. The cache is cleared whenever
+  the host's own Tailscale identity changes and after each once-a-minute
+  pass that revokes departed devices' LAN keys. A clear also detaches any
+  running lookup: its answer is neither kept nor given to connections that
+  arrive after the clear.
 - The client connects only to Tailscale addresses (100.64.0.0/10,
   fd7a:115c:a1e0::/48) of untagged devices signed in as its own Tailscale user
   (`client::resolve`, `Status::owns`), and accepts the host's self-signed
