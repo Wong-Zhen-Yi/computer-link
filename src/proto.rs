@@ -25,13 +25,13 @@
 //! the same length-prefixed frame (`write_msg_with`). Older peers stop reading
 //! at the end of the message they know, so they ignore it, and a reader falls
 //! back to the extension's default when it is missing. Further extensions can
-//! follow the first (`read_msg_with3` reads up to three); every one but the
+//! follow the first (`read_msg_with4` reads up to four); every one but the
 //! last then can't grow any more, since a reader that knows the next one
 //! takes the bytes after it as that one.
 //! The `Hello` of a probe carries `Viewer` then `RouteNote`, and the probe's
 //! `Reply::Info` carries `HostBuild`, `RouteNote`, an optional remote update
 //! capability flag (false when missing). `Reply::Accepted` carries `FileFeatures`, then
-//! `InputFeatures`, then `MediaFeatures`. A desktop session's `Hello` carries
+//! `InputFeatures`, then `MediaFeatures`, then `GamepadFeatures`. A desktop session's `Hello` carries
 //! `Viewer`, an empty `RouteNote`, then `MediaFeatures`; a forwarded
 //! performance sample's `Hello` carries empty ones of those, then the
 //! sample's `Stages` (`HelloExtensions`).
@@ -376,6 +376,17 @@ pub struct MediaFeatures {
     pub timings: bool,
 }
 
+/// The fourth extension on `Reply::Accepted`, after `MediaFeatures`: whether
+/// the host can emulate virtual game controllers for Game sessions and return
+/// rumble feedback. Older hosts send none.
+#[derive(Debug, Default, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub struct GamepadFeatures {
+    /// The host accepts `Input::Gamepad*` messages and creates virtual controllers.
+    pub supported: bool,
+    /// The host sends `GamepadRumble` messages on the gamepad-rumble stream (`framelink`).
+    pub rumble: bool,
+}
+
 /// The extension a sender appends to `Upload` when the host supports resuming.
 #[derive(Debug, Default, Clone, Copy, Serialize, Deserialize)]
 pub struct UploadResume {
@@ -469,6 +480,51 @@ pub enum MouseButton {
     Forward,
 }
 
+/// Standard Xbox 360 button bit positions used in [`GamepadState::buttons`].
+pub mod gamepad_buttons {
+    pub const DPAD_UP: u16 = 0x0001;
+    pub const DPAD_DOWN: u16 = 0x0002;
+    pub const DPAD_LEFT: u16 = 0x0004;
+    pub const DPAD_RIGHT: u16 = 0x0008;
+    pub const START: u16 = 0x0010;
+    pub const BACK: u16 = 0x0020;
+    pub const LEFT_THUMB: u16 = 0x0040;
+    pub const RIGHT_THUMB: u16 = 0x0080;
+    pub const LEFT_SHOULDER: u16 = 0x0100;
+    pub const RIGHT_SHOULDER: u16 = 0x0200;
+    pub const GUIDE: u16 = 0x0400;
+    pub const SOUTH: u16 = 0x1000;
+    pub const EAST: u16 = 0x2000;
+    pub const WEST: u16 = 0x4000;
+    pub const NORTH: u16 = 0x8000;
+}
+
+/// Snapshot of a standard Xbox-layout game controller.
+///
+/// Stick axes are signed 16-bit (`0` = center; right and up are positive).
+/// Triggers are `0` (released) to `255` (fully pressed).
+#[derive(Debug, Default, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub struct GamepadState {
+    pub buttons: u16,
+    pub left_trigger: u8,
+    pub right_trigger: u8,
+    pub left_x: i16,
+    pub left_y: i16,
+    pub right_x: i16,
+    pub right_y: i16,
+}
+
+/// Rumble motor strengths sent from the host to the viewer on the
+/// gamepad-rumble stream (`framelink`).
+#[derive(Debug, Default, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub struct GamepadRumble {
+    pub id: u8,
+    /// Low-frequency (heavy) motor, `0..=255`.
+    pub large_motor: u8,
+    /// High-frequency (light) motor, `0..=255`.
+    pub small_motor: u8,
+}
+
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub enum Input {
     /// Pointer position as a fraction of the host screen, 0.0 to 1.0.
@@ -507,6 +563,20 @@ pub enum Input {
     /// to hosts whose `InputFeatures` allow it.
     Text {
         text: String,
+    },
+    /// Connects a virtual game controller in slot `id` (`0..4`). Only sent
+    /// to hosts whose `GamepadFeatures::supported` is true.
+    GamepadConnect {
+        id: u8,
+    },
+    /// Disconnects the virtual game controller in slot `id`.
+    GamepadDisconnect {
+        id: u8,
+    },
+    /// Full state snapshot for the virtual game controller in slot `id`.
+    GamepadState {
+        id: u8,
+        state: GamepadState,
     },
 }
 
@@ -715,21 +785,7 @@ where
 
 /// Reads one message and up to three extensions after it, each falling back
 /// to its default when an older peer sent none.
-pub async fn read_msg_with3<T, E1, E2, E3>(
-    recv: &mut quinn::RecvStream,
-) -> Result<Option<(T, E1, E2, E3)>>
-where
-    T: DeserializeOwned,
-    E1: DeserializeOwned + Default,
-    E2: DeserializeOwned + Default,
-    E3: DeserializeOwned + Default,
-{
-    let Some(body) = read_frame(recv).await? else {
-        return Ok(None);
-    };
-    Ok(Some(split_ext3(&body)?))
-}
-
+#[cfg(test)]
 fn split_ext3<T, E1, E2, E3>(body: &[u8]) -> Result<(T, E1, E2, E3)>
 where
     T: DeserializeOwned,
@@ -742,6 +798,40 @@ where
     let (second, rest) = take_extension(rest);
     let (third, _) = take_extension(rest);
     Ok((msg, first, second, third))
+}
+
+/// Reads one message and up to four extensions after it, each falling back
+/// to its default when an older peer sent none.
+pub async fn read_msg_with4<T, E1, E2, E3, E4>(
+    recv: &mut quinn::RecvStream,
+) -> Result<Option<(T, E1, E2, E3, E4)>>
+where
+    T: DeserializeOwned,
+    E1: DeserializeOwned + Default,
+    E2: DeserializeOwned + Default,
+    E3: DeserializeOwned + Default,
+    E4: DeserializeOwned + Default,
+{
+    let Some(body) = read_frame(recv).await? else {
+        return Ok(None);
+    };
+    Ok(Some(split_ext4(&body)?))
+}
+
+fn split_ext4<T, E1, E2, E3, E4>(body: &[u8]) -> Result<(T, E1, E2, E3, E4)>
+where
+    T: DeserializeOwned,
+    E1: DeserializeOwned + Default,
+    E2: DeserializeOwned + Default,
+    E3: DeserializeOwned + Default,
+    E4: DeserializeOwned + Default,
+{
+    let (msg, rest) = postcard::take_from_bytes(body).context("malformed message")?;
+    let (first, rest) = take_extension(rest);
+    let (second, rest) = take_extension(rest);
+    let (third, rest) = take_extension(rest);
+    let (fourth, _) = take_extension(rest);
+    Ok((msg, first, second, third, fourth))
 }
 
 /// Everything a `Hello` can carry after its body, each falling back to its
@@ -1499,5 +1589,100 @@ mod tests {
             Input::Key { code, down } => assert!(code == KeyCode::KeyW && down),
             other => panic!("unexpected {other:?}"),
         }
+    }
+
+    #[test]
+    fn gamepad_input_variants_preserve_existing_tags_and_roundtrip() {
+        assert_eq!(postcard::to_stdvec(&Input::ReleaseAll).unwrap(), [5]);
+        assert_eq!(
+            postcard::to_stdvec(&Input::Text { text: "a".into() }).unwrap(),
+            [7, 1, b'a']
+        );
+        assert_eq!(
+            postcard::to_stdvec(&Input::GamepadConnect { id: 2 }).unwrap(),
+            [8, 2]
+        );
+        assert_eq!(
+            postcard::to_stdvec(&Input::GamepadDisconnect { id: 2 }).unwrap(),
+            [9, 2]
+        );
+        let state = GamepadState {
+            buttons: gamepad_buttons::SOUTH | gamepad_buttons::START,
+            left_trigger: 120,
+            right_trigger: 255,
+            left_x: -32768,
+            left_y: 32767,
+            right_x: 1000,
+            right_y: -2000,
+        };
+        let msg = Input::GamepadState { id: 1, state };
+        let bytes = postcard::to_stdvec(&msg).unwrap();
+        assert_eq!(bytes[0], 10);
+        assert_eq!(postcard::from_bytes::<Input>(&bytes).unwrap(), msg);
+
+        let rumble = GamepadRumble {
+            id: 3,
+            large_motor: 180,
+            small_motor: 64,
+        };
+        let bytes = postcard::to_stdvec(&rumble).unwrap();
+        assert_eq!(
+            postcard::from_bytes::<GamepadRumble>(&bytes).unwrap(),
+            rumble
+        );
+    }
+
+    #[test]
+    fn gamepad_features_follow_media_features_on_accepted() {
+        let reply = Reply::Refused(String::new());
+        let old_ext = (
+            FileFeatures { resume: true },
+            InputFeatures { text: true },
+            MediaFeatures { timings: true },
+        );
+        let new_ext = (
+            old_ext.0,
+            old_ext.1,
+            old_ext.2,
+            GamepadFeatures {
+                supported: true,
+                rumble: true,
+            },
+        );
+        let old_reply = body(&reply, &old_ext);
+        let new_reply = body(&reply, &new_ext);
+
+        // A new viewer reads gamepad features from a new host.
+        let (_, files, input, media, gamepad): (
+            Reply,
+            FileFeatures,
+            InputFeatures,
+            MediaFeatures,
+            GamepadFeatures,
+        ) = split_ext4(&new_reply).unwrap();
+        assert!(files.resume && input.text && media.timings);
+        assert_eq!(
+            gamepad,
+            GamepadFeatures {
+                supported: true,
+                rumble: true
+            }
+        );
+
+        // A new viewer gets default (unsupported) from an older host.
+        let (_, files, input, media, gamepad): (
+            Reply,
+            FileFeatures,
+            InputFeatures,
+            MediaFeatures,
+            GamepadFeatures,
+        ) = split_ext4(&old_reply).unwrap();
+        assert!(files.resume && input.text && media.timings);
+        assert_eq!(gamepad, GamepadFeatures::default());
+
+        // An older viewer still reads the first three extensions cleanly.
+        let (_, files, input, media): (Reply, FileFeatures, InputFeatures, MediaFeatures) =
+            split_ext3(&new_reply).unwrap();
+        assert!(files.resume && input.text && media.timings);
     }
 }

@@ -9,6 +9,7 @@ mod clipboard;
 mod config;
 mod cursor;
 mod framelink;
+mod gamepad;
 mod gui;
 mod host;
 mod hosting;

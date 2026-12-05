@@ -19,7 +19,7 @@ or tablets.
 | 3. Sound and desktop presets | Done on Linux |
 | 4. Windows host and client | Implemented, including background hosting with a tray icon; experimental and untested |
 | 5. macOS host and client | Apple Silicon viewer tested with a Linux host; macOS hosting experimental, no desktop audio capture |
-| 6. Clipboard, file transfer, controllers, Wayland | Desktop text clipboard sync, viewer-to-host file transfer and one-way folder sync (push and pull) implemented. Controllers and Wayland pending |
+| 6. Clipboard, file transfer, controllers, Wayland | Desktop text clipboard sync, viewer-to-host file transfer, one-way folder sync (push and pull), and Game-mode controller forwarding with rumble implemented (Linux/Windows hosts; Linux/Windows/macOS viewers). Wayland pending |
 | App window (launcher GUI) | Done on Linux X11 |
 | Background hosting | Implemented for Linux X11, with two-device verification pending |
 
@@ -54,6 +54,7 @@ partly tested. The Windows host and client are experimental and untested.
 | `src/proto.rs`, `src/profile.rs` | Wire framing and remote mode policies (`Work`, `Game`, hidden `Video`): encoder tier and bitrate bounds, pacer thresholds, transport send window, viewer reorder grace, and playback policy |
 | `src/routes.rs` | The "Connect over" choice for each other computer (`routes.json`, shared by the launcher and the host process), swapped with that computer on every launcher probe (`RouteNote`) so both keep the newer one |
 | `src/media.rs`, `src/host.rs`, `src/client.rs` | Desktop capture, audio, input and playback |
+| `src/gamepad.rs`, `src/gamepad/{linux,windows,macos}.rs` | Game-mode controller capture on the viewer (`gilrs`, up to 4 slots, loopback filtering, rumble playback) and host virtual Xbox 360 emulation (Linux `/dev/uinput` with `EV_FF` rumble, Windows ViGEmBus via `vigem-rust` with rumble notifications; macOS host reports unsupported) |
 | `src/pacer.rs` | Video latency and bandwidth-utilization policy, with no I/O: the host's `Pacer` (frame sending, stale-frame cancellation, keyframe requests, goodput + BBR-guided adaptive bitrate, app-limited gating) and the viewer's `Receiver` (which frames reach the decoder, queueing delay for `Feedback`). Its tests drive both over a simulated link |
 | `src/framelink.rs` | Desktop video on the wire: a QUIC stream per frame that the host can cancel, the pointer-shape stream, and the viewer's feedback datagrams |
 | `src/performance.rs` | Local viewer performance log |
@@ -80,7 +81,7 @@ partly tested. The Windows host and client are experimental and untested.
 | Transport | QUIC (`quinn`) |
 | Client window | `winit`; GStreamer draws into it through `VideoOverlay` |
 | Launcher | `eframe`/`egui` (glow renderer); runs outgoing sessions as child processes |
-| Input injection | Direct OS injection (`x11rb` XTEST, Win32 `SendInput`, CoreGraphics `CGEvent`); `enigo` for `Input::Text` on Linux/Windows |
+| Input injection | Direct OS injection (`x11rb` XTEST, Win32 `SendInput`, CoreGraphics `CGEvent`); `enigo` for `Input::Text` on Linux/Windows; game controllers via `gilrs` (viewer) and `/dev/uinput` / ViGEmBus (host) |
 | Discovery | `tailscale status`, then a probe of the app's port |
 
 Per-platform pipelines (`src/media.rs`):
@@ -180,7 +181,7 @@ after capture.
   Older builds can still connect using the original handshake.
 - Video: every H.264 access unit goes on its own reliable QUIC uni stream
   (`framelink`). Each stream the host opens starts with a kind byte (0 video,
-  1 pointer shapes). A video stream then carries the frame's id (the encoder's
+  1 pointer shapes, 2 gamepad rumble). A video stream then carries the frame's id (the encoder's
   sequence number, 8 bytes) and one `proto::VideoFrame`. The host opens the
   streams in frame order and turns off Quinn's round-robin between streams of
   equal priority (`send_fairness(false)`), so the oldest frame, which the next
@@ -312,6 +313,23 @@ after capture.
   and `enigo`'s accumulated `Drop` sleep during session teardown and takeover.
   The input stream has a higher QUIC priority than anything else the viewer
   sends.
+- Game controllers: in interactive `Game` sessions, `Reply::Accepted` carries a
+  fourth extension (`GamepadFeatures { supported, rumble }`) after
+  `MediaFeatures`. When the host supports virtual controllers (Linux `/dev/uinput`
+  or Windows ViGEmBus), the viewer polls up to four local controllers through
+  `gilrs` (with default deadzone/jitter filters off so remote games receive full
+  stick range, and skipping Computer Link's own virtual controller names to avoid
+  loopback feedback) and sends `Input::GamepadConnect`, `Input::GamepadState`
+  (Xbox 360 button bitmask, 8-bit triggers, 16-bit sticks), and
+  `Input::GamepadDisconnect` on the input stream. Consecutive analog-only state
+  snapshots for the same slot coalesce in `client::merge_motion` without dropping
+  button changes. Losing viewer window focus zeroes all virtual controllers via
+  `Input::ReleaseAll` and stops rumble without unplugging them; session teardown
+  unplugs every virtual controller. Host force-feedback updates travel back on a
+  lazily opened `framelink` stream (kind byte 2, priority above video). Older
+  hosts omit `GamepadFeatures`, so new viewers keep controller messages off the
+  wire, and macOS hosts report `supported: false` due to Apple's restricted
+  `com.apple.developer.hid.virtual.device` entitlement.
 - Pointer: an interactive viewer sets `Viewer::cursor`. An X11 host then
   watches the pointer through XFIXES (`cursor::Watcher`), turns
   `show-pointer` off on `clxshmsrc`, and opens the pointer-shape stream (kind
@@ -1051,7 +1069,7 @@ See the [automatic background hosting spec and acceptance checks](always-on-host
 3. Measure end-to-end latency (glass to glass) and tune NVENC and the send
    window for the game profile.
 4. Draw the pointer on the viewer for Windows and macOS hosts too.
-5. Multi-monitor selection, controllers, Wayland portal capture.
+5. Multi-monitor selection, Wayland portal capture.
 6. Two-way folder sync, which needs a record of the last synced state on
    each side to tell deletions from additions and to detect conflicts.
 

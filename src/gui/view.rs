@@ -1214,7 +1214,7 @@ impl Gui {
                             (
                                 Profile::Game,
                                 "Game",
-                                "Lowest input-to-photon latency with tight queue limits and fast recovery",
+                                "Lowest input-to-photon latency with tight queue limits, fast recovery, and game controller forwarding",
                             ),
                         ],
                     );

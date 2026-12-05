@@ -27,10 +27,11 @@ use crate::media::{self, Pipe};
 use crate::net::Traffic;
 use crate::profile::Profile;
 use crate::proto::{
-    self, FileFeatures, Hello, Input, InputFeatures, MouseButton, Reply, Request, Session,
+    self, FileFeatures, GamepadFeatures, GamepadRumble, Hello, Input, InputFeatures, MouseButton,
+    Reply, Request, Session,
 };
 use crate::tailnet::{self, Path};
-use crate::{clipboard, framelink, net, pacer, performance, stages, transfer};
+use crate::{clipboard, framelink, gamepad, net, pacer, performance, stages, transfer};
 
 #[cfg(target_os = "linux")]
 mod stats_border;
@@ -88,7 +89,7 @@ pub fn run(opts: Options) -> Result<()> {
         max_fps: media::viewer_fps(decoder, profile),
         cursor: !opts.view_only,
     };
-    let (conn, session, control, via, (features, _, media_features)) =
+    let (conn, session, control, via, (features, _, media_features, gamepad_features)) =
         rt.block_on(connect(&target, profile, viewer, opts.route))?;
     announce(&session, via, decoder);
     log::info!(
@@ -114,11 +115,13 @@ pub fn run(opts: Options) -> Result<()> {
         session,
         features,
         media_features,
+        gamepad_features,
         decoders,
         proxy: event_loop.create_proxy(),
         window: None,
         media: None,
         input: None,
+        gamepad: None,
         files: None,
         sending: 0,
         captured: false,
@@ -163,7 +166,12 @@ type Connected = (
     Session,
     Control,
     &'static str,
-    (FileFeatures, InputFeatures, proto::MediaFeatures),
+    (
+        FileFeatures,
+        InputFeatures,
+        proto::MediaFeatures,
+        GamepadFeatures,
+    ),
 );
 
 fn attach_clipboard(
@@ -382,21 +390,29 @@ async fn connect(
     .await?;
     let reply = tokio::time::timeout(
         Duration::from_secs(15),
-        proto::read_msg_with3::<Reply, FileFeatures, InputFeatures, proto::MediaFeatures>(
-            &mut recv,
-        ),
+        proto::read_msg_with4::<
+            Reply,
+            FileFeatures,
+            InputFeatures,
+            proto::MediaFeatures,
+            GamepadFeatures,
+        >(&mut recv),
     )
     .await
     .context("the host did not start streaming in time")??;
     match reply {
-        Some((Reply::Accepted(session), files, input, media)) => {
-            Ok((conn, session, (send, recv), via, (files, input, media)))
-        }
-        Some((Reply::Refused(why), _, _, _)) if why == "already in a session" => bail!(
+        Some((Reply::Accepted(session), files, input, media, gamepad)) => Ok((
+            conn,
+            session,
+            (send, recv),
+            via,
+            (files, input, media, gamepad),
+        )),
+        Some((Reply::Refused(why), _, _, _, _)) if why == "already in a session" => bail!(
             "the host refused: already in a session \
              (update Computer Link on the host to support taking over active sessions)"
         ),
-        Some((Reply::Refused(why), _, _, _)) => bail!("the host refused: {why}"),
+        Some((Reply::Refused(why), _, _, _, _)) => bail!("the host refused: {why}"),
         _ => bail!("unexpected reply from the host"),
     }
 }
@@ -1133,11 +1149,14 @@ struct App {
     features: FileFeatures,
     /// Whether the host appends its stage times to video frames.
     media_features: proto::MediaFeatures,
+    /// Whether the host supports virtual game controllers and rumble.
+    gamepad_features: GamepadFeatures,
     decoders: VecDeque<String>,
     proxy: EventLoopProxy<UserEvent>,
     window: Option<Arc<Window>>,
     media: Option<ClientMedia>,
     input: Option<mpsc::UnboundedSender<Input>>,
+    gamepad: Option<gamepad::ClientReader>,
     files: Option<mpsc::UnboundedSender<PathBuf>>,
     /// Dropped files not yet sent.
     sending: usize,
@@ -1283,6 +1302,35 @@ impl App {
             None
         };
 
+        let (tx, rx) = mpsc::unbounded_channel();
+        self.input = Some(tx.clone());
+        self.rt.spawn(send_input(self.conn.clone(), rx));
+
+        let mut rumble_tx = None;
+        self.gamepad = None;
+        if profile == Profile::Game && !self.opts.view_only {
+            if self.gamepad_features.supported {
+                let (r_tx, r_rx) = mpsc::unbounded_channel();
+                match gamepad::ClientReader::start(tx, self.clipboard_focus.subscribe(), r_rx) {
+                    Ok(reader) => {
+                        self.gamepad = Some(reader);
+                        if self.gamepad_features.rumble {
+                            rumble_tx = Some(r_tx);
+                        }
+                    }
+                    Err(e) => log::warn!("game controller input unavailable: {e:#}"),
+                }
+            } else if self.session.host.os.eq_ignore_ascii_case("macos") {
+                log::info!(
+                    "game controller forwarding unavailable: macOS hosts cannot create virtual controllers"
+                );
+            } else {
+                log::info!(
+                    "game controller forwarding unavailable: host does not support virtual controllers (run `cl config` on the host)"
+                );
+            }
+        }
+
         let proxy = self.proxy.clone();
         let conn = self.conn.clone();
         let rx_stats = stats.clone();
@@ -1291,7 +1339,8 @@ impl App {
         let timings = self.media_features.timings;
         self.rt.spawn(async move {
             let received = receive_video(
-                conn, video_src, playout, rx_stats, timings, decoding, pointer, progress, profile,
+                conn, video_src, playout, rx_stats, timings, decoding, pointer, rumble_tx,
+                progress, profile,
             );
             let event = match received.await {
                 Ok(()) => UserEvent::StreamEnded(id, "the host ended the session".into()),
@@ -1303,9 +1352,6 @@ impl App {
             let _ = proxy.send_event(event);
         });
 
-        let (tx, rx) = mpsc::unbounded_channel();
-        self.input = Some(tx);
-        self.rt.spawn(send_input(self.conn.clone(), rx));
         let (tx, rx) = mpsc::unbounded_channel();
         self.files = Some(tx);
         self.rt.spawn(send_dropped(
@@ -1353,6 +1399,7 @@ impl App {
 
     fn begin_reconnect(&mut self, reason: &str) {
         self.reconnecting = true;
+        self.gamepad = None;
         self.input = None;
         self.files = None;
         self.sending = 0;
@@ -1374,11 +1421,13 @@ impl App {
     }
 
     fn resume_connection(&mut self, event_loop: &ActiveEventLoop, connected: Connected) {
-        let (conn, session, control, via, (features, _, media_features)) = connected;
+        let (conn, session, control, via, (features, _, media_features, gamepad_features)) =
+            connected;
         self.conn = conn;
         self.session = session;
         self.features = features;
         self.media_features = media_features;
+        self.gamepad_features = gamepad_features;
         self.reconnecting = false;
         announce(&self.session, via, self.decoder());
         let Some(window) = self.window.clone() else {
@@ -1836,6 +1885,7 @@ impl ApplicationHandler<UserEvent> for App {
 
     fn exiting(&mut self, _event_loop: &ActiveEventLoop) {
         self.clipboard_focus.send_replace(false);
+        self.gamepad = None;
         // Stop playback before the window it draws into goes away.
         self.media = None;
         self.window = None;
@@ -1983,12 +2033,17 @@ async fn receive_video(
     timings: bool,
     decoding: Arc<Mutex<stages::Pending>>,
     pointer: Option<EventLoopProxy<UserEvent>>,
+    rumble: Option<mpsc::UnboundedSender<GamepadRumble>>,
     progress: Option<PlaybackWatch>,
     profile: Profile,
 ) -> Result<()> {
-    let (mut frames, shapes) = framelink::accept(conn.clone(), timings, profile.reorder_policy());
+    let (mut frames, shapes, rumble_stream) =
+        framelink::accept(conn.clone(), timings, profile.reorder_policy());
     if let Some(proxy) = pointer {
         tokio::spawn(receive_pointer(conn.clone(), shapes, proxy));
+    }
+    if let Some(tx) = rumble {
+        tokio::spawn(receive_gamepad_rumble(rumble_stream, tx));
     }
     // Decides which frames reach the decoder, and reports queueing delay to
     // the host's pacer every 50 ms.
@@ -2108,6 +2163,29 @@ async fn receive_pointer(
     }
 }
 
+async fn receive_gamepad_rumble(
+    stream: tokio::sync::oneshot::Receiver<quinn::RecvStream>,
+    tx: mpsc::UnboundedSender<GamepadRumble>,
+) {
+    let Ok(mut recv) = stream.await else {
+        return;
+    };
+    loop {
+        match proto::read_msg::<GamepadRumble>(&mut recv).await {
+            Ok(Some(msg)) => {
+                if tx.send(msg).is_err() {
+                    return;
+                }
+            }
+            Ok(None) => return,
+            Err(e) => {
+                log::debug!("controller rumble stopped: {e:#}");
+                return;
+            }
+        }
+    }
+}
+
 /// Opus packet frame duration sent by the host (`opusenc frame-size=10`).
 const AUDIO_FRAME_US: u64 = 10_000;
 /// Maximum consecutive missing audio packets to conceal with PLC.
@@ -2164,9 +2242,10 @@ async fn receive_audio(conn: quinn::Connection, src: AppSrc, playout: Arc<Playou
     }
 }
 
-/// Folds runs of pointer motion that piled up while the stream was busy into
-/// one move each, so a fast mouse can't build a backlog. Nothing moves across
-/// a click, key or any other input, so their order and positions hold.
+/// Folds runs of pointer motion and analog-only controller updates that piled
+/// up while the stream was busy, so a fast mouse or stick can't build a
+/// backlog. Nothing moves across a click, key, text or button change, so their
+/// order and positions hold.
 pub(crate) fn merge_motion(queued: impl IntoIterator<Item = Input>) -> Vec<Input> {
     let mut out: Vec<Input> = Vec::new();
     for msg in queued {
@@ -2176,6 +2255,12 @@ pub(crate) fn merge_motion(queued: impl IntoIterator<Item = Input>) -> Vec<Input
                 *dy = dy.saturating_add(y);
             }
             (Some(last @ Input::MouseAbs { .. }), msg @ Input::MouseAbs { .. }) => *last = msg,
+            (
+                Some(Input::GamepadState { id, state: prev }),
+                Input::GamepadState { id: next_id, state },
+            ) if *id == next_id && prev.buttons == state.buttons => {
+                *prev = state;
+            }
             (_, msg) => out.push(msg),
         }
     }
@@ -2326,6 +2411,78 @@ mod tests {
                 Input::MouseAbs { x: 0.5, y: 0.5 },
                 Input::Text { text: "a".into() },
                 Input::MouseAbs { x: 0.6, y: 0.6 },
+            ]
+        );
+    }
+
+    #[test]
+    fn gamepad_analog_updates_merge_without_dropping_button_changes() {
+        use crate::proto::{GamepadState, gamepad_buttons as btn};
+
+        let analog1 = GamepadState {
+            left_x: 1000,
+            ..Default::default()
+        };
+        let analog2 = GamepadState {
+            left_x: 4000,
+            right_trigger: 120,
+            ..Default::default()
+        };
+        let pressed = GamepadState {
+            buttons: btn::SOUTH,
+            left_x: 4000,
+            ..Default::default()
+        };
+        let released = GamepadState {
+            buttons: 0,
+            left_x: 4000,
+            ..Default::default()
+        };
+        let other_pad = GamepadState {
+            left_y: 8000,
+            ..Default::default()
+        };
+        let queued = vec![
+            Input::GamepadState {
+                id: 0,
+                state: analog1,
+            },
+            Input::GamepadState {
+                id: 0,
+                state: analog2,
+            },
+            Input::GamepadState {
+                id: 0,
+                state: pressed,
+            },
+            Input::GamepadState {
+                id: 0,
+                state: released,
+            },
+            Input::GamepadState {
+                id: 1,
+                state: other_pad,
+            },
+        ];
+        assert_eq!(
+            merge_motion(queued),
+            vec![
+                Input::GamepadState {
+                    id: 0,
+                    state: analog2,
+                },
+                Input::GamepadState {
+                    id: 0,
+                    state: pressed,
+                },
+                Input::GamepadState {
+                    id: 0,
+                    state: released,
+                },
+                Input::GamepadState {
+                    id: 1,
+                    state: other_pad,
+                },
             ]
         );
     }

@@ -21,8 +21,8 @@ use crate::media::{self, Pipe};
 use crate::profile::{PathHint, Profile};
 use crate::proto::{self, ClientControl, HostInfo, Input, MouseButton, Reply, Request, VideoFrame};
 use crate::{
-    clipboard, cursor, framelink, hosting, lan, net, pacer, power, preview, seat, stages, sync,
-    tailnet, transfer, update,
+    clipboard, cursor, framelink, gamepad, hosting, lan, net, pacer, power, preview, seat, stages,
+    sync, tailnet, transfer, update,
 };
 
 pub struct Options {
@@ -1520,6 +1520,10 @@ struct Desktop {
     relock: Option<seat::Relock>,
     /// Set when the viewer draws the pointer from shapes the host sends.
     pointer: Option<Pointer>,
+    /// Whether virtual controllers and rumble are available for this session.
+    gamepad_features: proto::GamepadFeatures,
+    /// Rumble updates produced by virtual game controllers for the viewer.
+    rumble: mpsc::UnboundedReceiver<proto::GamepadRumble>,
 }
 
 /// The host's pointer, sent to the viewer as shapes (`cursor`) and left out of
@@ -1603,7 +1607,12 @@ impl Desktop {
                 }
                 let pointer = viewer.cursor.then(|| start_pointer(&video)).flatten();
                 let audio = start_audio(profile, clock, audio_out, audio_failed);
-                Ok::<_, anyhow::Error>((video, audio, relock, pointer))
+                let gamepad_features = if profile == Profile::Game {
+                    gamepad::host_features()
+                } else {
+                    proto::GamepadFeatures::default()
+                };
+                Ok::<_, anyhow::Error>((video, audio, relock, pointer, gamepad_features))
             }
         });
         let deadline = tokio::time::Instant::from_std(clock + START_BUDGET);
@@ -1625,7 +1634,7 @@ impl Desktop {
                 );
             }
         };
-        let (video, audio, relock, pointer) = match result {
+        let (video, audio, relock, pointer, gamepad_features) = match result {
             Ok(media) => media,
             Err(e) => return Startup::Refused(format!("{e:#}")),
         };
@@ -1642,10 +1651,11 @@ impl Desktop {
         } = video;
 
         let (input, input_rx) = mpsc::channel::<Input>(128);
+        let (rumble_tx, rumble) = mpsc::unbounded_channel();
         let (ready, input_ready) = oneshot::channel();
         let injector = std::thread::spawn({
             let cancelled = cancelled.clone();
-            move || inject(input_rx, screen, ready, cancelled)
+            move || inject(input_rx, rumble_tx, screen, ready, cancelled)
         });
         let encoder_control = EncoderControl::start(
             keyframes.clone(),
@@ -1683,6 +1693,8 @@ impl Desktop {
             injector,
             relock,
             pointer,
+            gamepad_features,
+            rumble,
         };
         let input_ready = tokio::select! {
             result = tokio::time::timeout_at(deadline, input_ready) => result,
@@ -1780,6 +1792,7 @@ async fn session(
                     transfer::FEATURES,
                     proto::InputFeatures { text: true },
                     proto::MediaFeatures { timings },
+                    desktop.gamepad_features,
                 ),
             ),
         )
@@ -1791,6 +1804,7 @@ async fn session(
             input,
             failures,
             pointer,
+            rumble,
             ..
         } = &mut desktop;
         let mut shapes_out = match pointer {
@@ -1872,6 +1886,20 @@ async fn session(
             anyhow::Ok(())
         };
 
+        let rumble_out = async {
+            let Some(first) = rumble.recv().await else {
+                std::future::pending::<()>().await;
+                return anyhow::Ok(());
+            };
+            let mut out = framelink::open_gamepad_rumble(conn).await?;
+            proto::write_msg(&mut out, &first).await?;
+            while let Some(msg) = rumble.recv().await {
+                proto::write_msg(&mut out, &msg).await?;
+            }
+            std::future::pending::<()>().await;
+            anyhow::Ok(())
+        };
+
         let result = tokio::select! {
             reason = conn.closed() => {
                 log::debug!("connection closed: {reason}");
@@ -1879,6 +1907,7 @@ async fn session(
             }
             r = writer => r.context("sending video"),
             r = shapes => r.context("sending pointer shapes"),
+            r = rumble_out => r.context("sending controller rumble"),
             r = control => r.context("control stream"),
             r = input => r.context("receiving input"),
             // Files dropped on the viewer's window. Returns once the connection closes.
@@ -2756,9 +2785,10 @@ impl Injector {
     }
 }
 
-/// Replays the client's keyboard and mouse on this computer.
+/// Replays the client's keyboard, mouse and game controllers on this computer.
 fn inject(
     mut rx: mpsc::Receiver<Input>,
+    rumble: mpsc::UnboundedSender<proto::GamepadRumble>,
     screen: Arc<AtomicU64>,
     ready: oneshot::Sender<Result<(), String>>,
     cancelled: Arc<AtomicBool>,
@@ -2775,6 +2805,7 @@ fn inject(
     }
     let mut keys: HashSet<u16> = HashSet::new();
     let mut buttons: HashSet<MouseButton> = HashSet::new();
+    let mut gamepads = gamepad::HostGamepads::new(rumble);
 
     while let Some(first) = rx.blocking_recv() {
         if cancelled.load(Ordering::Acquire) {
@@ -2815,8 +2846,21 @@ fn inject(
                 // Handled by the session, which owns the capture element.
                 Input::DrawPointer { .. } => Ok(()),
                 Input::Text { text } => injector.text(&text),
+                Input::GamepadConnect { id } => {
+                    gamepads.connect(id);
+                    Ok(())
+                }
+                Input::GamepadDisconnect { id } => {
+                    gamepads.disconnect(id);
+                    Ok(())
+                }
+                Input::GamepadState { id, state } => {
+                    gamepads.update(id, state);
+                    Ok(())
+                }
                 Input::ReleaseAll => {
                     release(&mut injector, &mut keys, &mut buttons);
+                    gamepads.release_all();
                     Ok(())
                 }
             };
@@ -2829,6 +2873,7 @@ fn inject(
         }
     }
     release(&mut injector, &mut keys, &mut buttons);
+    gamepads.release_all();
     let _ = injector.flush();
 }
 
@@ -3212,7 +3257,7 @@ mod local_host_smoke {
                 } else {
                     (conn, _control)
                 };
-                let (mut video, _) =
+                let (mut video, _, _) =
                     crate::framelink::accept(conn.clone(), false, profile.reorder_policy());
                 let (_, frame) = tokio::time::timeout(Duration::from_secs(3), video.next())
                     .await??

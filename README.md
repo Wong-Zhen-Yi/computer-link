@@ -67,6 +67,7 @@ or `FAIL` (Computer Link needs it).
 | Claude Code, Codex | Registers Computer Link's MCP server (`cl mcp`) with each coding agent that is installed. See [Coding agents](#coding-agents) |
 | cl on Path (Windows) | Writes `cl.cmd` next to `computer-link.exe` and adds that folder to your user Path so `cl` works in a new terminal |
 | GStreamer on Path (Windows) | Adds GStreamer to your Windows Path so Chrome and shortcuts can start Computer Link |
+| Game controllers | Checks `/dev/uinput` access on Linux (offers a udev rule and `modprobe uinput`) and ViGEmBus on Windows (offers `winget install ViGEm.ViGEmBus`) |
 | Desktop session, kernel, encoders, decoders, LAN addresses | Reports what it finds |
 
 Computer Link's own per-user files are set up without asking. Before any system change,
@@ -678,9 +679,20 @@ saved per device.
   direct LAN and 60 Mbit/s over Tailscale). It picks the fastest encoder
   presets (`preset=p3`, `ultra-low-latency` on NVENC, `target-usage=7` on
   VA-API/QSV, `speed` on AMF, `ultrafast` on x264), holds a tight 2-frame VBV,
-  keeps a ~15% bandwidth headroom margin so queues stay empty, and recovers
+  keeps a ~15% bandwidth headroom margin so queues stay empty, recovers
   quickly on stalls (60 ms stale-frame age and at most 60 ms viewer reorder
-  grace).
+  grace), and forwards up to four game controllers with rumble feedback.
+
+Game controller forwarding runs automatically during interactive Game sessions
+(off in `--view-only` and Work mode). Plugged-in controllers are read on Linux,
+Windows, and macOS viewers and exposed on Linux hosts via `/dev/uinput` and on
+Windows hosts via the ViGEmBus driver as virtual Xbox 360 controllers. Unfocusing
+the viewer window centers sticks, releases held buttons, and stops rumble without
+unplugging the virtual controller; closing or disconnecting unplugs it cleanly.
+macOS hosts cannot create virtual controllers because Apple restricts
+`IOHIDUserDevice` to a special entitlement, while macOS viewers can play on
+Linux and Windows hosts. Run `cl config` on Linux or Windows hosts to check or
+set up controller hosting.
 
 Both modes stream 128 kbit/s Opus audio and show the newest decoded frame
 immediately on the client with zero playout delay. Each video frame goes on its
@@ -1032,7 +1044,7 @@ Install Rust from [rustup.rs](https://rustup.rs), then GStreamer for your OS.
 sudo apt install libgstreamer1.0-dev libgstreamer-plugins-base1.0-dev \
   libgstreamer-plugins-bad1.0-dev gstreamer1.0-plugins-base gstreamer1.0-plugins-good \
   gstreamer1.0-plugins-bad gstreamer1.0-plugins-ugly gstreamer1.0-libav \
-  gstreamer1.0-gl gstreamer1.0-x gstreamer1.0-pulseaudio
+  gstreamer1.0-gl gstreamer1.0-x gstreamer1.0-pulseaudio libudev-dev
 cargo build --release
 ```
 

@@ -22,7 +22,8 @@ use crate::proto::VideoFrame;
 
 const VIDEO: u8 = 0;
 const POINTER: u8 = 1;
-/// Pointer shapes are small and go ahead of video.
+const GAMEPAD_RUMBLE: u8 = 2;
+/// Pointer shapes and controller rumble are small and go ahead of video.
 const POINTER_PRIORITY: i32 = 1;
 
 /// Sends frames for the host, each on its own stream.
@@ -165,6 +166,14 @@ pub async fn open_pointer(conn: &quinn::Connection) -> Result<quinn::SendStream>
     let mut out = conn.open_uni().await?;
     out.set_priority(POINTER_PRIORITY)?;
     out.write_all(&[POINTER]).await?;
+    Ok(out)
+}
+
+/// Opens the host's game controller rumble stream.
+pub async fn open_gamepad_rumble(conn: &quinn::Connection) -> Result<quinn::SendStream> {
+    let mut out = conn.open_uni().await?;
+    out.set_priority(POINTER_PRIORITY)?;
+    out.write_all(&[GAMEPAD_RUMBLE]).await?;
     Ok(out)
 }
 
@@ -327,16 +336,22 @@ impl Frames {
 }
 
 /// Sorts the host's streams for the viewer: video frames, read concurrently so
-/// a stalled stream cannot block pointer shapes or a recovery keyframe, and
-/// the pointer-shape stream if the host opens one.
+/// a stalled stream cannot block pointer shapes, rumble or a recovery keyframe,
+/// plus the pointer-shape and gamepad-rumble streams if the host opens them.
 pub fn accept(
     conn: quinn::Connection,
     timings: bool,
     reorder: ReorderPolicy,
-) -> (Frames, oneshot::Receiver<quinn::RecvStream>) {
+) -> (
+    Frames,
+    oneshot::Receiver<quinn::RecvStream>,
+    oneshot::Receiver<quinn::RecvStream>,
+) {
     let (events_tx, events) = mpsc::channel(256);
     let (pointer, pointer_rx) = oneshot::channel();
     let pointer = Arc::new(Mutex::new(Some(pointer)));
+    let (rumble, rumble_rx) = oneshot::channel();
+    let rumble = Arc::new(Mutex::new(Some(rumble)));
     tokio::spawn({
         let conn = conn.clone();
         async move {
@@ -350,6 +365,7 @@ pub fn accept(
                 };
                 let events_tx = events_tx.clone();
                 let pointer = pointer.clone();
+                let rumble = rumble.clone();
                 tokio::spawn(async move {
                     let mut kind = [0u8];
                     if recv.read_exact(&mut kind).await.is_err() {
@@ -378,6 +394,11 @@ pub fn accept(
                                 let _ = pointer.send(recv);
                             }
                         }
+                        GAMEPAD_RUMBLE => {
+                            if let Some(rumble) = rumble.lock().unwrap().take() {
+                                let _ = rumble.send(recv);
+                            }
+                        }
                         other => log::debug!("ignored a stream of unknown kind {other}"),
                     }
                 });
@@ -395,6 +416,7 @@ pub fn accept(
             reorder_deadline: None,
         },
         pointer_rx,
+        rumble_rx,
     )
 }
 
@@ -473,7 +495,7 @@ mod tests {
         for id in 0..5 {
             sender.send(id, frame(id, id == 0, 20_000));
         }
-        let (mut frames, _) = accept(viewer.clone(), false, Profile::Game.reorder_policy());
+        let (mut frames, _, _) = accept(viewer.clone(), false, Profile::Game.reorder_policy());
         for id in 0..5 {
             let (got, frame) = frames.next().await.unwrap().unwrap();
             assert_eq!(got, id);
@@ -497,7 +519,7 @@ mod tests {
         sender.send(1, frame(1, false, 4_000_000));
         sender.reset(1);
         sender.send(2, frame(2, true, 1000));
-        let (mut frames, _) = accept(viewer.clone(), false, Profile::Game.reorder_policy());
+        let (mut frames, _, _) = accept(viewer.clone(), false, Profile::Game.reorder_policy());
         assert_eq!(frames.next().await.unwrap().unwrap().0, 0);
         assert_eq!(frames.next().await.unwrap().unwrap().0, 2);
     }
@@ -511,13 +533,38 @@ mod tests {
             .unwrap();
         let mut sender = Sender::new(host.clone());
         sender.send(0, frame(0, true, 1000));
-        let (mut frames, pointer) = accept(viewer.clone(), false, Profile::Game.reorder_policy());
+        let (mut frames, pointer, _) =
+            accept(viewer.clone(), false, Profile::Game.reorder_policy());
         assert_eq!(frames.next().await.unwrap().unwrap().0, 0);
         let mut pointer = pointer.await.unwrap();
         let msg = crate::proto::read_msg::<Cursor>(&mut pointer)
             .await
             .unwrap();
         assert!(matches!(msg, Some(Cursor::Show { id: 7 })));
+    }
+
+    #[tokio::test]
+    async fn gamepad_rumble_travels_beside_the_video() {
+        let (host, viewer, _client) = connected().await;
+        let mut rumble_out = open_gamepad_rumble(&host).await.unwrap();
+        let expected = crate::proto::GamepadRumble {
+            id: 1,
+            large_motor: 200,
+            small_motor: 90,
+        };
+        crate::proto::write_msg(&mut rumble_out, &expected)
+            .await
+            .unwrap();
+        let mut sender = Sender::new(host.clone());
+        sender.send(0, frame(0, true, 1000));
+        let (mut frames, _, rumble_in) =
+            accept(viewer.clone(), false, Profile::Game.reorder_policy());
+        assert_eq!(frames.next().await.unwrap().unwrap().0, 0);
+        let mut rumble_in = rumble_in.await.unwrap();
+        let got = crate::proto::read_msg::<crate::proto::GamepadRumble>(&mut rumble_in)
+            .await
+            .unwrap();
+        assert_eq!(got, Some(expected));
     }
 
     #[tokio::test]

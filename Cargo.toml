@@ -22,6 +22,7 @@ eframe = { version = "0.37.0", default-features = false, features = ["accesskit"
 egui_xterm = { version = "0.3.0", default-features = false, features = ["pty", "vector-glyphs"] }
 enigo = "0.6.1"
 env_logger = "0.11.12"
+gilrs = "0.11.2"
 gstreamer = "0.25.4"
 gstreamer-app = "0.25.2"
 gstreamer-base = { version = "0.25.4", features = ["v1_18"] }
@@ -60,6 +61,7 @@ x11rb = { version = "0.13.2", features = ["record"] }
 core-graphics = { version = "0.25.0", features = ["highsierra"] }
 
 [target.'cfg(windows)'.dependencies]
+vigem-rust = { version = "0.2.1", default-features = false, features = ["x360"] }
 windows-registry = "0.6.1"
 png = "0.18.1"
 tray-icon = { version = "0.27.0", default-features = false }

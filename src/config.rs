@@ -212,6 +212,7 @@ pub async fn run(options: Options) -> Result<()> {
     encoders(&mut setup);
     #[cfg(target_os = "linux")]
     os::kernel(&mut setup);
+    os::controllers(&mut setup);
     tailscale(&mut setup).await;
     lan(&mut setup);
     #[cfg(target_os = "linux")]
@@ -842,6 +843,39 @@ mod linux {
                 format!("{release}. Shared video folders need Linux 5.6 or newer"),
             ),
             _ => setup.report(Mark::Note, NAME, "unknown version"),
+        }
+    }
+
+    pub fn controllers(setup: &mut Setup) {
+        use crate::gamepad::linux::{UinputStatus, uinput_status};
+        const NAME: &str = "Game controllers";
+        match uinput_status() {
+            UinputStatus::Ready => {
+                setup.report(Mark::Ready, NAME, "/dev/uinput ready");
+            }
+            status => {
+                let detail = match status {
+                    UinputStatus::Missing => {
+                        "/dev/uinput not present. Viewing works; hosting controllers in Game mode needs the uinput module"
+                    }
+                    UinputStatus::PermissionDenied => {
+                        "no write access to /dev/uinput. Viewing works; hosting controllers in Game mode needs a udev rule"
+                    }
+                    UinputStatus::Unavailable | UinputStatus::Ready => {
+                        "/dev/uinput unavailable. Viewing works; hosting controllers in Game mode needs uinput access"
+                    }
+                };
+                setup.report(Mark::Warning, NAME, detail);
+                let fix = Fix::shell(
+                    "Enable /dev/uinput access for virtual game controllers?",
+                    "sudo sh -c 'printf \"%s\\n\" \"uinput\" > /etc/modules-load.d/computer-link-uinput.conf && \
+                     printf \"%s\\n\" \"KERNEL==\\\"uinput\\\", SUBSYSTEM==\\\"misc\\\", OPTIONS+=\\\"static_node=uinput\\\", TAG+=\\\"uaccess\\\"\" > /etc/udev/rules.d/60-computer-link-uinput.rules' && \
+                     sudo modprobe uinput && sudo udevadm control --reload-rules && sudo udevadm trigger --name-match=uinput",
+                );
+                if setup.offer(&fix) && uinput_status() == UinputStatus::Ready {
+                    setup.fixed(NAME, "/dev/uinput ready");
+                }
+            }
         }
     }
 
@@ -2358,6 +2392,28 @@ mod windows {
         }
     }
 
+    pub fn controllers(setup: &mut Setup) {
+        const NAME: &str = "Game controllers";
+        if crate::gamepad::host_features().supported {
+            setup.report(Mark::Ready, NAME, "ViGEmBus ready");
+            return;
+        }
+        setup.report(
+            Mark::Warning,
+            NAME,
+            "ViGEmBus driver not found. Viewing works; hosting controllers in Game mode needs ViGEmBus",
+        );
+        if let Some(fix) = winget("Install ViGEmBus driver now?", "ViGEm.ViGEmBus") {
+            if setup.offer(&fix) && crate::gamepad::host_features().supported {
+                setup.fixed(NAME, "ViGEmBus ready");
+            }
+        } else {
+            setup.say(
+                "Install ViGEmBus from https://github.com/nefarius/ViGEmBus/releases to host controllers in Game mode.",
+            );
+        }
+    }
+
     pub fn finish(setup: &mut Setup) -> Result<()> {
         let exe = std::env::current_exe()?;
         program_path(setup, &exe)?;
@@ -2784,9 +2840,17 @@ mod windows {
 mod macos {
     use std::path::Path;
 
-    use super::{Fix, Setup, Tailscale};
+    use super::{Fix, Mark, Setup, Tailscale};
 
     pub const HARDWARE_HINT: &str = "No hardware encoder found.";
+
+    pub fn controllers(setup: &mut Setup) {
+        setup.report(
+            Mark::Note,
+            "Game controllers",
+            "viewer ready; macOS hosts cannot create virtual controllers",
+        );
+    }
 
     pub fn gstreamer_fix(setup: &Setup, missing: &[String]) -> Option<Fix> {
         setup.say(format!(
@@ -2833,9 +2897,17 @@ mod macos {
 /// Other Unix systems: checks only, with hints.
 #[cfg(not(any(target_os = "linux", windows, target_os = "macos")))]
 mod other {
-    use super::{Fix, Setup, Tailscale};
+    use super::{Fix, Mark, Setup, Tailscale};
 
     pub const HARDWARE_HINT: &str = "No hardware encoder found.";
+
+    pub fn controllers(setup: &mut Setup) {
+        setup.report(
+            Mark::Note,
+            "Game controllers",
+            "viewer only on this platform",
+        );
+    }
 
     pub fn gstreamer_fix(setup: &Setup, missing: &[String]) -> Option<Fix> {
         setup.say(format!(
