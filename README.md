@@ -939,8 +939,21 @@ and the default incoming policy decides when none does. So:
   above catches the traffic.
 - `ALLOW` and `LIMIT` rules count. A `DENY` or `REJECT` rule above them wins.
 - Rules for a single port, a port list (`22,47820/udp`), a range
-  (`47000:48000/udp`), or no port at all (`Anywhere on tailscale0`, or
-  `ALLOW IN from 192.168.1.0/24`) count, for the protocol they name or both.
+  (`47000:48000/udp`), or no port at all (`Anywhere on tailscale0`,
+  `ALLOW IN from 192.168.1.0/24`, or `192.168.1.0/24/udp` from
+  `ufw deny proto udp from 192.168.1.0/24`) count, for the protocol they name
+  or both.
+- Logged rules (`(log)`, `(log-all)`) count like any other. Application
+  profile rules (`47820/udp (Computer Link)`) count by the ports ufw shows for
+  them.
+- Over Tailscale, only rules for every Tailscale address decide: an allow or
+  deny from `Anywhere` or from a subnet that holds all of `100.64.0.0/10`. An
+  allow only from some Tailscale addresses (one device's `100.x.y.z`, for
+  example) doesn't count, so **Set up** offers the Tailscale rule. A deny for
+  some Tailscale addresses above a broad allow is a choice about those devices,
+  so the check still counts Tailscale as allowed.
+- From a LAN subnet, a rule that allows the port from part of the subnet
+  counts, unless a deny above it covers that part.
 - A rule that isn't limited to an interface counts for Tailscale and the LAN.
   A rule limited to `tailscale0` counts only for Tailscale. An allow rule
   limited to another interface doesn't count for the LAN, because the check
@@ -952,7 +965,9 @@ and the default incoming policy decides when none does. So:
   though yours already works. Allow rules limited to a source port don't count.
 
 When the check can't tell whether a rule applies, it reports the traffic as
-blocked rather than allowed.
+blocked rather than allowed. A `DENY` or `REJECT` row it can't read counts as
+blocking everything, and an `ALLOW` or `LIMIT` row it can't read doesn't
+count.
 
 ## Chrome extension on Linux and Windows
 

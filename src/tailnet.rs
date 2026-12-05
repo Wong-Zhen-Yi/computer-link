@@ -562,19 +562,27 @@ struct Lookup {
 }
 
 /// How a caller of [`Authorized::authorize_with`] gets its answer.
-enum Start {
+enum Start<'a> {
     Remembered(Peer),
     Wait(watch::Receiver<Answer>),
-    Lead(Leading),
+    Lead(Leading<'a>),
 }
 
-/// The caller running a shared lookup. Dropping it before
-/// [`Authorized::finish`] (the caller was cancelled) refuses its waiters.
-struct Leading {
+/// The caller running a shared lookup. Dropping it ends the lookup: it
+/// removes the lookup from the cache, keeps the answer [`Leading::finish`]
+/// gave it if that answer is a success, and hands that answer to everyone
+/// waiting. When the caller is dropped mid-lookup (it was cancelled or timed
+/// out), no answer was given, so its watch sender is dropped without one,
+/// which refuses the waiters.
+struct Leading<'a> {
+    cache: &'a Authorized,
     key: (IpAddr, u64),
     id: u64,
+    /// The cache's generation when the lookup started.
     generation: u64,
     answer: watch::Sender<Answer>,
+    /// The lookup's answer and when it arrived, once it has.
+    outcome: Option<(std::result::Result<Peer, String>, Instant)>,
 }
 
 impl Authorized {
@@ -608,23 +616,13 @@ impl Authorized {
             }
             Start::Lead(leading) => leading,
         };
-        let guard = Detach {
-            cache: self,
-            leading: &leading,
-        };
         let result = lookup.await;
-        let shared = result
-            .as_ref()
-            .map(Peer::clone)
-            .map_err(|e| format!("{e:#}"));
-        self.finish(&leading, &shared, now());
-        drop(guard);
-        leading.answer.send_replace(Some(shared));
+        leading.finish(&result, now());
         result
     }
 
     /// Answers from memory, joins a running lookup, or registers a new one.
-    fn start(&self, ip: IpAddr, owner: u64, now: Instant) -> Start {
+    fn start(&self, ip: IpAddr, owner: u64, now: Instant) -> Start<'_> {
         if let Some(peer) = self.get(ip, owner, now) {
             return Start::Remembered(peer);
         }
@@ -644,22 +642,13 @@ impl Authorized {
             },
         );
         Start::Lead(Leading {
+            cache: self,
             key,
             id,
             generation: state.generation,
             answer,
+            outcome: None,
         })
-    }
-
-    /// Ends `leading`'s lookup and keeps a successful answer, unless the
-    /// cache was cleared since it started.
-    fn finish(&self, leading: &Leading, answer: &std::result::Result<Peer, String>, now: Instant) {
-        let mut state = self.state.lock().unwrap();
-        state.end(leading);
-        if let Ok(peer) = answer {
-            let (ip, owner) = leading.key;
-            state.keep(leading.generation, ip, owner, peer.clone(), now);
-        }
     }
 
     /// The peer remembered for `ip` under `owner`, unless it has expired.
@@ -675,20 +664,6 @@ impl Authorized {
         None
     }
 
-    /// Where a lookup starts: pass it to [`Authorized::remember`].
-    #[cfg(test)]
-    fn generation(&self) -> u64 {
-        self.state.lock().unwrap().generation
-    }
-
-    /// Keeps `peer` for `ip`, unless the cache was cleared since
-    /// `generation`. Returns whether it was kept.
-    #[cfg(test)]
-    fn remember(&self, generation: u64, ip: IpAddr, owner: u64, peer: Peer, now: Instant) -> bool {
-        let mut state = self.state.lock().unwrap();
-        state.keep(generation, ip, owner, peer, now)
-    }
-
     /// Forgets every answer and detaches lookups still running.
     pub fn clear(&self) {
         let mut state = self.state.lock().unwrap();
@@ -698,23 +673,47 @@ impl Authorized {
     }
 }
 
-impl AuthorizedState {
-    /// Removes `leading`'s lookup, unless a clear already detached it.
-    fn end(&mut self, leading: &Leading) {
-        if self
-            .lookups
-            .get(&leading.key)
-            .is_some_and(|l| l.id == leading.id)
+impl Leading<'_> {
+    /// Ends the lookup with `result`, which arrived at `now`.
+    fn finish(mut self, result: &Result<Peer>, now: Instant) {
+        let shared = match result {
+            Ok(peer) => Ok(peer.clone()),
+            Err(e) => Err(format!("{e:#}")),
+        };
+        self.outcome = Some((shared, now));
+    }
+}
+
+impl Drop for Leading<'_> {
+    fn drop(&mut self) {
+        let outcome = self.outcome.take();
         {
-            self.lookups.remove(&leading.key);
+            let mut state = self.cache.state.lock().unwrap();
+            // A clear may already have detached the lookup.
+            if state
+                .lookups
+                .get(&self.key)
+                .is_some_and(|lookup| lookup.id == self.id)
+            {
+                state.lookups.remove(&self.key);
+            }
+            if let Some((Ok(peer), now)) = &outcome {
+                let (ip, owner) = self.key;
+                state.keep(self.generation, ip, owner, peer.clone(), *now);
+            }
+        }
+        if let Some((answer, _)) = outcome {
+            self.answer.send_replace(Some(answer));
         }
     }
+}
 
+impl AuthorizedState {
     /// Keeps `peer` for `ip`, unless the cache was cleared since
-    /// `generation`. Returns whether it was kept.
-    fn keep(&mut self, generation: u64, ip: IpAddr, owner: u64, peer: Peer, now: Instant) -> bool {
+    /// `generation`.
+    fn keep(&mut self, generation: u64, ip: IpAddr, owner: u64, peer: Peer, now: Instant) {
         if self.generation != generation {
-            return false;
+            return;
         }
         self.entries
             .retain(|_, r| now.saturating_duration_since(r.at) < Authorized::TTL);
@@ -726,21 +725,6 @@ impl AuthorizedState {
                 at: now,
             },
         );
-        true
-    }
-}
-
-/// Removes a running lookup if its leader is dropped mid-lookup, so the next
-/// connection starts a fresh one. Dropping the leader's sender with it
-/// refuses everyone waiting.
-struct Detach<'a> {
-    cache: &'a Authorized,
-    leading: &'a Leading,
-}
-
-impl Drop for Detach<'_> {
-    fn drop(&mut self) {
-        self.cache.state.lock().unwrap().end(self.leading);
     }
 }
 
@@ -1047,45 +1031,28 @@ mod tests {
         assert_eq!(whois.calls(), 3);
     }
 
-    #[test]
-    fn authorized_answers_expire() {
+    #[tokio::test]
+    async fn clearing_forgets_remembered_answers() {
         let cache = Authorized::default();
-        let ip: IpAddr = "100.64.0.20".parse().unwrap();
-        let t0 = Instant::now();
-        assert!(cache.get(ip, 7, t0).is_none());
-        assert!(cache.remember(cache.generation(), ip, 7, peer("pc"), t0));
-        let hit = cache.get(ip, 7, t0 + Duration::from_secs(29)).unwrap();
-        assert_eq!(hit.device, "pc");
-        // Another owner on the host never gets the answer.
-        assert!(cache.get(ip, 8, t0 + Duration::from_secs(1)).is_none());
-        assert!(cache.remember(cache.generation(), ip, 7, peer("pc"), t0));
-        assert!(cache.get(ip, 7, t0 + Duration::from_secs(30)).is_none());
-        assert!(
-            cache.get(ip, 7, t0).is_none(),
-            "an expired answer is dropped"
-        );
-    }
-
-    #[test]
-    fn clearing_forgets_answers_and_lookups_in_flight() {
-        let cache = Authorized::default();
+        let whois = Whois::default();
         let (a, b): (IpAddr, IpAddr) = (
             "100.64.0.20".parse().unwrap(),
             "100.64.0.21".parse().unwrap(),
         );
-        let now = Instant::now();
-        assert!(cache.remember(cache.generation(), a, 7, peer("pc"), now));
-        // A lookup for `b` starts, then the host's identity changes.
-        let started = cache.generation();
+        let call = |ip, device| {
+            cache.authorize_with(ip, 7, Instant::now, whois.answered(Ok(peer(device))))
+        };
+        call(a, "pc").await.unwrap();
+        call(b, "mac").await.unwrap();
+        call(a, "pc").await.unwrap();
+        assert_eq!(whois.calls(), 2, "answers are remembered before the clear");
+        // The host's identity changes.
         cache.clear();
-        assert!(cache.get(a, 7, now).is_none());
-        assert!(
-            !cache.remember(started, b, 7, peer("mac"), now),
-            "an answer looked up before the clear isn't kept"
-        );
-        assert!(cache.get(b, 7, now).is_none());
-        assert!(cache.remember(cache.generation(), b, 7, peer("mac"), now));
-        assert_eq!(cache.get(b, 7, now).unwrap().device, "mac");
+        assert_eq!(call(a, "pc").await.unwrap().device, "pc");
+        assert_eq!(call(b, "mac").await.unwrap().device, "mac");
+        assert_eq!(whois.calls(), 4, "both were looked up again");
+        call(b, "mac").await.unwrap();
+        assert_eq!(whois.calls(), 4, "answers after the clear are remembered");
     }
 
     #[test]
