@@ -17,15 +17,17 @@ or tablets.
 | 1. Picture: capture, encode, QUIC, display | Done on Linux X11 |
 | 2. Control: keyboard, mouse, device list, tailnet identity check | Done on Linux X11 |
 | 3. Sound and desktop presets | Done on Linux |
-| 4. Windows host and client | Code written, never built or run |
+| 4. Windows host and client | Implemented, including background hosting with a tray icon; experimental and untested |
 | 5. macOS host and client | Apple Silicon viewer tested with a Linux host; macOS hosting experimental, no desktop audio capture |
 | 6. Clipboard, file transfer, controllers, Wayland | Desktop text clipboard sync, viewer-to-host file transfer and one-way folder sync (push and pull) implemented. Controllers and Wayland pending |
 | App window (launcher GUI) | Done on Linux X11 |
 | Background hosting | Implemented for Linux X11, with two-device verification pending |
 
-Tested on one Linux machine (Ryzen 5 5600, RTX 3060, XFCE on X11), connecting
-to itself through its Tailscale address, with the host on a virtual display for
-input tests. Not yet tested between two machines.
+Linux X11 is the primary, tested platform (Ryzen 5 5600, RTX 3060, XFCE on
+X11), including sessions to itself through its Tailscale address and a host
+on a virtual display for input tests. The macOS viewer has been tested on
+Apple Silicon with a Linux host. The Windows and macOS hosts are experimental
+and only partly tested.
 
 ## Code
 

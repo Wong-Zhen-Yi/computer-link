@@ -26,6 +26,22 @@ experimental, as are the Windows and macOS desktop hosts. See [docs/design.md](d
 - Pair a phone over Tailscale for sleep, wake, restart and shutdown. See
   [Phone power controls](#phone-power-controls).
 
+## Security model
+
+- **Same Tailscale user means full control.** Any untagged device signed in
+  to Tailscale as the same user as the host can view and control its desktop,
+  send and sync files into any folder the host user can write, list its
+  folders, and sleep, restart, shut down or update it.
+- **A saved LAN key means the same.** A device that has paired with the host
+  keeps a LAN key, which allows desktop sessions and file writes over the LAN
+  even while Tailscale is down. See [LAN sessions](#lan-sessions) for how to
+  revoke keys.
+- **Installing turns on hosting and automatic updates.** `cl config` enables
+  the background host at sign-in, so the computer can be controlled as above
+  whenever you are signed in. A build from a git clone also updates itself:
+  the launcher fetches the GitHub `master` branch, builds new commits and
+  installs them by itself (see [Updates](#updates)).
+
 ## Set up
 
 `cl config` checks everything Computer Link needs on a computer and sets up what is
@@ -53,6 +69,21 @@ such as installing a package, `cl config` shows the command and asks first. Use
 `cl config --yes` to skip the questions, or `cl config --check` to only report.
 Without a terminal to answer in, it only reports system changes. `--keep-host`
 leaves a running background host alone instead of offering to restart it.
+
+### What setup changes on your computer
+
+- **Autostart**: the background host at sign-in (XDG Autostart on Linux,
+  Task Manager's Startup apps on Windows) and the phone power service.
+- **`cl` on your PATH**: a per-user copy of Computer Link and the `cl` command
+  (`~/.local/bin/cl` on Linux; `cl.cmd` and a user Path entry on Windows).
+- **MCP registrations**: Computer Link's MCP server in Claude Code and Codex,
+  when they are installed.
+- **Chrome native host**: the companion registration for the Chrome extension,
+  when Chrome is installed.
+- **Firewall rules**: ufw rules on Linux and a Windows Firewall rule, after
+  asking.
+- **Tailscale settings**: installing or starting Tailscale, signing in, and
+  turning off Shields Up, after asking.
 
 The launcher does the same from its window: the gear at the top right opens
 **Setup and diagnostics…**, which runs `cl config --check` and shows each item
@@ -979,3 +1010,12 @@ COMPUTER_LINK_SMOKE_ADDR=100.x.y.z:47820 cargo test desktop_sessions -- --ignore
 
 Run `desktop_unavailable` as the test filter against a host without an
 accessible X11 display to check that it refuses desktop requests.
+
+## License
+
+Computer Link is licensed under either of
+
+- Apache License, Version 2.0 ([LICENSE-APACHE](LICENSE-APACHE))
+- MIT license ([LICENSE-MIT](LICENSE-MIT))
+
+at your option.

@@ -598,12 +598,12 @@ mod tests {
 
     #[test]
     fn tailnet_ranges() {
-        assert!(is_tailnet_ip("100.86.235.83".parse().unwrap()));
+        assert!(is_tailnet_ip("100.64.0.10".parse().unwrap()));
         assert!(is_tailnet_ip("100.127.255.255".parse().unwrap()));
         assert!(!is_tailnet_ip("100.128.0.1".parse().unwrap()));
         assert!(!is_tailnet_ip("100.63.0.1".parse().unwrap()));
         assert!(!is_tailnet_ip("192.168.1.6".parse().unwrap()));
-        assert!(is_tailnet_ip("fd7a:115c:a1e0::da3b:eb54".parse().unwrap()));
+        assert!(is_tailnet_ip("fd7a:115c:a1e0::10".parse().unwrap()));
         assert!(!is_tailnet_ip("fd7a:115c:a1e1::1".parse().unwrap()));
     }
 
@@ -623,26 +623,26 @@ mod tests {
 
     #[test]
     fn parses_status() {
-        let json = r#"{"BackendState":"Running","Self":{"HostName":"me","DNSName":"me.tail.ts.net.","OS":"linux","UserID":7,"TailscaleIPs":["100.86.235.83"],"Online":true},
-            "Peer":{"k":{"HostName":"Room-PC","DNSName":"room-pc.tail.ts.net.","OS":"windows","UserID":7,"TailscaleIPs":["100.84.147.92","fd7a:115c:a1e0::1"],"Online":true,"Relay":"sin","CurAddr":"192.168.1.6:41641","Tags":null}}}"#;
+        let json = r#"{"BackendState":"Running","Self":{"HostName":"me","DNSName":"me.tail.ts.net.","OS":"linux","UserID":7,"TailscaleIPs":["100.64.0.10"],"Online":true},
+            "Peer":{"k":{"HostName":"Room-PC","DNSName":"room-pc.tail.ts.net.","OS":"windows","UserID":7,"TailscaleIPs":["100.64.0.20","fd7a:115c:a1e0::1"],"Online":true,"Relay":"sin","CurAddr":"192.168.1.6:41641","Tags":null}}}"#;
         let s: Status = serde_json::from_str(json).unwrap();
         let pc = s.find("room-pc").unwrap();
-        assert_eq!(pc.ipv4(), Some("100.84.147.92".parse().unwrap()));
+        assert_eq!(pc.ipv4(), Some("100.64.0.20".parse().unwrap()));
         assert_eq!(pc.path(), Path::Direct("192.168.1.6:41641".into()));
         assert!(s.find("ROOM-PC.tail.ts.net.").is_some());
-        assert!(s.find("100.84.147.92").is_some());
+        assert!(s.find("100.64.0.20").is_some());
         assert!(s.find("nobody").is_none());
         assert_eq!(pc.dns(), "room-pc.tail.ts.net");
     }
 
     #[test]
     fn phones_and_tablets_are_not_hosts() {
-        let json = r#"{"BackendState":"Running","Self":{"HostName":"me","UserID":7,"TailscaleIPs":["100.86.235.83"]},
+        let json = r#"{"BackendState":"Running","Self":{"HostName":"me","UserID":7,"TailscaleIPs":["100.64.0.10"]},
             "Peer":{
-              "a":{"HostName":"pc","OS":"windows","UserID":7,"TailscaleIPs":["100.84.147.92"]},
-              "b":{"HostName":"pixel","OS":"android","UserID":7,"TailscaleIPs":["100.84.147.93"]},
-              "c":{"HostName":"ipad","OS":"iOS","UserID":7,"TailscaleIPs":["100.84.147.94"]},
-              "d":{"HostName":"mac","OS":"macOS","UserID":7,"TailscaleIPs":["100.84.147.95"]}}}"#;
+              "a":{"HostName":"pc","OS":"windows","UserID":7,"TailscaleIPs":["100.64.0.20"]},
+              "b":{"HostName":"pixel","OS":"android","UserID":7,"TailscaleIPs":["100.64.0.21"]},
+              "c":{"HostName":"ipad","OS":"iOS","UserID":7,"TailscaleIPs":["100.64.0.22"]},
+              "d":{"HostName":"mac","OS":"macOS","UserID":7,"TailscaleIPs":["100.64.0.23"]}}}"#;
         let s: Status = serde_json::from_str(json).unwrap();
         let mut hosts: Vec<_> = s.hosts().map(|n| n.host_name.as_str()).collect();
         hosts.sort();
@@ -652,11 +652,11 @@ mod tests {
 
     #[test]
     fn only_untagged_devices_of_the_same_user_are_owned() {
-        let json = r#"{"BackendState":"Running","Self":{"HostName":"me","UserID":7,"TailscaleIPs":["100.86.235.83"]},
+        let json = r#"{"BackendState":"Running","Self":{"HostName":"me","UserID":7,"TailscaleIPs":["100.64.0.10"]},
             "Peer":{
-              "a":{"HostName":"mine","UserID":7,"TailscaleIPs":["100.84.147.92"]},
-              "b":{"HostName":"server","UserID":7,"Tags":["tag:server"],"TailscaleIPs":["100.84.147.93"]},
-              "c":{"HostName":"theirs","UserID":8,"TailscaleIPs":["100.84.147.94"]}}}"#;
+              "a":{"HostName":"mine","UserID":7,"TailscaleIPs":["100.64.0.20"]},
+              "b":{"HostName":"server","UserID":7,"Tags":["tag:server"],"TailscaleIPs":["100.64.0.21"]},
+              "c":{"HostName":"theirs","UserID":8,"TailscaleIPs":["100.64.0.22"]}}}"#;
         let s: Status = serde_json::from_str(json).unwrap();
         let owned = |name| s.owns(s.find(name).unwrap());
         assert!(owned("mine"));
@@ -675,7 +675,7 @@ mod tests {
         assert!(snap.health.is_empty());
         assert_eq!(snap.auth_url, "https://login.tailscale.com/a/abc123");
 
-        let prefs_json = br#"{"CorpDNS":false,"WantRunning":false,"LoggedOut":false,"ShieldsUp":true,"RouteAll":true,"ExitNodeID":"n123","ExitNodeAllowLANAccess":true,"OperatorUser":"wong","Config":{"UserProfile":{"LoginName":"me@example.com","DisplayName":"Me"}}}"#;
+        let prefs_json = br#"{"CorpDNS":false,"WantRunning":false,"LoggedOut":false,"ShieldsUp":true,"RouteAll":true,"ExitNodeID":"n123","ExitNodeAllowLANAccess":true,"OperatorUser":"alice","Config":{"UserProfile":{"LoginName":"me@example.com","DisplayName":"Me"}}}"#;
         let prefs = parse_prefs(prefs_json).unwrap();
         assert!(prefs.shields_up);
         assert!(!prefs.corp_dns);
@@ -683,7 +683,7 @@ mod tests {
         assert_eq!(prefs.exit_node(), Some("n123"));
         assert!(prefs.exit_node_allow_lan_access);
         assert_eq!(prefs.account(), Some("me@example.com"));
-        assert_eq!(prefs.operator_user, "wong");
+        assert_eq!(prefs.operator_user, "alice");
     }
 
     #[test]

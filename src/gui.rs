@@ -1817,7 +1817,7 @@ mod tests {
                 serde_json::from_value(serde_json::json!({
                     "HostName": "macbook",
                     "OS": "macOS",
-                    "TailscaleIPs": ["100.78.134.53"]
+                    "TailscaleIPs": ["100.64.0.30"]
                 }))
                 .unwrap(),
             );
