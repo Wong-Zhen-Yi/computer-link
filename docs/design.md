@@ -117,6 +117,13 @@ after capture.
   winning endpoint's bound address to label its interface **Wi-Fi** or
   **Ethernet**. The launcher shows **Local network** if the interface type
   is unknown.
+- Admission happens before any handshake work (`host::Source`). A
+  connection from neither a Tailscale nor a LAN address is refused at once.
+  A LAN source that hasn't proved its address gets a QUIC Retry, so a forged
+  source address never holds a handshake slot. Tailscale and LAN sources
+  draw from separate handshake pools (8 and 4 at once), so LAN traffic
+  can't crowd out Tailscale viewers. A connection holds its slot until its
+  `Hello` arrives: 5 s for a Tailscale source, 3 s for a LAN source.
 - The `LanPair` reply carries a `LanAccess` extension with a long-lived LAN
   key for the viewer's device (older viewers ignore it). The viewer saves the
   key with the host's addresses and certificate (`lan::saved`). When Tailscale

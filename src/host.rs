@@ -37,6 +37,36 @@ const TAKEOVER_WAIT: Duration = Duration::from_secs(4);
 const REFRESH: Duration = Duration::from_secs(10);
 /// How often the host drops saved LAN keys of devices that left the tailnet.
 const REVOKE_EVERY: Duration = Duration::from_secs(60);
+/// Connections from Tailscale addresses that may be mid-handshake at once.
+const TAILNET_HANDSHAKES: usize = 8;
+/// Connections from LAN addresses that may be mid-handshake at once.
+const LAN_HANDSHAKES: usize = 4;
+/// How long a Tailscale viewer has to finish the handshake and send `Hello`.
+const TAILNET_HELLO_WAIT: Duration = Duration::from_secs(5);
+/// The same for a LAN viewer, which carries no identity until its `Hello`.
+const LAN_HELLO_WAIT: Duration = Duration::from_secs(3);
+
+/// Where a connection comes from, which decides how it is admitted.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Source {
+    /// A Tailscale address: `tailscale whois` decides.
+    Tailnet,
+    /// A private or link-local IPv4 address: needs a ticket or saved key.
+    Lan,
+    /// Anything else, which is refused.
+    Other,
+}
+
+impl Source {
+    fn of(ip: IpAddr) -> Self {
+        let ip = ip.to_canonical();
+        match ip {
+            IpAddr::V4(v4) if lan::is_lan(v4) => Source::Lan,
+            _ if tailnet::is_tailnet_ip(ip) => Source::Tailnet,
+            _ => Source::Other,
+        }
+    }
+}
 
 pub async fn run(opts: Options) -> Result<()> {
     let (state, reader) = watch::channel(hosting::State::Starting);
@@ -117,7 +147,9 @@ async fn listen(
         });
         shared.set_identity(identity(opts.port).await);
         let mut workers = JoinSet::new();
-        let handshake_slots = Arc::new(Semaphore::new(8));
+        // Separate pools, so LAN traffic can't starve Tailscale viewers.
+        let tailnet_slots = Arc::new(Semaphore::new(TAILNET_HANDSHAKES));
+        let lan_slots = Arc::new(Semaphore::new(LAN_HANDSHAKES));
         let mut monitor = Box::pin(follow_tailscale(shared.clone()));
         let stopping = loop {
             tokio::select! {
@@ -125,7 +157,29 @@ async fn listen(
                 _ = &mut monitor => break false,
                 incoming = endpoint.accept() => {
                     let Some(incoming) = incoming else { break false; };
-                    let Ok(slot) = handshake_slots.clone().try_acquire_owned() else {
+                    let slots = match Source::of(incoming.remote_address().ip()) {
+                        // `handle` would refuse it too; don't spend a slot on it.
+                        Source::Other => {
+                            incoming.refuse();
+                            continue;
+                        }
+                        // A LAN source must prove it receives packets at its
+                        // address before it holds a slot, so forged sources
+                        // can't fill the pool.
+                        Source::Lan if !incoming.remote_address_validated() => {
+                            if incoming.may_retry() {
+                                if let Err(e) = incoming.retry() {
+                                    e.into_incoming().ignore();
+                                }
+                            } else {
+                                incoming.refuse();
+                            }
+                            continue;
+                        }
+                        Source::Lan => &lan_slots,
+                        Source::Tailnet => &tailnet_slots,
+                    };
+                    let Ok(slot) = slots.clone().try_acquire_owned() else {
                         incoming.refuse();
                         continue;
                     };
@@ -531,17 +585,21 @@ async fn handle(
             }
         }
     };
-    let (conn, mut send, recv, (hello, extensions)) =
-        tokio::time::timeout(Duration::from_secs(5), async {
-            let conn = incoming.await?;
-            let (send, mut recv) = conn.accept_bi().await?;
-            let hello = proto::read_hello(&mut recv)
-                .await?
-                .context("client sent no hello")?;
-            anyhow::Ok((conn, send, recv, hello))
-        })
-        .await
-        .context("handshake or hello timed out")??;
+    let hello_wait = if direct_lan {
+        LAN_HELLO_WAIT
+    } else {
+        TAILNET_HELLO_WAIT
+    };
+    let (conn, mut send, recv, (hello, extensions)) = tokio::time::timeout(hello_wait, async {
+        let conn = incoming.await?;
+        let (send, mut recv) = conn.accept_bi().await?;
+        let hello = proto::read_hello(&mut recv)
+            .await?
+            .context("client sent no hello")?;
+        anyhow::Ok((conn, send, recv, hello))
+    })
+    .await
+    .context("handshake or hello timed out")??;
     drop(slot);
     if hello.version != proto::VERSION {
         return reply(
@@ -2867,6 +2925,23 @@ mod tests {
                 MacTextPiece::Return,
             ]
         );
+    }
+
+    #[test]
+    fn sources_pick_their_admission_path() {
+        let of = |s: &str| Source::of(s.parse().unwrap());
+        for lan in ["192.168.1.6", "10.0.0.2", "172.20.1.1", "169.254.13.203"] {
+            assert_eq!(of(lan), Source::Lan, "{lan}");
+        }
+        for tailnet in ["100.64.0.10", "100.127.255.255", "fd7a:115c:a1e0::1"] {
+            assert_eq!(of(tailnet), Source::Tailnet, "{tailnet}");
+        }
+        // IPv4-mapped addresses count as their IPv4 address.
+        assert_eq!(of("::ffff:192.168.1.6"), Source::Lan);
+        assert_eq!(of("::ffff:100.64.0.10"), Source::Tailnet);
+        for other in ["8.8.8.8", "127.0.0.1", "100.128.0.1", "169.254.0.5", "::1"] {
+            assert_eq!(of(other), Source::Other, "{other}");
+        }
     }
 
     fn test_shared() -> Arc<Shared> {

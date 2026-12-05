@@ -281,6 +281,36 @@ mod tests {
         Ok(())
     }
 
+    /// `host::listen` answers an unvalidated LAN source with a Retry. The
+    /// viewer must then connect on its second attempt, which arrives
+    /// validated.
+    #[tokio::test]
+    async fn lan_viewers_connect_after_a_retry() -> Result<()> {
+        let bind = SocketAddr::from((Ipv4Addr::LOCALHOST, 0));
+        let identity = crate::lan::saved::HostKeys::ephemeral().certificate();
+        let cert = identity.0.clone();
+        let server = server(bind, identity)?;
+        let addr = server.local_addr()?;
+        let client = lan_client(bind, cert, Traffic::Desktop)?;
+        let connect = client.connect(addr, CERT_NAME)?;
+        let host = async {
+            let first = server.accept().await.context("no first attempt")?;
+            assert!(!first.remote_address_validated());
+            assert!(first.may_retry());
+            first.retry().map_err(|_| anyhow::anyhow!("retry failed"))?;
+            let second = server.accept().await.context("no second attempt")?;
+            assert!(second.remote_address_validated());
+            anyhow::Ok(second.await?)
+        };
+        let (viewer, host) = tokio::time::timeout(Duration::from_secs(3), async {
+            tokio::join!(connect, host)
+        })
+        .await?;
+        viewer?;
+        host?;
+        Ok(())
+    }
+
     #[test]
     fn udp_socket_requests_large_kernel_buffers() -> Result<()> {
         let std_sock = udp_socket(SocketAddr::from((Ipv4Addr::LOCALHOST, 0)))?;
