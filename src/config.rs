@@ -869,21 +869,28 @@ mod linux {
         }
         // Reading ufw's rules needs root. Don't prompt for a password just to look.
         let rules = super::output("sudo", &["-n", "ufw", "status", "verbose"]);
+        let addresses: Vec<Net> = crate::lan::addresses()
+            .into_iter()
+            .map(|(_, ip, prefix)| (ip, prefix))
+            .collect();
+        let verdicts = rules
+            .as_deref()
+            .map(|rules| verdicts(rules, port, &addresses));
         for (protocol, label, purpose) in [
             ("udp", "UDP", "Computer Link"),
             ("tcp", "TCP", "Computer Link phone power"),
         ] {
-            let allowed = rules.as_ref().is_some_and(|rules| {
-                rules.contains(&format!("{port}/{protocol} on tailscale0"))
-                    || rules.contains(&format!("{port} on tailscale0"))
+            let allowed = verdicts.as_ref().map(|verdicts| match protocol {
+                "udp" => verdicts.tailscale_udp,
+                _ => verdicts.tailscale_tcp,
             });
             let ready = format!("ufw allows {label} {port} on Tailscale");
-            if allowed {
-                setup.report(Mark::Ready, NAME, ready);
-                continue;
-            }
-            let (mark, problem) = match rules {
-                Some(_) => (
+            let (mark, problem) = match allowed {
+                Some(true) => {
+                    setup.report(Mark::Ready, NAME, ready);
+                    continue;
+                }
+                Some(false) => (
                     Mark::Problem,
                     format!("ufw blocks {label} {port} on Tailscale"),
                 ),
@@ -916,30 +923,32 @@ mod linux {
                 setup.fixed(NAME, ready);
             }
         }
-        lan_firewall(setup, port, rules.as_deref());
+        lan_firewall(
+            setup,
+            port,
+            &addresses,
+            verdicts.map(|verdicts| verdicts.lan_blocked),
+        );
     }
 
-    /// A subnet: an IPv4 network address and its prefix length.
+    /// A subnet: an IPv4 network address and its prefix length. A LAN
+    /// address is kept the same way, with its host bits.
     type Net = (std::net::Ipv4Addr, u8);
 
     /// Checks that ufw lets direct LAN sessions and file transfers reach this
-    /// computer's LAN addresses, and offers a rule for each of its subnets
-    /// that no rule lets in. `rules` is `ufw status verbose`, when it could be
-    /// read without a password.
-    fn lan_firewall(setup: &mut Setup, port: u16, rules: Option<&str>) {
+    /// computer's LAN `addresses`, and offers a rule for each of its subnets
+    /// that ufw doesn't let in. `blocked` is those subnets, when ufw's rules
+    /// could be read without a password.
+    fn lan_firewall(setup: &mut Setup, port: u16, addresses: &[Net], blocked: Option<Vec<String>>) {
         const NAME: &str = "Firewall (LAN)";
-        let addresses: Vec<Net> = crate::lan::addresses()
-            .into_iter()
-            .map(|(_, ip, prefix)| (ip, prefix))
-            .collect();
         if addresses.is_empty() {
             setup.report(Mark::Ready, NAME, "no LAN address to allow");
             return;
         }
         let ready = format!("ufw allows UDP {port} from the LAN");
-        let (missing, problem) = match rules {
-            Some(rules) => {
-                let missing = uncovered_subnets(rules, port, &addresses);
+        let read = blocked.is_some();
+        let (missing, problem) = match blocked {
+            Some(missing) => {
                 let problem = format!(
                     "ufw blocks UDP {port} from {}, so direct LAN sessions from there fall back \
                      to Tailscale",
@@ -948,7 +957,7 @@ mod linux {
                 (missing, problem)
             }
             None => {
-                let missing = subnets(&addresses);
+                let missing = subnets(addresses);
                 let problem = format!(
                     "ufw is on. Make sure it allows UDP {port} from {}",
                     missing.join(", ")
@@ -964,7 +973,7 @@ mod linux {
         // work over Tailscale.
         setup.report(Mark::Warning, NAME, problem);
         let fix = lan_fix(&missing, port);
-        if rules.is_none() && setup.yes {
+        if !read && setup.yes {
             // Without the rules, adding any might widen a narrower policy the
             // user chose, so `--yes` doesn't add them: only an answer does.
             setup.say(format!(
@@ -1001,84 +1010,258 @@ mod linux {
         (crate::lan::network(ip, prefix), prefix.min(32))
     }
 
-    /// Whether one of the two subnets contains the other.
+    /// Whether one of the two subnets contains the other. Two subnets
+    /// either nest or don't share any address, so this is also whether they
+    /// share one.
     fn overlap(a: Net, b: Net) -> bool {
         let (a, b) = (network(a), network(b));
         let (wide, narrow) = if a.1 <= b.1 { (a, b) } else { (b, a) };
         network((narrow.0, wide.1)) == wide
     }
 
-    /// The subnets of `addresses` that no IPv4 rule in `ufw status verbose`
-    /// output lets UDP `port` in from. Any allow rule whose source overlaps
-    /// an address's subnet counts, so a rule the user narrowed to their own
-    /// subnet or to one viewer is respected rather than widened.
-    fn uncovered_subnets(rules: &str, port: u16, addresses: &[Net]) -> Vec<String> {
-        let open = rules
-            .lines()
-            .any(|line| line.trim_start().starts_with("Default: allow (incoming)"));
-        if open {
+    /// The addresses of `a` that aren't in `b`, as subnets.
+    fn subtract(a: Net, b: Net) -> Vec<Net> {
+        let (a, b) = (network(a), network(b));
+        if !overlap(a, b) {
+            return vec![a];
+        }
+        if b.1 <= a.1 {
             return Vec::new();
         }
-        let allows = udp_allows(rules, port);
-        let missing: Vec<Net> = addresses
+        // `b` is inside `a`: split `a` in two and keep going.
+        let low = (a.0, a.1 + 1);
+        let high = (
+            std::net::Ipv4Addr::from(u32::from(a.0) | (1 << (31 - u32::from(a.1)))),
+            a.1 + 1,
+        );
+        let mut out = subtract(low, b);
+        out.extend(subtract(high, b));
+        out
+    }
+
+    /// Tailscale's IPv4 range: where traffic on `tailscale0` comes from.
+    const TAILNET: Net = (std::net::Ipv4Addr::new(100, 64, 0, 0), 10);
+
+    /// What ufw does with Computer Link's traffic.
+    #[derive(Debug, PartialEq)]
+    struct Verdicts {
+        /// UDP to the port on `tailscale0`: desktop sessions and file transfers.
+        tailscale_udp: bool,
+        /// TCP to the port on `tailscale0`: the phone power panel.
+        tailscale_tcp: bool,
+        /// The LAN subnets ufw doesn't let UDP to the port in from.
+        lan_blocked: Vec<String>,
+    }
+
+    /// Reads `ufw status verbose` output and decides whether ufw lets
+    /// Computer Link's traffic to `port` in, over Tailscale and from each of
+    /// this computer's LAN `addresses`.
+    ///
+    /// Tailscale traffic arrives on `tailscale0` from any Tailscale address,
+    /// and LAN traffic from an address's subnet on another interface, to that
+    /// address. For each source, the first IPv4 rule that matches decides,
+    /// and the default incoming policy decides when none does. Traffic counts
+    /// as let in when ufw lets it in from some of its sources, so a rule the
+    /// user narrowed to one viewer is respected rather than widened. When
+    /// it can't tell whether a rule applies (an allow limited to another
+    /// interface, to one Tailscale address or from one source port), an allow
+    /// doesn't count and a deny does, so blocked traffic is never reported as
+    /// let in.
+    fn verdicts(status: &str, port: u16, addresses: &[Net]) -> Verdicts {
+        let ufw = Ufw::read(status);
+        let blocked: Vec<Net> = addresses
             .iter()
             .copied()
-            .filter(|&(ip, prefix)| {
-                !allows.iter().any(|allow| {
-                    allow.to.is_none_or(|to| overlap(to, (ip, 32)))
-                        && overlap(allow.from, (ip, prefix))
-                })
-            })
+            .filter(|&(ip, prefix)| !ufw.lets_in(Protocol::Udp, port, Via::Lan(ip), (ip, prefix)))
             .collect();
-        subnets(&missing)
+        Verdicts {
+            tailscale_udp: ufw.lets_in(Protocol::Udp, port, Via::Tailscale, TAILNET),
+            tailscale_tcp: ufw.lets_in(Protocol::Tcp, port, Via::Tailscale, TAILNET),
+            lan_blocked: subnets(&blocked),
+        }
     }
 
-    /// An IPv4 rule that lets UDP to the port in: from `from`, to `to` (any
-    /// address of this computer when unset).
-    struct Allow {
+    /// The IPv4 incoming rules in `ufw status verbose`, in order, and the
+    /// default incoming policy.
+    struct Ufw {
+        default_allows: bool,
+        rules: Vec<Rule>,
+    }
+
+    struct Rule {
+        /// Whether the rule lets traffic in (`ALLOW` or `LIMIT`) rather than
+        /// dropping it (`DENY` or `REJECT`).
+        allows: bool,
+        /// The destination address; any of this computer's when unset.
         to: Option<Net>,
+        /// Port ranges (a single port is a range of one); any port when unset.
+        ports: Option<Vec<(u16, u16)>>,
+        /// Any protocol when unset.
+        protocol: Option<Protocol>,
+        /// The interface it is limited to.
+        interface: Option<String>,
         from: Net,
+        /// Whether it is limited to a source port.
+        from_port: bool,
     }
 
-    /// The rules in `ufw status [verbose]` output that allow UDP `port` in.
-    fn udp_allows(rules: &str, port: u16) -> Vec<Allow> {
-        let mut out = Vec::new();
-        for line in rules.lines() {
+    #[derive(Clone, Copy, PartialEq)]
+    enum Protocol {
+        Udp,
+        Tcp,
+        Other,
+    }
+
+    /// Where the traffic comes in.
+    #[derive(Clone, Copy)]
+    enum Via {
+        /// On `tailscale0`, to this computer's Tailscale address.
+        Tailscale,
+        /// On another interface, to this LAN address.
+        Lan(std::net::Ipv4Addr),
+    }
+
+    impl Ufw {
+        fn read(status: &str) -> Self {
+            let default_allows = status
+                .lines()
+                .filter_map(|line| line.trim().strip_prefix("Default:"))
+                .flat_map(|policies| policies.split(','))
+                .find(|policy| policy.contains("(incoming)"))
+                .is_some_and(|policy| policy.trim().starts_with("allow"));
+            Ufw {
+                default_allows,
+                rules: status.lines().filter_map(Rule::read).collect(),
+            }
+        }
+
+        /// Whether ufw lets `protocol` to `port` in from some of `from`.
+        fn lets_in(&self, protocol: Protocol, port: u16, via: Via, from: Net) -> bool {
+            // The sources no rule has decided yet.
+            let mut left = vec![network(from)];
+            for rule in &self.rules {
+                if !rule.reaches(protocol, port) {
+                    continue;
+                }
+                let (surely, maybe) = rule.applies(via);
+                if rule.allows {
+                    if surely && left.iter().any(|&net| overlap(net, rule.from)) {
+                        return true;
+                    }
+                } else if maybe {
+                    left = left
+                        .into_iter()
+                        .flat_map(|net| subtract(net, rule.from))
+                        .collect();
+                    if left.is_empty() {
+                        return false;
+                    }
+                }
+            }
+            self.default_allows
+        }
+    }
+
+    impl Rule {
+        /// Reads one row of the rules table: `To Action [Direction] From`,
+        /// where To is `[address] [ports[/protocol]] [on interface]` and From
+        /// is `address [ports[/protocol]]`. IPv6 rows, outgoing and routed
+        /// rules, and rows it can't read (application profiles) are left out.
+        fn read(line: &str) -> Option<Self> {
             // Drop the comment ufw prints after `#`.
             let line = line.split('#').next().unwrap_or("");
             if line.contains("(v6)") {
-                continue;
+                return None;
             }
             let words: Vec<&str> = line.split_whitespace().collect();
-            // To ALLOW [IN] From, where To is `[address] [ports]`. Rules
-            // limited to an interface (`on eth0`) are left out.
-            let Some(allow) = words.iter().position(|w| *w == "ALLOW") else {
-                continue;
-            };
-            let (to, ports) = match &words[..allow] {
-                [one] => match parse_net(one) {
-                    Some(net) => (Some(net), None),
-                    None => (None, Some(*one)),
-                },
-                [address, ports] => match parse_net(address) {
-                    Some(net) => (Some(net), Some(*ports)),
-                    None => continue,
-                },
-                _ => continue,
-            };
-            if ports.is_some_and(|ports| !ports_allow_udp(ports, port)) {
-                continue;
-            }
-            let Some(from) = words[allow + 1..]
+            let action = words
                 .iter()
-                .find(|w| **w != "IN")
-                .and_then(|from| parse_net(from))
-            else {
-                continue;
+                .position(|w| matches!(*w, "ALLOW" | "LIMIT" | "DENY" | "REJECT"))?;
+            let allows = matches!(words[action], "ALLOW" | "LIMIT");
+            let mut from = &words[action + 1..];
+            match from.first() {
+                Some(&"IN") => from = &from[1..],
+                Some(&("OUT" | "FWD")) => return None,
+                _ => {}
+            }
+            let mut to = &words[..action];
+            let mut interface = None;
+            if let [rest @ .., "on", name] = to {
+                interface = Some(name.to_string());
+                to = rest;
+            }
+            let (to, (ports, protocol)) = match to {
+                [one] => match parse_net(one) {
+                    Some(net) => (Some(net), (None, None)),
+                    None => (None, parse_ports(one)?),
+                },
+                [address, ports] => (Some(parse_net(address)?), parse_ports(ports)?),
+                _ => return None,
             };
-            out.push(Allow { to, from });
+            let (from, from_port) = match from {
+                [address] => (parse_net(address)?, false),
+                [address, ports] => {
+                    parse_ports(ports)?;
+                    (parse_net(address)?, true)
+                }
+                _ => return None,
+            };
+            Some(Rule {
+                allows,
+                to: to.filter(|to| to.1 > 0),
+                ports,
+                protocol,
+                interface,
+                from,
+                from_port,
+            })
         }
-        out
+
+        /// Whether the rule covers `protocol` to `port`.
+        fn reaches(&self, protocol: Protocol, port: u16) -> bool {
+            self.protocol.is_none_or(|p| p == protocol)
+                && self.ports.as_ref().is_none_or(|ranges| {
+                    ranges
+                        .iter()
+                        .any(|&(low, high)| (low..=high).contains(&port))
+                })
+        }
+
+        /// Whether the rule surely, and whether it maybe, applies to traffic
+        /// coming in `via`, going by its interface, destination and source
+        /// port.
+        fn applies(&self, via: Via) -> (bool, bool) {
+            let (mut surely, mut maybe) = (!self.from_port, true);
+            match via {
+                Via::Tailscale => {
+                    if self
+                        .interface
+                        .as_ref()
+                        .is_some_and(|name| name != "tailscale0")
+                    {
+                        return (false, false);
+                    }
+                    if let Some(to) = self.to {
+                        // This computer's Tailscale address is somewhere in
+                        // the range, but which one isn't known here.
+                        surely &= to.1 <= TAILNET.1 && overlap(to, TAILNET);
+                        maybe &= overlap(to, TAILNET);
+                    }
+                }
+                Via::Lan(ip) => {
+                    match self.interface.as_deref() {
+                        Some("tailscale0") => return (false, false),
+                        // Which interface the address is on isn't known here.
+                        Some(_) => surely = false,
+                        None => {}
+                    }
+                    if self.to.is_some_and(|to| !overlap(to, (ip, 32))) {
+                        return (false, false);
+                    }
+                }
+            }
+            (surely, maybe)
+        }
     }
 
     /// `Anywhere`, an address or a CIDR subnet.
@@ -1093,24 +1276,33 @@ mod linux {
         Some((address.parse().ok()?, prefix))
     }
 
-    /// Whether ufw's port column (`47820/udp`, `47820`, `47000:48000/udp`,
-    /// `22,47820/udp`, `Anywhere/udp`) lets UDP `port` in.
-    fn ports_allow_udp(text: &str, port: u16) -> bool {
+    /// ufw's port column (`47820/udp`, `47820`, `47000:48000/udp`,
+    /// `22,47820/udp`, `Anywhere/udp`): the port ranges (any when unset) and
+    /// the protocol (any when unset).
+    #[allow(clippy::type_complexity)]
+    fn parse_ports(text: &str) -> Option<(Option<Vec<(u16, u16)>>, Option<Protocol>)> {
         let (ports, protocol) = match text.split_once('/') {
-            Some((ports, protocol)) => (ports, Some(protocol)),
+            Some((ports, protocol)) => (
+                ports,
+                Some(match protocol {
+                    "udp" => Protocol::Udp,
+                    "tcp" => Protocol::Tcp,
+                    _ => Protocol::Other,
+                }),
+            ),
             None => (text, None),
         };
-        if protocol.is_some_and(|p| p != "udp") {
-            return false;
+        if ports == "Anywhere" {
+            return Some((None, protocol));
         }
-        ports == "Anywhere"
-            || ports.split(',').any(|part| match part.split_once(':') {
-                Some((low, high)) => matches!(
-                    (low.parse::<u16>(), high.parse::<u16>()),
-                    (Ok(low), Ok(high)) if (low..=high).contains(&port)
-                ),
-                None => part.parse() == Ok(port),
+        let ranges = ports
+            .split(',')
+            .map(|part| match part.split_once(':') {
+                Some((low, high)) => Some((low.parse().ok()?, high.parse().ok()?)),
+                None => part.parse().ok().map(|port| (port, port)),
             })
+            .collect::<Option<Vec<_>>>()?;
+        Some((Some(ranges), protocol))
     }
 
     /// The shell line that adds an allow rule for each of `subnets`.
@@ -1260,11 +1452,298 @@ To                         Action      From
 
         fn missing(rules: &str, addresses: &[&str]) -> Vec<String> {
             let addresses: Vec<Net> = addresses.iter().map(|a| net(a)).collect();
-            uncovered_subnets(rules, 47820, &addresses)
+            verdicts(rules, 47820, &addresses).lan_blocked
         }
 
         fn with(rule: &str) -> String {
             format!("{STATUS}{rule}\n")
+        }
+
+        /// `ufw status verbose` output with the given default incoming
+        /// policy and rule rows.
+        fn ufw(default: &str, rows: &str) -> String {
+            format!(
+                "Status: active
+Logging: on (low)
+Default: {default} (incoming), allow (outgoing), disabled (routed)
+New profiles: skip
+
+To                         Action      From
+--                         ------      ----
+{rows}"
+            )
+        }
+
+        struct Case {
+            name: &'static str,
+            status: String,
+            lan: &'static [&'static str],
+            udp: bool,
+            tcp: bool,
+            blocked: &'static [&'static str],
+        }
+
+        #[test]
+        fn verdicts_agree_for_each_rule_shape() {
+            const LAN: &[&str] = &["192.168.1.20/24"];
+            const SUBNET: &[&str] = &["192.168.1.0/24"];
+            let case = |name, status, udp, tcp, blocked| Case {
+                name,
+                status,
+                lan: LAN,
+                udp,
+                tcp,
+                blocked,
+            };
+            let cases = [
+                case(
+                    "Computer Link's own rules on a deny default",
+                    STATUS.to_string(),
+                    true,
+                    true,
+                    SUBNET,
+                ),
+                case("default allow", ufw("allow", ""), true, true, &[]),
+                case("default deny", ufw("deny", ""), false, false, SUBNET),
+                case("default reject", ufw("reject", ""), false, false, SUBNET),
+                case(
+                    "a rule not limited to an interface counts everywhere",
+                    ufw(
+                        "deny",
+                        "47820/udp                  ALLOW IN    Anywhere\n",
+                    ),
+                    true,
+                    false,
+                    &[],
+                ),
+                case(
+                    "a rule limited to another interface doesn't count",
+                    ufw(
+                        "deny",
+                        "47820/udp on eth0          ALLOW IN    Anywhere\n",
+                    ),
+                    false,
+                    false,
+                    SUBNET,
+                ),
+                case(
+                    "a port range on tailscale0",
+                    ufw(
+                        "deny",
+                        "47000:48000/udp on tailscale0 ALLOW IN Anywhere\n",
+                    ),
+                    true,
+                    false,
+                    SUBNET,
+                ),
+                case(
+                    "a port list on tailscale0",
+                    ufw(
+                        "deny",
+                        "22,47820/tcp on tailscale0 ALLOW IN    Anywhere\n",
+                    ),
+                    false,
+                    true,
+                    SUBNET,
+                ),
+                case(
+                    "a range that misses the port",
+                    ufw(
+                        "deny",
+                        "47821:48000/udp            ALLOW IN    Anywhere\n",
+                    ),
+                    false,
+                    false,
+                    SUBNET,
+                ),
+                case(
+                    "everything on tailscale0",
+                    ufw(
+                        "deny",
+                        "Anywhere on tailscale0     ALLOW IN    Anywhere\n",
+                    ),
+                    true,
+                    true,
+                    SUBNET,
+                ),
+                case(
+                    "everything from the LAN subnet",
+                    ufw(
+                        "deny",
+                        "Anywhere                   ALLOW IN    192.168.1.0/24\n",
+                    ),
+                    false,
+                    false,
+                    &[],
+                ),
+                case(
+                    "a deny above an allow",
+                    ufw(
+                        "deny",
+                        "47820/udp                  DENY IN     Anywhere
+47820/udp on tailscale0    ALLOW IN    Anywhere
+47820/tcp on tailscale0    ALLOW IN    Anywhere
+47820/udp                  ALLOW IN    192.168.1.0/24
+",
+                    ),
+                    false,
+                    true,
+                    SUBNET,
+                ),
+                case(
+                    "a reject above an allow",
+                    ufw(
+                        "deny",
+                        "47820/tcp on tailscale0    REJECT IN   Anywhere
+47820/tcp on tailscale0    ALLOW IN    Anywhere
+47820/udp on tailscale0    ALLOW IN    Anywhere
+",
+                    ),
+                    true,
+                    false,
+                    SUBNET,
+                ),
+                case(
+                    "a deny on a default allow",
+                    ufw(
+                        "allow",
+                        "47820/udp                  DENY IN     Anywhere\n",
+                    ),
+                    false,
+                    true,
+                    SUBNET,
+                ),
+                case(
+                    "a deny on another interface still counts for the LAN",
+                    ufw(
+                        "allow",
+                        "47820/udp on eth0          DENY IN     Anywhere\n",
+                    ),
+                    true,
+                    true,
+                    SUBNET,
+                ),
+                case(
+                    "an allow above a deny",
+                    ufw(
+                        "deny",
+                        "47820/udp                  ALLOW IN    Anywhere
+47820/udp                  DENY IN     Anywhere
+",
+                    ),
+                    true,
+                    false,
+                    &[],
+                ),
+                case(
+                    "a deny for one viewer leaves the rest of the subnet",
+                    ufw(
+                        "deny",
+                        "47820/udp                  DENY IN     192.168.1.5
+47820/udp                  ALLOW IN    192.168.1.0/24
+",
+                    ),
+                    false,
+                    false,
+                    &[],
+                ),
+                case(
+                    "limit rules let traffic in",
+                    ufw(
+                        "deny",
+                        "47820/udp on tailscale0    LIMIT IN    Anywhere
+47820/tcp on tailscale0    LIMIT IN    Anywhere
+47820/udp                  LIMIT IN    192.168.1.0/24
+",
+                    ),
+                    true,
+                    true,
+                    &[],
+                ),
+                case(
+                    "IPv6-only rules don't count",
+                    ufw(
+                        "deny",
+                        "47820/udp (v6) on tailscale0 ALLOW IN  Anywhere (v6)
+47820/tcp (v6) on tailscale0 ALLOW IN  Anywhere (v6)
+47820/udp (v6)             ALLOW IN    Anywhere (v6)
+",
+                    ),
+                    false,
+                    false,
+                    SUBNET,
+                ),
+                case(
+                    "an IPv6 deny doesn't block IPv4",
+                    ufw(
+                        "allow",
+                        "47820/udp (v6)             DENY IN     Anywhere (v6)\n",
+                    ),
+                    true,
+                    true,
+                    &[],
+                ),
+                case(
+                    "comments after # are ignored",
+                    ufw(
+                        "deny",
+                        "47820/udp on tailscale0    ALLOW IN    Anywhere                   # DENY IN Anywhere
+47820/tcp on tailscale0    DENY IN     Anywhere                   # ALLOW IN Anywhere
+",
+                    ),
+                    true,
+                    false,
+                    SUBNET,
+                ),
+                case(
+                    "an allow to one Tailscale address can't be confirmed",
+                    ufw(
+                        "deny",
+                        "100.101.102.103 47820/udp on tailscale0 ALLOW IN Anywhere\n",
+                    ),
+                    false,
+                    false,
+                    SUBNET,
+                ),
+                case(
+                    "outgoing and routed rules don't count",
+                    ufw(
+                        "deny",
+                        "47820/udp                  ALLOW OUT   Anywhere on tailscale0
+47820/udp                  ALLOW FWD   192.168.1.0/24
+",
+                    ),
+                    false,
+                    false,
+                    SUBNET,
+                ),
+                Case {
+                    name: "a narrower LAN rule covers part of one subnet only",
+                    status: ufw(
+                        "deny",
+                        "47820/udp                  ALLOW IN    192.168.1.5\n",
+                    ),
+                    lan: &["192.168.1.20/24", "10.1.0.4/16"],
+                    udp: false,
+                    tcp: false,
+                    blocked: &["10.1.0.0/16"],
+                },
+            ];
+            for case in cases {
+                let lan: Vec<Net> = case.lan.iter().map(|a| net(a)).collect();
+                let got = verdicts(&case.status, 47820, &lan);
+                assert_eq!(
+                    got.tailscale_udp, case.udp,
+                    "{}: UDP on Tailscale",
+                    case.name
+                );
+                assert_eq!(
+                    got.tailscale_tcp, case.tcp,
+                    "{}: TCP on Tailscale",
+                    case.name
+                );
+                assert_eq!(got.lan_blocked, case.blocked, "{}: LAN", case.name);
+            }
         }
 
         #[test]
@@ -1347,14 +1826,6 @@ To                         Action      From
         fn a_default_allow_policy_covers_everything() {
             let open = STATUS.replace("Default: deny (incoming)", "Default: allow (incoming)");
             assert!(missing(&open, &["192.168.1.20/24"]).is_empty());
-        }
-
-        #[test]
-        fn subnets_overlap_either_way() {
-            assert!(overlap(net("192.168.1.0/24"), net("192.168.0.0/16")));
-            assert!(overlap(net("192.168.0.0/16"), net("192.168.1.5")));
-            assert!(!overlap(net("192.168.1.0/24"), net("192.168.2.0/24")));
-            assert!(overlap(net("Anywhere"), net("10.1.2.3/8")));
         }
 
         #[test]
