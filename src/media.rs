@@ -11,7 +11,9 @@ use anyhow::{Context, Result, anyhow};
 use gstreamer as gst;
 use gstreamer::prelude::*;
 
-use crate::profile::Profile;
+#[cfg(test)]
+use crate::profile::PathHint;
+use crate::profile::{EncoderPolicy, EncoderTier, Profile};
 
 pub fn init() -> Result<()> {
     gst::init().context("could not start GStreamer; is it installed?")?;
@@ -156,7 +158,7 @@ pub const HIGH_FPS: u32 = 60;
 /// since it shows every frame.
 pub fn viewer_fps(decoder: &str, profile: Profile) -> u32 {
     let software = matches!(decoder, "avdec_h264" | "openh264dec");
-    if software || profile.playout_delay_ms() > 0 {
+    if software || !profile.playback_policy().leaky_queue {
         profile.fps()
     } else {
         HIGH_FPS
@@ -327,48 +329,46 @@ pub fn host_preview(max_width: u32) -> String {
 #[derive(Clone, Copy)]
 pub struct EncoderSettings {
     pub profile: Profile,
-    initial_bitrate_kbps: u32,
-    bitrate_kbps: u32,
+    policy: EncoderPolicy,
 }
 
 impl EncoderSettings {
-    /// The highest bitrate the session will target.
-    pub fn bitrate_kbps(&self) -> u32 {
-        self.bitrate_kbps
-    }
-
-    /// The bitrate the session starts encoding at. Matches `bitrate_kbps` on
-    /// fast low-RTT links, and starts lower on high-RTT non-LAN links so
-    /// startup doesn't flood a slow hotspot or relayed connection.
-    pub fn initial_bitrate_kbps(&self) -> u32 {
-        self.initial_bitrate_kbps
-    }
-
-    pub fn new(profile: Profile, direct_lan: bool) -> Self {
-        const LAN_MIN_BITRATE_KBPS: u32 = 45_000;
-        let bitrate_kbps = profile.bitrate_kbps();
-        let max = if direct_lan {
-            bitrate_kbps.max(LAN_MIN_BITRATE_KBPS)
-        } else {
-            bitrate_kbps
-        };
+    pub fn from_policy(policy: EncoderPolicy) -> Self {
         Self {
-            profile,
-            initial_bitrate_kbps: max,
-            bitrate_kbps: max,
+            profile: policy.profile,
+            policy,
         }
     }
 
-    /// Lowers the starting bitrate on high-RTT non-LAN paths (such as mobile
-    /// hotspots or relayed Tailscale connections) while keeping the same
-    /// ceiling so fast WAN paths still climb to full quality.
-    pub fn for_path(mut self, direct_lan: bool, rtt: std::time::Duration) -> Self {
-        const HIGH_RTT_START_KBPS: u32 = 12_000;
-        const HIGH_RTT_THRESHOLD: std::time::Duration = std::time::Duration::from_millis(30);
-        if !direct_lan && rtt >= HIGH_RTT_THRESHOLD {
-            self.initial_bitrate_kbps = self.bitrate_kbps.min(HIGH_RTT_START_KBPS);
-        }
-        self
+    pub fn policy(&self) -> EncoderPolicy {
+        self.policy
+    }
+
+    /// The highest bitrate the session will target.
+    #[cfg(test)]
+    pub fn bitrate_kbps(&self) -> u32 {
+        self.policy.max_kbps
+    }
+
+    /// The bitrate the session starts encoding at. Matches the fast-path start
+    /// on low-RTT links, and starts lower on high-RTT non-LAN links so startup
+    /// doesn't flood a slow hotspot or relayed connection.
+    #[cfg(test)]
+    pub fn initial_bitrate_kbps(&self) -> u32 {
+        self.policy.initial_kbps
+    }
+
+    #[cfg(test)]
+    pub fn new(profile: Profile, direct_lan: bool) -> Self {
+        Self::from_policy(
+            profile.encoder_policy(PathHint::new(direct_lan, std::time::Duration::ZERO)),
+        )
+    }
+
+    /// Tunes the encoder policy for the measured path RTT and route type.
+    #[cfg(test)]
+    pub fn for_path(self, direct_lan: bool, rtt: std::time::Duration) -> Self {
+        Self::from_policy(self.profile.encoder_policy(PathHint::new(direct_lan, rtt)))
     }
 }
 
@@ -409,29 +409,28 @@ pub fn bitrate_props(factory: &str, kbps: u32) -> Vec<(&'static str, String)> {
 }
 
 /// The initial rate-control properties: the starting `initial_kbps` and, where
-/// the encoder exposes one, a frame-size limit (VBV / CPB) of two frames sized
-/// to `max_kbps`. Sizing VBV to `max_kbps` ensures hardware encoders such as
-/// NVENC can climb back up to `max_kbps` without hitting a VBV ceiling, while
-/// runtime bitrate updates still shrink frames cleanly on slow links. QSV,
-/// AMF, Vulkan, and Media Foundation expose no such limit; VideoToolbox sets
-/// `rate-control=cbr` on GStreamer 1.26+ (falling back to `constant-bit-rate`
-/// on older builds), which uses native CBR on Apple Silicon and emulates CBR
-/// with one-frame `data-rate-limits` elsewhere.
+/// the encoder exposes one, a frame-size limit (VBV / CPB) of `vbv_frames`
+/// sized to `max_kbps`. Sizing VBV to `max_kbps` ensures hardware encoders such
+/// as NVENC can climb back up to `max_kbps` without hitting a VBV ceiling,
+/// while runtime bitrate updates still shrink frames cleanly on slow links.
+/// Game mode keeps a tight 2-frame VBV; Work mode grants 4 frames so bursty
+/// text redraws and keyframes stay sharp.
 fn initial_rate_control_props(
     factory: &str,
     initial_kbps: u32,
     max_kbps: u32,
+    vbv_frames: u32,
     fps: u32,
 ) -> Vec<(&'static str, String)> {
     let fps = fps.max(1);
-    let two_frames_kbit = (max_kbps * 2 / fps).to_string();
+    let burst_kbit = (max_kbps.saturating_mul(vbv_frames) / fps).to_string();
     let mut props = bitrate_props(factory, initial_kbps);
     match factory {
         "nvh264enc" | "nvd3d11h264enc" | "nvautogpuh264enc" => {
-            props.push(("vbv-buffer-size", two_frames_kbit));
+            props.push(("vbv-buffer-size", burst_kbit));
         }
-        "vah264enc" | "vah264lpenc" => props.push(("cpb-size", two_frames_kbit)),
-        "x264enc" => props.push(("vbv-buf-capacity", (2000 / fps).to_string())),
+        "vah264enc" | "vah264lpenc" => props.push(("cpb-size", burst_kbit)),
+        "x264enc" => props.push(("vbv-buf-capacity", (1000 * vbv_frames / fps).to_string())),
         _ => {}
     }
     props
@@ -440,24 +439,26 @@ fn initial_rate_control_props(
 /// How to tune `factory` for the session, using the properties its driver
 /// exposes.
 pub fn encoder_tuning(factory: &str, settings: EncoderSettings) -> EncoderTuning {
-    let EncoderSettings {
-        profile,
-        initial_bitrate_kbps,
-        bitrate_kbps: max_kbps,
-    } = settings;
-    let game = profile != Profile::Video;
+    let policy = settings.policy();
+    let tier = policy.tier;
     let p = |pairs: &[(&'static str, &str)]| -> Vec<(&'static str, String)> {
         pairs.iter().map(|(n, v)| (*n, v.to_string())).collect()
     };
     let mut props = match factory {
         "nvh264enc" | "nvd3d11h264enc" | "nvautogpuh264enc" => p(&[
-            ("preset", if game { "p3" } else { "p4" }),
+            (
+                "preset",
+                match tier {
+                    EncoderTier::UltraLowLatency => "p3",
+                    EncoderTier::SharpText => "p5",
+                    EncoderTier::Smooth => "p4",
+                },
+            ),
             (
                 "tune",
-                if game {
-                    "ultra-low-latency"
-                } else {
-                    "low-latency"
+                match tier {
+                    EncoderTier::UltraLowLatency => "ultra-low-latency",
+                    EncoderTier::SharpText | EncoderTier::Smooth => "low-latency",
                 },
             ),
             ("rc-mode", "cbr"),
@@ -472,26 +473,43 @@ pub fn encoder_tuning(factory: &str, settings: EncoderSettings) -> EncoderTuning
             ("rate-control", "cbr"),
             ("b-frames", "0"),
             ("key-int-max", "0"),
-            ("target-usage", if game { "7" } else { "4" }),
+            (
+                "target-usage",
+                match tier {
+                    EncoderTier::UltraLowLatency => "7",
+                    EncoderTier::SharpText | EncoderTier::Smooth => "4",
+                },
+            ),
         ]),
         "vulkanh264enc" => p(&[("rate-control", "cbr"), ("b-frames", "0")]),
         "qsvh264enc" => p(&[
             ("low-latency", "true"),
             ("rate-control", "cbr"),
             ("b-frames", "0"),
-            ("target-usage", if game { "7" } else { "4" }),
+            (
+                "target-usage",
+                match tier {
+                    EncoderTier::UltraLowLatency => "7",
+                    EncoderTier::SharpText | EncoderTier::Smooth => "4",
+                },
+            ),
         ]),
         "amfh264enc" => p(&[
             (
                 "usage",
-                if game {
-                    "ultra-low-latency"
-                } else {
-                    "low-latency"
+                match tier {
+                    EncoderTier::UltraLowLatency => "ultra-low-latency",
+                    EncoderTier::SharpText | EncoderTier::Smooth => "low-latency",
                 },
             ),
             ("rate-control", "cbr"),
-            ("preset", if game { "speed" } else { "balanced" }),
+            (
+                "preset",
+                match tier {
+                    EncoderTier::UltraLowLatency => "speed",
+                    EncoderTier::SharpText | EncoderTier::Smooth => "balanced",
+                },
+            ),
         ]),
         "mfh264enc" => p(&[
             ("low-latency", "true"),
@@ -506,24 +524,37 @@ pub fn encoder_tuning(factory: &str, settings: EncoderSettings) -> EncoderTuning
         ]),
         "x264enc" => p(&[
             ("tune", "zerolatency"),
-            ("speed-preset", if game { "ultrafast" } else { "veryfast" }),
+            (
+                "speed-preset",
+                match tier {
+                    EncoderTier::UltraLowLatency => "ultrafast",
+                    EncoderTier::SharpText | EncoderTier::Smooth => "veryfast",
+                },
+            ),
             ("key-int-max", "0"),
             ("bframes", "0"),
         ]),
         "openh264enc" => p(&[
             ("rate-control", "bitrate"),
-            ("complexity", "low"),
+            (
+                "complexity",
+                match tier {
+                    EncoderTier::SharpText => "medium",
+                    EncoderTier::UltraLowLatency | EncoderTier::Smooth => "low",
+                },
+            ),
             ("gop-size", "0"),
         ]),
         _ => Vec::new(),
     };
     // The frame-size limit follows the profile's rate rather than the capture
-    // rate, so it holds the same 33 ms when a viewer asks for fewer frames.
+    // rate, so it holds the same burst window when a viewer asks for fewer frames.
     props.extend(initial_rate_control_props(
         factory,
-        initial_bitrate_kbps,
-        max_kbps,
-        profile.fps(),
+        policy.initial_kbps,
+        policy.max_kbps,
+        policy.vbv_frames,
+        policy.profile.fps(),
     ));
     EncoderTuning { props }
 }
@@ -586,7 +617,7 @@ pub fn client_video(decoder: &str, profile: Profile) -> String {
     // front of it for the rest of the session. Every frame is still decoded,
     // since later ones depend on it, but only the newest picture is kept. A
     // profile with playout delay shows every frame on time instead.
-    let newest = if profile.playout_delay_ms() == 0 {
+    let newest = if profile.playback_policy().leaky_queue {
         " ! queue max-size-buffers=1 max-size-bytes=0 max-size-time=0 leaky=downstream"
     } else {
         ""
@@ -601,7 +632,7 @@ pub fn client_video(decoder: &str, profile: Profile) -> String {
 
 pub fn configure_client_video(pipe: &Pipe, profile: Profile) -> Result<()> {
     let sink = pipe.get("sink")?;
-    let sync = (profile.playout_delay_ms() > 0).to_string();
+    let sync = profile.playback_policy().sync_to_clock.to_string();
     set(&sink, "sync", &sync);
     set(&sink, "force-aspect-ratio", "true");
     // Keyboard and mouse belong to our window, not the video sink.
@@ -633,7 +664,11 @@ pub fn client_audio() -> String {
 
 pub fn configure_client_audio(pipe: &Pipe, profile: Profile) -> Result<()> {
     let sink = pipe.get("sink")?;
-    set(&sink, "sync", &(profile.playout_delay_ms() > 0).to_string());
+    set(
+        &sink,
+        "sync",
+        &profile.playback_policy().sync_to_clock.to_string(),
+    );
     set(&sink, "buffer-time", "40000");
     set(&sink, "latency-time", "10000");
     set(&sink, "low-latency", "true");
@@ -770,17 +805,21 @@ mod element_tests {
     }
 
     #[test]
-    fn direct_lan_encoder_targets_45_mbit_per_second() {
-        for profile in [Profile::Work, Profile::Game, Profile::Video] {
-            assert_eq!(
-                super::EncoderSettings::new(profile, true).bitrate_kbps,
-                45_000
-            );
-            assert_eq!(
-                super::EncoderSettings::new(profile, false).bitrate_kbps,
-                profile.bitrate_kbps()
-            );
-        }
+    fn work_and_game_encoder_settings_reflect_mode_and_path_headroom() {
+        let game_lan = super::EncoderSettings::new(Profile::Game, true);
+        let game_wan = super::EncoderSettings::new(Profile::Game, false);
+        let work_lan = super::EncoderSettings::new(Profile::Work, true);
+        let work_wan = super::EncoderSettings::new(Profile::Work, false);
+
+        assert_eq!(game_lan.initial_bitrate_kbps(), 45_000);
+        assert_eq!(game_lan.bitrate_kbps(), 80_000);
+        assert_eq!(game_wan.initial_bitrate_kbps(), 30_000);
+        assert_eq!(game_wan.bitrate_kbps(), 60_000);
+
+        assert_eq!(work_lan.initial_bitrate_kbps(), 50_000);
+        assert_eq!(work_lan.bitrate_kbps(), 100_000);
+        assert_eq!(work_wan.initial_bitrate_kbps(), 35_000);
+        assert_eq!(work_wan.bitrate_kbps(), 80_000);
     }
 
     fn prop<'a>(tuning: &'a super::EncoderTuning, name: &str) -> Option<&'a str> {
@@ -792,19 +831,29 @@ mod element_tests {
     }
 
     #[test]
-    fn encoders_with_a_frame_size_limit_hold_two_frames_at_most() {
-        // 30 Mbit/s at 60 fps: two frames are 1000 kbit, or 33 ms.
-        let settings = super::EncoderSettings::new(Profile::Game, false);
+    fn game_holds_tight_two_frame_vbv_while_work_allows_four_frame_bursts() {
+        // Game WAN: 60 Mbit/s ceiling at 60 fps -> 2 frames = 2000 kbit, or 33 ms.
+        let game = super::EncoderSettings::new(Profile::Game, false);
         for (encoder, name, value) in [
-            ("nvh264enc", "vbv-buffer-size", "1000"),
-            ("nvd3d11h264enc", "vbv-buffer-size", "1000"),
-            ("vah264enc", "cpb-size", "1000"),
-            ("vah264lpenc", "cpb-size", "1000"),
+            ("nvh264enc", "vbv-buffer-size", "2000"),
+            ("nvd3d11h264enc", "vbv-buffer-size", "2000"),
+            ("vah264enc", "cpb-size", "2000"),
+            ("vah264lpenc", "cpb-size", "2000"),
             ("x264enc", "vbv-buf-capacity", "33"),
         ] {
-            let tuning = super::encoder_tuning(encoder, settings);
+            let tuning = super::encoder_tuning(encoder, game);
             assert_eq!(prop(&tuning, name), Some(value), "{encoder}");
         }
+
+        // Work WAN: 80 Mbit/s ceiling at 60 fps -> 4 frames = 5333 kbit, or 66 ms.
+        let work = super::EncoderSettings::new(Profile::Work, false);
+        let nvenc = super::encoder_tuning("nvh264enc", work);
+        assert_eq!(prop(&nvenc, "preset"), Some("p5"));
+        assert_eq!(prop(&nvenc, "tune"), Some("low-latency"));
+        assert_eq!(prop(&nvenc, "vbv-buffer-size"), Some("5333"));
+        let x264 = super::encoder_tuning("x264enc", work);
+        assert_eq!(prop(&x264, "speed-preset"), Some("veryfast"));
+        assert_eq!(prop(&x264, "vbv-buf-capacity"), Some("66"));
     }
 
     #[test]
@@ -916,15 +965,16 @@ mod element_tests {
         let wan = super::EncoderSettings::new(Profile::Game, false)
             .for_path(false, Duration::from_millis(60));
         assert_eq!(wan.initial_bitrate_kbps(), 12_000);
-        assert_eq!(wan.bitrate_kbps(), 30_000);
+        assert_eq!(wan.bitrate_kbps(), 60_000);
         let tuning = super::encoder_tuning("nvh264enc", wan);
         assert_eq!(prop(&tuning, "preset"), Some("p3"));
+        assert_eq!(prop(&tuning, "tune"), Some("ultra-low-latency"));
         assert_eq!(prop(&tuning, "spatial-aq"), Some("true"));
         assert_eq!(prop(&tuning, "bitrate"), Some("12000"));
-        // VBV stays sized for the 30 Mbit/s ceiling so fast WAN paths can climb back up.
-        assert_eq!(prop(&tuning, "vbv-buffer-size"), Some("1000"));
+        // VBV stays sized for the 60 Mbit/s ceiling so fast WAN paths can climb back up.
+        assert_eq!(prop(&tuning, "vbv-buffer-size"), Some("2000"));
 
-        // Direct LAN and low-RTT Tailscale keep the full starting bitrate.
+        // Direct LAN and low-RTT Tailscale keep their fast starting bitrates.
         let lan = super::EncoderSettings::new(Profile::Game, true)
             .for_path(true, Duration::from_millis(60));
         assert_eq!(lan.initial_bitrate_kbps(), 45_000);

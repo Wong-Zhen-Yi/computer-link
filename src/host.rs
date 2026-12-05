@@ -18,7 +18,7 @@ use tokio::sync::{Semaphore, mpsc, oneshot, watch};
 use tokio::task::JoinSet;
 
 use crate::media::{self, Pipe};
-use crate::profile::Profile;
+use crate::profile::{PathHint, Profile};
 use crate::proto::{self, ClientControl, HostInfo, Input, MouseButton, Reply, Request, VideoFrame};
 use crate::{
     clipboard, cursor, framelink, hosting, lan, net, pacer, power, preview, seat, stages, sync,
@@ -867,11 +867,9 @@ async fn handle(
         TakeOver::Closed => return Ok(()),
     };
     log::info!("{device} requested {profile}");
-    if direct_lan && profile.playout_delay_ms() == 0 {
-        conn.set_send_window(net::LAN_DESKTOP_SEND_WINDOW);
-    }
-    let encoder_settings =
-        media::EncoderSettings::new(profile, direct_lan).for_path(direct_lan, conn.rtt());
+    let path = PathHint::new(direct_lan, conn.rtt());
+    conn.set_send_window(profile.transport_policy(path).send_window);
+    let encoder_settings = media::EncoderSettings::from_policy(profile.encoder_policy(path));
     let result = session(
         &conn,
         began,
@@ -1417,13 +1415,23 @@ struct VideoOut {
     config: pacer::Config,
 }
 
+fn path_sample(conn: &quinn::Connection) -> pacer::PathSample {
+    let p = conn.stats().path;
+    pacer::PathSample {
+        rtt: p.rtt,
+        min_rtt: p.min_rtt,
+        cwnd: p.cwnd,
+        lost_packets: p.lost_packets,
+    }
+}
+
 impl VideoOut {
     /// Sends frames until the encoder stops, each on its own stream, and
     /// carries out the pacer's decisions: cancelling frames that went stale
     /// on the wire, asking for keyframes and changing the bitrate.
     async fn stream(&mut self, conn: &quinn::Connection, timings: bool) -> Result<()> {
         let mut pacer = pacer::Pacer::new(self.config);
-        pacer.round_trip(conn.rtt());
+        pacer.path_stats(self.clock.elapsed(), path_sample(conn));
         let mut link = framelink::Sender::new(conn.clone());
         let mut tick = tokio::time::interval(Duration::from_millis(5));
         tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
@@ -1434,27 +1442,33 @@ impl VideoOut {
                         return Ok(());
                     };
                     let now = self.clock.elapsed();
-                    pacer.round_trip(conn.rtt());
+                    pacer.path_stats(now, path_sample(conn));
                     if !timings {
                         frame.host = None;
                     } else if let Some(t) = &mut frame.host {
                         let age = now.saturating_sub(Duration::from_micros(frame.timestamp_us));
                         t.queue_us = micros(age);
                     }
-                    let info = pacer::Encoded { seq, keyframe: frame.keyframe };
+                    let info = pacer::Encoded {
+                        seq,
+                        keyframe: frame.keyframe,
+                        bytes: frame.data.len(),
+                    };
                     (pacer.encoded(now, info), Some(frame))
                 }
                 id = link.delivered() => {
-                    pacer.delivered(id);
+                    pacer.delivered(self.clock.elapsed(), id);
                     continue;
                 }
                 feedback = framelink::read_feedback(conn) => {
-                    pacer.round_trip(conn.rtt());
-                    (pacer.feedback(self.clock.elapsed(), feedback?), None)
+                    let now = self.clock.elapsed();
+                    pacer.path_stats(now, path_sample(conn));
+                    (pacer.feedback(now, feedback?), None)
                 }
                 _ = tick.tick() => {
-                    pacer.round_trip(conn.rtt());
-                    (pacer.tick(self.clock.elapsed()), None)
+                    let now = self.clock.elapsed();
+                    pacer.path_stats(now, path_sample(conn));
+                    (pacer.tick(now), None)
                 }
             };
             for action in actions {
@@ -1645,8 +1659,7 @@ impl Desktop {
                 frames: frames_rx,
                 control: encoder_control,
                 clock,
-                config: pacer::Config::new(profile, encoder_settings.bitrate_kbps())
-                    .with_initial_kbps(encoder_settings.initial_bitrate_kbps()),
+                config: pacer::Config::from_encoder(encoder_settings.policy()),
             },
             keyframes,
             input,
@@ -3199,7 +3212,8 @@ mod local_host_smoke {
                 } else {
                     (conn, _control)
                 };
-                let (mut video, _) = crate::framelink::accept(conn.clone(), false);
+                let (mut video, _) =
+                    crate::framelink::accept(conn.clone(), false, profile.reorder_policy());
                 let (_, frame) = tokio::time::timeout(Duration::from_secs(3), video.next())
                     .await??
                     .context("host closed video before sending a frame")?;

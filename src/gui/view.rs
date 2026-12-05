@@ -15,6 +15,7 @@ use super::{
     theme,
 };
 use crate::lan::Route;
+use crate::profile::Profile;
 use crate::proto::HostLoad;
 use crate::tailnet::{self, Node};
 use crate::{hosting, load, media, traffic};
@@ -767,7 +768,7 @@ impl Gui {
         let mine = self
             .sessions
             .iter_mut()
-            .any(|s| s.mode == "Work / Game" && s.device == name && s.proc.running());
+            .any(|s| s.is_desktop() && s.device == name && s.proc.running());
         let (label, color, _) = state_style(state);
         let update_addr = if device.can_update
             && node.online
@@ -1196,6 +1197,30 @@ impl Gui {
                     }
                     ui.add(widgets::switch(&mut self.view_only, "View only"))
                         .on_hover_text("Watch without sending keyboard or mouse input");
+                    keep_together(ui, 180.0);
+                    ui.label(RichText::new("Mode").color(theme::MUTED))
+                        .on_hover_text("Saved per device");
+                    let mut mode = self.profile_for(&target);
+                    let previous_mode = mode;
+                    widgets::segmented(
+                        ui,
+                        &mut mode,
+                        &[
+                            (
+                                Profile::Work,
+                                "Work",
+                                "Sharp text and UI clarity, using available bandwidth for clean redraws",
+                            ),
+                            (
+                                Profile::Game,
+                                "Game",
+                                "Lowest input-to-photon latency with tight queue limits and fast recovery",
+                            ),
+                        ],
+                    );
+                    if mode != previous_mode {
+                        self.set_profile_for(&target, mode);
+                    }
                     keep_together(ui, 340.0);
                     ui.label(RichText::new("Connect over").color(theme::MUTED))
                         .on_hover_text("Shared with this device, which uses it to connect back");
@@ -1265,7 +1290,7 @@ impl Gui {
             let desktop = self
                 .sessions
                 .iter_mut()
-                .any(|s| s.mode == "Work / Game" && s.proc.running());
+                .any(|s| s.is_desktop() && s.proc.running());
             widgets::card_header(
                 ui,
                 None,
@@ -1710,9 +1735,9 @@ fn session_row(ui: &mut Ui, session: &mut Session, launcher_xid: Option<u32>) ->
     };
     painter.circle_filled(pos2(rect.left() + 18.0, middle), 4.0, dot);
 
-    let (action, kind) = match (running, session.mode) {
+    let (action, kind) = match (running, session.is_desktop()) {
         (false, _) => ("Dismiss", Kind::Ghost),
-        (true, "Work / Game") => ("Disconnect", Kind::Danger),
+        (true, true) => ("Disconnect", Kind::Danger),
         _ => ("Stop", Kind::Normal),
     };
     let button = Button::new(action).kind(kind);
@@ -1748,7 +1773,7 @@ fn session_row(ui: &mut Ui, session: &mut Session, launcher_xid: Option<u32>) ->
         name_width,
     );
 
-    let desktop = running && session.mode == "Work / Game";
+    let desktop = running && session.is_desktop();
     let mut controls_left = button_rect.left();
     let mut place_control = |label| {
         let button = Button::new(label);

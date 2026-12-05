@@ -51,10 +51,10 @@ partly tested. The Windows host and client are experimental and untested.
 | `src/power.rs`, `src/gui/power.rs` | Power requests, Wake-on-LAN broadcasts, and the launcher's per-device controls, including the **Wake** button that replaces **Connect** for an offline device with a saved MAC address, and the Power dialog's watch on the device list for the computer coming online or going offline afterwards |
 | `src/gui/internet_sharing.rs`, `src/gui/internet_sharing/{linux,windows}.rs` | Launcher toggle that shares internet on a dedicated Ethernet port. Linux: reads and manages a persistent NetworkManager shared IPv4 profile per port through `nmcli`. NetworkManager provides DHCP, DNS and NAT and autoconnects after reboot, and turning sharing off deletes the profile. Windows: Internet Connection Sharing through the `HNetCfg.HNetShare` COM object in an elevated PowerShell. The uplink is the adapter with the lowest-metric IPv4 default route (not Tailscale). It sets `EnableRebootPersistConnection` and starts the SharedAccess service automatically. Status is read without elevation: a port is shared when its saved TCP/IP settings hold the ICS scope address. Both refuse only the port that carries the preferred non-VPN IPv4 default route, so a port with a backup gateway can still be shared. On Linux the dialog warns when ufw is on with its default forward policy, which drops the shared traffic. |
 | `src/phone.rs`, `src/phone/pairing.rs`, `src/gui/phone.rs`, `web/power/` | Tailscale HTTP power panel, browser enrollment and launcher pairing |
-| `src/proto.rs`, `src/profile.rs` | Wire framing and desktop presets |
+| `src/proto.rs`, `src/profile.rs` | Wire framing and remote mode policies (`Work`, `Game`, hidden `Video`): encoder tier and bitrate bounds, pacer thresholds, transport send window, viewer reorder grace, and playback policy |
 | `src/routes.rs` | The "Connect over" choice for each other computer (`routes.json`, shared by the launcher and the host process), swapped with that computer on every launcher probe (`RouteNote`) so both keep the newer one |
 | `src/media.rs`, `src/host.rs`, `src/client.rs` | Desktop capture, audio, input and playback |
-| `src/pacer.rs` | Video latency policy, with no I/O: the host's `Pacer` (which frames go out, cancelling frames that went stale on the wire, keyframe requests and retries, bitrate) and the viewer's `Receiver` (which frames reach the decoder, queueing delay for `Feedback`). Its tests drive both over a simulated link |
+| `src/pacer.rs` | Video latency and bandwidth-utilization policy, with no I/O: the host's `Pacer` (frame sending, stale-frame cancellation, keyframe requests, goodput + BBR-guided adaptive bitrate, app-limited gating) and the viewer's `Receiver` (which frames reach the decoder, queueing delay for `Feedback`). Its tests drive both over a simulated link |
 | `src/framelink.rs` | Desktop video on the wire: a QUIC stream per frame that the host can cancel, the pointer-shape stream, and the viewer's feedback datagrams |
 | `src/performance.rs` | Local viewer performance log |
 | `src/tailscale_log.rs` | Shared `tailscale-cli.jsonl` diagnostic log of every Tailscale CLI call, across processes |
@@ -213,67 +213,77 @@ after capture.
   eight seconds of incoming frames without a frame reaching the video sink.
   A gap of more than two seconds in the incoming stream resets that timer. Explicit overrides select
   one element.
-  For direct LAN sessions, the host sets the H.264 encoder target to at least
-  45 Mbit/s. Tailscale sessions use the profile's target.
+  `profile.rs` derives mode- and path-specific `EncoderPolicy`,
+  `TransportPolicy`, `PacerPolicy`, and `PlaybackPolicy` structs from
+  `Profile` (`Work`, `Game`, or legacy `Video`) and `PathHint` (direct LAN and
+  handshake RTT). Both `Work` and `Game` run at 60 fps with zero playout delay
+  and 4:2:0 chroma so hardware decode works across Linux, Windows, and macOS.
+  `Work` targets sharper text and higher link utilization (up to 100 Mbit/s on
+  LAN, 80 Mbit/s on non-LAN, 4-frame VBV, quality-oriented low-latency presets,
+  up to 150 ms viewer reorder grace). `Game` targets minimum latency (up to
+  80 Mbit/s on LAN, 60 Mbit/s on non-LAN, 2-frame VBV, fastest presets, up to
+  60 ms viewer reorder grace).
   `proto::VideoFrame` owns framing on both sides. The host reserves a queue
   slot before copying an encoded frame out of GStreamer, then hands that
   payload directly to Quinn along with its header.
-- Latency policy lives in `pacer.rs`. It has no I/O: `host::VideoOut` and the
-  viewer's `receive_video` feed it events and carry out its decisions.
+- Latency and bandwidth policy lives in `pacer.rs`. It has no I/O:
+  `host::VideoOut` and the viewer's `receive_video` feed it events and carry
+  out its decisions.
   - The appsink callback numbers every encoded frame. A frame dropped because
     the four-frame queue to the network is full leaves a gap in the numbers.
   - The `Pacer` sends each frame unless it is waiting for a keyframe. A gap
     or a viewer report of `need_keyframe` starts that wait. While waiting it
-    asks the encoder for a keyframe, and asks again every 100 ms until one
-    comes. A request can be lost: NVENC runs with an infinite GOP. The viewer
-    keeps asking until the keyframe reaches it, so for one round trip plus a
-    retransmission allowance (up to 120 ms) and 50 ms after a keyframe goes
-    out, the pacer ignores its `need_keyframe`.
+    asks the encoder for a keyframe, repeating on the mode's retry interval
+    (100 ms for `Game`, 120 ms for `Work`). A request can be lost: NVENC runs
+    with an infinite GOP. The viewer keeps asking until the keyframe reaches
+    it, so for one round trip plus a retransmission allowance (up to 120 ms)
+    and 50 ms after a keyframe goes out, the pacer ignores its `need_keyframe`.
   - A keyframe resets every older frame still on the wire.
-  - When a frame isn't acknowledged within the profile's limit plus one round
-    trip and a retransmission allowance (`min(rtt, 120 ms)` — 80 ms base for
-    Work / Game, 400 ms for legacy Video), the pacer resets it and every later
-    frame. It then cuts the bitrate to 60% and waits for a keyframe.
-  - Bitrate follows the viewer's `Feedback`, sent as a datagram every 50 ms
-    (and immediately when the viewer begins waiting for a keyframe).
-    The report carries the least queueing delay any frame met since the last
-    one, measured against the smallest arrival offset of the last 10 to 20
-    seconds; an empty interval during a stall does not report 0 ms.
-    On low-RTT links the queueing thresholds are 15 ms (cut to 80%, at most
-    once per round trip) and 8 ms (raise). On higher-RTT links (WAN, mobile
-    hotspots, relayed Tailscale) the high threshold scales with RTT
-    (`max(15 ms, 0.4 × rtt)`, capped at 45 ms, with the raise threshold at
-    half that), and moderate delay above 30 ms RTT requires two consecutive
-    reports before cutting so single radio/relay scheduling spikes do not
-    crush the bitrate while severe delay (`> 2×` threshold) still cuts
-    immediately. Below the raise threshold it climbs proportionally
-    (`kbps / 15`, clamped between 100 kbit/s and 1/40 of the ceiling) every
-    100 ms, no sooner than 500 ms after a cut. It never goes above the
-    ceiling (30 Mbit/s, or 45 Mbit/s on direct LAN) or below 1 Mbit/s.
-    Non-LAN connections whose handshake RTT is at least 30 ms start at
-    12 Mbit/s (keeping VBV sized for the 30 Mbit/s ceiling) so slow hotspots
-    don't stall on startup while fast WAN paths climb smoothly to 30 Mbit/s.
-    Initial encoder setup sets the two-frame VBV / CPB limit (NVENC uses
-    `preset=p3` with `spatial-aq=true`, and VideoToolbox sets
-    `rate-control=cbr` on GStreamer 1.26+, falling back to
-    `constant-bit-rate=true` on older builds), while runtime
-    `media::bitrate_props` updates only `bitrate` so hardware encoders such as
-    NVENC reconfigure in place without tearing down the session. Keyframe
-    requests and runtime bitrate updates run on a dedicated coalescing control
-    thread so Tokio workers never block on GStreamer locks.
+  - When a frame isn't acknowledged within the mode's limit plus one round trip
+    and a retransmission allowance (`min(rtt, 120 ms)`: 60 ms base for `Game`,
+    180 ms for `Work`, 400 ms for legacy `Video`), the pacer resets it and
+    every later frame, cuts the bitrate, and waits for a keyframe.
+  - Bitrate adapts using three inputs: the viewer's 50 ms `Feedback` datagram
+    (minimum queueing delay since the last report, measured against a 10 to
+    20 s sliding-window offset floor; stalled intervals never report 0 ms),
+    sent and acknowledged frame byte rates tracked inside `Pacer`, and Quinn's
+    BBR `PathStats` (`rtt`, `min_rtt`, `cwnd`, `lost_packets`).
+    - On low-RTT links, `Game` uses tight 6 / 12 ms delay thresholds (scaled
+      with RTT up to 36 ms) and aims for ~85% of bottleneck goodput; `Work`
+      uses 12 / 24 ms thresholds (scaled up to 60 ms) and aims for ~94% of
+      bottleneck goodput. Above the mode's debounce RTT, moderate delay
+      requires two consecutive reports before cutting, while severe delay
+      (`> 2x` threshold) cuts immediately.
+    - When congestion hits and delivered goodput is known, cuts anchor toward
+      the mode's target fraction of delivered rate so slow links drain queues
+      quickly instead of stepping down slowly.
+    - When the screen is mostly static and encoded bytes sit below 65% of the
+      target bitrate, the pacer treats the stream as app-limited and holds the
+      bitrate steady instead of inflating it blindly on empty frames.
+    - On clear paths, fast-start and BBR headroom (`cwnd / (2 * min_rtt)`)
+      climb quickly toward the mode's ceiling (80 Mbit/s `Game` or 100 Mbit/s
+      `Work` on LAN, 60 or 80 Mbit/s over Tailscale) and never drop below
+      1 Mbit/s. Non-LAN connections with handshake RTT >= 30 ms start at
+      12 Mbit/s while keeping VBV sized for the full ceiling.
+    - Initial encoder setup sets the mode's VBV / CPB burst limit (2 frames for
+      `Game`, 4 frames for `Work`), while runtime `media::bitrate_props`
+      updates only `bitrate` so hardware encoders such as NVENC reconfigure in
+      place without tearing down the session. Keyframe requests and runtime
+      bitrate updates run on a dedicated coalescing control thread so Tokio
+      workers never block on GStreamer locks.
   - The viewer's `Receiver` passes a frame to the decoder only when it follows
     the last one decoded or is a keyframe. Without playout delay, it skips to
-    the next keyframe when 12 frames are already waiting in the decoder's
-    appsrc, high enough to absorb multi-frame bursts from reorder flushes or
-    jittery cellular/relayed delivery without triggering false keyframe
-    storms while the leaky queue before the sink keeps only the newest
-    picture. The legacy Video preset holds frames on purpose, so it never
-    skips for that.
+    the next keyframe when the decoder queue reaches the mode's backlog limit
+    (8 frames for `Game`, 12 for `Work`), absorbing multi-frame reorder flushes
+    without keyframe storms while the leaky queue before the sink keeps only
+    the newest picture. The legacy Video preset holds frames on purpose, so it
+    never skips for that.
   - The host opens each frame's stream and hands the whole frame to Quinn
     before the next, so Quinn queues frames in order. A separate task waits
-    for each frame's acknowledgement.
-  - The host's QUIC send window stays 512 KiB for direct LAN Work / Game
-    sessions and 1 MiB for other desktop sessions.
+    for each frame's acknowledgement and reports delivery back to `Pacer`.
+  - The host sizes the QUIC send window from `Profile::transport_policy` using
+    the mode's ceiling and handshake RTT (tight on LAN for `Game`, wider for
+    `Work` and higher-RTT paths so BDP does not cap throughput).
 - Audio uses QUIC datagrams: 10 ms Opus packets, with loss concealed by the
   decoder. The viewer detects missing 10 ms packets from timestamp jumps (and
   drops out-of-order packets) and injects serialized `GST_EVENT_GAP` events on
@@ -322,7 +332,7 @@ after capture.
   its own clock using a 10–20 s sliding-window minimum offset (`OffsetWindow`),
   so audio and video share a timeline without long-term clock drift inflating
   reported jitter (and video arrival jitter uses a video-only window so small
-  audio datagrams do not bias it). Work / Game plays frames as soon as decoding
+  audio datagrams do not bias it). Both Work and Game play frames as soon as decoding
   finishes, through a one-picture leaky queue between decoder and sink: a sink
   that waits for the display would otherwise hold up decoding, and frames that
   arrived bunched together would stay queued for the rest of the session. The

@@ -1,67 +1,414 @@
+use std::time::Duration;
+
 use serde::{Deserialize, Serialize};
 
-/// What the session is for. The client picks it; the host tunes the encoder
-/// and the client tunes playback to match.
+/// What the session is for. The client picks it; the host tunes capture,
+/// encoding, pacing and transport, and the client tunes reordering and
+/// playback to match.
+///
+/// Discriminant order is part of the wire protocol (`proto.rs`); only append.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, clap::ValueEnum)]
 pub enum Profile {
-    /// Shared Work / Game preset.
+    /// Sharp text and UI clarity, using available bandwidth for crisp redraws.
     Work,
-    /// Alias for the shared Work / Game preset.
+    /// Lowest input-to-photon latency with tight queue limits and fast recovery.
     Game,
     /// Smooth playback: frames are held briefly so they show at an even pace.
     #[value(hide = true)]
     Video,
 }
 
+/// Network path characteristics known when a session starts.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct PathHint {
+    pub direct_lan: bool,
+    pub rtt: Duration,
+}
+
+impl PathHint {
+    pub const fn new(direct_lan: bool, rtt: Duration) -> Self {
+        Self { direct_lan, rtt }
+    }
+
+    pub fn is_high_rtt_wan(self) -> bool {
+        !self.direct_lan && self.rtt >= Duration::from_millis(30)
+    }
+}
+
+/// Encoder speed-versus-quality tier for a remote mode.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum EncoderTier {
+    /// Fastest presets and ultra-low-latency tune to minimize frame delay.
+    UltraLowLatency,
+    /// Higher visual fidelity for sharp text and UI edges while staying interactive.
+    SharpText,
+    /// Balanced latency and smoothness for buffered video playback.
+    Smooth,
+}
+
+/// Host encoder targets derived from a [`Profile`] and [`PathHint`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct EncoderPolicy {
+    pub profile: Profile,
+    pub tier: EncoderTier,
+    /// Bitrate the session begins encoding at, in kbit/s.
+    pub initial_kbps: u32,
+    /// Maximum bitrate the pacer may climb to when the link has room, in kbit/s.
+    pub max_kbps: u32,
+    /// Minimum bitrate floor, in kbit/s.
+    pub min_kbps: u32,
+    /// VBV/CPB burst headroom in frame intervals at `profile.fps()`.
+    pub vbv_frames: u32,
+}
+
+/// Viewer stream-reordering bounds for `framelink`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct ReorderPolicy {
+    pub min_grace: Duration,
+    pub max_grace: Duration,
+    pub rtt_margin: Duration,
+    pub max_ahead: usize,
+}
+
+impl ReorderPolicy {
+    /// How long to wait for a missing earlier frame and how many newer frames
+    /// to buffer ahead for a connection with `rtt`.
+    pub fn limits(self, rtt: Duration) -> (Duration, usize) {
+        let grace = rtt
+            .saturating_add(self.rtt_margin)
+            .clamp(self.min_grace, self.max_grace);
+        let ahead = ((grace.as_millis() as usize) / 16 + 2).clamp(2, self.max_ahead);
+        (grace, ahead)
+    }
+}
+
+/// Transport-layer limits for the QUIC connection and frame reorderer.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct TransportPolicy {
+    /// Host QUIC send window in bytes, sized for link BDP without allowing
+    /// multi-second queues.
+    pub send_window: u64,
+    pub reorder: ReorderPolicy,
+}
+
+/// Viewer-side playback and decoder queue behavior.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct PlaybackPolicy {
+    pub playout_delay_ms: u64,
+    pub sync_to_clock: bool,
+    pub leaky_queue: bool,
+    pub decode_backlog_limit: Option<usize>,
+}
+
+/// Mode-specific pacing and bandwidth-utilization tuning for `pacer::Pacer`.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct PacerPolicy {
+    pub max_age: Duration,
+    pub keyframe_retry: Duration,
+    /// Base queueing delay threshold above which the pacer cuts bitrate on low-RTT links.
+    pub high_delay: Duration,
+    /// Ceiling on the RTT-scaled high-delay threshold.
+    pub max_high_delay: Duration,
+    /// Base queueing delay threshold below which the pacer may raise bitrate.
+    pub low_delay: Duration,
+    /// RTT above which moderate queueing delay is debounced across two reports.
+    pub jitter_debounce_rtt: Duration,
+    /// Fraction of estimated bottleneck bandwidth the pacer targets during cruise.
+    pub target_utilization: f64,
+    /// Multiplicative cut factor on queueing-delay congestion.
+    pub delay_cut_factor: f64,
+    /// Multiplicative cut factor when an in-flight frame expires.
+    pub stale_cut_factor: f64,
+    /// Cooldown after a cut before raising bitrate again.
+    pub hold_after_cut: Duration,
+    /// Minimum spacing between bitrate increases.
+    pub raise_every: Duration,
+    /// Relative step size during fast-start or when well below estimated capacity.
+    pub fast_raise_fraction: f64,
+    /// Relative step size when probing near a known bottleneck.
+    pub cruise_raise_fraction: f64,
+}
+
 impl Profile {
-    pub fn fps(self) -> u32 {
+    pub const fn as_arg(self) -> &'static str {
+        match self {
+            Self::Work => "work",
+            Self::Game => "game",
+            Self::Video => "video",
+        }
+    }
+
+    pub fn from_arg(value: &str) -> Option<Self> {
+        match value.trim().to_ascii_lowercase().as_str() {
+            "work" => Some(Self::Work),
+            "game" => Some(Self::Game),
+            "video" => Some(Self::Video),
+            _ => None,
+        }
+    }
+
+    pub const fn label(self) -> &'static str {
+        match self {
+            Self::Work => "Work",
+            Self::Game => "Game",
+            Self::Video => "Video",
+        }
+    }
+
+    pub const fn fps(self) -> u32 {
         60
     }
 
-    pub fn bitrate_kbps(self) -> u32 {
+    /// Baseline non-LAN starting bitrate in kbit/s on a low-RTT path.
+    pub const fn bitrate_kbps(self) -> u32 {
         match self {
-            Profile::Work | Profile::Game => 30_000,
-            Profile::Video => 20_000,
+            Self::Work => 35_000,
+            Self::Game => 30_000,
+            Self::Video => 20_000,
         }
     }
 
-    /// A frame the viewer hasn't received this long (plus a round trip) after
-    /// it was encoded is cancelled, and the encoder is asked for a fresh
+    /// A frame the viewer hasn't received this long (plus round-trip allowances)
+    /// after it was encoded is cancelled, and the encoder is asked for a fresh
     /// keyframe, so delay can't pile up (`pacer::Pacer`).
-    pub fn max_send_age_ms(self) -> u64 {
+    pub const fn max_send_age_ms(self) -> u64 {
         match self {
-            Profile::Work | Profile::Game => 80,
-            Profile::Video => 400,
+            Self::Work => 180,
+            Self::Game => 60,
+            Self::Video => 400,
         }
     }
 
-    /// Extra delay the client adds so jittery frames still play evenly.
-    /// Zero means show each frame as soon as it is decoded.
-    pub fn playout_delay_ms(self) -> u64 {
-        match self {
-            Profile::Video => 120,
-            Profile::Work | Profile::Game => 0,
-        }
-    }
-
-    pub fn audio_bitrate(self) -> u32 {
+    pub const fn audio_bitrate(self) -> u32 {
         128_000
     }
 
-    pub fn client_request(self) -> Self {
+    /// The profile requested on the wire. Preserved as-is so Work and Game
+    /// sessions negotiate their distinct host and viewer policies.
+    pub const fn client_request(self) -> Self {
+        self
+    }
+
+    pub fn encoder_policy(self, path: PathHint) -> EncoderPolicy {
+        let (tier, lan_max, wan_max, lan_start, wan_start, high_rtt_start, vbv_frames) = match self
+        {
+            Self::Work => (
+                EncoderTier::SharpText,
+                100_000,
+                80_000,
+                50_000,
+                self.bitrate_kbps(),
+                12_000,
+                4,
+            ),
+            Self::Game => (
+                EncoderTier::UltraLowLatency,
+                80_000,
+                60_000,
+                45_000,
+                self.bitrate_kbps(),
+                12_000,
+                2,
+            ),
+            Self::Video => (
+                EncoderTier::Smooth,
+                45_000,
+                30_000,
+                30_000,
+                self.bitrate_kbps(),
+                10_000,
+                3,
+            ),
+        };
+        let max_kbps = if path.direct_lan { lan_max } else { wan_max };
+        let initial_kbps = if path.direct_lan {
+            lan_start.min(max_kbps)
+        } else if path.is_high_rtt_wan() {
+            high_rtt_start.min(max_kbps)
+        } else {
+            wan_start.min(max_kbps)
+        };
+        EncoderPolicy {
+            profile: self,
+            tier,
+            initial_kbps,
+            max_kbps,
+            min_kbps: 1_000.min(max_kbps),
+            vbv_frames,
+        }
+    }
+
+    pub const fn reorder_policy(self) -> ReorderPolicy {
         match self {
-            Self::Work | Self::Game => Self::Game,
-            Self::Video => Self::Video,
+            Self::Game => ReorderPolicy {
+                min_grace: Duration::from_millis(10),
+                max_grace: Duration::from_millis(60),
+                rtt_margin: Duration::from_millis(10),
+                max_ahead: 6,
+            },
+            Self::Work => ReorderPolicy {
+                min_grace: Duration::from_millis(15),
+                max_grace: Duration::from_millis(150),
+                rtt_margin: Duration::from_millis(20),
+                max_ahead: 12,
+            },
+            Self::Video => ReorderPolicy {
+                min_grace: Duration::from_millis(20),
+                max_grace: Duration::from_millis(200),
+                rtt_margin: Duration::from_millis(25),
+                max_ahead: 16,
+            },
+        }
+    }
+
+    pub fn transport_policy(self, path: PathHint) -> TransportPolicy {
+        let enc = self.encoder_policy(path);
+        // Bandwidth-delay product at the mode's ceiling, in bytes.
+        let rtt_ms = path.rtt.as_millis().max(1) as u64;
+        let bdp_bytes = (u64::from(enc.max_kbps) * rtt_ms) / 8;
+        let send_window = match (self, path.direct_lan) {
+            // Game on LAN keeps the window tight so QUIC cannot buffer many frames,
+            // while still fitting a full 80 Mbit/s 2-frame keyframe plus deltas.
+            (Self::Game, true) => (bdp_bytes * 3 + 512 * 1024).clamp(768 * 1024, 1536 * 1024),
+            (Self::Game, false) => (bdp_bytes * 3 + 512 * 1024).clamp(1024 * 1024, 4 * 1024 * 1024),
+            // Work allows larger burst headroom for crisp 4-frame keyframes and high-BDP links.
+            (Self::Work, true) => (bdp_bytes * 4 + 768 * 1024).clamp(1024 * 1024, 2 * 1024 * 1024),
+            (Self::Work, false) => (bdp_bytes * 4 + 768 * 1024).clamp(1536 * 1024, 6 * 1024 * 1024),
+            (Self::Video, _) => (bdp_bytes * 3 + 512 * 1024).clamp(1024 * 1024, 4 * 1024 * 1024),
+        };
+        TransportPolicy {
+            send_window,
+            reorder: self.reorder_policy(),
+        }
+    }
+
+    pub const fn playback_policy(self) -> PlaybackPolicy {
+        match self {
+            Self::Game => PlaybackPolicy {
+                playout_delay_ms: 0,
+                sync_to_clock: false,
+                leaky_queue: true,
+                decode_backlog_limit: Some(8),
+            },
+            Self::Work => PlaybackPolicy {
+                playout_delay_ms: 0,
+                sync_to_clock: false,
+                leaky_queue: true,
+                decode_backlog_limit: Some(12),
+            },
+            Self::Video => PlaybackPolicy {
+                playout_delay_ms: 120,
+                sync_to_clock: true,
+                leaky_queue: false,
+                decode_backlog_limit: None,
+            },
+        }
+    }
+
+    pub const fn pacer_policy(self) -> PacerPolicy {
+        match self {
+            Self::Game => PacerPolicy {
+                max_age: Duration::from_millis(self.max_send_age_ms()),
+                keyframe_retry: Duration::from_millis(100),
+                high_delay: Duration::from_millis(12),
+                max_high_delay: Duration::from_millis(36),
+                low_delay: Duration::from_millis(6),
+                jitter_debounce_rtt: Duration::from_millis(30),
+                target_utilization: 0.85,
+                delay_cut_factor: 0.78,
+                stale_cut_factor: 0.60,
+                hold_after_cut: Duration::from_millis(550),
+                raise_every: Duration::from_millis(100),
+                fast_raise_fraction: 0.14,
+                cruise_raise_fraction: 0.05,
+            },
+            Self::Work => PacerPolicy {
+                max_age: Duration::from_millis(self.max_send_age_ms()),
+                keyframe_retry: Duration::from_millis(120),
+                high_delay: Duration::from_millis(24),
+                max_high_delay: Duration::from_millis(60),
+                low_delay: Duration::from_millis(12),
+                jitter_debounce_rtt: Duration::from_millis(25),
+                target_utilization: 0.94,
+                delay_cut_factor: 0.85,
+                stale_cut_factor: 0.65,
+                hold_after_cut: Duration::from_millis(350),
+                raise_every: Duration::from_millis(90),
+                fast_raise_fraction: 0.18,
+                cruise_raise_fraction: 0.07,
+            },
+            Self::Video => PacerPolicy {
+                max_age: Duration::from_millis(self.max_send_age_ms()),
+                keyframe_retry: Duration::from_millis(150),
+                high_delay: Duration::from_millis(30),
+                max_high_delay: Duration::from_millis(75),
+                low_delay: Duration::from_millis(15),
+                jitter_debounce_rtt: Duration::from_millis(25),
+                target_utilization: 0.92,
+                delay_cut_factor: 0.85,
+                stale_cut_factor: 0.65,
+                hold_after_cut: Duration::from_millis(400),
+                raise_every: Duration::from_millis(100),
+                fast_raise_fraction: 0.15,
+                cruise_raise_fraction: 0.06,
+            },
         }
     }
 }
 
 impl std::fmt::Display for Profile {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        f.write_str(match self {
-            Profile::Work => "work",
-            Profile::Game => "game",
-            Profile::Video => "video",
-        })
+        f.write_str(self.as_arg())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn work_and_game_have_distinct_policies_at_60_fps() {
+        let lan = PathHint::new(true, Duration::from_millis(2));
+        let work_enc = Profile::Work.encoder_policy(lan);
+        let game_enc = Profile::Game.encoder_policy(lan);
+        assert_eq!(Profile::Work.fps(), 60);
+        assert_eq!(Profile::Game.fps(), 60);
+        assert_eq!(Profile::Work.client_request(), Profile::Work);
+        assert_eq!(Profile::Game.client_request(), Profile::Game);
+        assert_eq!(work_enc.tier, EncoderTier::SharpText);
+        assert_eq!(game_enc.tier, EncoderTier::UltraLowLatency);
+        assert!(work_enc.max_kbps > game_enc.max_kbps);
+        assert!(work_enc.vbv_frames > game_enc.vbv_frames);
+
+        let work_pacer = Profile::Work.pacer_policy();
+        let game_pacer = Profile::Game.pacer_policy();
+        assert!(game_pacer.max_age < work_pacer.max_age);
+        assert!(game_pacer.high_delay < work_pacer.high_delay);
+        assert!(game_pacer.target_utilization < work_pacer.target_utilization);
+
+        let work_reorder = Profile::Work.reorder_policy();
+        let game_reorder = Profile::Game.reorder_policy();
+        assert!(game_reorder.max_grace < work_reorder.max_grace);
+    }
+
+    #[test]
+    fn transport_send_window_scales_with_rtt_for_high_bdp_links() {
+        let lan = PathHint::new(true, Duration::from_millis(1));
+        let wan = PathHint::new(false, Duration::from_millis(60));
+        let work_lan = Profile::Work.transport_policy(lan).send_window;
+        let work_wan = Profile::Work.transport_policy(wan).send_window;
+        let game_lan = Profile::Game.transport_policy(lan).send_window;
+        let game_wan = Profile::Game.transport_policy(wan).send_window;
+        assert!(work_wan > work_lan);
+        assert!(game_wan > game_lan);
+        assert!(game_lan < work_lan);
+    }
+
+    #[test]
+    fn profile_arg_round_trips() {
+        for profile in [Profile::Work, Profile::Game, Profile::Video] {
+            assert_eq!(Profile::from_arg(profile.as_arg()), Some(profile));
+            assert_eq!(profile.to_string(), profile.as_arg());
+        }
     }
 }

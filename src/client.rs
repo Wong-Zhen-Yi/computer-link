@@ -898,7 +898,7 @@ impl Playout {
             base,
             shared: Mutex::new(OffsetWindow::default()),
             video: Mutex::new(OffsetWindow::default()),
-            delay_ns: profile.playout_delay_ms() as i64 * 1_000_000,
+            delay_ns: profile.playback_policy().playout_delay_ms as i64 * 1_000_000,
         }
     }
 
@@ -1986,7 +1986,7 @@ async fn receive_video(
     progress: Option<PlaybackWatch>,
     profile: Profile,
 ) -> Result<()> {
-    let (mut frames, shapes) = framelink::accept(conn.clone(), timings);
+    let (mut frames, shapes) = framelink::accept(conn.clone(), timings, profile.reorder_policy());
     if let Some(proxy) = pointer {
         tokio::spawn(receive_pointer(conn.clone(), shapes, proxy));
     }

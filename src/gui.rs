@@ -30,6 +30,7 @@ mod widgets;
 
 use crate::hosting;
 use crate::lan::{Route, saved};
+use crate::profile::Profile;
 use crate::settings::{APP_ID, Settings};
 use crate::tailnet::{self, Node};
 use crate::{client, launcher, media, net, proto, traffic};
@@ -483,6 +484,12 @@ struct Session {
     proc: Proc,
 }
 
+impl Session {
+    fn is_desktop(&self) -> bool {
+        matches!(self.mode, "Work" | "Game" | "Video")
+    }
+}
+
 /// What a native file dialog is choosing.
 #[derive(Clone, Copy, PartialEq)]
 enum Pick {
@@ -519,6 +526,10 @@ struct Gui {
     host_settings: bool,
     selection: Selection,
     view_only: bool,
+    /// Per-device remote mode (`Work` or `Game`), keyed by lowercase device name.
+    profiles: HashMap<String, Profile>,
+    /// Fallback mode for devices without a saved choice yet.
+    default_profile: Profile,
     /// "Connect over" for the selected device: its shared choice (`routes`)
     /// when there is one, otherwise the last route used.
     route: Route,
@@ -614,6 +625,13 @@ impl Gui {
             host_settings: false,
             selection: Selection::default(),
             view_only: stored("view_only").as_deref() == Some("true"),
+            profiles: stored("profiles")
+                .and_then(|json| serde_json::from_str(&json).ok())
+                .unwrap_or_default(),
+            default_profile: stored("profile")
+                .as_deref()
+                .and_then(Profile::from_arg)
+                .unwrap_or(Profile::Work),
             route: stored("route")
                 .as_deref()
                 .and_then(Route::from_arg)
@@ -958,12 +976,13 @@ impl Gui {
     }
 
     fn connect(&mut self, ctx: &egui::Context, target: String, label: String) {
+        let profile = self.profile_for(&target);
         let via = format!("--via={}", self.route_to(&target).as_arg());
         let mut args = vec![
             "connect".to_string(),
             target,
             "--profile".into(),
-            "game".into(),
+            profile.as_arg().into(),
             "--port".into(),
             self.remote_port.to_string(),
         ];
@@ -975,7 +994,7 @@ impl Gui {
             args.push("--view-only".into());
         }
         args.push(via);
-        self.open_process(&args, label, "Work / Game", "Connecting…", ctx);
+        self.open_process(&args, label, profile.label(), "Connecting…", ctx);
     }
 
     /// Sends the queued files in one `cl send`, and syncs each queued folder
@@ -1145,6 +1164,10 @@ impl eframe::App for Gui {
             return;
         }
         storage.set_string("view_only", self.view_only.to_string());
+        storage.set_string("profile", self.default_profile.as_arg().into());
+        if let Ok(json) = serde_json::to_string(&self.profiles) {
+            storage.set_string("profiles", json);
+        }
         storage.set_string("route", self.route.as_arg().into());
         storage.set_string("remote_port", self.remote_port.to_string());
         storage.set_string("decoder", self.decoder.clone());
@@ -1191,6 +1214,28 @@ impl eframe::App for Gui {
 }
 
 impl Gui {
+    /// The saved remote mode (`Work` or `Game`) for `device`, falling back to
+    /// `default_profile` for devices without a saved choice yet.
+    fn profile_for(&self, device: &str) -> Profile {
+        let key = device.trim().to_ascii_lowercase();
+        if key.is_empty() {
+            return self.default_profile;
+        }
+        self.profiles
+            .get(&key)
+            .copied()
+            .unwrap_or(self.default_profile)
+    }
+
+    fn set_profile_for(&mut self, device: &str, profile: Profile) {
+        let key = device.trim().to_ascii_lowercase();
+        if key.is_empty() {
+            self.default_profile = profile;
+        } else {
+            self.profiles.insert(key, profile);
+        }
+    }
+
     /// Shows the selected device's shared "Connect over" choice: at once when
     /// the selection changes, and every couple of seconds after, since a probe
     /// or this computer's host may have brought a newer one from that device.
@@ -1637,7 +1682,7 @@ mod tests {
             );
             app.sessions.push(Session {
                 device: device.into(),
-                mode: "Work / Game",
+                mode: "Game",
                 proc: Proc {
                     child: None,
                     stdin: None,
@@ -1695,6 +1740,41 @@ mod tests {
         }
         assert_eq!(app.sessions.len(), 1);
         assert_eq!(app.sessions[0].device, "second");
+    }
+
+    #[test]
+    fn remote_mode_is_saved_per_device_across_restarts() {
+        #[derive(Default)]
+        struct Storage(HashMap<String, String>);
+        impl eframe::Storage for Storage {
+            fn get_string(&self, key: &str) -> Option<String> {
+                self.0.get(key).cloned()
+            }
+            fn set_string(&mut self, key: &str, value: String) {
+                self.0.insert(key.into(), value);
+            }
+            fn remove_string(&mut self, key: &str) {
+                self.0.remove(key);
+            }
+            fn flush(&mut self) {}
+        }
+
+        let ctx = egui::Context::default();
+        let mut app = Gui::new(&eframe::CreationContext::_new_kittest(ctx.clone())).unwrap();
+        assert_eq!(app.profile_for("room-pc"), Profile::Work);
+        assert_eq!(app.profile_for("macbook"), Profile::Work);
+
+        app.set_profile_for("Room-PC", Profile::Game);
+        assert_eq!(app.profile_for("room-pc"), Profile::Game);
+        assert_eq!(app.profile_for("macbook"), Profile::Work);
+
+        let mut storage = Storage::default();
+        eframe::App::save(&mut app, &mut storage);
+        let mut cc = eframe::CreationContext::_new_kittest(egui::Context::default());
+        cc.storage = Some(&storage);
+        let restored = Gui::new(&cc).unwrap();
+        assert_eq!(restored.profile_for("room-pc"), Profile::Game);
+        assert_eq!(restored.profile_for("macbook"), Profile::Work);
     }
 
     #[test]

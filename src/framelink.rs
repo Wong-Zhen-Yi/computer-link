@@ -17,35 +17,13 @@ use serde::{Deserialize, Serialize};
 use tokio::sync::{mpsc, oneshot};
 
 use crate::pacer::Feedback;
+use crate::profile::ReorderPolicy;
 use crate::proto::VideoFrame;
 
 const VIDEO: u8 = 0;
 const POINTER: u8 = 1;
 /// Pointer shapes are small and go ahead of video.
 const POINTER_PRIORITY: i32 = 1;
-/// Minimum time `Frames::next` waits for an out-of-order earlier frame before
-/// giving up and delivering a newer frame (which triggers a keyframe request).
-const MIN_REORDER_GRACE: Duration = Duration::from_millis(12);
-/// Upper bound on the reorder wait so a permanently stalled stream cannot build
-/// unbounded latency before requesting a keyframe. High enough to absorb a
-/// single QUIC retransmission on relayed/hotspot paths (50–135 ms RTT) while
-/// still jumping immediately to any arriving recovery keyframe.
-const MAX_REORDER_GRACE: Duration = Duration::from_millis(150);
-/// Margin added to one QUIC round trip to cover loss detection and ACK delay
-/// so a single lost packet can be retransmitted without forcing a keyframe.
-const REORDER_RTT_MARGIN: Duration = Duration::from_millis(15);
-
-/// How long to wait for a missing earlier frame and how many newer frames to
-/// buffer ahead for a connection with `rtt`.
-fn reorder_limits(rtt: Duration) -> (Duration, usize) {
-    let grace = rtt
-        .saturating_add(REORDER_RTT_MARGIN)
-        .clamp(MIN_REORDER_GRACE, MAX_REORDER_GRACE);
-    // Leave room for frames arriving at 60 fps during the grace window so the
-    // buffer count doesn't cut the RTT-scaled grace short.
-    let ahead = ((grace.as_millis() as usize) / 16 + 2).clamp(2, 12);
-    (grace, ahead)
-}
 
 /// Sends frames for the host, each on its own stream.
 pub struct Sender {
@@ -201,6 +179,7 @@ enum StreamEvent {
 pub struct Frames {
     conn: quinn::Connection,
     events: mpsc::Receiver<StreamEvent>,
+    reorder: ReorderPolicy,
     ready: BTreeMap<u64, VideoFrame>,
     cancelled: HashSet<u64>,
     last_yielded: Option<u64>,
@@ -228,7 +207,7 @@ impl Frames {
             self.reorder_deadline = None;
             return None;
         }
-        let (grace, max_ahead) = reorder_limits(rtt);
+        let (grace, max_ahead) = self.reorder.limits(rtt);
         let Some(last) = self.last_yielded else {
             // At session start, a smaller delta frame can finish reading before
             // the initial keyframe. Prefer a keyframe immediately, and otherwise
@@ -353,6 +332,7 @@ impl Frames {
 pub fn accept(
     conn: quinn::Connection,
     timings: bool,
+    reorder: ReorderPolicy,
 ) -> (Frames, oneshot::Receiver<quinn::RecvStream>) {
     let (events_tx, events) = mpsc::channel(256);
     let (pointer, pointer_rx) = oneshot::channel();
@@ -408,6 +388,7 @@ pub fn accept(
         Frames {
             conn,
             events,
+            reorder,
             ready: BTreeMap::new(),
             cancelled: HashSet::new(),
             last_yielded: None,
@@ -452,6 +433,7 @@ pub async fn read_feedback(conn: &quinn::Connection) -> Result<Feedback> {
 mod tests {
     use super::*;
     use crate::pacer::Feedback;
+    use crate::profile::Profile;
     use crate::proto::{Cursor, VideoFrame};
     use std::time::Duration;
 
@@ -491,7 +473,7 @@ mod tests {
         for id in 0..5 {
             sender.send(id, frame(id, id == 0, 20_000));
         }
-        let (mut frames, _) = accept(viewer.clone(), false);
+        let (mut frames, _) = accept(viewer.clone(), false, Profile::Game.reorder_policy());
         for id in 0..5 {
             let (got, frame) = frames.next().await.unwrap().unwrap();
             assert_eq!(got, id);
@@ -515,7 +497,7 @@ mod tests {
         sender.send(1, frame(1, false, 4_000_000));
         sender.reset(1);
         sender.send(2, frame(2, true, 1000));
-        let (mut frames, _) = accept(viewer.clone(), false);
+        let (mut frames, _) = accept(viewer.clone(), false, Profile::Game.reorder_policy());
         assert_eq!(frames.next().await.unwrap().unwrap().0, 0);
         assert_eq!(frames.next().await.unwrap().unwrap().0, 2);
     }
@@ -529,7 +511,7 @@ mod tests {
             .unwrap();
         let mut sender = Sender::new(host.clone());
         sender.send(0, frame(0, true, 1000));
-        let (mut frames, pointer) = accept(viewer.clone(), false);
+        let (mut frames, pointer) = accept(viewer.clone(), false, Profile::Game.reorder_policy());
         assert_eq!(frames.next().await.unwrap().unwrap().0, 0);
         let mut pointer = pointer.await.unwrap();
         let msg = crate::proto::read_msg::<Cursor>(&mut pointer)
@@ -560,6 +542,7 @@ mod tests {
         let mut frames = Frames {
             conn: viewer,
             events,
+            reorder: Profile::Game.reorder_policy(),
             ready: BTreeMap::new(),
             cancelled: HashSet::new(),
             last_yielded: None,
@@ -605,6 +588,7 @@ mod tests {
         let mut startup = Frames {
             conn: frames.conn,
             events: events2,
+            reorder: Profile::Game.reorder_policy(),
             ready: BTreeMap::new(),
             cancelled: HashSet::new(),
             last_yielded: None,
@@ -627,9 +611,11 @@ mod tests {
     async fn reorder_grace_scales_with_rtt_so_single_retransmits_land_in_order() {
         let (host, viewer, _client) = connected().await;
         let (_events_tx, events) = mpsc::channel(16);
+        let reorder = Profile::Game.reorder_policy();
         let mut frames = Frames {
             conn: viewer,
             events,
+            reorder,
             ready: BTreeMap::new(),
             cancelled: HashSet::new(),
             last_yielded: None,
@@ -638,8 +624,8 @@ mod tests {
         drop(host);
 
         let rtt = Duration::from_millis(25);
-        let (grace, ahead) = reorder_limits(rtt);
-        assert_eq!(grace, Duration::from_millis(40));
+        let (grace, ahead) = reorder.limits(rtt);
+        assert_eq!(grace, Duration::from_millis(35));
         assert!(ahead >= 3);
 
         let t0 = tokio::time::Instant::now();
@@ -650,8 +636,7 @@ mod tests {
         frames.apply(StreamEvent::Frame(2, frame(2, false, 100)));
         assert!(frames.take_ready(t0, rtt).is_none());
         frames.apply(StreamEvent::Frame(3, frame(3, false, 100)));
-        // After 25 ms (past the old 12 ms cap, within the 40 ms RTT-scaled grace),
-        // we still wait for frame 1 instead of dropping it and forcing a keyframe.
+        // After 25 ms (within the 35 ms RTT-scaled grace), we still wait for frame 1.
         assert!(
             frames
                 .take_ready(t0 + Duration::from_millis(25), rtt)
@@ -671,12 +656,15 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn reorder_grace_covers_high_rtt_hotspot_retransmits() {
+    async fn work_mode_absorbs_high_rtt_retransmits_while_game_caps_wait() {
         let (host, viewer, _client) = connected().await;
         let (_events_tx, events) = mpsc::channel(16);
+        let work = Profile::Work.reorder_policy();
+        let game = Profile::Game.reorder_policy();
         let mut frames = Frames {
             conn: viewer,
             events,
+            reorder: work,
             ready: BTreeMap::new(),
             cancelled: HashSet::new(),
             last_yielded: None,
@@ -685,13 +673,15 @@ mod tests {
         drop(host);
 
         let rtt = Duration::from_millis(90);
-        let (grace, ahead) = reorder_limits(rtt);
-        assert_eq!(grace, Duration::from_millis(105));
-        assert!(ahead >= 8);
+        let (work_grace, work_ahead) = work.limits(rtt);
+        assert_eq!(work_grace, Duration::from_millis(110));
+        assert!(work_ahead >= 8);
         assert_eq!(
-            reorder_limits(Duration::from_millis(250)),
-            (MAX_REORDER_GRACE, 11)
+            work.limits(Duration::from_millis(250)),
+            (Duration::from_millis(150), 11)
         );
+        // Game mode caps reorder wait tighter so gameplay skips to a keyframe instead of freezing.
+        assert_eq!(game.limits(rtt).0, Duration::from_millis(60));
 
         let t0 = tokio::time::Instant::now();
         frames.apply(StreamEvent::Frame(0, frame(0, true, 100)));

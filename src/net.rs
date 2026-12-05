@@ -22,6 +22,7 @@ pub const CERT_NAME: &str = "ord";
 
 /// A short LAN round trip needs less room for outstanding desktop video,
 /// while still fitting a keyframe plus a couple of delta frames during bursts.
+#[cfg(test)]
 pub const LAN_DESKTOP_SEND_WINDOW: u64 = 512 * 1024;
 
 /// How much a file or sync connection keeps unacknowledged. Nothing on it is

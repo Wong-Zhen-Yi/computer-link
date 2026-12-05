@@ -1086,15 +1086,15 @@ mod tests {
             request: Request::FilesTo { folder: None },
         };
         assert_eq!(postcard::to_stdvec(&hello).unwrap(), [2, 7, 0]);
-        assert_eq!(Profile::Work.client_request(), Profile::Game);
+        assert_eq!(Profile::Work.client_request(), Profile::Work);
         assert_eq!(Profile::Game.client_request(), Profile::Game);
         for profile in [Profile::Work, Profile::Game] {
             assert_eq!(profile.fps(), 60);
-            assert_eq!(profile.bitrate_kbps(), 30_000);
             assert_eq!(profile.audio_bitrate(), 128_000);
-            assert_eq!(profile.max_send_age_ms(), 80);
-            assert_eq!(profile.playout_delay_ms(), 0);
+            assert_eq!(profile.playback_policy().playout_delay_ms, 0);
         }
+        assert!(Profile::Game.max_send_age_ms() < Profile::Work.max_send_age_ms());
+        assert!(Profile::Work.bitrate_kbps() > Profile::Game.bitrate_kbps());
     }
 
     #[test]

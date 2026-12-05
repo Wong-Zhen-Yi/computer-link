@@ -663,25 +663,45 @@ If an established desktop connection times out, the viewer keeps its window
 open and tries to reconnect for up to 20 seconds. Closing the window or
 pressing Ctrl+Alt+Q ends the session, including during reconnection.
 
-Both `--profile work` and `--profile game` select the same preset. It captures
-at 60 fps, starts at 30 Mbit/s for H.264 and 128 kbit/s for Opus, and shows
-the newest decoded frame immediately on the client. Each video frame goes on
-its own QUIC stream. A frame the viewer hasn't received 80 ms (plus one round
-trip) after it was encoded is cancelled, and the host asks for a fresh
-keyframe, repeating the request until one arrives. The viewer reports how much
-video is queued on the way every 50 ms. The host lowers the bitrate when
-frames start queueing and raises it again, up to the starting rate, once the
-path is clear. Sound waiting to play is capped at 60 ms, and mouse movement
-that piles up is merged, so neither can fall behind for the rest of a session.
+`--profile work` and `--profile game` now select separate 60 fps remote modes
+with distinct tuning. In the launcher, the Mode switch (`Work` or `Game`) is
+saved per device.
+
+- **Work** focuses on crisp text and UI clarity and uses more of the link's
+  available bandwidth (up to 100 Mbit/s on direct LAN and 80 Mbit/s over
+  Tailscale). It picks higher-quality encoder presets (`preset=p5`,
+  `low-latency` on NVENC, `target-usage=4` on VA-API/QSV, `veryfast` on x264),
+  gives keyframes and redraw bursts a 4-frame VBV budget, and allows wider
+  retransmit windows (180 ms host stale-frame age and up to 150 ms viewer
+  reorder grace) so brief loss finishes cleanly instead of flashing keyframes.
+- **Game** focuses on minimum input-to-photon latency (up to 80 Mbit/s on
+  direct LAN and 60 Mbit/s over Tailscale). It picks the fastest encoder
+  presets (`preset=p3`, `ultra-low-latency` on NVENC, `target-usage=7` on
+  VA-API/QSV, `speed` on AMF, `ultrafast` on x264), holds a tight 2-frame VBV,
+  keeps a ~15% bandwidth headroom margin so queues stay empty, and recovers
+  quickly on stalls (60 ms stale-frame age and at most 60 ms viewer reorder
+  grace).
+
+Both modes stream 128 kbit/s Opus audio and show the newest decoded frame
+immediately on the client with zero playout delay. Each video frame goes on its
+own QUIC stream. The viewer reports queueing delay every 50 ms, and the host
+combines that feedback with measured delivered throughput, app-limited
+detection (so static screens do not inflate the target rate blindly) and
+Quinn's BBR path stats (`cwnd`, `min_rtt`, loss) to ramp up quickly on fast
+links and snap cleanly below bottlenecks during congestion. Sound waiting to
+play is capped at 60 ms, and mouse movement that piles up is merged, so neither
+can fall behind for the rest of a session.
 
 This build uses desktop protocol version 2. Both computers need it: an older
 build refuses its requests (sessions, power, files, previews and remote
 updates) with a version-mismatch error until it updates itself.
 
-Direct LAN desktop sessions start at 45 Mbit/s for H.264, including with the
-legacy Video preset. The measured bitrate can be lower, especially when little
-on screen changes. On LAN, Work and Game also use a 256 KiB host send window
-to limit how much video can build up during brief network slowdowns.
+Direct LAN desktop sessions start at 50 Mbit/s in Work mode and 45 Mbit/s in
+Game mode, while high-RTT non-LAN links (>= 30 ms) start at 12 Mbit/s before
+probing upward. The measured bitrate can be lower when little on screen
+changes. The host scales its QUIC send window to the mode and measured path
+round-trip time so high-speed links can saturate their capacity without letting
+multi-second queues build up.
 
 The host and viewer choose hardware independently. On Linux, the host can use
 NVENC, VA-API, Intel Quick Sync or Vulkan Video. The viewer can also use NVDEC

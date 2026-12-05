@@ -1,58 +1,48 @@
-//! Latency policy for desktop video: which encoded frames go out, which
-//! frames already on the wire are cancelled, when to ask for a keyframe and
-//! what bitrate to encode at. The host runs a `Pacer`, the viewer a
-//! `Receiver`, and the viewer's `Feedback` closes the loop. Both are pure:
-//! callers pass the time in and carry out what comes back, which lets the
-//! tests drive them over a simulated link.
+//! Latency and bandwidth-utilization policy for desktop video: which encoded
+//! frames go out, which frames already on the wire are cancelled, when to ask
+//! for a keyframe and what bitrate to encode at. The host runs a `Pacer`, the
+//! viewer a `Receiver`, and the viewer's `Feedback` closes the loop. Both are
+//! pure: callers pass the time and path telemetry in and carry out what comes
+//! back, which lets the tests drive them over a simulated link.
 
 use std::collections::VecDeque;
 use std::time::Duration;
 
-use crate::profile::Profile;
+#[cfg(test)]
+use crate::profile::PathHint;
+use crate::profile::{EncoderPolicy, PacerPolicy, Profile};
 
-/// Queueing delay the viewer can see before the pacer lowers the bitrate on a
-/// low-RTT link. Leaves headroom for full-size gameplay frames (~96 KB at
-/// 45 Mbit/s) vs tiny idle frames on Wi-Fi so normal serialization variance
-/// doesn't trigger cuts. On higher-RTT links (WAN, mobile hotspots, relayed
-/// Tailscale) the threshold scales up with RTT so normal radio/relay jitter
-/// doesn't crush the bitrate.
-const HIGH_DELAY: Duration = Duration::from_millis(15);
-/// Ceiling on the RTT-scaled high-delay threshold so real bufferbloat is still
-/// caught quickly on high-RTT links.
-const MAX_HIGH_DELAY: Duration = Duration::from_millis(45);
-/// Queueing delay low enough to try a higher bitrate on a low-RTT link. It
-/// isn't zero because a bigger frame takes longer to cross a slow link even
-/// with nothing queued.
-const LOW_DELAY: Duration = Duration::from_millis(8);
-/// Round-trip time above which moderate queueing delay requires two consecutive
-/// reports before cutting bitrate, avoiding false cuts from single cellular or
-/// relay scheduling spikes.
-const JITTER_DEBOUNCE_RTT: Duration = Duration::from_millis(30);
 /// Cap on the extra retransmission allowance added to `max_age + rtt` when
 /// deciding whether an in-flight frame is stale, and to the in-flight keyframe
 /// suppression window.
 const MAX_RETRANSMIT_ALLOWANCE: Duration = Duration::from_millis(120);
-/// How long the bitrate stays put after a cut before it may rise again.
-const HOLD_AFTER_CUT: Duration = Duration::from_millis(500);
-/// How often the bitrate may rise.
-const RAISE_EVERY: Duration = Duration::from_millis(100);
 /// How often the viewer reports.
 const FEEDBACK_EVERY: Duration = Duration::from_millis(50);
-/// Frames waiting for the decoder before the viewer starts skipping to the
-/// next keyframe rather than fall further behind. Large enough to absorb a
-/// burst of frames arriving together from a jittery link or reorder flush
-/// (which a hardware decoder drains in milliseconds while the leaky queue
-/// keeps only the newest picture) without triggering false keyframe storms.
+/// Default decode-queue limit before skipping to a keyframe when not specified
+/// more tightly by a profile.
+#[cfg(test)]
 pub const DECODE_BACKLOG: usize = 12;
+/// Sliding window over which send and delivery rates are measured.
+const RATE_WINDOW: Duration = Duration::from_millis(500);
+/// Minimum active span required before trusting a measured send rate.
+const MIN_SEND_SPAN: Duration = Duration::from_millis(80);
+/// Minimum number of frame samples required before trusting a measured send rate.
+const MIN_SEND_SAMPLES: usize = 4;
+/// Minimum active span required before trusting a measured delivery rate.
+const MIN_RATE_SPAN: Duration = Duration::from_millis(200);
+/// Minimum number of frame samples required before trusting a measured delivery rate.
+const MIN_RATE_SAMPLES: usize = 6;
+/// If encoded bytes are below this fraction of the target bitrate, the encoder
+/// is app-limited (e.g. a mostly static desktop) rather than link-limited.
+const APP_LIMITED_RATIO: f64 = 0.65;
+/// How long a learned bottleneck ceiling stays sticky before probing freely
+/// again in case competing traffic cleared.
+const BOTTLENECK_TTL: Duration = Duration::from_secs(8);
 
 /// The limits a session's video is held to.
 #[derive(Debug, Clone, Copy)]
 pub struct Config {
-    /// A frame not delivered this long (plus round-trip allowances) after it
-    /// was encoded is cancelled.
-    pub max_age: Duration,
-    /// How long to wait for a requested keyframe before asking again.
-    pub keyframe_retry: Duration,
+    pub policy: PacerPolicy,
     /// The bitrate the session starts at. Usually `max_kbps`, or lower on
     /// high-RTT non-LAN links so startup doesn't flood a slow connection.
     pub initial_kbps: u32,
@@ -63,18 +53,33 @@ pub struct Config {
 }
 
 impl Config {
+    pub fn from_encoder(enc: EncoderPolicy) -> Self {
+        Self {
+            policy: enc.profile.pacer_policy(),
+            initial_kbps: enc.initial_kbps,
+            max_kbps: enc.max_kbps,
+            min_kbps: enc.min_kbps,
+        }
+    }
+
+    #[cfg(test)]
     pub fn new(profile: Profile, max_kbps: u32) -> Self {
         Self {
-            max_age: Duration::from_millis(profile.max_send_age_ms()),
-            keyframe_retry: Duration::from_millis(100),
+            policy: profile.pacer_policy(),
             initial_kbps: max_kbps,
             max_kbps,
             min_kbps: 1_000.min(max_kbps),
         }
     }
 
+    #[cfg(test)]
+    pub fn for_path(profile: Profile, path: PathHint) -> Self {
+        Self::from_encoder(profile.encoder_policy(path))
+    }
+
     /// Starts the session at `initial_kbps` (clamped to `[min_kbps, max_kbps]`)
     /// while still allowing the pacer to climb up to `max_kbps`.
+    #[cfg(test)]
     pub fn with_initial_kbps(mut self, initial_kbps: u32) -> Self {
         self.initial_kbps = initial_kbps.clamp(self.min_kbps, self.max_kbps);
         self
@@ -87,6 +92,19 @@ impl Config {
 pub struct Encoded {
     pub seq: u64,
     pub keyframe: bool,
+    /// Encoded payload size in bytes, used for goodput and app-limited tracking.
+    pub bytes: usize,
+}
+
+/// Snapshot of transport path telemetry (e.g. from Quinn's `PathStats`).
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct PathSample {
+    pub rtt: Duration,
+    pub min_rtt: Duration,
+    /// Congestion window in bytes, or 0 when unavailable.
+    pub cwnd: u64,
+    /// Cumulative packets lost on this path.
+    pub lost_packets: u64,
 }
 
 /// What the viewer reports back, every 50 ms.
@@ -115,6 +133,146 @@ pub enum Action {
 struct InFlight {
     id: u64,
     sent: Duration,
+    bytes: usize,
+}
+
+/// Internal seam: tracks recent sent and delivered video rates plus BBR path
+/// capacity hints so the pacer can separate link-limited from app-limited
+/// traffic and converge quickly on available bandwidth.
+#[derive(Default)]
+struct BandwidthTracker {
+    sent: VecDeque<(Duration, u64)>,
+    acked: VecDeque<(Duration, u64)>,
+    total_acked_bytes: u64,
+    min_rtt: Duration,
+    cwnd: u64,
+    last_lost_packets: u64,
+    recent_loss_at: Option<Duration>,
+}
+
+impl BandwidthTracker {
+    fn on_sent(&mut self, now: Duration, bytes: usize) {
+        if bytes == 0 {
+            return;
+        }
+        self.sent.push_back((now, bytes as u64));
+        Self::prune(&mut self.sent, now);
+    }
+
+    fn on_delivered(&mut self, now: Duration, bytes: usize) {
+        if bytes == 0 {
+            return;
+        }
+        self.total_acked_bytes = self.total_acked_bytes.saturating_add(bytes as u64);
+        self.acked.push_back((now, bytes as u64));
+        Self::prune(&mut self.acked, now);
+    }
+
+    fn on_path(&mut self, now: Duration, sample: PathSample) {
+        if !sample.min_rtt.is_zero() {
+            self.min_rtt = if self.min_rtt.is_zero() {
+                sample.min_rtt
+            } else {
+                self.min_rtt.min(sample.min_rtt)
+            };
+        }
+        self.cwnd = sample.cwnd;
+        if sample.lost_packets > self.last_lost_packets {
+            self.recent_loss_at = Some(now);
+        }
+        self.last_lost_packets = sample.lost_packets;
+    }
+
+    fn send_kbps(&mut self, now: Duration) -> Option<u32> {
+        Self::prune(&mut self.sent, now);
+        Self::rate_kbps(&self.sent, MIN_SEND_SAMPLES, MIN_SEND_SPAN)
+    }
+
+    fn delivered_kbps(&mut self, now: Duration) -> Option<u32> {
+        Self::prune(&mut self.acked, now);
+        Self::rate_kbps(&self.acked, MIN_RATE_SAMPLES, MIN_RATE_SPAN)
+    }
+
+    /// True when the encoder is emitting far fewer bytes than `target_kbps`
+    /// (for example, a mostly static Work desktop), so zero queueing delay does
+    /// not prove the link can absorb a higher bitrate.
+    fn is_app_limited(&mut self, now: Duration, target_kbps: u32) -> bool {
+        if self.sent.is_empty() {
+            return false;
+        }
+        let Some(send_kbps) = self.send_kbps(now) else {
+            // Wait until the short initial send window warms up before probing upward.
+            return true;
+        };
+        (send_kbps as f64) < (target_kbps as f64) * APP_LIMITED_RATIO
+    }
+
+    /// Conservative transport capacity hint from BBR's `cwnd` and `min_rtt`,
+    /// once enough bytes have been delivered to leave QUIC's initial window.
+    fn bbr_capacity_kbps(&self, now: Duration, rtt: Duration, low_delay: Duration) -> Option<u32> {
+        // Require a real RTT, a non-trivial cwnd, and no loss in the last 500 ms.
+        if self.cwnd < 64 * 1024 || self.total_acked_bytes < 256 * 1024 {
+            return None;
+        }
+        if self
+            .recent_loss_at
+            .is_some_and(|at| now.saturating_sub(at) < Duration::from_millis(500))
+        {
+            return None;
+        }
+        let min_rtt = if self.min_rtt.is_zero() {
+            rtt
+        } else {
+            self.min_rtt
+        };
+        let min_rtt_us = min_rtt.as_micros() as u64;
+        if min_rtt_us < 500 {
+            return None;
+        }
+        // Only trust BBR headroom when standing queue is small.
+        if rtt.saturating_sub(min_rtt) > low_delay {
+            return None;
+        }
+        // BBR maintains cwnd near ~2 * BDP in steady state, so cwnd / (2 * min_rtt)
+        // approximates bottleneck bytes/s: (cwnd * 8 / 2) bits / (min_rtt_us / 1e6 s) / 1000.
+        let kbps = (u128::from(self.cwnd) * 4_000) / u128::from(min_rtt_us);
+        u32::try_from(kbps).ok().or(Some(u32::MAX))
+    }
+
+    fn prune(samples: &mut VecDeque<(Duration, u64)>, now: Duration) {
+        while samples
+            .front()
+            .is_some_and(|(at, _)| now.saturating_sub(*at) > RATE_WINDOW)
+        {
+            samples.pop_front();
+        }
+    }
+
+    fn rate_kbps(
+        samples: &VecDeque<(Duration, u64)>,
+        min_samples: usize,
+        min_span: Duration,
+    ) -> Option<u32> {
+        if samples.len() < min_samples {
+            return None;
+        }
+        let first = samples.front()?.0;
+        let last = samples.back()?.0;
+        let raw_span = last.saturating_sub(first);
+        if raw_span < min_span {
+            return None;
+        }
+        // Add one average inter-sample interval so N frames spanning (N-1) intervals
+        // don't overestimate throughput by N/(N-1).
+        let span = raw_span + raw_span / (samples.len() as u32 - 1);
+        let span_us = span.as_micros();
+        if span_us == 0 {
+            return None;
+        }
+        let total_bytes: u128 = samples.iter().map(|(_, b)| u128::from(*b)).sum();
+        let kbps = (total_bytes * 8_000) / span_us;
+        u32::try_from(kbps).ok().or(Some(u32::MAX))
+    }
 }
 
 /// Decides, frame by frame, what reaches the viewer. Times are durations since
@@ -136,10 +294,17 @@ pub struct Pacer {
     /// Consecutive feedback intervals above `high_delay`, used to ignore
     /// single-interval jitter spikes on high-RTT links.
     high_delay_streak: u8,
+    /// True while ramping from a conservative starting bitrate before the first
+    /// congestion signal.
+    in_startup: bool,
+    /// Most recent measured bottleneck throughput and when congestion hit it.
+    bottleneck: Option<(u32, Duration)>,
+    bw: BandwidthTracker,
 }
 
 impl Pacer {
     pub fn new(config: Config) -> Self {
+        let initial = config.initial_kbps.clamp(config.min_kbps, config.max_kbps);
         Self {
             config,
             rtt: Duration::ZERO,
@@ -148,19 +313,23 @@ impl Pacer {
             last_request: None,
             last_keyframe: None,
             in_flight: VecDeque::new(),
-            kbps: config.initial_kbps.clamp(config.min_kbps, config.max_kbps),
+            kbps: initial,
             last_cut: None,
             last_raise: Duration::ZERO,
             high_delay_streak: 0,
+            in_startup: initial < config.max_kbps,
+            bottleneck: None,
+            bw: BandwidthTracker::default(),
         }
     }
 
     /// RTT-scaled queueing delay thresholds `(low, high)`. Low-RTT LAN/Wi-Fi
-    /// keeps the tight 8/15 ms thresholds; high-RTT cellular/relayed paths
-    /// scale up (capped at 22.5/45 ms) to tolerate normal link jitter.
+    /// keeps the mode's tight thresholds; high-RTT cellular/relayed paths scale
+    /// up (capped at `policy.max_high_delay`) to tolerate normal link jitter.
     fn delay_thresholds(&self) -> (Duration, Duration) {
-        let high = HIGH_DELAY.max((self.rtt * 2) / 5).min(MAX_HIGH_DELAY);
-        let low = LOW_DELAY.max(high / 2);
+        let p = self.config.policy;
+        let high = p.high_delay.max((self.rtt * 2) / 5).min(p.max_high_delay);
+        let low = p.low_delay.max(high / 2);
         (low, high)
     }
 
@@ -172,8 +341,15 @@ impl Pacer {
     }
 
     /// The connection's current round-trip time.
+    #[cfg(test)]
     pub fn round_trip(&mut self, rtt: Duration) {
         self.rtt = rtt;
+    }
+
+    /// Feeds transport path statistics (RTT, min RTT, BBR cwnd, loss counters).
+    pub fn path_stats(&mut self, now: Duration, sample: PathSample) {
+        self.rtt = sample.rtt;
+        self.bw.on_path(now, sample);
     }
 
     /// The encoder put out `frame` at `now`.
@@ -192,17 +368,22 @@ impl Pacer {
         if self.waiting_keyframe {
             return actions;
         }
+        self.bw.on_sent(now, frame.bytes);
         self.in_flight.push_back(InFlight {
             id: frame.seq,
             sent: now,
+            bytes: frame.bytes,
         });
         actions.push(Action::Send { id: frame.seq });
         actions
     }
 
-    /// Every byte of frame `id` reached the viewer.
-    pub fn delivered(&mut self, id: u64) {
-        self.in_flight.retain(|f| f.id != id);
+    /// Every byte of frame `id` reached the viewer at `now`.
+    pub fn delivered(&mut self, now: Duration, id: u64) {
+        if let Some(pos) = self.in_flight.iter().position(|f| f.id == id) {
+            let frame = self.in_flight.remove(pos).unwrap();
+            self.bw.on_delivered(now, frame.bytes);
+        }
     }
 
     /// The viewer reported.
@@ -218,16 +399,21 @@ impl Pacer {
         let (low_delay, high_delay) = self.delay_thresholds();
         if feedback.queue_delay > high_delay {
             self.high_delay_streak = self.high_delay_streak.saturating_add(1);
-            let immediate = self.rtt <= JITTER_DEBOUNCE_RTT
+            let immediate = self.rtt <= self.config.policy.jitter_debounce_rtt
                 || feedback.queue_delay > high_delay.saturating_mul(2);
             if immediate || self.high_delay_streak >= 2 {
                 self.high_delay_streak = 0;
-                self.cut(now, 0.8, &mut actions);
+                self.cut(
+                    now,
+                    self.config.policy.delay_cut_factor,
+                    false,
+                    &mut actions,
+                );
             }
         } else {
             self.high_delay_streak = 0;
             if feedback.queue_delay < low_delay && !feedback.need_keyframe {
-                self.raise(now, &mut actions);
+                self.raise(now, low_delay, &mut actions);
             }
         }
         actions
@@ -236,7 +422,7 @@ impl Pacer {
     /// Called regularly (every few milliseconds) and before every event.
     pub fn tick(&mut self, now: Duration) -> Vec<Action> {
         let mut actions = Vec::new();
-        let deadline = self.config.max_age + self.rtt + self.retransmit_allowance();
+        let deadline = self.config.policy.max_age + self.rtt + self.retransmit_allowance();
         if self
             .in_flight
             .front()
@@ -245,7 +431,7 @@ impl Pacer {
             // The oldest frame is stale, and every later delta depends on it.
             self.cancel_in_flight(&mut actions);
             self.high_delay_streak = 0;
-            self.cut(now, 0.6, &mut actions);
+            self.cut(now, self.config.policy.stale_cut_factor, true, &mut actions);
             self.need_keyframe(now, &mut actions);
         } else if self.waiting_keyframe {
             self.request_keyframe(now, &mut actions);
@@ -258,8 +444,9 @@ impl Pacer {
     }
 
     /// Lowers the bitrate, at most once per round trip so a cut can take
-    /// effect before the next.
-    fn cut(&mut self, now: Duration, factor: f64, actions: &mut Vec<Action>) {
+    /// effect before the next. When goodput is known, anchors the cut toward
+    /// the link's delivered rate scaled by the mode's `target_utilization`.
+    fn cut(&mut self, now: Duration, factor: f64, hard: bool, actions: &mut Vec<Action>) {
         let settle = self.rtt + FEEDBACK_EVERY;
         if self
             .last_cut
@@ -268,23 +455,87 @@ impl Pacer {
             return;
         }
         self.last_cut = Some(now);
-        let kbps = ((self.kbps as f64 * factor) as u32).max(self.config.min_kbps);
-        self.set(kbps, actions);
+        self.in_startup = false;
+        let mult = (self.kbps as f64 * factor) as u32;
+        let kbps = if let Some(delivered) = self.bw.delivered_kbps(now)
+            && !self.bw.is_app_limited(now, self.kbps)
+        {
+            self.bottleneck = Some((delivered.max(self.config.min_kbps), now));
+            let anchored = (delivered as f64 * self.config.policy.target_utilization) as u32;
+            let floor = (self.kbps as f64 * 0.45) as u32;
+            if hard {
+                mult.min(anchored.max(floor))
+            } else {
+                // On soft queueing delay, anchor near target_utilization of the
+                // measured delivery rate while always backing off at least a notch.
+                let soft_cap = (self.kbps as f64 * 0.94) as u32;
+                anchored.max(floor).min(soft_cap)
+            }
+        } else {
+            mult
+        };
+        self.set(kbps.max(self.config.min_kbps), actions);
     }
 
-    /// Raises the bitrate a step while the path stays clear.
-    fn raise(&mut self, now: Duration, actions: &mut Vec<Action>) {
+    /// Raises the bitrate while the path stays clear, probing faster when
+    /// below estimated capacity and gently near a learned bottleneck.
+    fn raise(&mut self, now: Duration, low_delay: Duration, actions: &mut Vec<Action>) {
+        let p = self.config.policy;
         if self
             .last_cut
-            .is_some_and(|at| now.saturating_sub(at) < HOLD_AFTER_CUT)
-            || now.saturating_sub(self.last_raise) < RAISE_EVERY
+            .is_some_and(|at| now.saturating_sub(at) < p.hold_after_cut)
         {
             return;
         }
+        // Don't inflate bitrate blindly when the desktop is mostly static and
+        // already using far less than its current budget.
+        if self.kbps >= self.config.initial_kbps && self.bw.is_app_limited(now, self.kbps) {
+            return;
+        }
+
+        // Expire old bottleneck memory, or clear it early when BBR reports
+        // clear transport headroom above the old ceiling.
+        if let Some((limit, at)) = self.bottleneck {
+            let expired = now.saturating_sub(at) >= BOTTLENECK_TTL;
+            let bbr_clear = self
+                .bw
+                .bbr_capacity_kbps(now, self.rtt, low_delay)
+                .is_some_and(|cap| cap as f64 >= limit as f64 * 1.25);
+            if expired || bbr_clear {
+                self.bottleneck = None;
+            }
+        }
+
+        let near_bottleneck = self.bottleneck.is_some_and(|(limit, _)| {
+            self.kbps as f64 >= limit as f64 * p.target_utilization * 0.92
+        });
+        // Latency-first modes probe more cautiously once sitting at their target
+        // utilization near a known bottleneck, keeping queues empty.
+        let spacing = if near_bottleneck && p.target_utilization < 0.90 {
+            p.raise_every.saturating_mul(2)
+        } else {
+            p.raise_every
+        };
+        if now.saturating_sub(self.last_raise) < spacing {
+            return;
+        }
         self.last_raise = now;
-        let max_step = (self.config.max_kbps / 40).max(100);
-        let step = (self.kbps / 15).clamp(100, max_step);
+
+        let bbr_headroom = self
+            .bw
+            .bbr_capacity_kbps(now, self.rtt, low_delay)
+            .is_some_and(|cap| (cap as f64) * p.target_utilization > self.kbps as f64 * 1.2);
+        let fraction = if self.in_startup || !near_bottleneck || bbr_headroom {
+            p.fast_raise_fraction
+        } else {
+            p.cruise_raise_fraction
+        };
+        let max_step = (self.config.max_kbps / 10).max(500);
+        let step = ((self.kbps as f64 * fraction) as u32).clamp(100, max_step);
         let kbps = (self.kbps + step).min(self.config.max_kbps);
+        if kbps >= self.config.max_kbps {
+            self.in_startup = false;
+        }
         self.set(kbps, actions);
     }
 
@@ -307,7 +558,7 @@ impl Pacer {
     fn request_keyframe(&mut self, now: Duration, actions: &mut Vec<Action>) {
         if self
             .last_request
-            .is_some_and(|at| now.saturating_sub(at) < self.config.keyframe_retry)
+            .is_some_and(|at| now.saturating_sub(at) < self.config.policy.keyframe_retry)
         {
             return;
         }
@@ -345,6 +596,9 @@ pub struct Receiver {
     /// Frames waiting for the decoder before skipping to a keyframe. None
     /// with playout delay, where frames wait for their time on purpose.
     backlog_limit: Option<usize>,
+    /// Neutral delay reported during a stall so the host doesn't mistake a
+    /// missing-frame interval for a clear path.
+    neutral_delay: Duration,
     last: Option<u64>,
     waiting_keyframe: bool,
     /// Set when `waiting_keyframe` just became true so the caller can send a
@@ -359,7 +613,8 @@ pub struct Receiver {
 impl Receiver {
     pub fn new(profile: Profile) -> Self {
         Self {
-            backlog_limit: (profile.playout_delay_ms() == 0).then_some(DECODE_BACKLOG),
+            backlog_limit: profile.playback_policy().decode_backlog_limit,
+            neutral_delay: profile.pacer_policy().low_delay,
             last: None,
             waiting_keyframe: false,
             urgent_keyframe: false,
@@ -411,7 +666,7 @@ impl Receiver {
         self.urgent_keyframe = false;
         self.last_report = Some(now);
         Some(Feedback {
-            queue_delay: self.least.take().unwrap_or(LOW_DELAY),
+            queue_delay: self.least.take().unwrap_or(self.neutral_delay),
             need_keyframe: self.waiting_keyframe,
         })
     }
@@ -429,7 +684,7 @@ impl Receiver {
             // No frame arrived since the last report (a stall). Never report
             // 0 ms, which would make the pacer raise the bitrate mid-stall.
             // If we need a keyframe, report the neutral deadband value.
-            None if self.waiting_keyframe => LOW_DELAY,
+            None if self.waiting_keyframe => self.neutral_delay,
             None => return None,
         };
         self.last_report = Some(now);
@@ -451,7 +706,11 @@ mod tests {
     }
 
     fn frame(seq: u64, keyframe: bool) -> Encoded {
-        Encoded { seq, keyframe }
+        Encoded {
+            seq,
+            keyframe,
+            bytes: 0,
+        }
     }
 
     fn sent(actions: &[Action]) -> Vec<u64> {
@@ -498,6 +757,10 @@ mod tests {
         capacity: f64,
         one_way: Duration,
         kbps: u32,
+        /// Multiplier on encoded frame bytes (< 1.0 simulates an idle desktop).
+        activity: f64,
+        /// When true, feeds synthetic BBR `PathSample` stats each tick.
+        feed_bbr: bool,
         want_keyframe: bool,
         seq: u64,
         queue: VecDeque<Packet>,
@@ -523,7 +786,8 @@ mod tests {
 
     impl Sim {
         fn new(capacity_mbit: f64, one_way_ms: u64) -> Self {
-            Self::with_config(
+            Self::with_profile(
+                Profile::Game,
                 capacity_mbit,
                 one_way_ms,
                 Config::new(Profile::Game, 30_000),
@@ -531,15 +795,26 @@ mod tests {
         }
 
         fn with_config(capacity_mbit: f64, one_way_ms: u64, config: Config) -> Self {
+            Self::with_profile(Profile::Game, capacity_mbit, one_way_ms, config)
+        }
+
+        fn with_profile(
+            profile: Profile,
+            capacity_mbit: f64,
+            one_way_ms: u64,
+            config: Config,
+        ) -> Self {
             let mut pacer = Pacer::new(config);
             pacer.round_trip(MS * (2 * one_way_ms) as u32);
             Self {
                 now: Duration::ZERO,
                 pacer,
-                receiver: Receiver::new(Profile::Game),
+                receiver: Receiver::new(profile),
                 capacity: capacity_mbit * 1e6,
                 one_way: MS * one_way_ms as u32,
                 kbps: config.initial_kbps,
+                activity: 1.0,
+                feed_bbr: false,
                 want_keyframe: true,
                 seq: 0,
                 queue: VecDeque::new(),
@@ -587,17 +862,38 @@ mod tests {
 
         fn step(&mut self) {
             let ms = self.now.as_millis() as u64;
+            if self.feed_bbr && ms.is_multiple_of(20) {
+                let min_rtt = self.one_way * 2;
+                let queued_bytes: f64 = self.queue.iter().map(|p| p.remaining).sum();
+                let queue_ms = (queued_bytes * 8.0 / self.capacity * 1000.0) as u64;
+                let rtt = min_rtt + MS * queue_ms as u32;
+                let bdp_bytes = (self.capacity / 8.0) * min_rtt.as_secs_f64();
+                self.pacer.path_stats(
+                    self.now,
+                    PathSample {
+                        rtt,
+                        min_rtt,
+                        cwnd: (bdp_bytes * 2.0).max(65_536.0) as u64,
+                        lost_packets: 0,
+                    },
+                );
+            }
             // 60 fps: a frame on every 50 ms boundary and two more between.
             if ms * 60 / 1000 != (ms + 1) * 60 / 1000 || ms == 0 {
                 let keyframe = std::mem::take(&mut self.want_keyframe);
                 self.keyframes += keyframe as usize;
                 // CBR frames average the bitrate; a keyframe fills the
                 // two-frame VBV.
-                let delta = self.kbps as usize * 1000 / 8 / 60;
-                let bytes = if keyframe { delta * 2 } else { delta };
+                let delta = ((self.kbps as f64 * self.activity) * 1000.0 / 8.0 / 60.0) as usize;
+                let bytes = if keyframe {
+                    delta.max(512) * 2
+                } else {
+                    delta.max(256)
+                };
                 let frame = Encoded {
                     seq: self.seq,
                     keyframe,
+                    bytes,
                 };
                 self.seq += 1;
                 let actions = self.pacer.encoded(self.now, frame);
@@ -666,7 +962,7 @@ mod tests {
             let (due, rest): (Vec<_>, Vec<_>) = self.acks.drain(..).partition(|a| a.0 <= now);
             self.acks = rest;
             for (_, id) in due {
-                self.pacer.delivered(id);
+                self.pacer.delivered(now, id);
             }
             let (due, rest): (Vec<_>, Vec<_>) = self.feedback.drain(..).partition(|f| f.0 <= now);
             self.feedback = rest;
@@ -715,6 +1011,91 @@ mod tests {
     }
 
     #[test]
+    fn fast_lan_uses_high_bandwidth_for_game_and_work() {
+        let lan = PathHint::new(true, 2 * MS);
+        let mut game = Sim::with_profile(
+            Profile::Game,
+            250.0,
+            1,
+            Config::for_path(Profile::Game, lan),
+        );
+        game.feed_bbr = true;
+        game.run(4_000);
+        let (_, game_p95) = game.shown_since(Duration::from_secs(1));
+        assert!(
+            game.kbps >= 75_000,
+            "game only reached {} kbit/s",
+            game.kbps
+        );
+        assert!(game_p95 < 15 * MS, "game p95 delay {game_p95:?}");
+        assert_eq!(game.keyframes, 1);
+
+        let mut work = Sim::with_profile(
+            Profile::Work,
+            250.0,
+            1,
+            Config::for_path(Profile::Work, lan),
+        );
+        work.feed_bbr = true;
+        work.run(4_000);
+        let (_, work_p95) = work.shown_since(Duration::from_secs(1));
+        assert!(
+            work.kbps >= 95_000,
+            "work only reached {} kbit/s",
+            work.kbps
+        );
+        assert!(work_p95 < 15 * MS, "work p95 delay {work_p95:?}");
+        assert_eq!(work.keyframes, 1);
+    }
+
+    #[test]
+    fn work_mode_uses_more_bandwidth_while_game_mode_keeps_lower_delay() {
+        let lan = PathHint::new(true, 4 * MS);
+        let mut game =
+            Sim::with_profile(Profile::Game, 40.0, 2, Config::for_path(Profile::Game, lan));
+        game.run(12_000);
+        let mut work =
+            Sim::with_profile(Profile::Work, 40.0, 2, Config::for_path(Profile::Work, lan));
+        work.run(12_000);
+
+        let (game_shown, game_p95) = game.shown_since(Duration::from_secs(4));
+        let (work_shown, work_p95) = work.shown_since(Duration::from_secs(4));
+        let game_kbps = game.bitrate_since(Duration::from_secs(4));
+        let work_kbps = work.bitrate_since(Duration::from_secs(4));
+
+        assert!(game_shown >= 460, "game showed {game_shown} of 480 frames");
+        assert!(work_shown >= 460, "work showed {work_shown} of 480 frames");
+        assert!(
+            work_kbps > game_kbps,
+            "work ({work_kbps} kbit/s) should use more of the 40 Mbit/s link than game ({game_kbps} kbit/s)"
+        );
+        assert!(
+            work_kbps >= 34_000,
+            "work only averaged {work_kbps} kbit/s on a 40 Mbit/s link"
+        );
+        assert!(
+            game_p95 <= work_p95 + 2 * MS && game_p95 < 30 * MS,
+            "game p95 ({game_p95:?}) should stay tight vs work ({work_p95:?})"
+        );
+    }
+
+    #[test]
+    fn idle_work_screen_does_not_inflate_bitrate_above_link_capacity() {
+        let wan = PathHint::new(false, 20 * MS);
+        let config = Config::for_path(Profile::Work, wan);
+        let start = config.initial_kbps;
+        let mut sim = Sim::with_profile(Profile::Work, 20.0, 10, config);
+        // Static desktop emitting ~10% of target bitrate.
+        sim.activity = 0.10;
+        sim.run(4_000);
+        assert_eq!(
+            sim.kbps, start,
+            "idle screen should not blindly inflate bitrate from {start} to {}",
+            sim.kbps
+        );
+    }
+
+    #[test]
     fn a_link_slower_than_the_bitrate_keeps_delay_bounded() {
         let mut sim = Sim::new(10.0, 5);
         sim.run(12_000);
@@ -728,12 +1109,13 @@ mod tests {
     #[test]
     fn bitrate_climbs_back_once_the_link_recovers() {
         let mut sim = Sim::new(10.0, 5);
+        sim.feed_bbr = true;
         sim.run(6_000);
         sim.capacity = 100e6;
-        sim.run(14_000);
-        let kbps = sim.bitrate_since(Duration::from_secs(16));
+        sim.run(10_000);
+        let kbps = sim.bitrate_since(Duration::from_secs(12));
         assert!(kbps >= 27_000, "averaged {kbps} kbit/s");
-        let (_, p95) = sim.shown_since(Duration::from_secs(14));
+        let (_, p95) = sim.shown_since(Duration::from_secs(12));
         assert!(p95 < 20 * MS, "95th percentile delay {p95:?}");
     }
 
@@ -757,7 +1139,7 @@ mod tests {
         let mut p = pacer();
         p.round_trip(20 * MS);
         p.encoded(Duration::ZERO, frame(0, true));
-        p.delivered(0);
+        p.delivered(10 * MS, 0);
         let lost = p.encoded(16 * MS, frame(2, false));
         assert!(lost.contains(&Action::RequestKeyframe));
         assert_eq!(sent(&p.encoded(33 * MS, frame(3, true))), [3]);
@@ -821,16 +1203,17 @@ mod tests {
 
     #[test]
     fn a_fast_high_rtt_link_climbs_from_conservative_start_to_full_bitrate() {
-        let config = Config::new(Profile::Game, 30_000).with_initial_kbps(12_000);
-        let mut sim = Sim::with_config(100.0, 30, config);
+        let wan = PathHint::new(false, 60 * MS);
+        let config = Config::for_path(Profile::Game, wan);
+        let mut sim = Sim::with_profile(Profile::Game, 100.0, 30, config);
         sim.run(6_000);
         let (shown, _) = sim.shown_since(Duration::ZERO);
         assert!(shown >= 355, "only {shown} of 360 frames shown");
         assert_eq!(sim.keyframes, 1);
+        let kbps = sim.bitrate_since(Duration::from_secs(4));
         assert!(
-            sim.bitrate_since(Duration::from_secs(4)) >= 28_000,
-            "averaged {} kbit/s",
-            sim.bitrate_since(Duration::from_secs(4))
+            kbps >= 50_000,
+            "fast 100 Mbit/s WAN only climbed to {kbps} kbit/s"
         );
     }
 
@@ -851,7 +1234,7 @@ mod tests {
     fn a_keyframe_cancels_older_frames_still_on_the_wire() {
         let mut p = pacer();
         assert_eq!(sent(&p.encoded(Duration::ZERO, frame(0, true))), [0]);
-        p.delivered(0);
+        p.delivered(10 * MS, 0);
         assert_eq!(sent(&p.encoded(16 * MS, frame(1, false))), [1]);
         assert_eq!(sent(&p.encoded(33 * MS, frame(2, false))), [2]);
         let actions = p.encoded(50 * MS, frame(3, true));
@@ -891,25 +1274,26 @@ mod tests {
     #[test]
     fn a_stall_without_frames_never_reports_zero_delay() {
         let mut r = Receiver::new(Profile::Game);
+        let neutral = Profile::Game.pacer_policy().low_delay;
         assert!(r.arrived(Duration::ZERO, 0, true, Duration::ZERO, 0));
         assert!(r.feedback(50 * MS).is_some());
         // No frame arrives during the next 50 ms: do not emit a fake 0 ms report.
         assert_eq!(r.feedback(100 * MS), None);
         // After a gap, urgent feedback fires right away, and a follow-up stall
-        // report keeps asking for a keyframe without reporting < LOW_DELAY.
+        // report keeps asking for a keyframe without reporting < neutral.
         assert!(!r.arrived(116 * MS, 2, false, 116 * MS, 0));
         let urgent = r.take_urgent_feedback(116 * MS).unwrap();
         assert!(urgent.need_keyframe);
         assert_eq!(r.take_urgent_feedback(116 * MS), None);
         let retry = r.feedback(170 * MS).unwrap();
         assert!(retry.need_keyframe);
-        assert!(retry.queue_delay >= LOW_DELAY);
+        assert!(retry.queue_delay >= neutral);
 
         // Even if a keyframe request arrives with 0 ms delay after a cut,
         // the pacer must not raise the bitrate while the viewer is missing frames.
         let mut p = pacer();
         p.encoded(Duration::ZERO, frame(0, true));
-        p.delivered(0);
+        p.delivered(10 * MS, 0);
         let cut = p.feedback(
             50 * MS,
             Feedback {
