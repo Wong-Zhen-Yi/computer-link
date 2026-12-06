@@ -274,6 +274,14 @@ A background host switches to the installed version when no desktop session
 is active. If you started hosting with `cl host`, restart that process to
 use the new version.
 
+Computer Link also updates other devices on your tailnet automatically once a
+new commit is pushed to the remote default branch. The background host watches
+the source checkout's remote branch and periodically fetches upstream; when a
+new commit appears (or a device comes online running an older commit), it sends
+a remote update request over Tailscale to each capable host running a different
+commit, and updates itself when idle. When background hosting is off, the open
+launcher propagates new commits to your other online devices the same way.
+
 ## Use
 
 Only one launcher opens per login. Opening Computer Link again brings the open launcher

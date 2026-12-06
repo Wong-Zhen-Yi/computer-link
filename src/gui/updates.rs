@@ -28,7 +28,7 @@ use anyhow::Result;
 use eframe::egui::{self, RichText, Ui};
 
 use super::widgets::{Button, Icon, Kind};
-use super::{Gui, push_log, theme};
+use super::{AppState, Gui, push_log, theme};
 use crate::client::UpdateOutcome;
 use crate::update::{self, Check};
 
@@ -65,6 +65,11 @@ pub(super) struct Watch {
     /// Commits other hosts reported that differ from this build and already
     /// led to a check, so each one checks once instead of on every look.
     compared: HashSet<String>,
+    /// The latest full upstream commit seen from `update::check`.
+    upstream: Option<String>,
+    /// Tailscale peer IDs already sent an automatic update request for
+    /// `upstream` (used when background hosting is not running).
+    propagated: HashSet<String>,
 }
 
 #[derive(Default)]
@@ -108,79 +113,6 @@ fn finished<T>(job: &Receiver<Result<T>>) -> Option<Result<T>> {
         Err(TryRecvError::Empty) => None,
         Err(TryRecvError::Disconnected) => Some(Err(anyhow::anyhow!("the update stopped"))),
     }
-}
-
-/// Whether a full-screen program, usually a game, is in front, so updates
-/// wait instead of starting programs, using the CPU or opening a window.
-#[cfg(windows)]
-fn fullscreen_app() -> bool {
-    use windows_sys::Win32::Graphics::Gdi::{
-        GetMonitorInfoW, MONITOR_DEFAULTTONULL, MONITORINFO, MonitorFromWindow,
-    };
-    use windows_sys::Win32::UI::Shell::{
-        QUNS_BUSY, QUNS_PRESENTATION_MODE, QUNS_RUNNING_D3D_FULL_SCREEN,
-        SHQueryUserNotificationState,
-    };
-    use windows_sys::Win32::UI::WindowsAndMessaging::{
-        GetClassNameW, GetForegroundWindow, GetShellWindow, GetWindowRect, GetWindowThreadProcessId,
-    };
-
-    // What Windows uses to hold back notifications: exclusive full-screen
-    // Direct3D, full-screen windows and presentation mode.
-    let mut state = 0;
-    // SAFETY: state is a valid out pointer.
-    if unsafe { SHQueryUserNotificationState(&mut state) } >= 0
-        && matches!(
-            state,
-            QUNS_BUSY | QUNS_RUNNING_D3D_FULL_SCREEN | QUNS_PRESENTATION_MODE
-        )
-    {
-        return true;
-    }
-
-    // Borderless games Windows doesn't count: the foreground window covers
-    // its whole monitor, taskbar included.
-    // SAFETY: plain Win32 calls on the foreground window handle, which may
-    // close meanwhile; each call then fails and is checked.
-    unsafe {
-        let window = GetForegroundWindow();
-        if window.is_null() || window == GetShellWindow() {
-            return false;
-        }
-        let mut pid = 0;
-        GetWindowThreadProcessId(window, &mut pid);
-        if pid == std::process::id() {
-            return false;
-        }
-        // The desktop behind the icons.
-        let mut class = [0u16; 16];
-        let len = GetClassNameW(window, class.as_mut_ptr(), class.len() as i32);
-        let class = String::from_utf16_lossy(&class[..len.max(0) as usize]);
-        if class == "WorkerW" || class == "Progman" {
-            return false;
-        }
-        let monitor = MonitorFromWindow(window, MONITOR_DEFAULTTONULL);
-        let mut info: MONITORINFO = std::mem::zeroed();
-        info.cbSize = std::mem::size_of::<MONITORINFO>() as u32;
-        let mut rect = std::mem::zeroed();
-        if monitor.is_null()
-            || GetMonitorInfoW(monitor, &mut info) == 0
-            || GetWindowRect(window, &mut rect) == 0
-        {
-            return false;
-        }
-        let screen = info.rcMonitor;
-        rect.left <= screen.left
-            && rect.top <= screen.top
-            && rect.right >= screen.right
-            && rect.bottom >= screen.bottom
-    }
-}
-
-/// Other systems have no reliable way to tell, so updates go ahead.
-#[cfg(not(windows))]
-fn fullscreen_app() -> bool {
-    false
 }
 
 impl Gui {
@@ -248,7 +180,7 @@ impl Gui {
         {
             return false;
         }
-        let fullscreen = fullscreen_app();
+        let fullscreen = update::fullscreen_app();
         if fullscreen && !self.update_watch.told_waiting {
             push_log(
                 &self.log,
@@ -312,6 +244,20 @@ impl Gui {
             }
         }
 
+        // When background hosting is off (e.g. macOS or client-only setups),
+        // propagate the latest upstream commit to other online devices here.
+        if !self.host.active()
+            && !matches!(
+                self.updates,
+                Updates::Checked(Check::Available { .. }, _)
+                    | Updates::Building { .. }
+                    | Updates::Installed(_)
+                    | Updates::Restarting
+            )
+        {
+            self.propagate_peer_updates(ctx);
+        }
+
         // A due check, or a move of the remote branch, waits for idle too:
         // the stamp stays unread, so the move is still seen afterwards.
         if !idle {
@@ -369,6 +315,47 @@ impl Gui {
         };
     }
 
+    /// Requests updates on online capable Tailscale peers whose running commit
+    /// differs from the latest known upstream commit.
+    fn propagate_peer_updates(&mut self, ctx: &egui::Context) {
+        let Some(upstream) = self.update_watch.upstream.clone() else {
+            return;
+        };
+        let targets: Vec<(String, SocketAddr, String)> = {
+            let tailnet = self.tailnet.lock().unwrap();
+            let probe_port = tailnet.port;
+            tailnet
+                .devices
+                .iter()
+                .filter_map(|d| {
+                    if !d.node.online
+                        || d.lan.is_some()
+                        || !matches!(
+                            d.state(self.remote_port, probe_port),
+                            AppState::Ready | AppState::Busy
+                        )
+                        || !update::peer_needs_update(&upstream, d.commit.as_deref(), d.can_update)
+                        || self.update_watch.propagated.contains(&d.node.id)
+                    {
+                        return None;
+                    }
+                    let ip = d.node.ipv4()?;
+                    Some((
+                        d.node.id.clone(),
+                        SocketAddr::new(ip, self.remote_port),
+                        d.node.short_name().to_string(),
+                    ))
+                })
+                .collect()
+        };
+        for (peer_id, addr, name) in targets {
+            self.update_watch.propagated.insert(peer_id);
+            if !self.remote_updates.iter().any(|job| job.addr == addr) {
+                self.start_remote_update(addr, &name, ctx);
+            }
+        }
+    }
+
     /// A host that reports a commit other than this build's, which hasn't
     /// led to a check yet: its name and full commit.
     fn new_deviation(&self) -> Option<(String, String)> {
@@ -401,10 +388,17 @@ impl Gui {
                 let Some(result) = finished(job) else { return };
                 // The fetch may have moved the remote branch. That isn't news.
                 self.update_watch.remote = update::remote_stamp();
+                if let Ok(check) = &result {
+                    let upstream = check.upstream().to_string();
+                    if self.update_watch.upstream.as_deref() != Some(upstream.as_str()) {
+                        self.update_watch.upstream = Some(upstream);
+                        self.update_watch.propagated.clear();
+                    }
+                }
                 self.updates = match result {
                     Ok(check) if automatic && !matches!(check, Check::Available { .. }) => {
                         let text = match &check {
-                            Check::Ahead { ours, tracking } => {
+                            Check::Ahead { ours, tracking, .. } => {
                                 format!("this build ({ours}) is newer than {tracking}")
                             }
                             _ => "Computer Link is up to date".into(),
@@ -420,9 +414,9 @@ impl Gui {
                     Ok(check) => {
                         let text = match &check {
                             Check::Current(commit) => {
-                                format!("Computer Link is up to date ({commit})")
+                                format!("Computer Link is up to date ({})", update::short(commit))
                             }
-                            Check::Ahead { ours, tracking } => {
+                            Check::Ahead { ours, tracking, .. } => {
                                 format!("this build ({ours}) is newer than {tracking}")
                             }
                             Check::Available { summary, .. } => {
@@ -533,9 +527,10 @@ impl Gui {
                 busy(ui, "Checking for updates");
             }
             Updates::Checked(Check::Current(commit), _) => {
-                status(ui, "Up to date").on_hover_text(format!("This is {commit}, the newest"));
+                status(ui, "Up to date")
+                    .on_hover_text(format!("This is {}, the newest", update::short(commit)));
             }
-            Updates::Checked(Check::Ahead { ours, tracking }, _) => {
+            Updates::Checked(Check::Ahead { ours, tracking, .. }, _) => {
                 status(ui, "Newer than GitHub").on_hover_text(format!(
                     "This build ({ours}) has commits that aren't on {tracking}, so it's kept"
                 ));

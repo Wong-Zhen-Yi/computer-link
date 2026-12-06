@@ -805,6 +805,19 @@ The background supervisor waits for the update lock and an idle host before
 switching versions. Hosts log the running build and session ends, including
 clean viewer disconnects.
 
+When a new commit appears on `origin/<branch>`, Computer Link also propagates
+updates automatically across the tailnet. The background host (`host::propagate_updates`)
+watches `update::remote_stamp` every 5 seconds and fetches upstream every
+10 minutes (reading the local tracking ref if another update holds `update.lock`
+so peers build in parallel). Whenever the upstream commit changes or a peer
+comes online that has not been checked for that commit, it probes online owned
+Tailscale hosts and sends `Request::Update` to each capable peer running a
+different commit (`update::PeerUpdateTracker`), and updates itself in the
+background (`update::install_for_host_auto`) when idle and no full-screen app
+is in front. When background hosting is off (such as on macOS or client-only
+setups), the open launcher propagates the latest upstream commit from
+`update::check` to online capable peers in the same way.
+
 ## Old names
 
 The project was called Open Remote Desktop (ORD). What crosses the network

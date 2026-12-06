@@ -162,6 +162,7 @@ async fn listen(
         let lan_slots = Arc::new(Semaphore::new(LAN_HANDSHAKES));
         let mut monitor = Box::pin(follow_tailscale(shared.clone()));
         let clipboard_task = tokio::spawn(sync_clipboard(shared.clone()));
+        let update_peers_task = tokio::spawn(propagate_updates(shared.clone()));
         let stopping = loop {
             tokio::select! {
                 _ = &mut shutdown => break true,
@@ -213,6 +214,7 @@ async fn listen(
             }
         };
         clipboard_task.abort();
+        update_peers_task.abort();
         let reason: &[u8] = if stopping {
             b"host stopped"
         } else {
@@ -303,6 +305,202 @@ async fn follow_tailscale(shared: Arc<Shared>) {
 }
 
 const CLIPBOARD_PUSH_TIMEOUT: Duration = Duration::from_secs(3);
+const UPDATE_LOOK_EVERY: Duration = Duration::from_secs(5);
+const UPDATE_FETCH_EVERY: Duration = Duration::from_secs(10 * 60);
+const PEER_SCAN_EVERY: Duration = Duration::from_secs(60);
+const PEER_PROBE_TIMEOUT: Duration = Duration::from_secs(4);
+const PEER_PROBE_RETRY_AFTER: Duration = Duration::from_secs(5 * 60);
+
+enum PeerUpdateResult {
+    ProbeFailed { peer_id: String },
+    Done { peer_id: String, upstream: String },
+}
+
+/// Watches for new commits on the configured upstream branch and requests
+/// updates on other online Tailscale hosting devices that run a different
+/// commit. Also updates this host in the background when idle.
+async fn propagate_updates(shared: Arc<Shared>) {
+    if let Some(why) = update::unavailable() {
+        log::debug!("background update propagation unavailable: {why}");
+        return;
+    }
+    tokio::time::sleep(UPDATE_LOOK_EVERY).await;
+    let mut tracker = update::PeerUpdateTracker::new();
+    let mut remote_stamp = update::remote_stamp();
+    let mut last_fetch: Option<Instant> = None;
+    let mut last_peer_scan: Option<Instant> = None;
+    let mut peer_tasks: JoinSet<PeerUpdateResult> = JoinSet::new();
+    let mut self_update: Option<tokio::task::JoinHandle<()>> = None;
+
+    loop {
+        tokio::select! {
+            Some(result) = peer_tasks.join_next(), if !peer_tasks.is_empty() => {
+                match result {
+                    Ok(PeerUpdateResult::ProbeFailed { peer_id }) => {
+                        tracker.finish_probe_failed(&peer_id, Instant::now());
+                    }
+                    Ok(PeerUpdateResult::Done { peer_id, upstream }) => {
+                        tracker.finish_done(&peer_id, &upstream);
+                    }
+                    Err(e) => {
+                        log::debug!("peer update task ended unexpectedly: {e}");
+                    }
+                }
+                continue;
+            }
+            _ = tokio::time::sleep(UPDATE_LOOK_EVERY) => {}
+        }
+
+        if self_update.as_ref().is_some_and(|job| job.is_finished()) {
+            self_update = None;
+        }
+
+        let next_stamp = update::remote_stamp();
+        let moved = remote_stamp.is_some() && next_stamp != remote_stamp;
+        remote_stamp = next_stamp;
+
+        let fetch_due = moved || last_fetch.is_none_or(|at| at.elapsed() >= UPDATE_FETCH_EVERY);
+        if fetch_due {
+            last_fetch = Some(Instant::now());
+            let fetched = tokio::task::spawn_blocking(update::fetch_upstream_commit).await;
+            remote_stamp = update::remote_stamp();
+            match fetched {
+                Ok(Ok(upstream)) => {
+                    if tracker.set_upstream(upstream.clone()) {
+                        log::info!(
+                            "upstream commit is {}, checking other devices for updates",
+                            update::short(&upstream)
+                        );
+                        last_peer_scan = None;
+                    }
+                }
+                Ok(Err(e)) => {
+                    log::debug!("could not check upstream for peer updates: {e:#}");
+                }
+                Err(e) => {
+                    log::debug!("upstream check task failed: {e}");
+                }
+            }
+        }
+
+        if let Some(upstream) = tracker.upstream().map(str::to_owned) {
+            if last_peer_scan.is_none_or(|at| at.elapsed() >= PEER_SCAN_EVERY) {
+                last_peer_scan = Some(Instant::now());
+                if let Ok(status) = tailnet::status().await {
+                    let now = Instant::now();
+                    for node in status.hosts() {
+                        if !node.online {
+                            continue;
+                        }
+                        let Some(ip) = node.ipv4() else {
+                            continue;
+                        };
+                        let peer_id = node.id.clone();
+                        if !tracker.should_probe(&peer_id, now, PEER_PROBE_RETRY_AFTER) {
+                            continue;
+                        }
+                        tracker.mark_in_flight(peer_id.clone());
+                        let name = node.short_name().to_string();
+                        let addr = SocketAddr::new(ip, shared.port);
+                        let upstream = upstream.clone();
+                        peer_tasks.spawn(async move {
+                            probe_and_update_peer(peer_id, name, addr, upstream).await
+                        });
+                    }
+                }
+            }
+
+            if self_update.is_none()
+                && update::differs(Some(&upstream))
+                && !update::failed_before(&upstream)
+                && !*shared.in_session.borrow()
+                && !update::fullscreen_app()
+                && let Some(program) = shared.program.clone()
+                && !program.replaced()
+            {
+                self_update = Some(tokio::spawn(async move {
+                    match tokio::task::spawn_blocking(move || {
+                        update::install_for_host_auto(&program)
+                    })
+                    .await
+                    {
+                        Ok(Ok(Some(commit))) => {
+                            log::info!(
+                                "installed {} in the background; host will restart when idle",
+                                update::short(&commit)
+                            );
+                        }
+                        Ok(Ok(None)) => {}
+                        Ok(Err(e)) => {
+                            log::warn!("automatic host update failed: {e:#}");
+                        }
+                        Err(e) => {
+                            log::debug!("automatic host update task failed: {e}");
+                        }
+                    }
+                }));
+            }
+        }
+    }
+}
+
+async fn probe_and_update_peer(
+    peer_id: String,
+    name: String,
+    addr: SocketAddr,
+    upstream: String,
+) -> PeerUpdateResult {
+    let endpoint = match net::client() {
+        Ok(endpoint) => endpoint,
+        Err(e) => {
+            log::debug!("could not create client for peer update probe to {name}: {e:#}");
+            return PeerUpdateResult::ProbeFailed { peer_id };
+        }
+    };
+    let probed = tokio::time::timeout(
+        PEER_PROBE_TIMEOUT,
+        crate::client::probe(&endpoint, addr, None),
+    )
+    .await;
+    endpoint.close(0u32.into(), b"probe done");
+    let probed = match probed {
+        Ok(Ok(probed)) => probed,
+        Ok(Err(e)) => {
+            log::debug!("peer update probe to {name} failed: {e:#}");
+            return PeerUpdateResult::ProbeFailed { peer_id };
+        }
+        Err(_) => {
+            log::debug!("peer update probe to {name} timed out");
+            return PeerUpdateResult::ProbeFailed { peer_id };
+        }
+    };
+    if !update::peer_needs_update(&upstream, probed.commit.as_deref(), probed.can_update) {
+        return PeerUpdateResult::Done { peer_id, upstream };
+    }
+    log::info!(
+        "requesting Computer Link update on {name} (runs {}, upstream {})",
+        probed.commit.as_deref().map_or("unknown", update::short),
+        update::short(&upstream),
+    );
+    match crate::client::request_update(addr).await {
+        Ok(crate::client::UpdateOutcome::Installed(commit)) => {
+            log::info!(
+                "updated Computer Link on {name} to {}",
+                update::short(&commit)
+            );
+        }
+        Ok(crate::client::UpdateOutcome::Current) => {
+            log::debug!("{name} is already up to date");
+        }
+        Ok(crate::client::UpdateOutcome::RestartPending) => {
+            log::info!("{name} already installed an update and is waiting to restart");
+        }
+        Err(e) => {
+            log::warn!("automatic update on {name} failed: {e:#}");
+        }
+    }
+    PeerUpdateResult::Done { peer_id, upstream }
+}
 
 fn clipboard_sync_enabled() -> bool {
     crate::settings::Settings::read()

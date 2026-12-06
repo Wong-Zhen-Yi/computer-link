@@ -19,6 +19,7 @@
 //! each watch their own program file ([`Program`]) and restart onto a new
 //! one once nothing is connected through them.
 
+use std::collections::{HashMap, HashSet};
 use std::fs::{self, File, OpenOptions, TryLockError};
 use std::io::{self, BufRead, BufReader, IsTerminal, Read};
 use std::path::{Path, PathBuf};
@@ -273,6 +274,14 @@ impl Source {
         Ok(Self { ours, repo, git })
     }
 
+    /// The commit currently recorded at `origin/<default-branch>`, without
+    /// touching the network.
+    fn local_upstream(&self) -> Result<String> {
+        let branch = self.git.default_branch();
+        let tracking = format!("{REMOTE}/{branch}");
+        self.git.rev_parse(&tracking)
+    }
+
     /// Fetches the default branch. Returns its name on the remote and its
     /// newest commit.
     fn fetch(&self) -> Result<(String, String)> {
@@ -512,10 +521,14 @@ fn commits(n: u32) -> String {
 /// What [`check`] found.
 #[derive(Clone, Debug, PartialEq)]
 pub enum Check {
-    /// This build is the newest commit, given in short form.
+    /// This build is the newest commit, given in full form.
     Current(String),
     /// This build has commits the remote branch doesn't, so it isn't replaced.
-    Ahead { ours: String, tracking: String },
+    Ahead {
+        ours: String,
+        tracking: String,
+        upstream: String,
+    },
     /// A newer commit can be built and installed with [`install_from_launcher`].
     Available {
         /// The full commit to pass to [`install_from_launcher`].
@@ -525,10 +538,105 @@ pub enum Check {
     },
 }
 
+impl Check {
+    /// The full upstream commit on the remote default branch.
+    pub fn upstream(&self) -> &str {
+        match self {
+            Check::Current(commit) => commit,
+            Check::Ahead { upstream, .. } => upstream,
+            Check::Available { commit, .. } => commit,
+        }
+    }
+}
+
 /// Why this build can't update itself, or `None` when it can. Doesn't
 /// touch the network, so the launcher can ask before it checks on its own.
 pub fn unavailable() -> Option<String> {
     Source::locate().err().map(|e| format!("{e:#}"))
+}
+
+/// Fetches the remote default branch and returns its newest full commit hash.
+/// If another update already holds the update lock, reads the local tracking
+/// ref without fetching so peer updates can start in parallel.
+pub(crate) fn fetch_upstream_commit() -> Result<String> {
+    let source = Source::locate()?;
+    let dir = crate::settings::data_dir()?;
+    match lock(&dir)? {
+        Some(_lock) => {
+            let (_, upstream) = source.fetch()?;
+            Ok(upstream)
+        }
+        None => source.local_upstream(),
+    }
+}
+
+/// Whether a peer host reporting `peer_commit` and `can_update` should be
+/// asked to update for `upstream`.
+pub(crate) fn peer_needs_update(
+    upstream: &str,
+    peer_commit: Option<&str>,
+    can_update: bool,
+) -> bool {
+    can_update && peer_commit.is_some_and(|commit| commit != upstream)
+}
+
+/// Tracks which peer devices have been checked or asked to update for the
+/// current upstream commit.
+#[derive(Default)]
+pub(crate) struct PeerUpdateTracker {
+    upstream: Option<String>,
+    done: HashSet<String>,
+    in_flight: HashSet<String>,
+    probe_backoff: HashMap<String, Instant>,
+}
+
+impl PeerUpdateTracker {
+    pub(crate) fn new() -> Self {
+        Self::default()
+    }
+
+    pub(crate) fn upstream(&self) -> Option<&str> {
+        self.upstream.as_deref()
+    }
+
+    /// Updates the known upstream commit. Returns `true` when it changed,
+    /// resetting per-peer tracking so every peer is checked for the new commit.
+    pub(crate) fn set_upstream(&mut self, commit: String) -> bool {
+        if self.upstream.as_deref() == Some(commit.as_str()) {
+            return false;
+        }
+        self.upstream = Some(commit);
+        self.done.clear();
+        self.probe_backoff.clear();
+        true
+    }
+
+    pub(crate) fn should_probe(&self, peer_id: &str, now: Instant, retry_after: Duration) -> bool {
+        self.upstream.is_some()
+            && !self.done.contains(peer_id)
+            && !self.in_flight.contains(peer_id)
+            && self
+                .probe_backoff
+                .get(peer_id)
+                .is_none_or(|at| now.saturating_duration_since(*at) >= retry_after)
+    }
+
+    pub(crate) fn mark_in_flight(&mut self, peer_id: String) {
+        self.in_flight.insert(peer_id);
+    }
+
+    pub(crate) fn finish_probe_failed(&mut self, peer_id: &str, now: Instant) {
+        self.in_flight.remove(peer_id);
+        self.probe_backoff.insert(peer_id.to_owned(), now);
+    }
+
+    pub(crate) fn finish_done(&mut self, peer_id: &str, commit: &str) {
+        self.in_flight.remove(peer_id);
+        self.probe_backoff.remove(peer_id);
+        if self.upstream.as_deref() == Some(commit) {
+            self.done.insert(peer_id.to_owned());
+        }
+    }
 }
 
 /// The launcher's "Check for updates": fetches and compares, without
@@ -539,10 +647,11 @@ pub fn check() -> Result<Check> {
     let _lock = require_lock(&dir)?;
     let (tracking, upstream) = source.fetch()?;
     Ok(match source.plan(&upstream, None, Mode::Launcher) {
-        Plan::Current => Check::Current(short(source.ours).to_string()),
+        Plan::Current => Check::Current(upstream),
         Plan::Ahead => Check::Ahead {
             ours: short(source.ours).to_string(),
             tracking,
+            upstream,
         },
         Plan::FailedBefore | Plan::Build => {
             let new = source
@@ -615,6 +724,112 @@ pub(crate) fn install_for_host(program: &Program) -> Result<HostUpdate> {
     reconfigure_within(&exe, &output, Some(REMOTE_SETUP_TIMEOUT));
     result.commit = Some(upstream);
     Ok(result)
+}
+
+/// Automatically builds and installs a newer upstream commit for the
+/// background host when no other update holds the lock and the commit has not
+/// already failed to build.
+pub(crate) fn install_for_host_auto(program: &Program) -> Result<Option<String>> {
+    let dir = crate::settings::data_dir()?;
+    let Some(_lock) = lock(&dir)? else {
+        return Ok(None);
+    };
+    if program.replaced() {
+        return Ok(None);
+    }
+    let source = Source::locate()?;
+    let (_, upstream) = source.fetch()?;
+    let failed = State::read(&dir).failed;
+    if source.plan(&upstream, failed.as_deref(), Mode::Launch) != Plan::Build {
+        return Ok(None);
+    }
+    let output = Output::Lines(Arc::new(|line| {
+        if line.starts_with("warning: ") {
+            log::warn!("background update: {line}");
+        } else {
+            log::debug!("background update: {line}");
+        }
+    }));
+    let exe = source.build_and_install(&dir, &upstream, &output, Some(REMOTE_BUILD_TIMEOUT))?;
+    log::info!(
+        "installed {} automatically in the background",
+        short(&upstream)
+    );
+    reconfigure_within(&exe, &output, Some(REMOTE_SETUP_TIMEOUT));
+    Ok(Some(upstream))
+}
+
+/// Whether a full-screen program, usually a game, is in front, so automatic
+/// updates wait instead of starting programs, using the CPU or opening a window.
+#[cfg(windows)]
+pub(crate) fn fullscreen_app() -> bool {
+    use windows_sys::Win32::Graphics::Gdi::{
+        GetMonitorInfoW, MONITOR_DEFAULTTONULL, MONITORINFO, MonitorFromWindow,
+    };
+    use windows_sys::Win32::UI::Shell::{
+        QUNS_BUSY, QUNS_PRESENTATION_MODE, QUNS_RUNNING_D3D_FULL_SCREEN,
+        SHQueryUserNotificationState,
+    };
+    use windows_sys::Win32::UI::WindowsAndMessaging::{
+        GetClassNameW, GetForegroundWindow, GetShellWindow, GetWindowRect, GetWindowThreadProcessId,
+    };
+
+    // What Windows uses to hold back notifications: exclusive full-screen
+    // Direct3D, full-screen windows and presentation mode.
+    let mut state = 0;
+    // SAFETY: state is a valid out pointer.
+    if unsafe { SHQueryUserNotificationState(&mut state) } >= 0
+        && matches!(
+            state,
+            QUNS_BUSY | QUNS_RUNNING_D3D_FULL_SCREEN | QUNS_PRESENTATION_MODE
+        )
+    {
+        return true;
+    }
+
+    // Borderless games Windows doesn't count: the foreground window covers
+    // its whole monitor, taskbar included.
+    // SAFETY: plain Win32 calls on the foreground window handle, which may
+    // close meanwhile; each call then fails and is checked.
+    unsafe {
+        let window = GetForegroundWindow();
+        if window.is_null() || window == GetShellWindow() {
+            return false;
+        }
+        let mut pid = 0;
+        GetWindowThreadProcessId(window, &mut pid);
+        if pid == std::process::id() {
+            return false;
+        }
+        // The desktop behind the icons.
+        let mut class = [0u16; 16];
+        let len = GetClassNameW(window, class.as_mut_ptr(), class.len() as i32);
+        let class = String::from_utf16_lossy(&class[..len.max(0) as usize]);
+        if class == "WorkerW" || class == "Progman" {
+            return false;
+        }
+        let monitor = MonitorFromWindow(window, MONITOR_DEFAULTTONULL);
+        let mut info: MONITORINFO = std::mem::zeroed();
+        info.cbSize = std::mem::size_of::<MONITORINFO>() as u32;
+        let mut rect = std::mem::zeroed();
+        if monitor.is_null()
+            || GetMonitorInfoW(monitor, &mut info) == 0
+            || GetWindowRect(window, &mut rect) == 0
+        {
+            return false;
+        }
+        let screen = info.rcMonitor;
+        rect.left <= screen.left
+            && rect.top <= screen.top
+            && rect.right >= screen.right
+            && rect.bottom >= screen.bottom
+    }
+}
+
+/// Other systems have no reliable way to tell, so updates go ahead.
+#[cfg(not(windows))]
+pub(crate) fn fullscreen_app() -> bool {
+    false
 }
 
 /// Whether building `commit` failed before, so the launcher doesn't build
@@ -1468,5 +1683,69 @@ mod tests {
     fn shortens_commits() {
         assert_eq!(short("b3994d5b3d4df2203e3bf"), "b3994d5");
         assert_eq!(short("abc"), "abc");
+    }
+
+    #[test]
+    fn peer_needs_update_only_when_capable_and_commit_differs() {
+        assert!(peer_needs_update("commit-b", Some("commit-a"), true));
+        assert!(!peer_needs_update("commit-b", Some("commit-b"), true));
+        assert!(!peer_needs_update("commit-b", Some("commit-a"), false));
+        assert!(!peer_needs_update("commit-b", None, true));
+    }
+
+    #[test]
+    fn peer_update_tracker_deduplicates_per_commit_and_resets_on_new_commit() {
+        let mut tracker = PeerUpdateTracker::new();
+        let now = Instant::now();
+        let retry = Duration::from_secs(300);
+
+        assert!(!tracker.should_probe("peer-1", now, retry));
+        assert!(tracker.set_upstream("commit-1".into()));
+        assert!(!tracker.set_upstream("commit-1".into()));
+        assert!(tracker.should_probe("peer-1", now, retry));
+
+        tracker.mark_in_flight("peer-1".into());
+        assert!(!tracker.should_probe("peer-1", now, retry));
+
+        // Probe failure applies backoff until retry_after elapses.
+        tracker.finish_probe_failed("peer-1", now);
+        assert!(!tracker.should_probe("peer-1", now + Duration::from_secs(60), retry));
+        assert!(tracker.should_probe("peer-1", now + retry, retry));
+
+        // A completed check/update marks the peer done for this commit.
+        tracker.mark_in_flight("peer-1".into());
+        tracker.finish_done("peer-1", "commit-1");
+        assert!(!tracker.should_probe("peer-1", now + retry, retry));
+
+        // A new upstream commit resets done and backoff so every peer is checked again.
+        assert!(tracker.set_upstream("commit-2".into()));
+        assert!(tracker.should_probe("peer-1", now, retry));
+
+        // A stale completion for commit-1 does not suppress probing for commit-2.
+        tracker.mark_in_flight("peer-1".into());
+        tracker.finish_done("peer-1", "commit-1");
+        assert!(tracker.should_probe("peer-1", now, retry));
+    }
+
+    #[test]
+    fn check_reports_full_upstream_commit() {
+        assert_eq!(Check::Current("full-a".into()).upstream(), "full-a");
+        assert_eq!(
+            Check::Ahead {
+                ours: "local".into(),
+                tracking: "origin/master".into(),
+                upstream: "full-b".into(),
+            }
+            .upstream(),
+            "full-b"
+        );
+        assert_eq!(
+            Check::Available {
+                commit: "full-c".into(),
+                summary: "full-c".into(),
+            }
+            .upstream(),
+            "full-c"
+        );
     }
 }
