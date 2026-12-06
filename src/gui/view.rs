@@ -227,6 +227,13 @@ impl Gui {
         #[cfg(not(target_os = "linux"))]
         let launcher_xid = None;
 
+        let me = net
+            .me
+            .as_ref()
+            .map(|m| m.short_name())
+            .unwrap_or("This computer");
+        let host_transfers = self.active_host_transfers();
+
         let wide = ui.available_width() >= SIDEBAR_FROM;
         if wide {
             self.sidebar(ui, &net);
@@ -244,8 +251,12 @@ impl Gui {
                         .and_then(|name| net.devices.iter().find(|d| d.node.short_name() == name))
                         .map(|d| &d.node);
                     let width = ui.available_width();
-                    if width < TERMINAL_SPLIT_FROM || self.terminal.expanded {
+                    if self.terminal.expanded {
                         self.terminal.show(ui, target);
+                        return;
+                    }
+                    if width < TERMINAL_SPLIT_FROM {
+                        self.right_stack(ui, me, &host_transfers, target);
                         return;
                     }
                     // Wide enough for a full-width shell when there's room,
@@ -267,22 +278,19 @@ impl Gui {
                             left: GAP as i8,
                             ..Margin::ZERO
                         }))
-                        .show(ui, |ui| self.terminal.show(ui, target));
+                        .show(ui, |ui| self.right_stack(ui, me, &host_transfers, target));
                 }
                 egui::ScrollArea::vertical()
                     .id_salt("workspace")
                     .auto_shrink(false)
-                    .show(ui, |ui| self.workspace(ui, &net, wide, launcher_xid));
+                    .show(ui, |ui| {
+                        self.workspace(ui, &net, me, &host_transfers, wide, launcher_xid)
+                    });
             });
 
         if self.host_settings {
             self.host_settings_window(&ctx);
         }
-        let me = net
-            .me
-            .as_ref()
-            .map(|m| m.short_name())
-            .unwrap_or("This computer");
         // Before the folder browser, which opens over it.
         self.sync_window(&ctx, me);
         self.folder_window(&ctx, me);
@@ -1110,7 +1118,31 @@ impl Gui {
         });
     }
 
-    fn workspace(&mut self, ui: &mut Ui, net: &Network, wide: bool, launcher_xid: Option<u32>) {
+    fn right_stack(
+        &mut self,
+        ui: &mut Ui,
+        me: &str,
+        host_transfers: &[crate::transfer::ActiveTransfer],
+        target: Option<&Node>,
+    ) {
+        ui.scope(|ui| {
+            ui.spacing_mut().item_spacing.y = 0.0;
+            let half = ((ui.available_height() - GAP) * 0.5).max(120.0);
+            self.transfers_card(ui, me, host_transfers, Some(half));
+            ui.add_space(GAP);
+            self.terminal.show(ui, target);
+        });
+    }
+
+    fn workspace(
+        &mut self,
+        ui: &mut Ui,
+        net: &Network,
+        me: &str,
+        host_transfers: &[crate::transfer::ActiveTransfer],
+        wide: bool,
+        launcher_xid: Option<u32>,
+    ) {
         if !wide {
             // Without the sidebar, a menu switches devices and the rest of
             // the sidebar folds away.
@@ -1140,37 +1172,32 @@ impl Gui {
         self.connection_card(ui, device, state, can_connect, load);
         ui.add_space(GAP - ui.spacing().item_spacing.y);
 
-        let me = net
-            .me
-            .as_ref()
-            .map(|m| m.short_name())
-            .unwrap_or("This computer");
-        let host_transfers = self.active_host_transfers();
-        // The screen takes whatever the backups and sessions lists leave.
-        let total_rows = self.sessions.len() + host_transfers.len();
-        let sessions = 43.0
-            + if total_rows == 0 {
+        // The screen takes whatever the backups, transfers and sessions lists leave.
+        let show_transfers_here = !self.terminal.open;
+        let desktop_sessions = self.sessions.iter().filter(|s| !s.is_transfer()).count();
+        let transfer_sessions = self.sessions.len() - desktop_sessions;
+        let sessions = if desktop_sessions == 0 {
+            0.0
+        } else {
+            43.0 + desktop_sessions.min(4) as f32 * (SESSION_ROW + 1.0) + GAP
+        };
+        let transfers = if !show_transfers_here {
+            0.0
+        } else {
+            let rows = transfer_sessions + host_transfers.len();
+            43.0 + if rows == 0 {
                 44.0
             } else {
-                let mut h = 0.0;
-                for s in self.sessions.iter().take(4) {
-                    h += if s.is_transfer() {
-                        TRANSFER_ROW + 1.0
-                    } else {
-                        SESSION_ROW + 1.0
-                    };
-                }
-                let rem = 4usize.saturating_sub(self.sessions.len());
-                h += host_transfers.len().min(rem) as f32 * (TRANSFER_ROW + 1.0);
-                h
-            };
+                rows.min(4) as f32 * (TRANSFER_ROW + 1.0)
+            } + GAP
+        };
         let backups = match self.backups.list.len() {
             0 => 0.0,
             n => 43.0 + n.min(4) as f32 * (backups::ROW + 1.0) + GAP,
         };
         // Without a picture to show, the card only needs room for why.
         let height = if can_share {
-            (ui.available_height() - sessions - backups - GAP).max(300.0)
+            (ui.available_height() - sessions - transfers - backups).max(300.0)
         } else {
             screen::compact_height(self.outgoing.len())
         };
@@ -1186,12 +1213,18 @@ impl Gui {
         };
         let busy = matches!(state, Some(AppState::Busy));
         self.screen_card(ui, me, can_share, can_connect, busy, height, &why);
-        ui.add_space(GAP - ui.spacing().item_spacing.y);
         if !self.backups.list.is_empty() {
-            self.backups_card(ui);
             ui.add_space(GAP - ui.spacing().item_spacing.y);
+            self.backups_card(ui);
         }
-        self.sessions_card(ui, me, &host_transfers, launcher_xid);
+        if show_transfers_here {
+            ui.add_space(GAP - ui.spacing().item_spacing.y);
+            self.transfers_card(ui, me, host_transfers, None);
+        }
+        if desktop_sessions > 0 {
+            ui.add_space(GAP - ui.spacing().item_spacing.y);
+            self.sessions_card(ui, launcher_xid);
+        }
     }
 
     fn connection_card(
@@ -1357,16 +1390,72 @@ impl Gui {
             });
     }
 
-    fn sessions_card(
+    fn transfers_card(
         &mut self,
         ui: &mut Ui,
         me: &str,
         host_transfers: &[crate::transfer::ActiveTransfer],
-        launcher_xid: Option<u32>,
+        height: Option<f32>,
     ) {
         let mut dismiss = None;
+        widgets::card(ui, height, |ui| {
+            let transfer_sessions = self.sessions.iter().filter(|s| s.is_transfer()).count();
+            let count = transfer_sessions + host_transfers.len();
+            widgets::card_header(
+                ui,
+                Some(Icon::Upload),
+                "File transfers",
+                |_| {},
+                |ui| {
+                    if count > 0 {
+                        ui.label(RichText::new(count.to_string()).color(theme::FAINT));
+                    }
+                },
+            );
+            let show_rows = |ui: &mut Ui, sessions: &mut [Session], dismiss: &mut Option<usize>| {
+                if count == 0 {
+                    note(ui, "No active file transfers.");
+                    return;
+                }
+                let mut row_index = 0usize;
+                for (i, session) in sessions.iter_mut().enumerate() {
+                    if !session.is_transfer() {
+                        continue;
+                    }
+                    if row_index > 0 {
+                        widgets::rule(ui);
+                    }
+                    row_index += 1;
+                    if transfer_session_row(ui, session, me) {
+                        *dismiss = Some(i);
+                    }
+                }
+                for transfer in host_transfers {
+                    if row_index > 0 {
+                        widgets::rule(ui);
+                    }
+                    row_index += 1;
+                    host_transfer_row(ui, transfer, me);
+                }
+            };
+            if height.is_some() {
+                egui::ScrollArea::vertical()
+                    .id_salt("file_transfers")
+                    .auto_shrink([false, false])
+                    .show(ui, |ui| show_rows(ui, &mut self.sessions, &mut dismiss));
+            } else {
+                show_rows(ui, &mut self.sessions, &mut dismiss);
+            }
+        });
+        if let Some(i) = dismiss {
+            self.sessions.remove(i);
+        }
+    }
+
+    fn sessions_card(&mut self, ui: &mut Ui, launcher_xid: Option<u32>) {
+        let mut dismiss = None;
         widgets::card(ui, None, |ui| {
-            let count = self.sessions.len() + host_transfers.len();
+            let count = self.sessions.iter().filter(|s| !s.is_transfer()).count();
             let desktop = self
                 .sessions
                 .iter_mut()
@@ -1401,30 +1490,18 @@ impl Gui {
                     }
                 },
             );
-            if count == 0 {
-                note(ui, "No active sessions or file transfers.");
-            }
             let mut row_index = 0usize;
             for (i, session) in self.sessions.iter_mut().enumerate() {
+                if session.is_transfer() {
+                    continue;
+                }
                 if row_index > 0 {
                     widgets::rule(ui);
                 }
                 row_index += 1;
-                let dismissed = if session.is_transfer() {
-                    transfer_session_row(ui, session, me)
-                } else {
-                    session_row(ui, session, launcher_xid)
-                };
-                if dismissed {
+                if session_row(ui, session, launcher_xid) {
                     dismiss = Some(i);
                 }
-            }
-            for transfer in host_transfers {
-                if row_index > 0 {
-                    widgets::rule(ui);
-                }
-                row_index += 1;
-                host_transfer_row(ui, transfer, me);
             }
         });
         if let Some(i) = dismiss {

@@ -208,6 +208,181 @@ fn estimate_eta_secs(remaining_bytes: u64, rate: f64) -> Option<u64> {
     Some((remaining_bytes as f64 / rate).ceil() as u64)
 }
 
+/// Shared progress tracker for an entire folder transfer (push or pull),
+/// aggregating bytes across parallel file streams so logs and the launcher UI
+/// show overall folder progress (0%..100%) and ETA for the whole folder rather
+/// than each individual file.
+#[derive(Clone)]
+pub(crate) struct FolderProgress {
+    inner: std::sync::Arc<Mutex<FolderProgressInner>>,
+}
+
+struct FolderProgressInner {
+    name: String,
+    verb: &'static str,
+    done_bytes: u64,
+    total_bytes: u64,
+    done_files: usize,
+    total_files: usize,
+    started: Instant,
+    last_log: Instant,
+    last_logged_bytes: u64,
+    rate_ema: f64,
+}
+
+impl FolderProgress {
+    pub(crate) fn start(
+        name: String,
+        verb: &'static str,
+        total_bytes: u64,
+        total_files: usize,
+    ) -> Self {
+        let now = Instant::now();
+        if total_bytes > 0 {
+            log::info!("{verb} {name}: 0%, 0 B of {}", size(total_bytes));
+        } else if total_files > 0 {
+            log::info!("{verb} {name}: 0%, 0 of {total_files} files");
+        }
+        Self {
+            inner: std::sync::Arc::new(Mutex::new(FolderProgressInner {
+                name,
+                verb,
+                done_bytes: 0,
+                total_bytes,
+                done_files: 0,
+                total_files,
+                started: now,
+                last_log: now,
+                last_logged_bytes: 0,
+                rate_ema: 0.0,
+            })),
+        }
+    }
+
+    pub(crate) fn adjust_total(&self, planned: u64, actual: u64) {
+        if planned == actual {
+            return;
+        }
+        let mut inner = self.inner.lock().unwrap_or_else(|e| e.into_inner());
+        inner.total_bytes = inner
+            .total_bytes
+            .saturating_sub(planned)
+            .saturating_add(actual);
+    }
+
+    /// Counts already-transferred resumed bytes toward folder completion
+    /// without inflating the measured transfer speed.
+    pub(crate) fn add_resumed(&self, offset: u64) {
+        if offset == 0 {
+            return;
+        }
+        let mut inner = self.inner.lock().unwrap_or_else(|e| e.into_inner());
+        inner.done_bytes = inner.done_bytes.saturating_add(offset);
+        inner.last_logged_bytes = inner.last_logged_bytes.saturating_add(offset);
+    }
+
+    pub(crate) fn add_bytes(&self, count: u64) {
+        if count == 0 {
+            return;
+        }
+        let mut inner = self.inner.lock().unwrap_or_else(|e| e.into_inner());
+        inner.done_bytes = inner.done_bytes.saturating_add(count);
+        if let Some(line) = inner.maybe_format_progress() {
+            log::info!("{line}");
+        }
+    }
+
+    pub(crate) fn finish_file(&self) {
+        let mut inner = self.inner.lock().unwrap_or_else(|e| e.into_inner());
+        inner.done_files += 1;
+        if let Some(line) = inner.maybe_format_progress() {
+            log::info!("{line}");
+        }
+    }
+
+    pub(crate) fn finish(&self) {
+        let inner = self.inner.lock().unwrap_or_else(|e| e.into_inner());
+        if let Some(line) = inner.format_complete() {
+            log::info!("{line}");
+        }
+    }
+}
+
+impl FolderProgressInner {
+    fn maybe_format_progress(&mut self) -> Option<String> {
+        let elapsed = self.last_log.elapsed();
+        if elapsed < PROGRESS_EVERY {
+            return None;
+        }
+        if self.total_bytes > 0 {
+            let done = self.done_bytes.min(self.total_bytes);
+            if done >= self.total_bytes {
+                return None;
+            }
+            let inst = done.saturating_sub(self.last_logged_bytes) as f64 / elapsed.as_secs_f64();
+            self.rate_ema = smooth_rate(self.rate_ema, inst);
+            self.last_log = Instant::now();
+            self.last_logged_bytes = done;
+            let pct = done.saturating_mul(100) / self.total_bytes;
+            Some(format!(
+                "{} {}: {}%, {} of {}, {}/s{}",
+                self.verb,
+                self.name,
+                pct,
+                size(done),
+                size(self.total_bytes),
+                size(self.rate_ema as u64),
+                time_left(self.total_bytes - done, self.rate_ema),
+            ))
+        } else if self.total_files > 0 && self.done_files < self.total_files {
+            self.last_log = Instant::now();
+            let pct = self.done_files.saturating_mul(100) / self.total_files;
+            Some(format!(
+                "{} {}: {}%, {} of {} files",
+                self.verb, self.name, pct, self.done_files, self.total_files,
+            ))
+        } else {
+            None
+        }
+    }
+
+    fn format_complete(&self) -> Option<String> {
+        if self.total_bytes > 0 {
+            let total = self.total_bytes;
+            let rate = if self.rate_ema >= 1.0 {
+                self.rate_ema
+            } else {
+                let secs = self.started.elapsed().as_secs_f64();
+                if secs > 0.0 {
+                    self.done_bytes as f64 / secs
+                } else {
+                    0.0
+                }
+            };
+            let rate_suffix = if rate >= 1.0 {
+                format!(", {}/s", size(rate as u64))
+            } else {
+                String::new()
+            };
+            Some(format!(
+                "{} {}: 100%, {} of {}{}",
+                self.verb,
+                self.name,
+                size(total),
+                size(total),
+                rate_suffix,
+            ))
+        } else if self.total_files > 0 {
+            Some(format!(
+                "{} {}: 100%, {} of {} files",
+                self.verb, self.name, self.total_files, self.total_files,
+            ))
+        } else {
+            None
+        }
+    }
+}
+
 /// Where this computer saves files sent to it: the folder chosen in the
 /// launcher, or Downloads. Read for every file, so changes apply at once.
 pub fn folder() -> Result<PathBuf> {
@@ -768,7 +943,14 @@ async fn save(
         upload.bytes,
     );
     if let Err(e) = part
-        .receive(recv, upload.bytes, compressed, None, Some(&mut tracker))
+        .receive(
+            recv,
+            upload.bytes,
+            compressed,
+            None,
+            Some(&mut tracker),
+            None,
+        )
         .await
     {
         part.interrupted().await;
@@ -925,6 +1107,7 @@ impl Part {
         compressed: bool,
         progress: Option<&str>,
         mut tracker: Option<&mut TransferTracker>,
+        folder: Option<&FolderProgress>,
     ) -> Result<()> {
         let mut buf = vec![0u8; CHUNK];
         let mut encoded = Vec::new();
@@ -959,6 +1142,9 @@ impl Part {
             }
             if let Some(tracker) = tracker.as_deref_mut() {
                 tracker.update(self.written);
+            }
+            if let Some(folder) = folder {
+                folder.add_bytes(count as u64);
             }
             if let Some(name) = progress {
                 log_progress(name, "receiving", self.written, bytes, &mut last);
@@ -1416,6 +1602,7 @@ async fn send_once(
         start,
         require_verify,
         reached,
+        None,
     )
     .await?;
     if require_verify {
@@ -1605,6 +1792,7 @@ pub(crate) async fn stream_file(
     start: FileStart,
     require_verify: bool,
     reached: &mut u64,
+    folder: Option<&FolderProgress>,
 ) -> Result<(Sent, [u8; 32])> {
     let FileStart { offset, compressed } = start;
     let mut hasher = ring::digest::Context::new(&ring::digest::SHA256);
@@ -1620,12 +1808,22 @@ pub(crate) async fn stream_file(
             hasher.update(&buf[..want]);
             remaining -= want as u64;
         }
-        log::info!(
-            "sending {name}: resuming at {}%, {} of {}",
-            offset * 100 / bytes,
-            size(offset),
-            size(bytes)
-        );
+        if let Some(folder) = folder {
+            folder.add_resumed(offset);
+            log::debug!(
+                "sending {name}: resuming at {}%, {} of {}",
+                offset * 100 / bytes,
+                size(offset),
+                size(bytes)
+            );
+        } else {
+            log::info!(
+                "sending {name}: resuming at {}%, {} of {}",
+                offset * 100 / bytes,
+                size(offset),
+                size(bytes)
+            );
+        }
     }
     *reached = (*reached).max(offset);
 
@@ -1642,7 +1840,11 @@ pub(crate) async fn stream_file(
             hasher.update(&buf[..count]);
             sent += count as u64;
             *reached = (*reached).max(sent);
-            log_progress(name, "sending", sent, bytes, &mut last);
+            if let Some(folder) = folder {
+                folder.add_bytes(count as u64);
+            } else {
+                log_progress(name, "sending", sent, bytes, &mut last);
+            }
         }
         send.finish()?;
         anyhow::Ok(())
@@ -2594,6 +2796,34 @@ mod tests {
         assert!(snap.eta_secs.is_some());
         drop(tracker);
         assert!(!active_transfers().iter().any(|t| t.id == id));
+    }
+
+    #[test]
+    fn folder_progress_tracks_whole_folder_percent_and_eta_across_files() {
+        let progress = FolderProgress::start("Photos/".into(), "sending", 1000, 4);
+        // Resumed bytes advance completion without inflating measured speed.
+        progress.add_resumed(200);
+        {
+            let mut inner = progress.inner.lock().unwrap();
+            inner.last_log = Instant::now() - Duration::from_secs(2);
+            inner.done_bytes += 200;
+            let line = inner
+                .maybe_format_progress()
+                .expect("should format progress");
+            assert!(
+                line.starts_with("sending Photos/: 40%, 400 B of 1000 B, "),
+                "unexpected line: {line}"
+            );
+            assert!(
+                line.contains("about 6 s left") || line.contains("about 7 s left"),
+                "expected whole-folder ETA (~6-7 s left), got: {line}"
+            );
+            let done_line = inner.format_complete().expect("should format 100%");
+            assert!(
+                done_line.starts_with("sending Photos/: 100%, 1000 B of 1000 B"),
+                "unexpected completion line: {done_line}"
+            );
+        }
     }
 
     #[test]

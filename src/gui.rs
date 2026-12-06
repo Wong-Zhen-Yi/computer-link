@@ -511,11 +511,6 @@ fn interpret_session(s: &mut Status, msg: &str) {
         s.files = msg.to_string();
         if let Some(rest) = msg.strip_prefix("receiving ") {
             apply_transfer_progress(s, true, rest);
-        } else if let Some(rest) = msg.strip_prefix("synced ") {
-            let t = s.transfer.get_or_insert_with(TransferStatus::default);
-            t.file = strip_trailing_parens(rest).to_owned();
-            t.percent = Some(100);
-            t.eta.clear();
         }
     } else if let Some(rest) = msg.strip_prefix("sending to ") {
         s.text = "Sending files".into();
@@ -547,6 +542,7 @@ fn interpret_session(s: &mut Status, msg: &str) {
                 rest
             }
         };
+        let is_folder = what.starts_with("folder ");
         let what = what.strip_prefix("folder ").unwrap_or(what);
         if let Some((src, dest)) = what.rsplit_once(" to ") {
             let t = s.transfer.get_or_insert_with(TransferStatus::default);
@@ -555,7 +551,15 @@ fn interpret_session(s: &mut Status, msg: &str) {
             let src = strip_trailing_parens(src);
             if let Some((host, remote_path)) = split_remote_spec(src) {
                 t.remote = host.to_owned();
-                t.file = remote_leaf(remote_path).to_owned();
+                let leaf = remote_leaf(remote_path);
+                t.file = if is_folder && !leaf.ends_with('/') {
+                    format!("{leaf}/")
+                } else {
+                    leaf.to_owned()
+                };
+            }
+            if is_folder {
+                t.percent = Some(0);
             }
         }
     } else if msg.starts_with("sending ")
@@ -571,7 +575,7 @@ fn interpret_session(s: &mut Status, msg: &str) {
             let t = s.transfer.get_or_insert_with(TransferStatus::default);
             t.pull = false;
             t.file = format!("{rest}/");
-            t.percent = None;
+            t.percent = Some(0);
             t.progress.clear();
             t.eta.clear();
             if t.item_total.is_some() {
@@ -2017,7 +2021,13 @@ mod tests {
 
         let output = render(&mut app, &mut frame, 1600.0, vec![]);
         let title = find(&output, "Terminal", false).expect("Terminal pane");
+        let transfers = find(&output, "File transfers", false).expect("File transfers pane");
         assert!(title.x > 900.0, "terminal should be on the right");
+        assert!(transfers.x > 900.0, "file transfers should be on the right");
+        assert!(
+            transfers.y < title.y,
+            "file transfers should be above terminal"
+        );
         assert!(find(&output, "Screen", false).is_some());
         assert!(restored_visibility(&mut app));
         toggle(&mut app, &mut frame, 1600.0);
@@ -2404,6 +2414,35 @@ mod tests {
         assert_eq!(pt.file, "clip.mp4");
         assert_eq!(pt.percent, Some(25));
         assert_eq!(pt.eta, "about 1 min left");
+    }
+
+    #[test]
+    fn folder_transfer_keeps_folder_progress_and_eta_across_synced_files() {
+        let mut status = Status::default();
+        interpret_session(&mut status, "sending folder Photos");
+        let t = status.transfer.as_ref().expect("folder transfer");
+        assert_eq!(t.file, "Photos/");
+        assert_eq!(t.percent, Some(0));
+
+        interpret_session(
+            &mut status,
+            "sending Photos/: 40%, 400 MB of 1.0 GB, 50 MB/s, about 12 s left",
+        );
+        // Individual files finishing must not clobber the folder progress bar or ETA.
+        interpret_session(&mut status, "synced a/one.jpg (100 MB)");
+        let t = status.transfer.as_ref().expect("folder transfer");
+        assert_eq!(t.file, "Photos/");
+        assert_eq!(t.percent, Some(40));
+        assert_eq!(t.eta, "about 12 s left");
+
+        interpret_session(
+            &mut status,
+            "sending Photos/: 100%, 1.0 GB of 1.0 GB, 50 MB/s",
+        );
+        let t = status.transfer.as_ref().expect("folder transfer");
+        assert_eq!(t.file, "Photos/");
+        assert_eq!(t.percent, Some(100));
+        assert_eq!(t.eta, "");
     }
 
     #[test]

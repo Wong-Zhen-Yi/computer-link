@@ -558,7 +558,7 @@ async fn save(
         put.bytes,
     );
     if let Err(e) = part
-        .receive(recv, put.bytes, compressed, None, Some(&mut tracker))
+        .receive(recv, put.bytes, compressed, None, Some(&mut tracker), None)
         .await
     {
         part.interrupted().await;
@@ -882,15 +882,27 @@ impl Peer {
     }
 
     /// Copies a file from the source to the destination. Returns its length.
-    async fn copy(&self, rel: &str, meta: Meta, require_verify: bool) -> Result<u64> {
+    async fn copy(
+        &self,
+        rel: &str,
+        meta: Meta,
+        require_verify: bool,
+        folder: Option<&transfer::FolderProgress>,
+    ) -> Result<u64> {
         if self.pull {
-            self.get(rel, meta).await.map(|()| meta.bytes)
+            self.get(rel, meta, folder).await.map(|()| meta.bytes)
         } else {
-            self.put(rel, require_verify).await
+            self.put(rel, meta.bytes, require_verify, folder).await
         }
     }
 
-    async fn put(&self, rel: &str, require_verify: bool) -> Result<u64> {
+    async fn put(
+        &self,
+        rel: &str,
+        planned_bytes: u64,
+        require_verify: bool,
+        folder: Option<&transfer::FolderProgress>,
+    ) -> Result<u64> {
         let path = rel_path(&self.local, rel)?;
         check_no_links(&self.local, &path)?;
         let mut file = tokio::fs::File::open(&path)
@@ -900,6 +912,9 @@ impl Peer {
         let meta = file.metadata().await?;
         ensure!(meta.is_file(), "{} is not a file", path.display());
         let bytes = meta.len();
+        if let Some(folder) = folder {
+            folder.adjust_total(planned_bytes, bytes);
+        }
         let key = transfer::file_key(&path, &meta).unwrap_or_else(random_key);
         let put = SyncPut {
             path: rel.to_string(),
@@ -919,6 +934,7 @@ impl Peer {
             start,
             require_verify,
             &mut reached,
+            folder,
         )
         .await?;
         Ok(bytes)
@@ -956,7 +972,12 @@ impl Peer {
         tokio::task::spawn_blocking(move || transfer::hash_file(&path)).await?
     }
 
-    async fn get(&self, rel: &str, meta: Meta) -> Result<()> {
+    async fn get(
+        &self,
+        rel: &str,
+        meta: Meta,
+        folder: Option<&transfer::FolderProgress>,
+    ) -> Result<()> {
         let dest = rel_path(&self.local, rel)?;
         if tokio::fs::symlink_metadata(&dest)
             .await
@@ -970,7 +991,7 @@ impl Peer {
         key[..8].copy_from_slice(&meta.modified.to_le_bytes());
         let id = transfer::part_id(&self.host, &key, rel, meta.bytes);
         let part = Part::open(&parent, Some(id), meta.bytes).await?;
-        let part = self.receive_file(rel, meta, part).await?;
+        let part = self.receive_file(rel, meta, part, folder).await?;
         let _ = part.finish_replacing(&dest, time(meta.modified)).await?;
         Ok(())
     }
@@ -1008,12 +1029,18 @@ impl Peer {
         key[..8].copy_from_slice(&meta.modified.to_le_bytes());
         let id = transfer::part_id(&self.host, &key, rel, meta.bytes);
         let part = Part::open(&self.local, Some(id), meta.bytes).await?;
-        let part = self.receive_file(rel, meta, part).await?;
+        let part = self.receive_file(rel, meta, part, None).await?;
         let (saved, _) = part.finish(&self.local, &safe).await?;
         Ok(saved)
     }
 
-    async fn receive_file(&self, rel: &str, meta: Meta, mut part: Part) -> Result<Part> {
+    async fn receive_file(
+        &self,
+        rel: &str,
+        meta: Meta,
+        mut part: Part,
+        folder: Option<&transfer::FolderProgress>,
+    ) -> Result<Part> {
         let op = SyncOp::Get {
             path: rel.to_string(),
             bytes: meta.bytes,
@@ -1029,14 +1056,31 @@ impl Peer {
                 "the host sent the wrong file offset"
             );
             if part.written > 0 {
-                log::info!(
-                    "receiving {rel}: resuming at {} of {}",
-                    size(part.written),
-                    size(meta.bytes)
-                );
+                if let Some(folder) = folder {
+                    folder.add_resumed(part.written);
+                    log::debug!(
+                        "receiving {rel}: resuming at {} of {}",
+                        size(part.written),
+                        size(meta.bytes)
+                    );
+                } else {
+                    log::info!(
+                        "receiving {rel}: resuming at {} of {}",
+                        size(part.written),
+                        size(meta.bytes)
+                    );
+                }
             }
-            part.receive(&mut recv, meta.bytes, start.compressed, Some(rel), None)
-                .await
+            let per_file = if folder.is_some() { None } else { Some(rel) };
+            part.receive(
+                &mut recv,
+                meta.bytes,
+                start.compressed,
+                per_file,
+                None,
+                folder,
+            )
+            .await
         }
         .await;
         if let Err(e) = received {
@@ -1102,6 +1146,18 @@ pub struct Job {
     /// support hashing or if the destination contains extra items not in the
     /// original folder.
     pub strict_verify: bool,
+}
+
+fn folder_label(path: &Path) -> String {
+    let name = path
+        .file_name()
+        .map(|n| n.to_string_lossy().into_owned())
+        .unwrap_or_else(|| path.display().to_string());
+    if name.ends_with('/') {
+        name
+    } else {
+        format!("{name}/")
+    }
 }
 
 /// One pass: lists both sides and makes the destination match the source.
@@ -1266,6 +1322,20 @@ async fn pass(peer: &Peer, job: &Job, done: &mut Done) -> Result<Vec<String>> {
         }
     }
 
+    let folder_progress = if !to_copy.is_empty() {
+        let total_bytes: u64 = to_copy.iter().map(|(_, m)| m.bytes).sum();
+        let folder_name = folder_label(&peer.local);
+        let verb = if peer.pull { "receiving" } else { "sending" };
+        Some(transfer::FolderProgress::start(
+            folder_name,
+            verb,
+            total_bytes,
+            to_copy.len(),
+        ))
+    } else {
+        None
+    };
+
     let mut queue = to_copy.into_iter();
     let mut running = tokio::task::JoinSet::new();
     let mut dropped = None;
@@ -1276,8 +1346,11 @@ async fn pass(peer: &Peer, job: &Job, done: &mut Done) -> Result<Vec<String>> {
             };
             let peer = peer.clone();
             let require_verify = job.strict_verify;
+            let folder_progress = folder_progress.clone();
             running.spawn(async move {
-                let result = peer.copy(&path, meta, require_verify).await;
+                let result = peer
+                    .copy(&path, meta, require_verify, folder_progress.as_ref())
+                    .await;
                 (path, result)
             });
         }
@@ -1289,6 +1362,9 @@ async fn pass(peer: &Peer, job: &Job, done: &mut Done) -> Result<Vec<String>> {
             Ok(bytes) => {
                 done.copied += 1;
                 done.bytes += bytes;
+                if let Some(fp) = &folder_progress {
+                    fp.finish_file();
+                }
                 done.event(format!("synced {path} ({})", size(bytes)));
             }
             Err(e) if lost() => {
@@ -1303,7 +1379,12 @@ async fn pass(peer: &Peer, job: &Job, done: &mut Done) -> Result<Vec<String>> {
     }
     match dropped {
         Some(e) => Err(e),
-        None => Ok(failed),
+        None => {
+            if let Some(fp) = &folder_progress {
+                fp.finish();
+            }
+            Ok(failed)
+        }
     }
 }
 
@@ -1421,6 +1502,20 @@ async fn verify_push(peer: &Peer, job: &Job, done: &mut Done) -> Result<Vec<Stri
     }
 
     // Re-send any missing or differing files and confirm they now match.
+    let repair_progress = if !to_repair.is_empty() {
+        let total_bytes: u64 = to_repair
+            .iter()
+            .filter_map(|p| local.entries.get(p).map(|m| m.bytes))
+            .sum();
+        Some(transfer::FolderProgress::start(
+            folder_label(&peer.local),
+            "sending",
+            total_bytes,
+            to_repair.len(),
+        ))
+    } else {
+        None
+    };
     let mut repair_queue = to_repair.into_iter();
     let mut repair_running = tokio::task::JoinSet::new();
     let mut repair_dropped = None;
@@ -1432,9 +1527,13 @@ async fn verify_push(peer: &Peer, job: &Job, done: &mut Done) -> Result<Vec<Stri
             let peer = peer.clone();
             let strict = job.strict_verify;
             let check_hash = !unsupported;
+            let planned = local.entries.get(&path).map_or(0, |m| m.bytes);
+            let repair_progress = repair_progress.clone();
             repair_running.spawn(async move {
                 let res = async {
-                    let bytes = peer.put(&path, strict).await?;
+                    let bytes = peer
+                        .put(&path, planned, strict, repair_progress.as_ref())
+                        .await?;
                     if check_hash {
                         let (local_hash, remote_hash) =
                             tokio::join!(peer.hash_local(&path), peer.hash_remote(&path));
@@ -1461,6 +1560,9 @@ async fn verify_push(peer: &Peer, job: &Job, done: &mut Done) -> Result<Vec<Stri
                 done.copied += 1;
                 done.bytes += bytes;
                 done.repaired += 1;
+                if let Some(fp) = &repair_progress {
+                    fp.finish_file();
+                }
                 if !unsupported {
                     done.verified += 1;
                 }
@@ -1478,6 +1580,9 @@ async fn verify_push(peer: &Peer, job: &Job, done: &mut Done) -> Result<Vec<Stri
     }
     if let Some(e) = repair_dropped {
         return Err(e);
+    }
+    if let Some(fp) = &repair_progress {
+        fp.finish();
     }
 
     if !extra.is_empty() {
