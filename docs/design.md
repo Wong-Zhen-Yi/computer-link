@@ -1073,11 +1073,13 @@ differs from the last synced listing and has stayed the same across two looks,
 and does a full pass every 10 minutes, or 1 minute after a pass with failures.
 
 The launcher's sole file-transfer UI is the two-pane split browser, opened via
-**Browse & sync files** in the **File transfers** card (dropped files also send
-directly via `cl send --replace`). Each pane lists the current folder
-independently, separates mounted drives into highlighted drive chips with an
-active-drive badge in the pane header, and uses the existing Tailscale folder
-listing endpoint for the remote side (whose optional modification-time extension
+**File transfers** in the device toolbar (an activity card only appears on the
+device view while transfers are active, leaving full height for the terminal
+sidebar; dropped files also send directly via `cl send --replace`). Each pane
+lists the current folder independently, renders mounted drives on a dedicated
+wrapped **Drives** row with an active-drive badge in the pane header, silently
+refreshes mounted volumes on focus and periodically while idle, and uses the
+existing Tailscale folder listing endpoint for the remote side (whose optional modification-time extension
 follows `FolderFiles` and is omitted if the response would exceed the frame
 limit; older hosts still supply names and sizes). Each copy passes the current
 destination to `cl send --replace` or `cl get --replace` (which atomically

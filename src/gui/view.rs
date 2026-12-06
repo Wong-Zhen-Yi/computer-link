@@ -233,7 +233,6 @@ impl Gui {
             .map(|m| m.short_name())
             .unwrap_or("This computer");
         let host_transfers = self.active_host_transfers();
-        let can_share = self.selected_can_share(&net);
 
         let wide = ui.available_width() >= SIDEBAR_FROM;
         if wide {
@@ -256,12 +255,8 @@ impl Gui {
                         .and_then(|name| net.devices.iter().find(|d| d.node.short_name() == name))
                         .map(|d| &d.node);
                     let width = ui.available_width();
-                    if self.terminal.expanded {
+                    if self.terminal.expanded || width < TERMINAL_SPLIT_FROM {
                         self.terminal.show(ui, target);
-                        return;
-                    }
-                    if width < TERMINAL_SPLIT_FROM {
-                        self.right_stack(ui, me, can_share, &host_transfers, target);
                         return;
                     }
                     // Wide enough for a full-width shell when there's room,
@@ -283,9 +278,7 @@ impl Gui {
                             left: GAP as i8,
                             ..Margin::ZERO
                         }))
-                        .show(ui, |ui| {
-                            self.right_stack(ui, me, can_share, &host_transfers, target)
-                        });
+                        .show(ui, |ui| self.terminal.show(ui, target));
                 }
                 egui::ScrollArea::vertical()
                     .id_salt("workspace")
@@ -1136,38 +1129,6 @@ impl Gui {
         });
     }
 
-    fn selected_can_share(&self, net: &Network) -> bool {
-        let target = self.selection.device.as_str();
-        let manual = self.manual_target && !target.is_empty();
-        if manual {
-            return true;
-        }
-        net.probe_port == Some(self.remote_port)
-            && net
-                .devices
-                .iter()
-                .find(|d| d.node.short_name() == target)
-                .map(|d| d.state(self.remote_port, net.probe_port))
-                .is_some_and(|s| matches!(s, AppState::Ready | AppState::Busy))
-    }
-
-    fn right_stack(
-        &mut self,
-        ui: &mut Ui,
-        me: &str,
-        available: bool,
-        host_transfers: &[crate::transfer::ActiveTransfer],
-        target: Option<&Node>,
-    ) {
-        ui.scope(|ui| {
-            ui.spacing_mut().item_spacing.y = 0.0;
-            let half = ((ui.available_height() - GAP) * 0.5).max(160.0);
-            self.transfers_card(ui, me, available, host_transfers, Some(half));
-            ui.add_space(GAP);
-            self.terminal.show(ui, target);
-        });
-    }
-
     fn workspace(
         &mut self,
         ui: &mut Ui,
@@ -1201,30 +1162,33 @@ impl Gui {
             || (net.probe_port == Some(self.remote_port)
                 && matches!(state, Some(AppState::Ready | AppState::Busy)));
 
-        let watched = can_share && !target.is_empty();
-        let load = self.follow_load(ui.ctx(), watched.then_some(target.as_str()));
-        self.connection_card(ui, device, state, can_connect, load);
-        ui.add_space(GAP - ui.spacing().item_spacing.y);
-
-        // The screen takes whatever the backups, transfers and sessions lists leave.
-        let show_transfers_here = !self.terminal.open;
         let desktop_sessions = self.sessions.iter().filter(|s| !s.is_transfer()).count();
         let transfer_sessions = self.sessions.len() - desktop_sessions;
+        let active_transfers = transfer_sessions + host_transfers.len();
+
+        let watched = can_share && !target.is_empty();
+        let load = self.follow_load(ui.ctx(), watched.then_some(target.as_str()));
+        self.connection_card(
+            ui,
+            device,
+            state,
+            can_connect,
+            can_share,
+            active_transfers,
+            load,
+        );
+        ui.add_space(GAP - ui.spacing().item_spacing.y);
+
+        // The screen takes whatever the backups, active transfers and sessions lists leave.
         let sessions = if desktop_sessions == 0 {
             0.0
         } else {
             43.0 + desktop_sessions.min(4) as f32 * (SESSION_ROW + 1.0) + GAP
         };
-        let transfers = if !show_transfers_here {
+        let transfers = if active_transfers == 0 {
             0.0
         } else {
-            let active = transfer_sessions + host_transfers.len();
-            let body_h = if active == 0 {
-                38.0
-            } else {
-                active.min(4) as f32 * (TRANSFER_ROW + 1.0) + 1.0
-            };
-            43.0 + body_h + GAP
+            43.0 + active_transfers.min(4) as f32 * (TRANSFER_ROW + 1.0) + 1.0 + GAP
         };
         let backups = match self.backups.list.len() {
             0 => 0.0,
@@ -1252,7 +1216,7 @@ impl Gui {
             ui.add_space(GAP - ui.spacing().item_spacing.y);
             self.backups_card(ui);
         }
-        if show_transfers_here {
+        if active_transfers > 0 {
             ui.add_space(GAP - ui.spacing().item_spacing.y);
             self.transfers_card(ui, me, can_share, host_transfers, None);
         }
@@ -1262,12 +1226,15 @@ impl Gui {
         }
     }
 
+    #[allow(clippy::too_many_arguments)]
     fn connection_card(
         &mut self,
         ui: &mut Ui,
         device: Option<&Device>,
         state: Option<&AppState>,
         ready: bool,
+        can_share: bool,
+        active_transfers: usize,
         load: Option<HostLoad>,
     ) {
         let target = self.selection.device.clone();
@@ -1391,6 +1358,25 @@ impl Gui {
                     );
                     if self.route != route {
                         self.choose_route(ui.ctx());
+                    }
+                    let file_label = if active_transfers > 0 {
+                        format!("File transfers ({active_transfers})")
+                    } else {
+                        "File transfers".to_owned()
+                    };
+                    let files_btn = Button::new(&file_label)
+                        .icon(Icon::Folder)
+                        .kind(Kind::Outline)
+                        .height(38.0);
+                    if ui
+                        .add_enabled(can_share && !target.is_empty(), files_btn)
+                        .on_hover_text(
+                            "Open the two-pane file browser to send, get, or sync folders 1-to-1",
+                        )
+                        .on_disabled_hover_text("Select an online hosting device first")
+                        .clicked()
+                    {
+                        self.open_two_pane(ui.ctx(), target.clone());
                     }
                 });
                 // Rarely changed, so folded away. The heading says when

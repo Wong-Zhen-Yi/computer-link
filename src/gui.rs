@@ -2207,14 +2207,17 @@ mod tests {
 
         let output = render(&mut app, &mut frame, 1600.0, vec![]);
         let title = find(&output, "Terminal", false).expect("Terminal pane");
-        let transfers = find(&output, "File transfers", false).expect("File transfers pane");
+        let transfers = find(&output, "File transfers", false).expect("File transfers button");
+        let screen = find(&output, "Screen", false).expect("Screen card");
         assert!(title.x > 900.0, "terminal should be on the right");
-        assert!(transfers.x > 900.0, "file transfers should be on the right");
         assert!(
-            transfers.y < title.y,
-            "file transfers should be above terminal"
+            transfers.x < title.x,
+            "file transfers should be in the device toolbar, left of terminal"
         );
-        assert!(find(&output, "Screen", false).is_some());
+        assert!(
+            transfers.y < screen.y,
+            "file transfers should sit in the connection card above Screen"
+        );
         assert!(restored_visibility(&mut app));
         toggle(&mut app, &mut frame, 1600.0);
         assert!(!app.terminal.open);

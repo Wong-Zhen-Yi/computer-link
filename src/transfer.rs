@@ -639,8 +639,8 @@ pub(crate) fn simplify(path: PathBuf) -> PathBuf {
 }
 
 /// Mounted drives and volumes on this computer, for switching drives in the
-/// remote folder browser.
-fn mounted_drives() -> Vec<PathBuf> {
+/// file browser.
+pub(crate) fn mounted_drives() -> Vec<PathBuf> {
     #[cfg(windows)]
     {
         // SAFETY: `GetLogicalDrives` takes no arguments and returns a bitmask
@@ -682,7 +682,9 @@ fn mounted_drives() -> Vec<PathBuf> {
     #[cfg(target_os = "linux")]
     {
         let mut drives = vec![PathBuf::from("/")];
-        if let Ok(text) = std::fs::read_to_string("/proc/mounts") {
+        let mounts = std::fs::read_to_string("/proc/self/mounts")
+            .or_else(|_| std::fs::read_to_string("/proc/mounts"));
+        if let Ok(text) = mounts {
             for mount in parse_proc_mounts(&text) {
                 if mount.is_dir() && !drives.contains(&mount) {
                     drives.push(mount);
@@ -3900,6 +3902,7 @@ tmpfs /run tmpfs rw,nosuid,nodev 0 0
 /dev/sda1 /media/me/My\\040Drive exfat rw 0 0
 /dev/sdb1 /mnt/backup ext4 rw 0 0
 /dev/sdc1 /data btrfs rw 0 0
+/dev/mapper/bitlk-6943d449 /run/media/me/New\\040Volume ntfs3 rw,nosuid,nodev 0 0
 portal /run/user/1000/doc fuse.portal rw 0 0
 ";
         let mounts = parse_proc_mounts(sample);
@@ -3909,6 +3912,7 @@ portal /run/user/1000/doc fuse.portal rw 0 0
                 PathBuf::from("/data"),
                 PathBuf::from("/media/me/My Drive"),
                 PathBuf::from("/mnt/backup"),
+                PathBuf::from("/run/media/me/New Volume"),
             ]
         );
     }

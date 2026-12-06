@@ -405,11 +405,12 @@ window acts on it.
   device's desktop is in use and follow the **Connect over** choice (LAN when
   both devices share one, by default). Running transfers show below the lanes,
   and **Speed:** in the card header limits how fast they go.
-- **Browse & sync files.** Open the two-pane file browser from the **File
-  transfers** card (the sole file-transfer interface). Each computer has its own
-  folder history, Up button, shortcuts, highlighted drive chips (with an active
-  drive badge in the pane header), and clickable path. Double-click a folder to
-  open it, or use the checkboxes to select several files and folders. Sort by
+- **File transfers.** Click **File transfers** in the device toolbar to open the
+  two-pane file browser (the sole file-transfer interface). Each computer has its
+  own folder history, Up button, shortcuts, a dedicated **Drives** bar that
+  auto-refreshes when volumes are mounted or unmounted (with an active drive
+  badge in the pane header), and clickable path. Double-click a folder to open
+  it, or use the checkboxes to select several files and folders. Sort by
   clicking a column header or using **Sort** when some columns are hidden. The
   panes stack in narrow windows. **Send** and **Get** copy into the folder open
   on the other pane, shown beneath the selection, skipping already-identical

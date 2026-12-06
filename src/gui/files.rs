@@ -2,6 +2,7 @@
 
 use std::collections::BTreeSet;
 use std::path::PathBuf;
+use std::time::{Duration, Instant};
 
 use anyhow::Result;
 use eframe::egui::{
@@ -317,6 +318,17 @@ pub(super) struct TwoPaneBrowser {
     local: PaneState,
     remote: PaneState,
     remote_pending: Option<(Navigation, oneshot::Receiver<DirResult>)>,
+    /// Silent background refresh of the remote folder (updates newly mounted
+    /// drives and files without showing the loading spinner).
+    remote_bg_refresh: Option<(String, oneshot::Receiver<DirResult>)>,
+    /// Last time local mounted drives were checked for hot-plugged volumes.
+    last_local_drive_poll: Option<Instant>,
+    /// Last time a silent remote refresh was started.
+    last_remote_drive_poll: Option<Instant>,
+    /// Last observed local mounted drive paths.
+    known_local_drives: Vec<String>,
+    /// Whether the window was focused on the previous frame.
+    was_focused: bool,
     /// IDs of finished transfer sessions already observed, so dismissing
     /// completed rows never breaks auto-refresh for later transfers.
     seen_finished_transfers: BTreeSet<u64>,
@@ -338,11 +350,21 @@ pub(super) struct TwoPaneBrowser {
 
 impl TwoPaneBrowser {
     fn new(device: String) -> Self {
+        let now = Instant::now();
+        let known_local_drives = crate::transfer::mounted_drives()
+            .into_iter()
+            .map(|p| p.display().to_string())
+            .collect();
         Self {
             device,
             local: PaneState::default(),
             remote: PaneState::default(),
             remote_pending: None,
+            remote_bg_refresh: None,
+            last_local_drive_poll: Some(now),
+            last_remote_drive_poll: Some(now),
+            known_local_drives,
+            was_focused: true,
             seen_finished_transfers: BTreeSet::new(),
             sync_dialog_open: false,
             sync_clean_double_sends: true,
@@ -539,6 +561,8 @@ impl Gui {
             browser.clear_sync();
         }
         browser.remote.editing_path = false;
+        browser.remote_bg_refresh = None;
+        browser.last_remote_drive_poll = Some(Instant::now());
         let (done, pending) = oneshot::channel();
         let path = nav.path.clone();
         browser.remote_pending = Some((nav, pending));
@@ -547,6 +571,22 @@ impl Gui {
         let ctx = ctx.clone();
         self.rt.spawn(async move {
             let _ = done.send(crate::transfer::remote_dir_with_dates(&device, port, path).await);
+            ctx.request_repaint();
+        });
+    }
+
+    fn start_remote_bg_refresh(&mut self, ctx: &egui::Context, path: String) {
+        let Some(browser) = &mut self.two_pane else {
+            return;
+        };
+        let (done, pending) = oneshot::channel();
+        browser.remote_bg_refresh = Some((path.clone(), pending));
+        let device = browser.device.clone();
+        let port = self.remote_port;
+        let ctx = ctx.clone();
+        self.rt.spawn(async move {
+            let _ =
+                done.send(crate::transfer::remote_dir_with_dates(&device, port, Some(path)).await);
             ctx.request_repaint();
         });
     }
@@ -712,6 +752,79 @@ impl Gui {
                 browser.remote.apply_listing(result, nav);
             }
         }
+
+        // Apply any finished silent background refresh of the remote folder.
+        if let Some(browser) = &mut self.two_pane
+            && let Some((_, pending)) = &mut browser.remote_bg_refresh
+        {
+            match pending.try_recv() {
+                Ok(result) => {
+                    if let Some((expected, _)) = browser.remote_bg_refresh.take()
+                        && let Ok(listing) = result
+                        && !browser.remote.editing_path
+                        && browser.remote.current_path() == Some(expected.as_str())
+                    {
+                        browser
+                            .remote
+                            .apply_listing(Ok(listing), Navigation::to(Some(expected)));
+                    }
+                }
+                Err(oneshot::error::TryRecvError::Closed) => {
+                    browser.remote_bg_refresh = None;
+                }
+                Err(oneshot::error::TryRecvError::Empty) => {}
+            }
+        }
+
+        // Auto-detect newly mounted or removed volumes on both computers
+        // (e.g., unlocking a BitLocker drive or plugging in external storage).
+        let focused = ui.input(|i| i.viewport().focused).unwrap_or(true);
+        let mut bg_remote_path = None;
+        if let Some(browser) = &mut self.two_pane {
+            let regained_focus = focused && !browser.was_focused;
+            browser.was_focused = focused;
+            let now = Instant::now();
+
+            let poll_local = regained_focus
+                || browser
+                    .last_local_drive_poll
+                    .is_none_or(|t| now.duration_since(t) >= Duration::from_secs(2));
+            if poll_local && !browser.local.editing_path {
+                browser.last_local_drive_poll = Some(now);
+                let current_drives: Vec<String> = crate::transfer::mounted_drives()
+                    .into_iter()
+                    .map(|p| p.display().to_string())
+                    .collect();
+                if current_drives != browser.known_local_drives {
+                    browser.known_local_drives = current_drives;
+                    if let Some(cur) = browser.local.current_path().map(str::to_owned) {
+                        let nav = Navigation::to(Some(cur));
+                        browser
+                            .local
+                            .apply_listing(crate::transfer::list_dir(nav.path.as_deref()), nav);
+                    }
+                }
+            }
+
+            let poll_remote = regained_focus
+                || browser
+                    .last_remote_drive_poll
+                    .is_none_or(|t| now.duration_since(t) >= Duration::from_secs(5));
+            if poll_remote
+                && browser.remote_pending.is_none()
+                && browser.remote_bg_refresh.is_none()
+                && !browser.remote.editing_path
+                && !browser.sync_dialog_open
+                && let Some(cur) = browser.remote.current_path().map(str::to_owned)
+            {
+                browser.last_remote_drive_poll = Some(now);
+                bg_remote_path = Some(cur);
+            }
+        }
+        if let Some(path) = bg_remote_path {
+            self.start_remote_bg_refresh(ui.ctx(), path);
+        }
+        ui.ctx().request_repaint_after(Duration::from_secs(2));
 
         let (refresh_after_sync, sync_notice) = self
             .two_pane
@@ -1780,11 +1893,12 @@ fn show_pane(
 
     widgets::card(ui, Some(height), |ui| {
         let active_drive_label = pane.list.as_ref().and_then(|list| {
+            let home = list.places.first().map(String::as_str);
             let drives: Vec<&str> = list
                 .places
                 .iter()
-                .map(String::as_str)
-                .filter(|p| is_drive_place(p))
+                .enumerate()
+                .filter_map(|(i, p)| (i > 0 && is_drive_place(p, home)).then_some(p.as_str()))
                 .collect();
             let active = active_drive_path(&list.path, &drives)?;
             Some((drive_label(active), active.to_owned()))
@@ -1948,10 +2062,11 @@ fn show_pane(
         }
 
         if let Some(list) = &pane.list {
+            let home = list.places.first().map(String::as_str);
             let mut shortcuts: Vec<(usize, &str)> = Vec::new();
             let mut drives: Vec<&str> = Vec::new();
             for (index, path) in list.places.iter().enumerate() {
-                if index > 0 && is_drive_place(path) {
+                if index > 0 && is_drive_place(path, home) {
                     drives.push(path.as_str());
                 } else {
                     shortcuts.push((index, path.as_str()));
@@ -1960,61 +2075,51 @@ fn show_pane(
             let active_drive = active_drive_path(&list.path, &drives);
 
             egui::Frame::new()
-                .inner_margin(Margin::symmetric(8, 5))
+                .inner_margin(Margin::symmetric(10, 6))
                 .show(ui, |ui| {
-                    egui::ScrollArea::horizontal()
-                        .id_salt((id, "places"))
-                        .scroll_bar_visibility(egui::scroll_area::ScrollBarVisibility::AlwaysHidden)
-                        .show(ui, |ui| {
-                            ui.horizontal(|ui| {
-                                ui.spacing_mut().item_spacing.x = 5.0;
-                                for &(index, path) in &shortcuts {
-                                    let label = if index == 0 { "Home" } else { place_name(path) };
-                                    let kind = if path == list.path {
-                                        Kind::Outline
-                                    } else {
-                                        Kind::Ghost
-                                    };
-                                    let mut button = Button::new(label).kind(kind).height(24.0);
-                                    if index == 0 {
-                                        button = button.icon(Icon::Home);
-                                    }
-                                    if ui
-                                        .add_enabled(!loading, button)
-                                        .on_hover_text(path)
-                                        .clicked()
-                                    {
-                                        nav = Some(Navigation::to(Some(path.to_owned())));
-                                    }
+                    ui.set_width(ui.available_width());
+                    ui.spacing_mut().item_spacing.y = 5.0;
+                    if !shortcuts.is_empty() {
+                        ui.horizontal_wrapped(|ui| {
+                            ui.spacing_mut().item_spacing = vec2(5.0, 4.0);
+                            for &(index, path) in &shortcuts {
+                                let label = if index == 0 { "Home" } else { place_name(path) };
+                                let kind = if path == list.path {
+                                    Kind::Outline
+                                } else {
+                                    Kind::Ghost
+                                };
+                                let mut button = Button::new(label).kind(kind).height(24.0);
+                                if index == 0 {
+                                    button = button.icon(Icon::Home);
                                 }
-
-                                if !drives.is_empty() {
-                                    if !shortcuts.is_empty() {
-                                        let (sep_rect, _) =
-                                            ui.allocate_exact_size(vec2(6.0, 18.0), Sense::hover());
-                                        ui.painter().line_segment(
-                                            [
-                                                pos2(sep_rect.center().x, sep_rect.top() + 2.0),
-                                                pos2(sep_rect.center().x, sep_rect.bottom() - 2.0),
-                                            ],
-                                            Stroke::new(1.0, theme::LINE_STRONG),
-                                        );
-                                    }
-                                    ui.label(
-                                        RichText::new("Drives")
-                                            .font(theme::semibold(11.0))
-                                            .color(theme::FAINT),
-                                    );
-                                    for &path in &drives {
-                                        let active = active_drive == Some(path);
-                                        let label = drive_label(path);
-                                        if drive_chip(ui, &label, path, active, !loading) {
-                                            nav = Some(Navigation::to(Some(path.to_owned())));
-                                        }
-                                    }
+                                if ui
+                                    .add_enabled(!loading, button)
+                                    .on_hover_text(path)
+                                    .clicked()
+                                {
+                                    nav = Some(Navigation::to(Some(path.to_owned())));
                                 }
-                            });
+                            }
                         });
+                    }
+                    if !drives.is_empty() {
+                        ui.horizontal_wrapped(|ui| {
+                            ui.spacing_mut().item_spacing = vec2(6.0, 4.0);
+                            ui.label(
+                                RichText::new("Drives")
+                                    .font(theme::semibold(11.0))
+                                    .color(theme::MUTED),
+                            );
+                            for &path in &drives {
+                                let active = active_drive == Some(path);
+                                let label = drive_label(path);
+                                if drive_chip(ui, &label, path, active, !loading) {
+                                    nav = Some(Navigation::to(Some(path.to_owned())));
+                                }
+                            }
+                        });
+                    }
                 });
             widgets::rule(ui);
         }
@@ -2853,7 +2958,7 @@ pub(super) fn join_remote(dir: &str, name: &str) -> String {
     }
 }
 
-fn is_drive_place(path: &str) -> bool {
+fn is_drive_place(path: &str, home: Option<&str>) -> bool {
     let trimmed = path.trim();
     if trimmed == "/" {
         return true;
@@ -2866,10 +2971,26 @@ fn is_drive_place(path: &str) -> bool {
     {
         return true;
     }
-    trimmed.starts_with("/Volumes/")
+    if trimmed.starts_with("/Volumes/")
         || trimmed.starts_with("/mnt/")
         || trimmed.starts_with("/media/")
         || trimmed.starts_with("/run/media/")
+    {
+        return true;
+    }
+    // Any other Unix mount point outside the user's home folder (e.g. `/data`).
+    if trimmed.starts_with('/')
+        && let Some(home) = home
+    {
+        let norm_home = normalize_drive_cmp(home);
+        let norm_path = normalize_drive_cmp(trimmed);
+        let in_home = norm_path == norm_home
+            || norm_path
+                .strip_prefix(&norm_home)
+                .is_some_and(|rest| rest.starts_with('/'));
+        return !in_home;
+    }
+    false
 }
 
 fn place_name(path: &str) -> &str {
@@ -3778,19 +3899,24 @@ mod tests {
 
     #[test]
     fn drives_are_detected_labeled_and_matched_by_longest_prefix() {
-        assert!(is_drive_place(r"C:\"));
-        assert!(is_drive_place(r"D:\"));
-        assert!(is_drive_place("/"));
-        assert!(is_drive_place("/Volumes/SSD"));
-        assert!(is_drive_place("/mnt/games"));
-        assert!(is_drive_place("/media/wong/USB"));
-        assert!(!is_drive_place("/home/wong/Downloads"));
-        assert!(!is_drive_place(r"C:\Users\wong\Downloads"));
+        let unix_home = Some("/home/wong");
+        let win_home = Some(r"C:\Users\wong");
+        assert!(is_drive_place(r"C:\", win_home));
+        assert!(is_drive_place(r"D:\", win_home));
+        assert!(is_drive_place("/", unix_home));
+        assert!(is_drive_place("/Volumes/SSD", unix_home));
+        assert!(is_drive_place("/mnt/games", unix_home));
+        assert!(is_drive_place("/media/wong/USB", unix_home));
+        assert!(is_drive_place("/run/media/wong/New Volume", unix_home));
+        assert!(is_drive_place("/data", unix_home));
+        assert!(!is_drive_place("/home/wong/Downloads", unix_home));
+        assert!(!is_drive_place(r"C:\Users\wong\Downloads", win_home));
 
         assert_eq!(drive_label(r"d:\"), "D:");
         assert_eq!(drive_label("/"), "Root /");
         assert_eq!(drive_label("/Volumes/SSD"), "SSD");
         assert_eq!(drive_label("/mnt/games"), "games");
+        assert_eq!(drive_label("/run/media/wong/New Volume"), "New Volume");
 
         assert_eq!(
             active_drive_path(r"D:\Received\renders", &[r"C:\", r"D:\", r"E:\"]),
@@ -3801,8 +3927,72 @@ mod tests {
             Some("/mnt/games")
         );
         assert_eq!(
+            active_drive_path(
+                "/run/media/wong/New Volume/garena games",
+                &["/", "/run/media/wong/New Volume"]
+            ),
+            Some("/run/media/wong/New Volume")
+        );
+        assert_eq!(
             active_drive_path("/home/wong/Videos", &["/", "/mnt/games"]),
             Some("/")
         );
+    }
+
+    #[test]
+    fn pane_renders_mounted_volume_chips_without_clipping() {
+        let ctx = egui::Context::default();
+        theme::apply(&ctx);
+        let mut pane = PaneState {
+            list: Some(FolderList {
+                path: "/home/wong".into(),
+                parent: Some("/home".into()),
+                folders: vec!["Documents".into()],
+                places: vec![
+                    "/home/wong".into(),
+                    "/home/wong/Downloads".into(),
+                    "/".into(),
+                    "/run/media/wong/New Volume".into(),
+                ],
+            }),
+            ..Default::default()
+        };
+        let mut output = ctx.run_ui(
+            egui::RawInput {
+                screen_rect: Some(Rect::from_min_size(egui::Pos2::ZERO, vec2(420.0, 400.0))),
+                ..Default::default()
+            },
+            |ui| {
+                show_pane(
+                    ui,
+                    "linux_pane",
+                    "wong-linux",
+                    "remote",
+                    &mut pane,
+                    false,
+                    &[],
+                    &std::collections::HashMap::new(),
+                    false,
+                    "room-pc",
+                    "Get",
+                    None,
+                    true,
+                    None,
+                    380.0,
+                );
+            },
+        );
+        output.textures_delta.clear();
+        let texts: Vec<String> = output
+            .shapes
+            .iter()
+            .filter_map(|s| match &s.shape {
+                egui::Shape::Text(t) => Some(t.galley.job.text.clone()),
+                _ => None,
+            })
+            .collect();
+        assert!(texts.iter().any(|t| t == "Drives"), "texts: {texts:?}");
+        assert!(texts.iter().any(|t| t == "Root /"), "texts: {texts:?}");
+        assert!(texts.iter().any(|t| t == "New Volume"), "texts: {texts:?}");
     }
 }
