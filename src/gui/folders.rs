@@ -97,7 +97,7 @@ impl Gui {
         });
     }
 
-    pub(super) fn folder_window(&mut self, ctx: &egui::Context) {
+    pub(super) fn folder_window(&mut self, ctx: &egui::Context, me: &str) {
         let Some(browser) = &mut self.browser else {
             return;
         };
@@ -256,15 +256,25 @@ impl Gui {
             ui.add_space(4.0);
             if mode == Mode::GetFiles {
                 ui.horizontal(|ui| {
-                    ui.label(RichText::new("Save to").color(theme::MUTED));
+                    ui.spacing_mut().item_spacing.x = 5.0;
+                    ui.label(
+                        RichText::new(&browser.device)
+                            .font(theme::semibold(12.0))
+                            .color(theme::TEXT),
+                    );
+                    widgets::icon(ui, Icon::Arrow, 12.0, theme::ACCENT);
+                    ui.label(
+                        RichText::new(me)
+                            .font(theme::semibold(12.0))
+                            .color(theme::TEXT),
+                    );
+                    ui.label(RichText::new("·").small().color(theme::FAINT));
                     let (dest_label, dest_color) = if browser.save_to.trim().is_empty() {
-                        (
-                            "This computer's received-files folder".to_owned(),
-                            theme::FAINT,
-                        )
+                        ("received-files folder".to_owned(), theme::FAINT)
                     } else {
                         (browser.save_to.clone(), theme::TEXT)
                     };
+                    let hover = format!("Download from {} to {me}: {dest_label}", browser.device);
                     ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
                         ui.spacing_mut().item_spacing.x = 6.0;
                         if ui
@@ -284,7 +294,8 @@ impl Gui {
                                     RichText::new(dest_label).small().color(dest_color),
                                 )
                                 .truncate(),
-                            );
+                            )
+                            .on_hover_text(hover);
                         });
                     });
                 });

@@ -175,6 +175,7 @@ impl Gui {
             return false;
         }
         if self.open_sessions() > 0
+            || !self.active_host_transfers().is_empty()
             || self.backups.running().is_some()
             || !self.remote_updates.is_empty()
         {

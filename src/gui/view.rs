@@ -31,6 +31,7 @@ const TERMINAL_MIN_WIDTH: f32 = 300.0;
 const TERMINAL_MIN_SCREEN: f32 = 360.0;
 const GAP: f32 = 14.0;
 const SESSION_ROW: f32 = 52.0;
+const TRANSFER_ROW: f32 = 66.0;
 /// The device filter's id, so the list's arrow keys know when it has focus.
 const FILTER: &str = "device_filter";
 /// Whether `hosting::startup_status` says Host at sign-in is on but its
@@ -277,9 +278,14 @@ impl Gui {
         if self.host_settings {
             self.host_settings_window(&ctx);
         }
+        let me = net
+            .me
+            .as_ref()
+            .map(|m| m.short_name())
+            .unwrap_or("This computer");
         // Before the folder browser, which opens over it.
-        self.sync_window(&ctx);
-        self.folder_window(&ctx);
+        self.sync_window(&ctx, me);
+        self.folder_window(&ctx, me);
         self.setup_window(&ctx);
         if self.tailscale.show(self.rt.handle(), &ctx) {
             self.refresh(ctx.clone(), true);
@@ -1007,6 +1013,52 @@ impl Gui {
                 #[cfg(not(any(target_os = "linux", windows)))]
                 self.foreground_host_controls(ui);
             }
+            let host_transfers = self.active_host_transfers();
+            if !host_transfers.is_empty() {
+                let incoming = host_transfers
+                    .iter()
+                    .filter(|t| t.direction == crate::transfer::Direction::Incoming)
+                    .count();
+                let outgoing = host_transfers.len() - incoming;
+                let summary = match (incoming, outgoing) {
+                    (1, 0) => "Receiving 1 file".to_owned(),
+                    (n, 0) => format!("Receiving {n} files"),
+                    (0, 1) => "Sending 1 file".to_owned(),
+                    (0, n) => format!("Sending {n} files"),
+                    (a, b) => format!("{} active transfers", a + b),
+                };
+                let max_eta = host_transfers.iter().filter_map(|t| t.eta_secs).max();
+                let line = match max_eta {
+                    Some(secs) => format!("{summary} · {}", crate::transfer::format_eta(secs)),
+                    None => summary,
+                };
+                let hover = host_transfers
+                    .iter()
+                    .map(|t| match t.direction {
+                        crate::transfer::Direction::Incoming => {
+                            format!("{} → this computer: {} (to {})", t.peer, t.file, t.folder)
+                        }
+                        crate::transfer::Direction::Outgoing => {
+                            format!("this computer → {}: {} (from {})", t.peer, t.file, t.folder)
+                        }
+                    })
+                    .collect::<Vec<_>>()
+                    .join("\n");
+                ui.horizontal(|ui| {
+                    widgets::dot(
+                        ui,
+                        if incoming > 0 {
+                            theme::GREEN
+                        } else {
+                            theme::ACCENT
+                        },
+                    );
+                    ui.add(
+                        egui::Label::new(RichText::new(line).small().color(theme::TEXT)).truncate(),
+                    )
+                    .on_hover_text(hover);
+                });
+            }
             #[cfg(any(target_os = "linux", windows))]
             {
                 let mut enabled = self.settings.autostart && self.registration == "Enabled";
@@ -1088,13 +1140,29 @@ impl Gui {
         self.connection_card(ui, device, state, can_connect, load);
         ui.add_space(GAP - ui.spacing().item_spacing.y);
 
+        let me = net
+            .me
+            .as_ref()
+            .map(|m| m.short_name())
+            .unwrap_or("This computer");
+        let host_transfers = self.active_host_transfers();
         // The screen takes whatever the backups and sessions lists leave.
-        let rows = self.sessions.len();
+        let total_rows = self.sessions.len() + host_transfers.len();
         let sessions = 43.0
-            + if rows == 0 {
+            + if total_rows == 0 {
                 44.0
             } else {
-                rows.min(4) as f32 * (SESSION_ROW + 1.0)
+                let mut h = 0.0;
+                for s in self.sessions.iter().take(4) {
+                    h += if s.is_transfer() {
+                        TRANSFER_ROW + 1.0
+                    } else {
+                        SESSION_ROW + 1.0
+                    };
+                }
+                let rem = 4usize.saturating_sub(self.sessions.len());
+                h += host_transfers.len().min(rem) as f32 * (TRANSFER_ROW + 1.0);
+                h
             };
         let backups = match self.backups.list.len() {
             0 => 0.0,
@@ -1117,13 +1185,13 @@ impl Gui {
             _ => format!("{target} isn't hosting on port {}", self.remote_port),
         };
         let busy = matches!(state, Some(AppState::Busy));
-        self.screen_card(ui, can_share, can_connect, busy, height, &why);
+        self.screen_card(ui, me, can_share, can_connect, busy, height, &why);
         ui.add_space(GAP - ui.spacing().item_spacing.y);
         if !self.backups.list.is_empty() {
             self.backups_card(ui);
             ui.add_space(GAP - ui.spacing().item_spacing.y);
         }
-        self.sessions_card(ui, launcher_xid);
+        self.sessions_card(ui, me, &host_transfers, launcher_xid);
     }
 
     fn connection_card(
@@ -1289,10 +1357,16 @@ impl Gui {
             });
     }
 
-    fn sessions_card(&mut self, ui: &mut Ui, launcher_xid: Option<u32>) {
+    fn sessions_card(
+        &mut self,
+        ui: &mut Ui,
+        me: &str,
+        host_transfers: &[crate::transfer::ActiveTransfer],
+        launcher_xid: Option<u32>,
+    ) {
         let mut dismiss = None;
         widgets::card(ui, None, |ui| {
-            let count = self.sessions.len();
+            let count = self.sessions.len() + host_transfers.len();
             let desktop = self
                 .sessions
                 .iter_mut()
@@ -1328,15 +1402,29 @@ impl Gui {
                 },
             );
             if count == 0 {
-                note(ui, "No outgoing sessions.");
+                note(ui, "No active sessions or file transfers.");
             }
+            let mut row_index = 0usize;
             for (i, session) in self.sessions.iter_mut().enumerate() {
-                if i > 0 {
+                if row_index > 0 {
                     widgets::rule(ui);
                 }
-                if session_row(ui, session, launcher_xid) {
+                row_index += 1;
+                let dismissed = if session.is_transfer() {
+                    transfer_session_row(ui, session, me)
+                } else {
+                    session_row(ui, session, launcher_xid)
+                };
+                if dismissed {
                     dismiss = Some(i);
                 }
+            }
+            for transfer in host_transfers {
+                if row_index > 0 {
+                    widgets::rule(ui);
+                }
+                row_index += 1;
+                host_transfer_row(ui, transfer, me);
             }
         });
         if let Some(i) = dismiss {
@@ -1902,6 +1990,397 @@ fn session_row(ui: &mut Ui, session: &mut Session, launcher_xid: Option<u32>) ->
     false
 }
 
+struct TransferRowView<'a> {
+    dot: Color32,
+    from: &'a str,
+    to: &'a str,
+    file: String,
+    arrow_color: Color32,
+    badge: Option<(&'a str, Color32, Color32)>,
+    top_right: String,
+    top_right_color: Color32,
+    top_right_bold: bool,
+    destination: String,
+    progress_text: String,
+    percent: Option<u8>,
+    bar_color: Color32,
+    hover: String,
+}
+
+fn paint_transfer_row(
+    painter: &egui::Painter,
+    rect: Rect,
+    content_right: f32,
+    view: &TransferRowView<'_>,
+) {
+    let left = rect.left() + 34.0;
+    let right = content_right.max(left + 40.0);
+    let top_y = rect.top() + 18.0;
+    let mid_y = rect.top() + 38.0;
+    let bar_y = rect.bottom() - 11.0;
+
+    painter.circle_filled(pos2(rect.left() + 18.0, rect.top() + 26.0), 4.0, view.dot);
+
+    // Top right: ETA or status.
+    let top_right_font = if view.top_right_bold {
+        theme::semibold(12.5)
+    } else {
+        theme::regular(12.0)
+    };
+    let top_right_rect = if !view.top_right.is_empty() {
+        widgets::text(
+            painter,
+            pos2(right, top_y),
+            Align2::RIGHT_CENTER,
+            view.top_right.clone(),
+            top_right_font,
+            view.top_right_color,
+            ((right - left) * 0.42).max(60.0),
+        )
+    } else {
+        Rect::from_min_size(pos2(right, top_y), Vec2::ZERO)
+    };
+    let top_limit = top_right_rect.left() - 12.0;
+
+    // Top left: A -> B · file [badge]
+    let mut cursor = left;
+    let from_rect = widgets::text(
+        painter,
+        pos2(cursor, top_y),
+        Align2::LEFT_CENTER,
+        view.from,
+        theme::semibold(13.0),
+        theme::TEXT,
+        ((top_limit - cursor) * 0.35).max(40.0),
+    );
+    cursor = from_rect.right() + 5.0;
+    if cursor + 18.0 < top_limit {
+        let arrow = Rect::from_center_size(pos2(cursor + 6.5, top_y), Vec2::splat(13.0));
+        widgets::paint_icon(painter, arrow, Icon::Arrow, view.arrow_color);
+        cursor += 18.0;
+        let to_rect = widgets::text(
+            painter,
+            pos2(cursor, top_y),
+            Align2::LEFT_CENTER,
+            view.to,
+            theme::semibold(13.0),
+            theme::TEXT,
+            ((top_limit - cursor) * 0.45).max(40.0),
+        );
+        cursor = to_rect.right() + 6.0;
+    }
+    let reserve_badge = if view.badge.is_some() && top_limit - cursor > 170.0 {
+        104.0
+    } else {
+        0.0
+    };
+    if !view.file.is_empty() && top_limit - cursor - reserve_badge > 36.0 {
+        let file_rect = widgets::text(
+            painter,
+            pos2(cursor, top_y),
+            Align2::LEFT_CENTER,
+            format!("· {}", view.file),
+            theme::regular(12.5),
+            theme::MUTED,
+            top_limit - cursor - reserve_badge,
+        );
+        cursor = file_rect.right() + 8.0;
+    }
+    if let Some((label, color, fill)) = view.badge
+        && top_limit - cursor > 84.0
+    {
+        widgets::paint_badge(painter, pos2(cursor, top_y), label, color, fill);
+    }
+
+    // Middle right: percentage, bytes, speed.
+    let mid_right_rect = if !view.progress_text.is_empty() {
+        widgets::text(
+            painter,
+            pos2(right, mid_y),
+            Align2::RIGHT_CENTER,
+            view.progress_text.clone(),
+            theme::regular(11.5),
+            theme::MUTED,
+            ((right - left) * 0.55).max(80.0),
+        )
+    } else {
+        Rect::from_min_size(pos2(right, mid_y), Vec2::ZERO)
+    };
+    let mid_limit = mid_right_rect.left() - 12.0;
+
+    // Middle left: destination folder on target computer.
+    if !view.destination.is_empty() && mid_limit > left + 30.0 {
+        widgets::text(
+            painter,
+            pos2(left, mid_y),
+            Align2::LEFT_CENTER,
+            view.destination.clone(),
+            theme::regular(11.5),
+            theme::FAINT,
+            mid_limit - left,
+        );
+    }
+
+    // Progress bar along the bottom of the row.
+    let track = Rect::from_min_max(pos2(left, bar_y), pos2(right, bar_y + 4.0));
+    painter.rect_filled(track, CornerRadius::same(2), theme::RAISED);
+    if let Some(pct) = view.percent {
+        let frac = (pct.min(100) as f32) / 100.0;
+        let fill_w = if pct == 0 {
+            0.0
+        } else {
+            (track.width() * frac).max(4.0).min(track.width())
+        };
+        if fill_w > 0.0 {
+            let filled = Rect::from_min_size(track.min, vec2(fill_w, track.height()));
+            painter.rect_filled(filled, CornerRadius::same(2), view.bar_color);
+        }
+    }
+}
+
+/// An outgoing `File transfer` or `Folder sync` session row with `A → B`
+/// direction, destination, progress bar and ETA. Returns whether dismissed.
+fn transfer_session_row(ui: &mut Ui, session: &mut Session, me: &str) -> bool {
+    let running = session.proc.running();
+    let status = session.proc.status();
+    let state = session.proc.display_state(running, &status);
+    let waiting = state.starts_with("Connecting") || state.starts_with("No shared");
+    let failed = status.error.is_some()
+        || (!running && !session.proc.stopped && state.starts_with("Stopped ("));
+
+    let (rect, response) = widgets::row(ui, TRANSFER_ROW, Sense::hover());
+
+    let (action, kind) = if running {
+        ("Stop", Kind::Normal)
+    } else {
+        ("Dismiss", Kind::Ghost)
+    };
+    let button = Button::new(action).kind(kind);
+    let button_size = vec2(button.width(ui), 28.0);
+    let button_rect = Rect::from_min_size(
+        pos2(rect.right() - 14.0 - button_size.x, rect.center().y - 14.0),
+        button_size,
+    );
+
+    let transfer = status.transfer.as_ref();
+    let pull = transfer.is_some_and(|t| t.pull);
+    let remote = transfer
+        .map(|t| t.remote.as_str())
+        .filter(|r| !r.is_empty())
+        .unwrap_or(session.device.as_str());
+    let (from, to) = if pull { (remote, me) } else { (me, remote) };
+
+    let mut file = transfer.map(|t| t.file.clone()).unwrap_or_default();
+    if let Some(t) = transfer
+        && let Some(total) = t.item_total
+        && total > 1
+    {
+        if let Some(idx) = t.item_index {
+            file = format!("{file} ({idx} of {total})");
+        } else if !file.is_empty() {
+            file = format!("{file} ({total} items)");
+        }
+    }
+
+    let destination = transfer
+        .map(|t| t.destination.as_str())
+        .filter(|d| !d.is_empty())
+        .map(|d| format!("To {to}: {d}"))
+        .unwrap_or_else(|| session.mode.to_owned());
+
+    let badge = match status.route.as_str() {
+        "" => None,
+        "Tailscale" if status.relayed => Some(("Tailscale relay", theme::AMBER, theme::AMBER_SOFT)),
+        "LAN" => Some((LOCAL_NETWORK_LABEL, theme::GREEN, theme::GREEN_SOFT)),
+        route @ ("Wi-Fi" | "Ethernet") => Some((route, theme::GREEN, theme::GREEN_SOFT)),
+        route => Some((route, theme::MUTED, theme::RAISED)),
+    };
+
+    let percent = if !running && !failed && !session.proc.stopped {
+        Some(100)
+    } else {
+        transfer.and_then(|t| t.percent)
+    };
+
+    let (top_right, top_right_color, top_right_bold) = if running {
+        if let Some(eta) = transfer.map(|t| t.eta.as_str()).filter(|e| !e.is_empty()) {
+            (eta.to_owned(), theme::TEXT, true)
+        } else {
+            (state.clone(), theme::MUTED, false)
+        }
+    } else if failed {
+        (state.clone(), theme::RED, false)
+    } else if session.proc.stopped {
+        ("Stopped".to_owned(), theme::MUTED, false)
+    } else {
+        ("Done".to_owned(), theme::GREEN, true)
+    };
+
+    let progress_text = if running {
+        match (percent, transfer.map(|t| t.progress.as_str())) {
+            (Some(pct), Some(p)) if !p.is_empty() => format!("{pct}% · {p}"),
+            (Some(pct), _) => format!("{pct}%"),
+            (None, Some(p)) if !p.is_empty() => p.to_owned(),
+            _ => status.files.clone(),
+        }
+    } else if !status.files.is_empty() {
+        status.files.clone()
+    } else {
+        state.clone()
+    };
+
+    let dot = if failed {
+        theme::RED
+    } else if !running {
+        theme::FAINT
+    } else if waiting {
+        theme::AMBER
+    } else {
+        theme::GREEN
+    };
+    let bar_color = if failed {
+        theme::RED
+    } else if !running && !session.proc.stopped {
+        theme::GREEN
+    } else {
+        theme::ACCENT
+    };
+
+    let mut hover_lines = vec![format!("{from} → {to}")];
+    if !file.is_empty() {
+        hover_lines.push(format!("File: {file}"));
+    }
+    if !destination.is_empty() {
+        hover_lines.push(destination.clone());
+    }
+    if !progress_text.is_empty() {
+        hover_lines.push(progress_text.clone());
+    }
+    if !top_right.is_empty() {
+        hover_lines.push(top_right.clone());
+    }
+    if !status.files.is_empty() && status.files != progress_text {
+        hover_lines.push(status.files.clone());
+    }
+
+    let view = TransferRowView {
+        dot,
+        from,
+        to,
+        file,
+        arrow_color: if running { theme::ACCENT } else { theme::FAINT },
+        badge,
+        top_right,
+        top_right_color,
+        top_right_bold,
+        destination,
+        progress_text,
+        percent,
+        bar_color,
+        hover: hover_lines.join("\n"),
+    };
+    paint_transfer_row(ui.painter(), rect, button_rect.left() - 14.0, &view);
+    response.on_hover_text(view.hover);
+
+    if widgets::place(ui, button_rect, button).clicked() {
+        if running {
+            session.proc.stop();
+        } else {
+            return true;
+        }
+    }
+    false
+}
+
+/// A live file transfer running on this computer's host (initiated by another
+/// computer sending files here or downloading files from here).
+fn host_transfer_row(ui: &mut Ui, transfer: &crate::transfer::ActiveTransfer, me: &str) {
+    let (rect, response) = widgets::row(ui, TRANSFER_ROW, Sense::hover());
+    let incoming = transfer.direction == crate::transfer::Direction::Incoming;
+    let (from, to) = if incoming {
+        (transfer.peer.as_str(), me)
+    } else {
+        (me, transfer.peer.as_str())
+    };
+    let pct = transfer
+        .done
+        .saturating_mul(100)
+        .checked_div(transfer.total)
+        .map_or(0, |p| p.min(100) as u8);
+    let (top_right, top_right_color, top_right_bold) = match transfer.eta_secs {
+        Some(secs) => (crate::transfer::format_eta(secs), theme::TEXT, true),
+        None => (
+            if incoming {
+                "Receiving…".to_owned()
+            } else {
+                "Sending…".to_owned()
+            },
+            theme::MUTED,
+            false,
+        ),
+    };
+    let progress_text = if transfer.total > 0 && transfer.bytes_per_sec > 0 {
+        format!(
+            "{pct}% · {} of {} · {}/s",
+            crate::transfer::size(transfer.done),
+            crate::transfer::size(transfer.total),
+            crate::transfer::size(transfer.bytes_per_sec),
+        )
+    } else if transfer.total > 0 {
+        format!(
+            "{pct}% · {} of {}",
+            crate::transfer::size(transfer.done),
+            crate::transfer::size(transfer.total),
+        )
+    } else {
+        format!("{pct}%")
+    };
+    let destination = if incoming {
+        format!("Saving to {me}: {}", transfer.folder)
+    } else {
+        format!("From {me}: {}", transfer.folder)
+    };
+    let (badge, dot, bar_color) = if incoming {
+        (
+            Some(("Incoming", theme::GREEN, theme::GREEN_SOFT)),
+            theme::GREEN,
+            theme::GREEN,
+        )
+    } else {
+        (
+            Some(("Sending", theme::ACCENT, theme::ACCENT_SOFT)),
+            theme::ACCENT,
+            theme::ACCENT,
+        )
+    };
+    let hover = format!(
+        "{from} → {to}\nFile: {}\n{destination}\n{progress_text}\n{top_right}",
+        transfer.file
+    );
+    let view = TransferRowView {
+        dot,
+        from,
+        to,
+        file: transfer.file.clone(),
+        arrow_color: if incoming {
+            theme::GREEN
+        } else {
+            theme::ACCENT
+        },
+        badge,
+        top_right,
+        top_right_color,
+        top_right_bold,
+        destination,
+        progress_text,
+        percent: Some(pct),
+        bar_color,
+        hover,
+    };
+    paint_transfer_row(ui.painter(), rect, rect.right() - 14.0, &view);
+    response.on_hover_text(view.hover);
+}
+
 pub(super) fn port_setting(ui: &mut Ui, label: &str, port: &mut u16) {
     let label = ui.label(RichText::new(label).color(theme::MUTED));
     ui.add(
@@ -2074,6 +2553,55 @@ mod tests {
         assert_eq!(
             headline("Computer Link was updated. Click Restart"),
             "Computer Link was updated. Click Restart"
+        );
+    }
+
+    #[test]
+    fn host_transfer_row_shows_computers_file_destination_and_eta() {
+        let ctx = egui::Context::default();
+        theme::apply(&ctx);
+        let transfer = crate::transfer::ActiveTransfer {
+            id: 1,
+            direction: crate::transfer::Direction::Incoming,
+            peer: "laptop".into(),
+            file: "movie.mkv".into(),
+            folder: "/home/me/Downloads".into(),
+            done: 420 * 1024 * 1024,
+            total: 1024 * 1024 * 1024,
+            bytes_per_sec: 50 * 1024 * 1024,
+            eta_secs: Some(12),
+        };
+        let mut output = ctx.run_ui(
+            egui::RawInput {
+                screen_rect: Some(Rect::from_min_size(egui::Pos2::ZERO, vec2(760.0, 120.0))),
+                ..Default::default()
+            },
+            |ui| {
+                host_transfer_row(ui, &transfer, "desktop");
+            },
+        );
+        output.textures_delta.clear();
+        let texts: Vec<String> = output
+            .shapes
+            .iter()
+            .filter_map(|shape| match &shape.shape {
+                egui::Shape::Text(t) => Some(t.galley.job.text.clone()),
+                _ => None,
+            })
+            .collect();
+        assert!(texts.iter().any(|t| t == "laptop"), "texts: {texts:?}");
+        assert!(texts.iter().any(|t| t == "desktop"), "texts: {texts:?}");
+        assert!(
+            texts.iter().any(|t| t.contains("movie.mkv")),
+            "texts: {texts:?}"
+        );
+        assert!(
+            texts.iter().any(|t| t.contains("/home/me/Downloads")),
+            "texts: {texts:?}"
+        );
+        assert!(
+            texts.iter().any(|t| t == "about 12 s left"),
+            "texts: {texts:?}"
         );
     }
 }

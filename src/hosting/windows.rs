@@ -264,15 +264,20 @@ impl Control {
             };
             let request = tokio::time::timeout(Duration::from_millis(300), peer.read_u8()).await;
             let op = match request {
-                Ok(Ok(op @ (b'S' | b'Q'))) => op,
+                Ok(Ok(op @ (b'S' | b'Q' | b'T'))) => op,
                 _ => continue,
             };
-            let current = if op == b'Q' {
-                State::Stopped
+            let payload = if op == b'T' {
+                serde_json::to_vec(&crate::transfer::active_transfers())
             } else {
-                state.borrow().clone()
+                let current = if op == b'Q' {
+                    State::Stopped
+                } else {
+                    state.borrow().clone()
+                };
+                serde_json::to_vec(&current)
             };
-            if let Ok(data) = serde_json::to_vec(&current) {
+            if let Ok(data) = payload {
                 let reply = async {
                     peer.write_u32(data.len() as u32).await?;
                     peer.write_all(&data).await?;
@@ -331,6 +336,46 @@ pub async fn status() -> Result<State> {
         return Ok(State::Starting);
     }
     Ok(State::Stopped)
+}
+
+/// Active file transfers currently running on this computer's host.
+pub async fn transfers() -> Result<Vec<crate::transfer::ActiveTransfer>> {
+    request_transfers_pipe(&pipe_name("host")).await
+}
+
+async fn request_transfers_pipe(pipe: &str) -> Result<Vec<crate::transfer::ActiveTransfer>> {
+    tokio::time::timeout(HANDOFF, async {
+        let mut client = loop {
+            match ClientOptions::new().open(pipe) {
+                Ok(client) => break client,
+                Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(Vec::new()),
+                Err(e) if e.raw_os_error() == Some(ERROR_PIPE_BUSY) => {
+                    tokio::time::sleep(Duration::from_millis(50)).await;
+                }
+                Err(e) => return Err(e.into()),
+            }
+        };
+        client.write_u8(b'T').await?;
+        let len = match client.read_u32().await {
+            Ok(len) => len as usize,
+            // Older host builds ignore `T` and close without replying.
+            Err(e)
+                if matches!(
+                    e.kind(),
+                    io::ErrorKind::UnexpectedEof | io::ErrorKind::BrokenPipe
+                ) =>
+            {
+                return Ok(Vec::new());
+            }
+            Err(e) => return Err(e.into()),
+        };
+        ensure!(len <= 65536, "unexpected local control reply");
+        let mut data = vec![0; len];
+        client.read_exact(&mut data).await?;
+        Ok(serde_json::from_slice(&data)?)
+    })
+    .await
+    .context("local host control did not respond")?
 }
 
 /// Identifies this Windows sign-in: the logon session's ID, which changes

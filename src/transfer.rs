@@ -17,9 +17,11 @@
 use std::io::{Seek, SeekFrom};
 use std::path::{Path, PathBuf};
 use std::sync::Mutex;
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use anyhow::{Context, Result, bail, ensure};
+use serde::{Deserialize, Serialize};
 use tokio::io::{AsyncReadExt, AsyncSeekExt, AsyncWriteExt};
 
 use crate::lan::Route;
@@ -35,7 +37,176 @@ pub(crate) const CHUNK: usize = 256 * 1024;
 const COMPRESSED_CHUNK: u32 = 1 << 31;
 /// How long either side waits for the other to make progress.
 pub(crate) const STALL: Duration = Duration::from_secs(30);
-const PROGRESS_EVERY: Duration = Duration::from_secs(5);
+const PROGRESS_EVERY: Duration = Duration::from_secs(1);
+/// Minimum interval between updating the host's live transfer snapshot.
+const TRACKER_UPDATE_EVERY: Duration = Duration::from_millis(250);
+
+/// Which way a host-side file transfer is moving relative to this computer.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub enum Direction {
+    /// Another computer is sending files to this computer.
+    Incoming,
+    /// Another computer is downloading files from this computer.
+    Outgoing,
+}
+
+/// Live progress for one file transfer currently running on this computer's host.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ActiveTransfer {
+    pub id: u64,
+    pub direction: Direction,
+    /// The other computer's name.
+    pub peer: String,
+    /// File currently being transferred.
+    pub file: String,
+    /// Folder on this computer (destination for Incoming, source for Outgoing).
+    pub folder: String,
+    /// Bytes transferred so far.
+    pub done: u64,
+    /// Total file size in bytes.
+    pub total: u64,
+    /// Smoothed transfer speed in bytes/second (0 before the first measurement).
+    pub bytes_per_sec: u64,
+    /// Estimated seconds remaining, when a rate is known.
+    pub eta_secs: Option<u64>,
+}
+
+static LIVE_TRANSFERS: Mutex<Vec<ActiveTransfer>> = Mutex::new(Vec::new());
+static NEXT_TRANSFER_ID: AtomicU64 = AtomicU64::new(1);
+
+fn live_transfers() -> std::sync::MutexGuard<'static, Vec<ActiveTransfer>> {
+    LIVE_TRANSFERS.lock().unwrap_or_else(|e| e.into_inner())
+}
+
+/// Snapshot of file transfers currently running on this computer's host.
+pub fn active_transfers() -> Vec<ActiveTransfer> {
+    live_transfers().clone()
+}
+
+/// Tracks one active host-side file transfer, updating `LIVE_TRANSFERS` and
+/// logging periodic progress with ETA until dropped.
+pub(crate) struct TransferTracker {
+    id: u64,
+    direction: Direction,
+    peer: String,
+    file: String,
+    folder: String,
+    total: u64,
+    last_update: (Instant, u64),
+    last_log: (Instant, u64),
+    rate_ema: f64,
+}
+
+impl TransferTracker {
+    pub(crate) fn start(
+        direction: Direction,
+        peer: &str,
+        file: &str,
+        folder: &str,
+        done: u64,
+        total: u64,
+    ) -> Self {
+        let id = NEXT_TRANSFER_ID.fetch_add(1, Ordering::Relaxed);
+        let now = Instant::now();
+        live_transfers().push(ActiveTransfer {
+            id,
+            direction,
+            peer: peer.to_owned(),
+            file: file.to_owned(),
+            folder: folder.to_owned(),
+            done,
+            total,
+            bytes_per_sec: 0,
+            eta_secs: None,
+        });
+        Self {
+            id,
+            direction,
+            peer: peer.to_owned(),
+            file: file.to_owned(),
+            folder: folder.to_owned(),
+            total,
+            last_update: (now, done),
+            last_log: (now, done),
+            rate_ema: 0.0,
+        }
+    }
+
+    pub(crate) fn update(&mut self, done: u64) {
+        let elapsed = self.last_update.0.elapsed();
+        if elapsed >= TRACKER_UPDATE_EVERY || done >= self.total {
+            let secs = elapsed.as_secs_f64();
+            if secs > 0.0 {
+                let inst = done.saturating_sub(self.last_update.1) as f64 / secs;
+                self.rate_ema = smooth_rate(self.rate_ema, inst);
+            }
+            self.last_update = (Instant::now(), done);
+            let eta_secs = estimate_eta_secs(self.total.saturating_sub(done), self.rate_ema);
+            let mut list = live_transfers();
+            if let Some(entry) = list.iter_mut().find(|t| t.id == self.id) {
+                entry.done = done;
+                entry.bytes_per_sec = self.rate_ema as u64;
+                entry.eta_secs = eta_secs;
+            }
+        }
+        let log_elapsed = self.last_log.0.elapsed();
+        if log_elapsed >= PROGRESS_EVERY && done < self.total && self.total > 0 {
+            let rate = if self.rate_ema >= 1.0 {
+                self.rate_ema
+            } else {
+                done.saturating_sub(self.last_log.1) as f64 / log_elapsed.as_secs_f64()
+            };
+            self.last_log = (Instant::now(), done);
+            let pct = done * 100 / self.total;
+            let eta = time_left(self.total - done, rate);
+            match self.direction {
+                Direction::Incoming => log::info!(
+                    "receiving {} from {} into {}: {}%, {} of {}, {}/s{}",
+                    self.file,
+                    self.peer,
+                    self.folder,
+                    pct,
+                    size(done),
+                    size(self.total),
+                    size(rate as u64),
+                    eta
+                ),
+                Direction::Outgoing => log::info!(
+                    "sending {} to {} from {}: {}%, {} of {}, {}/s{}",
+                    self.file,
+                    self.peer,
+                    self.folder,
+                    pct,
+                    size(done),
+                    size(self.total),
+                    size(rate as u64),
+                    eta
+                ),
+            }
+        }
+    }
+}
+
+impl Drop for TransferTracker {
+    fn drop(&mut self) {
+        live_transfers().retain(|t| t.id != self.id);
+    }
+}
+
+fn smooth_rate(previous: f64, current: f64) -> f64 {
+    if previous <= 0.0 {
+        current
+    } else {
+        0.35 * current + 0.65 * previous
+    }
+}
+
+fn estimate_eta_secs(remaining_bytes: u64, rate: f64) -> Option<u64> {
+    if remaining_bytes == 0 || rate < 1.0 {
+        return None;
+    }
+    Some((remaining_bytes as f64 / rate).ceil() as u64)
+}
 
 /// Where this computer saves files sent to it: the folder chosen in the
 /// launcher, or Downloads. Read for every file, so changes apply at once.
@@ -540,10 +711,22 @@ async fn save(
             size(upload.bytes)
         );
     }
-    if let Err(e) = part.receive(recv, upload.bytes, compressed, None).await {
+    let mut tracker = TransferTracker::start(
+        Direction::Incoming,
+        from,
+        &name,
+        &folder.display().to_string(),
+        part.written,
+        upload.bytes,
+    );
+    if let Err(e) = part
+        .receive(recv, upload.bytes, compressed, None, Some(&mut tracker))
+        .await
+    {
         part.interrupted().await;
         return Err(e);
     }
+    drop(tracker);
     let saved = part.finish(&folder, &name).await?;
     Ok((saved, folder))
 }
@@ -685,11 +868,12 @@ impl Part {
         bytes: u64,
         compressed: bool,
         progress: Option<&str>,
+        mut tracker: Option<&mut TransferTracker>,
     ) -> Result<()> {
         let mut buf = vec![0u8; CHUNK];
         let mut encoded = Vec::new();
         let mut next = self.written + CHECKPOINT;
-        let mut last = (Instant::now(), self.written);
+        let mut last = (Instant::now(), self.written, 0.0f64);
         while self.written < bytes {
             let want = (bytes - self.written).min(CHUNK as u64) as usize;
             let count = if compressed {
@@ -715,6 +899,9 @@ impl Part {
             if self.written >= next && self.written < bytes {
                 next = self.written + CHECKPOINT;
                 self.checkpoint().await?;
+            }
+            if let Some(tracker) = tracker.as_deref_mut() {
+                tracker.update(self.written);
             }
             if let Some(name) = progress {
                 log_progress(name, "receiving", self.written, bytes, &mut last);
@@ -1240,7 +1427,7 @@ pub(crate) async fn stream_file(
         let mut buf = vec![0u8; CHUNK];
         let mut encoded = Vec::new();
         let mut sent = offset;
-        let mut last = (Instant::now(), sent);
+        let mut last = (Instant::now(), sent, 0.0f64);
         while sent < bytes {
             let want = (bytes - sent).min(CHUNK as u64) as usize;
             let count = write_chunk(file, send, &mut buf[..want], compressed, &mut encoded)
@@ -1273,14 +1460,16 @@ pub(crate) async fn stream_file(
 }
 
 /// Logs "<verb> <name>: 40%, …" every `PROGRESS_EVERY`, until `done` reaches
-/// `bytes`. `last` holds when it last logged and how far it had got.
-fn log_progress(name: &str, verb: &str, done: u64, bytes: u64, last: &mut (Instant, u64)) {
+/// `bytes`. `last` holds when it last logged, how far it had got, and the
+/// smoothed rate.
+fn log_progress(name: &str, verb: &str, done: u64, bytes: u64, last: &mut (Instant, u64, f64)) {
     let elapsed = last.0.elapsed();
     if elapsed < PROGRESS_EVERY || done >= bytes {
         return;
     }
-    let rate = done.saturating_sub(last.1) as f64 / elapsed.as_secs_f64();
-    *last = (Instant::now(), done);
+    let inst = done.saturating_sub(last.1) as f64 / elapsed.as_secs_f64();
+    let rate = smooth_rate(last.2, inst);
+    *last = (Instant::now(), done, rate);
     log::info!(
         "{verb} {name}: {}%, {} of {}, {}/s{}",
         done * 100 / bytes,
@@ -1291,16 +1480,21 @@ fn log_progress(name: &str, verb: &str, done: u64, bytes: u64, last: &mut (Insta
     );
 }
 
+/// Formats remaining time in seconds as `"about 10 s left"`, `"about 3 min left"`,
+/// or `"about 1.2 h left"`.
+pub fn format_eta(secs: u64) -> String {
+    match secs {
+        0..60 => format!("about {secs} s left"),
+        60..3600 => format!("about {} min left", secs.div_ceil(60)),
+        _ => format!("about {:.1} h left", secs as f64 / 3600.0),
+    }
+}
+
 /// ", about 3 min left", when the rate says something useful.
 fn time_left(bytes: u64, rate: f64) -> String {
-    if rate < 1.0 {
-        return String::new();
-    }
-    let secs = (bytes as f64 / rate).ceil() as u64;
-    match secs {
-        0..60 => format!(", about {secs} s left"),
-        60..3600 => format!(", about {} min left", secs.div_ceil(60)),
-        _ => format!(", about {:.1} h left", secs as f64 / 3600.0),
+    match estimate_eta_secs(bytes, rate) {
+        Some(secs) => format!(", {}", format_eta(secs)),
+        None => String::new(),
     }
 }
 
@@ -2091,6 +2285,39 @@ mod tests {
         assert_eq!(time_left(100, 10.0), ", about 10 s left");
         assert_eq!(time_left(600, 10.0), ", about 1 min left");
         assert_eq!(time_left(36_000 * 3, 10.0), ", about 3.0 h left");
+        assert_eq!(format_eta(45), "about 45 s left");
+        assert_eq!(format_eta(125), "about 3 min left");
+    }
+
+    #[test]
+    fn transfer_tracker_registers_updates_and_cleans_up_on_drop() {
+        let mut tracker = TransferTracker::start(
+            Direction::Incoming,
+            "laptop",
+            "movie.mkv",
+            "/home/me/Downloads",
+            0,
+            1000,
+        );
+        let id = tracker.id;
+        assert!(active_transfers().iter().any(|t| {
+            t.id == id
+                && t.direction == Direction::Incoming
+                && t.peer == "laptop"
+                && t.file == "movie.mkv"
+                && t.folder == "/home/me/Downloads"
+                && t.done == 0
+                && t.total == 1000
+        }));
+        // Backdate last_update so update() computes rate and ETA immediately.
+        tracker.last_update = (Instant::now() - Duration::from_secs(1), 0);
+        tracker.update(250);
+        let snap = active_transfers().into_iter().find(|t| t.id == id).unwrap();
+        assert_eq!(snap.done, 250);
+        assert!(snap.bytes_per_sec > 0);
+        assert!(snap.eta_secs.is_some());
+        drop(tracker);
+        assert!(!active_transfers().iter().any(|t| t.id == id));
     }
 
     #[test]

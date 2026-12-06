@@ -193,7 +193,33 @@ struct Status {
     muted: bool,
     /// The latest file transfer line.
     files: String,
+    /// Structured transfer progress for `File transfer` and `Sync` sessions.
+    transfer: Option<TransferStatus>,
+    /// Live transfers reported by a foreground host (macOS).
+    host_transfers: Vec<crate::transfer::ActiveTransfer>,
     error: Option<String>,
+}
+
+#[derive(Clone, Default, PartialEq)]
+pub(super) struct TransferStatus {
+    /// True when pulling files from the remote computer to this computer.
+    pub(super) pull: bool,
+    /// Remote computer name.
+    pub(super) remote: String,
+    /// Destination folder on the receiving computer.
+    pub(super) destination: String,
+    /// File or folder currently being transferred.
+    pub(super) file: String,
+    /// 1-based index of the current item when transferring multiple items.
+    pub(super) item_index: Option<usize>,
+    /// Total items in this transfer when known.
+    pub(super) item_total: Option<usize>,
+    /// 0..=100 progress for the current file.
+    pub(super) percent: Option<u8>,
+    /// Human-readable transferred/total and speed (e.g. "420 MB of 1.0 GB · 50 MB/s").
+    pub(super) progress: String,
+    /// Remaining time text (e.g. "about 12 s left").
+    pub(super) eta: String,
 }
 
 impl Proc {
@@ -430,21 +456,47 @@ fn interpret_session(s: &mut Status, msg: &str) {
     } else if let Some(rest) = msg.strip_prefix("syncing ") {
         s.text = "Syncing".into();
         // "<source> to <destination> over <route>"
-        match rest.rsplit_once(" over ") {
+        let what = match rest.rsplit_once(" over ") {
             Some((what, route)) => {
                 s.route = route.to_owned();
                 s.stats = what.to_owned();
+                what
             }
-            None => s.stats = rest.to_owned(),
+            None => {
+                s.stats = rest.to_owned();
+                rest
+            }
+        };
+        if let Some((source, dest)) = what.split_once(" to ") {
+            let t = s.transfer.get_or_insert_with(TransferStatus::default);
+            if let Some((host, folder)) = split_remote_spec(dest) {
+                t.pull = false;
+                t.remote = host.to_owned();
+                t.destination = folder.to_owned();
+            } else if let Some((host, _)) = split_remote_spec(source) {
+                t.pull = true;
+                t.remote = host.to_owned();
+                t.destination = dest.to_owned();
+            }
         }
     } else if msg.starts_with("in sync") {
         s.text = "In sync".into();
         s.files = msg.to_string();
+        if let Some(t) = &mut s.transfer {
+            t.percent = Some(100);
+            t.eta.clear();
+        }
     } else if msg.starts_with("not fully in sync") {
         s.text = "Some changes failed".into();
         s.files = msg.to_string();
+        if let Some(t) = &mut s.transfer {
+            t.eta.clear();
+        }
     } else if msg.starts_with("watching ") {
         s.text = "Watching for changes".into();
+        if let Some(t) = &mut s.transfer {
+            t.eta.clear();
+        }
     } else if [
         "synced ",
         "deleted ",
@@ -457,6 +509,14 @@ fn interpret_session(s: &mut Status, msg: &str) {
     .any(|p| msg.starts_with(p))
     {
         s.files = msg.to_string();
+        if let Some(rest) = msg.strip_prefix("receiving ") {
+            apply_transfer_progress(s, true, rest);
+        } else if let Some(rest) = msg.strip_prefix("synced ") {
+            let t = s.transfer.get_or_insert_with(TransferStatus::default);
+            t.file = strip_trailing_parens(rest).to_owned();
+            t.percent = Some(100);
+            t.eta.clear();
+        }
     } else if let Some(rest) = msg.strip_prefix("sending to ") {
         s.text = "Sending files".into();
         // "<host> over <route>, which saves files in <folder>"
@@ -467,17 +527,36 @@ fn interpret_session(s: &mut Status, msg: &str) {
             Some((host, route, folder)) => {
                 s.route = route.to_owned();
                 s.stats = format!("to {host}, into {folder}");
+                let t = s.transfer.get_or_insert_with(TransferStatus::default);
+                t.pull = false;
+                t.remote = host.to_owned();
+                t.destination = folder.to_owned();
             }
             None => s.stats = format!("to {rest}"),
         }
     } else if let Some(rest) = msg.strip_prefix("getting ") {
         s.text = "Getting files".into();
-        match rest.rsplit_once(" over ") {
+        let what = match rest.rsplit_once(" over ") {
             Some((what, route)) => {
                 s.route = route.to_owned();
                 s.stats = what.to_owned();
+                what
             }
-            None => s.stats = rest.to_owned(),
+            None => {
+                s.stats = rest.to_owned();
+                rest
+            }
+        };
+        let what = what.strip_prefix("folder ").unwrap_or(what);
+        if let Some((src, dest)) = what.rsplit_once(" to ") {
+            let t = s.transfer.get_or_insert_with(TransferStatus::default);
+            t.pull = true;
+            t.destination = dest.to_owned();
+            let src = strip_trailing_parens(src);
+            if let Some((host, remote_path)) = split_remote_spec(src) {
+                t.remote = host.to_owned();
+                t.file = remote_leaf(remote_path).to_owned();
+            }
         }
     } else if msg.starts_with("sending ")
         || msg.starts_with("sent ")
@@ -485,6 +564,233 @@ fn interpret_session(s: &mut Status, msg: &str) {
         || msg.starts_with("received ")
     {
         s.files = msg.to_string();
+        if let Some(rest) = msg.strip_prefix("sending folder ") {
+            let t = s.transfer.get_or_insert_with(TransferStatus::default);
+            t.pull = false;
+            t.file = format!("{rest}/");
+            t.percent = None;
+            t.progress.clear();
+            t.eta.clear();
+            if t.item_total.is_some() {
+                t.item_index = Some(t.item_index.unwrap_or(0) + 1);
+            }
+        } else if let Some(rest) = msg.strip_prefix("sending ") {
+            apply_transfer_progress(s, false, rest);
+        } else if msg.starts_with("sent ") || msg.starts_with("received ") {
+            if let Some(t) = &mut s.transfer {
+                t.percent = Some(100);
+                t.eta.clear();
+            }
+        } else if msg.starts_with("could not send ")
+            && let Some(t) = &mut s.transfer
+        {
+            t.eta.clear();
+        }
+    }
+}
+
+/// Splits `"host:/path"` into `("host", "/path")`, ignoring Windows drive
+/// prefixes like `"C:\..."`.
+fn split_remote_spec(spec: &str) -> Option<(&str, &str)> {
+    let (host, rest) = spec.split_once(':')?;
+    if host.len() <= 1 || host.contains(['/', '\\', ' ']) || rest.is_empty() {
+        return None;
+    }
+    Some((host, rest))
+}
+
+fn strip_trailing_parens(text: &str) -> &str {
+    match text.rsplit_once(" (") {
+        Some((head, tail)) if tail.ends_with(')') => head,
+        _ => text,
+    }
+}
+
+fn remote_leaf(path: &str) -> &str {
+    path.trim_end_matches(['/', '\\'])
+        .rsplit(['/', '\\'])
+        .next()
+        .filter(|s| !s.is_empty())
+        .unwrap_or(path)
+}
+
+/// Parses `"<name>: 42%, 420 MB of 1.0 GB, 50 MB/s, about 12 s left"`,
+/// `"<name>: resuming at ..."`, or `"<name> (1.0 GB)"` into `Status.transfer`.
+fn apply_transfer_progress(s: &mut Status, pull: bool, rest: &str) {
+    let t = s.transfer.get_or_insert_with(TransferStatus::default);
+    t.pull = pull;
+    if let Some((name, detail)) = rest.split_once(": ") {
+        t.file = name.to_owned();
+        if let Some(resuming) = detail.strip_prefix("resuming at ") {
+            if let Some((pct_str, bytes_str)) = resuming.split_once("%, ") {
+                t.percent = pct_str.parse::<u8>().ok().map(|p| p.min(100));
+                t.progress = format!("resuming · {bytes_str}");
+            } else {
+                t.progress = format!("resuming · {resuming}");
+            }
+            t.eta.clear();
+            return;
+        }
+        if let Some((pct, progress, eta)) = parse_progress_detail(detail) {
+            t.percent = Some(pct);
+            t.progress = progress;
+            t.eta = eta;
+        } else {
+            t.eta.clear();
+        }
+        return;
+    }
+    // Announcement line: "sending movie.mkv (1.0 GB)"
+    let (name, size_text) = match rest.rsplit_once(" (") {
+        Some((name, tail)) if tail.ends_with(')') => (name, &tail[..tail.len() - 1]),
+        _ => (rest, ""),
+    };
+    if t.item_total.is_some() {
+        t.item_index = Some(t.item_index.unwrap_or(0) + 1);
+    }
+    t.file = name.to_owned();
+    t.percent = Some(0);
+    t.progress = size_text.to_owned();
+    t.eta.clear();
+}
+
+/// Parses `"42%, 420 MB of 1.0 GB, 50 MB/s, about 12 s left"` into
+/// `(42, "420 MB of 1.0 GB · 50 MB/s", "about 12 s left")`.
+fn parse_progress_detail(detail: &str) -> Option<(u8, String, String)> {
+    let (pct_str, after_pct) = detail.split_once("%, ")?;
+    let pct = pct_str.parse::<u8>().ok()?.min(100);
+    let mut parts = after_pct.split(", ");
+    let bytes_part = parts.next()?;
+    let rate_part = parts.next().unwrap_or("");
+    let eta_part = parts.next().filter(|p| p.ends_with(" left")).unwrap_or("");
+    let progress = if rate_part.is_empty() {
+        bytes_part.to_owned()
+    } else {
+        format!("{bytes_part} · {rate_part}")
+    };
+    Some((pct, progress, eta_part.to_owned()))
+}
+
+/// Parses foreground host log lines (used on macOS where there is no background
+/// host control socket) so the host launcher also displays live transfers and ETAs.
+#[cfg_attr(any(target_os = "linux", windows), allow(dead_code))]
+fn interpret_foreground_host(s: &mut Status, msg: &str) {
+    s.text = msg.to_owned();
+    if let Some(rest) = msg.strip_prefix("receiving ")
+        && let Some((head, detail)) = rest.split_once(": ")
+        && let Some((file_and_peer, folder)) = head.rsplit_once(" into ")
+        && let Some((file, peer)) = file_and_peer.rsplit_once(" from ")
+        && let Some((pct, _, eta)) = parse_progress_detail(detail)
+    {
+        upsert_foreground_transfer(
+            &mut s.host_transfers,
+            crate::transfer::Direction::Incoming,
+            peer,
+            file,
+            folder,
+            pct,
+            &eta,
+        );
+        return;
+    }
+    if let Some(rest) = msg.strip_prefix("sending ")
+        && let Some((head, detail)) = rest.split_once(": ")
+        && let Some((file_and_peer, folder)) = head.rsplit_once(" from ")
+        && let Some((file, peer)) = file_and_peer.rsplit_once(" to ")
+        && let Some((pct, _, eta)) = parse_progress_detail(detail)
+    {
+        upsert_foreground_transfer(
+            &mut s.host_transfers,
+            crate::transfer::Direction::Outgoing,
+            peer,
+            file,
+            folder,
+            pct,
+            &eta,
+        );
+        return;
+    }
+    if let Some(rest) = msg.strip_prefix("received ")
+        && let Some((before_in, _)) = rest.rsplit_once(" in ")
+        && let Some((file_and_size, peer)) = before_in.rsplit_once(" from ")
+    {
+        let file = strip_trailing_parens(file_and_size);
+        s.host_transfers.retain(|t| {
+            !(t.direction == crate::transfer::Direction::Incoming
+                && t.peer == peer
+                && t.file == file)
+        });
+        return;
+    }
+    if let Some(rest) = msg.strip_prefix("could not receive ")
+        && let Some((before_err, _)) = rest.split_once(": ")
+        && let Some((file, peer)) = before_err.rsplit_once(" from ")
+    {
+        s.host_transfers.retain(|t| {
+            !(t.direction == crate::transfer::Direction::Incoming
+                && t.peer == peer
+                && t.file == file)
+        });
+        return;
+    }
+    if let Some(rest) = msg.strip_prefix("sent ")
+        && let Some((file_and_size, peer)) = rest.rsplit_once(" to ")
+    {
+        let file = strip_trailing_parens(file_and_size);
+        s.host_transfers.retain(|t| {
+            !(t.direction == crate::transfer::Direction::Outgoing
+                && t.peer == peer
+                && t.file == file)
+        });
+    }
+}
+
+#[cfg_attr(any(target_os = "linux", windows), allow(dead_code))]
+fn upsert_foreground_transfer(
+    transfers: &mut Vec<crate::transfer::ActiveTransfer>,
+    direction: crate::transfer::Direction,
+    peer: &str,
+    file: &str,
+    folder: &str,
+    pct: u8,
+    eta: &str,
+) {
+    let eta_secs = parse_eta_secs(eta);
+    if let Some(existing) = transfers
+        .iter_mut()
+        .find(|t| t.direction == direction && t.peer == peer && t.file == file)
+    {
+        existing.done = pct as u64;
+        existing.total = 100;
+        existing.eta_secs = eta_secs;
+        existing.folder = folder.to_owned();
+        return;
+    }
+    let id = transfers.iter().map(|t| t.id).max().unwrap_or(0) + 1;
+    transfers.push(crate::transfer::ActiveTransfer {
+        id,
+        direction,
+        peer: peer.to_owned(),
+        file: file.to_owned(),
+        folder: folder.to_owned(),
+        done: pct as u64,
+        total: 100,
+        bytes_per_sec: 0,
+        eta_secs,
+    });
+}
+
+#[cfg_attr(any(target_os = "linux", windows), allow(dead_code))]
+fn parse_eta_secs(eta: &str) -> Option<u64> {
+    let body = eta.strip_prefix("about ")?.strip_suffix(" left")?;
+    if let Some(s) = body.strip_suffix(" s") {
+        s.parse::<u64>().ok()
+    } else if let Some(m) = body.strip_suffix(" min") {
+        m.parse::<u64>().ok().map(|m| m * 60)
+    } else if let Some(h) = body.strip_suffix(" h") {
+        h.parse::<f64>().ok().map(|h| (h * 3600.0).round() as u64)
+    } else {
+        None
     }
 }
 
@@ -497,6 +803,10 @@ struct Session {
 impl Session {
     fn is_desktop(&self) -> bool {
         matches!(self.mode, "Work" | "Game" | "Video")
+    }
+
+    fn is_transfer(&self) -> bool {
+        matches!(self.mode, "File transfer" | "Folder sync")
     }
 }
 
@@ -559,12 +869,18 @@ struct Gui {
     capabilities: Result<media::Capabilities>,
     decoder: String,
     host: hosting::State,
+    host_transfers: Vec<crate::transfer::ActiveTransfer>,
     #[cfg(any(target_os = "linux", windows))]
     registration: String,
     #[cfg(any(target_os = "linux", windows))]
     host_job: Option<tokio::sync::oneshot::Receiver<Result<()>>>,
     #[cfg(any(target_os = "linux", windows))]
-    host_poll: Option<tokio::sync::oneshot::Receiver<Result<hosting::State>>>,
+    host_poll: Option<
+        tokio::sync::oneshot::Receiver<(
+            Result<hosting::State>,
+            Vec<crate::transfer::ActiveTransfer>,
+        )>,
+    >,
     #[cfg(any(target_os = "linux", windows))]
     last_host_poll: Option<Instant>,
     sessions: Vec<Session>,
@@ -662,6 +978,7 @@ impl Gui {
             capabilities: media::Capabilities::detect(),
             decoder: stored("decoder").unwrap_or_default(),
             host: hosting::State::Stopped,
+            host_transfers: Vec::new(),
             #[cfg(any(target_os = "linux", windows))]
             registration: String::new(),
             #[cfg(any(target_os = "linux", windows))]
@@ -963,11 +1280,20 @@ impl Gui {
                 Err(TryRecvError::Empty) => return,
                 result => {
                     self.host_poll = None;
-                    self.host = match result {
-                        Ok(Ok(state)) => state,
-                        Ok(Err(e)) => hosting::State::Blocked(format!("{e:#}")),
-                        Err(e) => hosting::State::Blocked(e.to_string()),
-                    };
+                    match result {
+                        Ok((Ok(state), transfers)) => {
+                            self.host = state;
+                            self.host_transfers = transfers;
+                        }
+                        Ok((Err(e), _)) => {
+                            self.host = hosting::State::Blocked(format!("{e:#}"));
+                            self.host_transfers.clear();
+                        }
+                        Err(e) => {
+                            self.host = hosting::State::Blocked(e.to_string());
+                            self.host_transfers.clear();
+                        }
+                    }
                 }
             }
         }
@@ -983,7 +1309,13 @@ impl Gui {
         self.host_poll = Some(poll);
         let ctx = ctx.clone();
         self.rt.spawn(async move {
-            let _ = ready.send(hosting::status().await);
+            let state = hosting::status().await;
+            let transfers = if state.as_ref().is_ok_and(hosting::State::active) {
+                hosting::transfers().await.unwrap_or_default()
+            } else {
+                Vec::new()
+            };
+            let _ = ready.send((state, transfers));
             ctx.request_repaint();
         });
         if let Ok(settings) = Settings::read() {
@@ -1029,6 +1361,23 @@ impl Gui {
         self.open_process(&args, label, profile.label(), "Connecting…", ctx);
     }
 
+    /// Active file transfers currently running on this computer's host.
+    fn active_host_transfers(&mut self) -> Vec<crate::transfer::ActiveTransfer> {
+        #[cfg(any(target_os = "linux", windows))]
+        {
+            self.host_transfers.clone()
+        }
+        #[cfg(not(any(target_os = "linux", windows)))]
+        {
+            if let Some(host) = &mut self.foreground_host
+                && host.running()
+            {
+                return host.status().host_transfers;
+            }
+            Vec::new()
+        }
+    }
+
     /// Sends all queued files and folders in one `cl send` transfer.
     fn send_files(&mut self, ctx: &egui::Context, target: String, label: String) {
         if self.outgoing.is_empty() {
@@ -1036,9 +1385,16 @@ impl Gui {
         }
         let chosen = self.send_folders.get(&target).cloned();
         let route = self.route_to(&target);
+        let item_total = self.outgoing.len();
+        let first_file = self
+            .outgoing
+            .first()
+            .and_then(|p| p.file_name())
+            .map(|n| n.to_string_lossy().into_owned())
+            .unwrap_or_default();
         let mut args = vec![
             "send".to_string(),
-            target,
+            target.clone(),
             "--port".into(),
             self.remote_port.to_string(),
             format!("--via={}", route.as_arg()),
@@ -1053,6 +1409,20 @@ impl Gui {
                 .map(|p| p.to_string_lossy().into_owned()),
         );
         if self.open_process(&args, label, "File transfer", "Connecting…", ctx) {
+            if let Some(session) = self.sessions.last() {
+                let mut st = session.proc.status.lock().unwrap();
+                st.transfer = Some(TransferStatus {
+                    pull: false,
+                    remote: target,
+                    destination: chosen.unwrap_or_else(|| "received-files folder".into()),
+                    file: first_file,
+                    item_index: None,
+                    item_total: (item_total > 1).then_some(item_total),
+                    percent: None,
+                    progress: String::new(),
+                    eta: String::new(),
+                });
+            }
             self.outgoing.clear();
         }
     }
@@ -1069,8 +1439,31 @@ impl Gui {
             return false;
         }
         let route = self.route_to(&target);
+        let item_total = paths.len();
+        let first_file = paths
+            .first()
+            .map(|p| remote_leaf(p).to_owned())
+            .unwrap_or_default();
         let args = get_args(&target, self.remote_port, route, &paths, to.as_deref());
-        self.open_process(&args, target, "File transfer", "Connecting…", ctx)
+        if self.open_process(&args, target.clone(), "File transfer", "Connecting…", ctx) {
+            if let Some(session) = self.sessions.last() {
+                let mut st = session.proc.status.lock().unwrap();
+                st.transfer = Some(TransferStatus {
+                    pull: true,
+                    remote: target,
+                    destination: to.unwrap_or_else(|| "received-files folder".into()),
+                    file: first_file,
+                    item_index: None,
+                    item_total: (item_total > 1).then_some(item_total),
+                    percent: None,
+                    progress: String::new(),
+                    eta: String::new(),
+                });
+            }
+            true
+        } else {
+            false
+        }
     }
 
     fn open_process(
@@ -1514,7 +1907,7 @@ impl Gui {
                     self.debug_logs,
                     self.log.clone(),
                     ui.ctx().clone(),
-                    |s, msg| s.text = msg.to_owned(),
+                    interpret_foreground_host,
                 );
                 match spawned {
                     Ok(host) => self.foreground_host = Some(host),
@@ -1961,6 +2354,82 @@ mod tests {
         assert_eq!(status.route, "LAN");
         interpret_session(&mut status, "received report.pdf (2.0 MB)");
         assert_eq!(status.files, "received report.pdf (2.0 MB)");
+    }
+
+    #[test]
+    fn transfer_progress_lines_populate_direction_destination_and_eta() {
+        let mut status = Status::default();
+        interpret_session(
+            &mut status,
+            "sending to studio over LAN, which saves files in /home/me/Downloads",
+        );
+        interpret_session(&mut status, "sending archive.tar (1.0 GB)");
+        interpret_session(
+            &mut status,
+            "sending archive.tar: 42%, 420 MB of 1.0 GB, 50 MB/s, about 12 s left",
+        );
+        let t = status.transfer.as_ref().expect("structured transfer");
+        assert!(!t.pull);
+        assert_eq!(t.remote, "studio");
+        assert_eq!(t.destination, "/home/me/Downloads");
+        assert_eq!(t.file, "archive.tar");
+        assert_eq!(t.percent, Some(42));
+        assert_eq!(t.progress, "420 MB of 1.0 GB · 50 MB/s");
+        assert_eq!(t.eta, "about 12 s left");
+
+        let mut pull = Status::default();
+        interpret_session(
+            &mut pull,
+            "getting studio:~/Videos/clip.mp4 (2.0 GB) to /home/me/Downloads over Tailscale",
+        );
+        interpret_session(
+            &mut pull,
+            "receiving clip.mp4: 25%, 500 MB of 2.0 GB, 25 MB/s, about 1 min left",
+        );
+        let pt = pull.transfer.as_ref().expect("structured pull transfer");
+        assert!(pt.pull);
+        assert_eq!(pt.remote, "studio");
+        assert_eq!(pt.destination, "/home/me/Downloads");
+        assert_eq!(pt.file, "clip.mp4");
+        assert_eq!(pt.percent, Some(25));
+        assert_eq!(pt.eta, "about 1 min left");
+    }
+
+    #[test]
+    fn foreground_host_tracks_incoming_and_outgoing_transfers_with_eta() {
+        let mut status = Status::default();
+        interpret_foreground_host(
+            &mut status,
+            "receiving movie.mkv from laptop into /Users/me/Downloads: 40%, 400 MB of 1.0 GB, 50 MB/s, about 12 s left",
+        );
+        assert_eq!(status.host_transfers.len(), 1);
+        let t = &status.host_transfers[0];
+        assert_eq!(t.direction, crate::transfer::Direction::Incoming);
+        assert_eq!(t.peer, "laptop");
+        assert_eq!(t.file, "movie.mkv");
+        assert_eq!(t.folder, "/Users/me/Downloads");
+        assert_eq!(t.done, 40);
+        assert_eq!(t.eta_secs, Some(12));
+
+        interpret_foreground_host(
+            &mut status,
+            "received movie.mkv (1.0 GB) from laptop in /Users/me/Downloads",
+        );
+        assert!(status.host_transfers.is_empty());
+
+        interpret_foreground_host(
+            &mut status,
+            "sending backup.zip to laptop from /Users/me/Backups: 50%, 1.0 GB of 2.0 GB, 100 MB/s, about 10 s left",
+        );
+        assert_eq!(status.host_transfers.len(), 1);
+        assert_eq!(
+            status.host_transfers[0].direction,
+            crate::transfer::Direction::Outgoing
+        );
+        assert_eq!(status.host_transfers[0].eta_secs, Some(10));
+
+        interpret_foreground_host(&mut status, "sent backup.zip (2.0 GB) to laptop");
+        assert!(status.host_transfers.is_empty());
     }
 
     #[test]

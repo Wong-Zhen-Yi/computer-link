@@ -402,7 +402,7 @@ async fn serve_op(
             offset,
         } => {
             let _ = recv.stop(0u32.into());
-            serve_get(send, root, &path, bytes, modified, offset, compressed).await
+            serve_get(send, from, root, &path, bytes, modified, offset, compressed).await
         }
         SyncOp::MakeDir { path } => {
             let result = make_dir(root, &path).await;
@@ -512,16 +512,30 @@ async fn save(
             size(put.bytes)
         );
     }
-    if let Err(e) = part.receive(recv, put.bytes, compressed, None).await {
+    let mut tracker = transfer::TransferTracker::start(
+        transfer::Direction::Incoming,
+        from,
+        &put.path,
+        &root.display().to_string(),
+        part.written,
+        put.bytes,
+    );
+    if let Err(e) = part
+        .receive(recv, put.bytes, compressed, None, Some(&mut tracker))
+        .await
+    {
         part.interrupted().await;
         return Err(e);
     }
+    drop(tracker);
     part.finish_replacing(&dest, time(put.modified)).await
 }
 
 /// Sends a file the client saw in a listing, from `offset`.
+#[allow(clippy::too_many_arguments)]
 async fn serve_get(
     mut send: quinn::SendStream,
+    from: &str,
     root: &Path,
     rel: &str,
     bytes: u64,
@@ -558,6 +572,14 @@ async fn serve_get(
         }
     };
     transfer::reply_resume(&mut send, offset, compressed).await?;
+    let mut tracker = transfer::TransferTracker::start(
+        transfer::Direction::Outgoing,
+        from,
+        rel,
+        &root.display().to_string(),
+        offset,
+        bytes,
+    );
     let mut buf = vec![0u8; transfer::CHUNK];
     let mut encoded = Vec::new();
     let mut sent = offset;
@@ -573,7 +595,10 @@ async fn serve_get(
         .await
         .with_context(|| format!("could not send {rel}"))?;
         sent += count as u64;
+        tracker.update(sent);
     }
+    drop(tracker);
+    log::info!("sent {rel} ({}) to {from}", size(bytes));
     send.finish()?;
     let _ = tokio::time::timeout(Duration::from_secs(5), send.stopped()).await;
     Ok(())
@@ -896,7 +921,7 @@ impl Peer {
                     size(meta.bytes)
                 );
             }
-            part.receive(&mut recv, meta.bytes, start.compressed, Some(rel))
+            part.receive(&mut recv, meta.bytes, start.compressed, Some(rel), None)
                 .await
         }
         .await;

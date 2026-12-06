@@ -534,6 +534,11 @@ mod linux {
                 {
                     let _ = tokio::time::timeout(Duration::from_millis(300), peer.write_all(&data))
                         .await;
+                } else if matches!(request, Ok(Ok(b'T')))
+                    && let Ok(data) = serde_json::to_vec(&crate::transfer::active_transfers())
+                {
+                    let _ = tokio::time::timeout(Duration::from_millis(300), peer.write_all(&data))
+                        .await;
                 }
             }
         }
@@ -588,6 +593,43 @@ mod linux {
             return Ok(State::Starting);
         }
         Ok(State::Stopped)
+    }
+
+    /// Active file transfers currently running on this computer's host.
+    pub async fn transfers() -> Result<Vec<crate::transfer::ActiveTransfer>> {
+        let dir = runtime_dir()?;
+        request_transfers(&dir.join("host.sock")).await
+    }
+
+    async fn request_transfers(socket: &Path) -> Result<Vec<crate::transfer::ActiveTransfer>> {
+        tokio::time::timeout(HANDOFF, async {
+            let mut socket = match UnixStream::connect(socket).await {
+                Ok(s) => s,
+                Err(e)
+                    if matches!(
+                        e.kind(),
+                        io::ErrorKind::NotFound | io::ErrorKind::ConnectionRefused
+                    ) =>
+                {
+                    return Ok(Vec::new());
+                }
+                Err(e) => return Err(e.into()),
+            };
+            ensure!(
+                socket.peer_cred()?.uid() == uid(),
+                "unexpected local control socket owner"
+            );
+            socket.write_u8(b'T').await?;
+            let mut data = Vec::new();
+            socket.take(65536).read_to_end(&mut data).await?;
+            if data.is_empty() {
+                // Older host builds ignore `T` and close without replying.
+                return Ok(Vec::new());
+            }
+            Ok(serde_json::from_slice(&data)?)
+        })
+        .await
+        .context("local host control did not respond")?
     }
 
     pub async fn stop() -> Result<()> {

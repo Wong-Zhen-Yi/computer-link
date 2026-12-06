@@ -80,9 +80,11 @@ impl Gui {
 
     /// The selected device's screen, and the files waiting to be sent to it.
     /// `available` says whether the device is hosting where it can be reached.
+    #[allow(clippy::too_many_arguments)]
     pub(super) fn screen_card(
         &mut self,
         ui: &mut Ui,
+        me: &str,
         available: bool,
         can_connect: bool,
         busy: bool,
@@ -139,7 +141,18 @@ impl Gui {
             let picture = (ui.available_height() - list - FOOTER - 1.0).max(least);
             let (rect, response) =
                 ui.allocate_exact_size(vec2(ui.available_width(), picture), Sense::click());
-            self.paint_screen(ui, rect, &target, available, unavailable, status.as_ref());
+            let chosen = self.send_folders.get(&target).cloned();
+            let dest_label = chosen.as_deref().unwrap_or("received-files folder");
+            self.paint_screen(
+                ui,
+                rect,
+                me,
+                &target,
+                dest_label,
+                available,
+                unavailable,
+                status.as_ref(),
+            );
             if shown && can_connect {
                 let hover = if busy {
                     "Double-click to take over"
@@ -163,7 +176,7 @@ impl Gui {
                     .auto_shrink([false, true])
                     .show(ui, |ui| {
                         for (i, path) in self.outgoing.iter().enumerate() {
-                            if file_row(ui, path) {
+                            if file_row(ui, path, me, &target, dest_label) {
                                 remove = Some(i);
                             }
                         }
@@ -173,17 +186,20 @@ impl Gui {
                 }
             }
             widgets::rule(ui);
-            self.send_controls(ui, &target, available);
+            self.send_controls(ui, me, &target, available);
         });
     }
 
     /// The picture, fitted inside `rect` at its own pixel size, with what is
     /// happening laid over it.
+    #[allow(clippy::too_many_arguments)]
     fn paint_screen(
         &mut self,
         ui: &Ui,
         rect: Rect,
+        me: &str,
         target: &str,
+        dest: &str,
         available: bool,
         unavailable: &str,
         status: Option<&(Status, Option<std::time::Instant>)>,
@@ -286,18 +302,20 @@ impl Gui {
             let text = if target.is_empty() {
                 "Release to add the files".to_owned()
             } else {
-                format!("Release to add the files for {target}")
+                format!("Release to queue files\n{me} → {target} ({dest})")
             };
             center(&text, theme::TEXT);
         }
     }
 
     /// Where sent files go on the host, and the buttons that send them.
-    fn send_controls(&mut self, ui: &mut Ui, target: &str, available: bool) {
+    fn send_controls(&mut self, ui: &mut Ui, me: &str, target: &str, available: bool) {
         egui::Frame::new()
             .inner_margin(Margin::symmetric(14, 6))
             .show(ui, |ui| {
                 let width = ui.available_width();
+                let chosen = self.send_folders.get(target).cloned();
+                let dest_label = chosen.as_deref().unwrap_or("received-files folder");
                 ui.allocate_ui_with_layout(
                     vec2(width, 34.0),
                     Layout::right_to_left(Align::Center),
@@ -319,12 +337,20 @@ impl Gui {
                             Route::Tailscale => "Over Tailscale.",
                         };
                         let send = Button::new(&label).kind(Kind::Outline);
-                        if ui
-                            .add_enabled(available && count > 0, send)
-                            .on_hover_text(format!(
+                        let send_hover = if target.is_empty() {
+                            format!(
                                 "{route} Existing files are kept. Folders are copied into a \
                                  folder of the same name without deleting anything."
-                            ))
+                            )
+                        } else {
+                            format!(
+                                "{me} → {target} ({dest_label})\n{route} Existing files are kept. \
+                                 Folders are copied into a folder of the same name without deleting anything."
+                            )
+                        };
+                        if ui
+                            .add_enabled(available && count > 0, send)
+                            .on_hover_text(send_hover)
                             .on_disabled_hover_text(
                                 "Drop files or folders on this window, or choose them with Add…",
                             )
@@ -402,7 +428,6 @@ impl Gui {
                         if count > 0 && ui.add(Button::new("Clear").kind(Kind::Ghost)).clicked() {
                             self.outgoing.clear();
                         }
-                        let chosen = self.send_folders.get(target).cloned();
                         if chosen.is_some()
                             && ui
                                 .add(Button::new("Default").kind(Kind::Ghost))
@@ -420,22 +445,52 @@ impl Gui {
                             self.choose_folder(ui.ctx(), target.to_owned());
                         }
                         ui.with_layout(Layout::left_to_right(Align::Center), |ui| {
-                            ui.spacing_mut().item_spacing.x = 6.0;
-                            widgets::icon(ui, Icon::Upload, 14.0, theme::FAINT);
-                            let lead = if count == 0 {
-                                "Drop files to send · Save to"
-                            } else {
-                                "Save to"
-                            };
-                            ui.label(RichText::new(lead).color(theme::MUTED));
-                            let (text, color) = match &chosen {
-                                Some(folder) => (folder.clone(), theme::TEXT),
-                                None => ("Its received-files folder".to_owned(), theme::FAINT),
-                            };
-                            ui.add(
-                                egui::Label::new(RichText::new(text).small().color(color))
-                                    .truncate(),
+                            ui.spacing_mut().item_spacing.x = 5.0;
+                            widgets::icon(
+                                ui,
+                                Icon::Upload,
+                                14.0,
+                                if count > 0 {
+                                    theme::ACCENT
+                                } else {
+                                    theme::FAINT
+                                },
                             );
+                            if target.is_empty() {
+                                ui.label(
+                                    RichText::new("Drop files to send · Select a device")
+                                        .color(theme::MUTED),
+                                );
+                            } else {
+                                let hover = format!(
+                                    "Send from {me} to {target}\nDestination folder on {target}: {dest_label}"
+                                );
+                                let from_color = if count > 0 { theme::TEXT } else { theme::MUTED };
+                                let arrow_color = if count > 0 {
+                                    theme::ACCENT
+                                } else {
+                                    theme::FAINT
+                                };
+                                ui.label(RichText::new(me).small().color(from_color))
+                                    .on_hover_text(&hover);
+                                widgets::icon(ui, Icon::Arrow, 12.0, arrow_color);
+                                ui.label(
+                                    RichText::new(target)
+                                        .font(theme::semibold(12.0))
+                                        .color(theme::TEXT),
+                                )
+                                .on_hover_text(&hover);
+                                ui.label(RichText::new("·").small().color(theme::FAINT));
+                                let (text, color) = match &chosen {
+                                    Some(folder) => (folder.clone(), theme::TEXT),
+                                    None => ("received-files folder".to_owned(), theme::FAINT),
+                                };
+                                ui.add(
+                                    egui::Label::new(RichText::new(text).small().color(color))
+                                        .truncate(),
+                                )
+                                .on_hover_text(hover);
+                            }
                         });
                     },
                 );
@@ -501,7 +556,7 @@ fn fit_inside(screen: [u32; 2], area: Vec2) -> Vec2 {
 }
 
 /// A queued file. Returns whether it should be removed.
-fn file_row(ui: &mut Ui, path: &std::path::Path) -> bool {
+fn file_row(ui: &mut Ui, path: &std::path::Path, me: &str, target: &str, dest: &str) -> bool {
     let name = path
         .file_name()
         .map(|n| n.to_string_lossy().into_owned())
@@ -534,7 +589,12 @@ fn file_row(ui: &mut Ui, path: &std::path::Path) -> bool {
         theme::TEXT,
         size.left() - x - 10.0,
     );
-    response.on_hover_text(path.display().to_string());
+    let hover = if target.is_empty() {
+        path.display().to_string()
+    } else {
+        format!("{}\n{me} → {target} ({dest})", path.display())
+    };
+    response.on_hover_text(hover);
     let label = format!("Remove {name}");
     let area = Rect::from_center_size(
         pos2(rect.right() - 24.0, rect.center().y),

@@ -106,7 +106,7 @@ impl SyncDialog {
 }
 
 impl Gui {
-    pub(super) fn sync_window(&mut self, ctx: &egui::Context) {
+    pub(super) fn sync_window(&mut self, ctx: &egui::Context, me: &str) {
         let Some(dialog) = &mut self.sync_dialog else {
             return;
         };
@@ -138,8 +138,8 @@ impl Gui {
                         and never copied back.";
             ui.add(egui::Label::new(RichText::new(lead).small().color(theme::MUTED)).wrap());
             ui.add_space(4.0);
-            let send = format!("Send to {device}");
-            let get = format!("Get from {device}");
+            let send = format!("{me} → {device}");
+            let get = format!("{device} → {me}");
             widgets::segmented(
                 ui,
                 &mut dialog.pull,
@@ -315,8 +315,28 @@ impl Gui {
         }
         if start {
             let args = dialog.args(self.remote_port, self.route);
+            let pull = dialog.pull;
+            let destination = if pull {
+                dialog.local.trim().to_owned()
+            } else {
+                let remote = dialog.remote.trim();
+                if remote.is_empty() {
+                    "received-files folder".to_owned()
+                } else {
+                    remote.to_owned()
+                }
+            };
             let label = device.clone();
             if self.open_process(&args, label, "Folder sync", "Connecting…", ctx) {
+                if let Some(session) = self.sessions.last() {
+                    let mut st = session.proc.status.lock().unwrap();
+                    st.transfer = Some(super::TransferStatus {
+                        pull,
+                        remote: device,
+                        destination,
+                        ..Default::default()
+                    });
+                }
                 self.sync_dialog = None;
             }
             return;
