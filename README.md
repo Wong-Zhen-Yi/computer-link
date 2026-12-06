@@ -415,15 +415,17 @@ window acts on it.
   panes stack in narrow windows. **Send** and **Get** copy into the folder open
   on the other pane, shown beneath the selection, skipping already-identical
   files and replacing differing copies in place (`--replace`) so both folders
-  converge to a 100% match. Click **Sync** in the header to recursively scan
-  both folders for extras, mismatches, and numbered double sends
-  (`file (1).ext`), and resolve all issues to a 1-to-1 sync (mirror either
-  direction, merge both ways, or clean double sends). **Fast sync (names and
-  sizes)** is enabled by default to compare only relative paths and byte sizes
-  without hashing (skipping same-size edits); uncheck it to verify
-  timestamp-differing files by SHA-256 (reusing cached hashes for unchanged
-  files), or click **Deep verify (SHA-256)** to hash every same-sized file on
-  both sides. **Transfer activity**
+  converge to a 100% match. Click **Sync** in the header to merge both folders
+  right away (keeping all files from both sides, matching by relative path and
+  byte size in a single pass with no hashing or post-sync verify pass). Numbered
+  files like `IMG (1).jpg` count as ordinary files, and Computer Link remembers
+  each folder pair's common files so single-sided edits resolve accurately even
+  when device clocks disagree. While a sync runs, click **Hide** to move around
+  the app (a clickable **Syncing …%** pill stays visible in the header) or
+  **Cancel sync** to stop after the current file finishes (half-copied files
+  resume next time). Open **More…** next to **Sync** for **Keep all files**,
+  one-way **Mirror** (deletes destination-only extras), or **Deep verify
+  (SHA-256)** to hash every same-sized file on both sides. **Transfer activity**
   shows the source path, destination, bytes copied, and speed. Folder transfers
   show the current file, the number of files confirmed in the current pass, and
   the estimated time left across that pass once enough data has moved.

@@ -961,6 +961,8 @@ struct Gui {
     speed_limit_input: String,
     /// Open Variant C two-pane file browser, when active.
     two_pane: Option<files::TwoPaneBrowser>,
+    /// Background 1-to-1 folder sync & deep verify state (persists across navigation).
+    folder_sync: files::FolderSyncState,
     #[cfg(any(target_os = "linux", windows))]
     registration: String,
     #[cfg(any(target_os = "linux", windows))]
@@ -1069,6 +1071,7 @@ impl Gui {
                 .filter(|v| v.is_finite() && *v > 0.0),
             speed_limit_input: String::new(),
             two_pane: None,
+            folder_sync: files::FolderSyncState::default(),
             #[cfg(any(target_os = "linux", windows))]
             registration: String::new(),
             #[cfg(any(target_os = "linux", windows))]

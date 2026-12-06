@@ -198,6 +198,7 @@ impl Gui {
     pub(super) fn idle_for_restart(&mut self) -> bool {
         self.open_sessions() == 0
             && self.backups.running().is_none()
+            && !self.folder_sync.is_running()
             && self.remote_updates.is_empty()
             && !matches!(self.updates, Updates::Building { .. })
     }

@@ -194,6 +194,7 @@ impl Gui {
             }
         };
 
+        self.poll_folder_sync(&ctx);
         self.header(ui, &net);
         self.terminal.poll_hidden(ui);
         self.activity_bar(ui);
@@ -299,6 +300,9 @@ impl Gui {
         self.internet_sharing.show(&ctx);
         self.power_window(&ctx);
         self.phone_window(&ctx, net.me.as_ref());
+        if self.folder_sync.popup_open {
+            self.show_sync_dialog(&ctx, me);
+        }
     }
 
     fn header(&mut self, ui: &mut Ui, net: &Network) {
@@ -331,6 +335,14 @@ impl Gui {
                     // Only the launcher can restart itself onto a new version.
                     if self.launcher.is_some() {
                         self.update_control(ui);
+                    }
+                    if self.two_pane.is_none()
+                        && let Some((label, tip)) = self.folder_sync.running_pill()
+                        && widgets::pill_button(ui, &label, theme::ACCENT, theme::ACCENT_SOFT)
+                            .on_hover_text(tip)
+                            .clicked()
+                    {
+                        self.folder_sync.popup_open = true;
                     }
                     ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
                         let open = self.terminal.open;

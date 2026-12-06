@@ -525,6 +525,36 @@ pub fn pill(ui: &mut Ui, label: &str, color: Color32, fill: Color32) -> Response
     response
 }
 
+/// A clickable rounded status pill with hover/focus affordance.
+pub fn pill_button(ui: &mut Ui, label: &str, color: Color32, fill: Color32) -> Response {
+    let font = theme::semibold(12.0);
+    let width = text_width(ui, label, font.clone()).ceil() + 34.0;
+    let (rect, response) = ui.allocate_exact_size(vec2(width, 26.0), Sense::click());
+    response.widget_info(|| WidgetInfo::labeled(Role::Button, ui.is_enabled(), label));
+    let stroke = if response.has_focus() || response.hovered() {
+        Stroke::new(1.0, color)
+    } else {
+        Stroke::NONE
+    };
+    let painter = ui.painter();
+    painter.rect(
+        rect,
+        CornerRadius::same(13),
+        fill,
+        stroke,
+        StrokeKind::Inside,
+    );
+    painter.circle_filled(pos2(rect.left() + 14.0, rect.center().y), 4.0, color);
+    painter.text(
+        pos2(rect.left() + 24.0, rect.center().y),
+        Align2::LEFT_CENTER,
+        label,
+        font,
+        color,
+    );
+    response.on_hover_cursor(CursorIcon::PointingHand)
+}
+
 /// A compact usage meter: `label`, the usage in percent over a bar, and a
 /// temperature that turns amber at `hot` degrees and red ten degrees later.
 /// Readings the host didn't send show as a dash.

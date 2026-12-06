@@ -1091,27 +1091,30 @@ response would exceed the frame limit; older hosts still supply names and
 sizes). Each copy passes the current destination to `cl send --replace` or
 `cl get --replace` (which atomically replace differing files via
 `SyncOp::Put` / `SyncOp::Get` and skip identical ones instead of saving
-numbered `(1)` duplicates). **Sync** opens the 1-to-1 sync dialog and runs
-`sync::audit_folders`, recursively listing both folders via `SyncOp::List`
-(with an optional `SyncListingStamps` trailing extension carrying per-file OS
-identity stamps that older hosts omit and older clients ignore). By default,
-**Fast sync (names and sizes)** (`FolderCompareMode::NamesAndSizes`) compares
-only relative paths, entry types, and byte sizes — ignoring modification
-timestamps and content hashes so same-path, same-size files are skipped without
-comparison hashing across scan, Mirror/Merge apply, and post-sync check
-(actual file transfers still keep transfer integrity checks). Turning Fast sync
-off uses `FolderCompareMode::Standard`, which fast-matches files whose size and
-modification time agree, SHA-256 checks timestamp-differing files, and reuses a
-per-folder-pair `FolderSyncCache` (keyed by size, exact mtime, and file
-identity stamp) across initial audit, apply, retries, and post-sync
-verification so unchanged files are not re-hashed, while rechecking any file
-whose identity or metadata changes. **Deep verify (SHA-256)**
-(`FolderCompareMode::DeepHash`) bypasses cached comparisons and hashes every
-same-sized file on both sides from disk; unavailable remote hashes on older
-peers never mark unverified files as identical. From the dialog,
-`sync::sync_folders_1to1` resolves all issues (mirror local → remote, mirror
-remote → local, two-way merge with conflict preference, or clean double sends)
-and re-audits both trees under the active comparison policy. The launcher
+numbered `(1)` duplicates). Clicking **Sync** in the header immediately starts
+`sync::sync_folders_1to1` in `FolderSyncMode::MergeBothWays` ("keep all files")
+under `FolderCompareMode::NamesAndSizes`: it lists both folders once via
+`SyncOp::List` (with the optional `SyncListingStamps` extension), copies missing
+and differing-size files in both directions without deleting anything, treats
+numbered names like `IMG (1).jpg` as ordinary files, skips comparison hashing
+and post-sync verification, and synthesizes the resulting `FolderSyncAudit`
+directly from the single pass (actual file transfers keep transfer integrity
+checks and `.part` resumption). After each sync, Computer Link persists the
+common-file baseline for that `(device, local_dir, remote_dir)` pair in
+`folder-sync-state.json` (in `settings::data_dir()`) so later size conflicts
+detect which side changed without relying on system clocks, falling back to
+newer modification time when both sides changed or no baseline exists. Active
+sync and verification tasks live on `Gui` (`FolderSyncState`) rather than on
+`TwoPaneBrowser`, so clicking **Hide** lets the user navigate folders, switch
+devices, or use other pages while a clickable `Syncing …%` pill tracks progress;
+**Cancel** sets a cooperative `AtomicBool` so in-flight copies finish cleanly
+before stopping, while closing the app aborts the task. **More…** next to
+**Sync** exposes **Keep all files (merge both ways)** first, one-way **Mirror**
+in either direction (with empty-source protection), and **Deep verify
+(SHA-256)** (`FolderCompareMode::DeepHash`, bypassing cached hashes; unavailable
+remote hashes on older peers never mark unverified files as identical, and
+repairs from Deep verify use `FolderCompareMode::Standard` with `FolderSyncCache`
+so content mismatches are repaired). The launcher
 parses aggregate folder progress and ETA from the child process, alongside
 launcher-only records for the source path, sampled file, and files confirmed in
 the current pass.
