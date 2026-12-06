@@ -64,8 +64,10 @@ fn transport(traffic: Traffic) -> Arc<quinn::TransportConfig> {
             Traffic::Desktop => 1024 * 1024,
             Traffic::Files => FILES_SEND_WINDOW,
         })
-        .datagram_receive_buffer_size(Some(512 * 1024))
-        .datagram_send_buffer_size(256 * 1024)
+        // Keep datagram queues small so stale audio packets are dropped instead
+        // of piling up behind video or while the viewer is starting playback.
+        .datagram_receive_buffer_size(Some(8 * 1024))
+        .datagram_send_buffer_size(4 * 1024)
         .congestion_controller_factory(Arc::new(quinn::congestion::BbrConfig::default()));
     if traffic == Traffic::Desktop {
         // Every video frame has its own stream (`framelink`). Send them in the

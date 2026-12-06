@@ -591,7 +591,7 @@ pub fn apply(el: &gst::Element, props: &[(&'static str, String)]) -> Vec<&'stati
 /// Returns `None` where this isn't implemented yet.
 pub fn host_audio(profile: Profile) -> Option<String> {
     let src = if cfg!(target_os = "windows") {
-        "wasapi2src loopback=true low-latency=true"
+        "wasapi2src loopback=true low-latency=true buffer-time=20000 latency-time=5000"
     } else if cfg!(target_os = "macos") {
         // System audio capture on macOS needs ScreenCaptureKit; not done yet.
         return None;
@@ -600,7 +600,8 @@ pub fn host_audio(profile: Profile) -> Option<String> {
     };
     Some(format!(
         "{src} ! audioconvert ! audioresample ! audio/x-raw,rate=48000,channels=2 \
-         ! opusenc bitrate={} frame-size=10 ! appsink name=sink sync=false max-buffers=50",
+         ! opusenc bitrate={} frame-size=10 audio-type=restricted-lowdelay \
+         ! appsink name=sink sync=false max-buffers=4 drop=true",
         profile.audio_bitrate()
     ))
 }
@@ -651,27 +652,50 @@ pub fn configure_client_video(pipe: &Pipe, profile: Profile) -> Result<()> {
 }
 
 pub fn client_audio() -> String {
-    // Sound that can't be played yet waits here. Keep only the newest 60 ms:
-    // without a limit, any stall leaves a backlog that plays late for the rest
-    // of the session.
+    // Sound that can't be played yet waits here. Keep only the newest 20 ms
+    // for low-latency profiles (configure_client_audio raises this for profiles
+    // with playout delay): without a tight limit, any burst or stall leaves a
+    // backlog that plays late for the rest of the session.
     format!(
-        "appsrc name=src is-live=true format=time max-time=60000000 max-bytes=0 leaky-type=downstream \
+        "appsrc name=src is-live=true format=time max-time=20000000 max-bytes=0 leaky-type=downstream \
          caps=audio/x-opus,channel-mapping-family=0,channels=2,rate=48000 \
          ! opusdec plc=true ! audioconvert ! audioresample ! volume name=vol ! {} name=sink",
         audio_sink()
     )
 }
 
+fn configure_audio_sink(el: &gst::Element, sync: bool) {
+    set(el, "sync", &sync.to_string());
+    set(el, "buffer-time", "20000");
+    set(el, "latency-time", "5000");
+    set(el, "low-latency", "true");
+}
+
 pub fn configure_client_audio(pipe: &Pipe, profile: Profile) -> Result<()> {
+    let policy = profile.playback_policy();
+    let max_time_ms = if policy.playout_delay_ms > 0 {
+        policy.playout_delay_ms + 80
+    } else {
+        20
+    };
+    if let Ok(src) = pipe.get("src") {
+        set(&src, "max-time", &(max_time_ms * 1_000_000).to_string());
+    }
     let sink = pipe.get("sink")?;
-    set(
-        &sink,
-        "sync",
-        &profile.playback_policy().sync_to_clock.to_string(),
-    );
-    set(&sink, "buffer-time", "40000");
-    set(&sink, "latency-time", "10000");
-    set(&sink, "low-latency", "true");
+    let sync = policy.sync_to_clock;
+    configure_audio_sink(&sink, sync);
+    // Wrapper sinks like autoaudiosink don't expose buffer/latency properties
+    // themselves; apply them to the real audio sink when it is added.
+    if let Some(bin) = sink.downcast_ref::<gst::Bin>() {
+        for child in bin.iterate_elements().into_iter().flatten() {
+            configure_audio_sink(&child, sync);
+        }
+        bin.connect_child_added(move |_, obj, _| {
+            if let Some(child) = obj.downcast_ref::<gst::Element>() {
+                configure_audio_sink(child, sync);
+            }
+        });
+    }
     Ok(())
 }
 
@@ -892,12 +916,48 @@ mod element_tests {
     }
 
     #[test]
-    fn viewer_audio_keeps_at_most_60_ms_waiting_and_drops_the_oldest() {
+    fn viewer_audio_keeps_at_most_20_ms_waiting_and_drops_the_oldest() {
         super::init().unwrap();
         let audio = super::client_audio();
         assert!(audio.starts_with("appsrc "));
-        assert!(audio.contains(" max-time=60000000 "), "{audio}");
+        assert!(audio.contains(" max-time=20000000 "), "{audio}");
         assert!(audio.contains(" leaky-type=downstream "), "{audio}");
+    }
+
+    #[test]
+    fn host_audio_uses_low_delay_opus_and_bounded_appsink() {
+        super::init().unwrap();
+        if let Some(audio) = super::host_audio(Profile::Game) {
+            assert!(audio.contains("buffer-time=20000"), "{audio}");
+            assert!(audio.contains("latency-time=5000"), "{audio}");
+            assert!(audio.contains("audio-type=restricted-lowdelay"), "{audio}");
+            assert!(audio.contains("max-buffers=4 drop=true"), "{audio}");
+        }
+    }
+
+    #[test]
+    fn configure_client_audio_adapts_queue_and_configures_wrapped_sink() -> anyhow::Result<()> {
+        use super::gst::prelude::*;
+
+        super::init()?;
+        let pipe = super::Pipe::parse("appsrc name=src ! fakesink name=sink")?;
+        super::configure_client_audio(&pipe, Profile::Game)?;
+        assert_eq!(pipe.get("src")?.property::<u64>("max-time"), 20_000_000);
+        assert!(!pipe.get("sink")?.property::<bool>("sync"));
+
+        super::configure_client_audio(&pipe, Profile::Video)?;
+        assert_eq!(pipe.get("src")?.property::<u64>("max-time"), 200_000_000);
+        assert!(pipe.get("sink")?.property::<bool>("sync"));
+
+        // Wrapper bins like autoaudiosink should forward settings to children added later.
+        let bin_pipe = super::Pipe::parse("appsrc name=src ! bin.( name=sink identity )")?;
+        super::configure_client_audio(&bin_pipe, Profile::Game)?;
+        let bin: super::gst::Bin = bin_pipe.get("sink")?.downcast().unwrap();
+        let child = super::gst::ElementFactory::make("fakesink").build()?;
+        child.set_property("sync", true);
+        bin.add(&child)?;
+        assert!(!child.property::<bool>("sync"));
+        Ok(())
     }
 
     #[test]

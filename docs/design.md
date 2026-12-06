@@ -256,15 +256,21 @@ after capture.
     20 s sliding-window offset floor; stalled intervals never report 0 ms),
     sent and acknowledged frame byte rates tracked inside `Pacer`, and Quinn's
     BBR `PathStats` (`rtt`, `min_rtt`, `cwnd`, `lost_packets`).
-    - On low-RTT links, `Game` uses tight 6 / 12 ms delay thresholds (scaled
-      with RTT up to 36 ms) and aims for ~85% of bottleneck goodput; `Work`
-      uses 12 / 24 ms thresholds (scaled up to 60 ms) and aims for ~94% of
-      bottleneck goodput. Above the mode's debounce RTT, moderate delay
-      requires two consecutive reports before cutting, while severe delay
-      (`> 2x` threshold) cuts immediately.
+    - On low-RTT wired LAN links, `Game` uses tight 6 / 12 ms delay thresholds
+      (scaled with RTT up to 36 ms) and aims for ~85% of bottleneck goodput;
+      `Work` uses 12 / 24 ms thresholds (scaled up to 60 ms) and aims for ~94%
+      of bottleneck goodput. `Pacer` tracks smoothed inter-report delay jitter
+      to add a small bounded cushion (up to 8 ms) on jittery Wi-Fi links and
+      debounce single-interval moderate delay spikes across two reports (even
+      at low Wi-Fi RTT), while severe delay (`> 2x` threshold) or sustained
+      packet loss (`>= 5%` over >= 40 packets) cuts immediately.
     - When congestion hits and delivered goodput is known, cuts anchor toward
       the mode's target fraction of delivered rate so slow links drain queues
-      quickly instead of stepping down slowly.
+      quickly instead of stepping down slowly. Repeated hits on the same
+      learned bottleneck progressively widen the cruise probe interval and
+      halve the probe step so Wi-Fi and shared-LAN streams settle smoothly
+      instead of oscillating into the ceiling every second, and tiny bitrate
+      deltas are filtered to avoid hardware-encoder churn.
     - When the screen is mostly static and encoded bytes sit below 65% of the
       target bitrate, the pacer treats the stream as app-limited and holds the
       bitrate steady instead of inflating it blindly on empty frames.
@@ -280,25 +286,35 @@ after capture.
       bitrate updates run on a dedicated coalescing control thread so Tokio
       workers never block on GStreamer locks.
   - The viewer's `Receiver` passes a frame to the decoder only when it follows
-    the last one decoded or is a keyframe. Without playout delay, it skips to
-    the next keyframe when the decoder queue reaches the mode's backlog limit
-    (8 frames for `Game`, 12 for `Work`), absorbing multi-frame reorder flushes
-    without keyframe storms while the leaky queue before the sink keeps only
-    the newest picture. The legacy Video preset holds frames on purpose, so it
-    never skips for that.
+    the last one decoded or is a keyframe. `framelink::Frames` scales its
+    reorder grace from live RTT and `rtt - min_rtt` jitter (capped at the
+    mode's `max_grace`), keeping clean wired LAN tight while letting single
+    Wi-Fi retransmits land in order without triggering keyframe storms. Without
+    playout delay, `Receiver` skips to the next keyframe when the decoder queue
+    reaches the mode's backlog limit (8 frames for `Game`, 12 for `Work`),
+    absorbing multi-frame reorder flushes without keyframe storms while the
+    leaky queue before the sink keeps only the newest picture. The legacy Video
+    preset holds frames on purpose, so it never skips for that.
   - The host opens each frame's stream and hands the whole frame to Quinn
     before the next, so Quinn queues frames in order. A separate task waits
     for each frame's acknowledgement and reports delivery back to `Pacer`.
-  - The host sizes the QUIC send window from `Profile::transport_policy` using
-    the mode's ceiling and handshake RTT (tight on LAN for `Game`, wider for
-    `Work` and higher-RTT paths so BDP does not cap throughput).
-- Audio uses QUIC datagrams: 10 ms Opus packets, with loss concealed by the
-  decoder. The viewer detects missing 10 ms packets from timestamp jumps (and
-  drops out-of-order packets) and injects serialized `GST_EVENT_GAP` events on
-  the audio `appsrc` streaming thread so `opusdec plc=true` actually runs packet
-  loss concealment. The viewer's audio appsrc keeps at most 60 ms and drops the
-  oldest sound. Its sink doesn't sync to the clock, so without a limit any stall
-  left a backlog that played late for the rest of the session.
+  - The host sizes the QUIC send window from `Profile::send_window_for` using
+    the live target bitrate and RTT (and updates it dynamically with hysteresis
+    as bitrate or RTT shifts), keeping Quinn's in-flight queue bounded to a
+    keyframe burst plus BDP on both LAN and adapted Wi-Fi links.
+- Audio uses QUIC datagrams: 10 ms Opus (`restricted-lowdelay`) packets, with
+  loss concealed by the decoder. Capture and playback sinks use 20 ms buffers
+  with 5 ms periods (including `wasapi2src` on Windows and child sinks inside
+  `autoaudiosink`), and the host waits until `Reply::Accepted` is sent before
+  emitting datagrams into bounded QUIC datagram queues. On the viewer,
+  `receive_audio` drains already-queued datagram bursts to keep only the
+  freshest packet at startup (and at most 20 ms during low-latency playback) so
+  startup or stall backlogs cannot pin the sink full. It detects missing 10 ms
+  packets from timestamp jumps (and drops out-of-order packets) and injects
+  serialized `GST_EVENT_GAP` events on the audio `appsrc` streaming thread so
+  `opusdec plc=true` runs packet loss concealment. In `Work` and `Game`, the
+  viewer's audio `appsrc` keeps at most 20 ms and drops the oldest sound
+  (`Video` raises the cap to cover its 120 ms playout delay).
 - Input uses a client-to-host stream. Keys travel as physical key codes, so
   games and keyboard layouts behave like a local keyboard. Local `Ctrl+Alt`
   shortcuts release any forwarded `Ctrl`/`Alt` keys on the host when triggered

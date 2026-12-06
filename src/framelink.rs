@@ -206,17 +206,27 @@ impl Frames {
     /// Returns the next frame ready to hand to the viewer without blocking, or
     /// `None` if we should wait for more stream events (optionally until
     /// `self.reorder_deadline`).
+    #[cfg(test)]
     fn take_ready(
         &mut self,
         now: tokio::time::Instant,
         rtt: Duration,
+    ) -> Option<(u64, VideoFrame)> {
+        self.take_ready_for_path(now, rtt, rtt)
+    }
+
+    fn take_ready_for_path(
+        &mut self,
+        now: tokio::time::Instant,
+        rtt: Duration,
+        min_rtt: Duration,
     ) -> Option<(u64, VideoFrame)> {
         self.prune_stale();
         if self.ready.is_empty() {
             self.reorder_deadline = None;
             return None;
         }
-        let (grace, max_ahead) = self.reorder.limits(rtt);
+        let (grace, max_ahead) = self.reorder.limits_for_path(rtt, min_rtt);
         let Some(last) = self.last_yielded else {
             // At session start, a smaller delta frame can finish reading before
             // the initial keyframe. Prefer a keyframe immediately, and otherwise
@@ -305,7 +315,10 @@ impl Frames {
             while let Ok(event) = self.events.try_recv() {
                 self.apply(event);
             }
-            if let Some(frame) = self.take_ready(tokio::time::Instant::now(), self.conn.rtt()) {
+            let path = self.conn.stats().path;
+            if let Some(frame) =
+                self.take_ready_for_path(tokio::time::Instant::now(), path.rtt, path.min_rtt)
+            {
                 return Ok(Some(frame));
             }
             let event = match self.reorder_deadline {
@@ -748,5 +761,42 @@ mod tests {
         for id in 1..=7 {
             assert_eq!(frames.take_ready(t1, rtt).unwrap().0, id);
         }
+    }
+
+    #[tokio::test]
+    async fn wifi_jitter_widens_reorder_grace_so_wireless_retransmit_lands_in_order() {
+        let (host, viewer, _client) = connected().await;
+        let (_events_tx, events) = mpsc::channel(16);
+        let reorder = Profile::Game.reorder_policy();
+        let mut frames = Frames {
+            conn: viewer,
+            events,
+            reorder,
+            ready: BTreeMap::new(),
+            cancelled: HashSet::new(),
+            last_yielded: None,
+            reorder_deadline: None,
+        };
+        drop(host);
+
+        let rtt = Duration::from_millis(8);
+        let min_rtt = Duration::from_millis(2);
+        let t0 = tokio::time::Instant::now();
+        frames.apply(StreamEvent::Frame(0, frame(0, true, 100)));
+        assert_eq!(frames.take_ready_for_path(t0, rtt, min_rtt).unwrap().0, 0);
+
+        // Frame 2 lands while frame 1 is retransmitted over jittery Wi-Fi (22 ms).
+        // Without the jitter cushion (18 ms grace), frame 2 would be yielded early.
+        frames.apply(StreamEvent::Frame(2, frame(2, false, 100)));
+        assert!(frames.take_ready_for_path(t0, rtt, min_rtt).is_none());
+        assert!(
+            frames
+                .take_ready_for_path(t0 + Duration::from_millis(20), rtt, min_rtt)
+                .is_none()
+        );
+        frames.apply(StreamEvent::Frame(1, frame(1, false, 100)));
+        let t1 = t0 + Duration::from_millis(22);
+        assert_eq!(frames.take_ready_for_path(t1, rtt, min_rtt).unwrap().0, 1);
+        assert_eq!(frames.take_ready_for_path(t1, rtt, min_rtt).unwrap().0, 2);
     }
 }

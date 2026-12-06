@@ -73,9 +73,24 @@ pub struct ReorderPolicy {
 impl ReorderPolicy {
     /// How long to wait for a missing earlier frame and how many newer frames
     /// to buffer ahead for a connection with `rtt`.
+    #[cfg(test)]
     pub fn limits(self, rtt: Duration) -> (Duration, usize) {
+        self.limits_for_path(rtt, rtt)
+    }
+
+    /// Jitter-aware variant of [`Self::limits`]: on clean wired LAN where
+    /// `rtt == min_rtt`, keeps the tight base grace; on Wi-Fi where `rtt`
+    /// fluctuates above `min_rtt`, adds a bounded jitter cushion so single
+    /// wireless retransmits land in order instead of triggering keyframe storms.
+    pub fn limits_for_path(self, rtt: Duration, min_rtt: Duration) -> (Duration, usize) {
+        let jitter = if min_rtt.is_zero() {
+            Duration::ZERO
+        } else {
+            rtt.saturating_sub(min_rtt)
+        };
         let grace = rtt
             .saturating_add(self.rtt_margin)
+            .saturating_add(jitter.saturating_mul(2))
             .clamp(self.min_grace, self.max_grace);
         let ahead = ((grace.as_millis() as usize) / 16 + 2).clamp(2, self.max_ahead);
         (grace, ahead)
@@ -261,23 +276,34 @@ impl Profile {
         }
     }
 
+    /// Dynamic QUIC send window sized to the current target bitrate and live
+    /// RTT so Quinn cannot accumulate multi-frame backlogs when a Wi-Fi or
+    /// shared LAN link adapts down, while still fitting a full keyframe burst
+    /// and high-BDP flight window.
+    pub fn send_window_for(self, direct_lan: bool, target_kbps: u32, rtt: Duration) -> u64 {
+        let rtt_ms = rtt.as_millis().max(1) as u64;
+        let bdp_bytes = (u64::from(target_kbps) * rtt_ms) / 8;
+        let vbv_frames: u64 = match self {
+            Self::Work => 4,
+            Self::Game => 2,
+            Self::Video => 3,
+        };
+        // Fit a full VBV keyframe plus two delta frames at the current bitrate.
+        let frame_bytes = (u64::from(target_kbps) * 125) / u64::from(self.fps());
+        let burst_bytes = frame_bytes * (vbv_frames + 2) + 128 * 1024;
+        match (self, direct_lan) {
+            (Self::Game, true) => (bdp_bytes * 3 + burst_bytes).clamp(256 * 1024, 1536 * 1024),
+            (Self::Game, false) => (bdp_bytes * 3 + burst_bytes).clamp(384 * 1024, 4 * 1024 * 1024),
+            (Self::Work, true) => (bdp_bytes * 4 + burst_bytes).clamp(384 * 1024, 2 * 1024 * 1024),
+            (Self::Work, false) => (bdp_bytes * 4 + burst_bytes).clamp(512 * 1024, 6 * 1024 * 1024),
+            (Self::Video, _) => (bdp_bytes * 3 + burst_bytes).clamp(384 * 1024, 4 * 1024 * 1024),
+        }
+    }
+
     pub fn transport_policy(self, path: PathHint) -> TransportPolicy {
         let enc = self.encoder_policy(path);
-        // Bandwidth-delay product at the mode's ceiling, in bytes.
-        let rtt_ms = path.rtt.as_millis().max(1) as u64;
-        let bdp_bytes = (u64::from(enc.max_kbps) * rtt_ms) / 8;
-        let send_window = match (self, path.direct_lan) {
-            // Game on LAN keeps the window tight so QUIC cannot buffer many frames,
-            // while still fitting a full 80 Mbit/s 2-frame keyframe plus deltas.
-            (Self::Game, true) => (bdp_bytes * 3 + 512 * 1024).clamp(768 * 1024, 1536 * 1024),
-            (Self::Game, false) => (bdp_bytes * 3 + 512 * 1024).clamp(1024 * 1024, 4 * 1024 * 1024),
-            // Work allows larger burst headroom for crisp 4-frame keyframes and high-BDP links.
-            (Self::Work, true) => (bdp_bytes * 4 + 768 * 1024).clamp(1024 * 1024, 2 * 1024 * 1024),
-            (Self::Work, false) => (bdp_bytes * 4 + 768 * 1024).clamp(1536 * 1024, 6 * 1024 * 1024),
-            (Self::Video, _) => (bdp_bytes * 3 + 512 * 1024).clamp(1024 * 1024, 4 * 1024 * 1024),
-        };
         TransportPolicy {
-            send_window,
+            send_window: self.send_window_for(path.direct_lan, enc.max_kbps, path.rtt),
             reorder: self.reorder_policy(),
         }
     }
@@ -402,6 +428,30 @@ mod tests {
         assert!(work_wan > work_lan);
         assert!(game_wan > game_lan);
         assert!(game_lan < work_lan);
+    }
+
+    #[test]
+    fn send_window_shrinks_when_bitrate_adapts_down_and_keeps_keyframe_headroom() {
+        let rtt = Duration::from_millis(4);
+        let full = Profile::Game.send_window_for(true, 80_000, rtt);
+        let adapted = Profile::Game.send_window_for(true, 15_000, rtt);
+        assert!(
+            adapted < full,
+            "adapted window ({adapted}) should shrink below full LAN window ({full})"
+        );
+        assert!(adapted >= 256 * 1024);
+    }
+
+    #[test]
+    fn reorder_limits_for_path_adds_jitter_cushion_on_wifi_without_widening_clean_lan() {
+        let game = Profile::Game.reorder_policy();
+        let clean = game.limits_for_path(Duration::from_millis(2), Duration::from_millis(2));
+        assert_eq!(clean, game.limits(Duration::from_millis(2)));
+        assert_eq!(clean.0, Duration::from_millis(12));
+
+        let wifi = game.limits_for_path(Duration::from_millis(8), Duration::from_millis(2));
+        assert_eq!(wifi.0, Duration::from_millis(30));
+        assert!(wifi.0 <= game.max_grace);
     }
 
     #[test]

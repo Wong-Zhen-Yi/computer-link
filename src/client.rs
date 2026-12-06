@@ -1577,8 +1577,12 @@ impl App {
         let audio: Option<Pipe> = if self.session.audio {
             match start_audio(profile, &playout) {
                 Ok((pipe, src)) => {
-                    self.rt
-                        .spawn(receive_audio(self.conn.clone(), src, playout.clone()));
+                    self.rt.spawn(receive_audio(
+                        self.conn.clone(),
+                        src,
+                        playout.clone(),
+                        profile,
+                    ));
                     Some(pipe)
                 }
                 Err(e) => {
@@ -2628,38 +2632,97 @@ fn missing_audio_frames(prev_ts: u64, ts: u64) -> Option<u64> {
     Some(missing.min(MAX_PLC_FRAMES))
 }
 
-async fn receive_audio(conn: quinn::Connection, src: AppSrc, playout: Arc<Playout>) {
-    let mut prev_ts: Option<u64> = None;
-    while let Ok(datagram) = conn.read_datagram().await {
-        let Some((ts, opus)) = proto::decode_audio(&datagram) else {
-            continue;
-        };
-        if let Some(prev) = prev_ts {
-            let Some(missing) = missing_audio_frames(prev, ts) else {
-                continue;
-            };
-            if missing > 0 {
-                let mut gap = gst::Buffer::new();
-                {
-                    let b = gap.get_mut().unwrap();
-                    b.set_pts(playout.stamp_audio(prev + AUDIO_FRAME_US));
-                    b.set_duration(gst::ClockTime::from_useconds(missing * AUDIO_FRAME_US));
-                    b.set_flags(gst::BufferFlags::GAP);
-                }
-                if src.push_buffer(gap).is_err() {
-                    break;
-                }
+/// Maximum packets kept from a single burst of already-queued audio datagrams
+/// in low-latency profiles (2 x 10 ms = 20 ms).
+const MAX_LOW_LATENCY_BURST: usize = 2;
+
+/// Keeps only the freshest packets from a burst of already-queued datagrams so
+/// startup or stall backlogs don't fill the audio sink. Returns `(kept,
+/// dropped_any)`.
+fn trim_audio_burst<T>(burst: &[T], first_burst: bool, low_latency: bool) -> (&[T], bool) {
+    if !low_latency || burst.is_empty() {
+        return (burst, false);
+    }
+    let keep = if first_burst {
+        1
+    } else {
+        MAX_LOW_LATENCY_BURST
+    };
+    if burst.len() > keep {
+        (&burst[burst.len() - keep..], true)
+    } else {
+        (burst, false)
+    }
+}
+
+/// Reads one datagram asynchronously, then drains any additional datagrams
+/// already queued in the connection's receive buffer without blocking.
+async fn read_audio_burst(conn: &quinn::Connection) -> Option<Vec<bytes::Bytes>> {
+    let first = conn.read_datagram().await.ok()?;
+    let mut burst = vec![first];
+    while let Some(next) = std::future::poll_fn(|cx| {
+        let fut = conn.read_datagram();
+        tokio::pin!(fut);
+        match std::future::Future::poll(fut, cx) {
+            std::task::Poll::Ready(Ok(d)) => std::task::Poll::Ready(Some(d)),
+            std::task::Poll::Ready(Err(_)) | std::task::Poll::Pending => {
+                std::task::Poll::Ready(None)
             }
         }
-        prev_ts = Some(ts);
-        let mut buffer = gst::Buffer::from_slice(opus.to_vec());
-        {
-            let b = buffer.get_mut().unwrap();
-            b.set_pts(playout.stamp_audio(ts));
-            b.set_duration(gst::ClockTime::from_useconds(AUDIO_FRAME_US));
+    })
+    .await
+    {
+        burst.push(next);
+    }
+    Some(burst)
+}
+
+async fn receive_audio(
+    conn: quinn::Connection,
+    src: AppSrc,
+    playout: Arc<Playout>,
+    profile: Profile,
+) {
+    let low_latency = profile.playback_policy().playout_delay_ms == 0;
+    let mut prev_ts: Option<u64> = None;
+    while let Some(burst) = read_audio_burst(&conn).await {
+        let (packets, dropped) = trim_audio_burst(&burst, prev_ts.is_none(), low_latency);
+        if dropped {
+            // We intentionally skipped stale queued packets to catch up to live;
+            // don't synthesize PLC gaps for them.
+            prev_ts = None;
         }
-        if src.push_buffer(buffer).is_err() {
-            break;
+        for datagram in packets {
+            let Some((ts, opus)) = proto::decode_audio(datagram) else {
+                continue;
+            };
+            if let Some(prev) = prev_ts {
+                let Some(missing) = missing_audio_frames(prev, ts) else {
+                    continue;
+                };
+                if missing > 0 {
+                    let mut gap = gst::Buffer::new();
+                    {
+                        let b = gap.get_mut().unwrap();
+                        b.set_pts(playout.stamp_audio(prev + AUDIO_FRAME_US));
+                        b.set_duration(gst::ClockTime::from_useconds(missing * AUDIO_FRAME_US));
+                        b.set_flags(gst::BufferFlags::GAP);
+                    }
+                    if src.push_buffer(gap).is_err() {
+                        return;
+                    }
+                }
+            }
+            prev_ts = Some(ts);
+            let mut buffer = gst::Buffer::from_slice(opus.to_vec());
+            {
+                let b = buffer.get_mut().unwrap();
+                b.set_pts(playout.stamp_audio(ts));
+                b.set_duration(gst::ClockTime::from_useconds(AUDIO_FRAME_US));
+            }
+            if src.push_buffer(buffer).is_err() {
+                return;
+            }
         }
     }
 }
@@ -3030,6 +3093,15 @@ mod tests {
         assert_eq!(missing_audio_frames(100_000, 140_000), Some(3));
         assert_eq!(missing_audio_frames(100_000, 200_000), Some(MAX_PLC_FRAMES));
         assert_eq!(missing_audio_frames(100_000, 500_000), Some(0));
+    }
+
+    #[test]
+    fn trims_stale_audio_bursts_in_low_latency_mode() {
+        let burst = [1, 2, 3, 4, 5];
+        assert_eq!(trim_audio_burst(&burst, true, true), (&[5][..], true));
+        assert_eq!(trim_audio_burst(&burst, false, true), (&[4, 5][..], true));
+        assert_eq!(trim_audio_burst(&[1, 2], false, true), (&[1, 2][..], false));
+        assert_eq!(trim_audio_burst(&burst, true, false), (&burst[..], false));
     }
 
     #[test]

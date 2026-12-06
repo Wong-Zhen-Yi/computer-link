@@ -1295,6 +1295,7 @@ async fn handle(
         send,
         recv,
         encoder_settings,
+        direct_lan,
         extensions.viewer,
         extensions.media.timings,
         &shared,
@@ -1841,6 +1842,7 @@ struct VideoOut {
     frames: mpsc::Receiver<EncodedFrame>,
     control: EncoderControl,
     clock: Instant,
+    profile: Profile,
     config: pacer::Config,
 }
 
@@ -1850,6 +1852,7 @@ fn path_sample(conn: &quinn::Connection) -> pacer::PathSample {
         rtt: p.rtt,
         min_rtt: p.min_rtt,
         cwnd: p.cwnd,
+        sent_packets: p.sent_packets,
         lost_packets: p.lost_packets,
     }
 }
@@ -1858,9 +1861,19 @@ impl VideoOut {
     /// Sends frames until the encoder stops, each on its own stream, and
     /// carries out the pacer's decisions: cancelling frames that went stale
     /// on the wire, asking for keyframes and changing the bitrate.
-    async fn stream(&mut self, conn: &quinn::Connection, timings: bool) -> Result<()> {
+    async fn stream(
+        &mut self,
+        conn: &quinn::Connection,
+        timings: bool,
+        direct_lan: bool,
+    ) -> Result<()> {
         let mut pacer = pacer::Pacer::new(self.config);
-        pacer.path_stats(self.clock.elapsed(), path_sample(conn));
+        let initial_sample = path_sample(conn);
+        pacer.path_stats(self.clock.elapsed(), initial_sample);
+        let mut send_window =
+            self.profile
+                .send_window_for(direct_lan, pacer.target_kbps(), initial_sample.rtt);
+        conn.set_send_window(send_window);
         let mut link = framelink::Sender::new(conn.clone());
         let mut tick = tokio::time::interval(Duration::from_millis(5));
         tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
@@ -1896,7 +1909,17 @@ impl VideoOut {
                 }
                 _ = tick.tick() => {
                     let now = self.clock.elapsed();
-                    pacer.path_stats(now, path_sample(conn));
+                    let sample = path_sample(conn);
+                    pacer.path_stats(now, sample);
+                    let desired = self.profile.send_window_for(
+                        direct_lan,
+                        pacer.target_kbps(),
+                        sample.rtt,
+                    );
+                    if desired.abs_diff(send_window) >= send_window / 7 {
+                        send_window = desired;
+                        conn.set_send_window(send_window);
+                    }
                     (pacer.tick(now), None)
                 }
             };
@@ -1909,7 +1932,14 @@ impl VideoOut {
                     }
                     pacer::Action::Reset { id } => link.reset(id),
                     pacer::Action::RequestKeyframe => self.control.request_keyframe(),
-                    pacer::Action::SetBitrate(kbps) => self.control.set_bitrate(kbps),
+                    pacer::Action::SetBitrate(kbps) => {
+                        self.control.set_bitrate(kbps);
+                        let desired = self.profile.send_window_for(direct_lan, kbps, conn.rtt());
+                        if desired.abs_diff(send_window) >= send_window / 7 {
+                            send_window = desired;
+                            conn.set_send_window(send_window);
+                        }
+                    }
                 }
             }
         }
@@ -2098,6 +2128,7 @@ impl Desktop {
                 frames: frames_rx,
                 control: encoder_control,
                 clock,
+                profile,
                 config: pacer::Config::from_encoder(encoder_settings.policy()),
             },
             keyframes,
@@ -2188,17 +2219,23 @@ async fn session(
     mut ctl_send: quinn::SendStream,
     mut ctl_recv: quinn::RecvStream,
     encoder_settings: media::EncoderSettings,
+    direct_lan: bool,
     viewer: proto::Viewer,
     timings: bool,
     shared: &Shared,
     device: &str,
 ) -> Result<()> {
+    let audio_ready = Arc::new(AtomicBool::new(false));
     let audio: AudioOut = {
         let conn = conn.clone();
+        let ready = audio_ready.clone();
         // Lost audio packets are concealed by the decoder, so unreliable
-        // datagrams are the right fit.
+        // datagrams are the right fit. Wait until Accepted is sent so startup
+        // packets don't pile up in the viewer's receive buffer before playback.
         Box::new(move |ts, opus| {
-            let _ = conn.send_datagram(proto::encode_audio(ts, opus));
+            if ready.load(Ordering::Acquire) {
+                let _ = conn.send_datagram(proto::encode_audio(ts, opus));
+            }
         })
     };
     let closed = async {
@@ -2226,6 +2263,7 @@ async fn session(
             ),
         )
         .await??;
+        audio_ready.store(true, Ordering::Release);
 
         let Desktop {
             video,
@@ -2244,7 +2282,7 @@ async fn session(
             None => None,
         };
         let capture = pointer.as_ref().map(|p| p.capture.clone());
-        let writer = video.stream(conn, timings);
+        let writer = video.stream(conn, timings, direct_lan);
 
         let control = async {
             // An older viewer drops the reply half once it has read Accepted.

@@ -38,6 +38,18 @@ const APP_LIMITED_RATIO: f64 = 0.65;
 /// How long a learned bottleneck ceiling stays sticky before probing freely
 /// again in case competing traffic cleared.
 const BOTTLENECK_TTL: Duration = Duration::from_secs(8);
+/// Sliding window over which packet-loss rate is measured from QUIC path stats.
+const LOSS_WINDOW: Duration = Duration::from_secs(1);
+/// Minimum sent packets in `LOSS_WINDOW` before trusting the measured loss rate.
+const MIN_LOSS_PACKETS: u64 = 40;
+/// Sustained packet-loss ratio above which the pacer steps down bitrate even if
+/// AP/router drops keep queueing delay low (common on congested Wi-Fi).
+const HIGH_LOSS_RATE: f64 = 0.05;
+/// Maximum jitter cushion added to `high_delay` on noisy Wi-Fi links.
+const MAX_JITTER_MARGIN_US: f64 = 8_000.0;
+/// Delay-jitter EWMA threshold (2.5 ms) above which moderate single-interval
+/// delay spikes are debounced across two reports even on low-RTT Wi-Fi.
+const JITTER_DEBOUNCE_US: f64 = 2_500.0;
 
 /// The limits a session's video is held to.
 #[derive(Debug, Clone, Copy)]
@@ -103,6 +115,8 @@ pub struct PathSample {
     pub min_rtt: Duration,
     /// Congestion window in bytes, or 0 when unavailable.
     pub cwnd: u64,
+    /// Cumulative packets sent on this path.
+    pub sent_packets: u64,
     /// Cumulative packets lost on this path.
     pub lost_packets: u64,
 }
@@ -143,9 +157,11 @@ struct InFlight {
 struct BandwidthTracker {
     sent: VecDeque<(Duration, u64)>,
     acked: VecDeque<(Duration, u64)>,
+    loss_window: VecDeque<(Duration, u64, u64)>,
     total_acked_bytes: u64,
     min_rtt: Duration,
     cwnd: u64,
+    last_sent_packets: u64,
     last_lost_packets: u64,
     recent_loss_at: Option<Duration>,
 }
@@ -177,10 +193,41 @@ impl BandwidthTracker {
             };
         }
         self.cwnd = sample.cwnd;
-        if sample.lost_packets > self.last_lost_packets {
+        let delta_sent = sample.sent_packets.saturating_sub(self.last_sent_packets);
+        let delta_lost = sample.lost_packets.saturating_sub(self.last_lost_packets);
+        if delta_lost > 0 {
             self.recent_loss_at = Some(now);
         }
+        if delta_sent > 0 || delta_lost > 0 {
+            self.loss_window.push_back((now, delta_sent, delta_lost));
+            self.prune_loss(now);
+        }
+        self.last_sent_packets = sample.sent_packets;
         self.last_lost_packets = sample.lost_packets;
+    }
+
+    fn prune_loss(&mut self, now: Duration) {
+        while self
+            .loss_window
+            .front()
+            .is_some_and(|(at, _, _)| now.saturating_sub(*at) > LOSS_WINDOW)
+        {
+            self.loss_window.pop_front();
+        }
+    }
+
+    /// Recent packet-loss ratio over `LOSS_WINDOW`, once enough packets have
+    /// been sent to avoid reacting to single-packet blips.
+    fn loss_rate(&mut self, now: Duration) -> Option<f64> {
+        self.prune_loss(now);
+        let (sent, lost) = self
+            .loss_window
+            .iter()
+            .fold((0u64, 0u64), |(s, l), &(_, ds, dl)| (s + ds, l + dl));
+        if sent < MIN_LOSS_PACKETS {
+            return None;
+        }
+        Some(lost as f64 / sent as f64)
     }
 
     fn send_kbps(&mut self, now: Duration) -> Option<u32> {
@@ -292,13 +339,20 @@ pub struct Pacer {
     last_cut: Option<Duration>,
     last_raise: Duration,
     /// Consecutive feedback intervals above `high_delay`, used to ignore
-    /// single-interval jitter spikes on high-RTT links.
+    /// single-interval jitter spikes on high-RTT or wireless links.
     high_delay_streak: u8,
+    /// Previous viewer `queue_delay` report, for measuring inter-report jitter.
+    last_queue_delay: Option<Duration>,
+    /// Smoothed inter-report delay variation in microseconds (RFC 3550 style).
+    delay_jitter_us: f64,
     /// True while ramping from a conservative starting bitrate before the first
     /// congestion signal.
     in_startup: bool,
     /// Most recent measured bottleneck throughput and when congestion hit it.
     bottleneck: Option<(u32, Duration)>,
+    /// How many consecutive cuts landed near the same learned bottleneck, used
+    /// to calm upward probing and prevent periodic Wi-Fi/LAN sawtoothing.
+    bottleneck_hits: u8,
     bw: BandwidthTracker,
 }
 
@@ -317,18 +371,32 @@ impl Pacer {
             last_cut: None,
             last_raise: Duration::ZERO,
             high_delay_streak: 0,
+            last_queue_delay: None,
+            delay_jitter_us: 0.0,
             in_startup: initial < config.max_kbps,
             bottleneck: None,
+            bottleneck_hits: 0,
             bw: BandwidthTracker::default(),
         }
     }
 
-    /// RTT-scaled queueing delay thresholds `(low, high)`. Low-RTT LAN/Wi-Fi
-    /// keeps the mode's tight thresholds; high-RTT cellular/relayed paths scale
-    /// up (capped at `policy.max_high_delay`) to tolerate normal link jitter.
+    /// The current target encoding bitrate in kbit/s.
+    pub fn target_kbps(&self) -> u32 {
+        self.kbps
+    }
+
+    /// RTT- and jitter-scaled queueing delay thresholds `(low, high)`. Clean
+    /// wired LAN keeps the mode's tight thresholds; jittery Wi-Fi adds a small
+    /// bounded cushion and high-RTT paths scale up (capped at `max_high_delay`).
     fn delay_thresholds(&self) -> (Duration, Duration) {
         let p = self.config.policy;
-        let high = p.high_delay.max((self.rtt * 2) / 5).min(p.max_high_delay);
+        let jitter_margin =
+            Duration::from_micros((self.delay_jitter_us * 0.75).min(MAX_JITTER_MARGIN_US) as u64);
+        let high = p
+            .high_delay
+            .saturating_add(jitter_margin)
+            .max((self.rtt * 2) / 5)
+            .min(p.max_high_delay);
         let low = p.low_delay.max(high / 2);
         (low, high)
     }
@@ -396,11 +464,25 @@ impl Pacer {
         if feedback.need_keyframe && !keyframe_on_its_way {
             self.need_keyframe(now, &mut actions);
         }
+        if let Some(prev) = self.last_queue_delay {
+            // Clamp individual jumps to 30 ms so one stall doesn't skew jitter.
+            let diff_us = (feedback.queue_delay.abs_diff(prev).as_micros() as f64).min(30_000.0);
+            self.delay_jitter_us += (diff_us - self.delay_jitter_us) / 8.0;
+        }
+        self.last_queue_delay = Some(feedback.queue_delay);
+
         let (low_delay, high_delay) = self.delay_thresholds();
+        let sustained_loss = self
+            .bw
+            .loss_rate(now)
+            .is_some_and(|rate| rate >= HIGH_LOSS_RATE)
+            && !self.bw.is_app_limited(now, self.kbps);
         if feedback.queue_delay > high_delay {
             self.high_delay_streak = self.high_delay_streak.saturating_add(1);
-            let immediate = self.rtt <= self.config.policy.jitter_debounce_rtt
-                || feedback.queue_delay > high_delay.saturating_mul(2);
+            let severe = feedback.queue_delay > high_delay.saturating_mul(2);
+            let jittery = self.delay_jitter_us >= JITTER_DEBOUNCE_US
+                || self.rtt > self.config.policy.jitter_debounce_rtt;
+            let immediate = severe || sustained_loss || !jittery;
             if immediate || self.high_delay_streak >= 2 {
                 self.high_delay_streak = 0;
                 self.cut(
@@ -410,6 +492,14 @@ impl Pacer {
                     &mut actions,
                 );
             }
+        } else if sustained_loss {
+            self.high_delay_streak = 0;
+            self.cut(
+                now,
+                self.config.policy.delay_cut_factor,
+                false,
+                &mut actions,
+            );
         } else {
             self.high_delay_streak = 0;
             if feedback.queue_delay < low_delay && !feedback.need_keyframe {
@@ -460,7 +550,17 @@ impl Pacer {
         let kbps = if let Some(delivered) = self.bw.delivered_kbps(now)
             && !self.bw.is_app_limited(now, self.kbps)
         {
-            self.bottleneck = Some((delivered.max(self.config.min_kbps), now));
+            let limit = delivered.max(self.config.min_kbps);
+            let same_ceiling = self.bottleneck.is_some_and(|(prev, at)| {
+                now.saturating_sub(at) < BOTTLENECK_TTL
+                    && limit.abs_diff(prev) <= (prev / 5).max(1_000)
+            });
+            if same_ceiling {
+                self.bottleneck_hits = self.bottleneck_hits.saturating_add(1).min(4);
+            } else {
+                self.bottleneck_hits = 1;
+            }
+            self.bottleneck = Some((limit, now));
             let anchored = (delivered as f64 * self.config.policy.target_utilization) as u32;
             let floor = (self.kbps as f64 * 0.45) as u32;
             if hard {
@@ -503,15 +603,24 @@ impl Pacer {
                 .is_some_and(|cap| cap as f64 >= limit as f64 * 1.25);
             if expired || bbr_clear {
                 self.bottleneck = None;
+                self.bottleneck_hits = 0;
             }
         }
 
         let near_bottleneck = self.bottleneck.is_some_and(|(limit, _)| {
             self.kbps as f64 >= limit as f64 * p.target_utilization * 0.92
         });
-        // Latency-first modes probe more cautiously once sitting at their target
-        // utilization near a known bottleneck, keeping queues empty.
+        // Latency-first modes calm probing progressively when congestion keeps
+        // landing on the same ceiling, avoiding periodic sawtooth spikes.
         let spacing = if near_bottleneck && p.target_utilization < 0.90 {
+            let mult = match self.bottleneck_hits {
+                0 | 1 => 2,
+                2 => 4,
+                3 => 8,
+                _ => 12,
+            };
+            p.raise_every.saturating_mul(mult)
+        } else if near_bottleneck && self.bottleneck_hits >= 2 {
             p.raise_every.saturating_mul(2)
         } else {
             p.raise_every
@@ -527,6 +636,8 @@ impl Pacer {
             .is_some_and(|cap| (cap as f64) * p.target_utilization > self.kbps as f64 * 1.2);
         let fraction = if self.in_startup || !near_bottleneck || bbr_headroom {
             p.fast_raise_fraction
+        } else if self.bottleneck_hits >= 2 && p.target_utilization < 0.90 {
+            p.cruise_raise_fraction * 0.5
         } else {
             p.cruise_raise_fraction
         };
@@ -540,10 +651,18 @@ impl Pacer {
     }
 
     fn set(&mut self, kbps: u32, actions: &mut Vec<Action>) {
-        if kbps != self.kbps {
-            self.kbps = kbps;
-            actions.push(Action::SetBitrate(kbps));
+        if kbps == self.kbps {
+            return;
         }
+        // Avoid sending negligible runtime bitrate churn to hardware encoders
+        // unless reaching the hard floor or ceiling.
+        let at_bound = kbps == self.config.min_kbps || kbps == self.config.max_kbps;
+        let min_delta = (self.kbps / 60).clamp(50, 250);
+        if !at_bound && kbps.abs_diff(self.kbps) < min_delta {
+            return;
+        }
+        self.kbps = kbps;
+        actions.push(Action::SetBitrate(kbps));
     }
 
     fn need_keyframe(&mut self, now: Duration, actions: &mut Vec<Action>) {
@@ -874,6 +993,7 @@ mod tests {
                         rtt,
                         min_rtt,
                         cwnd: (bdp_bytes * 2.0).max(65_536.0) as u64,
+                        sent_packets: 0,
                         lost_packets: 0,
                     },
                 );
@@ -1314,6 +1434,99 @@ mod tests {
             !after_hold
                 .iter()
                 .any(|a| matches!(a, Action::SetBitrate(_)))
+        );
+    }
+
+    #[test]
+    fn wifi_airtime_jitter_spikes_do_not_collapse_game_bitrate() {
+        let lan = PathHint::new(true, 4 * MS);
+        let mut sim = Sim::with_profile(
+            Profile::Game,
+            100.0,
+            2,
+            Config::for_path(Profile::Game, lan),
+        );
+        sim.jitter_ms = 16;
+        sim.lose_every = Some(60);
+        sim.run(12_000);
+        let (shown, p95) = sim.shown_since(Duration::from_secs(4));
+        assert!(
+            shown >= 455,
+            "only {shown} of 480 frames shown on jittery Wi-Fi"
+        );
+        assert!(p95 < 35 * MS, "Wi-Fi p95 delay {p95:?}");
+        let kbps = sim.bitrate_since(Duration::from_secs(4));
+        assert!(
+            kbps >= 55_000,
+            "100 Mbit/s Wi-Fi collapsed to {kbps} kbit/s under airtime jitter"
+        );
+    }
+
+    #[test]
+    fn shared_wifi_or_lan_bottleneck_stabilizes_without_frequent_oscillation() {
+        let lan = PathHint::new(true, 4 * MS);
+        let mut sim =
+            Sim::with_profile(Profile::Game, 35.0, 2, Config::for_path(Profile::Game, lan));
+        sim.run(16_000);
+        let (shown, p95) = sim.shown_since(Duration::from_secs(6));
+        assert!(shown >= 580, "only {shown} of 600 frames shown");
+        assert!(p95 < 30 * MS, "p95 delay {p95:?}");
+        let kbps = sim.bitrate_since(Duration::from_secs(6));
+        assert!(
+            (25_000..=34_000).contains(&kbps),
+            "averaged {kbps} kbit/s on a 35 Mbit/s link"
+        );
+        // Count bitrate cuts in the 10-second steady-state tail; anti-oscillation
+        // cruise should keep cuts rare instead of slamming the ceiling every ~1.5 s.
+        let tail = &sim.bitrate[6_000..];
+        let cuts = tail.windows(2).filter(|w| w[1] < w[0]).count();
+        assert!(
+            cuts <= 4,
+            "too many steady-state bitrate cuts ({cuts}) in 10 s"
+        );
+    }
+
+    #[test]
+    fn sustained_wifi_packet_loss_steps_down_bitrate_before_frame_expiry() {
+        let mut p = pacer();
+        let start = p.target_kbps();
+        // Warm up send window so the pacer knows the stream is not app-limited.
+        let bytes = (start as usize * 1000 / 8) / 60;
+        for i in 0..10u64 {
+            let now = 16 * MS * i as u32;
+            p.encoded(
+                now,
+                Encoded {
+                    seq: i,
+                    keyframe: i == 0,
+                    bytes,
+                },
+            );
+            p.delivered(now + 4 * MS, i);
+        }
+        // Feed 8% packet loss over 100 packets while queue_delay stays low (2 ms).
+        p.path_stats(
+            200 * MS,
+            PathSample {
+                rtt: 4 * MS,
+                min_rtt: 2 * MS,
+                cwnd: 200_000,
+                sent_packets: 100,
+                lost_packets: 8,
+            },
+        );
+        let actions = p.feedback(
+            200 * MS,
+            Feedback {
+                queue_delay: 2 * MS,
+                need_keyframe: false,
+            },
+        );
+        assert!(
+            actions
+                .iter()
+                .any(|a| matches!(a, Action::SetBitrate(k) if *k < start)),
+            "expected sustained 8% packet loss to step down bitrate from {start}, got {actions:?}"
         );
     }
 }
