@@ -816,6 +816,7 @@ dependencies = [
  "egui_xterm",
  "enigo",
  "env_logger",
+ "flate2",
  "gilrs",
  "gstreamer",
  "gstreamer-app",

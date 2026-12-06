@@ -519,7 +519,11 @@ session clipboards separate.
 ### File transfer
 
 Start Computer Link hosting on the other computer. Use `--via lan` to require
-a local-network transfer. Source files stay where they are.
+a local-network transfer. Source files stay where they are. When both devices
+support lossless compression, file sends, downloads, and folder sync use it
+automatically. The saved file is byte-for-byte identical to the original.
+Chunks that would grow with compression are sent as-is. Transfers with older
+versions still work without compression.
 
 ```sh
 cl send room-pc report.pdf photos.zip ~/Photos

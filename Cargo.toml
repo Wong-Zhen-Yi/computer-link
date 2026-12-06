@@ -22,6 +22,7 @@ eframe = { version = "0.37.0", default-features = false, features = ["accesskit"
 egui_xterm = { version = "0.3.0", default-features = false, features = ["pty", "vector-glyphs"] }
 enigo = "0.6.1"
 env_logger = "0.11.12"
+flate2 = "1.1.11"
 gilrs = "0.11.2"
 gstreamer = "0.25.4"
 gstreamer-app = "0.25.2"

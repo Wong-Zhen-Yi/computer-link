@@ -830,7 +830,7 @@ more.
 ## File transfer
 
 Each file uses its own bidirectional QUIC stream, opened by the viewer. The
-viewer writes `Upload { name, bytes }`, then exactly `bytes` raw bytes, then
+viewer writes `Upload { name, bytes }`, sends the file content, then
 finishes the stream. The host replies `UploadReply::Saved { name }` or
 `Failed(reason)`. The folder is the one the sender picked (below), otherwise
 `received` in `host.json` (set under **Received
@@ -882,7 +882,8 @@ that gets no extension uses its default.
    key is a hash of the file's absolute path, length and modification time
    (`transfer::file_key`). The sender then waits for
    `UploadReply::Resume { offset }` before sending bytes `offset..`.
-3. Without the extension, or with an older host, the flow is the one above.
+3. Without the resume handshake, the sender streams the raw file bytes
+   immediately after `Upload`.
 
 On the host (`transfer::Part`):
 
@@ -930,6 +931,23 @@ accepted a file or sync connection (`Files`, `FilesTo`, `LanFiles`, `Sync`,
 `LanSync`) it raises that connection's send window to the same 32 MB. Pulled
 files and folder listings flow from the host, and would otherwise be capped
 at 1 MB per round trip.
+
+### Lossless compression
+
+An uploader can append a compression flag after `Some(UploadResume { key })`.
+For folder sync and downloads, the client appends the same flag to `SyncOp::Put`
+or `SyncOp::Get`. The host acknowledges it with a flag on
+`UploadReply::Resume`. Either flag defaults to false when absent, so older
+peers still transfer raw bytes.
+
+When agreed, the sender splits the remaining file into blocks of up to 256 KiB.
+Each block starts with a little-endian 32-bit payload length. The top bit
+indicates raw DEFLATE. The sender uses DEFLATE only when its payload plus the
+header is smaller than the original block. The receiver bounds payload sizes
+and verifies that each compressed block decodes to exactly the expected length
+before writing it. File sizes, progress, and resume offsets count original
+bytes. Resuming starts a new block at the saved offset, even if the previous
+attempt used a different encoding.
 
 ## Folder sync
 

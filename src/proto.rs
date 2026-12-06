@@ -14,6 +14,8 @@
 //! - files (bidirectional, client opens one per file): `Upload`, the file's
 //!   bytes, then `UploadReply` from the host. A sender that may resume
 //!   appends `UploadResume` and waits for `UploadReply::Resume` first.
+//!   A compression flag can follow the resume extension, or a sync put/get
+//!   request. The host echoes the flag on `Resume` to select framed DEFLATE.
 //! - preview (the control stream of a `Preview` or `LanPreview` connection):
 //!   after `Reply::Preview`, a JPEG of the host's screen about once a second.
 //! - load (the control stream of a `Load` or `LanLoad` connection): after
@@ -355,8 +357,8 @@ pub struct Session {
 }
 
 /// Starts each file stream: a bidirectional stream the client opens on a
-/// `Files` or desktop session connection. Exactly `bytes` raw bytes follow,
-/// then the client finishes the stream and the host answers `UploadReply`.
+/// `Files` or desktop session connection. The client sends `bytes` of file
+/// content, finishes the stream, and the host answers `UploadReply`.
 #[derive(Debug, Serialize, Deserialize)]
 pub struct Upload {
     pub name: String,
@@ -798,8 +800,19 @@ pub async fn read_msg_with<T: DeserializeOwned, E: DeserializeOwned + Default>(
     Ok(Some(split_ext(&body)?))
 }
 
-/// How an older peer that knows two extensions reads a message.
-#[cfg(test)]
+/// Reads a message and two successive extensions, defaulting missing ones.
+pub async fn read_msg_with2<T, E1, E2>(recv: &mut quinn::RecvStream) -> Result<Option<(T, E1, E2)>>
+where
+    T: DeserializeOwned,
+    E1: DeserializeOwned + Default,
+    E2: DeserializeOwned + Default,
+{
+    let Some(body) = read_frame(recv).await? else {
+        return Ok(None);
+    };
+    Ok(Some(split_ext2(&body)?))
+}
+
 fn split_ext2<T, E1, E2>(body: &[u8]) -> Result<(T, E1, E2)>
 where
     T: DeserializeOwned,

@@ -20,7 +20,7 @@ use std::sync::Arc;
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use anyhow::{Context, Result, bail, ensure};
-use tokio::io::{AsyncReadExt, AsyncSeekExt};
+use tokio::io::AsyncSeekExt;
 
 use crate::lan::Route;
 use crate::proto::{self, Request, SyncEntry, SyncListing, SyncOp, SyncPut, UploadReply};
@@ -377,17 +377,18 @@ async fn serve_op(
     from: &str,
     root: &Path,
 ) -> Result<()> {
-    let op: SyncOp = tokio::time::timeout(STALL, proto::read_msg(&mut recv))
-        .await
-        .context("no sync request")??
-        .context("no sync request")?;
+    let (op, compressed): (SyncOp, bool) =
+        tokio::time::timeout(STALL, proto::read_msg_with(&mut recv))
+            .await
+            .context("no sync request")??
+            .context("no sync request")?;
     match op {
         SyncOp::List { exclude } => {
             let _ = recv.stop(0u32.into());
             serve_list(send, root, exclude).await
         }
         SyncOp::Put(put) => {
-            let result = save(&mut send, &mut recv, &put, from, root).await;
+            let result = save(&mut send, &mut recv, &put, compressed, from, root).await;
             match &result {
                 Ok(()) => log::debug!("synced {} from {from}", put.path),
                 Err(e) => log::warn!("could not sync {} from {from}: {e:#}", put.path),
@@ -401,7 +402,7 @@ async fn serve_op(
             offset,
         } => {
             let _ = recv.stop(0u32.into());
-            serve_get(send, root, &path, bytes, modified, offset).await
+            serve_get(send, root, &path, bytes, modified, offset, compressed).await
         }
         SyncOp::MakeDir { path } => {
             let result = make_dir(root, &path).await;
@@ -488,6 +489,7 @@ async fn save(
     send: &mut quinn::SendStream,
     recv: &mut quinn::RecvStream,
     put: &SyncPut,
+    compressed: bool,
     from: &str,
     root: &Path,
 ) -> Result<()> {
@@ -501,13 +503,7 @@ async fn save(
     let parent = make_parents(root, &dest).await?;
     let id = transfer::part_id(from, &put.key, &put.path, put.bytes);
     let mut part = Part::open(&parent, Some(id), put.bytes).await?;
-    proto::write_msg(
-        send,
-        &UploadReply::Resume {
-            offset: part.written,
-        },
-    )
-    .await?;
+    transfer::reply_resume(send, part.written, compressed).await?;
     if part.written > 0 {
         log::info!(
             "resuming {} from {from} at {} of {}",
@@ -516,7 +512,7 @@ async fn save(
             size(put.bytes)
         );
     }
-    if let Err(e) = part.receive(recv, put.bytes, None).await {
+    if let Err(e) = part.receive(recv, put.bytes, compressed, None).await {
         part.interrupted().await;
         return Err(e);
     }
@@ -531,6 +527,7 @@ async fn serve_get(
     bytes: u64,
     modified: i64,
     offset: u64,
+    compressed: bool,
 ) -> Result<()> {
     let opened = async {
         let path = rel_path(root, rel)?;
@@ -560,19 +557,21 @@ async fn serve_get(
             return Ok(());
         }
     };
-    proto::write_msg(&mut send, &UploadReply::Resume { offset }).await?;
+    transfer::reply_resume(&mut send, offset, compressed).await?;
     let mut buf = vec![0u8; transfer::CHUNK];
+    let mut encoded = Vec::new();
     let mut sent = offset;
     while sent < bytes {
         let want = (bytes - sent).min(buf.len() as u64) as usize;
-        let count = file.read(&mut buf[..want]).await?;
-        if count == 0 {
-            // The receiver sees the stream end short and discards it.
-            bail!("{rel} got shorter while it was being sent");
-        }
-        tokio::time::timeout(STALL, send.write_all(&buf[..count]))
-            .await
-            .context("the other side stopped reading")??;
+        let count = transfer::write_chunk(
+            &mut file,
+            &mut send,
+            &mut buf[..want],
+            compressed,
+            &mut encoded,
+        )
+        .await
+        .with_context(|| format!("could not send {rel}"))?;
         sent += count as u64;
     }
     send.finish()?;
@@ -690,7 +689,11 @@ struct Peer {
 impl Peer {
     async fn open(&self, op: &SyncOp) -> Result<(quinn::SendStream, quinn::RecvStream)> {
         let (mut send, recv) = self.conn.open_bi().await?;
-        proto::write_msg(&mut send, op).await?;
+        if matches!(op, SyncOp::Put(_) | SyncOp::Get { .. }) {
+            proto::write_msg_with(&mut send, op, &true).await?;
+        } else {
+            proto::write_msg(&mut send, op).await?;
+        }
         Ok((send, recv))
     }
 
@@ -801,7 +804,7 @@ impl Peer {
             key,
         };
         let (mut send, mut recv) = self.open(&SyncOp::Put(put)).await?;
-        let offset = transfer::await_resume(&mut recv, bytes).await?;
+        let start = transfer::await_resume(&mut recv, bytes).await?;
         let mut reached = 0;
         transfer::stream_file(
             &mut file,
@@ -809,7 +812,7 @@ impl Peer {
             &mut recv,
             rel,
             bytes,
-            offset,
+            start,
             &mut reached,
         )
         .await?;
@@ -829,38 +832,8 @@ impl Peer {
         let mut key = [0u8; 16];
         key[..8].copy_from_slice(&meta.modified.to_le_bytes());
         let id = transfer::part_id(&self.host, &key, rel, meta.bytes);
-        let mut part = Part::open(&parent, Some(id), meta.bytes).await?;
-        let op = SyncOp::Get {
-            path: rel.to_string(),
-            bytes: meta.bytes,
-            modified: meta.modified,
-            offset: part.written,
-        };
-        let received = async {
-            let (mut send, mut recv) = self.open(&op).await?;
-            send.finish()?;
-            let reply = tokio::time::timeout(Duration::from_secs(60), proto::read_msg(&mut recv))
-                .await
-                .context("the host did not answer")??;
-            match reply {
-                Some(UploadReply::Resume { offset }) if offset == part.written => {}
-                Some(UploadReply::Failed(why)) => bail!("the host could not send it: {why}"),
-                _ => bail!("the host did not send the file"),
-            }
-            if part.written > 0 {
-                log::info!(
-                    "receiving {rel}: resuming at {} of {}",
-                    size(part.written),
-                    size(meta.bytes)
-                );
-            }
-            part.receive(&mut recv, meta.bytes, Some(rel)).await
-        }
-        .await;
-        if let Err(e) = received {
-            part.interrupted().await;
-            return Err(e);
-        }
+        let part = Part::open(&parent, Some(id), meta.bytes).await?;
+        let part = self.receive_file(rel, meta, part).await?;
         part.finish_replacing(&dest, time(meta.modified)).await
     }
 
@@ -896,7 +869,12 @@ impl Peer {
         let mut key = [0u8; 16];
         key[..8].copy_from_slice(&meta.modified.to_le_bytes());
         let id = transfer::part_id(&self.host, &key, rel, meta.bytes);
-        let mut part = Part::open(&self.local, Some(id), meta.bytes).await?;
+        let part = Part::open(&self.local, Some(id), meta.bytes).await?;
+        let part = self.receive_file(rel, meta, part).await?;
+        part.finish(&self.local, &safe).await
+    }
+
+    async fn receive_file(&self, rel: &str, meta: Meta, mut part: Part) -> Result<Part> {
         let op = SyncOp::Get {
             path: rel.to_string(),
             bytes: meta.bytes,
@@ -906,14 +884,11 @@ impl Peer {
         let received = async {
             let (mut send, mut recv) = self.open(&op).await?;
             send.finish()?;
-            let reply = tokio::time::timeout(Duration::from_secs(60), proto::read_msg(&mut recv))
-                .await
-                .context("the host did not answer")??;
-            match reply {
-                Some(UploadReply::Resume { offset }) if offset == part.written => {}
-                Some(UploadReply::Failed(why)) => bail!("the host could not send it: {why}"),
-                _ => bail!("the host did not send the file"),
-            }
+            let start = transfer::await_resume(&mut recv, meta.bytes).await?;
+            ensure!(
+                start.offset == part.written,
+                "the host sent the wrong file offset"
+            );
             if part.written > 0 {
                 log::info!(
                     "receiving {rel}: resuming at {} of {}",
@@ -921,14 +896,15 @@ impl Peer {
                     size(meta.bytes)
                 );
             }
-            part.receive(&mut recv, meta.bytes, Some(rel)).await
+            part.receive(&mut recv, meta.bytes, start.compressed, Some(rel))
+                .await
         }
         .await;
         if let Err(e) = received {
             part.interrupted().await;
             return Err(e);
         }
-        part.finish(&self.local, &safe).await
+        Ok(part)
     }
 }
 

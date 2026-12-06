@@ -1,8 +1,8 @@
 //! Sending files to a host.
 //!
 //! Each file travels on its own bidirectional stream: the sender writes an
-//! `Upload` header followed by exactly `bytes` raw bytes and finishes the
-//! stream, and the host answers with one `UploadReply` once the file is saved.
+//! `Upload` header, negotiates resume and compression when supported, and
+//! sends the file content. The host answers with `UploadReply` once saved.
 //! Streams arrive either on a desktop session's connection (files dropped on
 //! the session window) or on a connection opened with `Request::Files`,
 //! `FilesTo` or, over the LAN, `LanFiles` (`cl send`, the launcher). Both
@@ -32,6 +32,7 @@ use crate::settings::Settings;
 use crate::{client, net};
 
 pub(crate) const CHUNK: usize = 256 * 1024;
+const COMPRESSED_CHUNK: u32 = 1 << 31;
 /// How long either side waits for the other to make progress.
 pub(crate) const STALL: Duration = Duration::from_secs(30);
 const PROGRESS_EVERY: Duration = Duration::from_secs(5);
@@ -478,12 +479,15 @@ async fn receive(
     from: &str,
     folder: &(impl Fn() -> Result<PathBuf> + Sync),
 ) -> Result<()> {
-    let (upload, resume): (Upload, Option<UploadResume>) =
-        tokio::time::timeout(STALL, proto::read_msg_with(&mut recv))
+    let (upload, resume, compressed): (Upload, Option<UploadResume>, bool) =
+        tokio::time::timeout(STALL, proto::read_msg_with2(&mut recv))
             .await
             .context("no file header")??
             .context("no file header")?;
-    let result = save(&mut send, &mut recv, &upload, resume, from, folder).await;
+    let result = save(
+        &mut send, &mut recv, &upload, resume, compressed, from, folder,
+    )
+    .await;
     let reply = match &result {
         Ok((name, folder)) => {
             log::info!(
@@ -514,6 +518,7 @@ async fn save(
     recv: &mut quinn::RecvStream,
     upload: &Upload,
     resume: Option<UploadResume>,
+    compressed: bool,
     from: &str,
     folder: &(impl Fn() -> Result<PathBuf> + Sync),
 ) -> Result<(String, PathBuf)> {
@@ -524,14 +529,9 @@ async fn save(
         .with_context(|| format!("could not create {}", folder.display()))?;
     let id = resume.map(|r| part_id(from, &r.key, &name, upload.bytes));
     let mut part = Part::open(&folder, id, upload.bytes).await?;
+    let compressed = resume.is_some() && compressed;
     if resume.is_some() {
-        proto::write_msg(
-            send,
-            &UploadReply::Resume {
-                offset: part.written,
-            },
-        )
-        .await?;
+        reply_resume(send, part.written, compressed).await?;
     }
     if part.written > 0 {
         log::info!(
@@ -540,7 +540,7 @@ async fn save(
             size(upload.bytes)
         );
     }
-    if let Err(e) = part.receive(recv, upload.bytes, None).await {
+    if let Err(e) = part.receive(recv, upload.bytes, compressed, None).await {
         part.interrupted().await;
         return Err(e);
     }
@@ -683,22 +683,29 @@ impl Part {
         &mut self,
         recv: &mut quinn::RecvStream,
         bytes: u64,
+        compressed: bool,
         progress: Option<&str>,
     ) -> Result<()> {
         let mut buf = vec![0u8; CHUNK];
+        let mut encoded = Vec::new();
         let mut next = self.written + CHECKPOINT;
         let mut last = (Instant::now(), self.written);
         while self.written < bytes {
             let want = (bytes - self.written).min(CHUNK as u64) as usize;
-            let read = tokio::time::timeout(STALL, recv.read(&mut buf[..want]))
-                .await
-                .context("the sender stopped sending")??;
-            let Some(count) = read else {
-                bail!(
-                    "the sender stopped after {} of {}",
-                    size(self.written),
-                    size(bytes)
-                );
+            let count = if compressed {
+                read_chunk(recv, &mut buf[..want], &mut encoded).await?;
+                want
+            } else {
+                let read = tokio::time::timeout(STALL, recv.read(&mut buf[..want]))
+                    .await
+                    .context("the sender stopped sending")??;
+                read.with_context(|| {
+                    format!(
+                        "the sender stopped after {} of {}",
+                        size(self.written),
+                        size(bytes)
+                    )
+                })?
             };
             self.file
                 .write_all(&buf[..count])
@@ -1033,43 +1040,179 @@ async fn send_once(
         .with_context(|| format!("{} has no usable file name", path.display()))?
         .to_string();
     let bytes = meta.len();
-    let key = resume.then(|| file_key(path, &meta)).flatten();
+    let key = if resume {
+        file_key(path, &meta).or_else(|| {
+            // This file can negotiate compression even without a stable resume key.
+            ring::rand::generate::<[u8; 16]>(&ring::rand::SystemRandom::new())
+                .ok()
+                .map(|key| key.expose())
+        })
+    } else {
+        None
+    };
     let (mut send, mut recv) = conn.open_bi().await?;
     let header = Upload {
         name: name.clone(),
         bytes,
     };
-    let offset = match key {
+    let start = match key {
         None => {
             proto::write_msg(&mut send, &header).await?;
-            0
+            FileStart {
+                offset: 0,
+                compressed: false,
+            }
         }
         Some(key) => {
-            proto::write_msg_with(&mut send, &header, &Some(UploadResume { key })).await?;
+            proto::write_msg_with(&mut send, &header, &(Some(UploadResume { key }), true)).await?;
             await_resume(&mut recv, bytes).await?
         }
     };
     stream_file(
-        &mut file, &mut send, &mut recv, &name, bytes, offset, reached,
+        &mut file, &mut send, &mut recv, &name, bytes, start, reached,
     )
     .await
 }
 
-/// Waits for the host's `UploadReply::Resume` and returns the offset in a
-/// file of `bytes` it asks for.
-pub(crate) async fn await_resume(recv: &mut quinn::RecvStream, bytes: u64) -> Result<u64> {
+pub(crate) struct FileStart {
+    pub offset: u64,
+    pub compressed: bool,
+}
+
+pub(crate) async fn reply_resume(
+    send: &mut quinn::SendStream,
+    offset: u64,
+    compressed: bool,
+) -> Result<()> {
+    let reply = UploadReply::Resume { offset };
+    if compressed {
+        proto::write_msg_with(send, &reply, &true).await
+    } else {
+        proto::write_msg(send, &reply).await
+    }
+}
+
+/// Waits for the offset in original bytes and the agreed file encoding.
+pub(crate) async fn await_resume(recv: &mut quinn::RecvStream, bytes: u64) -> Result<FileStart> {
     // The host may first wait for an earlier attempt to let go of the file.
-    let reply = tokio::time::timeout(Duration::from_secs(60), proto::read_msg(recv))
+    let reply = tokio::time::timeout(Duration::from_secs(60), proto::read_msg_with(recv))
         .await
         .context("the host did not answer")??;
     match reply {
-        Some(UploadReply::Resume { offset }) if offset <= bytes => Ok(offset),
-        Some(UploadReply::Failed(why)) => bail!("the host could not save it: {why}"),
+        Some((UploadReply::Resume { offset }, compressed)) if offset <= bytes => {
+            Ok(FileStart { offset, compressed })
+        }
+        Some((UploadReply::Failed(why), _)) => bail!("the host refused the transfer: {why}"),
         _ => bail!("the host did not accept the file"),
     }
 }
 
-/// Sends `file`, `bytes` long, from `offset` on `send`, finishes the stream
+fn encode_chunk(source: &[u8], encoded: &mut Vec<u8>) -> u32 {
+    use flate2::{Compress, Compression, FlushCompress, Status};
+
+    encoded.clear();
+    if source.len() > size_of::<u32>() {
+        encoded.reserve(source.len());
+        let mut deflate = Compress::new(Compression::fast(), false);
+        if matches!(
+            deflate.compress_vec(source, encoded, FlushCompress::Finish),
+            Ok(Status::StreamEnd)
+        ) && encoded.len() + size_of::<u32>() < source.len()
+        {
+            return COMPRESSED_CHUNK | encoded.len() as u32;
+        }
+    }
+    source.len() as u32
+}
+
+fn decode_chunk(encoded: &[u8], dest: &mut [u8]) -> Result<()> {
+    use flate2::{Decompress, FlushDecompress, Status};
+
+    let mut inflate = Decompress::new(false);
+    let status = inflate.decompress(encoded, dest, FlushDecompress::Finish)?;
+    ensure!(
+        status == Status::StreamEnd
+            && inflate.total_in() == encoded.len() as u64
+            && inflate.total_out() == dest.len() as u64,
+        "invalid compressed file chunk"
+    );
+    Ok(())
+}
+
+async fn read_chunk(
+    recv: &mut quinn::RecvStream,
+    dest: &mut [u8],
+    encoded: &mut Vec<u8>,
+) -> Result<()> {
+    let mut header = [0; size_of::<u32>()];
+    read_chunk_bytes(recv, &mut header).await?;
+    let header = u32::from_le_bytes(header);
+    let len = (header & !COMPRESSED_CHUNK) as usize;
+    if header & COMPRESSED_CHUNK != 0 {
+        ensure!(
+            len > 0 && len < dest.len(),
+            "invalid compressed chunk length"
+        );
+        encoded.resize(len, 0);
+        read_chunk_bytes(recv, encoded).await?;
+        decode_chunk(encoded, dest)?;
+    } else {
+        ensure!(len == dest.len(), "invalid raw chunk length");
+        read_chunk_bytes(recv, dest).await?;
+    }
+    Ok(())
+}
+
+/// Limit inactivity on the stream, even if a frame takes longer to arrive.
+async fn read_chunk_bytes(recv: &mut quinn::RecvStream, mut dest: &mut [u8]) -> Result<()> {
+    while !dest.is_empty() {
+        let count = tokio::time::timeout(STALL, recv.read(dest))
+            .await
+            .context("the sender stopped sending")??
+            .context("the sender stopped within a file chunk")?;
+        dest = &mut dest[count..];
+    }
+    Ok(())
+}
+
+pub(crate) async fn write_chunk(
+    file: &mut tokio::fs::File,
+    send: &mut quinn::SendStream,
+    buf: &mut [u8],
+    compressed: bool,
+    encoded: &mut Vec<u8>,
+) -> Result<usize> {
+    let count = if compressed {
+        file.read_exact(buf).await?;
+        buf.len()
+    } else {
+        let count = file.read(buf).await?;
+        ensure!(count > 0, "the file got shorter while it was being sent");
+        count
+    };
+    let mut payload = &buf[..count];
+    if compressed {
+        let header = encode_chunk(payload, encoded);
+        write_chunk_bytes(send, &header.to_le_bytes()).await?;
+        if header & COMPRESSED_CHUNK != 0 {
+            payload = encoded;
+        }
+    }
+    write_chunk_bytes(send, payload).await?;
+    Ok(count)
+}
+
+async fn write_chunk_bytes(send: &mut quinn::SendStream, mut data: &[u8]) -> Result<()> {
+    while !data.is_empty() {
+        let count = tokio::time::timeout(STALL, send.write(data))
+            .await
+            .context("the other side stopped reading")??;
+        data = &data[count..];
+    }
+    Ok(())
+}
+
+/// Sends `file`, `bytes` long, from `start.offset` on `send`, finishes the stream
 /// and returns the name the host's `UploadReply::Saved` gives. Raises
 /// `reached` to the furthest point in the file it got.
 pub(crate) async fn stream_file(
@@ -1078,9 +1221,10 @@ pub(crate) async fn stream_file(
     recv: &mut quinn::RecvStream,
     name: &str,
     bytes: u64,
-    offset: u64,
+    start: FileStart,
     reached: &mut u64,
 ) -> Result<String> {
+    let FileStart { offset, compressed } = start;
     if offset > 0 {
         file.seek(SeekFrom::Start(offset)).await?;
         log::info!(
@@ -1094,17 +1238,14 @@ pub(crate) async fn stream_file(
 
     let copied = async {
         let mut buf = vec![0u8; CHUNK];
+        let mut encoded = Vec::new();
         let mut sent = offset;
         let mut last = (Instant::now(), sent);
         while sent < bytes {
             let want = (bytes - sent).min(CHUNK as u64) as usize;
-            let count = file.read(&mut buf[..want]).await?;
-            ensure!(count > 0, "{name} got shorter while it was being sent");
-            tokio::time::timeout(STALL, send.write_all(&buf[..count]))
+            let count = write_chunk(file, send, &mut buf[..want], compressed, &mut encoded)
                 .await
-                .context(
-                    "the host stopped accepting the file; update Computer Link on the host",
-                )??;
+                .with_context(|| format!("could not send {name}"))?;
             sent += count as u64;
             *reached = (*reached).max(sent);
             log_progress(name, "sending", sent, bytes, &mut last);
@@ -1583,6 +1724,23 @@ mod tests {
     use super::*;
 
     #[test]
+    fn compressible_chunks_round_trip_and_short_chunks_stay_raw() -> Result<()> {
+        let original = vec![42; CHUNK];
+        let mut encoded = Vec::with_capacity(CHUNK);
+        let header = encode_chunk(&original, &mut encoded);
+        assert_ne!(header & COMPRESSED_CHUNK, 0);
+        assert!(encoded.len() < original.len() / 10);
+        let mut decoded = vec![0; CHUNK];
+        decode_chunk(&encoded, &mut decoded)?;
+        assert_eq!(decoded, original);
+        assert!(decode_chunk(&encoded, &mut decoded[..CHUNK - 1]).is_err());
+        assert!(decode_chunk(&encoded[..encoded.len() - 1], &mut decoded).is_err());
+
+        assert_eq!(encode_chunk(b"abc", &mut encoded), 3);
+        Ok(())
+    }
+
+    #[test]
     fn cleans_file_names() {
         assert_eq!(safe_name("report.pdf").unwrap(), "report.pdf");
         assert_eq!(safe_name("../../etc/passwd").unwrap(), ".._.._etc_passwd");
@@ -1721,6 +1879,52 @@ mod tests {
             .collect();
         names.sort();
         assert_eq!(names, ["big (1).bin", "big.bin", "empty"]);
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn compresses_upload_only_when_the_receiver_agrees() -> Result<()> {
+        let (server, cert) = net::test_server("127.0.0.1:0".parse()?)?;
+        let addr = server.local_addr()?;
+        let data = vec![42; CHUNK];
+        let source = tempfile::tempdir()?;
+        let path = source.path().join("data.bin");
+        std::fs::write(&path, &data)?;
+        let host = tokio::spawn(async move {
+            let conn = server.accept().await.context("no client")?.await?;
+            for compressed in [false, true] {
+                let (mut send, mut recv) = conn.accept_bi().await?;
+                // Read the upload header as a host without compression would.
+                let (header, resume): (Upload, Option<UploadResume>) =
+                    proto::read_msg_with(&mut recv)
+                        .await?
+                        .context("no upload")?;
+                assert!(resume.is_some());
+                assert_eq!(header.bytes, CHUNK as u64);
+                reply_resume(&mut send, 0, compressed).await?;
+                let payload = recv.read_to_end(CHUNK).await?;
+                if compressed {
+                    assert!(payload.len() < CHUNK / 10);
+                    let wire_header = u32::from_le_bytes(payload[..4].try_into()?);
+                    assert_eq!(wire_header, COMPRESSED_CHUNK | (payload.len() - 4) as u32);
+                    let mut decoded = vec![0; CHUNK];
+                    decode_chunk(&payload[4..], &mut decoded)?;
+                    assert_eq!(decoded, data);
+                } else {
+                    assert_eq!(payload, data);
+                }
+                proto::write_msg(&mut send, &UploadReply::Saved { name: header.name }).await?;
+                send.finish()?;
+                let _ = send.stopped().await;
+            }
+            anyhow::Ok(())
+        });
+        let client = net::lan_client("127.0.0.1:0".parse()?, cert.to_vec(), Traffic::Files)?;
+        let conn = client.connect(addr, net::CERT_NAME)?.await?;
+        for _ in 0..2 {
+            assert_eq!(send_file(&conn, &path, true).await?, "data.bin");
+        }
+        host.await??;
         Ok(())
     }
 
