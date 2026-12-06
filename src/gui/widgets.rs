@@ -29,6 +29,8 @@ pub enum Icon {
     Ethernet,
     Down,
     Up,
+    Home,
+    Check,
     /// An arrow into a tray, for downloading an update.
     Update,
 }
@@ -171,6 +173,14 @@ pub fn paint_icon(painter: &Painter, rect: Rect, icon: Icon, color: Color32) {
         Icon::Up => {
             path(&[(12.0, 20.0), (12.0, 5.0)]);
             path(&[(6.0, 11.0), (12.0, 5.0), (18.0, 11.0)]);
+        }
+        Icon::Home => {
+            path(&[(3.5, 11.5), (12.0, 4.0), (20.5, 11.5)]);
+            path(&[(6.0, 10.0), (6.0, 19.5), (18.0, 19.5), (18.0, 10.0)]);
+            path(&[(10.0, 19.5), (10.0, 14.0), (14.0, 14.0), (14.0, 19.5)]);
+        }
+        Icon::Check => {
+            path(&[(4.5, 12.5), (9.5, 17.5), (19.5, 6.5)]);
         }
         Icon::Update => {
             path(&[(12.0, 3.5), (12.0, 14.5)]);

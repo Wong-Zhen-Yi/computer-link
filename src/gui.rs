@@ -2240,6 +2240,7 @@ impl Gui {
     }
 
     fn select_device(&mut self, target: &str, manual: bool) {
+        self.two_pane = None;
         self.manual_target = manual;
         self.selection = Selection {
             device: target.to_owned(),
@@ -2977,5 +2978,16 @@ mod tests {
         let limited_get =
             get_args_with_limit("room-pc", 9090, Route::Auto, &remote, None, Some(12.5));
         assert!(limited_get.contains(&"--limit=12.5".to_string()));
+    }
+
+    #[test]
+    fn selecting_device_exits_two_pane_browser() {
+        let ctx = egui::Context::default();
+        let mut app = Gui::new(&eframe::CreationContext::_new_kittest(ctx.clone())).unwrap();
+        app.open_two_pane(&ctx, "room-pc".into());
+        assert!(app.two_pane.is_some());
+        app.select_device("macbook", false);
+        assert!(app.two_pane.is_none());
+        assert_eq!(app.selection.device, "macbook");
     }
 }

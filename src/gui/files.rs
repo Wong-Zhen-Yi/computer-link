@@ -248,7 +248,9 @@ impl Gui {
         let mut open_local_folder: Option<PathBuf> = None;
 
         // Top bar: Back + title on the left, connection summary on the right.
+        let total_width = ui.available_width();
         ui.horizontal(|ui| {
+            ui.set_width(total_width);
             ui.spacing_mut().item_spacing.x = 8.0;
             if ui
                 .add(Button::new("← Back").kind(Kind::Ghost).height(28.0))
@@ -272,7 +274,7 @@ impl Gui {
                 }
                 widgets::pill(ui, route_label, theme::GREEN, theme::GREEN_SOFT);
                 ui.label(
-                    RichText::new(format!("{me} ⇄ {device}"))
+                    RichText::new(format!("{me}  ←→  {device}"))
                         .font(theme::regular(12.5))
                         .color(theme::MUTED),
                 );
@@ -283,12 +285,12 @@ impl Gui {
         // Reserve space at the bottom for the Queue card.
         let transfer_count = self.sessions.iter().filter(|s| s.is_transfer()).count();
         let queue_height = if transfer_count == 0 {
-            76.0
+            82.0
         } else {
-            (44.0 + (transfer_count.min(3) as f32) * 44.0).min(184.0)
+            (46.0 + (transfer_count.min(3) as f32) * 44.0).min(186.0)
         };
         let panes_height = (ui.available_height() - queue_height - 12.0).max(200.0);
-        let pane_width = ((ui.available_width() - MID_COL_WIDTH) * 0.5).max(180.0);
+        let pane_width = ((total_width - MID_COL_WIDTH) * 0.5).floor().max(180.0);
 
         // Two-pane row: Local | → ← | Remote.
         if let Some(browser) = &mut self.two_pane {
@@ -299,28 +301,35 @@ impl Gui {
                 !browser.remote.selected.is_empty() && browser.local.current_path().is_some();
 
             ui.allocate_ui_with_layout(
-                vec2(ui.available_width(), panes_height),
+                vec2(total_width, panes_height),
                 Layout::left_to_right(Align::TOP),
                 |ui| {
                     ui.spacing_mut().item_spacing.x = 0.0;
 
-                    // Left pane: this computer
-                    ui.allocate_ui(vec2(pane_width, panes_height), |ui| {
-                        local_nav = show_pane(
-                            ui,
-                            "local_pane",
-                            me,
-                            "this computer",
-                            &mut browser.local,
-                            false,
-                            &[],
-                            panes_height,
-                        );
-                    });
+                    // Left pane: this computer (explicit top-down layout bounded to pane_width)
+                    ui.allocate_ui_with_layout(
+                        vec2(pane_width, panes_height),
+                        Layout::top_down(Align::LEFT),
+                        |ui| {
+                            ui.set_max_width(pane_width);
+                            local_nav = show_pane(
+                                ui,
+                                "local_pane",
+                                me,
+                                "this computer",
+                                &mut browser.local,
+                                false,
+                                &[],
+                                panes_height,
+                            );
+                        },
+                    );
 
                     // Middle transfer column: → / ←
-                    ui.allocate_ui(vec2(MID_COL_WIDTH, panes_height), |ui| {
-                        ui.with_layout(Layout::top_down(Align::Center), |ui| {
+                    ui.allocate_ui_with_layout(
+                        vec2(MID_COL_WIDTH, panes_height),
+                        Layout::top_down(Align::Center),
+                        |ui| {
                             let top_pad = ((panes_height - 76.0) * 0.5).max(12.0);
                             ui.add_space(top_pad);
                             let send_tip = if can_send {
@@ -348,22 +357,27 @@ impl Gui {
                             if arrow_action_button(ui, "←", can_get, &get_tip) {
                                 get_selected = true;
                             }
-                        });
-                    });
+                        },
+                    );
 
-                    // Right pane: remote computer
-                    ui.allocate_ui(vec2(pane_width, panes_height), |ui| {
-                        remote_nav = show_pane(
-                            ui,
-                            "remote_pane",
-                            &device,
-                            "remote",
-                            &mut browser.remote,
-                            remote_loading,
-                            &overlays,
-                            panes_height,
-                        );
-                    });
+                    // Right pane: remote computer (explicit top-down layout bounded to pane_width)
+                    ui.allocate_ui_with_layout(
+                        vec2(pane_width, panes_height),
+                        Layout::top_down(Align::LEFT),
+                        |ui| {
+                            ui.set_max_width(pane_width);
+                            remote_nav = show_pane(
+                                ui,
+                                "remote_pane",
+                                &device,
+                                "remote",
+                                &mut browser.remote,
+                                remote_loading,
+                                &overlays,
+                                panes_height,
+                            );
+                        },
+                    );
                 },
             );
         }
@@ -401,6 +415,7 @@ impl Gui {
                 .inner_margin(Margin::symmetric(14, 8))
                 .show(ui, |ui| {
                     ui.horizontal(|ui| {
+                        ui.set_width(ui.available_width());
                         ui.spacing_mut().item_spacing.x = 8.0;
                         ui.label(
                             RichText::new("Queue")
@@ -555,6 +570,7 @@ fn show_pane(
             .inner_margin(Margin::symmetric(12, 8))
             .show(ui, |ui| {
                 ui.horizontal(|ui| {
+                    ui.set_width(ui.available_width());
                     ui.spacing_mut().item_spacing.x = 6.0;
                     ui.label(
                         RichText::new(title)
@@ -576,7 +592,7 @@ fn show_pane(
                             .as_ref()
                             .map(|l| l.places.clone())
                             .unwrap_or_default();
-                        let home_btn = Button::new("⌂").kind(Kind::Ghost).height(24.0);
+                        let home_btn = Button::icon_only(Icon::Home, "Home / Places").height(24.0);
                         if places.len() <= 1 {
                             if ui
                                 .add_enabled(!loading, home_btn)
@@ -614,6 +630,7 @@ fn show_pane(
             .show(ui, |ui| {
                 if pane.editing_path {
                     ui.horizontal(|ui| {
+                        ui.set_width(ui.available_width());
                         let go_btn = Button::new("Go").height(24.0);
                         let w = ui.available_width() - go_btn.width(ui) - 6.0;
                         let edit = ui.add(
@@ -632,50 +649,57 @@ fn show_pane(
                     });
                 } else if let Some(path) = pane.current_path().map(str::to_owned) {
                     ui.horizontal(|ui| {
+                        ui.set_width(ui.available_width());
                         ui.spacing_mut().item_spacing.x = 2.0;
-                        let crumbs = split_breadcrumbs(&path);
-                        let total = crumbs.len();
-                        let start = total.saturating_sub(4);
-                        if start > 0 {
-                            ui.label(
-                                RichText::new("… /")
-                                    .font(theme::mono(12.0))
-                                    .color(theme::FAINT),
-                            );
-                        }
-                        for (idx, (label, target_path)) in
-                            crumbs.into_iter().enumerate().skip(start)
-                        {
-                            if idx > start {
-                                ui.label(
-                                    RichText::new("/")
-                                        .font(theme::mono(12.0))
-                                        .color(theme::FAINT),
-                                );
-                            }
-                            let is_last = idx + 1 == total;
-                            let color = if is_last { theme::TEXT } else { theme::MUTED };
-                            let resp = ui
-                                .add(
-                                    egui::Label::new(
-                                        RichText::new(label).font(theme::mono(12.0)).color(color),
-                                    )
-                                    .sense(Sense::click()),
-                                )
-                                .on_hover_cursor(CursorIcon::PointingHand)
-                                .on_hover_text(&target_path);
-                            if resp.clicked() && !is_last {
-                                nav = Some(Some(target_path));
-                            }
-                        }
                         ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
                             let edit = ui
                                 .add(Button::new("Edit").kind(Kind::Ghost).height(20.0))
                                 .on_hover_text("Type a folder path");
                             if edit.clicked() {
-                                pane.typed = path;
+                                pane.typed = path.clone();
                                 pane.editing_path = true;
                             }
+                            ui.with_layout(Layout::left_to_right(Align::Center), |ui| {
+                                ui.spacing_mut().item_spacing.x = 2.0;
+                                let crumbs = split_breadcrumbs(&path);
+                                let total = crumbs.len();
+                                let start = total.saturating_sub(4);
+                                if start > 0 {
+                                    ui.label(
+                                        RichText::new("… /")
+                                            .font(theme::mono(12.0))
+                                            .color(theme::FAINT),
+                                    );
+                                }
+                                for (idx, (label, target_path)) in
+                                    crumbs.into_iter().enumerate().skip(start)
+                                {
+                                    if idx > start {
+                                        ui.label(
+                                            RichText::new("/")
+                                                .font(theme::mono(12.0))
+                                                .color(theme::FAINT),
+                                        );
+                                    }
+                                    let is_last = idx + 1 == total;
+                                    let color = if is_last { theme::TEXT } else { theme::MUTED };
+                                    let resp = ui
+                                        .add(
+                                            egui::Label::new(
+                                                RichText::new(label)
+                                                    .font(theme::mono(12.0))
+                                                    .color(color),
+                                            )
+                                            .truncate()
+                                            .sense(Sense::click()),
+                                        )
+                                        .on_hover_cursor(CursorIcon::PointingHand)
+                                        .on_hover_text(&target_path);
+                                    if resp.clicked() && !is_last {
+                                        nav = Some(Some(target_path));
+                                    }
+                                }
+                            });
                         });
                     });
                 } else {
@@ -796,6 +820,7 @@ fn show_pane(
             .inner_margin(Margin::symmetric(12, 6))
             .show(ui, |ui| {
                 ui.horizontal(|ui| {
+                    ui.set_width(ui.available_width());
                     let (sel_count, sel_bytes) = pane.selected_stats();
                     let footer = if sel_count > 0 {
                         if sel_bytes > 0 {
@@ -898,16 +923,20 @@ fn paint_file_row(
     } else {
         entry.name.clone()
     };
-    let (tag_text, tag_color) = match overlay {
-        Some(RemoteOverlay::Verified) => (Some("✓".to_owned()), theme::GREEN),
-        Some(RemoteOverlay::Active(pct)) => (Some(format!("{pct}%")), theme::ACCENT),
-        Some(RemoteOverlay::Skipped) => (Some("same, skip".to_owned()), theme::FAINT),
-        _ => (None, theme::FAINT),
+    let (tag_text, tag_color, draw_check) = match overlay {
+        Some(RemoteOverlay::Verified) => (None, theme::GREEN, true),
+        Some(RemoteOverlay::Active(pct)) => (Some(format!("{pct}%")), theme::ACCENT, false),
+        Some(RemoteOverlay::Skipped) => (Some("same, skip".to_owned()), theme::FAINT, false),
+        _ => (None, theme::FAINT, false),
     };
-    let tag_w = tag_text
-        .as_deref()
-        .map(|t| widgets::text_width(ui, t, theme::semibold(11.5)) + 8.0)
-        .unwrap_or(0.0);
+    let tag_w = if draw_check {
+        20.0
+    } else {
+        tag_text
+            .as_deref()
+            .map(|t| widgets::text_width(ui, t, theme::semibold(11.5)) + 8.0)
+            .unwrap_or(0.0)
+    };
     let max_name_w = (right_rect.left() - name_left - tag_w - 8.0).max(40.0);
     let name_color = if dimmed { theme::MUTED } else { theme::TEXT };
     let name_rect = widgets::text(
@@ -919,7 +948,13 @@ fn paint_file_row(
         name_color,
         max_name_w,
     );
-    if let Some(tag) = tag_text {
+    if draw_check {
+        let check_rect = Rect::from_center_size(
+            pos2(name_rect.right() + 10.0, rect.center().y),
+            Vec2::splat(12.0),
+        );
+        widgets::paint_icon(painter, check_rect, Icon::Check, theme::GREEN);
+    } else if let Some(tag) = tag_text {
         widgets::text(
             painter,
             pos2(name_rect.right() + 6.0, rect.center().y),
@@ -995,6 +1030,7 @@ fn queue_session_row(ui: &mut Ui, session: &mut super::Session) -> (bool, Option
         .inner_margin(Margin::symmetric(14, 7))
         .show(ui, |ui| {
             ui.horizontal(|ui| {
+                ui.set_width(ui.available_width());
                 ui.spacing_mut().item_spacing.x = 10.0;
                 ui.label(
                     RichText::new(arrow)
@@ -1402,12 +1438,130 @@ mod tests {
         );
         assert!(texts.iter().any(|t| t == "room-pc"), "texts: {texts:?}");
         assert!(texts.iter().any(|t| t == "intro.mp4"), "texts: {texts:?}");
-        assert!(texts.iter().any(|t| t == "✓"), "texts: {texts:?}");
         assert!(texts.iter().any(|t| t == "44%"), "texts: {texts:?}");
         assert!(
             texts.iter().any(|t| t == "scene-03.mov"),
             "texts: {texts:?}"
         );
         assert!(texts.iter().any(|t| t == "queued"), "texts: {texts:?}");
+    }
+
+    #[test]
+    fn two_pane_row_stacks_pane_contents_vertically_without_overlap() {
+        let ctx = egui::Context::default();
+        theme::apply(&ctx);
+        let mut left = PaneState {
+            list: Some(FolderList {
+                path: r"C:\Users\wong".into(),
+                parent: Some(r"C:\Users".into()),
+                folders: vec!["Documents".into()],
+                places: vec![r"C:\Users\wong".into()],
+            }),
+            files: vec![RemoteFile {
+                name: "notes.txt".into(),
+                bytes: 4096,
+            }],
+            ..Default::default()
+        };
+        let mut right = PaneState {
+            list: Some(FolderList {
+                path: "/home/wong".into(),
+                parent: Some("/home".into()),
+                folders: vec!["Videos".into()],
+                places: vec!["/home/wong".into()],
+            }),
+            files: vec![RemoteFile {
+                name: "clip.mp4".into(),
+                bytes: 1_048_576,
+            }],
+            ..Default::default()
+        };
+        let pane_w = 400.0;
+        let pane_h = 360.0;
+        let mut output = ctx.run_ui(
+            egui::RawInput {
+                screen_rect: Some(Rect::from_min_size(egui::Pos2::ZERO, vec2(900.0, 420.0))),
+                ..Default::default()
+            },
+            |ui| {
+                ui.allocate_ui_with_layout(
+                    vec2(844.0, pane_h),
+                    Layout::left_to_right(Align::TOP),
+                    |ui| {
+                        ui.spacing_mut().item_spacing.x = 0.0;
+                        ui.allocate_ui_with_layout(
+                            vec2(pane_w, pane_h),
+                            Layout::top_down(Align::LEFT),
+                            |ui| {
+                                ui.set_max_width(pane_w);
+                                show_pane(
+                                    ui,
+                                    "l",
+                                    "room-pc",
+                                    "this computer",
+                                    &mut left,
+                                    false,
+                                    &[],
+                                    pane_h,
+                                );
+                            },
+                        );
+                        ui.allocate_ui_with_layout(
+                            vec2(MID_COL_WIDTH, pane_h),
+                            Layout::top_down(Align::Center),
+                            |ui| {
+                                arrow_action_button(ui, "→", false, "send");
+                            },
+                        );
+                        ui.allocate_ui_with_layout(
+                            vec2(pane_w, pane_h),
+                            Layout::top_down(Align::LEFT),
+                            |ui| {
+                                ui.set_max_width(pane_w);
+                                show_pane(
+                                    ui,
+                                    "r",
+                                    "desk",
+                                    "remote",
+                                    &mut right,
+                                    false,
+                                    &[],
+                                    pane_h,
+                                );
+                            },
+                        );
+                    },
+                );
+            },
+        );
+        output.textures_delta.clear();
+        let pos_of = |needle: &str| {
+            output
+                .shapes
+                .iter()
+                .find_map(|s| match &s.shape {
+                    egui::Shape::Text(t) if t.galley.job.text == needle => Some(t.pos),
+                    _ => None,
+                })
+                .unwrap_or_else(|| panic!("missing text {needle:?}"))
+        };
+        let header_l = pos_of("room-pc");
+        let file_l = pos_of("notes.txt");
+        let header_r = pos_of("desk");
+        let file_r = pos_of("clip.mp4");
+        // Files must be strictly below headers (vertical layout, not overlapping).
+        assert!(
+            file_l.y > header_l.y + 40.0,
+            "left file overlapped header: header={header_l:?}, file={file_l:?}"
+        );
+        assert!(
+            file_r.y > header_r.y + 40.0,
+            "right file overlapped header: header={header_r:?}, file={file_r:?}"
+        );
+        // Right pane must sit to the right of left pane and stay inside the 900px viewport.
+        assert!(
+            header_r.x > pane_w && file_r.x < 900.0,
+            "right pane misaligned: header_r={header_r:?}, file_r={file_r:?}"
+        );
     }
 }

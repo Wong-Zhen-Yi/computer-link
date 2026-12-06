@@ -3325,6 +3325,7 @@ fn incoming_transfer_banner(
                 .inner_margin(Margin::symmetric(12, 10))
                 .show(ui, |ui| {
                     ui.horizontal(|ui| {
+                        ui.set_width(ui.available_width());
                         ui.spacing_mut().item_spacing.x = 12.0;
                         paint_progress_ring(ui, pct);
 
@@ -3409,6 +3410,7 @@ fn incoming_files_section(
         .show(ui, |ui| {
             ui.spacing_mut().item_spacing.y = 6.0;
             ui.horizontal(|ui| {
+                ui.set_width(ui.available_width());
                 ui.label(
                     RichText::new("Incoming files")
                         .font(theme::semibold(12.5))
@@ -3436,6 +3438,7 @@ fn incoming_files_section(
                     .checked_div(transfer.total)
                     .map_or(0, |p| p.min(100) as u8);
                 ui.horizontal(|ui| {
+                    ui.set_width(ui.available_width());
                     ui.spacing_mut().item_spacing.x = 10.0;
                     widgets::tile(ui, Icon::Down, 26.0, theme::ACCENT_SOFT, theme::ACCENT);
                     ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
@@ -3467,8 +3470,9 @@ fn incoming_files_section(
 
             for item in recent {
                 ui.horizontal(|ui| {
+                    ui.set_width(ui.available_width());
                     ui.spacing_mut().item_spacing.x = 10.0;
-                    widgets::tile(ui, Icon::File, 26.0, theme::GREEN_SOFT, theme::GREEN);
+                    widgets::tile(ui, Icon::Check, 26.0, theme::GREEN_SOFT, theme::GREEN);
                     ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
                         ui.spacing_mut().item_spacing.x = 8.0;
                         if ui
@@ -3537,6 +3541,7 @@ fn receiving_folder_section(
         .show(ui, |ui| {
             ui.spacing_mut().item_spacing.y = 5.0;
             ui.horizontal(|ui| {
+                ui.set_width(ui.available_width());
                 ui.label(
                     RichText::new(&heading)
                         .font(theme::semibold(12.5))
@@ -3566,6 +3571,7 @@ fn receiving_folder_section(
             });
 
             ui.horizontal(|ui| {
+                ui.set_width(ui.available_width());
                 ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
                     if is_default {
                         widgets::pill(ui, "Default", theme::GREEN, theme::GREEN_SOFT);
