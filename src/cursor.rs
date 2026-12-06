@@ -7,6 +7,7 @@
 //! this so far; elsewhere `Watcher::start` fails and the pointer stays in the
 //! video.
 
+#[cfg(any(target_os = "linux", test))]
 use std::hash::{Hash, Hasher};
 
 use anyhow::Result;
@@ -14,6 +15,7 @@ use tokio::sync::mpsc;
 
 /// The largest shape sent, in bytes of RGBA, so it fits in one message.
 /// Bigger shapes are scaled down.
+#[cfg(any(target_os = "linux", test))]
 const MAX_BYTES: usize = 60_000;
 
 /// One pointer image, in straight (not premultiplied) RGBA.
@@ -28,6 +30,7 @@ pub struct Shape {
     pub rgba: Vec<u8>,
 }
 
+#[cfg(any(target_os = "linux", test))]
 impl Shape {
     /// Builds a shape from premultiplied ARGB pixels (X11's format), scaled
     /// down by halves until it fits in `MAX_BYTES`.
@@ -72,6 +75,7 @@ impl Shape {
     }
 }
 
+#[cfg(any(target_os = "linux", test))]
 fn unpremultiply(argb: u32) -> [u8; 4] {
     let [a, r, g, b] = argb.to_be_bytes();
     let straight = |c: u8| match a {
