@@ -2164,7 +2164,7 @@ pub(super) fn speed_limit_button(ui: &mut Ui, limit_mbps: &mut Option<f64>, draf
     let response = ui
         .add(Button::new(&label).kind(kind).height(24.0))
         .on_hover_text(
-            "Optional file-transfer speed limit. Unlimited runs at the fastest available speed.",
+            "Optional file-transfer speed limit. Unlimited runs at the fastest available speed, using both LAN and Wi-Fi simultaneously when both can reach the host.",
         );
     egui::Popup::menu(&response).show(|ui| {
         ui.set_min_width(170.0);

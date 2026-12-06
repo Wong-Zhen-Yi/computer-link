@@ -1363,9 +1363,14 @@ async fn accept_files(
     // The host's endpoint uses the desktop transport. Replies and folder
     // listings flow from here, so give them the file connection's window.
     conn.set_send_window(net::FILES_SEND_WINDOW);
-    // Viewers that know `FileFeatures` read it after the reply; others ignore it.
+    // Viewers that know `FileFeatures` / `MultipathFeatures` read them after the reply; others ignore them.
     tokio::time::timeout(Duration::from_secs(2), async {
-        proto::write_msg_with(&mut send, &response, &transfer::FEATURES).await?;
+        proto::write_msg_with(
+            &mut send,
+            &response,
+            &(transfer::FEATURES, transfer::MULTIPATH_FEATURES),
+        )
+        .await?;
         send.finish()?;
         anyhow::Ok(())
     })
@@ -1400,7 +1405,12 @@ async fn accept_sync(
         folder: root.display().to_string(),
     };
     tokio::time::timeout(Duration::from_secs(2), async {
-        proto::write_msg(&mut send, &response).await?;
+        proto::write_msg_with(
+            &mut send,
+            &response,
+            &(transfer::FEATURES, transfer::MULTIPATH_FEATURES),
+        )
+        .await?;
         send.finish()?;
         anyhow::Ok(())
     })

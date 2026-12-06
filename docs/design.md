@@ -847,7 +847,23 @@ travel in one of two ways:
   first gets a ticket with `Request::LanPair` over Tailscale, exactly as for a
   LAN desktop session, then connects to a shared-subnet address and sends
   `Request::LanFiles { ticket, folder }`. `transfer::Target` picks the path
-  from `--via` the way `client::connect` does.
+  from `--via` the way `client::connect` does. When the speed limit is
+  unlimited (`transfer::speed_limit_bytes_per_sec().is_none()`) and `--via`
+  allows the LAN, `transfer::open_routes_multi` (`client::open_lan_multi`)
+  keeps up to two complementary LAN connections (wired Ethernet and Wi-Fi,
+  preferring distinct remote NICs) using the pairing ticket on the primary
+  connection and the reusable saved LAN key on the secondary connection. The
+  host advertises `MultipathFeatures { striped: true }` as the second
+  extension on `Reply::Files` (for both `Files`/`LanFiles` and
+  `Sync`/`LanSync`). For files of 4 MB or more, the sender opens an
+  `UploadMultipath::Primary { transfer_id }` control stream and one
+  `UploadMultipath::Lane { transfer_id }` worker stream per connection; lanes
+  pull 1 MB blocks from a shared work queue so faster links naturally carry
+  more data, and any block from a dropped lane is requeued for the surviving
+  lane. Once all lanes confirm their writes, the primary commits, the host
+  hashes the assembled part file on disk for SHA-256 verification, and
+  persists it. Smaller files in folder pushes round-robin across the open
+  connections. Setting a speed limit keeps transfers on a single connection.
 
 A chosen `folder` is a path on the host. `~` and relative paths start at the
 host's home folder, and it must already be a folder (`transfer::chosen_folder`);

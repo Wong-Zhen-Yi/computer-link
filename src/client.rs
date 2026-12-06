@@ -427,6 +427,14 @@ async fn connect(
     }
 }
 
+/// One opened direct LAN connection with its bound local IP and auth credential.
+pub(crate) struct OpenedLan {
+    pub endpoint: quinn::Endpoint,
+    pub conn: quinn::Connection,
+    pub ticket: proto::LanTicket,
+    pub local_ip: Ipv4Addr,
+}
+
 /// Opens a connection to the host on a shared LAN. Returns the LAN endpoint
 /// too, so callers can wait for it to close cleanly, and the ticket or saved
 /// key to redeem on the connection.
@@ -440,6 +448,29 @@ pub(crate) async fn open_lan(
     target: &Located,
     traffic: Traffic,
 ) -> Result<(quinn::Endpoint, quinn::Connection, proto::LanTicket)> {
+    let mut opened = open_lan_paths(tailnet, target, traffic, false).await?;
+    let first = opened.remove(0);
+    Ok((first.endpoint, first.conn, first.ticket))
+}
+
+/// Opens up to two complementary direct LAN connections (for example wired
+/// Ethernet and Wi-Fi simultaneously) for unthrottled file transfers. Falls
+/// back to a single LAN connection when only one path is reachable or when the
+/// host did not issue a reusable saved LAN key.
+pub(crate) async fn open_lan_multi(
+    tailnet: &quinn::Endpoint,
+    target: &Located,
+    traffic: Traffic,
+) -> Result<Vec<OpenedLan>> {
+    open_lan_paths(tailnet, target, traffic, true).await
+}
+
+async fn open_lan_paths(
+    tailnet: &quinn::Endpoint,
+    target: &Located,
+    traffic: Traffic,
+    multipath: bool,
+) -> Result<Vec<OpenedLan>> {
     let local: Vec<(Ipv4Addr, u8)> = lan::addresses()
         .into_iter()
         .map(|(_, ip, p)| (ip, p))
@@ -448,9 +479,26 @@ pub(crate) async fn open_lan(
     let port = target.port;
     let local = &local;
     let from_saved = |saved: SavedHost| async move {
-        let (endpoint, conn) =
-            connect_lan(local, &saved.addresses, &saved.certificate, port, traffic).await?;
-        anyhow::Ok((endpoint, conn, saved.key))
+        let conns = connect_lan_paths(
+            local,
+            &saved.addresses,
+            &saved.certificate,
+            port,
+            traffic,
+            multipath,
+        )
+        .await?;
+        anyhow::Ok(
+            conns
+                .into_iter()
+                .map(|(local_ip, endpoint, conn)| OpenedLan {
+                    endpoint,
+                    conn,
+                    ticket: saved.key,
+                    local_ip,
+                })
+                .collect::<Vec<_>>(),
+        )
     };
     let paired = || async {
         let addr = target.tailnet()?;
@@ -474,9 +522,33 @@ pub(crate) async fn open_lan(
                 log::warn!("could not save the LAN pairing: {e:#}");
             }
         }
-        let (endpoint, conn) =
-            connect_lan(local, &pair.addresses, &pair.certificate, port, traffic).await?;
-        anyhow::Ok((endpoint, conn, pair.ticket))
+        let allow_multi = multipath && access.key.is_some();
+        let conns = connect_lan_paths(
+            local,
+            &pair.addresses,
+            &pair.certificate,
+            port,
+            traffic,
+            allow_multi,
+        )
+        .await?;
+        let mut out = Vec::with_capacity(conns.len());
+        for (idx, (local_ip, endpoint, conn)) in conns.into_iter().enumerate() {
+            let ticket = if idx == 0 {
+                pair.ticket
+            } else {
+                access
+                    .key
+                    .expect("extra multipath connections require a saved LAN key")
+            };
+            out.push(OpenedLan {
+                endpoint,
+                conn,
+                ticket,
+                local_ip,
+            });
+        }
+        anyhow::Ok(out)
     };
 
     // Asking Tailscale first keeps the addresses and key fresh, unless it
@@ -520,6 +592,22 @@ async fn connect_lan(
     port: u16,
     traffic: Traffic,
 ) -> Result<(quinn::Endpoint, quinn::Connection)> {
+    let mut kept = connect_lan_paths(local, addresses, certificate, port, traffic, false).await?;
+    let (_, endpoint, conn) = kept.remove(0);
+    Ok((endpoint, conn))
+}
+
+/// Like [`connect_lan`], but when `multipath` is true keeps up to two
+/// complementary LAN paths (for example wired Ethernet and Wi-Fi) so
+/// unthrottled file transfers can use both simultaneously.
+async fn connect_lan_paths(
+    local: &[(Ipv4Addr, u8)],
+    addresses: &[Ipv4Addr],
+    certificate: &[u8],
+    port: u16,
+    traffic: Traffic,
+    multipath: bool,
+) -> Result<Vec<(Ipv4Addr, quinn::Endpoint, quinn::Connection)>> {
     let routes = lan::routes(local, addresses);
     anyhow::ensure!(
         !routes.is_empty(),
@@ -544,19 +632,89 @@ async fn connect_lan(
             anyhow::Ok((mine, remote, endpoint, conn))
         });
     }
-    let mut opened = quickest(attempts, LAN_GRACE, |(_, _, _, conn)| conn.rtt())
+    let opened = quickest(attempts, LAN_GRACE, |(_, _, _, conn)| conn.rtt())
         .await
         .context("could not reach the host on the LAN; check its firewall allows UDP on the LAN")?;
-    let (mine, remote, endpoint, conn) = opened.remove(0);
-    for (other, theirs, slower, _) in opened {
-        log::info!("leaving the slower LAN path from {other} to {theirs}");
-        slower.close(0u32.into(), b"another LAN path is quicker");
+
+    let keep_indices = if multipath && opened.len() > 1 {
+        let candidates: Vec<(Ipv4Addr, Ipv4Addr, Option<crate::traffic::Medium>)> = opened
+            .iter()
+            .map(|(mine, remote, _, _)| {
+                let remote_ip = match remote.ip() {
+                    std::net::IpAddr::V4(ip) => ip,
+                    std::net::IpAddr::V6(_) => Ipv4Addr::UNSPECIFIED,
+                };
+                (*mine, remote_ip, crate::traffic::medium_for_ip(*mine))
+            })
+            .collect();
+        select_multipath_indices(&candidates)
+    } else {
+        vec![0]
+    };
+
+    let mut kept = Vec::with_capacity(keep_indices.len());
+    for (idx, (mine, remote, endpoint, conn)) in opened.into_iter().enumerate() {
+        if keep_indices.contains(&idx) {
+            log::info!(
+                "direct LAN path from {mine} to {remote} ({} ms round trip)",
+                conn.rtt().as_millis()
+            );
+            kept.push((mine, endpoint, conn));
+        } else {
+            log::info!("leaving the slower LAN path from {mine} to {remote}");
+            endpoint.close(0u32.into(), b"another LAN path is quicker");
+        }
     }
-    log::info!(
-        "direct LAN path from {mine} to {remote} ({} ms round trip)",
-        conn.rtt().as_millis()
-    );
-    Ok((endpoint, conn))
+    Ok(kept)
+}
+
+/// Selects indices from RTT-sorted `(local_ip, remote_ip, medium)` LAN
+/// candidates: always index 0 (the fastest path), plus at most one
+/// complementary path on a different physical medium (e.g. Ethernet + Wi-Fi).
+/// Prefers a distinct remote IP so both host NICs are utilized when available.
+pub(crate) fn select_multipath_indices(
+    candidates: &[(Ipv4Addr, Ipv4Addr, Option<crate::traffic::Medium>)],
+) -> Vec<usize> {
+    if candidates.is_empty() {
+        return Vec::new();
+    }
+    let (p_mine, p_theirs, p_medium) = candidates[0];
+    let complementary = |m: Option<crate::traffic::Medium>| match (p_medium, m) {
+        (Some(a), Some(b)) => a != b,
+        _ => false,
+    };
+
+    // Pass 1: distinct local IP, distinct remote IP, and complementary medium
+    // (or unknown medium on a distinct remote IP/subnet).
+    if let Some(second) =
+        candidates
+            .iter()
+            .enumerate()
+            .skip(1)
+            .find_map(|(i, &(mine, theirs, med))| {
+                let distinct_endpoints = mine != p_mine && theirs != p_theirs;
+                let media_ok = match (p_medium, med) {
+                    (Some(a), Some(b)) => a != b,
+                    _ => true,
+                };
+                (distinct_endpoints && media_ok).then_some(i)
+            })
+    {
+        return vec![0, second];
+    }
+
+    // Pass 2: distinct local IP with known complementary medium (e.g. client
+    // has both Ethernet and Wi-Fi on a router where the host has one NIC).
+    if let Some(second) = candidates
+        .iter()
+        .enumerate()
+        .skip(1)
+        .find_map(|(i, &(mine, _, med))| (mine != p_mine && complementary(med)).then_some(i))
+    {
+        return vec![0, second];
+    }
+
+    vec![0]
 }
 
 /// Waits for the first attempt to succeed, then up to `grace` longer for the
@@ -3004,6 +3162,68 @@ mod tests {
         assert_eq!(cap.toggle(), None);
         assert!(!cap.can_grab(false));
         assert!(!cap.allow_relative());
+    }
+
+    #[test]
+    fn multipath_selects_ethernet_and_wifi_preferring_distinct_remote_nics() {
+        use crate::traffic::Medium;
+
+        let c_eth = Ipv4Addr::new(10, 77, 0, 1);
+        let h_eth = Ipv4Addr::new(10, 77, 0, 2);
+        let c_wifi = Ipv4Addr::new(192, 168, 1, 7);
+        let h_wifi = Ipv4Addr::new(192, 168, 1, 8);
+
+        // Separate subnets (direct Ethernet cable + Wi-Fi router).
+        assert_eq!(
+            select_multipath_indices(&[
+                (c_eth, h_eth, Some(Medium::Ethernet)),
+                (c_wifi, h_wifi, Some(Medium::WiFi)),
+            ]),
+            vec![0, 1]
+        );
+
+        // Same subnet where both client and host have Ethernet + Wi-Fi:
+        // prefers pairing local Wi-Fi with host Wi-Fi instead of bottlenecking
+        // on host Ethernet.
+        let s_c_eth = Ipv4Addr::new(192, 168, 1, 10);
+        let s_c_wifi = Ipv4Addr::new(192, 168, 1, 11);
+        let s_h_eth = Ipv4Addr::new(192, 168, 1, 20);
+        let s_h_wifi = Ipv4Addr::new(192, 168, 1, 21);
+        assert_eq!(
+            select_multipath_indices(&[
+                (s_c_eth, s_h_eth, Some(Medium::Ethernet)),
+                (s_c_eth, s_h_wifi, Some(Medium::Ethernet)),
+                (s_c_wifi, s_h_eth, Some(Medium::WiFi)),
+                (s_c_wifi, s_h_wifi, Some(Medium::WiFi)),
+            ]),
+            vec![0, 3]
+        );
+
+        // Same subnet where host only has one NIC: still pairs client Ethernet + Wi-Fi.
+        assert_eq!(
+            select_multipath_indices(&[
+                (s_c_eth, s_h_eth, Some(Medium::Ethernet)),
+                (s_c_wifi, s_h_eth, Some(Medium::WiFi)),
+            ]),
+            vec![0, 1]
+        );
+
+        // Single interface or same medium only: stays on one path.
+        assert_eq!(
+            select_multipath_indices(&[(c_eth, h_eth, Some(Medium::Ethernet))]),
+            vec![0]
+        );
+        assert_eq!(
+            select_multipath_indices(&[
+                (s_c_eth, s_h_eth, Some(Medium::Ethernet)),
+                (
+                    Ipv4Addr::new(192, 168, 1, 12),
+                    s_h_wifi,
+                    Some(Medium::Ethernet)
+                ),
+            ]),
+            vec![0]
+        );
     }
 
     #[test]

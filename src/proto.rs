@@ -404,6 +404,32 @@ pub struct FileFeatures {
     pub resume: bool,
 }
 
+/// The second extension on `Reply::Files`, after `FileFeatures`: whether the
+/// host accepts striped multi-path file uploads across simultaneous LAN and
+/// Wi-Fi connections. Older hosts send none.
+#[derive(Debug, Default, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub struct MultipathFeatures {
+    /// The host accepts `UploadMultipath::Primary` and `UploadMultipath::Lane`
+    /// streams on `Files`/`LanFiles` and `Sync`/`LanSync` connections.
+    pub striped: bool,
+}
+
+/// Extension appended to `Upload` (as the 4th extension) or `SyncOp::Put` (as
+/// the 2nd extension) for striped multi-path uploads across multiple
+/// simultaneous connections (such as wired Ethernet + Wi-Fi).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub enum UploadMultipath {
+    /// Control stream that opens/reserves the part file, registers
+    /// `transfer_id`, replies `UploadReply::Resume`, waits for the sender's
+    /// commit byte once all lanes finish, hashes the assembled file, and
+    /// replies `UploadReply::Saved` with `FileDigest`.
+    Primary { transfer_id: [u8; 16] },
+    /// Worker lane stream opened on any of the peer's connections, sending
+    /// `(offset: u64, len: u32, payload)` blocks for `transfer_id` until a
+    /// `len == 0` sentinel.
+    Lane { transfer_id: [u8; 16] },
+}
+
 /// The second extension on `Reply::Accepted`, after `FileFeatures`: which
 /// input features the host supports. Older hosts send none.
 #[derive(Debug, Default, Clone, Copy, Serialize, Deserialize)]
@@ -848,6 +874,7 @@ where
 
 /// Reads one message and up to three extensions after it, each falling back
 /// to its default when an older peer sent none.
+#[allow(dead_code)]
 pub async fn read_msg_with3<T, E1, E2, E3>(
     recv: &mut quinn::RecvStream,
 ) -> Result<Option<(T, E1, E2, E3)>>

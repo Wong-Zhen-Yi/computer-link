@@ -17,6 +17,7 @@
 use std::collections::{BTreeMap, BTreeSet};
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
+use std::sync::atomic::{AtomicUsize, Ordering};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use anyhow::{Context, Result, bail, ensure};
@@ -24,7 +25,8 @@ use tokio::io::AsyncSeekExt;
 
 use crate::lan::Route;
 use crate::proto::{
-    self, FileDigest, RemoteFile, Request, SyncEntry, SyncListing, SyncOp, SyncPut, UploadReply,
+    self, FileDigest, RemoteFile, Request, SyncEntry, SyncListing, SyncOp, SyncPut,
+    UploadMultipath, UploadReply,
 };
 use crate::transfer::{self, Part, STALL, size};
 
@@ -379,8 +381,8 @@ async fn serve_op(
     from: &str,
     root: &Path,
 ) -> Result<()> {
-    let (op, compressed): (SyncOp, bool) =
-        tokio::time::timeout(STALL, proto::read_msg_with(&mut recv))
+    let (op, compressed, multipath): (SyncOp, bool, Option<UploadMultipath>) =
+        tokio::time::timeout(STALL, proto::read_msg_with2(&mut recv))
             .await
             .context("no sync request")??
             .context("no sync request")?;
@@ -390,7 +392,13 @@ async fn serve_op(
             serve_list(send, root, exclude).await
         }
         SyncOp::Put(put) => {
-            let result = save(&mut send, &mut recv, &put, compressed, from, root).await;
+            if let Some(UploadMultipath::Lane { transfer_id }) = multipath {
+                return transfer::serve_multipath_lane(send, recv, from, transfer_id).await;
+            }
+            let result = save(
+                &mut send, &mut recv, &put, compressed, multipath, from, root,
+            )
+            .await;
             match &result {
                 Ok(_) => log::debug!("synced {} from {from}", put.path),
                 Err(e) => log::warn!("could not sync {} from {from}: {e:#}", put.path),
@@ -522,11 +530,13 @@ async fn serve_list(mut send: quinn::SendStream, root: &Path, exclude: Vec<Strin
 
 /// Receives a file into a part beside its place and swaps it in.
 /// Returns the SHA-256 digest of the saved file.
+#[allow(clippy::too_many_arguments)]
 async fn save(
     send: &mut quinn::SendStream,
     recv: &mut quinn::RecvStream,
     put: &SyncPut,
     compressed: bool,
+    multipath: Option<UploadMultipath>,
     from: &str,
     root: &Path,
 ) -> Result<[u8; 32]> {
@@ -540,7 +550,6 @@ async fn save(
     let parent = make_parents(root, &dest).await?;
     let id = transfer::part_id(from, &put.key, &put.path, put.bytes);
     let mut part = Part::open(&parent, Some(id), put.bytes).await?;
-    transfer::reply_resume(send, part.written, compressed).await?;
     if part.written > 0 {
         log::info!(
             "resuming {} from {from} at {} of {}",
@@ -557,10 +566,23 @@ async fn save(
         part.written,
         put.bytes,
     );
-    if let Err(e) = part
-        .receive(recv, put.bytes, compressed, None, Some(&mut tracker), None)
+    let received = if let Some(UploadMultipath::Primary { transfer_id }) = multipath {
+        part.receive_multipath(
+            send,
+            recv,
+            from,
+            transfer_id,
+            put.bytes,
+            compressed,
+            Some(&mut tracker),
+        )
         .await
-    {
+    } else {
+        transfer::reply_resume(send, part.written, compressed).await?;
+        part.receive(recv, put.bytes, compressed, None, Some(&mut tracker), None)
+            .await
+    };
+    if let Err(e) = received {
         part.interrupted().await;
         return Err(e);
     }
@@ -779,10 +801,14 @@ async fn remove(root: &Path, rel: &str, dir: bool) -> Result<()> {
 // ---------------------------------------------------------------------------
 // The client's side
 
-/// Talks to the host's `serve` on one connection.
+/// Talks to the host's `serve` on one connection (plus optional secondary
+/// simultaneous LAN connections when speed is unlimited).
 #[derive(Clone)]
 struct Peer {
     conn: quinn::Connection,
+    extra: Vec<quinn::Connection>,
+    multipath: bool,
+    next_conn: Arc<AtomicUsize>,
     /// This computer's folder.
     local: Arc<PathBuf>,
     /// The host's name, to keep interrupted pulls from different hosts apart.
@@ -791,8 +817,28 @@ struct Peer {
 }
 
 impl Peer {
+    fn single(conn: quinn::Connection, local: Arc<PathBuf>, host: Arc<str>, pull: bool) -> Self {
+        Self {
+            conn,
+            extra: Vec::new(),
+            multipath: false,
+            next_conn: Arc::new(AtomicUsize::new(0)),
+            local,
+            host,
+            pull,
+        }
+    }
+
     async fn open(&self, op: &SyncOp) -> Result<(quinn::SendStream, quinn::RecvStream)> {
-        let (mut send, recv) = self.conn.open_bi().await?;
+        self.open_on(&self.conn, op).await
+    }
+
+    async fn open_on(
+        &self,
+        conn: &quinn::Connection,
+        op: &SyncOp,
+    ) -> Result<(quinn::SendStream, quinn::RecvStream)> {
+        let (mut send, recv) = conn.open_bi().await?;
         if matches!(op, SyncOp::Put(_) | SyncOp::Get { .. }) {
             proto::write_msg_with(&mut send, op, &true).await?;
         } else {
@@ -922,7 +968,65 @@ impl Peer {
             modified: meta.modified().map(millis).unwrap_or(0),
             key,
         };
-        let (mut send, mut recv) = self.open(&SyncOp::Put(put)).await?;
+        let mut live = Vec::with_capacity(1 + self.extra.len());
+        if self.conn.close_reason().is_none() {
+            live.push(self.conn.clone());
+        }
+        for c in &self.extra {
+            if c.close_reason().is_none() {
+                live.push(c.clone());
+            }
+        }
+        if self.multipath && live.len() >= 2 && bytes >= transfer::MULTIPATH_MIN_BYTES {
+            drop(file);
+            let transfer_id = transfer::random_transfer_id();
+            let (mut send, mut recv) = live[0].open_bi().await?;
+            proto::write_msg_with(
+                &mut send,
+                &SyncOp::Put(put),
+                &(true, Some(UploadMultipath::Primary { transfer_id })),
+            )
+            .await?;
+            let start = transfer::await_resume(&mut recv, bytes).await?;
+            let mut reached = 0;
+            transfer::stream_file_multipath(
+                &live,
+                &path,
+                &mut send,
+                &mut recv,
+                rel,
+                bytes,
+                start,
+                transfer_id,
+                require_verify,
+                &mut reached,
+                folder,
+                |conn, tid| async move {
+                    let (mut s, r) = conn.open_bi().await?;
+                    let lane_put = SyncOp::Put(SyncPut {
+                        path: String::new(),
+                        bytes: 0,
+                        modified: 0,
+                        key: [0; 16],
+                    });
+                    proto::write_msg_with(
+                        &mut s,
+                        &lane_put,
+                        &(false, Some(UploadMultipath::Lane { transfer_id: tid })),
+                    )
+                    .await?;
+                    Ok((s, r))
+                },
+            )
+            .await?;
+            return Ok(bytes);
+        }
+        let target_conn = if live.len() >= 2 {
+            &live[self.next_conn.fetch_add(1, Ordering::Relaxed) % live.len()]
+        } else {
+            &self.conn
+        };
+        let (mut send, mut recv) = self.open_on(target_conn, &SyncOp::Put(put)).await?;
         let start = transfer::await_resume(&mut recv, bytes).await?;
         let mut reached = 0;
         transfer::stream_file(
@@ -1806,6 +1910,7 @@ fn split_remote(remote: &str) -> (Option<String>, Option<String>) {
 /// A sync connection, reopened when it drops.
 struct Remote {
     endpoint: quinn::Endpoint,
+    extra_endpoints: Vec<quinn::Endpoint>,
     peer: Peer,
     host: String,
     /// The folder on the host.
@@ -1815,31 +1920,74 @@ struct Remote {
 
 impl Remote {
     async fn connect(opts: &Options) -> Result<Self> {
-        let opened = transfer::open_route(&opts.device, opts.port, opts.route).await?;
+        let want_multi = !opts.pull
+            && transfer::speed_limit_bytes_per_sec().is_none()
+            && opts.route != Route::Tailscale;
+        let mut opened = if want_multi {
+            transfer::open_routes_multi(&opts.device, opts.port, opts.route).await?
+        } else {
+            vec![transfer::open_route(&opts.device, opts.port, opts.route).await?]
+        };
+        let first = opened.remove(0);
         let (folder, subfolder) = (opts.folder.clone(), opts.subfolder.clone());
-        let request = match opened.ticket {
+        let request = match first.ticket {
             Some(ticket) => Request::LanSync {
                 ticket,
-                folder,
-                subfolder,
+                folder: folder.clone(),
+                subfolder: subfolder.clone(),
             },
-            None => Request::Sync { folder, subfolder },
+            None => Request::Sync {
+                folder: folder.clone(),
+                subfolder: subfolder.clone(),
+            },
         };
-        let (host, folder, _) = transfer::start_files(&opened.conn, request)
+        let (host, resolved_folder, _, mp) = transfer::start_files(&first.conn, request)
             .await
             .context("could not start syncing")?;
+
+        let mut extra_conns = Vec::new();
+        let mut extra_endpoints = Vec::new();
+        for other in opened {
+            let req = match other.ticket {
+                Some(ticket) => Request::LanSync {
+                    ticket,
+                    folder: folder.clone(),
+                    subfolder: subfolder.clone(),
+                },
+                None => continue,
+            };
+            match transfer::start_files(&other.conn, req).await {
+                Ok(_) => {
+                    extra_conns.push(other.conn);
+                    extra_endpoints.push(other.endpoint);
+                }
+                Err(e) => {
+                    log::info!("could not start secondary LAN sync path: {e:#}");
+                    other.conn.close(0u32.into(), b"secondary path unused");
+                }
+            }
+        }
+        let via = if extra_conns.is_empty() && first.via == "LAN + Wi-Fi" {
+            "LAN"
+        } else {
+            first.via
+        };
         let peer = Peer {
-            conn: opened.conn,
+            conn: first.conn,
+            extra: extra_conns,
+            multipath: mp.striped,
+            next_conn: Arc::new(AtomicUsize::new(0)),
             local: Arc::new(opts.local.clone()),
             host: host.as_str().into(),
             pull: opts.pull,
         };
         Ok(Self {
-            endpoint: opened.endpoint,
+            endpoint: first.endpoint,
+            extra_endpoints,
             peer,
             host,
-            folder,
-            via: opened.via,
+            folder: resolved_folder,
+            via,
         })
     }
 
@@ -1879,7 +2027,13 @@ impl Remote {
 
     async fn close(self) {
         self.peer.conn.close(0u32.into(), b"sync done");
+        for conn in &self.peer.extra {
+            conn.close(0u32.into(), b"sync done");
+        }
         let _ = tokio::time::timeout(Duration::from_secs(2), self.endpoint.wait_idle()).await;
+        for endpoint in self.extra_endpoints {
+            let _ = tokio::time::timeout(Duration::from_secs(2), endpoint.wait_idle()).await;
+        }
     }
 }
 
@@ -2143,13 +2297,14 @@ pub async fn preview_send(
                     subfolder: None,
                 },
             };
-            let (host, resolved_folder, _) = transfer::start_files(&opened.conn, request).await?;
-            let peer = Peer {
-                conn: opened.conn,
-                local: Arc::new(PathBuf::new()),
-                host: host.as_str().into(),
-                pull: false,
-            };
+            let (host, resolved_folder, _, _) =
+                transfer::start_files(&opened.conn, request).await?;
+            let peer = Peer::single(
+                opened.conn,
+                Arc::new(PathBuf::new()),
+                host.as_str().into(),
+                false,
+            );
             Ok::<_, anyhow::Error>((opened.endpoint, peer, resolved_folder))
         }
         .await;
@@ -3294,12 +3449,12 @@ mod tests {
             .map(|i| (b'a' + (i % 26) as u8) as char)
             .collect();
         std::fs::write(src.path().join("docs/big.txt"), &big)?;
-        let push = Peer {
-            conn: conn.clone(),
-            local: Arc::new(src.path().to_path_buf()),
-            host: "desk".into(),
-            pull: false,
-        };
+        let push = Peer::single(
+            conn.clone(),
+            Arc::new(src.path().to_path_buf()),
+            "desk".into(),
+            false,
+        );
         let job = Job::default();
 
         // The first push creates the folder and copies everything.
@@ -3399,12 +3554,12 @@ mod tests {
 
         let client = net::lan_client("127.0.0.1:0".parse()?, cert.to_vec(), Traffic::Files)?;
         let conn = client.connect(addr, net::CERT_NAME)?.await?;
-        let peer = Peer {
-            conn: conn.clone(),
-            local: Arc::new(local_dir.path().to_path_buf()),
-            host: Arc::from("studio"),
-            pull: true,
-        };
+        let peer = Peer::single(
+            conn.clone(),
+            Arc::new(local_dir.path().to_path_buf()),
+            Arc::from("studio"),
+            true,
+        );
 
         let dir_entry = peer.stat("Photos").await?;
         assert!(dir_entry.dir);
@@ -3508,12 +3663,12 @@ mod tests {
         std::fs::write(src.path().join("a.txt"), b"original-aaaa")?;
         std::fs::write(src.path().join("sub/b.txt"), b"original-bbbb")?;
 
-        let peer = Peer {
-            conn: conn.clone(),
-            local: Arc::new(src.path().to_path_buf()),
-            host: "desk".into(),
-            pull: false,
-        };
+        let peer = Peer::single(
+            conn.clone(),
+            Arc::new(src.path().to_path_buf()),
+            "desk".into(),
+            false,
+        );
         let job = Job {
             verify: true,
             strict_verify: false,
@@ -3597,12 +3752,12 @@ mod tests {
         std::fs::write(src.path().join("a.txt"), b"alpha")?;
         std::fs::write(src.path().join("b.txt"), b"bravo")?;
 
-        let peer = Peer {
-            conn: conn.clone(),
-            local: Arc::new(src.path().to_path_buf()),
-            host: "desk".into(),
-            pull: false,
-        };
+        let peer = Peer::single(
+            conn.clone(),
+            Arc::new(src.path().to_path_buf()),
+            "desk".into(),
+            false,
+        );
         let job = Job {
             verify: true,
             strict_verify: false,
@@ -3670,12 +3825,12 @@ mod tests {
         std::fs::write(&f_diff_len, b"longer-content")?;
         std::fs::write(&f_new, b"brand-new")?;
 
-        let peer = Peer {
-            conn: conn.clone(),
-            local: Arc::new(src.path().to_path_buf()),
-            host: "desk".into(),
-            pull: false,
-        };
+        let peer = Peer::single(
+            conn.clone(),
+            Arc::new(src.path().to_path_buf()),
+            "desk".into(),
+            false,
+        );
 
         // Individual file preview matches SHA-256 skip semantics.
         assert_eq!(
@@ -3741,12 +3896,12 @@ mod tests {
 
         let client = net::lan_client("127.0.0.1:0".parse()?, cert.to_vec(), Traffic::Files)?;
         let conn = client.connect(addr, net::CERT_NAME)?.await?;
-        let peer = Peer {
-            conn: conn.clone(),
-            local: Arc::new(local_dir.path().to_path_buf()),
-            host: Arc::from("studio"),
-            pull: true,
-        };
+        let peer = Peer::single(
+            conn.clone(),
+            Arc::new(local_dir.path().to_path_buf()),
+            Arc::from("studio"),
+            true,
+        );
 
         // `get_unique` skips an already-identical file without creating `(1)`.
         let same_entry = peer.stat("same.bin").await?;
@@ -3813,12 +3968,12 @@ mod tests {
 
         let client = net::lan_client("127.0.0.1:0".parse()?, cert.to_vec(), Traffic::Files)?;
         let conn = client.connect(addr, net::CERT_NAME)?.await?;
-        let peer = Peer {
-            conn: conn.clone(),
-            local: Arc::new(local_dir.path().to_path_buf()),
-            host: Arc::from("studio"),
-            pull: false,
-        };
+        let peer = Peer::single(
+            conn.clone(),
+            Arc::new(local_dir.path().to_path_buf()),
+            Arc::from("studio"),
+            false,
+        );
 
         let mut progress = Vec::new();
         let report = verify_peer_folders(&peer, &mut |p| progress.push(p)).await?;
@@ -3899,12 +4054,12 @@ mod tests {
 
         let client = net::lan_client("127.0.0.1:0".parse()?, cert.to_vec(), Traffic::Files)?;
         let conn = client.connect(addr, net::CERT_NAME)?.await?;
-        let peer = Peer {
-            conn: conn.clone(),
-            local: Arc::new(local_dir.path().to_path_buf()),
-            host: Arc::from("studio"),
-            pull: false,
-        };
+        let peer = Peer::single(
+            conn.clone(),
+            Arc::new(local_dir.path().to_path_buf()),
+            Arc::from("studio"),
+            false,
+        );
 
         let report = check_peer_extras(&peer).await?;
         assert_eq!(report.double_sends_remote.len(), 1);
@@ -3931,6 +4086,76 @@ mod tests {
         assert!(host_dir.path().join("clip.mp4").exists());
 
         conn.close(0u32.into(), b"done");
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn multipath_sync_push_transfers_large_and_small_files_across_two_connections()
+    -> Result<()> {
+        let src = tempfile::tempdir()?;
+        let dst = tempfile::tempdir()?;
+        let large: Vec<u8> = (0..(4 * 1024 * 1024 + 4096))
+            .map(|i| ((i * 19 + 3) % 251) as u8)
+            .collect();
+        std::fs::write(src.path().join("large.bin"), &large)?;
+        for idx in 0..4 {
+            std::fs::write(
+                src.path().join(format!("small_{idx}.txt")),
+                format!("payload-{idx}"),
+            )?;
+        }
+
+        let (server, cert) = net::test_server("127.0.0.1:0".parse()?)?;
+        let addr = server.local_addr()?;
+        let root = dst.path().to_path_buf();
+        let host = tokio::spawn(async move {
+            let mut tasks = tokio::task::JoinSet::new();
+            for _ in 0..2 {
+                if let Some(incoming) = server.accept().await
+                    && let Ok(conn) = incoming.await
+                {
+                    let root = root.clone();
+                    tasks.spawn(async move {
+                        serve(conn, "laptop".into(), root).await;
+                    });
+                }
+            }
+            while tasks.join_next().await.is_some() {}
+        });
+
+        let client1 = net::lan_client("127.0.0.1:0".parse()?, cert.to_vec(), Traffic::Files)?;
+        let client2 = net::lan_client("127.0.0.1:0".parse()?, cert.to_vec(), Traffic::Files)?;
+        let conn1 = client1.connect(addr, net::CERT_NAME)?.await?;
+        let conn2 = client2.connect(addr, net::CERT_NAME)?.await?;
+
+        let peer = Peer {
+            conn: conn1.clone(),
+            extra: vec![conn2.clone()],
+            multipath: true,
+            next_conn: Arc::new(AtomicUsize::new(0)),
+            local: Arc::new(src.path().to_path_buf()),
+            host: "desk".into(),
+            pull: false,
+        };
+        let job = Job {
+            verify: true,
+            strict_verify: true,
+            ..Default::default()
+        };
+        let mut done = Done::default();
+        assert!(pass(&peer, &job, &mut done).await?.is_empty());
+        assert!(verify_push(&peer, &job, &mut done).await?.is_empty());
+        assert_eq!(std::fs::read(dst.path().join("large.bin"))?, large);
+        for idx in 0..4 {
+            assert_eq!(
+                std::fs::read_to_string(dst.path().join(format!("small_{idx}.txt")))?,
+                format!("payload-{idx}")
+            );
+        }
+
+        conn1.close(0u32.into(), b"done");
+        conn2.close(0u32.into(), b"done");
+        host.await?;
         Ok(())
     }
 }

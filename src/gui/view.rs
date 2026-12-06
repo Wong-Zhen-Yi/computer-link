@@ -1955,7 +1955,9 @@ fn session_row(ui: &mut Ui, session: &mut Session, launcher_xid: Option<u32>) ->
         "" => None,
         "Tailscale" if status.relayed => Some(("Tailscale relay", theme::AMBER, theme::AMBER_SOFT)),
         "LAN" => Some((LOCAL_NETWORK_LABEL, theme::GREEN, theme::GREEN_SOFT)),
-        route @ ("Wi-Fi" | "Ethernet") => Some((route, theme::GREEN, theme::GREEN_SOFT)),
+        route @ ("Wi-Fi" | "Ethernet" | "LAN + Wi-Fi") => {
+            Some((route, theme::GREEN, theme::GREEN_SOFT))
+        }
         route => Some((route, theme::MUTED, theme::RAISED)),
     };
     let badge_width = if badge.is_some() { 104.0 } else { 0.0 };
@@ -2528,7 +2530,9 @@ pub(super) fn transfer_session_row(ui: &mut Ui, session: &mut Session, me: &str)
         "" => None,
         "Tailscale" if status.relayed => Some(("Tailscale relay", theme::AMBER, theme::AMBER_SOFT)),
         "LAN" => Some((LOCAL_NETWORK_LABEL, theme::GREEN, theme::GREEN_SOFT)),
-        route @ ("Wi-Fi" | "Ethernet") => Some((route, theme::GREEN, theme::GREEN_SOFT)),
+        route @ ("Wi-Fi" | "Ethernet" | "LAN + Wi-Fi") => {
+            Some((route, theme::GREEN, theme::GREEN_SOFT))
+        }
         route => Some((route, theme::MUTED, theme::RAISED)),
     };
 

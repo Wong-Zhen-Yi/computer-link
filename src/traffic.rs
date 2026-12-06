@@ -334,6 +334,33 @@ pub(crate) fn bound_link_label(endpoint: &quinn::Endpoint) -> &'static str {
     direct_link_label(local, &interface_links())
 }
 
+/// The physical medium (`Ethernet` or `WiFi`) of local IPv4 address `ip`, if known.
+pub(crate) fn medium_for_ip(ip: Ipv4Addr) -> Option<Medium> {
+    medium_at(IpAddr::V4(ip), &interface_links())
+}
+
+/// Route label for one or more direct LAN local addresses.
+pub(crate) fn lan_route_label(locals: &[Ipv4Addr]) -> &'static str {
+    lan_route_label_with(locals, &interface_links())
+}
+
+fn lan_route_label_with(locals: &[Ipv4Addr], links: &[Link]) -> &'static str {
+    if locals.len() <= 1 {
+        return "LAN";
+    }
+    let has_eth = locals
+        .iter()
+        .any(|&ip| medium_at(IpAddr::V4(ip), links) == Some(Medium::Ethernet));
+    let has_wifi = locals
+        .iter()
+        .any(|&ip| medium_at(IpAddr::V4(ip), links) == Some(Medium::WiFi));
+    if has_eth && has_wifi {
+        "LAN + Wi-Fi"
+    } else {
+        "LAN"
+    }
+}
+
 fn direct_link_label(local: Option<IpAddr>, links: &[Link]) -> &'static str {
     match local.and_then(|ip| medium_at(ip, links)) {
         Some(Medium::WiFi) => "Wi-Fi",
@@ -573,6 +600,12 @@ mod tests {
             "LAN"
         );
         assert_eq!(direct_link_label(None, &links), "LAN");
+        assert_eq!(lan_route_label_with(&[wired], &links), "LAN");
+        assert_eq!(
+            lan_route_label_with(&[wired, wireless], &links),
+            "LAN + Wi-Fi"
+        );
+        assert_eq!(lan_route_label_with(&[wired, wired], &links), "LAN");
     }
 
     #[test]

@@ -14,10 +14,11 @@
 //! sender that reconnects (`Target::send` does by itself) continues where the
 //! host's copy ends instead of starting over.
 
-use std::io::{Read, Seek, SeekFrom};
+use std::collections::{HashMap, VecDeque};
+use std::io::{Read, Seek, SeekFrom, Write};
 use std::path::{Path, PathBuf};
-use std::sync::Mutex;
 use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use anyhow::{Context, Result, bail, ensure};
@@ -28,12 +29,18 @@ use crate::lan::Route;
 use crate::net::Traffic;
 use crate::proto::{
     self, FileDigest, FileFeatures, FolderDates, FolderFiles, FolderList, Hello, LanTicket,
-    RemoteFile, Reply, Request, Upload, UploadReply, UploadResume,
+    MultipathFeatures, RemoteFile, Reply, Request, Upload, UploadMultipath, UploadReply,
+    UploadResume,
 };
 use crate::settings::Settings;
 use crate::{client, net};
 
 pub(crate) const CHUNK: usize = 256 * 1024;
+/// Minimum file size to stripe across multiple simultaneous LAN paths.
+/// Smaller files finish quickly on one path without extra lane overhead.
+pub(crate) const MULTIPATH_MIN_BYTES: u64 = 4 * 1024 * 1024;
+/// Work-stealing block size for striped multi-path uploads (4 x `CHUNK`).
+const STRIPE_BLOCK: usize = 4 * CHUNK;
 const COMPRESSED_CHUNK: u32 = 1 << 31;
 /// How long either side waits for the other to make progress.
 pub(crate) const STALL: Duration = Duration::from_secs(30);
@@ -84,7 +91,6 @@ pub fn set_speed_limit_bytes_per_sec(bytes_per_sec: Option<u64>) {
 
 /// Returns the active file-transfer speed limit in bytes per second, or `None`
 /// when transfers run unlimited.
-#[cfg(test)]
 pub fn speed_limit_bytes_per_sec() -> Option<u64> {
     match SPEED_LIMIT_BPS.load(Ordering::Relaxed) {
         0 => None,
@@ -947,28 +953,38 @@ fn persist(mut temp: tempfile::TempPath, folder: &Path, name: &str) -> Result<St
 /// What this host supports, sent after `Reply::Files` and `Reply::Accepted`.
 pub const FEATURES: FileFeatures = FileFeatures { resume: true };
 
+/// Second extension on `Reply::Files`: striped multi-path upload support.
+pub const MULTIPATH_FEATURES: MultipathFeatures = MultipathFeatures { striped: true };
+
 /// Accepts files on `conn` until it closes, saving them in `chosen`, or the
 /// received-files folder when that is unset. Never fails the connection.
 pub async fn receive_all(conn: quinn::Connection, from: String, chosen: Option<PathBuf>) {
-    let folder = move || match &chosen {
+    let folder = Arc::new(move || match &chosen {
         // The folder may go away while the connection is open.
         Some(dir) if dir.is_dir() => Ok(dir.clone()),
         Some(dir) => bail!("the folder {} is unavailable", dir.display()),
         None => folder(),
-    };
-    receive_into(conn, from, &folder).await
+    });
+    receive_into(conn, from, folder).await
 }
 
-async fn receive_into(
-    conn: quinn::Connection,
-    from: String,
-    folder: &(impl Fn() -> Result<PathBuf> + Sync),
-) {
+async fn receive_into<F>(conn: quinn::Connection, from: String, folder: Arc<F>)
+where
+    F: Fn() -> Result<PathBuf> + Send + Sync + 'static,
+{
+    let from: Arc<str> = from.into();
+    let mut tasks = tokio::task::JoinSet::new();
     while let Ok((send, recv)) = conn.accept_bi().await {
-        if let Err(e) = receive(send, recv, &from, folder).await {
-            log::debug!("file transfer stream ended: {e:#}");
-        }
+        let from = from.clone();
+        let folder = folder.clone();
+        tasks.spawn(async move {
+            if let Err(e) = receive(send, recv, &from, folder.as_ref()).await {
+                log::debug!("file transfer stream ended: {e:#}");
+            }
+        });
+        while tasks.try_join_next().is_some() {}
     }
+    while tasks.join_next().await.is_some() {}
 }
 
 async fn receive(
@@ -977,13 +993,21 @@ async fn receive(
     from: &str,
     folder: &(impl Fn() -> Result<PathBuf> + Sync),
 ) -> Result<()> {
-    let (upload, resume, compressed, can_skip): (Upload, Option<UploadResume>, bool, bool) =
-        tokio::time::timeout(STALL, proto::read_msg_with3(&mut recv))
-            .await
-            .context("no file header")??
-            .context("no file header")?;
+    let (upload, resume, compressed, can_skip, multipath): (
+        Upload,
+        Option<UploadResume>,
+        bool,
+        bool,
+        Option<UploadMultipath>,
+    ) = tokio::time::timeout(STALL, proto::read_msg_with4(&mut recv))
+        .await
+        .context("no file header")??
+        .context("no file header")?;
+    if let Some(UploadMultipath::Lane { transfer_id }) = multipath {
+        return serve_multipath_lane(send, recv, from, transfer_id).await;
+    }
     let result = save(
-        &mut send, &mut recv, &upload, resume, compressed, can_skip, from, folder,
+        &mut send, &mut recv, &upload, resume, compressed, can_skip, multipath, from, folder,
     )
     .await;
     let (reply, digest) = match &result {
@@ -1035,6 +1059,7 @@ async fn save(
     resume: Option<UploadResume>,
     compressed: bool,
     can_skip: bool,
+    multipath: Option<UploadMultipath>,
     from: &str,
     folder: &(impl Fn() -> Result<PathBuf> + Sync),
 ) -> Result<(String, PathBuf, [u8; 32], bool)> {
@@ -1076,9 +1101,6 @@ async fn save(
     }
     let id = resume.map(|r| part_id(from, &r.key, &name, upload.bytes));
     let mut part = Part::open(&folder, id, upload.bytes).await?;
-    if resume.is_some() {
-        reply_resume(send, part.written, compressed).await?;
-    }
     if part.written > 0 {
         log::info!(
             "resuming {name} from {from} at {} of {}",
@@ -1094,8 +1116,22 @@ async fn save(
         part.written,
         upload.bytes,
     );
-    if let Err(e) = part
-        .receive(
+    let received = if let Some(UploadMultipath::Primary { transfer_id }) = multipath {
+        part.receive_multipath(
+            send,
+            recv,
+            from,
+            transfer_id,
+            upload.bytes,
+            compressed,
+            Some(&mut tracker),
+        )
+        .await
+    } else {
+        if resume.is_some() {
+            reply_resume(send, part.written, compressed).await?;
+        }
+        part.receive(
             recv,
             upload.bytes,
             compressed,
@@ -1104,7 +1140,8 @@ async fn save(
             None,
         )
         .await
-    {
+    };
+    if let Err(e) = received {
         part.interrupted().await;
         return Err(e);
     }
@@ -1317,6 +1354,107 @@ impl Part {
         Ok(())
     }
 
+    /// Receives the rest of a file of `bytes` via striped multi-path lane
+    /// streams opened on any of the peer's connections (for example Ethernet
+    /// and Wi-Fi simultaneously).
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) async fn receive_multipath(
+        &mut self,
+        send: &mut quinn::SendStream,
+        recv: &mut quinn::RecvStream,
+        from: &str,
+        transfer_id: [u8; 16],
+        bytes: u64,
+        compressed: bool,
+        mut tracker: Option<&mut TransferTracker>,
+    ) -> Result<()> {
+        let start_offset = self.written;
+        let block_size = STRIPE_BLOCK as u64;
+        let num_blocks = bytes.saturating_sub(start_offset).div_ceil(block_size) as usize;
+        let std_file = self
+            .file
+            .try_clone()
+            .await
+            .map_err(write_error)?
+            .into_std()
+            .await;
+        let state = Arc::new(MultipathUpload {
+            file: Arc::new(Mutex::new(std_file)),
+            bytes,
+            start_offset,
+            compressed,
+            block_size,
+            received_blocks: Mutex::new(vec![false; num_blocks]),
+            received_bytes: AtomicU64::new(0),
+        });
+        let key = (from.to_string(), transfer_id);
+        let guard = MultipathGuard::register(key, state.clone())?;
+
+        reply_resume(send, start_offset, compressed).await?;
+
+        // Wait for the sender's 1-byte commit signal while lanes stream blocks.
+        // Only time out if no lane makes progress for `STALL`.
+        let mut commit = [0u8; 1];
+        let mut last_bytes = 0u64;
+        let mut last_progress = Instant::now();
+        {
+            let read_fut = recv.read_exact(&mut commit);
+            tokio::pin!(read_fut);
+            loop {
+                match tokio::time::timeout(Duration::from_millis(500), &mut read_fut).await {
+                    Ok(Ok(())) => break,
+                    Ok(Err(e)) => {
+                        return Err(anyhow::Error::new(e).context(
+                            "the sender closed the multi-path transfer before committing",
+                        ));
+                    }
+                    Err(_) => {
+                        let now_bytes = state.received_bytes.load(Ordering::Relaxed);
+                        if let Some(tracker) = tracker.as_deref_mut() {
+                            tracker.update(start_offset.saturating_add(now_bytes).min(bytes));
+                        }
+                        if now_bytes > last_bytes {
+                            last_bytes = now_bytes;
+                            last_progress = Instant::now();
+                        } else if last_progress.elapsed() >= STALL {
+                            bail!("the sender stopped sending on all paths");
+                        }
+                    }
+                }
+            }
+        }
+        drop(guard);
+
+        ensure!(commit[0] == 1, "the sender aborted the multi-path transfer");
+        {
+            let blocks = state
+                .received_blocks
+                .lock()
+                .unwrap_or_else(|e| e.into_inner());
+            ensure!(
+                blocks.iter().all(|&done| done),
+                "incomplete multi-path upload: some file blocks were not received"
+            );
+        }
+
+        if let Some(tracker) = tracker {
+            tracker.update(bytes);
+        }
+
+        // Hash the complete assembled part file from disk so SHA-256 covers
+        // the exact bytes written across all lanes.
+        let file = state.file.clone();
+        let hasher = tokio::task::spawn_blocking(move || -> Result<ring::digest::Context> {
+            let mut f = file.lock().unwrap_or_else(|e| e.into_inner());
+            f.flush().map_err(write_error)?;
+            hash_prefix(&mut f, bytes).context("could not hash assembled multi-path file")
+        })
+        .await??;
+        self.hasher = hasher;
+        self.written = bytes;
+        Ok(())
+    }
+
     /// Starts flushing what is written so far, once the previous flush is done.
     async fn checkpoint(&mut self) -> Result<()> {
         self.settle().await?;
@@ -1438,6 +1576,147 @@ impl Part {
         }
         saved.map(|value| (value, sha256))
     }
+}
+
+/// Shared host-side state for one in-flight striped multi-path upload.
+struct MultipathUpload {
+    file: Arc<Mutex<std::fs::File>>,
+    bytes: u64,
+    start_offset: u64,
+    compressed: bool,
+    block_size: u64,
+    received_blocks: Mutex<Vec<bool>>,
+    received_bytes: AtomicU64,
+}
+
+type MultipathUploadMap = HashMap<(String, [u8; 16]), Arc<MultipathUpload>>;
+
+static MULTIPATH_UPLOADS: std::sync::LazyLock<Mutex<MultipathUploadMap>> =
+    std::sync::LazyLock::new(|| Mutex::new(HashMap::new()));
+
+struct MultipathGuard {
+    key: (String, [u8; 16]),
+}
+
+impl MultipathGuard {
+    fn register(key: (String, [u8; 16]), state: Arc<MultipathUpload>) -> Result<Self> {
+        let mut map = MULTIPATH_UPLOADS.lock().unwrap_or_else(|e| e.into_inner());
+        ensure!(
+            !map.contains_key(&key),
+            "duplicate multi-path transfer identifier"
+        );
+        map.insert(key.clone(), state);
+        Ok(Self { key })
+    }
+}
+
+impl Drop for MultipathGuard {
+    fn drop(&mut self) {
+        MULTIPATH_UPLOADS
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .remove(&self.key);
+    }
+}
+
+/// Receives striped blocks on a `UploadMultipath::Lane` stream and writes them
+/// into the active `MultipathUpload` belonging to `(from, transfer_id)`.
+pub(crate) async fn serve_multipath_lane(
+    mut send: quinn::SendStream,
+    mut recv: quinn::RecvStream,
+    from: &str,
+    transfer_id: [u8; 16],
+) -> Result<()> {
+    let result: Result<()> = async {
+        let state = MULTIPATH_UPLOADS
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .get(&(from.to_string(), transfer_id))
+            .cloned()
+            .context("unknown or already finished multi-path transfer")?;
+        let mut encoded = Vec::new();
+        let mut header = [0u8; 12];
+        loop {
+            read_chunk_bytes(&mut recv, &mut header).await?;
+            let offset = u64::from_le_bytes(header[..8].try_into().unwrap());
+            let len = u32::from_le_bytes(header[8..12].try_into().unwrap());
+            if len == 0 {
+                break;
+            }
+            ensure!(
+                offset >= state.start_offset && offset < state.bytes,
+                "multi-path block offset out of range"
+            );
+            let rel = offset - state.start_offset;
+            ensure!(
+                rel.is_multiple_of(state.block_size),
+                "multi-path block offset misaligned"
+            );
+            let expected = (state.bytes - offset).min(state.block_size);
+            ensure!(
+                u64::from(len) == expected,
+                "multi-path block length mismatch"
+            );
+            let block_idx = (rel / state.block_size) as usize;
+
+            let mut buf = vec![0u8; len as usize];
+            let mut pos = 0usize;
+            while pos < buf.len() {
+                let step = (buf.len() - pos).min(CHUNK);
+                if state.compressed {
+                    read_chunk(&mut recv, &mut buf[pos..pos + step], &mut encoded).await?;
+                } else {
+                    read_chunk_bytes(&mut recv, &mut buf[pos..pos + step]).await?;
+                }
+                pos += step;
+            }
+
+            let file = state.file.clone();
+            tokio::task::spawn_blocking(move || -> Result<()> {
+                let mut f = file.lock().unwrap_or_else(|e| e.into_inner());
+                f.seek(SeekFrom::Start(offset)).map_err(write_error)?;
+                f.write_all(&buf).map_err(write_error)?;
+                Ok(())
+            })
+            .await??;
+
+            let newly_done = {
+                let mut blocks = state
+                    .received_blocks
+                    .lock()
+                    .unwrap_or_else(|e| e.into_inner());
+                let slot = blocks
+                    .get_mut(block_idx)
+                    .context("multi-path block index out of range")?;
+                let first = !*slot;
+                *slot = true;
+                first
+            };
+            if newly_done {
+                state
+                    .received_bytes
+                    .fetch_add(u64::from(len), Ordering::Relaxed);
+            }
+        }
+        Ok(())
+    }
+    .await;
+
+    let reply = match &result {
+        Ok(()) => UploadReply::Saved {
+            name: String::new(),
+        },
+        Err(e) => UploadReply::Failed(format!("{e:#}")),
+    };
+    let _ = recv.stop(0u32.into());
+    let _ = tokio::time::timeout(Duration::from_secs(5), async {
+        proto::write_msg(&mut send, &reply).await?;
+        send.finish()?;
+        let _ = send.stopped().await;
+        anyhow::Ok(())
+    })
+    .await;
+    result
 }
 
 /// Names a resumable part after who sent the file, its version on the sender
@@ -1818,6 +2097,437 @@ async fn send_once(
         }
     }
     Ok(sent)
+}
+
+/// Sends one file using striped multi-path lanes across `conns` (such as
+/// Ethernet + Wi-Fi simultaneously). Falls back to [`send_once`] when the file
+/// is small or fewer than two live connections are available.
+#[allow(clippy::too_many_arguments)]
+async fn send_once_multipath(
+    conns: &[quinn::Connection],
+    path: &Path,
+    resume: bool,
+    require_verify: bool,
+    min_bytes: u64,
+    reached: &mut u64,
+) -> Result<Sent> {
+    let meta = tokio::fs::metadata(path)
+        .await
+        .with_context(|| format!("could not open {}", path.display()))?;
+    ensure!(
+        meta.is_file(),
+        "{} is a folder; only files can be sent",
+        path.display()
+    );
+    let bytes = meta.len();
+    let live: Vec<quinn::Connection> = conns
+        .iter()
+        .filter(|c| c.close_reason().is_none())
+        .cloned()
+        .collect();
+    if !resume || live.len() < 2 || bytes < min_bytes {
+        return send_once(&conns[0], path, resume, require_verify, reached).await;
+    }
+
+    let name = path
+        .file_name()
+        .and_then(|n| n.to_str())
+        .with_context(|| format!("{} has no usable file name", path.display()))?
+        .to_string();
+    let before_modified = meta.modified().ok();
+    let key = file_key(path, &meta).unwrap_or_else(random_transfer_id);
+    let transfer_id = random_transfer_id();
+
+    let (mut send, mut recv) = live[0].open_bi().await?;
+    let header = Upload {
+        name: name.clone(),
+        bytes,
+    };
+    proto::write_msg_with(
+        &mut send,
+        &header,
+        &(
+            Some(UploadResume { key }),
+            true,
+            true,
+            Some(UploadMultipath::Primary { transfer_id }),
+        ),
+    )
+    .await?;
+    let (start, existing) = await_resume_with_existing(&mut recv, bytes).await?;
+    let start = if let Some(dest_sha256) = existing.sha256 {
+        let path_buf = path.to_path_buf();
+        let local_sha256 = tokio::task::spawn_blocking(move || hash_file(&path_buf)).await??;
+        if local_sha256 == dest_sha256 {
+            send.write_all(&[1u8]).await?;
+            send.finish()?;
+            let reply = tokio::time::timeout(
+                Duration::from_secs(30),
+                proto::read_msg_with::<UploadReply, FileDigest>(&mut recv),
+            )
+            .await
+            .context("the host did not confirm the skipped file")??;
+            return match reply {
+                Some((UploadReply::Saved { name: saved }, _)) => Ok(Sent {
+                    name: saved,
+                    verified: true,
+                    skipped: true,
+                }),
+                Some((UploadReply::Failed(why), _)) => {
+                    bail!("the host refused the transfer: {why}")
+                }
+                _ => bail!("the host closed the transfer without confirming it"),
+            };
+        }
+        send.write_all(&[0u8]).await?;
+        await_resume(&mut recv, bytes).await?
+    } else {
+        start
+    };
+
+    let (sent, sha256) = stream_file_multipath(
+        &live,
+        path,
+        &mut send,
+        &mut recv,
+        &name,
+        bytes,
+        start,
+        transfer_id,
+        require_verify,
+        reached,
+        None,
+        |conn, tid| async move {
+            let (mut s, r) = conn.open_bi().await?;
+            let lane_header = Upload {
+                name: String::new(),
+                bytes: 0,
+            };
+            proto::write_msg_with(
+                &mut s,
+                &lane_header,
+                &(
+                    Option::<UploadResume>::None,
+                    false,
+                    false,
+                    Some(UploadMultipath::Lane { transfer_id: tid }),
+                ),
+            )
+            .await?;
+            Ok((s, r))
+        },
+    )
+    .await?;
+
+    if require_verify {
+        let after = tokio::fs::metadata(path)
+            .await
+            .with_context(|| format!("could not re-check {}", path.display()))?;
+        if after.len() != bytes || after.modified().ok() != before_modified {
+            let path_buf = path.to_path_buf();
+            let current = tokio::task::spawn_blocking(move || hash_file(&path_buf)).await??;
+            ensure!(
+                current == sha256,
+                "verification failed for {name}: the original file changed while it was being sent"
+            );
+        }
+    }
+    Ok(sent)
+}
+
+pub(crate) fn random_transfer_id() -> [u8; 16] {
+    ring::rand::generate::<[u8; 16]>(&ring::rand::SystemRandom::new())
+        .map(|k| k.expose())
+        .unwrap_or_else(|_| {
+            let nanos = SystemTime::now()
+                .duration_since(UNIX_EPOCH)
+                .map(|d| d.as_nanos())
+                .unwrap_or(0);
+            nanos.to_le_bytes()
+        })
+}
+
+struct WorkQueueInner {
+    pending: VecDeque<(u64, u32)>,
+    in_flight: usize,
+}
+
+struct WorkQueue {
+    inner: Mutex<WorkQueueInner>,
+    notify: tokio::sync::Notify,
+}
+
+impl WorkQueue {
+    fn new(start_offset: u64, bytes: u64, block_size: u64) -> Self {
+        let mut pending = VecDeque::new();
+        let mut offset = start_offset;
+        while offset < bytes {
+            let len = (bytes - offset).min(block_size) as u32;
+            pending.push_back((offset, len));
+            offset += u64::from(len);
+        }
+        Self {
+            inner: Mutex::new(WorkQueueInner {
+                pending,
+                in_flight: 0,
+            }),
+            notify: tokio::sync::Notify::new(),
+        }
+    }
+
+    async fn pop_or_wait(&self) -> Option<(u64, u32)> {
+        loop {
+            let notified = self.notify.notified();
+            tokio::pin!(notified);
+            notified.as_mut().enable();
+            {
+                let mut g = self.inner.lock().unwrap_or_else(|e| e.into_inner());
+                if let Some(item) = g.pending.pop_front() {
+                    g.in_flight += 1;
+                    return Some(item);
+                }
+                if g.in_flight == 0 {
+                    return None;
+                }
+            }
+            notified.await;
+        }
+    }
+
+    fn complete(&self) {
+        let done = {
+            let mut g = self.inner.lock().unwrap_or_else(|e| e.into_inner());
+            g.in_flight = g.in_flight.saturating_sub(1);
+            g.pending.is_empty() && g.in_flight == 0
+        };
+        if done {
+            self.notify.notify_waiters();
+        }
+    }
+
+    fn requeue(&self, item: (u64, u32)) {
+        {
+            let mut g = self.inner.lock().unwrap_or_else(|e| e.into_inner());
+            g.pending.push_front(item);
+            g.in_flight = g.in_flight.saturating_sub(1);
+        }
+        self.notify.notify_waiters();
+    }
+
+    fn is_finished(&self) -> bool {
+        let g = self.inner.lock().unwrap_or_else(|e| e.into_inner());
+        g.pending.is_empty() && g.in_flight == 0
+    }
+}
+
+/// Streams `path` across all `conns` simultaneously using dynamic work-stealing
+/// blocks, commits on `(ctrl_send, ctrl_recv)`, and verifies SHA-256.
+#[allow(clippy::too_many_arguments)]
+pub(crate) async fn stream_file_multipath<F, Fut>(
+    conns: &[quinn::Connection],
+    path: &Path,
+    ctrl_send: &mut quinn::SendStream,
+    ctrl_recv: &mut quinn::RecvStream,
+    name: &str,
+    bytes: u64,
+    start: FileStart,
+    transfer_id: [u8; 16],
+    require_verify: bool,
+    reached: &mut u64,
+    folder: Option<&FolderProgress>,
+    open_lane: F,
+) -> Result<(Sent, [u8; 32])>
+where
+    F: Fn(quinn::Connection, [u8; 16]) -> Fut + Send + Sync + Clone + 'static,
+    Fut: std::future::Future<Output = Result<(quinn::SendStream, quinn::RecvStream)>> + Send,
+{
+    let FileStart { offset, compressed } = start;
+    if offset > 0 {
+        if let Some(folder) = folder {
+            folder.add_resumed(offset);
+            log::debug!(
+                "resuming folder file {name} at {}%, {} of {}",
+                offset * 100 / bytes.max(1),
+                size(offset),
+                size(bytes)
+            );
+        } else {
+            log::info!(
+                "sending {name}: resuming at {}%, {} of {}",
+                offset * 100 / bytes.max(1),
+                size(offset),
+                size(bytes)
+            );
+        }
+    }
+    *reached = (*reached).max(offset);
+
+    // Hash the local file in parallel with the network transfer.
+    let hash_path = path.to_path_buf();
+    let hash_task = tokio::task::spawn_blocking(move || hash_file(&hash_path));
+
+    let queue = Arc::new(WorkQueue::new(offset, bytes, STRIPE_BLOCK as u64));
+    let total_sent = Arc::new(AtomicU64::new(offset));
+    let progress_state = Arc::new(Mutex::new((Instant::now(), offset, 0.0f64)));
+
+    let mut lanes = tokio::task::JoinSet::new();
+    for conn in conns.iter().cloned() {
+        let queue = queue.clone();
+        let total_sent = total_sent.clone();
+        let progress_state = progress_state.clone();
+        let path = path.to_path_buf();
+        let name = name.to_string();
+        let folder = folder.cloned();
+        let open_lane = open_lane.clone();
+        lanes.spawn(async move {
+            let mut file = tokio::fs::File::open(&path)
+                .await
+                .with_context(|| format!("could not open {}", path.display()))?;
+            let (mut lane_send, mut lane_recv) = open_lane(conn, transfer_id).await?;
+            let mut buf = Vec::new();
+            let mut encoded = Vec::new();
+
+            while let Some((block_offset, block_len)) = queue.pop_or_wait().await {
+                let step_result: Result<()> = async {
+                    buf.resize(block_len as usize, 0);
+                    file.seek(SeekFrom::Start(block_offset)).await?;
+                    file.read_exact(&mut buf).await?;
+
+                    let mut header = [0u8; 12];
+                    header[..8].copy_from_slice(&block_offset.to_le_bytes());
+                    header[8..12].copy_from_slice(&block_len.to_le_bytes());
+                    write_chunk_bytes(&mut lane_send, &header).await?;
+
+                    let mut pos = 0usize;
+                    while pos < buf.len() {
+                        let step = (buf.len() - pos).min(CHUNK);
+                        let slice = &buf[pos..pos + step];
+                        if compressed {
+                            let hdr = encode_chunk(slice, &mut encoded);
+                            write_chunk_bytes(&mut lane_send, &hdr.to_le_bytes()).await?;
+                            let payload = if hdr & COMPRESSED_CHUNK != 0 {
+                                encoded.as_slice()
+                            } else {
+                                slice
+                            };
+                            write_chunk_bytes(&mut lane_send, payload).await?;
+                        } else {
+                            write_chunk_bytes(&mut lane_send, slice).await?;
+                        }
+                        pos += step;
+                    }
+                    Ok(())
+                }
+                .await;
+
+                if let Err(e) = step_result {
+                    queue.requeue((block_offset, block_len));
+                    log::warn!(
+                        "one transfer path dropped while sending {name} ({e:#}); \
+                         continuing on remaining path"
+                    );
+                    return Err(e);
+                }
+
+                queue.complete();
+                let done = total_sent.fetch_add(u64::from(block_len), Ordering::Relaxed)
+                    + u64::from(block_len);
+                if let Some(folder) = &folder {
+                    folder.add_bytes(u64::from(block_len), &name);
+                } else {
+                    let mut last = progress_state.lock().unwrap_or_else(|e| e.into_inner());
+                    log_progress(&name, "sending", done, bytes, &mut last);
+                }
+            }
+
+            // Signal end of lane and wait for the host to confirm all blocks on
+            // this lane are written to the part file.
+            write_chunk_bytes(&mut lane_send, &[0u8; 12]).await?;
+            lane_send.finish()?;
+            let reply = tokio::time::timeout(
+                Duration::from_secs(60),
+                proto::read_msg::<UploadReply>(&mut lane_recv),
+            )
+            .await
+            .context("transfer lane did not confirm")??;
+            match reply {
+                Some(UploadReply::Saved { .. }) => Ok(()),
+                Some(UploadReply::Failed(why)) => bail!("transfer lane failed: {why}"),
+                _ => bail!("transfer lane closed without confirmation"),
+            }
+        });
+    }
+
+    let mut last_err = None;
+    let mut succeeded = 0usize;
+    while let Some(res) = lanes.join_next().await {
+        match res {
+            Ok(Ok(())) => succeeded += 1,
+            Ok(Err(e)) => last_err = Some(e),
+            Err(e) => last_err = Some(anyhow::Error::new(e)),
+        }
+    }
+
+    let copied = if succeeded > 0 && queue.is_finished() {
+        ctrl_send
+            .write_all(&[1u8])
+            .await
+            .map_err(anyhow::Error::new)
+            .and_then(|()| ctrl_send.finish().map_err(anyhow::Error::new))
+    } else {
+        let _ = ctrl_send.write_all(&[0u8]).await;
+        let _ = ctrl_send.finish();
+        Err(last_err.unwrap_or_else(|| anyhow::anyhow!("all multi-path lanes failed")))
+    };
+
+    let local_sha256 = hash_task.await??;
+
+    let wait = if copied.is_ok() {
+        Duration::from_secs(120)
+    } else {
+        Duration::from_secs(2)
+    };
+    let reply = tokio::time::timeout(
+        wait,
+        proto::read_msg_with::<UploadReply, FileDigest>(ctrl_recv),
+    )
+    .await;
+    match (reply, copied) {
+        (Ok(Ok(Some((UploadReply::Saved { name: saved }, digest)))), Ok(())) => {
+            *reached = (*reached).max(bytes);
+            let verified = match digest.sha256 {
+                Some(remote_sha256) => {
+                    ensure!(
+                        remote_sha256 == local_sha256,
+                        "verification failed for {saved}: destination file differs from original (SHA-256 mismatch)"
+                    );
+                    true
+                }
+                None => {
+                    ensure!(
+                        !require_verify,
+                        "the host does not support file verification; update Computer Link on the host"
+                    );
+                    false
+                }
+            };
+            Ok((
+                Sent {
+                    name: saved,
+                    verified,
+                    skipped: false,
+                },
+                local_sha256,
+            ))
+        }
+        (Ok(Ok(Some((UploadReply::Failed(why), _)))), _) => {
+            bail!("the host could not save it: {why}")
+        }
+        (_, Err(e)) => Err(e),
+        (Err(_), Ok(())) => bail!("the host did not confirm the file"),
+        (Ok(Err(e)), Ok(())) => Err(e.context("the host did not confirm the file")),
+        (Ok(Ok(_)), Ok(())) => bail!("the host closed the transfer without confirming it"),
+    }
 }
 
 pub(crate) struct FileStart {
@@ -2359,13 +3069,18 @@ const RECONNECT_FOR: Duration = Duration::from_secs(120);
 pub struct Target {
     endpoint: quinn::Endpoint,
     pub conn: quinn::Connection,
+    /// Additional simultaneous LAN connections (e.g. Wi-Fi alongside Ethernet)
+    /// opened when speed is unlimited.
+    extra: Vec<(quinn::Endpoint, quinn::Connection)>,
     /// The host's name and the folder it saves the files in.
     pub host: String,
     pub folder: String,
-    /// `LAN` or `Tailscale`.
+    /// `LAN`, `LAN + Wi-Fi`, or `Tailscale`.
     pub via: &'static str,
     /// The host keeps interrupted files, so they can continue.
     resume: bool,
+    /// The host supports striped multi-path uploads across simultaneous connections.
+    multipath: bool,
     device: String,
     port: u16,
     route: Route,
@@ -2373,7 +3088,8 @@ pub struct Target {
 
 impl Target {
     /// Opens a file connection along `route`, saving in `folder` on the host
-    /// (its received-files folder when unset).
+    /// (its received-files folder when unset). When speed is unlimited, opens
+    /// both wired LAN and Wi-Fi simultaneously when both can reach the host.
     pub async fn connect(
         device: &str,
         port: u16,
@@ -2381,28 +3097,65 @@ impl Target {
         route: Route,
     ) -> Result<Self> {
         let folder = folder.filter(|f| !f.trim().is_empty());
-        let Opened {
-            endpoint,
-            conn,
-            ticket,
-            via,
-        } = open_route(device, port, route).await?;
-        let request = match ticket {
-            Some(ticket) => Request::LanFiles { ticket, folder },
+        let want_multi = speed_limit_bytes_per_sec().is_none() && route != Route::Tailscale;
+        let mut opened = if want_multi {
+            open_routes_multi(device, port, route).await?
+        } else {
+            vec![open_route(device, port, route).await?]
+        };
+        let first = opened.remove(0);
+        let request = match first.ticket {
+            Some(ticket) => Request::LanFiles {
+                ticket,
+                folder: folder.clone(),
+            },
             // Older hosts only know `Files`, which is the same without a folder.
-            None => match folder {
+            None => match folder.clone() {
                 None => Request::Files,
                 folder => Request::FilesTo { folder },
             },
         };
-        let (host, folder, features) = start_files(&conn, request).await?;
+        let (host, resolved_folder, features, mp) = start_files(&first.conn, request).await?;
+
+        let mut extra = Vec::new();
+        if mp.striped {
+            for other in opened {
+                let req = match other.ticket {
+                    Some(ticket) => Request::LanFiles {
+                        ticket,
+                        folder: Some(resolved_folder.clone()),
+                    },
+                    None => continue,
+                };
+                match start_files(&other.conn, req).await {
+                    Ok(_) => extra.push((other.endpoint, other.conn)),
+                    Err(e) => {
+                        log::info!("could not start secondary LAN transfer path: {e:#}");
+                        other.conn.close(0u32.into(), b"secondary path unused");
+                    }
+                }
+            }
+        } else {
+            for other in opened {
+                other
+                    .conn
+                    .close(0u32.into(), b"host does not support multi-path");
+            }
+        }
+        let via = if extra.is_empty() && first.via == "LAN + Wi-Fi" {
+            "LAN"
+        } else {
+            first.via
+        };
         Ok(Self {
-            endpoint,
-            conn,
+            endpoint: first.endpoint,
+            conn: first.conn,
+            extra,
             host,
-            folder,
+            folder: resolved_folder,
             via,
             resume: features.resume,
+            multipath: mp.striped,
             device: device.to_string(),
             port,
             route,
@@ -2433,9 +3186,23 @@ impl Target {
         let mut failures = 0;
         loop {
             let before = reached;
-            let e = match send_once(&self.conn, path, self.resume, require_verify, &mut reached)
+            let result = if self.multipath && !self.extra.is_empty() {
+                let mut conns = Vec::with_capacity(1 + self.extra.len());
+                conns.push(self.conn.clone());
+                conns.extend(self.extra.iter().map(|(_, c)| c.clone()));
+                send_once_multipath(
+                    &conns,
+                    path,
+                    self.resume,
+                    require_verify,
+                    MULTIPATH_MIN_BYTES,
+                    &mut reached,
+                )
                 .await
-            {
+            } else {
+                send_once(&self.conn, path, self.resume, require_verify, &mut reached).await
+            };
+            let e = match result {
                 Ok(saved) => return Ok(saved),
                 Err(e) => e,
             };
@@ -2482,10 +3249,16 @@ impl Target {
         }
     }
 
-    /// Closes the connection once the host has heard it end.
+    /// Closes the connection(s) once the host has heard them end.
     pub async fn close(self) {
         self.conn.close(0u32.into(), b"files sent");
+        for (_, conn) in &self.extra {
+            conn.close(0u32.into(), b"files sent");
+        }
         let _ = tokio::time::timeout(Duration::from_secs(2), self.endpoint.wait_idle()).await;
+        for (endpoint, _) in self.extra {
+            let _ = tokio::time::timeout(Duration::from_secs(2), endpoint.wait_idle()).await;
+        }
     }
 }
 
@@ -2495,7 +3268,7 @@ pub(crate) struct Opened {
     pub conn: quinn::Connection,
     /// The LAN ticket to redeem on `conn`, when it is a direct LAN connection.
     pub ticket: Option<LanTicket>,
-    /// `LAN` or `Tailscale`.
+    /// `LAN`, `LAN + Wi-Fi`, or `Tailscale`.
     pub via: &'static str,
 }
 
@@ -2533,12 +3306,57 @@ pub(crate) async fn open_route(device: &str, port: u16, route: Route) -> Result<
     })
 }
 
+/// Opens one or more complementary file connections to `device` for unlimited
+/// transfers: both wired LAN and Wi-Fi simultaneously when both can reach the
+/// host, falling back to a single LAN or Tailscale connection.
+pub(crate) async fn open_routes_multi(
+    device: &str,
+    port: u16,
+    route: Route,
+) -> Result<Vec<Opened>> {
+    let target = client::locate(device, port).await?;
+    let tailnet = net::client_for(Traffic::Files)?;
+    let lan = match route {
+        Route::Tailscale => None,
+        Route::Lan => Some(client::open_lan_multi(&tailnet, &target, Traffic::Files).await?),
+        Route::Auto => match client::open_lan_multi(&tailnet, &target, Traffic::Files).await {
+            Ok(lan) => Some(lan),
+            Err(e) if target.tailnet.is_none() => return Err(e),
+            Err(e) => {
+                log::info!("LAN unavailable, using Tailscale: {e:#}");
+                None
+            }
+        },
+    };
+    Ok(match lan {
+        Some(paths) => {
+            let locals: Vec<std::net::Ipv4Addr> = paths.iter().map(|p| p.local_ip).collect();
+            let via = crate::traffic::lan_route_label(&locals);
+            paths
+                .into_iter()
+                .map(|p| Opened {
+                    endpoint: p.endpoint,
+                    conn: p.conn,
+                    ticket: Some(p.ticket),
+                    via,
+                })
+                .collect()
+        }
+        None => vec![Opened {
+            conn: client::open(&tailnet, target.tailnet()?).await?,
+            endpoint: tailnet,
+            ticket: None,
+            via: "Tailscale",
+        }],
+    })
+}
+
 /// Asks the host to accept files on `conn`. Returns its name, the folder and
 /// what it supports.
 pub(crate) async fn start_files(
     conn: &quinn::Connection,
     request: Request,
-) -> Result<(String, String, FileFeatures)> {
+) -> Result<(String, String, FileFeatures, MultipathFeatures)> {
     let (mut send, mut recv) = conn.open_bi().await?;
     proto::write_msg(
         &mut send,
@@ -2548,13 +3366,13 @@ pub(crate) async fn start_files(
         },
     )
     .await?;
-    let reply = tokio::time::timeout(Duration::from_secs(8), proto::read_msg_with(&mut recv))
+    let reply = tokio::time::timeout(Duration::from_secs(8), proto::read_msg_with2(&mut recv))
         .await
         .context("the host did not answer")?
         .context("the host does not accept files this way; update Computer Link on the host")?;
     match reply {
-        Some((Reply::Files { host, folder }, features)) => Ok((host, folder, features)),
-        Some((Reply::Refused(why), _)) => bail!("the host refused: {why}"),
+        Some((Reply::Files { host, folder }, features, mp)) => Ok((host, folder, features, mp)),
+        Some((Reply::Refused(why), _, _)) => bail!("the host refused: {why}"),
         _ => bail!("the host does not accept files this way; update Computer Link on the host"),
     }
 }
@@ -2732,7 +3550,7 @@ mod tests {
         let addr = server.local_addr()?;
         let host = tokio::spawn(async move {
             let conn = server.accept().await.unwrap().await.unwrap();
-            receive_into(conn, "test".into(), &inbox).await;
+            receive_into(conn, "test".into(), Arc::new(inbox)).await;
         });
         let client = net::lan_client("127.0.0.1:0".parse()?, cert.to_vec(), Traffic::Desktop)?;
         let conn = client.connect(addr, net::CERT_NAME)?.await?;
@@ -2858,8 +3676,8 @@ mod tests {
                 let conn = incoming.await.unwrap();
                 let dir = dir.clone();
                 tokio::spawn(async move {
-                    let folder = move || anyhow::Ok(dir.clone());
-                    receive_into(conn, "laptop".into(), &folder).await
+                    let folder = Arc::new(move || anyhow::Ok(dir.clone()));
+                    receive_into(conn, "laptop".into(), folder).await
                 });
             }
         });
@@ -2929,8 +3747,8 @@ mod tests {
         let dir = inbox.clone();
         tokio::spawn(async move {
             let conn = server.accept().await.unwrap().await.unwrap();
-            let folder = move || anyhow::Ok(dir.clone());
-            receive_into(conn, "laptop".into(), &folder).await
+            let folder = Arc::new(move || anyhow::Ok(dir.clone()));
+            receive_into(conn, "laptop".into(), folder).await
         });
         let path = work.path().join("big.img");
         {
@@ -3247,8 +4065,8 @@ portal /run/user/1000/doc fuse.portal rw 0 0
                 let conn = incoming.await.unwrap();
                 let dir = dir.clone();
                 tokio::spawn(async move {
-                    let folder = move || anyhow::Ok(dir.clone());
-                    receive_into(conn, "laptop".into(), &folder).await
+                    let folder = Arc::new(move || anyhow::Ok(dir.clone()));
+                    receive_into(conn, "laptop".into(), folder).await
                 });
             }
         });
@@ -3316,8 +4134,8 @@ portal /run/user/1000/doc fuse.portal rw 0 0
         let addr = server.local_addr()?;
         tokio::spawn(async move {
             let conn = server.accept().await.unwrap().await.unwrap();
-            let folder = move || anyhow::Ok(dir.clone());
-            receive_into(conn, "laptop".into(), &folder).await;
+            let folder = Arc::new(move || anyhow::Ok(dir.clone()));
+            receive_into(conn, "laptop".into(), folder).await;
         });
 
         let client = net::lan_client("127.0.0.1:0".parse()?, cert.to_vec(), Traffic::Files)?;
@@ -3402,5 +4220,157 @@ portal /run/user/1000/doc fuse.portal rw 0 0
             "expected rate limiter to pace transfer, elapsed={:?}",
             t1.elapsed()
         );
+    }
+
+    #[tokio::test]
+    async fn multipath_striped_upload_uses_two_connections_and_verifies_sha256() -> Result<()> {
+        let inbox = tempfile::tempdir()?;
+        let source = tempfile::tempdir()?;
+        let path = source.path().join("archive.bin");
+        // 5 MB payload mixing compressible and pseudo-random segments.
+        let mut data = vec![0u8; 5 * 1024 * 1024 + 12345];
+        for (i, b) in data.iter_mut().enumerate() {
+            *b = if (i / (256 * 1024)) % 2 == 0 {
+                (i % 17) as u8
+            } else {
+                ((i.wrapping_mul(2654435761)) >> 24) as u8
+            };
+        }
+        std::fs::write(&path, &data)?;
+
+        let (server, cert) = net::test_server("127.0.0.1:0".parse()?)?;
+        let addr = server.local_addr()?;
+        let dir = inbox.path().to_path_buf();
+        let host = tokio::spawn(async move {
+            let mut tasks = tokio::task::JoinSet::new();
+            for _ in 0..2 {
+                if let Some(incoming) = server.accept().await
+                    && let Ok(conn) = incoming.await
+                {
+                    let dir = dir.clone();
+                    tasks.spawn(async move {
+                        let folder = Arc::new(move || anyhow::Ok(dir.clone()));
+                        receive_into(conn, "laptop".into(), folder).await;
+                    });
+                }
+            }
+            while tasks.join_next().await.is_some() {}
+        });
+
+        let client1 = net::lan_client("127.0.0.1:0".parse()?, cert.to_vec(), Traffic::Files)?;
+        let client2 = net::lan_client("127.0.0.1:0".parse()?, cert.to_vec(), Traffic::Files)?;
+        let conn1 = client1.connect(addr, net::CERT_NAME)?.await?;
+        let conn2 = client2.connect(addr, net::CERT_NAME)?.await?;
+
+        let mut reached = 0;
+        let sent = send_once_multipath(
+            &[conn1.clone(), conn2.clone()],
+            &path,
+            true,
+            true,
+            MULTIPATH_MIN_BYTES,
+            &mut reached,
+        )
+        .await?;
+        assert_eq!(
+            sent,
+            Sent {
+                name: "archive.bin".into(),
+                verified: true,
+                skipped: false,
+            }
+        );
+        assert_eq!(reached, data.len() as u64);
+        assert_eq!(std::fs::read(inbox.path().join("archive.bin"))?, data);
+
+        // Sending the exact same file again skips via SHA-256 duplicate check.
+        let skipped = send_once_multipath(
+            &[conn1.clone(), conn2.clone()],
+            &path,
+            true,
+            true,
+            MULTIPATH_MIN_BYTES,
+            &mut 0,
+        )
+        .await?;
+        assert_eq!(
+            skipped,
+            Sent {
+                name: "archive.bin".into(),
+                verified: true,
+                skipped: true,
+            }
+        );
+
+        conn1.close(0u32.into(), b"done");
+        conn2.close(0u32.into(), b"done");
+        host.await?;
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn multipath_striped_upload_survives_secondary_lane_dropping() -> Result<()> {
+        let inbox = tempfile::tempdir()?;
+        let source = tempfile::tempdir()?;
+        let path = source.path().join("video.bin");
+        let data: Vec<u8> = (0..(4 * 1024 * 1024 + 500))
+            .map(|i| ((i * 31 + 7) % 251) as u8)
+            .collect();
+        std::fs::write(&path, &data)?;
+
+        let (server, cert) = net::test_server("127.0.0.1:0".parse()?)?;
+        let addr = server.local_addr()?;
+        let dir = inbox.path().to_path_buf();
+        let host = tokio::spawn(async move {
+            let mut tasks = tokio::task::JoinSet::new();
+            for _ in 0..2 {
+                if let Some(incoming) = server.accept().await
+                    && let Ok(conn) = incoming.await
+                {
+                    let dir = dir.clone();
+                    tasks.spawn(async move {
+                        let folder = Arc::new(move || anyhow::Ok(dir.clone()));
+                        receive_into(conn, "laptop".into(), folder).await;
+                    });
+                }
+            }
+            while tasks.join_next().await.is_some() {}
+        });
+
+        let client1 = net::lan_client("127.0.0.1:0".parse()?, cert.to_vec(), Traffic::Files)?;
+        let client2 = net::lan_client("127.0.0.1:0".parse()?, cert.to_vec(), Traffic::Files)?;
+        let conn1 = client1.connect(addr, net::CERT_NAME)?.await?;
+        let conn2 = client2.connect(addr, net::CERT_NAME)?.await?;
+
+        // Drop the second path immediately after the transfer starts so the
+        // surviving path must rescue any requeued blocks and finish cleanly.
+        let drop_conn2 = conn2.clone();
+        tokio::spawn(async move {
+            tokio::time::sleep(Duration::from_millis(5)).await;
+            drop_conn2.close(0u32.into(), b"wifi dropped");
+        });
+
+        let sent = send_once_multipath(
+            &[conn1.clone(), conn2.clone()],
+            &path,
+            true,
+            true,
+            MULTIPATH_MIN_BYTES,
+            &mut 0,
+        )
+        .await?;
+        assert_eq!(
+            sent,
+            Sent {
+                name: "video.bin".into(),
+                verified: true,
+                skipped: false,
+            }
+        );
+        assert_eq!(std::fs::read(inbox.path().join("video.bin"))?, data);
+
+        conn1.close(0u32.into(), b"done");
+        host.await?;
+        Ok(())
     }
 }

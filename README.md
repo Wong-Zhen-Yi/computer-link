@@ -564,7 +564,14 @@ Tailscale, `lan` fails instead of using Tailscale, and `tailscale` never uses
 the LAN. LAN transfers pair over Tailscale first, the same way LAN desktop
 sessions do, so only your own devices can transfer files. They also use the
 saved pairing when Tailscale can't reach the host (see
-[LAN sessions](#lan-sessions)).
+[LAN sessions](#lan-sessions)). When the speed limit is **Unlimited** (no
+`--limit`), `cl send` and folder pushes automatically open both wired LAN
+(Ethernet) and Wi-Fi connections simultaneously whenever both can reach the
+host, striping large files (4 MB and up) across both links and distributing
+smaller files across them for combined throughput; if one link drops
+mid-transfer, the remaining link finishes the rest of the file without
+restarting. Setting a speed limit (`--limit`) keeps transfers on the single
+fastest path.
 
 The host saves received files in its Downloads folder (`XDG_DOWNLOAD_DIR` on
 Linux). To choose another folder, open **Settings → Received files** in
