@@ -16,10 +16,10 @@ use tokio::sync::{mpsc, watch};
 use winit::application::ApplicationHandler;
 use winit::dpi::{PhysicalPosition, PhysicalSize};
 use winit::event::{DeviceEvent, DeviceId, ElementState, MouseScrollDelta, WindowEvent};
-use winit::event_loop::{ActiveEventLoop, EventLoop, EventLoopProxy};
+use winit::event_loop::{ActiveEventLoop, ControlFlow, EventLoop, EventLoopProxy};
 use winit::keyboard::{KeyCode, ModifiersState, PhysicalKey};
 use winit::raw_window_handle::{HasWindowHandle, RawWindowHandle};
-use winit::window::{CursorGrabMode, CustomCursor, Fullscreen, Window, WindowId};
+use winit::window::{CursorGrabMode, CursorIcon, CustomCursor, Fullscreen, Window, WindowId};
 
 use crate::lan::saved::{self, SavedHost};
 use crate::lan::{self, Route};
@@ -33,6 +33,7 @@ use crate::proto::{
 use crate::tailnet::{self, Path};
 use crate::{clipboard, framelink, gamepad, net, pacer, performance, stages, transfer};
 
+mod fullscreen_bar;
 #[cfg(target_os = "linux")]
 mod stats_border;
 
@@ -136,6 +137,7 @@ pub fn run(opts: Options) -> Result<()> {
         sending: 0,
         capture,
         fullscreen,
+        fullscreen_bar: fullscreen_bar::FullscreenBar::new(),
         modifiers: ModifiersState::empty(),
         sent_shortcut_mods: ShortcutModifiers::default(),
         video_size,
@@ -1446,6 +1448,7 @@ struct App {
     sending: usize,
     capture: MouseCapture,
     fullscreen: bool,
+    fullscreen_bar: fullscreen_bar::FullscreenBar,
     modifiers: ModifiersState,
     sent_shortcut_mods: ShortcutModifiers,
     /// Current negotiated video size (`(width << 32) | height`), updated from
@@ -1727,6 +1730,7 @@ impl App {
         if self.capture.should_retry_grab(self.reconnecting) {
             self.set_captured(true);
         }
+        self.fullscreen_bar.raise();
         window.set_title(&self.title());
         attach_clipboard(
             &self.rt,
@@ -1736,12 +1740,18 @@ impl App {
         );
     }
 
+    fn is_mouse_captured(&self) -> bool {
+        self.capture.is_active() || self.capture.wants_capture()
+    }
+
     fn set_captured(&mut self, on: bool) -> bool {
         if on && !self.capture.can_grab(self.reconnecting) {
+            self.fullscreen_bar.set_captured(self.is_mouse_captured());
             return false;
         }
         let Some(window) = self.window.clone() else {
             self.capture.set_active(false);
+            self.fullscreen_bar.set_captured(self.is_mouse_captured());
             return false;
         };
         self.motion = (0.0, 0.0);
@@ -1755,6 +1765,7 @@ impl App {
                 .or_else(|_| window.set_cursor_grab(CursorGrabMode::Confined));
             if let Err(e) = grabbed {
                 self.capture.set_active(false);
+                self.fullscreen_bar.set_captured(self.is_mouse_captured());
                 self.show_pointer();
                 log::debug!("could not capture the mouse yet: {e}");
                 return false;
@@ -1763,6 +1774,7 @@ impl App {
             let _ = window.set_cursor_grab(CursorGrabMode::None);
         }
         self.capture.set_active(on);
+        self.fullscreen_bar.set_captured(self.is_mouse_captured());
         self.show_pointer();
         // With our own cursor hidden, the host draws its pointer into the video.
         if self.pointer.forwarded {
@@ -1790,6 +1802,10 @@ impl App {
         {
             self.set_captured(true);
         }
+        self.fullscreen_bar.set_layout(&window);
+        self.fullscreen_bar.set_captured(self.is_mouse_captured());
+        self.fullscreen_bar.set_fullscreen(on, Instant::now());
+        self.show_pointer();
     }
 
     /// Takes a pointer shape from the host and shows it.
@@ -1841,6 +1857,11 @@ impl App {
             window.set_cursor_visible(false);
             return;
         }
+        if self.fullscreen_bar.is_hovered() {
+            window.set_cursor(CursorIcon::Pointer);
+            window.set_cursor_visible(true);
+            return;
+        }
         match self
             .pointer
             .current
@@ -1851,7 +1872,10 @@ impl App {
                 window.set_cursor_visible(true);
             }
             Some(None) => window.set_cursor_visible(false),
-            None => window.set_cursor_visible(true),
+            None => {
+                window.set_cursor(CursorIcon::Default);
+                window.set_cursor_visible(true);
+            }
         }
     }
 
@@ -2029,6 +2053,11 @@ impl ApplicationHandler<UserEvent> for App {
         if grab_now == Some(true) {
             self.set_captured(true);
         }
+        self.fullscreen_bar.attach(&window);
+        self.fullscreen_bar.set_focused(focused);
+        self.fullscreen_bar.set_captured(self.is_mouse_captured());
+        self.fullscreen_bar
+            .set_fullscreen(self.fullscreen, Instant::now());
     }
 
     fn user_event(&mut self, event_loop: &ActiveEventLoop, event: UserEvent) {
@@ -2108,13 +2137,30 @@ impl ApplicationHandler<UserEvent> for App {
                 self.conn.close(0u32.into(), b"bye");
                 event_loop.exit();
             }
-            WindowEvent::Resized(_) | WindowEvent::RedrawRequested => {
+            WindowEvent::Resized(_)
+            | WindowEvent::ScaleFactorChanged { .. }
+            | WindowEvent::RedrawRequested => {
                 if let Some(m) = &mut self.media {
                     #[cfg(target_os = "linux")]
                     if let WindowEvent::Resized(size) = event {
                         m.update_stats_border(size, None);
                     }
                     m.overlay.expose();
+                }
+                if matches!(
+                    event,
+                    WindowEvent::Resized(_) | WindowEvent::ScaleFactorChanged { .. }
+                ) {
+                    if let Some(window) = self.window.clone() {
+                        let fs = window.fullscreen().is_some();
+                        if fs != self.fullscreen {
+                            self.fullscreen = fs;
+                            self.fullscreen_bar.set_fullscreen(fs, Instant::now());
+                        }
+                        self.fullscreen_bar.set_layout(&window);
+                    }
+                } else {
+                    self.fullscreen_bar.raise();
                 }
                 if matches!(event, WindowEvent::Resized(_))
                     && self.capture.should_retry_grab(self.reconnecting)
@@ -2130,8 +2176,12 @@ impl ApplicationHandler<UserEvent> for App {
                     self.sent_shortcut_mods.clear();
                     self.send(Input::ReleaseAll);
                 }
+                let bar_hover_changed = self.fullscreen_bar.set_focused(focused)
+                    | self.fullscreen_bar.set_captured(self.is_mouse_captured());
                 if let Some(on) = grab_change {
                     self.set_captured(on);
+                } else if bar_hover_changed {
+                    self.show_pointer();
                 }
             }
             WindowEvent::ModifiersChanged(m) => self.modifiers = m.state(),
@@ -2170,13 +2220,34 @@ impl ApplicationHandler<UserEvent> for App {
                 if self.capture.should_retry_grab(self.reconnecting) {
                     self.set_captured(true);
                 }
-                if self.capture.allow_absolute()
+                let bar = self
+                    .fullscreen_bar
+                    .on_cursor_moved(position, Instant::now());
+                if bar.hover_changed {
+                    self.show_pointer();
+                }
+                if !bar.consume
+                    && self.capture.allow_absolute()
                     && let Some((x, y)) = self.to_host(position)
                 {
                     self.send(Input::MouseAbs { x, y });
                 }
             }
+            WindowEvent::CursorLeft { .. } => {
+                if self.fullscreen_bar.on_cursor_left() {
+                    self.show_pointer();
+                }
+            }
             WindowEvent::MouseInput { state, button, .. } => {
+                let bar = self
+                    .fullscreen_bar
+                    .on_mouse_input(button, state, Instant::now());
+                if bar.exit_fullscreen {
+                    self.toggle_fullscreen();
+                }
+                if bar.consume {
+                    return;
+                }
                 let down = state == ElementState::Pressed;
                 if down && self.capture.should_retry_grab(self.reconnecting) {
                     self.set_captured(true);
@@ -2224,10 +2295,19 @@ impl ApplicationHandler<UserEvent> for App {
         }
     }
 
+    fn about_to_wait(&mut self, event_loop: &ActiveEventLoop) {
+        self.fullscreen_bar.poll_timeout(Instant::now());
+        match self.fullscreen_bar.next_deadline() {
+            Some(deadline) => event_loop.set_control_flow(ControlFlow::WaitUntil(deadline)),
+            None => event_loop.set_control_flow(ControlFlow::Wait),
+        }
+    }
+
     fn exiting(&mut self, _event_loop: &ActiveEventLoop) {
         self.set_captured(false);
         self.clipboard_focus.send_replace(false);
         self.gamepad = None;
+        self.fullscreen_bar.detach();
         // Stop playback before the window it draws into goes away.
         self.media = None;
         self.window = None;

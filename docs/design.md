@@ -311,7 +311,13 @@ after capture.
   `with_borderless_game(true)` on macOS to suppress menu bar and Dock hover
   popups; `--windowed` / `--fullscreen` and the launcher's Game **Fullscreen**
   switch override the initial window state, and `Ctrl+Alt+F` toggles against the
-  window's live fullscreen state). Capture intent is tracked separately from the
+  window's live fullscreen state). When fullscreen and uncaptured, moving the
+  mouse reveals a floating top-center **Exit fullscreen** pill button
+  (`client::fullscreen_bar`, rendered as an input-transparent native overlay on
+  X11, Win32, and AppKit so clicks never leak to the remote host) that
+  auto-hides after 2.5 s of pointer inactivity, hides immediately when the
+  cursor leaves the window or loses focus, and stays hidden whenever mouse
+  capture is active for gaming. Capture intent is tracked separately from the
   active OS pointer grab (`client::MouseCapture`) so Game sessions never leak
   `Input::MouseAbs` into FPS games while waiting for focus or window mapping,
   release the OS grab cleanly on focus loss and exit, and re-capture
