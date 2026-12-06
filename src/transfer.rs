@@ -25,8 +25,8 @@ use tokio::io::{AsyncReadExt, AsyncSeekExt, AsyncWriteExt};
 use crate::lan::Route;
 use crate::net::Traffic;
 use crate::proto::{
-    self, FileFeatures, FolderList, Hello, LanTicket, Reply, Request, Upload, UploadReply,
-    UploadResume,
+    self, FileFeatures, FolderFiles, FolderList, Hello, LanTicket, RemoteFile, Reply, Request,
+    Upload, UploadReply, UploadResume,
 };
 use crate::settings::Settings;
 use crate::{client, net};
@@ -319,28 +319,49 @@ fn unescape_mount_field(field: &str) -> String {
 /// Most folder names one `FolderList` carries, so it fits in one message.
 const MAX_LISTED: usize = 48 * 1024;
 
-/// The folders inside `path` (the home folder when unset), for a sender
-/// choosing where its files go. Hidden folders are left out.
-pub fn list_folders(path: Option<&str>) -> Result<FolderList> {
+/// The folders and files inside `path` (the home folder when unset), for
+/// browsing a host's files. Hidden entries and unfinished transfer parts are
+/// left out.
+pub fn list_dir(path: Option<&str>) -> Result<(FolderList, FolderFiles)> {
     let home = home()?;
     let dir = match path.map(str::trim).filter(|p| !p.is_empty()) {
         Some(path) => resolve_in(&home, path)?,
         None => simplify(home.canonicalize().unwrap_or_else(|_| home.clone())),
     };
-    let mut folders: Vec<String> = std::fs::read_dir(&dir)
+    let mut folders = Vec::new();
+    let mut files = Vec::new();
+    for entry in std::fs::read_dir(&dir)
         .with_context(|| format!("cannot list {}", dir.display()))?
-        .filter_map(|entry| {
-            let entry = entry.ok()?;
-            let name = entry.file_name().into_string().ok()?;
-            // `metadata` follows links, so linked folders are listed too.
-            let is_dir = std::fs::metadata(entry.path()).is_ok_and(|m| m.is_dir());
-            (is_dir && !name.starts_with('.')).then_some(name)
-        })
-        .collect();
+        .flatten()
+    {
+        let Ok(name) = entry.file_name().into_string() else {
+            continue;
+        };
+        if name.starts_with('.') {
+            continue;
+        }
+        // `metadata` follows links, so linked folders and files are listed too.
+        let Ok(meta) = std::fs::metadata(entry.path()) else {
+            continue;
+        };
+        if meta.is_dir() {
+            folders.push(name);
+        } else if meta.is_file() {
+            files.push(RemoteFile {
+                name,
+                bytes: meta.len(),
+            });
+        }
+    }
     folders.sort_by_key(|name| name.to_lowercase());
+    files.sort_by_key(|file| file.name.to_lowercase());
     let mut total = 0;
     folders.retain(|name| {
         total += name.len() + 2;
+        total <= MAX_LISTED
+    });
+    files.retain(|file| {
+        total += file.name.len() + 12;
         total <= MAX_LISTED
     });
     let mut places = vec![home.display().to_string()];
@@ -357,12 +378,22 @@ pub fn list_folders(path: Option<&str>) -> Result<FolderList> {
             places.push(place);
         }
     }
-    Ok(FolderList {
-        path: dir.display().to_string(),
-        parent: dir.parent().map(|p| p.display().to_string()),
-        folders,
-        places,
-    })
+    Ok((
+        FolderList {
+            path: dir.display().to_string(),
+            parent: dir.parent().map(|p| p.display().to_string()),
+            folders,
+            places,
+        },
+        FolderFiles { files },
+    ))
+}
+
+/// The folders inside `path` (the home folder when unset), for a sender
+/// choosing where its files go. Hidden folders are left out.
+#[allow(dead_code)]
+pub fn list_folders(path: Option<&str>) -> Result<FolderList> {
+    list_dir(path).map(|(list, _)| list)
 }
 
 /// Makes a file name from another computer safe to create here.
@@ -746,7 +777,7 @@ impl Part {
 
     /// Flushes the finished file and moves it into place as `name`, next to
     /// any file already called that.
-    async fn finish(self, folder: &Path, name: &str) -> Result<String> {
+    pub(crate) async fn finish(self, folder: &Path, name: &str) -> Result<String> {
         let (folder, name) = (folder.to_path_buf(), name.to_string());
         self.complete(None, move |path| persist(path, &folder, &name))
             .await
@@ -1182,41 +1213,114 @@ pub async fn send_files(
 }
 
 /// `cl send`: opens a file connection over the LAN or Tailscale, as `route`
-/// says, and sends `files` into `folder` on the host (its received-files
-/// folder when unset).
+/// says, and sends `files` (regular files or folders) into `folder` on the host
+/// (its received-files folder when unset).
 pub fn run(
     device: String,
     port: u16,
-    files: Vec<PathBuf>,
+    paths: Vec<PathBuf>,
     folder: Option<String>,
     route: Route,
 ) -> Result<()> {
-    ensure!(!files.is_empty(), "name at least one file to send");
-    for path in &files {
+    ensure!(
+        !paths.is_empty(),
+        "name at least one file or folder to send"
+    );
+    let mut regular = Vec::new();
+    let mut dirs = Vec::new();
+    for path in paths {
         let meta =
-            std::fs::metadata(path).with_context(|| format!("cannot read {}", path.display()))?;
-        ensure!(
-            meta.is_file(),
-            "{} is a folder; only files can be sent",
-            path.display()
-        );
+            std::fs::metadata(&path).with_context(|| format!("cannot read {}", path.display()))?;
+        if meta.is_dir() {
+            dirs.push(path);
+        } else if meta.is_file() {
+            regular.push(path);
+        } else {
+            bail!("{} is neither a file nor a folder", path.display());
+        }
     }
+    let total = regular.len() + dirs.len();
     tokio::runtime::Runtime::new()?.block_on(async {
-        let mut target = Target::connect(&device, port, folder, route).await?;
-        target.log_route();
         let mut failed = 0;
-        for path in &files {
-            announce(path);
-            let result = target.send(path).await;
-            if !report(path, &target.host.clone(), result) {
-                failed += 1;
+        if !regular.is_empty() {
+            let mut target = Target::connect(&device, port, folder.clone(), route).await?;
+            target.log_route();
+            for path in &regular {
+                announce(path);
+                let result = target.send(path).await;
+                if !report(path, &target.host.clone(), result) {
+                    failed += 1;
+                }
+            }
+            target.close().await;
+        }
+        for dir in &dirs {
+            let name = label(dir);
+            log::info!("sending folder {name}");
+            let remote = crate::sync::remote_subfolder(dir, folder.as_deref());
+            let opts = crate::sync::Options::new(
+                device.clone(),
+                port,
+                route,
+                dir,
+                remote.as_deref(),
+                false,
+                crate::sync::Job::default(),
+            )?;
+            match crate::sync::once(&opts).await {
+                Ok(report) if report.failed.is_empty() => {
+                    log::info!(
+                        "sent folder {name} to {} ({})",
+                        report.destination,
+                        report.summary
+                    );
+                }
+                Ok(report) => {
+                    failed += 1;
+                    log::warn!(
+                        "could not send all of folder {name}: {}",
+                        report.failed.join("; ")
+                    );
+                }
+                Err(e) => {
+                    failed += 1;
+                    log::warn!("could not send folder {name}: {e:#}");
+                }
             }
         }
-        target.close().await;
         match failed {
             0 => Ok(()),
-            n => bail!("{n} of {} files were not sent", files.len()),
+            n => bail!("{n} of {total} items were not sent"),
         }
+    })
+}
+
+/// `cl get`: downloads files or folders from `device` into `to` (this
+/// computer's received-files folder / Downloads when unset).
+pub fn run_get(
+    device: String,
+    port: u16,
+    paths: Vec<String>,
+    to: Option<PathBuf>,
+    route: Route,
+) -> Result<()> {
+    let dest = match to {
+        Some(dir) => dir,
+        None => folder()?,
+    };
+    tokio::runtime::Runtime::new()?.block_on(async {
+        let report = crate::sync::get_items(&device, port, route, &paths, &dest).await?;
+        log::info!(
+            "received {} from {} into {} over {}",
+            match report.items.len() {
+                1 => "1 item".to_string(),
+                n => format!("{n} items"),
+            },
+            report.host,
+            report.destination.display(),
+            report.via
+        );
+        Ok(())
     })
 }
 
@@ -1422,8 +1526,12 @@ pub(crate) async fn start_files(
     }
 }
 
-/// Lists folders on `device` over Tailscale, for choosing where files go.
-pub async fn remote_folders(device: &str, port: u16, path: Option<String>) -> Result<FolderList> {
+/// Lists folders and files on `device` over Tailscale.
+pub async fn remote_dir(
+    device: &str,
+    port: u16,
+    path: Option<String>,
+) -> Result<(FolderList, FolderFiles)> {
     let (addr, _) = client::resolve(device, port).await?;
     let endpoint = net::client()?;
     let conn = client::open(&endpoint, addr).await?;
@@ -1436,15 +1544,24 @@ pub async fn remote_folders(device: &str, port: u16, path: Option<String>) -> Re
         },
     )
     .await?;
-    let reply = tokio::time::timeout(Duration::from_secs(8), proto::read_msg(&mut recv))
-        .await
-        .context("the host did not answer")?;
+    let reply = tokio::time::timeout(
+        Duration::from_secs(8),
+        proto::read_msg_with::<Reply, FolderFiles>(&mut recv),
+    )
+    .await
+    .context("the host did not answer")?;
     conn.close(0u32.into(), b"folders listed");
     match reply.context("the host can't list folders; update Computer Link on the host")? {
-        Some(Reply::Folders(list)) => Ok(list),
-        Some(Reply::Refused(why)) => bail!("{why}"),
+        Some((Reply::Folders(list), files)) => Ok((list, files)),
+        Some((Reply::Refused(why), _)) => bail!("{why}"),
         _ => bail!("the host can't list folders; update Computer Link on the host"),
     }
+}
+
+/// Lists folders on `device` over Tailscale, for choosing where files go.
+#[allow(dead_code)]
+pub async fn remote_folders(device: &str, port: u16, path: Option<String>) -> Result<FolderList> {
+    remote_dir(device, port, path).await.map(|(list, _)| list)
 }
 
 pub fn size(bytes: u64) -> String {
@@ -1811,6 +1928,26 @@ portal /run/user/1000/doc fuse.portal rw 0 0
         for drive in drives {
             assert!(list.places.contains(&drive.display().to_string()));
         }
+        Ok(())
+    }
+
+    #[test]
+    fn list_dir_returns_folders_and_files_excluding_hidden() -> Result<()> {
+        let dir = tempfile::tempdir()?;
+        std::fs::create_dir(dir.path().join("Photos"))?;
+        std::fs::create_dir(dir.path().join(".hidden_dir"))?;
+        std::fs::write(dir.path().join("notes.txt"), b"hello")?;
+        std::fs::write(dir.path().join(".secret"), b"nope")?;
+
+        let (folders, files) = list_dir(Some(&dir.path().display().to_string()))?;
+        assert_eq!(folders.folders, vec!["Photos"]);
+        assert_eq!(
+            files.files,
+            vec![RemoteFile {
+                name: "notes.txt".into(),
+                bytes: 5,
+            }]
+        );
         Ok(())
     }
 }

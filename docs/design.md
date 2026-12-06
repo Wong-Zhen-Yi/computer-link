@@ -839,11 +839,13 @@ travel in one of two ways:
 A chosen `folder` is a path on the host. `~` and relative paths start at the
 host's home folder, and it must already be a folder (`transfer::chosen_folder`);
 the host never creates it. The `Reply::Files` answer carries the folder the
-files will go to, so the sender sees it before sending anything. The
-launcher's folder picker browses with `Request::Folders { path }` over
-Tailscale. The host answers `Reply::Folders(FolderList)` with the folder's
-subfolders (hidden ones left out, cut short to fit one message) and shortcuts
-to its home, Downloads and received-files folders.
+files will go to, so the sender sees it before sending anything. The launcher's remote browser browses with `Request::Folders { path }` over
+Tailscale. The host answers `Reply::Folders(FolderList)` with a `FolderFiles`
+extension appended (`write_msg_with`): `FolderList` carries subfolders (hidden
+ones left out, cut short to fit one message) and shortcuts to home, Downloads,
+received-files and mounted drives, and `FolderFiles` carries the non-hidden
+regular files with their byte sizes. Older viewers ignore the extension and
+older hosts omit it.
 
 The host saves into a hidden temporary file in the received-files folder and
 checks the length and the end of the stream. It then links the file into place
@@ -951,6 +953,12 @@ Each operation is its own bidirectional stream that starts with a `SyncOp`:
 - `MakeDir { path }` and `Delete { path, dir }` are answered with `Saved` or
   `Failed`. A folder is only deleted once it is empty, and the plan deletes
   contents first.
+- `Stat { path }` inspects one file or folder under the root and answers with a
+  single-entry `SyncListing::Entries` or `SyncListing::Failed`. `cl get` and the
+  launcher's **Get files…** browser use it to distinguish files from folders,
+  then download individual files via `SyncOp::Get` and `Part::finish` (keeping
+  existing local files with numbered names) or folders via a pull pass without
+  deletions.
 
 Paths are relative, use `/`, and are checked name by name on both sides
 (`sync::rel_path`), with no `.`, `..`, separators or NUL. On Windows,
@@ -976,9 +984,11 @@ source every 2 s (local) or 10 s (remote listing). It syncs when the source
 differs from the last synced listing and has stayed the same across two looks,
 and does a full pass every 10 minutes, or 1 minute after a pass with failures.
 
-The launcher syncs dropped folders with a child `cl sync <device> <folder>
-[<save-to>/<name>]` per folder. `interpret_session` reads the `syncing … over
-<route>`, `synced …` and `in sync: …` lines.
+The launcher sends dropped files and folders with one child `cl send` process
+(and downloads remote files or folders with `cl get`), both shown as
+`File transfer` sessions. Folder sync (`More…` › `Sync a folder…`) and
+scheduled backups (`More…` › `Back up queued folders`) remain available as
+secondary tools.
 
 ### Scheduled backups
 

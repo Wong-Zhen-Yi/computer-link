@@ -226,6 +226,20 @@ pub struct FolderList {
     pub places: Vec<String>,
 }
 
+/// One file inside a listed host folder.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct RemoteFile {
+    pub name: String,
+    pub bytes: u64,
+}
+
+/// Extension appended to `Reply::Folders`: the files inside the listed folder.
+/// Older hosts send none, and older viewers ignore it.
+#[derive(Debug, Default, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct FolderFiles {
+    pub files: Vec<RemoteFile>,
+}
+
 pub type LanTicket = [u8; 32];
 
 #[derive(Debug, Serialize, Deserialize)]
@@ -436,6 +450,9 @@ pub enum SyncOp {
     /// Delete a file, or an empty folder when `dir` is set. Answered `Saved`
     /// or `Failed`.
     Delete { path: String, dir: bool },
+    /// Inspect one file or folder under the synced root. Answered with a
+    /// single-entry `SyncListing::Entries`, or `SyncListing::Failed`.
+    Stat { path: String },
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -1696,5 +1713,50 @@ mod tests {
         let (_, files, input, media): (Reply, FileFeatures, InputFeatures, MediaFeatures) =
             split_ext3(&new_reply).unwrap();
         assert!(files.resume && input.text && media.timings);
+    }
+
+    #[test]
+    fn folders_reply_extension_and_sync_stat_keep_wire_compatibility() {
+        let reply = Reply::Folders(FolderList {
+            path: "/home/me".into(),
+            parent: Some("/home".into()),
+            folders: vec!["Docs".into()],
+            places: vec!["/home/me".into()],
+        });
+        let ext = FolderFiles {
+            files: vec![RemoteFile {
+                name: "notes.txt".into(),
+                bytes: 42,
+            }],
+        };
+        let mut framed = postcard::to_stdvec(&reply).unwrap();
+        framed.extend(postcard::to_stdvec(&ext).unwrap());
+
+        let (decoded, files): (Reply, FolderFiles) = split_ext(&framed).unwrap();
+        assert!(matches!(decoded, Reply::Folders(list) if list.path == "/home/me"));
+        assert_eq!(files, ext);
+
+        // Older viewers read `Reply::Folders` without the extension.
+        let old_view: Reply = postcard::from_bytes(&framed).unwrap();
+        assert!(matches!(old_view, Reply::Folders(list) if list.folders == ["Docs"]));
+
+        // New viewers get an empty file list from an older host.
+        let plain = postcard::to_stdvec(&reply).unwrap();
+        let (_, missing): (Reply, FolderFiles) = split_ext(&plain).unwrap();
+        assert!(missing.files.is_empty());
+
+        // `SyncOp::Stat` is appended after `Delete` (index 4 -> index 5).
+        assert_eq!(
+            postcard::to_stdvec(&SyncOp::Delete {
+                path: "a".into(),
+                dir: false,
+            })
+            .unwrap()[0],
+            4
+        );
+        assert_eq!(
+            postcard::to_stdvec(&SyncOp::Stat { path: "a".into() }).unwrap()[0],
+            5
+        );
     }
 }

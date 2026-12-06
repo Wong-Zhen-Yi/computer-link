@@ -200,7 +200,7 @@ impl Gui {
     ) {
         self.load_backups();
         for folder in folders {
-            let remote = super::sync_remote(folder, into);
+            let remote = crate::sync::remote_subfolder(folder, into);
             if let Some(existing) = self
                 .backups
                 .list

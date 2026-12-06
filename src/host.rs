@@ -979,14 +979,12 @@ async fn handle(
             return crate::load::serve(conn, send).await;
         }
         (Some(_), Request::Folders { path }) => {
-            let response =
-                match tokio::task::spawn_blocking(move || transfer::list_folders(path.as_deref()))
-                    .await?
-                {
-                    Ok(list) => Reply::Folders(list),
-                    Err(e) => Reply::Refused(format!("{e:#}")),
-                };
-            return reply(&mut send, response).await;
+            match tokio::task::spawn_blocking(move || transfer::list_dir(path.as_deref())).await? {
+                Ok((list, files)) => {
+                    return reply_with(&mut send, Reply::Folders(list), &files).await;
+                }
+                Err(e) => return reply(&mut send, Reply::Refused(format!("{e:#}"))).await,
+            }
         }
         (Some(peer), Request::Clipboard { text }) => {
             return accept_clipboard(&mut send, &peer.device, text).await;

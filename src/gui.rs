@@ -470,9 +470,19 @@ fn interpret_session(s: &mut Status, msg: &str) {
             }
             None => s.stats = format!("to {rest}"),
         }
+    } else if let Some(rest) = msg.strip_prefix("getting ") {
+        s.text = "Getting files".into();
+        match rest.rsplit_once(" over ") {
+            Some((what, route)) => {
+                s.route = route.to_owned();
+                s.stats = what.to_owned();
+            }
+            None => s.stats = rest.to_owned(),
+        }
     } else if msg.starts_with("sending ")
         || msg.starts_with("sent ")
         || msg.starts_with("could not send ")
+        || msg.starts_with("received ")
     {
         s.files = msg.to_string();
     }
@@ -495,10 +505,12 @@ impl Session {
 enum Pick {
     /// Files to queue for sending.
     Files,
-    /// A folder to queue for syncing.
+    /// A folder to queue for sending.
     Folder,
     /// The sync dialog's folder on this computer.
     SyncFolder,
+    /// Where downloaded files are saved in the Get files dialog.
+    GetDestination,
     /// Where received files are saved on this computer.
     ReceivedFolder,
 }
@@ -1017,38 +1029,48 @@ impl Gui {
         self.open_process(&args, label, profile.label(), "Connecting…", ctx);
     }
 
-    /// Sends the queued files in one `cl send`, and syncs each queued folder
-    /// into the chosen folder on the host with its own `cl sync`.
+    /// Sends all queued files and folders in one `cl send` transfer.
     fn send_files(&mut self, ctx: &egui::Context, target: String, label: String) {
+        if self.outgoing.is_empty() {
+            return;
+        }
         let chosen = self.send_folders.get(&target).cloned();
         let route = self.route_to(&target);
-        let (folders, files): (Vec<PathBuf>, Vec<PathBuf>) =
-            self.outgoing.iter().cloned().partition(|p| p.is_dir());
-        let mut left = Vec::new();
-        if !files.is_empty() {
-            let mut args = vec![
-                "send".to_string(),
-                target.clone(),
-                "--port".into(),
-                self.remote_port.to_string(),
-                format!("--via={}", route.as_arg()),
-            ];
-            if let Some(folder) = &chosen {
-                args.push(format!("--to={folder}"));
-            }
-            args.push("--".into());
-            args.extend(files.iter().map(|p| p.to_string_lossy().into_owned()));
-            if !self.open_process(&args, label.clone(), "Files", "Connecting…", ctx) {
-                left.extend(files);
-            }
+        let mut args = vec![
+            "send".to_string(),
+            target,
+            "--port".into(),
+            self.remote_port.to_string(),
+            format!("--via={}", route.as_arg()),
+        ];
+        if let Some(folder) = &chosen {
+            args.push(format!("--to={folder}"));
         }
-        for folder in folders {
-            let args = sync_args(&target, self.remote_port, route, &folder, chosen.as_deref());
-            if !self.open_process(&args, label.clone(), "Folder sync", "Connecting…", ctx) {
-                left.push(folder);
-            }
+        args.push("--".into());
+        args.extend(
+            self.outgoing
+                .iter()
+                .map(|p| p.to_string_lossy().into_owned()),
+        );
+        if self.open_process(&args, label, "File transfer", "Connecting…", ctx) {
+            self.outgoing.clear();
         }
-        self.outgoing = left;
+    }
+
+    /// Downloads remote files or folders with `cl get`.
+    pub(super) fn get_files(
+        &mut self,
+        ctx: &egui::Context,
+        target: String,
+        paths: Vec<String>,
+        to: Option<String>,
+    ) -> bool {
+        if paths.is_empty() {
+            return false;
+        }
+        let route = self.route_to(&target);
+        let args = get_args(&target, self.remote_port, route, &paths, to.as_deref());
+        self.open_process(&args, target, "File transfer", "Connecting…", ctx)
     }
 
     fn open_process(
@@ -1094,36 +1116,28 @@ impl Gui {
     }
 }
 
-/// `cl sync` arguments that mirror `folder` into a folder of the same name
-/// inside `into` on `target` (its received-files folder when unset).
-fn sync_args(
+/// `cl get` arguments for downloading `paths` from `target` into `to` (this
+/// computer's received-files folder when unset).
+fn get_args(
     target: &str,
     port: u16,
     route: Route,
-    folder: &std::path::Path,
-    into: Option<&str>,
+    paths: &[String],
+    to: Option<&str>,
 ) -> Vec<String> {
     let mut args = vec![
-        "sync".to_string(),
+        "get".to_string(),
         target.to_string(),
         "--port".into(),
         port.to_string(),
         format!("--via={}", route.as_arg()),
-        "--".into(),
-        folder.to_string_lossy().into_owned(),
     ];
-    args.extend(sync_remote(folder, into));
+    if let Some(folder) = to {
+        args.push(format!("--to={folder}"));
+    }
+    args.push("--".into());
+    args.extend(paths.iter().cloned());
     args
-}
-
-/// The folder on the host that `folder` syncs into: a folder of the same
-/// name inside `into`, or `None` for one inside its received-files folder.
-fn sync_remote(folder: &std::path::Path, into: Option<&str>) -> Option<String> {
-    let name = folder.file_name()?.to_string_lossy();
-    let into = into?.trim_end_matches(['/', '\\']);
-    // The host's own separator, so the path reads naturally there too.
-    let sep = if into.contains('\\') { '\\' } else { '/' };
-    Some(format!("{into}{sep}{name}"))
 }
 
 impl eframe::App for Gui {
@@ -1367,13 +1381,19 @@ impl Gui {
                     .await
                     .unwrap_or_default(),
                 Pick::Folder => dialog
-                    .set_title("Folder to sync")
+                    .set_title("Folder to send")
                     .pick_folder()
                     .await
                     .into_iter()
                     .collect(),
                 Pick::SyncFolder => dialog
                     .set_title("Folder on this computer")
+                    .pick_folder()
+                    .await
+                    .into_iter()
+                    .collect(),
+                Pick::GetDestination => dialog
+                    .set_title("Folder to save downloaded files")
                     .pick_folder()
                     .await
                     .into_iter()
@@ -1414,6 +1434,11 @@ impl Gui {
             Pick::SyncFolder => {
                 if let (Some(dialog), Some(path)) = (&mut self.sync_dialog, paths.first()) {
                     dialog.local = path.display().to_string();
+                }
+            }
+            Pick::GetDestination => {
+                if let (Some(browser), Some(path)) = (&mut self.browser, paths.first()) {
+                    browser.save_to = path.display().to_string();
                 }
             }
             Pick::ReceivedFolder => {
@@ -1905,25 +1930,51 @@ mod tests {
     }
 
     #[test]
-    fn folders_sync_into_the_chosen_folder() {
-        let folder = std::path::Path::new("/home/me/Photos");
-        let args = sync_args("studio", 47820, Route::Lan, folder, None);
+    fn get_transfer_builds_arguments_and_shows_progress() {
+        let args = get_args(
+            "studio",
+            47820,
+            Route::Lan,
+            &["~/Docs/report.pdf".into(), "~/Photos".into()],
+            Some("/home/me/Downloads"),
+        );
         assert_eq!(
             args,
             [
-                "sync",
+                "get",
                 "studio",
                 "--port",
                 "47820",
                 "--via=lan",
+                "--to=/home/me/Downloads",
                 "--",
-                "/home/me/Photos"
+                "~/Docs/report.pdf",
+                "~/Photos",
             ]
         );
-        let args = sync_args("studio", 47820, Route::Lan, folder, Some(r"C:\Users\me\"));
-        assert_eq!(args.last().unwrap(), r"C:\Users\me\Photos");
-        let args = sync_args("studio", 47820, Route::Lan, folder, Some("~/Backup"));
-        assert_eq!(args.last().unwrap(), "~/Backup/Photos");
+        let mut status = Status::default();
+        interpret_session(
+            &mut status,
+            "getting studio:~/Docs/report.pdf (2.0 MB) to /home/me/Downloads over LAN",
+        );
+        assert_eq!(status.text, "Getting files");
+        assert_eq!(status.route, "LAN");
+        interpret_session(&mut status, "received report.pdf (2.0 MB)");
+        assert_eq!(status.files, "received report.pdf (2.0 MB)");
+    }
+
+    #[test]
+    fn remote_subfolder_joins_with_host_separator() {
+        let folder = std::path::Path::new("/home/me/Photos");
+        assert_eq!(crate::sync::remote_subfolder(folder, None), None);
+        assert_eq!(
+            crate::sync::remote_subfolder(folder, Some(r"C:\Users\me\")),
+            Some(r"C:\Users\me\Photos".into())
+        );
+        assert_eq!(
+            crate::sync::remote_subfolder(folder, Some("~/Backup")),
+            Some("~/Backup/Photos".into())
+        );
     }
 
     #[test]

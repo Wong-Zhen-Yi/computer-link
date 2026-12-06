@@ -128,11 +128,11 @@ enum Command {
         #[command(subcommand)]
         command: Option<performance::Command>,
     },
-    /// Send files to another computer, over your LAN when both are on it.
+    /// Send files or folders to another computer, over your LAN when both are on it.
     Send {
         /// Tailscale device name or IP.
         device: String,
-        /// Files to send. Folders aren't supported; archive them first.
+        /// Files or folders to send.
         #[arg(required = true)]
         files: Vec<std::path::PathBuf>,
         /// Folder on the host to save into, which must exist. `~` and relative
@@ -140,6 +140,25 @@ enum Command {
         /// received-files folder (Downloads unless changed) is used.
         #[arg(long, value_name = "FOLDER")]
         to: Option<String>,
+        /// How to reach the host: over a shared LAN when possible (auto), the
+        /// LAN only, or Tailscale only. Devices always pair over Tailscale.
+        #[arg(long, value_enum, default_value_t = lan::Route::Auto)]
+        via: lan::Route,
+        #[arg(long, default_value_t = proto::DEFAULT_PORT, value_parser = clap::value_parser!(u16).range(1..))]
+        port: u16,
+    },
+    /// Get files or folders from another computer, over your LAN when both are on it.
+    Get {
+        /// Tailscale device name or IP.
+        device: String,
+        /// Files or folders on the other computer. `~` and relative paths start
+        /// at its home folder.
+        #[arg(required = true)]
+        paths: Vec<String>,
+        /// Folder on this computer to save into, which must exist. Without it,
+        /// your received-files folder (Downloads unless changed) is used.
+        #[arg(long, value_name = "FOLDER")]
+        to: Option<std::path::PathBuf>,
         /// How to reach the host: over a shared LAN when possible (auto), the
         /// LAN only, or Tailscale only. Devices always pair over Tailscale.
         #[arg(long, value_enum, default_value_t = lan::Route::Auto)]
@@ -403,6 +422,13 @@ fn run(cli: Cli) -> Result<()> {
             via,
             port,
         } => transfer::run(device, port, files, to, via),
+        Command::Get {
+            device,
+            paths,
+            to,
+            via,
+            port,
+        } => transfer::run_get(device, port, paths, to, via),
         Command::Sync {
             device,
             local,

@@ -382,27 +382,23 @@ window acts on it.
   minimized. An older host shows a note asking you to update it. Without a
   picture to show, the card shrinks to a line saying why, such as the device
   being offline or not hosting.
-- **Sending files.** Drop files on a session window to send them to the host,
-  over the same LAN or Tailscale path as the session. Or drop files anywhere on
+- **File transfer.** Drop files or folders on a session window or anywhere on
   the launcher (or choose them with **Add…** › **Files…** or **Folder…**), pick
-  a hosting device, and click **Send** below the screen picture. That
-  works even while the device's desktop is in use, and follows the **Connect
-  over** choice (LAN when both devices share one, by default). **Choose…** next
-  to **Save to** browses the host's folders so you can pick where the files go;
+  a hosting device, and click **Send** below the screen picture. Click **Get
+  files…** to browse the selected device's folders and files and download
+  selected items (or the whole open folder) to this computer. Both work even
+  while the device's desktop is in use, and follow the **Connect over** choice
+  (LAN when both devices share one, by default). **Choose…** next to **Save
+  to** browses the host's folders so you can pick where sent files go;
   **Default** goes back to the host's received-files folder. The launcher
-  remembers the folder for each device. A folder dropped on the launcher is
-  synced (see [Folder sync](#folder-sync)) into a folder of the same name
-  there. Send it again later and only new and changed files are copied.
-- **Folder sync with options.** **Sync…** below the screen picture opens a
-  dialog with every `cl sync` option: send to or get from the device, the
-  folder on each side (**Browse…** and **Choose…** pick them), deleting what
-  the source doesn't have, watching for changes, names to leave out, and
-  **Preview changes**, which lists what a sync would change without changing
-  anything. The sync then runs in **Sessions**, where **Stop** ends a watch.
-- **Backups.** To back up dropped folders on a schedule, click **Back up…**
-  instead and choose every hour, every 6 hours, every day or every week. Each
-  folder goes into the **Save to** folder, like a sync, and runs right away,
-  then on that schedule. See [Scheduled backups](#scheduled-backups).
+  remembers the folder for each device. Sent folders are copied into a folder
+  of the same name without deleting anything.
+- **Folder sync and scheduled backups (secondary).** **More…** below the screen
+  picture opens **Sync a folder…** (every `cl sync` option: direction, deleting
+  what the source doesn't have, watching for changes, names to leave out, and
+  **Preview changes**) and **Back up queued folders** (runs dropped folders on
+  an hourly, 6-hour, daily or weekly schedule while the launcher is open). See
+  [Folder sync](#folder-sync) and [Scheduled backups](#scheduled-backups).
 - **Sessions** shows outgoing sessions, file transfers and desktop streaming
   stats. **Activity**, at the bottom, shows session logs. Its one-line
   summary leaves out the causes of an error; expand it or hover the line for
@@ -514,39 +510,44 @@ session clipboards separate.
 
 ### File transfer
 
-Start Computer Link hosting on the receiving computer. Use `--via lan` to require
-a local-network transfer. The source files stay on the sending computer.
+Start Computer Link hosting on the other computer. Use `--via lan` to require
+a local-network transfer. Source files stay where they are.
 
 ```sh
-cl send room-pc report.pdf photos.zip
+cl send room-pc report.pdf photos.zip ~/Photos
 cl send room-pc --to ~/Documents/Work report.pdf
 cl send room-pc --via lan --to "D:\Backups" disk.img
+
+cl get room-pc ~/Documents/report.pdf ~/Photos
+cl get room-pc --to ~/Downloads --via lan "D:\Exports\clip.mp4"
 ```
 
-`--to` names a folder on the host. It must already exist. `~` and relative
-paths start at the host's home folder. `--via` works like it does for `cl
-connect`: `auto` (the default) sends over your LAN when both computers share
-one and falls back to Tailscale, `lan` fails instead of using Tailscale, and
-`tailscale` never uses the LAN. LAN transfers pair over Tailscale first, the
-same way LAN desktop sessions do, so only your own devices can send. They also
-use the saved pairing when Tailscale can't reach the host (see
+For `cl send`, `--to` names an existing folder on the host (`~` and relative
+paths start at the host's home folder). For `cl get`, `--to` names an existing
+folder on this computer (defaulting to this computer's received-files folder,
+Downloads unless changed). `--via` works like it does for `cl connect`: `auto`
+(the default) uses your LAN when both computers share one and falls back to
+Tailscale, `lan` fails instead of using Tailscale, and `tailscale` never uses
+the LAN. LAN transfers pair over Tailscale first, the same way LAN desktop
+sessions do, so only your own devices can transfer files. They also use the
+saved pairing when Tailscale can't reach the host (see
 [LAN sessions](#lan-sessions)).
 
 The host saves received files in its Downloads folder (`XDG_DOWNLOAD_DIR` on
 Linux). To choose another folder, open **Settings → Received files** in
 the host's launcher, click **Browse…** (or enter an absolute path and click
 **Use folder**). **Use Downloads** switches back. In the launcher's remote
-folder browser (**Choose…**), shortcut buttons list the host's home, Downloads,
-received-files folder, and mounted drives (drive letters on Windows, `/Volumes`
-on macOS, and mounted drives on Linux) so you can switch drives directly. The
-change applies to the next file, without restarting the host. If the chosen
-folder goes missing (for example, an unplugged drive), transfers fail instead
-of recreating it. Without `--to` (or a folder chosen in the launcher), files go
-to this folder. It never replaces an existing file: a second `report.pdf` is saved as
-`report (1).pdf`. Characters that aren't valid in file names on Windows are
-replaced with `_`. `cl send` takes files only; to copy a folder, use
-`cl sync` (below). Files go one way, from the viewer to the host. Files are accepted only from your own Tailscale devices,
-the same as desktop sessions.
+browser (**Choose…** or **Get files…**), shortcut buttons list the host's home,
+Downloads, received-files folder, and mounted drives (drive letters on Windows,
+`/Volumes` on macOS, and mounted drives on Linux) so you can switch drives
+directly. The change applies to the next file, without restarting the host. If
+the chosen folder goes missing (for example, an unplugged drive), transfers
+fail instead of recreating it. Individual files never replace an existing file:
+a second `report.pdf` is saved as `report (1).pdf`. Characters that aren't
+valid in file names on Windows are replaced with `_`. Both `cl send` and
+`cl get` accept files and folders; folders are copied into a folder of the same
+name without deleting anything. Transfers are accepted only from your own
+Tailscale devices, the same as desktop sessions.
 
 #### Large files
 
@@ -573,12 +574,13 @@ the same as desktop sessions.
 
 ### Scheduled backups
 
-The launcher can sync folders to a hosting device on a schedule. Drop one or
-more folders on the launcher, pick the device and the **Save to** folder, then
-click **Back up…** and choose how often. The **Backups** card lists each
-backup with when it last ran and what it copied. There you can change the
-schedule, run it now (**Back up now**), or remove it (files already on the
-host stay).
+As a secondary option under **More…**, the launcher can back up folders to a
+hosting device on a schedule. Drop one or more folders on the launcher (or pick
+them with **Add…** › **Folder…**), pick the device and the **Save to** folder,
+then open **More…** › **Back up queued folders** and choose how often. The
+**Backups** card lists each backup with when it last ran and what it copied.
+There you can change the schedule, run it now (**Back up now**), or remove it
+(files already on the host stay).
 
 - **Backups only run while the launcher is open**, minimized windows included.
   There's no background service. A backup that came due while the launcher
@@ -598,8 +600,8 @@ host stay).
 ### Folder sync
 
 `cl sync` mirrors a folder from this computer to a hosting device (a push), or
-from the device to this computer with `--pull`. The launcher's **Sync…** dialog
-runs the same command with the same options. Each run copies only the files
+from the device to this computer with `--pull`. In the launcher, it lives under
+**More…** › **Sync a folder…**. Each run copies only the files
 that are new or changed, compared by size and modification time. It uses the
 same LAN-or-Tailscale path and access rules as `cl send`.
 
@@ -819,7 +821,8 @@ with your devices for you:
 | Tool | What it does |
 | --- | --- |
 | `list_devices` | Lists your devices, as `cl devices` does |
-| `send_files` | Sends files to a device, as `cl send` does, with optional `to` and `via` |
+| `send_files` | Sends files or folders to a device, as `cl send` does, with optional `to` and `via` |
+| `get_files` | Downloads files or folders from a device, as `cl get` does, with optional `to` and `via` |
 | `sync_folder` | Syncs a folder to or from a device once, as `cl sync` does, with `direction` (`push` or `pull`), `delete`, `dry_run`, `exclude` and `via` |
 | `run_command` | Runs a non-interactive shell command over SSH on one of your Tailscale computers and returns the exit code, stdout, and stderr |
 | `start_session` | Opens a desktop session window on this computer, as `cl connect` does, and waits until it connects. You control the session. The agent can't see the remote screen |

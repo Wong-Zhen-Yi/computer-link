@@ -16,7 +16,7 @@ use std::process::{Command, Stdio};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
-use anyhow::{Context, Result, ensure};
+use anyhow::{Context, Result, bail, ensure};
 use serde::Deserialize;
 use serde_json::{Value, json};
 
@@ -41,7 +41,8 @@ const SESSION_WAIT: Duration = Duration::from_secs(25);
 
 const INSTRUCTIONS: &str = "Computer Link connects this computer to the user's own \
 devices on their Tailscale tailnet. Call list_devices first to find device names and which ones \
-are hosting. send_files copies local files to a device. sync_folder mirrors a folder to or from \
+are hosting. send_files copies local files or folders to a device. get_files downloads files or \
+folders from a device to this computer. sync_folder mirrors a folder to or from \
 a device, copying only what changed. run_command runs a shell command over \
 SSH on one of the user's devices and returns its exit status and output. start_session opens a \
 remote desktop window on this computer that the user watches and controls; the agent cannot see \
@@ -206,11 +207,10 @@ fn tools() -> Value {
         {
             "name": "send_files",
             "title": "Send files",
-            "description": "Send files from this computer to a hosting device. They are saved \
-                in `to`, or else its received-files folder (Downloads unless the user chose \
-                another). An \
-                existing file is never replaced; a copy gets a numbered name. Folders can't be \
-                sent; archive them first.",
+            "description": "Send files or folders from this computer to a hosting device. They \
+                are saved in `to`, or else its received-files folder (Downloads unless the user \
+                chose another). An existing file is never replaced; a copy gets a numbered name. \
+                Folders are copied into a folder of the same name without deleting anything.",
             "inputSchema": {
                 "type": "object",
                 "properties": {
@@ -219,13 +219,47 @@ fn tools() -> Value {
                         "type": "array",
                         "items": { "type": "string" },
                         "minItems": 1,
-                        "description": "Files to send. Use absolute paths.",
+                        "description": "Files or folders to send. Use absolute paths.",
                     },
                     "to": {
                         "type": "string",
                         "description": "Folder on the device to save into, which must exist. \
                             `~` and relative paths start at its home folder. Defaults to its \
                             received-files folder.",
+                    },
+                    "via": via_schema(),
+                    "port": port_schema(),
+                },
+                "required": ["device", "paths"],
+            },
+            "annotations": {
+                "readOnlyHint": false,
+                "destructiveHint": false,
+                "idempotentHint": false,
+                "openWorldHint": false,
+            },
+        },
+        {
+            "name": "get_files",
+            "title": "Get files",
+            "description": "Download files or folders from a hosting device to this computer. \
+                They are saved in `to`, or else this computer's received-files folder (Downloads \
+                unless changed). An existing file is never replaced; a copy gets a numbered name.",
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "device": device_schema(),
+                    "paths": {
+                        "type": "array",
+                        "items": { "type": "string" },
+                        "minItems": 1,
+                        "description": "Files or folders on the device. `~` and relative paths \
+                            start at its home folder.",
+                    },
+                    "to": {
+                        "type": "string",
+                        "description": "Folder on this computer to save into, which must exist. \
+                            Defaults to this computer's received-files folder.",
                     },
                     "via": via_schema(),
                     "port": port_schema(),
@@ -379,6 +413,7 @@ fn call(params: &Value, runtime: &tokio::runtime::Runtime) -> Result<Value, (i64
     let outcome = match name {
         "list_devices" => parse(args).and_then(|a: PortArgs| runtime.block_on(list_devices(a))),
         "send_files" => parse(args).and_then(|a| runtime.block_on(send_files(a))),
+        "get_files" => parse(args).and_then(|a| runtime.block_on(get_files(a))),
         "sync_folder" => parse(args).and_then(|a| runtime.block_on(sync_folder(a))),
         "run_command" => parse(args).and_then(|a| runtime.block_on(ssh::run(a))),
         "start_session" => parse(args).and_then(start_session),
@@ -466,9 +501,13 @@ struct SendArgs {
 }
 
 async fn send_files(args: SendArgs) -> Result<Reply> {
-    ensure!(!args.paths.is_empty(), "name at least one file to send");
+    ensure!(
+        !args.paths.is_empty(),
+        "name at least one file or folder to send"
+    );
     let cwd = std::env::current_dir().ok();
-    let mut files = Vec::with_capacity(args.paths.len());
+    let mut files = Vec::new();
+    let mut dirs = Vec::new();
     for path in &args.paths {
         let path = match &cwd {
             Some(cwd) if path.is_relative() => cwd.join(path),
@@ -476,38 +515,130 @@ async fn send_files(args: SendArgs) -> Result<Reply> {
         };
         let meta =
             fs::metadata(&path).with_context(|| format!("cannot read {}", path.display()))?;
-        ensure!(
-            meta.is_file(),
-            "{} is a folder; only files can be sent",
-            path.display()
-        );
-        files.push(path);
+        if meta.is_dir() {
+            dirs.push(path);
+        } else if meta.is_file() {
+            files.push(path);
+        } else {
+            bail!("{} is neither a file nor a folder", path.display());
+        }
     }
     let route = route(args.via.as_deref())?;
-    let mut target =
-        transfer::Target::connect(&args.device, check_port(args.port)?, args.to, route).await?;
-    let mut lines = vec![format!(
-        "Sending to {} over {}, into {}.",
-        target.host, target.via, target.folder
-    )];
+    let port = check_port(args.port)?;
+    let mut lines = Vec::new();
     let mut failed = 0;
-    for path in &files {
-        match target.send(path).await {
-            Ok(saved) => lines.push(format!("sent {} as {saved}", path.display())),
+    if !files.is_empty() {
+        let mut target =
+            transfer::Target::connect(&args.device, port, args.to.clone(), route).await?;
+        lines.push(format!(
+            "Sending to {} over {}, into {}.",
+            target.host, target.via, target.folder
+        ));
+        for path in &files {
+            match target.send(path).await {
+                Ok(saved) => lines.push(format!("sent {} as {saved}", path.display())),
+                Err(e) => {
+                    failed += 1;
+                    lines.push(format!("could not send {}: {e:#}", path.display()));
+                }
+            }
+        }
+        target.close().await;
+    }
+    for dir in &dirs {
+        let remote = sync::remote_subfolder(dir, args.to.as_deref());
+        let opts = sync::Options::new(
+            args.device.clone(),
+            port,
+            route,
+            dir,
+            remote.as_deref(),
+            false,
+            sync::Job::default(),
+        )?;
+        match sync::once(&opts).await {
+            Ok(report) if report.failed.is_empty() => lines.push(format!(
+                "sent folder {} to {} over {} ({})",
+                dir.display(),
+                report.destination,
+                report.via,
+                report.summary
+            )),
+            Ok(report) => {
+                failed += 1;
+                lines.push(format!(
+                    "could not send all of {}: {}",
+                    dir.display(),
+                    report.failed.join("; ")
+                ));
+            }
             Err(e) => {
                 failed += 1;
-                lines.push(format!("could not send {}: {e:#}", path.display()));
+                lines.push(format!("could not send {}: {e:#}", dir.display()));
             }
         }
     }
-    target.close().await;
+    let total = files.len() + dirs.len();
     if failed > 0 {
-        lines.push(format!("{failed} of {} files were not sent.", files.len()));
+        lines.push(format!("{failed} of {total} items were not sent."));
     }
     Ok(Reply {
         text: lines.join("\n"),
         failed: failed > 0,
     })
+}
+
+#[derive(Deserialize)]
+struct GetArgs {
+    device: String,
+    paths: Vec<String>,
+    to: Option<PathBuf>,
+    via: Option<String>,
+    #[serde(default = "default_port")]
+    port: u16,
+}
+
+async fn get_files(args: GetArgs) -> Result<Reply> {
+    ensure!(
+        !args.paths.is_empty(),
+        "name at least one file or folder to get"
+    );
+    let dest = match args.to {
+        Some(path) => match std::env::current_dir() {
+            Ok(cwd) if path.is_relative() => cwd.join(path),
+            _ => path,
+        },
+        None => transfer::folder()?,
+    };
+    let route = route(args.via.as_deref())?;
+    let report = sync::get_items(
+        &args.device,
+        check_port(args.port)?,
+        route,
+        &args.paths,
+        &dest,
+    )
+    .await?;
+    let mut lines = vec![format!(
+        "Downloaded from {} over {}, into {}.",
+        report.host,
+        report.via,
+        report.destination.display()
+    )];
+    for item in &report.items {
+        if item.dir {
+            lines.push(format!(
+                "received folder {} as {} ({})",
+                item.remote, item.saved, item.summary
+            ));
+        } else {
+            lines.push(format!(
+                "received {} as {} ({})",
+                item.remote, item.saved, item.summary
+            ));
+        }
+    }
+    Reply::ok(lines.join("\n"))
 }
 
 #[derive(Deserialize)]
@@ -755,6 +886,7 @@ mod tests {
             [
                 "list_devices",
                 "send_files",
+                "get_files",
                 "sync_folder",
                 "run_command",
                 "start_session",

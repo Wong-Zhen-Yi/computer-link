@@ -414,6 +414,10 @@ async fn serve_op(
             }
             answer(send, recv, result.map(|()| path)).await
         }
+        SyncOp::Stat { path } => {
+            let _ = recv.stop(0u32.into());
+            serve_stat(send, root, &path).await
+        }
     }
 }
 
@@ -574,6 +578,51 @@ async fn serve_get(
     send.finish()?;
     let _ = tokio::time::timeout(Duration::from_secs(5), send.stopped()).await;
     Ok(())
+}
+
+/// Describes one file or folder under `root`, for downloading individual files
+/// or distinguishing files from folders.
+async fn serve_stat(mut send: quinn::SendStream, root: &Path, rel: &str) -> Result<()> {
+    let reply = match stat_entry(root, rel).await {
+        Ok(entry) => SyncListing::Entries(vec![entry]),
+        Err(e) => SyncListing::Failed(format!("{e:#}")),
+    };
+    tokio::time::timeout(Duration::from_secs(5), async {
+        proto::write_msg(&mut send, &reply).await?;
+        send.finish()?;
+        let _ = send.stopped().await;
+        anyhow::Ok(())
+    })
+    .await?
+}
+
+async fn stat_entry(root: &Path, rel: &str) -> Result<SyncEntry> {
+    let path = rel_path(root, rel)?;
+    check_no_links(root, &path)?;
+    let meta = tokio::fs::symlink_metadata(&path)
+        .await
+        .with_context(|| format!("cannot read {rel}"))?;
+    ensure!(
+        !meta.file_type().is_symlink(),
+        "{rel} is a link, which cannot be transferred"
+    );
+    if meta.is_dir() {
+        Ok(SyncEntry {
+            path: rel.to_string(),
+            dir: true,
+            bytes: 0,
+            modified: 0,
+        })
+    } else if meta.is_file() {
+        Ok(SyncEntry {
+            path: rel.to_string(),
+            dir: false,
+            bytes: meta.len(),
+            modified: meta.modified().map(millis).unwrap_or(0),
+        })
+    } else {
+        bail!("{rel} is neither a file nor a folder");
+    }
 }
 
 /// The folder a `Request::Sync` names on this computer: `subfolder` in
@@ -813,6 +862,73 @@ impl Peer {
             return Err(e);
         }
         part.finish_replacing(&dest, time(meta.modified)).await
+    }
+
+    async fn stat(&self, rel: &str) -> Result<SyncEntry> {
+        let (mut send, mut recv) = self
+            .open(&SyncOp::Stat {
+                path: rel.to_string(),
+            })
+            .await?;
+        send.finish()?;
+        let reply: Option<SyncListing> = tokio::time::timeout(
+            Duration::from_secs(30),
+            proto::read_msg(&mut recv),
+        )
+        .await
+        .context("the host did not answer")?
+        .context(
+            "the host does not support getting individual files; update Computer Link on the host",
+        )?;
+        match reply {
+            Some(SyncListing::Entries(mut entries)) if entries.len() == 1 => Ok(entries.remove(0)),
+            Some(SyncListing::Failed(why)) => bail!("{why}"),
+            _ => bail!(
+                "the host does not support getting individual files; update Computer Link on the host"
+            ),
+        }
+    }
+
+    /// Downloads one file into `self.local` under a unique non-overwriting name,
+    /// resuming a partial copy when present.
+    async fn get_unique(&self, rel: &str, meta: Meta) -> Result<String> {
+        let safe = transfer::safe_name(rel)?;
+        let mut key = [0u8; 16];
+        key[..8].copy_from_slice(&meta.modified.to_le_bytes());
+        let id = transfer::part_id(&self.host, &key, rel, meta.bytes);
+        let mut part = Part::open(&self.local, Some(id), meta.bytes).await?;
+        let op = SyncOp::Get {
+            path: rel.to_string(),
+            bytes: meta.bytes,
+            modified: meta.modified,
+            offset: part.written,
+        };
+        let received = async {
+            let (mut send, mut recv) = self.open(&op).await?;
+            send.finish()?;
+            let reply = tokio::time::timeout(Duration::from_secs(60), proto::read_msg(&mut recv))
+                .await
+                .context("the host did not answer")??;
+            match reply {
+                Some(UploadReply::Resume { offset }) if offset == part.written => {}
+                Some(UploadReply::Failed(why)) => bail!("the host could not send it: {why}"),
+                _ => bail!("the host did not send the file"),
+            }
+            if part.written > 0 {
+                log::info!(
+                    "receiving {rel}: resuming at {} of {}",
+                    size(part.written),
+                    size(meta.bytes)
+                );
+            }
+            part.receive(&mut recv, meta.bytes, Some(rel)).await
+        }
+        .await;
+        if let Err(e) = received {
+            part.interrupted().await;
+            return Err(e);
+        }
+        part.finish(&self.local, &safe).await
     }
 }
 
@@ -1267,6 +1383,200 @@ pub async fn once(opts: &Options) -> Result<Report> {
     })
 }
 
+/// The folder on the host that `folder` copies into: a folder of the same
+/// name inside `into`, or `None` for one inside its received-files folder.
+pub fn remote_subfolder(folder: &Path, into: Option<&str>) -> Option<String> {
+    let name = folder.file_name()?.to_string_lossy();
+    let into = into?.trim_end_matches(['/', '\\']);
+    // The host's own separator, so the path reads naturally there too.
+    let sep = if into.contains('\\') { '\\' } else { '/' };
+    Some(format!("{into}{sep}{name}"))
+}
+
+/// One downloaded file or folder from `get_items`.
+#[derive(Debug, Clone)]
+pub struct GetItem {
+    pub remote: String,
+    pub saved: String,
+    pub dir: bool,
+    pub summary: String,
+}
+
+/// What `get_items` downloaded.
+#[derive(Debug)]
+pub struct GetReport {
+    pub host: String,
+    pub destination: PathBuf,
+    pub via: &'static str,
+    pub items: Vec<GetItem>,
+}
+
+/// Downloads one or more files or folders from `device` into `local_dir`.
+/// Individual files are saved under non-overwriting names (like `cl send`);
+/// folders are copied into `<local_dir>/<name>` without deleting anything.
+pub async fn get_items(
+    device: &str,
+    port: u16,
+    route: Route,
+    remote_paths: &[String],
+    local_dir: &Path,
+) -> Result<GetReport> {
+    ensure!(
+        !remote_paths.is_empty(),
+        "name at least one file or folder to get"
+    );
+    ensure!(
+        local_dir.is_dir(),
+        "there is no folder {}",
+        local_dir.display()
+    );
+    let local_dir = local_dir
+        .canonicalize()
+        .with_context(|| format!("cannot open {}", local_dir.display()))?;
+    let local_dir = transfer::simplify(local_dir);
+
+    let mut items = Vec::with_capacity(remote_paths.len());
+    let mut host_name = device.to_string();
+    let mut last_via = "Tailscale";
+
+    for raw in remote_paths {
+        let remote_path = raw.trim();
+        ensure!(!remote_path.is_empty(), "empty remote path");
+        let (parent, name) = split_remote(remote_path);
+        match name {
+            None => {
+                // Root folder like `~`, `/`, or `D:\`.
+                let opts = Options::new(
+                    device.to_string(),
+                    port,
+                    route,
+                    &local_dir,
+                    Some(remote_path),
+                    true,
+                    Job::default(),
+                )?;
+                let report = once(&opts).await?;
+                if !report.failed.is_empty() {
+                    bail!("could not get {remote_path}: {}", report.failed.join("; "));
+                }
+                last_via = report.via;
+                log::info!("received {remote_path} ({})", report.summary);
+                items.push(GetItem {
+                    remote: remote_path.to_string(),
+                    saved: local_dir.display().to_string(),
+                    dir: true,
+                    summary: report.summary,
+                });
+            }
+            Some(name) => {
+                let opts = Options {
+                    device: device.to_string(),
+                    port,
+                    route,
+                    local: local_dir.clone(),
+                    folder: parent,
+                    subfolder: None,
+                    pull: true,
+                    job: Job::default(),
+                };
+                let mut remote = Remote::connect(&opts).await?;
+                host_name.clone_from(&remote.host);
+                last_via = remote.via;
+                let entry = remote.peer.stat(&name).await;
+                let entry = match entry {
+                    Ok(entry) => entry,
+                    Err(e) => {
+                        remote.close().await;
+                        return Err(e);
+                    }
+                };
+                if entry.dir {
+                    remote.close().await;
+                    let safe = transfer::safe_name(&name)?;
+                    let dest = local_dir.join(&safe);
+                    let folder_opts = Options::new(
+                        device.to_string(),
+                        port,
+                        route,
+                        &dest,
+                        Some(remote_path),
+                        true,
+                        Job::default(),
+                    )?;
+                    log::info!(
+                        "getting folder {host_name}:{remote_path} to {} over {last_via}",
+                        dest.display()
+                    );
+                    let report = once(&folder_opts).await?;
+                    if !report.failed.is_empty() {
+                        bail!("could not get folder {name}: {}", report.failed.join("; "));
+                    }
+                    last_via = report.via;
+                    log::info!("received {safe}/ ({})", report.summary);
+                    items.push(GetItem {
+                        remote: remote_path.to_string(),
+                        saved: safe,
+                        dir: true,
+                        summary: report.summary,
+                    });
+                } else {
+                    log::info!(
+                        "getting {host_name}:{remote_path} ({}) to {} over {last_via}",
+                        size(entry.bytes),
+                        local_dir.display()
+                    );
+                    let meta = Meta {
+                        dir: false,
+                        bytes: entry.bytes,
+                        modified: entry.modified,
+                    };
+                    let mut failures = 0u32;
+                    let saved = loop {
+                        match remote.peer.get_unique(&name, meta).await {
+                            Ok(saved) => break saved,
+                            Err(e) if remote.lost() => {
+                                failures += 1;
+                                if failures > RETRIES {
+                                    remote.close().await;
+                                    return Err(e.context(format!(
+                                        "the connection dropped {RETRIES} times while getting {name}"
+                                    )));
+                                }
+                                log::warn!(
+                                    "getting {name}: the connection dropped ({e:#}), reconnecting…"
+                                );
+                                remote.reconnect(&opts).await.with_context(|| {
+                                    format!("the connection dropped ({e:#}) and did not come back")
+                                })?;
+                                last_via = remote.via;
+                            }
+                            Err(e) => {
+                                remote.close().await;
+                                return Err(e);
+                            }
+                        }
+                    };
+                    remote.close().await;
+                    log::info!("received {saved} ({})", size(entry.bytes));
+                    items.push(GetItem {
+                        remote: remote_path.to_string(),
+                        saved,
+                        dir: false,
+                        summary: size(entry.bytes),
+                    });
+                }
+            }
+        }
+    }
+
+    Ok(GetReport {
+        host: host_name,
+        destination: local_dir,
+        via: last_via,
+        items,
+    })
+}
+
 /// `cl sync`: syncs once, or with `watch` keeps syncing whenever the source
 /// changes until stopped.
 pub fn run(opts: Options, watch: bool) -> Result<()> {
@@ -1619,6 +1929,64 @@ mod tests {
                 .count()
         };
         assert_eq!(leftovers(&root) + leftovers(&pulled), 0);
+        conn.close(0u32.into(), b"done");
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn stat_and_get_unique_download_single_files_without_overwriting() -> Result<()> {
+        use crate::net::{self, Traffic};
+
+        let host_dir = tempfile::tempdir()?;
+        let local_dir = tempfile::tempdir()?;
+        std::fs::write(host_dir.path().join("report.pdf"), b"remote-version")?;
+        std::fs::create_dir_all(host_dir.path().join("Photos"))?;
+        // Pre-existing local file must be kept, not overwritten.
+        std::fs::write(local_dir.path().join("report.pdf"), b"local-version")?;
+
+        let (server, cert) = net::test_server("127.0.0.1:0".parse()?)?;
+        let addr = server.local_addr()?;
+        let root = host_dir.path().to_path_buf();
+        tokio::spawn(async move {
+            let conn = server.accept().await.unwrap().await.unwrap();
+            serve(conn, "viewer".into(), root).await;
+        });
+
+        let client = net::lan_client("127.0.0.1:0".parse()?, cert.to_vec(), Traffic::Files)?;
+        let conn = client.connect(addr, net::CERT_NAME)?.await?;
+        let peer = Peer {
+            conn: conn.clone(),
+            local: Arc::new(local_dir.path().to_path_buf()),
+            host: Arc::from("studio"),
+            pull: true,
+        };
+
+        let dir_entry = peer.stat("Photos").await?;
+        assert!(dir_entry.dir);
+
+        let file_entry = peer.stat("report.pdf").await?;
+        assert!(!file_entry.dir);
+        assert_eq!(file_entry.bytes, b"remote-version".len() as u64);
+
+        let saved = peer
+            .get_unique(
+                "report.pdf",
+                Meta {
+                    dir: false,
+                    bytes: file_entry.bytes,
+                    modified: file_entry.modified,
+                },
+            )
+            .await?;
+        assert_eq!(saved, "report (1).pdf");
+        assert_eq!(
+            std::fs::read(local_dir.path().join("report.pdf"))?,
+            b"local-version"
+        );
+        assert_eq!(
+            std::fs::read(local_dir.path().join("report (1).pdf"))?,
+            b"remote-version"
+        );
         conn.close(0u32.into(), b"done");
         Ok(())
     }

@@ -307,10 +307,10 @@ impl Gui {
                         let folders = self.outgoing.iter().filter(|p| p.is_dir()).count();
                         let label = match (count, folders) {
                             (0, _) => "Send files".to_owned(),
-                            (1, 1) => "Sync 1 folder".to_owned(),
+                            (1, 1) => "Send 1 folder".to_owned(),
                             (1, _) => "Send 1 file".to_owned(),
                             (n, 0) => format!("Send {n} files"),
-                            (n, f) if n == f => format!("Sync {n} folders"),
+                            (n, f) if n == f => format!("Send {n} folders"),
                             (n, _) => format!("Send {n} items"),
                         };
                         let route = match self.route {
@@ -322,12 +322,11 @@ impl Gui {
                         if ui
                             .add_enabled(available && count > 0, send)
                             .on_hover_text(format!(
-                                "{route} Existing files are kept. A folder is synced into a \
-                                 folder of the same name: only new and changed files are \
-                                 copied, and nothing is deleted."
+                                "{route} Existing files are kept. Folders are copied into a \
+                                 folder of the same name without deleting anything."
                             ))
                             .on_disabled_hover_text(
-                                "Drop files on this window, or choose them with Add…",
+                                "Drop files or folders on this window, or choose them with Add…",
                             )
                             .clicked()
                         {
@@ -349,38 +348,56 @@ impl Gui {
                         if let Some(what) = pick {
                             self.pick(ui.ctx(), what);
                         }
-                        let sync = Button::new("Sync…").kind(Kind::Ghost);
+                        let get = Button::new("Get files…").kind(Kind::Ghost);
                         if ui
-                            .add_enabled(available && !target.is_empty(), sync)
-                            .on_hover_text(
-                                "Sync a folder either way, with deleting, watching for changes, \
-                                 leaving names out and a preview",
-                            )
+                            .add_enabled(available && !target.is_empty(), get)
+                            .on_hover_text("Browse and download files or folders from this device")
                             .clicked()
                         {
+                            self.get_files_browser(ui.ctx(), target.to_owned());
+                        }
+                        let more = Button::new("More…").kind(Kind::Ghost);
+                        let response = ui
+                            .add_enabled(!target.is_empty(), more)
+                            .on_hover_text("Folder sync and scheduled backups");
+                        let mut open_sync = false;
+                        let mut backup_every = None;
+                        egui::Popup::menu(&response).show(|ui| {
+                            if ui
+                                .add_enabled(available, egui::Button::new("Sync a folder…"))
+                                .on_hover_text(
+                                    "Mirror a folder either way, with deleting, watching for \
+                                     changes, leaving names out and a preview",
+                                )
+                                .clicked()
+                            {
+                                open_sync = true;
+                            }
+                            // Only the launcher runs scheduled backups.
+                            if self.launcher.is_some() {
+                                ui.separator();
+                                ui.add_enabled_ui(folders > 0, |ui| {
+                                    ui.menu_button("Back up queued folders", |ui| {
+                                        for every in backups::Every::ALL {
+                                            if ui.button(every.label()).clicked() {
+                                                backup_every = Some(every);
+                                            }
+                                        }
+                                    })
+                                    .response
+                                    .on_disabled_hover_text(
+                                        "Queue a folder first with Add… › Folder… or by dropping \
+                                         one here",
+                                    );
+                                });
+                            }
+                        });
+                        if open_sync {
                             let queued = self.outgoing.iter().find(|p| p.is_dir()).cloned();
                             self.sync_dialog = Some(SyncDialog::new(target.to_owned(), queued));
                         }
-                        // Only the launcher runs backups.
-                        if folders > 0 && self.launcher.is_some() {
-                            let button = Button::new("Back up…").kind(Kind::Ghost);
-                            let response =
-                                ui.add_enabled(!target.is_empty(), button).on_hover_text(
-                                    "Back up the queued folders to this device on a schedule, \
-                                     into the Save to folder, while Computer Link is open. \
-                                     Nothing is deleted on the host.",
-                                );
-                            let mut chosen = None;
-                            egui::Popup::menu(&response).show(|ui| {
-                                for every in backups::Every::ALL {
-                                    if ui.button(every.label()).clicked() {
-                                        chosen = Some(every);
-                                    }
-                                }
-                            });
-                            if let Some(every) = chosen {
-                                self.back_up_queued(target, every);
-                            }
+                        if let Some(every) = backup_every {
+                            self.back_up_queued(target, every);
                         }
                         if count > 0 && ui.add(Button::new("Clear").kind(Kind::Ghost)).clicked() {
                             self.outgoing.clear();
