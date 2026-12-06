@@ -1092,17 +1092,29 @@ sizes). Each copy passes the current destination to `cl send --replace` or
 `cl get --replace` (which atomically replace differing files via
 `SyncOp::Put` / `SyncOp::Get` and skip identical ones instead of saving
 numbered `(1)` duplicates). **Sync** opens the 1-to-1 sync dialog and runs
-`sync::audit_folders`, recursively listing both folders via `SyncOp::List`,
-fast-matching files whose size and modification time already agree (hashing
-timestamp-differing files by SHA-256, with an on-demand **Deep verify
-(SHA-256)** option to hash every same-sized file), and detecting one-sided
-extras, type mismatches, and numbered double-send copies (`name (1).ext`
-beside `name.ext`). From the dialog, `sync::sync_folders_1to1` resolves all
-issues (mirror local → remote, mirror remote → local, two-way merge with
-conflict preference, or clean double sends) and re-audits both trees to confirm
-a 1-to-1 match. The launcher parses aggregate folder progress and ETA from the
-child process, alongside launcher-only records for the source path, sampled
-file, and files confirmed in the current pass.
+`sync::audit_folders`, recursively listing both folders via `SyncOp::List`
+(with an optional `SyncListingStamps` trailing extension carrying per-file OS
+identity stamps that older hosts omit and older clients ignore). By default,
+**Fast sync (names and sizes)** (`FolderCompareMode::NamesAndSizes`) compares
+only relative paths, entry types, and byte sizes — ignoring modification
+timestamps and content hashes so same-path, same-size files are skipped without
+comparison hashing across scan, Mirror/Merge apply, and post-sync check
+(actual file transfers still keep transfer integrity checks). Turning Fast sync
+off uses `FolderCompareMode::Standard`, which fast-matches files whose size and
+modification time agree, SHA-256 checks timestamp-differing files, and reuses a
+per-folder-pair `FolderSyncCache` (keyed by size, exact mtime, and file
+identity stamp) across initial audit, apply, retries, and post-sync
+verification so unchanged files are not re-hashed, while rechecking any file
+whose identity or metadata changes. **Deep verify (SHA-256)**
+(`FolderCompareMode::DeepHash`) bypasses cached comparisons and hashes every
+same-sized file on both sides from disk; unavailable remote hashes on older
+peers never mark unverified files as identical. From the dialog,
+`sync::sync_folders_1to1` resolves all issues (mirror local → remote, mirror
+remote → local, two-way merge with conflict preference, or clean double sends)
+and re-audits both trees under the active comparison policy. The launcher
+parses aggregate folder progress and ETA from the child process, alongside
+launcher-only records for the source path, sampled file, and files confirmed in
+the current pass.
 
 ### Scheduled backups
 

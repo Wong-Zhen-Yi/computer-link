@@ -262,12 +262,13 @@ struct PaneAction {
 /// Background folder audit message for the two open folders.
 enum FolderAuditEvent {
     Progress(crate::sync::FolderSyncProgress),
-    Done(Result<crate::sync::FolderSyncAudit>),
+    Done(Box<Result<crate::sync::FolderSyncAudit>>),
 }
 
 struct FolderAuditTask {
     local: String,
     remote: String,
+    compare_mode: crate::sync::FolderCompareMode,
     progress: crate::sync::FolderSyncProgress,
     rx: tokio::sync::mpsc::UnboundedReceiver<FolderAuditEvent>,
     handle: tokio::task::AbortHandle,
@@ -294,6 +295,7 @@ enum FolderSyncApplyEvent {
 struct FolderSyncApplyTask {
     local: String,
     remote: String,
+    compare_mode: crate::sync::FolderCompareMode,
     progress: crate::sync::FolderSyncProgress,
     rx: tokio::sync::mpsc::UnboundedReceiver<FolderSyncApplyEvent>,
     handle: tokio::task::AbortHandle,
@@ -336,12 +338,17 @@ pub(super) struct TwoPaneBrowser {
     sync_dialog_open: bool,
     /// Whether to remove numbered double sends (`name (1).ext`) when syncing.
     sync_clean_double_sends: bool,
+    /// Whether two-pane folder sync compares only relative paths and byte sizes
+    /// (skipping timestamps and content hashes). Enabled by default.
+    sync_fast_names_and_sizes: bool,
     /// Conflict resolution rule for two-way merge.
     sync_merge_conflict: crate::sync::MergeConflict,
-    /// In-flight recursive folder audit (SHA-256 + extras + double sends).
+    /// In-flight recursive folder audit.
     sync_audit_task: Option<FolderAuditTask>,
     /// Most recent recursive folder audit for the currently open folders.
     sync_audit_result: Option<FolderAuditResult>,
+    /// Reusable SHA-256 comparison cache for the currently open folder pair.
+    sync_cache: Option<(String, String, crate::sync::FolderSyncCache)>,
     /// In-flight 1-to-1 sync execution.
     sync_apply_task: Option<FolderSyncApplyTask>,
     /// Summary of the most recent completed sync action in these folders.
@@ -368,9 +375,11 @@ impl TwoPaneBrowser {
             seen_finished_transfers: BTreeSet::new(),
             sync_dialog_open: false,
             sync_clean_double_sends: true,
+            sync_fast_names_and_sizes: true,
             sync_merge_conflict: crate::sync::MergeConflict::Newer,
             sync_audit_task: None,
             sync_audit_result: None,
+            sync_cache: None,
             sync_apply_task: None,
             sync_last_summary: None,
         }
@@ -380,6 +389,7 @@ impl TwoPaneBrowser {
         self.sync_dialog_open = false;
         self.sync_audit_task = None;
         self.sync_audit_result = None;
+        self.sync_cache = None;
         self.sync_apply_task = None;
         self.sync_last_summary = None;
     }
@@ -399,6 +409,33 @@ impl TwoPaneBrowser {
         (self.local.current_path() == Some(res.local.as_str())
             && self.remote.current_path() == Some(res.remote.as_str()))
         .then_some(&res.outcome)
+    }
+
+    fn current_sync_cache(&self) -> Option<&crate::sync::FolderSyncCache> {
+        let (local, remote, cache) = self.sync_cache.as_ref()?;
+        (self.local.current_path() == Some(local.as_str())
+            && self.remote.current_path() == Some(remote.as_str()))
+        .then_some(cache)
+    }
+
+    fn sync_compare_mode(&self) -> crate::sync::FolderCompareMode {
+        if self.sync_fast_names_and_sizes {
+            crate::sync::FolderCompareMode::NamesAndSizes
+        } else {
+            crate::sync::FolderCompareMode::Standard
+        }
+    }
+
+    fn apply_compare_mode(&self) -> crate::sync::FolderCompareMode {
+        match self.current_audit() {
+            Some(Ok(audit))
+                if audit.compare_mode == crate::sync::FolderCompareMode::DeepHash
+                    || !audit.content_mismatch.is_empty() =>
+            {
+                crate::sync::FolderCompareMode::Standard
+            }
+            _ => self.sync_compare_mode(),
+        }
     }
 
     fn current_sync_summary(&self) -> Option<&SyncLastSummary> {
@@ -424,7 +461,7 @@ impl TwoPaneBrowser {
                         audit_done = Some((
                             task.local.clone(),
                             task.remote.clone(),
-                            result.map_err(|e| format!("{e:#}")),
+                            (*result).map_err(|e| format!("{e:#}")),
                         ));
                         break;
                     }
@@ -441,6 +478,9 @@ impl TwoPaneBrowser {
             if self.local.current_path() == Some(local.as_str())
                 && self.remote.current_path() == Some(remote.as_str())
             {
+                if let Ok(audit) = &outcome {
+                    self.sync_cache = Some((local.clone(), remote.clone(), audit.cache.clone()));
+                }
                 self.sync_audit_result = Some(FolderAuditResult {
                     local,
                     remote,
@@ -488,6 +528,8 @@ impl TwoPaneBrowser {
             match outcome {
                 Ok(report) => {
                     if same_folders {
+                        self.sync_cache =
+                            Some((local.clone(), remote.clone(), report.audit.cache.clone()));
                         let summary_text = format_sync_summary(&report);
                         self.sync_last_summary = Some(SyncLastSummary {
                             local: local.clone(),
@@ -606,7 +648,11 @@ impl Gui {
         }
     }
 
-    fn start_folder_audit(&mut self, ctx: &egui::Context, deep_hash: bool) {
+    fn start_folder_audit(
+        &mut self,
+        ctx: &egui::Context,
+        compare_mode: crate::sync::FolderCompareMode,
+    ) {
         let Some(browser) = &self.two_pane else {
             return;
         };
@@ -615,6 +661,11 @@ impl Gui {
             browser.remote.current_path().map(str::to_owned),
         ) else {
             return;
+        };
+        let prior_cache = if compare_mode == crate::sync::FolderCompareMode::DeepHash {
+            None
+        } else {
+            browser.current_sync_cache().cloned()
         };
         let device = browser.device.clone();
         let route = self.route_to(&device);
@@ -634,7 +685,8 @@ impl Gui {
                     route,
                     &local_path,
                     &remote_path,
-                    deep_hash,
+                    compare_mode,
+                    prior_cache,
                     move |progress| {
                         let _ = tx_progress.send(FolderAuditEvent::Progress(progress));
                         ctx_progress.request_repaint();
@@ -644,7 +696,7 @@ impl Gui {
                 if let Err(e) = &result {
                     log::warn!("folder sync audit failed for {device}: {e:#}");
                 }
-                let _ = tx.send(FolderAuditEvent::Done(result));
+                let _ = tx.send(FolderAuditEvent::Done(Box::new(result)));
                 ctx.request_repaint();
             })
             .abort_handle();
@@ -654,6 +706,7 @@ impl Gui {
             browser.sync_audit_task = Some(FolderAuditTask {
                 local,
                 remote,
+                compare_mode,
                 progress: crate::sync::FolderSyncProgress {
                     stage: "Listing folders…".to_owned(),
                     done: 0,
@@ -675,10 +728,14 @@ impl Gui {
         ) else {
             return;
         };
+        let compare_mode = browser.apply_compare_mode();
         let force_copy: Vec<String> = match browser.current_audit() {
-            Some(Ok(audit)) => audit.content_mismatch.clone(),
+            Some(Ok(audit)) if compare_mode != crate::sync::FolderCompareMode::NamesAndSizes => {
+                audit.content_mismatch.clone()
+            }
             _ => Vec::new(),
         };
+        let prior_cache = browser.current_sync_cache().cloned();
         let device = browser.device.clone();
         let route = self.route_to(&device);
         let port = self.remote_port;
@@ -698,7 +755,9 @@ impl Gui {
                     &local_path,
                     &remote_path,
                     mode,
+                    compare_mode,
                     &force_copy,
+                    prior_cache,
                     move |progress| {
                         let _ = tx_progress.send(FolderSyncApplyEvent::Progress(progress));
                         ctx_progress.request_repaint();
@@ -718,6 +777,7 @@ impl Gui {
             browser.sync_apply_task = Some(FolderSyncApplyTask {
                 local,
                 remote,
+                compare_mode,
                 progress: crate::sync::FolderSyncProgress {
                     stage: "Starting sync…".to_owned(),
                     done: 0,
@@ -1223,7 +1283,13 @@ impl Gui {
                 browser.sync_dialog_open = true;
             }
             if need_audit {
-                self.start_folder_audit(ui.ctx(), false);
+                let mode = self
+                    .two_pane
+                    .as_ref()
+                    .map_or(crate::sync::FolderCompareMode::NamesAndSizes, |b| {
+                        b.sync_compare_mode()
+                    });
+                self.start_folder_audit(ui.ctx(), mode);
             }
         }
         if send_selected
@@ -1287,7 +1353,7 @@ impl Gui {
 
     fn show_sync_dialog(&mut self, ctx: &egui::Context, me: &str) {
         let mut close_dialog = false;
-        let mut start_audit: Option<bool> = None;
+        let mut start_audit: Option<crate::sync::FolderCompareMode> = None;
         let mut apply_mode: Option<crate::sync::FolderSyncMode> = None;
 
         let Some(browser) = &mut self.two_pane else {
@@ -1347,13 +1413,34 @@ impl Gui {
                 if let Some(pct) = (p.done * 100).checked_div(p.total) {
                     paint_progress_bar(ui, pct.min(100) as u8, theme::ACCENT);
                 }
+                let detail = if task.compare_mode == crate::sync::FolderCompareMode::NamesAndSizes {
+                    "Updating files and checking both folders by name and size…"
+                } else {
+                    "Updating files and verifying both folders…"
+                };
+                ui.label(RichText::new(detail).small().color(theme::MUTED));
+                return header_close;
+            }
+
+            let mut fast_sync = browser.sync_fast_names_and_sizes;
+            ui.horizontal_wrapped(|ui| {
+                ui.spacing_mut().item_spacing.x = 6.0;
+                ui.checkbox(&mut fast_sync, "Fast sync (names and sizes)")
+                    .on_hover_text(
+                        "Compare only relative paths and byte sizes; ignores modification \
+                         timestamps and content hashes. Same-size edits are skipped.",
+                    );
                 ui.label(
-                    RichText::new("Updating files and verifying both folders by SHA-256…")
+                    RichText::new("Ignores timestamps & hashes — same-size edits are skipped")
                         .small()
                         .color(theme::MUTED),
                 );
-                return header_close;
+            });
+            if fast_sync != browser.sync_fast_names_and_sizes {
+                browser.sync_fast_names_and_sizes = fast_sync;
+                start_audit = Some(browser.sync_compare_mode());
             }
+            ui.add_space(2.0);
 
             if let Some(task) = &browser.sync_audit_task {
                 let p = &task.progress;
@@ -1365,13 +1452,18 @@ impl Gui {
                 if let Some(pct) = (p.done * 100).checked_div(p.total) {
                     paint_progress_bar(ui, pct.min(100) as u8, theme::ACCENT);
                 }
-                ui.label(
-                    RichText::new(
-                        "Scanning both folders for differences, extras, and double sends…",
-                    )
-                    .small()
-                    .color(theme::MUTED),
-                );
+                let scan_detail = match task.compare_mode {
+                    crate::sync::FolderCompareMode::NamesAndSizes => {
+                        "Scanning both folders by name and size…"
+                    }
+                    crate::sync::FolderCompareMode::DeepHash => {
+                        "Hashing every same-sized file on both sides by SHA-256…"
+                    }
+                    crate::sync::FolderCompareMode::Standard => {
+                        "Scanning both folders for differences, extras, and double sends…"
+                    }
+                };
+                ui.label(RichText::new(scan_detail).small().color(theme::MUTED));
                 return header_close;
             }
 
@@ -1419,6 +1511,7 @@ impl Gui {
             }
 
             let audit_outcome = browser.current_audit().cloned();
+            let selected_compare_mode = browser.sync_compare_mode();
             match audit_outcome {
                 None => {
                     ui.label(
@@ -1430,7 +1523,7 @@ impl Gui {
                             .add(Button::new("Scan now").kind(Kind::Primary).height(30.0))
                             .clicked()
                         {
-                            start_audit = Some(false);
+                            start_audit = Some(selected_compare_mode);
                         }
                     });
                 }
@@ -1448,7 +1541,7 @@ impl Gui {
                             .add(Button::new("Retry scan").kind(Kind::Primary).height(28.0))
                             .clicked()
                         {
-                            start_audit = Some(false);
+                            start_audit = Some(selected_compare_mode);
                         }
                         if ui
                             .add(Button::new("Close").kind(Kind::Ghost).height(28.0))
@@ -1459,7 +1552,9 @@ impl Gui {
                     });
                 }
                 Some(Ok(audit)) => {
-                    if !audit.hash_supported {
+                    if audit.compare_mode != crate::sync::FolderCompareMode::NamesAndSizes
+                        && !audit.hash_supported
+                    {
                         egui::Frame::new()
                             .fill(theme::AMBER_SOFT)
                             .stroke(Stroke::new(1.0, theme::AMBER))
@@ -1505,6 +1600,15 @@ impl Gui {
                                         if files == 1 { "" } else { "s" },
                                         if dirs == 1 { "" } else { "s" },
                                     )
+                                } else if audit.compare_mode
+                                    == crate::sync::FolderCompareMode::NamesAndSizes
+                                {
+                                    format!(
+                                        "{files} file{} matched by name and size · \
+                                         {dirs} subfolder{} matched · 0 issues",
+                                        if files == 1 { "" } else { "s" },
+                                        if dirs == 1 { "" } else { "s" },
+                                    )
                                 } else {
                                     format!(
                                         "{files} file{} matched · {dirs} subfolder{} matched · 0 issues",
@@ -1520,7 +1624,7 @@ impl Gui {
                                 .add(Button::new("Re-scan").kind(Kind::Outline).height(28.0))
                                 .clicked()
                             {
-                                start_audit = Some(false);
+                                start_audit = Some(selected_compare_mode);
                             }
                             if !audit.deep_verified
                                 && ui
@@ -1534,7 +1638,7 @@ impl Gui {
                                     )
                                     .clicked()
                             {
-                                start_audit = Some(true);
+                                start_audit = Some(crate::sync::FolderCompareMode::DeepHash);
                             }
                             ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
                                 if ui
@@ -1553,9 +1657,16 @@ impl Gui {
                             .auto_shrink([false, true])
                             .show(ui, |ui| {
                                 // Issue breakdown
+                                let match_word = if audit.compare_mode
+                                    == crate::sync::FolderCompareMode::NamesAndSizes
+                                {
+                                    "matched"
+                                } else {
+                                    "identical"
+                                };
                                 ui.label(
                                     RichText::new(format!(
-                                        "{} issue{} found ({}% synced · {} identical)",
+                                        "{} issue{} found ({}% synced · {} {match_word})",
                                         audit.issue_count(),
                                         if audit.issue_count() == 1 { "" } else { "s" },
                                         audit.percent(),
@@ -1641,6 +1752,17 @@ impl Gui {
                                                 theme::AMBER,
                                                 &format!("{} only on {device}", audit.only_remote.len()),
                                                 &format_path_sample(&audit.only_remote),
+                                            );
+                                        }
+                                        if audit.unverified_files > 0 {
+                                            sync_issue_row(
+                                                ui,
+                                                theme::AMBER,
+                                                &format!(
+                                                    "{} unverified (SHA-256 unavailable on {device})",
+                                                    audit.unverified_files
+                                                ),
+                                                "",
                                             );
                                         }
                                         if !audit.errors.is_empty() {
@@ -1801,7 +1923,7 @@ impl Gui {
                                 .add(Button::new("Re-scan").kind(Kind::Ghost).height(28.0))
                                 .clicked()
                             {
-                                start_audit = Some(false);
+                                start_audit = Some(selected_compare_mode);
                             }
                             if !audit.deep_verified
                                 && ui
@@ -1815,7 +1937,7 @@ impl Gui {
                                     )
                                     .clicked()
                             {
-                                start_audit = Some(true);
+                                start_audit = Some(crate::sync::FolderCompareMode::DeepHash);
                             }
                             ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
                                 if ui
@@ -1842,8 +1964,8 @@ impl Gui {
             }
             return;
         }
-        if let Some(deep) = start_audit {
-            self.start_folder_audit(ctx, deep);
+        if let Some(compare_mode) = start_audit {
+            self.start_folder_audit(ctx, compare_mode);
         } else if let Some(mode) = apply_mode {
             self.start_folder_sync_apply(ctx, mode);
         }
@@ -3347,7 +3469,9 @@ fn format_audit_pill(
             );
         }
     };
-    if !audit.hash_supported {
+    if audit.compare_mode != crate::sync::FolderCompareMode::NamesAndSizes
+        && (!audit.hash_supported || audit.unverified_files > 0)
+    {
         return (
             "Update host to verify".to_owned(),
             theme::AMBER,
@@ -3360,6 +3484,25 @@ fn format_audit_pill(
     }
     if audit.is_synced() {
         let files = audit.verified_files;
+        if audit.compare_mode == crate::sync::FolderCompareMode::NamesAndSizes {
+            let label = if files == 0 && audit.matched_dirs == 0 {
+                "✓ 100% synced · both empty".to_owned()
+            } else {
+                let noun = if files == 1 { "file" } else { "files" };
+                format!("✓ 100% synced · {files} {noun} matched")
+            };
+            let tip = format!(
+                "Folders between {me} and {device} match by name and size:\n\
+                 • {} file{} matched by name and size (same-size edits skipped)\n\
+                 • {} subfolder{} matched\n\
+                 • 0 missing, extra, or different-size files",
+                audit.verified_files,
+                if audit.verified_files == 1 { "" } else { "s" },
+                audit.matched_dirs,
+                if audit.matched_dirs == 1 { "" } else { "s" },
+            );
+            return (label, theme::GREEN, theme::GREEN_SOFT, tip);
+        }
         let label = if files == 0 && audit.matched_dirs == 0 {
             "✓ 100% synced · both empty".to_owned()
         } else {
@@ -4040,5 +4183,98 @@ mod tests {
         assert!(texts.iter().any(|t| t == "Drives"), "texts: {texts:?}");
         assert!(texts.iter().any(|t| t == "Root /"), "texts: {texts:?}");
         assert!(texts.iter().any(|t| t == "New Volume"), "texts: {texts:?}");
+    }
+
+    #[test]
+    fn fast_sync_is_default_and_deep_verify_apply_uses_standard_mode() {
+        let mut browser = TwoPaneBrowser::new("studio".into());
+        assert!(browser.sync_fast_names_and_sizes);
+        assert_eq!(
+            browser.sync_compare_mode(),
+            crate::sync::FolderCompareMode::NamesAndSizes
+        );
+        assert_eq!(
+            browser.apply_compare_mode(),
+            crate::sync::FolderCompareMode::NamesAndSizes
+        );
+
+        browser.local.list = Some(FolderList {
+            path: "/local/dir".into(),
+            parent: None,
+            folders: vec![],
+            places: vec![],
+        });
+        browser.remote.list = Some(FolderList {
+            path: "/remote/dir".into(),
+            parent: None,
+            folders: vec![],
+            places: vec![],
+        });
+        browser.sync_cache = Some((
+            "/local/dir".into(),
+            "/remote/dir".into(),
+            crate::sync::FolderSyncCache::default(),
+        ));
+        assert!(browser.current_sync_cache().is_some());
+
+        // An explicit Deep verify audit finding a content mismatch must apply
+        // with Standard mode so Mirror/Merge repairs the mismatch.
+        browser.sync_audit_result = Some(FolderAuditResult {
+            local: "/local/dir".into(),
+            remote: "/remote/dir".into(),
+            outcome: Ok(crate::sync::FolderSyncAudit {
+                content_mismatch: vec!["clip.mp4".into()],
+                hash_supported: true,
+                deep_verified: true,
+                compare_mode: crate::sync::FolderCompareMode::DeepHash,
+                ..Default::default()
+            }),
+        });
+        assert_eq!(
+            browser.apply_compare_mode(),
+            crate::sync::FolderCompareMode::Standard
+        );
+
+        // Navigating clears cached audit/hash state for the previous pair while
+        // preserving the user's Fast sync preference.
+        browser.clear_sync();
+        assert!(browser.current_sync_cache().is_none());
+        assert!(browser.sync_fast_names_and_sizes);
+
+        // Unchecking Fast sync switches both scan and apply to Standard mode.
+        browser.sync_fast_names_and_sizes = false;
+        assert_eq!(
+            browser.sync_compare_mode(),
+            crate::sync::FolderCompareMode::Standard
+        );
+        assert_eq!(
+            browser.apply_compare_mode(),
+            crate::sync::FolderCompareMode::Standard
+        );
+
+        // Fast sync pill wording reflects name-and-size matching rather than SHA-256.
+        let fast_audit = crate::sync::FolderSyncAudit {
+            verified_files: 5,
+            matched_dirs: 2,
+            hash_supported: false,
+            compare_mode: crate::sync::FolderCompareMode::NamesAndSizes,
+            ..Default::default()
+        };
+        let (label, fg, _, tip) = format_audit_pill(&Ok(fast_audit), "laptop", "studio");
+        assert_eq!(label, "✓ 100% synced · 5 files matched");
+        assert_eq!(fg, theme::GREEN);
+        assert!(tip.contains("name and size"));
+
+        // Standard audit with unverified files never claims 100% synced.
+        let unverified_audit = crate::sync::FolderSyncAudit {
+            verified_files: 1,
+            unverified_files: 2,
+            hash_supported: false,
+            compare_mode: crate::sync::FolderCompareMode::Standard,
+            ..Default::default()
+        };
+        let (label, fg, _, _) = format_audit_pill(&Ok(unverified_audit), "laptop", "studio");
+        assert_eq!(label, "Update host to verify");
+        assert_eq!(fg, theme::AMBER);
     }
 }

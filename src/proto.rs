@@ -538,6 +538,14 @@ pub struct SyncEntry {
     pub modified: i64,
 }
 
+/// Optional per-entry file identity stamps following `SyncListing::Entries`
+/// (`write_msg_with`), in the same order as `entries` (all zeros for folders).
+/// Older hosts omit this extension and older clients ignore it.
+#[derive(Debug, Default, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub(crate) struct SyncListingStamps {
+    pub stamps: Vec<[u8; 16]>,
+}
+
 #[derive(Debug, Serialize, Deserialize)]
 pub enum ClientControl {
     RequestKeyframe,
@@ -1875,5 +1883,40 @@ mod tests {
         let plain = postcard::to_stdvec(&reply).unwrap();
         let (_, missing): (UploadReply, FileDigest) = split_ext(&plain).unwrap();
         assert_eq!(missing, FileDigest { sha256: None });
+    }
+
+    #[test]
+    fn sync_listing_stamps_extension_keeps_wire_compatibility() {
+        let listing = SyncListing::Entries(vec![
+            SyncEntry {
+                path: "docs".into(),
+                dir: true,
+                bytes: 0,
+                modified: 0,
+            },
+            SyncEntry {
+                path: "docs/a.txt".into(),
+                dir: false,
+                bytes: 42,
+                modified: 1_700_000_000_123,
+            },
+        ]);
+        let ext = SyncListingStamps {
+            stamps: vec![[0u8; 16], [0x5a; 16]],
+        };
+        let framed = body(&listing, &ext);
+
+        let (decoded, got): (SyncListing, SyncListingStamps) = split_ext(&framed).unwrap();
+        assert!(matches!(decoded, SyncListing::Entries(entries) if entries.len() == 2));
+        assert_eq!(got, ext);
+
+        // Older clients ignore the trailing `SyncListingStamps` extension.
+        let old_view: SyncListing = postcard::from_bytes(&framed).unwrap();
+        assert!(matches!(old_view, SyncListing::Entries(entries) if entries.len() == 2));
+
+        // Newer clients get an empty stamp list from an older host.
+        let plain = postcard::to_stdvec(&listing).unwrap();
+        let (_, missing): (SyncListing, SyncListingStamps) = split_ext(&plain).unwrap();
+        assert!(missing.stamps.is_empty());
     }
 }

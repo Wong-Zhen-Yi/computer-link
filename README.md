@@ -415,10 +415,15 @@ window acts on it.
   panes stack in narrow windows. **Send** and **Get** copy into the folder open
   on the other pane, shown beneath the selection, skipping already-identical
   files and replacing differing copies in place (`--replace`) so both folders
-  converge to a 100% match. Click **Sync** in the header to recursively check
-  every file by SHA-256, find extras, mismatches, and numbered double sends
+  converge to a 100% match. Click **Sync** in the header to recursively scan
+  both folders for extras, mismatches, and numbered double sends
   (`file (1).ext`), and resolve all issues to a 1-to-1 sync (mirror either
-  direction, merge both ways, or clean double sends). **Transfer activity**
+  direction, merge both ways, or clean double sends). **Fast sync (names and
+  sizes)** is enabled by default to compare only relative paths and byte sizes
+  without hashing (skipping same-size edits); uncheck it to verify
+  timestamp-differing files by SHA-256 (reusing cached hashes for unchanged
+  files), or click **Deep verify (SHA-256)** to hash every same-sized file on
+  both sides. **Transfer activity**
   shows the source path, destination, bytes copied, and speed. Folder transfers
   show the current file, the number of files confirmed in the current pass, and
   the estimated time left across that pass once enough data has moved.

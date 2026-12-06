@@ -1853,7 +1853,7 @@ pub(crate) fn part_id(from: &str, key: &[u8; 16], name: &str, bytes: u64) -> Str
 }
 
 /// The first 16 bytes of the SHA-256 of `fields`, each prefixed by its length.
-fn digest(fields: &[&[u8]]) -> [u8; 16] {
+pub(crate) fn digest(fields: &[&[u8]]) -> [u8; 16] {
     let mut ctx = ring::digest::Context::new(&ring::digest::SHA256);
     for field in fields {
         ctx.update(&(field.len() as u64).to_le_bytes());
