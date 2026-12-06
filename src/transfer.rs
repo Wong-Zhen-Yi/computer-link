@@ -36,12 +36,84 @@ use crate::settings::Settings;
 use crate::{client, net};
 
 pub(crate) const CHUNK: usize = 256 * 1024;
+/// Buffer size for uncompressed raw streams and local SHA-256 hashing (1 MiB).
+/// Raw streams have no wire chunk framing, so larger buffers cut syscalls and
+/// tokio blocking overhead 4x while staying wire-compatible with older hosts.
+pub(crate) const RAW_CHUNK: usize = 1024 * 1024;
 /// Minimum file size to stripe across multiple simultaneous LAN paths.
 /// Smaller files finish quickly on one path without extra lane overhead.
 pub(crate) const MULTIPATH_MIN_BYTES: u64 = 4 * 1024 * 1024;
 /// Work-stealing block size for striped multi-path uploads (4 x `CHUNK`).
 const STRIPE_BLOCK: usize = 4 * CHUNK;
 const COMPRESSED_CHUNK: u32 = 1 << 31;
+
+/// Returns `false` for file types that are already compressed (video, audio,
+/// images, archives, etc.), avoiding wasted CPU DEFLATE work that caps LAN
+/// transfer speeds without shrinking the data.
+pub(crate) fn should_compress(name: &str) -> bool {
+    let Some(ext) = Path::new(name).extension().and_then(|e| e.to_str()) else {
+        return true;
+    };
+    !matches!(
+        ext.to_ascii_lowercase().as_str(),
+        "mp4"
+            | "mkv"
+            | "mov"
+            | "avi"
+            | "wmv"
+            | "webm"
+            | "flv"
+            | "m4v"
+            | "mpg"
+            | "mpeg"
+            | "ts"
+            | "m2ts"
+            | "vob"
+            | "3gp"
+            | "mp3"
+            | "aac"
+            | "ogg"
+            | "opus"
+            | "flac"
+            | "m4a"
+            | "wma"
+            | "jpg"
+            | "jpeg"
+            | "png"
+            | "webp"
+            | "gif"
+            | "heic"
+            | "heif"
+            | "avif"
+            | "jxl"
+            | "zip"
+            | "cbz"
+            | "cbr"
+            | "rar"
+            | "7z"
+            | "gz"
+            | "tgz"
+            | "xz"
+            | "zst"
+            | "bz2"
+            | "lz4"
+            | "deb"
+            | "rpm"
+            | "apk"
+            | "ipa"
+            | "jar"
+            | "dmg"
+            | "pkg"
+            | "msi"
+            | "cab"
+            | "iso"
+            | "pdf"
+            | "docx"
+            | "xlsx"
+            | "pptx"
+            | "epub"
+    )
+}
 /// How long either side waits for the other to make progress.
 pub(crate) const STALL: Duration = Duration::from_secs(30);
 const PROGRESS_EVERY: Duration = Duration::from_secs(1);
@@ -1232,7 +1304,7 @@ impl Part {
     }
 
     fn open_in(folder: &Path, claim: Option<Claim>, bytes: u64) -> Result<Self> {
-        sweep(folder);
+        sweep_if_due(folder);
         let unwritable = || format!("could not write to {}", folder.display());
         let (mut file, path, mark, written) = match &claim {
             Some(claim) => {
@@ -1300,36 +1372,78 @@ impl Part {
         mut tracker: Option<&mut TransferTracker>,
         folder: Option<&FolderProgress>,
     ) -> Result<()> {
-        let mut buf = vec![0u8; CHUNK];
+        let buf_len = if compressed { CHUNK } else { RAW_CHUNK };
+        let mut buf = vec![0u8; buf_len];
         let mut encoded = Vec::new();
         let mut next = self.written + CHECKPOINT;
         let mut last = (Instant::now(), self.written, 0.0f64);
         let mut limiter = RateLimiter::from_global();
-        let raw_chunk = limiter.raw_chunk_size(CHUNK);
+        let raw_chunk = limiter.raw_chunk_size(RAW_CHUNK);
         while self.written < bytes {
             let max_step = if compressed { CHUNK } else { raw_chunk };
             let want = (bytes - self.written).min(max_step as u64) as usize;
             let count = if compressed {
                 read_chunk(recv, &mut buf[..want], &mut encoded).await?;
+                self.file
+                    .write_all(&buf[..want])
+                    .await
+                    .map_err(write_error)?;
+                self.hasher.update(&buf[..want]);
+                self.written += want as u64;
                 want
             } else {
-                let read = tokio::time::timeout(STALL, recv.read(&mut buf[..want]))
-                    .await
-                    .context("the sender stopped sending")??;
-                read.with_context(|| {
-                    format!(
-                        "the sender stopped after {} of {}",
-                        size(self.written),
-                        size(bytes)
-                    )
-                })?
+                // Coalesce small QUIC reads into up to 1 MiB disk writes so
+                // fast LAN transfers don't spawn a blocking write per packet,
+                // while still flushing within 100 ms on slow links or on drops.
+                let mut filled = 0usize;
+                let batch_start = Instant::now();
+                let mut read_err = None;
+                while filled < want {
+                    let wait = if filled == 0 {
+                        STALL
+                    } else {
+                        let rem = Duration::from_millis(100).saturating_sub(batch_start.elapsed());
+                        if rem.is_zero() {
+                            break;
+                        }
+                        rem
+                    };
+                    match tokio::time::timeout(wait, recv.read(&mut buf[filled..want])).await {
+                        Ok(Ok(Some(n))) => {
+                            filled += n;
+                        }
+                        Ok(Ok(None)) => {
+                            read_err = Some(anyhow::anyhow!(
+                                "the sender stopped after {} of {}",
+                                size(self.written + filled as u64),
+                                size(bytes)
+                            ));
+                            break;
+                        }
+                        Ok(Err(e)) => {
+                            read_err = Some(e.into());
+                            break;
+                        }
+                        Err(_) if filled > 0 => break,
+                        Err(_) => {
+                            read_err = Some(anyhow::anyhow!("the sender stopped sending"));
+                            break;
+                        }
+                    }
+                }
+                if filled > 0 {
+                    self.file
+                        .write_all(&buf[..filled])
+                        .await
+                        .map_err(write_error)?;
+                    self.hasher.update(&buf[..filled]);
+                    self.written += filled as u64;
+                }
+                if let Some(e) = read_err {
+                    return Err(e);
+                }
+                filled
             };
-            self.file
-                .write_all(&buf[..count])
-                .await
-                .map_err(write_error)?;
-            self.hasher.update(&buf[..count]);
-            self.written += count as u64;
             limiter.pace(count as u64).await;
             if self.written >= next && self.written < bytes {
                 next = self.written + CHECKPOINT;
@@ -1527,6 +1641,16 @@ impl Part {
         let dest = dest.to_path_buf();
         let ((), sha256) = self
             .complete(Some(modified), move |path| {
+                // On Windows, replacing a file with the read-only attribute
+                // fails with ERROR_ACCESS_DENIED unless read-only is cleared first.
+                if let Ok(meta) = std::fs::metadata(&dest) {
+                    let mut perms = meta.permissions();
+                    if perms.readonly() {
+                        #[allow(clippy::permissions_set_readonly_false)]
+                        perms.set_readonly(false);
+                        let _ = std::fs::set_permissions(&dest, perms);
+                    }
+                }
                 path.persist(&dest)
                     .map_err(|e| e.error)
                     .with_context(|| format!("could not replace {}", dest.display()))
@@ -1743,7 +1867,7 @@ pub(crate) fn hash_file(path: &Path) -> Result<[u8; 32]> {
     let mut file = std::fs::File::open(path)
         .with_context(|| format!("could not open {} for verification", path.display()))?;
     let mut ctx = ring::digest::Context::new(&ring::digest::SHA256);
-    let mut buf = vec![0u8; CHUNK];
+    let mut buf = vec![0u8; RAW_CHUNK];
     loop {
         let count = file
             .read(&mut buf)
@@ -1760,15 +1884,38 @@ pub(crate) fn hash_file(path: &Path) -> Result<[u8; 32]> {
 fn hash_prefix(file: &mut std::fs::File, bytes: u64) -> Result<ring::digest::Context> {
     file.seek(SeekFrom::Start(0))?;
     let mut ctx = ring::digest::Context::new(&ring::digest::SHA256);
-    let mut buf = vec![0u8; CHUNK];
+    let mut buf = vec![0u8; RAW_CHUNK];
     let mut remaining = bytes;
     while remaining > 0 {
-        let want = remaining.min(CHUNK as u64) as usize;
+        let want = remaining.min(RAW_CHUNK as u64) as usize;
         file.read_exact(&mut buf[..want])?;
         ctx.update(&buf[..want]);
         remaining -= want as u64;
     }
     Ok(ctx)
+}
+
+/// Throttles `sweep` to at most once every 5 minutes per folder so syncing a
+/// large folder does not re-scan every directory entry on every single file.
+fn sweep_if_due(folder: &Path) {
+    static LAST_SWEEP: std::sync::LazyLock<Mutex<HashMap<PathBuf, Instant>>> =
+        std::sync::LazyLock::new(|| Mutex::new(HashMap::new()));
+    const SWEEP_EVERY: Duration = Duration::from_secs(5 * 60);
+    let now = Instant::now();
+    {
+        let mut map = LAST_SWEEP.lock().unwrap_or_else(|e| e.into_inner());
+        if map
+            .get(folder)
+            .is_some_and(|t| now.duration_since(*t) < SWEEP_EVERY)
+        {
+            return;
+        }
+        if map.len() > 256 {
+            map.retain(|_, t| now.duration_since(*t) < SWEEP_EVERY);
+        }
+        map.insert(folder.to_path_buf(), now);
+    }
+    sweep(folder);
 }
 
 /// Deletes parts and checkpoint records older than `KEEP_PARTS`, left by
@@ -2036,7 +2183,7 @@ async fn send_once(
             proto::write_msg_with(
                 &mut send,
                 &header,
-                &(Some(UploadResume { key }), true, true),
+                &(Some(UploadResume { key }), should_compress(&name), true),
             )
             .await?;
             let (start, existing) = await_resume_with_existing(&mut recv, bytes).await?;
@@ -2150,7 +2297,7 @@ async fn send_once_multipath(
         &header,
         &(
             Some(UploadResume { key }),
-            true,
+            should_compress(&name),
             true,
             Some(UploadMultipath::Primary { transfer_id }),
         ),
@@ -2738,12 +2885,13 @@ pub(crate) async fn stream_file(
     *reached = (*reached).max(offset);
 
     let copied = async {
-        let mut buf = vec![0u8; CHUNK];
+        let buf_len = if compressed { CHUNK } else { RAW_CHUNK };
+        let mut buf = vec![0u8; buf_len];
         let mut encoded = Vec::new();
         let mut sent = offset;
         let mut last = (Instant::now(), sent, 0.0f64);
         let mut limiter = RateLimiter::from_global();
-        let raw_chunk = limiter.raw_chunk_size(CHUNK);
+        let raw_chunk = limiter.raw_chunk_size(RAW_CHUNK);
         while sent < bytes {
             let max_step = if compressed { CHUNK } else { raw_chunk };
             let want = (bytes - sent).min(max_step as u64) as usize;
@@ -3889,6 +4037,39 @@ mod tests {
         assert_eq!(size(512), "512 B");
         assert_eq!(size(1536), "1.5 KB");
         assert_eq!(size(5 * 1024 * 1024 * 1024), "5.0 GB");
+    }
+
+    #[test]
+    fn skips_compression_for_already_compressed_media_and_archives() {
+        for name in [
+            "movie.mp4",
+            "CLIP.MP4",
+            "episode.mkv",
+            "archive.zip",
+            "comics/issue.cbz",
+            "photo.JPG",
+            "audio.flac",
+            "doc.pdf",
+            "disk.iso",
+            "bundle.tar.gz",
+        ] {
+            assert!(
+                !should_compress(name),
+                "expected {name} to skip compression"
+            );
+        }
+        for name in [
+            "notes.txt",
+            "src/main.rs",
+            "data.json",
+            "dump.sql",
+            "server.log",
+            "README",
+            "image.bmp",
+            "raw.wav",
+        ] {
+            assert!(should_compress(name), "expected {name} to use compression");
+        }
     }
 
     #[cfg(target_os = "linux")]

@@ -28,12 +28,17 @@ pub const LAN_DESKTOP_SEND_WINDOW: u64 = 512 * 1024;
 /// How much a file or sync connection keeps unacknowledged. Nothing on it is
 /// urgent, and 1 MB per round trip would cap a transfer at 20 MB/s over a
 /// 50 ms Tailscale path.
-pub const FILES_SEND_WINDOW: u64 = 32 * 1024 * 1024;
+pub const FILES_SEND_WINDOW: u64 = 64 * 1024 * 1024;
 
 /// Target kernel UDP send/receive buffer size. A single 45 Mbit/s 60 fps frame
-/// is ~96 KB (keyframes up to ~192 KB), which overflows Windows's 64 KiB and
-/// Linux's default ~106 KiB usable UDP receive buffers at LAN line rate.
-const UDP_SOCKET_BUFFER_CANDIDATES: &[usize] = &[4 * 1024 * 1024, 2 * 1024 * 1024, 1024 * 1024];
+/// is ~96 KB (keyframes up to ~192 KB), and high-rate LAN file syncs benefit
+/// from large UDP socket buffers to avoid kernel drops at multi-gigabit rates.
+const UDP_SOCKET_BUFFER_CANDIDATES: &[usize] = &[
+    8 * 1024 * 1024,
+    4 * 1024 * 1024,
+    2 * 1024 * 1024,
+    1024 * 1024,
+];
 
 fn provider() -> Arc<CryptoProvider> {
     Arc::new(rustls::crypto::ring::default_provider())
@@ -51,8 +56,8 @@ fn transport(traffic: Traffic) -> Arc<quinn::TransportConfig> {
     let mut t = quinn::TransportConfig::default();
     t.keep_alive_interval(Some(Duration::from_secs(2)))
         .max_idle_timeout(Some(Duration::from_secs(10).try_into().unwrap()))
-        // Video bursts (keyframes) need room in the receiver's window.
-        .stream_receive_window(quinn::VarInt::from_u32(8 * 1024 * 1024))
+        .stream_receive_window(quinn::VarInt::from_u32(32 * 1024 * 1024))
+        .receive_window(quinn::VarInt::from_u32(64 * 1024 * 1024))
         // A small send buffer keeps congestion visible to the host, which then
         // drops frames instead of queueing seconds of video.
         .send_window(match traffic {
@@ -60,7 +65,8 @@ fn transport(traffic: Traffic) -> Arc<quinn::TransportConfig> {
             Traffic::Files => FILES_SEND_WINDOW,
         })
         .datagram_receive_buffer_size(Some(512 * 1024))
-        .datagram_send_buffer_size(256 * 1024);
+        .datagram_send_buffer_size(256 * 1024)
+        .congestion_controller_factory(Arc::new(quinn::congestion::BbrConfig::default()));
     if traffic == Traffic::Desktop {
         // Every video frame has its own stream (`framelink`). Send them in the
         // order they were written, not interleaved, so the oldest frame, which
@@ -72,7 +78,6 @@ fn transport(traffic: Traffic) -> Arc<quinn::TransportConfig> {
             .reordering_threshold(quinn::VarInt::from_u32(1));
         t.send_fairness(false)
             .max_concurrent_uni_streams(quinn::VarInt::from_u32(512))
-            .congestion_controller_factory(Arc::new(quinn::congestion::BbrConfig::default()))
             .ack_frequency_config(Some(ack));
     }
     Arc::new(t)

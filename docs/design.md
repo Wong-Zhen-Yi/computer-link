@@ -1050,8 +1050,10 @@ Each operation is its own bidirectional stream that starts with a `SyncOp`:
 
 Paths are relative, use `/`, and are checked name by name on both sides
 (`sync::rel_path`), with no `.`, `..`, separators or NUL. On Windows,
-`transfer::safe_name` must also leave the name unchanged. Listings skip links,
-and no write or delete goes through a linked folder below the root
+`is_valid_windows_name` enforces Windows filename rules (no forbidden
+characters, reserved device names, or trailing dots/spaces, and UTF-16 length
+<= 255) without rejecting valid leading spaces or long UTF-8 names. Listings
+skip links, and no write or delete goes through a linked folder below the root
 (`check_no_links`). `.ord-*.part`/`.resume` files are never listed, so they
 are never synced or deleted.
 
@@ -1064,13 +1066,17 @@ explicitly; other folders appear as their files are copied in. Deletions
 need `--delete`, are skipped for a pass whose source listing is incomplete,
 and are refused when the source is empty while the destination isn't.
 
-Copies run four at a time on one connection. If the connection drops, the
-pass ends and `sync_once` reconnects (up to 2 minutes, 5 tries in a row
-without progress, as for `cl send`) and runs a fresh pass, which skips what
-already arrived and resumes the part that was cut off. `--watch` checks the
-source every 2 s (local) or 10 s (remote listing). It syncs when the source
-differs from the last synced listing and has stayed the same across two looks,
-and does a full pass every 10 minutes, or 1 minute after a pass with failures.
+Copies and file deletions run up to eight at a time (striping across secondary
+LAN + Wi-Fi paths when available for both pushes and pulls). Already-compressed
+media and archive formats skip DEFLATE compression and stream in 1 MiB raw
+chunks over BBR-paced QUIC windows, while compressible files still negotiate
+per-chunk compression. If the connection drops, the pass ends and `sync_once`
+reconnects (up to 2 minutes, 5 tries in a row without progress, as for
+`cl send`) and runs a fresh pass, which skips what already arrived and resumes
+the part that was cut off. `--watch` checks the source every 2 s (local) or
+10 s (remote listing). It syncs when the source differs from the last synced
+listing and has stayed the same across two looks, and does a full pass every
+10 minutes, or 1 minute after a pass with failures.
 
 The launcher's sole file-transfer UI is the two-pane split browser, opened via
 **File transfers** in the device toolbar (an activity card only appears on the
@@ -1079,22 +1085,24 @@ sidebar; dropped files also send directly via `cl send --replace`). Each pane
 lists the current folder independently, renders mounted drives on a dedicated
 wrapped **Drives** row with an active-drive badge in the pane header, silently
 refreshes mounted volumes on focus and periodically while idle, and uses the
-existing Tailscale folder listing endpoint for the remote side (whose optional modification-time extension
-follows `FolderFiles` and is omitted if the response would exceed the frame
-limit; older hosts still supply names and sizes). Each copy passes the current
-destination to `cl send --replace` or `cl get --replace` (which atomically
-replace differing files via `SyncOp::Put` / `SyncOp::Get` and skip identical
-ones instead of saving numbered `(1)` duplicates). **Sync** opens the 1-to-1
-sync dialog and runs `sync::audit_folders`, recursively listing both folders via
-`SyncOp::List`, comparing SHA-256 digests (`SyncOp::Hash`) on every same-sized
-file, and detecting one-sided extras, type mismatches, and numbered double-send
-copies (`name (1).ext` beside `name.ext`). From the dialog,
-`sync::sync_folders_1to1` resolves all issues (mirror local → remote, mirror
-remote → local, two-way merge with conflict preference, or clean double sends)
-and re-audits both trees by SHA-256 to confirm a 1-to-1 match. The launcher
-parses aggregate folder progress and ETA from the child process, alongside
-launcher-only records for the source path, sampled file, and files confirmed in
-the current pass.
+existing Tailscale folder listing endpoint for the remote side (whose optional
+modification-time extension follows `FolderFiles` and is omitted if the
+response would exceed the frame limit; older hosts still supply names and
+sizes). Each copy passes the current destination to `cl send --replace` or
+`cl get --replace` (which atomically replace differing files via
+`SyncOp::Put` / `SyncOp::Get` and skip identical ones instead of saving
+numbered `(1)` duplicates). **Sync** opens the 1-to-1 sync dialog and runs
+`sync::audit_folders`, recursively listing both folders via `SyncOp::List`,
+fast-matching files whose size and modification time already agree (hashing
+timestamp-differing files by SHA-256, with an on-demand **Deep verify
+(SHA-256)** option to hash every same-sized file), and detecting one-sided
+extras, type mismatches, and numbered double-send copies (`name (1).ext`
+beside `name.ext`). From the dialog, `sync::sync_folders_1to1` resolves all
+issues (mirror local → remote, mirror remote → local, two-way merge with
+conflict preference, or clean double sends) and re-audits both trees to confirm
+a 1-to-1 match. The launcher parses aggregate folder progress and ETA from the
+child process, alongside launcher-only records for the source path, sampled
+file, and files confirmed in the current pass.
 
 ### Scheduled backups
 

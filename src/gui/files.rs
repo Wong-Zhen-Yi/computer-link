@@ -606,7 +606,7 @@ impl Gui {
         }
     }
 
-    fn start_folder_audit(&mut self, ctx: &egui::Context) {
+    fn start_folder_audit(&mut self, ctx: &egui::Context, deep_hash: bool) {
         let Some(browser) = &self.two_pane else {
             return;
         };
@@ -634,12 +634,16 @@ impl Gui {
                     route,
                     &local_path,
                     &remote_path,
+                    deep_hash,
                     move |progress| {
                         let _ = tx_progress.send(FolderAuditEvent::Progress(progress));
                         ctx_progress.request_repaint();
                     },
                 )
                 .await;
+                if let Err(e) = &result {
+                    log::warn!("folder sync audit failed for {device}: {e:#}");
+                }
                 let _ = tx.send(FolderAuditEvent::Done(result));
                 ctx.request_repaint();
             })
@@ -671,6 +675,10 @@ impl Gui {
         ) else {
             return;
         };
+        let force_copy: Vec<String> = match browser.current_audit() {
+            Some(Ok(audit)) => audit.content_mismatch.clone(),
+            _ => Vec::new(),
+        };
         let device = browser.device.clone();
         let route = self.route_to(&device);
         let port = self.remote_port;
@@ -690,12 +698,16 @@ impl Gui {
                     &local_path,
                     &remote_path,
                     mode,
+                    &force_copy,
                     move |progress| {
                         let _ = tx_progress.send(FolderSyncApplyEvent::Progress(progress));
                         ctx_progress.request_repaint();
                     },
                 )
                 .await;
+                if let Err(e) = &result {
+                    log::warn!("folder 1-to-1 sync failed for {device}: {e:#}");
+                }
                 let _ = tx.send(FolderSyncApplyEvent::Done(Box::new(result)));
                 ctx.request_repaint();
             })
@@ -1211,7 +1223,7 @@ impl Gui {
                 browser.sync_dialog_open = true;
             }
             if need_audit {
-                self.start_folder_audit(ui.ctx());
+                self.start_folder_audit(ui.ctx(), false);
             }
         }
         if send_selected
@@ -1275,7 +1287,7 @@ impl Gui {
 
     fn show_sync_dialog(&mut self, ctx: &egui::Context, me: &str) {
         let mut close_dialog = false;
-        let mut start_audit = false;
+        let mut start_audit: Option<bool> = None;
         let mut apply_mode: Option<crate::sync::FolderSyncMode> = None;
 
         let Some(browser) = &mut self.two_pane else {
@@ -1355,7 +1367,7 @@ impl Gui {
                 }
                 ui.label(
                     RichText::new(
-                        "Checking every file by SHA-256 and scanning for extras or double sends…",
+                        "Scanning both folders for differences, extras, and double sends…",
                     )
                     .small()
                     .color(theme::MUTED),
@@ -1418,7 +1430,7 @@ impl Gui {
                             .add(Button::new("Scan now").kind(Kind::Primary).height(30.0))
                             .clicked()
                         {
-                            start_audit = true;
+                            start_audit = Some(false);
                         }
                     });
                 }
@@ -1436,7 +1448,7 @@ impl Gui {
                             .add(Button::new("Retry scan").kind(Kind::Primary).height(28.0))
                             .clicked()
                         {
-                            start_audit = true;
+                            start_audit = Some(false);
                         }
                         if ui
                             .add(Button::new("Close").kind(Kind::Ghost).height(28.0))
@@ -1486,10 +1498,16 @@ impl Gui {
                                 let dirs = audit.matched_dirs;
                                 let detail = if files == 0 && dirs == 0 {
                                     "Both folders are empty.".to_owned()
+                                } else if audit.deep_verified {
+                                    format!(
+                                        "{files} file{} verified byte-for-byte identical (SHA-256) · \
+                                         {dirs} subfolder{} matched · 0 issues",
+                                        if files == 1 { "" } else { "s" },
+                                        if dirs == 1 { "" } else { "s" },
+                                    )
                                 } else {
                                     format!(
-                                        "{files} file{} verified byte-for-byte identical · \
-                                         {dirs} subfolder{} matched · 0 issues",
+                                        "{files} file{} matched · {dirs} subfolder{} matched · 0 issues",
                                         if files == 1 { "" } else { "s" },
                                         if dirs == 1 { "" } else { "s" },
                                     )
@@ -1502,7 +1520,21 @@ impl Gui {
                                 .add(Button::new("Re-scan").kind(Kind::Outline).height(28.0))
                                 .clicked()
                             {
-                                start_audit = true;
+                                start_audit = Some(false);
+                            }
+                            if !audit.deep_verified
+                                && ui
+                                    .add(
+                                        Button::new("Deep verify (SHA-256)")
+                                            .kind(Kind::Ghost)
+                                            .height(28.0),
+                                    )
+                                    .on_hover_text(
+                                        "Hash every file on both sides by SHA-256 (reads all file data)",
+                                    )
+                                    .clicked()
+                            {
+                                start_audit = Some(true);
                             }
                             ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
                                 if ui
@@ -1769,7 +1801,21 @@ impl Gui {
                                 .add(Button::new("Re-scan").kind(Kind::Ghost).height(28.0))
                                 .clicked()
                             {
-                                start_audit = true;
+                                start_audit = Some(false);
+                            }
+                            if !audit.deep_verified
+                                && ui
+                                    .add(
+                                        Button::new("Deep verify (SHA-256)")
+                                            .kind(Kind::Ghost)
+                                            .height(28.0),
+                                    )
+                                    .on_hover_text(
+                                        "Also hash every matching file on both sides by SHA-256 to catch silent corruption",
+                                    )
+                                    .clicked()
+                            {
+                                start_audit = Some(true);
                             }
                             ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
                                 if ui
@@ -1796,8 +1842,8 @@ impl Gui {
             }
             return;
         }
-        if start_audit {
-            self.start_folder_audit(ctx);
+        if let Some(deep) = start_audit {
+            self.start_folder_audit(ctx, deep);
         } else if let Some(mode) = apply_mode {
             self.start_folder_sync_apply(ctx, mode);
         }
