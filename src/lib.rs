@@ -149,6 +149,9 @@ enum Command {
         /// LAN only, or Tailscale only. Devices always pair over Tailscale.
         #[arg(long, value_enum, default_value_t = lan::Route::Auto)]
         via: lan::Route,
+        /// Optional transfer speed limit in MB/s (unlimited when omitted or 0).
+        #[arg(long, value_name = "MB/S")]
+        limit: Option<f64>,
         #[arg(long, default_value_t = proto::DEFAULT_PORT, value_parser = clap::value_parser!(u16).range(1..))]
         port: u16,
     },
@@ -168,6 +171,9 @@ enum Command {
         /// LAN only, or Tailscale only. Devices always pair over Tailscale.
         #[arg(long, value_enum, default_value_t = lan::Route::Auto)]
         via: lan::Route,
+        /// Optional transfer speed limit in MB/s (unlimited when omitted or 0).
+        #[arg(long, value_name = "MB/S")]
+        limit: Option<f64>,
         #[arg(long, default_value_t = proto::DEFAULT_PORT, value_parser = clap::value_parser!(u16).range(1..))]
         port: u16,
     },
@@ -426,15 +432,31 @@ fn run(cli: Cli) -> Result<()> {
             to,
             verify,
             via,
+            limit,
             port,
-        } => transfer::run(device, port, files, to, via, verify),
+        } => {
+            let bps = match limit {
+                Some(mbps) => transfer::parse_speed_limit_mbps(mbps)?,
+                None => None,
+            };
+            transfer::set_speed_limit_bytes_per_sec(bps);
+            transfer::run(device, port, files, to, via, verify)
+        }
         Command::Get {
             device,
             paths,
             to,
             via,
+            limit,
             port,
-        } => transfer::run_get(device, port, paths, to, via),
+        } => {
+            let bps = match limit {
+                Some(mbps) => transfer::parse_speed_limit_mbps(mbps)?,
+                None => None,
+            };
+            transfer::set_speed_limit_bytes_per_sec(bps);
+            transfer::run_get(device, port, paths, to, via)
+        }
         Command::Sync {
             device,
             local,

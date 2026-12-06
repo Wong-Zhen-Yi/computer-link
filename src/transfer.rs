@@ -73,6 +73,86 @@ pub struct ActiveTransfer {
 
 static LIVE_TRANSFERS: Mutex<Vec<ActiveTransfer>> = Mutex::new(Vec::new());
 static NEXT_TRANSFER_ID: AtomicU64 = AtomicU64::new(1);
+/// Optional transfer speed cap in bytes per second (`0` = unlimited).
+static SPEED_LIMIT_BPS: AtomicU64 = AtomicU64::new(0);
+
+/// Sets the process-wide file-transfer speed limit in bytes per second.
+/// `None` or `Some(0)` removes the limit (unlimited).
+pub fn set_speed_limit_bytes_per_sec(bytes_per_sec: Option<u64>) {
+    SPEED_LIMIT_BPS.store(bytes_per_sec.unwrap_or(0), Ordering::Relaxed);
+}
+
+/// Returns the active file-transfer speed limit in bytes per second, or `None`
+/// when transfers run unlimited.
+#[cfg(test)]
+pub fn speed_limit_bytes_per_sec() -> Option<u64> {
+    match SPEED_LIMIT_BPS.load(Ordering::Relaxed) {
+        0 => None,
+        n => Some(n),
+    }
+}
+
+/// Converts a user-supplied MB/s limit (matching `size()`'s 1024-based MB) into
+/// bytes per second. `0.0` means unlimited (`Ok(None)`).
+pub fn parse_speed_limit_mbps(mbps: f64) -> Result<Option<u64>> {
+    ensure!(
+        mbps.is_finite() && mbps >= 0.0,
+        "speed limit must be a non-negative number of MB/s"
+    );
+    if mbps == 0.0 {
+        return Ok(None);
+    }
+    let bps = (mbps * (1024.0 * 1024.0)).round();
+    ensure!(bps <= u64::MAX as f64, "speed limit is too large");
+    Ok(Some((bps as u64).max(1)))
+}
+
+/// Async pacer that enforces `SPEED_LIMIT_BPS` when non-zero and is a no-op
+/// when transfers are unlimited.
+pub(crate) struct RateLimiter {
+    limit_bps: u64,
+    start: Instant,
+    transferred: u64,
+}
+
+impl RateLimiter {
+    pub(crate) fn from_global() -> Self {
+        Self::new(SPEED_LIMIT_BPS.load(Ordering::Relaxed))
+    }
+
+    pub(crate) fn new(limit_bps: u64) -> Self {
+        Self {
+            limit_bps,
+            start: Instant::now(),
+            transferred: 0,
+        }
+    }
+
+    /// Preferred raw chunk size so progress updates stay responsive even at low
+    /// speed limits. Compressed streams keep `CHUNK` to match framing.
+    pub(crate) fn raw_chunk_size(&self, default: usize) -> usize {
+        if self.limit_bps == 0 {
+            return default;
+        }
+        (self.limit_bps / 8).clamp(16 * 1024, default as u64) as usize
+    }
+
+    /// Waits if needed so the average transfer rate since `start` stays at or
+    /// below `limit_bps`.
+    pub(crate) async fn pace(&mut self, bytes: u64) {
+        if self.limit_bps == 0 || bytes == 0 {
+            return;
+        }
+        self.transferred = self.transferred.saturating_add(bytes);
+        let expected = Duration::from_secs_f64(self.transferred as f64 / self.limit_bps as f64);
+        let elapsed = self.start.elapsed();
+        if let Some(wait) = expected.checked_sub(elapsed)
+            && wait >= Duration::from_millis(2)
+        {
+            tokio::time::sleep(wait).await;
+        }
+    }
+}
 
 fn live_transfers() -> std::sync::MutexGuard<'static, Vec<ActiveTransfer>> {
     LIVE_TRANSFERS.lock().unwrap_or_else(|e| e.into_inner())
@@ -1113,8 +1193,11 @@ impl Part {
         let mut encoded = Vec::new();
         let mut next = self.written + CHECKPOINT;
         let mut last = (Instant::now(), self.written, 0.0f64);
+        let mut limiter = RateLimiter::from_global();
+        let raw_chunk = limiter.raw_chunk_size(CHUNK);
         while self.written < bytes {
-            let want = (bytes - self.written).min(CHUNK as u64) as usize;
+            let max_step = if compressed { CHUNK } else { raw_chunk };
+            let want = (bytes - self.written).min(max_step as u64) as usize;
             let count = if compressed {
                 read_chunk(recv, &mut buf[..want], &mut encoded).await?;
                 want
@@ -1136,6 +1219,7 @@ impl Part {
                 .map_err(write_error)?;
             self.hasher.update(&buf[..count]);
             self.written += count as u64;
+            limiter.pace(count as u64).await;
             if self.written >= next && self.written < bytes {
                 next = self.written + CHECKPOINT;
                 self.checkpoint().await?;
@@ -1832,14 +1916,18 @@ pub(crate) async fn stream_file(
         let mut encoded = Vec::new();
         let mut sent = offset;
         let mut last = (Instant::now(), sent, 0.0f64);
+        let mut limiter = RateLimiter::from_global();
+        let raw_chunk = limiter.raw_chunk_size(CHUNK);
         while sent < bytes {
-            let want = (bytes - sent).min(CHUNK as u64) as usize;
+            let max_step = if compressed { CHUNK } else { raw_chunk };
+            let want = (bytes - sent).min(max_step as u64) as usize;
             let count = write_chunk(file, send, &mut buf[..want], compressed, &mut encoded)
                 .await
                 .with_context(|| format!("could not send {name}"))?;
             hasher.update(&buf[..count]);
             sent += count as u64;
             *reached = (*reached).max(sent);
+            limiter.pace(count as u64).await;
             if let Some(folder) = folder {
                 folder.add_bytes(count as u64);
             } else {
@@ -3129,5 +3217,38 @@ portal /run/user/1000/doc fuse.portal rw 0 0
 
         conn.close(0u32.into(), b"done");
         Ok(())
+    }
+
+    #[test]
+    fn speed_limit_defaults_to_unlimited_and_parses_mbps() -> Result<()> {
+        set_speed_limit_bytes_per_sec(None);
+        assert_eq!(speed_limit_bytes_per_sec(), None);
+        assert_eq!(parse_speed_limit_mbps(0.0)?, None);
+        assert_eq!(parse_speed_limit_mbps(10.0)?, Some(10 * 1024 * 1024));
+        assert!(parse_speed_limit_mbps(-1.0).is_err());
+        assert!(parse_speed_limit_mbps(f64::NAN).is_err());
+        assert!(parse_speed_limit_mbps(f64::INFINITY).is_err());
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn rate_limiter_enforces_cap_and_leaves_unlimited_unthrottled() {
+        // Unlimited completes immediately.
+        let mut unlimited = RateLimiter::new(0);
+        assert_eq!(unlimited.raw_chunk_size(CHUNK), CHUNK);
+        let t0 = Instant::now();
+        unlimited.pace(10 * 1024 * 1024).await;
+        assert!(t0.elapsed() < Duration::from_millis(50));
+
+        // 400 KB/s cap for 40 KB should take ~100 ms.
+        let mut limited = RateLimiter::new(400_000);
+        let t1 = Instant::now();
+        limited.pace(20_000).await;
+        limited.pace(20_000).await;
+        assert!(
+            t1.elapsed() >= Duration::from_millis(75),
+            "expected rate limiter to pace transfer, elapsed={:?}",
+            t1.elapsed()
+        );
     }
 }

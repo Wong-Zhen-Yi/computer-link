@@ -13,6 +13,7 @@ use eframe::egui;
 
 mod backups;
 mod dialogs;
+mod files;
 mod folders;
 #[cfg(any(target_os = "linux", windows))]
 mod internet_sharing;
@@ -210,6 +211,12 @@ pub(super) struct TransferStatus {
     pub(super) destination: String,
     /// File or folder currently being transferred.
     pub(super) file: String,
+    /// Ordered item names in this transfer batch (for per-item status in the two-pane browser).
+    pub(super) items: Vec<String>,
+    /// Item names that finished transferring in this batch.
+    pub(super) completed_items: Vec<String>,
+    /// Item names that were skipped because the destination already matched.
+    pub(super) skipped_items: Vec<String>,
     /// 1-based index of the current item when transferring multiple items.
     pub(super) item_index: Option<usize>,
     /// Total items in this transfer when known.
@@ -220,6 +227,15 @@ pub(super) struct TransferStatus {
     pub(super) progress: String,
     /// Remaining time text (e.g. "about 12 s left").
     pub(super) eta: String,
+}
+
+/// A recently finished incoming file transfer on this computer's host.
+#[derive(Clone)]
+pub(super) struct RecentReceived {
+    pub(super) peer: String,
+    pub(super) file: String,
+    pub(super) folder: String,
+    pub(super) bytes: u64,
 }
 
 impl Proc {
@@ -588,13 +604,21 @@ fn interpret_session(s: &mut Status, msg: &str) {
             if let Some(t) = &mut s.transfer {
                 t.eta.clear();
             }
-        } else if msg.starts_with("sent ")
-            || msg.starts_with("skipped ")
-            || msg.starts_with("received ")
-        {
+        } else if msg.starts_with("sent ") || msg.starts_with("received ") {
             if let Some(t) = &mut s.transfer {
                 t.percent = Some(100);
                 t.eta.clear();
+                if !t.file.is_empty() && !t.completed_items.contains(&t.file) {
+                    t.completed_items.push(t.file.clone());
+                }
+            }
+        } else if msg.starts_with("skipped ") {
+            if let Some(t) = &mut s.transfer {
+                t.percent = Some(100);
+                t.eta.clear();
+                if !t.file.is_empty() && !t.skipped_items.contains(&t.file) {
+                    t.skipped_items.push(t.file.clone());
+                }
             }
         } else if msg.starts_with("could not send ")
             && let Some(t) = &mut s.transfer
@@ -939,6 +963,14 @@ struct Gui {
     decoder: String,
     host: hosting::State,
     host_transfers: Vec<crate::transfer::ActiveTransfer>,
+    prev_host_transfers: Vec<crate::transfer::ActiveTransfer>,
+    recent_received: Vec<RecentReceived>,
+    /// Optional file-transfer speed limit in MB/s (`None` = unlimited).
+    transfer_speed_limit_mbps: Option<f64>,
+    /// Draft text for custom speed limit entry in the UI.
+    speed_limit_input: String,
+    /// Open Variant C two-pane file browser, when active.
+    two_pane: Option<files::TwoPaneBrowser>,
     #[cfg(any(target_os = "linux", windows))]
     registration: String,
     #[cfg(any(target_os = "linux", windows))]
@@ -1050,6 +1082,13 @@ impl Gui {
             decoder: stored("decoder").unwrap_or_default(),
             host: hosting::State::Stopped,
             host_transfers: Vec::new(),
+            prev_host_transfers: Vec::new(),
+            recent_received: Vec::new(),
+            transfer_speed_limit_mbps: stored("transfer_speed_limit_mbps")
+                .and_then(|v| v.parse::<f64>().ok())
+                .filter(|v| v.is_finite() && *v > 0.0),
+            speed_limit_input: String::new(),
+            two_pane: None,
             #[cfg(any(target_os = "linux", windows))]
             registration: String::new(),
             #[cfg(any(target_os = "linux", windows))]
@@ -1434,20 +1473,43 @@ impl Gui {
     }
 
     /// Active file transfers currently running on this computer's host.
+    /// Also records incoming transfers that just finished so the receiver UI
+    /// can show verified files with an Open action.
     fn active_host_transfers(&mut self) -> Vec<crate::transfer::ActiveTransfer> {
-        #[cfg(any(target_os = "linux", windows))]
-        {
-            self.host_transfers.clone()
-        }
-        #[cfg(not(any(target_os = "linux", windows)))]
-        {
-            if let Some(host) = &mut self.foreground_host
-                && host.running()
+        let current = {
+            #[cfg(any(target_os = "linux", windows))]
             {
-                return host.status().host_transfers;
+                self.host_transfers.clone()
             }
-            Vec::new()
+            #[cfg(not(any(target_os = "linux", windows)))]
+            {
+                if let Some(host) = &mut self.foreground_host
+                    && host.running()
+                {
+                    host.status().host_transfers
+                } else {
+                    Vec::new()
+                }
+            }
+        };
+        for prev in &self.prev_host_transfers {
+            if prev.direction == crate::transfer::Direction::Incoming
+                && !current.iter().any(|t| t.id == prev.id)
+            {
+                self.recent_received.insert(
+                    0,
+                    RecentReceived {
+                        peer: prev.peer.clone(),
+                        file: prev.file.clone(),
+                        folder: prev.folder.clone(),
+                        bytes: prev.total.max(prev.done),
+                    },
+                );
+                self.recent_received.truncate(20);
+            }
         }
+        self.prev_host_transfers.clone_from(&current);
+        current
     }
 
     /// Sends all queued files and folders in one `cl send` transfer.
@@ -1456,29 +1518,43 @@ impl Gui {
             return;
         }
         let chosen = self.send_folders.get(&target).cloned();
-        let route = self.route_to(&target);
-        let item_total = self.outgoing.len();
-        let first_file = self
-            .outgoing
-            .first()
-            .and_then(|p| p.file_name())
-            .map(|n| n.to_string_lossy().into_owned())
-            .unwrap_or_default();
-        let mut args = vec![
-            "send".to_string(),
-            target.clone(),
-            "--port".into(),
-            self.remote_port.to_string(),
-            format!("--via={}", route.as_arg()),
-        ];
-        if let Some(folder) = &chosen {
-            args.push(format!("--to={folder}"));
+        let paths = self.outgoing.clone();
+        if self.send_paths_to(ctx, target, label, paths, chosen) {
+            self.outgoing.clear();
+            self.send_preview.clear();
         }
-        args.push("--".into());
-        args.extend(
-            self.outgoing
-                .iter()
-                .map(|p| p.to_string_lossy().into_owned()),
+    }
+
+    /// Sends `paths` to `target` into `dest` (or the host's received-files folder
+    /// when `None`), honoring the user's optional transfer speed limit.
+    pub(super) fn send_paths_to(
+        &mut self,
+        ctx: &egui::Context,
+        target: String,
+        label: String,
+        paths: Vec<PathBuf>,
+        dest: Option<String>,
+    ) -> bool {
+        if paths.is_empty() {
+            return false;
+        }
+        let route = self.route_to(&target);
+        let item_total = paths.len();
+        let items: Vec<String> = paths
+            .iter()
+            .filter_map(|p| {
+                let name = p.file_name()?.to_string_lossy().into_owned();
+                Some(if p.is_dir() { format!("{name}/") } else { name })
+            })
+            .collect();
+        let first_file = items.first().cloned().unwrap_or_default();
+        let args = send_args(
+            &target,
+            self.remote_port,
+            route,
+            &paths,
+            dest.as_deref(),
+            self.transfer_speed_limit_mbps,
         );
         if self.open_process(&args, label, "File transfer", "Connecting…", ctx) {
             if let Some(session) = self.sessions.last() {
@@ -1486,8 +1562,11 @@ impl Gui {
                 st.transfer = Some(TransferStatus {
                     pull: false,
                     remote: target,
-                    destination: chosen.unwrap_or_else(|| "received-files folder".into()),
+                    destination: dest.unwrap_or_else(|| "received-files folder".into()),
                     file: first_file,
+                    items,
+                    completed_items: Vec::new(),
+                    skipped_items: Vec::new(),
                     item_index: None,
                     item_total: (item_total > 1).then_some(item_total),
                     percent: None,
@@ -1495,8 +1574,9 @@ impl Gui {
                     eta: String::new(),
                 });
             }
-            self.outgoing.clear();
-            self.send_preview.clear();
+            true
+        } else {
+            false
         }
     }
 
@@ -1585,11 +1665,16 @@ impl Gui {
         }
         let route = self.route_to(&target);
         let item_total = paths.len();
-        let first_file = paths
-            .first()
-            .map(|p| remote_leaf(p).to_owned())
-            .unwrap_or_default();
-        let args = get_args(&target, self.remote_port, route, &paths, to.as_deref());
+        let items: Vec<String> = paths.iter().map(|p| remote_leaf(p).to_owned()).collect();
+        let first_file = items.first().cloned().unwrap_or_default();
+        let args = get_args_with_limit(
+            &target,
+            self.remote_port,
+            route,
+            &paths,
+            to.as_deref(),
+            self.transfer_speed_limit_mbps,
+        );
         if self.open_process(&args, target.clone(), "File transfer", "Connecting…", ctx) {
             if let Some(session) = self.sessions.last() {
                 let mut st = session.proc.status.lock().unwrap();
@@ -1598,6 +1683,9 @@ impl Gui {
                     remote: target,
                     destination: to.unwrap_or_else(|| "received-files folder".into()),
                     file: first_file,
+                    items,
+                    completed_items: Vec::new(),
+                    skipped_items: Vec::new(),
                     item_index: None,
                     item_total: (item_total > 1).then_some(item_total),
                     percent: None,
@@ -1654,14 +1742,54 @@ impl Gui {
     }
 }
 
+/// `cl send` arguments for uploading `paths` to `target` into `to` (the host's
+/// received-files folder when unset), with an optional speed limit in MB/s.
+fn send_args(
+    target: &str,
+    port: u16,
+    route: Route,
+    paths: &[PathBuf],
+    to: Option<&str>,
+    limit_mbps: Option<f64>,
+) -> Vec<String> {
+    let mut args = vec![
+        "send".to_string(),
+        target.to_string(),
+        "--port".into(),
+        port.to_string(),
+        format!("--via={}", route.as_arg()),
+    ];
+    if let Some(mbps) = limit_mbps.filter(|v| v.is_finite() && *v > 0.0) {
+        args.push(format!("--limit={}", format_speed_limit_arg(mbps)));
+    }
+    if let Some(folder) = to.filter(|f| !f.trim().is_empty()) {
+        args.push(format!("--to={folder}"));
+    }
+    args.push("--".into());
+    args.extend(paths.iter().map(|p| p.to_string_lossy().into_owned()));
+    args
+}
+
 /// `cl get` arguments for downloading `paths` from `target` into `to` (this
 /// computer's received-files folder when unset).
+#[cfg_attr(not(test), allow(dead_code))]
 fn get_args(
     target: &str,
     port: u16,
     route: Route,
     paths: &[String],
     to: Option<&str>,
+) -> Vec<String> {
+    get_args_with_limit(target, port, route, paths, to, None)
+}
+
+fn get_args_with_limit(
+    target: &str,
+    port: u16,
+    route: Route,
+    paths: &[String],
+    to: Option<&str>,
+    limit_mbps: Option<f64>,
 ) -> Vec<String> {
     let mut args = vec![
         "get".to_string(),
@@ -1670,12 +1798,55 @@ fn get_args(
         port.to_string(),
         format!("--via={}", route.as_arg()),
     ];
+    if let Some(mbps) = limit_mbps.filter(|v| v.is_finite() && *v > 0.0) {
+        args.push(format!("--limit={}", format_speed_limit_arg(mbps)));
+    }
     if let Some(folder) = to {
         args.push(format!("--to={folder}"));
     }
     args.push("--".into());
     args.extend(paths.iter().cloned());
     args
+}
+
+pub(super) fn format_speed_limit_arg(mbps: f64) -> String {
+    if (mbps - mbps.round()).abs() < 1e-6 {
+        format!("{}", mbps.round() as u64)
+    } else {
+        format!("{mbps:.1}")
+    }
+}
+
+/// Opens a local file or folder in the operating system's default file manager
+/// or application (Linux, macOS, and Windows).
+pub(super) fn open_in_file_manager(path: &std::path::Path) -> Result<()> {
+    #[cfg(target_os = "linux")]
+    let mut command = {
+        let mut c = Command::new("xdg-open");
+        c.arg(path);
+        c
+    };
+    #[cfg(target_os = "macos")]
+    let mut command = {
+        let mut c = Command::new("open");
+        c.arg(path);
+        c
+    };
+    #[cfg(windows)]
+    let mut command = {
+        let mut c = Command::new("explorer");
+        c.arg(path);
+        c
+    };
+    command
+        .stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .stderr(Stdio::null());
+    launcher::detach(&mut command);
+    command
+        .spawn()
+        .with_context(|| format!("could not open {}", path.display()))?;
+    Ok(())
 }
 
 impl eframe::App for Gui {
@@ -1753,6 +1924,12 @@ impl eframe::App for Gui {
         if let Ok(json) = serde_json::to_string(&self.wake_settings) {
             storage.set_string("wake_settings", json);
         }
+        storage.set_string(
+            "transfer_speed_limit_mbps",
+            self.transfer_speed_limit_mbps
+                .map(format_speed_limit_arg)
+                .unwrap_or_default(),
+        );
     }
 
     fn ui(&mut self, ui: &mut egui::Ui, frame: &mut eframe::Frame) {
@@ -2774,5 +2951,31 @@ mod tests {
                 .any(|t| t.contains("Configure Tailscale on this computer")),
             "chip={chip:?}, texts={texts:?}"
         );
+    }
+
+    #[test]
+    fn send_and_get_args_omit_limit_when_unlimited_and_include_when_set() {
+        let paths = vec![PathBuf::from("/tmp/video.mp4")];
+        let unlimited_send = send_args("room-pc", 9090, Route::Auto, &paths, None, None);
+        assert!(!unlimited_send.iter().any(|a| a.starts_with("--limit")));
+
+        let limited_send = send_args(
+            "room-pc",
+            9090,
+            Route::Lan,
+            &paths,
+            Some(r"D:\Received"),
+            Some(25.0),
+        );
+        assert!(limited_send.contains(&"--limit=25".to_string()));
+        assert!(limited_send.contains(&r"--to=D:\Received".to_string()));
+
+        let remote = vec!["~/renders/intro.mp4".to_string()];
+        let unlimited_get = get_args_with_limit("room-pc", 9090, Route::Auto, &remote, None, None);
+        assert!(!unlimited_get.iter().any(|a| a.starts_with("--limit")));
+
+        let limited_get =
+            get_args_with_limit("room-pc", 9090, Route::Auto, &remote, None, Some(12.5));
+        assert!(limited_get.contains(&"--limit=12.5".to_string()));
     }
 }

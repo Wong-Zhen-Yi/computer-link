@@ -251,6 +251,10 @@ impl Gui {
                     .inner_margin(Margin::symmetric(20, 16)),
             )
             .show(ui, |ui| {
+                if self.two_pane.is_some() {
+                    self.show_two_pane(ui, me);
+                    return;
+                }
                 if self.terminal.open {
                     let target = (!self.manual_target)
                         .then_some(self.selection.device.as_str())
@@ -1435,6 +1439,10 @@ impl Gui {
         let mut open_sync = false;
         let mut backup_every = None;
         let mut get_files = false;
+        let mut open_two_pane = false;
+        let mut open_local_path: Option<std::path::PathBuf> = None;
+        let mut pick_received = false;
+        let mut reset_received = false;
 
         widgets::card(ui, height, |ui| {
             let transfer_sessions = self.sessions.iter().filter(|s| s.is_transfer()).count();
@@ -1486,6 +1494,11 @@ impl Gui {
                     {
                         get_files = true;
                     }
+                    super::files::speed_limit_button(
+                        ui,
+                        &mut self.transfer_speed_limit_mbps,
+                        &mut self.speed_limit_input,
+                    );
                 },
                 |ui| {
                     if active_count > 0 {
@@ -1498,7 +1511,49 @@ impl Gui {
                 },
             );
 
-            let card_body = |this: &mut Self, ui: &mut Ui, dismiss: &mut Option<usize>| {
+            let card_body = |this: &mut Self,
+                             ui: &mut Ui,
+                             dismiss: &mut Option<usize>,
+                             open_two_pane: &mut bool,
+                             open_local_path: &mut Option<std::path::PathBuf>,
+                             pick_received: &mut bool,
+                             reset_received: &mut bool| {
+                // Variant C Receiver banner & incoming files list when this host is receiving.
+                let incoming_host: Vec<&crate::transfer::ActiveTransfer> = host_transfers
+                    .iter()
+                    .filter(|t| t.direction == crate::transfer::Direction::Incoming)
+                    .collect();
+                if !incoming_host.is_empty() {
+                    if let Some(dir) = incoming_transfer_banner(ui, &incoming_host) {
+                        *open_local_path = Some(dir);
+                    }
+                    widgets::rule(ui);
+                }
+                let relevant_recent: Vec<super::RecentReceived> = this
+                    .recent_received
+                    .iter()
+                    .filter(|r| target.is_empty() || r.peer.eq_ignore_ascii_case(&target))
+                    .take(4)
+                    .cloned()
+                    .collect();
+                if !incoming_host.is_empty() || !relevant_recent.is_empty() {
+                    if let Some(path) = incoming_files_section(ui, &incoming_host, &relevant_recent)
+                    {
+                        *open_local_path = Some(path);
+                    }
+                    widgets::rule(ui);
+                }
+
+                // Variant C Receiving folder card ("Allow <device> to write to").
+                receiving_folder_section(
+                    ui,
+                    &target,
+                    this.settings.received.as_deref(),
+                    this.picking.is_some(),
+                    pick_received,
+                    reset_received,
+                );
+                widgets::rule(ui);
                 // Destination block: clearly shows who is sending, who receives, and which folder.
                 egui::Frame::new()
                     .inner_margin(Margin::symmetric(16, 10))
@@ -1754,6 +1809,10 @@ impl Gui {
                         }
                     }
                     for transfer in host_transfers {
+                        if transfer.direction == crate::transfer::Direction::Incoming {
+                            // Shown in the Variant C incoming banner and files list above.
+                            continue;
+                        }
                         if row_index > 0 {
                             widgets::rule(ui);
                         }
@@ -1761,15 +1820,83 @@ impl Gui {
                         host_transfer_row(ui, transfer, me);
                     }
                 }
+
+                // Prominent Variant C two-pane browser launcher button.
+                widgets::rule(ui);
+                egui::Frame::new()
+                    .inner_margin(Margin::symmetric(16, 10))
+                    .show(ui, |ui| {
+                        let btn_label = if target.is_empty() {
+                            "Open two-pane browser".to_owned()
+                        } else {
+                            format!("Open two-pane browser with {target}")
+                        };
+                        let full_w = ui.available_width().max(120.0);
+                        let (rect, response) =
+                            ui.allocate_exact_size(vec2(full_w, 34.0), Sense::click());
+                        let enabled = available && !target.is_empty();
+                        let hot = enabled && (response.hovered() || response.has_focus());
+                        let (fill, border, ink) = if !enabled {
+                            (theme::RAISED, theme::LINE, theme::FAINT)
+                        } else if hot {
+                            (theme::HOVER, theme::FAINT, theme::TEXT)
+                        } else {
+                            (theme::RAISED, theme::LINE_STRONG, theme::TEXT)
+                        };
+                        ui.painter().rect(
+                            rect,
+                            CornerRadius::same(7),
+                            fill,
+                            Stroke::new(1.0, border),
+                            egui::StrokeKind::Inside,
+                        );
+                        ui.painter().text(
+                            rect.center(),
+                            Align2::CENTER_CENTER,
+                            &btn_label,
+                            theme::regular(12.5),
+                            ink,
+                        );
+                        let response = if enabled {
+                            response
+                                .on_hover_cursor(CursorIcon::PointingHand)
+                                .on_hover_text(
+                                    "Browse this computer and the remote computer side by side",
+                                )
+                        } else {
+                            response.on_hover_text("Select an online hosting device first")
+                        };
+                        if enabled && response.clicked() {
+                            *open_two_pane = true;
+                        }
+                    });
             };
 
             if height.is_some() {
                 egui::ScrollArea::vertical()
                     .id_salt("file_transfers")
                     .auto_shrink([false, false])
-                    .show(ui, |ui| card_body(self, ui, &mut dismiss));
+                    .show(ui, |ui| {
+                        card_body(
+                            self,
+                            ui,
+                            &mut dismiss,
+                            &mut open_two_pane,
+                            &mut open_local_path,
+                            &mut pick_received,
+                            &mut reset_received,
+                        )
+                    });
             } else {
-                card_body(self, ui, &mut dismiss);
+                card_body(
+                    self,
+                    ui,
+                    &mut dismiss,
+                    &mut open_two_pane,
+                    &mut open_local_path,
+                    &mut pick_received,
+                    &mut reset_received,
+                );
             }
 
             // Drag-and-drop highlight on the File transfers box.
@@ -1811,6 +1938,20 @@ impl Gui {
             }
         });
 
+        if open_two_pane && !target.is_empty() {
+            self.open_two_pane(ui.ctx(), target.clone());
+        }
+        if let Some(path) = open_local_path
+            && let Err(e) = super::open_in_file_manager(&path)
+        {
+            self.notice = Some(format!("{e:#}"));
+        }
+        if pick_received {
+            self.pick(ui.ctx(), Pick::ReceivedFolder);
+        }
+        if reset_received {
+            self.set_received(None);
+        }
         if get_files {
             self.get_files_browser(ui.ctx(), target.clone());
         }
@@ -3125,6 +3266,334 @@ fn host_transfer_row(ui: &mut Ui, transfer: &crate::transfer::ActiveTransfer, me
     response.on_hover_text(view.hover);
 }
 
+/// Paints a 40×40 circular progress ring with centered percentage text, matching
+/// the Variant C receiver banner.
+fn paint_progress_ring(ui: &mut Ui, percent: u8) {
+    let size = Vec2::splat(40.0);
+    let (rect, _) = ui.allocate_exact_size(size, Sense::hover());
+    let painter = ui.painter();
+    let center = rect.center();
+    let radius = 17.5;
+    painter.circle_stroke(center, radius, Stroke::new(3.5, theme::LINE));
+    let frac = (percent.min(100) as f32) / 100.0;
+    if frac > 0.0 {
+        let steps = ((frac * 48.0).ceil() as usize).max(2);
+        let start = -std::f32::consts::FRAC_PI_2;
+        let sweep = frac * std::f32::consts::TAU;
+        let points: Vec<egui::Pos2> = (0..=steps)
+            .map(|i| {
+                let a = start + sweep * (i as f32 / steps as f32);
+                pos2(center.x + radius * a.cos(), center.y + radius * a.sin())
+            })
+            .collect();
+        painter.add(Shape::line(points, Stroke::new(3.5, theme::ACCENT)));
+    }
+    painter.text(
+        center,
+        Align2::CENTER_CENTER,
+        format!("{percent}%"),
+        theme::semibold(10.5),
+        theme::TEXT,
+    );
+}
+
+/// Variant C receiver banner shown while another computer is sending files to
+/// this computer. Returns the folder path to open when the user clicks "Open folder".
+fn incoming_transfer_banner(
+    ui: &mut Ui,
+    incoming: &[&crate::transfer::ActiveTransfer],
+) -> Option<std::path::PathBuf> {
+    let first = *incoming.first()?;
+    let total_done: u64 = incoming.iter().map(|t| t.done).sum();
+    let total_bytes: u64 = incoming.iter().map(|t| t.total).sum();
+    let total_bps: u64 = incoming.iter().map(|t| t.bytes_per_sec).sum();
+    let pct = total_done
+        .saturating_mul(100)
+        .checked_div(total_bytes)
+        .map_or(0, |p| p.min(100) as u8);
+    let eta = incoming.iter().filter_map(|t| t.eta_secs).max();
+
+    let mut open_folder = None;
+    let banner_border = Color32::from_rgb(43, 58, 85);
+    egui::Frame::new()
+        .inner_margin(Margin::symmetric(14, 10))
+        .show(ui, |ui| {
+            egui::Frame::new()
+                .fill(theme::ACCENT_SOFT)
+                .stroke(Stroke::new(1.0, banner_border))
+                .corner_radius(CornerRadius::same(8))
+                .inner_margin(Margin::symmetric(12, 10))
+                .show(ui, |ui| {
+                    ui.horizontal(|ui| {
+                        ui.spacing_mut().item_spacing.x = 12.0;
+                        paint_progress_ring(ui, pct);
+
+                        ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                            ui.spacing_mut().item_spacing.x = 6.0;
+                            if ui
+                                .add(Button::new("Open folder").kind(Kind::Normal).height(28.0))
+                                .on_hover_text(&first.folder)
+                                .clicked()
+                            {
+                                open_folder = Some(std::path::PathBuf::from(&first.folder));
+                            }
+
+                            ui.with_layout(Layout::top_down(Align::LEFT), |ui| {
+                                ui.spacing_mut().item_spacing.y = 3.0;
+                                let headline = if incoming.len() == 1 {
+                                    format!(
+                                        "{} is sending {} into {}",
+                                        first.peer, first.file, first.folder
+                                    )
+                                } else {
+                                    format!(
+                                        "{} is sending {} items into {}",
+                                        first.peer,
+                                        incoming.len(),
+                                        first.folder
+                                    )
+                                };
+                                ui.add(
+                                    egui::Label::new(
+                                        RichText::new(headline)
+                                            .font(theme::semibold(12.5))
+                                            .color(theme::TEXT),
+                                    )
+                                    .truncate(),
+                                );
+
+                                let mut parts = Vec::new();
+                                if total_bytes > 0 {
+                                    parts.push(format!(
+                                        "{} of {}",
+                                        crate::transfer::size(total_done),
+                                        crate::transfer::size(total_bytes),
+                                    ));
+                                }
+                                if total_bps > 0 {
+                                    parts.push(format!("{}/s", crate::transfer::size(total_bps)));
+                                }
+                                if let Some(secs) = eta {
+                                    parts.push(crate::transfer::format_eta(secs));
+                                }
+                                let sub = if parts.is_empty() {
+                                    "Receiving…".to_owned()
+                                } else {
+                                    parts.join(" · ")
+                                };
+                                ui.label(RichText::new(sub).small().color(theme::MUTED));
+                            });
+                        });
+                    });
+                });
+        });
+    open_folder
+}
+
+/// Variant C "Incoming files" section showing active incoming files and recently
+/// verified received files with an Open action.
+fn incoming_files_section(
+    ui: &mut Ui,
+    incoming: &[&crate::transfer::ActiveTransfer],
+    recent: &[super::RecentReceived],
+) -> Option<std::path::PathBuf> {
+    let mut open_path = None;
+    let folder_hint = incoming
+        .first()
+        .map(|t| t.folder.as_str())
+        .or_else(|| recent.first().map(|r| r.folder.as_str()))
+        .unwrap_or("");
+
+    egui::Frame::new()
+        .inner_margin(Margin::symmetric(16, 8))
+        .show(ui, |ui| {
+            ui.spacing_mut().item_spacing.y = 6.0;
+            ui.horizontal(|ui| {
+                ui.label(
+                    RichText::new("Incoming files")
+                        .font(theme::semibold(12.5))
+                        .color(theme::TEXT),
+                );
+                if !folder_hint.is_empty() {
+                    ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                        ui.add(
+                            egui::Label::new(
+                                RichText::new(folder_hint)
+                                    .font(theme::mono(11.5))
+                                    .color(theme::MUTED),
+                            )
+                            .truncate(),
+                        )
+                        .on_hover_text(folder_hint);
+                    });
+                }
+            });
+
+            for transfer in incoming {
+                let pct = transfer
+                    .done
+                    .saturating_mul(100)
+                    .checked_div(transfer.total)
+                    .map_or(0, |p| p.min(100) as u8);
+                ui.horizontal(|ui| {
+                    ui.spacing_mut().item_spacing.x = 10.0;
+                    widgets::tile(ui, Icon::Down, 26.0, theme::ACCENT_SOFT, theme::ACCENT);
+                    ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                        ui.spacing_mut().item_spacing.x = 8.0;
+                        let right = if transfer.bytes_per_sec > 0 {
+                            format!(
+                                "{pct}% · {}/s",
+                                crate::transfer::size(transfer.bytes_per_sec)
+                            )
+                        } else {
+                            format!("{pct}%")
+                        };
+                        ui.label(RichText::new(right).small().color(theme::MUTED));
+                        ui.with_layout(Layout::top_down(Align::LEFT), |ui| {
+                            ui.spacing_mut().item_spacing.y = 4.0;
+                            ui.add(
+                                egui::Label::new(
+                                    RichText::new(&transfer.file)
+                                        .font(theme::regular(12.5))
+                                        .color(theme::TEXT),
+                                )
+                                .truncate(),
+                            );
+                            super::files::paint_progress_bar(ui, pct, theme::ACCENT);
+                        });
+                    });
+                });
+            }
+
+            for item in recent {
+                ui.horizontal(|ui| {
+                    ui.spacing_mut().item_spacing.x = 10.0;
+                    widgets::tile(ui, Icon::File, 26.0, theme::GREEN_SOFT, theme::GREEN);
+                    ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                        ui.spacing_mut().item_spacing.x = 8.0;
+                        if ui
+                            .add(Button::new("Open").kind(Kind::Ghost).height(24.0))
+                            .on_hover_text(&item.folder)
+                            .clicked()
+                        {
+                            let candidate = std::path::PathBuf::from(&item.folder).join(&item.file);
+                            open_path = Some(if candidate.exists() {
+                                candidate
+                            } else {
+                                std::path::PathBuf::from(&item.folder)
+                            });
+                        }
+                        let meta = if item.bytes > 0 {
+                            format!("{} · verified", crate::transfer::size(item.bytes))
+                        } else {
+                            "verified".into()
+                        };
+                        ui.label(RichText::new(meta).small().color(theme::GREEN));
+                        ui.with_layout(Layout::left_to_right(Align::Center), |ui| {
+                            ui.add(
+                                egui::Label::new(
+                                    RichText::new(&item.file)
+                                        .font(theme::regular(12.5))
+                                        .color(theme::TEXT),
+                                )
+                                .truncate(),
+                            );
+                        });
+                    });
+                });
+            }
+        });
+
+    open_path
+}
+
+/// Variant C "Allow <device> to write to" section for viewing and changing this
+/// computer's received-files folder directly from the File transfers card.
+fn receiving_folder_section(
+    ui: &mut Ui,
+    target: &str,
+    configured: Option<&std::path::Path>,
+    picking: bool,
+    pick_received: &mut bool,
+    reset_received: &mut bool,
+) {
+    let heading = if target.is_empty() {
+        "Received files folder".to_owned()
+    } else {
+        format!("Allow {target} to write to")
+    };
+    let (display_path, is_default) = match configured {
+        Some(dir) => (dir.display().to_string(), false),
+        None => (
+            crate::transfer::downloads()
+                .map(|d| d.display().to_string())
+                .unwrap_or_else(|_| "Downloads".into()),
+            true,
+        ),
+    };
+
+    egui::Frame::new()
+        .inner_margin(Margin::symmetric(16, 8))
+        .show(ui, |ui| {
+            ui.spacing_mut().item_spacing.y = 5.0;
+            ui.horizontal(|ui| {
+                ui.label(
+                    RichText::new(&heading)
+                        .font(theme::semibold(12.5))
+                        .color(theme::TEXT),
+                );
+                ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                    ui.spacing_mut().item_spacing.x = 6.0;
+                    if ui
+                        .add_enabled(
+                            !picking,
+                            Button::new("Change…").kind(Kind::Ghost).height(24.0),
+                        )
+                        .on_hover_text("Choose where incoming files are saved on this computer")
+                        .clicked()
+                    {
+                        *pick_received = true;
+                    }
+                    if !is_default
+                        && ui
+                            .add(Button::new("Default").kind(Kind::Ghost).height(24.0))
+                            .on_hover_text("Use this computer's Downloads folder")
+                            .clicked()
+                    {
+                        *reset_received = true;
+                    }
+                });
+            });
+
+            ui.horizontal(|ui| {
+                ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                    if is_default {
+                        widgets::pill(ui, "Default", theme::GREEN, theme::GREEN_SOFT);
+                    } else {
+                        widgets::pill(ui, "Custom", theme::ACCENT, theme::ACCENT_SOFT);
+                    }
+                    ui.with_layout(Layout::left_to_right(Align::Center), |ui| {
+                        ui.add(
+                            egui::Label::new(
+                                RichText::new(&display_path)
+                                    .font(theme::mono(12.0))
+                                    .color(theme::TEXT),
+                            )
+                            .truncate(),
+                        )
+                        .on_hover_text(&display_path);
+                    });
+                });
+            });
+
+            ui.label(
+                RichText::new("Existing files are kept · checked with SHA-256")
+                    .small()
+                    .color(theme::FAINT),
+            );
+        });
+}
+
 pub(super) fn port_setting(ui: &mut Ui, label: &str, port: &mut u16) {
     let label = ui.label(RichText::new(label).color(theme::MUTED));
     ui.add(
@@ -3345,6 +3814,76 @@ mod tests {
         );
         assert!(
             texts.iter().any(|t| t == "about 12 s left"),
+            "texts: {texts:?}"
+        );
+    }
+
+    #[test]
+    fn variant_c_receiver_banner_and_receiving_folder_render_progress_and_speed() {
+        let ctx = egui::Context::default();
+        theme::apply(&ctx);
+        let transfer = crate::transfer::ActiveTransfer {
+            id: 7,
+            direction: crate::transfer::Direction::Incoming,
+            peer: "desk".into(),
+            file: "scene-02.mov".into(),
+            folder: r"D:\Received\renders".into(),
+            done: 620 * 1024 * 1024,
+            total: 1000 * 1024 * 1024,
+            bytes_per_sec: 94 * 1024 * 1024,
+            eta_secs: Some(20),
+        };
+        let recent = vec![super::super::RecentReceived {
+            peer: "desk".into(),
+            file: "intro.mp4".into(),
+            folder: r"D:\Received\renders".into(),
+            bytes: 1200 * 1024 * 1024,
+        }];
+        let mut pick_received = false;
+        let mut reset_received = false;
+        let mut output = ctx.run_ui(
+            egui::RawInput {
+                screen_rect: Some(Rect::from_min_size(egui::Pos2::ZERO, vec2(680.0, 420.0))),
+                ..Default::default()
+            },
+            |ui| {
+                incoming_transfer_banner(ui, &[&transfer]);
+                incoming_files_section(ui, &[&transfer], &recent);
+                receiving_folder_section(
+                    ui,
+                    "desk",
+                    Some(std::path::Path::new(r"D:\Received")),
+                    false,
+                    &mut pick_received,
+                    &mut reset_received,
+                );
+            },
+        );
+        output.textures_delta.clear();
+        let texts: Vec<String> = output
+            .shapes
+            .iter()
+            .filter_map(|shape| match &shape.shape {
+                egui::Shape::Text(t) => Some(t.galley.job.text.clone()),
+                _ => None,
+            })
+            .collect();
+        assert!(texts.iter().any(|t| t == "62%"), "texts: {texts:?}");
+        assert!(
+            texts.iter().any(|t| t.contains("94.0 MB/s")),
+            "texts: {texts:?}"
+        );
+        assert!(
+            texts.iter().any(|t| t.contains("about 20 s left")),
+            "texts: {texts:?}"
+        );
+        assert!(texts.iter().any(|t| t == "Open folder"), "texts: {texts:?}");
+        assert!(
+            texts.iter().any(|t| t.contains("verified")),
+            "texts: {texts:?}"
+        );
+        assert!(
+            texts.iter().any(|t| t == "Allow desk to write to"),
             "texts: {texts:?}"
         );
     }
