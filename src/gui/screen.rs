@@ -1,22 +1,17 @@
-//! The selected device's screen, refreshed about once a second, with the
-//! files dropped on the launcher that are waiting to be sent to it.
+//! The selected device's screen, refreshed about once a second.
 
 use std::time::Duration;
 
 use eframe::egui::{
-    self, Align, Align2, Color32, CornerRadius, CursorIcon, Layout, Margin, Rect, RichText, Sense,
-    Shape, Stroke, StrokeKind, TextureOptions, Ui, Vec2, pos2, vec2,
+    self, Align2, Color32, CornerRadius, CursorIcon, Rect, RichText, Sense, Stroke, StrokeKind,
+    TextureOptions, Ui, Vec2, vec2,
 };
 
-use super::syncing::SyncDialog;
-use super::widgets::{self, Button, Icon, Kind};
-use super::{Gui, LOCAL_NETWORK_LABEL, Pick, backups, theme};
+use super::widgets::{self, Icon};
+use super::{Gui, LOCAL_NETWORK_LABEL, theme};
 use crate::lan::Route;
 use crate::preview::{self, Status};
 
-const FILE_ROW: f32 = 32.0;
-/// The send controls under the picture.
-const FOOTER: f32 = 47.0;
 /// Without news from the host for this long, the picture is marked as old.
 const STALE: Duration = Duration::from_secs(4);
 
@@ -31,15 +26,10 @@ pub(super) struct Preview {
     screen: [u32; 2],
 }
 
-/// The Screen card's height when it only shows why there is no picture,
-/// with `files` queued to send.
-pub(super) fn compact_height(files: usize) -> f32 {
-    let list = match files.min(3) {
-        0 => 0.0,
-        rows => rows as f32 * FILE_ROW + 1.0,
-    };
-    // Header, message, list and send controls.
-    41.0 + 96.0 + list + 1.0 + FOOTER + 2.0
+/// The Screen card's height when it only shows why there is no picture.
+pub(super) fn compact_height() -> f32 {
+    // Header and message.
+    41.0 + 96.0 + 2.0
 }
 
 impl Gui {
@@ -78,13 +68,12 @@ impl Gui {
         });
     }
 
-    /// The selected device's screen, and the files waiting to be sent to it.
-    /// `available` says whether the device is hosting where it can be reached.
+    /// The selected device's screen. `available` says whether the device is
+    /// hosting where it can be reached.
     #[allow(clippy::too_many_arguments)]
     pub(super) fn screen_card(
         &mut self,
         ui: &mut Ui,
-        me: &str,
         available: bool,
         can_connect: bool,
         busy: bool,
@@ -131,28 +120,11 @@ impl Gui {
                 },
             );
 
-            let rows = self.outgoing.len().min(3);
-            let list = if rows == 0 {
-                0.0
-            } else {
-                rows as f32 * FILE_ROW + 1.0
-            };
             let least = if available { 120.0 } else { 96.0 };
-            let picture = (ui.available_height() - list - FOOTER - 1.0).max(least);
+            let picture = ui.available_height().max(least);
             let (rect, response) =
                 ui.allocate_exact_size(vec2(ui.available_width(), picture), Sense::click());
-            let chosen = self.send_folders.get(&target).cloned();
-            let dest_label = chosen.as_deref().unwrap_or("received-files folder");
-            self.paint_screen(
-                ui,
-                rect,
-                me,
-                &target,
-                dest_label,
-                available,
-                unavailable,
-                status.as_ref(),
-            );
+            self.paint_screen(ui, rect, &target, available, unavailable, status.as_ref());
             if shown && can_connect {
                 let hover = if busy {
                     "Double-click to take over"
@@ -166,40 +138,16 @@ impl Gui {
                     self.connect(&ctx, target.clone(), target.clone());
                 }
             }
-
-            if rows > 0 {
-                widgets::rule(ui);
-                let mut remove = None;
-                egui::ScrollArea::vertical()
-                    .id_salt("outgoing")
-                    .max_height(rows as f32 * FILE_ROW)
-                    .auto_shrink([false, true])
-                    .show(ui, |ui| {
-                        for (i, path) in self.outgoing.iter().enumerate() {
-                            if file_row(ui, path, me, &target, dest_label) {
-                                remove = Some(i);
-                            }
-                        }
-                    });
-                if let Some(i) = remove {
-                    self.outgoing.remove(i);
-                }
-            }
-            widgets::rule(ui);
-            self.send_controls(ui, me, &target, available);
         });
     }
 
     /// The picture, fitted inside `rect` at its own pixel size, with what is
     /// happening laid over it.
-    #[allow(clippy::too_many_arguments)]
     fn paint_screen(
         &mut self,
         ui: &Ui,
         rect: Rect,
-        me: &str,
         target: &str,
-        dest: &str,
         available: bool,
         unavailable: &str,
         status: Option<&(Status, Option<std::time::Instant>)>,
@@ -279,222 +227,6 @@ impl Gui {
             }
             _ => {}
         }
-
-        if ui.input(|i| !i.raw.hovered_files.is_empty()) {
-            painter.rect_filled(
-                well,
-                CornerRadius::same(8),
-                theme::ACCENT_SOFT.gamma_multiply(0.92),
-            );
-            let outline = [
-                well.left_top(),
-                well.right_top(),
-                well.right_bottom(),
-                well.left_bottom(),
-                well.left_top(),
-            ];
-            painter.extend(Shape::dashed_line(
-                &outline,
-                Stroke::new(1.0, theme::ACCENT),
-                5.0,
-                4.0,
-            ));
-            let text = if target.is_empty() {
-                "Release to add the files".to_owned()
-            } else {
-                format!("Release to queue files\n{me} → {target} ({dest})")
-            };
-            center(&text, theme::TEXT);
-        }
-    }
-
-    /// Where sent files go on the host, and the buttons that send them.
-    fn send_controls(&mut self, ui: &mut Ui, me: &str, target: &str, available: bool) {
-        egui::Frame::new()
-            .inner_margin(Margin::symmetric(14, 6))
-            .show(ui, |ui| {
-                let width = ui.available_width();
-                let chosen = self.send_folders.get(target).cloned();
-                let dest_label = chosen.as_deref().unwrap_or("received-files folder");
-                ui.allocate_ui_with_layout(
-                    vec2(width, 34.0),
-                    Layout::right_to_left(Align::Center),
-                    |ui| {
-                        ui.spacing_mut().item_spacing.x = 6.0;
-                        let count = self.outgoing.len();
-                        let folders = self.outgoing.iter().filter(|p| p.is_dir()).count();
-                        let label = match (count, folders) {
-                            (0, _) => "Send files".to_owned(),
-                            (1, 1) => "Send 1 folder".to_owned(),
-                            (1, _) => "Send 1 file".to_owned(),
-                            (n, 0) => format!("Send {n} files"),
-                            (n, f) if n == f => format!("Send {n} folders"),
-                            (n, _) => format!("Send {n} items"),
-                        };
-                        let route = match self.route {
-                            Route::Auto => "Over your LAN when shared, else Tailscale.",
-                            Route::Lan => "Over your LAN only.",
-                            Route::Tailscale => "Over Tailscale.",
-                        };
-                        let send = Button::new(&label).kind(Kind::Outline);
-                        let send_hover = if target.is_empty() {
-                            format!(
-                                "{route} Existing files are kept. Folders are copied into a \
-                                 folder of the same name without deleting anything."
-                            )
-                        } else {
-                            format!(
-                                "{me} → {target} ({dest_label})\n{route} Existing files are kept. \
-                                 Folders are copied into a folder of the same name without deleting anything."
-                            )
-                        };
-                        if ui
-                            .add_enabled(available && count > 0, send)
-                            .on_hover_text(send_hover)
-                            .on_disabled_hover_text(
-                                "Drop files or folders on this window, or choose them with Add…",
-                            )
-                            .clicked()
-                        {
-                            self.send_files(ui.ctx(), target.to_owned(), target.to_owned());
-                        }
-                        let add = Button::new("Add…").kind(Kind::Ghost);
-                        let response = ui
-                            .add_enabled(self.picking.is_none(), add)
-                            .on_hover_text("Choose files or a folder to send");
-                        let mut pick = None;
-                        egui::Popup::menu(&response).show(|ui| {
-                            if ui.button("Files…").clicked() {
-                                pick = Some(Pick::Files);
-                            }
-                            if ui.button("Folder…").clicked() {
-                                pick = Some(Pick::Folder);
-                            }
-                        });
-                        if let Some(what) = pick {
-                            self.pick(ui.ctx(), what);
-                        }
-                        let get = Button::new("Get files…").kind(Kind::Ghost);
-                        if ui
-                            .add_enabled(available && !target.is_empty(), get)
-                            .on_hover_text("Browse and download files or folders from this device")
-                            .clicked()
-                        {
-                            self.get_files_browser(ui.ctx(), target.to_owned());
-                        }
-                        let more = Button::new("More…").kind(Kind::Ghost);
-                        let response = ui
-                            .add_enabled(!target.is_empty(), more)
-                            .on_hover_text("Folder sync and scheduled backups");
-                        let mut open_sync = false;
-                        let mut backup_every = None;
-                        egui::Popup::menu(&response).show(|ui| {
-                            if ui
-                                .add_enabled(available, egui::Button::new("Sync a folder…"))
-                                .on_hover_text(
-                                    "Mirror a folder either way, with deleting, watching for \
-                                     changes, leaving names out and a preview",
-                                )
-                                .clicked()
-                            {
-                                open_sync = true;
-                            }
-                            // Only the launcher runs scheduled backups.
-                            if self.launcher.is_some() {
-                                ui.separator();
-                                ui.add_enabled_ui(folders > 0, |ui| {
-                                    ui.menu_button("Back up queued folders", |ui| {
-                                        for every in backups::Every::ALL {
-                                            if ui.button(every.label()).clicked() {
-                                                backup_every = Some(every);
-                                            }
-                                        }
-                                    })
-                                    .response
-                                    .on_disabled_hover_text(
-                                        "Queue a folder first with Add… › Folder… or by dropping \
-                                         one here",
-                                    );
-                                });
-                            }
-                        });
-                        if open_sync {
-                            let queued = self.outgoing.iter().find(|p| p.is_dir()).cloned();
-                            self.sync_dialog = Some(SyncDialog::new(target.to_owned(), queued));
-                        }
-                        if let Some(every) = backup_every {
-                            self.back_up_queued(target, every);
-                        }
-                        if count > 0 && ui.add(Button::new("Clear").kind(Kind::Ghost)).clicked() {
-                            self.outgoing.clear();
-                        }
-                        if chosen.is_some()
-                            && ui
-                                .add(Button::new("Default").kind(Kind::Ghost))
-                                .on_hover_text("Use the host's received-files folder")
-                                .clicked()
-                        {
-                            self.send_folders.remove(target);
-                        }
-                        let choose = Button::new("Choose…").kind(Kind::Ghost);
-                        if ui
-                            .add_enabled(available && !target.is_empty(), choose)
-                            .on_hover_text("Browse the host's folders")
-                            .clicked()
-                        {
-                            self.choose_folder(ui.ctx(), target.to_owned());
-                        }
-                        ui.with_layout(Layout::left_to_right(Align::Center), |ui| {
-                            ui.spacing_mut().item_spacing.x = 5.0;
-                            widgets::icon(
-                                ui,
-                                Icon::Upload,
-                                14.0,
-                                if count > 0 {
-                                    theme::ACCENT
-                                } else {
-                                    theme::FAINT
-                                },
-                            );
-                            if target.is_empty() {
-                                ui.label(
-                                    RichText::new("Drop files to send · Select a device")
-                                        .color(theme::MUTED),
-                                );
-                            } else {
-                                let hover = format!(
-                                    "Send from {me} to {target}\nDestination folder on {target}: {dest_label}"
-                                );
-                                let from_color = if count > 0 { theme::TEXT } else { theme::MUTED };
-                                let arrow_color = if count > 0 {
-                                    theme::ACCENT
-                                } else {
-                                    theme::FAINT
-                                };
-                                ui.label(RichText::new(me).small().color(from_color))
-                                    .on_hover_text(&hover);
-                                widgets::icon(ui, Icon::Arrow, 12.0, arrow_color);
-                                ui.label(
-                                    RichText::new(target)
-                                        .font(theme::semibold(12.0))
-                                        .color(theme::TEXT),
-                                )
-                                .on_hover_text(&hover);
-                                ui.label(RichText::new("·").small().color(theme::FAINT));
-                                let (text, color) = match &chosen {
-                                    Some(folder) => (folder.clone(), theme::TEXT),
-                                    None => ("received-files folder".to_owned(), theme::FAINT),
-                                };
-                                ui.add(
-                                    egui::Label::new(RichText::new(text).small().color(color))
-                                        .truncate(),
-                                )
-                                .on_hover_text(hover);
-                            }
-                        });
-                    },
-                );
-            });
     }
 }
 
@@ -553,59 +285,6 @@ fn fit_inside(screen: [u32; 2], area: Vec2) -> Vec2 {
     }
     let size = vec2(screen[0] as f32, screen[1] as f32);
     size * (area.x / size.x).min(area.y / size.y)
-}
-
-/// A queued file. Returns whether it should be removed.
-fn file_row(ui: &mut Ui, path: &std::path::Path, me: &str, target: &str, dest: &str) -> bool {
-    let name = path
-        .file_name()
-        .map(|n| n.to_string_lossy().into_owned())
-        .unwrap_or_else(|| path.display().to_string());
-    let size = match std::fs::metadata(path) {
-        Ok(m) if m.is_dir() => "folder".to_owned(),
-        Ok(m) => crate::transfer::size(m.len()),
-        Err(_) => String::new(),
-    };
-    let (rect, response) = widgets::row(ui, FILE_ROW, Sense::hover());
-    let square =
-        Rect::from_center_size(pos2(rect.left() + 22.0, rect.center().y), Vec2::splat(15.0));
-    widgets::paint_icon(ui.painter(), square, Icon::File, theme::FAINT);
-    let size = widgets::text(
-        ui.painter(),
-        pos2(rect.right() - 44.0, rect.center().y),
-        Align2::RIGHT_CENTER,
-        size,
-        theme::regular(11.5),
-        theme::FAINT,
-        90.0,
-    );
-    let x = rect.left() + 40.0;
-    widgets::text(
-        ui.painter(),
-        pos2(x, rect.center().y),
-        Align2::LEFT_CENTER,
-        name.clone(),
-        theme::regular(13.0),
-        theme::TEXT,
-        size.left() - x - 10.0,
-    );
-    let hover = if target.is_empty() {
-        path.display().to_string()
-    } else {
-        format!("{}\n{me} → {target} ({dest})", path.display())
-    };
-    response.on_hover_text(hover);
-    let label = format!("Remove {name}");
-    let area = Rect::from_center_size(
-        pos2(rect.right() - 24.0, rect.center().y),
-        Vec2::splat(24.0),
-    );
-    widgets::place(
-        ui,
-        area,
-        Button::icon_only(Icon::Close, &label).height(24.0),
-    )
-    .clicked()
 }
 
 #[cfg(test)]

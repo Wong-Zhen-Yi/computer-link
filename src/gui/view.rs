@@ -6,17 +6,19 @@ use std::sync::Arc;
 
 use eframe::egui::{
     self, Align, Align2, Color32, CornerRadius, CursorIcon, Layout, Margin, Rect, RichText, Role,
-    Sense, Stroke, Ui, Vec2, WidgetInfo, pos2, vec2,
+    Sense, Shape, Stroke, Ui, Vec2, WidgetInfo, pos2, vec2,
 };
 
+use super::syncing::SyncDialog;
 use super::widgets::{self, Button, Icon, Kind};
 use super::{
-    AppState, Device, Gui, LOCAL_NETWORK_LABEL, LoadWatch, Session, backups, screen, terminal,
-    theme,
+    AppState, Device, Gui, LOCAL_NETWORK_LABEL, LoadWatch, Pick, SendItemPreview, Session, backups,
+    screen, terminal, theme,
 };
 use crate::lan::Route;
 use crate::profile::Profile;
 use crate::proto::HostLoad;
+use crate::sync::SendItemStatus;
 use crate::tailnet::{self, Node};
 use crate::{hosting, load, media, traffic};
 
@@ -32,6 +34,7 @@ const TERMINAL_MIN_SCREEN: f32 = 360.0;
 const GAP: f32 = 14.0;
 const SESSION_ROW: f32 = 52.0;
 const TRANSFER_ROW: f32 = 66.0;
+const QUEUED_FILE_ROW: f32 = 42.0;
 /// The device filter's id, so the list's arrow keys know when it has focus.
 const FILTER: &str = "device_filter";
 /// Whether `hosting::startup_status` says Host at sign-in is on but its
@@ -233,6 +236,9 @@ impl Gui {
             .map(|m| m.short_name())
             .unwrap_or("This computer");
         let host_transfers = self.active_host_transfers();
+        let selected_target = self.selection.device.clone();
+        let can_share = self.selected_can_share(&net);
+        self.sync_send_preview(&ctx, &selected_target, can_share);
 
         let wide = ui.available_width() >= SIDEBAR_FROM;
         if wide {
@@ -256,7 +262,7 @@ impl Gui {
                         return;
                     }
                     if width < TERMINAL_SPLIT_FROM {
-                        self.right_stack(ui, me, &host_transfers, target);
+                        self.right_stack(ui, me, can_share, &host_transfers, target);
                         return;
                     }
                     // Wide enough for a full-width shell when there's room,
@@ -278,7 +284,9 @@ impl Gui {
                             left: GAP as i8,
                             ..Margin::ZERO
                         }))
-                        .show(ui, |ui| self.right_stack(ui, me, &host_transfers, target));
+                        .show(ui, |ui| {
+                            self.right_stack(ui, me, can_share, &host_transfers, target)
+                        });
                 }
                 egui::ScrollArea::vertical()
                     .id_salt("workspace")
@@ -1118,17 +1126,33 @@ impl Gui {
         });
     }
 
+    fn selected_can_share(&self, net: &Network) -> bool {
+        let target = self.selection.device.as_str();
+        let manual = self.manual_target && !target.is_empty();
+        if manual {
+            return true;
+        }
+        net.probe_port == Some(self.remote_port)
+            && net
+                .devices
+                .iter()
+                .find(|d| d.node.short_name() == target)
+                .map(|d| d.state(self.remote_port, net.probe_port))
+                .is_some_and(|s| matches!(s, AppState::Ready | AppState::Busy))
+    }
+
     fn right_stack(
         &mut self,
         ui: &mut Ui,
         me: &str,
+        available: bool,
         host_transfers: &[crate::transfer::ActiveTransfer],
         target: Option<&Node>,
     ) {
         ui.scope(|ui| {
             ui.spacing_mut().item_spacing.y = 0.0;
-            let half = ((ui.available_height() - GAP) * 0.5).max(120.0);
-            self.transfers_card(ui, me, host_transfers, Some(half));
+            let half = ((ui.available_height() - GAP) * 0.5).max(160.0);
+            self.transfers_card(ui, me, available, host_transfers, Some(half));
             ui.add_space(GAP);
             self.terminal.show(ui, target);
         });
@@ -1184,12 +1208,14 @@ impl Gui {
         let transfers = if !show_transfers_here {
             0.0
         } else {
-            let rows = transfer_sessions + host_transfers.len();
-            43.0 + if rows == 0 {
-                44.0
+            let queued = self.outgoing.len().min(4) as f32 * (QUEUED_FILE_ROW + 1.0);
+            let active = transfer_sessions + host_transfers.len();
+            let active_h = if active == 0 {
+                0.0
             } else {
-                rows.min(4) as f32 * (TRANSFER_ROW + 1.0)
-            } + GAP
+                active.min(4) as f32 * (TRANSFER_ROW + 1.0) + 1.0
+            };
+            43.0 + 114.0 + queued + active_h + GAP
         };
         let backups = match self.backups.list.len() {
             0 => 0.0,
@@ -1197,9 +1223,9 @@ impl Gui {
         };
         // Without a picture to show, the card only needs room for why.
         let height = if can_share {
-            (ui.available_height() - sessions - transfers - backups).max(300.0)
+            (ui.available_height() - sessions - transfers - backups).max(240.0)
         } else {
-            screen::compact_height(self.outgoing.len())
+            screen::compact_height()
         };
         let why = match state {
             _ if target.is_empty() => "Select a device to see its screen".to_owned(),
@@ -1212,14 +1238,14 @@ impl Gui {
             _ => format!("{target} isn't hosting on port {}", self.remote_port),
         };
         let busy = matches!(state, Some(AppState::Busy));
-        self.screen_card(ui, me, can_share, can_connect, busy, height, &why);
+        self.screen_card(ui, can_share, can_connect, busy, height, &why);
         if !self.backups.list.is_empty() {
             ui.add_space(GAP - ui.spacing().item_spacing.y);
             self.backups_card(ui);
         }
         if show_transfers_here {
             ui.add_space(GAP - ui.spacing().item_spacing.y);
-            self.transfers_card(ui, me, host_transfers, None);
+            self.transfers_card(ui, me, can_share, host_transfers, None);
         }
         if desktop_sessions > 0 {
             ui.add_space(GAP - ui.spacing().item_spacing.y);
@@ -1394,59 +1420,407 @@ impl Gui {
         &mut self,
         ui: &mut Ui,
         me: &str,
+        available: bool,
         host_transfers: &[crate::transfer::ActiveTransfer],
         height: Option<f32>,
     ) {
+        let target = self.selection.device.clone();
+        let chosen = self.send_folders.get(&target).cloned();
+        let dest_label = chosen
+            .as_deref()
+            .unwrap_or("received-files folder (default)");
+        let dest_short = chosen.as_deref().unwrap_or("received-files folder");
+        let folders = self.outgoing.iter().filter(|p| p.is_dir()).count();
         let mut dismiss = None;
+        let mut open_sync = false;
+        let mut backup_every = None;
+        let mut get_files = false;
+
         widgets::card(ui, height, |ui| {
             let transfer_sessions = self.sessions.iter().filter(|s| s.is_transfer()).count();
-            let count = transfer_sessions + host_transfers.len();
+            let active_count = transfer_sessions + host_transfers.len();
             widgets::card_header(
                 ui,
                 Some(Icon::Upload),
                 "File transfers",
-                |_| {},
                 |ui| {
-                    if count > 0 {
-                        ui.label(RichText::new(count.to_string()).color(theme::FAINT));
+                    let more = Button::new("More…").kind(Kind::Ghost).height(26.0);
+                    let response = ui
+                        .add_enabled(!target.is_empty(), more)
+                        .on_hover_text("Folder sync and scheduled backups");
+                    egui::Popup::menu(&response).show(|ui| {
+                        if ui
+                            .add_enabled(available, egui::Button::new("Sync a folder…"))
+                            .on_hover_text(
+                                "Mirror a folder either way, with deleting, watching for \
+                                 changes, leaving names out and a preview",
+                            )
+                            .clicked()
+                        {
+                            open_sync = true;
+                        }
+                        // Only the launcher runs scheduled backups.
+                        if self.launcher.is_some() {
+                            ui.separator();
+                            ui.add_enabled_ui(folders > 0, |ui| {
+                                ui.menu_button("Back up queued folders", |ui| {
+                                    for every in backups::Every::ALL {
+                                        if ui.button(every.label()).clicked() {
+                                            backup_every = Some(every);
+                                        }
+                                    }
+                                })
+                                .response
+                                .on_disabled_hover_text(
+                                    "Queue a folder first with Add… › Folder… or by dropping \
+                                     one here",
+                                );
+                            });
+                        }
+                    });
+                    let get = Button::new("Get files…").kind(Kind::Ghost).height(26.0);
+                    if ui
+                        .add_enabled(available && !target.is_empty(), get)
+                        .on_hover_text("Browse and download files or folders from this device")
+                        .clicked()
+                    {
+                        get_files = true;
+                    }
+                },
+                |ui| {
+                    if active_count > 0 {
+                        ui.label(
+                            RichText::new(format!("{active_count} active"))
+                                .small()
+                                .color(theme::ACCENT),
+                        );
                     }
                 },
             );
-            let show_rows = |ui: &mut Ui, sessions: &mut [Session], dismiss: &mut Option<usize>| {
-                if count == 0 {
-                    note(ui, "No active file transfers.");
-                    return;
+
+            let card_body = |this: &mut Self, ui: &mut Ui, dismiss: &mut Option<usize>| {
+                // Destination block: clearly shows who is sending, who receives, and which folder.
+                egui::Frame::new()
+                    .inner_margin(Margin::symmetric(16, 10))
+                    .show(ui, |ui| {
+                        ui.spacing_mut().item_spacing.y = 6.0;
+                        if target.is_empty() {
+                            ui.horizontal(|ui| {
+                                ui.label(
+                                    RichText::new("Select a device to send files")
+                                        .color(theme::MUTED),
+                                );
+                            });
+                        } else {
+                            let route_hover = format!(
+                                "Send from {me} to {target}\nDestination folder on {target}: {dest_short}"
+                            );
+                            ui.horizontal(|ui| {
+                                ui.spacing_mut().item_spacing.x = 6.0;
+                                ui.label(RichText::new("Send").small().color(theme::MUTED));
+                                ui.label(
+                                    RichText::new(me)
+                                        .font(theme::semibold(13.0))
+                                        .color(theme::TEXT),
+                                )
+                                .on_hover_text(&route_hover);
+                                widgets::icon(ui, Icon::Arrow, 13.0, theme::ACCENT);
+                                ui.add(
+                                    egui::Label::new(
+                                        RichText::new(&target)
+                                            .font(theme::semibold(13.0))
+                                            .color(theme::TEXT),
+                                    )
+                                    .truncate(),
+                                )
+                                .on_hover_text(&route_hover);
+                            });
+
+                            let row_width = ui.available_width();
+                            ui.allocate_ui_with_layout(
+                                vec2(row_width, 26.0),
+                                Layout::right_to_left(Align::Center),
+                                |ui| {
+                                    ui.spacing_mut().item_spacing.x = 6.0;
+                                    let choose =
+                                        Button::new("Choose…").kind(Kind::Ghost).height(26.0);
+                                    if ui
+                                        .add_enabled(available, choose)
+                                        .on_hover_text("Browse the host's folders")
+                                        .clicked()
+                                    {
+                                        this.choose_folder(ui.ctx(), target.clone());
+                                    }
+                                    if chosen.is_some()
+                                        && ui
+                                            .add(
+                                                Button::new("Default")
+                                                    .kind(Kind::Ghost)
+                                                    .height(26.0),
+                                            )
+                                            .on_hover_text("Use the host's received-files folder")
+                                            .clicked()
+                                    {
+                                        this.send_folders.remove(&target);
+                                    }
+                                    ui.with_layout(Layout::left_to_right(Align::Center), |ui| {
+                                        ui.spacing_mut().item_spacing.x = 6.0;
+                                        ui.label(
+                                            RichText::new("Folder").small().color(theme::MUTED),
+                                        );
+                                        let color = if chosen.is_some() {
+                                            theme::TEXT
+                                        } else {
+                                            theme::FAINT
+                                        };
+                                        ui.add(
+                                            egui::Label::new(
+                                                RichText::new(dest_label).color(color),
+                                            )
+                                            .truncate(),
+                                        )
+                                        .on_hover_text(&route_hover);
+                                    });
+                                },
+                            );
+                        }
+                    });
+
+                // Queued items list: clearly shows each chosen file/folder, its source path,
+                // size, and confirmed destination skip status.
+                if !this.outgoing.is_empty() {
+                    widgets::rule(ui);
+                    let mut remove = None;
+                    let show_queued =
+                        |ui: &mut Ui,
+                         outgoing: &[std::path::PathBuf],
+                         previews: &std::collections::HashMap<
+                            std::path::PathBuf,
+                            SendItemPreview,
+                        >,
+                         remove: &mut Option<usize>| {
+                            for (i, path) in outgoing.iter().enumerate() {
+                                if i > 0 {
+                                    widgets::rule(ui);
+                                }
+                                if queued_file_row(
+                                    ui,
+                                    path,
+                                    previews.get(path),
+                                    me,
+                                    &target,
+                                    dest_short,
+                                ) {
+                                    *remove = Some(i);
+                                }
+                            }
+                        };
+                    if height.is_none() && this.outgoing.len() > 4 {
+                        egui::ScrollArea::vertical()
+                            .id_salt("outgoing")
+                            .max_height(4.0 * (QUEUED_FILE_ROW + 1.0))
+                            .auto_shrink([false, true])
+                            .show(ui, |ui| {
+                                show_queued(
+                                    ui,
+                                    &this.outgoing,
+                                    &this.send_preview.items,
+                                    &mut remove,
+                                );
+                            });
+                    } else {
+                        show_queued(ui, &this.outgoing, &this.send_preview.items, &mut remove);
+                    }
+                    if let Some(i) = remove {
+                        this.outgoing.remove(i);
+                    }
                 }
-                let mut row_index = 0usize;
-                for (i, session) in sessions.iter_mut().enumerate() {
-                    if !session.is_transfer() {
-                        continue;
+
+                // Action bar: selection summary + Clear / Add… / Send.
+                widgets::rule(ui);
+                egui::Frame::new()
+                    .inner_margin(Margin::symmetric(16, 8))
+                    .show(ui, |ui| {
+                        let width = ui.available_width();
+                        let count = this.outgoing.len();
+                        let dirs = this.outgoing.iter().filter(|p| p.is_dir()).count();
+                        let label = match (count, dirs) {
+                            (0, _) => "Send files".to_owned(),
+                            (1, 1) => "Send 1 folder".to_owned(),
+                            (1, _) => "Send 1 file".to_owned(),
+                            (n, 0) => format!("Send {n} files"),
+                            (n, f) if n == f => format!("Send {n} folders"),
+                            (n, _) => format!("Send {n} items"),
+                        };
+                        let route_note = match this.route {
+                            Route::Auto => "Over your LAN when shared, else Tailscale.",
+                            Route::Lan => "Over your LAN only.",
+                            Route::Tailscale => "Over Tailscale.",
+                        };
+                        let send_hover = if target.is_empty() {
+                            format!(
+                                "{route_note} Existing files are kept. Folders are copied into a \
+                                 folder of the same name without deleting anything."
+                            )
+                        } else {
+                            format!(
+                                "{me} → {target} ({dest_short})\n{route_note} Existing files are kept. \
+                                 Folders are copied into a folder of the same name without deleting anything."
+                            )
+                        };
+                        let disabled_hover = if count == 0 {
+                            "Drop files or folders on this window, or choose them with Add…"
+                        } else {
+                            "Select a hosting device to send files"
+                        };
+                        let send_kind = if available && count > 0 {
+                            Kind::Primary
+                        } else {
+                            Kind::Outline
+                        };
+                        let summary_text =
+                            queued_summary(&this.outgoing, &this.send_preview.items, &target);
+
+                        ui.allocate_ui_with_layout(
+                            vec2(width, 32.0),
+                            Layout::right_to_left(Align::Center),
+                            |ui| {
+                                ui.spacing_mut().item_spacing.x = 6.0;
+                                if ui
+                                    .add_enabled(
+                                        available && count > 0,
+                                        Button::new(&label).kind(send_kind),
+                                    )
+                                    .on_hover_text(send_hover)
+                                    .on_disabled_hover_text(disabled_hover)
+                                    .clicked()
+                                {
+                                    this.send_files(ui.ctx(), target.clone(), target.clone());
+                                }
+                                let add = Button::new("Add…").kind(Kind::Outline);
+                                let response = ui
+                                    .add_enabled(this.picking.is_none(), add)
+                                    .on_hover_text("Choose files or a folder to send");
+                                let mut pick = None;
+                                egui::Popup::menu(&response).show(|ui| {
+                                    if ui.button("Files…").clicked() {
+                                        pick = Some(Pick::Files);
+                                    }
+                                    if ui.button("Folder…").clicked() {
+                                        pick = Some(Pick::Folder);
+                                    }
+                                });
+                                if let Some(what) = pick {
+                                    this.pick(ui.ctx(), what);
+                                }
+                                if count > 0
+                                    && ui.add(Button::new("Clear").kind(Kind::Ghost)).clicked()
+                                {
+                                    this.outgoing.clear();
+                                    this.send_preview.clear();
+                                }
+                                ui.with_layout(Layout::left_to_right(Align::Center), |ui| {
+                                    let color = if count == 0 {
+                                        theme::FAINT
+                                    } else {
+                                        theme::MUTED
+                                    };
+                                    ui.add(
+                                        egui::Label::new(
+                                            RichText::new(&summary_text).small().color(color),
+                                        )
+                                        .truncate(),
+                                    )
+                                    .on_hover_text(&summary_text);
+                                });
+                            },
+                        );
+                    });
+
+                // Active & recent transfers.
+                if active_count > 0 {
+                    widgets::rule(ui);
+                    let mut row_index = 0usize;
+                    for (i, session) in this.sessions.iter_mut().enumerate() {
+                        if !session.is_transfer() {
+                            continue;
+                        }
+                        if row_index > 0 {
+                            widgets::rule(ui);
+                        }
+                        row_index += 1;
+                        if transfer_session_row(ui, session, me) {
+                            *dismiss = Some(i);
+                        }
                     }
-                    if row_index > 0 {
-                        widgets::rule(ui);
+                    for transfer in host_transfers {
+                        if row_index > 0 {
+                            widgets::rule(ui);
+                        }
+                        row_index += 1;
+                        host_transfer_row(ui, transfer, me);
                     }
-                    row_index += 1;
-                    if transfer_session_row(ui, session, me) {
-                        *dismiss = Some(i);
-                    }
-                }
-                for transfer in host_transfers {
-                    if row_index > 0 {
-                        widgets::rule(ui);
-                    }
-                    row_index += 1;
-                    host_transfer_row(ui, transfer, me);
                 }
             };
+
             if height.is_some() {
                 egui::ScrollArea::vertical()
                     .id_salt("file_transfers")
                     .auto_shrink([false, false])
-                    .show(ui, |ui| show_rows(ui, &mut self.sessions, &mut dismiss));
+                    .show(ui, |ui| card_body(self, ui, &mut dismiss));
             } else {
-                show_rows(ui, &mut self.sessions, &mut dismiss);
+                card_body(self, ui, &mut dismiss);
+            }
+
+            // Drag-and-drop highlight on the File transfers box.
+            if ui.input(|i| !i.raw.hovered_files.is_empty()) {
+                let well = ui.min_rect().shrink(6.0);
+                let painter = ui.painter();
+                painter.rect_filled(
+                    well,
+                    CornerRadius::same(8),
+                    theme::ACCENT_SOFT.gamma_multiply(0.92),
+                );
+                let outline = [
+                    well.left_top(),
+                    well.right_top(),
+                    well.right_bottom(),
+                    well.left_bottom(),
+                    well.left_top(),
+                ];
+                painter.extend(Shape::dashed_line(
+                    &outline,
+                    Stroke::new(1.0, theme::ACCENT),
+                    5.0,
+                    4.0,
+                ));
+                let text = if target.is_empty() {
+                    "Release to add the files".to_owned()
+                } else {
+                    format!("Release to queue files\n{me} → {target} ({dest_short})")
+                };
+                widgets::text(
+                    painter,
+                    well.center(),
+                    Align2::CENTER_CENTER,
+                    &text,
+                    theme::regular(13.0),
+                    theme::TEXT,
+                    (well.width() - 32.0).max(60.0),
+                );
             }
         });
+
+        if get_files {
+            self.get_files_browser(ui.ctx(), target.clone());
+        }
+        if open_sync {
+            let queued = self.outgoing.iter().find(|p| p.is_dir()).cloned();
+            self.sync_dialog = Some(SyncDialog::new(target.clone(), queued));
+        }
+        if let Some(every) = backup_every {
+            self.back_up_queued(&target, every);
+        }
         if let Some(i) = dismiss {
             self.sessions.remove(i);
         }
@@ -2065,6 +2439,299 @@ fn session_row(ui: &mut Ui, session: &mut Session, launcher_xid: Option<u32>) ->
         }
     }
     false
+}
+
+/// One queued file or folder in the File transfers box, with its source path,
+/// size, confirmed destination skip status, and remove button.
+fn queued_file_row(
+    ui: &mut Ui,
+    path: &std::path::Path,
+    preview: Option<&SendItemPreview>,
+    me: &str,
+    target: &str,
+    dest: &str,
+) -> bool {
+    let name = path
+        .file_name()
+        .map(|n| n.to_string_lossy().into_owned())
+        .unwrap_or_else(|| path.display().to_string());
+    let parent = path
+        .parent()
+        .map(|p| p.display().to_string())
+        .filter(|s| !s.is_empty());
+    let meta = std::fs::metadata(path).ok();
+    let is_dir = meta.as_ref().is_some_and(|m| m.is_dir());
+
+    let (badge, checking, fully_skipped, skip_note) = match preview {
+        Some(SendItemPreview::Checking) => {
+            (None, true, false, Some("Checking destination…".into()))
+        }
+        Some(SendItemPreview::Status(SendItemStatus::FileSkipped)) => (
+            Some(("Skipped".to_owned(), theme::AMBER, theme::AMBER_SOFT)),
+            false,
+            true,
+            Some(format!(
+                "Will be skipped: identical copy already exists on {target}"
+            )),
+        ),
+        Some(SendItemPreview::Status(SendItemStatus::Folder {
+            total_files,
+            skipped_files,
+            to_send_files,
+            mkdir_count,
+            ..
+        })) => {
+            if *skipped_files > 0 && *to_send_files == 0 && *mkdir_count == 0 {
+                (
+                    Some(("Skipped".to_owned(), theme::AMBER, theme::AMBER_SOFT)),
+                    false,
+                    true,
+                    Some(format!(
+                        "All {total_files} files already match {target}; nothing to transfer"
+                    )),
+                )
+            } else if *skipped_files > 0 {
+                (
+                    Some((
+                        format!("{skipped_files} of {total_files} skipped"),
+                        theme::AMBER,
+                        theme::AMBER_SOFT,
+                    )),
+                    false,
+                    false,
+                    Some(format!(
+                        "{skipped_files} of {total_files} files already match {target}; \
+                         {to_send_files} will be sent"
+                    )),
+                )
+            } else {
+                (None, false, false, None)
+            }
+        }
+        _ => (None, false, false, None),
+    };
+
+    let size_text = match (is_dir, preview, &meta) {
+        (
+            true,
+            Some(SendItemPreview::Status(SendItemStatus::Folder {
+                total_files,
+                skipped_files,
+                to_send_files,
+                to_send_bytes,
+                mkdir_count,
+            })),
+            _,
+        ) => {
+            if *skipped_files > 0 && *to_send_files == 0 && *mkdir_count == 0 {
+                "all identical".to_owned()
+            } else if *to_send_files > 0 {
+                format!(
+                    "{to_send_files} to send · {}",
+                    crate::transfer::size(*to_send_bytes)
+                )
+            } else if *total_files == 0 {
+                "empty folder".to_owned()
+            } else {
+                "folder".to_owned()
+            }
+        }
+        (true, _, _) => "folder".to_owned(),
+        (false, _, Some(m)) => crate::transfer::size(m.len()),
+        (false, _, None) => String::new(),
+    };
+
+    let (rect, response) = widgets::row(ui, QUEUED_FILE_ROW, Sense::hover());
+    let icon = if is_dir { Icon::Folder } else { Icon::File };
+    let icon_color = if fully_skipped {
+        theme::AMBER
+    } else if is_dir {
+        theme::ACCENT
+    } else {
+        theme::FAINT
+    };
+    let square =
+        Rect::from_center_size(pos2(rect.left() + 24.0, rect.center().y), Vec2::splat(15.0));
+    widgets::paint_icon(ui.painter(), square, icon, icon_color);
+
+    let size_color = if fully_skipped {
+        theme::FAINT
+    } else {
+        theme::MUTED
+    };
+    let size_rect = if !size_text.is_empty() {
+        widgets::text(
+            ui.painter(),
+            pos2(rect.right() - 44.0, rect.center().y),
+            Align2::RIGHT_CENTER,
+            size_text,
+            theme::regular(11.5),
+            size_color,
+            135.0,
+        )
+    } else {
+        Rect::from_min_size(pos2(rect.right() - 44.0, rect.center().y), Vec2::ZERO)
+    };
+
+    let left = rect.left() + 42.0;
+    let right_limit = (size_rect.left() - 10.0).max(left + 40.0);
+    let top_y = if parent.is_some() {
+        rect.top() + 14.0
+    } else {
+        rect.center().y
+    };
+
+    let reserve_badge = if let Some((label, _, _)) = &badge {
+        (label.len() as f32 * 6.8 + 20.0).min(140.0)
+    } else if checking {
+        76.0
+    } else {
+        0.0
+    };
+    let name_color = if fully_skipped {
+        theme::MUTED
+    } else {
+        theme::TEXT
+    };
+    let name_max = (right_limit - left - reserve_badge).max(40.0);
+    let name_rect = widgets::text(
+        ui.painter(),
+        pos2(left, top_y),
+        Align2::LEFT_CENTER,
+        name.clone(),
+        theme::semibold(13.0),
+        name_color,
+        name_max,
+    );
+    let badge_x = name_rect.right() + 8.0;
+    if let Some((label, color, fill)) = &badge {
+        if badge_x + 48.0 <= right_limit {
+            widgets::paint_badge(ui.painter(), pos2(badge_x, top_y), label, *color, *fill);
+        }
+    } else if checking && badge_x + 56.0 <= right_limit {
+        widgets::text(
+            ui.painter(),
+            pos2(badge_x, top_y),
+            Align2::LEFT_CENTER,
+            "Checking…",
+            theme::regular(11.5),
+            theme::FAINT,
+            right_limit - badge_x,
+        );
+    }
+
+    if let Some(parent_path) = parent {
+        widgets::text(
+            ui.painter(),
+            pos2(left, rect.bottom() - 11.0),
+            Align2::LEFT_CENTER,
+            parent_path,
+            theme::regular(11.5),
+            theme::FAINT,
+            right_limit - left,
+        );
+    }
+
+    let mut hover = if target.is_empty() {
+        path.display().to_string()
+    } else {
+        format!("{}\n{me} → {target} ({dest})", path.display())
+    };
+    if let Some(note) = skip_note {
+        hover.push('\n');
+        hover.push_str(&note);
+    }
+    response.on_hover_text(hover);
+
+    let label = format!("Remove {name}");
+    let area = Rect::from_center_size(
+        pos2(rect.right() - 24.0, rect.center().y),
+        Vec2::splat(24.0),
+    );
+    widgets::place(
+        ui,
+        area,
+        Button::icon_only(Icon::Close, &label).height(24.0),
+    )
+    .clicked()
+}
+
+fn queued_summary(
+    outgoing: &[std::path::PathBuf],
+    previews: &std::collections::HashMap<std::path::PathBuf, SendItemPreview>,
+    target: &str,
+) -> String {
+    if outgoing.is_empty() {
+        return "Drop files or folders here, or choose with Add…".to_owned();
+    }
+    let mut files = 0usize;
+    let mut folders = 0usize;
+    let mut file_bytes = 0u64;
+    let mut checking = false;
+    let mut skipped_files = 0usize;
+    let mut all_confirmed_skipped = true;
+
+    for path in outgoing {
+        if let Ok(meta) = std::fs::metadata(path) {
+            if meta.is_dir() {
+                folders += 1;
+            } else {
+                files += 1;
+                file_bytes = file_bytes.saturating_add(meta.len());
+            }
+        } else {
+            files += 1;
+        }
+        match previews.get(path) {
+            Some(SendItemPreview::Checking) => {
+                checking = true;
+                all_confirmed_skipped = false;
+            }
+            Some(SendItemPreview::Status(SendItemStatus::FileSkipped)) => {
+                skipped_files += 1;
+            }
+            Some(SendItemPreview::Status(SendItemStatus::Folder {
+                skipped_files: sf,
+                to_send_files,
+                mkdir_count,
+                ..
+            })) => {
+                skipped_files += *sf;
+                if *sf == 0 || *to_send_files > 0 || *mkdir_count > 0 {
+                    all_confirmed_skipped = false;
+                }
+            }
+            _ => {
+                all_confirmed_skipped = false;
+            }
+        }
+    }
+
+    let mut parts = Vec::new();
+    match (files, folders) {
+        (f, 0) => parts.push(format!(
+            "{f} {} · {}",
+            if f == 1 { "file" } else { "files" },
+            crate::transfer::size(file_bytes)
+        )),
+        (0, d) => parts.push(format!("{d} {}", if d == 1 { "folder" } else { "folders" })),
+        (f, d) => parts.push(format!(
+            "{f} {}, {d} {}",
+            if f == 1 { "file" } else { "files" },
+            if d == 1 { "folder" } else { "folders" }
+        )),
+    }
+    if checking {
+        parts.push("Checking destination…".to_owned());
+    } else if all_confirmed_skipped && !target.is_empty() {
+        parts.push(format!("all already on {target}"));
+    } else if skipped_files > 0 {
+        parts.push(format!(
+            "{skipped_files} {} will be skipped",
+            if skipped_files == 1 { "file" } else { "files" }
+        ));
+    }
+    parts.join(" · ")
 }
 
 struct TransferRowView<'a> {

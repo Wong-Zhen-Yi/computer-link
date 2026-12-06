@@ -24,7 +24,7 @@ use tokio::io::AsyncSeekExt;
 
 use crate::lan::Route;
 use crate::proto::{
-    self, FileDigest, Request, SyncEntry, SyncListing, SyncOp, SyncPut, UploadReply,
+    self, FileDigest, RemoteFile, Request, SyncEntry, SyncListing, SyncOp, SyncPut, UploadReply,
 };
 use crate::transfer::{self, Part, STALL, size};
 
@@ -1918,6 +1918,256 @@ pub fn remote_subfolder(folder: &Path, into: Option<&str>) -> Option<String> {
     Some(format!("{into}{sep}{name}"))
 }
 
+/// What a read-only destination check found for one queued file or folder.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum SendItemStatus {
+    /// Confirmed identical at the destination; `cl send` will skip this file.
+    FileSkipped,
+    /// Confirmed absent or different at the destination; `cl send` will transfer it.
+    FileWillSend,
+    /// Folder comparison against the destination subfolder.
+    Folder {
+        total_files: usize,
+        skipped_files: usize,
+        to_send_files: usize,
+        to_send_bytes: u64,
+        mkdir_count: usize,
+    },
+    /// Destination could not be checked (or the host does not support hashing).
+    /// Never treated as skipped.
+    Unchecked,
+}
+
+async fn preview_file_on_peer(
+    peer: &Peer,
+    path: &Path,
+    remote_files: Option<&[RemoteFile]>,
+    remote_files_complete: bool,
+) -> SendItemStatus {
+    let Ok(meta) = tokio::fs::metadata(path).await else {
+        return SendItemStatus::Unchecked;
+    };
+    if !meta.is_file() {
+        return SendItemStatus::Unchecked;
+    }
+    let Some(name) = path
+        .file_name()
+        .and_then(|n| transfer::safe_name(&n.to_string_lossy()).ok())
+    else {
+        return SendItemStatus::Unchecked;
+    };
+    let local_bytes = meta.len();
+    if let Some(files) = remote_files {
+        match files.iter().find(|f| f.name == name) {
+            Some(rf) if rf.bytes != local_bytes => return SendItemStatus::FileWillSend,
+            None if remote_files_complete && !name.starts_with('.') => {
+                return SendItemStatus::FileWillSend;
+            }
+            _ => {}
+        }
+    }
+    let local_path = path.to_path_buf();
+    let local_fut = tokio::task::spawn_blocking(move || transfer::hash_file(&local_path));
+    let (local_res, remote_res) = tokio::join!(local_fut, peer.hash_remote(&name));
+    match (local_res, remote_res) {
+        (Ok(Ok(local_hash)), Ok(Some(remote_hash))) if local_hash == remote_hash => {
+            SendItemStatus::FileSkipped
+        }
+        (Ok(Ok(_)), Ok(Some(_))) => SendItemStatus::FileWillSend,
+        (_, Ok(None)) => SendItemStatus::Unchecked,
+        (_, Err(_)) if peer.conn.close_reason().is_some() => SendItemStatus::Unchecked,
+        (Ok(Ok(_)), Err(_)) => SendItemStatus::FileWillSend,
+        _ => SendItemStatus::Unchecked,
+    }
+}
+
+async fn preview_folder_on_peer(peer: &Peer) -> Result<SendItemStatus> {
+    let (remote, local) = tokio::join!(peer.list_remote(&[]), peer.list_local(&[]));
+    let (remote, local) = (remote?, local?);
+    let plan = plan(&local.entries, &remote.entries, false);
+    let total_files = local.entries.values().filter(|m| !m.dir).count();
+    let mut skipped_files = local
+        .entries
+        .iter()
+        .filter(|(p, s)| {
+            !s.dir
+                && remote.entries.get(*p).is_some_and(|d| {
+                    !d.dir && d.bytes == s.bytes && same_time(d.modified, s.modified)
+                })
+        })
+        .count();
+
+    let mut same_size = Vec::new();
+    let mut to_copy = Vec::with_capacity(plan.copy.len());
+    for (path, meta) in plan.copy {
+        if remote
+            .entries
+            .get(&path)
+            .is_some_and(|d| !d.dir && d.bytes == meta.bytes)
+        {
+            same_size.push((path, meta));
+        } else {
+            to_copy.push((path, meta));
+        }
+    }
+    if !same_size.is_empty() {
+        let mut hash_queue = same_size.into_iter();
+        let mut hash_running = tokio::task::JoinSet::new();
+        let mut unsupported = false;
+        loop {
+            while hash_running.len() < PARALLEL && !unsupported {
+                let Some((path, meta)) = hash_queue.next() else {
+                    break;
+                };
+                let peer = peer.clone();
+                hash_running.spawn(async move {
+                    let (local_res, remote_res) =
+                        tokio::join!(peer.hash_local(&path), peer.hash_remote(&path));
+                    (path, meta, local_res, remote_res)
+                });
+            }
+            let Some(joined) = hash_running.join_next().await else {
+                break;
+            };
+            let (path, meta, local_res, remote_res) = joined?;
+            match (local_res, remote_res) {
+                (Ok(local_hash), Ok(Some(remote_hash))) if local_hash == remote_hash => {
+                    skipped_files += 1;
+                }
+                (_, Ok(None)) => {
+                    unsupported = true;
+                    to_copy.push((path, meta));
+                }
+                _ => to_copy.push((path, meta)),
+            }
+        }
+        if unsupported {
+            to_copy.extend(hash_queue);
+        }
+    }
+    let to_send_files = to_copy.len();
+    let to_send_bytes = to_copy.iter().map(|(_, m)| m.bytes).sum();
+    Ok(SendItemStatus::Folder {
+        total_files,
+        skipped_files,
+        to_send_files,
+        to_send_bytes,
+        mkdir_count: plan.mkdir.len(),
+    })
+}
+
+/// Checks queued files and folders against `device`'s destination folder
+/// without modifying anything on the host, reporting each item as it finishes.
+pub async fn preview_send(
+    device: &str,
+    port: u16,
+    route: Route,
+    folder: Option<&str>,
+    paths: &[PathBuf],
+    mut on_item: impl FnMut(PathBuf, SendItemStatus),
+) {
+    let mut regular = Vec::new();
+    let mut dirs = Vec::new();
+    for path in paths {
+        if path.is_dir() {
+            dirs.push(path.clone());
+        } else if path.is_file() {
+            regular.push(path.clone());
+        } else {
+            on_item(path.clone(), SendItemStatus::Unchecked);
+        }
+    }
+
+    if !regular.is_empty() {
+        let connected = async {
+            let opened = transfer::open_route(device, port, route).await?;
+            let folder_arg = folder.map(str::to_owned);
+            let request = match opened.ticket {
+                Some(ticket) => Request::LanSync {
+                    ticket,
+                    folder: folder_arg,
+                    subfolder: None,
+                },
+                None => Request::Sync {
+                    folder: folder_arg,
+                    subfolder: None,
+                },
+            };
+            let (host, resolved_folder, _) = transfer::start_files(&opened.conn, request).await?;
+            let peer = Peer {
+                conn: opened.conn,
+                local: Arc::new(PathBuf::new()),
+                host: host.as_str().into(),
+                pull: false,
+            };
+            Ok::<_, anyhow::Error>((opened.endpoint, peer, resolved_folder))
+        }
+        .await;
+
+        match connected {
+            Ok((endpoint, peer, resolved_folder)) => {
+                // Fast size/absence check for non-hidden files when Tailscale is allowed.
+                let (remote_files, complete) = if route != Route::Lan {
+                    match transfer::remote_dir(device, port, Some(resolved_folder)).await {
+                        Ok((list, files)) => {
+                            let approx: usize = list
+                                .folders
+                                .iter()
+                                .map(|n| n.len() + 2)
+                                .chain(files.files.iter().map(|f| f.name.len() + 12))
+                                .sum();
+                            (Some(files.files), approx < 60_000)
+                        }
+                        Err(_) => (None, false),
+                    }
+                } else {
+                    (None, false)
+                };
+                for path in regular {
+                    let status =
+                        preview_file_on_peer(&peer, &path, remote_files.as_deref(), complete).await;
+                    on_item(path, status);
+                }
+                peer.conn.close(0u32.into(), b"preview done");
+                endpoint.wait_idle().await;
+            }
+            Err(_) => {
+                for path in regular {
+                    on_item(path, SendItemStatus::Unchecked);
+                }
+            }
+        }
+    }
+
+    for dir in dirs {
+        let remote_sub = remote_subfolder(&dir, folder);
+        let job = Job {
+            verify: true,
+            ..Default::default()
+        };
+        let status = match Options::new(
+            device.to_owned(),
+            port,
+            route,
+            &dir,
+            remote_sub.as_deref(),
+            false,
+            job,
+        ) {
+            Ok(opts) => match Remote::connect(&opts).await {
+                Ok(remote) => {
+                    let result = preview_folder_on_peer(&remote.peer).await;
+                    remote.close().await;
+                    result.unwrap_or(SendItemStatus::Unchecked)
+                }
+                Err(_) => SendItemStatus::Unchecked,
+            },
+            Err(_) => SendItemStatus::Unchecked,
+        };
+        on_item(dir, status);
+    }
+}
+
 /// One downloaded file or folder from `get_items`.
 #[derive(Debug, Clone)]
 pub struct GetItem {
@@ -2714,6 +2964,87 @@ mod tests {
         assert_eq!(done.verified, 3);
         assert_eq!(done.repaired, 0);
         assert_eq!(tree(&root), tree(src.path()));
+
+        conn.close(0u32.into(), b"done");
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn preview_send_identifies_skipped_files_and_folders() -> Result<()> {
+        use crate::net::{self, Traffic};
+
+        let host_dir = tempfile::tempdir()?;
+        let root = host_dir.path().join("dest");
+        std::fs::create_dir_all(&root)?;
+        std::fs::write(root.join("same.txt"), b"identical-content")?;
+        std::fs::write(root.join("diff_same_len.txt"), b"XXXX-same-len-end")?;
+        std::fs::write(root.join("diff_len.txt"), b"short")?;
+
+        let (server, cert) = net::test_server("127.0.0.1:0".parse()?)?;
+        let addr = server.local_addr()?;
+        let serve_root = root.clone();
+        tokio::spawn(async move {
+            let conn = server.accept().await.unwrap().await.unwrap();
+            serve(conn, "laptop".into(), serve_root).await;
+        });
+        let client = net::lan_client("127.0.0.1:0".parse()?, cert.to_vec(), Traffic::Files)?;
+        let conn = client.connect(addr, net::CERT_NAME)?.await?;
+
+        let src = tempfile::tempdir()?;
+        let f_same = src.path().join("same.txt");
+        let f_diff_same_len = src.path().join("diff_same_len.txt");
+        let f_diff_len = src.path().join("diff_len.txt");
+        let f_new = src.path().join("new.txt");
+        std::fs::write(&f_same, b"identical-content")?;
+        std::fs::write(&f_diff_same_len, b"YYYY-same-len-end")?;
+        std::fs::write(&f_diff_len, b"longer-content")?;
+        std::fs::write(&f_new, b"brand-new")?;
+
+        let peer = Peer {
+            conn: conn.clone(),
+            local: Arc::new(src.path().to_path_buf()),
+            host: "desk".into(),
+            pull: false,
+        };
+
+        // Individual file preview matches SHA-256 skip semantics.
+        assert_eq!(
+            preview_file_on_peer(&peer, &f_same, None, false).await,
+            SendItemStatus::FileSkipped
+        );
+        assert_eq!(
+            preview_file_on_peer(&peer, &f_diff_same_len, None, false).await,
+            SendItemStatus::FileWillSend
+        );
+        assert_eq!(
+            preview_file_on_peer(&peer, &f_diff_len, None, false).await,
+            SendItemStatus::FileWillSend
+        );
+        assert_eq!(
+            preview_file_on_peer(&peer, &f_new, None, false).await,
+            SendItemStatus::FileWillSend
+        );
+
+        // Folder preview skips `same.txt` (same size + SHA-256, even with shifted mtime)
+        // and reports the other 3 files to send.
+        let older = SystemTime::now() - Duration::from_secs(3600);
+        std::fs::File::options()
+            .write(true)
+            .open(root.join("same.txt"))?
+            .set_modified(older)?;
+        let folder_status = preview_folder_on_peer(&peer).await?;
+        assert_eq!(
+            folder_status,
+            SendItemStatus::Folder {
+                total_files: 4,
+                skipped_files: 1,
+                to_send_files: 3,
+                to_send_bytes: (b"YYYY-same-len-end".len()
+                    + b"longer-content".len()
+                    + b"brand-new".len()) as u64,
+                mkdir_count: 0,
+            }
+        );
 
         conn.close(0u32.into(), b"done");
         Ok(())

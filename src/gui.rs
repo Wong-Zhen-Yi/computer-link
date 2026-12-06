@@ -854,6 +854,60 @@ struct LoadWatch {
     watcher: crate::load::Watcher,
 }
 
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct SendPreviewTarget {
+    device: String,
+    port: u16,
+    route: Route,
+    folder: Option<String>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(super) enum SendItemPreview {
+    Checking,
+    Status(crate::sync::SendItemStatus),
+}
+
+#[derive(Default)]
+struct SendPreview {
+    target: Option<SendPreviewTarget>,
+    items: HashMap<PathBuf, SendItemPreview>,
+    rx: Option<tokio::sync::mpsc::UnboundedReceiver<(PathBuf, crate::sync::SendItemStatus)>>,
+    task: Option<tokio::task::AbortHandle>,
+}
+
+impl SendPreview {
+    fn poll(&mut self) {
+        let Some(rx) = &mut self.rx else {
+            return;
+        };
+        loop {
+            match rx.try_recv() {
+                Ok((path, status)) => {
+                    if self.items.contains_key(&path) {
+                        self.items.insert(path, SendItemPreview::Status(status));
+                    }
+                }
+                Err(tokio::sync::mpsc::error::TryRecvError::Empty) => break,
+                Err(tokio::sync::mpsc::error::TryRecvError::Disconnected) => {
+                    self.rx = None;
+                    self.task = None;
+                    break;
+                }
+            }
+        }
+    }
+
+    fn clear(&mut self) {
+        if let Some(task) = self.task.take() {
+            task.abort();
+        }
+        self.rx = None;
+        self.target = None;
+        self.items.clear();
+    }
+}
+
 struct Gui {
     /// Restart and focus requests, when this window is the launcher.
     launcher: Option<launcher::Signals>,
@@ -906,6 +960,8 @@ struct Gui {
     /// The folder on each host that files sent from here go to, when it
     /// isn't the host's own received-files folder.
     send_folders: HashMap<String, String>,
+    /// Read-only destination check for queued outgoing files and folders.
+    send_preview: SendPreview,
     /// Folders backed up to a host on a schedule while the launcher is open.
     backups: backups::Backups,
     wake_settings: HashMap<String, power::WakeSettings>,
@@ -1011,6 +1067,7 @@ impl Gui {
             send_folders: stored("send_folders")
                 .and_then(|json| serde_json::from_str(&json).ok())
                 .unwrap_or_default(),
+            send_preview: SendPreview::default(),
             backups: backups::Backups::default(),
             wake_settings: stored("wake_settings")
                 .and_then(|json| serde_json::from_str(&json).ok())
@@ -1439,7 +1496,80 @@ impl Gui {
                 });
             }
             self.outgoing.clear();
+            self.send_preview.clear();
         }
+    }
+
+    /// Keeps the destination skip-preview in sync with the queued items,
+    /// selected device, route, port, and destination folder.
+    pub(super) fn sync_send_preview(&mut self, ctx: &egui::Context, target: &str, available: bool) {
+        self.send_preview.poll();
+        if !available || target.is_empty() || self.outgoing.is_empty() {
+            self.send_preview.clear();
+            return;
+        }
+        let desired = SendPreviewTarget {
+            device: target.to_owned(),
+            port: self.remote_port,
+            route: self.route_to(target),
+            folder: self.send_folders.get(target).cloned(),
+        };
+        if self.send_preview.target.as_ref() != Some(&desired) {
+            self.send_preview.clear();
+            self.send_preview.target = Some(desired.clone());
+        }
+        self.send_preview
+            .items
+            .retain(|path, _| self.outgoing.contains(path));
+
+        let missing: Vec<PathBuf> = self
+            .outgoing
+            .iter()
+            .filter(|path| !self.send_preview.items.contains_key(*path))
+            .cloned()
+            .collect();
+        if missing.is_empty() {
+            return;
+        }
+        // Cancel any previous in-flight check and re-check all unconfirmed items together.
+        if let Some(task) = self.send_preview.task.take() {
+            task.abort();
+        }
+        let to_check: Vec<PathBuf> = self
+            .outgoing
+            .iter()
+            .filter(|path| {
+                !matches!(
+                    self.send_preview.items.get(*path),
+                    Some(SendItemPreview::Status(_))
+                )
+            })
+            .cloned()
+            .collect();
+        for path in &to_check {
+            self.send_preview
+                .items
+                .insert(path.clone(), SendItemPreview::Checking);
+        }
+        let (tx, rx) = tokio::sync::mpsc::unbounded_channel();
+        let ctx = ctx.clone();
+        let handle = self.rt.spawn(async move {
+            crate::sync::preview_send(
+                &desired.device,
+                desired.port,
+                desired.route,
+                desired.folder.as_deref(),
+                &to_check,
+                |path, status| {
+                    let _ = tx.send((path, status));
+                    ctx.request_repaint();
+                },
+            )
+            .await;
+            ctx.request_repaint();
+        });
+        self.send_preview.rx = Some(rx);
+        self.send_preview.task = Some(handle.abort_handle());
     }
 
     /// Downloads remote files or folders with `cl get`.

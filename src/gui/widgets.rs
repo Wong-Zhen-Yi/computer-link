@@ -18,6 +18,7 @@ pub enum Icon {
     Refresh,
     Arrow,
     File,
+    Folder,
     Upload,
     Close,
     Gear,
@@ -96,6 +97,15 @@ pub fn paint_icon(painter: &Painter, rect: Rect, icon: Icon, color: Color32) {
             (14.0, 3.0),
             (14.0, 8.0),
             (19.0, 8.0),
+        ]),
+        Icon::Folder => path(&[
+            (3.0, 6.0),
+            (10.0, 6.0),
+            (12.0, 8.5),
+            (21.0, 8.5),
+            (21.0, 19.0),
+            (3.0, 19.0),
+            (3.0, 6.0),
         ]),
         Icon::Upload => {
             path(&[(12.0, 15.0), (12.0, 4.0)]);
