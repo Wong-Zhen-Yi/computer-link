@@ -58,7 +58,7 @@ pub const DEFAULT_PORT: u16 = 47820;
 /// The QUIC close code a host ends a desktop session with when another viewer
 /// takes the desktop over. The close reason names that viewer.
 pub const TAKEN_OVER: u32 = 2;
-const MAX_MESSAGE: usize = 64 * 1024;
+pub(crate) const MAX_MESSAGE: usize = 64 * 1024;
 /// Generous upper bound for one encoded video or preview frame.
 pub const MAX_FRAME: usize = 16 * 1024 * 1024;
 
@@ -241,6 +241,14 @@ pub struct RemoteFile {
 #[derive(Debug, Default, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct FolderFiles {
     pub files: Vec<RemoteFile>,
+}
+
+/// Modification times in Unix seconds, in the order of the associated folder
+/// and file lists. Zero means unknown; older hosts omit this extension.
+#[derive(Debug, Default, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub(crate) struct FolderDates {
+    pub folders: Vec<i64>,
+    pub files: Vec<i64>,
 }
 
 pub type LanTicket = [u8; 32];
@@ -1784,6 +1792,20 @@ mod tests {
         let plain = postcard::to_stdvec(&reply).unwrap();
         let (_, missing): (Reply, FolderFiles) = split_ext(&plain).unwrap();
         assert!(missing.files.is_empty());
+
+        let (_, _, missing_dates): (Reply, FolderFiles, FolderDates) = split_ext2(&framed).unwrap();
+        assert_eq!(missing_dates, FolderDates::default());
+        let dates = FolderDates {
+            folders: vec![1_784_545_150],
+            files: vec![1_784_545_170],
+        };
+        framed.extend(postcard::to_stdvec(&dates).unwrap());
+        let (_, files, decoded_dates): (Reply, FolderFiles, FolderDates) =
+            split_ext2(&framed).unwrap();
+        assert_eq!(files, ext);
+        assert_eq!(decoded_dates, dates);
+        let (_, files): (Reply, FolderFiles) = split_ext(&framed).unwrap();
+        assert_eq!(files, ext, "older viewers still see files from a new host");
 
         // `SyncOp::Stat` is appended after `Delete` (index 4 -> index 5).
         assert_eq!(

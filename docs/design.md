@@ -39,7 +39,7 @@ partly tested. The Windows host and client are experimental and untested.
 | `src/gui.rs` | Launcher state: device probing, host control, outgoing session processes and settings changes |
 | `src/client/stats_border.rs` | Displays live streaming statistics in the Linux viewer's video borders |
 | `src/gui/terminal.rs` | The Terminal pane and its interactive OpenSSH process |
-| `src/gui/` | Launcher window: layout, the device list and its keyboard navigation, the narrow window's Device menu and the activity bar's error headlines (`view.rs`), the Screen card with the selected device's preview (`screen.rs`), the File transfers card's Send and Get lanes, running transfers and footer (`transfers.rs`) and the Get lane's received-files list (`receiver.rs`), the Host settings modal (`dialogs.rs`), Check for updates (`updates.rs`), colours and fonts (`theme.rs`, which the Chrome extension's `popup.css` copies), painted controls and icons, and the dialog frame and title row every dialog shares (`widgets.rs`) |
+| `src/gui/` | Launcher window: layout, the device list and its keyboard navigation, the narrow window's Device menu and the activity bar's error headlines (`view.rs`), the Screen card with the selected device's preview (`screen.rs`), the File transfers card's Send and Get lanes and running transfers (`transfers.rs`) and the Get lane's received-files list (`receiver.rs`), the Host settings modal (`dialogs.rs`), Check for updates (`updates.rs`), colours and fonts (`theme.rs`, which the Chrome extension's `popup.css` copies), painted controls and icons, and the dialog frame and title row every dialog shares (`widgets.rs`) |
 | `src/hosting.rs`, `src/settings.rs` | Background host supervision, local control, startup registration and shared settings |
 | `src/hosting/windows.rs`, `src/tray.rs` | Windows background hosting: Run-key startup (Task Manager's Startup apps), named-pipe control, a job object for the managed host, and the tray icon |
 | `src/tailnet.rs`, `src/net.rs` | Tailscale identity, CLI calls (`status`, `whois`, `debug prefs`, `up`/`down`/`set`/`login`, serialized only on macOS, where the CLI rejects concurrent calls), the host's `whois` cache (`Authorized`: successful answers kept for 30 s per address and owner, one shared in-flight lookup per address that every concurrent connection waits on, failures never kept, cleared on identity change and after each revocation pass) and QUIC transport |
@@ -68,7 +68,7 @@ partly tested. The Windows host and client are experimental and untested.
 | `src/clipboard.rs` | Plain-text clipboard polling and exchange for native desktop sessions |
 | `src/sync.rs` | One-way folder mirroring to or from a host (`cl sync`, MCP `sync_folder`, folders dropped on the launcher): listing and comparing both sides, planning copies and deletions, the host's `SyncOp` server, and `--watch` |
 | `src/gui/setup.rs` | The Setup dialog (gear menu): runs `cl config --check`, `cl config --yes --keep-host` and `cl uninstall --yes` as child processes and shows their output by item, and the `askpass` window `sudo` asks through (`SUDO_ASKPASS` points at a temporary script that runs `computer-link askpass`; the child runs in its own session so `sudo` has no terminal) |
-| `src/gui/syncing.rs` | The **Sync…** dialog: every `cl sync` option, a dry-run preview with `sync::once`, and the `cl sync` child it starts. `folders.rs` browses the host's folders for it as well as for sent files |
+| `src/gui/files.rs` | The split file browser with per-pane navigation history, selection, sortable file details, and transfer activity |
 | `src/gui/backups.rs` | Scheduled backups in the launcher: the saved list (`backups.json`), when each is due, running them with `sync::once`, and the Backups card |
 | `src/transfer.rs` | Sending files to a host's received-files folder or a folder the sender picks, over the LAN or Tailscale (`cl send`, drops on the session window or launcher), resuming interrupted large files, and listing a host's folders |
 | `src/mcp.rs`, `src/agents.rs` | `cl mcp`, the MCP server for coding agents (JSON-RPC over stdio: devices, file sending, sessions, launcher), and registering it with Claude Code and Codex from `cl config` |
@@ -1058,20 +1058,33 @@ and does a full pass every 10 minutes, or 1 minute after a pass with failures.
 
 The launcher sends dropped files and folders with one child `cl send` process
 (and downloads remote files or folders with `cl get`), both shown as
-`File transfer` sessions. Folder sync (`More…` › `Sync a folder…`) and
-scheduled backups (`More…` › `Back up queued folders`) remain available as
-secondary tools.
+`File transfer` sessions. **Browse files** opens the split view. Each pane lists
+the current folder independently. The remote pane uses the existing
+Tailscale folder listing endpoint. Its optional modification-time extension
+follows `FolderFiles` and is omitted if the response would exceed the frame
+limit. Older hosts still supply names and sizes. Each copy passes the current
+destination to `cl send --replace` or `cl get --replace` (which atomically
+replace differing files via `SyncOp::Put` / `SyncOp::Get` and skip identical
+ones instead of saving numbered `(1)` duplicates). **Check all files** runs
+`sync::verify_folders`, recursively listing both folders via `SyncOp::List` and
+comparing SHA-256 digests (`SyncOp::Hash`) on every same-sized file. **Check
+extras** runs `sync::check_extras` to find one-sided extra entries and numbered
+double-send copies (`name (1).ext` beside `name.ext`), and **Remove extras…**
+deletes the chosen double sends or side-specific extras via `sync::remove_extras`
+(files before folders, deepest paths first). The launcher parses aggregate folder progress and ETA from the child process,
+alongside launcher-only records for the source path, sampled file, and files
+confirmed in the current pass.
 
 ### Scheduled backups
 
-The launcher backs up folders on a schedule (`src/gui/backups.rs`). A backup
-is a device, a local folder, the remote folder as `cl sync` takes it (fixed
-when the backup is added, from the device's **Save to** folder), an interval
+The launcher runs saved schedules created by earlier releases
+(`src/gui/backups.rs`). A backup stores a device, a local folder,
+the remote folder as `cl sync` takes it, an interval
 (1 h, 6 h, 1 day or 1 week), the start time of the last run that finished with
 no failures (`last_ok`), and the last outcome. The list lives in
 `backups.json` in the data folder and is written whenever it changes, so
 schedules survive restarts. Only the launcher writes it: a window opened for
-one session neither runs backups nor offers **Back up…**.
+one session does not run backups.
 
 `Gui::logic` calls `run_backups`, so backups keep running while the window is
 minimized (eframe calls `logic`, but not `ui`, while the window is hidden).

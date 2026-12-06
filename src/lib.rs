@@ -145,6 +145,10 @@ enum Command {
         /// or if a destination folder has extra items not in the original).
         #[arg(long)]
         verify: bool,
+        /// Replace an existing file with the same name at the destination
+        /// instead of saving a numbered copy.
+        #[arg(long)]
+        replace: bool,
         /// How to reach the host: over a shared LAN when possible (auto), the
         /// LAN only, or Tailscale only. Devices always pair over Tailscale.
         #[arg(long, value_enum, default_value_t = lan::Route::Auto)]
@@ -167,6 +171,10 @@ enum Command {
         /// your received-files folder (Downloads unless changed) is used.
         #[arg(long, value_name = "FOLDER")]
         to: Option<std::path::PathBuf>,
+        /// Replace an existing file with the same name at the destination
+        /// instead of saving a numbered copy.
+        #[arg(long)]
+        replace: bool,
         /// How to reach the host: over a shared LAN when possible (auto), the
         /// LAN only, or Tailscale only. Devices always pair over Tailscale.
         #[arg(long, value_enum, default_value_t = lan::Route::Auto)]
@@ -431,6 +439,7 @@ fn run(cli: Cli) -> Result<()> {
             files,
             to,
             verify,
+            replace,
             via,
             limit,
             port,
@@ -440,12 +449,13 @@ fn run(cli: Cli) -> Result<()> {
                 None => None,
             };
             transfer::set_speed_limit_bytes_per_sec(bps);
-            transfer::run(device, port, files, to, via, verify)
+            transfer::run(device, port, files, to, via, verify, replace)
         }
         Command::Get {
             device,
             paths,
             to,
+            replace,
             via,
             limit,
             port,
@@ -455,7 +465,7 @@ fn run(cli: Cli) -> Result<()> {
                 None => None,
             };
             transfer::set_speed_limit_bytes_per_sec(bps);
-            transfer::run_get(device, port, paths, to, via)
+            transfer::run_get(device, port, paths, to, via, replace)
         }
         Command::Sync {
             device,

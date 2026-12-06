@@ -27,8 +27,8 @@ use tokio::io::{AsyncReadExt, AsyncSeekExt, AsyncWriteExt};
 use crate::lan::Route;
 use crate::net::Traffic;
 use crate::proto::{
-    self, FileDigest, FileFeatures, FolderFiles, FolderList, Hello, LanTicket, RemoteFile, Reply,
-    Request, Upload, UploadReply, UploadResume,
+    self, FileDigest, FileFeatures, FolderDates, FolderFiles, FolderList, Hello, LanTicket,
+    RemoteFile, Reply, Request, Upload, UploadReply, UploadResume,
 };
 use crate::settings::Settings;
 use crate::{client, net};
@@ -297,6 +297,23 @@ pub(crate) struct FolderProgress {
     inner: std::sync::Arc<Mutex<FolderProgressInner>>,
 }
 
+/// The latest file sampled by the folder's progress reporter, and the file count
+/// for the current pass. The byte progress and ETA are still for the whole pass.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub(crate) struct FolderActivity {
+    pub file: Option<String>,
+    pub done_files: usize,
+    pub total_files: usize,
+}
+
+pub(crate) fn log_transfer_ui(event: &str, payload: &impl Serialize) {
+    if std::env::var_os("COMPUTER_LINK_TRANSFER_UI").is_some()
+        && let Ok(json) = serde_json::to_string(payload)
+    {
+        log::info!("{event} {json}");
+    }
+}
+
 struct FolderProgressInner {
     name: String,
     verb: &'static str,
@@ -308,6 +325,7 @@ struct FolderProgressInner {
     last_log: Instant,
     last_logged_bytes: u64,
     rate_ema: f64,
+    current_file: Option<String>,
 }
 
 impl FolderProgress {
@@ -323,6 +341,14 @@ impl FolderProgress {
         } else if total_files > 0 {
             log::info!("{verb} {name}: 0%, 0 of {total_files} files");
         }
+        log_transfer_ui(
+            "folder activity",
+            &FolderActivity {
+                file: None,
+                done_files: 0,
+                total_files,
+            },
+        );
         Self {
             inner: std::sync::Arc::new(Mutex::new(FolderProgressInner {
                 name,
@@ -335,6 +361,7 @@ impl FolderProgress {
                 last_log: now,
                 last_logged_bytes: 0,
                 rate_ema: 0.0,
+                current_file: None,
             })),
         }
     }
@@ -361,34 +388,62 @@ impl FolderProgress {
         inner.last_logged_bytes = inner.last_logged_bytes.saturating_add(offset);
     }
 
-    pub(crate) fn add_bytes(&self, count: u64) {
+    pub(crate) fn add_bytes(&self, count: u64, file: &str) {
         if count == 0 {
             return;
         }
         let mut inner = self.inner.lock().unwrap_or_else(|e| e.into_inner());
         inner.done_bytes = inner.done_bytes.saturating_add(count);
-        if let Some(line) = inner.maybe_format_progress() {
+        let progress = inner.maybe_format_progress();
+        if let Some(line) = &progress {
             log::info!("{line}");
+        }
+        if progress.is_some() || inner.current_file.is_none() {
+            inner.current_file = Some(file.to_owned());
+            inner.log_activity();
         }
     }
 
-    pub(crate) fn finish_file(&self) {
+    pub(crate) fn finish_file(&self, file: &str, confirmed: bool) {
         let mut inner = self.inner.lock().unwrap_or_else(|e| e.into_inner());
-        inner.done_files += 1;
-        if let Some(line) = inner.maybe_format_progress() {
+        inner.done_files += usize::from(confirmed);
+        let was_current = inner.current_file.as_deref() == Some(file);
+        if was_current {
+            inner.current_file = None;
+        }
+        let progress = inner.maybe_format_progress();
+        if let Some(line) = &progress {
             log::info!("{line}");
+        }
+        if was_current || progress.is_some() {
+            inner.log_activity();
         }
     }
 
     pub(crate) fn finish(&self) {
-        let inner = self.inner.lock().unwrap_or_else(|e| e.into_inner());
-        if let Some(line) = inner.format_complete() {
+        let mut inner = self.inner.lock().unwrap_or_else(|e| e.into_inner());
+        if inner.done_files == inner.total_files
+            && let Some(line) = inner.format_complete()
+        {
             log::info!("{line}");
         }
+        inner.current_file = None;
+        inner.log_activity();
     }
 }
 
 impl FolderProgressInner {
+    fn log_activity(&self) {
+        log_transfer_ui(
+            "folder activity",
+            &FolderActivity {
+                file: self.current_file.clone(),
+                done_files: self.done_files,
+                total_files: self.total_files,
+            },
+        );
+    }
+
     fn maybe_format_progress(&mut self) -> Option<String> {
         let elapsed = self.last_log.elapsed();
         if elapsed < PROGRESS_EVERY {
@@ -749,7 +804,9 @@ const MAX_LISTED: usize = 48 * 1024;
 /// The folders and files inside `path` (the home folder when unset), for
 /// browsing a host's files. Hidden entries and unfinished transfer parts are
 /// left out.
-pub fn list_dir(path: Option<&str>) -> Result<(FolderList, FolderFiles)> {
+pub(crate) type DirectoryListing = (FolderList, FolderFiles, FolderDates);
+
+pub(crate) fn list_dir(path: Option<&str>) -> Result<DirectoryListing> {
     let home = home()?;
     let dir = match path.map(str::trim).filter(|p| !p.is_empty()) {
         Some(path) => resolve_in(&home, path)?,
@@ -771,23 +828,32 @@ pub fn list_dir(path: Option<&str>) -> Result<(FolderList, FolderFiles)> {
         let Ok(meta) = std::fs::metadata(entry.path()) else {
             continue;
         };
+        let modified = meta
+            .modified()
+            .ok()
+            .and_then(|modified| modified.duration_since(UNIX_EPOCH).ok())
+            .and_then(|elapsed| i64::try_from(elapsed.as_secs()).ok())
+            .unwrap_or_default();
         if meta.is_dir() {
-            folders.push(name);
+            folders.push((name, modified));
         } else if meta.is_file() {
-            files.push(RemoteFile {
-                name,
-                bytes: meta.len(),
-            });
+            files.push((
+                RemoteFile {
+                    name,
+                    bytes: meta.len(),
+                },
+                modified,
+            ));
         }
     }
-    folders.sort_by_key(|name| name.to_lowercase());
-    files.sort_by_key(|file| file.name.to_lowercase());
+    folders.sort_by_cached_key(|(name, _)| name.to_lowercase());
+    files.sort_by_cached_key(|(file, _)| file.name.to_lowercase());
     let mut total = 0;
-    folders.retain(|name| {
+    folders.retain(|(name, _)| {
         total += name.len() + 2;
         total <= MAX_LISTED
     });
-    files.retain(|file| {
+    files.retain(|(file, _)| {
         total += file.name.len() + 12;
         total <= MAX_LISTED
     });
@@ -805,6 +871,8 @@ pub fn list_dir(path: Option<&str>) -> Result<(FolderList, FolderFiles)> {
             places.push(place);
         }
     }
+    let (folders, folder_dates) = folders.into_iter().unzip();
+    let (files, file_dates) = files.into_iter().unzip();
     Ok((
         FolderList {
             path: dir.display().to_string(),
@@ -813,6 +881,10 @@ pub fn list_dir(path: Option<&str>) -> Result<(FolderList, FolderFiles)> {
             places,
         },
         FolderFiles { files },
+        FolderDates {
+            folders: folder_dates,
+            files: file_dates,
+        },
     ))
 }
 
@@ -820,7 +892,7 @@ pub fn list_dir(path: Option<&str>) -> Result<(FolderList, FolderFiles)> {
 /// choosing where its files go. Hidden folders are left out.
 #[allow(dead_code)]
 pub fn list_folders(path: Option<&str>) -> Result<FolderList> {
-    list_dir(path).map(|(list, _)| list)
+    list_dir(path).map(|(list, ..)| list)
 }
 
 /// Makes a file name from another computer safe to create here.
@@ -1227,11 +1299,12 @@ impl Part {
             if let Some(tracker) = tracker.as_deref_mut() {
                 tracker.update(self.written);
             }
-            if let Some(folder) = folder {
-                folder.add_bytes(count as u64);
-            }
             if let Some(name) = progress {
-                log_progress(name, "receiving", self.written, bytes, &mut last);
+                if let Some(folder) = folder {
+                    folder.add_bytes(count as u64, name);
+                } else {
+                    log_progress(name, "receiving", self.written, bytes, &mut last);
+                }
             }
         }
         let extra = tokio::time::timeout(STALL, recv.read(&mut buf[..1]))
@@ -1936,7 +2009,7 @@ pub(crate) async fn stream_file(
         if let Some(folder) = folder {
             folder.add_resumed(offset);
             log::debug!(
-                "sending {name}: resuming at {}%, {} of {}",
+                "resuming folder file {name} at {}%, {} of {}",
                 offset * 100 / bytes,
                 size(offset),
                 size(bytes)
@@ -1970,7 +2043,7 @@ pub(crate) async fn stream_file(
             *reached = (*reached).max(sent);
             limiter.pace(count as u64).await;
             if let Some(folder) = folder {
-                folder.add_bytes(count as u64);
+                folder.add_bytes(count as u64, name);
             } else {
                 log_progress(name, "sending", sent, bytes, &mut last);
             }
@@ -2141,6 +2214,7 @@ pub fn run(
     folder: Option<String>,
     route: Route,
     verify: bool,
+    replace: bool,
 ) -> Result<()> {
     ensure!(
         !paths.is_empty(),
@@ -2163,19 +2237,41 @@ pub fn run(
     tokio::runtime::Runtime::new()?.block_on(async {
         let mut failed = 0;
         if !regular.is_empty() {
-            let mut target = Target::connect(&device, port, folder.clone(), route).await?;
-            target.log_route();
-            for path in &regular {
-                announce(path);
-                let result = target.send_verified(path, verify).await;
-                if !report(path, &target.host.clone(), result) {
-                    failed += 1;
+            if replace {
+                failed += crate::sync::send_files_replace(
+                    &device,
+                    port,
+                    route,
+                    &regular,
+                    folder.as_deref(),
+                    verify,
+                )
+                .await?;
+            } else {
+                let mut target = Target::connect(&device, port, folder.clone(), route).await?;
+                target.log_route();
+                for path in &regular {
+                    log_transfer_ui(
+                        "transfer source",
+                        &simplify(std::path::absolute(path).unwrap_or_else(|_| path.clone()))
+                            .to_string_lossy(),
+                    );
+                    announce(path);
+                    let result = target.send_verified(path, verify).await;
+                    if !report(path, &target.host.clone(), result) {
+                        failed += 1;
+                    }
                 }
+                target.close().await;
             }
-            target.close().await;
         }
         for dir in &dirs {
             let name = label(dir);
+            log_transfer_ui(
+                "transfer source",
+                &simplify(std::path::absolute(dir).unwrap_or_else(|_| dir.clone()))
+                    .to_string_lossy(),
+            );
             log::info!("sending folder {name}");
             let remote = crate::sync::remote_subfolder(dir, folder.as_deref());
             let job = crate::sync::Job {
@@ -2228,13 +2324,16 @@ pub fn run_get(
     paths: Vec<String>,
     to: Option<PathBuf>,
     route: Route,
+    replace: bool,
 ) -> Result<()> {
     let dest = match to {
         Some(dir) => dir,
         None => folder()?,
     };
     tokio::runtime::Runtime::new()?.block_on(async {
-        let report = crate::sync::get_items(&device, port, route, &paths, &dest).await?;
+        let report =
+            crate::sync::get_items_with_options(&device, port, route, &paths, &dest, replace)
+                .await?;
         log::info!(
             "received {} from {} into {} over {}",
             match report.items.len() {
@@ -2466,6 +2565,16 @@ pub async fn remote_dir(
     port: u16,
     path: Option<String>,
 ) -> Result<(FolderList, FolderFiles)> {
+    remote_dir_with_dates(device, port, path)
+        .await
+        .map(|(list, files, _)| (list, files))
+}
+
+pub(crate) async fn remote_dir_with_dates(
+    device: &str,
+    port: u16,
+    path: Option<String>,
+) -> Result<DirectoryListing> {
     let (addr, _) = client::resolve(device, port).await?;
     let endpoint = net::client()?;
     let conn = client::open(&endpoint, addr).await?;
@@ -2480,14 +2589,14 @@ pub async fn remote_dir(
     .await?;
     let reply = tokio::time::timeout(
         Duration::from_secs(8),
-        proto::read_msg_with::<Reply, FolderFiles>(&mut recv),
+        proto::read_msg_with2::<Reply, FolderFiles, FolderDates>(&mut recv),
     )
     .await
     .context("the host did not answer")?;
     conn.close(0u32.into(), b"folders listed");
     match reply.context("the host can't list folders; update Computer Link on the host")? {
-        Some((Reply::Folders(list), files)) => Ok((list, files)),
-        Some((Reply::Refused(why), _)) => bail!("{why}"),
+        Some((Reply::Folders(list), files, dates)) => Ok((list, files, dates)),
+        Some((Reply::Refused(why), ..)) => bail!("{why}"),
         _ => bail!("the host can't list folders; update Computer Link on the host"),
     }
 }
@@ -3005,7 +3114,9 @@ portal /run/user/1000/doc fuse.portal rw 0 0
         std::fs::write(dir.path().join("notes.txt"), b"hello")?;
         std::fs::write(dir.path().join(".secret"), b"nope")?;
 
-        let (folders, files) = list_dir(Some(&dir.path().display().to_string()))?;
+        let (folders, files, dates) = list_dir(Some(&dir.path().display().to_string()))?;
+        assert_eq!(dates.folders.len(), folders.folders.len());
+        assert_eq!(dates.files.len(), files.files.len());
         assert_eq!(folders.folders, vec!["Photos"]);
         assert_eq!(
             files.files,

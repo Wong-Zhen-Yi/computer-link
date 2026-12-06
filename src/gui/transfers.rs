@@ -1,16 +1,14 @@
 //! The File transfers card: a Send lane and a Get lane side by side, each
-//! showing the folder its files land in, then running transfers and a footer
-//! with the two-pane browser, folder sync and backups.
+//! showing the folder its files land in, followed by running transfers.
 
 use eframe::egui::{
-    self, Align, Align2, Color32, CornerRadius, CursorIcon, Layout, Margin, Rect, RichText, Sense,
-    Shape, Stroke, Ui, vec2,
+    self, Align, Align2, Color32, CornerRadius, CursorIcon, Layout, Rect, RichText, Sense, Shape,
+    Stroke, Ui, vec2,
 };
 
 use super::receiver::{self, ReceiverActions};
-use super::syncing::SyncDialog;
 use super::widgets::{self, Button, Icon, Kind};
-use super::{Gui, Pick, backups, theme, view};
+use super::{Gui, Pick, theme, view};
 use crate::lan::Route;
 use crate::transfer::Direction;
 
@@ -19,7 +17,6 @@ const SIDE_BY_SIDE: f32 = 480.0;
 /// A lane's height when the card isn't given one, or has little room.
 const LANE_MIN: f32 = 236.0;
 const PAD: f32 = 10.0;
-const FOOTER: f32 = 41.0;
 const BUTTON: f32 = 32.0;
 /// Room kept below the lanes for each running transfer, up to two.
 const TRANSFER_ROW: f32 = 58.0;
@@ -31,8 +28,6 @@ struct Actions {
     send: bool,
     get: bool,
     two_pane: bool,
-    sync: bool,
-    backup: Option<backups::Every>,
     choose_dest: bool,
     default_dest: bool,
     clear: bool,
@@ -89,6 +84,17 @@ impl Gui {
                 Some(Icon::Upload),
                 "File transfers",
                 |ui| {
+                    if ui
+                        .add_enabled(
+                            facts.reachable(),
+                            Button::new("Browse files").kind(Kind::Primary).height(26.0),
+                        )
+                        .on_hover_text("Browse both computers side by side")
+                        .on_disabled_hover_text("Select an online hosting device first")
+                        .clicked()
+                    {
+                        a.two_pane = true;
+                    }
                     super::files::speed_limit_button(
                         ui,
                         &mut self.transfer_speed_limit_mbps,
@@ -132,7 +138,7 @@ impl Gui {
         let side = width >= SIDE_BY_SIDE;
         let lane_h = match space {
             Some(space) if side => {
-                let reserve = FOOTER + 2.0 * PAD + rows.min(2) as f32 * TRANSFER_ROW;
+                let reserve = 2.0 * PAD + rows.min(2) as f32 * TRANSFER_ROW;
                 (space - reserve).max(LANE_MIN)
             }
             _ => LANE_MIN,
@@ -161,8 +167,6 @@ impl Gui {
             widgets::rule(ui);
             self.transfer_rows(ui, facts, a);
         }
-        widgets::rule(ui);
-        self.transfers_footer(ui, facts, a);
     }
 
     fn send_lane(&mut self, ui: &mut Ui, facts: &Facts, a: &mut Actions) {
@@ -399,65 +403,6 @@ impl Gui {
         }
     }
 
-    fn transfers_footer(&mut self, ui: &mut Ui, facts: &Facts, a: &mut Actions) {
-        let folders = self.outgoing.iter().filter(|p| p.is_dir()).count();
-        let launcher = self.launcher.is_some();
-        egui::Frame::new()
-            .inner_margin(Margin::symmetric(8, 6))
-            .show(ui, |ui| {
-                ui.horizontal(|ui| {
-                    ui.set_height(28.0);
-                    ui.spacing_mut().item_spacing.x = 2.0;
-                    let enabled = facts.reachable();
-                    let disabled = "Select an online hosting device first";
-                    if ui
-                        .add_enabled(
-                            enabled,
-                            Button::new("Two-pane browser")
-                                .kind(Kind::Ghost)
-                                .height(26.0),
-                        )
-                        .on_hover_text("Browse this computer and the other one side by side")
-                        .on_disabled_hover_text(disabled)
-                        .clicked()
-                    {
-                        a.two_pane = true;
-                    }
-                    if ui
-                        .add_enabled(
-                            enabled,
-                            Button::new("Sync a folder…").kind(Kind::Ghost).height(26.0),
-                        )
-                        .on_hover_text(
-                            "Mirror a folder either way, with deleting, watching for changes, \
-                             leaving names out and a preview",
-                        )
-                        .on_disabled_hover_text(disabled)
-                        .clicked()
-                    {
-                        a.sync = true;
-                    }
-                    // Only the launcher runs scheduled backups.
-                    if launcher {
-                        let backup = Button::new("Back up…").kind(Kind::Ghost).height(26.0);
-                        let response = ui
-                            .add_enabled(!facts.target.is_empty() && folders > 0, backup)
-                            .on_hover_text("Back up the queued folders on a schedule")
-                            .on_disabled_hover_text(
-                                "Queue a folder first with Folder… or by dropping one here",
-                            );
-                        egui::Popup::menu(&response).show(|ui| {
-                            for every in backups::Every::ALL {
-                                if ui.button(every.label()).clicked() {
-                                    a.backup = Some(every);
-                                }
-                            }
-                        });
-                    }
-                });
-            });
-    }
-
     fn apply_transfer_actions(&mut self, ctx: &egui::Context, facts: &Facts, a: Actions) {
         let target = facts.target.to_owned();
         if let Some(what) = a.pick {
@@ -471,13 +416,6 @@ impl Gui {
         }
         if a.two_pane {
             self.open_two_pane(ctx, target.clone());
-        }
-        if a.sync {
-            let queued = self.outgoing.iter().find(|p| p.is_dir()).cloned();
-            self.sync_dialog = Some(SyncDialog::new(target.clone(), queued));
-        }
-        if let Some(every) = a.backup {
-            self.back_up_queued(&target, every);
         }
         if a.choose_dest {
             self.choose_folder(ctx, target.clone());

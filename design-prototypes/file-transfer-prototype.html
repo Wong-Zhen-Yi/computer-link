@@ -1,0 +1,535 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Computer Link · File transfers prototype</title>
+<!-- Throwaway prototype. Compare a split browser, a single Explorer, and a transfer-led
+     workspace via ?variant=A, B or C. Open this file directly in a browser. -->
+<style>
+  :root {
+    color-scheme: dark;
+    --bg: #0f1113;
+    --panel: #181b1f;
+    --raised: #1d2025;
+    --line: #30363e;
+    --ink: #e7e9ec;
+    --muted: #aab2be;
+    --blue: #98bbff;
+    --selection: #22324d;
+    --green: #70d6a0;
+    font: 14px/1.45 "Segoe UI", system-ui, sans-serif;
+    color: var(--ink);
+  }
+
+  * { box-sizing: border-box; }
+  body { margin: 0; }
+  button { font: inherit; color: inherit; }
+  button:focus-visible, [tabindex]:focus-visible { outline: 2px solid var(--blue); outline-offset: -2px; }
+  button { border: 1px solid var(--line); background: var(--raised); border-radius: 5px; padding: 5px 10px; cursor: pointer; }
+  button:hover:not(:disabled) { background: var(--selection); }
+  button:disabled { color: var(--muted); cursor: default; opacity: .55; }
+  button.primary { color: #0d1626; font-weight: 650; border-color: var(--blue); background: var(--blue); }
+  button.primary:hover:not(:disabled) { background: #b6d0ff; }
+  [hidden] { display: none !important; }
+  h1, h2, h3, p { margin: 0; }
+  h1 { font-size: 28px; font-weight: 650; letter-spacing: -.03em; }
+  h2 { font-size: 15px; }
+  h3 { font-size: 13px; }
+  small, .muted { color: var(--muted); }
+  .mono { font-variant-numeric: tabular-nums; }
+  .shell { max-width: 1280px; margin: 0 auto; padding: clamp(12px, 3vw, 32px); background: var(--bg); border-radius: 12px; }
+  .window-bar, .toolbar, .pane-head, .pane-footer, .activity-head, .job-heading, .metrics {
+    display: flex; align-items: center; gap: 8px; flex-wrap: wrap;
+  }
+  .window-bar { justify-content: space-between; padding-bottom: 12px; border-bottom: 1px solid var(--line); }
+  .brand { font-weight: 650; }
+  .page-head { margin: 20px 0 16px; }
+  .page-head p { margin-top: 3px; }
+  .connection { color: var(--green); }
+  .connection::before { content: ""; display: inline-block; width: 7px; height: 7px; margin-right: 6px; border-radius: 50%; background: currentColor; }
+  .workspace { display: grid; gap: 14px; align-items: start; }
+  .workspace[data-variant="C"] { grid-template-columns: minmax(230px, 2fr) minmax(0, 3fr); }
+  .browsers { min-width: 0; display: grid; gap: 10px; }
+  .workspace[data-variant="A"] .browsers { grid-template-columns: repeat(2, minmax(0, 1fr)); }
+  .device-tabs { display: flex; gap: 6px; grid-column: 1 / -1; }
+  .device-tabs button[aria-pressed="true"] { border-color: var(--blue); background: var(--selection); }
+  .pane, .activity { min-width: 0; background: var(--panel); border: 1px solid var(--line); border-radius: 8px; }
+  .pane-head, .activity-head { min-height: 42px; justify-content: space-between; padding: 8px 12px; }
+  .toolbar { padding: 7px 9px; background: var(--raised); border-block: 1px solid var(--line); gap: 4px; }
+  .toolbar > button { padding-inline: 7px; }
+  .crumbs { display: flex; align-items: center; flex-wrap: wrap; gap: 3px; min-width: 0; }
+  .crumbs button { background: transparent; border-color: transparent; padding: 3px 5px; overflow-wrap: anywhere; }
+  .crumbs button[aria-current] { color: var(--blue); }
+  .pane-body { display: grid; grid-template-columns: minmax(0, 1fr); }
+  .workspace[data-variant="B"] .pane-body { grid-template-columns: 130px minmax(0, 1fr); }
+  .shortcuts { display: flex; flex-wrap: wrap; gap: 3px; padding: 5px; border-bottom: 1px solid var(--line); }
+  .workspace[data-variant="B"] .shortcuts { flex-direction: column; border-bottom: 0; border-right: 1px solid var(--line); }
+  .shortcuts button { text-align: left; background: transparent; border-color: transparent; padding: 4px 6px; color: var(--muted); }
+  .shortcuts button[aria-current] { background: var(--selection); color: var(--ink); }
+  .files { overflow: auto; height: 242px; }
+  table { width: 100%; border-collapse: separate; border-spacing: 0; text-align: left; white-space: nowrap; font-size: 12px; }
+  thead { position: sticky; top: 0; z-index: 2; background: var(--raised); }
+  th, td { padding: 5px 8px; border-bottom: 1px solid var(--line); }
+  thead th:first-child, tbody th { position: sticky; left: 0; }
+  thead th:first-child { background: var(--raised); }
+  tbody th { background: var(--panel); font-weight: normal; padding: 0; box-shadow: 1px 0 var(--line); }
+  tbody tr.selected, tbody tr.selected th { background: var(--selection); }
+  th button { display: block; text-align: left; border: 0; border-radius: 0; background: transparent; width: 100%; }
+  .entry-cell { display: flex; align-items: center; }
+  .check-target { display: grid; place-items: center; align-self: stretch; min-width: 30px; cursor: pointer; }
+  .check-target input { margin: 0; accent-color: var(--blue); cursor: pointer; }
+  .entry { padding-inline: 8px; }
+  .kind { display: inline-block; width: 1em; text-align: center; margin-right: 6px; color: var(--blue); }
+  .kind.folder { width: 12px; height: 8px; border-radius: 1px; background: #e6b96e; position: relative; }
+  .kind.folder::before { content: ""; position: absolute; top: -2px; left: 0; width: 6px; height: 3px; border-radius: 1px; background: inherit; }
+  .empty { padding: 14px 10px; color: var(--muted); }
+  .pane-footer { border-top: 1px solid var(--line); padding: 8px 10px; justify-content: space-between; }
+  .pane-actions { display: flex; flex-wrap: wrap; gap: 5px; }
+  .jobs { padding: 0 10px 10px; display: grid; gap: 8px; }
+  .job { border: 1px solid var(--line); border-radius: 6px; padding: 10px; background: var(--raised); overflow-wrap: anywhere; }
+  .job-heading { justify-content: space-between; }
+  .eta { color: var(--blue); font-weight: 650; }
+  .metrics { justify-content: space-between; color: var(--muted); font-size: 12px; }
+  .current { margin-top: 5px; font-size: 12px; }
+  .status { position: absolute; width: 1px; height: 1px; overflow: hidden; clip-path: inset(50%); }
+  progress { width: 100%; height: 10px; margin: 7px 0 2px; accent-color: var(--blue); }
+  #switcher { margin: 14px auto 0; width: fit-content; max-width: 100%; display: flex; align-items: center; gap: 6px; padding: 5px; background: var(--bg); border: 1px solid var(--line); border-radius: 8px; box-shadow: 0 3px 15px #0007; }
+  #variant-label { min-width: 150px; text-align: center; font-size: 12px; }
+  @media (max-width: 625px) {
+    .workspace[data-variant] { grid-template-columns: minmax(0, 1fr); }
+    .workspace[data-variant="A"] .browsers, .workspace[data-variant="B"] .pane-body { grid-template-columns: minmax(0, 1fr); }
+    .workspace[data-variant="B"] .shortcuts { flex-direction: row; border-right: 0; border-bottom: 1px solid var(--line); }
+    .files { height: min(190px, 42vw); }
+  }
+</style>
+</head>
+<body>
+<main class="shell">
+  <header class="window-bar">
+    <span class="brand">Computer Link</span>
+    <small>Prototype · sample files and simulated speeds</small>
+  </header>
+  <div class="page-head">
+    <h1>File transfers</h1>
+    <p class="muted">This computer ⇄ Room PC <span class="connection">· Connected over LAN</span></p>
+  </div>
+  <div class="workspace" id="workspace">
+    <section class="browsers" aria-label="File browser">
+      <div class="device-tabs" id="device-tabs" aria-label="Browse device" role="group" hidden>
+        <button data-side="local">This computer</button>
+        <button data-side="remote">Room PC</button>
+      </div>
+      <section class="pane" id="local"></section>
+      <section class="pane" id="remote"></section>
+    </section>
+    <section class="activity" aria-labelledby="activity-title">
+      <header class="activity-head"><h2 id="activity-title">Transfer activity</h2><small id="activity-count"></small></header>
+      <div class="jobs" id="jobs"></div>
+      <span id="announcement" class="status" role="status"></span>
+    </section>
+  </div>
+  <nav id="switcher" aria-label="Prototype layouts">
+    <button id="previous-variant" aria-label="Previous layout">←</button>
+    <output id="variant-label"></output>
+    <button id="next-variant" aria-label="Next layout">→</button>
+  </nav>
+</main>
+<template id="pane-template">
+  <header class="pane-head"><h2></h2><small class="drive"></small></header>
+  <div class="toolbar">
+    <button data-nav="back" aria-label="Go back" title="Go back">←</button>
+    <button data-nav="forward" aria-label="Go forward" title="Go forward">→</button>
+    <button data-nav="up" aria-label="Go up one folder" title="Go up one folder">↑</button>
+    <nav class="crumbs" aria-label="Folder path"></nav>
+  </div>
+  <div class="pane-body">
+    <nav class="shortcuts" aria-label="Folder shortcuts"></nav>
+    <div class="files" role="region" tabindex="0">
+      <table>
+        <thead><tr>
+          <th scope="col"><button data-sort="name">Name</button></th>
+          <th scope="col"><button data-sort="type">Type</button></th>
+          <th scope="col"><button data-sort="size">Size</button></th>
+          <th scope="col"><button data-sort="date">Date modified</button></th>
+        </tr></thead>
+        <tbody></tbody>
+      </table>
+    </div>
+  </div>
+  <footer class="pane-footer">
+    <div><small class="selection" aria-live="polite"></small><br><small class="target"></small></div>
+    <div class="pane-actions"><button class="open" hidden>Open folder</button><button class="primary copy"></button></div>
+  </footer>
+</template>
+<script>
+  const sampleFolder = "Campaign shoot";
+  const layouts = { A: "Split browser", B: "Single browser", C: "Transfers first" };
+  const variants = Object.keys(layouts);
+  const folder = (name, children) => ({ name, children, date: "2026-12-03" });
+  const file = (name, type, size, date = "2026-12-02") => ({ name, type, size, date });
+  const shoot = folder(sampleFolder, [
+    folder("RAW", [
+      file("A001_001.mov", "Video", 550),
+      file("A001_002.mov", "Video", 650),
+      file("A001_003.mov", "Video", 460),
+      file("A002_001.mov", "Video", 550)
+    ]),
+    file("Contact sheet.pdf", "PDF", 7),
+    file("Delivery notes.txt", "Text", 0.01)
+  ]);
+  const devices = {
+    local: {
+      label: "This computer", drive: "C:",
+      root: folder("C:", [
+        folder("Desktop", [file("Shot list.pdf", "PDF", 2.8)]),
+        folder("Documents", [folder("Projects", [
+          shoot, folder("Mood boards", [file("References.pdf", "PDF", 85)]),
+          folder("Exports", [file("Preview.mp4", "Video", 140)]),
+          file("Delivery brief.pdf", "PDF", 8.4),
+          file("Schedule.xlsx", "Spreadsheet", 0.28),
+          file("Releases.zip", "Archive", 12, "2026-11-28")
+        ])]),
+        folder("Downloads", [file("Brand assets.zip", "Archive", 106)])
+      ]),
+      start: ["Documents", "Projects"]
+    },
+    remote: {
+      label: "Room PC", drive: "D:",
+      root: folder("D:", [
+        folder("Incoming", [folder("Client review", [file("Notes.pdf", "PDF", 5.6)])]),
+        folder("Projects", [folder("October", []), file("Archive.zip", "Archive", 980)]),
+        folder("Downloads", [])
+      ]),
+      start: ["Incoming"]
+    }
+  };
+
+  const browser = {};
+  const jobs = [];
+  const rate = 12.5; // MB/s, one job at a time
+  let activeSide = "local";
+  let variant = readVariant();
+  const byId = id => document.getElementById(id);
+  const currentPath = side => browser[side].history[browser[side].position];
+  const pathText = (side, path) => [devices[side].drive, ...path].join("\\") + (path.length ? "" : "\\");
+  const nodeAt = (side, path) => path.reduce((node, name) => node.children.find(child => child.name === name), devices[side].root);
+  const opposite = side => side === "local" ? "remote" : "local";
+  const formatSize = size => size >= 1000 ? `${(size / 1000).toFixed(2)} GB` : size >= 1 ? `${size.toFixed(1)} MB` : `${Math.round(size * 1000)} KB`;
+  const flatten = (node, path = []) => node.children
+    ? node.children.flatMap(child => flatten(child, [...path, node.name]))
+    : [{ name: [...path, node.name].join("\\"), size: node.size }];
+
+  function readVariant() {
+    const key = new URL(location.href).searchParams.get("variant");
+    return variants.includes(key) ? key : "A";
+  }
+
+  function applyLayout() {
+    const workspace = byId("workspace");
+    const activity = workspace.querySelector(".activity");
+    workspace.dataset.variant = variant;
+    if (variant === "C") workspace.prepend(activity);
+    else workspace.append(activity);
+    byId("variant-label").textContent = `${variant} · ${layouts[variant]}`;
+    byId("device-tabs").hidden = variant === "A";
+    for (const tab of byId("device-tabs").querySelectorAll("button")) {
+      tab.setAttribute("aria-pressed", tab.dataset.side === activeSide);
+      byId(tab.dataset.side).hidden = variant !== "A" && tab.dataset.side !== activeSide;
+    }
+  }
+
+  function cycleVariant(offset) {
+    variant = variants[(variants.indexOf(variant) + offset + variants.length) % variants.length];
+    const url = new URL(location.href);
+    url.searchParams.set("variant", variant);
+    history.replaceState(null, "", url);
+    applyLayout();
+  }
+
+  function makeButton(text, callback) {
+    const button = document.createElement("button");
+    button.textContent = text;
+    button.addEventListener("click", callback);
+    return button;
+  }
+
+  function navigate(side, path, focusFolder = false) {
+    const state = browser[side];
+    if (path.join("/") !== currentPath(side).join("/")) {
+      state.history.splice(state.position + 1, Infinity, path);
+      state.position++;
+      state.selected.clear();
+      state.anchor = null;
+      renderPane(side);
+      refreshSelection(opposite(side));
+    }
+    if (focusFolder) byId(side).querySelector(".files").focus();
+  }
+
+  function renderPane(side) {
+    const pane = byId(side);
+    const state = browser[side];
+    const device = devices[side];
+    const path = currentPath(side);
+    const crumbBar = pane.querySelector(".crumbs");
+    crumbBar.replaceChildren();
+    [device.drive, ...path].forEach((part, index) => {
+      if (index) crumbBar.append("›");
+      const crumb = makeButton(part, () => navigate(side, path.slice(0, index), true));
+      if (index === path.length) crumb.setAttribute("aria-current", "location");
+      crumbBar.append(crumb);
+    });
+    pane.querySelector('[data-nav="back"]').disabled = state.position === 0;
+    pane.querySelector('[data-nav="forward"]').disabled = state.position === state.history.length - 1;
+    pane.querySelector('[data-nav="up"]').disabled = path.length === 0;
+    const shortcuts = pane.querySelector(".shortcuts");
+    shortcuts.replaceChildren(...device.root.children.map(item => {
+      const shortcut = makeButton(item.name, () => navigate(side, [item.name], true));
+      if (path[0] === item.name) shortcut.setAttribute("aria-current", "location");
+      return shortcut;
+    }));
+
+    const { sort, descending } = state;
+    const sortValue = item => sort === "type" ? item.type ?? "Folder" : item[sort] ?? 0;
+    const entries = [...nodeAt(side, path).children].sort((a, b) =>
+      Number(Boolean(b.children)) - Number(Boolean(a.children)) ||
+      (descending ? -1 : 1) * (sort === "size"
+        ? sortValue(a) - sortValue(b)
+        : String(sortValue(a)).localeCompare(String(sortValue(b)), undefined, { numeric: true })));
+    pane.querySelectorAll("[data-sort]").forEach(button => {
+      const column = button.closest("th");
+      column.removeAttribute("aria-sort");
+      if (button.dataset.sort === sort) column.setAttribute("aria-sort", descending ? "descending" : "ascending");
+    });
+    const tbody = pane.querySelector("tbody");
+    tbody.replaceChildren();
+    if (!entries.length) {
+      const cell = tbody.insertRow().insertCell();
+      cell.colSpan = 4;
+      cell.className = "empty";
+      cell.textContent = "This folder is empty.";
+    }
+    for (const [index, item] of entries.entries()) {
+      const row = tbody.insertRow();
+      const name = document.createElement("th");
+      name.scope = "row";
+      const button = makeButton(item.name, event => {
+        const toggle = event.ctrlKey || event.metaKey || event.detail === 0;
+        if (!toggle) state.selected.clear();
+        if (event.shiftKey && state.anchor !== null) {
+          const start = Math.min(index, state.anchor);
+          const end = Math.max(index, state.anchor);
+          for (const entry of entries.slice(start, end + 1)) state.selected.add(entry.name);
+        } else {
+          if (toggle && state.selected.has(item.name)) state.selected.delete(item.name);
+          else state.selected.add(item.name);
+          state.anchor = index;
+        }
+        refreshSelection(side);
+      });
+      button.className = "entry";
+      button.dataset.name = item.name;
+      const icon = document.createElement("span");
+      icon.className = item.children ? "kind folder" : "kind";
+      icon.setAttribute("aria-hidden", "true");
+      if (!item.children) icon.textContent = "▤";
+      button.prepend(icon);
+      if (item.children) {
+        const open = () => navigate(side, [...path, item.name], true);
+        button.title = "Click to select. Double-click or press Enter to open.";
+        button.addEventListener("dblclick", open);
+        button.addEventListener("keydown", event => {
+          if (event.key === "Enter") {
+            event.preventDefault();
+            open();
+          }
+        });
+      }
+      const cell = document.createElement("div");
+      cell.className = "entry-cell";
+      const target = document.createElement("label");
+      target.className = "check-target";
+      const checkbox = document.createElement("input");
+      checkbox.type = "checkbox";
+      checkbox.setAttribute("aria-label", `Select ${item.name}`);
+      checkbox.addEventListener("change", () => {
+        if (checkbox.checked) state.selected.add(item.name);
+        else state.selected.delete(item.name);
+        state.anchor = index;
+        refreshSelection(side);
+      });
+      target.append(checkbox);
+      cell.append(target, button);
+      name.append(cell);
+      row.append(name);
+      for (const value of [item.type ?? "Folder", item.children ? "—" : formatSize(item.size), item.date]) {
+        row.insertCell().textContent = value;
+      }
+    }
+    refreshSelection(side);
+  }
+
+  function refreshSelection(side) {
+    const pane = byId(side);
+    const { selected } = browser[side];
+    pane.querySelectorAll(".entry").forEach(button => {
+      const checked = selected.has(button.dataset.name);
+      button.setAttribute("aria-pressed", checked);
+      const row = button.closest("tr");
+      row.querySelector("input").checked = checked;
+      row.classList.toggle("selected", checked);
+    });
+    const entries = nodeAt(side, currentPath(side)).children;
+    const count = entries.length;
+    const picked = entries.filter(item => selected.has(item.name));
+    pane.querySelector(".selection").textContent = selected.size
+      ? `${selected.size} selected · ${count} ${count === 1 ? "item" : "items"}`
+      : `${count} ${count === 1 ? "item" : "items"}`;
+    const destination = opposite(side);
+    if (browser[destination]) {
+      pane.querySelector(".target").textContent = `To ${devices[destination].label} · ${pathText(destination, currentPath(destination))}`;
+    }
+    pane.querySelector(".copy").disabled = selected.size === 0;
+    const open = pane.querySelector(".open");
+    open.hidden = picked.length !== 1 || !picked[0].children;
+    open.onclick = open.hidden ? null : () => navigate(side, [...currentPath(side), picked[0].name], true);
+  }
+
+  function addJob(side, item, sent = 0) {
+    const destination = opposite(side);
+    const files = flatten(item, currentPath(side));
+    const total = files.reduce((sum, entry) => sum + entry.size, 0);
+    const job = {
+      name: item.name, side, files, total, sent,
+      route: `${devices[side].label} → ${devices[destination].label}`,
+      path: pathText(destination, currentPath(destination)),
+      done: total === 0
+    };
+    const card = document.createElement("article");
+    card.className = "job";
+    card.innerHTML = `<div class="job-heading"><h3></h3><span class="eta mono"></span></div>
+      <small class="route"></small><progress aria-label="Bytes transferred"></progress>
+      <div class="metrics mono"><span class="bytes"></span><span class="files-sent"></span></div>
+      <p class="current"></p>`;
+    card.querySelector("h3").textContent = job.name;
+    card.querySelector(".route").textContent = `${job.route} · ${job.path}`;
+    card.querySelector("progress").setAttribute("aria-label", `${job.name} bytes transferred`);
+    job.card = card;
+    jobs.push(job);
+    byId("jobs").append(card);
+  }
+
+  function timeLeft(seconds) {
+    const rounded = Math.ceil(seconds);
+    const minutes = Math.floor(rounded / 60);
+    return minutes ? `${minutes}m ${rounded % 60}s` : `${rounded}s`;
+  }
+
+  function updateJobs() {
+    const active = jobs.find(job => !job.done);
+    const count = jobs.filter(job => !job.done).length;
+    byId("activity-count").textContent = count ? `1 sending · ${count - 1} queued` : "No active transfers";
+    for (const job of jobs) {
+      const card = job.card;
+      const running = job === active;
+      let boundary = 0;
+      let complete = 0;
+      for (const entry of job.files) {
+        boundary += entry.size;
+        if (job.done || boundary <= job.sent) complete++;
+      }
+      card.querySelector(".eta").textContent = job.done ? "Complete" : running
+        ? `About ${timeLeft((job.total - job.sent) / rate)} left` : "Queued";
+      const progress = card.querySelector("progress");
+      progress.max = job.total || 1;
+      progress.value = job.done ? progress.max : job.sent;
+      const percent = Math.floor((job.sent / (job.total || 1)) * 100);
+      card.querySelector(".bytes").textContent = `${job.done ? 100 : percent}% · ${formatSize(job.sent)} of ${formatSize(job.total)}${running ? ` · ${rate} MB/s` : ""}`;
+      card.querySelector(".files-sent").textContent = `${complete} of ${job.files.length} files`;
+      const entry = job.files[complete];
+      card.querySelector(".current").textContent = running && entry ? `Sending ${pathText(job.side, [entry.name])}` : "";
+    }
+  }
+
+  for (const side of Object.keys(devices)) {
+    const pane = byId(side);
+    const device = devices[side];
+    const state = { selected: new Set(), history: [device.start], position: 0, sort: "name", descending: false, anchor: null };
+    browser[side] = state;
+    pane.append(byId("pane-template").content.cloneNode(true));
+    pane.setAttribute("aria-label", device.label);
+    pane.querySelector("h2").textContent = device.label;
+    pane.querySelector(".drive").textContent = device.drive;
+    pane.querySelector(".files").setAttribute("aria-label", `${device.label} files`);
+    pane.querySelector(".copy").textContent = side === "local" ? "Send to Room PC" : "Get from Room PC";
+    pane.querySelector(".copy").onclick = () => {
+      const entries = nodeAt(side, currentPath(side)).children;
+      for (const item of entries) {
+        if (state.selected.has(item.name)) addJob(side, item);
+      }
+      state.selected.clear();
+      state.anchor = null;
+      refreshSelection(side);
+      updateJobs();
+      pane.querySelector(".files").focus();
+    };
+    pane.querySelectorAll("[data-nav]").forEach(button => {
+      button.onclick = () => {
+        if (button.dataset.nav === "up") {
+          navigate(side, currentPath(side).slice(0, -1), true);
+        } else {
+          state.position += button.dataset.nav === "back" ? -1 : 1;
+          state.selected.clear();
+          state.anchor = null;
+          renderPane(side);
+          refreshSelection(opposite(side));
+          if (button.disabled) pane.querySelector(".files").focus();
+        }
+      };
+    });
+    pane.querySelectorAll("[data-sort]").forEach(button => {
+      button.onclick = () => {
+        state.descending = state.sort === button.dataset.sort && !state.descending;
+        state.sort = button.dataset.sort;
+        state.anchor = null;
+        renderPane(side);
+      };
+    });
+    renderPane(side);
+  }
+
+  refreshSelection("local");
+  byId("device-tabs").querySelectorAll("button").forEach(tab => {
+    tab.onclick = () => {
+      activeSide = tab.dataset.side;
+      applyLayout();
+    };
+  });
+  byId("previous-variant").onclick = () => cycleVariant(-1);
+  byId("next-variant").onclick = () => cycleVariant(1);
+  document.addEventListener("keydown", event => {
+    if (event.defaultPrevented || event.altKey || event.ctrlKey || event.metaKey ||
+        event.target.closest("button, input, textarea, [contenteditable], .files")) return;
+    if (event.key === "ArrowLeft" || event.key === "ArrowRight") {
+      event.preventDefault();
+      cycleVariant(event.key === "ArrowLeft" ? -1 : 1);
+    }
+  });
+
+  applyLayout();
+  addJob("local", shoot, 820);
+  updateJobs();
+  setInterval(() => {
+    const active = jobs.find(job => !job.done);
+    if (!active) return;
+    active.sent = Math.min(active.sent + rate, active.total);
+    if (active.sent === active.total) {
+      active.done = true;
+      byId("announcement").textContent = `${active.name} transfer complete`;
+    }
+    updateJobs();
+  }, 1000);
+</script>
+</body>
+</html>

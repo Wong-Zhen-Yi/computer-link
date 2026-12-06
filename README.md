@@ -405,13 +405,20 @@ window acts on it.
   device's desktop is in use and follow the **Connect over** choice (LAN when
   both devices share one, by default). Running transfers show below the lanes,
   and **Speed:** in the card header limits how fast they go.
-- **Two-pane browser, folder sync and scheduled backups (secondary).** The
-  card's footer has **Two-pane browser** (this computer and the device side by
-  side), **Sync a folder…** (every `cl sync` option: direction, deleting what
-  the source doesn't have, watching for changes, names to leave out, and
-  **Preview changes**) and **Back up…** (runs queued folders on an hourly,
-  6-hour, daily or weekly schedule while the launcher is open). See
-  [Folder sync](#folder-sync) and [Scheduled backups](#scheduled-backups).
+- **Browse files.** Open the split browser from the **File transfers** card.
+  Each computer has its own folder history, Up button, shortcuts, and clickable
+  path. Double-click a folder to open it, or use the checkboxes to select several
+  files and folders. Sort by clicking a column header or using **Sort** when
+  some columns are hidden. The panes stack in narrow windows. **Send** and
+  **Get** copy into the folder open on the other pane, shown beneath the
+  selection, skipping already-identical files and replacing differing copies in
+  place (`--replace`) so both folders converge to a 100% match. Click **Check
+  all files** in the header to recursively verify every file in both open
+  folders (including subfolders) by SHA-256, or **Check extras** to scan for
+  extra files and numbered double sends (`file (1).ext`) and remove them via
+  **Remove extras…**. **Transfer activity** shows the source path, destination, bytes copied, and speed. Folder transfers show the
+  current file, the number of files confirmed in the current pass, and the
+  estimated time left across that pass once enough data has moved.
 - **Sessions** shows outgoing sessions, file transfers and desktop streaming
   stats. **Activity**, at the bottom, shows session logs. Its one-line
   summary leaves out the causes of an error; expand it or hover the line for
@@ -600,14 +607,9 @@ Tailscale devices, the same as desktop sessions.
 
 ### Scheduled backups
 
-As a secondary option in the File transfers card's footer, the launcher can
-back up folders to a hosting device on a schedule. Drop one or more folders on
-the launcher (or pick them with **Folder…** in the Send lane), pick the device
-and the lane's **into** folder, then click **Back up…** in the footer and
-choose how often. The
-**Backups** card lists each backup with when it last ran and what it copied.
-There you can change the schedule, run it now (**Back up now**), or remove it
-(files already on the host stay).
+If you created scheduled backups in an earlier release, the **Backups** card
+still lists them. You can change their schedules, run them now, or remove them.
+Removing a schedule leaves previously copied files on the host.
 
 - **Backups only run while the launcher is open**, minimized windows included.
   There's no background service. A backup that came due while the launcher
@@ -627,8 +629,7 @@ There you can change the schedule, run it now (**Back up now**), or remove it
 ### Folder sync
 
 `cl sync` mirrors a folder from this computer to a hosting device (a push), or
-from the device to this computer with `--pull`. In the launcher, it is **Sync a
-folder…** in the File transfers card's footer. Each run copies only the files
+from the device to this computer with `--pull`. Each run copies only the files
 that are new or changed, compared by size and modification time. It uses the
 same LAN-or-Tailscale path and access rules as `cl send`.
 

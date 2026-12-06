@@ -1021,10 +1021,30 @@ impl Peer {
         }
     }
 
+    /// Returns `true` when `local_rel` already exists as a regular file with
+    /// the expected byte length and the same SHA-256 digest as `remote_rel`.
+    async fn local_matches_remote(&self, local_rel: &str, remote_rel: &str, bytes: u64) -> bool {
+        let dest = self.local.join(local_rel);
+        let Ok(existing) = tokio::fs::metadata(&dest).await else {
+            return false;
+        };
+        if !existing.is_file() || existing.len() != bytes {
+            return false;
+        }
+        let (local_hash, remote_hash) =
+            tokio::join!(self.hash_local(local_rel), self.hash_remote(remote_rel));
+        matches!((local_hash, remote_hash), (Ok(l), Ok(Some(r))) if l == r)
+    }
+
     /// Downloads one file into `self.local` under a unique non-overwriting name,
-    /// resuming a partial copy when present.
+    /// resuming a partial copy when present. Skips downloading if an identical
+    /// file (matching size and SHA-256) already exists at the destination.
     async fn get_unique(&self, rel: &str, meta: Meta) -> Result<String> {
         let safe = transfer::safe_name(rel)?;
+        if self.local_matches_remote(&safe, rel, meta.bytes).await {
+            log::info!("skipped {safe} (already identical)");
+            return Ok(safe);
+        }
         let mut key = [0u8; 16];
         key[..8].copy_from_slice(&meta.modified.to_le_bytes());
         let id = transfer::part_id(&self.host, &key, rel, meta.bytes);
@@ -1032,6 +1052,37 @@ impl Peer {
         let part = self.receive_file(rel, meta, part, None).await?;
         let (saved, _) = part.finish(&self.local, &safe).await?;
         Ok(saved)
+    }
+
+    /// Downloads one file into `self.local`, atomically replacing any existing
+    /// file with the same name and verifying its SHA-256 against the host.
+    /// Skips downloading if the existing local file is already identical.
+    async fn get_replace(&self, rel: &str, meta: Meta) -> Result<String> {
+        let safe = transfer::safe_name(rel)?;
+        if self.local_matches_remote(&safe, rel, meta.bytes).await {
+            log::info!("skipped {safe} (already identical)");
+            return Ok(safe);
+        }
+        let dest = self.local.join(&safe);
+        if tokio::fs::symlink_metadata(&dest)
+            .await
+            .is_ok_and(|m| m.is_dir())
+        {
+            bail!("{} is a folder", dest.display());
+        }
+        let mut key = [0u8; 16];
+        key[..8].copy_from_slice(&meta.modified.to_le_bytes());
+        let id = transfer::part_id(&self.host, &key, rel, meta.bytes);
+        let part = Part::open(&self.local, Some(id), meta.bytes).await?;
+        let part = self.receive_file(rel, meta, part, None).await?;
+        let local_sha256 = part.finish_replacing(&dest, time(meta.modified)).await?;
+        if let Ok(Some(remote_sha256)) = self.hash_remote(rel).await {
+            ensure!(
+                remote_sha256 == local_sha256,
+                "the received copy of {safe} did not match the source"
+            );
+        }
+        Ok(safe)
     }
 
     async fn receive_file(
@@ -1059,7 +1110,7 @@ impl Peer {
                 if let Some(folder) = folder {
                     folder.add_resumed(part.written);
                     log::debug!(
-                        "receiving {rel}: resuming at {} of {}",
+                        "resuming folder file {rel} at {} of {}",
                         size(part.written),
                         size(meta.bytes)
                     );
@@ -1071,12 +1122,11 @@ impl Peer {
                     );
                 }
             }
-            let per_file = if folder.is_some() { None } else { Some(rel) };
             part.receive(
                 &mut recv,
                 meta.bytes,
                 start.compressed,
-                per_file,
+                Some(rel),
                 None,
                 folder,
             )
@@ -1358,13 +1408,13 @@ async fn pass(peer: &Peer, job: &Job, done: &mut Done) -> Result<Vec<String>> {
             break;
         };
         let (path, result) = joined?;
+        if let Some(fp) = &folder_progress {
+            fp.finish_file(&path, result.is_ok());
+        }
         match result {
             Ok(bytes) => {
                 done.copied += 1;
                 done.bytes += bytes;
-                if let Some(fp) = &folder_progress {
-                    fp.finish_file();
-                }
                 done.event(format!("synced {path} ({})", size(bytes)));
             }
             Err(e) if lost() => {
@@ -1555,14 +1605,14 @@ async fn verify_push(peer: &Peer, job: &Job, done: &mut Done) -> Result<Vec<Stri
             break;
         };
         let (path, res) = joined?;
+        if let Some(fp) = &repair_progress {
+            fp.finish_file(&path, res.is_ok());
+        }
         match res {
             Ok(bytes) => {
                 done.copied += 1;
                 done.bytes += bytes;
                 done.repaired += 1;
-                if let Some(fp) = &repair_progress {
-                    fp.finish_file();
-                }
                 if !unsupported {
                     done.verified += 1;
                 }
@@ -2196,6 +2246,21 @@ pub async fn get_items(
     remote_paths: &[String],
     local_dir: &Path,
 ) -> Result<GetReport> {
+    get_items_with_options(device, port, route, remote_paths, local_dir, false).await
+}
+
+/// Downloads one or more files or folders from `device` into `local_dir`.
+/// When `replace` is true, existing single files with the same name are
+/// atomically replaced (or skipped if already identical by SHA-256) instead of
+/// saving numbered copies.
+pub async fn get_items_with_options(
+    device: &str,
+    port: u16,
+    route: Route,
+    remote_paths: &[String],
+    local_dir: &Path,
+    replace: bool,
+) -> Result<GetReport> {
     ensure!(
         !remote_paths.is_empty(),
         "name at least one file or folder to get"
@@ -2217,6 +2282,7 @@ pub async fn get_items(
     for raw in remote_paths {
         let remote_path = raw.trim();
         ensure!(!remote_path.is_empty(), "empty remote path");
+        transfer::log_transfer_ui("transfer source", &remote_path);
         let (parent, name) = split_remote(remote_path);
         match name {
             None => {
@@ -2307,7 +2373,12 @@ pub async fn get_items(
                     };
                     let mut failures = 0u32;
                     let saved = loop {
-                        match remote.peer.get_unique(&name, meta).await {
+                        let attempt = if replace {
+                            remote.peer.get_replace(&name, meta).await
+                        } else {
+                            remote.peer.get_unique(&name, meta).await
+                        };
+                        match attempt {
                             Ok(saved) => break saved,
                             Err(e) if remote.lost() => {
                                 failures += 1;
@@ -2350,6 +2421,605 @@ pub async fn get_items(
         via: last_via,
         items,
     })
+}
+
+/// Sends individual files to `device` into `folder`, atomically replacing any
+/// existing file with the same name (or skipping when already identical by
+/// SHA-256). Returns the number of files that failed to send.
+pub async fn send_files_replace(
+    device: &str,
+    port: u16,
+    route: Route,
+    paths: &[PathBuf],
+    folder: Option<&str>,
+    require_verify: bool,
+) -> Result<usize> {
+    let mut failed = 0usize;
+    let mut remote: Option<(PathBuf, Remote, Options)> = None;
+
+    for path in paths {
+        let abs = transfer::simplify(std::path::absolute(path).unwrap_or_else(|_| path.clone()));
+        transfer::log_transfer_ui("transfer source", &abs.to_string_lossy());
+        let Some(parent) = abs.parent().map(Path::to_path_buf) else {
+            log::warn!("could not send {}: missing parent folder", abs.display());
+            failed += 1;
+            continue;
+        };
+        let Some(name) = abs.file_name().map(|n| n.to_string_lossy().into_owned()) else {
+            log::warn!("could not send {}: missing file name", abs.display());
+            failed += 1;
+            continue;
+        };
+        let bytes = match tokio::fs::metadata(&abs).await {
+            Ok(m) => m.len(),
+            Err(e) => {
+                log::warn!("could not send {name}: {e:#}");
+                failed += 1;
+                continue;
+            }
+        };
+
+        let need_new = remote.as_ref().is_none_or(|(p, _, _)| p != &parent);
+        if need_new {
+            if let Some((_, old, _)) = remote.take() {
+                old.close().await;
+            }
+            let opts = Options::new(
+                device.to_string(),
+                port,
+                route,
+                &parent,
+                folder,
+                false,
+                Job {
+                    verify: true,
+                    strict_verify: require_verify,
+                    ..Default::default()
+                },
+            )?;
+            let conn = Remote::connect(&opts).await?;
+            log::info!("connected to {} over {}", conn.host, conn.via);
+            remote = Some((parent, conn, opts));
+        }
+
+        let Some((_, conn, opts)) = remote.as_mut() else {
+            unreachable!()
+        };
+
+        // Skip when the destination already holds an identical copy.
+        if let Ok(entry) = conn.peer.stat(&name).await
+            && !entry.dir
+            && entry.bytes == bytes
+            && conn.peer.local_matches_remote(&name, &name, bytes).await
+        {
+            log::info!(
+                "sent {name} to {}:{} (already identical)",
+                conn.host,
+                conn.folder
+            );
+            continue;
+        }
+
+        log::info!("sending {name} ({})", size(bytes));
+        let mut failures = 0u32;
+        let result = loop {
+            match conn.peer.put(&name, bytes, require_verify, None).await {
+                Ok(sent) => break Ok(sent),
+                Err(e) if conn.lost() => {
+                    failures += 1;
+                    if failures > RETRIES {
+                        break Err(e.context(format!(
+                            "the connection dropped {RETRIES} times while sending {name}"
+                        )));
+                    }
+                    log::warn!("sending {name}: the connection dropped ({e:#}), reconnecting…");
+                    if let Err(re) = conn.reconnect(opts).await {
+                        break Err(re.context(format!(
+                            "the connection dropped ({e:#}) and did not come back"
+                        )));
+                    }
+                }
+                Err(e) => break Err(e),
+            }
+        };
+        match result {
+            Ok(sent) => {
+                log::info!(
+                    "sent {name} to {}:{} ({})",
+                    conn.host,
+                    conn.folder,
+                    size(sent)
+                );
+            }
+            Err(e) => {
+                log::warn!("could not send {name} to {}: {e:#}", conn.host);
+                failed += 1;
+            }
+        }
+    }
+
+    if let Some((_, conn, _)) = remote {
+        conn.close().await;
+    }
+    Ok(failed)
+}
+
+/// Progress snapshot emitted while verifying two folders recursively.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct FolderVerifyProgress {
+    /// Files whose SHA-256 digests have been compared so far.
+    pub checked: usize,
+    /// Total same-size files queued for SHA-256 comparison (`0` while listing).
+    pub total: usize,
+}
+
+/// Result of recursively comparing a local folder and a remote folder,
+/// verifying every same-sized file on both sides by SHA-256.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct FolderVerifyReport {
+    /// Files present on both sides with matching SHA-256 digests.
+    pub verified_files: usize,
+    /// Subfolders present on both sides.
+    pub matched_dirs: usize,
+    /// Files present on both sides with the same size but different SHA-256.
+    pub content_mismatch: Vec<String>,
+    /// Files present on both sides with different byte sizes.
+    pub size_mismatch: Vec<String>,
+    /// Relative paths present only in the local folder.
+    pub only_local: Vec<String>,
+    /// Relative paths present only in the remote folder.
+    pub only_remote: Vec<String>,
+    /// Relative paths that are a file on one side and a folder on the other.
+    pub type_mismatch: Vec<String>,
+    /// Files that could not be hashed or read during verification.
+    pub errors: Vec<String>,
+    /// `false` if the remote host is too old to support `SyncOp::Hash`.
+    pub hash_supported: bool,
+}
+
+impl FolderVerifyReport {
+    /// Total unique entries across both folder trees.
+    pub fn total_entries(&self) -> usize {
+        self.verified_files
+            + self.matched_dirs
+            + self.content_mismatch.len()
+            + self.size_mismatch.len()
+            + self.only_local.len()
+            + self.only_remote.len()
+            + self.type_mismatch.len()
+            + self.errors.len()
+    }
+
+    /// Number of entries that did not verify as identical.
+    pub fn issue_count(&self) -> usize {
+        self.content_mismatch.len()
+            + self.size_mismatch.len()
+            + self.only_local.len()
+            + self.only_remote.len()
+            + self.type_mismatch.len()
+            + self.errors.len()
+    }
+
+    /// True only when the remote host supports SHA-256 hashing and zero
+    /// differences or errors were found across both folder trees.
+    pub fn is_perfect_match(&self) -> bool {
+        self.hash_supported && self.issue_count() == 0
+    }
+
+    /// Percentage of entries verified identical (`0..=100`). Never reports 100
+    /// when any difference, error, or unsupported-hash condition exists.
+    pub fn percent(&self) -> u8 {
+        if !self.hash_supported {
+            return 0;
+        }
+        let total = self.total_entries();
+        if total == 0 {
+            return 100;
+        }
+        let matched = self.verified_files + self.matched_dirs;
+        if self.issue_count() == 0 {
+            100
+        } else {
+            ((matched * 100) / total).min(99) as u8
+        }
+    }
+}
+
+/// Recursively compares `local_dir` against `remote_dir` on `device`, computing
+/// SHA-256 digests on both sides for every same-sized file to verify identical
+/// content/quality.
+pub async fn verify_folders(
+    device: &str,
+    port: u16,
+    route: Route,
+    local_dir: &Path,
+    remote_dir: &str,
+    mut on_progress: impl FnMut(FolderVerifyProgress),
+) -> Result<FolderVerifyReport> {
+    let opts = Options::new(
+        device.to_string(),
+        port,
+        route,
+        local_dir,
+        Some(remote_dir),
+        false,
+        Job {
+            verify: true,
+            ..Default::default()
+        },
+    )?;
+    let remote = Remote::connect(&opts).await?;
+    let report = verify_peer_folders(&remote.peer, &mut on_progress).await;
+    remote.close().await;
+    report
+}
+
+async fn verify_peer_folders(
+    peer: &Peer,
+    on_progress: &mut impl FnMut(FolderVerifyProgress),
+) -> Result<FolderVerifyReport> {
+    on_progress(FolderVerifyProgress {
+        checked: 0,
+        total: 0,
+    });
+    let (remote, local) = tokio::join!(peer.list_remote(&[]), peer.list_local(&[]));
+    let (remote, local) = (remote?, local?);
+    let lost = || peer.conn.close_reason().is_some();
+
+    let mut report = FolderVerifyReport {
+        hash_supported: true,
+        ..Default::default()
+    };
+    let mut to_hash = Vec::new();
+
+    for (path, s) in &local.entries {
+        match (s.dir, remote.entries.get(path)) {
+            (true, Some(d)) if d.dir => report.matched_dirs += 1,
+            (true, None) => report.only_local.push(format!("{path}/")),
+            (true, Some(_)) => report.type_mismatch.push(path.clone()),
+            (false, Some(d)) if d.dir => report.type_mismatch.push(path.clone()),
+            (false, None) => report.only_local.push(path.clone()),
+            (false, Some(d)) if d.bytes != s.bytes => report.size_mismatch.push(path.clone()),
+            (false, Some(_)) => to_hash.push(path.clone()),
+        }
+    }
+    for (path, d) in &remote.entries {
+        if !local.entries.contains_key(path) {
+            if d.dir {
+                report.only_remote.push(format!("{path}/"));
+            } else {
+                report.only_remote.push(path.clone());
+            }
+        }
+    }
+
+    let total_hash = to_hash.len();
+    let mut checked = 0usize;
+    on_progress(FolderVerifyProgress {
+        checked,
+        total: total_hash,
+    });
+
+    let mut queue = to_hash.into_iter();
+    let mut running = tokio::task::JoinSet::new();
+    let mut dropped = None;
+    loop {
+        while running.len() < PARALLEL && dropped.is_none() && report.hash_supported {
+            let Some(path) = queue.next() else {
+                break;
+            };
+            let peer = peer.clone();
+            running.spawn(async move {
+                let (local_res, remote_res) =
+                    tokio::join!(peer.hash_local(&path), peer.hash_remote(&path));
+                (path, local_res, remote_res)
+            });
+        }
+        let Some(joined) = running.join_next().await else {
+            break;
+        };
+        let (path, local_res, remote_res) = joined?;
+        checked += 1;
+        match (local_res, remote_res) {
+            (Ok(local_hash), Ok(Some(remote_hash))) => {
+                if local_hash == remote_hash {
+                    report.verified_files += 1;
+                } else {
+                    report.content_mismatch.push(path);
+                }
+            }
+            (_, Ok(None)) => {
+                report.hash_supported = false;
+            }
+            (_, Err(e)) if lost() => {
+                dropped.get_or_insert(e);
+            }
+            (Err(e), _) | (_, Err(e)) => {
+                report.errors.push(format!("{path}: {e:#}"));
+            }
+        }
+        on_progress(FolderVerifyProgress {
+            checked,
+            total: total_hash,
+        });
+    }
+    if let Some(e) = dropped {
+        return Err(e);
+    }
+
+    Ok(report)
+}
+
+/// A numbered duplicate file (`name (1).ext`, `name (2).ext`, …) found beside
+/// its base file (`name.ext`) in the same folder.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct DuplicateFile {
+    /// Relative path of the numbered duplicate (e.g. `Photos/clip (1).mp4`).
+    pub path: String,
+    /// Relative path of the base file it duplicates (e.g. `Photos/clip.mp4`).
+    pub original: String,
+    /// `Some(true)` when SHA-256 matches `original` (confirmed double send),
+    /// `Some(false)` when size or SHA-256 differs, `None` when the remote host
+    /// does not support `SyncOp::Hash`.
+    pub identical_content: Option<bool>,
+}
+
+/// Result of scanning both folders recursively for extra files and numbered
+/// double-send duplicates (`name (1).ext`, `name (2).ext`, …).
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct ExtrasReport {
+    /// Numbered duplicate files found on this computer.
+    pub double_sends_local: Vec<DuplicateFile>,
+    /// Numbered duplicate files found on the remote computer.
+    pub double_sends_remote: Vec<DuplicateFile>,
+    /// Extra files or folders present only on this computer (excluding local
+    /// double sends already listed above).
+    pub only_local: Vec<String>,
+    /// Extra files or folders present only on the remote computer (excluding
+    /// remote double sends already listed above).
+    pub only_remote: Vec<String>,
+}
+
+impl ExtrasReport {
+    pub fn double_send_count(&self) -> usize {
+        self.double_sends_local.len() + self.double_sends_remote.len()
+    }
+
+    pub fn extra_count(&self) -> usize {
+        self.only_local.len() + self.only_remote.len()
+    }
+
+    pub fn is_clean(&self) -> bool {
+        self.double_send_count() == 0 && self.extra_count() == 0
+    }
+}
+
+/// If `rel` matches Computer Link's numbered duplicate pattern (`name (1).ext`,
+/// `name (2).ext`, …), returns the corresponding base relative path (`name.ext`).
+fn numbered_duplicate_original(rel: &str) -> Option<String> {
+    let (dir, name) = match rel.rsplit_once('/') {
+        Some((d, n)) => (Some(d), n),
+        None => (None, rel),
+    };
+    let (stem, ext) = match name.rfind('.').filter(|&dot| dot > 0) {
+        Some(dot) => (&name[..dot], &name[dot..]),
+        None => (name, ""),
+    };
+    let without_close = stem.strip_suffix(')')?;
+    let (base_stem, digits) = without_close.rsplit_once(" (")?;
+    if base_stem.is_empty()
+        || digits.is_empty()
+        || !digits.bytes().all(|b| b.is_ascii_digit())
+        || digits.parse::<u32>().ok().is_none_or(|n| n == 0)
+    {
+        return None;
+    }
+    let base_name = format!("{base_stem}{ext}");
+    Some(match dir {
+        Some(d) => format!("{d}/{base_name}"),
+        None => base_name,
+    })
+}
+
+/// Scans `local_dir` and `remote_dir` on `device` recursively for extra items
+/// (present on only one side) and numbered double-send duplicates (`name (1).ext`).
+pub async fn check_extras(
+    device: &str,
+    port: u16,
+    route: Route,
+    local_dir: &Path,
+    remote_dir: &str,
+) -> Result<ExtrasReport> {
+    let opts = Options::new(
+        device.to_string(),
+        port,
+        route,
+        local_dir,
+        Some(remote_dir),
+        false,
+        Job::default(),
+    )?;
+    let remote = Remote::connect(&opts).await?;
+    let report = check_peer_extras(&remote.peer).await;
+    remote.close().await;
+    report
+}
+
+async fn check_peer_extras(peer: &Peer) -> Result<ExtrasReport> {
+    let (remote, local) = tokio::join!(peer.list_remote(&[]), peer.list_local(&[]));
+    let (remote, local) = (remote?, local?);
+    let mut report = ExtrasReport::default();
+
+    let mut local_dup_paths = std::collections::BTreeSet::new();
+    for (path, meta) in &local.entries {
+        if meta.dir {
+            continue;
+        }
+        let Some(original) = numbered_duplicate_original(path) else {
+            continue;
+        };
+        let Some(orig_meta) = local.entries.get(&original) else {
+            continue;
+        };
+        if orig_meta.dir {
+            continue;
+        }
+        let identical_content = if orig_meta.bytes != meta.bytes {
+            Some(false)
+        } else {
+            match tokio::join!(peer.hash_local(path), peer.hash_local(&original)) {
+                (Ok(a), Ok(b)) => Some(a == b),
+                _ => None,
+            }
+        };
+        local_dup_paths.insert(path.clone());
+        report.double_sends_local.push(DuplicateFile {
+            path: path.clone(),
+            original,
+            identical_content,
+        });
+    }
+
+    let mut remote_dup_paths = std::collections::BTreeSet::new();
+    let mut remote_hash_supported = true;
+    for (path, meta) in &remote.entries {
+        if meta.dir {
+            continue;
+        }
+        let Some(original) = numbered_duplicate_original(path) else {
+            continue;
+        };
+        let Some(orig_meta) = remote.entries.get(&original) else {
+            continue;
+        };
+        if orig_meta.dir {
+            continue;
+        }
+        let identical_content = if orig_meta.bytes != meta.bytes {
+            Some(false)
+        } else if !remote_hash_supported {
+            None
+        } else {
+            match tokio::join!(peer.hash_remote(path), peer.hash_remote(&original)) {
+                (Ok(Some(a)), Ok(Some(b))) => Some(a == b),
+                (Ok(None), _) | (_, Ok(None)) => {
+                    remote_hash_supported = false;
+                    None
+                }
+                _ => None,
+            }
+        };
+        remote_dup_paths.insert(path.clone());
+        report.double_sends_remote.push(DuplicateFile {
+            path: path.clone(),
+            original,
+            identical_content,
+        });
+    }
+
+    for (path, meta) in &local.entries {
+        if !remote.entries.contains_key(path) && !local_dup_paths.contains(path) {
+            report.only_local.push(if meta.dir {
+                format!("{path}/")
+            } else {
+                path.clone()
+            });
+        }
+    }
+    for (path, meta) in &remote.entries {
+        if !local.entries.contains_key(path) && !remote_dup_paths.contains(path) {
+            report.only_remote.push(if meta.dir {
+                format!("{path}/")
+            } else {
+                path.clone()
+            });
+        }
+    }
+
+    Ok(report)
+}
+
+/// Result of removing extra files or double-send duplicates.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct RemoveExtrasReport {
+    pub removed: usize,
+    pub failed: Vec<String>,
+}
+
+fn sort_delete_targets(paths: &[String]) -> Vec<(&str, bool)> {
+    let mut targets: Vec<(&str, bool)> = paths
+        .iter()
+        .map(|p| match p.strip_suffix('/') {
+            Some(dir) => (dir, true),
+            None => (p.as_str(), false),
+        })
+        .collect();
+    // Delete files before folders, and deeper paths before shallower parents.
+    targets.sort_by(|(a_path, a_dir), (b_path, b_dir)| {
+        a_dir
+            .cmp(b_dir)
+            .then_with(|| b_path.len().cmp(&a_path.len()))
+            .then_with(|| b_path.cmp(a_path))
+    });
+    targets.dedup();
+    targets
+}
+
+/// Removes the given relative paths (`dir/` suffix for folders) from `local_dir`
+/// and/or `remote_dir` on `device`.
+pub async fn remove_extras(
+    device: &str,
+    port: u16,
+    route: Route,
+    local_dir: &Path,
+    remote_dir: &str,
+    local_paths: &[String],
+    remote_paths: &[String],
+) -> Result<RemoveExtrasReport> {
+    let mut report = RemoveExtrasReport::default();
+
+    for (rel, dir) in sort_delete_targets(local_paths) {
+        match remove(local_dir, rel, dir).await {
+            Ok(()) => report.removed += 1,
+            Err(e) => report.failed.push(format!("{rel}: {e:#}")),
+        }
+    }
+
+    if !remote_paths.is_empty() {
+        let opts = Options::new(
+            device.to_string(),
+            port,
+            route,
+            local_dir,
+            Some(remote_dir),
+            false,
+            Job::default(),
+        )?;
+        let remote = Remote::connect(&opts).await?;
+        let remote_report = remove_peer_remote_extras(&remote.peer, remote_paths).await;
+        remote.close().await;
+        report.removed += remote_report.removed;
+        report.failed.extend(remote_report.failed);
+    }
+
+    Ok(report)
+}
+
+async fn remove_peer_remote_extras(peer: &Peer, remote_paths: &[String]) -> RemoveExtrasReport {
+    let mut report = RemoveExtrasReport::default();
+    for (rel, dir) in sort_delete_targets(remote_paths) {
+        match peer
+            .simple(SyncOp::Delete {
+                path: rel.to_string(),
+                dir,
+            })
+            .await
+        {
+            Ok(()) => report.removed += 1,
+            Err(e) => report.failed.push(format!("{rel}: {e:#}")),
+        }
+    }
+    report
 }
 
 /// `cl sync`: syncs once, or with `watch` keeps syncing whenever the source
@@ -3045,6 +3715,220 @@ mod tests {
                 mkdir_count: 0,
             }
         );
+
+        conn.close(0u32.into(), b"done");
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn get_unique_skips_identical_and_get_replace_overwrites_differing_file() -> Result<()> {
+        use crate::net::{self, Traffic};
+
+        let host_dir = tempfile::tempdir()?;
+        let local_dir = tempfile::tempdir()?;
+        std::fs::write(host_dir.path().join("same.bin"), b"identical-payload")?;
+        std::fs::write(local_dir.path().join("same.bin"), b"identical-payload")?;
+        std::fs::write(host_dir.path().join("clip.mp4"), b"new-full-quality-clip")?;
+        std::fs::write(local_dir.path().join("clip.mp4"), b"old-partial")?;
+
+        let (server, cert) = net::test_server("127.0.0.1:0".parse()?)?;
+        let addr = server.local_addr()?;
+        let root = host_dir.path().to_path_buf();
+        tokio::spawn(async move {
+            let conn = server.accept().await.unwrap().await.unwrap();
+            serve(conn, "viewer".into(), root).await;
+        });
+
+        let client = net::lan_client("127.0.0.1:0".parse()?, cert.to_vec(), Traffic::Files)?;
+        let conn = client.connect(addr, net::CERT_NAME)?.await?;
+        let peer = Peer {
+            conn: conn.clone(),
+            local: Arc::new(local_dir.path().to_path_buf()),
+            host: Arc::from("studio"),
+            pull: true,
+        };
+
+        // `get_unique` skips an already-identical file without creating `(1)`.
+        let same_entry = peer.stat("same.bin").await?;
+        let saved_same = peer
+            .get_unique(
+                "same.bin",
+                Meta {
+                    dir: false,
+                    bytes: same_entry.bytes,
+                    modified: same_entry.modified,
+                },
+            )
+            .await?;
+        assert_eq!(saved_same, "same.bin");
+        assert!(!local_dir.path().join("same (1).bin").exists());
+
+        // `get_replace` overwrites a differing file in place without `(1)`.
+        let clip_entry = peer.stat("clip.mp4").await?;
+        let saved_clip = peer
+            .get_replace(
+                "clip.mp4",
+                Meta {
+                    dir: false,
+                    bytes: clip_entry.bytes,
+                    modified: clip_entry.modified,
+                },
+            )
+            .await?;
+        assert_eq!(saved_clip, "clip.mp4");
+        assert!(!local_dir.path().join("clip (1).mp4").exists());
+        assert_eq!(
+            std::fs::read(local_dir.path().join("clip.mp4"))?,
+            b"new-full-quality-clip"
+        );
+
+        conn.close(0u32.into(), b"done");
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn verify_peer_folders_checks_sha256_recursively_and_reports_differences() -> Result<()> {
+        use crate::net::{self, Traffic};
+
+        let host_dir = tempfile::tempdir()?;
+        let local_dir = tempfile::tempdir()?;
+        std::fs::create_dir_all(host_dir.path().join("nested"))?;
+        std::fs::create_dir_all(local_dir.path().join("nested"))?;
+        std::fs::write(host_dir.path().join("nested/ok.txt"), b"matching-bytes")?;
+        std::fs::write(local_dir.path().join("nested/ok.txt"), b"matching-bytes")?;
+        std::fs::write(host_dir.path().join("corrupt.bin"), b"AAAA-1234")?;
+        std::fs::write(local_dir.path().join("corrupt.bin"), b"BBBB-1234")?;
+        std::fs::write(host_dir.path().join("size.bin"), b"short")?;
+        std::fs::write(local_dir.path().join("size.bin"), b"much-longer")?;
+        std::fs::write(local_dir.path().join("local_only.txt"), b"x")?;
+        std::fs::write(host_dir.path().join("remote_only.txt"), b"y")?;
+
+        let (server, cert) = net::test_server("127.0.0.1:0".parse()?)?;
+        let addr = server.local_addr()?;
+        let root = host_dir.path().to_path_buf();
+        tokio::spawn(async move {
+            let conn = server.accept().await.unwrap().await.unwrap();
+            serve(conn, "viewer".into(), root).await;
+        });
+
+        let client = net::lan_client("127.0.0.1:0".parse()?, cert.to_vec(), Traffic::Files)?;
+        let conn = client.connect(addr, net::CERT_NAME)?.await?;
+        let peer = Peer {
+            conn: conn.clone(),
+            local: Arc::new(local_dir.path().to_path_buf()),
+            host: Arc::from("studio"),
+            pull: false,
+        };
+
+        let mut progress = Vec::new();
+        let report = verify_peer_folders(&peer, &mut |p| progress.push(p)).await?;
+        assert!(report.hash_supported);
+        assert!(!report.is_perfect_match());
+        assert_eq!(report.verified_files, 1);
+        assert_eq!(report.matched_dirs, 1);
+        assert_eq!(report.content_mismatch, vec!["corrupt.bin"]);
+        assert_eq!(report.size_mismatch, vec!["size.bin"]);
+        assert_eq!(report.only_local, vec!["local_only.txt"]);
+        assert_eq!(report.only_remote, vec!["remote_only.txt"]);
+        assert!(report.percent() < 100);
+        assert_eq!(
+            progress.last(),
+            Some(&FolderVerifyProgress {
+                checked: 2,
+                total: 2,
+            })
+        );
+
+        // Fix all differences so both folders match 100%.
+        std::fs::write(host_dir.path().join("corrupt.bin"), b"BBBB-1234")?;
+        std::fs::write(host_dir.path().join("size.bin"), b"much-longer")?;
+        std::fs::remove_file(local_dir.path().join("local_only.txt"))?;
+        std::fs::remove_file(host_dir.path().join("remote_only.txt"))?;
+
+        let clean = verify_peer_folders(&peer, &mut |_| {}).await?;
+        assert!(clean.is_perfect_match());
+        assert_eq!(clean.percent(), 100);
+        assert_eq!(clean.verified_files, 3);
+        assert_eq!(clean.matched_dirs, 1);
+
+        conn.close(0u32.into(), b"done");
+        Ok(())
+    }
+
+    #[test]
+    fn numbered_duplicate_original_matches_computer_link_copies() {
+        assert_eq!(
+            numbered_duplicate_original("photo (1).jpg").as_deref(),
+            Some("photo.jpg")
+        );
+        assert_eq!(
+            numbered_duplicate_original("nested/clip (12).mp4").as_deref(),
+            Some("nested/clip.mp4")
+        );
+        assert_eq!(
+            numbered_duplicate_original("README (2)").as_deref(),
+            Some("README")
+        );
+        assert_eq!(numbered_duplicate_original("photo (0).jpg"), None);
+        assert_eq!(numbered_duplicate_original("photo (final).jpg"), None);
+        assert_eq!(numbered_duplicate_original(" (1).jpg"), None);
+    }
+
+    #[tokio::test]
+    async fn check_and_remove_peer_extras_detects_double_sends_and_cleans_remote() -> Result<()> {
+        use crate::net::{self, Traffic};
+
+        let host_dir = tempfile::tempdir()?;
+        let local_dir = tempfile::tempdir()?;
+        std::fs::create_dir_all(host_dir.path().join("extra_dir"))?;
+        std::fs::write(host_dir.path().join("extra_dir/note.txt"), b"leftover")?;
+        std::fs::write(host_dir.path().join("clip.mp4"), b"same-video")?;
+        std::fs::write(local_dir.path().join("clip.mp4"), b"same-video")?;
+        // Identical double send on remote, differing double send on local.
+        std::fs::write(host_dir.path().join("clip (1).mp4"), b"same-video")?;
+        std::fs::write(local_dir.path().join("clip (1).mp4"), b"older-cut")?;
+        std::fs::write(local_dir.path().join("local_only.txt"), b"x")?;
+
+        let (server, cert) = net::test_server("127.0.0.1:0".parse()?)?;
+        let addr = server.local_addr()?;
+        let root = host_dir.path().to_path_buf();
+        tokio::spawn(async move {
+            let conn = server.accept().await.unwrap().await.unwrap();
+            serve(conn, "viewer".into(), root).await;
+        });
+
+        let client = net::lan_client("127.0.0.1:0".parse()?, cert.to_vec(), Traffic::Files)?;
+        let conn = client.connect(addr, net::CERT_NAME)?.await?;
+        let peer = Peer {
+            conn: conn.clone(),
+            local: Arc::new(local_dir.path().to_path_buf()),
+            host: Arc::from("studio"),
+            pull: false,
+        };
+
+        let report = check_peer_extras(&peer).await?;
+        assert_eq!(report.double_sends_remote.len(), 1);
+        assert_eq!(report.double_sends_remote[0].path, "clip (1).mp4");
+        assert_eq!(report.double_sends_remote[0].identical_content, Some(true));
+        assert_eq!(report.double_sends_local.len(), 1);
+        assert_eq!(report.double_sends_local[0].path, "clip (1).mp4");
+        assert_eq!(report.double_sends_local[0].identical_content, Some(false));
+        assert_eq!(report.only_local, vec!["local_only.txt"]);
+        assert_eq!(report.only_remote, vec!["extra_dir/", "extra_dir/note.txt"]);
+
+        // Remove all remote extras and double sends (deepest-first removes file before dir).
+        let remote_targets: Vec<String> = report
+            .double_sends_remote
+            .iter()
+            .map(|d| d.path.clone())
+            .chain(report.only_remote.iter().cloned())
+            .collect();
+        let removed = remove_peer_remote_extras(&peer, &remote_targets).await;
+        assert_eq!(removed.removed, 3);
+        assert!(removed.failed.is_empty());
+        assert!(!host_dir.path().join("clip (1).mp4").exists());
+        assert!(!host_dir.path().join("extra_dir").exists());
+        assert!(host_dir.path().join("clip.mp4").exists());
 
         conn.close(0u32.into(), b"done");
         Ok(())

@@ -303,7 +303,6 @@ impl Gui {
             self.host_settings_window(&ctx);
         }
         // Before the folder browser, which opens over it.
-        self.sync_window(&ctx, me);
         self.folder_window(&ctx, me);
         self.setup_window(&ctx);
         if self.tailscale.show(self.rt.handle(), &ctx) {
@@ -2586,6 +2585,9 @@ pub(super) fn transfer_session_row(ui: &mut Ui, session: &mut Session, me: &str)
     let mut hover_lines = vec![format!("{from} → {to}")];
     if !file.is_empty() {
         hover_lines.push(format!("File: {file}"));
+    }
+    if running && let Some(path) = transfer.and_then(|t| t.active_path()) {
+        hover_lines.push(path);
     }
     if !destination.is_empty() {
         hover_lines.push(destination.clone());

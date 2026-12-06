@@ -16,7 +16,6 @@ enum Mode {
     /// Choose where sent files go on the host.
     SaveTo,
     /// Choose the remote folder for the open sync dialog.
-    SyncFolder,
     /// Browse and download files or folders from the host.
     GetFiles,
 }
@@ -60,17 +59,6 @@ impl Gui {
     pub(super) fn choose_folder(&mut self, ctx: &egui::Context, device: String) {
         let start = self.send_folders.get(&device).cloned();
         self.browser = Some(Browser::new(device, Mode::SaveTo));
-        self.list_folders(ctx, start);
-    }
-
-    /// Opens the folder browser for the sync dialog's folder on `device`.
-    pub(super) fn choose_sync_folder(
-        &mut self,
-        ctx: &egui::Context,
-        device: String,
-        start: Option<String>,
-    ) {
-        self.browser = Some(Browser::new(device, Mode::SyncFolder));
         self.list_folders(ctx, start);
     }
 
@@ -125,7 +113,6 @@ impl Gui {
         let mut download: Option<Vec<String>> = None;
         let mut browse_local = false;
         let title = match mode {
-            Mode::SyncFolder => format!("Choose a folder on {}", browser.device),
             Mode::SaveTo => format!("Save files on {}", browser.device),
             Mode::GetFiles => format!("Get files from {}", browser.device),
         };
@@ -336,12 +323,7 @@ impl Gui {
             } else {
                 ui.horizontal(|ui| {
                     let here = browser.list.as_ref().map(|l| l.path.clone());
-                    let save = Button::new(if mode == Mode::SyncFolder {
-                        "Use this folder"
-                    } else {
-                        "Save here"
-                    })
-                    .kind(Kind::Primary);
+                    let save = Button::new("Save here").kind(Kind::Primary);
                     if ui
                         .add_enabled(!loading && here.is_some(), save)
                         .on_hover_text(here.clone().unwrap_or_default())
@@ -375,13 +357,6 @@ impl Gui {
             return;
         }
         if let Some(folder) = chosen {
-            if mode == Mode::SyncFolder {
-                if let Some(dialog) = &mut self.sync_dialog {
-                    dialog.remote = folder.unwrap_or_default();
-                }
-                self.browser = None;
-                return;
-            }
             match folder {
                 Some(folder) => self.send_folders.insert(device, folder),
                 None => self.send_folders.remove(&device),
@@ -514,7 +489,7 @@ fn join(dir: &str, name: &str) -> String {
 }
 
 /// The last part of a host path, for a shortcut button.
-fn place_name(path: &str) -> &str {
+pub(super) fn place_name(path: &str) -> &str {
     path.trim_end_matches(['/', '\\'])
         .rsplit(['/', '\\'])
         .next()

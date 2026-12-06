@@ -22,7 +22,6 @@ mod power;
 mod receiver;
 mod screen;
 mod setup;
-mod syncing;
 mod tailscale;
 mod terminal;
 mod theme;
@@ -229,6 +228,30 @@ pub(super) struct TransferStatus {
     pub(super) progress: String,
     /// Remaining time text (e.g. "about 12 s left").
     pub(super) eta: String,
+    pub(super) source: String,
+    pub(super) folder_activity: Option<crate::transfer::FolderActivity>,
+}
+
+impl TransferStatus {
+    fn active_path(&self) -> Option<String> {
+        if self.source.is_empty() {
+            return None;
+        }
+        if let Some(relative) = self
+            .folder_activity
+            .as_ref()
+            .and_then(|activity| activity.file.as_deref())
+        {
+            return Some(
+                relative
+                    .split('/')
+                    .fold(self.source.clone(), |path, component| {
+                        files::join_remote(&path, component)
+                    }),
+            );
+        }
+        Some(self.source.clone())
+    }
 }
 
 /// A recently finished incoming file transfer on this computer's host.
@@ -249,6 +272,7 @@ impl Proc {
         log: Log,
         ctx: egui::Context,
         interpret: fn(&mut Status, &str),
+        initial_status: Status,
     ) -> Result<Self> {
         let exe = std::env::current_exe().context("cannot find the Computer Link program")?;
         let mut command = Command::new(exe);
@@ -260,6 +284,9 @@ impl Proc {
         if debug_logs {
             command.env("RUST_LOG", "computer_link=debug");
         }
+        if initial_status.transfer.is_some() {
+            command.env("COMPUTER_LINK_TRANSFER_UI", "1");
+        }
         let mut child = command
             .args(args)
             .stdin(Stdio::piped())
@@ -268,7 +295,7 @@ impl Proc {
             .spawn()
             .context("could not start Computer Link")?;
         let stdin = child.stdin.take();
-        let status = Arc::new(Mutex::new(Status::default()));
+        let status = Arc::new(Mutex::new(initial_status));
         let out: Box<dyn Read + Send> = Box::new(child.stdout.take().unwrap());
         let err: Box<dyn Read + Send> = Box::new(child.stderr.take().unwrap());
         for stream in [out, err] {
@@ -277,7 +304,10 @@ impl Proc {
             std::thread::spawn(move || {
                 for line in BufReader::new(stream).lines().map_while(Result::ok) {
                     let (level, msg) = split_log_line(&line);
-                    push_log(&log, format!("{label}: {msg}"));
+                    if !msg.starts_with("folder activity ") && !msg.starts_with("transfer source ")
+                    {
+                        push_log(&log, format!("{label}: {msg}"));
+                    }
                     let changed = apply_line(&mut status.lock().unwrap(), level, msg, interpret);
                     // A chatty child (debug logs) would otherwise repaint the
                     // whole window for every line. Only a status change
@@ -436,7 +466,21 @@ pub(crate) fn split_log_line(line: &str) -> (&str, &str) {
 }
 
 fn interpret_session(s: &mut Status, msg: &str) {
-    if msg.starts_with("connected to ") {
+    if let Some(json) = msg.strip_prefix("transfer source ") {
+        if let Ok(source) = serde_json::from_str(json) {
+            let t = s.transfer.get_or_insert_with(TransferStatus::default);
+            t.source = source;
+            t.folder_activity = None;
+            t.percent = None;
+            t.progress.clear();
+            t.eta.clear();
+        }
+    } else if let Some(json) = msg.strip_prefix("folder activity ") {
+        if let Ok(activity) = serde_json::from_str::<crate::transfer::FolderActivity>(json) {
+            let t = s.transfer.get_or_insert_with(TransferStatus::default);
+            t.folder_activity = Some(activity);
+        }
+    } else if msg.starts_with("connected to ") {
         s.text = "Connected".into();
         s.stats.clear();
         s.audio = msg.contains(", audio on, ");
@@ -456,6 +500,18 @@ fn interpret_session(s: &mut Status, msg: &str) {
         s.muted = msg == "audio muted";
     } else if msg.starts_with("no audio playback") {
         s.audio = false;
+    } else if (msg.starts_with("the connection dropped")
+        || msg.starts_with("still reconnecting to ")
+        || ((msg.starts_with("sending ") || msg.starts_with("getting "))
+            && msg.contains(": the connection dropped (")
+            && msg.ends_with("), reconnecting…")))
+        && let Some(t) = &mut s.transfer
+    {
+        s.text = "Reconnecting…".into();
+        t.eta.clear();
+        if let Some(activity) = &mut t.folder_activity {
+            activity.file = None;
+        }
     } else if matches!(
         msg,
         "connection timed out, reconnecting…" | "video playback failed, reconnecting…"
@@ -661,7 +717,7 @@ fn remote_leaf(path: &str) -> &str {
 fn apply_transfer_progress(s: &mut Status, pull: bool, rest: &str) {
     let t = s.transfer.get_or_insert_with(TransferStatus::default);
     t.pull = pull;
-    if let Some((name, detail)) = rest.split_once(": ") {
+    if let Some((name, detail)) = rest.rsplit_once(": ") {
         t.file = name.to_owned();
         if let Some(resuming) = detail.strip_prefix("resuming at ") {
             if let Some((pct_str, bytes_str)) = resuming.split_once("%, ") {
@@ -674,6 +730,12 @@ fn apply_transfer_progress(s: &mut Status, pull: bool, rest: &str) {
             return;
         }
         if let Some((pct, progress, eta)) = parse_progress_detail(detail) {
+            s.text = if pull {
+                "Receiving files"
+            } else {
+                "Sending files"
+            }
+            .into();
             t.percent = Some(pct);
             t.progress = progress;
             t.eta = eta;
@@ -837,6 +899,7 @@ fn parse_eta_secs(eta: &str) -> Option<u64> {
 }
 
 struct Session {
+    id: u64,
     device: String,
     mode: &'static str,
     proc: Proc,
@@ -860,7 +923,6 @@ enum Pick {
     /// A folder to queue for sending.
     Folder,
     /// The sync dialog's folder on this computer.
-    SyncFolder,
     /// Where downloaded files are saved in the Get files dialog.
     GetDestination,
     /// Where received files are saved on this computer.
@@ -988,6 +1050,7 @@ struct Gui {
     #[cfg(any(target_os = "linux", windows))]
     last_host_poll: Option<Instant>,
     sessions: Vec<Session>,
+    next_session_id: u64,
     terminal: terminal::Pane,
     /// Files and folders dropped on the launcher, waiting for a device to
     /// send them to. Folders are synced (`cl sync`).
@@ -1005,7 +1068,6 @@ struct Gui {
     /// The open "choose a folder" window.
     browser: Option<folders::Browser>,
     /// The open "Sync a folder" dialog.
-    sync_dialog: Option<syncing::SyncDialog>,
     /// The open native file dialog and what it is for.
     picking: Option<(Pick, tokio::sync::oneshot::Receiver<Vec<PathBuf>>)>,
     /// The Setup dialog and the `cl config` run it shows.
@@ -1101,6 +1163,7 @@ impl Gui {
             #[cfg(any(target_os = "linux", windows))]
             last_host_poll: None,
             sessions: Vec::new(),
+            next_session_id: 1,
             terminal: terminal::Pane::new(
                 stored("terminal_open").as_deref() != Some("false"),
                 stored("terminal_zoom").and_then(|z| z.parse().ok()),
@@ -1117,7 +1180,6 @@ impl Gui {
             power_dialog: None,
             phone_pairing: None,
             browser: None,
-            sync_dialog: None,
             picking: None,
             setup: setup::Setup::default(),
             show_setup: false,
@@ -1472,7 +1534,7 @@ impl Gui {
 
     fn connect(&mut self, ctx: &egui::Context, target: String, label: String) {
         let (profile, args) = self.connect_args(target);
-        self.open_process(&args, label, profile.label(), "Connecting…", ctx);
+        self.open_process(&args, label, profile.label(), None, ctx);
     }
 
     /// Active file transfers currently running on this computer's host.
@@ -1539,6 +1601,31 @@ impl Gui {
         paths: Vec<PathBuf>,
         dest: Option<String>,
     ) -> bool {
+        self.send_paths_with_options(ctx, target, label, paths, dest, false)
+    }
+
+    /// Sends `paths` to `target` into `dest`, atomically replacing existing
+    /// files with the same name so both folders converge to a 100% match.
+    pub(super) fn send_paths_to_replace(
+        &mut self,
+        ctx: &egui::Context,
+        target: String,
+        label: String,
+        paths: Vec<PathBuf>,
+        dest: Option<String>,
+    ) -> bool {
+        self.send_paths_with_options(ctx, target, label, paths, dest, true)
+    }
+
+    fn send_paths_with_options(
+        &mut self,
+        ctx: &egui::Context,
+        target: String,
+        label: String,
+        paths: Vec<PathBuf>,
+        dest: Option<String>,
+        replace: bool,
+    ) -> bool {
         if paths.is_empty() {
             return false;
         }
@@ -1552,36 +1639,29 @@ impl Gui {
             })
             .collect();
         let first_file = items.first().cloned().unwrap_or_default();
-        let args = send_args(
+        let args = send_args_with_options(
             &target,
             self.remote_port,
             route,
             &paths,
             dest.as_deref(),
             self.transfer_speed_limit_mbps,
+            replace,
         );
-        if self.open_process(&args, label, "File transfer", "Connecting…", ctx) {
-            if let Some(session) = self.sessions.last() {
-                let mut st = session.proc.status.lock().unwrap();
-                st.transfer = Some(TransferStatus {
-                    pull: false,
-                    remote: target,
-                    destination: dest.unwrap_or_else(|| "received-files folder".into()),
-                    file: first_file,
-                    items,
-                    completed_items: Vec::new(),
-                    skipped_items: Vec::new(),
-                    item_index: None,
-                    item_total: (item_total > 1).then_some(item_total),
-                    percent: None,
-                    progress: String::new(),
-                    eta: String::new(),
-                });
-            }
-            true
-        } else {
-            false
-        }
+        self.open_process(
+            &args,
+            label,
+            "File transfer",
+            Some(TransferStatus {
+                remote: target,
+                destination: dest.unwrap_or_else(|| "received-files folder".into()),
+                file: first_file,
+                items,
+                item_total: (item_total > 1).then_some(item_total),
+                ..TransferStatus::default()
+            }),
+            ctx,
+        )
     }
 
     /// Keeps the destination skip-preview in sync with the queued items,
@@ -1664,6 +1744,29 @@ impl Gui {
         paths: Vec<String>,
         to: Option<String>,
     ) -> bool {
+        self.get_files_with_options(ctx, target, paths, to, false)
+    }
+
+    /// Downloads remote files or folders with `cl get --replace`, atomically
+    /// replacing existing files with the same name so both folders converge.
+    pub(super) fn get_files_replace(
+        &mut self,
+        ctx: &egui::Context,
+        target: String,
+        paths: Vec<String>,
+        to: Option<String>,
+    ) -> bool {
+        self.get_files_with_options(ctx, target, paths, to, true)
+    }
+
+    fn get_files_with_options(
+        &mut self,
+        ctx: &egui::Context,
+        target: String,
+        paths: Vec<String>,
+        to: Option<String>,
+        replace: bool,
+    ) -> bool {
         if paths.is_empty() {
             return false;
         }
@@ -1671,36 +1774,30 @@ impl Gui {
         let item_total = paths.len();
         let items: Vec<String> = paths.iter().map(|p| remote_leaf(p).to_owned()).collect();
         let first_file = items.first().cloned().unwrap_or_default();
-        let args = get_args_with_limit(
+        let args = get_args_with_options(
             &target,
             self.remote_port,
             route,
             &paths,
             to.as_deref(),
             self.transfer_speed_limit_mbps,
+            replace,
         );
-        if self.open_process(&args, target.clone(), "File transfer", "Connecting…", ctx) {
-            if let Some(session) = self.sessions.last() {
-                let mut st = session.proc.status.lock().unwrap();
-                st.transfer = Some(TransferStatus {
-                    pull: true,
-                    remote: target,
-                    destination: to.unwrap_or_else(|| "received-files folder".into()),
-                    file: first_file,
-                    items,
-                    completed_items: Vec::new(),
-                    skipped_items: Vec::new(),
-                    item_index: None,
-                    item_total: (item_total > 1).then_some(item_total),
-                    percent: None,
-                    progress: String::new(),
-                    eta: String::new(),
-                });
-            }
-            true
-        } else {
-            false
-        }
+        self.open_process(
+            &args,
+            target.clone(),
+            "File transfer",
+            Some(TransferStatus {
+                pull: true,
+                remote: target,
+                destination: to.unwrap_or_else(|| "received-files folder".into()),
+                file: first_file,
+                items,
+                item_total: (item_total > 1).then_some(item_total),
+                ..TransferStatus::default()
+            }),
+            ctx,
+        )
     }
 
     fn open_process(
@@ -1708,7 +1805,7 @@ impl Gui {
         args: &[String],
         label: String,
         mode: &'static str,
-        status: &str,
+        transfer: Option<TransferStatus>,
         ctx: &egui::Context,
     ) -> bool {
         if self.update_installed() {
@@ -1723,15 +1820,17 @@ impl Gui {
             self.log.clone(),
             ctx.clone(),
             interpret_session,
+            Status {
+                text: "Connecting…".into(),
+                transfer,
+                ..Status::default()
+            },
         ) {
             Ok(p) => {
-                {
-                    let mut current = p.status.lock().unwrap();
-                    if current.text.is_empty() {
-                        current.text = status.into();
-                    }
-                }
+                let id = self.next_session_id;
+                self.next_session_id += 1;
                 self.sessions.push(Session {
+                    id,
                     device: label,
                     mode,
                     proc: p,
@@ -1748,6 +1847,7 @@ impl Gui {
 
 /// `cl send` arguments for uploading `paths` to `target` into `to` (the host's
 /// received-files folder when unset), with an optional speed limit in MB/s.
+#[cfg_attr(not(test), allow(dead_code))]
 fn send_args(
     target: &str,
     port: u16,
@@ -1756,6 +1856,18 @@ fn send_args(
     to: Option<&str>,
     limit_mbps: Option<f64>,
 ) -> Vec<String> {
+    send_args_with_options(target, port, route, paths, to, limit_mbps, false)
+}
+
+fn send_args_with_options(
+    target: &str,
+    port: u16,
+    route: Route,
+    paths: &[PathBuf],
+    to: Option<&str>,
+    limit_mbps: Option<f64>,
+    replace: bool,
+) -> Vec<String> {
     let mut args = vec![
         "send".to_string(),
         target.to_string(),
@@ -1763,6 +1875,9 @@ fn send_args(
         port.to_string(),
         format!("--via={}", route.as_arg()),
     ];
+    if replace {
+        args.push("--replace".into());
+    }
     if let Some(mbps) = limit_mbps.filter(|v| v.is_finite() && *v > 0.0) {
         args.push(format!("--limit={}", format_speed_limit_arg(mbps)));
     }
@@ -1784,9 +1899,10 @@ fn get_args(
     paths: &[String],
     to: Option<&str>,
 ) -> Vec<String> {
-    get_args_with_limit(target, port, route, paths, to, None)
+    get_args_with_options(target, port, route, paths, to, None, false)
 }
 
+#[cfg_attr(not(test), allow(dead_code))]
 fn get_args_with_limit(
     target: &str,
     port: u16,
@@ -1795,6 +1911,18 @@ fn get_args_with_limit(
     to: Option<&str>,
     limit_mbps: Option<f64>,
 ) -> Vec<String> {
+    get_args_with_options(target, port, route, paths, to, limit_mbps, false)
+}
+
+fn get_args_with_options(
+    target: &str,
+    port: u16,
+    route: Route,
+    paths: &[String],
+    to: Option<&str>,
+    limit_mbps: Option<f64>,
+    replace: bool,
+) -> Vec<String> {
     let mut args = vec![
         "get".to_string(),
         target.to_string(),
@@ -1802,6 +1930,9 @@ fn get_args_with_limit(
         port.to_string(),
         format!("--via={}", route.as_arg()),
     ];
+    if replace {
+        args.push("--replace".into());
+    }
     if let Some(mbps) = limit_mbps.filter(|v| v.is_finite() && *v > 0.0) {
         args.push(format!("--limit={}", format_speed_limit_arg(mbps)));
     }
@@ -2105,12 +2236,6 @@ impl Gui {
                     .await
                     .into_iter()
                     .collect(),
-                Pick::SyncFolder => dialog
-                    .set_title("Folder on this computer")
-                    .pick_folder()
-                    .await
-                    .into_iter()
-                    .collect(),
                 Pick::GetDestination => dialog
                     .set_title("Folder to save downloaded files")
                     .pick_folder()
@@ -2148,11 +2273,6 @@ impl Gui {
                     if !self.outgoing.contains(&path) {
                         self.outgoing.push(path);
                     }
-                }
-            }
-            Pick::SyncFolder => {
-                if let (Some(dialog), Some(path)) = (&mut self.sync_dialog, paths.first()) {
-                    dialog.local = path.display().to_string();
                 }
             }
             Pick::GetDestination => {
@@ -2234,6 +2354,7 @@ impl Gui {
                     self.log.clone(),
                     ui.ctx().clone(),
                     interpret_foreground_host,
+                    Status::default(),
                 );
                 match spawned {
                     Ok(host) => self.foreground_host = Some(host),
@@ -2463,7 +2584,10 @@ mod tests {
                     "connected to {device} (linux) over LAN: 1920x1080 at 60 fps, game profile"
                 ),
             );
+            let id = app.next_session_id;
+            app.next_session_id += 1;
             app.sessions.push(Session {
+                id,
                 device: device.into(),
                 mode: "Game",
                 proc: Proc {
@@ -2687,6 +2811,74 @@ mod tests {
         assert_eq!(status.route, "LAN");
         interpret_session(&mut status, "received report.pdf (2.0 MB)");
         assert_eq!(status.files, "received report.pdf (2.0 MB)");
+    }
+
+    #[test]
+    fn file_reconnect_clears_eta_without_losing_the_file_name() {
+        for (verb, retry_verb, state) in [
+            ("sending", "sending", "Sending files"),
+            ("receiving", "getting", "Receiving files"),
+        ] {
+            let mut status = Status::default();
+            interpret_session(&mut status, r#"transfer source "/home/me/clip.mov""#);
+            interpret_session(
+                &mut status,
+                &format!("{verb} clip.mov: 40%, 400 B of 1000 B, 100 B/s, about 6 s left"),
+            );
+            interpret_session(
+                &mut status,
+                &format!(
+                    "{retry_verb} clip.mov: the connection dropped (upload failed: timed out), reconnecting…"
+                ),
+            );
+            let t = status.transfer.as_ref().unwrap();
+            assert_eq!(status.text, "Reconnecting…");
+            assert_eq!(t.file, "clip.mov");
+            assert_eq!(t.source, "/home/me/clip.mov");
+            assert_eq!(t.percent, Some(40));
+            assert!(t.eta.is_empty());
+
+            interpret_session(
+                &mut status,
+                &format!("{verb} clip.mov: 50%, 500 B of 1000 B, 100 B/s, about 5 s left"),
+            );
+            assert_eq!(status.text, state);
+            assert_eq!(status.transfer.as_ref().unwrap().eta, "about 5 s left");
+        }
+    }
+
+    #[test]
+    fn folder_activity_keeps_the_current_file_separate_from_folder_eta() {
+        let mut status = Status::default();
+        interpret_session(&mut status, r#"transfer source "D:\\Footage""#);
+        interpret_session(
+            &mut status,
+            "receiving Footage/: 40%, 400 B of 1000 B, 100 B/s, about 6 s left",
+        );
+        interpret_session(
+            &mut status,
+            r#"folder activity {"file":"RAW/clip.mov","done_files":1,"total_files":4}"#,
+        );
+        let transfer = status.transfer.as_ref().unwrap();
+        assert_eq!(transfer.file, "Footage/");
+        assert_eq!(transfer.eta, "about 6 s left");
+        assert_eq!(
+            transfer.active_path().as_deref(),
+            Some(r"D:\Footage\RAW\clip.mov")
+        );
+        interpret_session(
+            &mut status,
+            r#"folder activity {"file":null,"done_files":4,"total_files":4}"#,
+        );
+        interpret_session(&mut status, "verifying Footage against destination…");
+        assert_eq!(
+            status.transfer.as_ref().unwrap().active_path().as_deref(),
+            Some(r"D:\Footage")
+        );
+        interpret_session(&mut status, r#"transfer source "/home/me/Next""#);
+        let transfer = status.transfer.as_ref().unwrap();
+        assert!(transfer.folder_activity.is_none());
+        assert!(transfer.eta.is_empty());
     }
 
     #[test]

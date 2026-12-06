@@ -188,43 +188,6 @@ impl Gui {
         }
     }
 
-    /// Adds a backup of each folder to `device`, into `into` on it (its
-    /// received-files folder when unset), or changes the schedule of one
-    /// that already exists. New backups run right away.
-    pub(super) fn add_backups(
-        &mut self,
-        device: &str,
-        folders: &[PathBuf],
-        into: Option<&str>,
-        every: Every,
-    ) {
-        self.load_backups();
-        for folder in folders {
-            let remote = crate::sync::remote_subfolder(folder, into);
-            if let Some(existing) = self
-                .backups
-                .list
-                .iter_mut()
-                .find(|b| b.device == device && &b.folder == folder && b.remote == remote)
-            {
-                existing.every = every;
-                continue;
-            }
-            let id = self.backups.list.iter().map(|b| b.id).max().unwrap_or(0) + 1;
-            self.backups.list.push(Backup {
-                id,
-                device: device.to_owned(),
-                folder: folder.clone(),
-                remote,
-                every,
-                last_ok: None,
-                outcome: None,
-            });
-        }
-        self.save_backups();
-        self.backups.last_look = None;
-    }
-
     pub(super) fn remove_backup(&mut self, id: u64) {
         if self.backups.running() == Some(id) {
             // Dropping the receiver doesn't stop the copy, which finishes
@@ -436,16 +399,6 @@ fn until(at: i64, now: i64) -> String {
 }
 
 impl Gui {
-    /// Backs up the folders queued on the Send files card to `device`,
-    /// into its Save to folder, and takes them off the queue.
-    pub(super) fn back_up_queued(&mut self, device: &str, every: Every) {
-        let (folders, files): (Vec<PathBuf>, Vec<PathBuf>) =
-            self.outgoing.drain(..).partition(|p| p.is_dir());
-        self.outgoing = files;
-        let into = self.send_folders.get(device).cloned();
-        self.add_backups(device, &folders, into.as_deref(), every);
-    }
-
     /// The scheduled backups, with what each did last.
     pub(super) fn backups_card(&mut self, ui: &mut Ui) {
         let now = now();

@@ -1178,8 +1178,15 @@ async fn handle(
         }
         (Some(_), Request::Folders { path }) => {
             match tokio::task::spawn_blocking(move || transfer::list_dir(path.as_deref())).await? {
-                Ok((list, files)) => {
-                    return reply_with(&mut send, Reply::Folders(list), &files).await;
+                Ok((list, files, dates)) => {
+                    let listing = Reply::Folders(list);
+                    // Keep the existing listing if dates would exceed the frame budget.
+                    let bytes = postcard::to_stdvec(&(&listing, &files, &dates))?.len();
+                    return if bytes <= proto::MAX_MESSAGE {
+                        reply_with(&mut send, listing, (&files, &dates)).await
+                    } else {
+                        reply_with(&mut send, listing, &files).await
+                    };
                 }
                 Err(e) => return reply(&mut send, Reply::Refused(format!("{e:#}"))).await,
             }
