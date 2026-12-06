@@ -19,12 +19,14 @@ mod folders;
 mod internet_sharing;
 mod phone;
 mod power;
+mod receiver;
 mod screen;
 mod setup;
 mod syncing;
 mod tailscale;
 mod terminal;
 mod theme;
+mod transfers;
 mod updates;
 mod view;
 mod widgets;
@@ -236,6 +238,7 @@ pub(super) struct RecentReceived {
     pub(super) file: String,
     pub(super) folder: String,
     pub(super) bytes: u64,
+    pub(super) finished_at: Instant,
 }
 
 impl Proc {
@@ -1503,6 +1506,7 @@ impl Gui {
                         file: prev.file.clone(),
                         folder: prev.folder.clone(),
                         bytes: prev.total.max(prev.done),
+                        finished_at: Instant::now(),
                     },
                 );
                 self.recent_received.truncate(20);

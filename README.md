@@ -390,22 +390,27 @@ window acts on it.
   minimized. An older host shows a note asking you to update it. Without a
   picture to show, the card shrinks to a line saying why, such as the device
   being offline or not hosting.
-- **File transfer.** Drop files or folders on a session window or anywhere on
-  the launcher (or choose them with **Add…** › **Files…** or **Folder…**), pick
-  a hosting device, and click **Send** below the screen picture. Click **Get
-  files…** to browse the selected device's folders and files and download
-  selected items (or the whole open folder) to this computer. Both work even
-  while the device's desktop is in use, and follow the **Connect over** choice
-  (LAN when both devices share one, by default). **Choose…** next to **Save
-  to** browses the host's folders so you can pick where sent files go;
-  **Default** goes back to the host's received-files folder. The launcher
-  remembers the folder for each device. Sent folders are copied into a folder
-  of the same name without deleting anything.
-- **Folder sync and scheduled backups (secondary).** **More…** below the screen
-  picture opens **Sync a folder…** (every `cl sync` option: direction, deleting
-  what the source doesn't have, watching for changes, names to leave out, and
-  **Preview changes**) and **Back up queued folders** (runs dropped folders on
-  an hourly, 6-hour, daily or weekly schedule while the launcher is open). See
+- **File transfers.** The card has two lanes for the selected device.
+  **Send to** *device*: drop files or folders on a session window or anywhere
+  on the launcher (or click **Files…** or **Folder…** in the drop area), then
+  click **Send**. The lane's **into** line shows where they land on that
+  device; **Change…** browses its folders, **Default** goes back to its
+  received-files folder, and the launcher remembers the folder for each device.
+  Sent folders are copied into a folder of the same name without deleting
+  anything. **Get from** *device*: **Browse** *device***…** browses its folders
+  and files and downloads selected items (or the whole open folder) to this
+  computer. Its **saves to** line is this computer's received-files folder
+  (click the path to open it, **Change…** to pick another), and the lane lists
+  files arriving now and recently verified ones. Both lanes work even while the
+  device's desktop is in use and follow the **Connect over** choice (LAN when
+  both devices share one, by default). Running transfers show below the lanes,
+  and **Speed:** in the card header limits how fast they go.
+- **Two-pane browser, folder sync and scheduled backups (secondary).** The
+  card's footer has **Two-pane browser** (this computer and the device side by
+  side), **Sync a folder…** (every `cl sync` option: direction, deleting what
+  the source doesn't have, watching for changes, names to leave out, and
+  **Preview changes**) and **Back up…** (runs queued folders on an hourly,
+  6-hour, daily or weekly schedule while the launcher is open). See
   [Folder sync](#folder-sync) and [Scheduled backups](#scheduled-backups).
 - **Sessions** shows outgoing sessions, file transfers and desktop streaming
   stats. **Activity**, at the bottom, shows session logs. Its one-line
@@ -595,10 +600,11 @@ Tailscale devices, the same as desktop sessions.
 
 ### Scheduled backups
 
-As a secondary option under **More…**, the launcher can back up folders to a
-hosting device on a schedule. Drop one or more folders on the launcher (or pick
-them with **Add…** › **Folder…**), pick the device and the **Save to** folder,
-then open **More…** › **Back up queued folders** and choose how often. The
+As a secondary option in the File transfers card's footer, the launcher can
+back up folders to a hosting device on a schedule. Drop one or more folders on
+the launcher (or pick them with **Folder…** in the Send lane), pick the device
+and the lane's **into** folder, then click **Back up…** in the footer and
+choose how often. The
 **Backups** card lists each backup with when it last ran and what it copied.
 There you can change the schedule, run it now (**Back up now**), or remove it
 (files already on the host stay).
@@ -621,8 +627,8 @@ There you can change the schedule, run it now (**Back up now**), or remove it
 ### Folder sync
 
 `cl sync` mirrors a folder from this computer to a hosting device (a push), or
-from the device to this computer with `--pull`. In the launcher, it lives under
-**More…** › **Sync a folder…**. Each run copies only the files
+from the device to this computer with `--pull`. In the launcher, it is **Sync a
+folder…** in the File transfers card's footer. Each run copies only the files
 that are new or changed, compared by size and modification time. It uses the
 same LAN-or-Tailscale path and access rules as `cl send`.
 

@@ -1547,6 +1547,47 @@ mod linux {
     }
 }
 
+/// Returns free disk space in bytes available for writing inside `folder`,
+/// across Linux, Windows, and macOS.
+pub fn available_space(folder: &Path) -> Option<u64> {
+    let mut probe = folder;
+    while !probe.exists() {
+        probe = probe.parent()?;
+    }
+    #[cfg(unix)]
+    {
+        use std::ffi::CString;
+        use std::os::unix::ffi::OsStrExt;
+        let path = CString::new(probe.as_os_str().as_bytes()).ok()?;
+        let mut stat: libc::statvfs = unsafe { std::mem::zeroed() };
+        let r = unsafe { libc::statvfs(path.as_ptr(), &mut stat) };
+        // `f_bavail` is `u32` on macOS and `u64` on 64-bit Linux.
+        #[allow(clippy::useless_conversion)]
+        (r == 0).then(|| u64::from(stat.f_bavail).saturating_mul(u64::from(stat.f_frsize)))
+    }
+    #[cfg(windows)]
+    {
+        use std::os::windows::ffi::OsStrExt;
+        use windows_sys::Win32::Storage::FileSystem::GetDiskFreeSpaceExW;
+        let wide: Vec<u16> = probe.as_os_str().encode_wide().chain([0]).collect();
+        let mut free: u64 = 0;
+        let ok = unsafe {
+            GetDiskFreeSpaceExW(
+                wide.as_ptr(),
+                &mut free,
+                std::ptr::null_mut(),
+                std::ptr::null_mut(),
+            )
+        };
+        (ok != 0).then_some(free)
+    }
+    #[cfg(not(any(unix, windows)))]
+    {
+        let _ = probe;
+        None
+    }
+}
+
 /// Says what went wrong writing a received file in words, keeping the cause.
 fn write_error(e: std::io::Error) -> anyhow::Error {
     let why = match e.kind() {

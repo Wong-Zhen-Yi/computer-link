@@ -89,6 +89,46 @@ enum RemoteOverlay {
     Skipped,
 }
 
+/// How an item in one pane compares against the folder currently open in the
+/// opposite pane.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum CrossPaneMatch {
+    /// Same-named file with identical byte length exists in the other folder.
+    SameSize,
+    /// Same-named file exists in the other folder, but its byte length differs.
+    DifferentSize(u64),
+    /// Same-named subfolder exists in both folders.
+    BothDirs,
+}
+
+/// Folder-level match summary between the local and remote panes.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct FolderComparison {
+    /// Entries present in both folders (same type, and same size for files).
+    matched: usize,
+    /// Files present in both folders with different sizes.
+    diff_size: usize,
+    /// Entries only in the local folder.
+    only_local: usize,
+    /// Entries only in the remote folder.
+    only_remote: usize,
+    /// Percentage of union entries that match (`0..=100`).
+    percent: u8,
+}
+
+impl FolderComparison {
+    fn total_union(&self) -> usize {
+        self.matched + self.diff_size + self.only_local + self.only_remote
+    }
+}
+
+/// Actions returned from a single pane.
+#[derive(Default)]
+struct PaneAction {
+    nav: Option<Option<String>>,
+    transfer_selected: bool,
+}
+
 /// State for the Variant C two-pane file browser.
 pub(super) struct TwoPaneBrowser {
     pub(super) device: String,
@@ -247,7 +287,27 @@ impl Gui {
         let mut dismiss_session: Option<usize> = None;
         let mut open_local_folder: Option<PathBuf> = None;
 
-        // Top bar: Back + title on the left, connection summary on the right.
+        // Compute cross-pane presence & folder match % when both folders are loaded.
+        let comparison = self.two_pane.as_ref().and_then(|b| {
+            if b.local.list.is_some() && b.remote.list.is_some() {
+                Some(compare_panes(&b.local, &b.remote))
+            } else {
+                None
+            }
+        });
+        let (local_matches, remote_matches) = self
+            .two_pane
+            .as_ref()
+            .filter(|b| b.local.list.is_some() && b.remote.list.is_some())
+            .map(|b| {
+                (
+                    pane_match_map(&b.local, &b.remote),
+                    pane_match_map(&b.remote, &b.local),
+                )
+            })
+            .unwrap_or_default();
+
+        // Top bar: Back + title + folder match pill on the left, connection summary on the right.
         let total_width = ui.available_width();
         ui.horizontal(|ui| {
             ui.set_width(total_width);
@@ -264,6 +324,30 @@ impl Gui {
                     .font(theme::semibold(15.0))
                     .color(theme::TEXT),
             );
+            if let Some(cmp) = comparison {
+                let total = cmp.total_union();
+                let label = if total == 0 {
+                    "Both empty · 100% match".to_owned()
+                } else {
+                    format!("{}% match · {}/{total} in both", cmp.percent, cmp.matched)
+                };
+                let (fg, bg) = if cmp.percent == 100 {
+                    (theme::GREEN, theme::GREEN_SOFT)
+                } else if cmp.matched > 0 || cmp.diff_size > 0 {
+                    (theme::ACCENT, theme::ACCENT_SOFT)
+                } else {
+                    (theme::MUTED, theme::RAISED)
+                };
+                let tip = format!(
+                    "Folder comparison between {me} and {device}:\n\
+                     • {} already in both (same size)\n\
+                     • {} in both with different size\n\
+                     • {} only on {me}\n\
+                     • {} only on {device}",
+                    cmp.matched, cmp.diff_size, cmp.only_local, cmp.only_remote
+                );
+                widgets::pill(ui, &label, fg, bg).on_hover_text(tip);
+            }
             ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
                 ui.spacing_mut().item_spacing.x = 8.0;
                 if ui
@@ -299,6 +383,10 @@ impl Gui {
                 !browser.local.selected.is_empty() && browser.remote.current_path().is_some();
             let can_get =
                 !browser.remote.selected.is_empty() && browser.local.current_path().is_some();
+            let local_free = browser
+                .local
+                .current_path()
+                .and_then(|p| crate::transfer::available_space(std::path::Path::new(p)));
 
             ui.allocate_ui_with_layout(
                 vec2(total_width, panes_height),
@@ -312,7 +400,7 @@ impl Gui {
                         Layout::top_down(Align::LEFT),
                         |ui| {
                             ui.set_max_width(pane_width);
-                            local_nav = show_pane(
+                            let act = show_pane(
                                 ui,
                                 "local_pane",
                                 me,
@@ -320,8 +408,19 @@ impl Gui {
                                 &mut browser.local,
                                 false,
                                 &[],
+                                &local_matches,
+                                comparison.is_some(),
+                                &device,
+                                "Send",
+                                "→",
+                                can_send,
+                                local_free,
                                 panes_height,
                             );
+                            local_nav = act.nav;
+                            if act.transfer_selected {
+                                send_selected = true;
+                            }
                         },
                     );
 
@@ -366,7 +465,7 @@ impl Gui {
                         Layout::top_down(Align::LEFT),
                         |ui| {
                             ui.set_max_width(pane_width);
-                            remote_nav = show_pane(
+                            let act = show_pane(
                                 ui,
                                 "remote_pane",
                                 &device,
@@ -374,8 +473,19 @@ impl Gui {
                                 &mut browser.remote,
                                 remote_loading,
                                 &overlays,
+                                &remote_matches,
+                                comparison.is_some(),
+                                me,
+                                "Get",
+                                "←",
+                                can_get,
+                                None,
                                 panes_height,
                             );
+                            remote_nav = act.nav;
+                            if act.transfer_selected {
+                                get_selected = true;
+                            }
                         },
                     );
                 },
@@ -550,7 +660,6 @@ impl Gui {
 }
 
 /// Renders one side (local or remote) of the two-pane browser.
-/// Returns `Some(target_path)` when the user requests navigating to a new folder.
 #[allow(clippy::too_many_arguments)]
 fn show_pane(
     ui: &mut Ui,
@@ -560,8 +669,16 @@ fn show_pane(
     pane: &mut PaneState,
     loading: bool,
     overlays: &[(String, RemoteOverlay)],
+    matches: &std::collections::HashMap<String, CrossPaneMatch>,
+    has_comparison: bool,
+    other_device: &str,
+    action_verb: &str,
+    action_arrow: &str,
+    can_transfer: bool,
+    free_space: Option<u64>,
     height: f32,
-) -> Option<Option<String>> {
+) -> PaneAction {
+    let mut action = PaneAction::default();
     let mut nav: Option<Option<String>> = None;
 
     widgets::card(ui, Some(height), |ui| {
@@ -722,7 +839,7 @@ fn show_pane(
         }
 
         // Scrollable file & folder list.
-        let list_height = (ui.available_height() - 34.0).max(80.0);
+        let list_height = (ui.available_height() - 40.0).max(80.0);
         let entries = pane.entries();
         let entry_names: Vec<String> = entries.iter().map(|e| e.name.clone()).collect();
         let mut clicked_row: Option<(usize, bool, bool)> = None;
@@ -756,9 +873,20 @@ fn show_pane(
                 for (idx, entry) in entries.iter().enumerate() {
                     let selected = pane.selected.contains(&entry.name);
                     let overlay = find_overlay(overlays, &entry.name, entry.is_dir);
-                    let resp = paint_file_row(ui, entry, selected, overlay.as_ref());
+                    let cross = matches.get(&entry.name).copied();
+                    let (resp, checkbox_clicked) = paint_file_row(
+                        ui,
+                        entry,
+                        selected,
+                        overlay.as_ref(),
+                        cross,
+                        has_comparison,
+                        other_device,
+                    );
                     if resp.double_clicked() && entry.is_dir {
                         open_dir = Some(entry.name.clone());
+                    } else if checkbox_clicked {
+                        clicked_row = Some((idx, true, false));
                     } else if resp.clicked() {
                         let mods = ui.input(|i| i.modifiers);
                         clicked_row = Some((idx, mods.command || mods.ctrl, mods.shift));
@@ -775,7 +903,7 @@ fn show_pane(
                             is_dir: name.ends_with('/'),
                             bytes: 0,
                         };
-                        paint_file_row(ui, &ghost, false, Some(overlay));
+                        paint_file_row(ui, &ghost, false, Some(overlay), None, false, other_device);
                     }
                 }
             });
@@ -814,7 +942,7 @@ fn show_pane(
             nav = Some(Some(join_remote(cur, &dir_name)));
         }
 
-        // Footer bar: selection stats or item count.
+        // Footer bar: selection stats + Select new / Clear / primary Send or Get action.
         widgets::rule(ui);
         egui::Frame::new()
             .inner_margin(Margin::symmetric(12, 6))
@@ -822,40 +950,105 @@ fn show_pane(
                 ui.horizontal(|ui| {
                     ui.set_width(ui.available_width());
                     let (sel_count, sel_bytes) = pane.selected_stats();
+                    let already_in_sel = pane
+                        .selected
+                        .iter()
+                        .filter(|n| {
+                            matches!(
+                                matches.get(*n),
+                                Some(CrossPaneMatch::SameSize | CrossPaneMatch::BothDirs)
+                            )
+                        })
+                        .count();
+                    let new_in_folder = entries
+                        .iter()
+                        .filter(|e| {
+                            !matches!(
+                                matches.get(&e.name),
+                                Some(CrossPaneMatch::SameSize | CrossPaneMatch::BothDirs)
+                            )
+                        })
+                        .count();
+
                     let footer = if sel_count > 0 {
-                        if sel_bytes > 0 {
+                        let base = if sel_bytes > 0 {
                             format!(
                                 "{sel_count} selected · {}",
                                 crate::transfer::size(sel_bytes)
                             )
                         } else {
                             format!("{sel_count} selected")
+                        };
+                        if already_in_sel > 0 {
+                            format!("{base} ({already_in_sel} already there)")
+                        } else {
+                            base
                         }
                     } else {
                         let total = entries.len();
-                        if total == 1 {
+                        let count_text = if total == 1 {
                             "1 item".to_owned()
                         } else {
                             format!("{total} items")
+                        };
+                        if let Some(free) = free_space {
+                            format!("{count_text} · {} free", crate::transfer::size(free))
+                        } else {
+                            count_text
                         }
                     };
                     ui.label(RichText::new(footer).small().color(theme::MUTED));
-                    if sel_count > 0 {
-                        ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+
+                    ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                        ui.spacing_mut().item_spacing.x = 6.0;
+                        if sel_count > 0 {
+                            let label = if action_arrow == "→" {
+                                format!("{action_verb} {sel_count} {action_arrow}")
+                            } else {
+                                format!("{action_arrow} {action_verb} {sel_count}")
+                            };
                             if ui
-                                .add(Button::new("Clear").kind(Kind::Ghost).height(20.0))
+                                .add_enabled(
+                                    can_transfer,
+                                    Button::new(&label).kind(Kind::Primary).height(24.0),
+                                )
+                                .clicked()
+                            {
+                                action.transfer_selected = true;
+                            }
+                            if ui
+                                .add(Button::new("Clear").kind(Kind::Ghost).height(22.0))
                                 .clicked()
                             {
                                 pane.selected.clear();
                                 pane.last_clicked = None;
                             }
-                        });
-                    }
+                        } else if !entries.is_empty() && new_in_folder > 0 && !matches.is_empty() {
+                            let label = format!("Select {new_in_folder} new");
+                            if ui
+                                .add(Button::new(&label).kind(Kind::Ghost).height(22.0))
+                                .on_hover_text(format!(
+                                    "Select items not already matched on {other_device}"
+                                ))
+                                .clicked()
+                            {
+                                for e in &entries {
+                                    if !matches!(
+                                        matches.get(&e.name),
+                                        Some(CrossPaneMatch::SameSize | CrossPaneMatch::BothDirs)
+                                    ) {
+                                        pane.selected.insert(e.name.clone());
+                                    }
+                                }
+                            }
+                        }
+                    });
                 });
             });
     });
 
-    nav
+    action.nav = nav;
+    action
 }
 
 fn paint_file_row(
@@ -863,7 +1056,10 @@ fn paint_file_row(
     entry: &PaneEntry,
     selected: bool,
     overlay: Option<&RemoteOverlay>,
-) -> egui::Response {
+    cross: Option<CrossPaneMatch>,
+    has_comparison: bool,
+    other_device: &str,
+) -> (egui::Response, bool) {
     let (rect, response) = widgets::row(ui, FILE_ROW_HEIGHT, Sense::click());
     let painter = ui.painter();
 
@@ -879,6 +1075,37 @@ fn paint_file_row(
     if let Some(fill) = bg {
         painter.rect_filled(rect, CornerRadius::ZERO, fill);
     }
+
+    // Subtle selection checkbox on the left so users can multi-select with single clicks.
+    let cb_rect =
+        Rect::from_center_size(pos2(rect.left() + 14.0, rect.center().y), Vec2::splat(13.0));
+    let cb_stroke = if selected {
+        Stroke::new(1.2, theme::ACCENT)
+    } else if response.hovered() {
+        Stroke::new(1.0, theme::FAINT)
+    } else {
+        Stroke::new(1.0, theme::LINE_STRONG)
+    };
+    let cb_fill = if selected {
+        theme::ACCENT
+    } else {
+        Color32::TRANSPARENT
+    };
+    painter.rect(
+        cb_rect,
+        CornerRadius::same(3),
+        cb_fill,
+        cb_stroke,
+        StrokeKind::Inside,
+    );
+    if selected {
+        let tick = Rect::from_center_size(cb_rect.center(), Vec2::splat(9.0));
+        widgets::paint_icon(painter, tick, Icon::Check, theme::ACCENT_INK);
+    }
+    let checkbox_clicked = response.clicked()
+        && response
+            .interact_pointer_pos()
+            .is_some_and(|p| p.x <= rect.left() + 26.0);
 
     let dimmed = matches!(
         overlay,
@@ -897,7 +1124,7 @@ fn paint_file_row(
         Icon::File
     };
     let icon_rect =
-        Rect::from_center_size(pos2(rect.left() + 20.0, rect.center().y), Vec2::splat(14.0));
+        Rect::from_center_size(pos2(rect.left() + 34.0, rect.center().y), Vec2::splat(14.0));
     widgets::paint_icon(painter, icon_rect, icon, icon_color);
 
     // Right column: size or queued status.
@@ -916,8 +1143,8 @@ fn paint_file_row(
         74.0,
     );
 
-    // Name + optional inline status tag (✓, 44%, same, skip).
-    let name_left = rect.left() + 34.0;
+    // Name + optional inline status tag (live transfer overlay takes priority over cross-pane match).
+    let name_left = rect.left() + 48.0;
     let display_name = if entry.is_dir {
         format!("{}/", entry.name)
     } else {
@@ -927,14 +1154,23 @@ fn paint_file_row(
         Some(RemoteOverlay::Verified) => (None, theme::GREEN, true),
         Some(RemoteOverlay::Active(pct)) => (Some(format!("{pct}%")), theme::ACCENT, false),
         Some(RemoteOverlay::Skipped) => (Some("same, skip".to_owned()), theme::FAINT, false),
-        _ => (None, theme::FAINT, false),
+        Some(RemoteOverlay::Queued) => (None, theme::FAINT, false),
+        None => match cross {
+            Some(CrossPaneMatch::SameSize | CrossPaneMatch::BothDirs) => {
+                (Some("in both".to_owned()), theme::GREEN, false)
+            }
+            Some(CrossPaneMatch::DifferentSize(_)) => {
+                (Some("diff size".to_owned()), theme::AMBER, false)
+            }
+            None => (None, theme::FAINT, false),
+        },
     };
     let tag_w = if draw_check {
         20.0
     } else {
         tag_text
             .as_deref()
-            .map(|t| widgets::text_width(ui, t, theme::semibold(11.5)) + 8.0)
+            .map(|t| widgets::text_width(ui, t, theme::semibold(11.0)) + 10.0)
             .unwrap_or(0.0)
     };
     let max_name_w = (right_rect.left() - name_left - tag_w - 8.0).max(40.0);
@@ -960,13 +1196,33 @@ fn paint_file_row(
             pos2(name_rect.right() + 6.0, rect.center().y),
             Align2::LEFT_CENTER,
             tag,
-            theme::semibold(11.5),
+            theme::semibold(11.0),
             tag_color,
             tag_w,
         );
     }
 
-    response.on_hover_cursor(CursorIcon::PointingHand)
+    let hover = match cross {
+        Some(CrossPaneMatch::SameSize) => Some(format!(
+            "Already in {other_device}'s folder with the same size ({})",
+            crate::transfer::size(entry.bytes)
+        )),
+        Some(CrossPaneMatch::BothDirs) => Some(format!("Folder also exists on {other_device}")),
+        Some(CrossPaneMatch::DifferentSize(other_bytes)) => Some(format!(
+            "Exists on {other_device} with a different size (here: {}, on {other_device}: {})",
+            crate::transfer::size(entry.bytes),
+            crate::transfer::size(other_bytes)
+        )),
+        None if has_comparison && overlay.is_none() => {
+            Some(format!("Not in {other_device}'s current folder"))
+        }
+        None => None,
+    };
+    let mut response = response.on_hover_cursor(CursorIcon::PointingHand);
+    if let Some(tip) = hover {
+        response = response.on_hover_text(tip);
+    }
+    (response, checkbox_clicked)
 }
 
 fn arrow_action_button(ui: &mut Ui, glyph: &str, enabled: bool, tooltip: &str) -> bool {
@@ -1335,6 +1591,77 @@ pub(super) fn split_breadcrumbs(path: &str) -> Vec<(String, String)> {
     result
 }
 
+/// Builds a map of item name → match status for `pane` compared against `other`.
+fn pane_match_map(
+    pane: &PaneState,
+    other: &PaneState,
+) -> std::collections::HashMap<String, CrossPaneMatch> {
+    use std::collections::HashMap;
+    let mut map = HashMap::new();
+    let other_dirs: BTreeSet<&str> = other
+        .list
+        .as_ref()
+        .map(|l| l.folders.iter().map(String::as_str).collect())
+        .unwrap_or_default();
+    let other_files: HashMap<&str, u64> = other
+        .files
+        .iter()
+        .map(|f| (f.name.as_str(), f.bytes))
+        .collect();
+    if let Some(list) = &pane.list {
+        for dir in &list.folders {
+            if other_dirs.contains(dir.as_str()) {
+                map.insert(dir.clone(), CrossPaneMatch::BothDirs);
+            }
+        }
+    }
+    for file in &pane.files {
+        if let Some(&other_bytes) = other_files.get(file.name.as_str()) {
+            let status = if other_bytes == file.bytes {
+                CrossPaneMatch::SameSize
+            } else {
+                CrossPaneMatch::DifferentSize(other_bytes)
+            };
+            map.insert(file.name.clone(), status);
+        }
+    }
+    map
+}
+
+/// Compares the entries in `local` and `remote` folders to compute how many
+/// items match, differ in size, or exist only on one side, plus an overall
+/// match percentage (`0..=100`).
+fn compare_panes(local: &PaneState, remote: &PaneState) -> FolderComparison {
+    let local_map = pane_match_map(local, remote);
+    let mut matched = 0usize;
+    let mut diff_size = 0usize;
+    let mut only_local = 0usize;
+    for entry in local.entries() {
+        match local_map.get(&entry.name) {
+            Some(CrossPaneMatch::SameSize | CrossPaneMatch::BothDirs) => matched += 1,
+            Some(CrossPaneMatch::DifferentSize(_)) => diff_size += 1,
+            None => only_local += 1,
+        }
+    }
+    let remote_map = pane_match_map(remote, local);
+    let only_remote = remote
+        .entries()
+        .iter()
+        .filter(|e| !remote_map.contains_key(&e.name))
+        .count();
+    let total = matched + diff_size + only_local + only_remote;
+    let percent = (matched * 100)
+        .checked_div(total)
+        .map_or(100, |p| p.min(100) as u8);
+    FolderComparison {
+        matched,
+        diff_size,
+        only_local,
+        only_remote,
+        percent,
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1419,6 +1746,13 @@ mod tests {
                     &mut pane,
                     false,
                     &overlays,
+                    &std::collections::HashMap::new(),
+                    false,
+                    "desk",
+                    "Get",
+                    "←",
+                    false,
+                    None,
                     340.0,
                 );
             },
@@ -1502,6 +1836,13 @@ mod tests {
                                     &mut left,
                                     false,
                                     &[],
+                                    &std::collections::HashMap::new(),
+                                    false,
+                                    "desk",
+                                    "Send",
+                                    "→",
+                                    false,
+                                    None,
                                     pane_h,
                                 );
                             },
@@ -1526,6 +1867,13 @@ mod tests {
                                     &mut right,
                                     false,
                                     &[],
+                                    &std::collections::HashMap::new(),
+                                    false,
+                                    "room-pc",
+                                    "Get",
+                                    "←",
+                                    false,
+                                    None,
                                     pane_h,
                                 );
                             },
@@ -1563,5 +1911,67 @@ mod tests {
             header_r.x > pane_w && file_r.x < 900.0,
             "right pane misaligned: header_r={header_r:?}, file_r={file_r:?}"
         );
+    }
+
+    #[test]
+    fn compare_panes_reports_match_percentage_and_file_differences() {
+        let local = PaneState {
+            list: Some(FolderList {
+                path: "/home/wong/renders".into(),
+                parent: Some("/home/wong".into()),
+                folders: vec!["thumbs".into()],
+                places: vec![],
+            }),
+            files: vec![
+                RemoteFile {
+                    name: "intro.mp4".into(),
+                    bytes: 1000,
+                },
+                RemoteFile {
+                    name: "scene.mov".into(),
+                    bytes: 2000,
+                },
+                RemoteFile {
+                    name: "draft.mov".into(),
+                    bytes: 3000,
+                },
+            ],
+            ..Default::default()
+        };
+        let remote = PaneState {
+            list: Some(FolderList {
+                path: r"D:\Received\renders".into(),
+                parent: Some(r"D:\Received".into()),
+                folders: vec!["thumbs".into()],
+                places: vec![],
+            }),
+            files: vec![
+                RemoteFile {
+                    name: "intro.mp4".into(),
+                    bytes: 1000,
+                },
+                RemoteFile {
+                    name: "scene.mov".into(),
+                    bytes: 1500,
+                },
+            ],
+            ..Default::default()
+        };
+        let cmp = compare_panes(&local, &remote);
+        // 4 union items: thumbs (match), intro.mp4 (match), scene.mov (diff size), draft.mov (only local)
+        assert_eq!(cmp.matched, 2);
+        assert_eq!(cmp.diff_size, 1);
+        assert_eq!(cmp.only_local, 1);
+        assert_eq!(cmp.only_remote, 0);
+        assert_eq!(cmp.percent, 50);
+
+        let map = pane_match_map(&local, &remote);
+        assert_eq!(map.get("thumbs"), Some(&CrossPaneMatch::BothDirs));
+        assert_eq!(map.get("intro.mp4"), Some(&CrossPaneMatch::SameSize));
+        assert_eq!(
+            map.get("scene.mov"),
+            Some(&CrossPaneMatch::DifferentSize(1500))
+        );
+        assert_eq!(map.get("draft.mov"), None);
     }
 }
