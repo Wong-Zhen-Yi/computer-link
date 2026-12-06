@@ -960,6 +960,14 @@ that the saved file matches the original byte-for-byte via SHA-256:
   extension on `UploadReply::Saved`. Older senders ignore the trailing bytes,
   and newer senders treat an absent extension from an older host as
   `sha256: None`.
+- Skipping already-transferred files: a sender that supports skipping appends a
+  third `bool` extension (`can_skip`) to `Upload`. Before reserving space or
+  opening a `Part`, the host checks whether `<folder>/<safe_name>` already
+  exists with the same byte length; if so, it hashes that file and returns its
+  `FileDigest` as a second extension on `UploadReply::Resume`. The sender hashes
+  the local file and replies `1` to skip (returning `Saved` without transferring
+  bytes or creating a numbered duplicate) or `0` to proceed with a normal upload
+  (opening `Part` and saving as `name (1)`).
 - On the sender, `transfer::stream_file` hashes `0..offset` from the local file
   when resuming and hashes every uncompressed chunk sent. It fails the transfer
   immediately if the host's `FileDigest` differs from the local SHA-256. With
@@ -967,13 +975,16 @@ that the saved file matches the original byte-for-byte via SHA-256:
   that omits `FileDigest` is rejected, and if the local file's size or
   modification time changed mid-transfer it is re-hashed on disk to confirm it
   still matches.
-- For folders sent with `cl send` (or MCP `send_files`), `sync::verify_push`
-  runs after the copy pass: it re-lists both sides, checks structural
-  differences, compares SHA-256 digests of every file using `SyncOp::Hash` on
-  the host and local disk reads on the sender, and automatically re-sends and
-  re-verifies any missing or differing file (including files that had matching
-  size and modification time). Extra items at the destination are logged as a
-  warning by default and fail the transfer under `--verify`.
+- For folders sent with `cl send` (or MCP `send_files`), `sync::pass` skips
+  files already present at the destination with matching size and modification
+  time, and also compares SHA-256 via `SyncOp::Hash` before re-sending same-size
+  files whose modification time differs. `sync::verify_push` then runs after the
+  copy pass: it re-lists both sides, checks structural differences, compares
+  SHA-256 digests of every file using `SyncOp::Hash` on the host and local disk
+  reads on the sender, and automatically re-sends and re-verifies any missing or
+  differing file (including files that had matching size and modification time).
+  Extra items at the destination are logged as a warning by default and fail the
+  transfer under `--verify`.
 
 ## Folder sync
 

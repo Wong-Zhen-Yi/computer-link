@@ -650,22 +650,30 @@ async fn receive(
     from: &str,
     folder: &(impl Fn() -> Result<PathBuf> + Sync),
 ) -> Result<()> {
-    let (upload, resume, compressed): (Upload, Option<UploadResume>, bool) =
-        tokio::time::timeout(STALL, proto::read_msg_with2(&mut recv))
+    let (upload, resume, compressed, can_skip): (Upload, Option<UploadResume>, bool, bool) =
+        tokio::time::timeout(STALL, proto::read_msg_with3(&mut recv))
             .await
             .context("no file header")??
             .context("no file header")?;
     let result = save(
-        &mut send, &mut recv, &upload, resume, compressed, from, folder,
+        &mut send, &mut recv, &upload, resume, compressed, can_skip, from, folder,
     )
     .await;
     let (reply, digest) = match &result {
-        Ok((name, folder, sha256)) => {
-            log::info!(
-                "received {name} ({}) from {from} in {}",
-                size(upload.bytes),
-                folder.display()
-            );
+        Ok((name, folder, sha256, skipped)) => {
+            if *skipped {
+                log::info!(
+                    "skipped {name} ({}) from {from} (already identical in {})",
+                    size(upload.bytes),
+                    folder.display()
+                );
+            } else {
+                log::info!(
+                    "received {name} ({}) from {from} in {}",
+                    size(upload.bytes),
+                    folder.display()
+                );
+            }
             (
                 UploadReply::Saved { name: name.clone() },
                 Some(FileDigest {
@@ -692,23 +700,55 @@ async fn receive(
     .await?
 }
 
+#[allow(clippy::too_many_arguments)]
 async fn save(
     send: &mut quinn::SendStream,
     recv: &mut quinn::RecvStream,
     upload: &Upload,
     resume: Option<UploadResume>,
     compressed: bool,
+    can_skip: bool,
     from: &str,
     folder: &(impl Fn() -> Result<PathBuf> + Sync),
-) -> Result<(String, PathBuf, [u8; 32])> {
+) -> Result<(String, PathBuf, [u8; 32], bool)> {
     let name = safe_name(&upload.name)?;
     let folder = folder()?;
     tokio::fs::create_dir_all(&folder)
         .await
         .with_context(|| format!("could not create {}", folder.display()))?;
+    let compressed = resume.is_some() && compressed;
+    // Before reserving space or opening a part, check if an identical file with
+    // the same name and size was already transferred here in a previous run.
+    if resume.is_some() && can_skip {
+        let existing_path = folder.join(&name);
+        if let Ok(meta) = tokio::fs::metadata(&existing_path).await
+            && meta.is_file()
+            && meta.len() == upload.bytes
+            && let Ok(Ok(existing_sha256)) =
+                tokio::task::spawn_blocking(move || hash_file(&existing_path)).await
+        {
+            proto::write_msg_with(
+                send,
+                &UploadReply::Resume { offset: 0 },
+                &(
+                    compressed,
+                    FileDigest {
+                        sha256: Some(existing_sha256),
+                    },
+                ),
+            )
+            .await?;
+            let mut decision = [0u8; 1];
+            tokio::time::timeout(Duration::from_secs(120), recv.read_exact(&mut decision))
+                .await
+                .context("the sender did not answer the duplicate check")??;
+            if decision[0] == 1 {
+                return Ok((name, folder, existing_sha256, true));
+            }
+        }
+    }
     let id = resume.map(|r| part_id(from, &r.key, &name, upload.bytes));
     let mut part = Part::open(&folder, id, upload.bytes).await?;
-    let compressed = resume.is_some() && compressed;
     if resume.is_some() {
         reply_resume(send, part.written, compressed).await?;
     }
@@ -736,7 +776,7 @@ async fn save(
     }
     drop(tracker);
     let (saved, sha256) = part.finish(&folder, &name).await?;
-    Ok((saved, folder, sha256))
+    Ok((saved, folder, sha256, false))
 }
 
 /// Bytes received between checkpoints, when the host flushes the part file
@@ -1266,6 +1306,8 @@ pub struct Sent {
     pub name: String,
     /// True when the host's SHA-256 digest matched the original file.
     pub verified: bool,
+    /// True when the host already had an identical copy and transfer was skipped.
+    pub skipped: bool,
 }
 
 /// Sends one file on `conn` and returns the name the host saved it under.
@@ -1326,8 +1368,43 @@ async fn send_once(
             }
         }
         Some(key) => {
-            proto::write_msg_with(&mut send, &header, &(Some(UploadResume { key }), true)).await?;
-            await_resume(&mut recv, bytes).await?
+            proto::write_msg_with(
+                &mut send,
+                &header,
+                &(Some(UploadResume { key }), true, true),
+            )
+            .await?;
+            let (start, existing) = await_resume_with_existing(&mut recv, bytes).await?;
+            if let Some(dest_sha256) = existing.sha256 {
+                let path_buf = path.to_path_buf();
+                let local_sha256 =
+                    tokio::task::spawn_blocking(move || hash_file(&path_buf)).await??;
+                if local_sha256 == dest_sha256 {
+                    send.write_all(&[1u8]).await?;
+                    send.finish()?;
+                    let reply = tokio::time::timeout(
+                        Duration::from_secs(30),
+                        proto::read_msg_with::<UploadReply, FileDigest>(&mut recv),
+                    )
+                    .await
+                    .context("the host did not confirm the skipped file")??;
+                    return match reply {
+                        Some((UploadReply::Saved { name: saved }, _)) => Ok(Sent {
+                            name: saved,
+                            verified: true,
+                            skipped: true,
+                        }),
+                        Some((UploadReply::Failed(why), _)) => {
+                            bail!("the host refused the transfer: {why}")
+                        }
+                        _ => bail!("the host closed the transfer without confirming it"),
+                    };
+                }
+                send.write_all(&[0u8]).await?;
+                await_resume(&mut recv, bytes).await?
+            } else {
+                start
+            }
         }
     };
     let (sent, sha256) = stream_file(
@@ -1373,6 +1450,25 @@ pub(crate) async fn reply_resume(
         proto::write_msg_with(send, &reply, &true).await
     } else {
         proto::write_msg(send, &reply).await
+    }
+}
+
+/// Waits for the offset in original bytes, agreed encoding, and optional digest
+/// of an already-existing same-size file at the destination.
+async fn await_resume_with_existing(
+    recv: &mut quinn::RecvStream,
+    bytes: u64,
+) -> Result<(FileStart, FileDigest)> {
+    // The host may first hash an existing file or wait for an earlier attempt to let go.
+    let reply = tokio::time::timeout(Duration::from_secs(120), proto::read_msg_with2(recv))
+        .await
+        .context("the host did not answer")??;
+    match reply {
+        Some((UploadReply::Resume { offset }, compressed, existing)) if offset <= bytes => {
+            Ok((FileStart { offset, compressed }, existing))
+        }
+        Some((UploadReply::Failed(why), _, _)) => bail!("the host refused the transfer: {why}"),
+        _ => bail!("the host did not accept the file"),
     }
 }
 
@@ -1584,6 +1680,7 @@ pub(crate) async fn stream_file(
                 Sent {
                     name: saved,
                     verified,
+                    skipped: false,
                 },
                 local_sha256,
             ))
@@ -1656,6 +1753,9 @@ fn announce(path: &Path) {
 fn report(path: &Path, host: &str, result: Result<Sent>) -> bool {
     let label = label(path);
     match result {
+        Ok(sent) if sent.skipped => {
+            log::info!("skipped {label} on {host} (already identical)");
+        }
         Ok(sent) => {
             let suffix = if sent.verified {
                 " (verified identical)"
@@ -2201,11 +2301,19 @@ mod tests {
         let big: Vec<u8> = (0..3 * CHUNK + 17).map(|i| (i % 251) as u8).collect();
         std::fs::write(src.path().join("big.bin"), &big)?;
         std::fs::write(src.path().join("empty"), "")?;
-        // As an older sender, then with the resume handshake.
+        // As an older sender, then with the resume handshake (identical copy is skipped).
         assert_eq!(
             send_file(&conn, &src.path().join("big.bin"), false).await?,
             "big.bin"
         );
+        assert_eq!(
+            send_file(&conn, &src.path().join("big.bin"), true).await?,
+            "big.bin"
+        );
+        // A different file with the same name is saved alongside it without overwriting.
+        let mut big2 = big.clone();
+        big2[0] ^= 0xff;
+        std::fs::write(src.path().join("big.bin"), &big2)?;
         assert_eq!(
             send_file(&conn, &src.path().join("big.bin"), true).await?,
             "big (1).bin"
@@ -2234,7 +2342,7 @@ mod tests {
         host.await?;
         let dir = inbox()?;
         assert_eq!(std::fs::read(dir.join("big.bin"))?, big);
-        assert_eq!(std::fs::read(dir.join("big (1).bin"))?, big);
+        assert_eq!(std::fs::read(dir.join("big (1).bin"))?, big2);
         assert_eq!(std::fs::read(dir.join("empty"))?, b"");
         let mut names: Vec<_> = std::fs::read_dir(&dir)?
             .map(|e| e.unwrap().file_name().into_string().unwrap())
@@ -2620,6 +2728,7 @@ portal /run/user/1000/doc fuse.portal rw 0 0
             Sent {
                 name: "check.bin".into(),
                 verified: true,
+                skipped: false,
             }
         );
 
@@ -2639,6 +2748,7 @@ portal /run/user/1000/doc fuse.portal rw 0 0
             Sent {
                 name: "check.bin".into(),
                 verified: false,
+                skipped: false,
             }
         );
 
@@ -2724,6 +2834,69 @@ portal /run/user/1000/doc fuse.portal rw 0 0
             format!("{err:#}").contains("SHA-256 mismatch"),
             "unexpected error: {err:#}"
         );
+        conn.close(0u32.into(), b"done");
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn skips_already_transferred_identical_file_and_keeps_different_file() -> Result<()> {
+        let inbox = tempfile::tempdir()?;
+        let dir = inbox.path().to_path_buf();
+        let (server, cert) = net::test_server("127.0.0.1:0".parse()?)?;
+        let addr = server.local_addr()?;
+        tokio::spawn(async move {
+            let conn = server.accept().await.unwrap().await.unwrap();
+            let folder = move || anyhow::Ok(dir.clone());
+            receive_into(conn, "laptop".into(), &folder).await;
+        });
+
+        let client = net::lan_client("127.0.0.1:0".parse()?, cert.to_vec(), Traffic::Files)?;
+        let conn = client.connect(addr, net::CERT_NAME)?.await?;
+
+        let src = tempfile::tempdir()?;
+        let path = src.path().join("photo.bin");
+        let original = b"same-size-original-payload";
+        std::fs::write(&path, original)?;
+
+        // First send transfers the file.
+        let first = send_once(&conn, &path, true, true, &mut 0).await?;
+        assert_eq!(
+            first,
+            Sent {
+                name: "photo.bin".into(),
+                verified: true,
+                skipped: false,
+            }
+        );
+
+        // Second send of the identical file skips it without creating a duplicate.
+        let second = send_once(&conn, &path, true, true, &mut 0).await?;
+        assert_eq!(
+            second,
+            Sent {
+                name: "photo.bin".into(),
+                verified: true,
+                skipped: true,
+            }
+        );
+        assert_eq!(names(inbox.path()), ["photo.bin"]);
+
+        // Same name and same length, but different bytes: must transfer and save as `photo (1).bin`.
+        let modified = b"same-size-MODIFIED-payload";
+        assert_eq!(modified.len(), original.len());
+        std::fs::write(&path, modified)?;
+        let third = send_once(&conn, &path, true, true, &mut 0).await?;
+        assert_eq!(
+            third,
+            Sent {
+                name: "photo (1).bin".into(),
+                verified: true,
+                skipped: false,
+            }
+        );
+        assert_eq!(std::fs::read(inbox.path().join("photo.bin"))?, original);
+        assert_eq!(std::fs::read(inbox.path().join("photo (1).bin"))?, modified);
+
         conn.close(0u32.into(), b"done");
         Ok(())
     }

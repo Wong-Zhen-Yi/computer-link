@@ -1068,6 +1068,8 @@ pub struct Done {
     pub bytes: u64,
     pub deleted: usize,
     pub folders: usize,
+    /// Files already present and identical at the destination, skipped without re-transferring.
+    pub skipped: usize,
     /// Files verified byte-for-byte identical between source and destination.
     pub verified: usize,
     /// Differing files detected during verification and re-sent to match.
@@ -1183,7 +1185,88 @@ async fn pass(peer: &Peer, job: &Job, done: &mut Done) -> Result<Vec<String>> {
         }
     }
 
-    let mut queue = plan.copy.into_iter();
+    let mut to_copy = plan.copy;
+    if !peer.pull && job.verify {
+        let mut skipped = src
+            .entries
+            .iter()
+            .filter(|(p, s)| {
+                !s.dir
+                    && dst.entries.get(*p).is_some_and(|d| {
+                        !d.dir && d.bytes == s.bytes && same_time(d.modified, s.modified)
+                    })
+            })
+            .count();
+
+        // For files already at the destination with the same size but a
+        // different modification time, compare SHA-256 before re-sending so a
+        // partial transfer (or copy with different timestamps) skips them.
+        let mut same_size = Vec::new();
+        let mut rest = Vec::with_capacity(to_copy.len());
+        for (path, meta) in to_copy {
+            if dst
+                .entries
+                .get(&path)
+                .is_some_and(|d| !d.dir && d.bytes == meta.bytes)
+            {
+                same_size.push((path, meta));
+            } else {
+                rest.push((path, meta));
+            }
+        }
+        if !same_size.is_empty() {
+            let mut hash_queue = same_size.into_iter();
+            let mut hash_running = tokio::task::JoinSet::new();
+            let mut hash_dropped = None;
+            let mut unsupported = false;
+            loop {
+                while hash_running.len() < PARALLEL && hash_dropped.is_none() && !unsupported {
+                    let Some((path, meta)) = hash_queue.next() else {
+                        break;
+                    };
+                    let peer = peer.clone();
+                    hash_running.spawn(async move {
+                        let (local_res, remote_res) =
+                            tokio::join!(peer.hash_local(&path), peer.hash_remote(&path));
+                        (path, meta, local_res, remote_res)
+                    });
+                }
+                let Some(joined) = hash_running.join_next().await else {
+                    break;
+                };
+                let (path, meta, local_res, remote_res) = joined?;
+                match (local_res, remote_res) {
+                    (Ok(local_hash), Ok(Some(remote_hash))) if local_hash == remote_hash => {
+                        skipped += 1;
+                    }
+                    (_, Ok(None)) => {
+                        unsupported = true;
+                        rest.push((path, meta));
+                    }
+                    (_, Err(e)) if lost() => {
+                        hash_dropped.get_or_insert(e);
+                    }
+                    _ => rest.push((path, meta)),
+                }
+            }
+            if let Some(e) = hash_dropped {
+                return Err(e);
+            }
+            if unsupported {
+                rest.extend(hash_queue);
+            }
+        }
+        to_copy = rest;
+        if skipped > 0 {
+            done.skipped += skipped;
+            log::info!(
+                "skipping {skipped} already-transferred file{}",
+                if skipped == 1 { "" } else { "s" }
+            );
+        }
+    }
+
+    let mut queue = to_copy.into_iter();
     let mut running = tokio::task::JoinSet::new();
     let mut dropped = None;
     loop {
@@ -1451,6 +1534,9 @@ fn summary(done: &Done, failed: usize, dry_run: bool) -> String {
             create
         };
         parts.push(format!("{what} {}", folders(done.folders)));
+    }
+    if !dry_run && done.skipped > 0 {
+        parts.push(format!("skipped {}", files(done.skipped)));
     }
     if !dry_run && done.verified > 0 {
         parts.push(format!("verified {} identical", files(done.verified)));
@@ -2460,6 +2546,69 @@ mod tests {
         let expected = transfer::hash_file(&src.path().join("a.txt"))?;
         assert_eq!(peer.hash_remote("a.txt").await?, Some(expected));
         assert!(peer.hash_remote("sub").await.is_err());
+
+        conn.close(0u32.into(), b"done");
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn partial_folder_transfer_skips_already_transferred_files_even_when_mtime_differs()
+    -> Result<()> {
+        use crate::net::{self, Traffic};
+
+        let host_dir = tempfile::tempdir()?;
+        let root = host_dir.path().join("dest");
+        let (server, cert) = net::test_server("127.0.0.1:0".parse()?)?;
+        let addr = server.local_addr()?;
+        let serve_root = root.clone();
+        tokio::spawn(async move {
+            let conn = server.accept().await.unwrap().await.unwrap();
+            serve(conn, "laptop".into(), serve_root).await;
+        });
+        let client = net::lan_client("127.0.0.1:0".parse()?, cert.to_vec(), Traffic::Files)?;
+        let conn = client.connect(addr, net::CERT_NAME)?.await?;
+
+        let src = tempfile::tempdir()?;
+        std::fs::write(src.path().join("a.txt"), b"alpha")?;
+        std::fs::write(src.path().join("b.txt"), b"bravo")?;
+
+        let peer = Peer {
+            conn: conn.clone(),
+            local: Arc::new(src.path().to_path_buf()),
+            host: "desk".into(),
+            pull: false,
+        };
+        let job = Job {
+            verify: true,
+            strict_verify: false,
+            ..Job::default()
+        };
+
+        // Simulate a partial transfer where `a.txt` and `b.txt` were already copied.
+        let mut done = Done::default();
+        assert!(pass(&peer, &job, &mut done).await?.is_empty());
+        assert_eq!(done.copied, 2);
+
+        // Shift `b.txt`'s mtime at destination while keeping its bytes identical,
+        // and add a third untransferred file `c.txt` to the source.
+        let dst_b = root.join("b.txt");
+        let older = SystemTime::now() - Duration::from_secs(3600);
+        std::fs::File::options()
+            .write(true)
+            .open(&dst_b)?
+            .set_modified(older)?;
+        std::fs::write(src.path().join("c.txt"), b"charlie")?;
+
+        // Next run skips both `a.txt` (same size+mtime) and `b.txt` (same size+SHA-256),
+        // transferring only `c.txt`.
+        let mut done = Done::default();
+        assert!(pass(&peer, &job, &mut done).await?.is_empty());
+        assert_eq!(done.copied, 1);
+        assert_eq!(done.skipped, 2);
+        assert!(verify_push(&peer, &job, &mut done).await?.is_empty());
+        assert_eq!(done.verified, 3);
+        assert_eq!(done.repaired, 0);
+        assert_eq!(tree(&root), tree(src.path()));
 
         conn.close(0u32.into(), b"done");
         Ok(())

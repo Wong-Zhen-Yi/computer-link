@@ -545,6 +545,13 @@ async fn send_files(args: SendArgs) -> Result<Reply> {
         ));
         for path in &files {
             match target.send_verified(path, args.verify).await {
+                Ok(sent) if sent.skipped => {
+                    lines.push(format!(
+                        "skipped {} (already identical as {})",
+                        path.display(),
+                        sent.name
+                    ));
+                }
                 Ok(sent) => {
                     let suffix = if sent.verified {
                         " (verified identical)"

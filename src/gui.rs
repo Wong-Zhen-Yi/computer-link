@@ -560,6 +560,8 @@ fn interpret_session(s: &mut Status, msg: &str) {
         }
     } else if msg.starts_with("sending ")
         || msg.starts_with("sent ")
+        || msg.starts_with("skipped ")
+        || msg.starts_with("skipping ")
         || msg.starts_with("verifying ")
         || msg.starts_with("could not send ")
         || msg.starts_with("received ")
@@ -582,7 +584,10 @@ fn interpret_session(s: &mut Status, msg: &str) {
             if let Some(t) = &mut s.transfer {
                 t.eta.clear();
             }
-        } else if msg.starts_with("sent ") || msg.starts_with("received ") {
+        } else if msg.starts_with("sent ")
+            || msg.starts_with("skipped ")
+            || msg.starts_with("received ")
+        {
             if let Some(t) = &mut s.transfer {
                 t.percent = Some(100);
                 t.eta.clear();

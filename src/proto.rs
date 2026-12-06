@@ -840,7 +840,21 @@ where
 
 /// Reads one message and up to three extensions after it, each falling back
 /// to its default when an older peer sent none.
-#[cfg(test)]
+pub async fn read_msg_with3<T, E1, E2, E3>(
+    recv: &mut quinn::RecvStream,
+) -> Result<Option<(T, E1, E2, E3)>>
+where
+    T: DeserializeOwned,
+    E1: DeserializeOwned + Default,
+    E2: DeserializeOwned + Default,
+    E3: DeserializeOwned + Default,
+{
+    let Some(body) = read_frame(recv).await? else {
+        return Ok(None);
+    };
+    Ok(Some(split_ext3(&body)?))
+}
+
 fn split_ext3<T, E1, E2, E3>(body: &[u8]) -> Result<(T, E1, E2, E3)>
 where
     T: DeserializeOwned,

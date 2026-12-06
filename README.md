@@ -539,7 +539,10 @@ For `cl send`, `--to` names an existing folder on the host (`~` and relative
 paths start at the host's home folder). Every sent file is checked end-to-end
 with SHA-256 (including resumed portions), and sent folders are checked against
 the destination after copying so any missing or differing file is re-sent and
-re-verified. Pass `--verify` for strict mode, which fails if the host is too old
+re-verified. If a previous transfer already copied some files, identical files
+at the destination are detected by SHA-256 and skipped without re-transferring
+(files with the same name but different content are still saved under a numbered
+name). Pass `--verify` for strict mode, which fails if the host is too old
 to verify or if a destination folder contains extra items not in the original.
 For `cl get`, `--to` names an existing
 folder on this computer (defaulting to this computer's received-files folder,
