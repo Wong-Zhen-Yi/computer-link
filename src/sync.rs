@@ -23,7 +23,9 @@ use anyhow::{Context, Result, bail, ensure};
 use tokio::io::AsyncSeekExt;
 
 use crate::lan::Route;
-use crate::proto::{self, Request, SyncEntry, SyncListing, SyncOp, SyncPut, UploadReply};
+use crate::proto::{
+    self, FileDigest, Request, SyncEntry, SyncListing, SyncOp, SyncPut, UploadReply,
+};
 use crate::transfer::{self, Part, STALL, size};
 
 /// Copies in flight at once, so many small files don't wait on each other.
@@ -390,10 +392,10 @@ async fn serve_op(
         SyncOp::Put(put) => {
             let result = save(&mut send, &mut recv, &put, compressed, from, root).await;
             match &result {
-                Ok(()) => log::debug!("synced {} from {from}", put.path),
+                Ok(_) => log::debug!("synced {} from {from}", put.path),
                 Err(e) => log::warn!("could not sync {} from {from}: {e:#}", put.path),
             }
-            answer(send, recv, result.map(|()| put.path)).await
+            answer_digest(send, recv, result.map(|sha256| (put.path, sha256))).await
         }
         SyncOp::Get {
             path,
@@ -419,6 +421,10 @@ async fn serve_op(
             let _ = recv.stop(0u32.into());
             serve_stat(send, root, &path).await
         }
+        SyncOp::Hash { path } => {
+            let _ = recv.stop(0u32.into());
+            serve_hash(send, root, &path).await
+        }
     }
 }
 
@@ -436,6 +442,36 @@ async fn answer(
     let _ = recv.stop(0u32.into());
     tokio::time::timeout(Duration::from_secs(5), async {
         proto::write_msg(&mut send, &reply).await?;
+        send.finish()?;
+        let _ = send.stopped().await;
+        anyhow::Ok(())
+    })
+    .await?
+}
+
+/// Sends `UploadReply::Saved` with its `FileDigest` extension, or `Failed`.
+async fn answer_digest(
+    mut send: quinn::SendStream,
+    mut recv: quinn::RecvStream,
+    result: Result<(String, [u8; 32])>,
+) -> Result<()> {
+    let _ = recv.stop(0u32.into());
+    tokio::time::timeout(Duration::from_secs(5), async {
+        match result {
+            Ok((name, sha256)) => {
+                proto::write_msg_with(
+                    &mut send,
+                    &UploadReply::Saved { name },
+                    &FileDigest {
+                        sha256: Some(sha256),
+                    },
+                )
+                .await?;
+            }
+            Err(e) => {
+                proto::write_msg(&mut send, &UploadReply::Failed(format!("{e:#}"))).await?;
+            }
+        }
         send.finish()?;
         let _ = send.stopped().await;
         anyhow::Ok(())
@@ -485,6 +521,7 @@ async fn serve_list(mut send: quinn::SendStream, root: &Path, exclude: Vec<Strin
 }
 
 /// Receives a file into a part beside its place and swaps it in.
+/// Returns the SHA-256 digest of the saved file.
 async fn save(
     send: &mut quinn::SendStream,
     recv: &mut quinn::RecvStream,
@@ -492,7 +529,7 @@ async fn save(
     compressed: bool,
     from: &str,
     root: &Path,
-) -> Result<()> {
+) -> Result<[u8; 32]> {
     let dest = rel_path(root, &put.path)?;
     if tokio::fs::symlink_metadata(&dest)
         .await
@@ -649,6 +686,48 @@ async fn stat_entry(root: &Path, rel: &str) -> Result<SyncEntry> {
     }
 }
 
+/// Computes the SHA-256 digest of one regular file under `root`.
+async fn serve_hash(mut send: quinn::SendStream, root: &Path, rel: &str) -> Result<()> {
+    let result = hash_entry(root, rel).await;
+    tokio::time::timeout(Duration::from_secs(5), async {
+        match result {
+            Ok(sha256) => {
+                proto::write_msg_with(
+                    &mut send,
+                    &UploadReply::Saved {
+                        name: rel.to_string(),
+                    },
+                    &FileDigest {
+                        sha256: Some(sha256),
+                    },
+                )
+                .await?;
+            }
+            Err(e) => {
+                proto::write_msg(&mut send, &UploadReply::Failed(format!("{e:#}"))).await?;
+            }
+        }
+        send.finish()?;
+        let _ = send.stopped().await;
+        anyhow::Ok(())
+    })
+    .await?
+}
+
+async fn hash_entry(root: &Path, rel: &str) -> Result<[u8; 32]> {
+    let path = rel_path(root, rel)?;
+    check_no_links(root, &path)?;
+    let meta = tokio::fs::symlink_metadata(&path)
+        .await
+        .with_context(|| format!("cannot read {rel}"))?;
+    ensure!(
+        !meta.file_type().is_symlink(),
+        "{rel} is a link, which cannot be verified"
+    );
+    ensure!(meta.is_file(), "{rel} is not a file");
+    tokio::task::spawn_blocking(move || transfer::hash_file(&path)).await?
+}
+
 /// The folder a `Request::Sync` names on this computer: `subfolder` in
 /// `folder`, or in the received-files folder. `folder` must exist;
 /// `subfolder` may not yet.
@@ -803,15 +882,15 @@ impl Peer {
     }
 
     /// Copies a file from the source to the destination. Returns its length.
-    async fn copy(&self, rel: &str, meta: Meta) -> Result<u64> {
+    async fn copy(&self, rel: &str, meta: Meta, require_verify: bool) -> Result<u64> {
         if self.pull {
             self.get(rel, meta).await.map(|()| meta.bytes)
         } else {
-            self.put(rel).await
+            self.put(rel, require_verify).await
         }
     }
 
-    async fn put(&self, rel: &str) -> Result<u64> {
+    async fn put(&self, rel: &str, require_verify: bool) -> Result<u64> {
         let path = rel_path(&self.local, rel)?;
         check_no_links(&self.local, &path)?;
         let mut file = tokio::fs::File::open(&path)
@@ -838,10 +917,43 @@ impl Peer {
             rel,
             bytes,
             start,
+            require_verify,
             &mut reached,
         )
         .await?;
         Ok(bytes)
+    }
+
+    /// Asks the host for the SHA-256 of `rel` on disk. Returns `Ok(None)` when
+    /// the host is too old to understand `SyncOp::Hash`.
+    async fn hash_remote(&self, rel: &str) -> Result<Option<[u8; 32]>> {
+        let (mut send, mut recv) = self
+            .open(&SyncOp::Hash {
+                path: rel.to_string(),
+            })
+            .await?;
+        send.finish()?;
+        let reply = tokio::time::timeout(
+            Duration::from_secs(120),
+            proto::read_msg_with::<UploadReply, FileDigest>(&mut recv),
+        )
+        .await
+        .context("the host did not finish verifying the file")?;
+        match reply {
+            Ok(Some((UploadReply::Saved { .. }, FileDigest { sha256 }))) => Ok(sha256),
+            Ok(Some((UploadReply::Failed(why), _))) => bail!("{why}"),
+            Ok(None) if self.conn.close_reason().is_none() => Ok(None),
+            Err(_) if self.conn.close_reason().is_none() => Ok(None),
+            Ok(None) => bail!("the connection closed while verifying {rel}"),
+            Err(e) => Err(e.context(format!("could not verify {rel}"))),
+            Ok(Some(_)) => Ok(None),
+        }
+    }
+
+    async fn hash_local(&self, rel: &str) -> Result<[u8; 32]> {
+        let path = rel_path(&self.local, rel)?;
+        check_no_links(&self.local, &path)?;
+        tokio::task::spawn_blocking(move || transfer::hash_file(&path)).await?
     }
 
     async fn get(&self, rel: &str, meta: Meta) -> Result<()> {
@@ -859,7 +971,8 @@ impl Peer {
         let id = transfer::part_id(&self.host, &key, rel, meta.bytes);
         let part = Part::open(&parent, Some(id), meta.bytes).await?;
         let part = self.receive_file(rel, meta, part).await?;
-        part.finish_replacing(&dest, time(meta.modified)).await
+        let _ = part.finish_replacing(&dest, time(meta.modified)).await?;
+        Ok(())
     }
 
     async fn stat(&self, rel: &str) -> Result<SyncEntry> {
@@ -896,7 +1009,8 @@ impl Peer {
         let id = transfer::part_id(&self.host, &key, rel, meta.bytes);
         let part = Part::open(&self.local, Some(id), meta.bytes).await?;
         let part = self.receive_file(rel, meta, part).await?;
-        part.finish(&self.local, &safe).await
+        let (saved, _) = part.finish(&self.local, &safe).await?;
+        Ok(saved)
     }
 
     async fn receive_file(&self, rel: &str, meta: Meta, mut part: Part) -> Result<Part> {
@@ -954,6 +1068,10 @@ pub struct Done {
     pub bytes: u64,
     pub deleted: usize,
     pub folders: usize,
+    /// Files verified byte-for-byte identical between source and destination.
+    pub verified: usize,
+    /// Differing files detected during verification and re-sent to match.
+    pub repaired: usize,
     /// One line per change, as logged.
     pub events: Vec<String>,
 }
@@ -975,6 +1093,13 @@ pub struct Job {
     pub delete: bool,
     pub dry_run: bool,
     pub exclude: Vec<String>,
+    /// After a push pass, check for differences between original and destination
+    /// by comparing listings and file SHA-256 digests, re-sending differing files.
+    pub verify: bool,
+    /// Strict verification (`cl send --verify`): fail if the host does not
+    /// support hashing or if the destination contains extra items not in the
+    /// original folder.
+    pub strict_verify: bool,
 }
 
 /// One pass: lists both sides and makes the destination match the source.
@@ -1067,8 +1192,9 @@ async fn pass(peer: &Peer, job: &Job, done: &mut Done) -> Result<Vec<String>> {
                 break;
             };
             let peer = peer.clone();
+            let require_verify = job.strict_verify;
             running.spawn(async move {
-                let result = peer.copy(&path, meta).await;
+                let result = peer.copy(&path, meta, require_verify).await;
                 (path, result)
             });
         }
@@ -1096,6 +1222,201 @@ async fn pass(peer: &Peer, job: &Job, done: &mut Done) -> Result<Vec<String>> {
         Some(e) => Err(e),
         None => Ok(failed),
     }
+}
+
+/// Checks for differences between the original folder (`peer.local`) and the
+/// destination folder on the host after a push pass, re-sending any missing or
+/// differing files so both sides end up identical.
+async fn verify_push(peer: &Peer, job: &Job, done: &mut Done) -> Result<Vec<String>> {
+    log::info!("verifying {} against destination…", peer.local.display());
+    let (remote, local) = tokio::join!(
+        peer.list_remote(&job.exclude),
+        peer.list_local(&job.exclude)
+    );
+    let (remote, local) = (remote?, local?);
+    let lost = || peer.conn.close_reason().is_some();
+    let mut failed = Vec::new();
+    let mut to_mkdir = Vec::new();
+    let mut to_repair = Vec::new();
+    let mut to_hash = Vec::new();
+
+    for (path, s) in &local.entries {
+        match (s.dir, remote.entries.get(path)) {
+            (true, Some(d)) if d.dir => {}
+            (true, None) => to_mkdir.push(path.clone()),
+            (true, Some(_)) => {
+                let line = format!("difference in {path}: destination is a file, not a folder");
+                log::warn!("{line}");
+                failed.push(line);
+            }
+            (false, Some(d)) if d.dir => {
+                let line = format!("difference in {path}: destination is a folder, not a file");
+                log::warn!("{line}");
+                failed.push(line);
+            }
+            (false, None) => to_repair.push(path.clone()),
+            (false, Some(d)) if d.bytes != s.bytes => to_repair.push(path.clone()),
+            (false, Some(_)) => to_hash.push(path.clone()),
+        }
+    }
+
+    let extra: Vec<String> = remote
+        .entries
+        .keys()
+        .filter(|p| !local.entries.contains_key(*p))
+        .cloned()
+        .collect();
+
+    for path in to_mkdir {
+        match peer.make_dir(&path).await {
+            Ok(()) => {
+                done.folders += 1;
+                done.event(format!("created {path}/"));
+            }
+            Err(e) if lost() => return Err(e),
+            Err(e) => {
+                let line = format!("could not create {path}/: {e:#}");
+                log::warn!("{line}");
+                failed.push(line);
+            }
+        }
+    }
+
+    // Compare SHA-256 digests of every file present on both sides.
+    let mut unsupported = false;
+    let mut queue = to_hash.into_iter();
+    let mut running = tokio::task::JoinSet::new();
+    let mut dropped = None;
+    loop {
+        while running.len() < PARALLEL && dropped.is_none() && !unsupported {
+            let Some(path) = queue.next() else {
+                break;
+            };
+            let peer = peer.clone();
+            running.spawn(async move {
+                let (local_res, remote_res) =
+                    tokio::join!(peer.hash_local(&path), peer.hash_remote(&path));
+                (path, local_res, remote_res)
+            });
+        }
+        let Some(joined) = running.join_next().await else {
+            break;
+        };
+        let (path, local_res, remote_res) = joined?;
+        match (local_res, remote_res) {
+            (Ok(local_hash), Ok(Some(remote_hash))) => {
+                if local_hash == remote_hash {
+                    done.verified += 1;
+                } else {
+                    log::info!("difference found in {path}, re-sending…");
+                    to_repair.push(path);
+                }
+            }
+            (_, Ok(None)) => {
+                unsupported = true;
+            }
+            (_, Err(e)) if lost() => {
+                dropped.get_or_insert(e);
+            }
+            (Err(e), _) | (_, Err(e)) => {
+                let line = format!("could not verify {path}: {e:#}");
+                log::warn!("{line}");
+                failed.push(line);
+            }
+        }
+    }
+    if let Some(e) = dropped {
+        return Err(e);
+    }
+    if unsupported {
+        if job.strict_verify {
+            bail!("the host does not support file verification; update Computer Link on the host");
+        }
+        log::warn!(
+            "skipping content verification: the host does not support file hashing; update Computer Link on the host"
+        );
+    }
+
+    // Re-send any missing or differing files and confirm they now match.
+    let mut repair_queue = to_repair.into_iter();
+    let mut repair_running = tokio::task::JoinSet::new();
+    let mut repair_dropped = None;
+    loop {
+        while repair_running.len() < PARALLEL && repair_dropped.is_none() {
+            let Some(path) = repair_queue.next() else {
+                break;
+            };
+            let peer = peer.clone();
+            let strict = job.strict_verify;
+            let check_hash = !unsupported;
+            repair_running.spawn(async move {
+                let res = async {
+                    let bytes = peer.put(&path, strict).await?;
+                    if check_hash {
+                        let (local_hash, remote_hash) =
+                            tokio::join!(peer.hash_local(&path), peer.hash_remote(&path));
+                        let local_hash = local_hash?;
+                        if let Some(remote_hash) = remote_hash? {
+                            ensure!(
+                                local_hash == remote_hash,
+                                "still differs from original after re-sending"
+                            );
+                        }
+                    }
+                    anyhow::Ok(bytes)
+                }
+                .await;
+                (path, res)
+            });
+        }
+        let Some(joined) = repair_running.join_next().await else {
+            break;
+        };
+        let (path, res) = joined?;
+        match res {
+            Ok(bytes) => {
+                done.copied += 1;
+                done.bytes += bytes;
+                done.repaired += 1;
+                if !unsupported {
+                    done.verified += 1;
+                }
+                done.event(format!("re-sent {path} ({})", size(bytes)));
+            }
+            Err(e) if lost() => {
+                repair_dropped.get_or_insert(e);
+            }
+            Err(e) => {
+                let line = format!("could not repair {path}: {e:#}");
+                log::warn!("{line}");
+                failed.push(line);
+            }
+        }
+    }
+    if let Some(e) = repair_dropped {
+        return Err(e);
+    }
+
+    if !extra.is_empty() {
+        let preview = if extra.len() <= 5 {
+            extra.join(", ")
+        } else {
+            format!("{}, and {} more", extra[..5].join(", "), extra.len() - 5)
+        };
+        let msg = format!(
+            "destination has {} extra item{} not in original: {preview}",
+            extra.len(),
+            if extra.len() == 1 { "" } else { "s" }
+        );
+        if job.strict_verify {
+            log::warn!("{msg}");
+            failed.push(msg);
+        } else {
+            log::warn!("{msg}");
+        }
+    }
+
+    Ok(failed)
 }
 
 /// The one-line outcome of a sync.
@@ -1130,6 +1451,9 @@ fn summary(done: &Done, failed: usize, dry_run: bool) -> String {
             create
         };
         parts.push(format!("{what} {}", folders(done.folders)));
+    }
+    if !dry_run && done.verified > 0 {
+        parts.push(format!("verified {} identical", files(done.verified)));
     }
     let changes = parts.join(", ");
     match (dry_run, failed, changes.is_empty()) {
@@ -1324,7 +1648,16 @@ async fn sync_once(remote: &mut Remote, opts: &Options) -> Result<(Done, Vec<Str
     let mut stuck = 0;
     loop {
         let before = done.progress();
-        let e = match pass(&remote.peer, &opts.job, &mut done).await {
+        let res = async {
+            let mut failed = pass(&remote.peer, &opts.job, &mut done).await?;
+            if !remote.peer.pull && opts.job.verify && !opts.job.dry_run {
+                done.verified = 0;
+                failed.extend(verify_push(&remote.peer, &opts.job, &mut done).await?);
+            }
+            anyhow::Ok(failed)
+        }
+        .await;
+        let e = match res {
             Ok(failed) => return Ok((done, failed)),
             Err(e) => e,
         };
@@ -2041,5 +2374,94 @@ mod tests {
             summary(&done, 0, true),
             "dry run: would copy 2 files (2.0 KB), delete 1"
         );
+    }
+
+    #[tokio::test]
+    async fn verify_push_detects_and_repairs_content_differences_and_checks_extras() -> Result<()> {
+        use crate::net::{self, Traffic};
+
+        let host_dir = tempfile::tempdir()?;
+        let root = host_dir.path().join("dest");
+        let (server, cert) = net::test_server("127.0.0.1:0".parse()?)?;
+        let addr = server.local_addr()?;
+        let serve_root = root.clone();
+        tokio::spawn(async move {
+            let conn = server.accept().await.unwrap().await.unwrap();
+            serve(conn, "laptop".into(), serve_root).await;
+        });
+        let client = net::lan_client("127.0.0.1:0".parse()?, cert.to_vec(), Traffic::Files)?;
+        let conn = client.connect(addr, net::CERT_NAME)?.await?;
+
+        let src = tempfile::tempdir()?;
+        std::fs::create_dir_all(src.path().join("sub"))?;
+        std::fs::write(src.path().join("a.txt"), b"original-aaaa")?;
+        std::fs::write(src.path().join("sub/b.txt"), b"original-bbbb")?;
+
+        let peer = Peer {
+            conn: conn.clone(),
+            local: Arc::new(src.path().to_path_buf()),
+            host: "desk".into(),
+            pull: false,
+        };
+        let job = Job {
+            verify: true,
+            strict_verify: false,
+            ..Job::default()
+        };
+
+        // Initial push + verify succeeds with both files verified identical.
+        let mut done = Done::default();
+        assert!(pass(&peer, &job, &mut done).await?.is_empty());
+        assert!(verify_push(&peer, &job, &mut done).await?.is_empty());
+        assert_eq!(done.verified, 2);
+        assert_eq!(done.repaired, 0);
+        assert_eq!(tree(&root), tree(src.path()));
+
+        // Corrupt `sub/b.txt` at destination while keeping the exact same size and mtime,
+        // so `plan()` alone would skip it.
+        let dst_b = root.join("sub/b.txt");
+        let orig_mtime = std::fs::metadata(&dst_b)?.modified()?;
+        std::fs::write(&dst_b, b"CORRUPTD-bbbb")?;
+        std::fs::File::options()
+            .write(true)
+            .open(&dst_b)?
+            .set_modified(orig_mtime)?;
+
+        let mut done = Done::default();
+        assert!(pass(&peer, &job, &mut done).await?.is_empty());
+        assert_eq!(done.copied, 0, "size and mtime match so pass() skips it");
+        assert!(verify_push(&peer, &job, &mut done).await?.is_empty());
+        assert_eq!(done.repaired, 1);
+        assert_eq!(done.verified, 2);
+        assert_eq!(std::fs::read(&dst_b)?, b"original-bbbb");
+
+        // Extra file at destination: allowed with a warning in default mode,
+        // rejected in strict `--verify` mode.
+        std::fs::write(root.join("extra.txt"), b"stray")?;
+        let mut done = Done::default();
+        assert!(verify_push(&peer, &job, &mut done).await?.is_empty());
+        assert_eq!(done.verified, 2);
+
+        let strict_job = Job {
+            verify: true,
+            strict_verify: true,
+            ..Job::default()
+        };
+        let mut done = Done::default();
+        let failed = verify_push(&peer, &strict_job, &mut done).await?;
+        assert_eq!(failed.len(), 1);
+        assert!(
+            failed[0].contains("extra.txt"),
+            "expected extra.txt in failure: {:?}",
+            failed
+        );
+
+        // `hash_remote` returns exact SHA-256 for files and rejects directories.
+        let expected = transfer::hash_file(&src.path().join("a.txt"))?;
+        assert_eq!(peer.hash_remote("a.txt").await?, Some(expected));
+        assert!(peer.hash_remote("sub").await.is_err());
+
+        conn.close(0u32.into(), b"done");
+        Ok(())
     }
 }

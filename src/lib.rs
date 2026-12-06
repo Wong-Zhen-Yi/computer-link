@@ -140,6 +140,11 @@ enum Command {
         /// received-files folder (Downloads unless changed) is used.
         #[arg(long, value_name = "FOLDER")]
         to: Option<String>,
+        /// Require strict verification that the destination is byte-for-byte
+        /// identical to the original (fails if the host is too old to verify
+        /// or if a destination folder has extra items not in the original).
+        #[arg(long)]
+        verify: bool,
         /// How to reach the host: over a shared LAN when possible (auto), the
         /// LAN only, or Tailscale only. Devices always pair over Tailscale.
         #[arg(long, value_enum, default_value_t = lan::Route::Auto)]
@@ -419,9 +424,10 @@ fn run(cli: Cli) -> Result<()> {
             device,
             files,
             to,
+            verify,
             via,
             port,
-        } => transfer::run(device, port, files, to, via),
+        } => transfer::run(device, port, files, to, via, verify),
         Command::Get {
             device,
             paths,
@@ -445,6 +451,7 @@ fn run(cli: Cli) -> Result<()> {
                 delete,
                 dry_run,
                 exclude,
+                ..Default::default()
             };
             let options =
                 sync::Options::new(device, port, via, &local, remote.as_deref(), pull, job)?;

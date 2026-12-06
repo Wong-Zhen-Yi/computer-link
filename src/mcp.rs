@@ -210,7 +210,8 @@ fn tools() -> Value {
             "description": "Send files or folders from this computer to a hosting device. They \
                 are saved in `to`, or else its received-files folder (Downloads unless the user \
                 chose another). An existing file is never replaced; a copy gets a numbered name. \
-                Folders are copied into a folder of the same name without deleting anything.",
+                Folders are copied into a folder of the same name without deleting anything, and \
+                checked against the destination by SHA-256 to re-send any differing files.",
             "inputSchema": {
                 "type": "object",
                 "properties": {
@@ -226,6 +227,12 @@ fn tools() -> Value {
                         "description": "Folder on the device to save into, which must exist. \
                             `~` and relative paths start at its home folder. Defaults to its \
                             received-files folder.",
+                    },
+                    "verify": {
+                        "type": "boolean",
+                        "description": "Require strict verification that the destination is \
+                            byte-for-byte identical to the original (fails if the host is too old \
+                            to verify or if a destination folder has extra items).",
                     },
                     "via": via_schema(),
                     "port": port_schema(),
@@ -495,6 +502,8 @@ struct SendArgs {
     device: String,
     paths: Vec<PathBuf>,
     to: Option<String>,
+    #[serde(default)]
+    verify: bool,
     via: Option<String>,
     #[serde(default = "default_port")]
     port: u16,
@@ -535,8 +544,15 @@ async fn send_files(args: SendArgs) -> Result<Reply> {
             target.host, target.via, target.folder
         ));
         for path in &files {
-            match target.send(path).await {
-                Ok(saved) => lines.push(format!("sent {} as {saved}", path.display())),
+            match target.send_verified(path, args.verify).await {
+                Ok(sent) => {
+                    let suffix = if sent.verified {
+                        " (verified identical)"
+                    } else {
+                        ""
+                    };
+                    lines.push(format!("sent {} as {}{suffix}", path.display(), sent.name));
+                }
                 Err(e) => {
                     failed += 1;
                     lines.push(format!("could not send {}: {e:#}", path.display()));
@@ -547,6 +563,11 @@ async fn send_files(args: SendArgs) -> Result<Reply> {
     }
     for dir in &dirs {
         let remote = sync::remote_subfolder(dir, args.to.as_deref());
+        let job = sync::Job {
+            verify: true,
+            strict_verify: args.verify,
+            ..Default::default()
+        };
         let opts = sync::Options::new(
             args.device.clone(),
             port,
@@ -554,7 +575,7 @@ async fn send_files(args: SendArgs) -> Result<Reply> {
             dir,
             remote.as_deref(),
             false,
-            sync::Job::default(),
+            job,
         )?;
         match sync::once(&opts).await {
             Ok(report) if report.failed.is_empty() => lines.push(format!(
@@ -677,6 +698,7 @@ async fn sync_folder(args: SyncArgs) -> Result<Reply> {
         delete: args.delete,
         dry_run: args.dry_run,
         exclude: args.exclude,
+        ..Default::default()
     };
     let options = sync::Options::new(
         args.device,

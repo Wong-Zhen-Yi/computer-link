@@ -560,6 +560,7 @@ fn interpret_session(s: &mut Status, msg: &str) {
         }
     } else if msg.starts_with("sending ")
         || msg.starts_with("sent ")
+        || msg.starts_with("verifying ")
         || msg.starts_with("could not send ")
         || msg.starts_with("received ")
     {
@@ -576,6 +577,11 @@ fn interpret_session(s: &mut Status, msg: &str) {
             }
         } else if let Some(rest) = msg.strip_prefix("sending ") {
             apply_transfer_progress(s, false, rest);
+        } else if msg.starts_with("verifying ") {
+            s.text = "Verifying…".into();
+            if let Some(t) = &mut s.transfer {
+                t.eta.clear();
+            }
         } else if msg.starts_with("sent ") || msg.starts_with("received ") {
             if let Some(t) = &mut s.transfer {
                 t.percent = Some(100);

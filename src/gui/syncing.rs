@@ -91,6 +91,7 @@ impl SyncDialog {
             delete: self.delete,
             dry_run: true,
             exclude: self.excluded(),
+            ..Default::default()
         };
         let remote = Some(self.remote.trim()).filter(|r| !r.is_empty());
         sync::Options::new(

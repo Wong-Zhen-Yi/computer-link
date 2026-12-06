@@ -12,10 +12,11 @@
 //!   viewer sends `Input::DrawPointer`.
 //! - input (unidirectional, client opens): `Input` messages.
 //! - files (bidirectional, client opens one per file): `Upload`, the file's
-//!   bytes, then `UploadReply` from the host. A sender that may resume
-//!   appends `UploadResume` and waits for `UploadReply::Resume` first.
-//!   A compression flag can follow the resume extension, or a sync put/get
-//!   request. The host echoes the flag on `Resume` to select framed DEFLATE.
+//!   bytes, then `UploadReply` from the host (with a `FileDigest` extension on
+//!   `Saved`). A sender that may resume appends `UploadResume` and waits for
+//!   `UploadReply::Resume` first. A compression flag can follow the resume
+//!   extension, or a sync put/get request. The host echoes the flag on `Resume`
+//!   to select framed DEFLATE.
 //! - preview (the control stream of a `Preview` or `LanPreview` connection):
 //!   after `Reply::Preview`, a JPEG of the host's screen about once a second.
 //! - load (the control stream of a `Load` or `LanLoad` connection): after
@@ -379,6 +380,14 @@ pub enum UploadReply {
     },
 }
 
+/// The extension a host appends to `UploadReply::Saved` to confirm the
+/// SHA-256 digest of the saved file at its destination. Older hosts omit it.
+#[derive(Debug, Default, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub struct FileDigest {
+    /// SHA-256 of the complete saved file on disk, when computed by the host.
+    pub sha256: Option<[u8; 32]>,
+}
+
 /// The extension a host appends to `Reply::Files` and `Reply::Accepted` to
 /// say which file-transfer features it supports.
 #[derive(Debug, Default, Clone, Copy, Serialize, Deserialize)]
@@ -455,6 +464,10 @@ pub enum SyncOp {
     /// Inspect one file or folder under the synced root. Answered with a
     /// single-entry `SyncListing::Entries`, or `SyncListing::Failed`.
     Stat { path: String },
+    /// Compute the SHA-256 digest of one file under the synced root. Answered
+    /// with `UploadReply::Saved` carrying a `FileDigest` extension, or
+    /// `UploadReply::Failed`.
+    Hash { path: String },
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -1771,5 +1784,33 @@ mod tests {
             postcard::to_stdvec(&SyncOp::Stat { path: "a".into() }).unwrap()[0],
             5
         );
+        assert_eq!(
+            postcard::to_stdvec(&SyncOp::Hash { path: "a".into() }).unwrap()[0],
+            6
+        );
+    }
+
+    #[test]
+    fn upload_reply_file_digest_keeps_wire_compatibility() {
+        let reply = UploadReply::Saved {
+            name: "report.pdf".into(),
+        };
+        let digest = FileDigest {
+            sha256: Some([0xab; 32]),
+        };
+        let framed = body(&reply, &digest);
+
+        let (decoded, got): (UploadReply, FileDigest) = split_ext(&framed).unwrap();
+        assert!(matches!(decoded, UploadReply::Saved { name } if name == "report.pdf"));
+        assert_eq!(got, digest);
+
+        // Older senders ignore the trailing `FileDigest` extension.
+        let old_view: UploadReply = postcard::from_bytes(&framed).unwrap();
+        assert!(matches!(old_view, UploadReply::Saved { name } if name == "report.pdf"));
+
+        // Newer senders get `sha256: None` from an older host.
+        let plain = postcard::to_stdvec(&reply).unwrap();
+        let (_, missing): (UploadReply, FileDigest) = split_ext(&plain).unwrap();
+        assert_eq!(missing, FileDigest { sha256: None });
     }
 }

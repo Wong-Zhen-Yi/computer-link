@@ -949,6 +949,32 @@ before writing it. File sizes, progress, and resume offsets count original
 bytes. Resuming starts a new block at the saved offset, even if the previous
 attempt used a different encoding.
 
+### Content verification
+
+Both single-file uploads (`Upload`) and folder pushes (`SyncOp::Put`) verify
+that the saved file matches the original byte-for-byte via SHA-256:
+
+- On the host, `transfer::Part` hashes any resumed prefix (`0..written`) on open
+  and updates the SHA-256 context for every decoded chunk written to disk. On
+  completion, the host appends `FileDigest { sha256: Some(digest) }` as an
+  extension on `UploadReply::Saved`. Older senders ignore the trailing bytes,
+  and newer senders treat an absent extension from an older host as
+  `sha256: None`.
+- On the sender, `transfer::stream_file` hashes `0..offset` from the local file
+  when resuming and hashes every uncompressed chunk sent. It fails the transfer
+  immediately if the host's `FileDigest` differs from the local SHA-256. With
+  `cl send --verify` (or MCP `send_files` with `verify: true`), an older host
+  that omits `FileDigest` is rejected, and if the local file's size or
+  modification time changed mid-transfer it is re-hashed on disk to confirm it
+  still matches.
+- For folders sent with `cl send` (or MCP `send_files`), `sync::verify_push`
+  runs after the copy pass: it re-lists both sides, checks structural
+  differences, compares SHA-256 digests of every file using `SyncOp::Hash` on
+  the host and local disk reads on the sender, and automatically re-sends and
+  re-verifies any missing or differing file (including files that had matching
+  size and modification time). Extra items at the destination are logged as a
+  warning by default and fail the transfer under `--verify`.
+
 ## Folder sync
 
 `cl sync` mirrors a folder in one direction. The client always drives. It
@@ -990,6 +1016,10 @@ Each operation is its own bidirectional stream that starts with a `SyncOp`:
   then download individual files via `SyncOp::Get` and `Part::finish` (keeping
   existing local files with numbered names) or folders via a pull pass without
   deletions.
+- `Hash { path }` computes the SHA-256 digest of one regular file under the root
+  (refusing links and folders) and answers `UploadReply::Saved` with a
+  `FileDigest` extension, or `UploadReply::Failed`. Used by post-send folder
+  verification to compare original and destination contents.
 
 Paths are relative, use `/`, and are checked name by name on both sides
 (`sync::rel_path`), with no `.`, `..`, separators or NUL. On Windows,

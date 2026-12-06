@@ -528,6 +528,7 @@ versions still work without compression.
 ```sh
 cl send room-pc report.pdf photos.zip ~/Photos
 cl send room-pc --to ~/Documents/Work report.pdf
+cl send room-pc --verify ~/Photos
 cl send room-pc --via lan --to "D:\Backups" disk.img
 
 cl get room-pc ~/Documents/report.pdf ~/Photos
@@ -535,7 +536,12 @@ cl get room-pc --to ~/Downloads --via lan "D:\Exports\clip.mp4"
 ```
 
 For `cl send`, `--to` names an existing folder on the host (`~` and relative
-paths start at the host's home folder). For `cl get`, `--to` names an existing
+paths start at the host's home folder). Every sent file is checked end-to-end
+with SHA-256 (including resumed portions), and sent folders are checked against
+the destination after copying so any missing or differing file is re-sent and
+re-verified. Pass `--verify` for strict mode, which fails if the host is too old
+to verify or if a destination folder contains extra items not in the original.
+For `cl get`, `--to` names an existing
 folder on this computer (defaulting to this computer's received-files folder,
 Downloads unless changed). `--via` works like it does for `cl connect`: `auto`
 (the default) uses your LAN when both computers share one and falls back to
@@ -833,7 +839,7 @@ with your devices for you:
 | Tool | What it does |
 | --- | --- |
 | `list_devices` | Lists your devices, as `cl devices` does |
-| `send_files` | Sends files or folders to a device, as `cl send` does, with optional `to` and `via` |
+| `send_files` | Sends files or folders to a device, as `cl send` does, with optional `to`, `verify` and `via` |
 | `get_files` | Downloads files or folders from a device, as `cl get` does, with optional `to` and `via` |
 | `sync_folder` | Syncs a folder to or from a device once, as `cl sync` does, with `direction` (`push` or `pull`), `delete`, `dry_run`, `exclude` and `via` |
 | `run_command` | Runs a non-interactive shell command over SSH on one of your Tailscale computers and returns the exit code, stdout, and stderr |

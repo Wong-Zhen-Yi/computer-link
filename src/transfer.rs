@@ -14,7 +14,7 @@
 //! sender that reconnects (`Target::send` does by itself) continues where the
 //! host's copy ends instead of starting over.
 
-use std::io::{Seek, SeekFrom};
+use std::io::{Read, Seek, SeekFrom};
 use std::path::{Path, PathBuf};
 use std::sync::Mutex;
 use std::sync::atomic::{AtomicU64, Ordering};
@@ -27,8 +27,8 @@ use tokio::io::{AsyncReadExt, AsyncSeekExt, AsyncWriteExt};
 use crate::lan::Route;
 use crate::net::Traffic;
 use crate::proto::{
-    self, FileFeatures, FolderFiles, FolderList, Hello, LanTicket, RemoteFile, Reply, Request,
-    Upload, UploadReply, UploadResume,
+    self, FileDigest, FileFeatures, FolderFiles, FolderList, Hello, LanTicket, RemoteFile, Reply,
+    Request, Upload, UploadReply, UploadResume,
 };
 use crate::settings::Settings;
 use crate::{client, net};
@@ -659,24 +659,32 @@ async fn receive(
         &mut send, &mut recv, &upload, resume, compressed, from, folder,
     )
     .await;
-    let reply = match &result {
-        Ok((name, folder)) => {
+    let (reply, digest) = match &result {
+        Ok((name, folder, sha256)) => {
             log::info!(
                 "received {name} ({}) from {from} in {}",
                 size(upload.bytes),
                 folder.display()
             );
-            UploadReply::Saved { name: name.clone() }
+            (
+                UploadReply::Saved { name: name.clone() },
+                Some(FileDigest {
+                    sha256: Some(*sha256),
+                }),
+            )
         }
         Err(e) => {
             log::warn!("could not receive {} from {from}: {e:#}", upload.name);
-            UploadReply::Failed(format!("{e:#}"))
+            (UploadReply::Failed(format!("{e:#}")), None)
         }
     };
     // Stop the sender if the file was refused part-way.
     let _ = recv.stop(0u32.into());
     tokio::time::timeout(Duration::from_secs(5), async {
-        proto::write_msg(&mut send, &reply).await?;
+        match digest {
+            Some(digest) => proto::write_msg_with(&mut send, &reply, &digest).await?,
+            None => proto::write_msg(&mut send, &reply).await?,
+        }
         send.finish()?;
         let _ = send.stopped().await;
         anyhow::Ok(())
@@ -692,7 +700,7 @@ async fn save(
     compressed: bool,
     from: &str,
     folder: &(impl Fn() -> Result<PathBuf> + Sync),
-) -> Result<(String, PathBuf)> {
+) -> Result<(String, PathBuf, [u8; 32])> {
     let name = safe_name(&upload.name)?;
     let folder = folder()?;
     tokio::fs::create_dir_all(&folder)
@@ -727,8 +735,8 @@ async fn save(
         return Err(e);
     }
     drop(tracker);
-    let saved = part.finish(&folder, &name).await?;
-    Ok((saved, folder))
+    let (saved, sha256) = part.finish(&folder, &name).await?;
+    Ok((saved, folder, sha256))
 }
 
 /// Bytes received between checkpoints, when the host flushes the part file
@@ -789,6 +797,8 @@ pub(crate) struct Part {
     mark: Option<PathBuf>,
     /// How much of the file is written.
     pub(crate) written: u64,
+    /// Running SHA-256 of bytes `0..written`, including any resumed prefix.
+    hasher: ring::digest::Context,
     /// A flush running in the background, and the length it makes safe.
     syncing: Option<tokio::task::JoinHandle<std::io::Result<u64>>>,
     /// Set when what arrived can't be trusted, so the part isn't kept.
@@ -847,6 +857,11 @@ impl Part {
             }
             return Err(e);
         }
+        let hasher = if written > 0 {
+            hash_prefix(&mut file, written).context("could not read resumed file part")?
+        } else {
+            ring::digest::Context::new(&ring::digest::SHA256)
+        };
         file.seek(SeekFrom::Start(written))
             .context("could not write the file")?;
         Ok(Self {
@@ -854,6 +869,7 @@ impl Part {
             path,
             mark,
             written,
+            hasher,
             syncing: None,
             discard: false,
             _claim: claim,
@@ -895,6 +911,7 @@ impl Part {
                 .write_all(&buf[..count])
                 .await
                 .map_err(write_error)?;
+            self.hasher.update(&buf[..count]);
             self.written += count as u64;
             if self.written >= next && self.written < bytes {
                 next = self.written + CHECKPOINT;
@@ -970,30 +987,36 @@ impl Part {
     }
 
     /// Flushes the finished file and moves it into place as `name`, next to
-    /// any file already called that.
-    pub(crate) async fn finish(self, folder: &Path, name: &str) -> Result<String> {
+    /// any file already called that. Returns the saved name and its SHA-256.
+    pub(crate) async fn finish(self, folder: &Path, name: &str) -> Result<(String, [u8; 32])> {
         let (folder, name) = (folder.to_path_buf(), name.to_string());
         self.complete(None, move |path| persist(path, &folder, &name))
             .await
     }
 
     /// Flushes the finished file, gives it the modification time `modified`
-    /// and moves it to `dest`, replacing what is there.
-    pub(crate) async fn finish_replacing(self, dest: &Path, modified: SystemTime) -> Result<()> {
+    /// and moves it to `dest`, replacing what is there. Returns its SHA-256.
+    pub(crate) async fn finish_replacing(
+        self,
+        dest: &Path,
+        modified: SystemTime,
+    ) -> Result<[u8; 32]> {
         let dest = dest.to_path_buf();
-        self.complete(Some(modified), move |path| {
-            path.persist(&dest)
-                .map_err(|e| e.error)
-                .with_context(|| format!("could not replace {}", dest.display()))
-        })
-        .await
+        let ((), sha256) = self
+            .complete(Some(modified), move |path| {
+                path.persist(&dest)
+                    .map_err(|e| e.error)
+                    .with_context(|| format!("could not replace {}", dest.display()))
+            })
+            .await?;
+        Ok(sha256)
     }
 
     async fn complete<T: Send + 'static>(
         mut self,
         modified: Option<SystemTime>,
         place: impl FnOnce(tempfile::TempPath) -> Result<T> + Send + 'static,
-    ) -> Result<T> {
+    ) -> Result<(T, [u8; 32])> {
         let flushed = async {
             self.settle().await?;
             self.file.flush().await.map_err(write_error)?;
@@ -1005,8 +1028,13 @@ impl Part {
         }
         .await;
         let Part {
-            file, path, mark, ..
+            file,
+            path,
+            mark,
+            hasher,
+            ..
         } = self;
+        let sha256: [u8; 32] = hasher.finish().as_ref().try_into().unwrap();
         let file = file.into_std().await;
         let saved = match flushed {
             Ok(()) => {
@@ -1025,7 +1053,7 @@ impl Part {
         if let Some(mark) = mark {
             let _ = tokio::fs::remove_file(mark).await;
         }
-        saved
+        saved.map(|value| (value, sha256))
     }
 }
 
@@ -1044,6 +1072,39 @@ fn digest(fields: &[&[u8]]) -> [u8; 16] {
         ctx.update(field);
     }
     ctx.finish().as_ref()[..16].try_into().unwrap()
+}
+
+/// Computes the SHA-256 digest of a file on disk.
+pub(crate) fn hash_file(path: &Path) -> Result<[u8; 32]> {
+    let mut file = std::fs::File::open(path)
+        .with_context(|| format!("could not open {} for verification", path.display()))?;
+    let mut ctx = ring::digest::Context::new(&ring::digest::SHA256);
+    let mut buf = vec![0u8; CHUNK];
+    loop {
+        let count = file
+            .read(&mut buf)
+            .with_context(|| format!("could not read {} for verification", path.display()))?;
+        if count == 0 {
+            break;
+        }
+        ctx.update(&buf[..count]);
+    }
+    Ok(ctx.finish().as_ref().try_into().unwrap())
+}
+
+/// Hashes the first `bytes` of `file` into a SHA-256 context, starting from byte 0.
+fn hash_prefix(file: &mut std::fs::File, bytes: u64) -> Result<ring::digest::Context> {
+    file.seek(SeekFrom::Start(0))?;
+    let mut ctx = ring::digest::Context::new(&ring::digest::SHA256);
+    let mut buf = vec![0u8; CHUNK];
+    let mut remaining = bytes;
+    while remaining > 0 {
+        let want = remaining.min(CHUNK as u64) as usize;
+        file.read_exact(&mut buf[..want])?;
+        ctx.update(&buf[..want]);
+        remaining -= want as u64;
+    }
+    Ok(ctx)
 }
 
 /// Deletes parts and checkpoint records older than `KEEP_PARTS`, left by
@@ -1198,11 +1259,23 @@ pub(crate) fn file_key(path: &Path, meta: &std::fs::Metadata) -> Option<[u8; 16]
     ]))
 }
 
+/// Outcome of sending one file to a host.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Sent {
+    /// The file name the host saved it under.
+    pub name: String,
+    /// True when the host's SHA-256 digest matched the original file.
+    pub verified: bool,
+}
+
 /// Sends one file on `conn` and returns the name the host saved it under.
 /// With `resume` (the host's `FileFeatures`), a file an earlier attempt cut
 /// off continues where the host's copy ends.
+#[cfg(test)]
 pub async fn send_file(conn: &quinn::Connection, path: &Path, resume: bool) -> Result<String> {
-    send_once(conn, path, resume, &mut 0).await
+    send_once(conn, path, resume, false, &mut 0)
+        .await
+        .map(|sent| sent.name)
 }
 
 /// `send_file`, raising `reached` to the furthest point in the file it got.
@@ -1210,8 +1283,9 @@ async fn send_once(
     conn: &quinn::Connection,
     path: &Path,
     resume: bool,
+    require_verify: bool,
     reached: &mut u64,
-) -> Result<String> {
+) -> Result<Sent> {
     let mut file = tokio::fs::File::open(path)
         .await
         .with_context(|| format!("could not open {}", path.display()))?;
@@ -1227,6 +1301,7 @@ async fn send_once(
         .with_context(|| format!("{} has no usable file name", path.display()))?
         .to_string();
     let bytes = meta.len();
+    let before_modified = meta.modified().ok();
     let key = if resume {
         file_key(path, &meta).or_else(|| {
             // This file can negotiate compression even without a stable resume key.
@@ -1255,10 +1330,32 @@ async fn send_once(
             await_resume(&mut recv, bytes).await?
         }
     };
-    stream_file(
-        &mut file, &mut send, &mut recv, &name, bytes, start, reached,
+    let (sent, sha256) = stream_file(
+        &mut file,
+        &mut send,
+        &mut recv,
+        &name,
+        bytes,
+        start,
+        require_verify,
+        reached,
     )
-    .await
+    .await?;
+    if require_verify {
+        // Re-check the original file on disk if its metadata changed mid-transfer.
+        let after = tokio::fs::metadata(path)
+            .await
+            .with_context(|| format!("could not re-check {}", path.display()))?;
+        if after.len() != bytes || after.modified().ok() != before_modified {
+            let path_buf = path.to_path_buf();
+            let current = tokio::task::spawn_blocking(move || hash_file(&path_buf)).await??;
+            ensure!(
+                current == sha256,
+                "verification failed for {name}: the original file changed while it was being sent"
+            );
+        }
+    }
+    Ok(sent)
 }
 
 pub(crate) struct FileStart {
@@ -1400,8 +1497,9 @@ async fn write_chunk_bytes(send: &mut quinn::SendStream, mut data: &[u8]) -> Res
 }
 
 /// Sends `file`, `bytes` long, from `start.offset` on `send`, finishes the stream
-/// and returns the name the host's `UploadReply::Saved` gives. Raises
-/// `reached` to the furthest point in the file it got.
+/// and returns the host's `UploadReply::Saved` outcome and the local SHA-256.
+/// Raises `reached` to the furthest point in the file it got.
+#[allow(clippy::too_many_arguments)]
 pub(crate) async fn stream_file(
     file: &mut tokio::fs::File,
     send: &mut quinn::SendStream,
@@ -1409,11 +1507,23 @@ pub(crate) async fn stream_file(
     name: &str,
     bytes: u64,
     start: FileStart,
+    require_verify: bool,
     reached: &mut u64,
-) -> Result<String> {
+) -> Result<(Sent, [u8; 32])> {
     let FileStart { offset, compressed } = start;
+    let mut hasher = ring::digest::Context::new(&ring::digest::SHA256);
     if offset > 0 {
-        file.seek(SeekFrom::Start(offset)).await?;
+        file.seek(SeekFrom::Start(0)).await?;
+        let mut buf = vec![0u8; CHUNK];
+        let mut remaining = offset;
+        while remaining > 0 {
+            let want = remaining.min(CHUNK as u64) as usize;
+            file.read_exact(&mut buf[..want])
+                .await
+                .with_context(|| format!("could not read {name} to verify resumed portion"))?;
+            hasher.update(&buf[..want]);
+            remaining -= want as u64;
+        }
         log::info!(
             "sending {name}: resuming at {}%, {} of {}",
             offset * 100 / bytes,
@@ -1433,6 +1543,7 @@ pub(crate) async fn stream_file(
             let count = write_chunk(file, send, &mut buf[..want], compressed, &mut encoded)
                 .await
                 .with_context(|| format!("could not send {name}"))?;
+            hasher.update(&buf[..count]);
             sent += count as u64;
             *reached = (*reached).max(sent);
             log_progress(name, "sending", sent, bytes, &mut last);
@@ -1441,6 +1552,7 @@ pub(crate) async fn stream_file(
         anyhow::Ok(())
     }
     .await;
+    let local_sha256: [u8; 32] = hasher.finish().as_ref().try_into().unwrap();
 
     // When the host refuses part-way, its reply says why.
     let wait = if copied.is_ok() {
@@ -1448,10 +1560,37 @@ pub(crate) async fn stream_file(
     } else {
         Duration::from_secs(2)
     };
-    let reply = tokio::time::timeout(wait, proto::read_msg::<UploadReply>(recv)).await;
+    let reply =
+        tokio::time::timeout(wait, proto::read_msg_with::<UploadReply, FileDigest>(recv)).await;
     match (reply, copied) {
-        (Ok(Ok(Some(UploadReply::Saved { name }))), Ok(())) => Ok(name),
-        (Ok(Ok(Some(UploadReply::Failed(why)))), _) => bail!("the host could not save it: {why}"),
+        (Ok(Ok(Some((UploadReply::Saved { name: saved }, digest)))), Ok(())) => {
+            let verified = match digest.sha256 {
+                Some(remote_sha256) => {
+                    ensure!(
+                        remote_sha256 == local_sha256,
+                        "verification failed for {saved}: destination file differs from original (SHA-256 mismatch)"
+                    );
+                    true
+                }
+                None => {
+                    ensure!(
+                        !require_verify,
+                        "the host does not support file verification; update Computer Link on the host"
+                    );
+                    false
+                }
+            };
+            Ok((
+                Sent {
+                    name: saved,
+                    verified,
+                },
+                local_sha256,
+            ))
+        }
+        (Ok(Ok(Some((UploadReply::Failed(why), _)))), _) => {
+            bail!("the host could not save it: {why}")
+        }
         (_, Err(e)) => Err(e),
         (Err(_), Ok(())) => bail!("the host did not confirm the file"),
         (Ok(Err(e)), Ok(())) => Err(e.context("the host did not confirm the file")),
@@ -1514,11 +1653,21 @@ fn announce(path: &Path) {
 }
 
 /// Logs how sending `path` went. Returns whether it was sent.
-fn report(path: &Path, host: &str, result: Result<String>) -> bool {
+fn report(path: &Path, host: &str, result: Result<Sent>) -> bool {
     let label = label(path);
     match result {
-        Ok(saved) if saved == label => log::info!("sent {label} to {host}"),
-        Ok(saved) => log::info!("sent {label} to {host} as {saved}"),
+        Ok(sent) => {
+            let suffix = if sent.verified {
+                " (verified identical)"
+            } else {
+                ""
+            };
+            if sent.name == label {
+                log::info!("sent {label} to {host}{suffix}");
+            } else {
+                log::info!("sent {label} to {host} as {}{suffix}", sent.name);
+            }
+        }
         Err(e) => {
             // A warning, so a failed file doesn't read as the session's end.
             log::warn!("could not send {label}: {e:#}");
@@ -1540,7 +1689,11 @@ pub async fn send_files(
     let mut failed = 0;
     for path in files {
         announce(path);
-        if !report(path, host, send_file(conn, path, resume).await) {
+        if !report(
+            path,
+            host,
+            send_once(conn, path, resume, false, &mut 0).await,
+        ) {
             failed += 1;
         }
     }
@@ -1556,6 +1709,7 @@ pub fn run(
     paths: Vec<PathBuf>,
     folder: Option<String>,
     route: Route,
+    verify: bool,
 ) -> Result<()> {
     ensure!(
         !paths.is_empty(),
@@ -1582,7 +1736,7 @@ pub fn run(
             target.log_route();
             for path in &regular {
                 announce(path);
-                let result = target.send(path).await;
+                let result = target.send_verified(path, verify).await;
                 if !report(path, &target.host.clone(), result) {
                     failed += 1;
                 }
@@ -1593,6 +1747,11 @@ pub fn run(
             let name = label(dir);
             log::info!("sending folder {name}");
             let remote = crate::sync::remote_subfolder(dir, folder.as_deref());
+            let job = crate::sync::Job {
+                verify: true,
+                strict_verify: verify,
+                ..Default::default()
+            };
             let opts = crate::sync::Options::new(
                 device.clone(),
                 port,
@@ -1600,7 +1759,7 @@ pub fn run(
                 dir,
                 remote.as_deref(),
                 false,
-                crate::sync::Job::default(),
+                job,
             )?;
             match crate::sync::once(&opts).await {
                 Ok(report) if report.failed.is_empty() => {
@@ -1732,12 +1891,21 @@ impl Target {
 
     /// Sends one file and returns the name the host saved it under. If the
     /// connection drops, reopens it and continues the file.
+    #[allow(dead_code)]
     pub async fn send(&mut self, path: &Path) -> Result<String> {
+        self.send_verified(path, false).await.map(|sent| sent.name)
+    }
+
+    /// Sends one file, verifying its SHA-256 against the host's saved copy.
+    /// When `require_verify` is set, fails if the host is too old to send a digest.
+    pub async fn send_verified(&mut self, path: &Path, require_verify: bool) -> Result<Sent> {
         let mut reached = 0;
         let mut failures = 0;
         loop {
             let before = reached;
-            let e = match send_once(&self.conn, path, self.resume, &mut reached).await {
+            let e = match send_once(&self.conn, path, self.resume, require_verify, &mut reached)
+                .await
+            {
                 Ok(saved) => return Ok(saved),
                 Err(e) => e,
             };
@@ -2379,6 +2547,184 @@ portal /run/user/1000/doc fuse.portal rw 0 0
                 bytes: 5,
             }]
         );
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn verifies_single_file_and_detects_hash_mismatch() -> Result<()> {
+        let (server, cert) = net::test_server("127.0.0.1:0".parse()?)?;
+        let addr = server.local_addr()?;
+        let src = tempfile::tempdir()?;
+        let path = src.path().join("check.bin");
+        let data = b"hello verified world";
+        std::fs::write(&path, data)?;
+        let expected_hash = hash_file(&path)?;
+
+        let host = tokio::spawn(async move {
+            let conn = server.accept().await.context("no client")?.await?;
+            // 1. Matching digest
+            let (mut send, mut recv) = conn.accept_bi().await?;
+            let (header, _): (Upload, Option<UploadResume>) = proto::read_msg_with(&mut recv)
+                .await?
+                .context("no header")?;
+            let _ = recv.read_to_end(1024).await?;
+            proto::write_msg_with(
+                &mut send,
+                &UploadReply::Saved { name: header.name },
+                &FileDigest {
+                    sha256: Some(expected_hash),
+                },
+            )
+            .await?;
+            send.finish()?;
+            let _ = send.stopped().await;
+
+            // 2. Mismatched digest
+            let (mut send, mut recv) = conn.accept_bi().await?;
+            let (header, _): (Upload, Option<UploadResume>) = proto::read_msg_with(&mut recv)
+                .await?
+                .context("no header")?;
+            let _ = recv.read_to_end(1024).await?;
+            let mut bad = expected_hash;
+            bad[0] ^= 0xff;
+            proto::write_msg_with(
+                &mut send,
+                &UploadReply::Saved { name: header.name },
+                &FileDigest { sha256: Some(bad) },
+            )
+            .await?;
+            send.finish()?;
+            let _ = send.stopped().await;
+
+            // 3 & 4. Older host omitting `FileDigest`
+            for _ in 0..2 {
+                let (mut send, mut recv) = conn.accept_bi().await?;
+                let (header, _): (Upload, Option<UploadResume>) = proto::read_msg_with(&mut recv)
+                    .await?
+                    .context("no header")?;
+                let _ = recv.read_to_end(1024).await?;
+                proto::write_msg(&mut send, &UploadReply::Saved { name: header.name }).await?;
+                send.finish()?;
+                let _ = send.stopped().await;
+            }
+            anyhow::Ok(())
+        });
+
+        let client = net::lan_client("127.0.0.1:0".parse()?, cert.to_vec(), Traffic::Files)?;
+        let conn = client.connect(addr, net::CERT_NAME)?.await?;
+
+        // 1. Matching digest succeeds with `verified = true`.
+        let ok = send_once(&conn, &path, false, true, &mut 0).await?;
+        assert_eq!(
+            ok,
+            Sent {
+                name: "check.bin".into(),
+                verified: true,
+            }
+        );
+
+        // 2. Mismatched digest fails even when `require_verify` is false.
+        let err = send_once(&conn, &path, false, false, &mut 0)
+            .await
+            .unwrap_err();
+        assert!(
+            format!("{err:#}").contains("SHA-256 mismatch"),
+            "unexpected error: {err:#}"
+        );
+
+        // 3. Older host succeeds when `require_verify` is false (`verified = false`).
+        let legacy = send_once(&conn, &path, false, false, &mut 0).await?;
+        assert_eq!(
+            legacy,
+            Sent {
+                name: "check.bin".into(),
+                verified: false,
+            }
+        );
+
+        // 4. Older host fails when `require_verify` is true.
+        let err = send_once(&conn, &path, false, true, &mut 0)
+            .await
+            .unwrap_err();
+        assert!(
+            format!("{err:#}").contains("does not support file verification"),
+            "unexpected error: {err:#}"
+        );
+
+        conn.close(0u32.into(), b"done");
+        host.await??;
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn corrupted_resumed_part_is_caught_by_verification() -> Result<()> {
+        let inbox = tempfile::tempdir()?;
+        let dir = inbox.path().to_path_buf();
+        let (server, cert) = net::test_server("127.0.0.1:0".parse()?)?;
+        let addr = server.local_addr()?;
+        tokio::spawn(async move {
+            while let Some(incoming) = server.accept().await {
+                let conn = incoming.await.unwrap();
+                let dir = dir.clone();
+                tokio::spawn(async move {
+                    let folder = move || anyhow::Ok(dir.clone());
+                    receive_into(conn, "laptop".into(), &folder).await
+                });
+            }
+        });
+        let client = net::lan_client("127.0.0.1:0".parse()?, cert.to_vec(), Traffic::Files)?;
+        let src = tempfile::tempdir()?;
+        let path = src.path().join("resumed.bin");
+        let data: Vec<u8> = (0..3 * CHUNK + 19).map(|i| (i % 251) as u8).collect();
+        std::fs::write(&path, &data)?;
+        let key = file_key(&path, &std::fs::metadata(&path)?).unwrap();
+
+        // Send half, then drop the connection.
+        let conn = client.connect(addr, net::CERT_NAME)?.await?;
+        let (mut send, mut recv) = conn.open_bi().await?;
+        let header = Upload {
+            name: "resumed.bin".into(),
+            bytes: data.len() as u64,
+        };
+        proto::write_msg_with(&mut send, &header, &Some(UploadResume { key })).await?;
+        assert!(matches!(
+            proto::read_msg(&mut recv).await?,
+            Some(UploadReply::Resume { offset: 0 })
+        ));
+        let half = data.len() / 2;
+        send.write_all(&data[..half]).await?;
+        tokio::time::sleep(Duration::from_millis(400)).await;
+        conn.close(0u32.into(), b"dropped");
+
+        // Wait for the host to finish checkpointing the part file.
+        let part_name = tokio::time::timeout(Duration::from_secs(5), async {
+            loop {
+                let list = names(inbox.path());
+                if list.iter().any(|n| n.ends_with(".resume"))
+                    && active().is_empty()
+                    && let Some(part) = list.into_iter().find(|n| n.ends_with(".part"))
+                {
+                    return part;
+                }
+                tokio::time::sleep(Duration::from_millis(50)).await;
+            }
+        })
+        .await?;
+
+        // Corrupt the first byte of the saved partial file on disk.
+        let part_path = inbox.path().join(part_name);
+        let mut part_bytes = std::fs::read(&part_path)?;
+        part_bytes[0] ^= 0xff;
+        std::fs::write(&part_path, &part_bytes)?;
+
+        // Resuming must detect the SHA-256 mismatch between original and saved copy.
+        let conn = client.connect(addr, net::CERT_NAME)?.await?;
+        let err = send_file(&conn, &path, true).await.unwrap_err();
+        assert!(
+            format!("{err:#}").contains("SHA-256 mismatch"),
+            "unexpected error: {err:#}"
+        );
+        conn.close(0u32.into(), b"done");
         Ok(())
     }
 }
