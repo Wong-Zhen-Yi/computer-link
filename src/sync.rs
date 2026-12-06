@@ -817,6 +817,7 @@ struct Peer {
 }
 
 impl Peer {
+    #[allow(dead_code)]
     fn single(conn: quinn::Connection, local: Arc<PathBuf>, host: Arc<str>, pull: bool) -> Self {
         Self {
             conn,
@@ -2123,6 +2124,7 @@ pub fn remote_subfolder(folder: &Path, into: Option<&str>) -> Option<String> {
 }
 
 /// What a read-only destination check found for one queued file or folder.
+#[allow(dead_code)]
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum SendItemStatus {
     /// Confirmed identical at the destination; `cl send` will skip this file.
@@ -2142,6 +2144,7 @@ pub enum SendItemStatus {
     Unchecked,
 }
 
+#[allow(dead_code)]
 async fn preview_file_on_peer(
     peer: &Peer,
     path: &Path,
@@ -2185,6 +2188,7 @@ async fn preview_file_on_peer(
     }
 }
 
+#[allow(dead_code)]
 async fn preview_folder_on_peer(peer: &Peer) -> Result<SendItemStatus> {
     let (remote, local) = tokio::join!(peer.list_remote(&[]), peer.list_local(&[]));
     let (remote, local) = (remote?, local?);
@@ -2262,6 +2266,7 @@ async fn preview_folder_on_peer(peer: &Peer) -> Result<SendItemStatus> {
 
 /// Checks queued files and folders against `device`'s destination folder
 /// without modifying anything on the host, reporting each item as it finishes.
+#[allow(dead_code)]
 pub async fn preview_send(
     device: &str,
     port: u16,
@@ -2700,6 +2705,7 @@ pub async fn send_files_replace(
 }
 
 /// Progress snapshot emitted while verifying two folders recursively.
+#[allow(dead_code)]
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct FolderVerifyProgress {
     /// Files whose SHA-256 digests have been compared so far.
@@ -2710,6 +2716,7 @@ pub struct FolderVerifyProgress {
 
 /// Result of recursively comparing a local folder and a remote folder,
 /// verifying every same-sized file on both sides by SHA-256.
+#[allow(dead_code)]
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct FolderVerifyReport {
     /// Files present on both sides with matching SHA-256 digests.
@@ -2732,6 +2739,7 @@ pub struct FolderVerifyReport {
     pub hash_supported: bool,
 }
 
+#[allow(dead_code)]
 impl FolderVerifyReport {
     /// Total unique entries across both folder trees.
     pub fn total_entries(&self) -> usize {
@@ -2783,6 +2791,7 @@ impl FolderVerifyReport {
 /// Recursively compares `local_dir` against `remote_dir` on `device`, computing
 /// SHA-256 digests on both sides for every same-sized file to verify identical
 /// content/quality.
+#[allow(dead_code)]
 pub async fn verify_folders(
     device: &str,
     port: u16,
@@ -2809,6 +2818,7 @@ pub async fn verify_folders(
     report
 }
 
+#[allow(dead_code)]
 async fn verify_peer_folders(
     peer: &Peer,
     on_progress: &mut impl FnMut(FolderVerifyProgress),
@@ -2921,6 +2931,7 @@ pub struct DuplicateFile {
 
 /// Result of scanning both folders recursively for extra files and numbered
 /// double-send duplicates (`name (1).ext`, `name (2).ext`, …).
+#[allow(dead_code)]
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct ExtrasReport {
     /// Numbered duplicate files found on this computer.
@@ -2935,6 +2946,7 @@ pub struct ExtrasReport {
     pub only_remote: Vec<String>,
 }
 
+#[allow(dead_code)]
 impl ExtrasReport {
     pub fn double_send_count(&self) -> usize {
         self.double_sends_local.len() + self.double_sends_remote.len()
@@ -2978,6 +2990,7 @@ fn numbered_duplicate_original(rel: &str) -> Option<String> {
 
 /// Scans `local_dir` and `remote_dir` on `device` recursively for extra items
 /// (present on only one side) and numbered double-send duplicates (`name (1).ext`).
+#[allow(dead_code)]
 pub async fn check_extras(
     device: &str,
     port: u16,
@@ -3000,6 +3013,7 @@ pub async fn check_extras(
     report
 }
 
+#[allow(dead_code)]
 async fn check_peer_extras(peer: &Peer) -> Result<ExtrasReport> {
     let (remote, local) = tokio::join!(peer.list_remote(&[]), peer.list_local(&[]));
     let (remote, local) = (remote?, local?);
@@ -3122,6 +3136,7 @@ fn sort_delete_targets(paths: &[String]) -> Vec<(&str, bool)> {
 
 /// Removes the given relative paths (`dir/` suffix for folders) from `local_dir`
 /// and/or `remote_dir` on `device`.
+#[allow(dead_code)]
 pub async fn remove_extras(
     device: &str,
     port: u16,
@@ -3175,6 +3190,1103 @@ async fn remove_peer_remote_extras(peer: &Peer, remote_paths: &[String]) -> Remo
         }
     }
     report
+}
+
+/// Progress snapshot emitted while auditing or syncing two folders 1-to-1.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct FolderSyncProgress {
+    pub stage: String,
+    pub done: usize,
+    pub total: usize,
+}
+
+/// Unified recursive audit of a local folder and a remote folder: combines
+/// SHA-256 content verification, missing/extra detection, type-mismatch
+/// detection, and numbered double-send (`name (1).ext`) detection.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct FolderSyncAudit {
+    /// Files present on both sides with matching SHA-256 digests.
+    pub verified_files: usize,
+    /// Subfolders present on both sides.
+    pub matched_dirs: usize,
+    /// Files present on both sides with the same size but different SHA-256.
+    pub content_mismatch: Vec<String>,
+    /// Files present on both sides with different byte sizes.
+    pub size_mismatch: Vec<String>,
+    /// Relative paths that are a file on one side and a folder on the other.
+    pub type_mismatch: Vec<String>,
+    /// Relative paths present only on this computer (excluding local double sends).
+    pub only_local: Vec<String>,
+    /// Relative paths present only on the remote computer (excluding remote double sends).
+    pub only_remote: Vec<String>,
+    /// Numbered duplicate files (`name (1).ext`) found on this computer.
+    pub double_sends_local: Vec<DuplicateFile>,
+    /// Numbered duplicate files (`name (1).ext`) found on the remote computer.
+    pub double_sends_remote: Vec<DuplicateFile>,
+    /// Files that could not be hashed or read during audit.
+    pub errors: Vec<String>,
+    /// `false` if the remote host is too old to support `SyncOp::Hash`.
+    pub hash_supported: bool,
+    /// Whether the local folder had zero entries when scanned.
+    pub local_empty: bool,
+    /// Whether the remote folder had zero entries when scanned.
+    pub remote_empty: bool,
+}
+
+impl FolderSyncAudit {
+    pub fn double_send_count(&self) -> usize {
+        self.double_sends_local.len() + self.double_sends_remote.len()
+    }
+
+    pub fn diff_count(&self) -> usize {
+        self.content_mismatch.len() + self.size_mismatch.len() + self.type_mismatch.len()
+    }
+
+    pub fn issue_count(&self) -> usize {
+        self.content_mismatch.len()
+            + self.size_mismatch.len()
+            + self.type_mismatch.len()
+            + self.only_local.len()
+            + self.only_remote.len()
+            + self.double_send_count()
+            + self.errors.len()
+    }
+
+    pub fn total_entries(&self) -> usize {
+        self.verified_files + self.matched_dirs + self.issue_count()
+    }
+
+    /// True only when the remote host supports SHA-256 hashing and zero
+    /// differences, extras, double sends, or errors exist across both trees.
+    pub fn is_synced(&self) -> bool {
+        self.hash_supported && self.issue_count() == 0
+    }
+
+    /// Percentage of entries verified identical (`0..=100`). Never reports 100
+    /// when any difference, extra, double send, error, or unsupported-hash
+    /// condition exists.
+    pub fn percent(&self) -> u8 {
+        if !self.hash_supported {
+            return 0;
+        }
+        let total = self.total_entries();
+        if total == 0 {
+            return 100;
+        }
+        let matched = self.verified_files + self.matched_dirs;
+        if self.issue_count() == 0 {
+            100
+        } else {
+            ((matched * 100) / total).min(99) as u8
+        }
+    }
+}
+
+/// How to resolve differing files when merging both folders without deleting
+/// unique files.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub enum MergeConflict {
+    #[default]
+    Newer,
+    Local,
+    Remote,
+}
+
+/// How to resolve differences and bring both folders into 1-to-1 sync.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum FolderSyncMode {
+    /// Make the remote folder match the local folder 1-to-1.
+    MirrorLocalToRemote { clean_source_double_sends: bool },
+    /// Make the local folder match the remote folder 1-to-1.
+    MirrorRemoteToLocal { clean_source_double_sends: bool },
+    /// Keep unique files from both sides so both folders end up 1-to-1.
+    MergeBothWays {
+        clean_double_sends: bool,
+        conflict: MergeConflict,
+    },
+    /// Remove numbered double-send duplicates (`name (1).ext`) on both sides.
+    CleanDoubleSendsOnly,
+}
+
+/// Summary of a 1-to-1 folder sync operation plus the post-sync audit.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct FolderSyncReport {
+    pub copied_to_remote: usize,
+    pub copied_to_local: usize,
+    pub dirs_created: usize,
+    pub deleted_local: usize,
+    pub deleted_remote: usize,
+    pub failed: Vec<String>,
+    pub audit: FolderSyncAudit,
+}
+
+/// Recursively audits `local_dir` and `remote_dir` on `device` in a single
+/// session: checks every file by SHA-256, finds one-sided extras and type
+/// mismatches, and detects numbered double sends (`name (1).ext`).
+pub async fn audit_folders(
+    device: &str,
+    port: u16,
+    route: Route,
+    local_dir: &Path,
+    remote_dir: &str,
+    mut on_progress: impl FnMut(FolderSyncProgress),
+) -> Result<FolderSyncAudit> {
+    let opts = Options::new(
+        device.to_string(),
+        port,
+        route,
+        local_dir,
+        Some(remote_dir),
+        false,
+        Job {
+            verify: true,
+            ..Default::default()
+        },
+    )?;
+    let remote = Remote::connect(&opts).await?;
+    let report = audit_peer_folders(&remote.peer, "Checking files…", &mut on_progress).await;
+    remote.close().await;
+    report
+}
+
+async fn find_double_sends_local(peer: &Peer, entries: &Listing) -> Vec<DuplicateFile> {
+    let mut dups = Vec::new();
+    for (path, meta) in entries {
+        if meta.dir {
+            continue;
+        }
+        let Some(original) = numbered_duplicate_original(path) else {
+            continue;
+        };
+        let Some(orig_meta) = entries.get(&original) else {
+            continue;
+        };
+        if orig_meta.dir {
+            continue;
+        }
+        let identical_content = if orig_meta.bytes != meta.bytes {
+            Some(false)
+        } else {
+            match tokio::join!(peer.hash_local(path), peer.hash_local(&original)) {
+                (Ok(a), Ok(b)) => Some(a == b),
+                _ => None,
+            }
+        };
+        dups.push(DuplicateFile {
+            path: path.clone(),
+            original,
+            identical_content,
+        });
+    }
+    dups
+}
+
+async fn find_double_sends_remote(
+    peer: &Peer,
+    entries: &Listing,
+    hash_supported: &mut bool,
+) -> Vec<DuplicateFile> {
+    let mut dups = Vec::new();
+    for (path, meta) in entries {
+        if meta.dir {
+            continue;
+        }
+        let Some(original) = numbered_duplicate_original(path) else {
+            continue;
+        };
+        let Some(orig_meta) = entries.get(&original) else {
+            continue;
+        };
+        if orig_meta.dir {
+            continue;
+        }
+        let identical_content = if orig_meta.bytes != meta.bytes {
+            Some(false)
+        } else if !*hash_supported {
+            None
+        } else {
+            match tokio::join!(peer.hash_remote(path), peer.hash_remote(&original)) {
+                (Ok(Some(a)), Ok(Some(b))) => Some(a == b),
+                (Ok(None), _) | (_, Ok(None)) => {
+                    *hash_supported = false;
+                    None
+                }
+                _ => None,
+            }
+        };
+        dups.push(DuplicateFile {
+            path: path.clone(),
+            original,
+            identical_content,
+        });
+    }
+    dups
+}
+
+async fn audit_peer_folders(
+    peer: &Peer,
+    hash_stage: &str,
+    on_progress: &mut impl FnMut(FolderSyncProgress),
+) -> Result<FolderSyncAudit> {
+    on_progress(FolderSyncProgress {
+        stage: "Listing folders…".to_owned(),
+        done: 0,
+        total: 0,
+    });
+    let (remote, local) = tokio::join!(peer.list_remote(&[]), peer.list_local(&[]));
+    let (remote, local) = (remote?, local?);
+    let lost = || peer.conn.close_reason().is_some();
+
+    let mut audit = FolderSyncAudit {
+        hash_supported: true,
+        local_empty: local.entries.is_empty(),
+        remote_empty: remote.entries.is_empty(),
+        ..Default::default()
+    };
+
+    audit.double_sends_local = find_double_sends_local(peer, &local.entries).await;
+    audit.double_sends_remote =
+        find_double_sends_remote(peer, &remote.entries, &mut audit.hash_supported).await;
+
+    let local_dup_paths: BTreeSet<&str> = audit
+        .double_sends_local
+        .iter()
+        .map(|d| d.path.as_str())
+        .collect();
+    let remote_dup_paths: BTreeSet<&str> = audit
+        .double_sends_remote
+        .iter()
+        .map(|d| d.path.as_str())
+        .collect();
+
+    let mut to_hash = Vec::new();
+    for (path, s) in &local.entries {
+        if local_dup_paths.contains(path.as_str()) {
+            continue;
+        }
+        match (s.dir, remote.entries.get(path)) {
+            (true, Some(d)) if d.dir => audit.matched_dirs += 1,
+            (true, None) => audit.only_local.push(format!("{path}/")),
+            (true, Some(_)) => audit.type_mismatch.push(path.clone()),
+            (false, Some(d)) if d.dir => audit.type_mismatch.push(path.clone()),
+            (false, None) => audit.only_local.push(path.clone()),
+            (false, Some(d)) if d.bytes != s.bytes => audit.size_mismatch.push(path.clone()),
+            (false, Some(_)) => to_hash.push(path.clone()),
+        }
+    }
+    for (path, d) in &remote.entries {
+        if remote_dup_paths.contains(path.as_str()) {
+            continue;
+        }
+        if !local.entries.contains_key(path) {
+            if d.dir {
+                audit.only_remote.push(format!("{path}/"));
+            } else {
+                audit.only_remote.push(path.clone());
+            }
+        }
+    }
+
+    let total_hash = to_hash.len();
+    let mut checked = 0usize;
+    if total_hash > 0 && audit.hash_supported {
+        on_progress(FolderSyncProgress {
+            stage: hash_stage.to_owned(),
+            done: 0,
+            total: total_hash,
+        });
+    }
+
+    let mut queue = to_hash.into_iter();
+    let mut running = tokio::task::JoinSet::new();
+    let mut dropped = None;
+    loop {
+        while running.len() < PARALLEL && dropped.is_none() && audit.hash_supported {
+            let Some(path) = queue.next() else {
+                break;
+            };
+            let peer = peer.clone();
+            running.spawn(async move {
+                let (local_res, remote_res) =
+                    tokio::join!(peer.hash_local(&path), peer.hash_remote(&path));
+                (path, local_res, remote_res)
+            });
+        }
+        let Some(joined) = running.join_next().await else {
+            break;
+        };
+        let (path, local_res, remote_res) = joined?;
+        checked += 1;
+        match (local_res, remote_res) {
+            (Ok(local_hash), Ok(Some(remote_hash))) => {
+                if local_hash == remote_hash {
+                    audit.verified_files += 1;
+                } else {
+                    audit.content_mismatch.push(path);
+                }
+            }
+            (_, Ok(None)) => {
+                audit.hash_supported = false;
+            }
+            (_, Err(e)) if lost() => {
+                dropped.get_or_insert(e);
+            }
+            (Err(e), _) | (_, Err(e)) => {
+                audit.errors.push(format!("{path}: {e:#}"));
+            }
+        }
+        on_progress(FolderSyncProgress {
+            stage: hash_stage.to_owned(),
+            done: checked,
+            total: total_hash,
+        });
+    }
+    if let Some(e) = dropped {
+        return Err(e);
+    }
+
+    Ok(audit)
+}
+
+/// Resolves folder differences according to `mode` so `local_dir` and
+/// `remote_dir` end up synced 1-to-1, then re-audits both trees by SHA-256.
+pub async fn sync_folders_1to1(
+    device: &str,
+    port: u16,
+    route: Route,
+    local_dir: &Path,
+    remote_dir: &str,
+    mode: FolderSyncMode,
+    mut on_progress: impl FnMut(FolderSyncProgress),
+) -> Result<FolderSyncReport> {
+    let pull = matches!(mode, FolderSyncMode::MirrorRemoteToLocal { .. });
+    let opts = Options::new(
+        device.to_string(),
+        port,
+        route,
+        local_dir,
+        Some(remote_dir),
+        pull,
+        Job {
+            delete: true,
+            verify: true,
+            ..Default::default()
+        },
+    )?;
+    let remote = Remote::connect(&opts).await?;
+    let result = sync_peer_folders_1to1(&remote.peer, mode, &mut on_progress).await;
+    remote.close().await;
+    result
+}
+
+async fn sync_peer_folders_1to1(
+    peer: &Peer,
+    mode: FolderSyncMode,
+    on_progress: &mut impl FnMut(FolderSyncProgress),
+) -> Result<FolderSyncReport> {
+    let mut report = FolderSyncReport::default();
+    let lost = || peer.conn.close_reason().is_some();
+
+    match mode {
+        FolderSyncMode::CleanDoubleSendsOnly => {
+            on_progress(FolderSyncProgress {
+                stage: "Scanning for double sends…".to_owned(),
+                done: 0,
+                total: 0,
+            });
+            let (remote, local) = tokio::join!(peer.list_remote(&[]), peer.list_local(&[]));
+            let (remote, local) = (remote?, local?);
+            let mut hash_ok = true;
+            let local_dups = find_double_sends_local(peer, &local.entries).await;
+            let remote_dups = find_double_sends_remote(peer, &remote.entries, &mut hash_ok).await;
+            let total = local_dups.len() + remote_dups.len();
+            let mut done = 0usize;
+            for dup in local_dups {
+                match remove(&peer.local, &dup.path, false).await {
+                    Ok(()) => report.deleted_local += 1,
+                    Err(e) => report.failed.push(format!("{}: {e:#}", dup.path)),
+                }
+                done += 1;
+                on_progress(FolderSyncProgress {
+                    stage: "Removing double sends…".to_owned(),
+                    done,
+                    total,
+                });
+            }
+            for dup in remote_dups {
+                match peer
+                    .simple(SyncOp::Delete {
+                        path: dup.path.clone(),
+                        dir: false,
+                    })
+                    .await
+                {
+                    Ok(()) => report.deleted_remote += 1,
+                    Err(e) if lost() => return Err(e),
+                    Err(e) => report.failed.push(format!("{}: {e:#}", dup.path)),
+                }
+                done += 1;
+                on_progress(FolderSyncProgress {
+                    stage: "Removing double sends…".to_owned(),
+                    done,
+                    total,
+                });
+            }
+        }
+        FolderSyncMode::MirrorLocalToRemote {
+            clean_source_double_sends,
+        } => {
+            if clean_source_double_sends {
+                on_progress(FolderSyncProgress {
+                    stage: "Removing double sends…".to_owned(),
+                    done: 0,
+                    total: 0,
+                });
+                let local = peer.list_local(&[]).await?;
+                let dups = find_double_sends_local(peer, &local.entries).await;
+                let total = dups.len();
+                for (i, dup) in dups.into_iter().enumerate() {
+                    match remove(&peer.local, &dup.path, false).await {
+                        Ok(()) => report.deleted_local += 1,
+                        Err(e) => report.failed.push(format!("{}: {e:#}", dup.path)),
+                    }
+                    on_progress(FolderSyncProgress {
+                        stage: "Removing double sends…".to_owned(),
+                        done: i + 1,
+                        total,
+                    });
+                }
+            }
+            mirror_one_way(peer, false, &mut report, on_progress).await?;
+        }
+        FolderSyncMode::MirrorRemoteToLocal {
+            clean_source_double_sends,
+        } => {
+            if clean_source_double_sends {
+                on_progress(FolderSyncProgress {
+                    stage: "Removing double sends…".to_owned(),
+                    done: 0,
+                    total: 0,
+                });
+                let remote = peer.list_remote(&[]).await?;
+                let mut hash_ok = true;
+                let dups = find_double_sends_remote(peer, &remote.entries, &mut hash_ok).await;
+                let total = dups.len();
+                for (i, dup) in dups.into_iter().enumerate() {
+                    match peer
+                        .simple(SyncOp::Delete {
+                            path: dup.path.clone(),
+                            dir: false,
+                        })
+                        .await
+                    {
+                        Ok(()) => report.deleted_remote += 1,
+                        Err(e) if lost() => return Err(e),
+                        Err(e) => report.failed.push(format!("{}: {e:#}", dup.path)),
+                    }
+                    on_progress(FolderSyncProgress {
+                        stage: "Removing double sends…".to_owned(),
+                        done: i + 1,
+                        total,
+                    });
+                }
+            }
+            mirror_one_way(peer, true, &mut report, on_progress).await?;
+        }
+        FolderSyncMode::MergeBothWays {
+            clean_double_sends,
+            conflict,
+        } => {
+            merge_both_ways(peer, clean_double_sends, conflict, &mut report, on_progress).await?;
+        }
+    }
+
+    report.audit = audit_peer_folders(peer, "Verifying 1-to-1 sync…", on_progress).await?;
+    Ok(report)
+}
+
+async fn mirror_one_way(
+    peer: &Peer,
+    pull: bool,
+    report: &mut FolderSyncReport,
+    on_progress: &mut impl FnMut(FolderSyncProgress),
+) -> Result<()> {
+    on_progress(FolderSyncProgress {
+        stage: "Listing folders…".to_owned(),
+        done: 0,
+        total: 0,
+    });
+    let (remote, local) = tokio::join!(peer.list_remote(&[]), peer.list_local(&[]));
+    let (remote, local) = (remote?, local?);
+    let (src, dst) = if pull {
+        (&remote, &local)
+    } else {
+        (&local, &remote)
+    };
+    ensure!(
+        !(src.entries.is_empty() && !dst.entries.is_empty()),
+        "the source folder is empty, so sync won't delete everything at the destination"
+    );
+    let lost = || peer.conn.close_reason().is_some();
+
+    let mut sync_plan = plan(&src.entries, &dst.entries, true);
+
+    // Also catch files with same size & timestamp whose SHA-256 content differs,
+    // and skip files with same size & different timestamp whose SHA-256 matches.
+    let mut same_size_same_time = Vec::new();
+    let mut same_size_diff_time = Vec::new();
+    let mut other_copies = Vec::new();
+    for (path, s) in &src.entries {
+        if !s.dir
+            && let Some(d) = dst.entries.get(path)
+            && !d.dir
+            && d.bytes == s.bytes
+            && same_time(d.modified, s.modified)
+        {
+            same_size_same_time.push((path.clone(), *s));
+        }
+    }
+    for (path, meta) in sync_plan.copy {
+        if dst
+            .entries
+            .get(&path)
+            .is_some_and(|d| !d.dir && d.bytes == meta.bytes)
+        {
+            same_size_diff_time.push((path, meta));
+        } else {
+            other_copies.push((path, meta));
+        }
+    }
+
+    let hash_total = same_size_same_time.len() + same_size_diff_time.len();
+    if hash_total > 0 {
+        let mut checked = 0usize;
+        let mut unsupported = false;
+        let mut candidates: Vec<(String, Meta, bool)> = same_size_same_time
+            .into_iter()
+            .map(|(p, m)| (p, m, false))
+            .chain(same_size_diff_time.into_iter().map(|(p, m)| (p, m, true)))
+            .collect();
+        let mut queue = candidates.drain(..);
+        let mut running = tokio::task::JoinSet::new();
+        let mut dropped = None;
+        loop {
+            while running.len() < PARALLEL && dropped.is_none() && !unsupported {
+                let Some((path, meta, fallback_copy)) = queue.next() else {
+                    break;
+                };
+                let peer = peer.clone();
+                running.spawn(async move {
+                    let (local_res, remote_res) =
+                        tokio::join!(peer.hash_local(&path), peer.hash_remote(&path));
+                    (path, meta, fallback_copy, local_res, remote_res)
+                });
+            }
+            let Some(joined) = running.join_next().await else {
+                break;
+            };
+            let (path, meta, fallback_copy, local_res, remote_res) = joined?;
+            checked += 1;
+            on_progress(FolderSyncProgress {
+                stage: "Comparing file contents…".to_owned(),
+                done: checked,
+                total: hash_total,
+            });
+            match (local_res, remote_res) {
+                (Ok(a), Ok(Some(b))) if a == b => {}
+                (Ok(_), Ok(Some(_))) => other_copies.push((path, meta)),
+                (_, Ok(None)) => {
+                    unsupported = true;
+                    if fallback_copy {
+                        other_copies.push((path, meta));
+                    }
+                }
+                (_, Err(e)) if lost() => {
+                    dropped.get_or_insert(e);
+                }
+                _ => {
+                    if fallback_copy {
+                        other_copies.push((path, meta));
+                    }
+                }
+            }
+        }
+        if let Some(e) = dropped {
+            return Err(e);
+        }
+        if unsupported {
+            for (path, meta, fallback_copy) in queue {
+                if fallback_copy {
+                    other_copies.push((path, meta));
+                }
+            }
+        }
+    }
+    sync_plan.copy = other_copies;
+
+    let del_total = sync_plan.delete.len();
+    for (i, (path, dir)) in sync_plan.delete.iter().enumerate() {
+        let res = if pull {
+            remove(&peer.local, path, *dir).await
+        } else {
+            peer.simple(SyncOp::Delete {
+                path: path.clone(),
+                dir: *dir,
+            })
+            .await
+        };
+        match res {
+            Ok(()) => {
+                if pull {
+                    report.deleted_local += 1;
+                } else {
+                    report.deleted_remote += 1;
+                }
+            }
+            Err(e) if !pull && lost() => return Err(e),
+            Err(e) => report
+                .failed
+                .push(format!("could not delete {path}: {e:#}")),
+        }
+        on_progress(FolderSyncProgress {
+            stage: "Removing extras…".to_owned(),
+            done: i + 1,
+            total: del_total,
+        });
+    }
+
+    for path in &sync_plan.mkdir {
+        let res = if pull {
+            make_dir(&peer.local, path).await
+        } else {
+            peer.simple(SyncOp::MakeDir { path: path.clone() }).await
+        };
+        match res {
+            Ok(()) => report.dirs_created += 1,
+            Err(e) if !pull && lost() => return Err(e),
+            Err(e) => report
+                .failed
+                .push(format!("could not create {path}/: {e:#}")),
+        }
+    }
+
+    let copy_total = sync_plan.copy.len();
+    let stage = if pull {
+        "Downloading files…"
+    } else {
+        "Sending files…"
+    };
+    let mut done = 0usize;
+    let mut queue = sync_plan.copy.into_iter();
+    let mut running = tokio::task::JoinSet::new();
+    let mut dropped = None;
+    loop {
+        while running.len() < PARALLEL && dropped.is_none() {
+            let Some((path, meta)) = queue.next() else {
+                break;
+            };
+            let peer = peer.clone();
+            running.spawn(async move {
+                let res = if pull {
+                    peer.get(&path, meta, None).await
+                } else {
+                    peer.put(&path, meta.bytes, false, None).await.map(|_| ())
+                };
+                (path, res)
+            });
+        }
+        let Some(joined) = running.join_next().await else {
+            break;
+        };
+        let (path, res) = joined?;
+        done += 1;
+        match res {
+            Ok(()) => {
+                if pull {
+                    report.copied_to_local += 1;
+                } else {
+                    report.copied_to_remote += 1;
+                }
+            }
+            Err(e) if lost() => {
+                dropped.get_or_insert(e);
+            }
+            Err(e) => report.failed.push(format!("could not sync {path}: {e:#}")),
+        }
+        on_progress(FolderSyncProgress {
+            stage: stage.to_owned(),
+            done,
+            total: copy_total,
+        });
+    }
+    if let Some(e) = dropped {
+        return Err(e);
+    }
+
+    Ok(())
+}
+
+async fn delete_tree_local(
+    local: &Path,
+    entries: &Listing,
+    root_rel: &str,
+) -> (usize, Vec<String>) {
+    let prefix = format!("{root_rel}/");
+    let paths: Vec<String> = entries
+        .iter()
+        .filter(|(p, _)| p.as_str() == root_rel || p.starts_with(&prefix))
+        .map(|(p, m)| if m.dir { format!("{p}/") } else { p.clone() })
+        .collect();
+    let mut removed = 0;
+    let mut failed = Vec::new();
+    for (rel, dir) in sort_delete_targets(&paths) {
+        match remove(local, rel, dir).await {
+            Ok(()) => removed += 1,
+            Err(e) => failed.push(format!("could not delete {rel}: {e:#}")),
+        }
+    }
+    (removed, failed)
+}
+
+async fn delete_tree_remote(
+    peer: &Peer,
+    entries: &Listing,
+    root_rel: &str,
+) -> (usize, Vec<String>) {
+    let prefix = format!("{root_rel}/");
+    let paths: Vec<String> = entries
+        .iter()
+        .filter(|(p, _)| p.as_str() == root_rel || p.starts_with(&prefix))
+        .map(|(p, m)| if m.dir { format!("{p}/") } else { p.clone() })
+        .collect();
+    let res = remove_peer_remote_extras(peer, &paths).await;
+    (res.removed, res.failed)
+}
+
+async fn merge_both_ways(
+    peer: &Peer,
+    clean_double_sends: bool,
+    conflict: MergeConflict,
+    report: &mut FolderSyncReport,
+    on_progress: &mut impl FnMut(FolderSyncProgress),
+) -> Result<()> {
+    let lost = || peer.conn.close_reason().is_some();
+
+    if clean_double_sends {
+        on_progress(FolderSyncProgress {
+            stage: "Removing double sends…".to_owned(),
+            done: 0,
+            total: 0,
+        });
+        let (remote, local) = tokio::join!(peer.list_remote(&[]), peer.list_local(&[]));
+        let (remote, local) = (remote?, local?);
+        let mut hash_ok = true;
+        let local_dups = find_double_sends_local(peer, &local.entries).await;
+        let remote_dups = find_double_sends_remote(peer, &remote.entries, &mut hash_ok).await;
+        let total = local_dups.len() + remote_dups.len();
+        let mut done = 0usize;
+        for dup in local_dups {
+            match remove(&peer.local, &dup.path, false).await {
+                Ok(()) => report.deleted_local += 1,
+                Err(e) => report.failed.push(format!("{}: {e:#}", dup.path)),
+            }
+            done += 1;
+            on_progress(FolderSyncProgress {
+                stage: "Removing double sends…".to_owned(),
+                done,
+                total,
+            });
+        }
+        for dup in remote_dups {
+            match peer
+                .simple(SyncOp::Delete {
+                    path: dup.path.clone(),
+                    dir: false,
+                })
+                .await
+            {
+                Ok(()) => report.deleted_remote += 1,
+                Err(e) if lost() => return Err(e),
+                Err(e) => report.failed.push(format!("{}: {e:#}", dup.path)),
+            }
+            done += 1;
+            on_progress(FolderSyncProgress {
+                stage: "Removing double sends…".to_owned(),
+                done,
+                total,
+            });
+        }
+    }
+
+    on_progress(FolderSyncProgress {
+        stage: "Listing folders…".to_owned(),
+        done: 0,
+        total: 0,
+    });
+    let (remote, local) = tokio::join!(peer.list_remote(&[]), peer.list_local(&[]));
+    let (remote, local) = (remote?, local?);
+
+    let mut mkdir_remote = Vec::new();
+    let mut mkdir_local = Vec::new();
+    let mut push_files: Vec<(String, Meta)> = Vec::new();
+    let mut pull_files: Vec<(String, Meta)> = Vec::new();
+    let mut same_size_files: Vec<(String, Meta, Meta)> = Vec::new();
+    let mut skip_local_prefixes: Vec<String> = Vec::new();
+    let mut skip_remote_prefixes: Vec<String> = Vec::new();
+
+    for (path, l_meta) in &local.entries {
+        if let Some(r_meta) = remote.entries.get(path) {
+            if l_meta.dir != r_meta.dir {
+                let local_wins = match conflict {
+                    MergeConflict::Local => true,
+                    MergeConflict::Remote => false,
+                    MergeConflict::Newer => {
+                        l_meta.modified >= r_meta.modified
+                            || same_time(l_meta.modified, r_meta.modified)
+                    }
+                };
+                if local_wins {
+                    let (removed, failed) = delete_tree_remote(peer, &remote.entries, path).await;
+                    report.deleted_remote += removed;
+                    report.failed.extend(failed);
+                    if r_meta.dir {
+                        skip_remote_prefixes.push(format!("{path}/"));
+                    }
+                    if l_meta.dir {
+                        mkdir_remote.push(path.clone());
+                    } else {
+                        push_files.push((path.clone(), *l_meta));
+                    }
+                } else {
+                    let (removed, failed) =
+                        delete_tree_local(&peer.local, &local.entries, path).await;
+                    report.deleted_local += removed;
+                    report.failed.extend(failed);
+                    if l_meta.dir {
+                        skip_local_prefixes.push(format!("{path}/"));
+                    }
+                    if r_meta.dir {
+                        mkdir_local.push(path.clone());
+                    } else {
+                        pull_files.push((path.clone(), *r_meta));
+                    }
+                }
+            } else if !l_meta.dir {
+                if l_meta.bytes != r_meta.bytes {
+                    let local_wins = match conflict {
+                        MergeConflict::Local => true,
+                        MergeConflict::Remote => false,
+                        MergeConflict::Newer => {
+                            l_meta.modified >= r_meta.modified
+                                || same_time(l_meta.modified, r_meta.modified)
+                        }
+                    };
+                    if local_wins {
+                        push_files.push((path.clone(), *l_meta));
+                    } else {
+                        pull_files.push((path.clone(), *r_meta));
+                    }
+                } else {
+                    same_size_files.push((path.clone(), *l_meta, *r_meta));
+                }
+            }
+        }
+    }
+
+    for (path, l_meta) in &local.entries {
+        if remote.entries.contains_key(path)
+            || skip_local_prefixes.iter().any(|p| path.starts_with(p))
+        {
+            continue;
+        }
+        if l_meta.dir {
+            mkdir_remote.push(path.clone());
+        } else {
+            push_files.push((path.clone(), *l_meta));
+        }
+    }
+
+    for (path, r_meta) in &remote.entries {
+        if local.entries.contains_key(path)
+            || skip_remote_prefixes.iter().any(|p| path.starts_with(p))
+        {
+            continue;
+        }
+        if r_meta.dir {
+            mkdir_local.push(path.clone());
+        } else {
+            pull_files.push((path.clone(), *r_meta));
+        }
+    }
+
+    // Check same-size files by SHA-256 to catch content mismatches.
+    let hash_total = same_size_files.len();
+    if hash_total > 0 {
+        let mut checked = 0usize;
+        let mut unsupported = false;
+        let mut queue = same_size_files.into_iter();
+        let mut running = tokio::task::JoinSet::new();
+        let mut dropped = None;
+        loop {
+            while running.len() < PARALLEL && dropped.is_none() && !unsupported {
+                let Some((path, l_meta, r_meta)) = queue.next() else {
+                    break;
+                };
+                let peer = peer.clone();
+                running.spawn(async move {
+                    let (local_res, remote_res) =
+                        tokio::join!(peer.hash_local(&path), peer.hash_remote(&path));
+                    (path, l_meta, r_meta, local_res, remote_res)
+                });
+            }
+            let Some(joined) = running.join_next().await else {
+                break;
+            };
+            let (path, l_meta, r_meta, local_res, remote_res) = joined?;
+            checked += 1;
+            on_progress(FolderSyncProgress {
+                stage: "Comparing file contents…".to_owned(),
+                done: checked,
+                total: hash_total,
+            });
+            match (local_res, remote_res) {
+                (Ok(a), Ok(Some(b))) if a == b => {}
+                (Ok(_), Ok(Some(_))) => {
+                    let local_wins = match conflict {
+                        MergeConflict::Local => true,
+                        MergeConflict::Remote => false,
+                        MergeConflict::Newer => {
+                            l_meta.modified >= r_meta.modified
+                                || same_time(l_meta.modified, r_meta.modified)
+                        }
+                    };
+                    if local_wins {
+                        push_files.push((path, l_meta));
+                    } else {
+                        pull_files.push((path, r_meta));
+                    }
+                }
+                (_, Ok(None)) => {
+                    unsupported = true;
+                }
+                (_, Err(e)) if lost() => {
+                    dropped.get_or_insert(e);
+                }
+                (Err(e), _) | (_, Err(e)) => {
+                    report
+                        .failed
+                        .push(format!("could not verify {path}: {e:#}"));
+                }
+            }
+        }
+        if let Some(e) = dropped {
+            return Err(e);
+        }
+    }
+
+    for path in mkdir_remote {
+        match peer.simple(SyncOp::MakeDir { path: path.clone() }).await {
+            Ok(()) => report.dirs_created += 1,
+            Err(e) if lost() => return Err(e),
+            Err(e) => report
+                .failed
+                .push(format!("could not create {path}/: {e:#}")),
+        }
+    }
+    for path in mkdir_local {
+        match make_dir(&peer.local, &path).await {
+            Ok(()) => report.dirs_created += 1,
+            Err(e) => report
+                .failed
+                .push(format!("could not create {path}/: {e:#}")),
+        }
+    }
+
+    // Push local-to-remote files.
+    let push_total = push_files.len();
+    if push_total > 0 {
+        let mut done = 0usize;
+        let mut queue = push_files.into_iter();
+        let mut running = tokio::task::JoinSet::new();
+        let mut dropped = None;
+        loop {
+            while running.len() < PARALLEL && dropped.is_none() {
+                let Some((path, meta)) = queue.next() else {
+                    break;
+                };
+                let peer = peer.clone();
+                running.spawn(async move {
+                    let res = peer.put(&path, meta.bytes, false, None).await.map(|_| ());
+                    (path, res)
+                });
+            }
+            let Some(joined) = running.join_next().await else {
+                break;
+            };
+            let (path, res) = joined?;
+            done += 1;
+            match res {
+                Ok(()) => report.copied_to_remote += 1,
+                Err(e) if lost() => {
+                    dropped.get_or_insert(e);
+                }
+                Err(e) => report.failed.push(format!("could not send {path}: {e:#}")),
+            }
+            on_progress(FolderSyncProgress {
+                stage: "Sending files…".to_owned(),
+                done,
+                total: push_total,
+            });
+        }
+        if let Some(e) = dropped {
+            return Err(e);
+        }
+    }
+
+    // Pull remote-to-local files.
+    let pull_total = pull_files.len();
+    if pull_total > 0 {
+        let mut done = 0usize;
+        let mut queue = pull_files.into_iter();
+        let mut running = tokio::task::JoinSet::new();
+        let mut dropped = None;
+        loop {
+            while running.len() < PARALLEL && dropped.is_none() {
+                let Some((path, meta)) = queue.next() else {
+                    break;
+                };
+                let peer = peer.clone();
+                running.spawn(async move {
+                    let res = peer.get(&path, meta, None).await;
+                    (path, res)
+                });
+            }
+            let Some(joined) = running.join_next().await else {
+                break;
+            };
+            let (path, res) = joined?;
+            done += 1;
+            match res {
+                Ok(()) => report.copied_to_local += 1,
+                Err(e) if lost() => {
+                    dropped.get_or_insert(e);
+                }
+                Err(e) => report
+                    .failed
+                    .push(format!("could not download {path}: {e:#}")),
+            }
+            on_progress(FolderSyncProgress {
+                stage: "Downloading files…".to_owned(),
+                done,
+                total: pull_total,
+            });
+        }
+        if let Some(e) = dropped {
+            return Err(e);
+        }
+    }
+
+    Ok(())
 }
 
 /// `cl sync`: syncs once, or with `watch` keeps syncing whenever the source
@@ -4156,6 +5268,120 @@ mod tests {
         conn1.close(0u32.into(), b"done");
         conn2.close(0u32.into(), b"done");
         host.await?;
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn sync_1to1_mirror_and_merge_resolve_all_issues() -> Result<()> {
+        // 1) Mirror local -> remote resolves content mismatch, size mismatch,
+        //    only_local, only_remote, and cleans double sends.
+        let local = tempfile::tempdir()?;
+        let remote = tempfile::tempdir()?;
+        std::fs::write(local.path().join("same.txt"), b"identical")?;
+        std::fs::write(remote.path().join("same.txt"), b"identical")?;
+        std::fs::write(local.path().join("corrupt.bin"), b"abcd")?;
+        std::fs::write(remote.path().join("corrupt.bin"), b"wxyz")?;
+        std::fs::write(local.path().join("only_local.txt"), b"local")?;
+        std::fs::write(local.path().join("same (1).txt"), b"identical")?;
+        std::fs::write(remote.path().join("only_remote.txt"), b"remote")?;
+        std::fs::write(remote.path().join("same (1).txt"), b"identical")?;
+
+        let (server, cert) = net::test_server("127.0.0.1:0".parse()?)?;
+        let addr = server.local_addr()?;
+        let root = remote.path().to_path_buf();
+        tokio::spawn(async move {
+            let conn = server.accept().await.unwrap().await.unwrap();
+            serve(conn, "viewer".into(), root).await;
+        });
+        let client = net::lan_client("127.0.0.1:0".parse()?, cert.to_vec(), Traffic::Files)?;
+        let conn = client.connect(addr, net::CERT_NAME)?.await?;
+        let peer = Peer::single(
+            conn.clone(),
+            Arc::new(local.path().to_path_buf()),
+            "desk".into(),
+            false,
+        );
+
+        let audit = audit_peer_folders(&peer, "Checking…", &mut |_| {}).await?;
+        assert!(!audit.is_synced());
+        assert_eq!(audit.verified_files, 1);
+        assert_eq!(audit.content_mismatch, vec!["corrupt.bin"]);
+        assert_eq!(audit.only_local, vec!["only_local.txt"]);
+        assert_eq!(audit.only_remote, vec!["only_remote.txt"]);
+        assert_eq!(audit.double_send_count(), 2);
+
+        let report = sync_peer_folders_1to1(
+            &peer,
+            FolderSyncMode::MirrorLocalToRemote {
+                clean_source_double_sends: true,
+            },
+            &mut |_| {},
+        )
+        .await?;
+        assert!(report.failed.is_empty(), "failed: {:?}", report.failed);
+        assert!(report.audit.is_synced(), "audit: {:?}", report.audit);
+        assert_eq!(std::fs::read(remote.path().join("corrupt.bin"))?, b"abcd");
+        assert_eq!(
+            std::fs::read(remote.path().join("only_local.txt"))?,
+            b"local"
+        );
+        assert!(!remote.path().join("only_remote.txt").exists());
+        assert!(!local.path().join("same (1).txt").exists());
+        assert!(!remote.path().join("same (1).txt").exists());
+        conn.close(0u32.into(), b"done");
+
+        // 2) Merge both ways keeps unique files from both sides and resolves conflicts.
+        let local2 = tempfile::tempdir()?;
+        let remote2 = tempfile::tempdir()?;
+        std::fs::write(local2.path().join("from_local.txt"), b"L")?;
+        std::fs::write(remote2.path().join("from_remote.txt"), b"R")?;
+        std::fs::write(local2.path().join("shared.txt"), b"local_ver")?;
+        std::fs::write(remote2.path().join("shared.txt"), b"remote_version")?;
+        std::fs::write(remote2.path().join("from_remote (1).txt"), b"R")?;
+
+        let (server2, cert2) = net::test_server("127.0.0.1:0".parse()?)?;
+        let addr2 = server2.local_addr()?;
+        let root2 = remote2.path().to_path_buf();
+        tokio::spawn(async move {
+            let conn = server2.accept().await.unwrap().await.unwrap();
+            serve(conn, "viewer".into(), root2).await;
+        });
+        let client2 = net::lan_client("127.0.0.1:0".parse()?, cert2.to_vec(), Traffic::Files)?;
+        let conn2 = client2.connect(addr2, net::CERT_NAME)?.await?;
+        let peer2 = Peer::single(
+            conn2.clone(),
+            Arc::new(local2.path().to_path_buf()),
+            "desk".into(),
+            false,
+        );
+        let merge_report = sync_peer_folders_1to1(
+            &peer2,
+            FolderSyncMode::MergeBothWays {
+                clean_double_sends: true,
+                conflict: MergeConflict::Remote,
+            },
+            &mut |_| {},
+        )
+        .await?;
+        assert!(
+            merge_report.failed.is_empty(),
+            "failed: {:?}",
+            merge_report.failed
+        );
+        assert!(
+            merge_report.audit.is_synced(),
+            "audit: {:?}",
+            merge_report.audit
+        );
+        assert_eq!(std::fs::read(remote2.path().join("from_local.txt"))?, b"L");
+        assert_eq!(std::fs::read(local2.path().join("from_remote.txt"))?, b"R");
+        assert_eq!(
+            std::fs::read(local2.path().join("shared.txt"))?,
+            b"remote_version"
+        );
+        assert!(!remote2.path().join("from_remote (1).txt").exists());
+        conn2.close(0u32.into(), b"done");
+
         Ok(())
     }
 }

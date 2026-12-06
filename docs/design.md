@@ -1072,24 +1072,27 @@ source every 2 s (local) or 10 s (remote listing). It syncs when the source
 differs from the last synced listing and has stayed the same across two looks,
 and does a full pass every 10 minutes, or 1 minute after a pass with failures.
 
-The launcher sends dropped files and folders with one child `cl send` process
-(and downloads remote files or folders with `cl get`), both shown as
-`File transfer` sessions. **Browse files** opens the split view. Each pane lists
-the current folder independently. The remote pane uses the existing
-Tailscale folder listing endpoint. Its optional modification-time extension
+The launcher's sole file-transfer UI is the two-pane split browser, opened via
+**Browse & sync files** in the **File transfers** card (dropped files also send
+directly via `cl send --replace`). Each pane lists the current folder
+independently, separates mounted drives into highlighted drive chips with an
+active-drive badge in the pane header, and uses the existing Tailscale folder
+listing endpoint for the remote side (whose optional modification-time extension
 follows `FolderFiles` and is omitted if the response would exceed the frame
-limit. Older hosts still supply names and sizes. Each copy passes the current
+limit; older hosts still supply names and sizes). Each copy passes the current
 destination to `cl send --replace` or `cl get --replace` (which atomically
 replace differing files via `SyncOp::Put` / `SyncOp::Get` and skip identical
-ones instead of saving numbered `(1)` duplicates). **Check all files** runs
-`sync::verify_folders`, recursively listing both folders via `SyncOp::List` and
-comparing SHA-256 digests (`SyncOp::Hash`) on every same-sized file. **Check
-extras** runs `sync::check_extras` to find one-sided extra entries and numbered
-double-send copies (`name (1).ext` beside `name.ext`), and **Remove extras…**
-deletes the chosen double sends or side-specific extras via `sync::remove_extras`
-(files before folders, deepest paths first). The launcher parses aggregate folder progress and ETA from the child process,
-alongside launcher-only records for the source path, sampled file, and files
-confirmed in the current pass.
+ones instead of saving numbered `(1)` duplicates). **Sync** opens the 1-to-1
+sync dialog and runs `sync::audit_folders`, recursively listing both folders via
+`SyncOp::List`, comparing SHA-256 digests (`SyncOp::Hash`) on every same-sized
+file, and detecting one-sided extras, type mismatches, and numbered double-send
+copies (`name (1).ext` beside `name.ext`). From the dialog,
+`sync::sync_folders_1to1` resolves all issues (mirror local → remote, mirror
+remote → local, two-way merge with conflict preference, or clean double sends)
+and re-audits both trees by SHA-256 to confirm a 1-to-1 match. The launcher
+parses aggregate folder progress and ETA from the child process, alongside
+launcher-only records for the source path, sampled file, and files confirmed in
+the current pass.
 
 ### Scheduled backups
 

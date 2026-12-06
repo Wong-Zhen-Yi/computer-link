@@ -14,12 +14,10 @@ use eframe::egui;
 mod backups;
 mod dialogs;
 mod files;
-mod folders;
 #[cfg(any(target_os = "linux", windows))]
 mod internet_sharing;
 mod phone;
 mod power;
-mod receiver;
 mod screen;
 mod setup;
 mod tailscale;
@@ -252,16 +250,6 @@ impl TransferStatus {
         }
         Some(self.source.clone())
     }
-}
-
-/// A recently finished incoming file transfer on this computer's host.
-#[derive(Clone)]
-pub(super) struct RecentReceived {
-    pub(super) peer: String,
-    pub(super) file: String,
-    pub(super) folder: String,
-    pub(super) bytes: u64,
-    pub(super) finished_at: Instant,
 }
 
 impl Proc {
@@ -918,13 +906,6 @@ impl Session {
 /// What a native file dialog is choosing.
 #[derive(Clone, Copy, PartialEq)]
 enum Pick {
-    /// Files to queue for sending.
-    Files,
-    /// A folder to queue for sending.
-    Folder,
-    /// The sync dialog's folder on this computer.
-    /// Where downloaded files are saved in the Get files dialog.
-    GetDestination,
     /// Where received files are saved on this computer.
     ReceivedFolder,
 }
@@ -941,60 +922,6 @@ struct LoadWatch {
     port: u16,
     route: Route,
     watcher: crate::load::Watcher,
-}
-
-#[derive(Debug, Clone, PartialEq, Eq)]
-struct SendPreviewTarget {
-    device: String,
-    port: u16,
-    route: Route,
-    folder: Option<String>,
-}
-
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub(super) enum SendItemPreview {
-    Checking,
-    Status(crate::sync::SendItemStatus),
-}
-
-#[derive(Default)]
-struct SendPreview {
-    target: Option<SendPreviewTarget>,
-    items: HashMap<PathBuf, SendItemPreview>,
-    rx: Option<tokio::sync::mpsc::UnboundedReceiver<(PathBuf, crate::sync::SendItemStatus)>>,
-    task: Option<tokio::task::AbortHandle>,
-}
-
-impl SendPreview {
-    fn poll(&mut self) {
-        let Some(rx) = &mut self.rx else {
-            return;
-        };
-        loop {
-            match rx.try_recv() {
-                Ok((path, status)) => {
-                    if self.items.contains_key(&path) {
-                        self.items.insert(path, SendItemPreview::Status(status));
-                    }
-                }
-                Err(tokio::sync::mpsc::error::TryRecvError::Empty) => break,
-                Err(tokio::sync::mpsc::error::TryRecvError::Disconnected) => {
-                    self.rx = None;
-                    self.task = None;
-                    break;
-                }
-            }
-        }
-    }
-
-    fn clear(&mut self) {
-        if let Some(task) = self.task.take() {
-            task.abort();
-        }
-        self.rx = None;
-        self.target = None;
-        self.items.clear();
-    }
 }
 
 struct Gui {
@@ -1028,8 +955,6 @@ struct Gui {
     decoder: String,
     host: hosting::State,
     host_transfers: Vec<crate::transfer::ActiveTransfer>,
-    prev_host_transfers: Vec<crate::transfer::ActiveTransfer>,
-    recent_received: Vec<RecentReceived>,
     /// Optional file-transfer speed limit in MB/s (`None` = unlimited).
     transfer_speed_limit_mbps: Option<f64>,
     /// Draft text for custom speed limit entry in the UI.
@@ -1052,22 +977,14 @@ struct Gui {
     sessions: Vec<Session>,
     next_session_id: u64,
     terminal: terminal::Pane,
-    /// Files and folders dropped on the launcher, waiting for a device to
-    /// send them to. Folders are synced (`cl sync`).
-    outgoing: Vec<PathBuf>,
     /// The folder on each host that files sent from here go to, when it
     /// isn't the host's own received-files folder.
     send_folders: HashMap<String, String>,
-    /// Read-only destination check for queued outgoing files and folders.
-    send_preview: SendPreview,
     /// Folders backed up to a host on a schedule while the launcher is open.
     backups: backups::Backups,
     wake_settings: HashMap<String, power::WakeSettings>,
     power_dialog: Option<power::Dialog>,
     phone_pairing: Option<phone::Pairing>,
-    /// The open "choose a folder" window.
-    browser: Option<folders::Browser>,
-    /// The open "Sync a folder" dialog.
     /// The open native file dialog and what it is for.
     picking: Option<(Pick, tokio::sync::oneshot::Receiver<Vec<PathBuf>>)>,
     /// The Setup dialog and the `cl config` run it shows.
@@ -1147,8 +1064,6 @@ impl Gui {
             decoder: stored("decoder").unwrap_or_default(),
             host: hosting::State::Stopped,
             host_transfers: Vec::new(),
-            prev_host_transfers: Vec::new(),
-            recent_received: Vec::new(),
             transfer_speed_limit_mbps: stored("transfer_speed_limit_mbps")
                 .and_then(|v| v.parse::<f64>().ok())
                 .filter(|v| v.is_finite() && *v > 0.0),
@@ -1168,18 +1083,15 @@ impl Gui {
                 stored("terminal_open").as_deref() != Some("false"),
                 stored("terminal_zoom").and_then(|z| z.parse().ok()),
             ),
-            outgoing: Vec::new(),
             send_folders: stored("send_folders")
                 .and_then(|json| serde_json::from_str(&json).ok())
                 .unwrap_or_default(),
-            send_preview: SendPreview::default(),
             backups: backups::Backups::default(),
             wake_settings: stored("wake_settings")
                 .and_then(|json| serde_json::from_str(&json).ok())
                 .unwrap_or_default(),
             power_dialog: None,
             phone_pairing: None,
-            browser: None,
             picking: None,
             setup: setup::Setup::default(),
             show_setup: false,
@@ -1541,67 +1453,20 @@ impl Gui {
     /// Also records incoming transfers that just finished so the receiver UI
     /// can show verified files with an Open action.
     fn active_host_transfers(&mut self) -> Vec<crate::transfer::ActiveTransfer> {
-        let current = {
-            #[cfg(any(target_os = "linux", windows))]
+        #[cfg(any(target_os = "linux", windows))]
+        {
+            self.host_transfers.clone()
+        }
+        #[cfg(not(any(target_os = "linux", windows)))]
+        {
+            if let Some(host) = &mut self.foreground_host
+                && host.running()
             {
-                self.host_transfers.clone()
-            }
-            #[cfg(not(any(target_os = "linux", windows)))]
-            {
-                if let Some(host) = &mut self.foreground_host
-                    && host.running()
-                {
-                    host.status().host_transfers
-                } else {
-                    Vec::new()
-                }
-            }
-        };
-        for prev in &self.prev_host_transfers {
-            if prev.direction == crate::transfer::Direction::Incoming
-                && !current.iter().any(|t| t.id == prev.id)
-            {
-                self.recent_received.insert(
-                    0,
-                    RecentReceived {
-                        peer: prev.peer.clone(),
-                        file: prev.file.clone(),
-                        folder: prev.folder.clone(),
-                        bytes: prev.total.max(prev.done),
-                        finished_at: Instant::now(),
-                    },
-                );
-                self.recent_received.truncate(20);
+                host.status().host_transfers
+            } else {
+                Vec::new()
             }
         }
-        self.prev_host_transfers.clone_from(&current);
-        current
-    }
-
-    /// Sends all queued files and folders in one `cl send` transfer.
-    fn send_files(&mut self, ctx: &egui::Context, target: String, label: String) {
-        if self.outgoing.is_empty() {
-            return;
-        }
-        let chosen = self.send_folders.get(&target).cloned();
-        let paths = self.outgoing.clone();
-        if self.send_paths_to(ctx, target, label, paths, chosen) {
-            self.outgoing.clear();
-            self.send_preview.clear();
-        }
-    }
-
-    /// Sends `paths` to `target` into `dest` (or the host's received-files folder
-    /// when `None`), honoring the user's optional transfer speed limit.
-    pub(super) fn send_paths_to(
-        &mut self,
-        ctx: &egui::Context,
-        target: String,
-        label: String,
-        paths: Vec<PathBuf>,
-        dest: Option<String>,
-    ) -> bool {
-        self.send_paths_with_options(ctx, target, label, paths, dest, false)
     }
 
     /// Sends `paths` to `target` into `dest`, atomically replacing existing
@@ -1662,89 +1527,6 @@ impl Gui {
             }),
             ctx,
         )
-    }
-
-    /// Keeps the destination skip-preview in sync with the queued items,
-    /// selected device, route, port, and destination folder.
-    pub(super) fn sync_send_preview(&mut self, ctx: &egui::Context, target: &str, available: bool) {
-        self.send_preview.poll();
-        if !available || target.is_empty() || self.outgoing.is_empty() {
-            self.send_preview.clear();
-            return;
-        }
-        let desired = SendPreviewTarget {
-            device: target.to_owned(),
-            port: self.remote_port,
-            route: self.route_to(target),
-            folder: self.send_folders.get(target).cloned(),
-        };
-        if self.send_preview.target.as_ref() != Some(&desired) {
-            self.send_preview.clear();
-            self.send_preview.target = Some(desired.clone());
-        }
-        self.send_preview
-            .items
-            .retain(|path, _| self.outgoing.contains(path));
-
-        let missing: Vec<PathBuf> = self
-            .outgoing
-            .iter()
-            .filter(|path| !self.send_preview.items.contains_key(*path))
-            .cloned()
-            .collect();
-        if missing.is_empty() {
-            return;
-        }
-        // Cancel any previous in-flight check and re-check all unconfirmed items together.
-        if let Some(task) = self.send_preview.task.take() {
-            task.abort();
-        }
-        let to_check: Vec<PathBuf> = self
-            .outgoing
-            .iter()
-            .filter(|path| {
-                !matches!(
-                    self.send_preview.items.get(*path),
-                    Some(SendItemPreview::Status(_))
-                )
-            })
-            .cloned()
-            .collect();
-        for path in &to_check {
-            self.send_preview
-                .items
-                .insert(path.clone(), SendItemPreview::Checking);
-        }
-        let (tx, rx) = tokio::sync::mpsc::unbounded_channel();
-        let ctx = ctx.clone();
-        let handle = self.rt.spawn(async move {
-            crate::sync::preview_send(
-                &desired.device,
-                desired.port,
-                desired.route,
-                desired.folder.as_deref(),
-                &to_check,
-                |path, status| {
-                    let _ = tx.send((path, status));
-                    ctx.request_repaint();
-                },
-            )
-            .await;
-            ctx.request_repaint();
-        });
-        self.send_preview.rx = Some(rx);
-        self.send_preview.task = Some(handle.abort_handle());
-    }
-
-    /// Downloads remote files or folders with `cl get`.
-    pub(super) fn get_files(
-        &mut self,
-        ctx: &egui::Context,
-        target: String,
-        paths: Vec<String>,
-        to: Option<String>,
-    ) -> bool {
-        self.get_files_with_options(ctx, target, paths, to, false)
     }
 
     /// Downloads remote files or folders with `cl get --replace`, atomically
@@ -2224,24 +2006,7 @@ impl Gui {
         let ctx = ctx.clone();
         self.rt.spawn(async move {
             let dialog = rfd::AsyncFileDialog::new();
-            let chosen = match what {
-                Pick::Files => dialog
-                    .set_title("Files to send")
-                    .pick_files()
-                    .await
-                    .unwrap_or_default(),
-                Pick::Folder => dialog
-                    .set_title("Folder to send")
-                    .pick_folder()
-                    .await
-                    .into_iter()
-                    .collect(),
-                Pick::GetDestination => dialog
-                    .set_title("Folder to save downloaded files")
-                    .pick_folder()
-                    .await
-                    .into_iter()
-                    .collect(),
+            let chosen: Vec<_> = match what {
                 Pick::ReceivedFolder => dialog
                     .set_title("Folder for received files")
                     .pick_folder()
@@ -2268,18 +2033,6 @@ impl Gui {
         let what = *what;
         self.picking = None;
         match what {
-            Pick::Files | Pick::Folder => {
-                for path in paths {
-                    if !self.outgoing.contains(&path) {
-                        self.outgoing.push(path);
-                    }
-                }
-            }
-            Pick::GetDestination => {
-                if let (Some(browser), Some(path)) = (&mut self.browser, paths.first()) {
-                    browser.save_to = path.display().to_string();
-                }
-            }
             Pick::ReceivedFolder => {
                 if let Some(path) = paths.into_iter().next() {
                     self.set_received(Some(path));
@@ -2537,7 +2290,6 @@ mod tests {
         };
         render(&mut app, &mut frame, 1380.0, vec![]);
         assert_eq!(app.selection.device, "studio");
-        app.outgoing.push("queued.txt".into());
         let output = render(&mut app, &mut frame, 1380.0, vec![]);
         let pos = output
             .shapes
@@ -2566,7 +2318,6 @@ mod tests {
             );
         }
         assert_eq!(app.selection.device, "workshop");
-        assert_eq!(app.outgoing, vec![PathBuf::from("queued.txt")]);
         render(&mut app, &mut frame, 560.0, vec![]);
     }
 

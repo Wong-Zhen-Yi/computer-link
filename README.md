@@ -405,20 +405,22 @@ window acts on it.
   device's desktop is in use and follow the **Connect over** choice (LAN when
   both devices share one, by default). Running transfers show below the lanes,
   and **Speed:** in the card header limits how fast they go.
-- **Browse files.** Open the split browser from the **File transfers** card.
-  Each computer has its own folder history, Up button, shortcuts, and clickable
-  path. Double-click a folder to open it, or use the checkboxes to select several
-  files and folders. Sort by clicking a column header or using **Sort** when
-  some columns are hidden. The panes stack in narrow windows. **Send** and
-  **Get** copy into the folder open on the other pane, shown beneath the
-  selection, skipping already-identical files and replacing differing copies in
-  place (`--replace`) so both folders converge to a 100% match. Click **Check
-  all files** in the header to recursively verify every file in both open
-  folders (including subfolders) by SHA-256, or **Check extras** to scan for
-  extra files and numbered double sends (`file (1).ext`) and remove them via
-  **Remove extras…**. **Transfer activity** shows the source path, destination, bytes copied, and speed. Folder transfers show the
-  current file, the number of files confirmed in the current pass, and the
-  estimated time left across that pass once enough data has moved.
+- **Browse & sync files.** Open the two-pane file browser from the **File
+  transfers** card (the sole file-transfer interface). Each computer has its own
+  folder history, Up button, shortcuts, highlighted drive chips (with an active
+  drive badge in the pane header), and clickable path. Double-click a folder to
+  open it, or use the checkboxes to select several files and folders. Sort by
+  clicking a column header or using **Sort** when some columns are hidden. The
+  panes stack in narrow windows. **Send** and **Get** copy into the folder open
+  on the other pane, shown beneath the selection, skipping already-identical
+  files and replacing differing copies in place (`--replace`) so both folders
+  converge to a 100% match. Click **Sync** in the header to recursively check
+  every file by SHA-256, find extras, mismatches, and numbered double sends
+  (`file (1).ext`), and resolve all issues to a 1-to-1 sync (mirror either
+  direction, merge both ways, or clean double sends). **Transfer activity**
+  shows the source path, destination, bytes copied, and speed. Folder transfers
+  show the current file, the number of files confirmed in the current pass, and
+  the estimated time left across that pass once enough data has moved.
 - **Sessions** shows outgoing sessions, file transfers and desktop streaming
   stats. **Activity**, at the bottom, shows session logs. Its one-line
   summary leaves out the causes of an error; expand it or hover the line for

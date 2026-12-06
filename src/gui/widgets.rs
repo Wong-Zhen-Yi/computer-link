@@ -30,6 +30,7 @@ pub enum Icon {
     Down,
     Up,
     Home,
+    Drive,
     Check,
     /// An arrow into a tray, for downloading an update.
     Update,
@@ -178,6 +179,11 @@ pub fn paint_icon(painter: &Painter, rect: Rect, icon: Icon, color: Color32) {
             path(&[(3.5, 11.5), (12.0, 4.0), (20.5, 11.5)]);
             path(&[(6.0, 10.0), (6.0, 19.5), (18.0, 19.5), (18.0, 10.0)]);
             path(&[(10.0, 19.5), (10.0, 14.0), (14.0, 14.0), (14.0, 19.5)]);
+        }
+        Icon::Drive => {
+            boxed(3.0, 6.0, 18.0, 12.0);
+            path(&[(3.5, 13.5), (20.5, 13.5)]);
+            painter.circle_filled(at(17.5, 15.8), 1.1 * unit, color);
         }
         Icon::Check => {
             path(&[(4.5, 12.5), (9.5, 17.5), (19.5, 6.5)]);

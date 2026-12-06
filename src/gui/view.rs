@@ -11,13 +11,12 @@ use eframe::egui::{
 
 use super::widgets::{self, Button, Icon, Kind};
 use super::{
-    AppState, Device, Gui, LOCAL_NETWORK_LABEL, LoadWatch, SendItemPreview, Session, backups,
-    screen, terminal, theme,
+    AppState, Device, Gui, LOCAL_NETWORK_LABEL, LoadWatch, Session, backups, screen, terminal,
+    theme,
 };
 use crate::lan::Route;
 use crate::profile::Profile;
 use crate::proto::HostLoad;
-use crate::sync::SendItemStatus;
 use crate::tailnet::{self, Node};
 use crate::{hosting, load, media, traffic};
 
@@ -33,7 +32,6 @@ const TERMINAL_MIN_SCREEN: f32 = 360.0;
 const GAP: f32 = 14.0;
 const SESSION_ROW: f32 = 52.0;
 const TRANSFER_ROW: f32 = 66.0;
-const QUEUED_FILE_ROW: f32 = 42.0;
 /// The device filter's id, so the list's arrow keys know when it has focus.
 const FILTER: &str = "device_filter";
 /// Whether `hosting::startup_status` says Host at sign-in is on but its
@@ -235,9 +233,7 @@ impl Gui {
             .map(|m| m.short_name())
             .unwrap_or("This computer");
         let host_transfers = self.active_host_transfers();
-        let selected_target = self.selection.device.clone();
         let can_share = self.selected_can_share(&net);
-        self.sync_send_preview(&ctx, &selected_target, can_share);
 
         let wide = ui.available_width() >= SIDEBAR_FROM;
         if wide {
@@ -302,8 +298,6 @@ impl Gui {
         if self.host_settings {
             self.host_settings_window(&ctx);
         }
-        // Before the folder browser, which opens over it.
-        self.folder_window(&ctx, me);
         self.setup_window(&ctx);
         if self.tailscale.show(self.rt.handle(), &ctx) {
             self.refresh(ctx.clone(), true);
@@ -522,12 +516,26 @@ impl Gui {
     }
 
     fn take_dropped_files(&mut self, ctx: &egui::Context) {
-        for file in ctx.input(|i| i.raw.dropped_files.clone()) {
-            // Folders are synced when sent.
-            let path = file.path().to_path_buf();
-            if !self.outgoing.contains(&path) {
-                self.outgoing.push(path);
-            }
+        let paths: Vec<std::path::PathBuf> = ctx
+            .input(|i| i.raw.dropped_files.clone())
+            .into_iter()
+            .map(|f| f.path().to_path_buf())
+            .collect();
+        if paths.is_empty() {
+            return;
+        }
+        if let Some(browser) = &self.two_pane {
+            let target = browser.device.clone();
+            let dest = browser
+                .remote_path()
+                .map(str::to_owned)
+                .or_else(|| self.send_folders.get(&target).cloned());
+            self.send_paths_to_replace(ctx, target.clone(), target, paths, dest);
+        } else if !self.selection.device.is_empty() {
+            let target = self.selection.device.clone();
+            let dest = self.send_folders.get(&target).cloned();
+            self.open_two_pane(ctx, target.clone());
+            self.send_paths_to_replace(ctx, target.clone(), target, paths, dest);
         }
     }
 
@@ -1210,14 +1218,13 @@ impl Gui {
         let transfers = if !show_transfers_here {
             0.0
         } else {
-            let queued = self.outgoing.len().min(4) as f32 * (QUEUED_FILE_ROW + 1.0);
             let active = transfer_sessions + host_transfers.len();
-            let active_h = if active == 0 {
-                0.0
+            let body_h = if active == 0 {
+                38.0
             } else {
                 active.min(4) as f32 * (TRANSFER_ROW + 1.0) + 1.0
             };
-            43.0 + 114.0 + queued + active_h + GAP
+            43.0 + body_h + GAP
         };
         let backups = match self.backups.list.len() {
             0 => 0.0,
@@ -2033,299 +2040,6 @@ fn session_row(ui: &mut Ui, session: &mut Session, launcher_xid: Option<u32>) ->
         }
     }
     false
-}
-
-/// One queued file or folder in the File transfers box, with its source path,
-/// size, confirmed destination skip status, and remove button.
-pub(super) fn queued_file_row(
-    ui: &mut Ui,
-    path: &std::path::Path,
-    preview: Option<&SendItemPreview>,
-    me: &str,
-    target: &str,
-    dest: &str,
-) -> bool {
-    let name = path
-        .file_name()
-        .map(|n| n.to_string_lossy().into_owned())
-        .unwrap_or_else(|| path.display().to_string());
-    let parent = path
-        .parent()
-        .map(|p| p.display().to_string())
-        .filter(|s| !s.is_empty());
-    let meta = std::fs::metadata(path).ok();
-    let is_dir = meta.as_ref().is_some_and(|m| m.is_dir());
-
-    let (badge, checking, fully_skipped, skip_note) = match preview {
-        Some(SendItemPreview::Checking) => {
-            (None, true, false, Some("Checking destination…".into()))
-        }
-        Some(SendItemPreview::Status(SendItemStatus::FileSkipped)) => (
-            Some(("Skipped".to_owned(), theme::AMBER, theme::AMBER_SOFT)),
-            false,
-            true,
-            Some(format!(
-                "Will be skipped: identical copy already exists on {target}"
-            )),
-        ),
-        Some(SendItemPreview::Status(SendItemStatus::Folder {
-            total_files,
-            skipped_files,
-            to_send_files,
-            mkdir_count,
-            ..
-        })) => {
-            if *skipped_files > 0 && *to_send_files == 0 && *mkdir_count == 0 {
-                (
-                    Some(("Skipped".to_owned(), theme::AMBER, theme::AMBER_SOFT)),
-                    false,
-                    true,
-                    Some(format!(
-                        "All {total_files} files already match {target}; nothing to transfer"
-                    )),
-                )
-            } else if *skipped_files > 0 {
-                (
-                    Some((
-                        format!("{skipped_files} of {total_files} skipped"),
-                        theme::AMBER,
-                        theme::AMBER_SOFT,
-                    )),
-                    false,
-                    false,
-                    Some(format!(
-                        "{skipped_files} of {total_files} files already match {target}; \
-                         {to_send_files} will be sent"
-                    )),
-                )
-            } else {
-                (None, false, false, None)
-            }
-        }
-        _ => (None, false, false, None),
-    };
-
-    let size_text = match (is_dir, preview, &meta) {
-        (
-            true,
-            Some(SendItemPreview::Status(SendItemStatus::Folder {
-                total_files,
-                skipped_files,
-                to_send_files,
-                to_send_bytes,
-                mkdir_count,
-            })),
-            _,
-        ) => {
-            if *skipped_files > 0 && *to_send_files == 0 && *mkdir_count == 0 {
-                "all identical".to_owned()
-            } else if *to_send_files > 0 {
-                format!(
-                    "{to_send_files} to send · {}",
-                    crate::transfer::size(*to_send_bytes)
-                )
-            } else if *total_files == 0 {
-                "empty folder".to_owned()
-            } else {
-                "folder".to_owned()
-            }
-        }
-        (true, _, _) => "folder".to_owned(),
-        (false, _, Some(m)) => crate::transfer::size(m.len()),
-        (false, _, None) => String::new(),
-    };
-
-    let (rect, response) = widgets::row(ui, QUEUED_FILE_ROW, Sense::hover());
-    let icon = if is_dir { Icon::Folder } else { Icon::File };
-    let icon_color = if fully_skipped {
-        theme::AMBER
-    } else if is_dir {
-        theme::ACCENT
-    } else {
-        theme::FAINT
-    };
-    let square =
-        Rect::from_center_size(pos2(rect.left() + 24.0, rect.center().y), Vec2::splat(15.0));
-    widgets::paint_icon(ui.painter(), square, icon, icon_color);
-
-    let size_color = if fully_skipped {
-        theme::FAINT
-    } else {
-        theme::MUTED
-    };
-    let size_rect = if !size_text.is_empty() {
-        widgets::text(
-            ui.painter(),
-            pos2(rect.right() - 44.0, rect.center().y),
-            Align2::RIGHT_CENTER,
-            size_text,
-            theme::regular(11.5),
-            size_color,
-            135.0,
-        )
-    } else {
-        Rect::from_min_size(pos2(rect.right() - 44.0, rect.center().y), Vec2::ZERO)
-    };
-
-    let left = rect.left() + 42.0;
-    let right_limit = (size_rect.left() - 10.0).max(left + 40.0);
-    let top_y = if parent.is_some() {
-        rect.top() + 14.0
-    } else {
-        rect.center().y
-    };
-
-    let reserve_badge = if let Some((label, _, _)) = &badge {
-        (label.len() as f32 * 6.8 + 20.0).min(140.0)
-    } else if checking {
-        76.0
-    } else {
-        0.0
-    };
-    let name_color = if fully_skipped {
-        theme::MUTED
-    } else {
-        theme::TEXT
-    };
-    let name_max = (right_limit - left - reserve_badge).max(40.0);
-    let name_rect = widgets::text(
-        ui.painter(),
-        pos2(left, top_y),
-        Align2::LEFT_CENTER,
-        name.clone(),
-        theme::semibold(13.0),
-        name_color,
-        name_max,
-    );
-    let badge_x = name_rect.right() + 8.0;
-    if let Some((label, color, fill)) = &badge {
-        if badge_x + 48.0 <= right_limit {
-            widgets::paint_badge(ui.painter(), pos2(badge_x, top_y), label, *color, *fill);
-        }
-    } else if checking && badge_x + 56.0 <= right_limit {
-        widgets::text(
-            ui.painter(),
-            pos2(badge_x, top_y),
-            Align2::LEFT_CENTER,
-            "Checking…",
-            theme::regular(11.5),
-            theme::FAINT,
-            right_limit - badge_x,
-        );
-    }
-
-    if let Some(parent_path) = parent {
-        widgets::text(
-            ui.painter(),
-            pos2(left, rect.bottom() - 11.0),
-            Align2::LEFT_CENTER,
-            parent_path,
-            theme::regular(11.5),
-            theme::FAINT,
-            right_limit - left,
-        );
-    }
-
-    let mut hover = if target.is_empty() {
-        path.display().to_string()
-    } else {
-        format!("{}\n{me} → {target} ({dest})", path.display())
-    };
-    if let Some(note) = skip_note {
-        hover.push('\n');
-        hover.push_str(&note);
-    }
-    response.on_hover_text(hover);
-
-    let label = format!("Remove {name}");
-    let area = Rect::from_center_size(
-        pos2(rect.right() - 24.0, rect.center().y),
-        Vec2::splat(24.0),
-    );
-    widgets::place(
-        ui,
-        area,
-        Button::icon_only(Icon::Close, &label).height(24.0),
-    )
-    .clicked()
-}
-
-pub(super) fn queued_summary(
-    outgoing: &[std::path::PathBuf],
-    previews: &std::collections::HashMap<std::path::PathBuf, SendItemPreview>,
-    target: &str,
-) -> String {
-    if outgoing.is_empty() {
-        return "Drop files or folders here, or choose with Add…".to_owned();
-    }
-    let mut files = 0usize;
-    let mut folders = 0usize;
-    let mut file_bytes = 0u64;
-    let mut checking = false;
-    let mut skipped_files = 0usize;
-    let mut all_confirmed_skipped = true;
-
-    for path in outgoing {
-        if let Ok(meta) = std::fs::metadata(path) {
-            if meta.is_dir() {
-                folders += 1;
-            } else {
-                files += 1;
-                file_bytes = file_bytes.saturating_add(meta.len());
-            }
-        } else {
-            files += 1;
-        }
-        match previews.get(path) {
-            Some(SendItemPreview::Checking) => {
-                checking = true;
-                all_confirmed_skipped = false;
-            }
-            Some(SendItemPreview::Status(SendItemStatus::FileSkipped)) => {
-                skipped_files += 1;
-            }
-            Some(SendItemPreview::Status(SendItemStatus::Folder {
-                skipped_files: sf,
-                to_send_files,
-                mkdir_count,
-                ..
-            })) => {
-                skipped_files += *sf;
-                if *sf == 0 || *to_send_files > 0 || *mkdir_count > 0 {
-                    all_confirmed_skipped = false;
-                }
-            }
-            _ => {
-                all_confirmed_skipped = false;
-            }
-        }
-    }
-
-    let mut parts = Vec::new();
-    match (files, folders) {
-        (f, 0) => parts.push(format!(
-            "{f} {} · {}",
-            if f == 1 { "file" } else { "files" },
-            crate::transfer::size(file_bytes)
-        )),
-        (0, d) => parts.push(format!("{d} {}", if d == 1 { "folder" } else { "folders" })),
-        (f, d) => parts.push(format!(
-            "{f} {}, {d} {}",
-            if f == 1 { "file" } else { "files" },
-            if d == 1 { "folder" } else { "folders" }
-        )),
-    }
-    if checking {
-        parts.push("Checking destination…".to_owned());
-    } else if all_confirmed_skipped && !target.is_empty() {
-        parts.push(format!("all already on {target}"));
-    } else if skipped_files > 0 {
-        parts.push(format!(
-            "{skipped_files} {} will be skipped",
-            if skipped_files == 1 { "file" } else { "files" }
-        ));
-    }
-    parts.join(" · ")
 }
 
 struct TransferRowView<'a> {
