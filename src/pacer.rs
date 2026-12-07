@@ -1582,4 +1582,31 @@ mod tests {
             "expected sustained 8% packet loss to step down bitrate from {start}, got {actions:?}"
         );
     }
+
+    #[test]
+    fn reorder_wait_excluded_from_arrival_does_not_trigger_false_congestion_cut() {
+        for (profile, reorder_wait) in [(Profile::Game, 40 * MS), (Profile::Work, 80 * MS)] {
+            let mut p = Pacer::new(Config::new(profile, 30_000));
+            let mut r = Receiver::new(profile);
+            p.encoded(Duration::ZERO, frame(0, true));
+            p.delivered(4 * MS, 0);
+            assert!(r.arrived(4 * MS, 0, true, Duration::ZERO, 0));
+
+            // Frame 1 was lost; frame 2 arrived on time over the wire (encoded at
+            // 32 ms, arrived at 36 ms) but waited `reorder_wait` in ReorderBuffer.
+            let yielded_at = 36 * MS + reorder_wait;
+            let arrived = yielded_at.saturating_sub(reorder_wait);
+            assert_eq!(r.arrive(arrived, 2, false, 32 * MS, 0), Arrival::SkipGap);
+            let urgent = r.take_urgent_feedback(yielded_at).unwrap();
+            assert!(urgent.need_keyframe);
+            assert_eq!(urgent.queue_delay, Duration::ZERO);
+
+            let actions = p.feedback(yielded_at + 4 * MS, urgent);
+            assert!(actions.contains(&Action::RequestKeyframe));
+            assert!(
+                !actions.iter().any(|a| matches!(a, Action::SetBitrate(_))),
+                "{profile} should not cut bitrate on a single reorder timeout: {actions:?}"
+            );
+        }
+    }
 }

@@ -2492,13 +2492,16 @@ async fn receive_video(
         }
     });
     let _reporter = AbortOnDrop(reporter);
-    while let Some((id, frame)) = frames.next().await? {
+    while let Some((id, frame, reorder_wait)) = frames.next().await? {
         let backlog = queued_frames(&src);
         let now = started.elapsed();
+        // Exclude local reorder-buffer hold time so a missing frame waiting out
+        // `grace` isn't reported to the host as network queueing delay.
+        let arrived = now.saturating_sub(reorder_wait);
         let (arrival, urgent) = {
             let mut r = receiver.lock().unwrap();
             let arrival = r.arrive(
-                now,
+                arrived,
                 id,
                 frame.keyframe,
                 Duration::from_micros(frame.timestamp_us),

@@ -426,9 +426,10 @@ pub struct Frames {
 }
 
 impl Frames {
-    /// The next frame and its id. Frames the host cancelled are skipped.
+    /// The next frame, its id, and how long it waited in the local reorder
+    /// buffer after arriving over QUIC. Frames the host cancelled are skipped.
     /// `None` once the host stops sending.
-    pub async fn next(&mut self) -> Result<Option<(u64, VideoFrame)>> {
+    pub async fn next(&mut self) -> Result<Option<(u64, VideoFrame, Duration)>> {
         loop {
             let now = tokio::time::Instant::now();
             while let Ok(event) = self.events.try_recv() {
@@ -441,7 +442,7 @@ impl Frames {
                 if let Some(telemetry) = &self.telemetry {
                     telemetry.record_reorder(outcome);
                 }
-                return Ok(Some((id, frame)));
+                return Ok(Some((id, frame, outcome.wait)));
             }
             let event = match self.buffer.reorder_deadline {
                 Some(deadline) => tokio::select! {
@@ -459,7 +460,7 @@ impl Frames {
                         if let Some(telemetry) = &self.telemetry {
                             telemetry.record_reorder(outcome);
                         }
-                        return Ok(Some((id, frame)));
+                        return Ok(Some((id, frame, outcome.wait)));
                     }
                     return match self.conn.close_reason() {
                         Some(reason) => Err(anyhow!(reason)),
@@ -632,7 +633,7 @@ mod tests {
         let (mut frames, _, _) =
             accept(viewer.clone(), false, Profile::Game.reorder_policy(), None);
         for id in 0..5 {
-            let (got, frame) = frames.next().await.unwrap().unwrap();
+            let (got, frame, _) = frames.next().await.unwrap().unwrap();
             assert_eq!(got, id);
             assert_eq!(frame.timestamp_us, id);
             assert_eq!(frame.keyframe, id == 0);
@@ -663,12 +664,12 @@ mod tests {
         sender.send(2, f2);
 
         let (mut frames, _, _) = accept(viewer.clone(), true, Profile::Game.reorder_policy(), None);
-        let (id0, got0) = frames.next().await.unwrap().unwrap();
+        let (id0, got0, _) = frames.next().await.unwrap().unwrap();
         assert_eq!(id0, 0);
         assert_eq!(got0.host, Some(crate::proto::HostTimings::default()));
         assert_eq!(got0.data, vec![0; 1200]);
 
-        let (id2, got2) = frames.next().await.unwrap().unwrap();
+        let (id2, got2, _) = frames.next().await.unwrap().unwrap();
         assert_eq!(id2, 2);
         assert_eq!(got2.host.unwrap().encode_us, 3_500);
         assert!(got2.host.unwrap().queue_us >= 100);
@@ -928,5 +929,34 @@ mod tests {
         buf.apply(StreamEvent::Frame(1, frame(1, false, 100)), t1);
         assert_eq!(buf.take_ready_for_path(t1, rtt, min_rtt).unwrap().0, 1);
         assert_eq!(buf.take_ready_for_path(t1, rtt, min_rtt).unwrap().0, 2);
+    }
+
+    #[tokio::test]
+    async fn frames_next_returns_reorder_wait_after_gap_timeout() {
+        let (_host, viewer, _client) = connected().await;
+        let (tx, rx) = mpsc::channel(16);
+        let mut frames = Frames {
+            conn: viewer,
+            events: rx,
+            buffer: ReorderBuffer::new(Profile::Game.reorder_policy()),
+            telemetry: None,
+        };
+        tx.send(StreamEvent::Frame(0, frame(0, true, 100)))
+            .await
+            .unwrap();
+        let (id0, _, wait0) = frames.next().await.unwrap().unwrap();
+        assert_eq!(id0, 0);
+        assert!(wait0 < Duration::from_millis(5));
+
+        // Frame 1 is missing, so frame 2 waits out the reorder grace window.
+        tx.send(StreamEvent::Frame(2, frame(2, false, 100)))
+            .await
+            .unwrap();
+        let (id2, _, wait2) = frames.next().await.unwrap().unwrap();
+        assert_eq!(id2, 2);
+        assert!(
+            wait2 >= Profile::Game.reorder_policy().min_grace,
+            "expected reorder wait ({wait2:?}) to reflect the grace hold"
+        );
     }
 }

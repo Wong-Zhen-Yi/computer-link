@@ -2463,7 +2463,7 @@ mod local_host_smoke {
                 };
                 let (mut video, _, _) =
                     crate::framelink::accept(conn.clone(), false, profile.reorder_policy(), None);
-                let (_, frame) = tokio::time::timeout(Duration::from_secs(3), video.next())
+                let (_, frame, _) = tokio::time::timeout(Duration::from_secs(3), video.next())
                     .await??
                     .context("host closed video before sending a frame")?;
                 assert!(!frame.data.is_empty());
