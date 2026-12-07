@@ -746,11 +746,13 @@ saved per device.
   automatically so first-person and 3D games receive true relative deltas
   instead of absolute jumps (`Ctrl+Alt+G` releases or re-captures anytime, and
   Alt+Tab releases while unfocused and re-captures when returning), and
-  forwards up to four game controllers with rumble feedback.
+  forwards up to four game controllers with rumble feedback. Move the pointer
+  to the top edge to reveal the **Exit fullscreen** button.
 
 Game controller forwarding runs automatically during interactive Game sessions
 (off in `--view-only` and Work mode). Plugged-in controllers are read on Linux,
-Windows, and macOS viewers and exposed on Linux hosts via `/dev/uinput` and on
+Windows, and macOS viewers (using native GameController and CoreHaptics on
+macOS) and exposed on Linux hosts via `/dev/uinput` and on
 Windows hosts via the ViGEmBus driver as virtual Xbox 360 controllers. Unfocusing
 the viewer window centers sticks, releases held buttons, and stops rumble without
 unplugging the virtual controller; closing or disconnecting unplugs it cleanly.
