@@ -1188,6 +1188,7 @@ fn start_video(
     viewer: proto::Viewer,
     clock: Instant,
     frames: mpsc::Sender<EncodedFrame>,
+    ready: Arc<AtomicBool>,
     cancelled: &AtomicBool,
 ) -> Result<Video> {
     media::init()?;
@@ -1215,7 +1216,16 @@ fn start_video(
         // Leave time for each fallback, including x264, even when a GPU encoder stalls.
         let budget = (remaining / (encoders.len() - i) as u32).min(Duration::from_secs(4));
         let fps = media::session_fps(enc, settings.profile, viewer.max_fps);
-        match try_video(enc, settings, fps, clock, frames.clone(), budget, cancelled) {
+        match try_video(
+            enc,
+            settings,
+            fps,
+            clock,
+            frames.clone(),
+            ready.clone(),
+            budget,
+            cancelled,
+        ) {
             Ok(video) => return Ok(video),
             Err(e) => {
                 log::warn!("encoder {enc} did not work: {e:#}");
@@ -1228,12 +1238,14 @@ fn start_video(
     ))
 }
 
+#[allow(clippy::too_many_arguments)]
 fn try_video(
     encoder: &str,
     settings: media::EncoderSettings,
     fps: u32,
     clock: Instant,
     frames: mpsc::Sender<EncodedFrame>,
+    ready: Arc<AtomicBool>,
     budget: Duration,
     cancelled: &AtomicBool,
 ) -> Result<Video> {
@@ -1279,6 +1291,14 @@ fn try_video(
                         .try_send(size.ok_or_else(|| "encoder reported no frame size".to_string()));
                 }
                 let buffer = sample.buffer().ok_or(gst::FlowError::Error)?;
+                let host_timings =
+                    timing_cb.wire_timings(buffer.pts().map(|pts| pts.nseconds()), Instant::now());
+                // Hold off enqueueing until the viewer has Accepted and VideoOut::stream
+                // is running, so startup frames don't overflow the 4-frame queue while
+                // audio and input initialize.
+                if !ready.load(Ordering::Acquire) {
+                    return Ok(gst::FlowSuccess::Ok);
+                }
                 let keyframe = !buffer.flags().contains(gst::BufferFlags::DELTA_UNIT);
                 seq += 1;
                 // A full queue drops the frame here; the gap in `seq` tells the
@@ -1287,8 +1307,6 @@ fn try_video(
                     timing_cb.record_queue_drop();
                     return Ok(gst::FlowSuccess::Ok);
                 };
-                let host_timings =
-                    timing_cb.wire_timings(buffer.pts().map(|pts| pts.nseconds()), Instant::now());
                 let map = buffer.map_readable().map_err(|_| gst::FlowError::Error)?;
                 slot.send(EncodedFrame {
                     seq,
@@ -1491,6 +1509,7 @@ impl Drop for EncoderControl {
 /// Encoded frames on their way to the viewer, paced by `pacer::Pacer`.
 struct VideoOut {
     frames: mpsc::Receiver<EncodedFrame>,
+    ready: Arc<AtomicBool>,
     control: EncoderControl,
     clock: Instant,
     profile: Profile,
@@ -1533,6 +1552,15 @@ impl VideoOut {
         report_tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
         report_tick.tick().await;
         let mut last_report = Instant::now();
+        // Discard any pre-stream capture/encode counts and start live delivery
+        // with a fresh keyframe instead of stale startup frames.
+        let _ = self.timing.take_snapshot(Duration::ZERO);
+        self.ready.store(true, Ordering::Release);
+        for action in pacer.require_initial_keyframe(self.clock.elapsed()) {
+            if matches!(action, pacer::Action::RequestKeyframe) {
+                self.control.request_keyframe();
+            }
+        }
         loop {
             let (actions, mut frame) = tokio::select! {
                 encoded = self.frames.recv() => {
@@ -1700,12 +1728,14 @@ impl Desktop {
         tokio::pin!(closed);
         let profile = encoder_settings.profile;
         let (frames_tx, frames_rx) = mpsc::channel(4);
+        let video_ready = Arc::new(AtomicBool::new(false));
         let (audio_failed, audio_errors) = mpsc::unbounded_channel::<String>();
         let cancelled = Arc::new(AtomicBool::new(false));
         let encoder = shared.encoder.clone();
         let relock_slot = shared.relock.clone();
         let mut startup = tokio::task::spawn_blocking({
             let cancelled = cancelled.clone();
+            let video_ready = video_ready.clone();
             move || {
                 // Reuse an unlock handed across a takeover, or unlock if locked.
                 // Dropping it on a failed start locks the desktop again.
@@ -1720,6 +1750,7 @@ impl Desktop {
                     viewer,
                     clock,
                     frames_tx,
+                    video_ready,
                     &cancelled,
                 )?;
                 if cancelled.load(Ordering::Acquire) {
@@ -1788,6 +1819,7 @@ impl Desktop {
         let desktop = Desktop {
             video: VideoOut {
                 frames: frames_rx,
+                ready: video_ready,
                 control: encoder_control,
                 clock,
                 profile,

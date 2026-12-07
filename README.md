@@ -326,7 +326,7 @@ window acts on it.
   Tailscale paths and says when an offline computer was last seen. Filter by
   name or address with **Ctrl+K**. **Up** and **Down** move through the list,
   and **Enter** in the filter selects the first match, then connects to it
-  once it is ready. For a computer that is not listed, type its Tailscale name
+  once it is ready. **Escape** clears the filter. For a computer that is not listed, type its Tailscale name
   or IP below the list and click **Open**. In a narrow window, the list
   becomes a **Device** menu at the top.
 - **This computer**, below the list, shows host status and the **Host at
@@ -588,8 +588,8 @@ fastest path.
 
 The host saves received files in its Downloads folder (`XDG_DOWNLOAD_DIR` on
 Linux). To choose another folder, open **Settings → Received files** in
-the host's launcher, click **Browse…** (or enter an absolute path and click
-**Use folder**). **Use Downloads** switches back. In the launcher's remote
+the host's launcher, click **Browse…** (or enter a path such as `~/Received`
+and click **Use folder**; `~` and relative paths start at the home folder). **Use Downloads** switches back. In the launcher's remote
 browser (**Choose…** or **Get files…**), shortcut buttons list the host's home,
 Downloads, received-files folder, and mounted drives (drive letters on Windows,
 `/Volumes` on macOS, and mounted drives on Linux) so you can switch drives

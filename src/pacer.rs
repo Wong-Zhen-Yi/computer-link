@@ -460,17 +460,28 @@ impl Pacer {
         self.bw.on_path(now, sample);
     }
 
+    /// Waits for a fresh keyframe before sending any delta frames, asking the
+    /// encoder for one immediately without counting it as a recovery request.
+    /// If the encoder misses the request, `tick` retries it after
+    /// `keyframe_retry`.
+    pub fn require_initial_keyframe(&mut self, now: Duration) -> Vec<Action> {
+        self.waiting_keyframe = true;
+        self.last_request = Some(now);
+        vec![Action::RequestKeyframe]
+    }
+
     /// The encoder put out `frame` at `now`.
     pub fn encoded(&mut self, now: Duration, frame: Encoded) -> Vec<Action> {
         let mut actions = self.tick(now);
         let gap = self.last_seq.is_some_and(|last| frame.seq != last + 1);
+        let first = self.last_seq.is_none();
         self.last_seq = Some(frame.seq);
         if frame.keyframe {
             self.waiting_keyframe = false;
             self.last_keyframe = Some(now);
             // Nothing before a keyframe is needed to decode what follows.
             self.cancel_in_flight(&mut actions);
-        } else if gap {
+        } else if gap || first {
             self.need_keyframe(now, &mut actions);
         }
         if self.waiting_keyframe {
@@ -1608,5 +1619,42 @@ mod tests {
                 "{profile} should not cut bitrate on a single reorder timeout: {actions:?}"
             );
         }
+    }
+
+    #[test]
+    fn require_initial_keyframe_holds_startup_deltas_and_retries_if_missed() {
+        for profile in [Profile::Work, Profile::Game] {
+            let mut p = Pacer::new(Config::new(profile, 30_000));
+            assert_eq!(
+                p.require_initial_keyframe(Duration::ZERO),
+                vec![Action::RequestKeyframe]
+            );
+            // Pre-keyframe deltas are dropped without duplicating the request.
+            let delta = p.encoded(16 * MS, frame(1, false));
+            assert!(
+                delta.is_empty(),
+                "{profile} sent or duplicated on delta: {delta:?}"
+            );
+            // Startup keyframe request is not counted as a recovery event.
+            assert_eq!(p.take_telemetry(20 * MS).keyframe_requests, 0);
+            // If the encoder misses the initial request, tick retries it.
+            let retry_at = profile.pacer_policy().keyframe_retry + 10 * MS;
+            assert!(p.tick(retry_at).contains(&Action::RequestKeyframe));
+            assert_eq!(p.take_telemetry(retry_at).keyframe_requests, 1);
+            // Once the fresh keyframe arrives, streaming begins cleanly.
+            assert_eq!(sent(&p.encoded(retry_at + 16 * MS, frame(2, true))), [2]);
+            assert_eq!(sent(&p.encoded(retry_at + 32 * MS, frame(3, false))), [3]);
+        }
+    }
+
+    #[test]
+    fn first_frame_delta_is_held_until_a_keyframe_arrives() {
+        let mut p = pacer();
+        let first = p.encoded(Duration::ZERO, frame(1, false));
+        assert!(sent(&first).is_empty());
+        assert!(first.contains(&Action::RequestKeyframe));
+        assert!(sent(&p.encoded(16 * MS, frame(2, false))).is_empty());
+        assert_eq!(sent(&p.encoded(32 * MS, frame(3, true))), [3]);
+        assert_eq!(sent(&p.encoded(48 * MS, frame(4, false))), [4]);
     }
 }

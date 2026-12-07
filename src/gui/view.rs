@@ -626,6 +626,10 @@ impl Gui {
                     {
                         search.request_focus();
                     }
+                    // Escape clears the filter, as well as leaving the field.
+                    if search.lost_focus() && ui.input(|i| i.key_pressed(egui::Key::Escape)) {
+                        self.filter.clear();
+                    }
                     let enter =
                         search.lost_focus() && ui.input(|i| i.key_pressed(egui::Key::Enter));
                     self.list_keys(ui, net, enter);

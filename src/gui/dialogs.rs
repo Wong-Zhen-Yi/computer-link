@@ -1,7 +1,5 @@
 //! The host settings dialog.
 
-use std::path::PathBuf;
-
 use eframe::egui::{self, RichText};
 
 use super::view::{codec_setting, port_setting};
@@ -101,7 +99,7 @@ impl Gui {
                     let edit = ui
                         .add(
                             egui::TextEdit::singleline(&mut self.received_folder)
-                                .hint_text("Absolute folder path")
+                                .hint_text("Folder path, such as ~/Received")
                                 .desired_width(210.0),
                         )
                         .labelled_by(received_label.id);
@@ -113,7 +111,12 @@ impl Gui {
                         || enter)
                         && !path.is_empty()
                     {
-                        change = Some(Some(PathBuf::from(path)));
+                        // `~` and relative paths start at the home folder,
+                        // as when another device picks the folder.
+                        match crate::transfer::chosen_folder(path) {
+                            Ok(folder) => change = Some(Some(folder)),
+                            Err(e) => self.notice = Some(format!("{e:#}")),
+                        }
                     }
                     if ui
                         .add_enabled(self.picking.is_none(), egui::Button::new("Browse…"))
