@@ -326,9 +326,10 @@ window acts on it.
   Tailscale paths and says when an offline computer was last seen. Filter by
   name or address with **Ctrl+K**. **Up** and **Down** move through the list,
   and **Enter** in the filter selects the first match, then connects to it
-  once it is ready. **Escape** clears the filter. For a computer that is not listed, type its Tailscale name
-  or IP below the list and click **Open**. In a narrow window, the list
-  becomes a **Device** menu at the top.
+  once it is ready. Click **Clear filter** beside the query or press **Escape**
+  while the filter has focus to clear it. To open an unlisted computer, type its
+  Tailscale name or IP below the list and click **Open**. In a narrow window,
+  the list becomes a **Device** menu at the top.
 - **This computer**, below the list, shows host status and the **Host at
   sign-in** switch. **Stop hosting** ends incoming desktop sessions and file
   transfers for the current login. **Start hosting** resumes it. Closing the

@@ -600,7 +600,7 @@ impl Gui {
             .show(ui, |ui| {
                 ui.horizontal(|ui| {
                     ui.spacing_mut().interact_size.y = 20.0;
-                    ui.set_height(20.0);
+                    ui.set_height(24.0);
                     widgets::icon(ui, Icon::Search, 15.0, theme::FAINT);
                     let width = ui.available_width() - 56.0;
                     let search = ui
@@ -615,14 +615,23 @@ impl Gui {
                                 .desired_width(width),
                         )
                         .accessible_name("Filter devices");
-                    widgets::key(
-                        ui,
-                        if cfg!(target_os = "macos") {
-                            "⌘K"
-                        } else {
-                            "Ctrl K"
-                        },
-                    );
+                    if self.filter.is_empty() {
+                        widgets::key(
+                            ui,
+                            if cfg!(target_os = "macos") {
+                                "⌘K"
+                            } else {
+                                "Ctrl K"
+                            },
+                        );
+                    } else if ui
+                        .add(Button::icon_only(Icon::Close, "Clear filter").height(24.0))
+                        .clicked()
+                    {
+                        self.filter.clear();
+                        search.request_focus();
+                        return;
+                    }
                     if !self.terminal.has_focus(ui.ctx())
                         && ui.input_mut(|i| i.consume_key(egui::Modifiers::COMMAND, egui::Key::K))
                     {
@@ -2604,6 +2613,55 @@ fn keep_together(ui: &mut Ui, width: f32) {
 mod tests {
     use super::*;
     use std::time::Duration;
+
+    #[test]
+    fn clear_device_filter_button_clears_query_and_focuses_search() {
+        let ctx = egui::Context::default();
+        ctx.enable_accesskit();
+        let mut app = Gui::new(&eframe::CreationContext::_new_kittest(ctx.clone())).unwrap();
+        app.filter = "workshop".into();
+        let net = Network {
+            me: None,
+            error: None,
+            shields_up: false,
+            devices: Arc::default(),
+            refreshing: false,
+            probe_port: None,
+        };
+        let mut render = |events| {
+            ctx.run_ui(
+                egui::RawInput {
+                    screen_rect: Some(Rect::from_min_size(
+                        egui::Pos2::ZERO,
+                        vec2(RAIL_WIDTH, 120.0),
+                    )),
+                    events,
+                    ..Default::default()
+                },
+                |ui| app.search_field(ui, &net),
+            )
+        };
+        let output = render(Vec::new());
+        let (target, _) = output
+            .platform_output
+            .accesskit_update
+            .unwrap()
+            .nodes
+            .into_iter()
+            .find(|(_, node)| node.role() == Role::Button && node.label() == Some("Clear filter"))
+            .expect("the active filter should expose a Clear filter button");
+        render(vec![egui::Event::AccessKitActionRequest(
+            egui::accesskit::ActionRequest {
+                action: egui::accesskit::Action::Click,
+                target_tree: egui::accesskit::TreeId::ROOT,
+                target_node: target,
+                data: None,
+            },
+        )]);
+
+        assert!(app.filter.is_empty());
+        assert!(ctx.memory(|memory| memory.has_focus(egui::Id::unique(FILTER))));
+    }
 
     #[test]
     fn sidebar_update_targets_its_row_without_selecting_it() {

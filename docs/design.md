@@ -581,6 +581,9 @@ panel never opens a desktop session or claims its slot. The retired
 
 ## Host lifecycle and launcher
 
+The launcher's device sidebar shows a **Clear filter** button while a query is
+present. Activating it restores the full list and focuses the filter field.
+
 On Linux X11, a per-user XDG startup entry runs the supervisor at sign-in.
 It restarts the host after an unexpected exit. The supervisor and host coordinate
 with foreground starts through a private Unix socket and a per-user lock.
