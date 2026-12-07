@@ -148,6 +148,38 @@ async fn stop_remote_host(addr: std::net::SocketAddr) -> anyhow::Result<()> {
     }
 }
 
+/// Ends the desktop session running on another device over Tailscale,
+/// whichever computer is in it. Returns whether a session was running.
+pub async fn end_remote_session(device: &str, port: u16) -> anyhow::Result<bool> {
+    use std::time::Duration;
+
+    use crate::proto::{self, Hello, Reply, Request};
+    use crate::{client, net};
+
+    let (addr, _) = client::resolve(device, port).await?;
+    let endpoint = net::client()?;
+    let conn = client::open(&endpoint, addr).await?;
+    let (mut send, mut recv) = conn.open_bi().await?;
+    proto::write_msg(
+        &mut send,
+        &Hello {
+            version: proto::VERSION,
+            request: Request::EndSession,
+        },
+    )
+    .await?;
+    let result =
+        tokio::time::timeout(Duration::from_secs(15), proto::read_msg::<Reply>(&mut recv)).await;
+    conn.close(0u32.into(), b"end session done");
+    match result {
+        Ok(Ok(Some(Reply::SessionEnded(ended)))) => Ok(ended),
+        Ok(Ok(Some(Reply::Refused(reason)))) => anyhow::bail!("{reason}"),
+        _ => anyhow::bail!(
+            "No reply from {device}. Update Computer Link there to disconnect its session from here."
+        ),
+    }
+}
+
 #[cfg(target_os = "linux")]
 mod linux {
     use std::fs::{self, File, OpenOptions, TryLockError};

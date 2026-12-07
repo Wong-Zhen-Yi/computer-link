@@ -375,10 +375,13 @@ window acts on it.
   AMD GPUs through `amdgpu`. Windows hosts report CPU usage but not its
   temperature. NVIDIA GPUs are read through `nvidia-smi` on both systems. A
   meter with nothing to report is left out, and older hosts show none.
-- **Take over.** One computer at a time uses a host's desktop. While another
-  computer is in a session there, **Connect** reads **Take over**: connecting
-  ends that session, and its window closes saying which computer took over.
-  `cl connect` does the same.
+- **Take over and Disconnect.** One computer at a time uses a host's desktop.
+  While another computer is in a session there, **Connect** takes it over:
+  connecting ends that session, and its window closes saying which computer
+  took over. `cl connect` does the same. **Disconnect**, next to **Connect**,
+  ends the session on the selected desktop without starting one: this
+  computer's own session there, or otherwise whichever computer is in it
+  (over Tailscale; its window closes saying which computer disconnected it).
 - **Wake.** When the selected computer is offline and its Wake-on-LAN MAC
   address is saved under **Power…**, **Wake** takes the place of **Connect**.
 - **Screen.** Under the connection controls, the launcher shows a view-only

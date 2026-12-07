@@ -56,7 +56,7 @@ pub const VERSION: u32 = 2;
 pub const ALPN: &[u8] = b"ord/1";
 pub const DEFAULT_PORT: u16 = 47820;
 /// The QUIC close code a host ends a desktop session with when another viewer
-/// takes the desktop over. The close reason names that viewer.
+/// takes the desktop over or disconnects it. The close reason names that viewer.
 pub const TAKEN_OVER: u32 = 2;
 pub(crate) const MAX_MESSAGE: usize = 64 * 1024;
 /// Generous upper bound for one encoded video or preview frame.
@@ -175,6 +175,10 @@ pub enum Request {
     },
     /// Asks the host to stop hosting. Accepted only over Tailscale.
     StopHosting,
+    /// Ends the desktop session running on the host, if any, without starting
+    /// one. The viewer is closed with `TAKEN_OVER`, so it doesn't reconnect.
+    /// Accepted only over Tailscale.
+    EndSession,
 }
 
 #[derive(Debug, Serialize, Deserialize)]
@@ -210,6 +214,8 @@ pub enum Reply {
     Clipboard,
     /// Accepts a `StopHosting` request.
     HostingAccepted,
+    /// Answers `EndSession`: true when a session was running and was ended.
+    SessionEnded(bool),
 }
 
 #[derive(Debug, Clone, Copy, Serialize, Deserialize)]

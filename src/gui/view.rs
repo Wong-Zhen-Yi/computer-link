@@ -197,6 +197,7 @@ impl Gui {
 
         self.poll_folder_sync(&ctx);
         self.poll_remote_hosting(&ctx);
+        self.poll_end_session(&ctx);
         self.header(ui, &net);
         self.terminal.poll_hidden(ui);
         self.activity_bar(ui);
@@ -1280,8 +1281,7 @@ impl Gui {
                         }
                     } else {
                         let busy = matches!(state, Some(AppState::Busy));
-                        let label = if busy { "Take over" } else { "Connect" };
-                        let connect = Button::new(label)
+                        let connect = Button::new("Connect")
                             .icon(Icon::Arrow)
                             .kind(Kind::Primary)
                             .height(38.0);
@@ -1308,6 +1308,33 @@ impl Gui {
                             .clicked()
                         {
                             self.connect(ui.ctx(), target.clone(), target.clone());
+                        }
+                        // This launcher's own session there, or anyone's.
+                        let mine = self.sessions.iter_mut().any(|s| {
+                            s.device == target && s.is_desktop() && s.proc.running()
+                        });
+                        let ending = self
+                            .end_session_job
+                            .as_ref()
+                            .is_some_and(|(d, _)| d == &target);
+                        let label = if ending { "Disconnecting…" } else { "Disconnect" };
+                        let disconnect = Button::new(label).kind(Kind::Danger).height(38.0);
+                        if ui
+                            .add_enabled((busy || mine) && !ending, disconnect)
+                            .on_hover_text("End the session on this desktop, whichever computer is in it")
+                            .on_disabled_hover_text(if ending {
+                                "Disconnecting…"
+                            } else {
+                                "No computer is in a session on this desktop"
+                            })
+                            .clicked()
+                        {
+                            let remote_addr = device
+                                .map(|d| d.node.dns())
+                                .filter(|name| !name.is_empty())
+                                .unwrap_or(&target)
+                                .to_owned();
+                            self.end_session(ui.ctx(), target.clone(), remote_addr);
                         }
                     }
                     if (manual || device.is_some())

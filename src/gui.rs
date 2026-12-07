@@ -1069,6 +1069,8 @@ struct Gui {
         bool,
         tokio::sync::oneshot::Receiver<Result<&'static str>>,
     )>,
+    /// A Disconnect request sent to a host: the device and its answer.
+    end_session_job: Option<(String, tokio::sync::oneshot::Receiver<Result<bool>>)>,
     phone_pairing: Option<phone::Pairing>,
     /// The open native file dialog and what it is for.
     picking: Option<(Pick, tokio::sync::oneshot::Receiver<Vec<PathBuf>>)>,
@@ -1178,6 +1180,7 @@ impl Gui {
                 .unwrap_or_default(),
             power_dialog: None,
             remote_host_job: None,
+            end_session_job: None,
             phone_pairing: None,
             picking: None,
             setup: setup::Setup::default(),
@@ -1556,6 +1559,60 @@ impl Gui {
                         self.notice = Some(e.to_string());
                     }
                 }
+            }
+        }
+    }
+
+    /// Ends the desktop session on `device`: this launcher's own session
+    /// there if it has one, otherwise whichever computer is in it.
+    pub(super) fn end_session(&mut self, ctx: &egui::Context, device: String, target: String) {
+        let mut stopped = false;
+        for session in &mut self.sessions {
+            if session.device == device && session.is_desktop() && session.proc.running() {
+                session.proc.stop();
+                stopped = true;
+            }
+        }
+        if stopped || self.end_session_job.is_some() {
+            return;
+        }
+        let port = self.remote_port;
+        let (done, rx) = tokio::sync::oneshot::channel();
+        self.end_session_job = Some((device, rx));
+        let ctx = ctx.clone();
+        self.rt.spawn(async move {
+            let result = hosting::end_remote_session(&target, port).await;
+            let _ = done.send(result);
+            ctx.request_repaint();
+        });
+    }
+
+    pub(super) fn poll_end_session(&mut self, ctx: &egui::Context) {
+        let Some((device, rx)) = &mut self.end_session_job else {
+            return;
+        };
+        let result = match rx.try_recv() {
+            Err(tokio::sync::oneshot::error::TryRecvError::Empty) => return,
+            Ok(result) => result,
+            Err(e) => Err(e.into()),
+        };
+        let device = device.clone();
+        self.end_session_job = None;
+        match result {
+            Ok(ended) => {
+                self.notice = None;
+                let msg = if ended {
+                    "session disconnected."
+                } else {
+                    "no session was running."
+                };
+                push_log(&self.log, format!("{device}: {msg}"));
+                self.refresh(ctx.clone(), true);
+            }
+            Err(e) => {
+                let text = format!("Could not disconnect the session on {device}: {e:#}");
+                push_log(&self.log, text.clone());
+                self.notice = Some(text);
             }
         }
     }

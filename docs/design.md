@@ -590,6 +590,12 @@ desktop`) and doesn't reconnect, so two viewers can't keep taking the desktop
 back from each other. Viewers that retry after a failed decoder or a timeout
 take over their own stale session the same way.
 
+`Request::EndSession` (Tailscale only, sent by the launcher's **Disconnect**
+button through `hosting::end_remote_session`) ends the session without
+starting one: `Shared::end_session` closes the holder the same way, with the
+reason `<device> disconnected this session`, and answers
+`Reply::SessionEnded(bool)`, saying whether a session was running.
+
 On Windows (`hosting/windows.rs`) the same supervisor and `host --managed` pair
 starts from a `CurrentVersion\Run` value (`background-host --login`). The
 supervisor frees the console it is started with and shows a tray icon

@@ -911,6 +911,23 @@ impl Shared {
         }
     }
 
+    /// Closes the viewer holding the desktop session slot, for
+    /// `Request::EndSession`. Returns whether a session was running.
+    fn end_session(&self, device: &str) -> bool {
+        let Some((previous, conn)) = self
+            .slot
+            .borrow()
+            .as_ref()
+            .map(|h| (h.device.clone(), h.conn.clone()))
+        else {
+            return false;
+        };
+        log::info!("{device} disconnected {previous}'s desktop session");
+        let why = format!("{device} disconnected this session");
+        conn.close(proto::TAKEN_OVER.into(), why.as_bytes());
+        true
+    }
+
     /// The device a LAN ticket or saved LAN key belongs to.
     fn redeem(&self, ticket: proto::LanTicket) -> Option<String> {
         self.tickets
@@ -1100,6 +1117,10 @@ async fn handle(
                 shutdown.notify_one();
             });
             return Ok(());
+        }
+        (Some(peer), Request::EndSession) => {
+            let ended = shared.end_session(&peer.device);
+            return reply(&mut send, Reply::SessionEnded(ended)).await;
         }
         (Some(peer), Request::Update) => {
             let Some(program) = shared.program.clone() else {
@@ -3684,6 +3705,32 @@ mod tests {
             Some("beta")
         );
         drop(guard_b);
+        assert!(shared.slot.borrow().is_none());
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn end_session_closes_viewer_without_claiming_slot() -> Result<()> {
+        let (server, _) = net::test_server("127.0.0.1:0".parse()?)?;
+        let client = net::client()?;
+        let shared = test_shared();
+        assert!(!shared.end_session("beta"));
+
+        let (host_a, viewer_a) = loopback_pair(&server, &client).await?;
+        let guard_a = shared.claim("alpha", &host_a).expect("slot free");
+        assert!(shared.end_session("beta"));
+
+        let closed = tokio::time::timeout(Duration::from_secs(2), viewer_a.closed()).await?;
+        assert!(
+            matches!(
+                &closed,
+                quinn::ConnectionError::ApplicationClosed(c)
+                    if c.error_code == proto::TAKEN_OVER.into()
+                        && c.reason.as_ref() == b"beta disconnected this session"
+            ),
+            "{closed:?}"
+        );
+        drop(guard_a);
         assert!(shared.slot.borrow().is_none());
         Ok(())
     }
