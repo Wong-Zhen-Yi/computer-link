@@ -410,20 +410,19 @@ pub fn bitrate_props(factory: &str, kbps: u32) -> Vec<(&'static str, String)> {
 
 /// The initial rate-control properties: the starting `initial_kbps` and, where
 /// the encoder exposes one, a frame-size limit (VBV / CPB) of `vbv_frames`
-/// sized to `max_kbps`. Sizing VBV to `max_kbps` ensures hardware encoders such
-/// as NVENC can climb back up to `max_kbps` without hitting a VBV ceiling,
-/// while runtime bitrate updates still shrink frames cleanly on slow links.
-/// Game mode keeps a tight 2-frame VBV; Work mode grants 4 frames so bursty
-/// text redraws and keyframes stay sharp.
+/// sized to `vbv_kbps`. On LAN and low-RTT links `vbv_kbps == max_kbps` so
+/// hardware encoders can climb cleanly to the ceiling; on high-RTT WAN `Game`
+/// paths `vbv_kbps` and `vbv_frames` stay tighter so keyframes and scene cuts
+/// cannot spike to 250 KB and stall a Tailscale tunnel.
 fn initial_rate_control_props(
     factory: &str,
     initial_kbps: u32,
-    max_kbps: u32,
+    vbv_kbps: u32,
     vbv_frames: u32,
     fps: u32,
 ) -> Vec<(&'static str, String)> {
     let fps = fps.max(1);
-    let burst_kbit = (max_kbps.saturating_mul(vbv_frames) / fps).to_string();
+    let burst_kbit = (vbv_kbps.saturating_mul(vbv_frames) / fps).to_string();
     let mut props = bitrate_props(factory, initial_kbps);
     match factory {
         "nvh264enc" | "nvd3d11h264enc" | "nvautogpuh264enc" => {
@@ -639,6 +638,7 @@ pub fn configure_client_video(pipe: &Pipe, profile: Profile) -> Result<()> {
     // Keyboard and mouse belong to our window, not the video sink.
     set(&sink, "handle-events", "false");
     set(&sink, "qos", "false");
+    set(&sink, "enable-last-sample", "false");
     if sink.factory().is_some_and(|f| f.name() == "glimagesink") {
         // Use the sink's GPU color balance without adding a pipeline stage.
         set(&sink, "contrast", "1.025");
@@ -1019,7 +1019,7 @@ mod element_tests {
     }
 
     #[test]
-    fn nvenc_uses_spatial_aq_and_high_rtt_keeps_full_vbv_headroom() {
+    fn nvenc_uses_spatial_aq_and_high_rtt_game_caps_vbv_bursts() {
         use std::time::Duration;
 
         let wan = super::EncoderSettings::new(Profile::Game, false)
@@ -1031,8 +1031,16 @@ mod element_tests {
         assert_eq!(prop(&tuning, "tune"), Some("ultra-low-latency"));
         assert_eq!(prop(&tuning, "spatial-aq"), Some("true"));
         assert_eq!(prop(&tuning, "bitrate"), Some("12000"));
-        // VBV stays sized for the 60 Mbit/s ceiling so fast WAN paths can climb back up.
-        assert_eq!(prop(&tuning, "vbv-buffer-size"), Some("2000"));
+        // High-RTT WAN Game uses a 1-frame VBV (1000 kbit = 125 KB) to cut
+        // keyframe/scene-cut serialization spikes in half while still allowing
+        // clean fiber WAN paths to climb to the full 60 Mbit/s ceiling.
+        assert_eq!(prop(&tuning, "vbv-buffer-size"), Some("1000"));
+
+        // Work mode on high-RTT WAN keeps full 4-frame VBV headroom for crisp text.
+        let work_wan = super::EncoderSettings::new(Profile::Work, false)
+            .for_path(false, Duration::from_millis(60));
+        let work_tuning = super::encoder_tuning("nvh264enc", work_wan);
+        assert_eq!(prop(&work_tuning, "vbv-buffer-size"), Some("5333"));
 
         // Direct LAN and low-RTT Tailscale keep their fast starting bitrates.
         let lan = super::EncoderSettings::new(Profile::Game, true)

@@ -31,7 +31,7 @@ impl PathHint {
     }
 
     pub fn is_high_rtt_wan(self) -> bool {
-        !self.direct_lan && self.rtt >= Duration::from_millis(30)
+        !self.direct_lan && self.rtt >= Duration::from_millis(20)
     }
 }
 
@@ -88,9 +88,10 @@ impl ReorderPolicy {
         } else {
             rtt.saturating_sub(min_rtt)
         };
+        let jitter_cushion = jitter.saturating_mul(2).min(Duration::from_millis(16));
         let grace = rtt
             .saturating_add(self.rtt_margin)
-            .saturating_add(jitter.saturating_mul(2))
+            .saturating_add(jitter_cushion)
             .clamp(self.min_grace, self.max_grace);
         let ahead = ((grace.as_millis() as usize) / 16 + 2).clamp(2, self.max_ahead);
         (grace, ahead)
@@ -243,6 +244,14 @@ impl Profile {
         } else {
             wan_start.min(max_kbps)
         };
+        // On high-RTT WAN Game paths (e.g. Tailscale over the internet), keep
+        // VBV to a single frame so keyframes and scene cuts cannot burst to
+        // 250 KB and stall the tunnel while still preserving full ceiling headroom.
+        let vbv_frames = if self == Self::Game && path.is_high_rtt_wan() {
+            1
+        } else {
+            vbv_frames
+        };
         EncoderPolicy {
             profile: self,
             tier,
@@ -288,15 +297,29 @@ impl Profile {
             Self::Game => 2,
             Self::Video => 3,
         };
-        // Fit a full VBV keyframe plus two delta frames at the current bitrate.
+        // Fit a full VBV keyframe plus delta headroom at the current bitrate.
         let frame_bytes = (u64::from(target_kbps) * 125) / u64::from(self.fps());
-        let burst_bytes = frame_bytes * (vbv_frames + 2) + 128 * 1024;
         match (self, direct_lan) {
-            (Self::Game, true) => (bdp_bytes * 3 + burst_bytes).clamp(256 * 1024, 1536 * 1024),
-            (Self::Game, false) => (bdp_bytes * 3 + burst_bytes).clamp(384 * 1024, 4 * 1024 * 1024),
-            (Self::Work, true) => (bdp_bytes * 4 + burst_bytes).clamp(384 * 1024, 2 * 1024 * 1024),
-            (Self::Work, false) => (bdp_bytes * 4 + burst_bytes).clamp(512 * 1024, 6 * 1024 * 1024),
-            (Self::Video, _) => (bdp_bytes * 3 + burst_bytes).clamp(384 * 1024, 4 * 1024 * 1024),
+            (Self::Game, true) => {
+                let burst_bytes = frame_bytes * 3 + 64 * 1024;
+                (bdp_bytes * 2 + burst_bytes).clamp(160 * 1024, 1536 * 1024)
+            }
+            (Self::Game, false) => {
+                let burst_bytes = frame_bytes * 2 + 64 * 1024;
+                (bdp_bytes * 2 + burst_bytes).clamp(160 * 1024, 2 * 1024 * 1024)
+            }
+            (Self::Work, true) => {
+                let burst_bytes = frame_bytes * (vbv_frames + 2) + 128 * 1024;
+                (bdp_bytes * 4 + burst_bytes).clamp(384 * 1024, 2 * 1024 * 1024)
+            }
+            (Self::Work, false) => {
+                let burst_bytes = frame_bytes * (vbv_frames + 2) + 128 * 1024;
+                (bdp_bytes * 4 + burst_bytes).clamp(512 * 1024, 6 * 1024 * 1024)
+            }
+            (Self::Video, _) => {
+                let burst_bytes = frame_bytes * (vbv_frames + 2) + 128 * 1024;
+                (bdp_bytes * 3 + burst_bytes).clamp(384 * 1024, 4 * 1024 * 1024)
+            }
         }
     }
 
@@ -337,7 +360,7 @@ impl Profile {
                 max_age: Duration::from_millis(self.max_send_age_ms()),
                 keyframe_retry: Duration::from_millis(100),
                 high_delay: Duration::from_millis(12),
-                max_high_delay: Duration::from_millis(36),
+                max_high_delay: Duration::from_millis(30),
                 low_delay: Duration::from_millis(6),
                 jitter_debounce_rtt: Duration::from_millis(30),
                 target_utilization: 0.85,
@@ -439,7 +462,7 @@ mod tests {
             adapted < full,
             "adapted window ({adapted}) should shrink below full LAN window ({full})"
         );
-        assert!(adapted >= 256 * 1024);
+        assert!(adapted >= 160 * 1024);
     }
 
     #[test]
@@ -452,6 +475,21 @@ mod tests {
         let wifi = game.limits_for_path(Duration::from_millis(8), Duration::from_millis(2));
         assert_eq!(wifi.0, Duration::from_millis(30));
         assert!(wifi.0 <= game.max_grace);
+    }
+
+    #[test]
+    fn tailscale_game_at_28ms_uses_high_rtt_wan_single_frame_vbv_and_tight_window() {
+        let tailscale = PathHint::new(false, Duration::from_millis(28));
+        assert!(tailscale.is_high_rtt_wan());
+        let enc = Profile::Game.encoder_policy(tailscale);
+        assert_eq!(enc.initial_kbps, 12_000);
+        assert_eq!(enc.vbv_frames, 1);
+        let window = Profile::Game.send_window_for(false, 10_000, Duration::from_millis(33));
+        assert!(
+            window < 256 * 1024,
+            "10 Mbit/s Tailscale Game send window ({window}) should stay below 256 KiB"
+        );
+        assert!(window >= 160 * 1024);
     }
 
     #[test]

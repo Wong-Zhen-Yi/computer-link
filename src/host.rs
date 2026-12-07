@@ -128,6 +128,7 @@ async fn listen(
     // desktop that a host which died mid-session left unlocked.
     tokio::task::spawn_blocking(crate::seat::relock_left_unlocked);
     let lan_keys = Arc::new(lan::saved::HostKeys::load()?);
+    let lan_server_config = net::lan_server_config(lan_keys.certificate())?;
     let mut backoff = Duration::from_secs(1);
     loop {
         // Listen on every IPv4 address so viewers on the LAN can skip
@@ -157,6 +158,7 @@ async fn listen(
             state: state.clone(),
             tickets: Default::default(),
             lan: lan_keys.clone(),
+            lan_server_config: lan_server_config.clone(),
             program: program.clone(),
             authorized: tailnet::Authorized::default(),
             shutdown: shutdown_notify.clone(),
@@ -738,6 +740,8 @@ struct Shared {
     /// The certificate LAN viewers verify, and the keys saved by viewers that
     /// paired before, which work without Tailscale.
     lan: Arc<lan::saved::HostKeys>,
+    /// LAN-tuned QUIC server config with PMTUD enabled for direct LAN links.
+    lan_server_config: Arc<quinn::ServerConfig>,
     /// Recent `tailscale whois` answers, cleared when the identity changes
     /// and after each revocation pass.
     authorized: tailnet::Authorized,
@@ -1017,7 +1021,13 @@ async fn handle(
     };
     let (conn, mut send, recv, (hello, extensions)) =
         tokio::time::timeout(source.hello_wait(), async {
-            let conn = incoming.await?;
+            let conn = if direct_lan {
+                incoming
+                    .accept_with(shared.lan_server_config.clone())?
+                    .await?
+            } else {
+                incoming.await?
+            };
             let (send, mut recv) = conn.accept_bi().await?;
             let hello = proto::read_hello(&mut recv)
                 .await?
@@ -1083,7 +1093,7 @@ async fn handle(
                 tokio::time::sleep(Duration::from_millis(150)).await;
                 #[cfg(any(target_os = "linux", windows))]
                 {
-                    if let Err(e) = hosting::stop().await {
+                    if let Err(e) = hosting::stop_from_host().await {
                         log::debug!("supervisor stop after remote StopHosting: {e:#}");
                     }
                 }
@@ -3601,6 +3611,8 @@ mod tests {
     }
 
     fn test_shared() -> Arc<Shared> {
+        let lan = Arc::new(lan::saved::HostKeys::ephemeral());
+        let lan_server_config = net::lan_server_config(lan.certificate()).unwrap();
         Arc::new(Shared {
             port: proto::DEFAULT_PORT,
             tailnet: Mutex::new(Err("test".into())),
@@ -3612,7 +3624,8 @@ mod tests {
             state: watch::channel(hosting::State::Starting).0,
             program: None,
             tickets: Default::default(),
-            lan: Arc::new(lan::saved::HostKeys::ephemeral()),
+            lan,
+            lan_server_config,
             authorized: tailnet::Authorized::default(),
             shutdown: Arc::new(tokio::sync::Notify::new()),
         })

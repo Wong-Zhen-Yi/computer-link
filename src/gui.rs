@@ -72,6 +72,27 @@ pub fn run(launch: Launch) -> Result<()> {
 
 /// Opens the launcher. The caller holds the launcher lock.
 pub fn open_launcher(signals: launcher::Signals) -> Result<()> {
+    #[cfg(any(target_os = "linux", windows, target_os = "macos"))]
+    std::thread::spawn(|| {
+        let exe = {
+            #[cfg(target_os = "linux")]
+            {
+                hosting::binary_path()
+                    .ok()
+                    .filter(|p| p.is_file())
+                    .or_else(|| std::env::current_exe().ok())
+            }
+            #[cfg(not(target_os = "linux"))]
+            {
+                std::env::current_exe().ok()
+            }
+        };
+        if let Some(exe) = exe
+            && let Err(e) = crate::phone::start(&exe)
+        {
+            log::debug!("could not start background power service: {e:#}");
+        }
+    });
     open_window(None, Some(signals))
 }
 
@@ -163,6 +184,7 @@ struct Tailnet {
     devices: Arc<Vec<Device>>,
     port: Option<u16>,
     refreshing: bool,
+    pending_refresh: bool,
 }
 
 /// A child `computer-link` process and the last thing it said.
@@ -1021,16 +1043,16 @@ struct Gui {
     folder_sync: files::FolderSyncState,
     #[cfg(any(target_os = "linux", windows))]
     registration: String,
-    #[cfg(any(target_os = "linux", windows))]
+    #[cfg(any(target_os = "linux", windows, target_os = "macos"))]
     host_job: Option<tokio::sync::oneshot::Receiver<Result<()>>>,
-    #[cfg(any(target_os = "linux", windows))]
+    #[cfg(any(target_os = "linux", windows, target_os = "macos"))]
     host_poll: Option<
         tokio::sync::oneshot::Receiver<(
             Result<hosting::State>,
             Vec<crate::transfer::ActiveTransfer>,
         )>,
     >,
-    #[cfg(any(target_os = "linux", windows))]
+    #[cfg(any(target_os = "linux", windows, target_os = "macos"))]
     last_host_poll: Option<Instant>,
     sessions: Vec<Session>,
     next_session_id: u64,
@@ -1135,11 +1157,11 @@ impl Gui {
             folder_sync: files::FolderSyncState::default(),
             #[cfg(any(target_os = "linux", windows))]
             registration: String::new(),
-            #[cfg(any(target_os = "linux", windows))]
+            #[cfg(any(target_os = "linux", windows, target_os = "macos"))]
             host_job: None,
-            #[cfg(any(target_os = "linux", windows))]
+            #[cfg(any(target_os = "linux", windows, target_os = "macos"))]
             host_poll: None,
-            #[cfg(any(target_os = "linux", windows))]
+            #[cfg(any(target_os = "linux", windows, target_os = "macos"))]
             last_host_poll: None,
             sessions: Vec::new(),
             next_session_id: 1,
@@ -1200,8 +1222,12 @@ impl Gui {
         {
             let mut s = state.lock().unwrap();
             if s.refreshing {
+                if force {
+                    s.pending_refresh = true;
+                }
                 return;
             }
+            let force = force || std::mem::take(&mut s.pending_refresh);
             if s.port != Some(port) {
                 s.port = Some(port);
                 for device in Arc::make_mut(&mut s.devices) {
@@ -1394,7 +1420,7 @@ impl Gui {
         }
     }
 
-    #[cfg(any(target_os = "linux", windows))]
+    #[cfg(any(target_os = "linux", windows, target_os = "macos"))]
     fn host_action(
         &mut self,
         ctx: &egui::Context,
@@ -1409,7 +1435,7 @@ impl Gui {
         });
     }
 
-    #[cfg(any(target_os = "linux", windows))]
+    #[cfg(any(target_os = "linux", windows, target_os = "macos"))]
     fn poll_host(&mut self, ctx: &egui::Context) {
         use tokio::sync::oneshot::error::TryRecvError;
 
@@ -1471,13 +1497,16 @@ impl Gui {
             let _ = ready.send((state, transfers));
             ctx.request_repaint();
         });
-        if let Ok(settings) = Settings::read() {
-            self.settings.autostart = settings.autostart;
+        #[cfg(any(target_os = "linux", windows))]
+        {
+            if let Ok(settings) = Settings::read() {
+                self.settings.autostart = settings.autostart;
+            }
+            self.registration = match hosting::startup_status(&self.settings) {
+                Ok(text) => text.into(),
+                Err(e) => e.to_string(),
+            };
         }
-        self.registration = match hosting::startup_status(&self.settings) {
-            Ok(text) => text.into(),
-            Err(e) => e.to_string(),
-        };
     }
 
     pub(super) fn set_remote_hosting(
@@ -1580,7 +1609,7 @@ impl Gui {
             {
                 host.status().host_transfers
             } else {
-                Vec::new()
+                self.host_transfers.clone()
             }
         }
     }
@@ -1977,7 +2006,7 @@ impl eframe::App for Gui {
     fn ui(&mut self, ui: &mut egui::Ui, frame: &mut eframe::Frame) {
         let ctx = ui.ctx().clone();
         self.refresh(ctx.clone(), false);
-        #[cfg(any(target_os = "linux", windows))]
+        #[cfg(any(target_os = "linux", windows, target_os = "macos"))]
         self.poll_host(&ctx);
         self.poll_updates(&ctx);
         self.poll_remote_updates();
@@ -2188,8 +2217,8 @@ impl Gui {
         }
     }
 
-    /// Whether this computer is currently hosting (background host on Linux and
-    /// Windows, or the launcher's foreground `cl host` process on macOS).
+    /// Whether this computer is currently hosting (background host or the
+    /// launcher's foreground `cl host` process on macOS).
     pub(super) fn is_hosting(&mut self) -> bool {
         #[cfg(any(target_os = "linux", windows))]
         {
@@ -2197,34 +2226,68 @@ impl Gui {
         }
         #[cfg(not(any(target_os = "linux", windows)))]
         {
-            self.foreground_host.as_mut().is_some_and(Proc::running)
+            self.foreground_host.as_mut().is_some_and(Proc::running) || self.host.active()
         }
     }
 
-    /// Where there is no background host, `cl host` runs while this window
-    /// is open.
+    /// Where there is no always-on supervisor, `cl host` runs either while this
+    /// window is open or as a background host started remotely.
     #[cfg(not(any(target_os = "linux", windows)))]
     fn foreground_host_controls(&mut self, ui: &mut egui::Ui) {
         use egui::RichText;
-        let running = self.foreground_host.as_mut().is_some_and(Proc::running);
+        let fg_running = self.foreground_host.as_mut().is_some_and(Proc::running);
+        let bg_running = self.host.active();
+        let running = fg_running || bg_running;
+        #[cfg(target_os = "macos")]
+        let changing = self.host_job.is_some();
+        #[cfg(not(target_os = "macos"))]
+        let changing = false;
         let status = self.foreground_host.as_ref().map(Proc::status);
-        let (text, color) = match &status {
-            _ if running => ("Hosting while this window is open", theme::GREEN),
-            Some(Status { error: Some(_), .. }) => ("Hosting stopped", theme::RED),
-            _ => ("Hosting stopped", theme::FAINT),
+        let (text, detail, color) = if fg_running {
+            (
+                "Hosting while this window is open",
+                status
+                    .as_ref()
+                    .map(|s| s.error.as_deref().unwrap_or(&s.text))
+                    .unwrap_or(""),
+                theme::GREEN,
+            )
+        } else if bg_running {
+            match &self.host {
+                hosting::State::Starting => ("Starting host…", "", theme::AMBER),
+                hosting::State::Waiting(why) => {
+                    ("Waiting for Tailscale", why.as_str(), theme::AMBER)
+                }
+                hosting::State::Ready(addr) => {
+                    ("Ready for connections", addr.as_str(), theme::GREEN)
+                }
+                hosting::State::Busy(who) => {
+                    ("Desktop session in progress", who.as_str(), theme::GREEN)
+                }
+                hosting::State::Blocked(why) => ("Hosting blocked", why.as_str(), theme::RED),
+                hosting::State::Stopped => ("Hosting stopped", "", theme::FAINT),
+            }
+        } else if let Some(status) = &status {
+            let color = if status.error.is_some() {
+                theme::RED
+            } else {
+                theme::FAINT
+            };
+            (
+                "Hosting stopped",
+                status.error.as_deref().unwrap_or(&status.text),
+                color,
+            )
+        } else {
+            ("Hosting stopped", "", theme::FAINT)
         };
         ui.horizontal(|ui| {
             widgets::dot(ui, color);
             ui.label(RichText::new(text).font(theme::semibold(13.0)));
         });
-        if let Some(status) = &status {
-            let detail = status.error.as_deref().unwrap_or(&status.text);
-            if !detail.is_empty() {
-                ui.add(
-                    egui::Label::new(RichText::new(detail).small().color(theme::MUTED)).truncate(),
-                )
+        if !detail.is_empty() {
+            ui.add(egui::Label::new(RichText::new(detail).small().color(theme::MUTED)).truncate())
                 .on_hover_text(detail);
-            }
         }
         let action = if running {
             "Stop hosting"
@@ -2232,15 +2295,23 @@ impl Gui {
             "Start hosting"
         };
         let button = widgets::Button::new(action);
+        let tip = if bg_running && !fg_running {
+            "Stop the background host running on this computer"
+        } else {
+            "Hosting stops when Computer Link closes"
+        };
         if ui
-            .add(button)
-            .on_hover_text("Hosting stops when Computer Link closes")
+            .add_enabled(!changing, button)
+            .on_hover_text(tip)
             .clicked()
         {
-            if running {
+            if fg_running {
                 if let Some(host) = &mut self.foreground_host {
                     host.stop();
                 }
+            } else if bg_running {
+                #[cfg(target_os = "macos")]
+                self.host_action(ui.ctx(), hosting::stop());
             } else if self.update_installed() {
                 self.notice =
                     Some("Computer Link was updated — restart it before starting hosting.".into());

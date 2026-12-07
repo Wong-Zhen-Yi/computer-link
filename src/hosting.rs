@@ -19,9 +19,9 @@ impl State {
     }
 }
 
-/// How often a background host looks at its program file for an update.
-#[cfg(any(target_os = "linux", windows))]
-const LOOK_EVERY: std::time::Duration = std::time::Duration::from_secs(10);
+/// How often a background host or power service looks at its program file for an update.
+#[cfg(any(target_os = "linux", windows, target_os = "macos"))]
+pub(crate) const LOOK_EVERY: std::time::Duration = std::time::Duration::from_secs(10);
 
 pub async fn shutdown_signal() {
     #[cfg(unix)]
@@ -49,24 +49,73 @@ pub use windows::*;
 #[cfg(target_os = "macos")]
 pub use macos::*;
 
+/// Starts hosting and waits until the host reports `Ready` or `Busy`, or fails
+/// immediately with the host's actual error if it becomes `Blocked` or exits.
+#[cfg(any(target_os = "linux", windows, target_os = "macos"))]
+pub async fn start_and_wait_ready() -> anyhow::Result<()> {
+    use std::time::{Duration, Instant};
+
+    start().await?;
+    let deadline = Instant::now() + Duration::from_secs(10);
+    loop {
+        let current = status().await?;
+        match current {
+            State::Ready(_) | State::Busy(_) => return Ok(()),
+            State::Blocked(why) => anyhow::bail!("{why}"),
+            State::Stopped => {
+                anyhow::bail!("Host exited before becoming ready. See host.log for details.")
+            }
+            State::Waiting(why) => {
+                if Instant::now() >= deadline {
+                    anyhow::bail!("Host started but is waiting for Tailscale: {why}");
+                }
+            }
+            State::Starting => {
+                if Instant::now() >= deadline {
+                    anyhow::bail!(
+                        "Host did not finish starting in time. See host.log for details."
+                    );
+                }
+            }
+        }
+        tokio::time::sleep(Duration::from_millis(100)).await;
+    }
+}
+
 /// Remotely enables or disables hosting on another device over Tailscale.
 pub async fn request_remote(device: &str, port: u16, enable: bool) -> anyhow::Result<&'static str> {
+    use crate::phone::AgentReply;
+
     let (addr, _) = crate::client::resolve(device, port).await?;
-    if crate::phone::request_hosting_agent(addr, enable).await? {
-        return Ok(if enable {
+    match crate::phone::request_hosting_agent(addr, enable).await? {
+        AgentReply::Accepted => Ok(if enable {
             "Hosting started."
         } else {
             "Hosting stopped."
-        });
+        }),
+        AgentReply::Unreachable => {
+            if !enable {
+                stop_remote_host(addr).await?;
+                return Ok("Hosting stopped.");
+            }
+            anyhow::bail!(
+                "Could not reach Computer Link's background service on {device} (TCP {addr}). \
+                 Make sure Computer Link is running or configured there (`cl config` or \
+                 `cl power-agent`) and its firewall allows TCP port {port} over Tailscale."
+            )
+        }
+        AgentReply::Unsupported => {
+            if !enable {
+                stop_remote_host(addr).await?;
+                return Ok("Hosting stopped.");
+            }
+            anyhow::bail!(
+                "Computer Link's background service on {device} is running an older version \
+                 without remote hosting controls. Update or reopen Computer Link on {device} \
+                 (`cl` or `cl config`)."
+            )
+        }
     }
-    if !enable {
-        stop_remote_host(addr).await?;
-        return Ok("Hosting stopped.");
-    }
-    anyhow::bail!(
-        "Could not reach Computer Link's background service on {device}. Make sure it runs an \
-         updated Computer Link with its background service (`cl config` or `cl power-agent`)."
-    )
 }
 
 async fn stop_remote_host(addr: std::net::SocketAddr) -> anyhow::Result<()> {
@@ -296,7 +345,7 @@ mod linux {
 
     pub fn register_power_agent(exe: &Path) -> Result<()> {
         let entry = power_entry()?;
-        if !entry.try_exists()? {
+        if !entry.try_exists()? || entry_program(&entry).as_deref() != Some(exe) {
             register_entry(
                 exe,
                 &entry,
@@ -309,6 +358,28 @@ mod linux {
 
     pub fn power_agent_running() -> Result<bool> {
         Ok(lock(&runtime_dir()?, "phone-power.lock")?.is_none())
+    }
+
+    /// Stops a running background power service synchronously and waits until
+    /// its lock is released, so an updated binary can replace it cleanly.
+    pub fn stop_power_agent_blocking() -> Result<()> {
+        use std::io::Write;
+        use std::os::unix::net::UnixStream as StdUnixStream;
+
+        let dir = runtime_dir()?;
+        let sock = dir.join("phone-power.sock");
+        if let Ok(mut stream) = StdUnixStream::connect(&sock) {
+            let _ = stream.set_write_timeout(Some(Duration::from_millis(500)));
+            let _ = stream.write_all(b"Q");
+        }
+        let deadline = std::time::Instant::now() + Duration::from_millis(2500);
+        while std::time::Instant::now() < deadline {
+            if lock(&dir, "phone-power.lock")?.is_some() {
+                return Ok(());
+            }
+            std::thread::sleep(Duration::from_millis(50));
+        }
+        anyhow::bail!("previous phone power service did not exit in time")
     }
 
     async fn uninstall_power_agent() -> Result<()> {
@@ -683,6 +754,20 @@ mod linux {
         })
         .await
         .context("local host control did not respond")?
+    }
+
+    /// Called from inside `cl host --managed` when a remote peer sends
+    /// `Request::StopHosting`: marks the login stopped and asks the supervisor
+    /// to exit without blocking on this process's own `host.lock`.
+    pub async fn stop_from_host() -> Result<()> {
+        let dir = runtime_dir()?;
+        fs::write(dir.join("stop"), b"")?;
+        fs::write(
+            dir.join("login"),
+            login_id().unwrap_or_default().to_string_lossy().as_bytes(),
+        )?;
+        let _ = request(&dir.join("supervisor.sock"), b'Q').await?;
+        Ok(())
     }
 
     pub async fn stop() -> Result<()> {
@@ -1139,8 +1224,124 @@ mod macos {
         .context("local host control did not respond")?
     }
 
+    pub fn register_power_agent(exe: &Path) -> Result<()> {
+        let home = std::env::home_dir().context("could not find your home directory")?;
+        let agents = home.join("Library/LaunchAgents");
+        let path = agents.join("com.computer-link.power-agent.plist");
+        let exe_str = exe
+            .to_str()
+            .context("installation path must be valid UTF-8")?;
+        let escaped = xml_escape(exe_str);
+        let body = format!(
+            "<?xml version=\"1.0\" encoding=\"UTF-8\"?>\n\
+             <!DOCTYPE plist PUBLIC \"-//Apple//DTD PLIST 1.0//EN\" \
+             \"http://www.apple.com/DTDs/PropertyList-1.0.dtd\">\n\
+             <plist version=\"1.0\">\n\
+             <dict>\n\
+             \t<key>Label</key>\n\
+             \t<string>com.computer-link.power-agent</string>\n\
+             \t<key>ProgramArguments</key>\n\
+             \t<array>\n\
+             \t\t<string>{escaped}</string>\n\
+             \t\t<string>power-agent</string>\n\
+             \t\t<string>--background</string>\n\
+             \t</array>\n\
+             \t<key>RunAtLoad</key>\n\
+             \t<true/>\n\
+             </dict>\n\
+             </plist>\n"
+        );
+        if fs::read_to_string(&path).ok().as_deref() == Some(body.as_str()) {
+            return Ok(());
+        }
+        crate::settings::atomic_write(&path, |file| {
+            std::io::Write::write_all(file, body.as_bytes())?;
+            Ok(())
+        })
+    }
+
+    fn xml_escape(text: &str) -> String {
+        text.replace('&', "&amp;")
+            .replace('<', "&lt;")
+            .replace('>', "&gt;")
+            .replace('"', "&quot;")
+            .replace('\'', "&apos;")
+    }
+
     pub fn power_agent_running() -> Result<bool> {
         Ok(lock(&runtime_dir()?, "phone-power.lock")?.is_none())
+    }
+
+    /// Stops a running background power service synchronously and waits until
+    /// its lock is released, so an updated binary can replace it cleanly.
+    pub fn stop_power_agent_blocking() -> Result<()> {
+        use std::io::Write;
+        use std::os::unix::net::UnixStream as StdUnixStream;
+
+        let dir = runtime_dir()?;
+        let sock = dir.join("phone-power.sock");
+        if let Ok(mut stream) = StdUnixStream::connect(&sock) {
+            let _ = stream.set_write_timeout(Some(Duration::from_millis(500)));
+            let _ = stream.write_all(b"Q");
+        }
+        let deadline = std::time::Instant::now() + Duration::from_millis(2500);
+        while std::time::Instant::now() < deadline {
+            if lock(&dir, "phone-power.lock")?.is_some() {
+                return Ok(());
+            }
+            std::thread::sleep(Duration::from_millis(50));
+        }
+        anyhow::bail!("previous phone power service did not exit in time")
+    }
+
+    /// Active file transfers currently running on this computer's host.
+    pub async fn transfers() -> Result<Vec<crate::transfer::ActiveTransfer>> {
+        let dir = runtime_dir()?;
+        request_transfers(&dir.join("host.sock")).await
+    }
+
+    async fn request_transfers(socket: &Path) -> Result<Vec<crate::transfer::ActiveTransfer>> {
+        tokio::time::timeout(HANDOFF, async {
+            let mut socket = match UnixStream::connect(socket).await {
+                Ok(s) => s,
+                Err(e)
+                    if matches!(
+                        e.kind(),
+                        io::ErrorKind::NotFound | io::ErrorKind::ConnectionRefused
+                    ) =>
+                {
+                    return Ok(Vec::new());
+                }
+                Err(e) => return Err(e.into()),
+            };
+            ensure!(
+                socket.peer_cred()?.uid() == uid(),
+                "unexpected local control socket owner"
+            );
+            socket.write_u8(b'T').await?;
+            let mut data = Vec::new();
+            socket.take(65536).read_to_end(&mut data).await?;
+            if data.is_empty() {
+                return Ok(Vec::new());
+            }
+            Ok(serde_json::from_slice(&data)?)
+        })
+        .await
+        .context("local host control did not respond")?
+    }
+
+    fn host_log() -> Result<File> {
+        use std::os::unix::fs::OpenOptionsExt;
+
+        let path = crate::settings::data_dir()?.join("host.log");
+        if fs::metadata(&path).is_ok_and(|meta| meta.len() > 1024 * 1024) {
+            let _ = fs::rename(&path, path.with_extension("log.1"));
+        }
+        Ok(OpenOptions::new()
+            .mode(0o600)
+            .create(true)
+            .append(true)
+            .open(path)?)
     }
 
     pub async fn status() -> Result<State> {
@@ -1164,8 +1365,16 @@ mod macos {
         command
             .arg("host")
             .stdin(Stdio::null())
-            .stdout(Stdio::null())
-            .stderr(Stdio::null());
+            .stdout(Stdio::null());
+        match host_log() {
+            Ok(log) => {
+                command.stderr(Stdio::from(log));
+            }
+            Err(e) => {
+                log::warn!("could not open the host log: {e:#}");
+                command.stderr(Stdio::null());
+            }
+        }
         // SAFETY: setsid in the child is async-signal-safe after fork.
         unsafe {
             command.pre_exec(|| {

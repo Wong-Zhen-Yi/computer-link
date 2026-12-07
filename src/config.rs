@@ -221,6 +221,8 @@ pub async fn run(options: Options) -> Result<()> {
     os::finish(&mut setup)?;
     #[cfg(windows)]
     os::host(&mut setup).await;
+    #[cfg(target_os = "macos")]
+    configure_phone_power(&mut setup, &std::env::current_exe()?)?;
     #[cfg(target_os = "linux")]
     agents(&mut setup, &crate::hosting::binary_path()?);
     #[cfg(not(target_os = "linux"))]
@@ -644,7 +646,7 @@ fn chrome_steps(setup: &Setup) {
     }
 }
 
-#[cfg(any(target_os = "linux", windows))]
+#[cfg(any(target_os = "linux", windows, target_os = "macos"))]
 fn configure_phone_power(setup: &mut Setup, exe: &std::path::Path) -> Result<()> {
     use crate::{hosting, phone};
     if setup.may_change() {
@@ -653,7 +655,7 @@ fn configure_phone_power(setup: &mut Setup, exe: &std::path::Path) -> Result<()>
         if crate::gui::display_configured() {
             phone::start(exe)?;
         }
-        #[cfg(windows)]
+        #[cfg(any(windows, target_os = "macos"))]
         phone::start(exe)?;
     }
     if let Some(status) =

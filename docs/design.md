@@ -198,10 +198,18 @@ after capture.
   (`rtt + 15 ms`, clamped to 12–150 ms, buffering up to 12 frames ahead) so
   single lost packets can be retransmitted without forcing a keyframe even over
   relayed or hotspot links, skips cancelled streams, and jumps straight to any
-  arriving keyframe when an older delta is missing. Its stream limit is 512. Desktop QUIC connections
-  use BBR congestion control, a 2 ms `max_ack_delay`, and enlarged OS UDP
-  socket buffers (up to 4 MiB) so high-bitrate frame bursts do not overflow
-  default kernel receive buffers. A stream
+  arriving keyframe when an older delta is missing. Its stream limit is 512.
+  Desktop QUIC connections use CUBIC congestion control with a 128 KiB initial
+  congestion window (avoiding Quinn's experimental BBR app-limited bandwidth
+  collapse and periodic 200 ms `ProbeRtt` stalls while `pacer::Pacer` and
+  dynamic `send_window` control queueing delay), a 2 ms `max_ack_delay`, and
+  enlarged OS UDP socket buffers (up to 8 MiB) so high-bitrate frame bursts do
+  not overflow default kernel receive buffers. Tailscale desktop connections
+  disable QUIC PMTUD so packets stay at 1200 bytes inside WireGuard's 1280-byte
+  MTU without blackholed probes or fragmentation, while direct LAN connections
+  accept with a LAN-tuned server config that keeps PMTUD enabled for full
+  Ethernet/Wi-Fi frames. Each video frame's 9-byte stream prefix, frame header,
+  and payload are handed to Quinn in a single chunked write. A stream
   per frame lets the host cancel a frame that is no longer worth sending:
   `reset` drops whatever of it is still queued in Quinn and stops
   retransmissions. A single stream couldn't take bytes back once written.
@@ -257,7 +265,7 @@ after capture.
     sent and acknowledged frame byte rates tracked inside `Pacer`, and Quinn's
     BBR `PathStats` (`rtt`, `min_rtt`, `cwnd`, `lost_packets`).
     - On low-RTT wired LAN links, `Game` uses tight 6 / 12 ms delay thresholds
-      (scaled with RTT up to 36 ms) and aims for ~85% of bottleneck goodput;
+      (scaled with RTT up to 30 ms) and aims for ~85% of bottleneck goodput;
       `Work` uses 12 / 24 ms thresholds (scaled up to 60 ms) and aims for ~94%
       of bottleneck goodput. `Pacer` tracks smoothed inter-report delay jitter
       to add a small bounded cushion (up to 8 ms) on jittery Wi-Fi links and
@@ -274,13 +282,15 @@ after capture.
     - When the screen is mostly static and encoded bytes sit below 65% of the
       target bitrate, the pacer treats the stream as app-limited and holds the
       bitrate steady instead of inflating it blindly on empty frames.
-    - On clear paths, fast-start and BBR headroom (`cwnd / (2 * min_rtt)`)
+    - On clear paths, fast-start and transport headroom (`cwnd / (2 * min_rtt)`)
       climb quickly toward the mode's ceiling (80 Mbit/s `Game` or 100 Mbit/s
       `Work` on LAN, 60 or 80 Mbit/s over Tailscale) and never drop below
-      1 Mbit/s. Non-LAN connections with handshake RTT >= 30 ms start at
-      12 Mbit/s while keeping VBV sized for the full ceiling.
-    - Initial encoder setup sets the mode's VBV / CPB burst limit (2 frames for
-      `Game`, 4 frames for `Work`), while runtime `media::bitrate_props`
+      1 Mbit/s. Non-LAN connections with handshake RTT >= 20 ms start at
+      12 Mbit/s, and `Game` narrows VBV to 1 frame there to cap keyframe bursts
+      over WAN tunnels while preserving the full ceiling.
+    - Initial encoder setup sets the mode's VBV / CPB burst limit (1 frame for
+      high-RTT WAN `Game`, 2 frames for low-RTT/LAN `Game`, 4 frames for
+      `Work`), while runtime `media::bitrate_props`
       updates only `bitrate` so hardware encoders such as NVENC reconfigure in
       place without tearing down the session. Keyframe requests and runtime
       bitrate updates run on a dedicated coalescing control thread so Tokio

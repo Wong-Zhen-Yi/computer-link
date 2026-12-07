@@ -181,7 +181,7 @@ impl Gui {
                 }
                 None if !ready => {
                     ui.label("Start the phone power service to pair a phone.");
-                    #[cfg(any(target_os = "linux", windows))]
+                    #[cfg(any(target_os = "linux", windows, target_os = "macos"))]
                     if ui
                         .add(Button::new("Start phone power").kind(Kind::Primary))
                         .clicked()

@@ -192,6 +192,38 @@ pub fn power_agent_running() -> Result<bool> {
     Ok(lock(&run_dir()?, "phone-power.lock")?.is_none())
 }
 
+/// Stops a running background power service synchronously and waits until
+/// its lock is released, so an updated binary can replace it cleanly.
+pub fn stop_power_agent_blocking() -> Result<()> {
+    use std::io::Write;
+
+    let pipe = pipe_name("phone-power");
+    let open_deadline = std::time::Instant::now() + Duration::from_millis(500);
+    while std::time::Instant::now() < open_deadline {
+        match OpenOptions::new().read(true).write(true).open(&pipe) {
+            Ok(mut handle) => {
+                let _ = handle.write_all(b"Q");
+                let _ = handle.flush();
+                break;
+            }
+            Err(e) if e.kind() == io::ErrorKind::NotFound => break,
+            Err(e) if e.raw_os_error() == Some(ERROR_PIPE_BUSY) => {
+                std::thread::sleep(Duration::from_millis(25));
+            }
+            Err(_) => break,
+        }
+    }
+    let dir = run_dir()?;
+    let deadline = std::time::Instant::now() + Duration::from_millis(2500);
+    while std::time::Instant::now() < deadline {
+        if lock(&dir, "phone-power.lock")?.is_some() {
+            return Ok(());
+        }
+        std::thread::sleep(Duration::from_millis(50));
+    }
+    bail!("previous phone power service did not exit in time")
+}
+
 async fn uninstall_power_agent() -> Result<()> {
     let _ = request("phone-power", b'Q').await?;
     Ok(())
@@ -422,6 +454,16 @@ fn stopped_this_login(dir: &Path) -> bool {
 fn mark_stopped(dir: &Path) -> Result<()> {
     fs::write(dir.join("stop"), b"")?;
     fs::write(dir.join("login"), login_id())?;
+    Ok(())
+}
+
+/// Called from inside `cl host --managed` when a remote peer sends
+/// `Request::StopHosting`: marks the login stopped and asks the supervisor
+/// to exit without blocking on this process's own `host.lock`.
+pub async fn stop_from_host() -> Result<()> {
+    let dir = run_dir()?;
+    mark_stopped(&dir)?;
+    let _ = request("supervisor", b'Q').await?;
     Ok(())
 }
 

@@ -44,6 +44,8 @@ pub struct Status {
     pub address: SocketAddr,
     pub owner: u64,
     pub problem: Option<String>,
+    #[serde(default)]
+    pub commit: Option<String>,
 }
 
 fn status_path() -> Result<PathBuf> {
@@ -68,22 +70,73 @@ impl Drop for StatusGuard {
 }
 
 /// Run the power listener in its own process, without capturing the desktop.
+/// Automatically restarts onto an updated program when the binary on disk is
+/// replaced.
 pub async fn run(port: Option<u16>) -> Result<()> {
     #[cfg(any(target_os = "linux", windows, target_os = "macos"))]
     {
-        let Some(control) = hosting::Control::bind("phone-power")? else {
+        let Some(program) = run_until_replaced(port).await? else {
             return Ok(());
         };
-        let (_state, reader) = tokio::sync::watch::channel(hosting::State::Starting);
-        let (stop, _stopped) = tokio::sync::oneshot::channel();
-        tokio::select! {
-            _ = control.serve(reader, stop) => {}
-            _ = run_listener(port) => {}
-        }
+        log::info!("restarting the background power service on the new version");
+        restart_on(program.path())
     }
     #[cfg(not(any(target_os = "linux", windows, target_os = "macos")))]
-    run_listener(port).await;
-    Ok(())
+    {
+        run_listener(port).await;
+        Ok(())
+    }
+}
+
+#[cfg(any(target_os = "linux", windows, target_os = "macos"))]
+async fn run_until_replaced(port: Option<u16>) -> Result<Option<crate::update::Program>> {
+    let Some(control) = hosting::Control::bind("phone-power")? else {
+        return Ok(None);
+    };
+    let program = crate::update::Program::running().ok();
+    let (_state, reader) = tokio::sync::watch::channel(hosting::State::Starting);
+    let (stop, _stopped) = tokio::sync::oneshot::channel();
+    let replaced = async {
+        match &program {
+            Some(program) => loop {
+                tokio::time::sleep(hosting::LOOK_EVERY).await;
+                if program.replaced() && !crate::update::in_progress() {
+                    return;
+                }
+            },
+            None => std::future::pending::<()>().await,
+        }
+    };
+    let should_restart = tokio::select! {
+        _ = control.serve(reader, stop) => false,
+        _ = run_listener(port) => false,
+        _ = replaced => true,
+    };
+    Ok(should_restart.then_some(program).flatten())
+}
+
+#[cfg(any(target_os = "linux", windows, target_os = "macos"))]
+fn restart_on(exe: &std::path::Path) -> Result<()> {
+    let mut command = std::process::Command::new(exe);
+    command.args(std::env::args_os().skip(1));
+    #[cfg(unix)]
+    {
+        use std::os::unix::process::CommandExt;
+        let e = command.exec();
+        Err(e).context("could not restart the background power service on the new version")
+    }
+    #[cfg(windows)]
+    {
+        use std::os::windows::process::CommandExt;
+        command
+            .creation_flags(crate::CREATE_NO_WINDOW)
+            .stdin(std::process::Stdio::null())
+            .stdout(std::process::Stdio::null())
+            .stderr(std::process::Stdio::null())
+            .spawn()
+            .context("could not restart the background power service on the new version")?;
+        Ok(())
+    }
 }
 
 async fn run_listener(port: Option<u16>) {
@@ -140,10 +193,30 @@ async fn serve_identity(port: Option<u16>) {
     }
 }
 
-#[cfg(any(target_os = "linux", windows))]
+/// Whether the currently running background power service is from a different
+/// (typically older) build than this executable.
+#[cfg(any(target_os = "linux", windows, target_os = "macos"))]
+fn power_agent_needs_restart() -> bool {
+    let Some(status) = read_status() else {
+        // Freshly started power-agent hasn't published its status yet.
+        return false;
+    };
+    let ours = crate::update::commit();
+    match (ours, status.commit.as_deref()) {
+        (Some(ours), Some(theirs)) => ours != theirs,
+        (Some(_), None) => true,
+        _ => false,
+    }
+}
+
+#[cfg(any(target_os = "linux", windows, target_os = "macos"))]
 pub fn start(exe: &std::path::Path) -> Result<()> {
     if hosting::power_agent_running()? {
-        return Ok(());
+        if !power_agent_needs_restart() {
+            return Ok(());
+        }
+        log::info!("restarting outdated background power service");
+        hosting::stop_power_agent_blocking()?;
     }
     let mut command = std::process::Command::new(exe);
     #[cfg(windows)]
@@ -154,7 +227,15 @@ pub fn start(exe: &std::path::Path) -> Result<()> {
     #[cfg(unix)]
     {
         use std::os::unix::process::CommandExt;
-        command.process_group(0);
+        // SAFETY: setsid in the child is async-signal-safe after fork.
+        unsafe {
+            command.pre_exec(|| {
+                if libc::setsid() == -1 {
+                    return Err(std::io::Error::last_os_error());
+                }
+                Ok(())
+            });
+        }
     }
     let mut child = command
         .args(["power-agent", "--background"])
@@ -198,6 +279,7 @@ fn report(address: SocketAddr, owner: u64, problem: Option<String>) {
                     address,
                     owner,
                     problem,
+                    commit: crate::update::commit().map(String::from),
                 },
             )?;
             Ok(())
@@ -317,7 +399,7 @@ impl Site {
             );
             #[cfg(any(target_os = "linux", windows, target_os = "macos"))]
             let result = if req.enable {
-                hosting::start().await
+                hosting::start_and_wait_ready().await
             } else {
                 hosting::stop().await
             };
@@ -509,26 +591,38 @@ fn valid_agent_post(headers: &header::HeaderMap) -> bool {
             .is_some_and(|value| *value == "application/json")
 }
 
+/// Outcome of a native background-service POST over Tailscale.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum AgentReply {
+    /// The remote service accepted and completed the request.
+    Accepted,
+    /// Could not open a TCP connection to the remote service (not running or
+    /// blocked by firewall).
+    Unreachable,
+    /// Connected to the remote service, but it does not implement this endpoint
+    /// (older Computer Link build).
+    Unsupported,
+}
+
 /// A missing listener or route permits a legacy QUIC attempt. A failed request
 /// after connect is ambiguous and must never be sent again automatically.
 pub(crate) async fn request_agent(address: SocketAddr, action: Power) -> Result<bool> {
-    post_agent(address, AGENT_PATH, &action).await
+    Ok(post_agent(address, AGENT_PATH, &action).await? == AgentReply::Accepted)
 }
 
 /// Sends a remote start/stop hosting request to another device's background
-/// power service over Tailscale. Returns `Ok(false)` if the service isn't
-/// reachable or doesn't support the hosting endpoint yet.
-pub(crate) async fn request_hosting_agent(address: SocketAddr, enable: bool) -> Result<bool> {
+/// power service over Tailscale.
+pub(crate) async fn request_hosting_agent(address: SocketAddr, enable: bool) -> Result<AgentReply> {
     post_agent(address, HOSTING_AGENT_PATH, &HostingRequest { enable }).await
 }
 
-async fn post_agent<T: Serialize>(address: SocketAddr, path: &str, body: &T) -> Result<bool> {
+async fn post_agent<T: Serialize>(address: SocketAddr, path: &str, body: &T) -> Result<AgentReply> {
     ensure!(
         tailnet::is_tailnet_ip(address.ip()),
         "Choose a Tailscale address."
     );
     let Ok(Ok(stream)) = timeout(IO_TIMEOUT, TcpStream::connect(address)).await else {
-        return Ok(false);
+        return Ok(AgentReply::Unreachable);
     };
     let result = timeout(Duration::from_secs(39), async {
         let (mut sender, connection) =
@@ -552,15 +646,15 @@ async fn post_agent<T: Serialize>(address: SocketAddr, path: &str, body: &T) -> 
     })
     .await;
     match result {
-        Ok(Ok((StatusCode::NOT_FOUND, _))) => Ok(false),
+        Ok(Ok((StatusCode::NOT_FOUND, _))) => Ok(AgentReply::Unsupported),
         Ok(Ok((StatusCode::FORBIDDEN, body)))
             // A power service without the agent path refuses it like a
             // browser request.
             if body == "Open the Computer Link power panel to send this request." =>
         {
-            Ok(false)
+            Ok(AgentReply::Unsupported)
         }
-        Ok(Ok((StatusCode::OK, _))) => Ok(true),
+        Ok(Ok((StatusCode::OK, _))) => Ok(AgentReply::Accepted),
         Ok(Ok((_, body))) => anyhow::bail!("{}", String::from_utf8_lossy(&body)),
         _ => anyhow::bail!(
             "No power service reply from {address}. Check that it runs the updated Computer Link power service. If it disconnected during this request, check whether the action took effect."
@@ -688,5 +782,23 @@ mod tests {
         assert!(valid_post(&headers, &site.origin));
         headers.insert(header::CONTENT_TYPE, HeaderValue::from_static("text/plain"));
         assert!(!valid_post(&headers, &site.origin));
+    }
+
+    #[test]
+    fn status_deserializes_legacy_json_without_commit_and_detects_outdated_service() {
+        let legacy: Status =
+            serde_json::from_str(r#"{"address":"100.64.1.2:47820","owner":1,"problem":null}"#)
+                .unwrap();
+        assert_eq!(legacy.commit, None);
+
+        let current = Status {
+            address: "100.64.1.2:47820".parse().unwrap(),
+            owner: 1,
+            problem: None,
+            commit: Some("abc1234".into()),
+        };
+        let encoded = serde_json::to_string(&current).unwrap();
+        let decoded: Status = serde_json::from_str(&encoded).unwrap();
+        assert_eq!(decoded.commit.as_deref(), Some("abc1234"));
     }
 }

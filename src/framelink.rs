@@ -114,8 +114,7 @@ async fn write_frame(
     head[0] = VIDEO;
     head[1..].copy_from_slice(&id.to_le_bytes());
     let write = async {
-        out.write_all(&head).await?;
-        frame.write(&mut out).await?;
+        frame.write_prefixed(&head, &mut out).await?;
         out.finish()?;
         anyhow::Ok(())
     };

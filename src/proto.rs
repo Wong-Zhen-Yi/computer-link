@@ -733,7 +733,14 @@ impl VideoFrame {
         }))
     }
 
+    #[cfg(test)]
     pub async fn write(self, send: &mut quinn::SendStream) -> Result<()> {
+        self.write_prefixed(&[], send).await
+    }
+
+    /// Writes `prefix`, the frame header, and the frame payload in a single
+    /// chunked QUIC write so small headers are never split into separate packets.
+    pub async fn write_prefixed(self, prefix: &[u8], send: &mut quinn::SendStream) -> Result<()> {
         if self.data.len() > MAX_FRAME {
             bail!("video frame too large ({} bytes)", self.data.len());
         }
@@ -744,7 +751,11 @@ impl VideoFrame {
         };
         // Hand ownership of the payload to Quinn's send buffer. Writing a
         // borrowed slice would copy it while holding the connection lock.
-        let mut head = header.encode().to_vec();
+        let mut head = Vec::with_capacity(
+            prefix.len() + VideoHeader::SIZE + usize::from(self.host.is_some()) * HostTimings::SIZE,
+        );
+        head.extend_from_slice(prefix);
+        head.extend_from_slice(&header.encode());
         if let Some(t) = self.host {
             head.extend_from_slice(&t.encode_us.to_le_bytes());
             head.extend_from_slice(&t.queue_us.to_le_bytes());

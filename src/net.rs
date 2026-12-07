@@ -52,7 +52,12 @@ pub enum Traffic {
     Files,
 }
 
-fn transport(traffic: Traffic) -> Arc<quinn::TransportConfig> {
+/// Initial congestion window for desktop video connections. Fits an entire
+/// keyframe burst immediately without waiting for slow-start rounds, while
+/// `pacer::Pacer` and dynamic `send_window` keep standing queues bounded.
+const DESKTOP_INITIAL_CWND: u64 = 128 * 1024;
+
+fn transport(traffic: Traffic, tailnet: bool) -> Arc<quinn::TransportConfig> {
     let mut t = quinn::TransportConfig::default();
     t.keep_alive_interval(Some(Duration::from_secs(2)))
         .max_idle_timeout(Some(Duration::from_secs(10).try_into().unwrap()))
@@ -67,9 +72,16 @@ fn transport(traffic: Traffic) -> Arc<quinn::TransportConfig> {
         // Keep datagram queues small so stale audio packets are dropped instead
         // of piling up behind video or while the viewer is starting playback.
         .datagram_receive_buffer_size(Some(8 * 1024))
-        .datagram_send_buffer_size(4 * 1024)
-        .congestion_controller_factory(Arc::new(quinn::congestion::BbrConfig::default()));
+        .datagram_send_buffer_size(4 * 1024);
     if traffic == Traffic::Desktop {
+        // Desktop video is bursty and app-limited between 60 fps frames. Use
+        // CUBIC with a generous initial window instead of Quinn's experimental
+        // BBR (whose app-limited bandwidth estimator and periodic 200 ms
+        // ProbeRTT stalls throttle frame bursts over Tailscale). Queueing delay
+        // and bufferbloat are controlled directly by `pacer::Pacer` and the
+        // host's dynamic QUIC `send_window`.
+        let mut cubic = quinn::congestion::CubicConfig::default();
+        cubic.initial_window(DESKTOP_INITIAL_CWND);
         // Every video frame has its own stream (`framelink`). Send them in the
         // order they were written, not interleaved, so the oldest frame, which
         // the next one needs to decode, arrives first. A few hundred streams
@@ -80,13 +92,24 @@ fn transport(traffic: Traffic) -> Arc<quinn::TransportConfig> {
             .reordering_threshold(quinn::VarInt::from_u32(1));
         t.send_fairness(false)
             .max_concurrent_uni_streams(quinn::VarInt::from_u32(512))
+            .congestion_controller_factory(Arc::new(cubic))
             .ack_frequency_config(Some(ack));
+        if tailnet {
+            // Tailscale's WireGuard tunnel has a 1280-byte MTU (1232-1252 byte
+            // UDP payload). Stay at QUIC's safe 1200-byte payload instead of
+            // sending 1452-byte PMTUD probes that blackhole or fragment.
+            t.mtu_discovery_config(None);
+        }
+    } else {
+        t.congestion_controller_factory(Arc::new(quinn::congestion::BbrConfig::default()));
     }
     Arc::new(t)
 }
 
-/// Listens on `listen` with the host's certificate and PKCS #8 private key.
-pub fn server(listen: SocketAddr, (cert, key): (Vec<u8>, Vec<u8>)) -> Result<quinn::Endpoint> {
+fn server_config_for(
+    (cert, key): (Vec<u8>, Vec<u8>),
+    tailnet: bool,
+) -> Result<quinn::ServerConfig> {
     let key = PrivateKeyDer::Pkcs8(PrivatePkcs8KeyDer::from(key));
     let cert = CertificateDer::from(cert);
     let mut tls = rustls::ServerConfig::builder_with_provider(provider())
@@ -96,9 +119,23 @@ pub fn server(listen: SocketAddr, (cert, key): (Vec<u8>, Vec<u8>)) -> Result<qui
     tls.alpn_protocols = vec![ALPN.to_vec()];
 
     let mut config = quinn::ServerConfig::with_crypto(Arc::new(QuicServerConfig::try_from(tls)?));
-    config.transport_config(transport(Traffic::Desktop));
+    config.transport_config(transport(Traffic::Desktop, tailnet));
     // A LAN connection is tied to the address that redeemed its ticket.
     config.migration(false);
+    Ok(config)
+}
+
+/// Builds a LAN-tuned server config (with PMTUD enabled for full Ethernet/Wi-Fi
+/// frames) for accepting direct LAN connections on the shared host endpoint.
+pub fn lan_server_config(identity: (Vec<u8>, Vec<u8>)) -> Result<Arc<quinn::ServerConfig>> {
+    Ok(Arc::new(server_config_for(identity, false)?))
+}
+
+/// Listens on `listen` with the host's certificate and PKCS #8 private key.
+/// Defaults to Tailscale-safe transport settings; direct LAN connections can
+/// accept with [`lan_server_config`].
+pub fn server(listen: SocketAddr, identity: (Vec<u8>, Vec<u8>)) -> Result<quinn::Endpoint> {
+    let config = server_config_for(identity, true)?;
     udp_socket(listen)
         .and_then(|socket| endpoint(socket, Some(config)))
         .with_context(|| format!("could not listen on {listen}"))
@@ -170,7 +207,7 @@ pub fn client_for(traffic: Traffic) -> Result<quinn::Endpoint> {
     let any6 = SocketAddr::from((std::net::Ipv6Addr::UNSPECIFIED, 0));
     let any4 = SocketAddr::from((std::net::Ipv4Addr::UNSPECIFIED, 0));
     let endpoint = client_endpoint(any6).or_else(|_| client_endpoint(any4))?;
-    configure_client(endpoint, tls, traffic)
+    configure_client(endpoint, tls, traffic, true)
 }
 
 pub fn lan_client(
@@ -186,17 +223,18 @@ pub fn lan_client(
         .with_no_client_auth();
     let endpoint = client_endpoint(bind)
         .with_context(|| format!("could not bind to LAN address {}", bind.ip()))?;
-    configure_client(endpoint, tls, traffic)
+    configure_client(endpoint, tls, traffic, false)
 }
 
 fn configure_client(
     mut endpoint: quinn::Endpoint,
     mut tls: rustls::ClientConfig,
     traffic: Traffic,
+    tailnet: bool,
 ) -> Result<quinn::Endpoint> {
     tls.alpn_protocols = vec![ALPN.to_vec()];
     let mut config = quinn::ClientConfig::new(Arc::new(QuicClientConfig::try_from(tls)?));
-    config.transport_config(transport(traffic));
+    config.transport_config(transport(traffic, tailnet));
     endpoint.set_default_client_config(config);
     Ok(endpoint)
 }

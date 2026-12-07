@@ -369,9 +369,9 @@ fn require_lock(dir: &Path) -> Result<File> {
     lock(dir)?.context("another copy of Computer Link is updating. Try again once it has finished")
 }
 
-/// Defers a background host restart until the updater has finished setup
-/// and, for a remote update, sent its reply.
-#[cfg(any(target_os = "linux", windows))]
+/// Defers a background host or power service restart until the updater has
+/// finished setup and, for a remote update, sent its reply.
+#[cfg(any(target_os = "linux", windows, target_os = "macos"))]
 pub(crate) fn in_progress() -> bool {
     crate::settings::data_dir()
         .and_then(|dir| lock(&dir))
