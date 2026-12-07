@@ -585,7 +585,8 @@ host, striping large files (4 MB and up) across both links and distributing
 smaller files across them for combined throughput; if one link drops
 mid-transfer, the remaining link finishes the rest of the file without
 restarting. Setting a speed limit (`--limit`) keeps transfers on the single
-fastest path.
+fastest path. In the launcher's speed menu, you can enter a fractional limit
+such as `0.025` MB/s. The launcher remembers that value for future transfers.
 
 The host saves received files in its Downloads folder (`XDG_DOWNLOAD_DIR` on
 Linux). To choose another folder, open **Settings → Received files** in

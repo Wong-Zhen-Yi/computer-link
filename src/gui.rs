@@ -1771,11 +1771,7 @@ fn get_args_with_options(
 }
 
 pub(super) fn format_speed_limit_arg(mbps: f64) -> String {
-    if (mbps - mbps.round()).abs() < 1e-6 {
-        format!("{}", mbps.round() as u64)
-    } else {
-        format!("{mbps:.1}")
-    }
+    mbps.to_string()
 }
 
 /// Opens a local file or folder in the operating system's default file manager
@@ -3308,6 +3304,20 @@ mod tests {
         let limited_get =
             get_args_with_limit("room-pc", 9090, Route::Auto, &remote, None, Some(12.5));
         assert!(limited_get.contains(&"--limit=12.5".to_string()));
+    }
+
+    #[test]
+    fn send_and_get_args_preserve_small_custom_speed_limit() {
+        let paths = [PathBuf::from("video.mp4")];
+        let remote = ["~/renders/intro.mp4".to_owned()];
+        let limit = Some(0.025);
+        let send = send_args("room-pc", 9090, Route::Auto, &paths, None, limit);
+        let get = get_args_with_limit("room-pc", 9090, Route::Auto, &remote, None, limit);
+
+        for args in [send, get] {
+            let arg = args.iter().find(|arg| arg.starts_with("--limit="));
+            assert_eq!(arg.map(String::as_str), Some("--limit=0.025"));
+        }
     }
 
     #[test]

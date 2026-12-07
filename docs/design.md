@@ -940,6 +940,11 @@ travel in one of two ways:
   persists it. Smaller files in folder pushes round-robin across the open
   connections. Setting a speed limit keeps transfers on a single connection.
 
+The launcher uses the same decimal representation for the displayed limit,
+saved setting, and `--limit` argument for Send and Get. It preserves the
+configured `f64` value because rounding a small positive limit to zero would
+make the transfer unlimited.
+
 A chosen `folder` is a path on the host. `~` and relative paths start at the
 host's home folder, and it must already be a folder (`transfer::chosen_folder`);
 the host never creates it. The `Reply::Files` answer carries the folder the
