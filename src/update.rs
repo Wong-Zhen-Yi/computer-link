@@ -1192,6 +1192,8 @@ fn build(
         .current_dir(&src)
         .env("CARGO_TARGET_DIR", root.join("build"))
         .stdin(Stdio::null());
+    #[cfg(target_os = "macos")]
+    augment_macos_build_path(&mut command);
     let (status, exe, first_error) = if let Some(timeout) = timeout {
         let (status, stdout, stderr) =
             capture_timed(&mut command, timeout).context("waiting for cargo")?;
@@ -1284,13 +1286,39 @@ fn capture_timed(
 
 /// A timed command can spawn compilers, linkers or setup helpers.
 fn isolate_process(command: &mut Command) {
-    #[cfg(target_os = "linux")]
+    #[cfg(unix)]
     {
         use std::os::unix::process::CommandExt;
         command.process_group(0);
     }
-    #[cfg(not(target_os = "linux"))]
+    #[cfg(not(unix))]
     let _ = command;
+}
+
+/// macOS GUI launches inherit a minimal `PATH` (`/usr/bin:/bin:/usr/sbin:/sbin`)
+/// that misses Homebrew (`pkg-config`) and `~/.cargo/bin`. Prepend standard
+/// tool locations when missing so `cargo build` can locate GStreamer.
+#[cfg(target_os = "macos")]
+fn augment_macos_build_path(command: &mut Command) {
+    let current = std::env::var_os("PATH").unwrap_or_default();
+    let mut dirs: Vec<PathBuf> = std::env::split_paths(&current).collect();
+    let mut extra = vec![
+        PathBuf::from("/opt/homebrew/bin"),
+        PathBuf::from("/usr/local/bin"),
+    ];
+    if let Some(home) = std::env::var_os("HOME") {
+        extra.insert(0, PathBuf::from(home).join(".cargo/bin"));
+    }
+    let mut changed = false;
+    for dir in extra.into_iter().rev() {
+        if dir.is_dir() && !dirs.iter().any(|existing| existing == &dir) {
+            dirs.insert(0, dir);
+            changed = true;
+        }
+    }
+    if changed && let Ok(joined) = std::env::join_paths(dirs) {
+        command.env("PATH", joined);
+    }
 }
 
 fn wait_for_process(child: &mut Child, timeout: Duration) -> Result<ExitStatus> {
@@ -1315,7 +1343,7 @@ fn wait_for_process(child: &mut Child, timeout: Duration) -> Result<ExitStatus> 
             return Ok(status);
         }
         if Instant::now() >= deadline {
-            #[cfg(target_os = "linux")]
+            #[cfg(unix)]
             // SAFETY: the child is the leader of this process group and has
             // not been reaped, so its PID can't have been reused.
             unsafe {
@@ -1347,7 +1375,7 @@ fn hide_console(command: &mut Command) {
 /// Lowers the priority of `command` and everything it starts. On Windows it
 /// also hides the console window, which the programs cargo starts share.
 fn low_priority(command: &mut Command) {
-    #[cfg(target_os = "linux")]
+    #[cfg(unix)]
     {
         use std::os::unix::process::CommandExt;
         // SAFETY: setpriority is async-signal-safe, so it may run after fork.
@@ -1367,7 +1395,7 @@ fn low_priority(command: &mut Command) {
         // creation_flags replaces the flags, so this includes hide_console's.
         command.creation_flags(IDLE_PRIORITY_CLASS | crate::CREATE_NO_WINDOW);
     }
-    #[cfg(not(any(target_os = "linux", windows)))]
+    #[cfg(not(any(unix, windows)))]
     let _ = command;
 }
 
@@ -1587,7 +1615,7 @@ mod tests {
         assert_eq!(artifact("not json"), None);
     }
 
-    #[cfg(target_os = "linux")]
+    #[cfg(unix)]
     #[test]
     fn an_expired_command_is_killed_and_reaped() -> Result<()> {
         let mut command = Command::new("sleep");

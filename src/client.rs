@@ -2343,6 +2343,15 @@ fn show_window(window: &Window, _source: Option<u32>) {
         }
         return;
     }
+    #[cfg(target_os = "macos")]
+    {
+        use objc2_app_kit::{NSApplicationActivationOptions, NSRunningApplication};
+        #[allow(deprecated)]
+        let _ = NSRunningApplication::currentApplication().activateWithOptions(
+            NSApplicationActivationOptions::ActivateAllWindows
+                | NSApplicationActivationOptions::ActivateIgnoringOtherApps,
+        );
+    }
     window.set_minimized(false);
     window.focus_window();
 }

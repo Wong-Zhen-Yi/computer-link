@@ -269,7 +269,47 @@ fn cpu_times() -> Option<CpuTimes> {
     })
 }
 
-#[cfg(not(any(target_os = "linux", windows)))]
+#[cfg(target_os = "macos")]
+fn cpu_times() -> Option<CpuTimes> {
+    const HOST_CPU_LOAD_INFO: i32 = 3;
+    const KERN_SUCCESS: i32 = 0;
+    const CPU_STATE_USER: usize = 0;
+    const CPU_STATE_SYSTEM: usize = 1;
+    const CPU_STATE_IDLE: usize = 2;
+    const CPU_STATE_NICE: usize = 3;
+
+    unsafe extern "C" {
+        fn mach_host_self() -> u32;
+        fn host_statistics(
+            host_priv: u32,
+            flavor: i32,
+            host_info_out: *mut u32,
+            host_info_out_cnt: *mut u32,
+        ) -> i32;
+    }
+
+    let mut ticks = [0u32; 4];
+    let mut count = ticks.len() as u32;
+    // SAFETY: `ticks` has `count` elements matching `HOST_CPU_LOAD_INFO_COUNT`.
+    let rc = unsafe {
+        host_statistics(
+            mach_host_self(),
+            HOST_CPU_LOAD_INFO,
+            ticks.as_mut_ptr(),
+            &mut count,
+        )
+    };
+    if rc != KERN_SUCCESS || count < 4 {
+        return None;
+    }
+    let busy = u64::from(ticks[CPU_STATE_USER])
+        + u64::from(ticks[CPU_STATE_SYSTEM])
+        + u64::from(ticks[CPU_STATE_NICE]);
+    let total = busy + u64::from(ticks[CPU_STATE_IDLE]);
+    Some(CpuTimes { busy, total })
+}
+
+#[cfg(not(any(target_os = "linux", target_os = "macos", windows)))]
 fn cpu_times() -> Option<CpuTimes> {
     None
 }
@@ -431,7 +471,7 @@ fn amd_gpus() -> Vec<AmdGpu> {
 /// Asks `nvidia-smi` for every NVIDIA GPU's utilization and temperature.
 /// `None` when it isn't tried, `Err` when it can't run at all.
 async fn nvidia(enabled: bool) -> Option<Result<Gpu, ()>> {
-    if !enabled {
+    if !enabled || cfg!(target_os = "macos") {
         return None;
     }
     let mut command = tokio::process::Command::new("nvidia-smi");
@@ -657,7 +697,7 @@ mod tests {
         assert_eq!(parse_proc_stat("intr 1 2 3\n"), None);
     }
 
-    #[cfg(any(target_os = "linux", windows))]
+    #[cfg(any(target_os = "linux", target_os = "macos", windows))]
     #[test]
     fn measures_this_computers_cpu() {
         let rt = tokio::runtime::Runtime::new().unwrap();

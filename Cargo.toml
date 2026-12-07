@@ -23,7 +23,6 @@ egui_xterm = { version = "0.3.0", default-features = false, features = ["pty", "
 enigo = "0.6.1"
 env_logger = "0.11.12"
 flate2 = "1.1.11"
-gilrs = "0.11.2"
 gstreamer = "0.25.4"
 gstreamer-app = "0.25.2"
 gstreamer-base = { version = "0.25.4", features = ["v1_18"] }
@@ -60,11 +59,14 @@ x11rb = { version = "0.13.2", features = ["shm", "xfixes", "xtest"] }
 [target.'cfg(target_os = "linux")'.dev-dependencies]
 x11rb = { version = "0.13.2", features = ["record"] }
 
+[target.'cfg(not(target_os = "macos"))'.dependencies]
+gilrs = "0.11.2"
+
 [target.'cfg(target_os = "macos")'.dependencies]
 core-graphics = { version = "0.25.0", features = ["highsierra"] }
 objc2 = "0.6.5"
-objc2-app-kit = { version = "0.3.2", default-features = false, features = ["NSBitmapImageRep", "NSColor", "NSGraphics", "NSImage", "NSImageRep", "NSImageView", "NSResponder", "NSView", "NSWindow"] }
-objc2-foundation = { version = "0.3.2", default-features = false, features = ["NSGeometry"] }
+objc2-app-kit = { version = "0.3.2", default-features = false, features = ["NSApplication", "NSBitmapImageRep", "NSColor", "NSGraphics", "NSImage", "NSImageRep", "NSImageView", "NSResponder", "NSRunningApplication", "NSView", "NSWindow"] }
+objc2-foundation = { version = "0.3.2", default-features = false, features = ["NSArray", "NSError", "NSGeometry", "NSString"] }
 
 [target.'cfg(windows)'.dependencies]
 vigem-rust = { version = "0.2.1", default-features = false, features = ["x360"] }

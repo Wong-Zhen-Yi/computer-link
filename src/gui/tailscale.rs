@@ -598,6 +598,8 @@ async fn run_login_direct() -> Result<Option<String>> {
 async fn collect_login_url(mut command: tokio::process::Command) -> Result<Option<String>> {
     use tokio::io::AsyncReadExt;
 
+    #[cfg(target_os = "macos")]
+    let guard = tailnet::lock_cli().await;
     let mut child = command
         .stdin(std::process::Stdio::null())
         .stdout(std::process::Stdio::piped())
@@ -607,25 +609,30 @@ async fn collect_login_url(mut command: tokio::process::Command) -> Result<Optio
         .context("could not start `tailscale login`")?;
     let mut stdout = child.stdout.take();
     let mut stderr = child.stderr.take();
-    let read_all = async move {
-        let mut out = Vec::new();
-        let mut err = Vec::new();
-        let read_out = async {
-            if let Some(s) = stdout.as_mut() {
-                let _ = s.read_to_end(&mut out).await;
-            }
+    let outcome = {
+        let read_all = async {
+            let mut out = Vec::new();
+            let mut err = Vec::new();
+            let read_out = async {
+                if let Some(s) = stdout.as_mut() {
+                    let _ = s.read_to_end(&mut out).await;
+                }
+            };
+            let read_err = async {
+                if let Some(s) = stderr.as_mut() {
+                    let _ = s.read_to_end(&mut err).await;
+                }
+            };
+            let status = child.wait();
+            let (_, _, status) = tokio::join!(read_out, read_err, status);
+            (status, out, err)
         };
-        let read_err = async {
-            if let Some(s) = stderr.as_mut() {
-                let _ = s.read_to_end(&mut err).await;
-            }
-        };
-        let status = child.wait();
-        let (_, _, status) = tokio::join!(read_out, read_err, status);
-        (status, out, err)
+        tokio::time::timeout(LOGIN_WAIT, read_all).await
     };
-    match tokio::time::timeout(LOGIN_WAIT, read_all).await {
+    match outcome {
         Ok((Ok(status), out, err)) => {
+            #[cfg(target_os = "macos")]
+            drop(guard);
             let combined = format!(
                 "{}\n{}",
                 String::from_utf8_lossy(&out),
@@ -641,6 +648,12 @@ async fn collect_login_url(mut command: tokio::process::Command) -> Result<Optio
         }
         Ok((Err(e), _, _)) => Err(e.into()),
         Err(_) => {
+            // Reap `tailscale login` before releasing the macOS CLI lock so the
+            // follow-up `snapshot()` does not collide on NEVPN IPC.
+            let _ = child.kill().await;
+            let _ = child.wait().await;
+            #[cfg(target_os = "macos")]
+            drop(guard);
             // `tailscale login` waits until the browser flow finishes; check
             // whether `tailscaled` already published an AuthURL.
             let url = tailnet::snapshot()

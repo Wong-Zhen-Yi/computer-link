@@ -11,11 +11,16 @@
 //! folder names it. If the host dies before it locks the desktop again, the
 //! supervisor (when its child exits) or the next host (at startup) locks it.
 
-/// Locks the desktop again when dropped, if starting the session unlocked it.
-#[cfg_attr(not(target_os = "linux"), allow(dead_code))]
+/// Locks the desktop again when dropped, if starting the session unlocked it,
+/// or releases a macOS display-sleep power assertion.
+#[cfg_attr(not(any(target_os = "linux", target_os = "macos")), allow(dead_code))]
 pub struct Relock {
     #[cfg(target_os = "linux")]
     session: String,
+    #[cfg(target_os = "macos")]
+    assertion_id: u32,
+    #[cfg(target_os = "macos")]
+    wake_id: Option<u32>,
 }
 
 /// Brings this desktop's login session to the front of its seat if another
@@ -73,7 +78,65 @@ pub fn bring_forward() -> Option<Relock> {
     Some(Relock { session })
 }
 
-#[cfg(not(target_os = "linux"))]
+#[cfg(target_os = "macos")]
+pub fn bring_forward() -> Option<Relock> {
+    use objc2_foundation::NSString;
+
+    const K_IOPM_ASSERTION_LEVEL_ON: u32 = 255;
+    const K_IOPM_USER_ACTIVE_LOCAL: u32 = 0;
+
+    #[link(name = "IOKit", kind = "framework")]
+    unsafe extern "C" {
+        fn IOPMAssertionDeclareUserActivity(
+            assertion_name: &NSString,
+            user_type: u32,
+            assertion_id: *mut u32,
+        ) -> i32;
+        fn IOPMAssertionCreateWithName(
+            assertion_type: &NSString,
+            assertion_level: u32,
+            assertion_name: &NSString,
+            assertion_id: *mut u32,
+        ) -> i32;
+    }
+
+    let reason = NSString::from_str("Computer Link desktop session");
+    let mut wake_id: u32 = 0;
+    // Wake a sleeping display when a remote viewer connects.
+    // SAFETY: `reason` is a valid CFString-bridged NSString and `wake_id` is writable.
+    let wake_rc = unsafe {
+        IOPMAssertionDeclareUserActivity(&reason, K_IOPM_USER_ACTIVE_LOCAL, &mut wake_id)
+    };
+    let wake_id = (wake_rc == 0).then_some(wake_id);
+
+    let kind = NSString::from_str("PreventUserIdleDisplaySleep");
+    let mut assertion_id: u32 = 0;
+    // SAFETY: `kind` and `reason` are valid NSString/CFString references.
+    let rc = unsafe {
+        IOPMAssertionCreateWithName(&kind, K_IOPM_ASSERTION_LEVEL_ON, &reason, &mut assertion_id)
+    };
+    if rc == 0 {
+        Some(Relock {
+            assertion_id,
+            wake_id,
+        })
+    } else {
+        if let Some(id) = wake_id {
+            #[link(name = "IOKit", kind = "framework")]
+            unsafe extern "C" {
+                fn IOPMAssertionRelease(assertion_id: u32) -> i32;
+            }
+            // SAFETY: `id` was created by `IOPMAssertionDeclareUserActivity`.
+            unsafe {
+                IOPMAssertionRelease(id);
+            }
+        }
+        log::debug!("could not create macOS display-sleep assertion (rc={rc})");
+        None
+    }
+}
+
+#[cfg(not(any(target_os = "linux", target_os = "macos")))]
 pub fn bring_forward() -> Option<Relock> {
     None
 }
@@ -82,6 +145,20 @@ impl Drop for Relock {
     fn drop(&mut self) {
         #[cfg(target_os = "linux")]
         lock(&self.session);
+        #[cfg(target_os = "macos")]
+        {
+            #[link(name = "IOKit", kind = "framework")]
+            unsafe extern "C" {
+                fn IOPMAssertionRelease(assertion_id: u32) -> i32;
+            }
+            // SAFETY: assertion IDs were created by IOKit power management above.
+            unsafe {
+                IOPMAssertionRelease(self.assertion_id);
+                if let Some(id) = self.wake_id {
+                    IOPMAssertionRelease(id);
+                }
+            }
+        }
     }
 }
 

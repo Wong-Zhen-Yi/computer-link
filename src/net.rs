@@ -264,7 +264,7 @@ mod tests {
             arrived.is_none_or(|ip| ip == Ipv4Addr::LOCALHOST),
             "{arrived:?}"
         );
-        if cfg!(any(target_os = "linux", windows)) {
+        if cfg!(any(target_os = "linux", target_os = "macos", windows)) {
             assert!(arrived.is_some());
         }
         Ok(())

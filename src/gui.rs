@@ -408,9 +408,12 @@ impl Proc {
         std::thread::spawn(move || {
             #[cfg(unix)]
             {
-                let _ = Command::new("kill")
-                    .args(["-INT", &child.id().to_string()])
-                    .status();
+                if let Ok(pid) = libc::pid_t::try_from(child.id()) {
+                    // SAFETY: `pid` belongs to this live child process.
+                    unsafe {
+                        libc::kill(pid, libc::SIGINT);
+                    }
+                }
                 let deadline = Instant::now() + Duration::from_secs(2);
                 while Instant::now() < deadline {
                     if matches!(child.try_wait(), Ok(Some(_))) {
@@ -772,7 +775,7 @@ fn interpret_foreground_host(s: &mut Status, msg: &str) {
         && let Some((head, detail)) = rest.split_once(": ")
         && let Some((file_and_peer, folder)) = head.rsplit_once(" into ")
         && let Some((file, peer)) = file_and_peer.rsplit_once(" from ")
-        && let Some((pct, _, eta)) = parse_progress_detail(detail)
+        && let Some((pct, progress, eta)) = parse_progress_detail(detail)
     {
         upsert_foreground_transfer(
             &mut s.host_transfers,
@@ -781,6 +784,7 @@ fn interpret_foreground_host(s: &mut Status, msg: &str) {
             file,
             folder,
             pct,
+            &progress,
             &eta,
         );
         return;
@@ -789,7 +793,7 @@ fn interpret_foreground_host(s: &mut Status, msg: &str) {
         && let Some((head, detail)) = rest.split_once(": ")
         && let Some((file_and_peer, folder)) = head.rsplit_once(" from ")
         && let Some((file, peer)) = file_and_peer.rsplit_once(" to ")
-        && let Some((pct, _, eta)) = parse_progress_detail(detail)
+        && let Some((pct, progress, eta)) = parse_progress_detail(detail)
     {
         upsert_foreground_transfer(
             &mut s.host_transfers,
@@ -798,6 +802,7 @@ fn interpret_foreground_host(s: &mut Status, msg: &str) {
             file,
             folder,
             pct,
+            &progress,
             &eta,
         );
         return;
@@ -825,6 +830,17 @@ fn interpret_foreground_host(s: &mut Status, msg: &str) {
         });
         return;
     }
+    if let Some(rest) = msg.strip_prefix("could not send ")
+        && let Some((before_err, _)) = rest.split_once(": ")
+        && let Some((file, peer)) = before_err.rsplit_once(" to ")
+    {
+        s.host_transfers.retain(|t| {
+            !(t.direction == crate::transfer::Direction::Outgoing
+                && t.peer == peer
+                && t.file == file)
+        });
+        return;
+    }
     if let Some(rest) = msg.strip_prefix("sent ")
         && let Some((file_and_size, peer)) = rest.rsplit_once(" to ")
     {
@@ -838,6 +854,7 @@ fn interpret_foreground_host(s: &mut Status, msg: &str) {
 }
 
 #[cfg_attr(any(target_os = "linux", windows), allow(dead_code))]
+#[allow(clippy::too_many_arguments)]
 fn upsert_foreground_transfer(
     transfers: &mut Vec<crate::transfer::ActiveTransfer>,
     direction: crate::transfer::Direction,
@@ -845,15 +862,19 @@ fn upsert_foreground_transfer(
     file: &str,
     folder: &str,
     pct: u8,
+    progress: &str,
     eta: &str,
 ) {
     let eta_secs = parse_eta_secs(eta);
+    let (done, total, bytes_per_sec) =
+        parse_progress_bytes(progress).unwrap_or((u64::from(pct), 0, 0));
     if let Some(existing) = transfers
         .iter_mut()
         .find(|t| t.direction == direction && t.peer == peer && t.file == file)
     {
-        existing.done = pct as u64;
-        existing.total = 100;
+        existing.done = done;
+        existing.total = total;
+        existing.bytes_per_sec = bytes_per_sec;
         existing.eta_secs = eta_secs;
         existing.folder = folder.to_owned();
         return;
@@ -865,11 +886,46 @@ fn upsert_foreground_transfer(
         peer: peer.to_owned(),
         file: file.to_owned(),
         folder: folder.to_owned(),
-        done: pct as u64,
-        total: 100,
-        bytes_per_sec: 0,
+        done,
+        total,
+        bytes_per_sec,
         eta_secs,
     });
+}
+
+/// Parses `"400 MB of 1.0 GB · 50 MB/s"` into `(done, total, bytes_per_sec)`.
+#[cfg_attr(any(target_os = "linux", windows), allow(dead_code))]
+fn parse_progress_bytes(progress: &str) -> Option<(u64, u64, u64)> {
+    let (bytes_part, rate_part) = match progress.split_once(" · ") {
+        Some((b, r)) => (b, Some(r)),
+        None => (progress, None),
+    };
+    let (done_str, total_str) = bytes_part.split_once(" of ")?;
+    let done = parse_size_bytes(done_str)?;
+    let total = parse_size_bytes(total_str)?;
+    let rate = rate_part
+        .and_then(|r| r.strip_suffix("/s"))
+        .and_then(parse_size_bytes)
+        .unwrap_or(0);
+    Some((done, total, rate))
+}
+
+#[cfg_attr(any(target_os = "linux", windows), allow(dead_code))]
+fn parse_size_bytes(text: &str) -> Option<u64> {
+    let (num, unit) = text.trim().split_once(' ')?;
+    let value: f64 = num.parse().ok()?;
+    if !value.is_finite() || value < 0.0 {
+        return None;
+    }
+    let scale: f64 = match unit.trim() {
+        "B" => 1.0,
+        "KB" => 1024.0,
+        "MB" => 1024.0 * 1024.0,
+        "GB" => 1024.0 * 1024.0 * 1024.0,
+        "TB" => 1024.0 * 1024.0 * 1024.0 * 1024.0,
+        _ => return None,
+    };
+    Some((value * scale).round() as u64)
 }
 
 #[cfg_attr(any(target_os = "linux", windows), allow(dead_code))]
@@ -1794,6 +1850,15 @@ impl eframe::App for Gui {
                 }
             }
             Ok(Some(launcher::Request::Focus | launcher::Request::RestartIfIdle)) => {
+                #[cfg(target_os = "macos")]
+                {
+                    use objc2_app_kit::{NSApplicationActivationOptions, NSRunningApplication};
+                    #[allow(deprecated)]
+                    let _ = NSRunningApplication::currentApplication().activateWithOptions(
+                        NSApplicationActivationOptions::ActivateAllWindows
+                            | NSApplicationActivationOptions::ActivateIgnoringOtherApps,
+                    );
+                }
                 for command in [
                     egui::ViewportCommand::Visible(true),
                     egui::ViewportCommand::Minimized(false),
@@ -1877,6 +1942,10 @@ impl eframe::App for Gui {
     fn on_exit(&mut self, _gl: Option<&eframe::glow::Context>) {
         for s in &mut self.sessions {
             s.proc.stop();
+        }
+        #[cfg(not(any(target_os = "linux", windows)))]
+        if let Some(host) = &mut self.foreground_host {
+            host.stop();
         }
         // Give children a moment to say goodbye before the launcher exits.
         std::thread::sleep(Duration::from_millis(300));
@@ -2062,6 +2131,19 @@ impl Gui {
         }
     }
 
+    /// Whether this computer is currently hosting (background host on Linux and
+    /// Windows, or the launcher's foreground `cl host` process on macOS).
+    pub(super) fn is_hosting(&mut self) -> bool {
+        #[cfg(any(target_os = "linux", windows))]
+        {
+            self.host.active()
+        }
+        #[cfg(not(any(target_os = "linux", windows)))]
+        {
+            self.foreground_host.as_mut().is_some_and(Proc::running)
+        }
+    }
+
     /// Where there is no background host, `cl host` runs while this window
     /// is open.
     #[cfg(not(any(target_os = "linux", windows)))]
@@ -2102,6 +2184,9 @@ impl Gui {
                 if let Some(host) = &mut self.foreground_host {
                     host.stop();
                 }
+            } else if self.update_installed() {
+                self.notice =
+                    Some("Computer Link was updated — restart it before starting hosting.".into());
             } else {
                 let spawned = Proc::spawn(
                     &["host".to_owned()],
@@ -2719,7 +2804,9 @@ mod tests {
         assert_eq!(t.peer, "laptop");
         assert_eq!(t.file, "movie.mkv");
         assert_eq!(t.folder, "/Users/me/Downloads");
-        assert_eq!(t.done, 40);
+        assert_eq!(t.done, 400 * 1024 * 1024);
+        assert_eq!(t.total, 1024 * 1024 * 1024);
+        assert_eq!(t.bytes_per_sec, 50 * 1024 * 1024);
         assert_eq!(t.eta_secs, Some(12));
 
         interpret_foreground_host(
@@ -2739,6 +2826,16 @@ mod tests {
         );
         assert_eq!(status.host_transfers[0].eta_secs, Some(10));
 
+        interpret_foreground_host(
+            &mut status,
+            "could not send backup.zip to laptop: connection reset",
+        );
+        assert!(status.host_transfers.is_empty());
+
+        interpret_foreground_host(
+            &mut status,
+            "sending backup.zip to laptop from /Users/me/Backups: 50%, 1.0 GB of 2.0 GB, 100 MB/s, about 10 s left",
+        );
         interpret_foreground_host(&mut status, "sent backup.zip (2.0 GB) to laptop");
         assert!(status.host_transfers.is_empty());
     }

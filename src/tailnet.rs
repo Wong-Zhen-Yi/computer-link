@@ -227,9 +227,21 @@ pub fn tailscale_bin() -> PathBuf {
     }
     #[cfg(target_os = "macos")]
     {
-        const APP: &str = "/Applications/Tailscale.app/Contents/MacOS/Tailscale";
-        if std::path::Path::new(APP).exists() {
-            return APP.into();
+        for path in [
+            "/Applications/Tailscale.app/Contents/MacOS/Tailscale",
+            "/opt/homebrew/bin/tailscale",
+            "/usr/local/bin/tailscale",
+        ] {
+            if std::path::Path::new(path).is_file() {
+                return path.into();
+            }
+        }
+        if let Some(home) = std::env::var_os("HOME") {
+            let user_app =
+                PathBuf::from(home).join("Applications/Tailscale.app/Contents/MacOS/Tailscale");
+            if user_app.is_file() {
+                return user_app;
+            }
         }
     }
     #[cfg(windows)]
@@ -344,21 +356,57 @@ impl Snapshot {
     }
 }
 
-/// Serializes `tailscale` CLI invocations in this process. Standalone Tailscale
-/// on macOS uses a single NEVPN IPC channel and rejects concurrent CLI calls
-/// with `IPC is already established`. On Linux and Windows the CLI talks to
-/// `tailscaled`'s LocalAPI, which serves concurrent calls, so calls there
-/// don't wait for each other (the host's per-connection `whois` would
-/// otherwise queue behind `status` and other connections).
+/// Serializes `tailscale` CLI invocations across threads and Computer Link
+/// processes on macOS. Standalone Tailscale on macOS uses a single NEVPN IPC
+/// channel and rejects concurrent CLI calls with `IPC is already established`.
+/// On Linux and Windows the CLI talks to `tailscaled`'s LocalAPI, which serves
+/// concurrent calls, so calls there don't wait for each other (the host's
+/// per-connection `whois` would otherwise queue behind `status` and other
+/// connections).
 #[cfg(target_os = "macos")]
 static CLI_LOCK: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
+
+#[cfg(target_os = "macos")]
+pub(crate) struct CliGuard {
+    _file: Option<std::fs::File>,
+    _mem: tokio::sync::MutexGuard<'static, ()>,
+}
+
+#[cfg(target_os = "macos")]
+pub(crate) async fn lock_cli() -> CliGuard {
+    let mem = CLI_LOCK.lock().await;
+    let file = tokio::task::spawn_blocking(lock_cli_file)
+        .await
+        .ok()
+        .flatten();
+    CliGuard {
+        _file: file,
+        _mem: mem,
+    }
+}
+
+#[cfg(target_os = "macos")]
+fn lock_cli_file() -> Option<std::fs::File> {
+    use std::os::fd::AsRawFd;
+    let path = std::env::temp_dir().join("computer-link-tailscale-cli.lock");
+    let file = std::fs::OpenOptions::new()
+        .create(true)
+        .truncate(false)
+        .read(true)
+        .write(true)
+        .open(&path)
+        .ok()?;
+    // SAFETY: `file` holds a valid open descriptor for the duration of the flock.
+    let rc = unsafe { libc::flock(file.as_raw_fd(), libc::LOCK_EX) };
+    if rc == 0 { Some(file) } else { None }
+}
 
 /// Runs the Tailscale CLI with `args`, under [`CLI_LOCK`] on macOS, returning
 /// stdout on success.
 pub async fn run_cli(args: &[&str], timeout: Duration) -> Result<Vec<u8>> {
     let call = crate::tailscale_log::Call::begin(args);
     #[cfg(target_os = "macos")]
-    let guard = CLI_LOCK.lock().await;
+    let guard = lock_cli().await;
     let call = call.started();
     let result = run_locked(args, timeout).await;
     #[cfg(target_os = "macos")]

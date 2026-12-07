@@ -77,6 +77,7 @@ fn os_name(os: &str) -> &str {
     match os {
         "linux" => "Linux",
         "windows" => "Windows",
+        "macos" | "macOS" | "darwin" => "macOS",
         other => other,
     }
 }
@@ -614,7 +615,14 @@ impl Gui {
                             .align(egui::Align2::LEFT_CENTER)
                             .desired_width(width),
                     );
-                    widgets::key(ui, "Ctrl K");
+                    widgets::key(
+                        ui,
+                        if cfg!(target_os = "macos") {
+                            "⌘K"
+                        } else {
+                            "Ctrl K"
+                        },
+                    );
                     if !self.terminal.has_focus(ui.ctx())
                         && ui.input_mut(|i| i.consume_key(egui::Modifiers::COMMAND, egui::Key::K))
                     {
@@ -2357,11 +2365,15 @@ pub(super) fn host_transfer_row(ui: &mut Ui, transfer: &crate::transfer::ActiveT
     } else {
         (me, transfer.peer.as_str())
     };
-    let pct = transfer
-        .done
-        .saturating_mul(100)
-        .checked_div(transfer.total)
-        .map_or(0, |p| p.min(100) as u8);
+    let pct = if transfer.total > 0 {
+        transfer
+            .done
+            .saturating_mul(100)
+            .checked_div(transfer.total)
+            .map_or(0, |p| p.min(100) as u8)
+    } else {
+        transfer.done.min(100) as u8
+    };
     let (top_right, top_right_color, top_right_bold) = match transfer.eta_secs {
         Some(secs) => (crate::transfer::format_eta(secs), theme::TEXT, true),
         None => (

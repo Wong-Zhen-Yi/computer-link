@@ -305,7 +305,7 @@ fn start_detached(dir: &Path, done: &str) -> Result<()> {
 
 /// Starts `command` in its own session so it outlives this terminal.
 pub(crate) fn detach(command: &mut Command) {
-    #[cfg(target_os = "linux")]
+    #[cfg(unix)]
     {
         use std::os::unix::process::CommandExt;
         // SAFETY: setsid is async-signal-safe and touches no memory.

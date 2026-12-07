@@ -1,5 +1,6 @@
-//! Game controller capture on the viewer (`gilrs`) and virtual controller
-//! injection on the host (Linux `/dev/uinput`, Windows ViGEmBus).
+//! Game controller capture on the viewer (Apple `GameController.framework` on
+//! macOS, `gilrs` on Linux and Windows) and virtual controller injection on the
+//! host (Linux `/dev/uinput`, Windows ViGEmBus).
 //!
 //! Up to four Xbox-layout controllers are forwarded during Game sessions, with
 //! host rumble feedback sent back on the `framelink` gamepad-rumble stream.
@@ -11,20 +12,31 @@ pub mod macos;
 #[cfg(windows)]
 pub mod windows;
 
+#[cfg(not(target_os = "macos"))]
 use std::sync::Arc;
+#[cfg(not(target_os = "macos"))]
 use std::sync::atomic::{AtomicBool, Ordering};
+#[cfg(not(target_os = "macos"))]
 use std::thread::JoinHandle;
+#[cfg(not(target_os = "macos"))]
 use std::time::Duration;
 
-use anyhow::{Result, anyhow};
+use anyhow::Result;
+#[cfg(not(target_os = "macos"))]
+use anyhow::anyhow;
+#[cfg(not(target_os = "macos"))]
 use gilrs::ev::filter::{Filter, axis_dpad_to_button};
+#[cfg(not(target_os = "macos"))]
 use gilrs::ff::{
     BaseEffect, BaseEffectType, Effect, EffectBuilder, Envelope, Repeat, Replay, Ticks,
 };
+#[cfg(not(target_os = "macos"))]
 use gilrs::{Axis, Button, EventType, Gamepad, GamepadId, Gilrs, GilrsBuilder};
 use tokio::sync::{mpsc, watch};
 
-use crate::proto::{GamepadFeatures, GamepadRumble, GamepadState, Input, gamepad_buttons as btn};
+#[cfg(not(target_os = "macos"))]
+use crate::proto::gamepad_buttons as btn;
+use crate::proto::{GamepadFeatures, GamepadRumble, GamepadState, Input};
 
 #[cfg(target_os = "linux")]
 use linux as os;
@@ -107,12 +119,14 @@ impl HostGamepads {
     }
 }
 
+#[cfg(not(target_os = "macos"))]
 struct ActiveRumble {
     large_motor: u8,
     small_motor: u8,
     effect: Effect,
 }
 
+#[cfg(not(target_os = "macos"))]
 struct ClientSlot {
     gid: GamepadId,
     last_sent: GamepadState,
@@ -121,11 +135,33 @@ struct ClientSlot {
 
 /// Polls physical game controllers on the viewer and forwards them as `Input`
 /// messages while applying incoming `GamepadRumble` feedback.
+#[cfg(target_os = "macos")]
+pub struct ClientReader {
+    _inner: macos::ClientReader,
+}
+
+#[cfg(target_os = "macos")]
+impl ClientReader {
+    pub fn start(
+        input: mpsc::UnboundedSender<Input>,
+        focus: watch::Receiver<bool>,
+        rumble: mpsc::UnboundedReceiver<GamepadRumble>,
+    ) -> Result<Self> {
+        Ok(Self {
+            _inner: macos::ClientReader::start(input, focus, rumble, true)?,
+        })
+    }
+}
+
+/// Polls physical game controllers on the viewer and forwards them as `Input`
+/// messages while applying incoming `GamepadRumble` feedback.
+#[cfg(not(target_os = "macos"))]
 pub struct ClientReader {
     stop: Arc<AtomicBool>,
     thread: Option<JoinHandle<()>>,
 }
 
+#[cfg(not(target_os = "macos"))]
 impl ClientReader {
     pub fn start(
         input: mpsc::UnboundedSender<Input>,
@@ -178,6 +214,7 @@ impl ClientReader {
     }
 }
 
+#[cfg(not(target_os = "macos"))]
 impl Drop for ClientReader {
     fn drop(&mut self) {
         self.stop.store(true, Ordering::Release);
@@ -187,6 +224,7 @@ impl Drop for ClientReader {
     }
 }
 
+#[cfg(not(target_os = "macos"))]
 fn run_client_loop(
     gilrs: &mut Gilrs,
     input: mpsc::UnboundedSender<Input>,
@@ -300,6 +338,7 @@ fn run_client_loop(
     }
 }
 
+#[cfg(not(target_os = "macos"))]
 fn process_gilrs_event(
     gilrs: &mut Gilrs,
     ev: gilrs::Event,
@@ -354,6 +393,7 @@ fn process_gilrs_event(
     }
 }
 
+#[cfg(not(target_os = "macos"))]
 fn connect_slot(
     slots: &mut [Option<ClientSlot>; MAX_CONTROLLERS],
     gilrs: &Gilrs,
@@ -387,20 +427,23 @@ fn connect_slot(
     });
 }
 
+#[cfg(not(target_os = "macos"))]
 fn find_slot(slots: &[Option<ClientSlot>; MAX_CONTROLLERS], gid: GamepadId) -> Option<usize> {
     slots
         .iter()
         .position(|s| s.as_ref().is_some_and(|slot| slot.gid == gid))
 }
 
+#[cfg(not(target_os = "macos"))]
 fn is_virtual_gamepad(gp: Gamepad<'_>) -> bool {
     is_virtual_gamepad_name(gp.os_name()) || is_virtual_gamepad_name(gp.name())
 }
 
-fn is_virtual_gamepad_name(name: &str) -> bool {
+pub(crate) fn is_virtual_gamepad_name(name: &str) -> bool {
     name.starts_with(VIRTUAL_NAME_PREFIX)
 }
 
+#[cfg(not(target_os = "macos"))]
 fn apply_rumble(gilrs: &mut Gilrs, slot: &mut ClientSlot, large_motor: u8, small_motor: u8) {
     if let Some(active) = &slot.rumble
         && active.large_motor == large_motor
@@ -459,12 +502,14 @@ fn apply_rumble(gilrs: &mut Gilrs, slot: &mut ClientSlot, large_motor: u8, small
     }
 }
 
+#[cfg(not(target_os = "macos"))]
 fn stop_rumble(slot: &mut ClientSlot) {
     if let Some(active) = slot.rumble.take() {
         let _ = active.effect.stop();
     }
 }
 
+#[cfg(not(target_os = "macos"))]
 fn extract_state(gp: Gamepad<'_>) -> GamepadState {
     let mut buttons: u16 = 0;
     let map = [

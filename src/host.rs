@@ -2810,6 +2810,22 @@ impl MacModifierFlags {
         out
     }
 
+    fn is_modifier(keycode: u16) -> bool {
+        matches!(
+            keycode,
+            Self::VK_COMMAND
+                | Self::VK_RIGHT_COMMAND
+                | Self::VK_SHIFT
+                | Self::VK_RIGHT_SHIFT
+                | Self::VK_OPTION
+                | Self::VK_RIGHT_OPTION
+                | Self::VK_CONTROL
+                | Self::VK_RIGHT_CONTROL
+                | Self::VK_CAPS_LOCK
+                | Self::VK_FUNCTION
+        )
+    }
+
     fn update(&mut self, keycode: u16, down: bool) -> u64 {
         let set_bit = |bits: &mut u64, mask: u64| {
             if down {
@@ -2926,12 +2942,43 @@ fn macos_text_pieces(text: &str) -> Vec<MacTextPiece> {
 /// (which stalled session teardown and takeovers), queries logical Quartz point
 /// bounds instead of Retina video pixel dimensions, and avoids calling AppKit's
 /// `NSEvent` methods from this background thread.
+/// Clamps `(x, y)` to the active macOS display layout. If the target lies
+/// inside any active display rect it is preserved as-is; otherwise it is
+/// clamped to the display containing `(cur_x, cur_y)` (or the first display).
+#[cfg_attr(not(target_os = "macos"), allow(dead_code))]
+fn macos_clamp_point(
+    x: f64,
+    y: f64,
+    cur_x: f64,
+    cur_y: f64,
+    displays: &[(f64, f64, f64, f64)],
+) -> (f64, f64) {
+    let contains = |(ox, oy, w, h): (f64, f64, f64, f64), px: f64, py: f64| {
+        let max_x = ox + (w - 1.0).max(0.0);
+        let max_y = oy + (h - 1.0).max(0.0);
+        px >= ox && px <= max_x && py >= oy && py <= max_y
+    };
+    if displays.iter().copied().any(|r| contains(r, x, y)) {
+        return (x, y);
+    }
+    let rect = displays
+        .iter()
+        .copied()
+        .find(|&r| contains(r, cur_x, cur_y))
+        .or_else(|| displays.first().copied())
+        .unwrap_or((0.0, 0.0, 1.0, 1.0));
+    let (ox, oy, w, h) = rect;
+    let max_x = ox + (w - 1.0).max(0.0);
+    let max_y = oy + (h - 1.0).max(0.0);
+    (x.clamp(ox, max_x), y.clamp(oy, max_y))
+}
+
 #[cfg(target_os = "macos")]
 struct Injector {
     source: core_graphics::event_source::CGEventSource,
     flags: MacModifierFlags,
     pressed: u8,
-    cursor: Option<core_graphics::display::CGPoint>,
+    cursor: Option<(core_graphics::display::CGPoint, Instant)>,
     clicks: [(i64, Option<(Instant, f64, f64)>); 5],
 }
 
@@ -2939,6 +2986,7 @@ struct Injector {
 impl Injector {
     const DOUBLE_CLICK_WINDOW: Duration = Duration::from_millis(500);
     const DOUBLE_CLICK_SLOP_PT: f64 = 4.0;
+    const CURSOR_CACHE_WINDOW: Duration = Duration::from_millis(50);
 
     fn new() -> Result<Self, String> {
         #[link(name = "ApplicationServices", kind = "framework")]
@@ -2956,9 +3004,21 @@ impl Injector {
             core_graphics::event_source::CGEventSourceStateID::Private,
         )
         .map_err(|_| "cannot create macOS CoreGraphics event source".to_string())?;
+        #[link(name = "CoreGraphics", kind = "framework")]
+        unsafe extern "C" {
+            fn CGEventSourceFlagsState(state_id: i32) -> u64;
+        }
+        const K_CG_EVENT_SOURCE_STATE_HID_SYSTEM_STATE: i32 = 1;
+        let mut flags = MacModifierFlags::default();
+        // SAFETY: `CGEventSourceFlagsState` is a pure query of current HID flags.
+        let hid_flags =
+            unsafe { CGEventSourceFlagsState(K_CG_EVENT_SOURCE_STATE_HID_SYSTEM_STATE) };
+        if hid_flags & MacModifierFlags::ALPHA_SHIFT != 0 {
+            flags.device_bits |= MacModifierFlags::ALPHA_SHIFT_STATELESS;
+        }
         Ok(Self {
             source,
-            flags: MacModifierFlags::default(),
+            flags,
             pressed: 0,
             cursor: None,
             clicks: [(0, None); 5],
@@ -2976,10 +3036,18 @@ impl Injector {
     }
 
     fn current_cursor(&self) -> core_graphics::display::CGPoint {
+        // Prefer our recently posted cursor position so rapid [MouseAbs, Button]
+        // batches don't read stale coordinates before WindowServer processes the move.
+        if let Some((pos, at)) = self.cursor
+            && at.elapsed() < Self::CURSOR_CACHE_WINDOW
+        {
+            return pos;
+        }
         if let Ok(event) = core_graphics::event::CGEvent::new(self.source.clone()) {
             return event.location();
         }
         self.cursor
+            .map(|(pos, _)| pos)
             .unwrap_or_else(|| core_graphics::display::CGPoint::new(0.0, 0.0))
     }
 
@@ -3034,7 +3102,7 @@ impl Injector {
         event.set_integer_value_field(EventField::MOUSE_EVENT_DELTA_Y, dy);
         event.set_flags(CGEventFlags::from_bits_retain(self.flags.flags()));
         event.post(CGEventTapLocation::HID);
-        self.cursor = Some(dest);
+        self.cursor = Some((dest, Instant::now()));
         Ok(())
     }
 
@@ -3059,13 +3127,24 @@ impl Injector {
     fn move_rel(&mut self, dx: i32, dy: i32) -> Result<(), ()> {
         use core_graphics::display::{CGDisplay, CGPoint};
         let cur = self.current_cursor();
-        let bounds = CGDisplay::main().bounds();
-        let max_x = bounds.origin.x + (bounds.size.width - 1.0).max(0.0);
-        let max_y = bounds.origin.y + (bounds.size.height - 1.0).max(0.0);
-        let dest = CGPoint::new(
-            (cur.x + f64::from(dx)).clamp(bounds.origin.x, max_x),
-            (cur.y + f64::from(dy)).clamp(bounds.origin.y, max_y),
+        let rects: Vec<(f64, f64, f64, f64)> = CGDisplay::active_displays()
+            .ok()
+            .filter(|ids| !ids.is_empty())
+            .unwrap_or_else(|| vec![CGDisplay::main().id])
+            .into_iter()
+            .map(|id| {
+                let b = CGDisplay::new(id).bounds();
+                (b.origin.x, b.origin.y, b.size.width, b.size.height)
+            })
+            .collect();
+        let (px, py) = macos_clamp_point(
+            cur.x + f64::from(dx),
+            cur.y + f64::from(dy),
+            cur.x,
+            cur.y,
+            &rects,
         );
+        let dest = CGPoint::new(px, py);
         self.post_motion(dest, i64::from(dx), i64::from(dy))
     }
 
@@ -3125,7 +3204,7 @@ impl Injector {
         event.set_integer_value_field(EventField::MOUSE_EVENT_CLICK_STATE, click_state);
         event.set_flags(CGEventFlags::from_bits_retain(self.flags.flags()));
         event.post(CGEventTapLocation::HID);
-        self.cursor = Some(pos);
+        self.cursor = Some((pos, Instant::now()));
         Ok(())
     }
 
@@ -3149,9 +3228,12 @@ impl Injector {
     }
 
     fn key(&mut self, raw: u16, down: bool) -> Result<(), ()> {
-        use core_graphics::event::{CGEvent, CGEventFlags, CGEventTapLocation};
+        use core_graphics::event::{CGEvent, CGEventFlags, CGEventTapLocation, CGEventType};
         let flags = self.flags.update(raw, down);
         let event = CGEvent::new_keyboard_event(self.source.clone(), raw, down)?;
+        if MacModifierFlags::is_modifier(raw) {
+            event.set_type(CGEventType::FlagsChanged);
+        }
         event.set_flags(CGEventFlags::from_bits_retain(flags));
         event.post(CGEventTapLocation::HID);
         Ok(())
@@ -3657,6 +3739,39 @@ mod tests {
         );
         assert!(!shared.takeover_waiting());
         Ok(())
+    }
+
+    #[test]
+    fn macos_clamp_point_allows_crossing_onto_secondary_displays() {
+        let displays = [(0.0, 0.0, 1440.0, 900.0), (1440.0, 0.0, 1920.0, 1080.0)];
+        // Moving from main display onto right secondary display is preserved.
+        assert_eq!(
+            macos_clamp_point(1500.0, 400.0, 1430.0, 400.0, &displays),
+            (1500.0, 400.0)
+        );
+        // Moving past the far edge of the secondary display clamps to that display.
+        assert_eq!(
+            macos_clamp_point(4000.0, 500.0, 1800.0, 500.0, &displays),
+            (3359.0, 500.0)
+        );
+        // Moving past the left edge of the main display clamps to the main display.
+        assert_eq!(
+            macos_clamp_point(-20.0, 200.0, 10.0, 200.0, &displays),
+            (0.0, 200.0)
+        );
+    }
+
+    #[test]
+    fn macos_modifier_keys_are_classified_for_flags_changed() {
+        assert!(MacModifierFlags::is_modifier(MacModifierFlags::VK_COMMAND));
+        assert!(MacModifierFlags::is_modifier(MacModifierFlags::VK_SHIFT));
+        assert!(MacModifierFlags::is_modifier(MacModifierFlags::VK_OPTION));
+        assert!(MacModifierFlags::is_modifier(MacModifierFlags::VK_CONTROL));
+        assert!(MacModifierFlags::is_modifier(
+            MacModifierFlags::VK_CAPS_LOCK
+        ));
+        assert!(!MacModifierFlags::is_modifier(0x00)); // 'A'
+        assert!(!MacModifierFlags::is_modifier(0x31)); // Space
     }
 }
 

@@ -54,7 +54,7 @@ partly tested. The Windows host and client are experimental and untested.
 | `src/proto.rs`, `src/profile.rs` | Wire framing and remote mode policies (`Work`, `Game`, hidden `Video`): encoder tier and bitrate bounds, pacer thresholds, transport send window, viewer reorder grace, and playback policy |
 | `src/routes.rs` | The "Connect over" choice for each other computer (`routes.json`, shared by the launcher and the host process), swapped with that computer on every launcher probe (`RouteNote`) so both keep the newer one |
 | `src/media.rs`, `src/host.rs`, `src/client.rs` | Desktop capture, audio, input and playback |
-| `src/gamepad.rs`, `src/gamepad/{linux,windows,macos}.rs` | Game-mode controller capture on the viewer (`gilrs`, up to 4 slots, loopback filtering, rumble playback) and host virtual Xbox 360 emulation (Linux `/dev/uinput` with `EV_FF` rumble, Windows ViGEmBus via `vigem-rust` with rumble notifications; macOS host reports unsupported) |
+| `src/gamepad.rs`, `src/gamepad/{linux,windows,macos}.rs` | Game-mode controller capture on the viewer (`GameController.framework` + `CoreHaptics` on macOS, `gilrs` on Linux/Windows; up to 4 slots, loopback filtering, rumble playback) and host virtual Xbox 360 emulation (Linux `/dev/uinput` with `EV_FF` rumble, Windows ViGEmBus via `vigem-rust` with rumble notifications; macOS host reports unsupported) |
 | `src/pacer.rs` | Video latency and bandwidth-utilization policy, with no I/O: the host's `Pacer` (frame sending, stale-frame cancellation, keyframe requests, goodput + BBR-guided adaptive bitrate, app-limited gating) and the viewer's `Receiver` (which frames reach the decoder, queueing delay for `Feedback`). Its tests drive both over a simulated link |
 | `src/framelink.rs` | Desktop video on the wire: a QUIC stream per frame that the host can cancel, the pointer-shape stream, and the viewer's feedback datagrams |
 | `src/performance.rs` | Local viewer performance log |
@@ -81,7 +81,7 @@ partly tested. The Windows host and client are experimental and untested.
 | Transport | QUIC (`quinn`) |
 | Client window | `winit`; GStreamer draws into it through `VideoOverlay` |
 | Launcher | `eframe`/`egui` (glow renderer); runs outgoing sessions as child processes |
-| Input injection | Direct OS injection (`x11rb` XTEST, Win32 `SendInput`, CoreGraphics `CGEvent`); `enigo` for `Input::Text` on Linux/Windows; game controllers via `gilrs` (viewer) and `/dev/uinput` / ViGEmBus (host) |
+| Input injection | Direct OS injection (`x11rb` XTEST, Win32 `SendInput`, CoreGraphics `CGEvent`); `enigo` for `Input::Text` on Linux/Windows; game controllers via `GameController.framework` (macOS viewer) / `gilrs` (Linux/Windows viewers) and `/dev/uinput` / ViGEmBus (host) |
 | Discovery | `tailscale status`, then a probe of the app's port |
 
 Per-platform pipelines (`src/media.rs`):
@@ -360,8 +360,10 @@ after capture.
   fourth extension (`GamepadFeatures { supported, rumble }`) after
   `MediaFeatures`. When the host supports virtual controllers (Linux `/dev/uinput`
   or Windows ViGEmBus), the viewer polls up to four local controllers through
-  `gilrs` (with default deadzone/jitter filters off so remote games receive full
-  stick range, and skipping Computer Link's own virtual controller names to avoid
+  Apple's `GameController.framework` on macOS (with `CoreHaptics` dual-motor
+  rumble) and `gilrs` on Linux/Windows (with default deadzone/jitter filters
+  off so remote games receive full stick range, and skipping Computer Link's
+  own virtual controller names to avoid
   loopback feedback) and sends `Input::GamepadConnect`, `Input::GamepadState`
   (Xbox 360 button bitmask, 8-bit triggers, 16-bit sticks), and
   `Input::GamepadDisconnect` on the input stream. Consecutive analog-only state
@@ -655,7 +657,7 @@ through an exit node, shows only in the readouts' tooltips. `traffic::links`
 finds the interfaces: on Linux one is Wi-Fi when
 `/sys/class/net/<name>/wireless` exists and Ethernet when it is backed by a
 device, so bridges, containers and Tailscale don't count. Windows goes by the
-adapter's name and macOS by `networksetup -listallhardwareports`.
+adapter's name and macOS by `SCNetworkInterfaceCopyAll` (`SystemConfiguration`).
 
 When `cl` or `cl gui` starts from a terminal (stdin or stderr is a TTY), it
 does not run the window itself. If a launcher is already open, `cl gui` asks

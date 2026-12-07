@@ -122,7 +122,8 @@ impl AsyncUdpSocket for Counted {
     }
 }
 
-/// Where processes leave their totals: memory-backed on Linux.
+/// Where processes leave their totals: memory-backed on Linux, per-user temp
+/// directory on macOS so 1 s updates do not churn persistent Application Support.
 fn totals_dir() -> Option<PathBuf> {
     if let Some(runtime) = std::env::var_os("XDG_RUNTIME_DIR").map(PathBuf::from)
         && runtime.is_absolute()
@@ -130,6 +131,11 @@ fn totals_dir() -> Option<PathBuf> {
     {
         return Some(runtime.join("computer-link-traffic"));
     }
+    #[cfg(target_os = "macos")]
+    {
+        Some(std::env::temp_dir().join("computer-link-traffic"))
+    }
+    #[cfg(not(target_os = "macos"))]
     crate::settings::data_dir()
         .ok()
         .map(|dir| dir.join("traffic"))
@@ -440,7 +446,7 @@ fn interface_links() -> Vec<Link> {
             let if_addrs::IfAddr::V4(v4) = i.addr else {
                 return None;
             };
-            if v4.ip.is_loopback() || is_tailnet_ip(v4.ip.into()) {
+            if v4.ip.is_loopback() || v4.ip.is_link_local() || is_tailnet_ip(v4.ip.into()) {
                 return None;
             }
             Some(Link {
@@ -477,31 +483,79 @@ fn medium(name: &str) -> Option<Medium> {
 
 #[cfg(target_os = "macos")]
 fn medium(name: &str) -> Option<Medium> {
-    use std::sync::OnceLock;
-    // `networksetup` names the hardware behind each BSD interface (en0 can be
-    // Wi-Fi or Ethernet depending on the Mac).
-    static PORTS: OnceLock<HashMap<String, String>> = OnceLock::new();
-    let ports = PORTS.get_or_init(|| {
-        let output = std::process::Command::new("networksetup")
-            .arg("-listallhardwareports")
-            .output();
-        let text = output
-            .map(|o| String::from_utf8_lossy(&o.stdout).into_owned())
-            .unwrap_or_default();
-        let mut ports = HashMap::new();
-        let mut port = None;
-        for line in text.lines() {
-            if let Some(p) = line.strip_prefix("Hardware Port: ") {
-                port = Some(p.to_owned());
-            } else if let Some(device) = line.strip_prefix("Device: ")
-                && let Some(p) = port.take()
-            {
-                ports.insert(device.trim().to_owned(), p);
-            }
+    use std::ffi::{CStr, c_char, c_void};
+
+    #[link(name = "CoreFoundation", kind = "framework")]
+    unsafe extern "C" {
+        fn CFArrayGetCount(array: *const c_void) -> isize;
+        fn CFArrayGetValueAtIndex(array: *const c_void, idx: isize) -> *const c_void;
+        fn CFStringGetCString(
+            string: *const c_void,
+            buffer: *mut c_char,
+            buffer_size: isize,
+            encoding: u32,
+        ) -> bool;
+        fn CFRelease(cf: *const c_void);
+    }
+
+    #[link(name = "SystemConfiguration", kind = "framework")]
+    unsafe extern "C" {
+        fn SCNetworkInterfaceCopyAll() -> *const c_void;
+        fn SCNetworkInterfaceGetBSDName(interface: *const c_void) -> *const c_void;
+        fn SCNetworkInterfaceGetInterfaceType(interface: *const c_void) -> *const c_void;
+    }
+
+    const K_CF_STRING_ENCODING_UTF8: u32 = 0x0800_0100;
+
+    let cf_to_string = |cf: *const c_void| -> Option<String> {
+        if cf.is_null() {
+            return None;
         }
-        ports
-    });
-    medium_from_label(ports.get(name)?)
+        let mut buf = [0u8; 128];
+        // SAFETY: `cf` is a non-null CFStringRef and `buf` is a valid stack buffer.
+        let ok = unsafe {
+            CFStringGetCString(
+                cf,
+                buf.as_mut_ptr().cast::<c_char>(),
+                buf.len() as isize,
+                K_CF_STRING_ENCODING_UTF8,
+            )
+        };
+        if !ok {
+            return None;
+        }
+        CStr::from_bytes_until_nul(&buf)
+            .ok()
+            .and_then(|s| s.to_str().ok())
+            .map(str::to_owned)
+    };
+
+    // SAFETY: `SCNetworkInterfaceCopyAll` returns an owned CFArray (released below).
+    let list = unsafe { SCNetworkInterfaceCopyAll() };
+    if list.is_null() {
+        return None;
+    }
+    let count = unsafe { CFArrayGetCount(list) };
+    let mut found = None;
+    for idx in 0..count {
+        let iface = unsafe { CFArrayGetValueAtIndex(list, idx) };
+        if iface.is_null() {
+            continue;
+        }
+        let bsd = unsafe { SCNetworkInterfaceGetBSDName(iface) };
+        if cf_to_string(bsd).as_deref() != Some(name) {
+            continue;
+        }
+        let ty = cf_to_string(unsafe { SCNetworkInterfaceGetInterfaceType(iface) });
+        found = match ty.as_deref() {
+            Some("IEEE80211") => Some(Medium::WiFi),
+            Some("Ethernet") => Some(Medium::Ethernet),
+            _ => None,
+        };
+        break;
+    }
+    unsafe { CFRelease(list) };
+    found
 }
 
 #[cfg(not(any(target_os = "linux", windows, target_os = "macos")))]
@@ -510,7 +564,7 @@ fn medium(_name: &str) -> Option<Medium> {
 }
 
 /// Reads an adapter's name or hardware description.
-#[cfg_attr(target_os = "linux", allow(dead_code))]
+#[cfg_attr(any(target_os = "linux", target_os = "macos"), allow(dead_code))]
 fn medium_from_label(label: &str) -> Option<Medium> {
     let label = label.to_ascii_lowercase();
     let virtual_adapter = [

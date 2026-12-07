@@ -174,6 +174,10 @@ impl Gui {
         if matches!(self.host, crate::hosting::State::Busy(_)) {
             return false;
         }
+        #[cfg(not(any(target_os = "linux", windows)))]
+        if self.is_hosting() {
+            return false;
+        }
         if self.open_sessions() > 0
             || !self.active_host_transfers().is_empty()
             || self.backups.running().is_some()
@@ -196,6 +200,10 @@ impl Gui {
     /// nothing it runs would end, meaning no session, backup or update build.
     /// One already restarting for an update agrees too.
     pub(super) fn idle_for_restart(&mut self) -> bool {
+        #[cfg(not(any(target_os = "linux", windows)))]
+        if self.is_hosting() {
+            return false;
+        }
         self.open_sessions() == 0
             && self.backups.running().is_none()
             && !self.folder_sync.is_running()
@@ -248,7 +256,7 @@ impl Gui {
 
         // When background hosting is off (e.g. macOS or client-only setups),
         // propagate the latest upstream commit to other online devices here.
-        if !self.host.active()
+        if !self.is_hosting()
             && !matches!(
                 self.updates,
                 Updates::Checked(Check::Available { .. }, _)

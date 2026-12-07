@@ -115,7 +115,7 @@ pub(crate) async fn execute(action: Power) -> Result<()> {
     }
 }
 
-#[cfg(any(target_os = "linux", windows))]
+#[cfg(any(target_os = "linux", target_os = "macos", windows))]
 async fn system_action(action: Power) -> Result<()> {
     #[cfg(target_os = "linux")]
     let (program, args): (std::path::PathBuf, &[&str]) = (
@@ -127,6 +127,19 @@ async fn system_action(action: Power) -> Result<()> {
             Power::Wake { .. } => unreachable!(),
         },
     );
+    #[cfg(target_os = "macos")]
+    let (program, args): (std::path::PathBuf, &[&str]) = match action {
+        Power::Sleep => ("/usr/bin/pmset".into(), &["sleepnow"]),
+        Power::Shutdown => (
+            "/usr/bin/osascript".into(),
+            &["-e", "tell application \"System Events\" to shut down"],
+        ),
+        Power::Restart => (
+            "/usr/bin/osascript".into(),
+            &["-e", "tell application \"System Events\" to restart"],
+        ),
+        Power::Wake { .. } => unreachable!(),
+    };
     #[cfg(windows)]
     let (program, args): (std::path::PathBuf, &[&str]) = match action {
         Power::Sleep => (std::env::current_exe()?, &["windows-suspend"]),
@@ -204,9 +217,9 @@ pub fn suspend_windows() -> Result<()> {
     Ok(())
 }
 
-#[cfg(not(any(target_os = "linux", windows)))]
+#[cfg(not(any(target_os = "linux", target_os = "macos", windows)))]
 async fn system_action(_action: Power) -> Result<()> {
-    bail!("Sleep, shutdown and restart are supported on systemd-based Linux and Windows hosts");
+    bail!("Sleep, shutdown and restart are supported on Linux, macOS and Windows hosts");
 }
 
 /// Reads a MAC address written as `00:11:22:33:44:55`, `00-11-22-33-44-55`,
