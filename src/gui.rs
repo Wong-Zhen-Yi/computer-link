@@ -792,6 +792,9 @@ fn parse_progress_detail(detail: &str) -> Option<(u8, String, String)> {
 /// host control socket) so the host launcher also displays live transfers and ETAs.
 #[cfg_attr(any(target_os = "linux", windows), allow(dead_code))]
 fn interpret_foreground_host(s: &mut Status, msg: &str) {
+    if msg.starts_with(crate::telemetry::host::HostTimingSnapshot::LOG_PREFIX) {
+        return;
+    }
     s.text = msg.to_owned();
     if let Some(rest) = msg.strip_prefix("receiving ")
         && let Some((head, detail)) = rest.split_once(": ")
@@ -3023,6 +3026,13 @@ mod tests {
         );
         interpret_foreground_host(&mut status, "sent backup.zip (2.0 GB) to laptop");
         assert!(status.host_transfers.is_empty());
+
+        let prev_text = status.text.clone();
+        interpret_foreground_host(
+            &mut status,
+            "host timing: 60 fps, convert p50 0.8/p95 1.2/max 1.5 ms, encode p50 3.1/p95 4.0/max 5.2 ms",
+        );
+        assert_eq!(status.text, prev_text);
     }
 
     #[test]

@@ -88,6 +88,8 @@ pub(super) struct MouseInputOutcome {
     pub visual_changed: bool,
 }
 
+pub(super) use platform::OverlaySurface;
+
 /// Platform-independent state machine for the floating fullscreen exit button.
 #[derive(Debug)]
 pub(super) struct BarState {
@@ -650,7 +652,7 @@ mod platform {
 
     use super::Rect;
 
-    pub(super) struct OverlaySurface {
+    pub(in crate::client) struct OverlaySurface {
         conn: RustConnection,
         window: u32,
         gc: u32,
@@ -659,7 +661,7 @@ mod platform {
     }
 
     impl OverlaySurface {
-        pub(super) fn new(parent_window: &Window) -> Result<Self> {
+        pub(in crate::client) fn new(parent_window: &Window) -> Result<Self> {
             let parent = match parent_window.window_handle()?.as_raw() {
                 RawWindowHandle::Xlib(h) => u32::try_from(h.window)?,
                 RawWindowHandle::Xcb(h) => h.window.get(),
@@ -713,7 +715,12 @@ mod platform {
             })
         }
 
-        pub(super) fn show(&mut self, rect: Rect, rgba: &[u8], _scale_factor: f64) -> Result<()> {
+        pub(in crate::client) fn show(
+            &mut self,
+            rect: Rect,
+            rgba: &[u8],
+            _scale_factor: f64,
+        ) -> Result<()> {
             let width = u16::try_from(rect.width)?;
             let height = u16::try_from(rect.height)?;
 
@@ -788,7 +795,7 @@ mod platform {
             Ok(())
         }
 
-        pub(super) fn hide(&mut self) -> Result<()> {
+        pub(in crate::client) fn hide(&mut self) -> Result<()> {
             if self.visible {
                 self.conn.unmap_window(self.window)?;
                 self.conn.flush()?;
@@ -841,14 +848,14 @@ mod platform {
         0,
     ];
 
-    pub(super) struct OverlaySurface {
+    pub(in crate::client) struct OverlaySurface {
         owner: HWND,
         hwnd: HWND,
         visible: bool,
     }
 
     impl OverlaySurface {
-        pub(super) fn new(parent_window: &Window) -> Result<Self> {
+        pub(in crate::client) fn new(parent_window: &Window) -> Result<Self> {
             let owner = match parent_window.window_handle()?.as_raw() {
                 RawWindowHandle::Win32(h) => h.hwnd.get() as HWND,
                 _ => bail!("fullscreen overlay requires a Win32 window"),
@@ -903,7 +910,12 @@ mod platform {
             })
         }
 
-        pub(super) fn show(&mut self, rect: Rect, rgba: &[u8], _scale_factor: f64) -> Result<()> {
+        pub(in crate::client) fn show(
+            &mut self,
+            rect: Rect,
+            rgba: &[u8],
+            _scale_factor: f64,
+        ) -> Result<()> {
             let mut origin = POINT {
                 x: rect.x,
                 y: rect.y,
@@ -1005,7 +1017,7 @@ mod platform {
             Ok(())
         }
 
-        pub(super) fn hide(&mut self) -> Result<()> {
+        pub(in crate::client) fn hide(&mut self) -> Result<()> {
             if self.visible {
                 // SAFETY: hwnd is owned by this struct.
                 unsafe {
@@ -1044,7 +1056,7 @@ mod platform {
 
     use super::Rect;
 
-    pub(super) struct OverlaySurface {
+    pub(in crate::client) struct OverlaySurface {
         parent: Retained<NSWindow>,
         child: Retained<NSWindow>,
         image_view: Retained<NSImageView>,
@@ -1052,7 +1064,7 @@ mod platform {
     }
 
     impl OverlaySurface {
-        pub(super) fn new(parent_window: &Window) -> Result<Self> {
+        pub(in crate::client) fn new(parent_window: &Window) -> Result<Self> {
             let mtm = MainThreadMarker::new().context("fullscreen overlay requires main thread")?;
             let view_ptr = match parent_window.window_handle()?.as_raw() {
                 RawWindowHandle::AppKit(h) => h.ns_view.as_ptr().cast::<NSView>(),
@@ -1097,7 +1109,12 @@ mod platform {
             })
         }
 
-        pub(super) fn show(&mut self, rect: Rect, rgba: &[u8], scale_factor: f64) -> Result<()> {
+        pub(in crate::client) fn show(
+            &mut self,
+            rect: Rect,
+            rgba: &[u8],
+            scale_factor: f64,
+        ) -> Result<()> {
             let scale = if scale_factor.is_finite() && scale_factor > 0.0 {
                 scale_factor
             } else {
@@ -1173,7 +1190,7 @@ mod platform {
             Ok(())
         }
 
-        pub(super) fn hide(&mut self) -> Result<()> {
+        pub(in crate::client) fn hide(&mut self) -> Result<()> {
             if self.visible {
                 self.parent.removeChildWindow(&self.child);
                 self.child.orderOut(None);
@@ -1198,18 +1215,23 @@ mod platform {
 
     use super::Rect;
 
-    pub(super) struct OverlaySurface;
+    pub(in crate::client) struct OverlaySurface;
 
     impl OverlaySurface {
-        pub(super) fn new(_parent_window: &Window) -> Result<Self> {
+        pub(in crate::client) fn new(_parent_window: &Window) -> Result<Self> {
             Ok(Self)
         }
 
-        pub(super) fn show(&mut self, _rect: Rect, _rgba: &[u8], _scale_factor: f64) -> Result<()> {
+        pub(in crate::client) fn show(
+            &mut self,
+            _rect: Rect,
+            _rgba: &[u8],
+            _scale_factor: f64,
+        ) -> Result<()> {
             Ok(())
         }
 
-        pub(super) fn hide(&mut self) -> Result<()> {
+        pub(in crate::client) fn hide(&mut self) -> Result<()> {
             Ok(())
         }
     }

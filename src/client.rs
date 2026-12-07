@@ -31,11 +31,14 @@ use crate::proto::{
     Reply, Request, Session,
 };
 use crate::tailnet::{self, Path};
-use crate::{clipboard, framelink, gamepad, net, pacer, performance, stages, transfer};
+use crate::telemetry::SlidingMin;
+use crate::telemetry::viewer::{QuicPathRaw, ViewerTelemetry};
+use crate::{clipboard, framelink, gamepad, net, pacer, performance, transfer};
 
 mod fullscreen_bar;
 #[cfg(target_os = "linux")]
 mod stats_border;
+mod stats_hud;
 
 #[derive(Clone)]
 pub struct Options {
@@ -103,7 +106,7 @@ pub fn run(opts: Options) -> Result<()> {
     announce(&session, via, decoder);
     log::info!(
         "Ctrl+Alt+G captures or releases the mouse, Ctrl+Alt+F toggles fullscreen, Ctrl+Alt+M mutes, \
-         Ctrl+Alt+Q disconnects. \
+         Ctrl+Alt+S toggles the stats HUD, Ctrl+Alt+Q disconnects. \
          Drop files on the window to send them to the host's received-files folder"
     );
 
@@ -124,6 +127,7 @@ pub fn run(opts: Options) -> Result<()> {
         rt,
         conn,
         session,
+        via,
         features,
         media_features,
         gamepad_features,
@@ -138,6 +142,7 @@ pub fn run(opts: Options) -> Result<()> {
         capture,
         fullscreen,
         fullscreen_bar: fullscreen_bar::FullscreenBar::new(),
+        stats_hud: stats_hud::StatsHud::new(),
         modifiers: ModifiersState::empty(),
         sent_shortcut_mods: ShortcutModifiers::default(),
         video_size,
@@ -1037,30 +1042,6 @@ pub async fn survey(port: u16) -> Result<Vec<Device>> {
     Ok(devices)
 }
 
-/// Sliding minimum over the last 10 to 20 seconds so slow clock drift between
-/// host and viewer never makes jitter readings climb indefinitely.
-#[derive(Default)]
-struct OffsetWindow {
-    started_ns: Option<u64>,
-    current: Option<i64>,
-    previous: Option<i64>,
-}
-
-impl OffsetWindow {
-    const SPAN_NS: u64 = 10 * 1_000_000_000;
-
-    fn add(&mut self, now_ns: u64, offset: i64) -> i64 {
-        let started = *self.started_ns.get_or_insert(now_ns);
-        if now_ns.saturating_sub(started) >= Self::SPAN_NS {
-            self.started_ns = Some(now_ns);
-            self.previous = self.current.take();
-        }
-        let current = self.current.map_or(offset, |c| c.min(offset));
-        self.current = Some(current);
-        self.previous.map_or(current, |p| p.min(current))
-    }
-}
-
 /// Maps the host's timestamps onto this computer's clock, so audio and video
 /// line up and (in the video profile) play at an even pace.
 struct Playout {
@@ -1068,10 +1049,10 @@ struct Playout {
     base: gst::ClockTime,
     /// Shared sliding-window minimum (local arrival - host timestamp) for A/V
     /// timeline alignment without unbounded clock-drift growth.
-    shared: Mutex<OffsetWindow>,
+    shared: Mutex<SlidingMin>,
     /// Video-only sliding-window minimum so tiny audio datagrams don't skew
     /// reported video arrival jitter.
-    video: Mutex<OffsetWindow>,
+    video: Mutex<SlidingMin>,
     delay_ns: i64,
 }
 
@@ -1082,8 +1063,8 @@ impl Playout {
         Self {
             clock,
             base,
-            shared: Mutex::new(OffsetWindow::default()),
-            video: Mutex::new(OffsetWindow::default()),
+            shared: Mutex::new(SlidingMin::default()),
+            video: Mutex::new(SlidingMin::default()),
             delay_ns: profile.playback_policy().playout_delay_ms as i64 * 1_000_000,
         }
     }
@@ -1181,15 +1162,6 @@ impl ShortcutModifiers {
     }
 }
 
-#[derive(Default)]
-struct Stats {
-    frames: u64,
-    bytes: u64,
-    late_sum_ns: u64,
-    late_max_ns: u64,
-    stages: stages::StageStats,
-}
-
 struct ClientMedia {
     _video: Pipe,
     _audio: Option<Pipe>,
@@ -1230,8 +1202,8 @@ enum UserEvent {
     Show(Option<u32>),
     /// The host's pointer changed shape.
     Pointer(usize, proto::Cursor),
-    #[cfg(target_os = "linux")]
-    RefreshStatsBorder(usize, Option<performance::Sample>),
+    /// A 5-second streaming stats snapshot (or `None` when video caps changed).
+    StatsSample(usize, Option<performance::Sample>),
 }
 
 /// The host's pointer, drawn as this window's cursor when the host sends its
@@ -1431,6 +1403,7 @@ struct App {
     rt: tokio::runtime::Runtime,
     conn: quinn::Connection,
     session: Session,
+    via: &'static str,
     /// What the host supports for files dropped on the window.
     features: FileFeatures,
     /// Whether the host appends its stage times to video frames.
@@ -1449,6 +1422,7 @@ struct App {
     capture: MouseCapture,
     fullscreen: bool,
     fullscreen_bar: fullscreen_bar::FullscreenBar,
+    stats_hud: stats_hud::StatsHud,
     modifiers: ModifiersState,
     sent_shortcut_mods: ShortcutModifiers,
     /// Current negotiated video size (`(width << 32) | height`), updated from
@@ -1497,7 +1471,7 @@ impl App {
 
         let profile = self.session.profile;
         let playout = Arc::new(Playout::new(profile));
-        let stats = Arc::new(Mutex::new(Stats::default()));
+        let telemetry = ViewerTelemetry::new();
 
         let mut video = Pipe::parse(&media::client_video(self.decoder(), profile))?;
         media::configure_client_video(&video, profile)?;
@@ -1532,18 +1506,11 @@ impl App {
         }
         // Decode time: from handing a frame to the pipeline until its picture
         // reaches the sink.
-        let decoding = Arc::new(Mutex::new(stages::Pending::default()));
         {
-            let decoding = decoding.clone();
-            let stats = stats.clone();
+            let telemetry = telemetry.clone();
             sink_pad.add_probe(gst::PadProbeType::BUFFER, move |_, info| {
-                if let Some(pts) = info.buffer().and_then(|b| b.pts())
-                    && let Some(took) = decoding
-                        .lock()
-                        .unwrap()
-                        .finish(pts.nseconds(), Instant::now())
-                {
-                    stats.lock().unwrap().stages.decoded(took);
+                if let Some(pts) = info.buffer().and_then(|b| b.pts()) {
+                    telemetry.decoded(pts.nseconds(), Instant::now());
                 }
                 gst::PadProbeReturn::Ok
             });
@@ -1553,7 +1520,7 @@ impl App {
         let stats_border = match x11_window_id(window).and_then(|parent| {
             let proxy = self.proxy.clone();
             stats_border::StatsBorder::new(parent, &sink, move || {
-                let _ = proxy.send_event(UserEvent::RefreshStatsBorder(id, None));
+                let _ = proxy.send_event(UserEvent::StatsSample(id, None));
             })
         }) {
             Ok(border) => Some(border),
@@ -1581,6 +1548,7 @@ impl App {
                         self.conn.clone(),
                         src,
                         playout.clone(),
+                        telemetry.clone(),
                         profile,
                     ));
                     Some(pipe)
@@ -1625,14 +1593,21 @@ impl App {
 
         let proxy = self.proxy.clone();
         let conn = self.conn.clone();
-        let rx_stats = stats.clone();
+        let rx_telemetry = telemetry.clone();
         // A view-only viewer doesn't ask for pointer shapes.
         let pointer = (!self.opts.view_only).then(|| self.proxy.clone());
         let timings = self.media_features.timings;
         self.rt.spawn(async move {
             let received = receive_video(
-                conn, video_src, playout, rx_stats, timings, decoding, pointer, rumble_tx,
-                progress, profile,
+                conn,
+                video_src,
+                playout,
+                rx_telemetry,
+                timings,
+                pointer,
+                rumble_tx,
+                progress,
+                profile,
             );
             let event = match received.await {
                 Ok(()) => UserEvent::StreamEnded(id, "the host ended the session".into()),
@@ -1653,10 +1628,19 @@ impl App {
             rx,
             self.proxy.clone(),
         ));
+        let context = performance::SessionContext {
+            profile: Some(format!("{:?}", self.session.profile).to_ascii_lowercase()),
+            route: Some(self.via.to_owned()),
+            encoder: Some(self.session.encoder.clone()),
+            decoder: Some(self.decoder().to_owned()),
+            resolution: Some(format!("{}x{}", self.session.width, self.session.height)),
+            viewer_os: Some(std::env::consts::OS.to_owned()),
+        };
         self.rt.spawn(report(
             self.conn.clone(),
-            stats,
-            #[cfg(target_os = "linux")]
+            telemetry,
+            context,
+            self.video_size.clone(),
             self.proxy.clone(),
         ));
 
@@ -1717,6 +1701,7 @@ impl App {
             connected;
         self.conn = conn;
         self.session = session;
+        self.via = via;
         self.features = features;
         self.media_features = media_features;
         self.gamepad_features = gamepad_features;
@@ -1735,6 +1720,7 @@ impl App {
             self.set_captured(true);
         }
         self.fullscreen_bar.raise();
+        self.stats_hud.raise();
         window.set_title(&self.title());
         attach_clipboard(
             &self.rt,
@@ -1965,6 +1951,11 @@ impl App {
                 release_mods(self);
                 self.set_muted(!self.muted);
             }
+            KeyCode::KeyS => {
+                release_mods(self);
+                let on = self.stats_hud.toggle();
+                log::info!("stats HUD {}", if on { "on" } else { "off" });
+            }
             KeyCode::KeyQ => {
                 self.sent_shortcut_mods.clear();
                 self.set_captured(false);
@@ -2062,6 +2053,7 @@ impl ApplicationHandler<UserEvent> for App {
         self.fullscreen_bar.set_captured(self.is_mouse_captured());
         self.fullscreen_bar
             .set_fullscreen(self.fullscreen, Instant::now());
+        self.stats_hud.attach(&window);
     }
 
     fn user_event(&mut self, event_loop: &ActiveEventLoop, event: UserEvent) {
@@ -2117,13 +2109,15 @@ impl ApplicationHandler<UserEvent> for App {
                     w.set_title(&self.title());
                 }
             }
-            #[cfg(target_os = "linux")]
-            UserEvent::RefreshStatsBorder(id, sample) => {
-                if id == self.conn.stable_id()
-                    && !self.reconnecting
-                    && let (Some(window), Some(media)) = (&self.window, &mut self.media)
-                {
-                    media.update_stats_border(window.inner_size(), sample);
+            UserEvent::StatsSample(id, sample) => {
+                if id == self.conn.stable_id() && !self.reconnecting {
+                    if let Some(hud_sample) = sample.clone() {
+                        self.stats_hud.update_sample(hud_sample);
+                    }
+                    #[cfg(target_os = "linux")]
+                    if let (Some(window), Some(media)) = (&self.window, &mut self.media) {
+                        media.update_stats_border(window.inner_size(), sample);
+                    }
                 }
             }
             UserEvent::StreamEnded(..)
@@ -2162,9 +2156,11 @@ impl ApplicationHandler<UserEvent> for App {
                             self.fullscreen_bar.set_fullscreen(fs, Instant::now());
                         }
                         self.fullscreen_bar.set_layout(&window);
+                        self.stats_hud.set_layout(&window);
                     }
                 } else {
                     self.fullscreen_bar.raise();
+                    self.stats_hud.raise();
                 }
                 if matches!(event, WindowEvent::Resized(_))
                     && self.capture.should_retry_grab(self.reconnecting)
@@ -2312,6 +2308,7 @@ impl ApplicationHandler<UserEvent> for App {
         self.clipboard_focus.send_replace(false);
         self.gamepad = None;
         self.fullscreen_bar.detach();
+        self.stats_hud.detach();
         // Stop playback before the window it draws into goes away.
         self.media = None;
         self.window = None;
@@ -2464,16 +2461,19 @@ async fn receive_video(
     conn: quinn::Connection,
     src: AppSrc,
     playout: Arc<Playout>,
-    stats: Arc<Mutex<Stats>>,
+    telemetry: Arc<ViewerTelemetry>,
     timings: bool,
-    decoding: Arc<Mutex<stages::Pending>>,
     pointer: Option<EventLoopProxy<UserEvent>>,
     rumble: Option<mpsc::UnboundedSender<GamepadRumble>>,
     progress: Option<PlaybackWatch>,
     profile: Profile,
 ) -> Result<()> {
-    let (mut frames, shapes, rumble_stream) =
-        framelink::accept(conn.clone(), timings, profile.reorder_policy());
+    let (mut frames, shapes, rumble_stream) = framelink::accept(
+        conn.clone(),
+        timings,
+        profile.reorder_policy(),
+        Some(telemetry.clone()),
+    );
     if let Some(proxy) = pointer {
         tokio::spawn(receive_pointer(conn.clone(), shapes, proxy));
     }
@@ -2502,9 +2502,9 @@ async fn receive_video(
     while let Some((id, frame)) = frames.next().await? {
         let backlog = queued_frames(&src);
         let now = started.elapsed();
-        let (decode, urgent) = {
+        let (arrival, urgent) = {
             let mut r = receiver.lock().unwrap();
-            let decode = r.arrived(
+            let arrival = r.arrive(
                 now,
                 id,
                 frame.keyframe,
@@ -2512,13 +2512,21 @@ async fn receive_video(
                 backlog,
             );
             let urgent = r.take_urgent_feedback(now);
-            (decode, urgent)
+            (arrival, urgent)
         };
         if let Some(feedback) = urgent {
             framelink::send_feedback(&conn, feedback);
         }
-        if !decode {
-            continue;
+        match arrival {
+            pacer::Arrival::Decode => {}
+            pacer::Arrival::SkipGap => {
+                telemetry.record_receiver_skip(false);
+                continue;
+            }
+            pacer::Arrival::SkipBacklog => {
+                telemetry.record_receiver_skip(true);
+                continue;
+            }
         }
         if progress
             .as_ref()
@@ -2528,18 +2536,8 @@ async fn receive_video(
         }
         let (pts, late) = playout.stamp_video(frame.timestamp_us);
 
-        {
-            let mut stats = stats.lock().unwrap();
-            stats.frames += 1;
-            stats.bytes += frame.data.len() as u64;
-            stats.late_sum_ns += late;
-            stats.late_max_ns = stats.late_max_ns.max(late);
-            stats.stages.received(frame.host, frame.transfer);
-        }
-        decoding
-            .lock()
-            .unwrap()
-            .start(pts.nseconds(), Instant::now());
+        telemetry.record_video_frame(frame.data.len(), late, frame.host, frame.transfer, backlog);
+        telemetry.decoding_started(pts.nseconds(), Instant::now());
 
         let mut buffer = gst::Buffer::from_mut_slice(frame.data);
         {
@@ -2690,6 +2688,7 @@ async fn receive_audio(
     conn: quinn::Connection,
     src: AppSrc,
     playout: Arc<Playout>,
+    telemetry: Arc<ViewerTelemetry>,
     profile: Profile,
 ) {
     let low_latency = profile.playback_policy().playout_delay_ms == 0;
@@ -2697,6 +2696,7 @@ async fn receive_audio(
     while let Some(burst) = read_audio_burst(&conn).await {
         let (packets, dropped) = trim_audio_burst(&burst, prev_ts.is_none(), low_latency);
         if dropped {
+            telemetry.record_audio_burst_trim((burst.len() - packets.len()) as u64);
             // We intentionally skipped stale queued packets to catch up to live;
             // don't synthesize PLC gaps for them.
             prev_ts = None;
@@ -2710,6 +2710,7 @@ async fn receive_audio(
                     continue;
                 };
                 if missing > 0 {
+                    telemetry.record_audio_plc(missing);
                     let mut gap = gst::Buffer::new();
                     {
                         let b = gap.get_mut().unwrap();
@@ -2797,17 +2798,21 @@ async fn send_dropped(
     }
 }
 
-/// Reports connection health and saves the same measurements locally.
+/// Reports connection health and hands snapshots to the non-blocking
+/// `PerformanceReporter` for local persistence and optional forwarding.
 async fn report(
     conn: quinn::Connection,
-    stats: Arc<Mutex<Stats>>,
-    #[cfg(target_os = "linux")] proxy: EventLoopProxy<UserEvent>,
+    telemetry: Arc<ViewerTelemetry>,
+    context: performance::SessionContext,
+    video_size: Arc<AtomicU64>,
+    proxy: EventLoopProxy<UserEvent>,
 ) {
     const EVERY: Duration = Duration::from_secs(5);
     let performance_log = performance::Log::local().ok();
     let destination = crate::settings::Settings::read()
         .ok()
         .and_then(|settings| settings.performance_destination);
+    let reporter = performance::PerformanceReporter::start(performance_log, destination);
     let mut tick = tokio::time::interval(EVERY);
     tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
     tick.tick().await;
@@ -2817,42 +2822,40 @@ async fn report(
             _ = tick.tick() => {}
             _ = conn.closed() => return,
         }
-        let Stats {
-            frames,
-            bytes,
-            late_sum_ns,
-            late_max_ns,
-            mut stages,
-        } = std::mem::take(&mut *stats.lock().unwrap());
         let now = tokio::time::Instant::now();
-        let secs = (now - last).as_secs_f64();
+        let elapsed = now.saturating_duration_since(last);
         last = now;
-        let sample = performance::Sample {
-            received_fps: frames as f64 / secs,
-            video_mbit_per_sec: bytes as f64 * 8.0 / secs / 1e6,
-            rtt_ms: conn.rtt().as_secs_f64() * 1000.0,
-            frame_jitter_avg_ms: late_sum_ns as f64 / frames.max(1) as f64 / 1e6,
-            frame_jitter_max_ms: late_max_ns as f64 / 1e6,
-            stages: stages.take(),
-        };
-        #[cfg(target_os = "linux")]
-        let _ = proxy.send_event(UserEvent::RefreshStatsBorder(
+        let path_stats = conn.stats().path;
+        let mut snapshot = telemetry.take_snapshot(
+            elapsed,
+            QuicPathRaw {
+                rtt: path_stats.rtt,
+                min_rtt: path_stats.min_rtt,
+                cwnd: path_stats.cwnd,
+                lost_packets: path_stats.lost_packets,
+                sent_packets: path_stats.sent_packets,
+                congestion_events: path_stats.congestion_events,
+            },
+        );
+        let mut ctx = context.clone();
+        let (w, h) = unpack_size(video_size.load(Ordering::Relaxed));
+        if w > 0 && h > 0 {
+            ctx.resolution = Some(format!("{w}x{h}"));
+        }
+        snapshot
+            .sample
+            .details
+            .get_or_insert_with(|| Box::new(performance::TelemetryDetails::default()))
+            .context = ctx;
+
+        let sample = snapshot.sample;
+        let _ = proxy.send_event(UserEvent::StatsSample(
             conn.stable_id(),
-            Some(sample),
+            Some(sample.clone()),
         ));
         log::info!("{}", sample.describe());
-        if let Some(log) = performance_log.clone() {
-            let _ = tokio::task::spawn_blocking(move || {
-                if log.record(sample).is_err() {
-                    log::debug!("could not save a performance sample");
-                }
-            })
-            .await;
-        }
-        if let Some(destination) = destination
-            && performance::forward(destination, sample).await.is_err()
-        {
-            log::debug!("could not forward a performance sample");
+        if snapshot.has_frames {
+            reporter.submit(sample);
         }
     }
 }
@@ -3076,7 +3079,7 @@ mod tests {
 
     #[test]
     fn offset_window_tracks_clock_drift_without_unbounded_jitter() {
-        let mut w = OffsetWindow::default();
+        let mut w = SlidingMin::default();
         let sec = 1_000_000_000u64;
         // Clock drifts upward by 1 ms every second for 30 seconds.
         for s in 0..=30 {

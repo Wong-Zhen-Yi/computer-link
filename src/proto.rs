@@ -694,13 +694,30 @@ pub struct VideoFrame {
 #[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
 pub struct HostTimings {
     /// From screen capture until the encoder handed the frame over.
+    /// `0` (`UNKNOWN_ENCODE_US`) marks a frame whose capture PTS did not match,
+    /// keeping the 8-byte wire header intact without poisoning older viewers.
     pub encode_us: u32,
-    /// From the encoder until the frame was written to the video stream.
+    /// From the encoder until the frame was handed to QUIC for transmission.
     pub queue_us: u32,
 }
 
 impl HostTimings {
     const SIZE: usize = 8;
+
+    /// Wire sentinel for an unmatched capture PTS when `MediaFeatures::timings`
+    /// is negotiated. Measured values are clamped to `>= 1` microsecond.
+    pub const UNKNOWN_ENCODE_US: u32 = 0;
+
+    /// Measured capture-to-encoder duration, or `None` when the host sent the
+    /// unknown-PTS sentinel (`0`).
+    pub fn encode_duration(self) -> Option<Duration> {
+        (self.encode_us != Self::UNKNOWN_ENCODE_US)
+            .then(|| Duration::from_micros(self.encode_us.into()))
+    }
+
+    pub fn queue_duration(self) -> Duration {
+        Duration::from_micros(self.queue_us.into())
+    }
 }
 
 impl VideoFrame {
@@ -740,13 +757,20 @@ impl VideoFrame {
     }
 
     #[cfg(test)]
-    pub async fn write(self, send: &mut quinn::SendStream) -> Result<()> {
-        self.write_prefixed(&[], send).await
+    pub async fn write(self, timings: bool, send: &mut quinn::SendStream) -> Result<()> {
+        self.write_prefixed(&[], timings, send).await
     }
 
     /// Writes `prefix`, the frame header, and the frame payload in a single
     /// chunked QUIC write so small headers are never split into separate packets.
-    pub async fn write_prefixed(self, prefix: &[u8], send: &mut quinn::SendStream) -> Result<()> {
+    /// `timings` governs whether the 8-byte `HostTimings` suffix is emitted,
+    /// matching `VideoFrame::read(..., timings)` even if `self.host` is `None`.
+    pub async fn write_prefixed(
+        self,
+        prefix: &[u8],
+        timings: bool,
+        send: &mut quinn::SendStream,
+    ) -> Result<()> {
         if self.data.len() > MAX_FRAME {
             bail!("video frame too large ({} bytes)", self.data.len());
         }
@@ -758,11 +782,12 @@ impl VideoFrame {
         // Hand ownership of the payload to Quinn's send buffer. Writing a
         // borrowed slice would copy it while holding the connection lock.
         let mut head = Vec::with_capacity(
-            prefix.len() + VideoHeader::SIZE + usize::from(self.host.is_some()) * HostTimings::SIZE,
+            prefix.len() + VideoHeader::SIZE + usize::from(timings) * HostTimings::SIZE,
         );
         head.extend_from_slice(prefix);
         head.extend_from_slice(&header.encode());
-        if let Some(t) = self.host {
+        if timings {
+            let t = self.host.unwrap_or_default();
             head.extend_from_slice(&t.encode_us.to_le_bytes());
             head.extend_from_slice(&t.queue_us.to_le_bytes());
         }
@@ -969,13 +994,14 @@ where
 
 /// Everything a `Hello` can carry after its body, each falling back to its
 /// default when the peer sent none: `Viewer`, `RouteNote`, `MediaFeatures`,
-/// then a forwarded performance sample's `Stages`.
-#[derive(Debug, Default, Clone, Copy)]
+/// a forwarded performance sample's `Stages`, then optional `TelemetryDetails`.
+#[derive(Debug, Default, Clone)]
 pub struct HelloExtensions {
     pub viewer: Viewer,
     pub route_note: RouteNote,
     pub media: MediaFeatures,
     pub stages: crate::performance::Stages,
+    pub details: Option<crate::performance::TelemetryDetails>,
 }
 
 /// Reads a connection's `Hello` and its extensions.
@@ -991,7 +1017,8 @@ fn split_hello(body: &[u8]) -> Result<(Hello, HelloExtensions)> {
     let (viewer, rest) = take_extension(rest);
     let (route_note, rest) = take_extension(rest);
     let (media, rest) = take_extension(rest);
-    let (stages, _) = take_extension(rest);
+    let (stages, rest) = take_extension(rest);
+    let (details, _) = take_extension(rest);
     Ok((
         hello,
         HelloExtensions {
@@ -999,20 +1026,29 @@ fn split_hello(body: &[u8]) -> Result<(Hello, HelloExtensions)> {
             route_note,
             media,
             stages,
+            details,
         },
     ))
 }
 
 /// The extensions a performance forwarder appends to its `Hello`: the slots
-/// before `Stages` left empty.
+/// before `Stages` left empty, followed by optional `TelemetryDetails`.
 pub fn performance_extensions(
     stages: crate::performance::Stages,
-) -> (Viewer, RouteNote, MediaFeatures, crate::performance::Stages) {
+    details: Option<crate::performance::TelemetryDetails>,
+) -> (
+    Viewer,
+    RouteNote,
+    MediaFeatures,
+    crate::performance::Stages,
+    Option<crate::performance::TelemetryDetails>,
+) {
     (
         Viewer::default(),
         RouteNote::default(),
         MediaFeatures::default(),
         stages,
+        details,
     )
 }
 
@@ -1089,7 +1125,7 @@ mod tests {
             let conn = server.accept().await.unwrap().await.unwrap();
             let mut out = conn.open_uni().await.unwrap();
             for frame in frames {
-                frame.write(&mut out).await.unwrap();
+                frame.write(timings, &mut out).await.unwrap();
             }
             out.finish().unwrap();
             conn.closed().await;
@@ -1139,6 +1175,31 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn video_frames_keep_wire_framing_aligned_when_host_timings_are_missing() {
+        // Even if a frame arrives with `host: None` (unmatched PTS) while
+        // `timings` was negotiated, the writer still emits the 8-byte sentinel
+        // header so the viewer never misreads H.264 bytes as `HostTimings`.
+        let matched = HostTimings {
+            encode_us: 4_200,
+            queue_us: 150,
+        };
+        let got = video_round_trip(vec![frame(0, None), frame(16_667, Some(matched))], true).await;
+        assert_eq!(got.len(), 2);
+        assert_eq!(got[0].host, Some(HostTimings::default()));
+        assert_eq!(got[0].host.unwrap().encode_duration(), None);
+        assert_eq!(got[0].data, vec![7; 3000]);
+        assert_eq!(got[1].host, Some(matched));
+        assert_eq!(got[1].data, vec![7; 3000]);
+
+        // Conversely, when `timings` is false, populated `host` metadata never
+        // leaks onto the wire.
+        let got_plain = video_round_trip(vec![frame(16_667, Some(matched))], false).await;
+        assert_eq!(got_plain.len(), 1);
+        assert_eq!(got_plain[0].host, None);
+        assert_eq!(got_plain[0].data, vec![7; 3000]);
+    }
+
+    #[tokio::test]
     async fn video_frames_without_timings_keep_the_old_13_byte_header() {
         let got = video_round_trip(vec![frame(16_667, None)], false).await;
         assert_eq!(got.len(), 1);
@@ -1152,7 +1213,7 @@ mod tests {
         let host = tokio::spawn(async move {
             let conn = server.accept().await.unwrap().await.unwrap();
             let mut out = conn.open_uni().await.unwrap();
-            frame(16_667, None).write(&mut out).await.unwrap();
+            frame(16_667, None).write(false, &mut out).await.unwrap();
             out.finish().unwrap();
             conn.closed().await;
         });
@@ -1206,7 +1267,9 @@ mod tests {
                 decode_avg_ms: Some(2.5),
                 ..Default::default()
             },
+            details: None,
         };
+        let stages = sample.stages;
         let hello = Hello {
             version: VERSION,
             request: Request::Performance {
@@ -1218,12 +1281,23 @@ mod tests {
         // five f64s, with the stage times in an extension.
         let old = postcard::to_stdvec(&hello).unwrap();
         assert_eq!(old.len(), 1 + 1 + 1 + 5 + 5 * 8);
-        let new = body(&hello, &performance_extensions(sample.stages));
+        let details = Some(crate::performance::TelemetryDetails {
+            frame_jitter_p95_ms: Some(0.4),
+            context: crate::performance::SessionContext {
+                profile: Some("game".into()),
+                route: Some("Ethernet".into()),
+                ..Default::default()
+            },
+            ..Default::default()
+        });
+        let new = body(&hello, &performance_extensions(stages, details.clone()));
 
         let (_, ext) = split_hello(&new).unwrap();
-        assert_eq!(ext.stages, sample.stages);
+        assert_eq!(ext.stages, stages);
+        assert_eq!(ext.details, details);
         let (read, ext) = split_hello(&old).unwrap();
         assert_eq!(ext.stages, crate::performance::Stages::default());
+        assert_eq!(ext.details, None);
         assert!(matches!(read.request, Request::Performance { .. }));
         // An older master still reads the request.
         let (read, _, _): (Hello, Viewer, RouteNote) = split_ext2(&new).unwrap();
@@ -1616,7 +1690,7 @@ mod tests {
                 host: None,
                 transfer: Duration::ZERO,
             }
-            .write(&mut send)
+            .write(false, &mut send)
             .await?;
             VideoFrame {
                 timestamp_us: 43,
@@ -1625,7 +1699,7 @@ mod tests {
                 host: None,
                 transfer: Duration::ZERO,
             }
-            .write(&mut send)
+            .write(false, &mut send)
             .await?;
             send.finish()?;
             send.stopped().await?;

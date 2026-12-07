@@ -37,7 +37,7 @@ partly tested. The Windows host and client are experimental and untested.
 | `src/launcher.rs`, `src/terminal.rs` | Single-instance launcher, `cl restart` and the restart-if-idle of a plain `cl`, and adding the `cl` terminal command when the launcher opens |
 | `src/update.rs`, `build.rs` | Updating from GitHub before a plain `cl` opens the launcher, `cl update`, and the launcher's Check for updates; `cl config` after each install; `Program`, which the launcher and background host watch to restart onto a new install |
 | `src/gui.rs` | Launcher state: device probing, host control, outgoing session processes and settings changes |
-| `src/client/stats_border.rs` | Displays live streaming statistics in the Linux viewer's video borders |
+| `src/client/stats_border.rs`, `src/client/stats_hud.rs` | Displays live streaming statistics in the Linux viewer's right video border when pillarbox space exists, plus a cross-platform `Ctrl+Alt+S` toggleable input-transparent stats HUD (reusing `fullscreen_bar::OverlaySurface` on Linux X11, Windows Win32, and macOS AppKit) |
 | `src/gui/terminal.rs` | The Terminal pane and its interactive OpenSSH process |
 | `src/gui/` | Launcher window: layout, the device list and its keyboard navigation, the narrow window's Device menu and the activity bar's error headlines (`view.rs`), the Screen card with the selected device's preview (`screen.rs`), the File transfers card's Send and Get lanes and running transfers (`transfers.rs`) and the Get lane's received-files list (`receiver.rs`), the Host settings modal (`dialogs.rs`), Check for updates (`updates.rs`), colours and fonts (`theme.rs`, which the Chrome extension's `popup.css` copies), painted controls and icons, and the dialog frame and title row every dialog shares (`widgets.rs`) |
 | `src/hosting.rs`, `src/settings.rs` | Background host supervision, local control, startup registration and shared settings |
@@ -59,7 +59,7 @@ partly tested. The Windows host and client are experimental and untested.
 | `src/framelink.rs` | Desktop video on the wire: a QUIC stream per frame that the host can cancel, the pointer-shape stream, and the viewer's feedback datagrams |
 | `src/performance.rs` | Local viewer performance log |
 | `src/tailscale_log.rs` | Shared `tailscale-cli.jsonl` diagnostic log of every Tailscale CLI call, across processes |
-| `src/stages.rs` | Per-frame stage timing: the host's capture-to-encoder clock, matching frames by PTS through a pipeline stage, and the viewer's per-sample stage averages |
+| `src/telemetry.rs`, `src/telemetry/{host,viewer}.rs` | Shared latency distribution percentiles (`StageDistribution`), sliding-minimum clock tracker (`SlidingMin`), host-side video timing (`HostTiming` plus `Pacer` adaptation diagnostics in 5-second `host timing:` logs), and viewer-side streaming telemetry (`ViewerTelemetry`: per-stage tails, reorder waits, drop/skip counts, audio PLC/trims, and QUIC path deltas) |
 | `src/cursor.rs` | The X11 host's pointer shape (XFIXES), sent to a viewer that draws the pointer itself |
 | `src/screen.rs` | Linux: `clxshmsrc`, the GStreamer element that captures the X11 screen for sessions and previews through a zero-copy MIT-SHM buffer ring without grabbing the X server (which held up games on the host). It tracks root resizes via `StructureNotify` and caches cursor images via XFIXES notifications so steady-state capture avoids per-frame geometry and cursor-image round trips. `media` falls back to `ximagesrc` on displays without MIT-SHM or a 32-bit BGRx screen |
 | `src/seat.rs` | Linux: for a desktop session, brings a desktop that a screen locker switched away from back on screen through logind (`loginctl activate`), only when the seat shows a greeter or lock-screen session, and locks it again when the session ends. An `unlocked-session` marker in the control folder lets the supervisor (when its child exits) or the next host (at startup) lock it after a crash |
@@ -217,11 +217,13 @@ after capture.
   Changing this framing raised `proto::VERSION` to 2.
   Each frame has a 13-byte header (length, host timestamp, keyframe flag).
   When the viewer asks for `MediaFeatures::timings` in its session `Hello`
-  and the host agrees in `Reply::Accepted`, the header grows by eight bytes of
-  `HostTimings`: capture-to-encoder-output time (`stages::HostClock`, matched
-  by PTS, allowing for nvh264enc's rebased output timestamps) and the wait
-  before the frame was written. Older peers on either side send no
-  `MediaFeatures`, so the header stays at 13 bytes.
+  and the host agrees in `Reply::Accepted`, the writer unconditionally appends
+  eight bytes of `HostTimings`: capture-to-encoder-output time
+  (`telemetry::host::HostTiming`, matched by PTS across `cap.src`, `enc.sink`,
+  and `appsink`, recovering from mid-session encoder rebases and emitting `0`
+  as `HostTimings::UNKNOWN_ENCODE_US` on an unmatched PTS so wire framing never
+  desyncs) and the host queue wait before the frame was handed to QUIC. Older
+  peers on either side send no `MediaFeatures`, so the header stays at 13 bytes.
   Encoder and decoder selection is local to each peer. The host prefers NVENC
   and tries each candidate until it produces a frame. The viewer prefers
   platform hardware decoders. A playback failure in automatic mode triggers
@@ -403,8 +405,8 @@ after capture.
   video. Programs that move the host's pointer themselves aren't followed:
   the viewer's cursor stays under the viewer's mouse.
 - Timing: every packet carries the host's session clock. The client maps it onto
-  its own clock using a 10–20 s sliding-window minimum offset (`OffsetWindow`),
-  so audio and video share a timeline without long-term clock drift inflating
+  its own clock using a 10–20 s sliding-window minimum offset (`telemetry::SlidingMin`,
+  shared with `pacer::Receiver`), so audio and video share a timeline without long-term clock drift inflating
   reported jitter (and video arrival jitter uses a video-only window so small
   audio datagrams do not bias it). Both Work and Game play frames as soon as decoding
   finishes, through a one-picture leaky queue between decoder and sink: a sink
@@ -424,33 +426,48 @@ connection are ignored during recovery. A normal disconnect ends the viewer.
 ### Desktop streaming performance log
 
 The viewer takes a snapshot of its received video frame and byte counts and
-frame arrival jitter about every five seconds. The same snapshot supplies
-the terminal summary and a JSON line with video rates, QUIC
-round-trip time, average and maximum jitter, the viewer build, and the
-per-stage times (`performance::Stages`, gathered by `stages::StageStats`):
+frame arrival jitter about every five seconds via `telemetry::viewer::ViewerTelemetry`.
+The same snapshot supplies the terminal summary and a JSON line with video rates,
+QUIC round-trip time and path deltas (`min_rtt_ms`, `cwnd_kb`, `quic_lost_packets`,
+`quic_congestion_events`), average, p95, and maximum jitter, the viewer build,
+drop and skip counts (cancelled frames, reorder timeouts, keyframe jumps,
+receiver/backlog skips, decode drops), audio PLC and burst-trim counts, and the
+per-stage times (`performance::Stages` plus additive `p95`/reorder fields):
 the host's encode and queue times from `HostTimings`, the time each frame's
-bytes took to arrive after its header, and decode time from pushing a frame
-into the playback pipeline until its picture reaches the video sink. The
-host queue time is taken when the frame is handed to QUIC, so waiting on QUIC
-flow control shows up in neither host queue nor transfer; transfer starts once
+bytes took to arrive after its header, reorder grace wait inside `framelink::Frames`,
+and decode time from pushing a frame
+into the playback pipeline until its picture reaches the video sink. Zero-frame
+stall windows still log to the terminal without writing fake `0.0 ms` records
+to `performance.jsonl`. The
+host queue time is taken when the frame is handed to QUIC, while the host also
+records QUIC stream-open and send-window wait, conversion versus encode time,
+`Pacer` target/delivered rates, loss, and adaptation counters, and pre-encode,
+queue-full, and cancellation drop counts in a 5-second
+`host timing:` info log (`telemetry::host::HostTiming`). Transfer starts once
 the header has arrived, so it leaves out one-way network delay (the round-trip
 time covers that). Forwarded samples keep the `Sample` encoding older builds
-expect and carry `Stages` as the fourth `Hello` extension
-(`proto::HelloExtensions`). The
+expect and carry `Stages` as the fourth `Hello` extension and optional
+`TelemetryDetails` (tail percentiles, drop counts, audio/QUIC counters, and
+non-identifying `SessionContext`: `profile`, `route`, `encoder`, `decoder`,
+`resolution`, `viewer_os`) as the fifth (`proto::HelloExtensions`). The
 record has no wall-clock timestamp, session identifier, or peer or user
 data. It stays in the local application data directory.
 
-The Linux viewer also sends that sample to its window event loop. It stacks
-received FPS, video bitrate, round-trip time and any measured stage times in the right black border
-using the negotiated video dimensions. The initial window size leaves room
-on both sides of the centered picture. The X11 label passes input through
-and hides when the video leaves too little room.
+The viewer also sends each sample to its window event loop. Pressing
+`Ctrl+Alt+S` toggles a compact, input-transparent top-right stats HUD
+(`client::stats_hud::StatsHud`, backed by `fullscreen_bar::OverlaySurface` on
+Linux X11, Windows Win32, and macOS AppKit) that works even in fullscreen
+`Game` sessions. On Linux, `StatsBorder` also continues stacking received FPS,
+video bitrate, round-trip time and measured stage times in the right black
+border when pillarbox space exists.
 
 The first sample creates `performance.jsonl` if needed, and `cl performance`
-prints the path. Viewer processes share a file lock when writing. At the
-256 KiB limit the writer replaces the file atomically with the newest half
-starting at a complete line and the new sample. The viewer handles file
-writes on a blocking worker so playback can continue.
+prints the path. Viewer processes share a file lock when writing and retry
+briefly on lock contention instead of dropping samples. At the 256 KiB limit
+the writer replaces the file atomically with the newest half starting at a
+complete line and the new sample. A non-blocking `performance::PerformanceReporter`
+handles both local writes and Tailscale forwarding off the 5-second tick loop,
+reusing one QUIC endpoint and connection to the performance master.
 
 A viewer configured with `cl performance forward` also sends each new
 sample to the specified Tailscale address. The host accepts

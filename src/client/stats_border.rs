@@ -111,8 +111,10 @@ impl StatsBorder {
     }
 
     pub(super) fn update(&mut self, size: PhysicalSize<u32>, sample: Option<Sample>) -> Result<()> {
-        self.sample = sample.or(self.sample);
-        let Some((sample, caps)) = self.sample.zip(self.sink_pad.current_caps()) else {
+        if let Some(sample) = sample {
+            self.sample = Some(sample);
+        }
+        let Some((sample, caps)) = self.sample.as_ref().zip(self.sink_pad.current_caps()) else {
             return self.hide();
         };
         let Ok(info) = VideoInfo::from_caps(&caps) else {
@@ -339,6 +341,7 @@ fn renders_stats_in_x11_video_bars_and_passes_pointer_input_through() -> Result<
         frame_jitter_avg_ms: 1.0,
         frame_jitter_max_ms: 4.0,
         stages: crate::performance::Stages::NONE,
+        details: None,
     };
 
     for (width, height) in [(1100, 450), (800, 600), (800, 450)] {
@@ -347,7 +350,7 @@ fn renders_stats_in_x11_video_bars_and_passes_pointer_input_through() -> Result<
             &ConfigureWindowAux::new().width(width).height(height),
         )?
         .check()?;
-        border.update(PhysicalSize::new(width, height), Some(sample))?;
+        border.update(PhysicalSize::new(width, height), Some(sample.clone()))?;
         let attributes = border.conn.get_window_attributes(border.window)?.reply()?;
         if width == 800 {
             assert_eq!(attributes.map_state, MapState::UNMAPPED);

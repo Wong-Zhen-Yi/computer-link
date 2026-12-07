@@ -1,11 +1,12 @@
-//! [DEBUG-g4me] Game-profile latency harness: the real host capture/encode
-//! pipeline feeding the real viewer decode pipeline in one process, so every
-//! stage is timed on one clock. Run with:
+//! Game-profile latency harness: the real host capture/encode pipeline feeding
+//! the real viewer decode pipeline in one process, timed through the production
+//! `telemetry::host::HostTiming` module. Run with:
 //!
 //! cargo test --release game_latency -- --ignored --nocapture
 
 use std::collections::HashMap;
 use std::process::{Child, Command};
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
@@ -15,6 +16,8 @@ use gstreamer_app::{AppSink, AppSinkCallbacks, AppSrc};
 
 use super::{EncoderSettings, Pipe};
 use crate::profile::Profile;
+use crate::telemetry::StageDistribution;
+use crate::telemetry::host::HostTiming;
 
 const DISPLAY: &str = ":97";
 
@@ -28,25 +31,24 @@ impl Drop for Kill {
     }
 }
 
-#[derive(Default, Clone, Copy)]
-struct Frame {
-    captured: Option<Instant>,
-    encoded: Option<Instant>,
-    decoded: Option<Instant>,
+#[derive(Clone, Copy)]
+struct FrameRecord {
+    seq: u64,
+    encoded_at: Instant,
+    capture_to_encode: Option<Duration>,
+    convert: Option<Duration>,
+    encode: Option<Duration>,
+    decoded_at: Option<Instant>,
     bytes: usize,
     key: bool,
 }
 
-fn pct(mut v: Vec<f64>, p: f64) -> f64 {
+fn pct_usize(mut v: Vec<usize>, p: f64) -> f64 {
     if v.is_empty() {
         return f64::NAN;
     }
-    v.sort_by(|a, b| a.partial_cmp(b).unwrap());
-    v[((v.len() - 1) as f64 * p).round() as usize]
-}
-
-fn ms(d: Duration) -> f64 {
-    d.as_secs_f64() * 1000.0
+    v.sort_unstable();
+    v[((v.len() - 1) as f64 * p).round() as usize] as f64
 }
 
 #[test]
@@ -96,7 +98,7 @@ fn game_latency() {
     unsafe { std::env::set_var("DISPLAY", &display) };
 
     super::init().unwrap();
-    let frames: Arc<Mutex<HashMap<u64, Frame>>> = Default::default();
+    let frames: Arc<Mutex<HashMap<u64, FrameRecord>>> = Default::default();
 
     // Viewer side, with the real decode chain; only the window is swapped out.
     let view_desc = super::client_video(&decoder, Profile::Game).replace(
@@ -112,68 +114,25 @@ fn game_latency() {
         .static_pad("sink")
         .unwrap()
         .add_probe(gst::PadProbeType::BUFFER, move |_, info| {
-            if let Some(b) = info.buffer() {
-                static N: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
-                if N.fetch_add(1, std::sync::atomic::Ordering::Relaxed) < 3 {
-                    println!("[DEBUG-g4me] decoded pts {:?}", b.pts());
-                }
-                if let Some(pts) = b.pts()
-                    && let Some(fr) = f.lock().unwrap().get_mut(&pts.nseconds())
-                {
-                    fr.decoded.get_or_insert(Instant::now());
-                }
+            if let Some(pts) = info.buffer().and_then(|b| b.pts())
+                && let Some(fr) = f.lock().unwrap().get_mut(&pts.nseconds())
+            {
+                fr.decoded_at.get_or_insert(Instant::now());
             }
             gst::PadProbeReturn::Ok
         });
     view.start("view", |e| panic!("view: {e}")).unwrap();
 
-    // Host side, exactly as a Game session over a direct LAN builds it.
+    // Host side, timed through the production `HostTiming` module.
     let mut host = Pipe::parse(&super::host_video(&encoder, 60)).unwrap();
     super::configure_encoder(
         &host.get("enc").unwrap(),
         &encoder,
         EncoderSettings::new(Profile::Game, true),
     );
-    let f = frames.clone();
-    host.get("cap")
-        .unwrap()
-        .static_pad("src")
-        .unwrap()
-        .add_probe(gst::PadProbeType::BUFFER, move |_, info| {
-            if let Some(b) = info.buffer()
-                && let Some(pts) = b.pts()
-            {
-                static N: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
-                if N.fetch_add(1, std::sync::atomic::Ordering::Relaxed) < 3 {
-                    println!("[DEBUG-g4me] captured pts {:?}", b.pts());
-                }
-                f.lock()
-                    .unwrap()
-                    .entry(pts.nseconds())
-                    .or_default()
-                    .captured = Some(Instant::now());
-            }
-            gst::PadProbeReturn::Ok
-        });
-    // nvh264enc rebases timestamps; map its output back to capture PTS.
-    let first_in = Arc::new(std::sync::atomic::AtomicU64::new(u64::MAX));
-    let fi = first_in.clone();
-    host.get("enc")
-        .unwrap()
-        .static_pad("sink")
-        .unwrap()
-        .add_probe(gst::PadProbeType::BUFFER, move |_, info| {
-            if let Some(pts) = info.buffer().and_then(|b| b.pts()) {
-                let _ = fi.compare_exchange(
-                    u64::MAX,
-                    pts.nseconds(),
-                    std::sync::atomic::Ordering::Relaxed,
-                    std::sync::atomic::Ordering::Relaxed,
-                );
-            }
-            gst::PadProbeReturn::Ok
-        });
-    let first_out = std::sync::atomic::AtomicU64::new(u64::MAX);
+    let timing = HostTiming::attach(&host);
+    let timing_cb = timing.clone();
+    let next_seq = AtomicU64::new(1);
     let sink: AppSink = host.get("sink").unwrap().downcast().unwrap();
     let f = frames.clone();
     sink.set_callbacks(
@@ -182,34 +141,27 @@ fn game_latency() {
                 let sample = s.pull_sample().map_err(|_| gst::FlowError::Eos)?;
                 let b = sample.buffer().unwrap();
                 let now = Instant::now();
-                static N: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
-                if N.fetch_add(1, std::sync::atomic::Ordering::Relaxed) < 3 {
-                    println!("[DEBUG-g4me] encoded pts {:?}", b.pts());
-                }
-                let mut key = None;
-                if let Some(pts) = b.pts() {
-                    let _ = first_out.compare_exchange(
-                        u64::MAX,
-                        pts.nseconds(),
-                        std::sync::atomic::Ordering::Relaxed,
-                        std::sync::atomic::Ordering::Relaxed,
-                    );
-                    let k = pts.nseconds() - first_out.load(std::sync::atomic::Ordering::Relaxed)
-                        + first_in.load(std::sync::atomic::Ordering::Relaxed);
-                    key = Some(k);
-                    let mut m = f.lock().unwrap();
-                    let fr = m.entry(k).or_default();
-                    fr.encoded = Some(now);
-                    fr.bytes = b.size();
-                    fr.key = !b.flags().contains(gst::BufferFlags::DELTA_UNIT);
-                }
+                let seq = next_seq.fetch_add(1, Ordering::Relaxed);
+                let host_stage = b
+                    .pts()
+                    .and_then(|pts| timing_cb.encoded(pts.nseconds(), now));
+                f.lock().unwrap().insert(
+                    seq,
+                    FrameRecord {
+                        seq,
+                        encoded_at: now,
+                        capture_to_encode: host_stage.map(|t| t.capture_to_encode),
+                        convert: host_stage.and_then(|t| t.convert),
+                        encode: host_stage.and_then(|t| t.encode),
+                        decoded_at: None,
+                        bytes: b.size(),
+                        key: !b.flags().contains(gst::BufferFlags::DELTA_UNIT),
+                    },
+                );
                 let mut out = b.copy();
-                out.get_mut().unwrap().set_dts(gst::ClockTime::NONE);
-                if let Some(k) = key {
-                    out.get_mut()
-                        .unwrap()
-                        .set_pts(gst::ClockTime::from_nseconds(k));
-                }
+                let out_ref = out.get_mut().unwrap();
+                out_ref.set_dts(gst::ClockTime::NONE);
+                out_ref.set_pts(gst::ClockTime::from_nseconds(seq));
                 let _ = src.push_buffer(out);
                 Ok(gst::FlowSuccess::Ok)
             })
@@ -221,73 +173,80 @@ fn game_latency() {
     drop(host);
     drop(view);
 
-    let mut all: Vec<Frame> = frames.lock().unwrap().values().copied().collect();
-    all.sort_by_key(|f| f.captured);
+    let mut all: Vec<FrameRecord> = frames.lock().unwrap().values().copied().collect();
+    all.sort_by_key(|f| f.seq);
     // Skip the first second of warm-up.
-    let all: Vec<Frame> = all.into_iter().skip(60).collect();
-    let done: Vec<&Frame> = all
+    let all: Vec<FrameRecord> = all.into_iter().skip(60).collect();
+    let done: Vec<&FrameRecord> = all
         .iter()
-        .filter(|f| f.captured.is_some() && f.encoded.is_some() && f.decoded.is_some())
+        .filter(|f| f.capture_to_encode.is_some() && f.decoded_at.is_some())
         .collect();
-    let enc: Vec<f64> = done
-        .iter()
-        .map(|f| ms(f.encoded.unwrap() - f.captured.unwrap()))
-        .collect();
-    let dec: Vec<f64> = done
-        .iter()
-        .map(|f| ms(f.decoded.unwrap() - f.encoded.unwrap()))
-        .collect();
+
+    let mut convert_dist = StageDistribution::default();
+    let mut encode_dist = StageDistribution::default();
+    let mut cap_enc_dist = StageDistribution::default();
+    let mut dec_dist = StageDistribution::default();
+    let mut wire_dist = StageDistribution::default();
+    let mut total_dist = StageDistribution::default();
+
     // Model the wire: frames leave back to back over a link of `link_mbit`.
     let mut free = None::<Instant>;
-    let mut wire = Vec::new();
     for f in &done {
-        let start = free.map_or(f.encoded.unwrap(), |t| t.max(f.encoded.unwrap()));
+        let cap_enc = f.capture_to_encode.unwrap();
+        let dec = f
+            .decoded_at
+            .unwrap()
+            .saturating_duration_since(f.encoded_at);
+        let start = free.map_or(f.encoded_at, |t| t.max(f.encoded_at));
         let end = start + Duration::from_secs_f64(f.bytes as f64 * 8.0 / (link_mbit * 1e6));
         free = Some(end);
-        wire.push(ms(end - f.encoded.unwrap()));
+        let wire = end.saturating_duration_since(f.encoded_at);
+
+        if let Some(c) = f.convert {
+            convert_dist.record(c);
+        }
+        if let Some(e) = f.encode {
+            encode_dist.record(e);
+        }
+        cap_enc_dist.record(cap_enc);
+        dec_dist.record(dec);
+        wire_dist.record(wire);
+        total_dist.record(cap_enc + dec + wire);
     }
-    let total: Vec<f64> = (0..done.len()).map(|i| enc[i] + dec[i] + wire[i]).collect();
+
     let keys: Vec<usize> = done.iter().filter(|f| f.key).map(|f| f.bytes).collect();
-    let deltas: Vec<f64> = done
-        .iter()
-        .filter(|f| !f.key)
-        .map(|f| f.bytes as f64)
-        .collect();
+    let deltas: Vec<usize> = done.iter().filter(|f| !f.key).map(|f| f.bytes).collect();
     println!(
-        "[DEBUG-g4me] raw: cap={} enc={} dec={} cap+enc={}",
-        all.iter().filter(|f| f.captured.is_some()).count(),
-        all.iter().filter(|f| f.encoded.is_some()).count(),
-        all.iter().filter(|f| f.decoded.is_some()).count(),
-        all.iter()
-            .filter(|f| f.captured.is_some() && f.encoded.is_some())
-            .count()
-    );
-    let captured = all.iter().filter(|f| f.captured.is_some()).count();
-    println!(
-        "[DEBUG-g4me] {encoder}->{decoder} captured={captured} encoded={} decoded={} keyframes={} key_bytes_max={} delta_bytes_p50={:.0} p95={:.0}",
-        all.iter().filter(|f| f.encoded.is_some()).count(),
+        "{encoder}->{decoder} encoded={} decoded={} keyframes={} key_bytes_max={} delta_bytes_p50={:.0} p95={:.0}",
+        all.len(),
         done.len(),
         keys.len(),
         keys.iter().max().unwrap_or(&0),
-        pct(deltas.clone(), 0.5),
-        pct(deltas, 0.95),
+        pct_usize(deltas.clone(), 0.5),
+        pct_usize(deltas, 0.95),
     );
-    for (name, v) in [
-        ("capture->encoded", &enc),
-        ("encoded->decoded", &dec),
-        ("wire@link", &wire),
-        ("TOTAL", &total),
+    for (name, mut dist) in [
+        ("capture->enc.sink", convert_dist),
+        ("enc.sink->encoded", encode_dist),
+        ("capture->encoded", cap_enc_dist),
+        ("encoded->decoded", dec_dist),
+        ("wire@link", wire_dist),
     ] {
-        println!(
-            "[DEBUG-g4me] {name:18} p50={:6.1} p95={:6.1} max={:6.1} ms",
-            pct(v.clone(), 0.5),
-            pct(v.clone(), 0.95),
-            pct(v.clone(), 1.0)
-        );
+        if let Some(s) = dist.take() {
+            println!(
+                "{name:18} p50={:6.1} p95={:6.1} max={:6.1} ms",
+                s.p50_ms, s.p95_ms, s.max_ms
+            );
+        }
     }
-    let p95 = pct(total, 0.95);
+    let total = total_dist.take().expect("at least one decoded frame");
+    println!(
+        "{:18} p50={:6.1} p95={:6.1} max={:6.1} ms",
+        "TOTAL", total.p50_ms, total.p95_ms, total.max_ms
+    );
     assert!(
-        p95 <= budget_ms,
-        "game latency p95 {p95:.1} ms exceeds {budget_ms} ms (link {link_mbit} Mbit/s)"
+        total.p95_ms <= budget_ms,
+        "game latency p95 {:.1} ms exceeds {budget_ms} ms (link {link_mbit} Mbit/s)",
+        total.p95_ms
     );
 }

@@ -20,9 +20,10 @@ use tokio::task::JoinSet;
 use crate::media::{self, Pipe};
 use crate::profile::{PathHint, Profile};
 use crate::proto::{self, ClientControl, HostInfo, Input, MouseButton, Reply, Request, VideoFrame};
+use crate::telemetry::{self, host::HostTiming};
 use crate::{
-    clipboard, cursor, framelink, gamepad, hosting, lan, net, pacer, power, preview, seat, stages,
-    sync, tailnet, transfer, update,
+    clipboard, cursor, framelink, gamepad, hosting, lan, net, pacer, power, preview, seat, sync,
+    tailnet, transfer, update,
 };
 
 pub struct Options {
@@ -1079,6 +1080,7 @@ async fn handle(
         (Some(_), Request::Performance { build, sample }) => {
             let sample = crate::performance::Sample {
                 stages: extensions.stages,
+                details: extensions.details.map(Box::new),
                 ..sample
             };
             let result =
@@ -1538,6 +1540,7 @@ struct Video {
     /// Tracks the current negotiated capture dimensions (packed as `(w << 32) | h`)
     /// so input injection follows mid-session resolution changes.
     screen: Arc<AtomicU64>,
+    timing: Arc<HostTiming>,
     errors: mpsc::UnboundedReceiver<String>,
 }
 
@@ -1617,7 +1620,8 @@ fn try_video(
         .downcast::<AppSink>()
         .map_err(|_| anyhow!("sink is not an appsink"))?;
     let keyframes = Keyframes { sink: sink.clone() };
-    let stages = time_stages(&pipe);
+    let timing = HostTiming::attach(&pipe);
+    let timing_cb = timing.clone();
 
     let (ready_tx, ready_rx) = std::sync::mpsc::sync_channel::<Result<(u32, u32), String>>(2);
     let mut first = Some(ready_tx);
@@ -1651,14 +1655,11 @@ fn try_video(
                 // A full queue drops the frame here; the gap in `seq` tells the
                 // pacer to wait for a keyframe.
                 let Ok(slot) = frames.try_reserve() else {
+                    timing_cb.record_queue_drop();
                     return Ok(gst::FlowSuccess::Ok);
                 };
-                let encode = buffer.pts().and_then(|pts| {
-                    stages
-                        .lock()
-                        .unwrap()
-                        .encoded(pts.nseconds(), Instant::now())
-                });
+                let host_timings =
+                    timing_cb.wire_timings(buffer.pts().map(|pts| pts.nseconds()), Instant::now());
                 let map = buffer.map_readable().map_err(|_| gst::FlowError::Error)?;
                 slot.send(EncodedFrame {
                     seq,
@@ -1666,10 +1667,7 @@ fn try_video(
                         timestamp_us: clock.elapsed().as_micros() as u64,
                         keyframe,
                         data: map.as_slice().to_vec(),
-                        host: encode.map(|d| proto::HostTimings {
-                            encode_us: micros(d),
-                            queue_us: 0,
-                        }),
+                        host: Some(host_timings),
                         transfer: Duration::ZERO,
                     },
                 });
@@ -1708,41 +1706,9 @@ fn try_video(
         width,
         height,
         screen,
+        timing,
         errors: error_rx,
     })
-}
-
-/// Times frames from the capture element to the encoder's output for the
-/// viewer's stats (`stages::HostClock`).
-fn time_stages(pipe: &Pipe) -> Arc<Mutex<stages::HostClock>> {
-    let clock = Arc::new(Mutex::new(stages::HostClock::default()));
-    let probe = |element: &str, on_buffer: Box<dyn Fn(u64) + Send + Sync>, pad: &str| {
-        if let Some(pad) = pipe.get(element).ok().and_then(|e| e.static_pad(pad)) {
-            pad.add_probe(gst::PadProbeType::BUFFER, move |_, info| {
-                if let Some(pts) = info.buffer().and_then(|b| b.pts()) {
-                    on_buffer(pts.nseconds());
-                }
-                gst::PadProbeReturn::Ok
-            });
-        }
-    };
-    let c = clock.clone();
-    probe(
-        "cap",
-        Box::new(move |pts| c.lock().unwrap().captured(pts, Instant::now())),
-        "src",
-    );
-    let c = clock.clone();
-    probe(
-        "enc",
-        Box::new(move |pts| c.lock().unwrap().encoder_input(pts)),
-        "sink",
-    );
-    clock
-}
-
-fn micros(d: Duration) -> u32 {
-    u32::try_from(d.as_micros()).unwrap_or(u32::MAX)
 }
 
 /// Receives each Opus packet with its session timestamp.
@@ -1900,6 +1866,7 @@ struct VideoOut {
     clock: Instant,
     profile: Profile,
     config: pacer::Config,
+    timing: Arc<HostTiming>,
 }
 
 fn path_sample(conn: &quinn::Connection) -> pacer::PathSample {
@@ -1930,9 +1897,13 @@ impl VideoOut {
             self.profile
                 .send_window_for(direct_lan, pacer.target_kbps(), initial_sample.rtt);
         conn.set_send_window(send_window);
-        let mut link = framelink::Sender::new(conn.clone());
+        let mut link = framelink::Sender::new(conn.clone(), timings, Some(self.timing.clone()));
         let mut tick = tokio::time::interval(Duration::from_millis(5));
         tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
+        let mut report_tick = tokio::time::interval(Duration::from_secs(5));
+        report_tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
+        report_tick.tick().await;
+        let mut last_report = Instant::now();
         loop {
             let (actions, mut frame) = tokio::select! {
                 encoded = self.frames.recv() => {
@@ -1941,12 +1912,8 @@ impl VideoOut {
                     };
                     let now = self.clock.elapsed();
                     pacer.path_stats(now, path_sample(conn));
-                    if !timings {
-                        frame.host = None;
-                    } else if let Some(t) = &mut frame.host {
-                        let age = now.saturating_sub(Duration::from_micros(frame.timestamp_us));
-                        t.queue_us = micros(age);
-                    }
+                    let age = now.saturating_sub(Duration::from_micros(frame.timestamp_us));
+                    frame.host.get_or_insert_default().queue_us = telemetry::micros(age);
                     let info = pacer::Encoded {
                         seq,
                         keyframe: frame.keyframe,
@@ -1962,6 +1929,15 @@ impl VideoOut {
                     let now = self.clock.elapsed();
                     pacer.path_stats(now, path_sample(conn));
                     (pacer.feedback(now, feedback?), None)
+                }
+                _ = report_tick.tick() => {
+                    let elapsed = last_report.elapsed();
+                    last_report = Instant::now();
+                    let pacer_snap = pacer.take_telemetry(self.clock.elapsed());
+                    if let Some(snapshot) = self.timing.take_snapshot(elapsed) {
+                        log::info!("{}", snapshot.describe_with_pacer(&pacer_snap));
+                    }
+                    continue;
                 }
                 _ = tick.tick() => {
                     let now = self.clock.elapsed();
@@ -2162,6 +2138,7 @@ impl Desktop {
             width,
             height,
             screen,
+            timing,
             errors,
         } = video;
 
@@ -2186,6 +2163,7 @@ impl Desktop {
                 clock,
                 profile,
                 config: pacer::Config::from_encoder(encoder_settings.policy()),
+                timing,
             },
             keyframes,
             input,
@@ -3926,7 +3904,7 @@ mod local_host_smoke {
                     (conn, _control)
                 };
                 let (mut video, _, _) =
-                    crate::framelink::accept(conn.clone(), false, profile.reorder_policy());
+                    crate::framelink::accept(conn.clone(), false, profile.reorder_policy(), None);
                 let (_, frame) = tokio::time::timeout(Duration::from_secs(3), video.next())
                     .await??
                     .context("host closed video before sending a frame")?;

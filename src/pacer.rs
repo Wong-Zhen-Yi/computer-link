@@ -11,6 +11,7 @@ use std::time::Duration;
 #[cfg(test)]
 use crate::profile::PathHint;
 use crate::profile::{EncoderPolicy, PacerPolicy, Profile};
+use crate::telemetry::SlidingMin;
 
 /// Cap on the extra retransmission allowance added to `max_age + rtt` when
 /// deciding whether an in-flight frame is stale, and to the in-flight keyframe
@@ -322,6 +323,27 @@ impl BandwidthTracker {
     }
 }
 
+/// Per-window congestion and adaptation summary emitted by `Pacer`.
+#[derive(Debug, Default, Clone, Copy, PartialEq)]
+pub struct PacerSnapshot {
+    pub target_kbps: u32,
+    pub delivered_kbps: Option<u32>,
+    pub loss_pct: f64,
+    pub bottleneck_hits: u8,
+    pub stale_resets: u64,
+    pub keyframe_requests: u64,
+    pub bitrate_cuts: u64,
+    pub bitrate_raises: u64,
+}
+
+#[derive(Default)]
+struct PacerCounters {
+    stale_resets: u64,
+    keyframe_requests: u64,
+    bitrate_cuts: u64,
+    bitrate_raises: u64,
+}
+
 /// Decides, frame by frame, what reaches the viewer. Times are durations since
 /// the session started on the host.
 pub struct Pacer {
@@ -354,6 +376,7 @@ pub struct Pacer {
     /// to calm upward probing and prevent periodic Wi-Fi/LAN sawtoothing.
     bottleneck_hits: u8,
     bw: BandwidthTracker,
+    counters: PacerCounters,
 }
 
 impl Pacer {
@@ -377,12 +400,29 @@ impl Pacer {
             bottleneck: None,
             bottleneck_hits: 0,
             bw: BandwidthTracker::default(),
+            counters: PacerCounters::default(),
         }
     }
 
     /// The current target encoding bitrate in kbit/s.
     pub fn target_kbps(&self) -> u32 {
         self.kbps
+    }
+
+    /// Drains the window's pacer counters and reads current rate/loss state
+    /// for the host's 5-second telemetry log.
+    pub fn take_telemetry(&mut self, now: Duration) -> PacerSnapshot {
+        let c = std::mem::take(&mut self.counters);
+        PacerSnapshot {
+            target_kbps: self.kbps,
+            delivered_kbps: self.bw.delivered_kbps(now),
+            loss_pct: self.bw.loss_rate(now).unwrap_or(0.0) * 100.0,
+            bottleneck_hits: self.bottleneck_hits,
+            stale_resets: c.stale_resets,
+            keyframe_requests: c.keyframe_requests,
+            bitrate_cuts: c.bitrate_cuts,
+            bitrate_raises: c.bitrate_raises,
+        }
     }
 
     /// RTT- and jitter-scaled queueing delay thresholds `(low, high)`. Clean
@@ -519,6 +559,8 @@ impl Pacer {
             .is_some_and(|f| now.saturating_sub(f.sent) > deadline)
         {
             // The oldest frame is stale, and every later delta depends on it.
+            let stale = self.in_flight.len() as u64;
+            self.counters.stale_resets = self.counters.stale_resets.saturating_add(stale);
             self.cancel_in_flight(&mut actions);
             self.high_delay_streak = 0;
             self.cut(now, self.config.policy.stale_cut_factor, true, &mut actions);
@@ -661,7 +703,13 @@ impl Pacer {
         if !at_bound && kbps.abs_diff(self.kbps) < min_delta {
             return;
         }
+        let prev = self.kbps;
         self.kbps = kbps;
+        if kbps < prev {
+            self.counters.bitrate_cuts = self.counters.bitrate_cuts.saturating_add(1);
+        } else {
+            self.counters.bitrate_raises = self.counters.bitrate_raises.saturating_add(1);
+        }
         actions.push(Action::SetBitrate(kbps));
     }
 
@@ -682,31 +730,19 @@ impl Pacer {
             return;
         }
         self.last_request = Some(now);
+        self.counters.keyframe_requests = self.counters.keyframe_requests.saturating_add(1);
         actions.push(Action::RequestKeyframe);
     }
 }
 
-/// The smallest value seen over the last 10 to 20 seconds, so the estimate
-/// follows slow clock drift between the two computers.
-#[derive(Default)]
-struct WindowMin {
-    started: Duration,
-    current: Option<i64>,
-    previous: Option<i64>,
-}
-
-impl WindowMin {
-    const SPAN: Duration = Duration::from_secs(10);
-
-    fn add(&mut self, now: Duration, value: i64) -> i64 {
-        if now.saturating_sub(self.started) >= Self::SPAN {
-            self.started = now;
-            self.previous = self.current.take();
-        }
-        let current = self.current.map_or(value, |c| c.min(value));
-        self.current = Some(current);
-        self.previous.map_or(current, |p| p.min(current))
-    }
+/// Outcome of `Receiver::arrive` for a video frame.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Arrival {
+    Decode,
+    /// Skipped because an earlier frame is missing or we are waiting for a keyframe.
+    SkipGap,
+    /// Skipped because the viewer's decoder backlog reached its limit.
+    SkipBacklog,
 }
 
 /// The viewer's side: decides which frames go to the decoder and measures
@@ -723,7 +759,7 @@ pub struct Receiver {
     /// Set when `waiting_keyframe` just became true so the caller can send a
     /// feedback datagram immediately rather than waiting for the 50 ms tick.
     urgent_keyframe: bool,
-    floor: WindowMin,
+    floor: SlidingMin,
     /// The least queueing delay since the last report.
     least: Option<Duration>,
     last_report: Option<Duration>,
@@ -737,7 +773,7 @@ impl Receiver {
             last: None,
             waiting_keyframe: false,
             urgent_keyframe: false,
-            floor: WindowMin::default(),
+            floor: SlidingMin::default(),
             least: None,
             last_report: None,
         }
@@ -745,17 +781,17 @@ impl Receiver {
 
     /// Frame `id`, encoded at `encoded` on the host's clock, arrived at `now`
     /// with `backlog` frames still waiting for the decoder. Returns whether to
-    /// decode it.
-    pub fn arrived(
+    /// decode it or why it was skipped.
+    pub fn arrive(
         &mut self,
         now: Duration,
         id: u64,
         keyframe: bool,
         encoded: Duration,
         backlog: usize,
-    ) -> bool {
+    ) -> Arrival {
         let offset = now.as_nanos() as i64 - encoded.as_nanos() as i64;
-        let floor = self.floor.add(now, offset);
+        let floor = self.floor.add_duration(now, offset);
         let delay = Duration::from_nanos((offset - floor) as u64);
         self.least = Some(self.least.map_or(delay, |l| l.min(delay)));
 
@@ -767,12 +803,29 @@ impl Receiver {
                 self.urgent_keyframe = true;
             }
             self.waiting_keyframe = true;
-            return false;
+            return if behind {
+                Arrival::SkipBacklog
+            } else {
+                Arrival::SkipGap
+            };
         }
         self.waiting_keyframe = false;
         self.urgent_keyframe = false;
         self.last = Some(id);
-        true
+        Arrival::Decode
+    }
+
+    /// Convenience bool wrapper over [`Self::arrive`] used by tests.
+    #[cfg(test)]
+    pub fn arrived(
+        &mut self,
+        now: Duration,
+        id: u64,
+        keyframe: bool,
+        encoded: Duration,
+        backlog: usize,
+    ) -> bool {
+        self.arrive(now, id, keyframe, encoded, backlog) == Arrival::Decode
     }
 
     /// Returns an immediate keyframe-request report when `arrived` just
