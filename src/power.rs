@@ -57,8 +57,19 @@ impl Command {
 /// The wake sender can be this computer or an authenticated relay.
 pub async fn request(device: Option<&str>, port: u16, action: Power) -> Result<&'static str> {
     if let Some(device) = device {
-        let (addr, _) = client::resolve(device, port).await?;
-        request_remote(addr, action).await?;
+        let (addr, node) = client::resolve(device, port).await?;
+        if let Err(e) = request_remote(addr, action).await {
+            // "The request may have taken effect" is misleading for a device
+            // that was never reachable.
+            if let Some(node) = node.filter(|node| !node.online) {
+                bail!(
+                    "no answer from {}, and Tailscale reports it as offline; check that it is on, \
+                     awake and connected",
+                    node.short_name()
+                );
+            }
+            return Err(e);
+        }
     } else if let Power::Wake { mac } = action {
         broadcast(mac)?;
     } else {

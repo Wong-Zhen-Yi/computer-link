@@ -92,6 +92,8 @@ enum Command {
     Update,
     /// Let your other devices see and control this computer.
     Host {
+        /// UDP port to listen on. Defaults to the port saved in settings (47820 unless
+        /// changed).
         #[arg(long, value_parser = clap::value_parser!(u16).range(1..))]
         port: Option<u16>,
         #[arg(long, hide = true)]
@@ -106,6 +108,7 @@ enum Command {
         device: String,
         #[arg(long, value_enum, default_value_t = Profile::Work)]
         profile: Profile,
+        /// UDP port the other computer hosts on.
         #[arg(long, default_value_t = proto::DEFAULT_PORT, value_parser = clap::value_parser!(u16).range(1..))]
         port: u16,
         /// Use this GStreamer decoder instead of picking one, e.g. avdec_h264.
@@ -158,6 +161,7 @@ enum Command {
         /// Optional transfer speed limit in MB/s (unlimited when omitted or 0).
         #[arg(long, value_name = "MB/S")]
         limit: Option<f64>,
+        /// UDP port the other computer hosts on.
         #[arg(long, default_value_t = proto::DEFAULT_PORT, value_parser = clap::value_parser!(u16).range(1..))]
         port: u16,
     },
@@ -184,6 +188,7 @@ enum Command {
         /// Optional transfer speed limit in MB/s (unlimited when omitted or 0).
         #[arg(long, value_name = "MB/S")]
         limit: Option<f64>,
+        /// UDP port the other computer hosts on.
         #[arg(long, default_value_t = proto::DEFAULT_PORT, value_parser = clap::value_parser!(u16).range(1..))]
         port: u16,
     },
@@ -223,6 +228,7 @@ enum Command {
         /// LAN only, or Tailscale only. Devices always pair over Tailscale.
         #[arg(long, value_enum, default_value_t = lan::Route::Auto)]
         via: lan::Route,
+        /// UDP port the other computer hosts on.
         #[arg(long, default_value_t = proto::DEFAULT_PORT, value_parser = clap::value_parser!(u16).range(1..))]
         port: u16,
     },
@@ -233,6 +239,8 @@ enum Command {
     },
     /// Run the phone power service independently of desktop hosting.
     PowerAgent {
+        /// TCP port to serve phones on. Defaults to the port saved in settings (47820
+        /// unless changed).
         #[arg(long, value_parser = clap::value_parser!(u16).range(1..))]
         port: Option<u16>,
         #[arg(long, hide = true)]
@@ -247,6 +255,7 @@ enum Command {
     Mcp,
     /// List your Tailscale devices and which ones are hosting.
     Devices {
+        /// UDP port the other computer hosts on.
         #[arg(long, default_value_t = proto::DEFAULT_PORT, value_parser = clap::value_parser!(u16).range(1..))]
         port: u16,
     },

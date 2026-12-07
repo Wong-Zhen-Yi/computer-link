@@ -46,7 +46,11 @@ pub fn format_candidates(candidates: &[&str]) -> String {
         candidates
             .iter()
             .map(|c| match codec_name(c) {
-                Some(name) => format!("{name} ({c})"),
+                // "x264 (software)" becomes "x264 (software, x264enc)", not "(software) (x264enc)".
+                Some(name) => match name.strip_suffix(')') {
+                    Some(open) => format!("{open}, {c})"),
+                    None => format!("{name} ({c})"),
+                },
                 None => c.to_string(),
             })
             .collect::<Vec<_>>()
@@ -1054,3 +1058,17 @@ mod element_tests {
 
 #[cfg(test)]
 mod latency; // [DEBUG-g4me]
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn format_candidates_merges_parentheses() {
+        assert_eq!(
+            format_candidates(&["nvh264enc", "x264enc", "customenc"]),
+            "NVIDIA NVENC (nvh264enc), x264 (software, x264enc), customenc"
+        );
+        assert_eq!(format_candidates(&[]), "none found");
+    }
+}

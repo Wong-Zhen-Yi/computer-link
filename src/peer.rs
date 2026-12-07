@@ -72,8 +72,7 @@ pub(crate) async fn open_target_route(
             })
         },
         || async {
-            let addr = target.tailnet()?;
-            let conn = client::open(&tailnet, addr).await?;
+            let conn = open_tailscale(&tailnet, target).await?;
             Ok(PeerConn {
                 endpoint: tailnet.clone(),
                 conn,
@@ -83,6 +82,28 @@ pub(crate) async fn open_target_route(
         },
     )
     .await
+}
+
+/// Dials `target` at its Tailscale address.
+async fn open_tailscale(endpoint: &quinn::Endpoint, target: &Located) -> Result<quinn::Connection> {
+    let opened = client::open(endpoint, target.tailnet()?).await;
+    let offline = target.node.as_ref().filter(|n| !n.online);
+    explain_offline(opened, offline.map(|n| n.short_name()))
+}
+
+/// Replaces why a dial failed when Tailscale already lists the device as
+/// `offline`: it is likely off or asleep, not missing `cl host`.
+fn explain_offline<T>(opened: Result<T>, offline: Option<&str>) -> Result<T> {
+    match (opened, offline) {
+        (Err(e), Some(name)) => {
+            log::debug!("{e:#}");
+            Err(anyhow::anyhow!(
+                "no answer from {name}, and Tailscale reports {name} as offline; check that \
+                 it is on, awake and connected, and that this computer is online"
+            ))
+        }
+        (opened, _) => opened,
+    }
 }
 
 /// Opens one or more complementary connections to `device` for unlimited bulk
@@ -115,8 +136,7 @@ pub(crate) async fn open_routes_multi(
                 .collect())
         },
         || async {
-            let addr = target.tailnet()?;
-            let conn = client::open(&tailnet, addr).await?;
+            let conn = open_tailscale(&tailnet, &target).await?;
             Ok(vec![PeerConn {
                 endpoint: tailnet.clone(),
                 conn,
@@ -200,6 +220,23 @@ mod tests {
     use anyhow::bail;
 
     use super::*;
+
+    #[test]
+    fn failure_to_reach_an_offline_device_says_it_is_offline() {
+        let timeout = || Err::<(), _>(anyhow::anyhow!("is `cl host` running there?"));
+
+        let message = explain_offline(timeout(), Some("rbn"))
+            .unwrap_err()
+            .to_string();
+        assert!(message.contains("rbn as offline"), "{message}");
+        assert!(!message.contains("cl host"), "{message}");
+
+        let message = explain_offline(timeout(), None).unwrap_err().to_string();
+        assert!(message.contains("cl host"), "{message}");
+
+        // Tailscale's flag can lag behind, so an answer still counts.
+        assert!(explain_offline(Ok(()), Some("rbn")).is_ok());
+    }
 
     #[tokio::test]
     async fn tailscale_route_skips_lan_dialing() {
