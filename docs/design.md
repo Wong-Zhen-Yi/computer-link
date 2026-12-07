@@ -199,10 +199,11 @@ after capture.
   single lost packets can be retransmitted without forcing a keyframe even over
   relayed or hotspot links, skips cancelled streams, and jumps straight to any
   arriving keyframe when an older delta is missing. Its stream limit is 512.
-  Desktop QUIC connections use CUBIC congestion control with a 128 KiB initial
-  congestion window (avoiding Quinn's experimental BBR app-limited bandwidth
-  collapse and periodic 200 ms `ProbeRtt` stalls while `pacer::Pacer` and
-  dynamic `send_window` control queueing delay), a 2 ms `max_ack_delay`, and
+  Desktop QUIC connections use BBR congestion control (not CUBIC: video is
+  app-limited between frames, and Quinn's CUBIC shrinks its window 30% on every
+  loss without regrowing it while app-limited, which paced frames out and added
+  felt latency on Wi-Fi and Tailscale; `pacer::Pacer` also reads `cwnd` as
+  BBR's), a 2 ms `max_ack_delay`, and
   enlarged OS UDP socket buffers (up to 8 MiB) so high-bitrate frame bursts do
   not overflow default kernel receive buffers. Tailscale desktop connections
   disable QUIC PMTUD so packets stay at 1200 bytes inside WireGuard's 1280-byte

@@ -52,11 +52,6 @@ pub enum Traffic {
     Files,
 }
 
-/// Initial congestion window for desktop video connections. Fits an entire
-/// keyframe burst immediately without waiting for slow-start rounds, while
-/// `pacer::Pacer` and dynamic `send_window` keep standing queues bounded.
-const DESKTOP_INITIAL_CWND: u64 = 128 * 1024;
-
 fn transport(traffic: Traffic, tailnet: bool) -> Arc<quinn::TransportConfig> {
     let mut t = quinn::TransportConfig::default();
     t.keep_alive_interval(Some(Duration::from_secs(2)))
@@ -72,16 +67,14 @@ fn transport(traffic: Traffic, tailnet: bool) -> Arc<quinn::TransportConfig> {
         // Keep datagram queues small so stale audio packets are dropped instead
         // of piling up behind video or while the viewer is starting playback.
         .datagram_receive_buffer_size(Some(8 * 1024))
-        .datagram_send_buffer_size(4 * 1024);
+        .datagram_send_buffer_size(4 * 1024)
+        // Not CUBIC: video is app-limited between frames, and Quinn's CUBIC
+        // cuts its window 30% on every loss and doesn't grow it back while
+        // app-limited, so on Wi-Fi or Tailscale the window shrinks below a
+        // frame's worth and paces each frame out over several milliseconds.
+        // `pacer::Pacer` also reads `cwnd` as BBR's (about 2 x BDP).
+        .congestion_controller_factory(Arc::new(quinn::congestion::BbrConfig::default()));
     if traffic == Traffic::Desktop {
-        // Desktop video is bursty and app-limited between 60 fps frames. Use
-        // CUBIC with a generous initial window instead of Quinn's experimental
-        // BBR (whose app-limited bandwidth estimator and periodic 200 ms
-        // ProbeRTT stalls throttle frame bursts over Tailscale). Queueing delay
-        // and bufferbloat are controlled directly by `pacer::Pacer` and the
-        // host's dynamic QUIC `send_window`.
-        let mut cubic = quinn::congestion::CubicConfig::default();
-        cubic.initial_window(DESKTOP_INITIAL_CWND);
         // Every video frame has its own stream (`framelink`). Send them in the
         // order they were written, not interleaved, so the oldest frame, which
         // the next one needs to decode, arrives first. A few hundred streams
@@ -92,7 +85,6 @@ fn transport(traffic: Traffic, tailnet: bool) -> Arc<quinn::TransportConfig> {
             .reordering_threshold(quinn::VarInt::from_u32(1));
         t.send_fairness(false)
             .max_concurrent_uni_streams(quinn::VarInt::from_u32(512))
-            .congestion_controller_factory(Arc::new(cubic))
             .ack_frequency_config(Some(ack));
         if tailnet {
             // Tailscale's WireGuard tunnel has a 1280-byte MTU (1232-1252 byte
@@ -100,8 +92,6 @@ fn transport(traffic: Traffic, tailnet: bool) -> Arc<quinn::TransportConfig> {
             // sending 1452-byte PMTUD probes that blackhole or fragment.
             t.mtu_discovery_config(None);
         }
-    } else {
-        t.congestion_controller_factory(Arc::new(quinn::congestion::BbrConfig::default()));
     }
     Arc::new(t)
 }
