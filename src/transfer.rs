@@ -718,6 +718,14 @@ pub fn chosen_folder(path: &str) -> Result<PathBuf> {
 
 pub(crate) fn resolve_in(home: &Path, path: &str) -> Result<PathBuf> {
     let path = path.trim();
+    // A viewer on another OS may send `/`, which would leave mixed separators
+    // such as `C:\Users\me\Work/` in Windows paths and errors.
+    let path = if cfg!(windows) {
+        path.replace('/', "\\")
+    } else {
+        path.to_owned()
+    };
+    let path = path.as_str();
     let dir = match path.strip_prefix('~') {
         Some(rest) if rest.is_empty() || rest.starts_with(['/', '\\']) => {
             home.join(rest.trim_start_matches(['/', '\\']))
@@ -3274,9 +3282,10 @@ pub fn run(
                 }
             }
         }
-        match failed {
-            0 => Ok(()),
-            n => bail!("{n} of {total} items were not sent"),
+        match (failed, total) {
+            (0, _) => Ok(()),
+            (_, 1) => bail!("nothing was sent"),
+            (n, total) => bail!("{n} of {total} items were not sent"),
         }
     })
 }

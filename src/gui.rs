@@ -1635,7 +1635,8 @@ impl Gui {
     ) -> bool {
         if self.update_installed() {
             // This program's file was replaced, so it can't start itself.
-            self.notice = Some("Computer Link was updated. Click Restart to update first.".into());
+            self.notice =
+                Some("Computer Link was updated. Click Restart to update, then try again.".into());
             return false;
         }
         match Proc::spawn(
@@ -2208,8 +2209,9 @@ impl Gui {
                 #[cfg(target_os = "macos")]
                 self.host_action(ui.ctx(), hosting::stop());
             } else if self.update_installed() {
-                self.notice =
-                    Some("Computer Link was updated — restart it before starting hosting.".into());
+                self.notice = Some(
+                    "Computer Link was updated. Click Restart to update before hosting.".into(),
+                );
             } else {
                 let spawned = Proc::spawn(
                     &["host".to_owned()],

@@ -538,7 +538,9 @@ fn backup_row(ui: &mut Ui, backup: &Backup, state: &State, now: i64) -> Option<A
                             for choice in Every::ALL {
                                 ui.selectable_value(&mut every, choice, choice.label());
                             }
-                        });
+                        })
+                        .response
+                        .accessible_name("Backup schedule");
                     if every != backup.every {
                         action = Some(Action::Every(every));
                     }

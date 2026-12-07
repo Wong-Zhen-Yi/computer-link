@@ -607,7 +607,8 @@ async fn send_files(args: SendArgs) -> Result<Reply> {
         }
     }
     let total = files.len() + dirs.len();
-    if failed > 0 {
+    // With one item, the line above already says it was not sent.
+    if failed > 0 && total > 1 {
         lines.push(format!("{failed} of {total} items were not sent."));
     }
     Ok(Reply {

@@ -987,10 +987,9 @@ async fn handle(
     match &result {
         Ok(()) => {
             let reason = match conn.close_reason() {
-                // Only a takeover closes the connection from this side first.
-                Some(quinn::ConnectionError::LocallyClosed) => {
-                    "another viewer took over the desktop".into()
-                }
+                // A takeover, an EndSession request or the host stopping. The
+                // first two log who did it just before.
+                Some(quinn::ConnectionError::LocallyClosed) => "closed by this host".into(),
                 Some(quinn::ConnectionError::ApplicationClosed(close)) => {
                     format!(
                         "viewer closed the connection ({:?})",

@@ -603,16 +603,18 @@ impl Gui {
                     ui.set_height(20.0);
                     widgets::icon(ui, Icon::Search, 15.0, theme::FAINT);
                     let width = ui.available_width() - 56.0;
-                    let search = ui.add(
-                        egui::TextEdit::singleline(&mut self.filter)
-                            .id(egui::Id::unique(FILTER))
-                            .hint_text("Filter devices")
-                            .frame(egui::Frame::NONE)
-                            .margin(Margin::ZERO)
-                            .min_size(vec2(0.0, 20.0))
-                            .align(egui::Align2::LEFT_CENTER)
-                            .desired_width(width),
-                    );
+                    let search = ui
+                        .add(
+                            egui::TextEdit::singleline(&mut self.filter)
+                                .id(egui::Id::unique(FILTER))
+                                .hint_text("Filter devices")
+                                .frame(egui::Frame::NONE)
+                                .margin(Margin::ZERO)
+                                .min_size(vec2(0.0, 20.0))
+                                .align(egui::Align2::LEFT_CENTER)
+                                .desired_width(width),
+                        )
+                        .accessible_name("Filter devices");
                     widgets::key(
                         ui,
                         if cfg!(target_os = "macos") {
@@ -739,7 +741,7 @@ impl Gui {
         };
         let mut chosen = None;
         ui.horizontal(|ui| {
-            ui.label(RichText::new("Device").color(theme::MUTED));
+            let device_label = ui.label(RichText::new("Device").color(theme::MUTED));
             egui::ComboBox::from_id_salt("device_menu")
                 .selected_text(RichText::new(current).font(theme::semibold(13.0)))
                 .width((ui.available_width() - 8.0).min(360.0))
@@ -760,7 +762,9 @@ impl Gui {
                             chosen = Some(name.to_owned());
                         }
                     }
-                });
+                })
+                .response
+                .labelled_by(device_label.id);
         });
         if let Some(name) = chosen {
             self.select_device(&name, false);
@@ -995,12 +999,14 @@ impl Gui {
         ui.horizontal(|ui| {
             let select = Button::new("Open");
             let width = ui.available_width() - select.width(ui) - ui.spacing().item_spacing.x;
-            let edit = ui.add(
-                egui::TextEdit::singleline(&mut self.address)
-                    .hint_text("Tailscale name or 100.x.y.z")
-                    .margin(Margin::symmetric(8, 6))
-                    .desired_width(width.min(260.0) - 16.0),
-            );
+            let edit = ui
+                .add(
+                    egui::TextEdit::singleline(&mut self.address)
+                        .hint_text("Tailscale name or 100.x.y.z")
+                        .margin(Margin::symmetric(8, 6))
+                        .desired_width(width.min(260.0) - 16.0),
+                )
+                .accessible_name("Computer address");
             let enter = edit.lost_focus() && ui.input(|i| i.key_pressed(egui::Key::Enter));
             let target = self.address.trim().to_owned();
             let clicked = ui

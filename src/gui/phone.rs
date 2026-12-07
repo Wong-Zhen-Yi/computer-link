@@ -158,7 +158,8 @@ impl Gui {
                                     .font(theme::mono(11.5))
                                     .margin(egui::Margin::symmetric(8, 6))
                                     .desired_width(width),
-                            );
+                            )
+                            .accessible_name("Pairing link");
                             if ui.add(copy).clicked() {
                                 ctx.copy_text(link.url.clone());
                                 pairing.notice = Some(Ok("Link copied.".into()));

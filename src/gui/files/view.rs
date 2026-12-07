@@ -766,13 +766,15 @@ pub(super) fn show_pane(
                         }
                         let go_btn = Button::new("Go").height(24.0);
                         let w = ui.available_width() - go_btn.width(ui) - 6.0;
-                        let edit = ui.add(
-                            egui::TextEdit::singleline(&mut pane.typed)
-                                .hint_text("Folder path")
-                                .font(theme::mono(12.0))
-                                .desired_width(w.max(60.0))
-                                .margin(Margin::symmetric(6, 3)),
-                        );
+                        let edit = ui
+                            .add(
+                                egui::TextEdit::singleline(&mut pane.typed)
+                                    .hint_text("Folder path")
+                                    .font(theme::mono(12.0))
+                                    .desired_width(w.max(60.0))
+                                    .margin(Margin::symmetric(6, 3)),
+                            )
+                            .accessible_name("Folder path");
                         let enter =
                             edit.lost_focus() && ui.input(|i| i.key_pressed(egui::Key::Enter));
                         if ui.add_enabled(!loading, go_btn).clicked() || !loading && enter {
@@ -1674,11 +1676,13 @@ pub(in crate::gui) fn speed_limit_button(
         }
         ui.separator();
         ui.horizontal(|ui| {
-            let edit = ui.add(
-                egui::TextEdit::singleline(draft)
-                    .hint_text("MB/s")
-                    .desired_width(72.0),
-            );
+            let edit = ui
+                .add(
+                    egui::TextEdit::singleline(draft)
+                        .hint_text("MB/s")
+                        .desired_width(72.0),
+                )
+                .accessible_name("Speed limit in MB/s");
             let enter = edit.lost_focus() && ui.input(|i| i.key_pressed(egui::Key::Enter));
             if (ui.button("Set").clicked() || enter)
                 && let Ok(val) = draft.trim().parse::<f64>()

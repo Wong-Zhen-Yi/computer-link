@@ -1886,6 +1886,12 @@ impl App {
         if self.reconnecting {
             return format!("{} — reconnecting…", s.host.name);
         }
+        // Nothing else in the window shows that keyboard and mouse are ignored.
+        let view_only = if self.opts.view_only {
+            " — view only"
+        } else {
+            ""
+        };
         let muted = if self.muted { " — muted" } else { "" };
         let files = match self.sending {
             0 => String::new(),
@@ -1893,7 +1899,7 @@ impl App {
             n => format!(" — sending {n} files"),
         };
         format!(
-            "{} ({}) — {}{muted}{hint}{files}",
+            "{} ({}) — {}{view_only}{muted}{hint}{files}",
             s.host.name, s.host.os, s.profile
         )
     }

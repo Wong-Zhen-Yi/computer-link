@@ -829,7 +829,8 @@ pub async fn get_items_with_options(
                     Ok(entry) => entry,
                     Err(e) => {
                         remote.close().await;
-                        return Err(e);
+                        // The host's error names only the path, which reads as a local file.
+                        return Err(e.context(format!("could not get {host_name}:{remote_path}")));
                     }
                 };
                 if entry.dir {
