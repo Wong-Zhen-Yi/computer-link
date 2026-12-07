@@ -272,11 +272,23 @@ impl Pane {
     fn status(&self, ui: &mut Ui, target: Option<(&str, IpAddr)>) {
         egui::Frame::new().inner_margin(14.0).show(ui, |ui| {
             if let Some(error) = &self.error {
-                ui.colored_label(theme::RED, error);
+                ui.add(egui::Label::new(RichText::new(error).color(theme::RED)).wrap());
             } else if target.is_some() {
-                ui.weak("SSH disconnected.");
+                ui.add(
+                    egui::Label::new(
+                        RichText::new("SSH disconnected. Click Connect SSH to reconnect.")
+                            .color(theme::MUTED),
+                    )
+                    .wrap(),
+                );
             } else {
-                ui.weak("Select an online Tailscale computer to open a terminal.");
+                ui.add(
+                    egui::Label::new(
+                        RichText::new("Select an online Tailscale computer to open a terminal.")
+                            .color(theme::MUTED),
+                    )
+                    .wrap(),
+                );
             }
         });
     }
@@ -368,14 +380,23 @@ impl Session {
                 if (*zoom - 1.0).abs() > f32::EPSILON {
                     label.push_str(&format!(" · {:.0}%", *zoom * 100.0));
                 }
-                let mut text = RichText::new(&label).weak();
+                let mut text = RichText::new(&label)
+                    .font(theme::mono(11.5))
+                    .color(theme::MUTED);
+                let zoom_hint = if cfg!(target_os = "macos") {
+                    "Cmd+= and Cmd+- change the font size, Cmd+0 resets it."
+                } else {
+                    "Ctrl+= and Ctrl+- change the font size, Ctrl+0 resets it."
+                };
                 let mut hover = format!(
                     "{label}\nThe remote shell gets this terminal's size, \
                      so full-screen programs fit it exactly.\n\
-                     Ctrl+= and Ctrl+- change the font size, Ctrl+0 resets it."
+                     {zoom_hint}"
                 );
                 if let Some(error) = &self.error {
-                    text = RichText::new(format!("{label} · {error}")).color(theme::RED);
+                    text = RichText::new(format!("{label} · {error}"))
+                        .font(theme::mono(11.5))
+                        .color(theme::RED);
                     hover = format!("{error}\n{hover}");
                 }
                 ui.add(egui::Label::new(text).truncate())
@@ -384,6 +405,17 @@ impl Session {
         egui::Frame::new()
             .inner_margin(6.0)
             .fill(theme::BG)
+            .corner_radius(egui::CornerRadius {
+                nw: 0,
+                ne: 0,
+                sw: 11,
+                se: 11,
+            })
+            .stroke(if focused {
+                egui::Stroke::new(1.5, theme::ACCENT)
+            } else {
+                egui::Stroke::NONE
+            })
             .show(ui, |ui| {
                 let shown = self.terminal.show(ui);
                 if self.want_focus {

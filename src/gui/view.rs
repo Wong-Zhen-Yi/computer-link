@@ -503,7 +503,7 @@ impl Gui {
                             }
                             if let Some(notice) = self.notice.clone() {
                                 let dismiss =
-                                    Button::icon_only(Icon::Close, "Dismiss").height(22.0);
+                                    Button::icon_only(Icon::Close, "Dismiss").height(24.0);
                                 if ui.add(dismiss).clicked() {
                                     self.notice = None;
                                 }
@@ -850,6 +850,14 @@ impl Gui {
                 theme::RAISED
             };
             painter.rect_filled(rect, CornerRadius::same(8), fill);
+        }
+        if response.has_focus() {
+            painter.rect_stroke(
+                rect,
+                CornerRadius::same(8),
+                Stroke::new(2.0, theme::ACCENT),
+                egui::StrokeKind::Inside,
+            );
         }
         if selected {
             let bar = Rect::from_min_size(rect.left_top() + vec2(0.0, 9.0), vec2(3.0, 24.0));
@@ -1565,7 +1573,7 @@ fn tailscale_chip(ui: &mut Ui, net: &Network, width: f32) -> bool {
             if net.shields_up && net.error.is_none() {
                 theme::AMBER
             } else {
-                theme::LINE_STRONG
+                theme::CONTROL_BORDER
             },
         ))
         .corner_radius(14.0)
@@ -1645,6 +1653,22 @@ fn tailscale_chip(ui: &mut Ui, net: &Network, width: f32) -> bool {
             Sense::click(),
         )
         .on_hover_cursor(CursorIcon::PointingHand);
+    response.widget_info(|| WidgetInfo::labeled(Role::Button, true, "Configure Tailscale"));
+    if response.has_focus() {
+        ui.painter().rect_stroke(
+            frame.response.rect.expand(1.5),
+            CornerRadius::same(15),
+            Stroke::new(2.0, theme::ACCENT),
+            egui::StrokeKind::Outside,
+        );
+    } else if response.hovered() {
+        ui.painter().rect_stroke(
+            frame.response.rect,
+            CornerRadius::same(14),
+            Stroke::new(1.0, theme::FAINT),
+            egui::StrokeKind::Inside,
+        );
+    }
     let hover = match (&net.me, &net.error) {
         (_, Some(error)) => format!("{error}\nClick to configure Tailscale."),
         (Some(me), None) if net.shields_up => format!(
@@ -2021,7 +2045,7 @@ fn session_row(ui: &mut Ui, session: &mut Session, launcher_xid: Option<u32>) ->
                 pos2(unit.left() - 4.0, middle),
                 Align2::RIGHT_CENTER,
                 value,
-                theme::semibold(13.0),
+                theme::mono(12.5),
                 theme::TEXT,
                 60.0,
             );
@@ -2147,7 +2171,7 @@ fn paint_transfer_row(
 
     // Top right: ETA or status.
     let top_right_font = if view.top_right_bold {
-        theme::semibold(12.5)
+        theme::mono(12.0)
     } else {
         theme::regular(12.0)
     };
@@ -2223,7 +2247,7 @@ fn paint_transfer_row(
             pos2(right, mid_y),
             Align2::RIGHT_CENTER,
             view.progress_text.clone(),
-            theme::regular(11.5),
+            theme::mono(11.5),
             theme::MUTED,
             ((right - left) * 0.55).max(80.0),
         )

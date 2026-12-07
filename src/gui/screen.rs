@@ -3,8 +3,8 @@
 use std::time::Duration;
 
 use eframe::egui::{
-    self, Align2, Color32, CornerRadius, CursorIcon, Rect, RichText, Sense, Stroke, StrokeKind,
-    TextureOptions, Ui, Vec2, vec2,
+    self, Align2, Color32, CornerRadius, CursorIcon, Rect, RichText, Role, Sense, Stroke,
+    StrokeKind, TextureOptions, Ui, Vec2, WidgetInfo, vec2,
 };
 
 use super::widgets::{self, Icon};
@@ -115,26 +115,53 @@ impl Gui {
                 |ui| {
                     if !target.is_empty() {
                         let text = RichText::new(&target).small().color(theme::MUTED);
-                        ui.add(egui::Label::new(text).truncate());
+                        ui.add(egui::Label::new(text).truncate())
+                            .on_hover_text(&target);
                     }
                 },
             );
 
             let least = if available { 120.0 } else { 96.0 };
             let picture = ui.available_height().max(least);
+            let sense = if shown && can_connect {
+                Sense::click()
+            } else {
+                Sense::hover()
+            };
             let (rect, response) =
-                ui.allocate_exact_size(vec2(ui.available_width(), picture), Sense::click());
-            self.paint_screen(ui, rect, &target, available, unavailable, status.as_ref());
+                ui.allocate_exact_size(vec2(ui.available_width(), picture), sense);
+            let focused = shown && can_connect && response.has_focus();
+            self.paint_screen(
+                ui,
+                rect,
+                &target,
+                available,
+                unavailable,
+                status.as_ref(),
+                focused,
+            );
             if shown && can_connect {
-                let hover = if busy {
-                    "Double-click to take over"
+                let action_name = if busy {
+                    format!("Take over desktop session on {target}")
                 } else {
-                    "Double-click to connect"
+                    format!("Connect to {target}")
+                };
+                response
+                    .widget_info(|| WidgetInfo::labeled(Role::Button, true, action_name.as_str()));
+                let hover = if busy {
+                    "Double-click or press Enter to take over"
+                } else {
+                    "Double-click or press Enter to connect"
                 };
                 let response = response
                     .on_hover_cursor(CursorIcon::PointingHand)
                     .on_hover_text(hover);
-                if response.double_clicked() {
+                let activate = response.double_clicked()
+                    || (response.has_focus()
+                        && ui.input(|i| {
+                            i.key_pressed(egui::Key::Enter) || i.key_pressed(egui::Key::Space)
+                        }));
+                if activate {
                     self.connect(&ctx, target.clone(), target.clone());
                 }
             }
@@ -143,6 +170,7 @@ impl Gui {
 
     /// The picture, fitted inside `rect` at its own pixel size, with what is
     /// happening laid over it.
+    #[allow(clippy::too_many_arguments)]
     fn paint_screen(
         &mut self,
         ui: &Ui,
@@ -151,10 +179,19 @@ impl Gui {
         available: bool,
         unavailable: &str,
         status: Option<&(Status, Option<std::time::Instant>)>,
+        focused: bool,
     ) {
         let painter = ui.painter_at(rect);
         let well = rect.shrink(12.0);
-        painter.rect_filled(well, CornerRadius::same(8), theme::BG);
+        painter.rect_filled(well, CornerRadius::same(6), theme::BG);
+        if focused {
+            painter.rect_stroke(
+                well,
+                CornerRadius::same(6),
+                Stroke::new(2.0, theme::ACCENT),
+                StrokeKind::Inside,
+            );
+        }
         let ppp = ui.ctx().pixels_per_point();
 
         let mut drawn = None;
@@ -211,7 +248,7 @@ impl Gui {
                 center(&format!("{why}\nTrying again…"), theme::MUTED)
             }
             (Some((Status::Failed(why), _)), Some(at)) => {
-                painter.rect_filled(at, CornerRadius::same(4), Color32::from_black_alpha(150));
+                painter.rect_filled(at, CornerRadius::same(4), theme::SCRIM);
                 badge(&painter, at, &format!("Reconnecting: {why}"), theme::AMBER);
             }
             (Some((Status::Live(_), heard)), Some(at))
@@ -221,7 +258,7 @@ impl Gui {
                 badge(
                     &painter,
                     at,
-                    &format!("No new picture for {age} s"),
+                    &format!("No new screen update for {age} s"),
                     theme::AMBER,
                 );
             }
@@ -245,14 +282,18 @@ fn status_label(ui: &mut Ui, status: &Status, screen: [u32; 2]) {
             } else {
                 format!(" · {}×{}", screen[0], screen[1])
             };
-            ui.label(small(format!("{route}{size} · 1 fps"), theme::MUTED));
+            ui.label(
+                RichText::new(format!("{route}{size} · 1 fps"))
+                    .font(theme::mono(11.5))
+                    .color(theme::MUTED),
+            );
             widgets::dot(ui, theme::GREEN);
         }
         Status::Connecting => {
             ui.label(small("Connecting…".into(), theme::FAINT));
         }
         Status::Failed(why) => {
-            ui.label(small("Reconnecting".into(), theme::AMBER))
+            ui.label(small("Reconnecting…".into(), theme::AMBER))
                 .on_hover_text(why);
         }
     }
@@ -262,7 +303,7 @@ fn status_label(ui: &mut Ui, status: &Status, screen: [u32; 2]) {
 fn badge(painter: &egui::Painter, picture: Rect, text: &str, color: Color32) {
     let galley = painter.layout(
         text.to_owned(),
-        theme::regular(12.0),
+        theme::mono(11.5),
         color,
         (picture.width() - 40.0).max(60.0),
     );
@@ -271,7 +312,7 @@ fn badge(painter: &egui::Painter, picture: Rect, text: &str, color: Color32) {
     let back = Rect::from_min_size(at, galley.size() + pad * 2.0);
     painter.rect_filled(
         back,
-        CornerRadius::same(6),
+        CornerRadius::same(4),
         theme::PANEL.gamma_multiply(0.94),
     );
     painter.galley(at + pad, galley, color);

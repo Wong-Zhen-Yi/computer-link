@@ -65,10 +65,15 @@ impl Gui {
             ui.add_space(4.0);
             let received = egui::CollapsingHeader::new("Received files").default_open(true);
             received.show(ui, |ui| {
-                ui.label(
-                    RichText::new("Files your other devices send to this computer are saved here.")
+                let received_label = ui.add(
+                    egui::Label::new(
+                        RichText::new(
+                            "Files your other devices send to this computer are saved here.",
+                        )
                         .small()
                         .weak(),
+                    )
+                    .wrap(),
                 );
                 let mut change = None;
                 match &self.settings.received {
@@ -93,11 +98,13 @@ impl Gui {
                     }
                 }
                 ui.horizontal(|ui| {
-                    let edit = ui.add(
-                        egui::TextEdit::singleline(&mut self.received_folder)
-                            .hint_text("Absolute folder path")
-                            .desired_width(210.0),
-                    );
+                    let edit = ui
+                        .add(
+                            egui::TextEdit::singleline(&mut self.received_folder)
+                                .hint_text("Absolute folder path")
+                                .desired_width(210.0),
+                        )
+                        .labelled_by(received_label.id);
                     let enter = edit.lost_focus() && ui.input(|i| i.key_pressed(egui::Key::Enter));
                     let path = self.received_folder.trim();
                     if (ui

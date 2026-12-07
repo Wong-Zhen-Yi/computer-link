@@ -8,8 +8,8 @@ use std::time::{Duration, Instant};
 
 use anyhow::Result;
 use eframe::egui::{
-    self, Align, Align2, Color32, CornerRadius, CursorIcon, Layout, Margin, Rect, RichText, Sense,
-    Stroke, StrokeKind, Ui, Vec2, pos2, vec2,
+    self, Align, Align2, Color32, CornerRadius, CursorIcon, Layout, Margin, Rect, RichText, Role,
+    Sense, Stroke, StrokeKind, Ui, Vec2, WidgetInfo, pos2, vec2,
 };
 use tokio::sync::oneshot;
 
@@ -19,8 +19,6 @@ use crate::proto::{FolderDates, FolderList, RemoteFile};
 
 type DirResult = Result<crate::transfer::DirectoryListing>;
 
-/// Blue-tinted row fill matching the Variant C selection highlight (`#22324d`).
-const SELECTED_FILL: Color32 = Color32::from_rgb(34, 50, 77);
 const FILE_ROW_HEIGHT: f32 = 27.0;
 const PANE_GAP: f32 = 10.0;
 const STACK_BELOW: f32 = 560.0;
@@ -1218,7 +1216,12 @@ impl Gui {
                         can_start,
                         Button::new("More…").kind(Kind::Ghost).height(26.0),
                     )
-                    .on_hover_text("Keep all files, Mirror one way, or Deep verify (SHA-256)");
+                    .on_hover_text("Keep all files, Mirror one way, or Deep verify (SHA-256)")
+                    .on_disabled_hover_text(if sync_busy {
+                        "A folder sync is already running."
+                    } else {
+                        "Wait for the remote folder to finish loading."
+                    });
                 egui::Popup::menu(&more_btn).show(|ui| {
                     ui.set_min_width(240.0);
                     if ui
@@ -1243,7 +1246,7 @@ impl Gui {
                             "Make {device} match {me} by name and size. Deletes extra files on {device}."
                         ))
                         .on_disabled_hover_text(format!(
-                            "{me}'s folder is empty — refusing to wipe files on {device}."
+                            "{me}'s folder is empty. Refusing to delete files on {device}."
                         ))
                         .clicked()
                     {
@@ -1259,7 +1262,7 @@ impl Gui {
                             "Make {me} match {device} by name and size. Deletes extra files on {me}."
                         ))
                         .on_disabled_hover_text(format!(
-                            "{device}'s folder is empty — refusing to wipe files on {me}."
+                            "{device}'s folder is empty. Refusing to delete files on {me}."
                         ))
                         .clicked()
                     {
@@ -1285,7 +1288,12 @@ impl Gui {
                 {
                     close_browser = true;
                 }
-                widgets::pill(ui, route_label, theme::GREEN, theme::GREEN_SOFT);
+                let (route_fg, route_bg) = if route_label == "LAN" {
+                    (theme::GREEN, theme::GREEN_SOFT)
+                } else {
+                    (theme::MUTED, theme::RAISED)
+                };
+                widgets::pill(ui, route_label, route_fg, route_bg);
                 ui.label(
                     RichText::new(format!("{me}  ←→  {device}"))
                         .font(theme::regular(12.5))
@@ -2422,6 +2430,7 @@ fn show_pane(
                             Button::icon_only(Icon::Refresh, "Refresh folder").height(24.0);
                         if ui
                             .add_enabled(!loading && pane.list.is_some(), refresh)
+                            .on_disabled_hover_text("Folder is loading")
                             .clicked()
                         {
                             nav = Some(Navigation::to(pane.current_path().map(str::to_owned)));
@@ -2434,6 +2443,7 @@ fn show_pane(
                                     Button::new(glyph).kind(Kind::Ghost).height(24.0),
                                 )
                                 .on_hover_text(title)
+                                .on_disabled_hover_text(format!("No {title} history"))
                                 .clicked()
                             {
                                 nav = step;
@@ -2441,7 +2451,11 @@ fn show_pane(
                         }
                         let parent = pane.list.as_ref().and_then(|l| l.parent.clone());
                         let up = Button::icon_only(Icon::Up, "Parent folder").height(24.0);
-                        if ui.add_enabled(!loading && parent.is_some(), up).clicked() {
+                        if ui
+                            .add_enabled(!loading && parent.is_some(), up)
+                            .on_disabled_hover_text("Already at top level")
+                            .clicked()
+                        {
                             nav = Some(Navigation::to(parent));
                         }
                     });
@@ -2493,7 +2507,7 @@ fn show_pane(
                         ui.spacing_mut().item_spacing.x = 2.0;
                         ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
                             let edit = ui
-                                .add(Button::new("Edit").kind(Kind::Ghost).height(20.0))
+                                .add(Button::new("Edit").kind(Kind::Ghost).height(24.0))
                                 .on_hover_text("Type a folder path");
                             if edit.clicked() {
                                 pane.typed = path.clone();
@@ -2704,7 +2718,15 @@ fn show_pane(
                     ui.add_space(10.0);
                     ui.horizontal(|ui| {
                         ui.add_space(12.0);
-                        ui.label(RichText::new("This folder is empty.").color(theme::FAINT));
+                        ui.add(
+                            egui::Label::new(
+                                RichText::new(
+                                    "This folder is empty. Drop files here or send them from the other side.",
+                                )
+                                .color(theme::MUTED),
+                            )
+                            .wrap(),
+                        );
                     });
                     return;
                 }
@@ -2850,15 +2872,30 @@ fn show_pane(
                             count_text
                         }
                     };
-                    ui.label(RichText::new(footer).small().color(theme::MUTED));
+                    ui.add(
+                        egui::Label::new(RichText::new(&footer).small().color(theme::MUTED))
+                            .truncate(),
+                    )
+                    .on_hover_text(&footer);
 
                     ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                        let transfer_ready = can_transfer && sel_count > 0 && destination.is_some();
+                        let transfer_kind = if sel_count > 0 {
+                            Kind::Primary
+                        } else {
+                            Kind::Outline
+                        };
                         if ui
                             .add_enabled(
-                                can_transfer && sel_count > 0 && destination.is_some(),
-                                Button::new(action_verb).kind(Kind::Primary).height(26.0),
+                                transfer_ready,
+                                Button::new(action_verb).kind(transfer_kind).height(26.0),
                             )
                             .on_hover_text(format!("{action_verb} selected items"))
+                            .on_disabled_hover_text(if sel_count == 0 {
+                                "Select one or more items first"
+                            } else {
+                                "Wait for the destination folder to load"
+                            })
                             .clicked()
                         {
                             action.transfer_selected = true;
@@ -2927,10 +2964,13 @@ fn paint_file_row(
     columns: (bool, bool),
 ) -> (egui::Response, bool) {
     let (rect, response) = widgets::row(ui, FILE_ROW_HEIGHT, Sense::click());
+    response.widget_info(|| {
+        WidgetInfo::selected(Role::ListBoxOption, true, selected, entry.name.as_str())
+    });
     let painter = ui.painter();
 
     let bg = if selected {
-        Some(SELECTED_FILL)
+        Some(theme::SELECTED_FILL)
     } else if matches!(overlay, Some(RemoteOverlay::Verified)) {
         Some(theme::GREEN_SOFT)
     } else if response.hovered() {
@@ -2940,6 +2980,14 @@ fn paint_file_row(
     };
     if let Some(fill) = bg {
         painter.rect_filled(rect, CornerRadius::ZERO, fill);
+    }
+    if response.has_focus() {
+        painter.rect_stroke(
+            rect,
+            CornerRadius::ZERO,
+            Stroke::new(2.0, theme::ACCENT),
+            StrokeKind::Inside,
+        );
     }
 
     // Subtle selection checkbox on the left so users can multi-select with single clicks.
@@ -2968,10 +3016,12 @@ fn paint_file_row(
         let tick = Rect::from_center_size(cb_rect.center(), Vec2::splat(9.0));
         widgets::paint_icon(painter, tick, Icon::Check, theme::ACCENT_INK);
     }
-    let checkbox_clicked = response.clicked()
-        && response
-            .interact_pointer_pos()
-            .is_some_and(|p| p.x <= rect.left() + 26.0);
+    let space_toggle = response.has_focus() && ui.input(|i| i.key_pressed(egui::Key::Space));
+    let checkbox_clicked = space_toggle
+        || (response.clicked()
+            && response
+                .interact_pointer_pos()
+                .is_some_and(|p| p.x <= rect.left() + 26.0));
 
     let dimmed = matches!(
         overlay,
@@ -2998,8 +3048,8 @@ fn paint_file_row(
     let size_right = rect.right() - 12.0 - date_width;
     // Size or queued status.
     let right_text = match overlay {
-        Some(RemoteOverlay::Queued) => "queued".to_owned(),
-        _ if entry.is_dir => "—".to_owned(),
+        Some(RemoteOverlay::Queued) => "Queued".to_owned(),
+        _ if entry.is_dir => "–".to_owned(),
         _ => crate::transfer::size(entry.bytes),
     };
     widgets::text(
@@ -3007,7 +3057,7 @@ fn paint_file_row(
         pos2(size_right, rect.center().y),
         Align2::RIGHT_CENTER,
         right_text,
-        theme::regular(11.5),
+        theme::mono(11.5),
         theme::FAINT,
         74.0,
     );
@@ -3031,13 +3081,13 @@ fn paint_file_row(
         let date = time::OffsetDateTime::from_unix_timestamp(entry.modified)
             .ok()
             .filter(|_| entry.modified != 0)
-            .map_or_else(|| "—".to_owned(), |date| date.date().to_string());
+            .map_or_else(|| "–".to_owned(), |date| date.date().to_string());
         widgets::text(
             painter,
             pos2(rect.right() - 12.0, rect.center().y),
             Align2::RIGHT_CENTER,
             date,
-            theme::regular(11.5),
+            theme::mono(11.5),
             theme::MUTED,
             date_width,
         );
@@ -3053,14 +3103,14 @@ fn paint_file_row(
     let (tag_text, tag_color, draw_check) = match overlay {
         Some(RemoteOverlay::Verified) => (None, theme::GREEN, true),
         Some(RemoteOverlay::Active(pct)) => (Some(format!("{pct}%")), theme::ACCENT, false),
-        Some(RemoteOverlay::Skipped) => (Some("same, skip".to_owned()), theme::FAINT, false),
+        Some(RemoteOverlay::Skipped) => (Some("Same, skipped".to_owned()), theme::FAINT, false),
         Some(RemoteOverlay::Queued) => (None, theme::FAINT, false),
         None => match cross {
             Some(CrossPaneMatch::SameSize | CrossPaneMatch::BothDirs) => {
-                (Some("in both".to_owned()), theme::GREEN, false)
+                (Some("In both".to_owned()), theme::GREEN, false)
             }
             Some(CrossPaneMatch::DifferentSize(_)) => {
-                (Some("diff size".to_owned()), theme::AMBER, false)
+                (Some("Diff size".to_owned()), theme::AMBER, false)
             }
             None => (None, theme::FAINT, false),
         },
@@ -3314,7 +3364,7 @@ pub(super) fn speed_limit_button(ui: &mut Ui, limit_mbps: &mut Option<f64>, draf
         ),
     };
     let response = ui
-        .add(Button::new(&label).kind(kind).height(24.0))
+        .add(Button::new(&label).kind(kind).height(26.0))
         .on_hover_text(
             "Optional file-transfer speed limit. Unlimited runs at the fastest available speed, using both LAN and Wi-Fi simultaneously when both can reach the host.",
         );
@@ -3551,7 +3601,7 @@ fn drive_chip(ui: &mut Ui, label: &str, full_path: &str, active: bool, enabled: 
     };
     let galley = ui
         .painter()
-        .layout_no_wrap(label.to_owned(), font, Color32::WHITE);
+        .layout_no_wrap(label.to_owned(), font, theme::TEXT);
     let icon_size = 13.0;
     let pad_x = 8.0;
     let gap = 5.0;
@@ -3563,6 +3613,7 @@ fn drive_chip(ui: &mut Ui, label: &str, full_path: &str, active: bool, enabled: 
         Sense::hover()
     };
     let (rect, response) = ui.allocate_exact_size(vec2(width, height), sense);
+    response.widget_info(|| WidgetInfo::selected(Role::RadioButton, enabled, active, full_path));
     if ui.is_rect_visible(rect) {
         let hovered = enabled && response.hovered();
         let (fill, stroke, icon_color, text_color) = if active {
@@ -3582,7 +3633,7 @@ fn drive_chip(ui: &mut Ui, label: &str, full_path: &str, active: bool, enabled: 
         } else {
             (
                 theme::RAISED,
-                Stroke::new(1.0, theme::LINE_STRONG),
+                Stroke::new(1.0, theme::CONTROL_BORDER),
                 theme::MUTED,
                 theme::TEXT,
             )
@@ -3594,6 +3645,14 @@ fn drive_chip(ui: &mut Ui, label: &str, full_path: &str, active: bool, enabled: 
             stroke,
             StrokeKind::Inside,
         );
+        if enabled && response.has_focus() {
+            ui.painter().rect_stroke(
+                rect.expand(1.5),
+                CornerRadius::same(7),
+                Stroke::new(2.0, theme::ACCENT),
+                StrokeKind::Outside,
+            );
+        }
         let icon_rect = Rect::from_min_size(
             pos2(rect.left() + pad_x, rect.center().y - icon_size * 0.5),
             Vec2::splat(icon_size),
@@ -4200,7 +4259,7 @@ mod tests {
             texts.iter().any(|t| t == "scene-03.mov"),
             "texts: {texts:?}"
         );
-        assert!(texts.iter().any(|t| t == "queued"), "texts: {texts:?}");
+        assert!(texts.iter().any(|t| t == "Queued"), "texts: {texts:?}");
     }
 
     #[test]

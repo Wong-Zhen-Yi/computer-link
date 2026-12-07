@@ -413,8 +413,12 @@ impl Gui {
                 |ui| {
                     if ui.available_width() > 360.0 {
                         let hint =
-                            "Run while Computer Link is open. Nothing is deleted on the host";
-                        ui.label(RichText::new(hint).small().color(theme::FAINT));
+                            "Runs while Computer Link is open. Nothing is deleted on the host.";
+                        ui.add(
+                            egui::Label::new(RichText::new(hint).small().color(theme::FAINT))
+                                .truncate(),
+                        )
+                        .on_hover_text(hint);
                     }
                 },
                 |ui| {
@@ -473,7 +477,7 @@ fn backup_row(ui: &mut Ui, backup: &Backup, state: &State, now: i64) -> Option<A
         }
     };
     let dot = match (&backup.outcome, state.running || state.asked) {
-        (_, true) => theme::ACCENT,
+        (_, true) => theme::GREEN,
         _ if state.waiting.is_some() => theme::AMBER,
         (Some(o), _) if o.ok => theme::GREEN,
         (Some(_), _) => theme::RED,
@@ -504,19 +508,20 @@ fn backup_row(ui: &mut Ui, backup: &Backup, state: &State, now: i64) -> Option<A
                 Layout::right_to_left(Align::Center),
                 |ui| {
                     ui.spacing_mut().item_spacing.x = 6.0;
-                    let remove = Button::icon_only(Icon::Close, "Remove backup").height(28.0);
+                    let remove = Button::icon_only(Icon::Close, "Remove backup").height(26.0);
                     if ui
                         .add(remove)
                         .on_hover_text(
-                            "Stop backing up this folder. Files already on the host stay",
+                            "Stop backing up this folder. Files already on the host stay.",
                         )
                         .clicked()
                     {
                         action = Some(Action::Remove);
                     }
-                    let now_button = Button::new("Back up now").height(28.0);
+                    let now_button = Button::new("Back up now").height(26.0);
                     if ui
                         .add_enabled(!state.running && !state.asked, now_button)
+                        .on_disabled_hover_text("This backup is already running")
                         .clicked()
                     {
                         action = Some(Action::Now);
@@ -542,7 +547,7 @@ fn backup_row(ui: &mut Ui, backup: &Backup, state: &State, now: i64) -> Option<A
                     ui.with_layout(Layout::left_to_right(Align::Center), |ui| {
                         ui.add_space(2.0);
                         if state.running {
-                            ui.add(egui::Spinner::new().size(10.0).color(dot));
+                            ui.add(egui::Spinner::new().size(14.0).color(dot));
                         } else {
                             widgets::dot(ui, dot);
                         }

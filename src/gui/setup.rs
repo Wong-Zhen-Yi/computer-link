@@ -98,8 +98,8 @@ pub fn askpass(prompt: &str) -> Result<()> {
         viewport: egui::ViewportBuilder::default()
             .with_title("Computer Link setup")
             .with_app_id(crate::settings::APP_ID)
-            .with_inner_size([420.0, 190.0])
-            .with_resizable(false),
+            .with_inner_size([420.0, 210.0])
+            .with_min_inner_size([320.0, 180.0]),
         persist_window: false,
         ..Default::default()
     };
@@ -113,6 +113,7 @@ pub fn askpass(prompt: &str) -> Result<()> {
                 prompt,
                 password: String::new(),
                 answer: shared,
+                focused_once: false,
             }))
         }),
     )
@@ -127,37 +128,48 @@ struct Askpass {
     prompt: String,
     password: String,
     answer: Arc<Mutex<Option<String>>>,
+    focused_once: bool,
 }
 
 #[cfg(target_os = "linux")]
 impl eframe::App for Askpass {
     fn ui(&mut self, ui: &mut egui::Ui, _frame: &mut eframe::Frame) {
         egui::CentralPanel::default()
-            .frame(egui::Frame::new().fill(theme::BG).inner_margin(18.0))
+            .frame(egui::Frame::new().fill(theme::PANEL).inner_margin(18.0))
             .show(ui, |ui| {
                 ui.label(
-                    RichText::new("Setup needs administrator access").font(theme::semibold(15.0)),
+                    RichText::new("Setup needs administrator access").font(theme::semibold(16.0)),
                 );
-                ui.label(
-                    RichText::new(
-                        "Computer Link is making the system changes you asked for in Setup.",
+                ui.add(
+                    egui::Label::new(
+                        RichText::new(
+                            "Computer Link is making the system changes you asked for in Setup.",
+                        )
+                        .small()
+                        .color(theme::MUTED),
                     )
-                    .small()
-                    .color(theme::MUTED),
+                    .wrap(),
                 );
                 ui.add_space(6.0);
-                ui.label(&self.prompt);
-                let edit = ui.add(
-                    egui::TextEdit::singleline(&mut self.password)
-                        .password(true)
-                        .desired_width(f32::INFINITY),
-                );
-                edit.request_focus();
-                let enter = ui.input(|i| i.key_pressed(egui::Key::Enter));
+                let prompt_label = ui.add(egui::Label::new(&self.prompt).wrap());
+                let edit = ui
+                    .add(
+                        egui::TextEdit::singleline(&mut self.password)
+                            .password(true)
+                            .desired_width(f32::INFINITY),
+                    )
+                    .labelled_by(prompt_label.id);
+                if !self.focused_once {
+                    edit.request_focus();
+                    self.focused_once = true;
+                }
+                let enter = edit.lost_focus() && ui.input(|i| i.key_pressed(egui::Key::Enter));
                 let escape = ui.input(|i| i.key_pressed(egui::Key::Escape));
-                ui.add_space(6.0);
+                ui.add_space(8.0);
                 ui.horizontal(|ui| {
-                    let ok = ui.add(Button::new("OK").kind(Kind::Primary)).clicked();
+                    let ok = ui
+                        .add(Button::new("Continue").kind(Kind::Primary))
+                        .clicked();
                     if ok || enter {
                         *self.answer.lock().unwrap() = Some(std::mem::take(&mut self.password));
                         ui.ctx().send_viewport_cmd(egui::ViewportCommand::Close);
@@ -244,12 +256,12 @@ impl Gui {
         let mut start = None;
         let (close, dismissed) = widgets::dialog(ctx, "setup", 620.0, |ui| {
             let close = widgets::dialog_header(ui, "Setup and diagnostics", true);
-            let lead = "What Computer Link needs on this computer, as `cl config` checks it. \
-                        Set up installs this build and makes the fixes listed below.";
+            let lead = "What Computer Link needs on this computer. Set up installs this build \
+                        and makes the fixes listed below.";
             ui.add(egui::Label::new(RichText::new(lead).small().color(theme::MUTED)).wrap());
             ui.add_space(4.0);
             let height = (ctx.content_rect().height() - 330.0).clamp(140.0, 420.0);
-            widgets::surface().inner_margin(10.0).show(ui, |ui| {
+            widgets::inset_surface().inner_margin(10.0).show(ui, |ui| {
                 egui::ScrollArea::vertical()
                     .min_scrolled_height(height)
                     .max_height(height)
@@ -258,7 +270,10 @@ impl Gui {
                     .show(ui, |ui| match &self.setup.run {
                         Some(run) => output(ui, &run.lines.lock().unwrap()),
                         None => {
-                            ui.label(RichText::new("Not checked yet.").color(theme::FAINT));
+                            ui.label(
+                                RichText::new("Click Check again to run diagnostics.")
+                                    .color(theme::MUTED),
+                            );
                         }
                     });
             });
@@ -269,14 +284,20 @@ impl Gui {
                         (Job::Fix, None) => ("Setting up…", theme::AMBER),
                         (Job::Uninstall, None) => ("Uninstalling…", theme::AMBER),
                         (Job::Uninstall, Some(true)) => {
-                            ("Computer Link was removed from this account", theme::GREEN)
+                            ("Computer Link was removed from this account.", theme::GREEN)
                         }
-                        (_, Some(true)) => ("Computer Link is ready", theme::GREEN),
-                        (Job::Uninstall, Some(false)) => ("Uninstalling failed", theme::RED),
-                        (_, Some(false)) => ("Something needs attention", theme::RED),
+                        (_, Some(true)) => ("Computer Link is ready.", theme::GREEN),
+                        (Job::Uninstall, Some(false)) => (
+                            "Uninstalling failed. Check the log above for details.",
+                            theme::RED,
+                        ),
+                        (_, Some(false)) => (
+                            "Some checks need attention. Click Set up to fix them.",
+                            theme::RED,
+                        ),
                     };
                     if run.finished().is_none() {
-                        ui.spinner();
+                        ui.add(egui::Spinner::new().size(14.0));
                     } else {
                         widgets::dot(ui, color);
                     }
@@ -301,12 +322,14 @@ impl Gui {
                 if ui
                     .add_enabled(!running, set_up)
                     .on_hover_text(hint)
+                    .on_disabled_hover_text("Wait for the current setup task to finish")
                     .clicked()
                 {
                     start = Some(Job::Fix);
                 }
                 if ui
                     .add_enabled(!running, Button::new("Check again"))
+                    .on_disabled_hover_text("Wait for the current setup task to finish")
                     .clicked()
                 {
                     start = Some(Job::Check);
@@ -320,22 +343,28 @@ impl Gui {
             )
             .id_salt("setup_chrome")
             .show(ui, |ui| {
-                ui.label(
-                    RichText::new(
-                        "Chrome's user data folder, when Chrome doesn't use the default one.",
+                let chrome_label = ui.add(
+                    egui::Label::new(
+                        RichText::new(
+                            "Chrome's user data folder, when Chrome doesn't use the default one.",
+                        )
+                        .small()
+                        .weak(),
                     )
-                    .small()
-                    .weak(),
+                    .wrap(),
                 );
                 ui.add(
                     egui::TextEdit::singleline(&mut self.setup.chrome_dir)
                         .hint_text("Default")
                         .desired_width(f32::INFINITY),
-                );
+                )
+                .labelled_by(chrome_label.id);
             });
             #[cfg(any(target_os = "linux", windows))]
             {
+                ui.add_space(4.0);
                 widgets::rule(ui);
+                ui.add_space(4.0);
                 if self.setup.confirm_uninstall {
                     let text = "Stop hosting and remove what setup added for this account: the \
                                 installed copy, the terminal command, the startup entry, the \
@@ -344,7 +373,11 @@ impl Gui {
                     ui.add(egui::Label::new(RichText::new(text).color(theme::TEXT)).wrap());
                     ui.horizontal(|ui| {
                         let go = Button::new("Uninstall").kind(Kind::Danger);
-                        if ui.add_enabled(!running, go).clicked() {
+                        if ui
+                            .add_enabled(!running, go)
+                            .on_disabled_hover_text("Wait for the current setup task to finish")
+                            .clicked()
+                        {
                             start = Some(Job::Uninstall);
                             self.setup.confirm_uninstall = false;
                         }
@@ -357,6 +390,7 @@ impl Gui {
                     if ui
                         .add_enabled(!running, uninstall)
                         .on_hover_text("Remove Computer Link from this account")
+                        .on_disabled_hover_text("Wait for the current setup task to finish")
                         .clicked()
                     {
                         self.setup.confirm_uninstall = true;
@@ -455,27 +489,32 @@ fn output(ui: &mut egui::Ui, lines: &[String]) {
     for line in lines {
         match parse(line) {
             Line::Item { mark, name, detail } => {
-                let color = match mark {
-                    " ok " => theme::GREEN,
-                    "warn" => theme::AMBER,
-                    "FAIL" => theme::RED,
-                    _ => theme::FAINT,
+                let (color, tag) = match mark {
+                    " ok " => (theme::GREEN, "OK"),
+                    "warn" => (theme::AMBER, "Warn"),
+                    "FAIL" => (theme::RED, "Fail"),
+                    _ => (theme::FAINT, ""),
                 };
                 ui.horizontal_wrapped(|ui| {
                     widgets::dot(ui, color);
+                    if !tag.is_empty() {
+                        ui.label(RichText::new(tag).font(theme::mono(11.0)).color(color));
+                    }
                     ui.label(RichText::new(name).font(theme::semibold(13.0)));
                     ui.label(RichText::new(detail).color(theme::MUTED));
                 });
             }
             Line::Note(text) => {
-                let color = if text.starts_with("To fix:") {
-                    theme::AMBER
+                let is_fix = text.starts_with("To fix:");
+                let color = if is_fix { theme::AMBER } else { theme::MUTED };
+                let rich = if is_fix {
+                    RichText::new(text).font(theme::mono(11.5)).color(color)
                 } else {
-                    theme::MUTED
+                    RichText::new(text).small().color(color)
                 };
                 ui.horizontal_wrapped(|ui| {
                     ui.add_space(18.0);
-                    ui.label(RichText::new(text).small().color(color));
+                    ui.add(egui::Label::new(rich).wrap());
                 });
             }
             Line::Text("") => {}

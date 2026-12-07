@@ -343,17 +343,19 @@ impl egui::Widget for Button<'_> {
         let (rect, response) = ui.allocate_exact_size(size, Sense::click());
         let enabled = ui.is_enabled();
         response.widget_info(|| WidgetInfo::labeled(Role::Button, enabled, self.name));
-        let hot = enabled && (response.hovered() || response.has_focus());
+        let hovered = enabled && response.hovered();
+        let focused = enabled && response.has_focus();
+        let hot = hovered || focused;
         let (mut fill, mut line, mut ink) = match self.kind {
             Kind::Primary => (theme::ACCENT, theme::ACCENT, theme::ACCENT_INK),
             Kind::Outline => (Color32::TRANSPARENT, theme::ACCENT, theme::ACCENT),
-            Kind::Normal => (theme::RAISED, theme::LINE_STRONG, theme::TEXT),
+            Kind::Normal => (theme::RAISED, theme::CONTROL_BORDER, theme::TEXT),
             Kind::Ghost => (Color32::TRANSPARENT, Color32::TRANSPARENT, theme::MUTED),
-            Kind::Danger => (theme::RAISED, theme::LINE_STRONG, theme::RED),
+            Kind::Danger => (theme::RAISED, theme::CONTROL_BORDER, theme::RED),
         };
         if hot {
             (fill, line) = match self.kind {
-                Kind::Primary => (theme::ACCENT_HOVER, theme::TEXT),
+                Kind::Primary => (theme::ACCENT_HOVER, theme::ACCENT_HOVER),
                 Kind::Outline => (theme::ACCENT_SOFT, theme::ACCENT),
                 Kind::Danger => (theme::RED_SOFT, theme::RED),
                 Kind::Normal | Kind::Ghost => (theme::HOVER, theme::FAINT),
@@ -363,8 +365,11 @@ impl egui::Widget for Button<'_> {
             }
         }
         // An unavailable action must not look like the one to press.
-        if !enabled && matches!(self.kind, Kind::Primary | Kind::Outline) {
-            (fill, line, ink) = (theme::RAISED, theme::LINE_STRONG, theme::MUTED);
+        if !enabled {
+            (fill, line, ink) = match self.kind {
+                Kind::Ghost => (Color32::TRANSPARENT, Color32::TRANSPARENT, theme::FAINT),
+                _ => (theme::RAISED, theme::LINE_STRONG, theme::FAINT),
+            };
         }
         ui.painter().rect(
             rect,
@@ -373,7 +378,26 @@ impl egui::Widget for Button<'_> {
             Stroke::new(1.0, line),
             StrokeKind::Inside,
         );
-        let mut x = rect.center().x - self.content_width(ui) / 2.0;
+        if focused {
+            let ring_color = if self.kind == Kind::Primary {
+                theme::TEXT
+            } else {
+                theme::ACCENT
+            };
+            ui.painter().rect_stroke(
+                rect.expand(1.5),
+                CornerRadius::same(8),
+                Stroke::new(2.0, ring_color),
+                StrokeKind::Outside,
+            );
+        }
+        // Optical alignment: shift icon+label buttons 1px toward the icon side.
+        let optical = if self.icon.is_some() && !self.text.is_empty() {
+            -1.0
+        } else {
+            0.0
+        };
+        let mut x = rect.center().x - self.content_width(ui) / 2.0 + optical;
         if let Some(icon) = self.icon {
             let square = Rect::from_center_size(pos2(x + 7.0, rect.center().y), Vec2::splat(14.0));
             paint_icon(ui.painter(), square, icon, ink);
@@ -406,45 +430,62 @@ pub fn switch<'a>(on: &'a mut bool, label: &'a str) -> impl egui::Widget + 'a {
     move |ui: &mut Ui| {
         let font = theme::regular(12.5);
         let width = 36.0 + text_width(ui, label, font.clone()).ceil();
-        let (rect, mut response) = ui.allocate_exact_size(vec2(width, 22.0), Sense::click());
-        if response.clicked() {
+        let (rect, mut response) = ui.allocate_exact_size(vec2(width, 24.0), Sense::click());
+        let enabled = ui.is_enabled();
+        if enabled && response.clicked() {
             *on = !*on;
             response.mark_changed();
         }
-        let enabled = ui.is_enabled();
         response.widget_info(|| WidgetInfo::selected(Role::CheckBox, enabled, *on, label));
         let track = Rect::from_min_size(pos2(rect.left(), rect.center().y - 8.0), vec2(28.0, 16.0));
-        let outline = if response.has_focus() {
-            Stroke::new(1.0, theme::TEXT)
+        let track_fill = if !enabled {
+            theme::LINE_STRONG
+        } else if *on {
+            if response.hovered() {
+                theme::ACCENT_HOVER
+            } else {
+                theme::ACCENT
+            }
+        } else if response.hovered() {
+            theme::FAINT
         } else {
-            Stroke::NONE
+            theme::CONTROL_BORDER
         };
         let painter = ui.painter();
-        painter.rect(
-            track,
-            CornerRadius::same(8),
-            if *on {
-                theme::ACCENT
-            } else {
-                theme::LINE_STRONG
-            },
-            outline,
-            StrokeKind::Outside,
-        );
+        painter.rect_filled(track, CornerRadius::same(8), track_fill);
+        if enabled && response.has_focus() {
+            painter.rect_stroke(
+                track.expand(1.5),
+                CornerRadius::same(9),
+                Stroke::new(2.0, theme::ACCENT),
+                StrokeKind::Outside,
+            );
+        }
         let knob = if *on {
             track.right() - 8.0
         } else {
             track.left() + 8.0
         };
-        painter.circle_filled(pos2(knob, track.center().y), 6.0, Color32::WHITE);
+        let knob_color = if enabled { theme::TEXT } else { theme::MUTED };
+        painter.circle_filled(pos2(knob, track.center().y), 6.0, knob_color);
         painter.text(
             pos2(track.right() + 8.0, rect.center().y),
             Align2::LEFT_CENTER,
             label,
             font,
-            if *on { theme::TEXT } else { theme::MUTED },
+            if !enabled {
+                theme::FAINT
+            } else if *on || response.hovered() {
+                theme::TEXT
+            } else {
+                theme::MUTED
+            },
         );
-        response.on_hover_cursor(CursorIcon::PointingHand)
+        if enabled {
+            response.on_hover_cursor(CursorIcon::PointingHand)
+        } else {
+            response
+        }
     }
 }
 
@@ -461,7 +502,7 @@ pub fn segmented<T: PartialEq + Copy>(ui: &mut Ui, value: &mut T, options: &[(T,
         outer,
         CornerRadius::same(8),
         theme::BG,
-        Stroke::new(1.0, theme::LINE_STRONG),
+        Stroke::new(1.0, theme::CONTROL_BORDER),
         StrokeKind::Inside,
     );
     let mut x = outer.left() + 2.0;
@@ -481,8 +522,8 @@ pub fn segmented<T: PartialEq + Copy>(ui: &mut Ui, value: &mut T, options: &[(T,
             } else {
                 theme::RAISED
             };
-            let line = if response.has_focus() {
-                theme::ACCENT
+            let line = if selected {
+                theme::CONTROL_BORDER
             } else {
                 theme::LINE_STRONG
             };
@@ -492,6 +533,14 @@ pub fn segmented<T: PartialEq + Copy>(ui: &mut Ui, value: &mut T, options: &[(T,
                 fill,
                 Stroke::new(1.0, line),
                 StrokeKind::Inside,
+            );
+        }
+        if enabled && response.has_focus() {
+            ui.painter().rect_stroke(
+                rect.expand(1.0),
+                CornerRadius::same(7),
+                Stroke::new(2.0, theme::ACCENT),
+                StrokeKind::Outside,
             );
         }
         ui.painter().text(
@@ -531,7 +580,7 @@ pub fn pill_button(ui: &mut Ui, label: &str, color: Color32, fill: Color32) -> R
     let width = text_width(ui, label, font.clone()).ceil() + 34.0;
     let (rect, response) = ui.allocate_exact_size(vec2(width, 26.0), Sense::click());
     response.widget_info(|| WidgetInfo::labeled(Role::Button, ui.is_enabled(), label));
-    let stroke = if response.has_focus() || response.hovered() {
+    let stroke = if response.hovered() {
         Stroke::new(1.0, color)
     } else {
         Stroke::NONE
@@ -544,6 +593,14 @@ pub fn pill_button(ui: &mut Ui, label: &str, color: Color32, fill: Color32) -> R
         stroke,
         StrokeKind::Inside,
     );
+    if response.has_focus() {
+        painter.rect_stroke(
+            rect.expand(1.5),
+            CornerRadius::same(14),
+            Stroke::new(2.0, theme::ACCENT),
+            StrokeKind::Outside,
+        );
+    }
     painter.circle_filled(pos2(rect.left() + 14.0, rect.center().y), 4.0, color);
     painter.text(
         pos2(rect.left() + 24.0, rect.center().y),
@@ -582,7 +639,7 @@ pub fn meter(
         pos2(inner.left() + 34.0, line),
         Align2::LEFT_CENTER,
         usage,
-        theme::semibold(13.0),
+        theme::mono(12.5),
         theme::TEXT,
     );
     let (heat, color) = match celsius {
@@ -595,7 +652,7 @@ pub fn meter(
         pos2(inner.right(), line),
         Align2::RIGHT_CENTER,
         heat,
-        theme::regular(12.0),
+        theme::mono(11.5),
         color,
     );
 
@@ -661,6 +718,14 @@ pub fn surface() -> egui::Frame {
         .fill(theme::PANEL)
         .stroke(Stroke::new(1.0, theme::LINE))
         .corner_radius(12.0)
+}
+
+/// An inset rounded surface for grouping content inside a dialog or card.
+pub fn inset_surface() -> egui::Frame {
+    egui::Frame::new()
+        .fill(theme::RAISED)
+        .stroke(Stroke::new(1.0, theme::LINE_STRONG))
+        .corner_radius(8.0)
 }
 
 /// The frame every dialog uses, so they share their padding and edges.

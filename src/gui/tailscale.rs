@@ -142,7 +142,8 @@ impl Dialog {
                 Err(oneshot::error::TryRecvError::Empty) => {}
                 Err(oneshot::error::TryRecvError::Closed) => {
                     self.job = None;
-                    self.error = Some("Could not read Tailscale status.".into());
+                    self.error =
+                        Some("Could not read Tailscale status. Click Refresh to try again.".into());
                 }
             }
         }
@@ -168,16 +169,19 @@ impl Dialog {
 
             if let Some(snapshot) = &self.snapshot {
                 let (dot_color, headline) = status_summary(snapshot);
-                widgets::surface().inner_margin(10.0).show(ui, |ui| {
+                widgets::inset_surface().inner_margin(10.0).show(ui, |ui| {
                     ui.horizontal_wrapped(|ui| {
                         widgets::dot(ui, dot_color);
                         ui.label(RichText::new(headline).font(theme::semibold(13.0)));
                     });
                     if let Some(account) = snapshot.prefs.as_ref().and_then(|p| p.account()) {
-                        ui.label(
-                            RichText::new(format!("Account: {account}"))
-                                .small()
-                                .color(theme::MUTED),
+                        ui.add(
+                            egui::Label::new(
+                                RichText::new(format!("Account: {account}"))
+                                    .small()
+                                    .color(theme::MUTED),
+                            )
+                            .wrap(),
                         );
                     }
                     let warnings: Vec<&str> = snapshot
@@ -210,6 +214,7 @@ impl Dialog {
                         };
                         if ui
                             .add_enabled(!busy, Button::new(label).kind(Kind::Primary))
+                            .on_disabled_hover_text("Talking to Tailscale…")
                             .clicked()
                         {
                             next = Some(Action::ConfigureForComputerLink);
@@ -225,6 +230,7 @@ impl Dialog {
                             !busy,
                             Button::new("Sign in to Tailscale…").kind(Kind::Outline),
                         )
+                        .on_disabled_hover_text("Talking to Tailscale…")
                         .clicked()
                     {
                         next = Some(Action::Login);
@@ -234,6 +240,7 @@ impl Dialog {
                         || snapshot.prefs.as_ref().is_some_and(|p| p.want_running);
                     if ui
                         .add_enabled(!busy, widgets::switch(&mut connected, "Connected"))
+                        .on_disabled_hover_text("Talking to Tailscale…")
                         .changed()
                     {
                         next = Some(Action::SetRunning(connected));
@@ -247,6 +254,7 @@ impl Dialog {
                             !busy,
                             widgets::switch(&mut allow_incoming, "Allow incoming connections"),
                         )
+                        .on_disabled_hover_text("Talking to Tailscale…")
                         .changed()
                     {
                         next = Some(Action::SetShieldsUp(!allow_incoming));
@@ -254,7 +262,7 @@ impl Dialog {
                     ui.add(
                         egui::Label::new(
                             RichText::new(
-                                "Required so other computers can connect to this one (--shields-up=false).",
+                                "Required so other computers can connect to this one (turns off Shields Up).",
                             )
                             .small()
                             .color(theme::MUTED),
@@ -269,6 +277,7 @@ impl Dialog {
                             !busy,
                             widgets::switch(&mut accept_dns, "Use Tailscale DNS (MagicDNS)"),
                         )
+                        .on_disabled_hover_text("Talking to Tailscale…")
                         .changed()
                     {
                         next = Some(Action::SetAcceptDns(accept_dns));
@@ -291,6 +300,7 @@ impl Dialog {
                             !busy,
                             widgets::switch(&mut accept_routes, "Accept subnet routes"),
                         )
+                        .on_disabled_hover_text("Talking to Tailscale…")
                         .changed()
                     {
                         next = Some(Action::SetAcceptRoutes(accept_routes));
@@ -301,8 +311,10 @@ impl Dialog {
                         widgets::rule(ui);
                         ui.add_space(4.0);
                         ui.horizontal_wrapped(|ui| {
+                            ui.label(RichText::new("Exit node active:").color(theme::AMBER));
                             ui.label(
-                                RichText::new(format!("Exit node active: {exit_node}"))
+                                RichText::new(exit_node)
+                                    .font(theme::mono(12.0))
                                     .color(theme::AMBER),
                             );
                             if ui
@@ -310,6 +322,7 @@ impl Dialog {
                                     !busy,
                                     Button::new("Turn off exit node").kind(Kind::Outline),
                                 )
+                                .on_disabled_hover_text("Talking to Tailscale…")
                                 .clicked()
                             {
                                 next = Some(Action::ClearExitNode);
@@ -324,6 +337,7 @@ impl Dialog {
                                     "Allow local network access with exit node",
                                 ),
                             )
+                            .on_disabled_hover_text("Talking to Tailscale…")
                             .changed()
                         {
                             next = Some(Action::SetExitNodeAllowLan(allow_lan));
@@ -343,7 +357,13 @@ impl Dialog {
                     );
                 }
             } else if !busy && self.error.is_none() {
-                ui.label(RichText::new("Tailscale status unavailable.").color(theme::MUTED));
+                ui.add(
+                    egui::Label::new(
+                        RichText::new("Tailscale status unavailable. Click Refresh to try again.")
+                            .color(theme::MUTED),
+                    )
+                    .wrap(),
+                );
             }
 
             if let Some(url) = &self.login_url {
@@ -353,7 +373,10 @@ impl Dialog {
                         .small()
                         .color(theme::MUTED),
                 );
-                ui.hyperlink(url);
+                ui.add(egui::Hyperlink::from_label_and_url(
+                    RichText::new(url).font(theme::mono(11.5)),
+                    url,
+                ));
             }
             if let Some(notice) = &self.notice {
                 ui.add_space(4.0);
@@ -361,20 +384,25 @@ impl Dialog {
             }
             if let Some(error) = &self.error {
                 ui.add_space(4.0);
-                ui.add(egui::Label::new(RichText::new(error).small().color(theme::AMBER)).wrap());
+                ui.add(egui::Label::new(RichText::new(error).small().color(theme::RED)).wrap());
             }
 
             ui.add_space(6.0);
             ui.horizontal(|ui| {
+                if ui
+                    .add_enabled(!busy, Button::new("Refresh"))
+                    .on_disabled_hover_text("Talking to Tailscale…")
+                    .clicked()
+                {
+                    next = Some(Action::Refresh);
+                }
                 if busy {
-                    ui.spinner();
+                    ui.add(egui::Spinner::new().size(14.0));
                     ui.label(
                         RichText::new("Talking to Tailscale…")
                             .small()
                             .color(theme::MUTED),
                     );
-                } else if ui.add(Button::new("Refresh")).clicked() {
-                    next = Some(Action::Refresh);
                 }
             });
             close

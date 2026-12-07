@@ -12,6 +12,7 @@ const viewOnly = document.querySelector("#view-only");
 let busy = false;
 
 function showStatus(message, error = false) {
+  statusMessage.setAttribute("role", error ? "alert" : "status");
   statusMessage.textContent = message;
   statusMessage.toggleAttribute("data-error", error);
 }
@@ -26,7 +27,7 @@ async function send(request, expectedResult) {
       if (os === "win") {
         throw new Error("Double-click Setup Computer Link.cmd in the Computer Link folder, then click Refresh.");
       }
-      throw new Error("Run `cl config` on this computer, then click Refresh.");
+      throw new Error("Run cl config in a terminal on this computer, then click Refresh.");
     }
     throw new Error("Chrome could not reach Computer Link. Check the companion installation and try again.");
   }
@@ -44,7 +45,10 @@ async function runAction(action) {
   busy = true;
   refreshButton.disabled = true;
   openButton.disabled = true;
+  port.disabled = true;
+  viewOnly.disabled = true;
   list.inert = true;
+  list.setAttribute("aria-busy", "true");
   try {
     await action();
   } catch (error) {
@@ -53,18 +57,21 @@ async function runAction(action) {
     busy = false;
     refreshButton.disabled = false;
     openButton.disabled = false;
+    port.disabled = false;
+    viewOnly.disabled = false;
     list.inert = false;
+    list.removeAttribute("aria-busy");
   }
 }
 
 function refresh() {
   return runAction(async () => {
     showStatus("Finding your devices…");
-    list.hidden = true;
-    list.replaceChildren();
     const { devices } = await send({ action: "devices" }, "devices");
+    list.replaceChildren();
     if (devices.length === 0) {
-      showStatus("No other devices on your Tailscale account have a Tailscale IPv4 address.");
+      list.hidden = true;
+      showStatus("No other Tailscale devices found. Sign in to Tailscale on another computer, then click Refresh.");
       return;
     }
     for (const device of devices) list.append(deviceRow(device));
@@ -80,12 +87,17 @@ function deviceRow(device) {
   title.textContent = name;
   title.title = name;
   row.toggleAttribute("data-online", device.online);
-  row.querySelector(".device-address").textContent =
-    `${device.online ? "Online" : "Offline"} · ${device.address}`;
+  const addressLabel = `${device.online ? "Online" : "Offline"} · ${device.address}`;
+  const addressEl = row.querySelector(".device-address");
+  addressEl.textContent = addressLabel;
+  addressEl.title = addressLabel;
 
   const connect = row.querySelector(".connect");
   connect.setAttribute("aria-label", `Connect to ${name}`);
   connect.disabled = !device.online;
+  if (!device.online) {
+    connect.title = `${name} is offline`;
+  }
   connect.addEventListener("click", () => openSession(device.address));
   return row;
 }
@@ -106,7 +118,7 @@ async function saveSettings() {
   try {
     await chrome.storage.local.set(settings);
   } catch {
-    showStatus("Could not save your session settings.", true);
+    showStatus("Could not save your session settings. Try changing the setting again.", true);
   }
 }
 

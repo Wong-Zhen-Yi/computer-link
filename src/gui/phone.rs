@@ -3,7 +3,7 @@
 use std::net::SocketAddr;
 use std::time::{Duration, Instant};
 
-use eframe::egui::{self, Color32, Rect, RichText, Sense, vec2};
+use eframe::egui::{self, Color32, CornerRadius, Rect, RichText, Role, Sense, WidgetInfo, vec2};
 
 use super::widgets::{self, Button, Kind};
 use super::{Gui, theme};
@@ -42,10 +42,19 @@ impl Link {
         const QUIET_ZONE: usize = 4;
         let width = self.code.width();
         let total = width + 2 * QUIET_ZONE;
-        let module = (240.0 / total as f32).floor();
-        let (rect, _) = ui.allocate_exact_size(vec2(module, module) * total as f32, Sense::hover());
+        let max_side = ui.available_width().min(240.0).max(total as f32);
+        let module = (max_side / total as f32).floor().max(1.0);
+        let (rect, response) =
+            ui.allocate_exact_size(vec2(module, module) * total as f32, Sense::hover());
+        response.widget_info(|| {
+            WidgetInfo::labeled(
+                Role::Image,
+                true,
+                "Phone pairing QR code. Scan with your phone camera while connected to Tailscale.",
+            )
+        });
         let painter = ui.painter_at(rect);
-        painter.rect_filled(rect, 0.0, Color32::WHITE);
+        painter.rect_filled(rect, CornerRadius::same(8), Color32::WHITE);
         for (index, color) in self.code.to_colors().into_iter().enumerate() {
             if color == qrcode::Color::Dark {
                 let x = (index % width + QUIET_ZONE) as f32 * module;
@@ -86,12 +95,16 @@ impl Gui {
             close = widgets::dialog_header(ui, "Pair phone", true);
             help(
                 ui,
-                "Control sleep, wake, restart and shutdown from your phone. For Wake, pair with a \
+                "Control sleep, wake, restart and shutdown from your phone. For wake, pair with a \
                  computer running Computer Link that stays awake on the target's network.",
             );
             ui.add_space(4.0);
 
             if pairing.confirm_unpair {
+                if ui.input_mut(|i| i.consume_key(egui::Modifiers::NONE, egui::Key::Escape)) {
+                    pairing.confirm_unpair = false;
+                    return;
+                }
                 ui.label(
                     RichText::new("Remove access for every phone paired with this computer?")
                         .font(theme::semibold(13.0)),
@@ -112,7 +125,7 @@ impl Gui {
                         }
                         pairing.confirm_unpair = false;
                     }
-                    if ui.add(Button::new("Back").kind(Kind::Ghost)).clicked() {
+                    if ui.add(Button::new("Cancel").kind(Kind::Ghost)).clicked() {
                         pairing.confirm_unpair = false;
                     }
                 });
@@ -135,8 +148,10 @@ impl Gui {
                         ui.add_space(4.0);
                         ui.horizontal(|ui| {
                             let copy = Button::new("Copy link");
-                            let width =
-                                ui.available_width() - copy.width(ui) - ui.spacing().item_spacing.x;
+                            let width = (ui.available_width()
+                                - copy.width(ui)
+                                - ui.spacing().item_spacing.x)
+                                .max(120.0);
                             let mut url = link.url.as_str();
                             ui.add(
                                 egui::TextEdit::singleline(&mut url)
@@ -150,13 +165,14 @@ impl Gui {
                             }
                         });
                         let left = link.expires.saturating_duration_since(Instant::now());
-                        help(
-                            ui,
-                            format!(
+                        ui.label(
+                            RichText::new(format!(
                                 "Expires in {}:{:02}",
                                 left.as_secs() / 60,
                                 left.as_secs() % 60
-                            ),
+                            ))
+                            .font(theme::mono(11.5))
+                            .color(theme::MUTED),
                         );
                     }
                     let (label, kind) = if link.is_some() {

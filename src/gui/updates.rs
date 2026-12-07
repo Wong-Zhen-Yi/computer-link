@@ -495,7 +495,7 @@ impl Gui {
             }
             Err(e) => {
                 self.notice = Some(format!(
-                    "Computer Link was updated but could not restart: {e:#}. Close it and run `cl`"
+                    "Computer Link was updated but could not restart: {e:#}. Close it and reopen Computer Link."
                 ));
                 Updates::Idle
             }
@@ -534,20 +534,23 @@ impl Gui {
                 }
             }
             Updates::Checking { .. } => {
-                busy(ui, "Checking for updates");
+                busy(ui, "Checking for updates…")
+                    .on_hover_text("Checking GitHub for a newer build of Computer Link.");
             }
             Updates::Checked(Check::Current(commit), _) => {
-                status(ui, "Up to date")
-                    .on_hover_text(format!("This is {}, the newest", update::short(commit)));
+                status(ui, "Up to date").on_hover_text(format!(
+                    "This is {}, the newest available build.",
+                    update::short(commit)
+                ));
             }
             Updates::Checked(Check::Ahead { ours, tracking, .. }, _) => {
                 status(ui, "Newer than GitHub").on_hover_text(format!(
-                    "This build ({ours}) has commits that aren't on {tracking}, so it's kept"
+                    "This build ({ours}) has commits that aren't on {tracking}, so it's kept."
                 ));
             }
             Updates::Checked(Check::Available { commit, summary }, _) => {
                 let label = format!("Update to {summary}");
-                let button = Button::new(&label).kind(Kind::Primary).height(26.0);
+                let button = Button::new(&label).kind(Kind::Outline).height(26.0);
                 let response = ui.add(button).on_hover_text(
                     "Computer Link builds this by itself once nothing is connected. Click to build it \
                      now, which can take several minutes. Computer Link restarts when no session is \
@@ -559,15 +562,15 @@ impl Gui {
                 }
             }
             Updates::Building { summary, .. } => {
-                busy(ui, &format!("Building {summary}")).on_hover_text(
-                    "Cargo's progress is under Activity. Computer Link restarts when the build is done, \
+                busy(ui, &format!("Building {summary}…")).on_hover_text(
+                    "Build progress is under Activity. Computer Link restarts when the build is done, \
                      nothing is connected and no full-screen program is in front.",
                 );
             }
             Updates::Installed(_) => {
                 let open = self.open_sessions();
                 let button = Button::new("Restart to update")
-                    .kind(Kind::Primary)
+                    .kind(Kind::Outline)
                     .height(26.0);
                 let ending = format!(
                     "The update is installed. Restarting ends {open} open session{}.",
@@ -578,7 +581,8 @@ impl Gui {
                 }
             }
             Updates::Restarting => {
-                busy(ui, "Restarting");
+                busy(ui, "Restarting…")
+                    .on_hover_text("Restarting Computer Link onto the new build.");
             }
         }
     }

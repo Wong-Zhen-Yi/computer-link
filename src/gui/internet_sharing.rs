@@ -87,7 +87,10 @@ impl Sharing {
                 Err(oneshot::error::TryRecvError::Closed) => {
                     self.job = None;
                     self.ports.clear();
-                    self.error = Some("Could not read internet sharing status.".into());
+                    self.error = Some(
+                        "Could not read internet sharing status. Click Refresh to try again."
+                            .into(),
+                    );
                 }
             }
         }
@@ -99,26 +102,46 @@ impl Sharing {
         let mut refresh = false;
         let (close, dismissed) = widgets::dialog(ctx, "internet_sharing", 440.0, |ui| {
             let close = widgets::dialog_header(ui, "Internet sharing", true);
-            ui.label("Share this computer’s IPv4 internet connection over Ethernet. Use a direct cable or an isolated switch, and set clients to obtain an IP address automatically.");
+            ui.add(
+                egui::Label::new(
+                    egui::RichText::new(
+                        "Share this computer's IPv4 internet connection over Ethernet. Use a \
+                         direct cable or an isolated switch, and set clients to obtain an IP \
+                         address automatically.",
+                    )
+                    .small()
+                    .color(theme::MUTED),
+                )
+                .wrap(),
+            );
             if let Some(note) = os::NOTE {
-                ui.label(egui::RichText::new(note).color(theme::MUTED));
+                ui.add(
+                    egui::Label::new(egui::RichText::new(note).small().color(theme::MUTED)).wrap(),
+                );
             }
             ui.add_space(6.0);
-            for port in &self.ports {
-                let mut enabled = port.shared;
-                ui.horizontal(|ui| {
-                    if ui
-                        .add_enabled(!busy, widgets::switch(&mut enabled, &port.name))
-                        .changed()
-                    {
-                        change = Some((port.name.clone(), enabled));
+            if !self.ports.is_empty() {
+                widgets::inset_surface().inner_margin(10.0).show(ui, |ui| {
+                    ui.set_width(ui.available_width());
+                    for port in &self.ports {
+                        let mut enabled = port.shared;
+                        ui.horizontal(|ui| {
+                            if ui
+                                .add_enabled(!busy, widgets::switch(&mut enabled, &port.name))
+                                .on_disabled_hover_text("Updating internet sharing…")
+                                .changed()
+                            {
+                                change = Some((port.name.clone(), enabled));
+                            }
+                            let (dot_color, status, text_color) = match (port.shared, port.active) {
+                                (true, true) => (theme::GREEN, "Sharing", theme::GREEN),
+                                (true, false) => (theme::AMBER, "On · no link", theme::AMBER),
+                                (false, _) => (theme::FAINT, "Off", theme::MUTED),
+                            };
+                            widgets::dot(ui, dot_color);
+                            ui.label(egui::RichText::new(status).small().color(text_color));
+                        });
                     }
-                    let status = match (port.shared, port.active) {
-                        (true, true) => "Sharing",
-                        (true, false) => "On · inactive",
-                        (false, _) => "Off",
-                    };
-                    ui.label(egui::RichText::new(status).color(theme::MUTED));
                 });
             }
             let shared: Vec<_> = self
@@ -128,18 +151,41 @@ impl Sharing {
                 .map(|port| port.name.as_str())
                 .collect();
             if let Some(warning) = os::warning(&shared) {
-                ui.label(egui::RichText::new(warning).color(theme::AMBER));
+                ui.add_space(4.0);
+                ui.add(
+                    egui::Label::new(egui::RichText::new(warning).small().color(theme::AMBER))
+                        .wrap(),
+                );
             }
             if let Some(error) = &self.error {
-                ui.label(egui::RichText::new(error).color(theme::AMBER));
+                ui.add_space(4.0);
+                ui.add(
+                    egui::Label::new(egui::RichText::new(error).small().color(theme::RED)).wrap(),
+                );
             } else if !busy && self.ports.is_empty() {
-                ui.label(os::NO_PORTS);
+                ui.add(
+                    egui::Label::new(
+                        egui::RichText::new(os::NO_PORTS)
+                            .small()
+                            .color(theme::MUTED),
+                    )
+                    .wrap(),
+                );
             }
-            if busy {
-                ui.spinner();
-            } else {
-                refresh = ui.button("Refresh").clicked();
-            }
+            ui.add_space(6.0);
+            ui.horizontal(|ui| {
+                if ui
+                    .add_enabled(!busy, widgets::Button::new("Refresh"))
+                    .on_disabled_hover_text("Updating internet sharing…")
+                    .clicked()
+                {
+                    refresh = true;
+                }
+                if busy {
+                    ui.add(egui::Spinner::new().size(14.0));
+                    ui.label(egui::RichText::new("Updating…").small().color(theme::MUTED));
+                }
+            });
             close
         });
         self.open = !close && !dismissed;

@@ -31,13 +31,13 @@ impl Gui {
                     if ui
                         .add_enabled(
                             reachable,
-                            Button::new("Browse & sync files")
+                            Button::new("Browse and sync files")
                                 .icon(Icon::Folder)
-                                .kind(Kind::Primary)
+                                .kind(Kind::Outline)
                                 .height(26.0),
                         )
                         .on_hover_text(
-                            "Open the two-pane file browser to send, get, or sync folders 1-to-1",
+                            "Open the two-pane file browser to send, get, or sync folders",
                         )
                         .on_disabled_hover_text("Select an online hosting device first")
                         .clicked()
@@ -54,8 +54,8 @@ impl Gui {
                     if active > 0 {
                         ui.label(
                             RichText::new(format!("{active} active"))
-                                .small()
-                                .color(theme::ACCENT),
+                                .font(theme::mono(11.5))
+                                .color(theme::MUTED),
                         );
                     }
                 },
@@ -69,13 +69,16 @@ impl Gui {
                             let hint = if reachable {
                                 format!(
                                     "Browse {me} and {target} side by side to send, get, or sync \
-                                     folders 1-to-1."
+                                     folders."
                                 )
                             } else {
                                 "Select an online hosting device to browse and sync files."
                                     .to_owned()
                             };
-                            ui.label(RichText::new(hint).small().color(theme::MUTED));
+                            ui.add(
+                                egui::Label::new(RichText::new(hint).small().color(theme::MUTED))
+                                    .wrap(),
+                            );
                         });
                 } else {
                     let mut drawn = 0;

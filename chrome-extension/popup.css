@@ -2,14 +2,17 @@
 :root {
   color-scheme: dark;
   font: 13px/1.45 system-ui, sans-serif;
+  -webkit-font-smoothing: antialiased;
+  -moz-osx-font-smoothing: grayscale;
   color: #e7e9ec;
   background: #0f1113;
   --rail: #141619;
   --surface: #181b1f;
   --hover: #252a31;
-  --border: #323840;
-  --muted: #969da6;
-  --faint: #747c86;
+  --border: #404752;
+  --control-border: #606976;
+  --muted: #a4abb4;
+  --faint: #8a929c;
   --accent: #7aa7ff;
   --accent-hover: #94baff;
   --accent-ink: #0d1626;
@@ -50,7 +53,7 @@ main { padding: 12px 16px 14px; }
 
 button, input[type="number"] {
   background: var(--surface);
-  border: 1px solid var(--border);
+  border: 1px solid var(--control-border);
   border-radius: 7px;
   color: inherit;
   font: inherit;
@@ -58,14 +61,19 @@ button, input[type="number"] {
 
 button {
   min-height: 30px;
-  padding: 4px 9px;
+  padding: 4px 10px;
   cursor: pointer;
   font-weight: 550;
+  transition: background-color 150ms ease-out, transform 150ms ease-out;
 }
 
-button:enabled:hover { background: var(--hover); }
+@media (hover: hover) {
+  button:enabled:hover { background: var(--hover); }
+  button.primary:enabled:hover { background: var(--accent-hover); }
+}
+
+button:not(:disabled):active { transform: scale(0.96); }
 button.primary { color: var(--accent-ink); background: var(--accent); border-color: transparent; }
-button.primary:enabled:hover { background: var(--accent-hover); }
 button:disabled { cursor: default; opacity: 0.45; }
 :focus-visible { outline: 2px solid var(--accent); outline-offset: 2px; }
 
@@ -80,6 +88,7 @@ button:disabled { cursor: default; opacity: 0.45; }
 #device-list {
   max-height: 294px;
   overflow: auto;
+  overscroll-behavior: contain;
   list-style: none;
   padding: 0;
   margin-top: 10px;
@@ -108,6 +117,7 @@ button:disabled { cursor: default; opacity: 0.45; }
   gap: 5px;
   color: var(--muted);
   font-size: 11px;
+  font-variant-numeric: tabular-nums;
 }
 
 .status-dot {
@@ -127,5 +137,5 @@ footer {
 }
 
 label { gap: 7px; }
-#port { width: 76px; padding: 4px 6px; }
+#port { width: 76px; padding: 4px 6px; font-variant-numeric: tabular-nums; }
 #view-only { margin: 0; accent-color: var(--accent); }

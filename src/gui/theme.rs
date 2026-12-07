@@ -10,15 +10,20 @@ pub const PANEL: Color32 = Color32::from_rgb(24, 27, 31);
 pub const RAISED: Color32 = Color32::from_rgb(29, 32, 37);
 pub const HOVER: Color32 = Color32::from_rgb(37, 42, 49);
 pub const LINE: Color32 = Color32::from_rgb(38, 42, 48);
-pub const LINE_STRONG: Color32 = Color32::from_rgb(50, 56, 64);
+pub const LINE_STRONG: Color32 = Color32::from_rgb(64, 71, 82);
+/// Interactive control boundaries (inputs, switches, inactive buttons) that
+/// meet WCAG 1.4.11 >= 3:1 non-text contrast against dark surfaces.
+pub const CONTROL_BORDER: Color32 = Color32::from_rgb(96, 105, 118);
 pub const TEXT: Color32 = Color32::from_rgb(231, 233, 236);
-pub const MUTED: Color32 = Color32::from_rgb(150, 157, 166);
-pub const FAINT: Color32 = Color32::from_rgb(116, 124, 134);
+pub const MUTED: Color32 = Color32::from_rgb(164, 171, 180);
+pub const FAINT: Color32 = Color32::from_rgb(138, 146, 156);
 /// Used only for things that can be clicked. Status has its own colours.
 pub const ACCENT: Color32 = Color32::from_rgb(122, 167, 255);
 pub const ACCENT_HOVER: Color32 = Color32::from_rgb(148, 186, 255);
 pub const ACCENT_INK: Color32 = Color32::from_rgb(13, 22, 38);
 pub const ACCENT_SOFT: Color32 = Color32::from_rgb(30, 39, 54);
+pub const SELECTED_FILL: Color32 = Color32::from_rgb(34, 50, 77);
+pub const SCRIM: Color32 = Color32::from_black_alpha(150);
 pub const GREEN: Color32 = Color32::from_rgb(95, 211, 148);
 pub const GREEN_SOFT: Color32 = Color32::from_rgb(29, 49, 42);
 pub const AMBER: Color32 = Color32::from_rgb(242, 184, 75);
@@ -77,10 +82,10 @@ pub fn apply(ctx: &egui::Context) {
         let w = &mut v.widgets;
         for (state, fill, line) in [
             (&mut w.noninteractive, PANEL, LINE),
-            (&mut w.inactive, RAISED, LINE_STRONG),
+            (&mut w.inactive, RAISED, CONTROL_BORDER),
             (&mut w.hovered, HOVER, FAINT),
             (&mut w.active, HOVER, ACCENT),
-            (&mut w.open, HOVER, LINE_STRONG),
+            (&mut w.open, HOVER, CONTROL_BORDER),
         ] {
             state.bg_fill = fill;
             state.weak_bg_fill = fill;
@@ -100,6 +105,10 @@ fn fonts(ctx: &egui::Context) {
         (
             "C:\\Windows\\Fonts\\segoeui.ttf",
             "C:\\Windows\\Fonts\\seguisb.ttf",
+        ),
+        (
+            "/System/Library/Fonts/SFNS.ttf",
+            "/System/Library/Fonts/SFNS.ttf",
         ),
         (
             "/usr/share/fonts/truetype/ubuntu/Ubuntu-R.ttf",

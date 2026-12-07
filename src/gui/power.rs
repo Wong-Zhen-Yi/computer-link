@@ -153,7 +153,9 @@ impl Gui {
             match pending.try_recv() {
                 Ok(result) => dialog.result = Some(result),
                 Err(oneshot::error::TryRecvError::Closed) => {
-                    dialog.result = Some(Err(anyhow::anyhow!("The power request was interrupted")));
+                    dialog.result = Some(Err(anyhow::anyhow!(
+                        "The power request was interrupted. Try again."
+                    )));
                 }
                 Err(oneshot::error::TryRecvError::Empty) => {}
             }
@@ -190,6 +192,10 @@ impl Gui {
             close = widgets::dialog_header(ui, &format!("Power · {}", dialog.name), !busy);
 
             if let Some(action) = dialog.confirm {
+                if ui.input_mut(|i| i.consume_key(egui::Modifiers::NONE, egui::Key::Escape)) {
+                    dialog.confirm = None;
+                    return;
+                }
                 ui.add_space(4.0);
                 let question = if matches!(action, Power::Sleep) {
                     format!("Put {} to sleep?", dialog.name)
@@ -208,7 +214,7 @@ impl Gui {
                         request = Some((Some(dialog.target.clone()), dialog.port, action));
                         dialog.confirm = None;
                     }
-                    if ui.add(Button::new("Back").kind(Kind::Ghost)).clicked() {
+                    if ui.add(Button::new("Cancel").kind(Kind::Ghost)).clicked() {
                         dialog.confirm = None;
                     }
                 });
@@ -217,11 +223,20 @@ impl Gui {
 
             ui.add_space(6.0);
             let can_send_power = online != Some(false);
+            let disabled_reason = if busy {
+                "Waiting for the current power request to finish"
+            } else {
+                "This computer is offline"
+            };
             ui.add_enabled_ui(!busy && can_send_power, |ui| {
-                ui.horizontal(|ui| {
+                ui.horizontal_wrapped(|ui| {
                     for action in [Power::Sleep, Power::Restart, Power::Shutdown] {
                         let label = format!("{}…", verb(action));
-                        if ui.add(Button::new(&label)).clicked() {
+                        if ui
+                            .add(Button::new(&label))
+                            .on_disabled_hover_text(disabled_reason)
+                            .clicked()
+                        {
                             dialog.confirm = Some(action);
                             dialog.result = None;
                             dialog.watch = None;
@@ -233,7 +248,7 @@ impl Gui {
                 help(
                     ui,
                     "Needs Computer Link hosting or its phone power service running there, on \
-                     systemd-based Linux or Windows.",
+                     Linux or Windows.",
                 );
             } else {
                 help(ui, format!("{} is offline. Wake it below.", dialog.name));
@@ -241,14 +256,17 @@ impl Gui {
 
             section(ui, "WAKE-ON-LAN");
             ui.add_enabled_ui(!busy, |ui| {
-                ui.label(RichText::new("MAC address of its wired adapter").color(theme::MUTED));
-                let edit = ui.add(
-                    egui::TextEdit::singleline(&mut dialog.wake.mac)
-                        .hint_text("00:11:22:33:44:55")
-                        .font(theme::mono(12.5))
-                        .margin(Margin::symmetric(8, 6))
-                        .desired_width(f32::INFINITY),
-                );
+                let mac_label =
+                    ui.label(RichText::new("MAC address of its wired adapter").color(theme::MUTED));
+                let edit = ui
+                    .add(
+                        egui::TextEdit::singleline(&mut dialog.wake.mac)
+                            .hint_text("00:11:22:33:44:55")
+                            .font(theme::mono(12.5))
+                            .margin(Margin::symmetric(8, 6))
+                            .desired_width(f32::INFINITY),
+                    )
+                    .labelled_by(mac_label.id);
                 let mac = power::parse_mac(&dialog.wake.mac);
                 if let Err(e) = &mac
                     && !dialog.wake.mac.trim().is_empty()
@@ -258,7 +276,7 @@ impl Gui {
                 }
                 let enter = edit.lost_focus() && ui.input(|i| i.key_pressed(egui::Key::Enter));
 
-                ui.label(RichText::new("Send from").color(theme::MUTED));
+                let relay_label = ui.label(RichText::new("Send from").color(theme::MUTED));
                 ui.horizontal(|ui| {
                     let relay = dialog.wake.relay.trim().to_owned();
                     let shown = if relay.is_empty() {
@@ -266,9 +284,14 @@ impl Gui {
                     } else {
                         relay.clone()
                     };
+                    let combo_width = if relay.is_empty() {
+                        ui.available_width().max(150.0)
+                    } else {
+                        (ui.available_width() - 110.0).max(150.0)
+                    };
                     egui::ComboBox::from_id_salt("wake_relay")
                         .selected_text(shown)
-                        .width((ui.available_width() - 110.0).max(150.0))
+                        .width(combo_width)
                         .show_ui(ui, |ui| {
                             if ui
                                 .selectable_label(relay.is_empty(), "This computer")
@@ -290,10 +313,13 @@ impl Gui {
                                     dialog.wake.relay = name;
                                 }
                             }
-                        });
+                        })
+                        .response
+                        .labelled_by(relay_label.id);
                     if !dialog.wake.relay.trim().is_empty() {
-                        ui.label(RichText::new("Port").color(theme::MUTED));
-                        ui.add(egui::DragValue::new(&mut dialog.wake.port).range(1..=u16::MAX));
+                        let port_label = ui.label(RichText::new("Port").color(theme::MUTED));
+                        ui.add(egui::DragValue::new(&mut dialog.wake.port).range(1..=u16::MAX))
+                            .labelled_by(port_label.id);
                     }
                 });
                 help(
@@ -458,7 +484,9 @@ impl Gui {
                         WAKE_WAIT.as_secs() / 60
                     )
                 } else {
-                    format!("{name} still shows as online.")
+                    format!(
+                        "{name} still shows as online. Check that Computer Link is running there and try again."
+                    )
                 };
                 status(ui, false, text, theme::AMBER);
             }
