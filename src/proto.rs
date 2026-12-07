@@ -25,12 +25,14 @@
 //!   `LanSync` connection): a `SyncOp`, then what that operation describes.
 //!
 //! Some messages carry an optional extension after their postcard body, inside
-//! the same length-prefixed frame (`write_msg_with`). Older peers stop reading
-//! at the end of the message they know, so they ignore it, and a reader falls
-//! back to the extension's default when it is missing. Further extensions can
-//! follow the first (`read_msg_with4` reads up to four); every one but the
-//! last then can't grow any more, since a reader that knows the next one
-//! takes the bytes after it as that one.
+//! the same length-prefixed frame (`write_msg_with`), exposed through paired
+//! typed codecs (`write_session_hello` / `read_hello`, `write_accepted_reply` /
+//! `read_accepted_reply`, `write_files_reply` / `read_files_reply`,
+//! `write_folders_reply` / `read_folders_reply`, `write_upload_header` /
+//! `read_upload_header`, `write_resume_reply` / `read_resume_reply`,
+//! `write_sync_op` / `read_sync_op`, `write_probe_hello` / `write_probe_reply` /
+//! `read_probe_reply`). Older peers stop reading at the end of the message they
+//! know, and newer readers default absent trailing slots.
 //! The `Hello` of a probe carries `Viewer` then `RouteNote`, and the probe's
 //! `Reply::Info` carries `HostBuild`, `RouteNote`, an optional remote update
 //! capability flag (false when missing). `Reply::Accepted` carries `FileFeatures`, then
@@ -901,19 +903,7 @@ pub async fn read_msg_with<T: DeserializeOwned, E: DeserializeOwned + Default>(
     Ok(Some(split_ext(&body)?))
 }
 
-/// Reads a message and two successive extensions, defaulting missing ones.
-pub async fn read_msg_with2<T, E1, E2>(recv: &mut quinn::RecvStream) -> Result<Option<(T, E1, E2)>>
-where
-    T: DeserializeOwned,
-    E1: DeserializeOwned + Default,
-    E2: DeserializeOwned + Default,
-{
-    let Some(body) = read_frame(recv).await? else {
-        return Ok(None);
-    };
-    Ok(Some(split_ext2(&body)?))
-}
-
+#[cfg(test)]
 fn split_ext2<T, E1, E2>(body: &[u8]) -> Result<(T, E1, E2)>
 where
     T: DeserializeOwned,
@@ -926,24 +916,7 @@ where
     Ok((msg, first, second))
 }
 
-/// Reads one message and up to three extensions after it, each falling back
-/// to its default when an older peer sent none.
-#[allow(dead_code)]
-pub async fn read_msg_with3<T, E1, E2, E3>(
-    recv: &mut quinn::RecvStream,
-) -> Result<Option<(T, E1, E2, E3)>>
-where
-    T: DeserializeOwned,
-    E1: DeserializeOwned + Default,
-    E2: DeserializeOwned + Default,
-    E3: DeserializeOwned + Default,
-{
-    let Some(body) = read_frame(recv).await? else {
-        return Ok(None);
-    };
-    Ok(Some(split_ext3(&body)?))
-}
-
+#[cfg(test)]
 fn split_ext3<T, E1, E2, E3>(body: &[u8]) -> Result<(T, E1, E2, E3)>
 where
     T: DeserializeOwned,
@@ -958,24 +931,7 @@ where
     Ok((msg, first, second, third))
 }
 
-/// Reads one message and up to four extensions after it, each falling back
-/// to its default when an older peer sent none.
-pub async fn read_msg_with4<T, E1, E2, E3, E4>(
-    recv: &mut quinn::RecvStream,
-) -> Result<Option<(T, E1, E2, E3, E4)>>
-where
-    T: DeserializeOwned,
-    E1: DeserializeOwned + Default,
-    E2: DeserializeOwned + Default,
-    E3: DeserializeOwned + Default,
-    E4: DeserializeOwned + Default,
-{
-    let Some(body) = read_frame(recv).await? else {
-        return Ok(None);
-    };
-    Ok(Some(split_ext4(&body)?))
-}
-
+#[cfg(test)]
 fn split_ext4<T, E1, E2, E3, E4>(body: &[u8]) -> Result<(T, E1, E2, E3, E4)>
 where
     T: DeserializeOwned,
@@ -990,6 +946,279 @@ where
     let (third, rest) = take_extension(rest);
     let (fourth, _) = take_extension(rest);
     Ok((msg, first, second, third, fourth))
+}
+
+/// Writes a desktop session `Hello` with `Viewer` and `MediaFeatures` in their
+/// wire slots (leaving `RouteNote` empty between them).
+pub async fn write_session_hello(
+    send: &mut quinn::SendStream,
+    request: Request,
+    viewer: Viewer,
+    media: MediaFeatures,
+) -> Result<()> {
+    write_msg_with(
+        send,
+        &Hello {
+            version: VERSION,
+            request,
+        },
+        &(viewer, RouteNote::default(), media),
+    )
+    .await
+}
+
+/// Decoded `Reply::Accepted` (or `Reply::Refused`) with its four extension slots.
+pub(crate) struct AcceptedReply {
+    pub reply: Reply,
+    pub files: FileFeatures,
+    pub input: InputFeatures,
+    pub media: MediaFeatures,
+    pub gamepad: GamepadFeatures,
+}
+
+/// Writes a desktop session `Reply::Accepted` and its four capability extensions.
+pub async fn write_accepted_reply(
+    send: &mut quinn::SendStream,
+    session: Session,
+    files: FileFeatures,
+    input: InputFeatures,
+    media: MediaFeatures,
+    gamepad: GamepadFeatures,
+) -> Result<()> {
+    write_msg_with(
+        send,
+        &Reply::Accepted(session),
+        &(files, input, media, gamepad),
+    )
+    .await
+}
+
+/// Reads a desktop session reply and its four capability extensions.
+pub(crate) async fn read_accepted_reply(
+    recv: &mut quinn::RecvStream,
+) -> Result<Option<AcceptedReply>> {
+    let Some(body) = read_frame(recv).await? else {
+        return Ok(None);
+    };
+    let (reply, rest) = postcard::take_from_bytes(&body).context("malformed message")?;
+    let (files, rest) = take_extension(rest);
+    let (input, rest) = take_extension(rest);
+    let (media, rest) = take_extension(rest);
+    let (gamepad, _) = take_extension(rest);
+    Ok(Some(AcceptedReply {
+        reply,
+        files,
+        input,
+        media,
+        gamepad,
+    }))
+}
+
+/// Decoded `Reply::Files` (or `Reply::Refused`) with its file and multipath extensions.
+pub(crate) struct FilesReply {
+    pub reply: Reply,
+    pub files: FileFeatures,
+    pub multipath: MultipathFeatures,
+}
+
+/// Writes `Reply::Files` with its `FileFeatures` and `MultipathFeatures` extensions.
+pub async fn write_files_reply(
+    send: &mut quinn::SendStream,
+    host: String,
+    folder: String,
+    files: FileFeatures,
+    multipath: MultipathFeatures,
+) -> Result<()> {
+    write_msg_with(send, &Reply::Files { host, folder }, &(files, multipath)).await
+}
+
+/// Reads `Reply::Files` with its `FileFeatures` and `MultipathFeatures` extensions.
+pub(crate) async fn read_files_reply(recv: &mut quinn::RecvStream) -> Result<Option<FilesReply>> {
+    let Some(body) = read_frame(recv).await? else {
+        return Ok(None);
+    };
+    let (reply, rest) = postcard::take_from_bytes(&body).context("malformed message")?;
+    let (files, rest) = take_extension(rest);
+    let (multipath, _) = take_extension(rest);
+    Ok(Some(FilesReply {
+        reply,
+        files,
+        multipath,
+    }))
+}
+
+/// Decoded `Reply::Folders` (or `Reply::Refused`) with its `FolderFiles` and `FolderDates` extensions.
+pub(crate) struct FoldersReply {
+    pub reply: Reply,
+    pub files: FolderFiles,
+    pub dates: FolderDates,
+}
+
+/// Writes `Reply::Folders` with `FolderFiles` and (when it fits inside
+/// `MAX_MESSAGE`) `FolderDates`.
+pub async fn write_folders_reply(
+    send: &mut quinn::SendStream,
+    listing: FolderList,
+    files: FolderFiles,
+    dates: FolderDates,
+) -> Result<()> {
+    let reply = Reply::Folders(listing);
+    let mut body = postcard::to_stdvec(&reply)?;
+    body.extend(postcard::to_stdvec(&files)?);
+    let date_bytes = postcard::to_stdvec(&dates)?;
+    if body.len() + date_bytes.len() <= MAX_MESSAGE {
+        body.extend(date_bytes);
+    }
+    write_frame(send, body).await
+}
+
+/// Reads `Reply::Folders` with its `FolderFiles` and optional `FolderDates` extensions.
+pub(crate) async fn read_folders_reply(
+    recv: &mut quinn::RecvStream,
+) -> Result<Option<FoldersReply>> {
+    let Some(body) = read_frame(recv).await? else {
+        return Ok(None);
+    };
+    let (reply, rest) = postcard::take_from_bytes(&body).context("malformed message")?;
+    let (files, rest) = take_extension(rest);
+    let (dates, _) = take_extension(rest);
+    Ok(Some(FoldersReply {
+        reply,
+        files,
+        dates,
+    }))
+}
+
+/// Trailing extensions on `Upload`: resume key, compression flag, skip-identical
+/// flag, and optional multipath coordination role.
+#[derive(Debug, Default, Clone, Copy)]
+pub(crate) struct UploadExtensions {
+    pub resume: Option<UploadResume>,
+    pub compress: bool,
+    pub can_skip: bool,
+    pub multipath: Option<UploadMultipath>,
+}
+
+/// Writes an `Upload` header with its trailing extensions.
+pub(crate) async fn write_upload_header(
+    send: &mut quinn::SendStream,
+    upload: &Upload,
+    ext: UploadExtensions,
+) -> Result<()> {
+    write_msg_with(
+        send,
+        upload,
+        &(ext.resume, ext.compress, ext.can_skip, ext.multipath),
+    )
+    .await
+}
+
+/// Reads an `Upload` header and its four trailing extensions.
+pub(crate) async fn read_upload_header(
+    recv: &mut quinn::RecvStream,
+) -> Result<Option<(Upload, UploadExtensions)>> {
+    let Some(body) = read_frame(recv).await? else {
+        return Ok(None);
+    };
+    let (upload, rest) = postcard::take_from_bytes(&body).context("malformed message")?;
+    let (resume, rest) = take_extension(rest);
+    let (compress, rest) = take_extension(rest);
+    let (can_skip, rest) = take_extension(rest);
+    let (multipath, _) = take_extension(rest);
+    Ok(Some((
+        upload,
+        UploadExtensions {
+            resume,
+            compress,
+            can_skip,
+            multipath,
+        },
+    )))
+}
+
+/// Writes `UploadReply::Resume` with compression agreement and optional existing-file digest.
+pub(crate) async fn write_resume_reply(
+    send: &mut quinn::SendStream,
+    offset: u64,
+    compress: bool,
+    existing: Option<FileDigest>,
+) -> Result<()> {
+    match existing {
+        Some(digest) => {
+            write_msg_with(send, &UploadReply::Resume { offset }, &(compress, digest)).await
+        }
+        None => write_msg_with(send, &UploadReply::Resume { offset }, &compress).await,
+    }
+}
+
+/// Reads `UploadReply` with its optional compression flag and existing-file digest.
+pub(crate) async fn read_resume_reply(
+    recv: &mut quinn::RecvStream,
+) -> Result<Option<(UploadReply, bool, FileDigest)>> {
+    let Some(body) = read_frame(recv).await? else {
+        return Ok(None);
+    };
+    let (reply, rest) = postcard::take_from_bytes(&body).context("malformed message")?;
+    let (compress, rest) = take_extension(rest);
+    let (digest, _) = take_extension(rest);
+    Ok(Some((reply, compress, digest)))
+}
+
+/// Writes a `SyncOp` with optional compression and multipath extensions.
+pub(crate) async fn write_sync_op(
+    send: &mut quinn::SendStream,
+    op: &SyncOp,
+    compress: bool,
+    multipath: Option<UploadMultipath>,
+) -> Result<()> {
+    match multipath {
+        Some(mp) => write_msg_with(send, op, &(compress, Some(mp))).await,
+        None => write_msg_with(send, op, &compress).await,
+    }
+}
+
+/// Reads a `SyncOp` and its optional compression and multipath extensions.
+pub(crate) async fn read_sync_op(
+    recv: &mut quinn::RecvStream,
+) -> Result<Option<(SyncOp, bool, Option<UploadMultipath>)>> {
+    let Some(body) = read_frame(recv).await? else {
+        return Ok(None);
+    };
+    let (op, rest) = postcard::take_from_bytes(&body).context("malformed message")?;
+    let (compress, rest) = take_extension(rest);
+    let (multipath, _) = take_extension(rest);
+    Ok(Some((op, compress, multipath)))
+}
+
+/// Writes a `Probe` or `LanProbe` `Hello` with an optional `RouteNote` in slot 2.
+pub(crate) async fn write_probe_hello(
+    send: &mut quinn::SendStream,
+    request: Request,
+    route_note: Option<RouteNote>,
+) -> Result<()> {
+    let hello = Hello {
+        version: VERSION,
+        request,
+    };
+    match route_note {
+        Some(note) => write_msg_with(send, &hello, &(Viewer::default(), note)).await,
+        None => write_msg(send, &hello).await,
+    }
+}
+
+/// Writes `Reply::Info` with `HostBuild`, `RouteNote`, and (for Tailscale probes)
+/// the remote-update capability flag.
+pub(crate) async fn write_probe_reply(
+    send: &mut quinn::SendStream,
+    info: HostInfo,
+    build: HostBuild,
+    route_note: RouteNote,
+    can_update: Option<bool>,
+) -> Result<()> {
+    match can_update {
+        Some(flag) => write_msg_with(send, &Reply::Info(info), &(build, route_note, flag)).await,
+        None => write_msg_with(send, &Reply::Info(info), &(build, route_note)).await,
+    }
 }
 
 /// Everything a `Hello` can carry after its body, each falling back to its

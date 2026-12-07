@@ -40,9 +40,9 @@ partly tested. The Windows host and client are experimental and untested.
 | `src/client/stats_border.rs`, `src/client/stats_hud.rs` | Displays live streaming statistics in the Linux viewer's right video border when pillarbox space exists, plus a cross-platform `Ctrl+Alt+S` toggleable input-transparent stats HUD (reusing `fullscreen_bar::OverlaySurface` on Linux X11, Windows Win32, and macOS AppKit) |
 | `src/gui/terminal.rs` | The Terminal pane and its interactive OpenSSH process |
 | `src/gui/` | Launcher window: layout, the device list and its keyboard navigation, the narrow window's Device menu and the activity bar's error headlines (`view.rs`), the Screen card with the selected device's preview (`screen.rs`), the File transfers card's Send and Get lanes and running transfers (`transfers.rs`) and the Get lane's received-files list (`receiver.rs`), the Host settings modal (`dialogs.rs`), Check for updates (`updates.rs`), colours and fonts (`theme.rs`, which the Chrome extension's `popup.css` copies), painted controls and icons, and the dialog frame and title row every dialog shares (`widgets.rs`) |
-| `src/hosting.rs`, `src/settings.rs` | Background host supervision, local control, startup registration and shared settings |
+| `src/hosting/`, `src/settings.rs` | Background host supervision, shared local control codec (`control.rs`), OS backends (`linux.rs`, `macos.rs`, `windows.rs`), startup registration, and shared settings |
 | `src/hosting/windows.rs`, `src/tray.rs` | Windows background hosting: Run-key startup (Task Manager's Startup apps), named-pipe control, a job object for the managed host, and the tray icon |
-| `src/tailnet.rs`, `src/net.rs` | Tailscale identity, CLI calls (`status`, `whois`, `debug prefs`, `up`/`down`/`set`/`login`, serialized only on macOS, where the CLI rejects concurrent calls), the host's `whois` cache (`Authorized`: successful answers kept for 30 s per address and owner, one shared in-flight lookup per address that every concurrent connection waits on, failures never kept, cleared on identity change and after each revocation pass) and QUIC transport |
+| `src/tailnet.rs`, `src/net.rs`, `src/peer.rs` | Tailscale identity, CLI calls (`status`, `whois`, `debug prefs`, `up`/`down`/`set`/`login`, serialized only on macOS, where the CLI rejects concurrent calls), the host's `whois` cache (`Authorized`), QUIC transport (`net`), and shared peer connection opening (`peer`: `auto`/`lan`/`tailscale` route fallback, multipath lanes, link labeling, traffic profile sizing, and one-shot Tailscale RPC) |
 | `src/gui/tailscale.rs` | Launcher dialog (opened from the header Tailscale chip or gear menu) that reads Tailscale status and preferences and applies changes through the Tailscale CLI on Linux, Windows and macOS (with Linux `sudo -A` askpass fallback when needed) |
 | `src/traffic.rs` | Counting the bytes every QUIC socket sends to and receives from each address, sharing each process's totals with the launcher, and working out which Ethernet or Wi-Fi link they went over for the header |
 | `src/config.rs` | `cl config`: the shared check flow and per-OS setup. On Linux the firewall step reads `ufw status verbose` once, and one pure function (`linux::verdicts`) turns it, the port and the LAN addresses into three verdicts: UDP on Tailscale, TCP on Tailscale (phone power) and the LAN subnets ufw doesn't let UDP in from. It reads the default incoming policy and the IPv4 incoming rules in order (allow, limit, deny, reject; ports, lists and ranges; protocol, also on a port-less address such as `192.168.1.0/24/udp`; interface; destination; source; logged and application-profile rows by their ports), and the first matching rule decides. Over Tailscale only rules covering the whole Tailscale range decide, so an allow from one Tailscale device doesn't count and a deny for some devices above a broad allow doesn't block. From a LAN subnet, traffic counts as let in when some of the subnet is, so a narrower rule is respected rather than widened. When it can't tell whether a rule applies, an allow doesn't count and a deny does, and a deny row it can't read blocks everything |
@@ -53,7 +53,7 @@ partly tested. The Windows host and client are experimental and untested.
 | `src/phone.rs`, `src/phone/pairing.rs`, `src/gui/phone.rs`, `web/power/` | Tailscale HTTP power panel, browser enrollment and launcher pairing |
 | `src/proto.rs`, `src/profile.rs` | Wire framing and remote mode policies (`Work`, `Game`, hidden `Video`): encoder tier and bitrate bounds, pacer thresholds, transport send window, viewer reorder grace, and playback policy |
 | `src/routes.rs` | The "Connect over" choice for each other computer (`routes.json`, shared by the launcher and the host process), swapped with that computer on every launcher probe (`RouteNote`) so both keep the newer one |
-| `src/media.rs`, `src/host.rs`, `src/client.rs` | Desktop capture, audio, input and playback |
+| `src/media.rs`, `src/host/`, `src/client.rs` | Desktop capture, audio, input (`host/input.rs`), clipboard (`host/clipboard.rs`), update propagation (`host/updates.rs`), and playback |
 | `src/gamepad.rs`, `src/gamepad/{linux,windows,macos}.rs` | Game-mode controller capture on the viewer (`GameController.framework` + `CoreHaptics` on macOS, `gilrs` on Linux/Windows; up to 4 slots, loopback filtering, rumble playback) and host virtual Xbox 360 emulation (Linux `/dev/uinput` with `EV_FF` rumble, Windows ViGEmBus via `vigem-rust` with rumble notifications; macOS host reports unsupported) |
 | `src/pacer.rs` | Video latency and bandwidth-utilization policy, with no I/O: the host's `Pacer` (frame sending, stale-frame cancellation, keyframe requests, goodput + BBR-guided adaptive bitrate, app-limited gating) and the viewer's `Receiver` (which frames reach the decoder, queueing delay for `Feedback`). Its tests drive both over a simulated link |
 | `src/framelink.rs` | Desktop video on the wire: a QUIC stream per frame that the host can cancel, the pointer-shape stream, and the viewer's feedback datagrams |
@@ -66,9 +66,10 @@ partly tested. The Windows host and client are experimental and untested.
 | `src/preview.rs` | The screen preview: the host's one-JPEG-a-second capture (`Request::Preview`, `LanPreview`) and the launcher's viewer, which reconnects, idles while hidden and scales pictures to fit |
 | `src/load.rs` | The host's CPU and GPU usage and temperatures (`Request::Load`, `LanLoad`), streamed to the launcher's header meters every two seconds while someone watches |
 | `src/clipboard.rs` | Plain-text clipboard polling and exchange for native desktop sessions |
-| `src/sync.rs` | One-way folder mirroring to or from a host (`cl sync`, MCP `sync_folder`, folders dropped on the launcher): listing and comparing both sides, planning copies and deletions, the host's `SyncOp` server, and `--watch` |
+| `src/sync/` | Folder mirroring, 1-to-1 folder sync, and single-item get/send (`cl sync`, `cl get`, MCP `sync_folder`, launcher two-pane browser): `scan.rs` (local scan and diff plan), `server.rs` (host `SyncOp` RPC), `peer.rs` (QUIC `Peer`/`Remote` plus `SyncPeer` seam), `engine.rs` (`pass`, `verify_push`, `once`, `run`), and `audit.rs` (hash cache, baseline, mirror, merge) |
 | `src/gui/setup.rs` | The Setup dialog (gear menu): runs `cl config --check`, `cl config --yes --keep-host` and `cl uninstall --yes` as child processes and shows their output by item, and the `askpass` window `sudo` asks through (`SUDO_ASKPASS` points at a temporary script that runs `computer-link askpass`; the child runs in its own session so `sudo` has no terminal) |
-| `src/gui/files.rs` | The split file browser with per-pane navigation history, selection, sortable file details, and transfer activity |
+| `src/gui/files/` | Split file browser (`mod.rs` core state and `TwoPaneBrowser`, `sync_panel.rs` self-contained `FolderSyncState` and 1-to-1 sync dialog, `view.rs` pane/row/queue rendering) |
+| `src/gui/task.rs` | Shared `BgTask<T>` one-shot background task runner (`spawn`, `spawn_blocking`, `spawn_thread`, `poll_state`) with automatic egui repaint wakeups |
 | `src/gui/backups.rs` | Scheduled backups in the launcher: the saved list (`backups.json`), when each is due, running them with `sync::once`, and the Backups card |
 | `src/transfer.rs` | Sending files to a host's received-files folder or a folder the sender picks, over the LAN or Tailscale (`cl send`, drops on the session window or launcher), resuming interrupted large files, and listing a host's folders |
 | `src/mcp.rs`, `src/agents.rs` | `cl mcp`, the MCP server for coding agents (JSON-RPC over stdio: devices, file sending, sessions, launcher), and registering it with Claude Code and Codex from `cl config` |
@@ -480,8 +481,7 @@ uses a short timeout and keeps its local sample if forwarding fails.
 
 The launcher's Screen card asks the selected host for `Request::Preview {
 max_width }` over Tailscale, or `LanPreview { ticket, max_width }` with a LAN
-ticket or saved key, along the same route as file sending
-(`transfer::open_route`). The host checks the same identity as for a session
+ticket or saved key, through `peer::open_route` with `Traffic::Desktop`. The host checks the same identity as for a session
 but doesn't take the session slot, and serves up to four previews at once.
 While a desktop session is active, previews stop their capture pipeline and
 send length-0 unchanged keepalives every two seconds until the session ends, so
@@ -506,7 +506,7 @@ needs updating.
 
 While the selected host is hosting, the launcher's header asks it for
 `Request::Load` over Tailscale, or `LanLoad { ticket }` with a LAN ticket or
-saved key, along the same route as the preview (`transfer::open_route`). The
+saved key, through `peer::open_route` with `Traffic::Desktop`. The
 host checks the same identity as for a preview, doesn't take the session
 slot, and serves up to eight watchers at once. It answers `Reply::Load`, then
 sends each `HostLoad` (CPU and GPU percent and °C, each optional) on the
@@ -638,9 +638,23 @@ stdin is a terminal). **Show** asks the window manager to restore and focus
 the viewer. An X11 launcher includes its window ID in the request, and the
 Windows launcher grants the viewer permission to take the foreground. A
 compositor can still decline the focus request. The client mutes through a
-`volume` element in its audio pipeline and logs `audio
-muted` or `audio unmuted`, which `interpret_session` reads to label the button,
+`volume` element in its audio pipeline and emits a typed
+`ChildEvent::SessionMuted` event on `stderr` (alongside its human log line),
 so Ctrl+Alt+M in the window and the launcher's button stay in step.
+
+### Child process events (`src/events.rs`)
+
+When the launcher or MCP server spawns `cl` subprocesses (`connect`, `send`,
+`get`, `sync`, or foreground `host`), it sets `COMPUTER_LINK_EVENTS=1` in the
+child's environment. Emitters (`client`, `peer`, `transfer`, `sync`) write
+single-line `@cl-event <json>` records of `events::ChildEvent` directly to
+`stderr`, bypassing `env_logger` formatting and `RUST_LOG` filtering. The
+launcher's reader thread (`gui::Proc::spawn`) parses `@cl-event` lines through
+`gui::apply_event` and keeps them out of the Activity log; human log lines
+remain cosmetic (apart from `ERROR` lines and non-timing foreground host
+status). MCP's detached `start_session` watches for
+`ChildEvent::SessionConnected` and skips `@cl-event` lines when extracting
+failure reasons.
 
 The launcher's Terminal sidebar opens by default and saves its visibility
 in launcher preferences. When visible, it starts the local OpenSSH client

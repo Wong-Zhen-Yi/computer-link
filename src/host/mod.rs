@@ -1,5 +1,9 @@
 //! The computer being controlled.
 
+mod clipboard;
+mod input;
+mod updates;
+
 use std::collections::HashSet;
 use std::net::{IpAddr, Ipv4Addr, SocketAddr};
 use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
@@ -7,23 +11,22 @@ use std::sync::{Arc, Condvar, Mutex};
 use std::time::{Duration, Instant};
 
 use anyhow::{Context, Result, anyhow, bail};
-#[cfg(not(any(target_os = "linux", windows, target_os = "macos")))]
-use enigo::{Axis, Coordinate, Direction, Enigo, Keyboard, Mouse};
-#[cfg(any(target_os = "linux", windows))]
-use enigo::{Enigo, Keyboard};
 use gstreamer as gst;
 use gstreamer::prelude::*;
 use gstreamer_app::{AppSink, AppSinkCallbacks};
 use tokio::sync::{Semaphore, mpsc, oneshot, watch};
 use tokio::task::JoinSet;
 
+use self::clipboard::{accept_clipboard, sync_clipboard};
+use self::input::inject;
+use self::updates::propagate_updates;
 use crate::media::{self, Pipe};
 use crate::profile::{PathHint, Profile};
-use crate::proto::{self, ClientControl, HostInfo, Input, MouseButton, Reply, Request, VideoFrame};
+use crate::proto::{self, ClientControl, HostInfo, Input, Reply, Request, VideoFrame};
 use crate::telemetry::{self, host::HostTiming};
 use crate::{
-    clipboard, cursor, framelink, gamepad, hosting, lan, net, pacer, power, preview, seat, sync,
-    tailnet, transfer, update,
+    cursor, framelink, gamepad, hosting, lan, net, pacer, power, preview, seat, sync, tailnet,
+    transfer, update,
 };
 
 pub struct Options {
@@ -313,403 +316,6 @@ async fn follow_tailscale(shared: Arc<Shared>) {
     }
 }
 
-const CLIPBOARD_PUSH_TIMEOUT: Duration = Duration::from_secs(3);
-const UPDATE_LOOK_EVERY: Duration = Duration::from_secs(5);
-const UPDATE_FETCH_EVERY: Duration = Duration::from_secs(10 * 60);
-const PEER_SCAN_EVERY: Duration = Duration::from_secs(60);
-const PEER_PROBE_TIMEOUT: Duration = Duration::from_secs(4);
-const PEER_PROBE_RETRY_AFTER: Duration = Duration::from_secs(5 * 60);
-
-enum PeerUpdateResult {
-    ProbeFailed { peer_id: String },
-    Done { peer_id: String, upstream: String },
-}
-
-/// Watches for new commits on the configured upstream branch and requests
-/// updates on other online Tailscale hosting devices that run a different
-/// commit. Also updates this host in the background when idle.
-async fn propagate_updates(shared: Arc<Shared>) {
-    if let Some(why) = update::unavailable() {
-        log::debug!("background update propagation unavailable: {why}");
-        return;
-    }
-    tokio::time::sleep(UPDATE_LOOK_EVERY).await;
-    let mut tracker = update::PeerUpdateTracker::new();
-    let mut remote_stamp = update::remote_stamp();
-    let mut last_fetch: Option<Instant> = None;
-    let mut last_peer_scan: Option<Instant> = None;
-    let mut peer_tasks: JoinSet<PeerUpdateResult> = JoinSet::new();
-    let mut self_update: Option<tokio::task::JoinHandle<()>> = None;
-
-    loop {
-        tokio::select! {
-            Some(result) = peer_tasks.join_next(), if !peer_tasks.is_empty() => {
-                match result {
-                    Ok(PeerUpdateResult::ProbeFailed { peer_id }) => {
-                        tracker.finish_probe_failed(&peer_id, Instant::now());
-                    }
-                    Ok(PeerUpdateResult::Done { peer_id, upstream }) => {
-                        tracker.finish_done(&peer_id, &upstream);
-                    }
-                    Err(e) => {
-                        log::debug!("peer update task ended unexpectedly: {e}");
-                    }
-                }
-                continue;
-            }
-            _ = tokio::time::sleep(UPDATE_LOOK_EVERY) => {}
-        }
-
-        if self_update.as_ref().is_some_and(|job| job.is_finished()) {
-            self_update = None;
-        }
-
-        let next_stamp = update::remote_stamp();
-        let moved = remote_stamp.is_some() && next_stamp != remote_stamp;
-        remote_stamp = next_stamp;
-
-        let fetch_due = moved || last_fetch.is_none_or(|at| at.elapsed() >= UPDATE_FETCH_EVERY);
-        if fetch_due {
-            last_fetch = Some(Instant::now());
-            let fetched = tokio::task::spawn_blocking(update::fetch_upstream_commit).await;
-            remote_stamp = update::remote_stamp();
-            match fetched {
-                Ok(Ok(upstream)) => {
-                    if tracker.set_upstream(upstream.clone()) {
-                        log::info!(
-                            "upstream commit is {}, checking other devices for updates",
-                            update::short(&upstream)
-                        );
-                        last_peer_scan = None;
-                    }
-                }
-                Ok(Err(e)) => {
-                    log::debug!("could not check upstream for peer updates: {e:#}");
-                }
-                Err(e) => {
-                    log::debug!("upstream check task failed: {e}");
-                }
-            }
-        }
-
-        if let Some(upstream) = tracker.upstream().map(str::to_owned) {
-            if last_peer_scan.is_none_or(|at| at.elapsed() >= PEER_SCAN_EVERY) {
-                last_peer_scan = Some(Instant::now());
-                if let Ok(status) = tailnet::status().await {
-                    let now = Instant::now();
-                    for node in status.hosts() {
-                        if !node.online {
-                            continue;
-                        }
-                        let Some(ip) = node.ipv4() else {
-                            continue;
-                        };
-                        let peer_id = node.id.clone();
-                        if !tracker.should_probe(&peer_id, now, PEER_PROBE_RETRY_AFTER) {
-                            continue;
-                        }
-                        tracker.mark_in_flight(peer_id.clone());
-                        let name = node.short_name().to_string();
-                        let addr = SocketAddr::new(ip, shared.port);
-                        let upstream = upstream.clone();
-                        peer_tasks.spawn(async move {
-                            probe_and_update_peer(peer_id, name, addr, upstream).await
-                        });
-                    }
-                }
-            }
-
-            if self_update.is_none()
-                && update::differs(Some(&upstream))
-                && !update::failed_before(&upstream)
-                && !*shared.in_session.borrow()
-                && !update::fullscreen_app()
-                && let Some(program) = shared.program.clone()
-                && !program.replaced()
-            {
-                self_update = Some(tokio::spawn(async move {
-                    match tokio::task::spawn_blocking(move || {
-                        update::install_for_host_auto(&program)
-                    })
-                    .await
-                    {
-                        Ok(Ok(Some(commit))) => {
-                            log::info!(
-                                "installed {} in the background; host will restart when idle",
-                                update::short(&commit)
-                            );
-                        }
-                        Ok(Ok(None)) => {}
-                        Ok(Err(e)) => {
-                            log::warn!("automatic host update failed: {e:#}");
-                        }
-                        Err(e) => {
-                            log::debug!("automatic host update task failed: {e}");
-                        }
-                    }
-                }));
-            }
-        }
-    }
-}
-
-async fn probe_and_update_peer(
-    peer_id: String,
-    name: String,
-    addr: SocketAddr,
-    upstream: String,
-) -> PeerUpdateResult {
-    let endpoint = match net::client() {
-        Ok(endpoint) => endpoint,
-        Err(e) => {
-            log::debug!("could not create client for peer update probe to {name}: {e:#}");
-            return PeerUpdateResult::ProbeFailed { peer_id };
-        }
-    };
-    let probed = tokio::time::timeout(
-        PEER_PROBE_TIMEOUT,
-        crate::client::probe(&endpoint, addr, None),
-    )
-    .await;
-    endpoint.close(0u32.into(), b"probe done");
-    let probed = match probed {
-        Ok(Ok(probed)) => probed,
-        Ok(Err(e)) => {
-            log::debug!("peer update probe to {name} failed: {e:#}");
-            return PeerUpdateResult::ProbeFailed { peer_id };
-        }
-        Err(_) => {
-            log::debug!("peer update probe to {name} timed out");
-            return PeerUpdateResult::ProbeFailed { peer_id };
-        }
-    };
-    if !update::peer_needs_update(&upstream, probed.commit.as_deref(), probed.can_update) {
-        return PeerUpdateResult::Done { peer_id, upstream };
-    }
-    log::info!(
-        "requesting Computer Link update on {name} (runs {}, upstream {})",
-        probed.commit.as_deref().map_or("unknown", update::short),
-        update::short(&upstream),
-    );
-    match crate::client::request_update(addr).await {
-        Ok(crate::client::UpdateOutcome::Installed(commit)) => {
-            log::info!(
-                "updated Computer Link on {name} to {}",
-                update::short(&commit)
-            );
-        }
-        Ok(crate::client::UpdateOutcome::Current) => {
-            log::debug!("{name} is already up to date");
-        }
-        Ok(crate::client::UpdateOutcome::RestartPending) => {
-            log::info!("{name} already installed an update and is waiting to restart");
-        }
-        Err(e) => {
-            log::warn!("automatic update on {name} failed: {e:#}");
-        }
-    }
-    PeerUpdateResult::Done { peer_id, upstream }
-}
-
-fn clipboard_sync_enabled() -> bool {
-    crate::settings::Settings::read()
-        .map(|s| s.clipboard_sync)
-        .unwrap_or(true)
-}
-
-async fn accept_clipboard(send: &mut quinn::SendStream, device: &str, text: String) -> Result<()> {
-    if text.len() > clipboard::MAX_TEXT {
-        return reply(send, Reply::Refused("clipboard text is too large".into())).await;
-    }
-    if !clipboard_sync_enabled() {
-        return reply(
-            send,
-            Reply::Refused("clipboard sync is turned off on this device".into()),
-        )
-        .await;
-    }
-    let response =
-        match tokio::task::spawn_blocking(move || clipboard::apply_external(&text)).await? {
-            Ok(true) => {
-                log::debug!("synced clipboard from {device}");
-                Reply::Clipboard
-            }
-            Ok(false) => Reply::Refused("could not write to the local clipboard".into()),
-            Err(e) => Reply::Refused(format!("{e:#}")),
-        };
-    reply(send, response).await
-}
-
-/// Watches local clipboard copies and pushes each one to this user's other
-/// online hosting devices in the background, even when the launcher is closed.
-async fn sync_clipboard(shared: Arc<Shared>) {
-    let mut watcher = match clipboard::Watcher::start() {
-        Ok(watcher) => watcher,
-        Err(e) => {
-            log::debug!("could not start background clipboard watcher: {e}");
-            return;
-        }
-    };
-    while let Some(text) = watcher.next().await {
-        if !clipboard_sync_enabled() {
-            continue;
-        }
-        broadcast_clipboard(shared.port, text).await;
-    }
-}
-
-async fn broadcast_clipboard(port: u16, text: String) {
-    let mut tailnet_targets: Vec<(String, SocketAddr)> = Vec::new();
-    let mut pushed_names: HashSet<String> = HashSet::new();
-    if let Ok(status) = tailnet::status().await {
-        for node in status.hosts() {
-            if node.online
-                && let Some(ip) = node.ipv4()
-            {
-                let name = node.short_name().to_string();
-                pushed_names.insert(name.to_ascii_lowercase());
-                tailnet_targets.push((name, SocketAddr::new(ip, port)));
-            }
-        }
-    }
-
-    let lan_targets: Vec<lan::saved::SavedHost> = lan::saved::saved_hosts()
-        .into_iter()
-        .filter(|host| !pushed_names.contains(&host.name.to_ascii_lowercase()))
-        .collect();
-
-    if tailnet_targets.is_empty() && lan_targets.is_empty() {
-        return;
-    }
-
-    let mut tasks = JoinSet::new();
-    if !tailnet_targets.is_empty()
-        && let Ok(endpoint) = net::client_for(net::Traffic::Desktop)
-    {
-        for (name, addr) in tailnet_targets {
-            let endpoint = endpoint.clone();
-            let text = text.clone();
-            tasks.spawn(async move {
-                if let Err(e) = push_clipboard_tailscale(&endpoint, addr, text).await {
-                    log::debug!("background clipboard push to {name} failed: {e:#}");
-                }
-            });
-        }
-    }
-
-    if !lan_targets.is_empty() {
-        let local: Vec<(Ipv4Addr, u8)> = lan::addresses()
-            .into_iter()
-            .map(|(_, ip, prefix)| (ip, prefix))
-            .collect();
-        for host in lan_targets {
-            let pairs = lan::routes(&local, &host.addresses);
-            if pairs.is_empty() {
-                continue;
-            }
-            let text = text.clone();
-            tasks.spawn(async move {
-                let name = host.name.clone();
-                if let Err(e) = push_clipboard_lan(&host, &pairs, port, text).await {
-                    log::debug!("background LAN clipboard push to {name} failed: {e:#}");
-                }
-            });
-        }
-    }
-
-    while tasks.join_next().await.is_some() {}
-}
-
-async fn push_clipboard_tailscale(
-    endpoint: &quinn::Endpoint,
-    addr: SocketAddr,
-    text: String,
-) -> Result<()> {
-    let conn = tokio::time::timeout(
-        CLIPBOARD_PUSH_TIMEOUT,
-        endpoint.connect(addr, net::CERT_NAME)?,
-    )
-    .await
-    .map_err(|_| anyhow!("timed out connecting to {addr}"))??;
-    let result = tokio::time::timeout(
-        CLIPBOARD_PUSH_TIMEOUT,
-        send_clipboard_request(&conn, Request::Clipboard { text }),
-    )
-    .await
-    .map_err(|_| anyhow!("timed out pushing clipboard to {addr}"))?;
-    conn.close(0u32.into(), b"done");
-    result
-}
-
-async fn push_clipboard_lan(
-    host: &lan::saved::SavedHost,
-    pairs: &[(Ipv4Addr, Ipv4Addr)],
-    port: u16,
-    text: String,
-) -> Result<()> {
-    let mut last_err = anyhow!("no reachable LAN route");
-    for &(mine, theirs) in pairs {
-        let endpoint = match net::lan_client(
-            SocketAddr::from((mine, 0)),
-            host.certificate.clone(),
-            net::Traffic::Desktop,
-        ) {
-            Ok(ep) => ep,
-            Err(e) => {
-                last_err = e;
-                continue;
-            }
-        };
-        let remote = SocketAddr::from((theirs, port));
-        let connecting = match endpoint.connect(remote, net::CERT_NAME) {
-            Ok(c) => c,
-            Err(e) => {
-                last_err = e.into();
-                continue;
-            }
-        };
-        match tokio::time::timeout(CLIPBOARD_PUSH_TIMEOUT, connecting).await {
-            Ok(Ok(conn)) => {
-                let result = tokio::time::timeout(
-                    CLIPBOARD_PUSH_TIMEOUT,
-                    send_clipboard_request(
-                        &conn,
-                        Request::LanClipboard {
-                            ticket: host.key,
-                            text: text.clone(),
-                        },
-                    ),
-                )
-                .await
-                .map_err(|_| anyhow!("timed out pushing clipboard to {remote}"))?;
-                conn.close(0u32.into(), b"done");
-                return result;
-            }
-            Ok(Err(e)) => last_err = e.into(),
-            Err(_) => last_err = anyhow!("timed out connecting to {remote}"),
-        }
-    }
-    Err(last_err)
-}
-
-async fn send_clipboard_request(conn: &quinn::Connection, request: Request) -> Result<()> {
-    let (mut send, mut recv) = conn.open_bi().await?;
-    proto::write_msg(
-        &mut send,
-        &proto::Hello {
-            version: proto::VERSION,
-            request,
-        },
-    )
-    .await?;
-    let _ = send.finish();
-    match proto::read_msg::<Reply>(&mut recv).await? {
-        Some(Reply::Clipboard) => Ok(()),
-        Some(Reply::Refused(why)) => bail!("{why}"),
-        other => bail!("unexpected clipboard reply: {other:?}"),
-    }
-}
-
 fn publish(state: &watch::Sender<hosting::State>, next: hosting::State) {
     state.send_if_modified(|current| {
         if *current == next {
@@ -721,8 +327,8 @@ fn publish(state: &watch::Sender<hosting::State>, next: hosting::State) {
     });
 }
 
-struct Shared {
-    port: u16,
+pub(super) struct Shared {
+    pub(super) port: u16,
     /// The host's Tailscale identity, or why it has none right now.
     tailnet: Mutex<Result<Identity, String>>,
     /// The viewer holding the single desktop session slot.
@@ -1070,12 +676,21 @@ async fn handle(
         (Some(peer), Request::Probe) => {
             let choice = crate::routes::exchange(peer.device, extensions.route_note.choice).await;
             let note = proto::RouteNote { choice };
-            return reply_with(
-                &mut send,
-                Reply::Info(shared.info()),
-                (build(), note, shared.program.is_some()),
-            )
+            let _ = tokio::time::timeout(Duration::from_secs(2), async {
+                proto::write_probe_reply(
+                    &mut send,
+                    shared.info(),
+                    build(),
+                    note,
+                    Some(shared.program.is_some()),
+                )
+                .await?;
+                send.finish()?;
+                let _ = send.stopped().await;
+                anyhow::Ok(())
+            })
             .await;
+            return Ok(());
         }
         (Some(_), Request::Performance { build, sample }) => {
             let sample = crate::performance::Sample {
@@ -1237,14 +852,14 @@ async fn handle(
         (Some(_), Request::Folders { path }) => {
             match tokio::task::spawn_blocking(move || transfer::list_dir(path.as_deref())).await? {
                 Ok((list, files, dates)) => {
-                    let listing = Reply::Folders(list);
-                    // Keep the existing listing if dates would exceed the frame budget.
-                    let bytes = postcard::to_stdvec(&(&listing, &files, &dates))?.len();
-                    return if bytes <= proto::MAX_MESSAGE {
-                        reply_with(&mut send, listing, (&files, &dates)).await
-                    } else {
-                        reply_with(&mut send, listing, &files).await
-                    };
+                    let _ = tokio::time::timeout(Duration::from_secs(2), async {
+                        proto::write_folders_reply(&mut send, list, files, dates).await?;
+                        send.finish()?;
+                        let _ = send.stopped().await;
+                        anyhow::Ok(())
+                    })
+                    .await;
+                    return Ok(());
                 }
                 Err(e) => return reply(&mut send, Reply::Refused(format!("{e:#}"))).await,
             }
@@ -1306,7 +921,15 @@ async fn handle(
                     let choice =
                         crate::routes::exchange(device, extensions.route_note.choice).await;
                     let note = proto::RouteNote { choice };
-                    reply_with(&mut send, Reply::Info(shared.info()), (build(), note)).await
+                    let _ = tokio::time::timeout(Duration::from_secs(2), async {
+                        proto::write_probe_reply(&mut send, shared.info(), build(), note, None)
+                            .await?;
+                        send.finish()?;
+                        let _ = send.stopped().await;
+                        anyhow::Ok(())
+                    })
+                    .await;
+                    Ok(())
                 }
                 None => {
                     let why = "this computer's LAN pairing is no longer valid";
@@ -1423,11 +1046,17 @@ async fn accept_files(
     // listings flow from here, so give them the file connection's window.
     conn.set_send_window(net::FILES_SEND_WINDOW);
     // Viewers that know `FileFeatures` / `MultipathFeatures` read them after the reply; others ignore them.
+    let (host_name, folder_str) = match response {
+        Reply::Files { host, folder } => (host, folder),
+        _ => unreachable!(),
+    };
     tokio::time::timeout(Duration::from_secs(2), async {
-        proto::write_msg_with(
+        proto::write_files_reply(
             &mut send,
-            &response,
-            &(transfer::FEATURES, transfer::MULTIPATH_FEATURES),
+            host_name,
+            folder_str,
+            transfer::FEATURES,
+            transfer::MULTIPATH_FEATURES,
         )
         .await?;
         send.finish()?;
@@ -1459,15 +1088,15 @@ async fn accept_sync(
     // transport, whose 1 MB window would cap a pull at about 1 MB per round
     // trip, so give it the file connection's window.
     conn.set_send_window(net::FILES_SEND_WINDOW);
-    let response = Reply::Files {
-        host: shared.name(),
-        folder: root.display().to_string(),
-    };
+    let host_name = shared.name();
+    let folder_str = root.display().to_string();
     tokio::time::timeout(Duration::from_secs(2), async {
-        proto::write_msg_with(
+        proto::write_files_reply(
             &mut send,
-            &response,
-            &(transfer::FEATURES, transfer::MULTIPATH_FEATURES),
+            host_name,
+            folder_str,
+            transfer::FEATURES,
+            transfer::MULTIPATH_FEATURES,
         )
         .await?;
         send.finish()?;
@@ -1486,7 +1115,7 @@ fn build() -> proto::HostBuild {
     }
 }
 
-async fn reply(send: &mut quinn::SendStream, reply: Reply) -> Result<()> {
+pub(super) async fn reply(send: &mut quinn::SendStream, reply: Reply) -> Result<()> {
     reply_with(send, reply, ()).await
 }
 
@@ -1548,7 +1177,7 @@ fn pack_size(width: u32, height: u32) -> u64 {
     (u64::from(width) << 32) | u64::from(height)
 }
 
-fn unpack_size(packed: u64) -> (u32, u32) {
+pub(super) fn unpack_size(packed: u64) -> (u32, u32) {
     ((packed >> 32) as u32, packed as u32)
 }
 
@@ -2282,18 +1911,15 @@ async fn session(
             Startup::Closed => return Ok(()),
         };
     let result = async {
-        let accepted = Reply::Accepted(desktop.accepted.clone());
         tokio::time::timeout_at(
             desktop.deadline + Duration::from_secs(1),
-            proto::write_msg_with(
+            proto::write_accepted_reply(
                 &mut ctl_send,
-                &accepted,
-                &(
-                    transfer::FEATURES,
-                    proto::InputFeatures { text: true },
-                    proto::MediaFeatures { timings },
-                    desktop.gamepad_features,
-                ),
+                desktop.accepted.clone(),
+                transfer::FEATURES,
+                proto::InputFeatures { text: true },
+                proto::MediaFeatures { timings },
+                desktop.gamepad_features,
             ),
         )
         .await??;
@@ -2325,12 +1951,13 @@ async fn session(
                 match msg {
                     ClientControl::RequestKeyframe => keyframes.request(),
                     ClientControl::EnableClipboard => {
-                        let result = match clipboard::Sync::start(clipboard::Side::Host) {
-                            Ok(mut clipboard) => {
-                                clipboard.exchange(&mut ctl_send, &mut ctl_recv).await
-                            }
-                            Err(e) => Err(e.into()),
-                        };
+                        let result =
+                            match crate::clipboard::Sync::start(crate::clipboard::Side::Host) {
+                                Ok(mut clipboard) => {
+                                    clipboard.exchange(&mut ctl_send, &mut ctl_recv).await
+                                }
+                                Err(e) => Err(e.into()),
+                            };
                         if let Err(e) = result {
                             log::debug!("clipboard sync ended: {e:#}");
                         }
@@ -2432,1078 +2059,9 @@ async fn session(
     result
 }
 
-/// Platform input injector. On Linux X11, hot-path mouse/key/button events go
-/// straight over a persistent `x11rb` XTEST connection with batched `flush()`
-/// (avoiding `enigo`'s per-event `list_input_devices()` + `sync()` round trips),
-/// while `Input::Text` still uses `enigo`.
-#[cfg(target_os = "linux")]
-struct Injector {
-    conn: x11rb::rust_connection::RustConnection,
-    enigo: Option<Enigo>,
-}
-
-#[cfg(target_os = "linux")]
-impl Injector {
-    fn new() -> Result<Self, String> {
-        use x11rb::protocol::xtest::ConnectionExt as _;
-        let (conn, _) = x11rb::connect(None).map_err(|e| {
-            format!("cannot control the desktop's keyboard and mouse; check input permissions: {e}")
-        })?;
-        conn.xtest_get_version(2, 1)
-            .map_err(|e| format!("X11 XTEST extension unavailable: {e}"))?
-            .reply()
-            .map_err(|e| format!("X11 XTEST extension unavailable: {e}"))?;
-        Ok(Self { conn, enigo: None })
-    }
-
-    fn move_abs(&mut self, x: f32, y: f32, screen: (u32, u32)) -> Result<(), ()> {
-        use x11rb::protocol::xproto::MOTION_NOTIFY_EVENT;
-        use x11rb::protocol::xtest::ConnectionExt as _;
-        let w = screen.0.max(1) as f32;
-        let h = screen.1.max(1) as f32;
-        let px = (x.clamp(0.0, 1.0) * (w - 1.0)).round() as i32;
-        let py = (y.clamp(0.0, 1.0) * (h - 1.0)).round() as i32;
-        let x = px.clamp(i16::MIN as i32, i16::MAX as i32) as i16;
-        let y = py.clamp(i16::MIN as i32, i16::MAX as i32) as i16;
-        self.conn
-            .xtest_fake_input(
-                MOTION_NOTIFY_EVENT,
-                0,
-                x11rb::CURRENT_TIME,
-                x11rb::NONE,
-                x,
-                y,
-                0,
-            )
-            .map_err(|_| ())?;
-        Ok(())
-    }
-
-    fn move_rel(&mut self, dx: i32, dy: i32) -> Result<(), ()> {
-        use x11rb::protocol::xproto::MOTION_NOTIFY_EVENT;
-        use x11rb::protocol::xtest::ConnectionExt as _;
-        let x = dx.clamp(i16::MIN as i32, i16::MAX as i32) as i16;
-        let y = dy.clamp(i16::MIN as i32, i16::MAX as i32) as i16;
-        self.conn
-            .xtest_fake_input(
-                MOTION_NOTIFY_EVENT,
-                1,
-                x11rb::CURRENT_TIME,
-                x11rb::NONE,
-                x,
-                y,
-                0,
-            )
-            .map_err(|_| ())?;
-        Ok(())
-    }
-
-    fn button(&mut self, button: MouseButton, down: bool) -> Result<(), ()> {
-        use x11rb::protocol::xproto::{BUTTON_PRESS_EVENT, BUTTON_RELEASE_EVENT};
-        use x11rb::protocol::xtest::ConnectionExt as _;
-        let type_ = if down {
-            BUTTON_PRESS_EVENT
-        } else {
-            BUTTON_RELEASE_EVENT
-        };
-        let detail = match button {
-            MouseButton::Left => 1,
-            MouseButton::Middle => 2,
-            MouseButton::Right => 3,
-            MouseButton::Back => 8,
-            MouseButton::Forward => 9,
-        };
-        self.conn
-            .xtest_fake_input(type_, detail, x11rb::CURRENT_TIME, x11rb::NONE, 0, 0, 0)
-            .map_err(|_| ())?;
-        Ok(())
-    }
-
-    fn scroll(&mut self, dx: i32, dy: i32) -> Result<(), ()> {
-        use x11rb::protocol::xproto::{BUTTON_PRESS_EVENT, BUTTON_RELEASE_EVENT};
-        use x11rb::protocol::xtest::ConnectionExt as _;
-        let click = |detail: u8, count: i32| -> Result<(), ()> {
-            for _ in 0..count.unsigned_abs().min(64) {
-                self.conn
-                    .xtest_fake_input(
-                        BUTTON_PRESS_EVENT,
-                        detail,
-                        x11rb::CURRENT_TIME,
-                        x11rb::NONE,
-                        0,
-                        0,
-                        0,
-                    )
-                    .map_err(|_| ())?;
-                self.conn
-                    .xtest_fake_input(
-                        BUTTON_RELEASE_EVENT,
-                        detail,
-                        x11rb::CURRENT_TIME,
-                        x11rb::NONE,
-                        0,
-                        0,
-                        0,
-                    )
-                    .map_err(|_| ())?;
-            }
-            Ok(())
-        };
-        if dy != 0 {
-            click(if dy > 0 { 5 } else { 4 }, dy)?;
-        }
-        if dx != 0 {
-            click(if dx > 0 { 7 } else { 6 }, dx)?;
-        }
-        Ok(())
-    }
-
-    fn key(&mut self, raw: u16, down: bool) -> Result<(), ()> {
-        use x11rb::protocol::xproto::{KEY_PRESS_EVENT, KEY_RELEASE_EVENT};
-        use x11rb::protocol::xtest::ConnectionExt as _;
-        let detail = u8::try_from(raw).map_err(|_| ())?;
-        let type_ = if down {
-            KEY_PRESS_EVENT
-        } else {
-            KEY_RELEASE_EVENT
-        };
-        self.conn
-            .xtest_fake_input(type_, detail, x11rb::CURRENT_TIME, x11rb::NONE, 0, 0, 0)
-            .map_err(|_| ())?;
-        Ok(())
-    }
-
-    fn text(&mut self, text: &str) -> Result<(), ()> {
-        let _ = self.flush();
-        let enigo = match &mut self.enigo {
-            Some(enigo) => enigo,
-            None => {
-                let settings = enigo::Settings {
-                    linux_delay: 0,
-                    ..Default::default()
-                };
-                let created = Enigo::new(&settings).map_err(|_| ())?;
-                self.enigo.insert(created)
-            }
-        };
-        enigo.text(text).map_err(|_| ())
-    }
-
-    fn flush(&mut self) -> Result<(), ()> {
-        use x11rb::connection::Connection as _;
-        self.conn.flush().map_err(|_| ())?;
-        while self.conn.poll_for_event().ok().flatten().is_some() {}
-        Ok(())
-    }
-}
-
-/// Windows input injector using batched `SendInput` for hot-path mouse,
-/// scroll, button and scancode key events, keeping `enigo` only for
-/// `Input::Text`. Sending raw `MOUSEEVENTF_MOVE` (without `MOUSEEVENTF_ABSOLUTE`)
-/// delivers true relative deltas to 3D/FPS games; `enigo`'s default converts
-/// relative moves into absolute coordinates, which breaks cursor-locked aiming.
-#[cfg(windows)]
-struct Injector {
-    pending: Vec<windows_sys::Win32::UI::Input::KeyboardAndMouse::INPUT>,
-    enigo: Option<Enigo>,
-}
-
-#[cfg(windows)]
-impl Injector {
-    fn new() -> Result<Self, String> {
-        Ok(Self {
-            pending: Vec::with_capacity(16),
-            enigo: None,
-        })
-    }
-
-    fn push_mouse(
-        &mut self,
-        dx: i32,
-        dy: i32,
-        mouse_data: u32,
-        flags: windows_sys::Win32::UI::Input::KeyboardAndMouse::MOUSE_EVENT_FLAGS,
-    ) {
-        use windows_sys::Win32::UI::Input::KeyboardAndMouse::{
-            INPUT, INPUT_0, INPUT_MOUSE, MOUSEINPUT,
-        };
-        self.pending.push(INPUT {
-            r#type: INPUT_MOUSE,
-            Anonymous: INPUT_0 {
-                mi: MOUSEINPUT {
-                    dx,
-                    dy,
-                    mouseData: mouse_data,
-                    dwFlags: flags,
-                    time: 0,
-                    dwExtraInfo: 0,
-                },
-            },
-        });
-    }
-
-    fn move_abs(&mut self, x: f32, y: f32, _screen: (u32, u32)) -> Result<(), ()> {
-        use windows_sys::Win32::UI::Input::KeyboardAndMouse::{
-            MOUSEEVENTF_ABSOLUTE, MOUSEEVENTF_MOVE,
-        };
-        let dx = (x.clamp(0.0, 1.0) * 65535.0).round() as i32;
-        let dy = (y.clamp(0.0, 1.0) * 65535.0).round() as i32;
-        self.push_mouse(dx, dy, 0, MOUSEEVENTF_MOVE | MOUSEEVENTF_ABSOLUTE);
-        Ok(())
-    }
-
-    fn move_rel(&mut self, dx: i32, dy: i32) -> Result<(), ()> {
-        use windows_sys::Win32::UI::Input::KeyboardAndMouse::MOUSEEVENTF_MOVE;
-        self.push_mouse(dx, dy, 0, MOUSEEVENTF_MOVE);
-        Ok(())
-    }
-
-    fn button(&mut self, button: MouseButton, down: bool) -> Result<(), ()> {
-        use windows_sys::Win32::UI::Input::KeyboardAndMouse::{
-            MOUSEEVENTF_LEFTDOWN, MOUSEEVENTF_LEFTUP, MOUSEEVENTF_MIDDLEDOWN, MOUSEEVENTF_MIDDLEUP,
-            MOUSEEVENTF_RIGHTDOWN, MOUSEEVENTF_RIGHTUP, MOUSEEVENTF_XDOWN, MOUSEEVENTF_XUP,
-        };
-        use windows_sys::Win32::UI::WindowsAndMessaging::{XBUTTON1, XBUTTON2};
-        let (flags, data) = match (button, down) {
-            (MouseButton::Left, true) => (MOUSEEVENTF_LEFTDOWN, 0),
-            (MouseButton::Left, false) => (MOUSEEVENTF_LEFTUP, 0),
-            (MouseButton::Right, true) => (MOUSEEVENTF_RIGHTDOWN, 0),
-            (MouseButton::Right, false) => (MOUSEEVENTF_RIGHTUP, 0),
-            (MouseButton::Middle, true) => (MOUSEEVENTF_MIDDLEDOWN, 0),
-            (MouseButton::Middle, false) => (MOUSEEVENTF_MIDDLEUP, 0),
-            (MouseButton::Back, true) => (MOUSEEVENTF_XDOWN, u32::from(XBUTTON1)),
-            (MouseButton::Back, false) => (MOUSEEVENTF_XUP, u32::from(XBUTTON1)),
-            (MouseButton::Forward, true) => (MOUSEEVENTF_XDOWN, u32::from(XBUTTON2)),
-            (MouseButton::Forward, false) => (MOUSEEVENTF_XUP, u32::from(XBUTTON2)),
-        };
-        self.push_mouse(0, 0, data, flags);
-        Ok(())
-    }
-
-    fn scroll(&mut self, dx: i32, dy: i32) -> Result<(), ()> {
-        use windows_sys::Win32::UI::Input::KeyboardAndMouse::{
-            MOUSEEVENTF_HWHEEL, MOUSEEVENTF_WHEEL,
-        };
-        use windows_sys::Win32::UI::WindowsAndMessaging::WHEEL_DELTA;
-        if dy != 0 {
-            let delta = (-dy).saturating_mul(WHEEL_DELTA as i32) as u32;
-            self.push_mouse(0, 0, delta, MOUSEEVENTF_WHEEL);
-        }
-        if dx != 0 {
-            let delta = dx.saturating_mul(WHEEL_DELTA as i32) as u32;
-            self.push_mouse(0, 0, delta, MOUSEEVENTF_HWHEEL);
-        }
-        Ok(())
-    }
-
-    fn key(&mut self, raw: u16, down: bool) -> Result<(), ()> {
-        use windows_sys::Win32::UI::Input::KeyboardAndMouse::{
-            INPUT, INPUT_0, INPUT_KEYBOARD, KEYBDINPUT, KEYEVENTF_EXTENDEDKEY, KEYEVENTF_KEYUP,
-            KEYEVENTF_SCANCODE,
-        };
-        let extended = matches!(raw & 0xFF00, 0xE000 | 0xE100);
-        let mut flags = KEYEVENTF_SCANCODE;
-        if extended {
-            flags |= KEYEVENTF_EXTENDEDKEY;
-        }
-        if !down {
-            flags |= KEYEVENTF_KEYUP;
-        }
-        self.pending.push(INPUT {
-            r#type: INPUT_KEYBOARD,
-            Anonymous: INPUT_0 {
-                ki: KEYBDINPUT {
-                    wVk: 0,
-                    wScan: raw & 0x00FF,
-                    dwFlags: flags,
-                    time: 0,
-                    dwExtraInfo: 0,
-                },
-            },
-        });
-        Ok(())
-    }
-
-    fn text(&mut self, text: &str) -> Result<(), ()> {
-        let _ = self.flush();
-        let enigo = match &mut self.enigo {
-            Some(enigo) => enigo,
-            None => {
-                let created = Enigo::new(&enigo::Settings::default()).map_err(|_| ())?;
-                self.enigo.insert(created)
-            }
-        };
-        enigo.text(text).map_err(|_| ())
-    }
-
-    fn flush(&mut self) -> Result<(), ()> {
-        use windows_sys::Win32::UI::Input::KeyboardAndMouse::{INPUT, SendInput};
-        if self.pending.is_empty() {
-            return Ok(());
-        }
-        let count = u32::try_from(self.pending.len()).map_err(|_| ())?;
-        // SAFETY: `pending` holds `count` valid `INPUT` records for the call.
-        let sent = unsafe {
-            SendInput(
-                count,
-                self.pending.as_ptr(),
-                std::mem::size_of::<INPUT>() as i32,
-            )
-        };
-        self.pending.clear();
-        if sent == count { Ok(()) } else { Err(()) }
-    }
-}
-
-/// Maps a normalized `[0.0, 1.0]` pointer position into macOS Quartz global
-/// display coordinates (logical points rather than Retina backing pixels).
-#[cfg_attr(not(target_os = "macos"), allow(dead_code))]
-fn macos_abs_point(
-    x: f32,
-    y: f32,
-    origin_x: f64,
-    origin_y: f64,
-    width: f64,
-    height: f64,
-) -> (f64, f64) {
-    let w = width.max(1.0);
-    let h = height.max(1.0);
-    let px = origin_x + f64::from(x.clamp(0.0, 1.0)) * (w - 1.0);
-    let py = origin_y + f64::from(y.clamp(0.0, 1.0)) * (h - 1.0);
-    (px.round(), py.round())
-}
-
-/// Tracks macOS `CGEventFlags` from injected virtual keycodes, preserving
-/// left/right modifier bits independently so releasing one Shift/Ctrl/Alt/Cmd
-/// while the other side is still held keeps the modifier active.
-#[cfg_attr(not(target_os = "macos"), allow(dead_code))]
-#[derive(Default)]
-struct MacModifierFlags {
-    device_bits: u64,
-    fn_held: bool,
-}
-
-#[cfg_attr(not(target_os = "macos"), allow(dead_code))]
-impl MacModifierFlags {
-    const NON_COALESCED: u64 = 0x0000_0100;
-    const HID_MARKER: u64 = 0x2000_0000;
-
-    // Device-independent modifier flags (IOKit IOLLEvent.h / CGEventFlags).
-    const ALPHA_SHIFT: u64 = 0x0001_0000;
-    const SHIFT: u64 = 0x0002_0000;
-    const CONTROL: u64 = 0x0004_0000;
-    const ALTERNATE: u64 = 0x0008_0000;
-    const COMMAND: u64 = 0x0010_0000;
-    const NUMERIC_PAD: u64 = 0x0020_0000;
-    const HELP: u64 = 0x0040_0000;
-    const SECONDARY_FN: u64 = 0x0080_0000;
-
-    // Device-dependent left/right modifier bits (IOKit IOLLEvent.h).
-    const L_CONTROL: u64 = 0x0000_0001;
-    const L_SHIFT: u64 = 0x0000_0002;
-    const R_SHIFT: u64 = 0x0000_0004;
-    const L_COMMAND: u64 = 0x0000_0008;
-    const R_COMMAND: u64 = 0x0000_0010;
-    const L_ALT: u64 = 0x0000_0020;
-    const R_ALT: u64 = 0x0000_0040;
-    const ALPHA_SHIFT_STATELESS: u64 = 0x0000_0080;
-    const R_CONTROL: u64 = 0x0000_2000;
-
-    // macOS virtual keycodes (Carbon HIToolbox Events.h).
-    const VK_RIGHT_COMMAND: u16 = 0x36;
-    const VK_COMMAND: u16 = 0x37;
-    const VK_SHIFT: u16 = 0x38;
-    const VK_CAPS_LOCK: u16 = 0x39;
-    const VK_OPTION: u16 = 0x3A;
-    const VK_CONTROL: u16 = 0x3B;
-    const VK_RIGHT_SHIFT: u16 = 0x3C;
-    const VK_RIGHT_OPTION: u16 = 0x3D;
-    const VK_RIGHT_CONTROL: u16 = 0x3E;
-    const VK_FUNCTION: u16 = 0x3F;
-
-    fn flags(&self) -> u64 {
-        let mut out = Self::NON_COALESCED | Self::HID_MARKER | self.device_bits;
-        if self.device_bits & Self::ALPHA_SHIFT_STATELESS != 0 {
-            out |= Self::ALPHA_SHIFT;
-        }
-        if self.device_bits & (Self::L_SHIFT | Self::R_SHIFT) != 0 {
-            out |= Self::SHIFT;
-        }
-        if self.device_bits & (Self::L_CONTROL | Self::R_CONTROL) != 0 {
-            out |= Self::CONTROL;
-        }
-        if self.device_bits & (Self::L_ALT | Self::R_ALT) != 0 {
-            out |= Self::ALTERNATE;
-        }
-        if self.device_bits & (Self::L_COMMAND | Self::R_COMMAND) != 0 {
-            out |= Self::COMMAND;
-        }
-        if self.fn_held {
-            out |= Self::SECONDARY_FN;
-        }
-        out
-    }
-
-    fn is_modifier(keycode: u16) -> bool {
-        matches!(
-            keycode,
-            Self::VK_COMMAND
-                | Self::VK_RIGHT_COMMAND
-                | Self::VK_SHIFT
-                | Self::VK_RIGHT_SHIFT
-                | Self::VK_OPTION
-                | Self::VK_RIGHT_OPTION
-                | Self::VK_CONTROL
-                | Self::VK_RIGHT_CONTROL
-                | Self::VK_CAPS_LOCK
-                | Self::VK_FUNCTION
-        )
-    }
-
-    fn update(&mut self, keycode: u16, down: bool) -> u64 {
-        let set_bit = |bits: &mut u64, mask: u64| {
-            if down {
-                *bits |= mask;
-            } else {
-                *bits &= !mask;
-            }
-        };
-        match keycode {
-            Self::VK_COMMAND => set_bit(&mut self.device_bits, Self::L_COMMAND),
-            Self::VK_RIGHT_COMMAND => set_bit(&mut self.device_bits, Self::R_COMMAND),
-            Self::VK_SHIFT => set_bit(&mut self.device_bits, Self::L_SHIFT),
-            Self::VK_RIGHT_SHIFT => set_bit(&mut self.device_bits, Self::R_SHIFT),
-            Self::VK_OPTION => set_bit(&mut self.device_bits, Self::L_ALT),
-            Self::VK_RIGHT_OPTION => set_bit(&mut self.device_bits, Self::R_ALT),
-            Self::VK_CONTROL => set_bit(&mut self.device_bits, Self::L_CONTROL),
-            Self::VK_RIGHT_CONTROL => set_bit(&mut self.device_bits, Self::R_CONTROL),
-            Self::VK_CAPS_LOCK if down => self.device_bits ^= Self::ALPHA_SHIFT_STATELESS,
-            Self::VK_FUNCTION => self.fn_held = down,
-            _ => {}
-        }
-        self.flags() | Self::transient_key_flags(keycode)
-    }
-
-    /// Flags macOS attaches to keypad, navigation, and function key events
-    /// without mutating persistent modifier state.
-    fn transient_key_flags(keycode: u16) -> u64 {
-        match keycode {
-            // Keypad keys.
-            0x41 | 0x43 | 0x45 | 0x4B | 0x4C | 0x4E | 0x51..=0x59 | 0x5B..=0x5C => {
-                Self::NUMERIC_PAD
-            }
-            // Help key.
-            0x72 => Self::SECONDARY_FN | Self::HELP,
-            // Arrow keys carry both SecondaryFn and NumericPad on macOS.
-            0x7B..=0x7E => Self::SECONDARY_FN | Self::NUMERIC_PAD,
-            // Function keys and Home/PageUp/ForwardDelete/End/PageDown.
-            0x40
-            | 0x47
-            | 0x4F
-            | 0x50
-            | 0x5A
-            | 0x60..=0x65
-            | 0x67
-            | 0x69..=0x6B
-            | 0x6D
-            | 0x6F
-            | 0x71
-            | 0x73..=0x7A => Self::SECONDARY_FN,
-            _ => 0,
-        }
-    }
-}
-
-#[cfg_attr(not(target_os = "macos"), allow(dead_code))]
-#[derive(Debug, PartialEq, Eq)]
-enum MacTextPiece {
-    Tab,
-    Return,
-    Utf16(Vec<u16>),
-}
-
-/// Splits text for macOS `CGEventKeyboardSetUnicodeString`, which truncates
-/// payloads past 20 UTF-16 code units and drops leading control characters.
-/// Never splits a UTF-16 surrogate pair across chunks.
-#[cfg_attr(not(target_os = "macos"), allow(dead_code))]
-fn macos_text_pieces(text: &str) -> Vec<MacTextPiece> {
-    const MAX_UTF16_UNITS: usize = 20;
-    let mut pieces = Vec::new();
-    let mut chunk: Vec<u16> = Vec::new();
-    let mut chars = text.chars().peekable();
-    while let Some(ch) = chars.next() {
-        match ch {
-            '\t' => {
-                if !chunk.is_empty() {
-                    pieces.push(MacTextPiece::Utf16(std::mem::take(&mut chunk)));
-                }
-                pieces.push(MacTextPiece::Tab);
-            }
-            '\r' => {
-                if chars.peek() == Some(&'\n') {
-                    chars.next();
-                }
-                if !chunk.is_empty() {
-                    pieces.push(MacTextPiece::Utf16(std::mem::take(&mut chunk)));
-                }
-                pieces.push(MacTextPiece::Return);
-            }
-            '\n' => {
-                if !chunk.is_empty() {
-                    pieces.push(MacTextPiece::Utf16(std::mem::take(&mut chunk)));
-                }
-                pieces.push(MacTextPiece::Return);
-            }
-            c => {
-                let mut buf = [0u16; 2];
-                let units = c.encode_utf16(&mut buf);
-                if chunk.len() + units.len() > MAX_UTF16_UNITS {
-                    pieces.push(MacTextPiece::Utf16(std::mem::take(&mut chunk)));
-                }
-                chunk.extend_from_slice(units);
-            }
-        }
-    }
-    if !chunk.is_empty() {
-        pieces.push(MacTextPiece::Utf16(chunk));
-    }
-    pieces
-}
-
-/// macOS input injector posting directly through CoreGraphics `CGEvent`.
-///
-/// Avoiding `enigo` on macOS removes its accumulated `20 ms`/event `Drop` sleep
-/// (which stalled session teardown and takeovers), queries logical Quartz point
-/// bounds instead of Retina video pixel dimensions, and avoids calling AppKit's
-/// `NSEvent` methods from this background thread.
-/// Clamps `(x, y)` to the active macOS display layout. If the target lies
-/// inside any active display rect it is preserved as-is; otherwise it is
-/// clamped to the display containing `(cur_x, cur_y)` (or the first display).
-#[cfg_attr(not(target_os = "macos"), allow(dead_code))]
-fn macos_clamp_point(
-    x: f64,
-    y: f64,
-    cur_x: f64,
-    cur_y: f64,
-    displays: &[(f64, f64, f64, f64)],
-) -> (f64, f64) {
-    let contains = |(ox, oy, w, h): (f64, f64, f64, f64), px: f64, py: f64| {
-        let max_x = ox + (w - 1.0).max(0.0);
-        let max_y = oy + (h - 1.0).max(0.0);
-        px >= ox && px <= max_x && py >= oy && py <= max_y
-    };
-    if displays.iter().copied().any(|r| contains(r, x, y)) {
-        return (x, y);
-    }
-    let rect = displays
-        .iter()
-        .copied()
-        .find(|&r| contains(r, cur_x, cur_y))
-        .or_else(|| displays.first().copied())
-        .unwrap_or((0.0, 0.0, 1.0, 1.0));
-    let (ox, oy, w, h) = rect;
-    let max_x = ox + (w - 1.0).max(0.0);
-    let max_y = oy + (h - 1.0).max(0.0);
-    (x.clamp(ox, max_x), y.clamp(oy, max_y))
-}
-
-#[cfg(target_os = "macos")]
-struct Injector {
-    source: core_graphics::event_source::CGEventSource,
-    flags: MacModifierFlags,
-    pressed: u8,
-    cursor: Option<(core_graphics::display::CGPoint, Instant)>,
-    clicks: [(i64, Option<(Instant, f64, f64)>); 5],
-}
-
-#[cfg(target_os = "macos")]
-impl Injector {
-    const DOUBLE_CLICK_WINDOW: Duration = Duration::from_millis(500);
-    const DOUBLE_CLICK_SLOP_PT: f64 = 4.0;
-    const CURSOR_CACHE_WINDOW: Duration = Duration::from_millis(50);
-
-    fn new() -> Result<Self, String> {
-        #[link(name = "ApplicationServices", kind = "framework")]
-        unsafe extern "C" {
-            fn AXIsProcessTrusted() -> bool;
-        }
-        // SAFETY: `AXIsProcessTrusted` takes no arguments and is safe from any thread.
-        if !unsafe { AXIsProcessTrusted() } {
-            return Err(
-                "cannot control the desktop's keyboard and mouse; grant Accessibility permission in System Settings"
-                    .into(),
-            );
-        }
-        let source = core_graphics::event_source::CGEventSource::new(
-            core_graphics::event_source::CGEventSourceStateID::Private,
-        )
-        .map_err(|_| "cannot create macOS CoreGraphics event source".to_string())?;
-        #[link(name = "CoreGraphics", kind = "framework")]
-        unsafe extern "C" {
-            fn CGEventSourceFlagsState(state_id: i32) -> u64;
-        }
-        const K_CG_EVENT_SOURCE_STATE_HID_SYSTEM_STATE: i32 = 1;
-        let mut flags = MacModifierFlags::default();
-        // SAFETY: `CGEventSourceFlagsState` is a pure query of current HID flags.
-        let hid_flags =
-            unsafe { CGEventSourceFlagsState(K_CG_EVENT_SOURCE_STATE_HID_SYSTEM_STATE) };
-        if hid_flags & MacModifierFlags::ALPHA_SHIFT != 0 {
-            flags.device_bits |= MacModifierFlags::ALPHA_SHIFT_STATELESS;
-        }
-        Ok(Self {
-            source,
-            flags,
-            pressed: 0,
-            cursor: None,
-            clicks: [(0, None); 5],
-        })
-    }
-
-    fn button_index(button: MouseButton) -> usize {
-        match button {
-            MouseButton::Left => 0,
-            MouseButton::Right => 1,
-            MouseButton::Middle => 2,
-            MouseButton::Back => 3,
-            MouseButton::Forward => 4,
-        }
-    }
-
-    fn current_cursor(&self) -> core_graphics::display::CGPoint {
-        // Prefer our recently posted cursor position so rapid [MouseAbs, Button]
-        // batches don't read stale coordinates before WindowServer processes the move.
-        if let Some((pos, at)) = self.cursor
-            && at.elapsed() < Self::CURSOR_CACHE_WINDOW
-        {
-            return pos;
-        }
-        if let Ok(event) = core_graphics::event::CGEvent::new(self.source.clone()) {
-            return event.location();
-        }
-        self.cursor
-            .map(|(pos, _)| pos)
-            .unwrap_or_else(|| core_graphics::display::CGPoint::new(0.0, 0.0))
-    }
-
-    fn motion_event_kind(
-        &self,
-    ) -> (
-        core_graphics::event::CGEventType,
-        core_graphics::event::CGMouseButton,
-        Option<i64>,
-    ) {
-        use core_graphics::event::{CGEventType, CGMouseButton};
-        if self.pressed & (1 << 0) != 0 {
-            (CGEventType::LeftMouseDragged, CGMouseButton::Left, None)
-        } else if self.pressed & (1 << 1) != 0 {
-            (CGEventType::RightMouseDragged, CGMouseButton::Right, None)
-        } else if self.pressed & (1 << 2) != 0 {
-            (
-                CGEventType::OtherMouseDragged,
-                CGMouseButton::Center,
-                Some(2),
-            )
-        } else if self.pressed & (1 << 3) != 0 {
-            (
-                CGEventType::OtherMouseDragged,
-                CGMouseButton::Center,
-                Some(3),
-            )
-        } else if self.pressed & (1 << 4) != 0 {
-            (
-                CGEventType::OtherMouseDragged,
-                CGMouseButton::Center,
-                Some(4),
-            )
-        } else {
-            (CGEventType::MouseMoved, CGMouseButton::Left, None)
-        }
-    }
-
-    fn post_motion(
-        &mut self,
-        dest: core_graphics::display::CGPoint,
-        dx: i64,
-        dy: i64,
-    ) -> Result<(), ()> {
-        use core_graphics::event::{CGEvent, CGEventFlags, CGEventTapLocation, EventField};
-        let (event_type, button, button_number) = self.motion_event_kind();
-        let event = CGEvent::new_mouse_event(self.source.clone(), event_type, dest, button)?;
-        if let Some(number) = button_number {
-            event.set_integer_value_field(EventField::MOUSE_EVENT_BUTTON_NUMBER, number);
-        }
-        event.set_integer_value_field(EventField::MOUSE_EVENT_DELTA_X, dx);
-        event.set_integer_value_field(EventField::MOUSE_EVENT_DELTA_Y, dy);
-        event.set_flags(CGEventFlags::from_bits_retain(self.flags.flags()));
-        event.post(CGEventTapLocation::HID);
-        self.cursor = Some((dest, Instant::now()));
-        Ok(())
-    }
-
-    fn move_abs(&mut self, x: f32, y: f32, _screen: (u32, u32)) -> Result<(), ()> {
-        use core_graphics::display::{CGDisplay, CGPoint};
-        let bounds = CGDisplay::main().bounds();
-        let (px, py) = macos_abs_point(
-            x,
-            y,
-            bounds.origin.x,
-            bounds.origin.y,
-            bounds.size.width,
-            bounds.size.height,
-        );
-        let cur = self.current_cursor();
-        let dest = CGPoint::new(px, py);
-        let dx = (dest.x - cur.x).round() as i64;
-        let dy = (dest.y - cur.y).round() as i64;
-        self.post_motion(dest, dx, dy)
-    }
-
-    fn move_rel(&mut self, dx: i32, dy: i32) -> Result<(), ()> {
-        use core_graphics::display::{CGDisplay, CGPoint};
-        let cur = self.current_cursor();
-        let rects: Vec<(f64, f64, f64, f64)> = CGDisplay::active_displays()
-            .ok()
-            .filter(|ids| !ids.is_empty())
-            .unwrap_or_else(|| vec![CGDisplay::main().id])
-            .into_iter()
-            .map(|id| {
-                let b = CGDisplay::new(id).bounds();
-                (b.origin.x, b.origin.y, b.size.width, b.size.height)
-            })
-            .collect();
-        let (px, py) = macos_clamp_point(
-            cur.x + f64::from(dx),
-            cur.y + f64::from(dy),
-            cur.x,
-            cur.y,
-            &rects,
-        );
-        let dest = CGPoint::new(px, py);
-        self.post_motion(dest, i64::from(dx), i64::from(dy))
-    }
-
-    fn button(&mut self, button: MouseButton, down: bool) -> Result<(), ()> {
-        use core_graphics::event::{
-            CGEvent, CGEventFlags, CGEventTapLocation, CGEventType, CGMouseButton, EventField,
-        };
-        let idx = Self::button_index(button);
-        if down {
-            self.pressed |= 1 << idx;
-        } else {
-            self.pressed &= !(1 << idx);
-        }
-        let pos = self.current_cursor();
-        let click_state = if down {
-            let now = Instant::now();
-            let (count, last) = &mut self.clicks[idx];
-            let consecutive = last.is_some_and(|(at, lx, ly)| {
-                now.saturating_duration_since(at) < Self::DOUBLE_CLICK_WINDOW
-                    && (pos.x - lx).abs() <= Self::DOUBLE_CLICK_SLOP_PT
-                    && (pos.y - ly).abs() <= Self::DOUBLE_CLICK_SLOP_PT
-            });
-            *count = if consecutive { *count + 1 } else { 1 };
-            *last = Some((now, pos.x, pos.y));
-            *count
-        } else {
-            self.clicks[idx].0.max(1)
-        };
-        let (event_type, cg_button, button_number) = match (button, down) {
-            (MouseButton::Left, true) => (CGEventType::LeftMouseDown, CGMouseButton::Left, None),
-            (MouseButton::Left, false) => (CGEventType::LeftMouseUp, CGMouseButton::Left, None),
-            (MouseButton::Right, true) => (CGEventType::RightMouseDown, CGMouseButton::Right, None),
-            (MouseButton::Right, false) => (CGEventType::RightMouseUp, CGMouseButton::Right, None),
-            (MouseButton::Middle, true) => {
-                (CGEventType::OtherMouseDown, CGMouseButton::Center, Some(2))
-            }
-            (MouseButton::Middle, false) => {
-                (CGEventType::OtherMouseUp, CGMouseButton::Center, Some(2))
-            }
-            (MouseButton::Back, true) => {
-                (CGEventType::OtherMouseDown, CGMouseButton::Center, Some(3))
-            }
-            (MouseButton::Back, false) => {
-                (CGEventType::OtherMouseUp, CGMouseButton::Center, Some(3))
-            }
-            (MouseButton::Forward, true) => {
-                (CGEventType::OtherMouseDown, CGMouseButton::Center, Some(4))
-            }
-            (MouseButton::Forward, false) => {
-                (CGEventType::OtherMouseUp, CGMouseButton::Center, Some(4))
-            }
-        };
-        let event = CGEvent::new_mouse_event(self.source.clone(), event_type, pos, cg_button)?;
-        if let Some(number) = button_number {
-            event.set_integer_value_field(EventField::MOUSE_EVENT_BUTTON_NUMBER, number);
-        }
-        event.set_integer_value_field(EventField::MOUSE_EVENT_CLICK_STATE, click_state);
-        event.set_flags(CGEventFlags::from_bits_retain(self.flags.flags()));
-        event.post(CGEventTapLocation::HID);
-        self.cursor = Some((pos, Instant::now()));
-        Ok(())
-    }
-
-    fn scroll(&mut self, dx: i32, dy: i32) -> Result<(), ()> {
-        use core_graphics::event::{CGEvent, CGEventFlags, CGEventTapLocation, ScrollEventUnit};
-        if dx == 0 && dy == 0 {
-            return Ok(());
-        }
-        let wheel_count = if dx != 0 { 2 } else { 1 };
-        let event = CGEvent::new_scroll_event(
-            self.source.clone(),
-            ScrollEventUnit::LINE,
-            wheel_count,
-            dy.saturating_neg(),
-            dx.saturating_neg(),
-            0,
-        )?;
-        event.set_flags(CGEventFlags::from_bits_retain(self.flags.flags()));
-        event.post(CGEventTapLocation::HID);
-        Ok(())
-    }
-
-    fn key(&mut self, raw: u16, down: bool) -> Result<(), ()> {
-        use core_graphics::event::{CGEvent, CGEventFlags, CGEventTapLocation, CGEventType};
-        let flags = self.flags.update(raw, down);
-        let event = CGEvent::new_keyboard_event(self.source.clone(), raw, down)?;
-        if MacModifierFlags::is_modifier(raw) {
-            event.set_type(CGEventType::FlagsChanged);
-        }
-        event.set_flags(CGEventFlags::from_bits_retain(flags));
-        event.post(CGEventTapLocation::HID);
-        Ok(())
-    }
-
-    fn text(&mut self, text: &str) -> Result<(), ()> {
-        use core_graphics::event::{CGEvent, CGEventFlags, CGEventTapLocation, KeyCode};
-        for piece in macos_text_pieces(text) {
-            match piece {
-                MacTextPiece::Tab => {
-                    self.key(KeyCode::TAB, true)?;
-                    self.key(KeyCode::TAB, false)?;
-                }
-                MacTextPiece::Return => {
-                    self.key(KeyCode::RETURN, true)?;
-                    self.key(KeyCode::RETURN, false)?;
-                }
-                MacTextPiece::Utf16(units) => {
-                    let down = CGEvent::new_keyboard_event(self.source.clone(), 0, true)?;
-                    down.set_string_from_utf16_unchecked(&units);
-                    down.set_flags(CGEventFlags::CGEventFlagNull);
-                    down.post(CGEventTapLocation::HID);
-
-                    let up = CGEvent::new_keyboard_event(self.source.clone(), 0, false)?;
-                    up.set_flags(CGEventFlags::CGEventFlagNull);
-                    up.post(CGEventTapLocation::HID);
-                }
-            }
-        }
-        Ok(())
-    }
-
-    fn flush(&mut self) -> Result<(), ()> {
-        Ok(())
-    }
-}
-
-#[cfg(not(any(target_os = "linux", windows, target_os = "macos")))]
-struct Injector {
-    enigo: Enigo,
-}
-
-#[cfg(not(any(target_os = "linux", windows, target_os = "macos")))]
-impl Injector {
-    fn new() -> Result<Self, String> {
-        let settings = enigo::Settings {
-            linux_delay: 0,
-            ..Default::default()
-        };
-        let enigo = Enigo::new(&settings).map_err(|e| {
-            format!("cannot control the desktop's keyboard and mouse; check input permissions: {e}")
-        })?;
-        Ok(Self { enigo })
-    }
-
-    fn move_abs(&mut self, x: f32, y: f32, screen: (u32, u32)) -> Result<(), ()> {
-        let w = screen.0.max(1) as f32;
-        let h = screen.1.max(1) as f32;
-        let px = (x.clamp(0.0, 1.0) * (w - 1.0)).round() as i32;
-        let py = (y.clamp(0.0, 1.0) * (h - 1.0)).round() as i32;
-        self.enigo
-            .move_mouse(px, py, Coordinate::Abs)
-            .map_err(|_| ())
-    }
-
-    fn move_rel(&mut self, dx: i32, dy: i32) -> Result<(), ()> {
-        self.enigo
-            .move_mouse(dx, dy, Coordinate::Rel)
-            .map_err(|_| ())
-    }
-
-    fn button(&mut self, button: MouseButton, down: bool) -> Result<(), ()> {
-        self.enigo
-            .button(to_enigo_button(button), direction(down))
-            .map_err(|_| ())
-    }
-
-    fn scroll(&mut self, dx: i32, dy: i32) -> Result<(), ()> {
-        if dy != 0 {
-            self.enigo.scroll(dy, Axis::Vertical).map_err(|_| ())?;
-        }
-        if dx != 0 {
-            self.enigo.scroll(dx, Axis::Horizontal).map_err(|_| ())?;
-        }
-        Ok(())
-    }
-
-    fn key(&mut self, raw: u16, down: bool) -> Result<(), ()> {
-        self.enigo.raw(raw, direction(down)).map_err(|_| ())
-    }
-
-    fn text(&mut self, text: &str) -> Result<(), ()> {
-        self.enigo.text(text).map_err(|_| ())
-    }
-
-    fn flush(&mut self) -> Result<(), ()> {
-        Ok(())
-    }
-}
-
-/// Replays the client's keyboard, mouse and game controllers on this computer.
-fn inject(
-    mut rx: mpsc::Receiver<Input>,
-    rumble: mpsc::UnboundedSender<proto::GamepadRumble>,
-    screen: Arc<AtomicU64>,
-    ready: oneshot::Sender<Result<(), String>>,
-    cancelled: Arc<AtomicBool>,
-) {
-    let mut injector = match Injector::new() {
-        Ok(injector) => injector,
-        Err(e) => {
-            let _ = ready.send(Err(e));
-            return;
-        }
-    };
-    if ready.send(Ok(())).is_err() {
-        return;
-    }
-    let mut keys: HashSet<u16> = HashSet::new();
-    let mut buttons: HashSet<MouseButton> = HashSet::new();
-    let mut gamepads = gamepad::HostGamepads::new(rumble);
-
-    while let Some(first) = rx.blocking_recv() {
-        if cancelled.load(Ordering::Acquire) {
-            break;
-        }
-        let mut batch = vec![first];
-        while let Ok(more) = rx.try_recv() {
-            batch.push(more);
-        }
-        let current_screen = unpack_size(screen.load(Ordering::Relaxed));
-        for msg in crate::client::merge_motion(batch) {
-            let result = match msg {
-                Input::MouseAbs { x, y } => injector.move_abs(x, y, current_screen),
-                Input::MouseRel { dx, dy } => injector.move_rel(dx, dy),
-                Input::Button { button, down } => {
-                    if down {
-                        buttons.insert(button)
-                    } else {
-                        buttons.remove(&button)
-                    };
-                    injector.button(button, down)
-                }
-                Input::Scroll { dx, dy } => injector.scroll(dx, dy),
-                Input::Key { code, down } => match native_key(code) {
-                    Some(raw) => {
-                        if down {
-                            keys.insert(raw)
-                        } else {
-                            keys.remove(&raw)
-                        };
-                        injector.key(raw, down)
-                    }
-                    None => {
-                        log::debug!("no native mapping for an input key");
-                        Ok(())
-                    }
-                },
-                // Handled by the session, which owns the capture element.
-                Input::DrawPointer { .. } => Ok(()),
-                Input::Text { text } => injector.text(&text),
-                Input::GamepadConnect { id } => {
-                    gamepads.connect(id);
-                    Ok(())
-                }
-                Input::GamepadDisconnect { id } => {
-                    gamepads.disconnect(id);
-                    Ok(())
-                }
-                Input::GamepadState { id, state } => {
-                    gamepads.update(id, state);
-                    Ok(())
-                }
-                Input::ReleaseAll => {
-                    release(&mut injector, &mut keys, &mut buttons);
-                    gamepads.release_all();
-                    Ok(())
-                }
-            };
-            if result.is_err() {
-                log::debug!("input injection failed");
-            }
-        }
-        if injector.flush().is_err() {
-            log::debug!("input flush failed");
-        }
-    }
-    release(&mut injector, &mut keys, &mut buttons);
-    gamepads.release_all();
-    let _ = injector.flush();
-}
-
-fn release(injector: &mut Injector, keys: &mut HashSet<u16>, buttons: &mut HashSet<MouseButton>) {
-    for raw in keys.drain() {
-        let _ = injector.key(raw, false);
-    }
-    for b in buttons.drain() {
-        let _ = injector.button(b, false);
-    }
-}
-
-#[cfg(not(any(target_os = "linux", windows, target_os = "macos")))]
-fn direction(down: bool) -> Direction {
-    if down {
-        Direction::Press
-    } else {
-        Direction::Release
-    }
-}
-
-#[cfg(not(any(target_os = "linux", windows, target_os = "macos")))]
-fn to_enigo_button(b: MouseButton) -> enigo::Button {
-    match b {
-        MouseButton::Left => enigo::Button::Left,
-        MouseButton::Right => enigo::Button::Right,
-        MouseButton::Middle => enigo::Button::Middle,
-        MouseButton::Back => enigo::Button::Back,
-        MouseButton::Forward => enigo::Button::Forward,
-    }
-}
-
-/// The key code this OS's input API expects for a physical key.
-fn native_key(code: winit::keyboard::KeyCode) -> Option<u16> {
-    use winit::platform::scancode::PhysicalKeyExtScancode;
-    let scan = code.to_scancode()?;
-    // winit gives Linux evdev codes; X11 key codes are those plus 8.
-    let raw = if cfg!(target_os = "linux") {
-        scan + 8
-    } else {
-        scan
-    };
-    u16::try_from(raw).ok()
-}
-
 #[cfg(test)]
 mod tests {
+    use super::input::*;
     use super::*;
 
     #[cfg(target_os = "linux")]

@@ -3,10 +3,10 @@
 
 use std::time::{Duration, Instant};
 
+use super::task::{BgTask, PollState};
 use anyhow::Result;
 use eframe::egui::{self, Margin, RichText, Ui};
 use serde::{Deserialize, Serialize};
-use tokio::sync::oneshot;
 
 use super::widgets::{self, Button, Kind};
 use super::{Device, Gui, theme};
@@ -45,7 +45,7 @@ pub(super) struct Dialog {
     confirm: Option<Power>,
     /// Send the wake request on the next frame without a click.
     wake_now: bool,
-    pending: Option<oneshot::Receiver<Result<&'static str>>>,
+    pending: BgTask<Result<&'static str>>,
     result: Option<Result<&'static str>>,
     watch: Option<Watch>,
 }
@@ -139,7 +139,7 @@ impl Gui {
             wake,
             confirm: None,
             wake_now: false,
-            pending: None,
+            pending: BgTask::default(),
             result: None,
             watch: None,
         });
@@ -149,20 +149,18 @@ impl Gui {
         let Some(mut dialog) = self.power_dialog.take() else {
             return;
         };
-        if let Some(pending) = &mut dialog.pending {
-            match pending.try_recv() {
-                Ok(result) => dialog.result = Some(result),
-                Err(oneshot::error::TryRecvError::Closed) => {
-                    dialog.result = Some(Err(anyhow::anyhow!(
-                        "The power request was interrupted. Try again."
-                    )));
-                }
-                Err(oneshot::error::TryRecvError::Empty) => {}
-            }
-            if dialog.result.is_some() {
-                dialog.pending = None;
+        match dialog.pending.poll_state() {
+            PollState::Ready(result) => {
+                dialog.result = Some(result);
                 self.refresh(ctx.clone(), true);
             }
+            PollState::Closed => {
+                dialog.result = Some(Err(anyhow::anyhow!(
+                    "The power request was interrupted. Try again."
+                )));
+                self.refresh(ctx.clone(), true);
+            }
+            PollState::Pending => {}
         }
 
         // What the device list says now. A typed address has no entry, so
@@ -184,7 +182,7 @@ impl Gui {
         };
         self.follow_watch(ctx, &mut dialog, online);
 
-        let busy = dialog.pending.is_some();
+        let busy = dialog.pending.is_running();
         let mut close = false;
         let mut request = None;
         let mut wake = std::mem::take(&mut dialog.wake_now);
@@ -363,10 +361,10 @@ impl Gui {
         });
 
         if let Some((target, port, action)) = request {
-            let (send, recv) = oneshot::channel();
-            let ctx = ctx.clone();
             dialog.result = None;
-            dialog.pending = Some(recv);
+            dialog.pending = BgTask::spawn(self.rt.handle(), ctx, async move {
+                power::request(target.as_deref(), port, action).await
+            });
             // A quick reboot can happen between device list refreshes.
             dialog.watch = online
                 .filter(|_| !matches!(action, Power::Restart))
@@ -376,10 +374,6 @@ impl Gui {
                     refreshed: Instant::now(),
                     reached: None,
                 });
-            self.rt.spawn(async move {
-                let _ = send.send(power::request(target.as_deref(), port, action).await);
-                ctx.request_repaint();
-            });
         } else if !busy && (close || dismissed) {
             return;
         }
@@ -404,7 +398,7 @@ impl Gui {
             return;
         }
         // Ignore the list from before the request was answered.
-        if dialog.pending.is_none() && online == Some(waking) {
+        if !dialog.pending.is_running() && online == Some(waking) {
             watch.reached = Some(true);
             return;
         }
@@ -412,7 +406,7 @@ impl Gui {
             watch.reached = Some(false);
             return;
         }
-        if dialog.pending.is_none() && watch.refreshed.elapsed() >= WATCH_REFRESH {
+        if !dialog.pending.is_running() && watch.refreshed.elapsed() >= WATCH_REFRESH {
             watch.refreshed = Instant::now();
             self.refresh(ctx.clone(), true);
         }
@@ -421,7 +415,7 @@ impl Gui {
 
     fn power_status(ui: &mut Ui, dialog: &Dialog) {
         let name = &dialog.name;
-        if dialog.pending.is_some() {
+        if dialog.pending.is_running() {
             let text = match dialog.watch.as_ref().map(|w| w.action) {
                 Some(Power::Wake { .. }) => "Sending the wake packet…".to_owned(),
                 Some(action) => format!("Asking {name} to {}…", verb(action).to_lowercase()),

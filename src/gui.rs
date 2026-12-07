@@ -21,6 +21,7 @@ mod power;
 mod screen;
 mod setup;
 mod tailscale;
+mod task;
 mod terminal;
 mod theme;
 mod transfers;
@@ -204,6 +205,8 @@ struct Status {
     text: String,
     /// The latest stats line from a session.
     stats: String,
+    /// Structured stream metrics for the launcher session row.
+    stream_stats: Option<StreamStats>,
     /// `LAN` or `Tailscale`, once connected.
     route: String,
     /// The streamed desktop size, once connected.
@@ -220,6 +223,13 @@ struct Status {
     /// Live transfers reported by a foreground host (macOS).
     host_transfers: Vec<crate::transfer::ActiveTransfer>,
     error: Option<String>,
+}
+
+#[derive(Clone, Copy, PartialEq)]
+pub(super) struct StreamStats {
+    pub(super) fps: f64,
+    pub(super) mbit_per_sec: f64,
+    pub(super) rtt_ms: f64,
 }
 
 #[derive(Clone, Default, PartialEq)]
@@ -281,7 +291,7 @@ impl Proc {
         debug_logs: bool,
         log: Log,
         ctx: egui::Context,
-        interpret: fn(&mut Status, &str),
+        foreground_host: bool,
         initial_status: Status,
     ) -> Result<Self> {
         let exe = std::env::current_exe().context("cannot find the Computer Link program")?;
@@ -294,9 +304,7 @@ impl Proc {
         if debug_logs {
             command.env("RUST_LOG", "computer_link=debug");
         }
-        if initial_status.transfer.is_some() {
-            command.env("COMPUTER_LINK_TRANSFER_UI", "1");
-        }
+        command.env(crate::events::ENV, "1");
         let mut child = command
             .args(args)
             .stdin(Stdio::piped())
@@ -313,12 +321,22 @@ impl Proc {
                 (status.clone(), log.clone(), ctx.clone(), label.clone());
             std::thread::spawn(move || {
                 for line in BufReader::new(stream).lines().map_while(Result::ok) {
-                    let (level, msg) = split_log_line(&line);
-                    if !msg.starts_with("folder activity ") && !msg.starts_with("transfer source ")
-                    {
-                        push_log(&log, format!("{label}: {msg}"));
+                    if let Some(event) = crate::events::parse_line(&line) {
+                        let changed = apply_event(&mut status.lock().unwrap(), event);
+                        if changed {
+                            ctx.request_repaint();
+                        } else {
+                            ctx.request_repaint_after(Duration::from_millis(100));
+                        }
+                        continue;
                     }
-                    let changed = apply_line(&mut status.lock().unwrap(), level, msg, interpret);
+                    if crate::events::is_event_line(&line) {
+                        continue;
+                    }
+                    let (level, msg) = split_log_line(&line);
+                    push_log(&log, format!("{label}: {msg}"));
+                    let changed =
+                        apply_log_line(&mut status.lock().unwrap(), level, msg, foreground_host);
                     // A chatty child (debug logs) would otherwise repaint the
                     // whole window for every line. Only a status change
                     // shows at once; new log lines wait for one repaint.
@@ -456,14 +474,18 @@ impl Drop for Proc {
     }
 }
 
-/// Folds one of a child's log lines into its status. Returns whether the
-/// status shown changed.
-fn apply_line(s: &mut Status, level: &str, msg: &str, interpret: fn(&mut Status, &str)) -> bool {
+/// Folds one human log line from a child into its status. Only errors (and
+/// non-timing status lines for a macOS foreground host) mutate `Status`; all
+/// structured session, transfer, sync, and host-transfer state flows through
+/// [`apply_event`].
+fn apply_log_line(s: &mut Status, level: &str, msg: &str, foreground_host: bool) -> bool {
     let before = s.clone();
     if level == "ERROR" {
         s.error = Some(msg.to_string());
     }
-    interpret(s, msg);
+    if foreground_host && !msg.starts_with(crate::telemetry::host::HostTimingSnapshot::LOG_PREFIX) {
+        s.text = msg.to_owned();
+    }
     *s != before
 }
 
@@ -478,9 +500,64 @@ pub(crate) fn split_log_line(line: &str) -> (&str, &str) {
     ("", line)
 }
 
-fn interpret_session(s: &mut Status, msg: &str) {
-    if let Some(json) = msg.strip_prefix("transfer source ") {
-        if let Ok(source) = serde_json::from_str(json) {
+/// Folds one typed [`crate::events::ChildEvent`] into `Status`. Returns whether
+/// the status shown changed.
+fn apply_event(s: &mut Status, event: crate::events::ChildEvent) -> bool {
+    use crate::events::ChildEvent;
+
+    let before = s.clone();
+    match event {
+        ChildEvent::SessionConnected {
+            route,
+            width,
+            height,
+            audio,
+            ..
+        } => {
+            s.text = "Connected".into();
+            s.stats.clear();
+            s.stream_stats = None;
+            s.audio = audio;
+            s.muted = false;
+            s.route = route;
+            s.size = format!("{width} × {height}");
+        }
+        ChildEvent::SessionStats {
+            fps,
+            mbit_per_sec,
+            rtt_ms,
+            summary,
+        } => {
+            s.stats = summary;
+            s.stream_stats = Some(StreamStats {
+                fps,
+                mbit_per_sec,
+                rtt_ms,
+            });
+        }
+        ChildEvent::SessionMuted(muted) => {
+            s.muted = muted;
+        }
+        ChildEvent::SessionAudioUnavailable => {
+            s.audio = false;
+        }
+        ChildEvent::SessionReconnecting => {
+            s.text = "Reconnecting…".into();
+            s.stats.clear();
+            s.stream_stats = None;
+            s.audio = false;
+        }
+        ChildEvent::SessionRelayed => {
+            s.relayed = true;
+            s.text = "Connected through a Tailscale relay (slower)".into();
+        }
+        ChildEvent::SessionLanUnavailable => {
+            s.text = "No shared LAN, trying Tailscale…".into();
+        }
+        ChildEvent::SessionEnded { reason } => {
+            s.text = format!("Ended: {reason}");
+        }
+        ChildEvent::TransferSource { source } => {
             let t = s.transfer.get_or_insert_with(TransferStatus::default);
             t.source = source;
             t.folder_activity = None;
@@ -488,233 +565,251 @@ fn interpret_session(s: &mut Status, msg: &str) {
             t.progress.clear();
             t.eta.clear();
         }
-    } else if let Some(json) = msg.strip_prefix("folder activity ") {
-        if let Ok(activity) = serde_json::from_str::<crate::transfer::FolderActivity>(json) {
+        ChildEvent::FolderActivity(activity) => {
             let t = s.transfer.get_or_insert_with(TransferStatus::default);
             t.folder_activity = Some(activity);
         }
-    } else if msg.starts_with("connected to ") {
-        s.text = "Connected".into();
-        s.stats.clear();
-        s.audio = msg.contains(", audio on, ");
-        s.muted = false;
-        if let Some((_, via)) = msg.rsplit_once(" over ")
-            && let Some((route, _)) = via.split_once(": ")
-        {
-            s.route = route.to_owned();
-        }
-        if let Some((_, after)) = msg.rsplit_once(" over ")
-            && let Some((_, mode)) = after.split_once(": ")
-            && let Some((size, _)) = mode.split_once(" at ")
-        {
-            s.size = size.replace('x', " × ");
-        }
-    } else if msg == "audio muted" || msg == "audio unmuted" {
-        s.muted = msg == "audio muted";
-    } else if msg.starts_with("no audio playback") {
-        s.audio = false;
-    } else if (msg.starts_with("the connection dropped")
-        || msg.starts_with("still reconnecting to ")
-        || ((msg.starts_with("sending ") || msg.starts_with("getting "))
-            && msg.contains(": the connection dropped (")
-            && msg.ends_with("), reconnecting…")))
-        && let Some(t) = &mut s.transfer
-    {
-        s.text = "Reconnecting…".into();
-        t.eta.clear();
-        if let Some(activity) = &mut t.folder_activity {
-            activity.file = None;
-        }
-    } else if matches!(
-        msg,
-        "connection timed out, reconnecting…" | "video playback failed, reconnecting…"
-    ) {
-        s.text = "Reconnecting…".into();
-        s.stats.clear();
-        s.audio = false;
-    } else if msg.contains(" fps, ") {
-        s.stats = msg.to_string();
-    } else if let Some(reason) = msg.strip_prefix("session ended: ") {
-        s.text = format!("Ended: {reason}");
-    } else if msg.starts_with("Tailscale is relaying") {
-        s.relayed = true;
-        s.text = "Connected through a Tailscale relay (slower)".into();
-    } else if msg.starts_with("LAN unavailable") {
-        s.text = "No shared LAN, trying Tailscale…".into();
-    } else if let Some(rest) = msg.strip_prefix("syncing ") {
-        s.text = "Syncing".into();
-        // "<source> to <destination> over <route>"
-        let what = match rest.rsplit_once(" over ") {
-            Some((what, route)) => {
-                s.route = route.to_owned();
-                s.stats = what.to_owned();
-                what
+        ChildEvent::TransferStarted {
+            pull,
+            remote,
+            route,
+            destination,
+            file,
+            is_folder,
+            summary,
+        } => {
+            s.text = if pull {
+                "Getting files"
+            } else {
+                "Sending files"
             }
-            None => {
-                s.stats = rest.to_owned();
-                rest
-            }
-        };
-        if let Some((source, dest)) = what.split_once(" to ") {
+            .into();
+            s.route = route;
+            s.stats = summary;
             let t = s.transfer.get_or_insert_with(TransferStatus::default);
-            if let Some((host, folder)) = split_remote_spec(dest) {
-                t.pull = false;
-                t.remote = host.to_owned();
-                t.destination = folder.to_owned();
-            } else if let Some((host, _)) = split_remote_spec(source) {
-                t.pull = true;
-                t.remote = host.to_owned();
-                t.destination = dest.to_owned();
-            }
-        }
-    } else if msg.starts_with("in sync") {
-        s.text = "In sync".into();
-        s.files = msg.to_string();
-        if let Some(t) = &mut s.transfer {
-            t.percent = Some(100);
-            t.eta.clear();
-        }
-    } else if msg.starts_with("not fully in sync") {
-        s.text = "Some changes failed".into();
-        s.files = msg.to_string();
-        if let Some(t) = &mut s.transfer {
-            t.eta.clear();
-        }
-    } else if msg.starts_with("watching ") {
-        s.text = "Watching for changes".into();
-        if let Some(t) = &mut s.transfer {
-            t.eta.clear();
-        }
-    } else if [
-        "synced ",
-        "deleted ",
-        "created ",
-        "receiving ",
-        "could not sync ",
-        "could not delete ",
-    ]
-    .iter()
-    .any(|p| msg.starts_with(p))
-    {
-        s.files = msg.to_string();
-        if let Some(rest) = msg.strip_prefix("receiving ") {
-            apply_transfer_progress(s, true, rest);
-        }
-    } else if let Some(rest) = msg.strip_prefix("sending to ") {
-        s.text = "Sending files".into();
-        // "<host> over <route>, which saves files in <folder>"
-        match rest.split_once(" over ").and_then(|(host, after)| {
-            let (route, folder) = after.split_once(", which saves files in ")?;
-            Some((host, route, folder))
-        }) {
-            Some((host, route, folder)) => {
-                s.route = route.to_owned();
-                s.stats = format!("to {host}, into {folder}");
-                let t = s.transfer.get_or_insert_with(TransferStatus::default);
-                t.pull = false;
-                t.remote = host.to_owned();
-                t.destination = folder.to_owned();
-            }
-            None => s.stats = format!("to {rest}"),
-        }
-    } else if let Some(rest) = msg.strip_prefix("getting ") {
-        s.text = "Getting files".into();
-        let what = match rest.rsplit_once(" over ") {
-            Some((what, route)) => {
-                s.route = route.to_owned();
-                s.stats = what.to_owned();
-                what
-            }
-            None => {
-                s.stats = rest.to_owned();
-                rest
-            }
-        };
-        let is_folder = what.starts_with("folder ");
-        let what = what.strip_prefix("folder ").unwrap_or(what);
-        if let Some((src, dest)) = what.rsplit_once(" to ") {
-            let t = s.transfer.get_or_insert_with(TransferStatus::default);
-            t.pull = true;
-            t.destination = dest.to_owned();
-            let src = strip_trailing_parens(src);
-            if let Some((host, remote_path)) = split_remote_spec(src) {
-                t.remote = host.to_owned();
-                let leaf = remote_leaf(remote_path);
-                t.file = if is_folder && !leaf.ends_with('/') {
-                    format!("{leaf}/")
-                } else {
-                    leaf.to_owned()
-                };
+            t.pull = pull;
+            t.remote = remote;
+            t.destination = destination;
+            if let Some(file) = file {
+                t.file = file;
             }
             if is_folder {
                 t.percent = Some(0);
             }
         }
-    } else if msg.starts_with("sending ")
-        || msg.starts_with("sent ")
-        || msg.starts_with("skipped ")
-        || msg.starts_with("skipping ")
-        || msg.starts_with("verifying ")
-        || msg.starts_with("could not send ")
-        || msg.starts_with("received ")
-    {
-        s.files = msg.to_string();
-        if let Some(rest) = msg.strip_prefix("sending folder ") {
+        ChildEvent::TransferFolderStarted { name } => {
+            s.files = format!("sending folder {name}");
             let t = s.transfer.get_or_insert_with(TransferStatus::default);
             t.pull = false;
-            t.file = format!("{rest}/");
+            t.file = if name.ends_with('/') {
+                name
+            } else {
+                format!("{name}/")
+            };
             t.percent = Some(0);
             t.progress.clear();
             t.eta.clear();
             if t.item_total.is_some() {
                 t.item_index = Some(t.item_index.unwrap_or(0) + 1);
             }
-        } else if let Some(rest) = msg.strip_prefix("sending ") {
-            apply_transfer_progress(s, false, rest);
-        } else if msg.starts_with("verifying ") {
+        }
+        ChildEvent::TransferItemStarted {
+            pull,
+            file,
+            summary,
+        } => {
+            s.files = summary;
+            let t = s.transfer.get_or_insert_with(TransferStatus::default);
+            t.pull = pull;
+            if t.item_total.is_some() {
+                t.item_index = Some(t.item_index.unwrap_or(0) + 1);
+            }
+            t.file = file;
+            t.percent = Some(0);
+            t.progress.clear();
+            t.eta.clear();
+        }
+        ChildEvent::TransferProgress {
+            pull,
+            file,
+            percent,
+            done_bytes,
+            total_bytes,
+            speed_bytes_per_sec,
+            eta_secs,
+            summary,
+        } => {
+            s.files = summary;
+            s.text = if pull {
+                "Receiving files"
+            } else {
+                "Sending files"
+            }
+            .into();
+            let t = s.transfer.get_or_insert_with(TransferStatus::default);
+            t.pull = pull;
+            t.file = file;
+            t.percent = Some(percent.min(100));
+            t.progress = format_transfer_progress(done_bytes, total_bytes, speed_bytes_per_sec);
+            t.eta = eta_secs
+                .map(crate::transfer::format_eta)
+                .unwrap_or_default();
+        }
+        ChildEvent::TransferResuming {
+            pull,
+            file,
+            percent,
+            done_bytes,
+            total_bytes,
+            summary,
+        } => {
+            s.files = summary;
+            let t = s.transfer.get_or_insert_with(TransferStatus::default);
+            t.pull = pull;
+            t.file = file;
+            t.percent = percent.map(|p| p.min(100));
+            t.progress = format!(
+                "resuming · {} of {}",
+                crate::transfer::size(done_bytes),
+                crate::transfer::size(total_bytes)
+            );
+            t.eta.clear();
+        }
+        ChildEvent::TransferVerifying { summary } => {
+            s.files = summary;
             s.text = "Verifying…".into();
             if let Some(t) = &mut s.transfer {
                 t.eta.clear();
             }
-        } else if msg.starts_with("sent ") || msg.starts_with("received ") {
+        }
+        ChildEvent::TransferCompleted {
+            file,
+            skipped,
+            summary,
+        } => {
+            s.files = summary;
             if let Some(t) = &mut s.transfer {
                 t.percent = Some(100);
                 t.eta.clear();
-                if !t.file.is_empty() && !t.completed_items.contains(&t.file) {
-                    t.completed_items.push(t.file.clone());
+                let name = file
+                    .filter(|f| !f.is_empty())
+                    .unwrap_or_else(|| t.file.clone());
+                if !name.is_empty() {
+                    let list = if skipped {
+                        &mut t.skipped_items
+                    } else {
+                        &mut t.completed_items
+                    };
+                    if !list.contains(&name) {
+                        list.push(name);
+                    }
                 }
             }
-        } else if msg.starts_with("skipped ") {
+        }
+        ChildEvent::TransferFailed { summary } => {
+            s.files = summary;
             if let Some(t) = &mut s.transfer {
-                t.percent = Some(100);
                 t.eta.clear();
-                if !t.file.is_empty() && !t.skipped_items.contains(&t.file) {
-                    t.skipped_items.push(t.file.clone());
+            }
+        }
+        ChildEvent::TransferReconnecting => {
+            if let Some(t) = &mut s.transfer {
+                s.text = "Reconnecting…".into();
+                t.eta.clear();
+                if let Some(activity) = &mut t.folder_activity {
+                    activity.file = None;
                 }
             }
-        } else if msg.starts_with("could not send ")
-            && let Some(t) = &mut s.transfer
-        {
-            t.eta.clear();
+        }
+        ChildEvent::SyncStarted {
+            pull,
+            remote,
+            route,
+            destination,
+            summary,
+        } => {
+            s.text = "Syncing".into();
+            s.route = route;
+            s.stats = summary;
+            let t = s.transfer.get_or_insert_with(TransferStatus::default);
+            t.pull = pull;
+            t.remote = remote;
+            t.destination = destination;
+        }
+        ChildEvent::SyncStatus {
+            in_sync,
+            watching,
+            summary,
+        } => {
+            if watching {
+                s.text = "Watching for changes".into();
+                if let Some(t) = &mut s.transfer {
+                    t.eta.clear();
+                }
+            } else if in_sync {
+                s.text = "In sync".into();
+                s.files = summary;
+                if let Some(t) = &mut s.transfer {
+                    t.percent = Some(100);
+                    t.eta.clear();
+                }
+            } else {
+                s.text = "Some changes failed".into();
+                s.files = summary;
+                if let Some(t) = &mut s.transfer {
+                    t.eta.clear();
+                }
+            }
+        }
+        ChildEvent::SyncActivity { summary } => {
+            s.files = summary;
+        }
+        ChildEvent::HostTransferProgress {
+            direction,
+            peer,
+            file,
+            folder,
+            done_bytes,
+            total_bytes,
+            speed_bytes_per_sec,
+            eta_secs,
+            ..
+        } => {
+            if let Some(existing) = s
+                .host_transfers
+                .iter_mut()
+                .find(|t| t.direction == direction && t.peer == peer && t.file == file)
+            {
+                existing.done = done_bytes;
+                existing.total = total_bytes;
+                existing.bytes_per_sec = speed_bytes_per_sec;
+                existing.eta_secs = eta_secs;
+                existing.folder = folder;
+            } else {
+                let id = s.host_transfers.iter().map(|t| t.id).max().unwrap_or(0) + 1;
+                s.host_transfers.push(crate::transfer::ActiveTransfer {
+                    id,
+                    direction,
+                    peer,
+                    file,
+                    folder,
+                    done: done_bytes,
+                    total: total_bytes,
+                    bytes_per_sec: speed_bytes_per_sec,
+                    eta_secs,
+                });
+            }
+        }
+        ChildEvent::HostTransferEnded {
+            direction,
+            peer,
+            file,
+        } => {
+            s.host_transfers
+                .retain(|t| !(t.direction == direction && t.peer == peer && t.file == file));
         }
     }
-}
-
-/// Splits `"host:/path"` into `("host", "/path")`, ignoring Windows drive
-/// prefixes like `"C:\..."`.
-fn split_remote_spec(spec: &str) -> Option<(&str, &str)> {
-    let (host, rest) = spec.split_once(':')?;
-    if host.len() <= 1 || host.contains(['/', '\\', ' ']) || rest.is_empty() {
-        return None;
-    }
-    Some((host, rest))
-}
-
-fn strip_trailing_parens(text: &str) -> &str {
-    match text.rsplit_once(" (") {
-        Some((head, tail)) if tail.ends_with(')') => head,
-        _ => text,
-    }
+    *s != before
 }
 
 fn remote_leaf(path: &str) -> &str {
@@ -725,245 +820,16 @@ fn remote_leaf(path: &str) -> &str {
         .unwrap_or(path)
 }
 
-/// Parses `"<name>: 42%, 420 MB of 1.0 GB, 50 MB/s, about 12 s left"`,
-/// `"<name>: resuming at ..."`, or `"<name> (1.0 GB)"` into `Status.transfer`.
-fn apply_transfer_progress(s: &mut Status, pull: bool, rest: &str) {
-    let t = s.transfer.get_or_insert_with(TransferStatus::default);
-    t.pull = pull;
-    if let Some((name, detail)) = rest.rsplit_once(": ") {
-        t.file = name.to_owned();
-        if let Some(resuming) = detail.strip_prefix("resuming at ") {
-            if let Some((pct_str, bytes_str)) = resuming.split_once("%, ") {
-                t.percent = pct_str.parse::<u8>().ok().map(|p| p.min(100));
-                t.progress = format!("resuming · {bytes_str}");
-            } else {
-                t.progress = format!("resuming · {resuming}");
-            }
-            t.eta.clear();
-            return;
-        }
-        if let Some((pct, progress, eta)) = parse_progress_detail(detail) {
-            s.text = if pull {
-                "Receiving files"
-            } else {
-                "Sending files"
-            }
-            .into();
-            t.percent = Some(pct);
-            t.progress = progress;
-            t.eta = eta;
-        } else {
-            t.eta.clear();
-        }
-        return;
-    }
-    // Announcement line: "sending movie.mkv (1.0 GB)"
-    let (name, size_text) = match rest.rsplit_once(" (") {
-        Some((name, tail)) if tail.ends_with(')') => (name, &tail[..tail.len() - 1]),
-        _ => (rest, ""),
-    };
-    if t.item_total.is_some() {
-        t.item_index = Some(t.item_index.unwrap_or(0) + 1);
-    }
-    t.file = name.to_owned();
-    t.percent = Some(0);
-    t.progress = size_text.to_owned();
-    t.eta.clear();
-}
-
-/// Parses `"42%, 420 MB of 1.0 GB, 50 MB/s, about 12 s left"` into
-/// `(42, "420 MB of 1.0 GB · 50 MB/s", "about 12 s left")`.
-fn parse_progress_detail(detail: &str) -> Option<(u8, String, String)> {
-    let (pct_str, after_pct) = detail.split_once("%, ")?;
-    let pct = pct_str.parse::<u8>().ok()?.min(100);
-    let mut parts = after_pct.split(", ");
-    let bytes_part = parts.next()?;
-    let rate_part = parts.next().unwrap_or("");
-    let eta_part = parts.next().filter(|p| p.ends_with(" left")).unwrap_or("");
-    let progress = if rate_part.is_empty() {
-        bytes_part.to_owned()
+fn format_transfer_progress(done_bytes: u64, total_bytes: u64, speed_bytes_per_sec: u64) -> String {
+    let bytes = format!(
+        "{} of {}",
+        crate::transfer::size(done_bytes),
+        crate::transfer::size(total_bytes)
+    );
+    if speed_bytes_per_sec > 0 {
+        format!("{bytes} · {}/s", crate::transfer::size(speed_bytes_per_sec))
     } else {
-        format!("{bytes_part} · {rate_part}")
-    };
-    Some((pct, progress, eta_part.to_owned()))
-}
-
-/// Parses foreground host log lines (used on macOS where there is no background
-/// host control socket) so the host launcher also displays live transfers and ETAs.
-#[cfg_attr(any(target_os = "linux", windows), allow(dead_code))]
-fn interpret_foreground_host(s: &mut Status, msg: &str) {
-    if msg.starts_with(crate::telemetry::host::HostTimingSnapshot::LOG_PREFIX) {
-        return;
-    }
-    s.text = msg.to_owned();
-    if let Some(rest) = msg.strip_prefix("receiving ")
-        && let Some((head, detail)) = rest.split_once(": ")
-        && let Some((file_and_peer, folder)) = head.rsplit_once(" into ")
-        && let Some((file, peer)) = file_and_peer.rsplit_once(" from ")
-        && let Some((pct, progress, eta)) = parse_progress_detail(detail)
-    {
-        upsert_foreground_transfer(
-            &mut s.host_transfers,
-            crate::transfer::Direction::Incoming,
-            peer,
-            file,
-            folder,
-            pct,
-            &progress,
-            &eta,
-        );
-        return;
-    }
-    if let Some(rest) = msg.strip_prefix("sending ")
-        && let Some((head, detail)) = rest.split_once(": ")
-        && let Some((file_and_peer, folder)) = head.rsplit_once(" from ")
-        && let Some((file, peer)) = file_and_peer.rsplit_once(" to ")
-        && let Some((pct, progress, eta)) = parse_progress_detail(detail)
-    {
-        upsert_foreground_transfer(
-            &mut s.host_transfers,
-            crate::transfer::Direction::Outgoing,
-            peer,
-            file,
-            folder,
-            pct,
-            &progress,
-            &eta,
-        );
-        return;
-    }
-    if let Some(rest) = msg.strip_prefix("received ")
-        && let Some((before_in, _)) = rest.rsplit_once(" in ")
-        && let Some((file_and_size, peer)) = before_in.rsplit_once(" from ")
-    {
-        let file = strip_trailing_parens(file_and_size);
-        s.host_transfers.retain(|t| {
-            !(t.direction == crate::transfer::Direction::Incoming
-                && t.peer == peer
-                && t.file == file)
-        });
-        return;
-    }
-    if let Some(rest) = msg.strip_prefix("could not receive ")
-        && let Some((before_err, _)) = rest.split_once(": ")
-        && let Some((file, peer)) = before_err.rsplit_once(" from ")
-    {
-        s.host_transfers.retain(|t| {
-            !(t.direction == crate::transfer::Direction::Incoming
-                && t.peer == peer
-                && t.file == file)
-        });
-        return;
-    }
-    if let Some(rest) = msg.strip_prefix("could not send ")
-        && let Some((before_err, _)) = rest.split_once(": ")
-        && let Some((file, peer)) = before_err.rsplit_once(" to ")
-    {
-        s.host_transfers.retain(|t| {
-            !(t.direction == crate::transfer::Direction::Outgoing
-                && t.peer == peer
-                && t.file == file)
-        });
-        return;
-    }
-    if let Some(rest) = msg.strip_prefix("sent ")
-        && let Some((file_and_size, peer)) = rest.rsplit_once(" to ")
-    {
-        let file = strip_trailing_parens(file_and_size);
-        s.host_transfers.retain(|t| {
-            !(t.direction == crate::transfer::Direction::Outgoing
-                && t.peer == peer
-                && t.file == file)
-        });
-    }
-}
-
-#[cfg_attr(any(target_os = "linux", windows), allow(dead_code))]
-#[allow(clippy::too_many_arguments)]
-fn upsert_foreground_transfer(
-    transfers: &mut Vec<crate::transfer::ActiveTransfer>,
-    direction: crate::transfer::Direction,
-    peer: &str,
-    file: &str,
-    folder: &str,
-    pct: u8,
-    progress: &str,
-    eta: &str,
-) {
-    let eta_secs = parse_eta_secs(eta);
-    let (done, total, bytes_per_sec) =
-        parse_progress_bytes(progress).unwrap_or((u64::from(pct), 0, 0));
-    if let Some(existing) = transfers
-        .iter_mut()
-        .find(|t| t.direction == direction && t.peer == peer && t.file == file)
-    {
-        existing.done = done;
-        existing.total = total;
-        existing.bytes_per_sec = bytes_per_sec;
-        existing.eta_secs = eta_secs;
-        existing.folder = folder.to_owned();
-        return;
-    }
-    let id = transfers.iter().map(|t| t.id).max().unwrap_or(0) + 1;
-    transfers.push(crate::transfer::ActiveTransfer {
-        id,
-        direction,
-        peer: peer.to_owned(),
-        file: file.to_owned(),
-        folder: folder.to_owned(),
-        done,
-        total,
-        bytes_per_sec,
-        eta_secs,
-    });
-}
-
-/// Parses `"400 MB of 1.0 GB · 50 MB/s"` into `(done, total, bytes_per_sec)`.
-#[cfg_attr(any(target_os = "linux", windows), allow(dead_code))]
-fn parse_progress_bytes(progress: &str) -> Option<(u64, u64, u64)> {
-    let (bytes_part, rate_part) = match progress.split_once(" · ") {
-        Some((b, r)) => (b, Some(r)),
-        None => (progress, None),
-    };
-    let (done_str, total_str) = bytes_part.split_once(" of ")?;
-    let done = parse_size_bytes(done_str)?;
-    let total = parse_size_bytes(total_str)?;
-    let rate = rate_part
-        .and_then(|r| r.strip_suffix("/s"))
-        .and_then(parse_size_bytes)
-        .unwrap_or(0);
-    Some((done, total, rate))
-}
-
-#[cfg_attr(any(target_os = "linux", windows), allow(dead_code))]
-fn parse_size_bytes(text: &str) -> Option<u64> {
-    let (num, unit) = text.trim().split_once(' ')?;
-    let value: f64 = num.parse().ok()?;
-    if !value.is_finite() || value < 0.0 {
-        return None;
-    }
-    let scale: f64 = match unit.trim() {
-        "B" => 1.0,
-        "KB" => 1024.0,
-        "MB" => 1024.0 * 1024.0,
-        "GB" => 1024.0 * 1024.0 * 1024.0,
-        "TB" => 1024.0 * 1024.0 * 1024.0 * 1024.0,
-        _ => return None,
-    };
-    Some((value * scale).round() as u64)
-}
-
-#[cfg_attr(any(target_os = "linux", windows), allow(dead_code))]
-fn parse_eta_secs(eta: &str) -> Option<u64> {
-    let body = eta.strip_prefix("about ")?.strip_suffix(" left")?;
-    if let Some(s) = body.strip_suffix(" s") {
-        s.parse::<u64>().ok()
-    } else if let Some(m) = body.strip_suffix(" min") {
-        m.parse::<u64>().ok().map(|m| m * 60)
-    } else if let Some(h) = body.strip_suffix(" h") {
-        h.parse::<f64>().ok().map(|h| (h * 3600.0).round() as u64)
-    } else {
-        None
+        bytes
     }
 }
 
@@ -1047,14 +913,9 @@ struct Gui {
     #[cfg(any(target_os = "linux", windows))]
     registration: String,
     #[cfg(any(target_os = "linux", windows, target_os = "macos"))]
-    host_job: Option<tokio::sync::oneshot::Receiver<Result<()>>>,
+    host_job: task::BgTask<Result<()>>,
     #[cfg(any(target_os = "linux", windows, target_os = "macos"))]
-    host_poll: Option<
-        tokio::sync::oneshot::Receiver<(
-            Result<hosting::State>,
-            Vec<crate::transfer::ActiveTransfer>,
-        )>,
-    >,
+    host_poll: task::BgTask<(Result<hosting::State>, Vec<crate::transfer::ActiveTransfer>)>,
     #[cfg(any(target_os = "linux", windows, target_os = "macos"))]
     last_host_poll: Option<Instant>,
     sessions: Vec<Session>,
@@ -1067,16 +928,12 @@ struct Gui {
     backups: backups::Backups,
     wake_settings: HashMap<String, power::WakeSettings>,
     power_dialog: Option<power::Dialog>,
-    remote_host_job: Option<(
-        String,
-        bool,
-        tokio::sync::oneshot::Receiver<Result<&'static str>>,
-    )>,
+    remote_host_job: Option<(String, bool, task::BgTask<Result<&'static str>>)>,
     /// A Disconnect request sent to a host: the device and its answer.
-    end_session_job: Option<(String, tokio::sync::oneshot::Receiver<Result<bool>>)>,
+    end_session_job: Option<(String, task::BgTask<Result<bool>>)>,
     phone_pairing: Option<phone::Pairing>,
     /// The open native file dialog and what it is for.
-    picking: Option<(Pick, tokio::sync::oneshot::Receiver<Vec<PathBuf>>)>,
+    picking: Option<(Pick, task::BgTask<Vec<PathBuf>>)>,
     /// The Setup dialog and the `cl config` run it shows.
     setup: setup::Setup,
     show_setup: bool,
@@ -1163,9 +1020,9 @@ impl Gui {
             #[cfg(any(target_os = "linux", windows))]
             registration: String::new(),
             #[cfg(any(target_os = "linux", windows, target_os = "macos"))]
-            host_job: None,
+            host_job: task::BgTask::default(),
             #[cfg(any(target_os = "linux", windows, target_os = "macos"))]
-            host_poll: None,
+            host_poll: task::BgTask::default(),
             #[cfg(any(target_os = "linux", windows, target_os = "macos"))]
             last_host_poll: None,
             sessions: Vec::new(),
@@ -1432,53 +1289,44 @@ impl Gui {
         ctx: &egui::Context,
         action: impl Future<Output = Result<()>> + Send + 'static,
     ) {
-        let (done, job) = tokio::sync::oneshot::channel();
-        self.host_job = Some(job);
-        let ctx = ctx.clone();
-        self.rt.spawn(async move {
-            let _ = done.send(action.await);
-            ctx.request_repaint();
-        });
+        self.host_job = task::BgTask::spawn(self.rt.handle(), ctx, action);
     }
 
     #[cfg(any(target_os = "linux", windows, target_os = "macos"))]
     fn poll_host(&mut self, ctx: &egui::Context) {
-        use tokio::sync::oneshot::error::TryRecvError;
-
-        if let Some(job) = &mut self.host_job {
-            match job.try_recv() {
-                Err(TryRecvError::Empty) => return,
-                result => {
-                    self.host_job = None;
-                    self.host_poll = None;
-                    match result {
-                        Ok(Ok(())) => {}
-                        Ok(Err(e)) => self.notice = Some(format!("{e:#}")),
-                        Err(e) => self.notice = Some(e.to_string()),
-                    }
+        if self.host_job.is_running() {
+            match self.host_job.poll_state() {
+                task::PollState::Pending => return,
+                task::PollState::Ready(Ok(())) => {
+                    self.host_poll.clear();
+                    self.last_host_poll = None;
+                }
+                task::PollState::Ready(Err(e)) => {
+                    self.host_poll.clear();
+                    self.notice = Some(format!("{e:#}"));
+                    self.last_host_poll = None;
+                }
+                task::PollState::Closed => {
+                    self.host_poll.clear();
+                    self.notice = Some("host action ended unexpectedly".into());
                     self.last_host_poll = None;
                 }
             }
         }
-        if let Some(poll) = &mut self.host_poll {
-            match poll.try_recv() {
-                Err(TryRecvError::Empty) => return,
-                result => {
-                    self.host_poll = None;
-                    match result {
-                        Ok((Ok(state), transfers)) => {
-                            self.host = state;
-                            self.host_transfers = transfers;
-                        }
-                        Ok((Err(e), _)) => {
-                            self.host = hosting::State::Blocked(format!("{e:#}"));
-                            self.host_transfers.clear();
-                        }
-                        Err(e) => {
-                            self.host = hosting::State::Blocked(e.to_string());
-                            self.host_transfers.clear();
-                        }
-                    }
+        if self.host_poll.is_running() {
+            match self.host_poll.poll_state() {
+                task::PollState::Pending => return,
+                task::PollState::Ready((Ok(state), transfers)) => {
+                    self.host = state;
+                    self.host_transfers = transfers;
+                }
+                task::PollState::Ready((Err(e), _)) => {
+                    self.host = hosting::State::Blocked(format!("{e:#}"));
+                    self.host_transfers.clear();
+                }
+                task::PollState::Closed => {
+                    self.host = hosting::State::Blocked("host poll ended unexpectedly".into());
+                    self.host_transfers.clear();
                 }
             }
         }
@@ -1490,18 +1338,14 @@ impl Gui {
         }
         self.last_host_poll = Some(Instant::now());
         // The control poll runs outside the UI thread.
-        let (ready, poll) = tokio::sync::oneshot::channel();
-        self.host_poll = Some(poll);
-        let ctx = ctx.clone();
-        self.rt.spawn(async move {
+        self.host_poll = task::BgTask::spawn(self.rt.handle(), ctx, async move {
             let state = hosting::status().await;
             let transfers = if state.as_ref().is_ok_and(hosting::State::active) {
                 hosting::transfers().await.unwrap_or_default()
             } else {
                 Vec::new()
             };
-            let _ = ready.send((state, transfers));
-            ctx.request_repaint();
+            (state, transfers)
         });
         #[cfg(any(target_os = "linux", windows))]
         {
@@ -1526,43 +1370,39 @@ impl Gui {
             return;
         }
         let port = self.remote_port;
-        let (done, rx) = tokio::sync::oneshot::channel();
-        self.remote_host_job = Some((device, enable, rx));
-        let ctx = ctx.clone();
-        self.rt.spawn(async move {
-            let result = hosting::request_remote(&target, port, enable).await;
-            let _ = done.send(result);
-            ctx.request_repaint();
+        let rx = task::BgTask::spawn(self.rt.handle(), ctx, async move {
+            hosting::request_remote(&target, port, enable).await
         });
+        self.remote_host_job = Some((device, enable, rx));
     }
 
     pub(super) fn poll_remote_hosting(&mut self, ctx: &egui::Context) {
         let Some((device, enable, rx)) = &mut self.remote_host_job else {
             return;
         };
-        match rx.try_recv() {
-            Err(tokio::sync::oneshot::error::TryRecvError::Empty) => {}
-            result => {
-                let device = device.clone();
-                let enable = *enable;
-                self.remote_host_job = None;
-                match result {
-                    Ok(Ok(msg)) => {
-                        self.notice = None;
-                        push_log(&self.log, format!("{device}: {msg}"));
-                        self.refresh(ctx.clone(), true);
-                    }
-                    Ok(Err(e)) => {
-                        let verb = if enable { "start" } else { "stop" };
-                        let text = format!("Could not {verb} hosting on {device}: {e:#}");
-                        push_log(&self.log, text.clone());
-                        self.notice = Some(text);
-                    }
-                    Err(e) => {
-                        self.notice = Some(e.to_string());
-                    }
-                }
+        let state = rx.poll_state();
+        if matches!(state, task::PollState::Pending) {
+            return;
+        }
+        let device = device.clone();
+        let enable = *enable;
+        self.remote_host_job = None;
+        match state {
+            task::PollState::Ready(Ok(msg)) => {
+                self.notice = None;
+                push_log(&self.log, format!("{device}: {msg}"));
+                self.refresh(ctx.clone(), true);
             }
+            task::PollState::Ready(Err(e)) => {
+                let verb = if enable { "start" } else { "stop" };
+                let text = format!("Could not {verb} hosting on {device}: {e:#}");
+                push_log(&self.log, text.clone());
+                self.notice = Some(text);
+            }
+            task::PollState::Closed => {
+                self.notice = Some("remote host request ended unexpectedly".into());
+            }
+            task::PollState::Pending => unreachable!(),
         }
     }
 
@@ -1580,24 +1420,22 @@ impl Gui {
             return;
         }
         let port = self.remote_port;
-        let (done, rx) = tokio::sync::oneshot::channel();
-        self.end_session_job = Some((device, rx));
-        let ctx = ctx.clone();
-        self.rt.spawn(async move {
-            let result = hosting::end_remote_session(&target, port).await;
-            let _ = done.send(result);
-            ctx.request_repaint();
+        let rx = task::BgTask::spawn(self.rt.handle(), ctx, async move {
+            hosting::end_remote_session(&target, port).await
         });
+        self.end_session_job = Some((device, rx));
     }
 
     pub(super) fn poll_end_session(&mut self, ctx: &egui::Context) {
         let Some((device, rx)) = &mut self.end_session_job else {
             return;
         };
-        let result = match rx.try_recv() {
-            Err(tokio::sync::oneshot::error::TryRecvError::Empty) => return,
-            Ok(result) => result,
-            Err(e) => Err(e.into()),
+        let result = match rx.poll_state() {
+            task::PollState::Pending => return,
+            task::PollState::Ready(result) => result,
+            task::PollState::Closed => {
+                Err(anyhow::anyhow!("disconnect request ended unexpectedly"))
+            }
         };
         let device = device.clone();
         self.end_session_job = None;
@@ -1806,7 +1644,7 @@ impl Gui {
             self.debug_logs,
             self.log.clone(),
             ctx.clone(),
-            interpret_session,
+            false,
             Status {
                 text: "Connecting…".into(),
                 transfer,
@@ -2220,9 +2058,7 @@ impl Gui {
         if self.picking.is_some() {
             return;
         }
-        let (done, picked) = tokio::sync::oneshot::channel();
-        let ctx = ctx.clone();
-        self.rt.spawn(async move {
+        let picked = task::BgTask::spawn(self.rt.handle(), ctx, async move {
             let dialog = rfd::AsyncFileDialog::new();
             let chosen: Vec<_> = match what {
                 Pick::ReceivedFolder => dialog
@@ -2232,8 +2068,7 @@ impl Gui {
                     .into_iter()
                     .collect(),
             };
-            let _ = done.send(chosen.iter().map(|f| f.path().to_path_buf()).collect());
-            ctx.request_repaint();
+            chosen.iter().map(|f| f.path().to_path_buf()).collect()
         });
         self.picking = Some((what, picked));
     }
@@ -2243,10 +2078,10 @@ impl Gui {
         let Some((what, picked)) = &mut self.picking else {
             return;
         };
-        let paths = match picked.try_recv() {
-            Err(tokio::sync::oneshot::error::TryRecvError::Empty) => return,
-            Ok(paths) => paths,
-            Err(_) => Vec::new(),
+        let paths = match picked.poll_state() {
+            task::PollState::Pending => return,
+            task::PollState::Ready(paths) => paths,
+            task::PollState::Closed => Vec::new(),
         };
         let what = *what;
         self.picking = None;
@@ -2299,7 +2134,7 @@ impl Gui {
         let bg_running = self.host.active();
         let running = fg_running || bg_running;
         #[cfg(target_os = "macos")]
-        let changing = self.host_job.is_some();
+        let changing = self.host_job.is_running();
         #[cfg(not(target_os = "macos"))]
         let changing = false;
         let status = self.foreground_host.as_ref().map(Proc::status);
@@ -2382,7 +2217,7 @@ impl Gui {
                     self.debug_logs,
                     self.log.clone(),
                     ui.ctx().clone(),
-                    interpret_foreground_host,
+                    true,
                     Status::default(),
                 );
                 match spawned {
@@ -2512,21 +2347,28 @@ mod tests {
 
     #[test]
     fn only_lines_that_change_the_status_count_as_changes() {
+        use crate::events::ChildEvent;
+
         let mut status = Status::default();
-        let stats = "60 fps, 12 Mbit/s, round trip 4.0 ms";
-        assert!(apply_line(&mut status, "INFO", stats, interpret_session));
-        assert!(!apply_line(&mut status, "INFO", stats, interpret_session));
-        assert!(!apply_line(
+        let stats = ChildEvent::SessionStats {
+            fps: 60.0,
+            mbit_per_sec: 12.0,
+            rtt_ms: 4.0,
+            summary: "60 fps, 12 Mbit/s, round trip 4.0 ms".into(),
+        };
+        assert!(apply_event(&mut status, stats.clone()));
+        assert!(!apply_event(&mut status, stats));
+        assert!(!apply_log_line(
             &mut status,
             "DEBUG",
             "video bitrate now 30000 kbit/s",
-            interpret_session
+            false
         ));
-        assert!(apply_line(
+        assert!(apply_log_line(
             &mut status,
             "ERROR",
             "decoder failed",
-            interpret_session
+            false
         ));
     }
 
@@ -2608,11 +2450,16 @@ mod tests {
         app.tailnet.lock().unwrap().port = Some(app.remote_port);
         for device in ["first", "second"] {
             let mut status = Status::default();
-            interpret_session(
+            apply_event(
                 &mut status,
-                &format!(
-                    "connected to {device} (linux) over LAN: 1920x1080 at 60 fps, game profile"
-                ),
+                crate::events::ChildEvent::SessionConnected {
+                    host: device.into(),
+                    route: "LAN".into(),
+                    width: 1920,
+                    height: 1080,
+                    fps: 60,
+                    audio: false,
+                },
             );
             let id = app.next_session_id;
             app.next_session_id += 1;
@@ -2765,25 +2612,62 @@ mod tests {
         assert!(!restored.game_fullscreen);
     }
 
+    fn deliver_event(status: &mut Status, event: crate::events::ChildEvent) {
+        let line = crate::events::format_line(&event).expect("event serializes");
+        let parsed = crate::events::parse_line(&line).expect("event parses");
+        apply_event(status, parsed);
+    }
+
     #[test]
     fn route_survives_stream_stats() {
+        use crate::events::ChildEvent;
+
         let mut status = Status::default();
-        interpret_session(
+        deliver_event(
             &mut status,
-            "connected to studio (linux) over LAN: 1920x1080 at 60 fps, game profile",
+            ChildEvent::SessionConnected {
+                host: "studio".into(),
+                route: "LAN".into(),
+                width: 1920,
+                height: 1080,
+                fps: 60,
+                audio: false,
+            },
         );
-        interpret_session(&mut status, "60 fps, 12 Mbit/s");
+        deliver_event(
+            &mut status,
+            ChildEvent::SessionStats {
+                fps: 60.0,
+                mbit_per_sec: 12.0,
+                rtt_ms: 4.5,
+                summary: "60 fps, 12.0 Mbit/s, round trip 4.5 ms".into(),
+            },
+        );
         assert_eq!(status.route, "LAN");
         assert_eq!(status.size, "1920 × 1080");
-        assert_eq!(status.stats, "60 fps, 12 Mbit/s");
+        assert_eq!(status.stats, "60 fps, 12.0 Mbit/s, round trip 4.5 ms");
+        let metrics = status.stream_stats.expect("structured stream metrics");
+        assert_eq!(metrics.fps, 60.0);
+        assert_eq!(metrics.mbit_per_sec, 12.0);
+        assert_eq!(metrics.rtt_ms, 4.5);
     }
 
     #[test]
     fn file_sends_show_route_and_folder() {
+        use crate::events::ChildEvent;
+
         let mut status = Status::default();
-        interpret_session(
+        deliver_event(
             &mut status,
-            "sending to studio over LAN, which saves files in /home/me/Work, Notes",
+            ChildEvent::TransferStarted {
+                pull: false,
+                remote: "studio".into(),
+                route: "LAN".into(),
+                destination: "/home/me/Work, Notes".into(),
+                file: None,
+                is_folder: false,
+                summary: "to studio, into /home/me/Work, Notes".into(),
+            },
         );
         assert_eq!(status.text, "Sending files");
         assert_eq!(status.route, "LAN");
@@ -2792,10 +2676,18 @@ mod tests {
 
     #[test]
     fn folder_syncs_show_progress_and_outcome() {
+        use crate::events::ChildEvent;
+
         let mut status = Status::default();
-        interpret_session(
+        deliver_event(
             &mut status,
-            "syncing /home/me/Photos to studio:/home/me/Downloads/Photos over Tailscale",
+            ChildEvent::SyncStarted {
+                pull: false,
+                remote: "studio".into(),
+                route: "Tailscale".into(),
+                destination: "/home/me/Downloads/Photos".into(),
+                summary: "/home/me/Photos to studio:/home/me/Downloads/Photos".into(),
+            },
         );
         assert_eq!(status.text, "Syncing");
         assert_eq!(status.route, "Tailscale");
@@ -2803,14 +2695,28 @@ mod tests {
             status.stats,
             "/home/me/Photos to studio:/home/me/Downloads/Photos"
         );
-        interpret_session(&mut status, "synced 2026/beach.jpg (3.1 MB)");
+        deliver_event(
+            &mut status,
+            ChildEvent::SyncActivity {
+                summary: "synced 2026/beach.jpg (3.1 MB)".into(),
+            },
+        );
         assert_eq!(status.files, "synced 2026/beach.jpg (3.1 MB)");
-        interpret_session(&mut status, "in sync: copied 1 file (3.1 MB)");
+        deliver_event(
+            &mut status,
+            ChildEvent::SyncStatus {
+                in_sync: true,
+                watching: false,
+                summary: "in sync: copied 1 file (3.1 MB)".into(),
+            },
+        );
         assert_eq!(status.text, "In sync");
     }
 
     #[test]
     fn get_transfer_builds_arguments_and_shows_progress() {
+        use crate::events::ChildEvent;
+
         let args = get_args(
             "studio",
             47820,
@@ -2833,34 +2739,57 @@ mod tests {
             ]
         );
         let mut status = Status::default();
-        interpret_session(
+        deliver_event(
             &mut status,
-            "getting studio:~/Docs/report.pdf (2.0 MB) to /home/me/Downloads over LAN",
+            ChildEvent::TransferStarted {
+                pull: true,
+                remote: "studio".into(),
+                route: "LAN".into(),
+                destination: "/home/me/Downloads".into(),
+                file: Some("report.pdf".into()),
+                is_folder: false,
+                summary: "studio:~/Docs/report.pdf (2.0 MB) to /home/me/Downloads".into(),
+            },
         );
         assert_eq!(status.text, "Getting files");
         assert_eq!(status.route, "LAN");
-        interpret_session(&mut status, "received report.pdf (2.0 MB)");
+        deliver_event(
+            &mut status,
+            ChildEvent::TransferCompleted {
+                file: Some("report.pdf".into()),
+                skipped: false,
+                summary: "received report.pdf (2.0 MB)".into(),
+            },
+        );
         assert_eq!(status.files, "received report.pdf (2.0 MB)");
     }
 
     #[test]
     fn file_reconnect_clears_eta_without_losing_the_file_name() {
-        for (verb, retry_verb, state) in [
-            ("sending", "sending", "Sending files"),
-            ("receiving", "getting", "Receiving files"),
-        ] {
+        use crate::events::ChildEvent;
+
+        for (pull, state) in [(false, "Sending files"), (true, "Receiving files")] {
             let mut status = Status::default();
-            interpret_session(&mut status, r#"transfer source "/home/me/clip.mov""#);
-            interpret_session(
+            deliver_event(
                 &mut status,
-                &format!("{verb} clip.mov: 40%, 400 B of 1000 B, 100 B/s, about 6 s left"),
+                ChildEvent::TransferSource {
+                    source: "/home/me/clip.mov".into(),
+                },
             );
-            interpret_session(
+            deliver_event(
                 &mut status,
-                &format!(
-                    "{retry_verb} clip.mov: the connection dropped (upload failed: timed out), reconnecting…"
-                ),
+                ChildEvent::TransferProgress {
+                    pull,
+                    file: "clip.mov".into(),
+                    percent: 40,
+                    done_bytes: 400,
+                    total_bytes: 1000,
+                    speed_bytes_per_sec: 100,
+                    eta_secs: Some(6),
+                    summary: "clip.mov: 40%".into(),
+                },
             );
+            deliver_event(&mut status, ChildEvent::TransferReconnecting);
             let t = status.transfer.as_ref().unwrap();
             assert_eq!(status.text, "Reconnecting…");
             assert_eq!(t.file, "clip.mov");
@@ -2868,9 +2797,18 @@ mod tests {
             assert_eq!(t.percent, Some(40));
             assert!(t.eta.is_empty());
 
-            interpret_session(
+            deliver_event(
                 &mut status,
-                &format!("{verb} clip.mov: 50%, 500 B of 1000 B, 100 B/s, about 5 s left"),
+                ChildEvent::TransferProgress {
+                    pull,
+                    file: "clip.mov".into(),
+                    percent: 50,
+                    done_bytes: 500,
+                    total_bytes: 1000,
+                    speed_bytes_per_sec: 100,
+                    eta_secs: Some(5),
+                    summary: "clip.mov: 50%".into(),
+                },
             );
             assert_eq!(status.text, state);
             assert_eq!(status.transfer.as_ref().unwrap().eta, "about 5 s left");
@@ -2879,15 +2817,35 @@ mod tests {
 
     #[test]
     fn folder_activity_keeps_the_current_file_separate_from_folder_eta() {
+        use crate::events::ChildEvent;
+
         let mut status = Status::default();
-        interpret_session(&mut status, r#"transfer source "D:\\Footage""#);
-        interpret_session(
+        deliver_event(
             &mut status,
-            "receiving Footage/: 40%, 400 B of 1000 B, 100 B/s, about 6 s left",
+            ChildEvent::TransferSource {
+                source: r"D:\Footage".into(),
+            },
         );
-        interpret_session(
+        deliver_event(
             &mut status,
-            r#"folder activity {"file":"RAW/clip.mov","done_files":1,"total_files":4}"#,
+            ChildEvent::TransferProgress {
+                pull: true,
+                file: "Footage/".into(),
+                percent: 40,
+                done_bytes: 400,
+                total_bytes: 1000,
+                speed_bytes_per_sec: 100,
+                eta_secs: Some(6),
+                summary: "receiving Footage/: 40%".into(),
+            },
+        );
+        deliver_event(
+            &mut status,
+            ChildEvent::FolderActivity(crate::transfer::FolderActivity {
+                file: Some("RAW/clip.mov".into()),
+                done_files: 1,
+                total_files: 4,
+            }),
         );
         let transfer = status.transfer.as_ref().unwrap();
         assert_eq!(transfer.file, "Footage/");
@@ -2896,16 +2854,30 @@ mod tests {
             transfer.active_path().as_deref(),
             Some(r"D:\Footage\RAW\clip.mov")
         );
-        interpret_session(
+        deliver_event(
             &mut status,
-            r#"folder activity {"file":null,"done_files":4,"total_files":4}"#,
+            ChildEvent::FolderActivity(crate::transfer::FolderActivity {
+                file: None,
+                done_files: 4,
+                total_files: 4,
+            }),
         );
-        interpret_session(&mut status, "verifying Footage against destination…");
+        deliver_event(
+            &mut status,
+            ChildEvent::TransferVerifying {
+                summary: "verifying Footage against destination…".into(),
+            },
+        );
         assert_eq!(
             status.transfer.as_ref().unwrap().active_path().as_deref(),
             Some(r"D:\Footage")
         );
-        interpret_session(&mut status, r#"transfer source "/home/me/Next""#);
+        deliver_event(
+            &mut status,
+            ChildEvent::TransferSource {
+                source: "/home/me/Next".into(),
+            },
+        );
         let transfer = status.transfer.as_ref().unwrap();
         assert!(transfer.folder_activity.is_none());
         assert!(transfer.eta.is_empty());
@@ -2913,15 +2885,41 @@ mod tests {
 
     #[test]
     fn transfer_progress_lines_populate_direction_destination_and_eta() {
+        use crate::events::ChildEvent;
+
         let mut status = Status::default();
-        interpret_session(
+        deliver_event(
             &mut status,
-            "sending to studio over LAN, which saves files in /home/me/Downloads",
+            ChildEvent::TransferStarted {
+                pull: false,
+                remote: "studio".into(),
+                route: "LAN".into(),
+                destination: "/home/me/Downloads".into(),
+                file: None,
+                is_folder: false,
+                summary: "to studio, into /home/me/Downloads".into(),
+            },
         );
-        interpret_session(&mut status, "sending archive.tar (1.0 GB)");
-        interpret_session(
+        deliver_event(
             &mut status,
-            "sending archive.tar: 42%, 420 MB of 1.0 GB, 50 MB/s, about 12 s left",
+            ChildEvent::TransferItemStarted {
+                pull: false,
+                file: "archive.tar".into(),
+                summary: "sending archive.tar (1.0 GB)".into(),
+            },
+        );
+        deliver_event(
+            &mut status,
+            ChildEvent::TransferProgress {
+                pull: false,
+                file: "archive.tar".into(),
+                percent: 42,
+                done_bytes: 420 * 1024 * 1024,
+                total_bytes: 1024 * 1024 * 1024,
+                speed_bytes_per_sec: 50 * 1024 * 1024,
+                eta_secs: Some(12),
+                summary: "sending archive.tar: 42%".into(),
+            },
         );
         let t = status.transfer.as_ref().expect("structured transfer");
         assert!(!t.pull);
@@ -2929,17 +2927,34 @@ mod tests {
         assert_eq!(t.destination, "/home/me/Downloads");
         assert_eq!(t.file, "archive.tar");
         assert_eq!(t.percent, Some(42));
-        assert_eq!(t.progress, "420 MB of 1.0 GB · 50 MB/s");
+        assert_eq!(t.progress, "420.0 MB of 1.0 GB · 50.0 MB/s");
         assert_eq!(t.eta, "about 12 s left");
 
         let mut pull = Status::default();
-        interpret_session(
+        deliver_event(
             &mut pull,
-            "getting studio:~/Videos/clip.mp4 (2.0 GB) to /home/me/Downloads over Tailscale",
+            ChildEvent::TransferStarted {
+                pull: true,
+                remote: "studio".into(),
+                route: "Tailscale".into(),
+                destination: "/home/me/Downloads".into(),
+                file: Some("clip.mp4".into()),
+                is_folder: false,
+                summary: "studio:~/Videos/clip.mp4 (2.0 GB) to /home/me/Downloads".into(),
+            },
         );
-        interpret_session(
+        deliver_event(
             &mut pull,
-            "receiving clip.mp4: 25%, 500 MB of 2.0 GB, 25 MB/s, about 1 min left",
+            ChildEvent::TransferProgress {
+                pull: true,
+                file: "clip.mp4".into(),
+                percent: 25,
+                done_bytes: 500 * 1024 * 1024,
+                total_bytes: 2 * 1024 * 1024 * 1024,
+                speed_bytes_per_sec: 25 * 1024 * 1024,
+                eta_secs: Some(60),
+                summary: "receiving clip.mp4: 25%".into(),
+            },
         );
         let pt = pull.transfer.as_ref().expect("structured pull transfer");
         assert!(pt.pull);
@@ -2952,26 +2967,56 @@ mod tests {
 
     #[test]
     fn folder_transfer_keeps_folder_progress_and_eta_across_synced_files() {
+        use crate::events::ChildEvent;
+
         let mut status = Status::default();
-        interpret_session(&mut status, "sending folder Photos");
+        deliver_event(
+            &mut status,
+            ChildEvent::TransferFolderStarted {
+                name: "Photos".into(),
+            },
+        );
         let t = status.transfer.as_ref().expect("folder transfer");
         assert_eq!(t.file, "Photos/");
         assert_eq!(t.percent, Some(0));
 
-        interpret_session(
+        deliver_event(
             &mut status,
-            "sending Photos/: 40%, 400 MB of 1.0 GB, 50 MB/s, about 12 s left",
+            ChildEvent::TransferProgress {
+                pull: false,
+                file: "Photos/".into(),
+                percent: 40,
+                done_bytes: 400 * 1024 * 1024,
+                total_bytes: 1024 * 1024 * 1024,
+                speed_bytes_per_sec: 50 * 1024 * 1024,
+                eta_secs: Some(12),
+                summary: "sending Photos/: 40%".into(),
+            },
         );
         // Individual files finishing must not clobber the folder progress bar or ETA.
-        interpret_session(&mut status, "synced a/one.jpg (100 MB)");
+        deliver_event(
+            &mut status,
+            ChildEvent::SyncActivity {
+                summary: "synced a/one.jpg (100 MB)".into(),
+            },
+        );
         let t = status.transfer.as_ref().expect("folder transfer");
         assert_eq!(t.file, "Photos/");
         assert_eq!(t.percent, Some(40));
         assert_eq!(t.eta, "about 12 s left");
 
-        interpret_session(
+        deliver_event(
             &mut status,
-            "sending Photos/: 100%, 1.0 GB of 1.0 GB, 50 MB/s",
+            ChildEvent::TransferProgress {
+                pull: false,
+                file: "Photos/".into(),
+                percent: 100,
+                done_bytes: 1024 * 1024 * 1024,
+                total_bytes: 1024 * 1024 * 1024,
+                speed_bytes_per_sec: 50 * 1024 * 1024,
+                eta_secs: None,
+                summary: "sending Photos/: 100%".into(),
+            },
         );
         let t = status.transfer.as_ref().expect("folder transfer");
         assert_eq!(t.file, "Photos/");
@@ -2981,10 +3026,22 @@ mod tests {
 
     #[test]
     fn foreground_host_tracks_incoming_and_outgoing_transfers_with_eta() {
+        use crate::events::ChildEvent;
+
         let mut status = Status::default();
-        interpret_foreground_host(
+        deliver_event(
             &mut status,
-            "receiving movie.mkv from laptop into /Users/me/Downloads: 40%, 400 MB of 1.0 GB, 50 MB/s, about 12 s left",
+            ChildEvent::HostTransferProgress {
+                direction: crate::transfer::Direction::Incoming,
+                peer: "laptop".into(),
+                file: "movie.mkv".into(),
+                folder: "/Users/me/Downloads".into(),
+                percent: 40,
+                done_bytes: 400 * 1024 * 1024,
+                total_bytes: 1024 * 1024 * 1024,
+                speed_bytes_per_sec: 50 * 1024 * 1024,
+                eta_secs: Some(12),
+            },
         );
         assert_eq!(status.host_transfers.len(), 1);
         let t = &status.host_transfers[0];
@@ -2997,15 +3054,29 @@ mod tests {
         assert_eq!(t.bytes_per_sec, 50 * 1024 * 1024);
         assert_eq!(t.eta_secs, Some(12));
 
-        interpret_foreground_host(
+        deliver_event(
             &mut status,
-            "received movie.mkv (1.0 GB) from laptop in /Users/me/Downloads",
+            ChildEvent::HostTransferEnded {
+                direction: crate::transfer::Direction::Incoming,
+                peer: "laptop".into(),
+                file: "movie.mkv".into(),
+            },
         );
         assert!(status.host_transfers.is_empty());
 
-        interpret_foreground_host(
+        deliver_event(
             &mut status,
-            "sending backup.zip to laptop from /Users/me/Backups: 50%, 1.0 GB of 2.0 GB, 100 MB/s, about 10 s left",
+            ChildEvent::HostTransferProgress {
+                direction: crate::transfer::Direction::Outgoing,
+                peer: "laptop".into(),
+                file: "backup.zip".into(),
+                folder: "/Users/me/Backups".into(),
+                percent: 50,
+                done_bytes: 1024 * 1024 * 1024,
+                total_bytes: 2 * 1024 * 1024 * 1024,
+                speed_bytes_per_sec: 100 * 1024 * 1024,
+                eta_secs: Some(10),
+            },
         );
         assert_eq!(status.host_transfers.len(), 1);
         assert_eq!(
@@ -3014,23 +3085,22 @@ mod tests {
         );
         assert_eq!(status.host_transfers[0].eta_secs, Some(10));
 
-        interpret_foreground_host(
+        deliver_event(
             &mut status,
-            "could not send backup.zip to laptop: connection reset",
+            ChildEvent::HostTransferEnded {
+                direction: crate::transfer::Direction::Outgoing,
+                peer: "laptop".into(),
+                file: "backup.zip".into(),
+            },
         );
-        assert!(status.host_transfers.is_empty());
-
-        interpret_foreground_host(
-            &mut status,
-            "sending backup.zip to laptop from /Users/me/Backups: 50%, 1.0 GB of 2.0 GB, 100 MB/s, about 10 s left",
-        );
-        interpret_foreground_host(&mut status, "sent backup.zip (2.0 GB) to laptop");
         assert!(status.host_transfers.is_empty());
 
         let prev_text = status.text.clone();
-        interpret_foreground_host(
+        apply_log_line(
             &mut status,
+            "INFO",
             "host timing: 60 fps, convert p50 0.8/p95 1.2/max 1.5 ms, encode p50 3.1/p95 4.0/max 5.2 ms",
+            true,
         );
         assert_eq!(status.text, prev_text);
     }
@@ -3051,18 +3121,26 @@ mod tests {
 
     #[test]
     fn tracks_audio_and_mute() {
+        use crate::events::ChildEvent;
+
         let mut status = Status::default();
-        interpret_session(
+        deliver_event(
             &mut status,
-            "connected to studio (linux) over LAN: 1920x1080 at 60 fps, game profile, \
-             encoder x264enc, audio on, decoder avdec_h264",
+            ChildEvent::SessionConnected {
+                host: "studio".into(),
+                route: "LAN".into(),
+                width: 1920,
+                height: 1080,
+                fps: 60,
+                audio: true,
+            },
         );
         assert!(status.audio && !status.muted);
-        interpret_session(&mut status, "audio muted");
+        deliver_event(&mut status, ChildEvent::SessionMuted(true));
         assert!(status.muted);
-        interpret_session(&mut status, "audio unmuted");
+        deliver_event(&mut status, ChildEvent::SessionMuted(false));
         assert!(!status.muted);
-        interpret_session(&mut status, "no audio playback: no sink");
+        deliver_event(&mut status, ChildEvent::SessionAudioUnavailable);
         assert!(!status.audio);
     }
 
@@ -3082,7 +3160,12 @@ mod tests {
     #[test]
     fn session_display_state_preserves_takeover_reason_and_late_errors() {
         let mut status = Status::default();
-        interpret_session(&mut status, "session ended: macbook took over this desktop");
+        deliver_event(
+            &mut status,
+            crate::events::ChildEvent::SessionEnded {
+                reason: "macbook took over this desktop".into(),
+            },
+        );
         let proc = Proc {
             child: None,
             stdin: None,

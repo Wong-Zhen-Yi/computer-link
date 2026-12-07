@@ -13,3 +13,24 @@ Settled domain terms for Computer Link, used across code, proposals, and tests.
 - **Session context** (`performance::SessionContext`): Non-identifying technical metadata (`profile`, `route`, `encoder`, `decoder`, `resolution`, `viewer_os`) attached to performance samples without wall-clock timestamps, session IDs, or peer/user identities.
 - **Stats HUD** (`client::stats_hud::StatsHud`): Cross-platform, input-transparent top-right overlay toggled with `Ctrl+Alt+S` across Linux X11, Windows Win32, and macOS AppKit via `fullscreen_bar::OverlaySurface`.
 - **Frame link** (`framelink`): The per-frame QUIC stream transport for desktop video (including its pure `ReorderBuffer`), pointer shapes, gamepad rumble, and viewer feedback datagrams.
+
+## Peer transport and wire framing
+
+- **Peer transport** (`peer`): The shared client-side connection module (`PeerConn`, `open_route`, `open_target_route`, `open_routes_multi`, `open_control_stream`, `call_tailscale`) that owns `auto`/`lan`/`tailscale` route fallback, traffic profile sizing, link labeling, and one-shot Tailscale RPC.
+- **Paired wire codecs** (`proto`): Matched encode/decode helpers (`write_session_hello` / `read_hello`, `write_accepted_reply` / `read_accepted_reply`, `write_files_reply` / `read_files_reply`, `write_folders_reply` / `read_folders_reply`, `write_upload_header` / `read_upload_header`, `write_resume_reply` / `read_resume_reply`, `write_sync_op` / `read_sync_op`, `write_probe_hello` / `write_probe_reply` / `read_probe_reply`) that keep `proto::VERSION = 2` trailing extension slot orders aligned between sender and receiver.
+
+## Subprocess IPC
+
+- **Child event** (`events::ChildEvent`): Typed JSONL record emitted on child `stderr` with the `@cl-event ` prefix when `COMPUTER_LINK_EVENTS=1` is set. Drives launcher session, transfer, sync, and foreground host status (`gui::apply_event`) as well as MCP detached session startup (`mcp::start_session`) without scraping human log prose.
+
+## Folder sync
+
+- **Sync peer seam** (`sync::peer::SyncPeer`): Transport-independent trait implemented by the QUIC `Peer` adapter and in-memory test mocks so `sync::engine::pass` and `sync::engine::verify_push` run deterministically without sockets.
+
+## Launcher UI
+
+- **Background task** (`gui::task::BgTask<T>`): One-shot background job slot (`spawn`, `spawn_blocking`, `spawn_thread`, `poll_state`, `poll`) that wakes egui on completion and replaces ad-hoc `oneshot::channel` boilerplate across launcher modules.
+
+## Host supervision
+
+- **Local host control codec** (`hosting::control`): Shared single-byte opcodes (`OP_STATUS`, `OP_STOP`, `OP_TRANSFERS`), size caps, and JSON encoders/decoders used by Linux Unix sockets, macOS Unix sockets, and Windows named pipes.

@@ -5,8 +5,8 @@ use std::time::Duration;
 
 use anyhow::{Context, Result, bail, ensure};
 
-use crate::proto::{self, Hello, Power, Reply, Request};
-use crate::{client, lan, net, phone};
+use crate::proto::{self, Power, Reply, Request};
+use crate::{client, lan, phone};
 
 #[derive(clap::Subcommand)]
 pub enum Command {
@@ -75,23 +75,16 @@ pub(crate) async fn request_remote(addr: std::net::SocketAddr, action: Power) ->
 }
 
 async fn request_host(addr: std::net::SocketAddr, action: Power) -> Result<()> {
-    let endpoint = net::client()?;
-    let conn = client::open(&endpoint, addr).await?;
-    let (mut send, mut recv) = conn.open_bi().await?;
-    proto::write_msg(
-        &mut send,
-        &Hello {
-            version: proto::VERSION,
-            request: Request::Power(action),
-        },
+    match crate::peer::call_tailscale(
+        addr,
+        Request::Power(action),
+        Duration::from_secs(40),
+        b"power request done",
     )
-    .await?;
-    let result =
-        tokio::time::timeout(Duration::from_secs(40), proto::read_msg::<Reply>(&mut recv)).await;
-    conn.close(0u32.into(), b"power request done");
-    match result {
-        Ok(Ok(Some(Reply::PowerAccepted))) => Ok(()),
-        Ok(Ok(Some(Reply::Refused(reason)))) => bail!("{reason}"),
+    .await
+    {
+        Ok(Some(Reply::PowerAccepted)) => Ok(()),
+        Ok(Some(Reply::Refused(reason))) => bail!("{reason}"),
         _ => bail!(
             "No power reply from {addr}. If the host disconnected, the request may have taken \
              effect. Check the computer and make sure its Computer Link version supports power controls."

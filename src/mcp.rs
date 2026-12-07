@@ -764,7 +764,7 @@ fn start_session(args: SessionArgs) -> Result<Reply> {
         .args(["connect", &args.device, "--profile", "game"])
         .arg(format!("--port={port}"))
         .arg(format!("--via={}", route.as_arg()))
-        // `connected to …` is an info line, so keep it in the log.
+        .env(crate::events::ENV, "1")
         .env("RUST_LOG", "computer_link=info")
         .stdin(Stdio::null())
         .stdout(log.try_clone()?)
@@ -778,10 +778,22 @@ fn start_session(args: SessionArgs) -> Result<Reply> {
     let deadline = Instant::now() + SESSION_WAIT;
     let outcome = loop {
         let text = fs::read_to_string(&log_path).unwrap_or_default();
-        if let Some(connected) = messages(&text).find(|m| m.starts_with("connected to ")) {
+        if let Some(crate::events::ChildEvent::SessionConnected {
+            host,
+            route,
+            width,
+            height,
+            fps,
+            audio,
+        }) = text
+            .lines()
+            .filter_map(crate::events::parse_line)
+            .find(|e| matches!(e, crate::events::ChildEvent::SessionConnected { .. }))
+        {
+            let audio_label = if audio { "audio on" } else { "audio off" };
             break Reply::ok(format!(
-                "Session window open: {connected}. The user controls it; it stays open until \
-                 they close it."
+                "Session window open: connected to {host} over {route}: {width}x{height} at \
+                 {fps} fps, {audio_label}. The user controls it; it stays open until they close it."
             ));
         }
         if let Some(status) = child.try_wait()? {
@@ -807,16 +819,12 @@ fn start_session(args: SessionArgs) -> Result<Reply> {
     outcome
 }
 
-/// The messages in a log written by env_logger, without timestamps.
-fn messages(log: &str) -> impl Iterator<Item = &str> {
-    log.lines().map(|line| crate::gui::split_log_line(line).1)
-}
-
 /// Why a failed session ended: its last error, or else its last warning.
 fn last_problem(log: &str) -> Option<&str> {
     let last = |wanted: &str| {
         log.lines()
             .rev()
+            .filter(|line| !crate::events::is_event_line(line))
             .map(crate::gui::split_log_line)
             .find(|(level, msg)| *level == wanted && !msg.trim().is_empty())
             .map(|(_, msg)| msg)
@@ -1004,15 +1012,16 @@ mod tests {
     }
 
     #[test]
-    fn session_logs_are_read_without_timestamps() {
-        let log = "[2026-11-29T01:25:43Z INFO ] pairing over Tailscale\n\
-                   [2026-11-29T01:25:44Z WARN ] LAN unavailable, using Tailscale\n\
-                   [2026-11-29T01:25:45Z ERROR] the host refused: busy\n";
-        assert_eq!(
-            messages(log).collect::<Vec<_>>()[0],
-            "pairing over Tailscale"
+    fn session_logs_ignore_event_lines_and_extract_last_problem() {
+        let event = crate::events::format_line(&crate::events::ChildEvent::SessionLanUnavailable)
+            .expect("event serializes");
+        let log = format!(
+            "{event}\n\
+             [2026-11-29T01:25:43Z INFO ] pairing over Tailscale\n\
+             [2026-11-29T01:25:44Z WARN ] LAN unavailable, using Tailscale\n\
+             [2026-11-29T01:25:45Z ERROR] the host refused: busy\n"
         );
-        assert_eq!(last_problem(log), Some("the host refused: busy"));
+        assert_eq!(last_problem(&log), Some("the host refused: busy"));
     }
 
     #[test]

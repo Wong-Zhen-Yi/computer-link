@@ -8,9 +8,9 @@
 
 use std::time::Duration;
 
+use super::task::{BgTask, PollState};
 use anyhow::{Context, Result, bail};
 use eframe::egui::{self, RichText};
-use tokio::sync::oneshot;
 
 use super::theme;
 use super::widgets::{self, Button, Kind};
@@ -69,7 +69,7 @@ pub(super) struct Dialog {
     notice: Option<String>,
     login_url: Option<String>,
     error: Option<String>,
-    job: Option<oneshot::Receiver<JobResult>>,
+    job: BgTask<JobResult>,
 }
 
 impl Dialog {
@@ -80,78 +80,67 @@ impl Dialog {
     }
 
     fn run(&mut self, rt: &tokio::runtime::Handle, ctx: &egui::Context, action: Action) {
-        if self.job.is_some() {
+        if self.job.is_running() {
             return;
         }
-        let (send, receive) = oneshot::channel();
-        let ctx = ctx.clone();
         self.error = None;
         if action != Action::Refresh {
             self.notice = None;
         }
-        self.job = Some(receive);
-        rt.spawn(async move {
-            let result = execute(action).await;
-            let _ = send.send(result);
-            ctx.request_repaint();
-        });
+        self.job = BgTask::spawn(rt, ctx, execute(action));
     }
 
     /// Draws the Tailscale configuration dialog when open. Returns `true` when
     /// a change finished and the launcher should refresh its Tailscale state.
     pub(super) fn show(&mut self, rt: &tokio::runtime::Handle, ctx: &egui::Context) -> bool {
         let mut should_refresh_launcher = false;
-        if let Some(job) = &mut self.job {
-            match job.try_recv() {
-                Ok(result) => {
-                    self.job = None;
-                    should_refresh_launcher = result.changed;
-                    match result.outcome {
-                        Ok(note) => {
-                            self.notice = note;
-                            self.error = None;
-                        }
-                        Err(e) => {
-                            self.notice = None;
-                            self.error = Some(format!("{e:#}"));
-                        }
+        match self.job.poll_state() {
+            PollState::Ready(result) => {
+                should_refresh_launcher = result.changed;
+                match result.outcome {
+                    Ok(note) => {
+                        self.notice = note;
+                        self.error = None;
                     }
-                    if result.login_url.is_some() {
-                        self.login_url = result.login_url;
+                    Err(e) => {
+                        self.notice = None;
+                        self.error = Some(format!("{e:#}"));
                     }
-                    match result.snapshot {
-                        Ok(snapshot) => {
-                            if snapshot.running() {
-                                self.login_url = None;
-                            } else if !snapshot.auth_url.is_empty() {
-                                self.login_url = Some(snapshot.auth_url.clone());
-                            }
-                            self.snapshot = Some(snapshot);
+                }
+                if result.login_url.is_some() {
+                    self.login_url = result.login_url;
+                }
+                match result.snapshot {
+                    Ok(snapshot) => {
+                        if snapshot.running() {
+                            self.login_url = None;
+                        } else if !snapshot.auth_url.is_empty() {
+                            self.login_url = Some(snapshot.auth_url.clone());
                         }
-                        Err(e) => {
-                            self.snapshot = None;
-                            let msg = format!("{e:#}");
-                            if let Some(prev) = &mut self.error {
-                                prev.push_str(&format!("\n{msg}"));
-                            } else {
-                                self.error = Some(msg);
-                            }
+                        self.snapshot = Some(snapshot);
+                    }
+                    Err(e) => {
+                        self.snapshot = None;
+                        let msg = format!("{e:#}");
+                        if let Some(prev) = &mut self.error {
+                            prev.push_str(&format!("\n{msg}"));
+                        } else {
+                            self.error = Some(msg);
                         }
                     }
                 }
-                Err(oneshot::error::TryRecvError::Empty) => {}
-                Err(oneshot::error::TryRecvError::Closed) => {
-                    self.job = None;
-                    self.error =
-                        Some("Could not read Tailscale status. Click Refresh to try again.".into());
-                }
+            }
+            PollState::Pending => {}
+            PollState::Closed => {
+                self.error =
+                    Some("Could not read Tailscale status. Click Refresh to try again.".into());
             }
         }
         if !self.open {
             return should_refresh_launcher;
         }
 
-        let busy = self.job.is_some();
+        let busy = self.job.is_running();
         let mut next: Option<Action> = None;
         let (close, dismissed) = widgets::dialog(ctx, "tailscale_config", 460.0, |ui| {
             let close = widgets::dialog_header(ui, "Tailscale", true);

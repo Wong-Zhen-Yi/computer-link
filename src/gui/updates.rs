@@ -27,6 +27,7 @@ use std::time::{Duration, Instant, SystemTime};
 use anyhow::Result;
 use eframe::egui::{self, RichText, Ui};
 
+use super::task::{BgTask, PollState};
 use super::widgets::{Button, Icon, Kind};
 use super::{AppState, Gui, push_log, theme};
 use crate::client::UpdateOutcome;
@@ -43,7 +44,7 @@ const LOOK_EVERY: Duration = Duration::from_secs(3);
 pub(super) struct RemoteUpdate {
     pub addr: SocketAddr,
     name: String,
-    reply: tokio::sync::oneshot::Receiver<Result<UpdateOutcome>>,
+    reply: BgTask<Result<UpdateOutcome>>,
 }
 
 /// What the launcher watches to update by itself.
@@ -122,12 +123,7 @@ impl Gui {
         name: &str,
         ctx: &egui::Context,
     ) {
-        let (done, reply) = tokio::sync::oneshot::channel();
-        let ctx = ctx.clone();
-        self.rt.spawn(async move {
-            let _ = done.send(crate::client::request_update(addr).await);
-            ctx.request_repaint();
-        });
+        let reply = BgTask::spawn(self.rt.handle(), ctx, crate::client::request_update(addr));
         self.remote_updates.push(RemoteUpdate {
             addr,
             name: name.to_owned(),
@@ -137,21 +133,21 @@ impl Gui {
     }
 
     pub(super) fn poll_remote_updates(&mut self) {
-        use tokio::sync::oneshot::error::TryRecvError;
-
         self.remote_updates.retain_mut(|update| {
             let name = &update.name;
-            let message = match update.reply.try_recv() {
-                Err(TryRecvError::Empty) => return true,
-                Err(TryRecvError::Closed) => format!("{name}: update request ended unexpectedly"),
-                Ok(Err(e)) => format!("{name}: {e:#}"),
-                Ok(Ok(UpdateOutcome::Current)) => format!("{name}: Computer Link is up to date"),
-                Ok(Ok(UpdateOutcome::RestartPending)) => {
+            let message = match update.reply.poll_state() {
+                PollState::Pending => return true,
+                PollState::Closed => format!("{name}: update request ended unexpectedly"),
+                PollState::Ready(Err(e)) => format!("{name}: {e:#}"),
+                PollState::Ready(Ok(UpdateOutcome::Current)) => {
+                    format!("{name}: Computer Link is up to date")
+                }
+                PollState::Ready(Ok(UpdateOutcome::RestartPending)) => {
                     format!(
                         "{name}: an update is already installed and waiting for the host to restart"
                     )
                 }
-                Ok(Ok(UpdateOutcome::Installed(commit))) => {
+                PollState::Ready(Ok(UpdateOutcome::Installed(commit))) => {
                     format!("{name}: installed Computer Link {}", update::short(&commit))
                 }
             };

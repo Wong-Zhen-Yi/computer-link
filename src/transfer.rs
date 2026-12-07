@@ -28,9 +28,8 @@ use tokio::io::{AsyncReadExt, AsyncSeekExt, AsyncWriteExt};
 use crate::lan::Route;
 use crate::net::Traffic;
 use crate::proto::{
-    self, FileDigest, FileFeatures, FolderDates, FolderFiles, FolderList, Hello, LanTicket,
-    MultipathFeatures, RemoteFile, Reply, Request, Upload, UploadMultipath, UploadReply,
-    UploadResume,
+    self, FileDigest, FileFeatures, FolderDates, FolderFiles, FolderList, MultipathFeatures,
+    RemoteFile, Reply, Request, Upload, UploadMultipath, UploadReply, UploadResume,
 };
 use crate::settings::Settings;
 use crate::{client, net};
@@ -315,8 +314,20 @@ impl TransferTracker {
                 done.saturating_sub(self.last_log.1) as f64 / log_elapsed.as_secs_f64()
             };
             self.last_log = (Instant::now(), done);
-            let pct = done * 100 / self.total;
+            let pct = (done * 100 / self.total).min(100) as u8;
+            let eta_secs = estimate_eta_secs(self.total.saturating_sub(done), rate);
             let eta = time_left(self.total - done, rate);
+            crate::events::emit(&crate::events::ChildEvent::HostTransferProgress {
+                direction: self.direction,
+                peer: self.peer.clone(),
+                file: self.file.clone(),
+                folder: self.folder.clone(),
+                percent: pct,
+                done_bytes: done,
+                total_bytes: self.total,
+                speed_bytes_per_sec: rate as u64,
+                eta_secs,
+            });
             match self.direction {
                 Direction::Incoming => log::info!(
                     "receiving {} from {} into {}: {}%, {} of {}, {}/s{}",
@@ -348,6 +359,11 @@ impl TransferTracker {
 impl Drop for TransferTracker {
     fn drop(&mut self) {
         live_transfers().retain(|t| t.id != self.id);
+        crate::events::emit(&crate::events::ChildEvent::HostTransferEnded {
+            direction: self.direction,
+            peer: self.peer.clone(),
+            file: self.file.clone(),
+        });
     }
 }
 
@@ -384,14 +400,6 @@ pub(crate) struct FolderActivity {
     pub total_files: usize,
 }
 
-pub(crate) fn log_transfer_ui(event: &str, payload: &impl Serialize) {
-    if std::env::var_os("COMPUTER_LINK_TRANSFER_UI").is_some()
-        && let Ok(json) = serde_json::to_string(payload)
-    {
-        log::info!("{event} {json}");
-    }
-}
-
 struct FolderProgressInner {
     name: String,
     verb: &'static str,
@@ -414,19 +422,39 @@ impl FolderProgress {
         total_files: usize,
     ) -> Self {
         let now = Instant::now();
+        let pull = verb == "receiving";
         if total_bytes > 0 {
-            log::info!("{verb} {name}: 0%, 0 B of {}", size(total_bytes));
+            let summary = format!("{verb} {name}: 0%, 0 B of {}", size(total_bytes));
+            log::info!("{summary}");
+            crate::events::emit(&crate::events::ChildEvent::TransferProgress {
+                pull,
+                file: name.clone(),
+                percent: 0,
+                done_bytes: 0,
+                total_bytes,
+                speed_bytes_per_sec: 0,
+                eta_secs: None,
+                summary,
+            });
         } else if total_files > 0 {
-            log::info!("{verb} {name}: 0%, 0 of {total_files} files");
+            let summary = format!("{verb} {name}: 0%, 0 of {total_files} files");
+            log::info!("{summary}");
+            crate::events::emit(&crate::events::ChildEvent::TransferProgress {
+                pull,
+                file: name.clone(),
+                percent: 0,
+                done_bytes: 0,
+                total_bytes: 0,
+                speed_bytes_per_sec: 0,
+                eta_secs: None,
+                summary,
+            });
         }
-        log_transfer_ui(
-            "folder activity",
-            &FolderActivity {
-                file: None,
-                done_files: 0,
-                total_files,
-            },
-        );
+        crate::events::emit(&crate::events::ChildEvent::FolderActivity(FolderActivity {
+            file: None,
+            done_files: 0,
+            total_files,
+        }));
         Self {
             inner: std::sync::Arc::new(Mutex::new(FolderProgressInner {
                 name,
@@ -512,14 +540,11 @@ impl FolderProgress {
 
 impl FolderProgressInner {
     fn log_activity(&self) {
-        log_transfer_ui(
-            "folder activity",
-            &FolderActivity {
-                file: self.current_file.clone(),
-                done_files: self.done_files,
-                total_files: self.total_files,
-            },
-        );
+        crate::events::emit(&crate::events::ChildEvent::FolderActivity(FolderActivity {
+            file: self.current_file.clone(),
+            done_files: self.done_files,
+            total_files: self.total_files,
+        }));
     }
 
     fn maybe_format_progress(&mut self) -> Option<String> {
@@ -536,24 +561,46 @@ impl FolderProgressInner {
             self.rate_ema = smooth_rate(self.rate_ema, inst);
             self.last_log = Instant::now();
             self.last_logged_bytes = done;
-            let pct = done.saturating_mul(100) / self.total_bytes;
-            Some(format!(
-                "{} {}: {}%, {} of {}, {}/s{}",
+            let pct = (done.saturating_mul(100) / self.total_bytes).min(100) as u8;
+            let eta_secs = estimate_eta_secs(self.total_bytes - done, self.rate_ema);
+            let summary = format!(
+                "{} {}: {pct}%, {} of {}, {}/s{}",
                 self.verb,
                 self.name,
-                pct,
                 size(done),
                 size(self.total_bytes),
                 size(self.rate_ema as u64),
                 time_left(self.total_bytes - done, self.rate_ema),
-            ))
+            );
+            crate::events::emit(&crate::events::ChildEvent::TransferProgress {
+                pull: self.verb == "receiving",
+                file: self.name.clone(),
+                percent: pct,
+                done_bytes: done,
+                total_bytes: self.total_bytes,
+                speed_bytes_per_sec: self.rate_ema as u64,
+                eta_secs,
+                summary: summary.clone(),
+            });
+            Some(summary)
         } else if self.total_files > 0 && self.done_files < self.total_files {
             self.last_log = Instant::now();
-            let pct = self.done_files.saturating_mul(100) / self.total_files;
-            Some(format!(
-                "{} {}: {}%, {} of {} files",
-                self.verb, self.name, pct, self.done_files, self.total_files,
-            ))
+            let pct = (self.done_files.saturating_mul(100) / self.total_files).min(100) as u8;
+            let summary = format!(
+                "{} {}: {pct}%, {} of {} files",
+                self.verb, self.name, self.done_files, self.total_files,
+            );
+            crate::events::emit(&crate::events::ChildEvent::TransferProgress {
+                pull: self.verb == "receiving",
+                file: self.name.clone(),
+                percent: pct,
+                done_bytes: 0,
+                total_bytes: 0,
+                speed_bytes_per_sec: 0,
+                eta_secs: None,
+                summary: summary.clone(),
+            });
+            Some(summary)
         } else {
             None
         }
@@ -1067,13 +1114,15 @@ async fn receive(
     from: &str,
     folder: &(impl Fn() -> Result<PathBuf> + Sync),
 ) -> Result<()> {
-    let (upload, resume, compressed, can_skip, multipath): (
-        Upload,
-        Option<UploadResume>,
-        bool,
-        bool,
-        Option<UploadMultipath>,
-    ) = tokio::time::timeout(STALL, proto::read_msg_with4(&mut recv))
+    let (
+        upload,
+        proto::UploadExtensions {
+            resume,
+            compress: compressed,
+            can_skip,
+            multipath,
+        },
+    ) = tokio::time::timeout(STALL, proto::read_upload_header(&mut recv))
         .await
         .context("no file header")??
         .context("no file header")?;
@@ -1153,15 +1202,13 @@ async fn save(
             && let Ok(Ok(existing_sha256)) =
                 tokio::task::spawn_blocking(move || hash_file(&existing_path)).await
         {
-            proto::write_msg_with(
+            proto::write_resume_reply(
                 send,
-                &UploadReply::Resume { offset: 0 },
-                &(
-                    compressed,
-                    FileDigest {
-                        sha256: Some(existing_sha256),
-                    },
-                ),
+                0,
+                compressed,
+                Some(FileDigest {
+                    sha256: Some(existing_sha256),
+                }),
             )
             .await?;
             let mut decision = [0u8; 1];
@@ -2180,10 +2227,15 @@ async fn send_once(
             }
         }
         Some(key) => {
-            proto::write_msg_with(
+            proto::write_upload_header(
                 &mut send,
                 &header,
-                &(Some(UploadResume { key }), should_compress(&name), true),
+                proto::UploadExtensions {
+                    resume: Some(UploadResume { key }),
+                    compress: should_compress(&name),
+                    can_skip: true,
+                    multipath: None,
+                },
             )
             .await?;
             let (start, existing) = await_resume_with_existing(&mut recv, bytes).await?;
@@ -2292,15 +2344,15 @@ async fn send_once_multipath(
         name: name.clone(),
         bytes,
     };
-    proto::write_msg_with(
+    proto::write_upload_header(
         &mut send,
         &header,
-        &(
-            Some(UploadResume { key }),
-            should_compress(&name),
-            true,
-            Some(UploadMultipath::Primary { transfer_id }),
-        ),
+        proto::UploadExtensions {
+            resume: Some(UploadResume { key }),
+            compress: should_compress(&name),
+            can_skip: true,
+            multipath: Some(UploadMultipath::Primary { transfer_id }),
+        },
     )
     .await?;
     let (start, existing) = await_resume_with_existing(&mut recv, bytes).await?;
@@ -2352,15 +2404,13 @@ async fn send_once_multipath(
                 name: String::new(),
                 bytes: 0,
             };
-            proto::write_msg_with(
+            proto::write_upload_header(
                 &mut s,
                 &lane_header,
-                &(
-                    Option::<UploadResume>::None,
-                    false,
-                    false,
-                    Some(UploadMultipath::Lane { transfer_id: tid }),
-                ),
+                proto::UploadExtensions {
+                    multipath: Some(UploadMultipath::Lane { transfer_id: tid }),
+                    ..Default::default()
+                },
             )
             .await?;
             Ok((s, r))
@@ -2501,12 +2551,21 @@ where
                 size(bytes)
             );
         } else {
-            log::info!(
-                "sending {name}: resuming at {}%, {} of {}",
-                offset * 100 / bytes.max(1),
+            let percent = (offset * 100 / bytes.max(1)).min(100) as u8;
+            let summary = format!(
+                "sending {name}: resuming at {percent}%, {} of {}",
                 size(offset),
                 size(bytes)
             );
+            log::info!("{summary}");
+            crate::events::emit(&crate::events::ChildEvent::TransferResuming {
+                pull: false,
+                file: name.to_string(),
+                percent: Some(percent),
+                done_bytes: offset,
+                total_bytes: bytes,
+                summary,
+            });
         }
     }
     *reached = (*reached).max(offset);
@@ -2704,7 +2763,7 @@ async fn await_resume_with_existing(
     bytes: u64,
 ) -> Result<(FileStart, FileDigest)> {
     // The host may first hash an existing file or wait for an earlier attempt to let go.
-    let reply = tokio::time::timeout(Duration::from_secs(120), proto::read_msg_with2(recv))
+    let reply = tokio::time::timeout(Duration::from_secs(120), proto::read_resume_reply(recv))
         .await
         .context("the host did not answer")??;
     match reply {
@@ -2874,12 +2933,21 @@ pub(crate) async fn stream_file(
                 size(bytes)
             );
         } else {
-            log::info!(
-                "sending {name}: resuming at {}%, {} of {}",
-                offset * 100 / bytes,
+            let percent = (offset * 100 / bytes.max(1)).min(100) as u8;
+            let summary = format!(
+                "sending {name}: resuming at {percent}%, {} of {}",
                 size(offset),
                 size(bytes)
             );
+            log::info!("{summary}");
+            crate::events::emit(&crate::events::ChildEvent::TransferResuming {
+                pull: false,
+                file: name.to_string(),
+                percent: Some(percent),
+                done_bytes: offset,
+                total_bytes: bytes,
+                summary,
+            });
         }
     }
     *reached = (*reached).max(offset);
@@ -2970,14 +3038,26 @@ fn log_progress(name: &str, verb: &str, done: u64, bytes: u64, last: &mut (Insta
     let inst = done.saturating_sub(last.1) as f64 / elapsed.as_secs_f64();
     let rate = smooth_rate(last.2, inst);
     *last = (Instant::now(), done, rate);
-    log::info!(
-        "{verb} {name}: {}%, {} of {}, {}/s{}",
-        done * 100 / bytes,
+    let pct = (done * 100 / bytes).min(100) as u8;
+    let eta_secs = estimate_eta_secs(bytes - done, rate);
+    let summary = format!(
+        "{verb} {name}: {pct}%, {} of {}, {}/s{}",
         size(done),
         size(bytes),
         size(rate as u64),
         time_left(bytes - done, rate)
     );
+    log::info!("{summary}");
+    crate::events::emit(&crate::events::ChildEvent::TransferProgress {
+        pull: verb == "receiving",
+        file: name.to_owned(),
+        percent: pct,
+        done_bytes: done,
+        total_bytes: bytes,
+        speed_bytes_per_sec: rate as u64,
+        eta_secs,
+        summary,
+    });
 }
 
 /// Formats remaining time in seconds as `"about 10 s left"`, `"about 3 min left"`,
@@ -3005,12 +3085,18 @@ fn label(path: &Path) -> String {
 }
 
 fn announce(path: &Path) {
-    let size = std::fs::metadata(path).map(|m| size(m.len())).ok();
-    log::info!(
-        "sending {}{}",
-        label(path),
-        size.map(|s| format!(" ({s})")).unwrap_or_default()
+    let name = label(path);
+    let sz = std::fs::metadata(path).map(|m| size(m.len())).ok();
+    let summary = format!(
+        "sending {name}{}",
+        sz.map(|s| format!(" ({s})")).unwrap_or_default()
     );
+    log::info!("{summary}");
+    crate::events::emit(&crate::events::ChildEvent::TransferItemStarted {
+        pull: false,
+        file: name,
+        summary,
+    });
 }
 
 /// Logs how sending `path` went. Returns whether it was sent.
@@ -3018,7 +3104,13 @@ fn report(path: &Path, host: &str, result: Result<Sent>) -> bool {
     let label = label(path);
     match result {
         Ok(sent) if sent.skipped => {
-            log::info!("skipped {label} on {host} (already identical)");
+            let summary = format!("skipped {label} on {host} (already identical)");
+            log::info!("{summary}");
+            crate::events::emit(&crate::events::ChildEvent::TransferCompleted {
+                file: Some(label),
+                skipped: true,
+                summary,
+            });
         }
         Ok(sent) => {
             let suffix = if sent.verified {
@@ -3026,15 +3118,23 @@ fn report(path: &Path, host: &str, result: Result<Sent>) -> bool {
             } else {
                 ""
             };
-            if sent.name == label {
-                log::info!("sent {label} to {host}{suffix}");
+            let summary = if sent.name == label {
+                format!("sent {label} to {host}{suffix}")
             } else {
-                log::info!("sent {label} to {host} as {}{suffix}", sent.name);
-            }
+                format!("sent {label} to {host} as {}{suffix}", sent.name)
+            };
+            log::info!("{summary}");
+            crate::events::emit(&crate::events::ChildEvent::TransferCompleted {
+                file: Some(label),
+                skipped: false,
+                summary,
+            });
         }
         Err(e) => {
+            let summary = format!("could not send {label}: {e:#}");
             // A warning, so a failed file doesn't read as the session's end.
-            log::warn!("could not send {label}: {e:#}");
+            log::warn!("{summary}");
+            crate::events::emit(&crate::events::ChildEvent::TransferFailed { summary });
             return false;
         }
     }
@@ -3111,11 +3211,13 @@ pub fn run(
                 let mut target = Target::connect(&device, port, folder.clone(), route).await?;
                 target.log_route();
                 for path in &regular {
-                    log_transfer_ui(
-                        "transfer source",
-                        &simplify(std::path::absolute(path).unwrap_or_else(|_| path.clone()))
-                            .to_string_lossy(),
-                    );
+                    crate::events::emit(&crate::events::ChildEvent::TransferSource {
+                        source: simplify(
+                            std::path::absolute(path).unwrap_or_else(|_| path.clone()),
+                        )
+                        .to_string_lossy()
+                        .into_owned(),
+                    });
                     announce(path);
                     let result = target.send_verified(path, verify).await;
                     if !report(path, &target.host.clone(), result) {
@@ -3127,12 +3229,15 @@ pub fn run(
         }
         for dir in &dirs {
             let name = label(dir);
-            log_transfer_ui(
-                "transfer source",
-                &simplify(std::path::absolute(dir).unwrap_or_else(|_| dir.clone()))
-                    .to_string_lossy(),
-            );
+            crate::events::emit(&crate::events::ChildEvent::TransferSource {
+                source: simplify(std::path::absolute(dir).unwrap_or_else(|_| dir.clone()))
+                    .to_string_lossy()
+                    .into_owned(),
+            });
             log::info!("sending folder {name}");
+            crate::events::emit(&crate::events::ChildEvent::TransferFolderStarted {
+                name: name.clone(),
+            });
             let remote = crate::sync::remote_subfolder(dir, folder.as_deref());
             let job = crate::sync::Job {
                 verify: true,
@@ -3249,9 +3354,9 @@ impl Target {
         let folder = folder.filter(|f| !f.trim().is_empty());
         let want_multi = speed_limit_bytes_per_sec().is_none() && route != Route::Tailscale;
         let mut opened = if want_multi {
-            open_routes_multi(device, port, route).await?
+            crate::peer::open_routes_multi(device, port, route, Traffic::Files).await?
         } else {
-            vec![open_route(device, port, route).await?]
+            vec![crate::peer::open_route(device, port, route, Traffic::Files).await?]
         };
         let first = opened.remove(0);
         let request = match first.ticket {
@@ -3312,7 +3417,6 @@ impl Target {
         })
     }
 
-    /// The line the launcher reads to show where files are going.
     pub fn log_route(&self) {
         log::info!(
             "sending to {} over {}, which saves files in {}",
@@ -3320,6 +3424,15 @@ impl Target {
             self.via,
             self.folder
         );
+        crate::events::emit(&crate::events::ChildEvent::TransferStarted {
+            pull: false,
+            remote: self.host.clone(),
+            route: self.via.to_owned(),
+            destination: self.folder.clone(),
+            file: None,
+            is_folder: false,
+            summary: format!("to {}, into {}", self.host, self.folder),
+        });
     }
 
     /// Sends one file and returns the name the host saved it under. If the
@@ -3371,6 +3484,7 @@ impl Target {
                 "sending {}: the connection dropped ({e:#}), reconnecting…",
                 label(path)
             );
+            crate::events::emit(&crate::events::ChildEvent::TransferReconnecting);
             self.reconnect()
                 .await
                 .with_context(|| format!("the connection dropped ({e:#}) and did not come back"))?;
@@ -3412,130 +3526,29 @@ impl Target {
     }
 }
 
-/// A connection for files, opened along a `Route`.
-pub(crate) struct Opened {
-    pub endpoint: quinn::Endpoint,
-    pub conn: quinn::Connection,
-    /// The LAN ticket to redeem on `conn`, when it is a direct LAN connection.
-    pub ticket: Option<LanTicket>,
-    /// `LAN`, `LAN + Wi-Fi`, or `Tailscale`.
-    pub via: &'static str,
-}
-
-/// Opens a file or preview connection to `device`: over a shared LAN (paired over
-/// Tailscale, or with the pairing saved for when Tailscale can't reach it),
-/// or over Tailscale, as `route` says.
-pub(crate) async fn open_route(device: &str, port: u16, route: Route) -> Result<Opened> {
-    let target = client::locate(device, port).await?;
-    let tailnet = net::client_for(Traffic::Files)?;
-    let lan = match route {
-        Route::Tailscale => None,
-        Route::Lan => Some(client::open_lan(&tailnet, &target, Traffic::Files).await?),
-        Route::Auto => match client::open_lan(&tailnet, &target, Traffic::Files).await {
-            Ok(lan) => Some(lan),
-            Err(e) if target.tailnet.is_none() => return Err(e),
-            Err(e) => {
-                log::info!("LAN unavailable, using Tailscale: {e:#}");
-                None
-            }
-        },
-    };
-    Ok(match lan {
-        Some((endpoint, conn, ticket)) => Opened {
-            endpoint,
-            conn,
-            ticket: Some(ticket),
-            via: "LAN",
-        },
-        None => Opened {
-            conn: client::open(&tailnet, target.tailnet()?).await?,
-            endpoint: tailnet,
-            ticket: None,
-            via: "Tailscale",
-        },
-    })
-}
-
-/// Opens one or more complementary file connections to `device` for unlimited
-/// transfers: both wired LAN and Wi-Fi simultaneously when both can reach the
-/// host, falling back to a single LAN or Tailscale connection.
-pub(crate) async fn open_routes_multi(
-    device: &str,
-    port: u16,
-    route: Route,
-) -> Result<Vec<Opened>> {
-    let target = client::locate(device, port).await?;
-    let tailnet = net::client_for(Traffic::Files)?;
-    let lan = match route {
-        Route::Tailscale => None,
-        Route::Lan => Some(client::open_lan_multi(&tailnet, &target, Traffic::Files).await?),
-        Route::Auto => match client::open_lan_multi(&tailnet, &target, Traffic::Files).await {
-            Ok(lan) => Some(lan),
-            Err(e) if target.tailnet.is_none() => return Err(e),
-            Err(e) => {
-                log::info!("LAN unavailable, using Tailscale: {e:#}");
-                None
-            }
-        },
-    };
-    Ok(match lan {
-        Some(paths) => {
-            let locals: Vec<std::net::Ipv4Addr> = paths.iter().map(|p| p.local_ip).collect();
-            let via = crate::traffic::lan_route_label(&locals);
-            paths
-                .into_iter()
-                .map(|p| Opened {
-                    endpoint: p.endpoint,
-                    conn: p.conn,
-                    ticket: Some(p.ticket),
-                    via,
-                })
-                .collect()
-        }
-        None => vec![Opened {
-            conn: client::open(&tailnet, target.tailnet()?).await?,
-            endpoint: tailnet,
-            ticket: None,
-            via: "Tailscale",
-        }],
-    })
-}
-
 /// Asks the host to accept files on `conn`. Returns its name, the folder and
 /// what it supports.
 pub(crate) async fn start_files(
     conn: &quinn::Connection,
     request: Request,
 ) -> Result<(String, String, FileFeatures, MultipathFeatures)> {
-    let (mut send, mut recv) = conn.open_bi().await?;
-    proto::write_msg(
-        &mut send,
-        &Hello {
-            version: proto::VERSION,
-            request,
-        },
-    )
-    .await?;
-    let reply = tokio::time::timeout(Duration::from_secs(8), proto::read_msg_with2(&mut recv))
+    let (_send, mut recv) = crate::peer::open_control_stream(conn, request).await?;
+    let reply = tokio::time::timeout(Duration::from_secs(8), proto::read_files_reply(&mut recv))
         .await
         .context("the host did not answer")?
         .context("the host does not accept files this way; update Computer Link on the host")?;
     match reply {
-        Some((Reply::Files { host, folder }, features, mp)) => Ok((host, folder, features, mp)),
-        Some((Reply::Refused(why), _, _)) => bail!("the host refused: {why}"),
+        Some(proto::FilesReply {
+            reply: Reply::Files { host, folder },
+            files,
+            multipath,
+        }) => Ok((host, folder, files, multipath)),
+        Some(proto::FilesReply {
+            reply: Reply::Refused(why),
+            ..
+        }) => bail!("the host refused: {why}"),
         _ => bail!("the host does not accept files this way; update Computer Link on the host"),
     }
-}
-
-/// Lists folders and files on `device` over Tailscale.
-pub async fn remote_dir(
-    device: &str,
-    port: u16,
-    path: Option<String>,
-) -> Result<(FolderList, FolderFiles)> {
-    remote_dir_with_dates(device, port, path)
-        .await
-        .map(|(list, files, _)| (list, files))
 }
 
 pub(crate) async fn remote_dir_with_dates(
@@ -3546,33 +3559,24 @@ pub(crate) async fn remote_dir_with_dates(
     let (addr, _) = client::resolve(device, port).await?;
     let endpoint = net::client()?;
     let conn = client::open(&endpoint, addr).await?;
-    let (mut send, mut recv) = conn.open_bi().await?;
-    proto::write_msg(
-        &mut send,
-        &Hello {
-            version: proto::VERSION,
-            request: Request::Folders { path },
-        },
-    )
-    .await?;
-    let reply = tokio::time::timeout(
-        Duration::from_secs(8),
-        proto::read_msg_with2::<Reply, FolderFiles, FolderDates>(&mut recv),
-    )
-    .await
-    .context("the host did not answer")?;
+    let (_send, mut recv) =
+        crate::peer::open_control_stream(&conn, Request::Folders { path }).await?;
+    let reply = tokio::time::timeout(Duration::from_secs(8), proto::read_folders_reply(&mut recv))
+        .await
+        .context("the host did not answer")?;
     conn.close(0u32.into(), b"folders listed");
     match reply.context("the host can't list folders; update Computer Link on the host")? {
-        Some((Reply::Folders(list), files, dates)) => Ok((list, files, dates)),
-        Some((Reply::Refused(why), ..)) => bail!("{why}"),
+        Some(proto::FoldersReply {
+            reply: Reply::Folders(list),
+            files,
+            dates,
+        }) => Ok((list, files, dates)),
+        Some(proto::FoldersReply {
+            reply: Reply::Refused(why),
+            ..
+        }) => bail!("{why}"),
         _ => bail!("the host can't list folders; update Computer Link on the host"),
     }
-}
-
-/// Lists folders on `device` over Tailscale, for choosing where files go.
-#[allow(dead_code)]
-pub async fn remote_folders(device: &str, port: u16, path: Option<String>) -> Result<FolderList> {
-    remote_dir(device, port, path).await.map(|(list, _)| list)
 }
 
 pub fn size(bytes: u64) -> String {

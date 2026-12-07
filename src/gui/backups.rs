@@ -12,10 +12,10 @@ use std::collections::HashMap;
 use std::path::{Path, PathBuf};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
+use super::task::{BgTask, PollState};
 use anyhow::{Context, Result};
 use eframe::egui::{self, Align, Layout, Margin, RichText, Ui, vec2};
 use serde::{Deserialize, Serialize};
-use tokio::sync::oneshot;
 
 use super::widgets::{self, Button, Icon};
 use super::{AppState, Gui, push_log, theme};
@@ -112,7 +112,7 @@ impl Backup {
 #[derive(Default)]
 pub(super) struct Backups {
     pub list: Vec<Backup>,
-    running: Option<(u64, oneshot::Receiver<Result<sync::Report>>)>,
+    running: Option<(u64, BgTask<Result<sync::Report>>)>,
     /// When the running backup started.
     started: i64,
     /// Backups asked to run now, ahead of their schedule.
@@ -309,12 +309,11 @@ impl Gui {
             &self.log,
             format!("backup: {} to {}", backup.name(), backup.device),
         );
-        let (done, result) = oneshot::channel();
-        let ctx = ctx.clone();
-        self.rt.spawn(async move {
-            let _ = done.send(sync::once(&options).await);
-            ctx.request_repaint();
-        });
+        let result = BgTask::spawn(
+            self.rt.handle(),
+            ctx,
+            async move { sync::once(&options).await },
+        );
         self.backups.running = Some((backup.id, result));
         self.backups.started = now();
     }
@@ -323,10 +322,10 @@ impl Gui {
         let Some((id, result)) = &mut self.backups.running else {
             return;
         };
-        let report = match result.try_recv() {
-            Err(oneshot::error::TryRecvError::Empty) => return,
-            Ok(report) => report,
-            Err(e) => Err(e.into()),
+        let report = match result.poll_state() {
+            PollState::Pending => return,
+            PollState::Ready(report) => report,
+            PollState::Closed => Err(anyhow::anyhow!("backup task ended unexpectedly")),
         };
         let id = *id;
         self.backups.running = None;

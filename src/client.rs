@@ -86,11 +86,14 @@ pub fn run(opts: Options) -> Result<()> {
     let target = rt.block_on(locate(&opts.device, opts.port))?;
     if let Some(node) = target.node.as_ref().filter(|n| !n.is_self && n.online) {
         match node.path() {
-            Path::Relay(region) => log::warn!(
-                "Tailscale is relaying traffic to {} through {region}; expect extra delay. \
-                 A direct path usually appears after a few seconds of traffic.",
-                node.short_name()
-            ),
+            Path::Relay(region) => {
+                log::warn!(
+                    "Tailscale is relaying traffic to {} through {region}; expect extra delay. \
+                     A direct path usually appears after a few seconds of traffic.",
+                    node.short_name()
+                );
+                crate::events::emit(&crate::events::ChildEvent::SessionRelayed);
+            }
             Path::Direct(_) => log::info!("direct Tailscale path to {}", node.short_name()),
             Path::Unknown => {}
         }
@@ -175,6 +178,14 @@ fn announce(session: &Session, via: &str, decoder: &str) {
         session.encoder,
         if session.audio { "on" } else { "off" },
     );
+    crate::events::emit(&crate::events::ChildEvent::SessionConnected {
+        host: session.host.name.clone(),
+        route: via.to_owned(),
+        width: session.width,
+        height: session.height,
+        fps: session.fps,
+        audio: session.audio,
+    });
 }
 
 type Control = (quinn::SendStream, quinn::RecvStream);
@@ -366,70 +377,52 @@ async fn connect(
     viewer: proto::Viewer,
     route: Route,
 ) -> Result<Connected> {
-    let tailnet = net::client()?;
-    let lan = match route {
-        Route::Tailscale => None,
-        Route::Lan => Some(open_lan(&tailnet, target, Traffic::Desktop).await?),
-        Route::Auto => match open_lan(&tailnet, target, Traffic::Desktop).await {
-            Ok(lan) => Some(lan),
-            Err(e) if target.tailnet.is_none() => return Err(e),
-            Err(e) => {
-                log::info!("LAN unavailable, using Tailscale: {e:#}");
-                None
-            }
-        },
+    let opened = crate::peer::open_target_route(target, route, Traffic::Desktop).await?;
+    let request = match opened.ticket {
+        Some(ticket) => Request::LanSession { profile, ticket },
+        None => Request::Session { profile },
     };
-    let (conn, request, via) = match lan {
-        Some((endpoint, conn, ticket)) => (
-            conn,
-            Request::LanSession { profile, ticket },
-            crate::traffic::bound_link_label(&endpoint),
-        ),
-        None => (
-            open(&tailnet, target.tailnet()?).await?,
-            Request::Session { profile },
-            "Tailscale",
-        ),
-    };
+    let conn = opened.conn;
+    let via = opened.via;
     let (mut send, mut recv) = conn.open_bi().await?;
-    proto::write_msg_with(
+    proto::write_session_hello(
         &mut send,
-        &Hello {
-            version: proto::VERSION,
-            request,
-        },
-        &(
-            viewer,
-            proto::RouteNote::default(),
-            proto::MediaFeatures { timings: true },
-        ),
+        request,
+        viewer,
+        proto::MediaFeatures { timings: true },
     )
     .await?;
     let reply = tokio::time::timeout(
         Duration::from_secs(15),
-        proto::read_msg_with4::<
-            Reply,
-            FileFeatures,
-            InputFeatures,
-            proto::MediaFeatures,
-            GamepadFeatures,
-        >(&mut recv),
+        proto::read_accepted_reply(&mut recv),
     )
     .await
     .context("the host did not start streaming in time")??;
     match reply {
-        Some((Reply::Accepted(session), files, input, media, gamepad)) => Ok((
+        Some(proto::AcceptedReply {
+            reply: Reply::Accepted(session),
+            files,
+            input,
+            media,
+            gamepad,
+        }) => Ok((
             conn,
             session,
             (send, recv),
             via,
             (files, input, media, gamepad),
         )),
-        Some((Reply::Refused(why), _, _, _, _)) if why == "already in a session" => bail!(
+        Some(proto::AcceptedReply {
+            reply: Reply::Refused(why),
+            ..
+        }) if why == "already in a session" => bail!(
             "the host refused: already in a session \
              (update Computer Link on the host to support taking over active sessions)"
         ),
-        Some((Reply::Refused(why), _, _, _, _)) => bail!("the host refused: {why}"),
+        Some(proto::AcceptedReply {
+            reply: Reply::Refused(why),
+            ..
+        }) => bail!("the host refused: {why}"),
         _ => bail!("unexpected reply from the host"),
     }
 }
@@ -843,22 +836,18 @@ async fn ask_probe(
     peer: Option<&str>,
 ) -> Result<Probed> {
     let (mut send, mut recv) = conn.open_bi().await?;
-    let hello = Hello {
-        version: proto::VERSION,
-        request,
-    };
-    match peer {
+    let note = match peer {
         Some(peer) => {
             let peer = peer.to_owned();
             let choice = tokio::task::spawn_blocking(move || crate::routes::get(&peer))
                 .await
                 .ok()
                 .flatten();
-            let note = proto::RouteNote { choice };
-            proto::write_msg_with(&mut send, &hello, &(proto::Viewer::default(), note)).await?
+            Some(proto::RouteNote { choice })
         }
-        None => proto::write_msg(&mut send, &hello).await?,
-    }
+        None => None,
+    };
+    proto::write_probe_hello(&mut send, request, note).await?;
     let reply = proto::read_probe_reply(&mut recv).await?;
     conn.close(0u32.into(), b"probe done");
     match reply {
@@ -1555,6 +1544,7 @@ impl App {
                 }
                 Err(e) => {
                     log::warn!("no audio playback: {e:#}");
+                    crate::events::emit(&crate::events::ChildEvent::SessionAudioUnavailable);
                     None
                 }
             }
@@ -1686,6 +1676,7 @@ impl App {
         self.set_captured(false);
         self.media = None;
         log::info!("{reason}, reconnecting…");
+        crate::events::emit(&crate::events::ChildEvent::SessionReconnecting);
 
         let opts = self.opts.clone();
         let viewer = self.viewer;
@@ -1877,6 +1868,7 @@ impl App {
         self.muted = on;
         // The launcher reads these lines to show the session's state.
         log::info!("{}", if on { "audio muted" } else { "audio unmuted" });
+        crate::events::emit(&crate::events::ChildEvent::SessionMuted(on));
         if let Some(w) = &self.window {
             w.set_title(&self.title());
         }
@@ -2060,6 +2052,7 @@ impl ApplicationHandler<UserEvent> for App {
         match event {
             UserEvent::Ended(reason) => {
                 log::info!("session ended: {reason}");
+                crate::events::emit(&crate::events::ChildEvent::SessionEnded { reason });
                 self.set_captured(false);
                 self.send(Input::ReleaseAll);
                 self.conn.close(0u32.into(), b"bye");
@@ -2853,7 +2846,14 @@ async fn report(
             conn.stable_id(),
             Some(sample.clone()),
         ));
-        log::info!("{}", sample.describe());
+        let summary = sample.describe();
+        log::info!("{summary}");
+        crate::events::emit(&crate::events::ChildEvent::SessionStats {
+            fps: sample.received_fps,
+            mbit_per_sec: sample.video_mbit_per_sec,
+            rtt_ms: sample.rtt_ms,
+            summary,
+        });
         if snapshot.has_frames {
             reporter.submit(sample);
         }

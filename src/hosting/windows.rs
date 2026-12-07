@@ -28,6 +28,9 @@ use tokio::net::windows::named_pipe::{ClientOptions, ServerOptions};
 use tokio::sync::{oneshot, watch};
 use windows_registry::CURRENT_USER;
 
+use super::control::{
+    self, ControlOp, MAX_STATE_BYTES, MAX_TRANSFERS_BYTES, OP_STATUS, OP_STOP, OP_TRANSFERS,
+};
 use super::{State, shutdown_signal};
 use crate::settings::{Settings, data_dir};
 use crate::update::Program;
@@ -295,19 +298,18 @@ impl Control {
                 }
             };
             let request = tokio::time::timeout(Duration::from_millis(300), peer.read_u8()).await;
-            let op = match request {
-                Ok(Ok(op @ (b'S' | b'Q' | b'T'))) => op,
-                _ => continue,
+            let Ok(Ok(byte)) = request else {
+                continue;
             };
-            let payload = if op == b'T' {
-                serde_json::to_vec(&crate::transfer::active_transfers())
-            } else {
-                let current = if op == b'Q' {
-                    State::Stopped
-                } else {
-                    state.borrow().clone()
-                };
-                serde_json::to_vec(&current)
+            let Some(op) = ControlOp::from_byte(byte) else {
+                continue;
+            };
+            let payload = match op {
+                ControlOp::Transfers => {
+                    control::encode_transfers(&crate::transfer::active_transfers())
+                }
+                ControlOp::Stop => control::encode_state(&State::Stopped),
+                ControlOp::Status => control::encode_state(&state.borrow().clone()),
             };
             if let Ok(data) = payload {
                 let reply = async {
@@ -321,7 +323,7 @@ impl Control {
                 };
                 let _ = tokio::time::timeout(Duration::from_millis(500), reply).await;
             }
-            if op == b'Q' {
+            if op == ControlOp::Stop {
                 let _ = stop.send(());
                 return;
             }
@@ -347,20 +349,20 @@ async fn request_pipe(pipe: &str, op: u8) -> Result<Option<State>> {
         };
         client.write_u8(op).await?;
         let len = client.read_u32().await? as usize;
-        ensure!(len <= 4096, "unexpected local control reply");
+        ensure!(len <= MAX_STATE_BYTES, "unexpected local control reply");
         let mut data = vec![0; len];
         client.read_exact(&mut data).await?;
-        Ok(Some(serde_json::from_slice(&data)?))
+        Ok(Some(control::decode_state(&data)?))
     })
     .await
     .context("local host control did not respond")?
 }
 
 pub async fn status() -> Result<State> {
-    if let Some(status) = request("host", b'S').await? {
+    if let Some(status) = request("host", OP_STATUS).await? {
         return Ok(status);
     }
-    if let Some(status) = request("supervisor", b'S').await? {
+    if let Some(status) = request("supervisor", OP_STATUS).await? {
         return Ok(status);
     }
     let dir = run_dir()?;
@@ -387,7 +389,7 @@ async fn request_transfers_pipe(pipe: &str) -> Result<Vec<crate::transfer::Activ
                 Err(e) => return Err(e.into()),
             }
         };
-        client.write_u8(b'T').await?;
+        client.write_u8(OP_TRANSFERS).await?;
         let len = match client.read_u32().await {
             Ok(len) => len as usize,
             // Older host builds ignore `T` and close without replying.
@@ -401,10 +403,10 @@ async fn request_transfers_pipe(pipe: &str) -> Result<Vec<crate::transfer::Activ
             }
             Err(e) => return Err(e.into()),
         };
-        ensure!(len <= 65536, "unexpected local control reply");
+        ensure!(len <= MAX_TRANSFERS_BYTES, "unexpected local control reply");
         let mut data = vec![0; len];
         client.read_exact(&mut data).await?;
-        Ok(serde_json::from_slice(&data)?)
+        control::decode_transfers(&data)
     })
     .await
     .context("local host control did not respond")?
@@ -463,15 +465,15 @@ fn mark_stopped(dir: &Path) -> Result<()> {
 pub async fn stop_from_host() -> Result<()> {
     let dir = run_dir()?;
     mark_stopped(&dir)?;
-    let _ = request("supervisor", b'Q').await?;
+    let _ = request("supervisor", OP_STOP).await?;
     Ok(())
 }
 
 pub async fn stop() -> Result<()> {
     let dir = run_dir()?;
     mark_stopped(&dir)?;
-    if request("supervisor", b'Q').await?.is_none() {
-        let _ = request("host", b'Q').await?;
+    if request("supervisor", OP_STOP).await?.is_none() {
+        let _ = request("host", OP_STOP).await?;
     }
     tokio::time::timeout(Duration::from_secs(8), async {
         loop {

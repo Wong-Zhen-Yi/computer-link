@@ -1,12 +1,10 @@
 //! Persistent IPv4 sharing on a dedicated Ethernet port: NetworkManager on
 //! Linux, Internet Connection Sharing on Windows.
 
-use std::thread;
-
 use anyhow::Result;
 use eframe::egui;
-use tokio::sync::oneshot;
 
+use super::task::{BgTask, PollState};
 use super::{theme, widgets};
 
 #[cfg(target_os = "linux")]
@@ -37,7 +35,7 @@ pub(super) struct Sharing {
     open: bool,
     ports: Vec<Port>,
     error: Option<String>,
-    job: Option<oneshot::Receiver<Refresh>>,
+    job: BgTask<Refresh>,
 }
 
 impl Sharing {
@@ -47,57 +45,48 @@ impl Sharing {
     }
 
     fn refresh(&mut self, ctx: &egui::Context, change: Option<(String, bool)>) {
-        if self.job.is_some() {
+        if self.job.is_running() {
             return;
         }
-        let (send, receive) = oneshot::channel();
-        let ctx = ctx.clone();
         self.error = None;
-        self.job = Some(receive);
-        thread::spawn(move || {
+        self.job = BgTask::spawn_thread(ctx, move || {
             let change = change.map_or(Ok(()), |(name, enable)| os::set_sharing(&name, enable));
-            let _ = send.send(Refresh {
+            Refresh {
                 change,
                 ports: os::ports(),
-            });
-            ctx.request_repaint();
+            }
         });
     }
 
     pub(super) fn show(&mut self, ctx: &egui::Context) {
-        if let Some(job) = &mut self.job {
-            match job.try_recv() {
-                Ok(Refresh { change, ports }) => {
-                    self.job = None;
-                    self.error = change.err().map(|e| format!("{e:#}"));
-                    match ports {
-                        Ok(ports) => self.ports = ports,
-                        Err(e) => {
-                            self.ports.clear();
-                            let error = format!("{e:#}");
-                            if let Some(previous) = &mut self.error {
-                                previous.push_str(&format!("\n{error}"));
-                            } else {
-                                self.error = Some(error);
-                            }
+        match self.job.poll_state() {
+            PollState::Ready(Refresh { change, ports }) => {
+                self.error = change.err().map(|e| format!("{e:#}"));
+                match ports {
+                    Ok(ports) => self.ports = ports,
+                    Err(e) => {
+                        self.ports.clear();
+                        let error = format!("{e:#}");
+                        if let Some(previous) = &mut self.error {
+                            previous.push_str(&format!("\n{error}"));
+                        } else {
+                            self.error = Some(error);
                         }
                     }
                 }
-                Err(oneshot::error::TryRecvError::Empty) => {}
-                Err(oneshot::error::TryRecvError::Closed) => {
-                    self.job = None;
-                    self.ports.clear();
-                    self.error = Some(
-                        "Could not read internet sharing status. Click Refresh to try again."
-                            .into(),
-                    );
-                }
+            }
+            PollState::Pending => {}
+            PollState::Closed => {
+                self.ports.clear();
+                self.error = Some(
+                    "Could not read internet sharing status. Click Refresh to try again.".into(),
+                );
             }
         }
         if !self.open {
             return;
         }
-        let busy = self.job.is_some();
+        let busy = self.job.is_running();
         let mut change = None;
         let mut refresh = false;
         let (close, dismissed) = widgets::dialog(ctx, "internet_sharing", 440.0, |ui| {

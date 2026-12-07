@@ -400,8 +400,7 @@ impl Stages {
 }
 
 impl Sample {
-    /// The session log line. The launcher reads the fps, Mbit/s and round
-    /// trip parts from it (`gui::interpret_session`), so keep those first.
+    /// Formats the human-readable 5-second session log line.
     pub fn describe(&self) -> String {
         let fallback = TelemetryDetails::default();
         let d = self.details.as_deref().unwrap_or(&fallback);

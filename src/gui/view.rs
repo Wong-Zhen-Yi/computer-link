@@ -135,20 +135,16 @@ fn path_label(path: &tailnet::Path) -> (String, Color32) {
     }
 }
 
-/// `60 fps, 12.4 Mbit/s, round trip 14.0 ms, …` as values with their units.
-fn stream_stats(line: &str) -> Vec<(&str, &'static str)> {
-    line.split(", ")
-        .filter_map(|part| {
-            if let Some(fps) = part.strip_suffix(" fps") {
-                Some((fps, "fps"))
-            } else if let Some(rate) = part.strip_suffix(" Mbit/s") {
-                Some((rate, "Mbit/s"))
-            } else {
-                let delay = part.strip_prefix("round trip ")?.strip_suffix(" ms")?;
-                Some((delay, "ms"))
-            }
-        })
-        .collect()
+/// Formats structured stream metrics as `(value, unit)` pairs.
+fn stream_stats(stats: Option<super::StreamStats>) -> Vec<(String, &'static str)> {
+    let Some(stats) = stats else {
+        return Vec::new();
+    };
+    vec![
+        (format!("{:.0}", stats.fps), "fps"),
+        (format!("{:.1}", stats.mbit_per_sec), "Mbit/s"),
+        (format!("{:.1}", stats.rtt_ms), "ms"),
+    ]
 }
 
 /// An error's outermost message without the causes `{:#}` appends, such as
@@ -1017,7 +1013,7 @@ impl Gui {
         #[cfg(any(target_os = "linux", windows))]
         let hosting = self.host.active();
         #[cfg(any(target_os = "linux", windows))]
-        let changing = self.host_job.is_some();
+        let changing = self.host_job.is_running();
         widgets::surface().inner_margin(12.0).show(ui, |ui| {
             ui.set_width(ui.available_width());
             ui.horizontal(|ui| {
@@ -2028,14 +2024,14 @@ fn session_row(ui: &mut Ui, session: &mut Session, launcher_xid: Option<u32>) ->
 
     // Stream numbers, from the right.
     let mut right = controls_left - 20.0;
-    let stats = stream_stats(&status.stats);
+    let stats = stream_stats(status.stream_stats);
     if running && rect.width() >= 700.0 {
-        for &(value, unit) in stats.iter().rev() {
+        for (value, unit) in stats.iter().rev() {
             let unit = widgets::text(
                 painter,
                 pos2(right, middle + 1.0),
                 Align2::RIGHT_CENTER,
-                unit,
+                *unit,
                 theme::regular(11.5),
                 theme::MUTED,
                 60.0,

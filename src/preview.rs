@@ -19,8 +19,9 @@ use tokio::sync::{Semaphore, mpsc, oneshot, watch};
 
 use crate::lan::Route;
 use crate::media::{self, Pipe};
-use crate::proto::{self, Hello, Reply, Request};
-use crate::transfer;
+use crate::net::Traffic;
+use crate::peer;
+use crate::proto::{self, Reply, Request};
 
 /// The widest picture a viewer asks for. Wider screens are scaled down on
 /// the host, which keeps 4K screens to a few hundred KB a picture.
@@ -388,7 +389,7 @@ async fn run(
 }
 
 /// Closes the QUIC connection even when the watch future is cancelled.
-struct PreviewConnection(transfer::Opened);
+struct PreviewConnection(peer::PeerConn);
 
 impl Drop for PreviewConnection {
     fn drop(&mut self) {
@@ -404,7 +405,8 @@ async fn watch(
     shared: &Mutex<Shared>,
     repaint: &Repaint,
 ) -> Result<()> {
-    let connection = PreviewConnection(transfer::open_route(device, port, route).await?);
+    let connection =
+        PreviewConnection(peer::open_route(device, port, route, Traffic::Desktop).await?);
     let opened = &connection.0;
     let request = match opened.ticket {
         Some(ticket) => Request::LanPreview {
@@ -415,12 +417,7 @@ async fn watch(
             max_width: MAX_WIDTH,
         },
     };
-    let (mut send, mut recv) = opened.conn.open_bi().await?;
-    let hello = Hello {
-        version: proto::VERSION,
-        request,
-    };
-    proto::write_msg(&mut send, &hello).await?;
+    let (_send, mut recv) = peer::open_control_stream(&opened.conn, request).await?;
     const OLD_HOST: &str = "this host can't show its screen yet; update Computer Link on it";
     let reply = tokio::time::timeout(Duration::from_secs(15), proto::read_msg(&mut recv))
         .await
@@ -431,12 +428,7 @@ async fn watch(
         Some(Reply::Refused(why)) => bail!("{why}"),
         _ => bail!(OLD_HOST),
     }
-    let via = if opened.ticket.is_some() {
-        crate::traffic::bound_link_label(&opened.endpoint)
-    } else {
-        opened.via
-    };
-    shared.lock().unwrap().status = Status::Live(via);
+    shared.lock().unwrap().status = Status::Live(opened.via);
     repaint();
 
     let mut last: Option<Arc<Vec<u8>>> = None;
@@ -516,6 +508,7 @@ fn fitted(screen: [u32; 2], area: [u32; 2]) -> [u32; 2] {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::proto::Hello;
 
     #[test]
     fn fits_inside_the_area_without_enlarging() {
@@ -577,7 +570,7 @@ mod tests {
             assert_eq!(picture.width, 640);
             assert_eq!(picture.rgba.len(), picture.width * picture.height * 4);
 
-            drop(PreviewConnection(transfer::Opened {
+            drop(PreviewConnection(peer::PeerConn {
                 endpoint,
                 conn,
                 ticket: None,

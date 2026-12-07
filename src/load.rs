@@ -21,8 +21,9 @@ use anyhow::{Context, Result, bail};
 use tokio::sync::{Semaphore, oneshot, watch};
 
 use crate::lan::Route;
-use crate::proto::{self, Hello, HostLoad, Reply, Request};
-use crate::transfer;
+use crate::net::Traffic;
+use crate::peer;
+use crate::proto::{self, HostLoad, Reply, Request};
 
 /// How often the host measures.
 const EVERY: Duration = Duration::from_secs(2);
@@ -635,17 +636,12 @@ async fn watch(
     shared: &Mutex<Shared>,
     repaint: &Repaint,
 ) -> Result<()> {
-    let opened = transfer::open_route(device, port, route).await?;
+    let opened = peer::open_route(device, port, route, Traffic::Desktop).await?;
     let request = match opened.ticket {
         Some(ticket) => Request::LanLoad { ticket },
         None => Request::Load,
     };
-    let (mut send, mut recv) = opened.conn.open_bi().await?;
-    let hello = Hello {
-        version: proto::VERSION,
-        request,
-    };
-    proto::write_msg(&mut send, &hello).await?;
+    let (_send, mut recv) = peer::open_control_stream(&opened.conn, request).await?;
     const OLD_HOST: &str = "this host doesn't report its load; update Computer Link on it";
     let reply = tokio::time::timeout(Duration::from_secs(10), proto::read_msg(&mut recv))
         .await
@@ -668,8 +664,7 @@ async fn watch(
         };
         repaint();
         if idle {
-            opened.conn.close(0u32.into(), b"load hidden");
-            let _ = tokio::time::timeout(Duration::from_secs(1), opened.endpoint.wait_idle()).await;
+            opened.close_gracefully(b"load hidden").await;
             return Ok(());
         }
     }
