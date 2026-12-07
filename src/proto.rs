@@ -173,6 +173,8 @@ pub enum Request {
         ticket: LanTicket,
         text: String,
     },
+    /// Asks the host to stop hosting. Accepted only over Tailscale.
+    StopHosting,
 }
 
 #[derive(Debug, Serialize, Deserialize)]
@@ -206,6 +208,8 @@ pub enum Reply {
     RetiredLinked,
     /// Accepts a `Clipboard` or `LanClipboard` push.
     Clipboard,
+    /// Accepts a `StopHosting` request.
+    HostingAccepted,
 }
 
 #[derive(Debug, Clone, Copy, Serialize, Deserialize)]
@@ -1918,5 +1922,16 @@ mod tests {
         let plain = postcard::to_stdvec(&listing).unwrap();
         let (_, missing): (SyncListing, SyncListingStamps) = split_ext(&plain).unwrap();
         assert!(missing.stamps.is_empty());
+    }
+
+    #[test]
+    fn stop_hosting_variants_appended_at_end() {
+        let req = postcard::to_stdvec(&Request::StopHosting).unwrap();
+        let decoded: Request = postcard::from_bytes(&req).unwrap();
+        assert!(matches!(decoded, Request::StopHosting));
+
+        let rep = postcard::to_stdvec(&Reply::HostingAccepted).unwrap();
+        let decoded: Reply = postcard::from_bytes(&rep).unwrap();
+        assert!(matches!(decoded, Reply::HostingAccepted));
     }
 }

@@ -80,7 +80,7 @@ impl Source {
 pub async fn run(opts: Options) -> Result<()> {
     let (state, reader) = watch::channel(hosting::State::Starting);
     let (stop, stopped) = oneshot::channel();
-    #[cfg(any(target_os = "linux", windows))]
+    #[cfg(any(target_os = "linux", windows, target_os = "macos"))]
     let control = match hosting::Control::bind("host")? {
         Some(control) => control,
         None => {
@@ -91,7 +91,7 @@ pub async fn run(opts: Options) -> Result<()> {
             return Ok(());
         }
     };
-    #[cfg(any(target_os = "linux", windows))]
+    #[cfg(any(target_os = "linux", windows, target_os = "macos"))]
     let control_task = tokio::select! {
         result = listen(opts, state, stopped) => result,
         _ = async {
@@ -100,7 +100,7 @@ pub async fn run(opts: Options) -> Result<()> {
             std::future::pending::<()>().await;
         } => unreachable!(),
     };
-    #[cfg(not(any(target_os = "linux", windows)))]
+    #[cfg(not(any(target_os = "linux", windows, target_os = "macos")))]
     let control_task = {
         let _keep_open = (reader, stop);
         listen(opts, state, stopped).await
@@ -113,8 +113,13 @@ async fn listen(
     state: watch::Sender<hosting::State>,
     stopped: oneshot::Receiver<()>,
 ) -> Result<()> {
+    let shutdown_notify = Arc::new(tokio::sync::Notify::new());
     let shutdown = async {
-        tokio::select! { _ = hosting::shutdown_signal() => {}, _ = stopped => {} }
+        tokio::select! {
+            _ = hosting::shutdown_signal() => {},
+            _ = stopped => {},
+            _ = shutdown_notify.notified() => {},
+        }
     };
     tokio::pin!(shutdown);
     let program = update::Program::running().ok().map(Arc::new);
@@ -154,6 +159,7 @@ async fn listen(
             lan: lan_keys.clone(),
             program: program.clone(),
             authorized: tailnet::Authorized::default(),
+            shutdown: shutdown_notify.clone(),
         });
         shared.set_identity(identity(opts.port).await);
         let mut workers = JoinSet::new();
@@ -735,6 +741,8 @@ struct Shared {
     /// Recent `tailscale whois` answers, cleared when the identity changes
     /// and after each revocation pass.
     authorized: tailnet::Authorized,
+    /// Signals the host listener to shut down (e.g. on a remote `StopHosting`).
+    shutdown: Arc<tokio::sync::Notify>,
 }
 
 impl Shared {
@@ -1065,6 +1073,23 @@ async fn handle(
                 }
             };
             return reply(&mut send, response).await;
+        }
+        (Some(peer), Request::StopHosting) => {
+            log::info!("{} requested stopping hosting", peer.device);
+            reply(&mut send, Reply::HostingAccepted).await?;
+            let shutdown = shared.shutdown.clone();
+            tokio::spawn(async move {
+                // Give the QUIC reply a moment to reach the peer before closing.
+                tokio::time::sleep(Duration::from_millis(150)).await;
+                #[cfg(any(target_os = "linux", windows))]
+                {
+                    if let Err(e) = hosting::stop().await {
+                        log::debug!("supervisor stop after remote StopHosting: {e:#}");
+                    }
+                }
+                shutdown.notify_one();
+            });
+            return Ok(());
         }
         (Some(peer), Request::Update) => {
             let Some(program) = shared.program.clone() else {
@@ -3589,6 +3614,7 @@ mod tests {
             tickets: Default::default(),
             lan: Arc::new(lan::saved::HostKeys::ephemeral()),
             authorized: tailnet::Authorized::default(),
+            shutdown: Arc::new(tokio::sync::Notify::new()),
         })
     }
 

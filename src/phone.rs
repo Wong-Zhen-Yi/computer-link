@@ -31,6 +31,7 @@ use crate::{hosting, power, settings, tailnet};
 pub use pairing::{CODE_LIFETIME, new_link, unpair_all};
 
 const AGENT_PATH: &str = "/power/agent";
+const HOSTING_AGENT_PATH: &str = "/hosting/agent";
 const AGENT_HEADER: &str = "x-ord-power-agent";
 const HOME: &str = "/power/";
 const IO_TIMEOUT: Duration = Duration::from_secs(5);
@@ -68,7 +69,7 @@ impl Drop for StatusGuard {
 
 /// Run the power listener in its own process, without capturing the desktop.
 pub async fn run(port: Option<u16>) -> Result<()> {
-    #[cfg(any(target_os = "linux", windows))]
+    #[cfg(any(target_os = "linux", windows, target_os = "macos"))]
     {
         let Some(control) = hosting::Control::bind("phone-power")? else {
             return Ok(());
@@ -80,7 +81,7 @@ pub async fn run(port: Option<u16>) -> Result<()> {
             _ = run_listener(port) => {}
         }
     }
-    #[cfg(not(any(target_os = "linux", windows)))]
+    #[cfg(not(any(target_os = "linux", windows, target_os = "macos")))]
     run_listener(port).await;
     Ok(())
 }
@@ -299,6 +300,43 @@ impl Site {
                 Err(e) => message(StatusCode::BAD_REQUEST, &format!("{e:#}")),
             };
         }
+        if request.uri().path() == HOSTING_AGENT_PATH && method == Method::POST {
+            if !valid_agent_post(headers) {
+                return message(
+                    StatusCode::FORBIDDEN,
+                    "Expected a Computer Link hosting service request.",
+                );
+            }
+            let req = match json::<HostingRequest>(request).await {
+                Ok(req) => req,
+                Err(e) => return message(StatusCode::BAD_REQUEST, &e.to_string()),
+            };
+            log::info!(
+                "{peer} requested {} hosting from the background service",
+                if req.enable { "starting" } else { "stopping" }
+            );
+            #[cfg(any(target_os = "linux", windows, target_os = "macos"))]
+            let result = if req.enable {
+                hosting::start().await
+            } else {
+                hosting::stop().await
+            };
+            #[cfg(not(any(target_os = "linux", windows, target_os = "macos")))]
+            let result: Result<()> = Err(anyhow::anyhow!(
+                "Remote hosting control is not supported on this OS."
+            ));
+            return match result {
+                Ok(()) => message(
+                    StatusCode::OK,
+                    if req.enable {
+                        "Hosting started."
+                    } else {
+                        "Hosting stopped."
+                    },
+                ),
+                Err(e) => message(StatusCode::BAD_REQUEST, &format!("{e:#}")),
+            };
+        }
         if method == Method::POST && !valid_post(headers, &self.origin) {
             return message(
                 StatusCode::FORBIDDEN,
@@ -447,6 +485,11 @@ struct PowerRequest {
     mac: Option<String>,
 }
 
+#[derive(Deserialize, Serialize)]
+struct HostingRequest {
+    enable: bool,
+}
+
 #[derive(Deserialize)]
 #[serde(rename_all = "snake_case")]
 enum PhoneAction {
@@ -469,6 +512,17 @@ fn valid_agent_post(headers: &header::HeaderMap) -> bool {
 /// A missing listener or route permits a legacy QUIC attempt. A failed request
 /// after connect is ambiguous and must never be sent again automatically.
 pub(crate) async fn request_agent(address: SocketAddr, action: Power) -> Result<bool> {
+    post_agent(address, AGENT_PATH, &action).await
+}
+
+/// Sends a remote start/stop hosting request to another device's background
+/// power service over Tailscale. Returns `Ok(false)` if the service isn't
+/// reachable or doesn't support the hosting endpoint yet.
+pub(crate) async fn request_hosting_agent(address: SocketAddr, enable: bool) -> Result<bool> {
+    post_agent(address, HOSTING_AGENT_PATH, &HostingRequest { enable }).await
+}
+
+async fn post_agent<T: Serialize>(address: SocketAddr, path: &str, body: &T) -> Result<bool> {
     ensure!(
         tailnet::is_tailnet_ip(address.ip()),
         "Choose a Tailscale address."
@@ -479,11 +533,11 @@ pub(crate) async fn request_agent(address: SocketAddr, action: Power) -> Result<
     let result = timeout(Duration::from_secs(39), async {
         let (mut sender, connection) =
             hyper::client::conn::http1::handshake(TokioIo::new(stream)).await?;
-        let request = Request::post(AGENT_PATH)
+        let request = Request::post(path)
             .header(header::HOST, authority(address))
             .header(header::CONTENT_TYPE, "application/json")
             .header(AGENT_HEADER, "1")
-            .body(Full::new(Bytes::from(serde_json::to_vec(&action)?)))?;
+            .body(Full::new(Bytes::from(serde_json::to_vec(body)?)))?;
         let request = async {
             let response = sender.send_request(request).await?;
             let status = response.status();

@@ -1073,6 +1073,13 @@ mod platform {
                     false,
                 )
             };
+            // `NSWindow` defaults to `isReleasedWhenClosed = true`, which causes AppKit
+            // to release the window on close/termination while `Retained<NSWindow>` also
+            // drops it, leading to a double-release SIGSEGV when closing a session.
+            // SAFETY: called on the main thread on a freshly initialized NSWindow.
+            unsafe {
+                child.setReleasedWhenClosed(false);
+            }
             child.setOpaque(false);
             child.setHasShadow(false);
             child.setIgnoresMouseEvents(true);
@@ -1179,6 +1186,7 @@ mod platform {
     impl Drop for OverlaySurface {
         fn drop(&mut self) {
             let _ = self.hide();
+            self.child.close();
         }
     }
 }

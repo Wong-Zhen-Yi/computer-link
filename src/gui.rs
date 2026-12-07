@@ -1042,6 +1042,11 @@ struct Gui {
     backups: backups::Backups,
     wake_settings: HashMap<String, power::WakeSettings>,
     power_dialog: Option<power::Dialog>,
+    remote_host_job: Option<(
+        String,
+        bool,
+        tokio::sync::oneshot::Receiver<Result<&'static str>>,
+    )>,
     phone_pairing: Option<phone::Pairing>,
     /// The open native file dialog and what it is for.
     picking: Option<(Pick, tokio::sync::oneshot::Receiver<Vec<PathBuf>>)>,
@@ -1150,6 +1155,7 @@ impl Gui {
                 .and_then(|json| serde_json::from_str(&json).ok())
                 .unwrap_or_default(),
             power_dialog: None,
+            remote_host_job: None,
             phone_pairing: None,
             picking: None,
             setup: setup::Setup::default(),
@@ -1472,6 +1478,57 @@ impl Gui {
             Ok(text) => text.into(),
             Err(e) => e.to_string(),
         };
+    }
+
+    pub(super) fn set_remote_hosting(
+        &mut self,
+        ctx: &egui::Context,
+        device: String,
+        target: String,
+        enable: bool,
+    ) {
+        if self.remote_host_job.is_some() {
+            return;
+        }
+        let port = self.remote_port;
+        let (done, rx) = tokio::sync::oneshot::channel();
+        self.remote_host_job = Some((device, enable, rx));
+        let ctx = ctx.clone();
+        self.rt.spawn(async move {
+            let result = hosting::request_remote(&target, port, enable).await;
+            let _ = done.send(result);
+            ctx.request_repaint();
+        });
+    }
+
+    pub(super) fn poll_remote_hosting(&mut self, ctx: &egui::Context) {
+        let Some((device, enable, rx)) = &mut self.remote_host_job else {
+            return;
+        };
+        match rx.try_recv() {
+            Err(tokio::sync::oneshot::error::TryRecvError::Empty) => {}
+            result => {
+                let device = device.clone();
+                let enable = *enable;
+                self.remote_host_job = None;
+                match result {
+                    Ok(Ok(msg)) => {
+                        self.notice = None;
+                        push_log(&self.log, format!("{device}: {msg}"));
+                        self.refresh(ctx.clone(), true);
+                    }
+                    Ok(Err(e)) => {
+                        let verb = if enable { "start" } else { "stop" };
+                        let text = format!("Could not {verb} hosting on {device}: {e:#}");
+                        push_log(&self.log, text.clone());
+                        self.notice = Some(text);
+                    }
+                    Err(e) => {
+                        self.notice = Some(e.to_string());
+                    }
+                }
+            }
+        }
     }
 
     fn connect_args(&self, target: String) -> (Profile, Vec<String>) {

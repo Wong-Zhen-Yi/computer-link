@@ -71,9 +71,9 @@ impl Gui {
         let Some(mut pairing) = self.phone_pairing.take() else {
             return;
         };
-        #[cfg(any(target_os = "linux", windows))]
+        #[cfg(any(target_os = "linux", windows, target_os = "macos"))]
         let ready = crate::hosting::power_agent_running().unwrap_or(false);
-        #[cfg(not(any(target_os = "linux", windows)))]
+        #[cfg(not(any(target_os = "linux", windows, target_os = "macos")))]
         let ready = true;
         let status = phone::read_status().filter(|status| {
             ready

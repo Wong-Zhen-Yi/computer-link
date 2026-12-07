@@ -196,6 +196,7 @@ impl Gui {
         };
 
         self.poll_folder_sync(&ctx);
+        self.poll_remote_hosting(&ctx);
         self.header(ui, &net);
         self.terminal.poll_hidden(ui);
         self.activity_bar(ui);
@@ -1199,12 +1200,8 @@ impl Gui {
         );
         ui.add_space(GAP - ui.spacing().item_spacing.y);
 
-        // The screen takes whatever the backups, active transfers and sessions lists leave.
-        let sessions = if desktop_sessions == 0 {
-            0.0
-        } else {
-            43.0 + desktop_sessions.min(4) as f32 * (SESSION_ROW + 1.0) + GAP
-        };
+        // The screen takes whatever the backups and active transfers lists leave;
+        // active desktop sessions appear below without shrinking the screen card.
         let transfers = if active_transfers == 0 {
             0.0
         } else {
@@ -1216,7 +1213,7 @@ impl Gui {
         };
         // Without a picture to show, the card only needs room for why.
         let height = if can_share {
-            (ui.available_height() - sessions - transfers - backups).max(240.0)
+            (ui.available_height() - transfers - backups).max(240.0)
         } else {
             screen::compact_height()
         };
@@ -1317,6 +1314,48 @@ impl Gui {
                         && ui.add(Button::new("Power…").height(38.0)).clicked()
                     {
                         self.open_power_dialog(target.clone(), device);
+                    }
+                    let remote_hosting_state = match state {
+                        Some(AppState::Ready | AppState::Busy) => Some(true),
+                        Some(AppState::NotHosting) => Some(false),
+                        _ => None,
+                    };
+                    if let Some(is_hosting) = remote_hosting_state {
+                        let enable = !is_hosting;
+                        let changing_this = self
+                            .remote_host_job
+                            .as_ref()
+                            .is_some_and(|(d, _, _)| d == &target);
+                        let busy = self.remote_host_job.is_some();
+                        let label = match &self.remote_host_job {
+                            Some((d, true, _)) if d == &target => "Starting…",
+                            Some((d, false, _)) if d == &target => "Stopping…",
+                            _ if enable => "Start hosting",
+                            _ => "Stop hosting",
+                        };
+                        let hover = if enable {
+                            "Enable Computer Link hosting on this device"
+                        } else {
+                            "Disable Computer Link hosting on this device"
+                        };
+                        let button = Button::new(label).height(38.0);
+                        if ui
+                            .add_enabled(!busy, button)
+                            .on_hover_text(hover)
+                            .on_disabled_hover_text(if changing_this {
+                                "Updating hosting state…"
+                            } else {
+                                "Another hosting change is in progress"
+                            })
+                            .clicked()
+                        {
+                            let remote_addr = device
+                                .map(|d| d.node.dns())
+                                .filter(|name| !name.is_empty())
+                                .unwrap_or(&target)
+                                .to_owned();
+                            self.set_remote_hosting(ui.ctx(), target.clone(), remote_addr, enable);
+                        }
                     }
                     ui.add(widgets::switch(&mut self.view_only, "View only"))
                         .on_hover_text("Watch without sending keyboard or mouse input");
