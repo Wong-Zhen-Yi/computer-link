@@ -200,13 +200,22 @@ fn gpu_block(ui: &mut Ui, target: &str, gpu: &Gpu) {
     }
 }
 
+/// The full mount, which the row truncates, plus the disk name when there is one.
+fn drive_tip(drive: &Drive) -> String {
+    if drive.disk.is_empty() {
+        drive.mount.clone()
+    } else {
+        format!("{}\n{}", drive.mount, drive.disk)
+    }
+}
+
 fn drive_block(ui: &mut Ui, drive: &Drive) {
     let right = drive.celsius.map(|c| format!("{c}°C")).unwrap_or_default();
     let color = drive
         .celsius
         .map(|c| heat_color(c, DRIVE_HOT))
         .unwrap_or(theme::FAINT);
-    headline(ui, &drive.mount, &right, color);
+    headline(ui, &drive.mount, &right, color).on_hover_text(drive_tip(drive));
     let disk = if drive.disk.is_empty() {
         String::new()
     } else {
@@ -379,4 +388,28 @@ fn ratio(used: Option<u64>, total: Option<u64>) -> Option<f32> {
 
 fn ratio_pct(used: Option<u64>, total: Option<u64>) -> Option<u8> {
     ratio(used, total).map(|fraction| (fraction * 100.0).round().clamp(0.0, 100.0) as u8)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn drive(mount: &str, disk: &str) -> Drive {
+        Drive {
+            mount: mount.into(),
+            disk: disk.into(),
+            used: 0,
+            total: 1,
+            celsius: None,
+        }
+    }
+
+    #[test]
+    fn drive_tip_keeps_the_full_mount_and_disk() {
+        assert_eq!(drive_tip(&drive(r"C:\", "")), r"C:\");
+        assert_eq!(
+            drive_tip(&drive(r"C:\Users\me\Documents", "Samsung SSD")),
+            "C:\\Users\\me\\Documents\nSamsung SSD"
+        );
+    }
 }

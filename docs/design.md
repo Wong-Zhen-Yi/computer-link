@@ -523,7 +523,8 @@ JPEG. An unchanged screen encodes to the same bytes, so the host sends a
 length of 0 instead. The viewer (`preview::Viewer`) decodes each picture off
 the UI thread and scales it with Lanczos to the card's size in physical
 pixels, which the launcher draws at 1:1. It reconnects with backoff after
-failures, and closes the connection when the card hasn't been drawn for 5
+failures. The empty card wraps that error and keeps "Trying again…" visible
+under it. It closes the connection when the card hasn't been drawn for 5
 seconds (for example when the launcher is minimized). Replacing the preview
 closes its QUIC connection. The host logs a connection number with each
 preview so overlapping starts and stops can be matched. An older host drops
@@ -615,6 +616,9 @@ panel never opens a desktop session or claims its slot. The retired
 
 The launcher's device sidebar shows a **Clear filter** button while a query is
 present. Activating it restores the full list and focuses the filter field.
+The shortcut beside an empty filter is as wide as its key cap, so **Ctrl K**
+stays inside the field. **Refresh** says it is already looking for devices
+while a refresh is running.
 
 On Linux X11, a per-user XDG startup entry runs the supervisor at sign-in.
 It restarts the host after an unexpected exit. The supervisor and host coordinate
@@ -712,7 +716,8 @@ else the platform RAPL domain (plus discrete GPU) or CPU package, DRAM and GPU
 sensors, inflated by a fixed unmetered allowance and typical PSU efficiency and
 labelled `Whole PC · estimate`. The dashboard also shows a rough $/hour at
 `$0.15/kWh`. A reading the host doesn't expose is omitted or shown as a dash.
-Older hosts that only send `HostLoad` still show CPU and GPU.
+Hover a shortened disk path to read the full mount. Older hosts that only
+send `HostLoad` still show CPU and GPU.
 The column is left out when the sidebar has folded away (under 820 points) or
 the central area is narrower than 660 points, so a small window keeps the room
 for the screen. The header no longer shows the compact CPU/GPU meters or the
@@ -1227,7 +1232,9 @@ response would exceed the frame limit; older hosts still supply names and
 sizes). Each copy passes the current destination to `cl send --replace` or
 `cl get --replace` (which atomically replace differing files via
 `SyncOp::Put` / `SyncOp::Get` and skip identical ones instead of saving
-numbered `(1)` duplicates). Clicking **Sync** in the header immediately starts
+numbered `(1)` duplicates). A Get with no chosen folder records
+`transfer::folder()` on the queue row, and **Show** opens that folder when
+the download finishes. Clicking **Sync** in the header immediately starts
 `sync::sync_folders_1to1` in `FolderSyncMode::MergeBothWays` ("keep all files")
 under `FolderCompareMode::NamesAndSizes`: it lists both folders once via
 `SyncOp::List` (with the optional `SyncListingStamps` extension), copies missing

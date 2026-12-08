@@ -385,7 +385,12 @@ impl Gui {
                         } else {
                             Button::icon_only(Icon::Refresh, "Refresh")
                         };
-                        if ui.add_enabled(!net.refreshing, refresh).clicked() {
+                        if ui
+                            .add_enabled(!net.refreshing, refresh)
+                            .on_hover_text("Look for devices again")
+                            .on_disabled_hover_text("Looking for devices…")
+                            .clicked()
+                        {
                             self.refresh(ui.ctx().clone(), true);
                         }
                         if net.refreshing {
@@ -619,7 +624,21 @@ impl Gui {
                     ui.spacing_mut().interact_size.y = 20.0;
                     ui.set_height(24.0);
                     widgets::icon(ui, Icon::Search, 15.0, theme::FAINT);
-                    let width = ui.available_width() - 56.0;
+                    let shortcut = if cfg!(target_os = "macos") {
+                        "⌘K"
+                    } else {
+                        "Ctrl K"
+                    };
+                    let clear = Button::icon_only(Icon::Close, "Clear filter").height(24.0);
+                    // Leave the gap egui inserts before the chip, or the key cap
+                    // draws past the end of the field.
+                    let trailing = if self.filter.is_empty() {
+                        widgets::key_width(ui, shortcut)
+                    } else {
+                        clear.width(ui)
+                    };
+                    let width =
+                        (ui.available_width() - trailing - ui.spacing().item_spacing.x).max(0.0);
                     let search = ui
                         .add(
                             egui::TextEdit::singleline(&mut self.filter)
@@ -633,18 +652,8 @@ impl Gui {
                         )
                         .accessible_name("Filter devices");
                     if self.filter.is_empty() {
-                        widgets::key(
-                            ui,
-                            if cfg!(target_os = "macos") {
-                                "⌘K"
-                            } else {
-                                "Ctrl K"
-                            },
-                        );
-                    } else if ui
-                        .add(Button::icon_only(Icon::Close, "Clear filter").height(24.0))
-                        .clicked()
-                    {
+                        widgets::key(ui, shortcut);
+                    } else if ui.add(clear).clicked() {
                         self.filter.clear();
                         search.request_focus();
                         return;
@@ -2803,7 +2812,7 @@ mod tests {
             probe_port: None,
         };
         let mut render = |events| {
-            ctx.run_ui(
+            let mut output = ctx.run_ui(
                 egui::RawInput {
                     screen_rect: Some(Rect::from_min_size(
                         egui::Pos2::ZERO,
@@ -2813,7 +2822,9 @@ mod tests {
                     ..Default::default()
                 },
                 |ui| app.search_field(ui, &net),
-            )
+            );
+            output.textures_delta.clear();
+            output
         };
         let output = render(Vec::new());
         let (target, _) = output
@@ -2835,6 +2846,68 @@ mod tests {
 
         assert!(app.filter.is_empty());
         assert!(ctx.memory(|memory| memory.has_focus(egui::Id::unique(FILTER))));
+    }
+
+    #[test]
+    fn filter_shortcut_stays_inside_the_search_field() {
+        let ctx = egui::Context::default();
+        theme::apply(&ctx);
+        let mut app = Gui::new(&eframe::CreationContext::_new_kittest(ctx.clone())).unwrap();
+        let net = Network {
+            me: None,
+            error: None,
+            shields_up: false,
+            devices: Arc::default(),
+            refreshing: false,
+            probe_port: None,
+        };
+        let mut output = ctx.run_ui(
+            egui::RawInput {
+                screen_rect: Some(Rect::from_min_size(
+                    egui::Pos2::ZERO,
+                    vec2(RAIL_WIDTH, 80.0),
+                )),
+                ..Default::default()
+            },
+            |ui| app.search_field(ui, &net),
+        );
+        output.textures_delta.clear();
+        let shortcut = if cfg!(target_os = "macos") {
+            "⌘K"
+        } else {
+            "Ctrl K"
+        };
+        let mut field = None;
+        let mut cap = None;
+        let mut label = None;
+        for shape in &output.shapes {
+            match &shape.shape {
+                egui::Shape::Rect(rect) if rect.corner_radius.nw == 8 => field = Some(rect.rect),
+                egui::Shape::Rect(rect)
+                    if rect.corner_radius.nw == 4 && (rect.rect.height() - 20.0).abs() < 1.0 =>
+                {
+                    cap = Some(rect.rect);
+                }
+                egui::Shape::Text(text) if text.galley.job.text == shortcut => {
+                    label = Some(text.visual_bounding_rect());
+                }
+                _ => {}
+            }
+        }
+        let field = field.expect("search field");
+        let cap = cap.expect("shortcut key cap");
+        let label = label.expect("shortcut label");
+        let inside = |inner: Rect| {
+            inner.left() >= field.left() - 0.5
+                && inner.right() <= field.right() + 0.5
+                && inner.top() >= field.top() - 0.5
+                && inner.bottom() <= field.bottom() + 0.5
+        };
+        assert!(inside(cap), "key cap {cap:?} sticks out of {field:?}");
+        assert!(
+            inside(label),
+            "shortcut text {label:?} sticks out of {field:?}"
+        );
     }
 
     #[test]

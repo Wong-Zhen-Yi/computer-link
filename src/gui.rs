@@ -1610,7 +1610,7 @@ impl Gui {
             Some(TransferStatus {
                 pull: true,
                 remote: target,
-                destination: to.unwrap_or_else(|| "received-files folder".into()),
+                destination: to.unwrap_or_else(local_receive_label),
                 file: first_file,
                 items,
                 item_total: (item_total > 1).then_some(item_total),
@@ -1708,6 +1708,19 @@ fn send_args_with_options(
     args.push("--".into());
     args.extend(paths.iter().map(|p| p.to_string_lossy().into_owned()));
     args
+}
+
+/// Where a download with no chosen folder is saved, so the queue can open it.
+/// Falls back to a short label when that folder can't be resolved.
+fn local_receive_label() -> String {
+    receive_folder_label(crate::transfer::folder().ok().as_deref())
+}
+
+fn receive_folder_label(folder: Option<&std::path::Path>) -> String {
+    folder
+        .map(|dir| dir.display().to_string())
+        .filter(|dir| !dir.is_empty())
+        .unwrap_or_else(|| "received-files folder".into())
 }
 
 /// `cl get` arguments for downloading `paths` from `target` into `to` (this
@@ -3277,6 +3290,19 @@ mod tests {
                 .iter()
                 .any(|t| t.contains("Configure Tailscale on this computer")),
             "chip={chip:?}, texts={texts:?}"
+        );
+    }
+
+    #[test]
+    fn get_without_a_folder_names_the_local_receive_folder() {
+        assert_eq!(
+            receive_folder_label(Some(std::path::Path::new(r"C:\Users\me\Downloads"))),
+            r"C:\Users\me\Downloads"
+        );
+        assert_eq!(receive_folder_label(None), "received-files folder");
+        assert_eq!(
+            receive_folder_label(Some(std::path::Path::new(""))),
+            "received-files folder"
         );
     }
 

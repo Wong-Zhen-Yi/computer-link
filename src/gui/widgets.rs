@@ -591,10 +591,15 @@ pub fn paint_badge(painter: &Painter, left: Pos2, label: &str, color: Color32, f
     painter.galley(rect.center() - galley.size() / 2.0, galley, color);
 }
 
+/// Width of the key cap [`key`] draws for `label`.
+pub fn key_width(ui: &Ui, label: &str) -> f32 {
+    text_width(ui, label, theme::mono(11.0)).ceil() + 12.0
+}
+
 /// A keyboard shortcut drawn as a key cap.
 pub fn key(ui: &mut Ui, label: &str) {
     let font = theme::mono(11.0);
-    let width = text_width(ui, label, font.clone()).ceil() + 12.0;
+    let width = key_width(ui, label);
     let (rect, _) = ui.allocate_exact_size(vec2(width, 20.0), Sense::hover());
     ui.painter().rect(
         rect,

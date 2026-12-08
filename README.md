@@ -364,7 +364,7 @@ window acts on it.
   platform or CPU/memory/GPU sensors plus an allowance for drives, fans, the
   board and typical PSU loss, labelled as an estimate. Under the watts it
   shows a rough $/hour at $0.15/kWh. Anything it can't measure is left out or
-  shown as a dash.
+  shown as a dash. Hover a shortened disk path to read the full mount.
   Older hosts that only report CPU and GPU still show those. Drag the column's
   left edge to resize it. A window too narrow to keep 360 points for the
   screen, or one where the device sidebar has folded away, leaves the column
@@ -408,8 +408,9 @@ window acts on it.
   **Connect over** and works while someone else is using that desktop.
   Double-click it to connect. The picture stops while the launcher is
   minimized. An older host shows a note asking you to update it. Without a
-  picture to show, the card shrinks to a line saying why, such as the device
-  being offline or not hosting.
+  picture to show, the card shrinks to a note saying why, such as the device
+  being offline or not hosting. If the preview itself fails, that note wraps
+  the reason and says it is trying again.
 - **File transfers.** The card has two lanes for the selected device.
   **Send to** *device*: drop files or folders on a session window or anywhere
   on the launcher (or click **Files…** or **Folder…** in the drop area), then
@@ -446,7 +447,9 @@ window acts on it.
   resume next time). Open **More…** next to **Sync** for **Keep all files**,
   one-way **Mirror** (deletes destination-only extras), or **Deep verify
   (SHA-256)** to hash every same-sized file on both sides. **Transfer activity**
-  shows the source path, destination, bytes copied, and speed. Folder transfers
+  shows the source path, destination, bytes copied, and speed. A download
+  that wasn't aimed at a chosen folder names this computer's received-files
+  folder, and **Show** on a finished download opens it. Folder transfers
   show the current file, the number of files confirmed in the current pass, and
   the estimated time left across that pass once enough data has moved.
 - **Sessions** shows outgoing sessions, file transfers and desktop streaming

@@ -1529,6 +1529,7 @@ fn queue_session_row(
                             && dest != "received-files folder"
                             && ui
                                 .add(Button::new("Show").kind(Kind::Ghost).height(24.0))
+                                .on_hover_text("Open the folder these files were saved in")
                                 .clicked()
                         {
                             show_folder = Some(PathBuf::from(dest));

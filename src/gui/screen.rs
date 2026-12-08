@@ -3,8 +3,8 @@
 use std::time::Duration;
 
 use eframe::egui::{
-    self, Align2, Color32, CornerRadius, CursorIcon, Rect, RichText, Role, Sense, Stroke,
-    StrokeKind, TextureOptions, Ui, Vec2, WidgetInfo, vec2,
+    self, Color32, CornerRadius, CursorIcon, Rect, RichText, Role, Sense, Stroke, StrokeKind,
+    TextureOptions, Ui, Vec2, WidgetInfo, vec2,
 };
 
 use super::widgets::{self, Icon};
@@ -228,24 +228,18 @@ impl Gui {
             }
         }
 
-        let center = |text: &str, color: Color32| {
-            widgets::text(
-                &painter,
-                well.center(),
-                Align2::CENTER_CENTER,
-                text,
-                theme::regular(13.0),
-                color,
-                well.width() - 32.0,
-            );
+        // Wrapped, so a long reason and the retry line both stay readable.
+        // `widgets::text` is a single line and would clip "Trying again…".
+        let note = |text: &str, footer: Option<&str>, color: Color32| {
+            paint_note(&painter, well, text, footer, color);
         };
         match (status, drawn) {
-            _ if target.is_empty() || !available => center(unavailable, theme::FAINT),
+            _ if target.is_empty() || !available => note(unavailable, None, theme::FAINT),
             (Some((Status::Connecting, _)) | None, None) => {
-                center("Connecting to the screen…", theme::MUTED)
+                note("Connecting to the screen…", None, theme::MUTED)
             }
             (Some((Status::Failed(why), _)), None) => {
-                center(&format!("{why}\nTrying again…"), theme::MUTED)
+                note(why, Some("Trying again…"), theme::MUTED)
             }
             (Some((Status::Failed(why), _)), Some(at)) => {
                 painter.rect_filled(at, CornerRadius::same(4), theme::SCRIM);
@@ -264,6 +258,42 @@ impl Gui {
             }
             _ => {}
         }
+    }
+}
+
+/// A centered note inside `well`. `footer` sits under `text` and stays
+/// visible when `text` is taller than the well; the extra lines are clipped.
+fn paint_note(
+    painter: &egui::Painter,
+    well: Rect,
+    text: &str,
+    footer: Option<&str>,
+    color: Color32,
+) {
+    let width = (well.width() - 32.0).max(40.0);
+    let font = theme::regular(13.0);
+    let footer_galley =
+        footer.map(|footer| painter.layout(footer.to_owned(), font.clone(), color, width));
+    let gap = if footer_galley.is_some() { 6.0 } else { 0.0 };
+    let footer_h = footer_galley.as_ref().map_or(0.0, |galley| galley.size().y);
+    let text_room = (well.height() - 16.0 - footer_h - gap).max(font.size);
+    let galley = painter.layout(text.to_owned(), font, color, width);
+    let shown = galley.size().y.min(text_room);
+    let block = shown + gap + footer_h;
+    let top = if block <= well.height() - 8.0 {
+        well.center().y - block / 2.0
+    } else {
+        well.top() + 4.0
+    };
+    let text_pos = egui::pos2(well.center().x - galley.size().x.min(width) / 2.0, top);
+    let clip = Rect::from_min_max(
+        egui::pos2(well.left(), top),
+        egui::pos2(well.right(), top + text_room),
+    );
+    painter.with_clip_rect(clip).galley(text_pos, galley, color);
+    if let Some(footer) = footer_galley {
+        let pos = egui::pos2(well.center().x - footer.size().x / 2.0, top + shown + gap);
+        painter.galley(pos, footer, color);
     }
 }
 

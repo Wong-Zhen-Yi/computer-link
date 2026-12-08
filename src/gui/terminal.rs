@@ -160,7 +160,7 @@ impl Pane {
                 |ui| {
                     if ui
                         .add(Button::new("Close").kind(Kind::Ghost).height(26.0))
-                        .on_hover_text("Back to this computer")
+                        .on_hover_text("Close the terminal and return to the device view")
                         .clicked()
                     {
                         self.toggle(ui.ctx());
@@ -168,6 +168,7 @@ impl Pane {
                     if running {
                         if ui
                             .add(Button::new("Disconnect").kind(Kind::Danger).height(26.0))
+                            .on_hover_text("End this SSH session")
                             .clicked()
                         {
                             self.session = None;
@@ -176,6 +177,7 @@ impl Pane {
                         if self.session.is_some()
                             && ui
                                 .add(Button::new("Clear").kind(Kind::Ghost).height(26.0))
+                                .on_hover_text("Clear this finished SSH session")
                                 .clicked()
                         {
                             self.session = None;
