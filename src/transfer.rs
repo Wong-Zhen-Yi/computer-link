@@ -1044,15 +1044,27 @@ pub fn safe_name(name: &str) -> Result<String> {
     clean = clean.trim().trim_end_matches(['.', ' ']).to_string();
     ensure!(!clean.is_empty(), "invalid file name `{name}`");
     ensure!(clean.len() <= 240, "the file name is too long");
-    let stem = clean.split('.').next().unwrap_or("").to_ascii_uppercase();
-    let reserved = matches!(stem.as_str(), "CON" | "PRN" | "AUX" | "NUL")
-        || (stem.len() == 4
-            && (stem.starts_with("COM") || stem.starts_with("LPT"))
-            && stem.as_bytes()[3].is_ascii_digit());
-    if reserved {
+    if is_windows_device_name(&clean) {
         clean.insert(0, '_');
     }
     Ok(clean)
+}
+
+pub(crate) fn is_windows_device_name(name: &str) -> bool {
+    let stem = name
+        .split('.')
+        .next()
+        .unwrap_or("")
+        .trim_end_matches(' ')
+        .to_ascii_uppercase();
+    matches!(
+        stem.as_str(),
+        "CON" | "PRN" | "AUX" | "NUL" | "CONIN$" | "CONOUT$"
+    ) || matches!(
+        stem.strip_prefix("COM")
+            .or_else(|| stem.strip_prefix("LPT")),
+        Some("0" | "1" | "2" | "3" | "4" | "5" | "6" | "7" | "8" | "9" | "¹" | "²" | "³")
+    )
 }
 
 /// `name`, then `name (1)`, `name (2)`… keeping the extension at the end.
@@ -3637,6 +3649,15 @@ mod tests {
             assert!(safe_name(bad).is_err(), "{bad:?}");
         }
         assert!(safe_name(&"x".repeat(300)).is_err());
+    }
+
+    #[test]
+    fn windows_device_aliases_are_sanitized_as_regular_file_names() {
+        assert_eq!(safe_name("COM¹.txt").unwrap(), "_COM¹.txt");
+        assert_eq!(safe_name("lpt².log").unwrap(), "_lpt².log");
+        assert_eq!(safe_name("conout$").unwrap(), "_conout$");
+        assert_eq!(safe_name("NUL .txt").unwrap(), "_NUL .txt");
+        assert_eq!(safe_name("Room².log").unwrap(), "Room².log");
     }
 
     #[test]

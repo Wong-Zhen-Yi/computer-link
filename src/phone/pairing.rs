@@ -7,7 +7,7 @@ use std::path::{Path, PathBuf};
 use std::time::Duration;
 
 use anyhow::{Context, Result, anyhow};
-use serde::{Deserialize, Serialize};
+use serde::{Deserialize, Deserializer, Serialize};
 use time::OffsetDateTime;
 
 use crate::settings;
@@ -23,16 +23,17 @@ struct Pairings {
 
 #[derive(Deserialize, Serialize)]
 struct Credential {
-    token: String,
+    #[serde(alias = "token", deserialize_with = "read_digest")]
+    digest: [u8; 32],
     address: SocketAddr,
     owner: u64,
     expires: i64,
 }
 
 impl Credential {
-    fn new(token: String, address: SocketAddr, owner: u64, lifetime: Duration) -> Self {
+    fn new(token: &str, address: SocketAddr, owner: u64, lifetime: Duration) -> Self {
         Self {
-            token,
+            digest: token_digest(token),
             address,
             owner,
             expires: OffsetDateTime::now_utc().unix_timestamp() + lifetime.as_secs() as i64,
@@ -43,16 +44,28 @@ impl Credential {
         self.address == address
             && self.owner == owner
             && self.expires > now
-            && same_secret(&self.token, token)
+            && self.digest == token_digest(token)
     }
 }
 
-/// Compares two secrets without the time taken revealing how much of a guess
-/// was right: it compares their SHA-256 digests, so an early mismatch tells a
-/// guesser nothing about the secret itself.
-fn same_secret(a: &str, b: &str) -> bool {
-    let digest = |s: &str| ring::digest::digest(&ring::digest::SHA256, s.as_bytes());
-    digest(a).as_ref() == digest(b).as_ref()
+fn token_digest(token: &str) -> [u8; 32] {
+    ring::digest::digest(&ring::digest::SHA256, token.as_bytes())
+        .as_ref()
+        .try_into()
+        .expect("SHA-256 digests are 32 bytes")
+}
+
+fn read_digest<'de, D: Deserializer<'de>>(deserializer: D) -> Result<[u8; 32], D::Error> {
+    #[derive(Deserialize)]
+    #[serde(untagged)]
+    enum StoredToken {
+        Digest([u8; 32]),
+        LegacyToken(String),
+    }
+    Ok(match StoredToken::deserialize(deserializer)? {
+        StoredToken::Digest(digest) => digest,
+        StoredToken::LegacyToken(token) => token_digest(&token),
+    })
 }
 
 fn token() -> Result<String> {
@@ -76,7 +89,7 @@ fn token_shape(token: &str) -> bool {
 
 pub fn new_link(address: SocketAddr, owner: u64) -> Result<String> {
     let code = token()?;
-    let pending = Credential::new(code.clone(), address, owner, CODE_LIFETIME);
+    let pending = Credential::new(&code, address, owner, CODE_LIFETIME);
     Store::open()?.update(|pairings| {
         pairings.pending = Some(pending);
         Ok(Some(()))
@@ -172,12 +185,9 @@ impl Store {
             let session = token()?;
             pairings.pending = None;
             pairings.sessions.retain(|session| session.expires > now);
-            pairings.sessions.push(Credential::new(
-                session.clone(),
-                address,
-                owner,
-                SESSION_LIFETIME,
-            ));
+            pairings
+                .sessions
+                .push(Credential::new(&session, address, owner, SESSION_LIFETIME));
             Ok(Some(session))
         })
     }
@@ -197,12 +207,30 @@ mod tests {
     use super::*;
 
     #[test]
-    fn secrets_match_only_when_identical() {
-        let token = "ab".repeat(32);
-        assert!(same_secret(&token, &token.clone()));
-        assert!(!same_secret(&token, &"ab".repeat(31)));
-        assert!(!same_secret(&token, &format!("ac{}", "ab".repeat(31))));
-        assert!(!same_secret(&token, ""));
+    fn legacy_session_survives_a_write_without_retaining_its_token() -> Result<()> {
+        let dir = tempfile::tempdir()?;
+        let store = Store {
+            file: dir.path().join("pairings.json"),
+        };
+        let address = "100.64.2.3:47820".parse()?;
+        let session = token()?;
+        fs::write(
+            &store.file,
+            serde_json::to_vec(&serde_json::json!({
+                "pending": null,
+                "sessions": [{
+                    "token": session,
+                    "address": address,
+                    "owner": 7,
+                    "expires": OffsetDateTime::now_utc().unix_timestamp() + 60,
+                }],
+            }))?,
+        )?;
+        assert!(store.valid(&session, address, 7)?);
+        store.update(|_| Ok(Some(())))?;
+        assert!(!fs::read_to_string(&store.file)?.contains(&session));
+        assert!(store.valid(&session, address, 7)?);
+        Ok(())
     }
 
     #[test]
@@ -215,9 +243,10 @@ mod tests {
         let owner = 7;
         let code = token()?;
         store.update(|pairings| {
-            pairings.pending = Some(Credential::new(code.clone(), address, owner, CODE_LIFETIME));
+            pairings.pending = Some(Credential::new(&code, address, owner, CODE_LIFETIME));
             Ok(Some(()))
         })?;
+        assert!(!fs::read_to_string(&file)?.contains(&code));
         assert!(store.redeem(&code, other, owner)?.is_none());
         assert!(store.redeem(&code, address, owner + 1)?.is_none());
         let session = store
@@ -225,7 +254,9 @@ mod tests {
             .context("enrollment failed")?;
         assert!(store.redeem(&code, address, owner)?.is_none());
         let reopened = Store { file };
+        assert!(!fs::read_to_string(&reopened.file)?.contains(&session));
         assert!(reopened.valid(&session, address, owner)?);
+        assert!(!reopened.valid(&code, address, owner)?);
         assert!(!reopened.valid(&session, other, owner)?);
         assert!(!reopened.valid(&session, address, owner + 1)?);
         Ok(())
@@ -240,7 +271,7 @@ mod tests {
         let address = "100.64.2.3:47820".parse()?;
         let code = token()?;
         store.update(|pairings| {
-            pairings.pending = Some(Credential::new(code.clone(), address, 7, Duration::ZERO));
+            pairings.pending = Some(Credential::new(&code, address, 7, Duration::ZERO));
             Ok(Some(()))
         })?;
         assert!(store.redeem(&code, address, 7)?.is_none());

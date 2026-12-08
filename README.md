@@ -512,6 +512,9 @@ cl power shutdown room-pc
    after pairing to return to it in the same browser. Use **Unpair all
    phones** in the launcher to revoke access on that relay.
 
+The relay stores hashes of pairing codes and browser credentials. Existing
+pairings still work and are converted when the relay next saves its pairings.
+
 For Sleep, Restart and Shut down, set up the power service with `cl config` on each
 target. It runs independently of desktop hosting. **Stop hosting** and
 **Host at sign-in** control desktop hosting and file transfers. To run the
@@ -599,7 +602,8 @@ directly. The change applies to the next file, without restarting the host. If
 the chosen folder goes missing (for example, an unplugged drive), transfers
 fail instead of recreating it. Individual files never replace an existing file:
 a second `report.pdf` is saved as `report (1).pdf`. Characters that aren't
-valid in file names on Windows are replaced with `_`. Both `cl send` and
+valid in file names on Windows are replaced with `_`, and reserved device
+names receive an `_` prefix. Both `cl send` and
 `cl get` accept files and folders; folders are copied into a folder of the same
 name without deleting anything. Transfers are accepted only from your own
 Tailscale devices, the same as desktop sessions.

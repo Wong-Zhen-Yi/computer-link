@@ -922,6 +922,8 @@ mod tests {
         assert!(!is_valid_windows_name("bad:name.mp4"));
         assert!(!is_valid_windows_name("CON.txt"));
         assert!(!is_valid_windows_name("COM1"));
+        assert!(!is_valid_windows_name("LPT³.txt"));
+        assert!(is_valid_windows_name("Room³.txt"));
         assert!(!is_valid_windows_name(&"a".repeat(256)));
     }
 

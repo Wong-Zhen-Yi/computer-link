@@ -17,6 +17,8 @@ jobs:
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
       - name: Install GStreamer
         run: |
           sudo apt-get update
@@ -38,6 +40,8 @@ jobs:
     continue-on-error: true
     steps:
       - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
       - name: Install GStreamer
         run: brew install gstreamer pkg-config
       - uses: dtolnay/rust-toolchain@stable

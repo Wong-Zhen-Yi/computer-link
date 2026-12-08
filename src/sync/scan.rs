@@ -153,13 +153,7 @@ pub(super) fn is_valid_windows_name(name: &str) -> bool {
     if name.encode_utf16().count() > 255 {
         return false;
     }
-    let stem = name.split('.').next().unwrap_or("").to_ascii_uppercase();
-    let reserved = matches!(stem.as_str(), "CON" | "PRN" | "AUX" | "NUL")
-        || (stem.len() == 4
-            && (stem.starts_with("COM") || stem.starts_with("LPT"))
-            && stem.as_bytes()[3].is_ascii_digit()
-            && stem.as_bytes()[3] != b'0');
-    !reserved
+    !transfer::is_windows_device_name(name)
 }
 
 /// `rel`, a path from a listing, under `root`. Refuses anything that could
