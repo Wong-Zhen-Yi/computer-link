@@ -882,9 +882,19 @@ mod tests {
         let (work_grace, work_ahead) = work.limits(rtt);
         assert_eq!(work_grace, Duration::from_millis(110));
         assert!(work_ahead >= 8);
+        // A 250 ms overseas path waits one retransmission (250 + 20 ms) instead
+        // of giving up at 150 ms, which is shorter than the round trip.
         assert_eq!(
             work.limits(Duration::from_millis(250)),
-            (Duration::from_millis(150), 11)
+            (Duration::from_millis(270), 18)
+        );
+        assert_eq!(
+            work.limits(Duration::from_millis(400)).0,
+            Duration::from_millis(420)
+        );
+        assert_eq!(
+            work.limits(Duration::from_millis(800)).0,
+            Duration::from_millis(480)
         );
         // Game mode caps reorder wait tighter so gameplay skips to a keyframe instead of freezing.
         assert_eq!(game.limits(rtt).0, Duration::from_millis(60));

@@ -143,7 +143,7 @@ fn stream_stats(stats: Option<super::StreamStats>) -> Vec<(String, &'static str)
     vec![
         (format!("{:.0}", stats.fps), "fps"),
         (format!("{:.1}", stats.mbit_per_sec), "Mbit/s"),
-        (format!("{:.1}", stats.rtt_ms), "ms"),
+        (format!("{:.1}", stats.rtt_ms), "ms RTT"),
     ]
 }
 
@@ -1953,7 +1953,7 @@ fn device_summary(
                                 let label = ui.add(egui::Label::new(text).truncate());
                                 if color == theme::AMBER {
                                     label.on_hover_text(
-                                        "Traffic goes through a Tailscale relay, which adds delay",
+                                        "Traffic goes through a Tailscale relay, which adds delay. The path stays encrypted",
                                     );
                                 }
                             }
@@ -2613,6 +2613,23 @@ fn keep_together(ui: &mut Ui, width: f32) {
 mod tests {
     use super::*;
     use std::time::Duration;
+
+    #[test]
+    fn stream_stats_label_the_round_trip() {
+        let stats = stream_stats(Some(super::super::StreamStats {
+            fps: 60.0,
+            mbit_per_sec: 12.5,
+            rtt_ms: 240.0,
+        }));
+        assert_eq!(
+            stats,
+            vec![
+                ("60".into(), "fps"),
+                ("12.5".into(), "Mbit/s"),
+                ("240.0".into(), "ms RTT"),
+            ]
+        );
+    }
 
     #[test]
     fn clear_device_filter_button_clears_query_and_focuses_search() {

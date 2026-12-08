@@ -196,15 +196,17 @@ after capture.
   one needs to decode, goes out first. The viewer reads accepted streams
   concurrently (so a stalled stream cannot block pointer shapes or a recovery
   keyframe), reorders out-of-order frames by id with an RTT-scaled grace window
-  (`rtt + 15 ms`, clamped to 12–150 ms, buffering up to 12 frames ahead) so
-  single lost packets can be retransmitted without forcing a keyframe even over
-  relayed or hotspot links, skips cancelled streams, and jumps straight to any
+  (round trip plus the mode's margin and a small jitter cushion, clamped per
+  mode: Game 10–60 ms and at most 6 frames ahead, Work 15–480 ms and at most
+  32 frames ahead) so a single lost packet can be retransmitted without forcing
+  a keyframe on a long-distance or relayed path, skips cancelled streams, and jumps straight to any
   arriving keyframe when an older delta is missing. Its stream limit is 512.
   Desktop QUIC connections use BBR congestion control (not CUBIC: video is
   app-limited between frames, and Quinn's CUBIC shrinks its window 30% on every
   loss without regrowing it while app-limited, which paced frames out and added
   felt latency on Wi-Fi and Tailscale; `pacer::Pacer` also reads `cwnd` as
-  BBR's), a 2 ms `max_ack_delay`, and
+  BBR's), a 2 ms `max_ack_delay`, a 2 s keepalive with a 20 s idle timeout so a
+  short hotel-Wi-Fi or relay blackhole does not drop the session, and
   enlarged OS UDP socket buffers (up to 8 MiB) so high-bitrate frame bursts do
   not overflow default kernel receive buffers. Tailscale desktop connections
   disable QUIC PMTUD so packets stay at 1200 bytes inside WireGuard's 1280-byte
@@ -240,7 +242,8 @@ after capture.
   and 4:2:0 chroma so hardware decode works across Linux, Windows, and macOS.
   `Work` targets sharper text and higher link utilization (up to 100 Mbit/s on
   LAN, 80 Mbit/s on non-LAN, 4-frame VBV, quality-oriented low-latency presets,
-  up to 150 ms viewer reorder grace). `Game` targets minimum latency (up to
+  up to 480 ms viewer reorder grace so one retransmission can finish on an
+  overseas path). `Game` targets minimum latency (up to
   80 Mbit/s on LAN, 60 Mbit/s on non-LAN, 2-frame VBV, fastest presets, up to
   60 ms viewer reorder grace).
   `proto::VideoFrame` owns framing on both sides. The host reserves a queue
@@ -322,13 +325,21 @@ after capture.
   `autoaudiosink`), and the host waits until `Reply::Accepted` is sent before
   emitting datagrams into bounded QUIC datagram queues. On the viewer,
   `receive_audio` drains already-queued datagram bursts to keep only the
-  freshest packet at startup (and at most 20 ms during low-latency playback) so
-  startup or stall backlogs cannot pin the sink full. It detects missing 10 ms
+  freshest packet at startup, and then at most the profile's audio queue
+  (20 ms in `Game`, 80 ms in `Work`) so startup or stall backlogs cannot pin
+  the sink full. It detects missing 10 ms
   packets from timestamp jumps (and drops out-of-order packets) and injects
   serialized `GST_EVENT_GAP` events on the audio `appsrc` streaming thread so
-  `opusdec plc=true` runs packet loss concealment. In `Work` and `Game`, the
-  viewer's audio `appsrc` keeps at most 20 ms and drops the oldest sound
-  (`Video` raises the cap to cover its 120 ms playout delay).
+  `opusdec plc=true` runs packet loss concealment. The viewer's audio `appsrc`
+  uses that same cap and drops the oldest sound (`Video` raises it to 200 ms
+  to cover its 120 ms playout delay, and does not trim datagram bursts).
+  Software decoders turn QoS off and cap
+  worker threads (`media::software_threads`, at most 4, leaving one core free
+  when the machine has more than two) so a slow laptop does not drop reference
+  frames or spend every core on decode. NVENC writes four slices per frame so
+  slice-threaded software decode can use more than one core without holding
+  frames back; x264 sets sliced threads, zero lookahead, and the same thread
+  cap explicitly.
 - Input uses a client-to-host stream. Keys travel as physical key codes, so
   games and keyboard layouts behave like a local keyboard. Local `Ctrl+Alt`
   shortcuts release any forwarded `Ctrl`/`Alt` keys on the host when triggered

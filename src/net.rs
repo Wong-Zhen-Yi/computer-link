@@ -52,10 +52,17 @@ pub enum Traffic {
     Files,
 }
 
+/// QUIC keepalive interval. Paths that stay silent are not idle.
+const KEEP_ALIVE: Duration = Duration::from_secs(2);
+/// How long a path may go without a received packet before QUIC drops it.
+/// Twenty seconds covers a short hotel-Wi-Fi or relay blackhole; a dead peer
+/// still ends inside that window, and the viewer then reconnects.
+const IDLE_TIMEOUT: Duration = Duration::from_secs(20);
+
 fn transport(traffic: Traffic, tailnet: bool) -> Arc<quinn::TransportConfig> {
     let mut t = quinn::TransportConfig::default();
-    t.keep_alive_interval(Some(Duration::from_secs(2)))
-        .max_idle_timeout(Some(Duration::from_secs(10).try_into().unwrap()))
+    t.keep_alive_interval(Some(KEEP_ALIVE))
+        .max_idle_timeout(Some(IDLE_TIMEOUT.try_into().unwrap()))
         .stream_receive_window(quinn::VarInt::from_u32(32 * 1024 * 1024))
         .receive_window(quinn::VarInt::from_u32(64 * 1024 * 1024))
         // A small send buffer keeps congestion visible to the host, which then
@@ -273,6 +280,13 @@ impl ServerCertVerifier for TailnetVerifier {
 mod tests {
     use super::*;
     use std::net::Ipv4Addr;
+
+    #[test]
+    fn idle_timeout_outlasts_a_short_blackhole() {
+        assert_eq!(KEEP_ALIVE, Duration::from_secs(2));
+        assert_eq!(IDLE_TIMEOUT, Duration::from_secs(20));
+        assert!(IDLE_TIMEOUT > KEEP_ALIVE * 4);
+    }
 
     /// `host::handle` checks that a tailnet connection reached the host's
     /// Tailscale address, so a server on every address must see which one

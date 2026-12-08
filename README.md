@@ -742,8 +742,9 @@ saved per device.
   Tailscale). It picks higher-quality encoder presets (`preset=p5`,
   `low-latency` on NVENC, `target-usage=4` on VA-API/QSV, `veryfast` on x264),
   gives keyframes and redraw bursts a 4-frame VBV budget, and allows wider
-  retransmit windows (180 ms host stale-frame age and up to 150 ms viewer
-  reorder grace) so brief loss finishes cleanly instead of flashing keyframes.
+  retransmit windows (180 ms host stale-frame age and up to 480 ms viewer
+  reorder grace) so one lost frame can be retransmitted on a long-distance or
+  relayed path. Audio waits up to 80 ms, which covers a jitter spike on hotel Wi-Fi.
 - **Game** focuses on minimum input-to-photon latency (up to 80 Mbit/s on
   direct LAN and 60 Mbit/s over Tailscale). It picks the fastest encoder
   presets (`preset=p3`, `ultra-low-latency` on NVENC, `target-usage=7` on

@@ -114,6 +114,9 @@ pub struct PlaybackPolicy {
     pub sync_to_clock: bool,
     pub leaky_queue: bool,
     pub decode_backlog_limit: Option<usize>,
+    /// How much decoded audio may wait, in milliseconds. A leaky queue: older
+    /// sound is dropped rather than played late for the rest of the session.
+    pub audio_queue_ms: u64,
 }
 
 /// Mode-specific pacing and bandwidth-utilization tuning for `pacer::Pacer`.
@@ -272,15 +275,19 @@ impl Profile {
             },
             Self::Work => ReorderPolicy {
                 min_grace: Duration::from_millis(15),
-                max_grace: Duration::from_millis(150),
+                // Long enough for one retransmission on an overseas or relayed
+                // path (a few hundred milliseconds). Waiting less than that
+                // drops the frame and forces a keyframe, which costs another
+                // round trip. Capped so a lost frame cannot freeze the desktop.
+                max_grace: Duration::from_millis(480),
                 rtt_margin: Duration::from_millis(20),
-                max_ahead: 12,
+                max_ahead: 32,
             },
             Self::Video => ReorderPolicy {
                 min_grace: Duration::from_millis(20),
-                max_grace: Duration::from_millis(200),
+                max_grace: Duration::from_millis(500),
                 rtt_margin: Duration::from_millis(25),
-                max_ahead: 16,
+                max_ahead: 34,
             },
         }
     }
@@ -338,18 +345,24 @@ impl Profile {
                 sync_to_clock: false,
                 leaky_queue: true,
                 decode_backlog_limit: Some(8),
+                audio_queue_ms: 20,
             },
             Self::Work => PlaybackPolicy {
                 playout_delay_ms: 0,
                 sync_to_clock: false,
                 leaky_queue: true,
                 decode_backlog_limit: Some(12),
+                // Hotel and long-haul Wi-Fi often bunches 10 ms Opus packets
+                // by more than 20 ms. 80 ms absorbs that spike and still drops
+                // anything older, so sound cannot drift for the whole session.
+                audio_queue_ms: 80,
             },
             Self::Video => PlaybackPolicy {
                 playout_delay_ms: 120,
                 sync_to_clock: true,
                 leaky_queue: false,
                 decode_backlog_limit: None,
+                audio_queue_ms: 200,
             },
         }
     }
@@ -438,6 +451,9 @@ mod tests {
         let work_reorder = Profile::Work.reorder_policy();
         let game_reorder = Profile::Game.reorder_policy();
         assert!(game_reorder.max_grace < work_reorder.max_grace);
+        assert_eq!(work_reorder.max_grace, Duration::from_millis(480));
+        assert_eq!(Profile::Work.playback_policy().audio_queue_ms, 80);
+        assert_eq!(Profile::Game.playback_policy().audio_queue_ms, 20);
     }
 
     #[test]

@@ -549,7 +549,7 @@ fn apply_event(s: &mut Status, event: crate::events::ChildEvent) -> bool {
         }
         ChildEvent::SessionRelayed => {
             s.relayed = true;
-            s.text = "Connected through a Tailscale relay (slower)".into();
+            s.text = "Connected through a Tailscale relay (slower, still encrypted)".into();
         }
         ChildEvent::SessionLanUnavailable => {
             s.text = "No shared LAN, trying Tailscale…".into();

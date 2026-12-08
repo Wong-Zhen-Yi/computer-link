@@ -157,6 +157,27 @@ pub fn encoder_candidates() -> Vec<&'static str> {
 /// carry more, but sessions capture at no more than 60 fps.
 pub const HIGH_FPS: u32 = 60;
 
+/// Threads for software color conversion, x264, and software decode.
+/// One core stays free when the machine has more than two, and the count
+/// never exceeds four: extra threads add latency and crowd a low-spec laptop
+/// that is also drawing the window and sending input.
+pub fn software_threads() -> u32 {
+    let cores = std::thread::available_parallelism()
+        .map(|n| n.get())
+        .unwrap_or(2);
+    let usable = if cores > 2 { cores - 1 } else { cores };
+    usable.clamp(1, 4) as u32
+}
+
+fn threaded_convert(suffix: &str) -> String {
+    let base = format!("videoconvert n-threads={}", software_threads());
+    if suffix.is_empty() {
+        base
+    } else {
+        format!("{base} ! {suffix}")
+    }
+}
+
 /// The frame rate a viewer decoding with `decoder` asks for. Software decoders
 /// keep to the profile's rate, and so does a profile that adds playout delay,
 /// since it shows every frame.
@@ -260,24 +281,23 @@ pub fn host_video(encoder: &str, fps: u32) -> String {
     } else if cfg!(target_os = "macos") {
         // `avfvideosrc` (`AVCaptureScreenInput`) hands out NV12 itself, which
         // spares a CPU conversion of every Retina frame (it picks UYVY
-        // otherwise). `videoconvert n-threads=4` is a no-op in passthrough and
+        // otherwise). `videoconvert n-threads` is a no-op in passthrough and
         // speeds up OpenH264's I420 conversion. The source reports a bogus
         // pixel aspect ratio unless one is asked for.
         format!(
             "avfvideosrc name=cap capture-screen=true capture-screen-cursor=true \
              ! video/x-raw,format=NV12,framerate={fps}/1,pixel-aspect-ratio=1/1 \
-             ! {leaky} ! videoconvert n-threads=4 ! video/x-raw,format={raw_format} ! {encoder} name=enc ! {out}"
+             ! {leaky} ! {} ! video/x-raw,format={raw_format} ! {encoder} name=enc ! {out}",
+            threaded_convert("")
         )
     } else {
         // NVENC takes the X server's BGRx directly and converts on the GPU.
-        // `n-threads=4` is a no-op in passthrough and speeds up any driver that
-        // negotiates NV12 instead.
+        // `n-threads` is a no-op in passthrough and speeds up any driver that
+        // negotiates NV12 instead. The count stays within `software_threads`.
         let convert = match encoder {
-            "nvh264enc" | "nvautogpuh264enc" => "videoconvert n-threads=4".to_string(),
-            "vulkanh264enc" => {
-                "videoconvert n-threads=4 ! video/x-raw,format=NV12 ! vulkanupload".to_string()
-            }
-            _ => format!("videoconvert n-threads=4 ! video/x-raw,format={raw_format}"),
+            "nvh264enc" | "nvautogpuh264enc" => threaded_convert(""),
+            "vulkanh264enc" => threaded_convert("video/x-raw,format=NV12 ! vulkanupload"),
+            _ => threaded_convert(&format!("video/x-raw,format={raw_format}")),
         };
         format!(
             "{} name=cap show-pointer=true ! video/x-raw,framerate={fps}/1 \
@@ -536,6 +556,12 @@ pub fn encoder_tuning(factory: &str, settings: EncoderSettings) -> EncoderTuning
             ),
             ("key-int-max", "0"),
             ("bframes", "0"),
+            // `zerolatency` already asks for these; set them explicitly so a
+            // property default (40-frame rc-lookahead, frame threading) cannot
+            // put them back and add delay on a software encoder.
+            ("sliced-threads", "true"),
+            ("sync-lookahead", "0"),
+            ("rc-lookahead", "0"),
         ]),
         "openh264enc" => p(&[
             ("rate-control", "bitrate"),
@@ -550,6 +576,18 @@ pub fn encoder_tuning(factory: &str, settings: EncoderSettings) -> EncoderTuning
         ]),
         _ => Vec::new(),
     };
+    // Four slices let a software decoder use slice threads (which do not hold
+    // frames back) on a GPU-encoded stream. OpenH264 and x264 slice counts
+    // follow this machine so a 2-core host is not oversubscribed.
+    if matches!(factory, "nvh264enc" | "nvd3d11h264enc" | "nvautogpuh264enc") {
+        props.push(("num-slices", "4".to_string()));
+    }
+    if factory == "openh264enc" {
+        props.push(("num-slices", software_threads().to_string()));
+    }
+    if factory == "x264enc" {
+        props.push(("threads", software_threads().to_string()));
+    }
     // The frame-size limit follows the profile's rate rather than the capture
     // rate, so it holds the same burst window when a viewer asks for fewer frames.
     props.extend(initial_rate_control_props(
@@ -649,16 +687,27 @@ pub fn configure_client_video(pipe: &Pipe, profile: Profile) -> Result<()> {
         set(&sink, "saturation", "1.04");
     }
     let dec = pipe.get("dec")?;
+    // A live picture that arrives late is not a reason to drop a reference
+    // frame. QoS does that, and on a slow decoder the next frames then stay
+    // corrupt until a keyframe.
+    set(&dec, "qos", "false");
     // Frame threading holds frames back; slice threading doesn't.
     set(&dec, "thread-type", "slice");
     set(&dec, "max-display-delay", "0");
+    if dec
+        .factory()
+        .is_some_and(|f| matches!(f.name().as_str(), "avdec_h264" | "openh264dec"))
+    {
+        set(&dec, "max-threads", &software_threads().to_string());
+    }
     Ok(())
 }
 
 pub fn client_audio() -> String {
-    // Sound that can't be played yet waits here. Keep only the newest 20 ms
-    // for low-latency profiles (configure_client_audio raises this for profiles
-    // with playout delay): without a tight limit, any burst or stall leaves a
+    // Sound that can't be played yet waits here. The pipeline starts at 20 ms;
+    // `configure_client_audio` raises it to the profile's queue (80 ms in Work,
+    // so a hotel-Wi-Fi jitter spike is not thrown away, and longer when the
+    // profile adds playout delay). Without a cap, any burst or stall leaves a
     // backlog that plays late for the rest of the session.
     format!(
         "appsrc name=src is-live=true format=time max-time=20000000 max-bytes=0 leaky-type=downstream \
@@ -677,11 +726,7 @@ fn configure_audio_sink(el: &gst::Element, sync: bool) {
 
 pub fn configure_client_audio(pipe: &Pipe, profile: Profile) -> Result<()> {
     let policy = profile.playback_policy();
-    let max_time_ms = if policy.playout_delay_ms > 0 {
-        policy.playout_delay_ms + 80
-    } else {
-        20
-    };
+    let max_time_ms = policy.audio_queue_ms;
     if let Ok(src) = pipe.get("src") {
         set(&src, "max-time", &(max_time_ms * 1_000_000).to_string());
     }
@@ -811,7 +856,10 @@ mod element_tests {
     fn mac_capture_asks_for_nv12_and_square_pixels() {
         let host = super::host_video("vtenc_h264_hw", 60);
         assert!(host.contains("format=NV12,framerate=60/1,pixel-aspect-ratio=1/1"));
-        assert!(host.contains("videoconvert n-threads=4"));
+        assert!(host.contains(&format!(
+            "videoconvert n-threads={}",
+            super::software_threads()
+        )));
         let preview = super::host_preview(1280);
         assert!(preview.contains("framerate=1/1,pixel-aspect-ratio=1/1"));
         assert!(!preview.contains("videorate"));
@@ -948,6 +996,8 @@ mod element_tests {
         super::configure_client_audio(&pipe, Profile::Game)?;
         assert_eq!(pipe.get("src")?.property::<u64>("max-time"), 20_000_000);
         assert!(!pipe.get("sink")?.property::<bool>("sync"));
+        super::configure_client_audio(&pipe, Profile::Work)?;
+        assert_eq!(pipe.get("src")?.property::<u64>("max-time"), 80_000_000);
 
         super::configure_client_audio(&pipe, Profile::Video)?;
         assert_eq!(pipe.get("src")?.property::<u64>("max-time"), 200_000_000);
@@ -1000,6 +1050,25 @@ mod element_tests {
     }
 
     #[test]
+    fn software_decoder_ignores_qos_and_caps_threads() -> anyhow::Result<()> {
+        use gstreamer::prelude::*;
+
+        super::init()?;
+        if !super::available("avdec_h264") {
+            return Ok(());
+        }
+        let pipe = super::Pipe::parse("avdec_h264 name=dec ! fakesink name=sink")?;
+        super::configure_client_video(&pipe, Profile::Work)?;
+        let dec = pipe.get("dec")?;
+        assert!(!dec.property::<bool>("qos"));
+        assert_eq!(
+            dec.property::<i32>("max-threads"),
+            super::software_threads() as i32
+        );
+        Ok(())
+    }
+
+    #[test]
     fn frame_rate_is_capped_at_60() {
         assert_eq!(super::viewer_fps("avdec_h264", Profile::Game), 60);
         assert_eq!(super::viewer_fps("nvh264dec", Profile::Video), 60);
@@ -1039,6 +1108,17 @@ mod element_tests {
         // keyframe/scene-cut serialization spikes in half while still allowing
         // clean fiber WAN paths to climb to the full 60 Mbit/s ceiling.
         assert_eq!(prop(&tuning, "vbv-buffer-size"), Some("1000"));
+        assert_eq!(prop(&tuning, "num-slices"), Some("4"));
+
+        let x264 = super::encoder_tuning("x264enc", wan);
+        assert_eq!(prop(&x264, "sliced-threads"), Some("true"));
+        assert_eq!(prop(&x264, "sync-lookahead"), Some("0"));
+        assert_eq!(prop(&x264, "rc-lookahead"), Some("0"));
+        let threads: u32 = prop(&x264, "threads").unwrap().parse().unwrap();
+        assert!((1..=4).contains(&threads), "x264 threads {threads}");
+        let openh = super::encoder_tuning("openh264enc", wan);
+        let slices: u32 = prop(&openh, "num-slices").unwrap().parse().unwrap();
+        assert!((1..=4).contains(&slices), "openh264 slices {slices}");
 
         // Work mode on high-RTT WAN keeps full 4-frame VBV headroom for crisp text.
         let work_wan = super::EncoderSettings::new(Profile::Work, false)

@@ -89,7 +89,7 @@ pub fn run(opts: Options) -> Result<()> {
             Path::Relay(region) => {
                 log::warn!(
                     "Tailscale is relaying traffic to {} through {region}; expect extra delay. \
-                     A direct path usually appears after a few seconds of traffic.",
+                     The relay cannot read the traffic. A direct path usually appears after a few seconds.",
                     node.short_name()
                 );
                 crate::events::emit(&crate::events::ChildEvent::SessionRelayed);
@@ -143,6 +143,7 @@ pub fn run(opts: Options) -> Result<()> {
         files: None,
         sending: 0,
         capture,
+        pointer_on_picture: false,
         fullscreen,
         fullscreen_bar: fullscreen_bar::FullscreenBar::new(),
         stats_hud: stats_hud::StatsHud::new(),
@@ -163,6 +164,40 @@ pub fn run(opts: Options) -> Result<()> {
     match app.error {
         Some(e) => Err(e),
         None => Ok(()),
+    }
+}
+
+/// Maps a window position onto the picture inside it. `None` when `pos` is in
+/// the bars that keep the picture's shape, so that motion is not pushed onto
+/// the edge of the remote screen.
+pub(crate) fn video_fraction(
+    pos: PhysicalPosition<f64>,
+    window: PhysicalSize<u32>,
+    video_width: u32,
+    video_height: u32,
+) -> Option<(f32, f32)> {
+    if window.width == 0 || window.height == 0 || video_width == 0 || video_height == 0 {
+        return None;
+    }
+    let (vw, vh) = (f64::from(video_width), f64::from(video_height));
+    let scale = (f64::from(window.width) / vw).min(f64::from(window.height) / vh);
+    let (dw, dh) = (vw * scale, vh * scale);
+    let x = (pos.x - (f64::from(window.width) - dw) / 2.0) / dw;
+    let y = (pos.y - (f64::from(window.height) - dh) / 2.0) / dh;
+    if (0.0..=1.0).contains(&x) && (0.0..=1.0).contains(&y) {
+        Some((x as f32, y as f32))
+    } else {
+        None
+    }
+}
+
+/// Title suffix when this viewer is decoding in software, so a slow picture
+/// has an explanation in the window title.
+fn software_decode_note(decoder: &str) -> &'static str {
+    if matches!(decoder, "avdec_h264" | "openh264dec") {
+        " — software decode"
+    } else {
+        ""
     }
 }
 
@@ -1409,6 +1444,9 @@ struct App {
     /// Dropped files not yet sent.
     sending: usize,
     capture: MouseCapture,
+    /// Whether the last absolute pointer position was on the picture, not the
+    /// black bars. Presses in the bars are ignored.
+    pointer_on_picture: bool,
     fullscreen: bool,
     fullscreen_bar: fullscreen_bar::FullscreenBar,
     stats_hud: stats_hud::StatsHud,
@@ -1898,27 +1936,24 @@ impl App {
             1 => " — sending 1 file".into(),
             n => format!(" — sending {n} files"),
         };
+        let decode = software_decode_note(self.decoder());
         format!(
-            "{} ({}) — {}{view_only}{muted}{hint}{files}",
+            "{} ({}) — {}{view_only}{muted}{hint}{decode}{files}",
             s.host.name, s.host.os, s.profile
         )
     }
 
-    /// Window position to a fraction of the host screen, allowing for the
-    /// black bars that keep the picture's shape.
+    /// Window position to a fraction of the host screen, or `None` when the
+    /// pointer is in the black bars that keep the picture's shape.
     fn to_host(&self, pos: PhysicalPosition<f64>) -> Option<(f32, f32)> {
         let size = self.window.as_ref()?.inner_size();
         let (w, h) = unpack_size(self.video_size.load(Ordering::Relaxed));
         let (vw, vh) = if w > 0 && h > 0 {
-            (w as f64, h as f64)
+            (w, h)
         } else {
-            (self.session.width as f64, self.session.height as f64)
+            (self.session.width, self.session.height)
         };
-        let scale = (size.width as f64 / vw).min(size.height as f64 / vh);
-        let (dw, dh) = (vw * scale, vh * scale);
-        let x = (pos.x - (size.width as f64 - dw) / 2.0) / dw;
-        let y = (pos.y - (size.height as f64 - dh) / 2.0) / dh;
-        Some((x.clamp(0.0, 1.0) as f32, y.clamp(0.0, 1.0) as f32))
+        video_fraction(pos, size, vw, vh)
     }
 
     /// Handles Ctrl+Alt shortcuts. Returns true if the key was ours.
@@ -2225,11 +2260,13 @@ impl ApplicationHandler<UserEvent> for App {
                 if bar.hover_changed {
                     self.show_pointer();
                 }
-                if !bar.consume
-                    && self.capture.allow_absolute()
-                    && let Some((x, y)) = self.to_host(position)
-                {
-                    self.send(Input::MouseAbs { x, y });
+                if !bar.consume && self.capture.allow_absolute() {
+                    if let Some((x, y)) = self.to_host(position) {
+                        self.pointer_on_picture = true;
+                        self.send(Input::MouseAbs { x, y });
+                    } else {
+                        self.pointer_on_picture = false;
+                    }
                 }
             }
             WindowEvent::CursorLeft { .. } => {
@@ -2250,6 +2287,12 @@ impl ApplicationHandler<UserEvent> for App {
                 let down = state == ElementState::Pressed;
                 if down && self.capture.should_retry_grab(self.reconnecting) {
                     self.set_captured(true);
+                }
+                // A press in the black bars is not a click on the remote
+                // desktop. Releases still go through so a drag that ends in
+                // the bar does not leave the button held.
+                if down && self.capture.allow_absolute() && !self.pointer_on_picture {
+                    return;
                 }
                 let button = match button {
                     winit::event::MouseButton::Left => MouseButton::Left,
@@ -2641,22 +2684,18 @@ fn missing_audio_frames(prev_ts: u64, ts: u64) -> Option<u64> {
     Some(missing.min(MAX_PLC_FRAMES))
 }
 
-/// Maximum packets kept from a single burst of already-queued audio datagrams
-/// in low-latency profiles (2 x 10 ms = 20 ms).
-const MAX_LOW_LATENCY_BURST: usize = 2;
-
 /// Keeps only the freshest packets from a burst of already-queued datagrams so
-/// startup or stall backlogs don't fill the audio sink. Returns `(kept,
-/// dropped_any)`.
-fn trim_audio_burst<T>(burst: &[T], first_burst: bool, low_latency: bool) -> (&[T], bool) {
-    if !low_latency || burst.is_empty() {
+/// startup or stall backlogs don't fill the audio sink. `max_keep` is the
+/// profile's audio queue in 10 ms packets; `None` keeps the whole burst
+/// (playout delay). Returns `(kept, dropped_any)`.
+fn trim_audio_burst<T>(burst: &[T], first_burst: bool, max_keep: Option<usize>) -> (&[T], bool) {
+    let Some(limit) = max_keep else {
+        return (burst, false);
+    };
+    if burst.is_empty() {
         return (burst, false);
     }
-    let keep = if first_burst {
-        1
-    } else {
-        MAX_LOW_LATENCY_BURST
-    };
+    let keep = if first_burst { 1 } else { limit.max(1) };
     if burst.len() > keep {
         (&burst[burst.len() - keep..], true)
     } else {
@@ -2693,10 +2732,14 @@ async fn receive_audio(
     telemetry: Arc<ViewerTelemetry>,
     profile: Profile,
 ) {
-    let low_latency = profile.playback_policy().playout_delay_ms == 0;
+    let max_keep = if profile.playback_policy().playout_delay_ms > 0 {
+        None
+    } else {
+        Some((profile.playback_policy().audio_queue_ms / 10) as usize)
+    };
     let mut prev_ts: Option<u64> = None;
     while let Some(burst) = read_audio_burst(&conn).await {
-        let (packets, dropped) = trim_audio_burst(&burst, prev_ts.is_none(), low_latency);
+        let (packets, dropped) = trim_audio_burst(&burst, prev_ts.is_none(), max_keep);
         if dropped {
             telemetry.record_audio_burst_trim((burst.len() - packets.len()) as u64);
             // We intentionally skipped stale queued packets to catch up to live;
@@ -2739,15 +2782,19 @@ async fn receive_audio(
     }
 }
 
-/// Folds runs of pointer motion and analog-only controller updates that piled
-/// up while the stream was busy, so a fast mouse or stick can't build a
-/// backlog. Nothing moves across a click, key, text or button change, so their
-/// order and positions hold.
+/// Folds runs of pointer motion, wheel notches, and analog-only controller
+/// updates that piled up while the stream was busy, so a fast mouse, wheel,
+/// or stick can't build a backlog. Nothing moves across a click, key, text or
+/// button change, so their order and positions hold.
 pub(crate) fn merge_motion(queued: impl IntoIterator<Item = Input>) -> Vec<Input> {
     let mut out: Vec<Input> = Vec::new();
     for msg in queued {
         match (out.last_mut(), msg) {
             (Some(Input::MouseRel { dx, dy }), Input::MouseRel { dx: x, dy: y }) => {
+                *dx = dx.saturating_add(x);
+                *dy = dy.saturating_add(y);
+            }
+            (Some(Input::Scroll { dx, dy }), Input::Scroll { dx: x, dy: y }) => {
                 *dx = dx.saturating_add(x);
                 *dy = dy.saturating_add(y);
             }
@@ -2881,14 +2928,37 @@ mod tests {
             Input::MouseRel { dx: -1, dy: 0 },
             Input::MouseAbs { x: 0.1, y: 0.2 },
             Input::MouseAbs { x: 0.3, y: 0.4 },
+            Input::Scroll { dx: 0, dy: 1 },
+            Input::Scroll { dx: 1, dy: 2 },
+            Input::Scroll { dx: 0, dy: -1 },
         ];
         assert_eq!(
             merge_motion(queued),
             vec![
                 Input::MouseRel { dx: 6, dy: 1 },
                 Input::MouseAbs { x: 0.3, y: 0.4 },
+                Input::Scroll { dx: 1, dy: 2 },
             ]
         );
+    }
+
+    #[test]
+    fn letterbox_motion_stays_off_the_remote_screen() {
+        let window = PhysicalSize::new(1000, 500);
+        let center = video_fraction(PhysicalPosition::new(500.0, 250.0), window, 1920, 1080);
+        assert_eq!(center, Some((0.5, 0.5)));
+        let bar = video_fraction(PhysicalPosition::new(20.0, 250.0), window, 1920, 1080);
+        assert_eq!(bar, None);
+        let above = video_fraction(PhysicalPosition::new(500.0, 10.0), window, 1920, 500);
+        assert_eq!(above, None);
+    }
+
+    #[test]
+    fn software_decoder_is_named_in_the_window_title() {
+        assert_eq!(software_decode_note("avdec_h264"), " — software decode");
+        assert_eq!(software_decode_note("openh264dec"), " — software decode");
+        assert_eq!(software_decode_note("nvh264dec"), "");
+        assert_eq!(software_decode_note("vah264dec"), "");
     }
 
     #[test]
@@ -3119,10 +3189,20 @@ mod tests {
     #[test]
     fn trims_stale_audio_bursts_in_low_latency_mode() {
         let burst = [1, 2, 3, 4, 5];
-        assert_eq!(trim_audio_burst(&burst, true, true), (&[5][..], true));
-        assert_eq!(trim_audio_burst(&burst, false, true), (&[4, 5][..], true));
-        assert_eq!(trim_audio_burst(&[1, 2], false, true), (&[1, 2][..], false));
-        assert_eq!(trim_audio_burst(&burst, true, false), (&burst[..], false));
+        assert_eq!(trim_audio_burst(&burst, true, Some(2)), (&[5][..], true));
+        assert_eq!(
+            trim_audio_burst(&burst, false, Some(2)),
+            (&[4, 5][..], true)
+        );
+        assert_eq!(
+            trim_audio_burst(&[1, 2], false, Some(2)),
+            (&[1, 2][..], false)
+        );
+        assert_eq!(
+            trim_audio_burst(&burst, false, Some(8)),
+            (&burst[..], false)
+        );
+        assert_eq!(trim_audio_burst(&burst, true, None), (&burst[..], false));
     }
 
     #[test]
