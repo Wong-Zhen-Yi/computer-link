@@ -248,7 +248,8 @@ the window. `cl --version` and the launcher header show the commit, as in
 `0.1.0 (74addb1)`.
 
 Every host reports its commit when the launcher asks whether it's hosting.
-The selected device shows it next to its address, in amber when it differs
+Each device in the sidebar shows that short commit next to its path, and the
+selected device also shows it next to its address, in amber when it differs
 from this computer's (**Older version** for a host from before hosts
 reported it, shown only when this build knows its own commit). A different commit means one of the two computers is behind,
 so the launcher checks GitHub right away instead of at its next scheduled

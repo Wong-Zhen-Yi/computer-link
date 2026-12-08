@@ -604,7 +604,8 @@ The listener waits for Tailscale and replaces its endpoint when the local
 Tailscale address or identity changes. Probe requests use listener state.
 `Reply::Info` to `Probe` and `LanProbe` carries the `proto::HostBuild`
 extension, the host's git commit (`update::commit`). The launcher stores it
-per device and shows it (`view::build_label`). A commit that `update::differs`
+per device and shows it on each sidebar row and on the selected device card
+(`view::build_mark` / `view::build_label`). A commit that `update::differs`
 from its own and that it hasn't compared before starts an update check at once
 (`updates::Watch::compared`), still only while idle, so whichever computer is
 behind sees **Update to** and builds without waiting for `CHECK_EVERY`.

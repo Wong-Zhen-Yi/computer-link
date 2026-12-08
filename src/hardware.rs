@@ -596,7 +596,10 @@ fn nvidia_query() -> Result<String, NvidiaFail> {
         .stdout(Stdio::piped())
         .stderr(Stdio::null());
     #[cfg(windows)]
-    command.creation_flags(crate::CREATE_NO_WINDOW);
+    {
+        use std::os::windows::process::CommandExt;
+        command.creation_flags(crate::CREATE_NO_WINDOW);
+    }
     let mut child = command.spawn().map_err(|_| NvidiaFail::Gone)?;
     let started = Instant::now();
     loop {

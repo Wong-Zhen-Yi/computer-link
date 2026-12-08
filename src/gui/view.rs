@@ -96,16 +96,16 @@ fn device_icon(os: &str) -> Icon {
     }
 }
 
-/// The commit a hosting device runs, in amber when it isn't this build's.
-fn build_label(ui: &mut Ui, device: &Device) {
+/// Short commit (or "Older version") and colors for a hosting device's build.
+fn build_mark(device: &Device) -> Option<(String, Color32, String)> {
     use crate::update;
     if !matches!(device.app, AppState::Ready | AppState::Busy) {
-        return;
+        return None;
     }
     let ours = update::commit().map_or("an unknown commit", update::short);
-    let (text, color, hover) = match device.commit.as_deref() {
+    Some(match device.commit.as_deref() {
         Some(theirs) if update::differs(Some(theirs)) => (
-            format!("Runs {}", update::short(theirs)),
+            update::short(theirs).to_owned(),
             theme::AMBER,
             format!(
                 "This computer runs {ours}. Computer Link checks GitHub when versions differ: \
@@ -114,12 +114,12 @@ fn build_label(ui: &mut Ui, device: &Device) {
             ),
         ),
         Some(theirs) => (
-            format!("Runs {}", update::short(theirs)),
+            update::short(theirs).to_owned(),
             theme::MUTED,
             format!("The same commit as this computer ({theirs})"),
         ),
         // Without this build's commit there is nothing to compare it with.
-        None if update::commit().is_none() => return,
+        None if update::commit().is_none() => return None,
         None => (
             "Older version".to_owned(),
             theme::AMBER,
@@ -128,9 +128,23 @@ fn build_label(ui: &mut Ui, device: &Device) {
                  {ours}. Update Computer Link on it."
             ),
         ),
+    })
+}
+
+/// The commit a hosting device runs, in amber when it isn't this build's.
+fn build_label(ui: &mut Ui, device: &Device) {
+    let Some((text, color, hover)) = build_mark(device) else {
+        return;
     };
-    ui.add(egui::Label::new(RichText::new(text).color(color).monospace()).truncate())
-        .on_hover_text(hover);
+    ui.add(
+        egui::Label::new(
+            RichText::new(format!("Runs {text}"))
+                .color(color)
+                .monospace(),
+        )
+        .truncate(),
+    )
+    .on_hover_text(hover);
 }
 
 fn path_label(path: &tailnet::Path) -> (String, Color32) {
@@ -890,7 +904,8 @@ impl Gui {
         );
         let os = os_name(&node.os);
         let detail_pos = pos2(x, rect.center().y + 9.0);
-        if let Some(route) = device.lan {
+        let build = build_mark(device);
+        let detail_end = if let Some(route) = device.lan {
             let drawn = widgets::text(
                 painter,
                 detail_pos,
@@ -915,7 +930,7 @@ impl Gui {
                 theme::regular(11.5),
                 theme::AMBER,
                 width - drawn.width(),
-            );
+            )
         } else if node.online {
             let drawn = widgets::text(
                 painter,
@@ -935,7 +950,7 @@ impl Gui {
                 theme::regular(11.5),
                 color,
                 width - drawn.width(),
-            );
+            )
         } else {
             let detail = match node.last_seen() {
                 Some(at) => format!("{os} · seen {}", backups::ago(at, backups::now())),
@@ -949,6 +964,27 @@ impl Gui {
                 theme::regular(11.5),
                 theme::FAINT,
                 width,
+            )
+        };
+        if let Some((commit, color, _)) = &build {
+            let rest = (width - (detail_end.right() - x)).max(0.0);
+            let sep = widgets::text(
+                painter,
+                detail_end.right_center(),
+                Align2::LEFT_CENTER,
+                " · ",
+                theme::regular(11.5),
+                theme::FAINT,
+                rest,
+            );
+            widgets::text(
+                painter,
+                sep.right_center(),
+                Align2::LEFT_CENTER,
+                commit,
+                theme::regular(11.5),
+                *color,
+                (rest - sep.width()).max(0.0),
             );
         }
         if mine {
@@ -977,7 +1013,7 @@ impl Gui {
             self.select_device(name, false);
         }
         let address = node.ipv4().map(|ip| ip.to_string()).unwrap_or_default();
-        let hover = match state {
+        let mut hover = match state {
             AppState::Refused(why) => format!("{address}\n{why}"),
             _ if device.lan.is_some() => format!(
                 "{address}\n{label} over the local network. Tailscale can't reach it, \
@@ -985,6 +1021,10 @@ impl Gui {
             ),
             _ => format!("{address}\n{label}"),
         };
+        if let Some((_, _, build_hover)) = build {
+            hover.push('\n');
+            hover.push_str(&build_hover);
+        }
         response.on_hover_text(hover);
     }
 
