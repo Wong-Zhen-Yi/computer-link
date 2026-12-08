@@ -4,6 +4,8 @@
 use std::collections::HashSet;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+#[cfg(target_os = "macos")]
+use std::time::{Duration, Instant};
 
 #[cfg(not(any(target_os = "linux", windows, target_os = "macos")))]
 use enigo::{Axis, Coordinate, Direction, Enigo, Keyboard, Mouse, Settings};
