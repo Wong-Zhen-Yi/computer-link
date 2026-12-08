@@ -21,13 +21,13 @@
 
 use std::collections::{HashMap, HashSet};
 use std::fs::{self, File, OpenOptions, TryLockError};
-use std::io::{self, BufRead, BufReader, IsTerminal, Read};
+use std::io::{self, BufRead, BufReader, IsTerminal, Read, Write};
 use std::path::{Path, PathBuf};
 use std::process::{Child, Command, ExitStatus, Stdio};
 use std::sync::Arc;
 use std::time::{Duration, Instant, SystemTime};
 
-use anyhow::{Context, Result, bail};
+use anyhow::{Context, Result, bail, ensure};
 use serde::{Deserialize, Serialize};
 
 use crate::config::{Mark, line};
@@ -1169,9 +1169,37 @@ fn build(
 ) -> Result<PathBuf> {
     let root = repo.join("target").join("update");
     let src = root.join("src");
+    let target = root.join("build");
     checkout(git, &src, commit)?;
-    let cargo = cargo().context("cargo is not installed. Install Rust from https://rustup.rs")?;
     let began = Instant::now();
+    let exe = run_cargo_build(&src, &target, commit, output, timeout)?;
+    // Cargo can reuse a build-script unit compiled against the main checkout
+    // when both share this target dir, leaving the binary labeled with the
+    // wrong commit. Wipe that package's artifacts and build once more.
+    if !binary_reports_commit(&exe, commit) {
+        let _ = fs::remove_dir_all(target.join("release").join("build").join(crate::PROGRAM));
+        let exe = run_cargo_build(&src, &target, commit, output, timeout)?;
+        ensure!(
+            binary_reports_commit(&exe, commit),
+            "{} built, but the program still reports a different commit. Delete {} and run `cl update` again",
+            short(commit),
+            target.display()
+        );
+        println!("       Built in {} s.", began.elapsed().as_secs());
+        return Ok(exe);
+    }
+    println!("       Built in {} s.", began.elapsed().as_secs());
+    Ok(exe)
+}
+
+fn run_cargo_build(
+    src: &Path,
+    target: &Path,
+    commit: &str,
+    output: &Output,
+    timeout: Option<Duration>,
+) -> Result<PathBuf> {
+    let cargo = cargo().context("cargo is not installed. Install Rust from https://rustup.rs")?;
     let mut command = Command::new(cargo);
     // The launcher builds in the background, perhaps while this computer
     // hosts or plays something, so its build gets what CPU is spare.
@@ -1189,8 +1217,8 @@ fn build(
             crate::PROGRAM,
             "--message-format=json-render-diagnostics",
         ])
-        .current_dir(&src)
-        .env("CARGO_TARGET_DIR", root.join("build"))
+        .current_dir(src)
+        .env("CARGO_TARGET_DIR", target)
         .stdin(Stdio::null());
     #[cfg(target_os = "macos")]
     augment_macos_build_path(&mut command);
@@ -1231,9 +1259,24 @@ fn build(
             ),
         }
     }
-    let exe = exe.context("cargo did not report the built program")?;
-    println!("       Built in {} s.", began.elapsed().as_secs());
-    Ok(exe)
+    exe.context("cargo did not report the built program")
+}
+
+/// Whether `exe --version` names `commit` (full or short form).
+fn binary_reports_commit(exe: &Path, commit: &str) -> bool {
+    let Ok(output) = Command::new(exe).arg("--version").output() else {
+        return false;
+    };
+    if !output.status.success() {
+        return false;
+    }
+    version_mentions_commit(&String::from_utf8_lossy(&output.stdout), commit)
+}
+
+fn version_mentions_commit(version: &str, commit: &str) -> bool {
+    let version = version.trim();
+    let short = short(commit);
+    version.contains(commit) || version.contains(short)
 }
 
 fn cargo_artifact(stdout: impl BufRead) -> io::Result<Option<PathBuf>> {
@@ -1406,11 +1449,13 @@ fn checkout(git: &Git, src: &Path, commit: &str) -> Result<()> {
         // Checking out the same commit again would rerun build.rs and
         // relink, so leave a current worktree alone.
         if head.as_deref().ok() == Some(commit) {
+            mark_update_commit(src, commit)?;
             return Ok(());
         }
         let args = ["checkout", "--quiet", "--detach", "--force", commit];
         let args: Vec<&std::ffi::OsStr> = args.iter().map(|a| a.as_ref()).collect();
         if git.run(src, &args).is_ok() {
+            mark_update_commit(src, commit)?;
             return Ok(());
         }
     }
@@ -1432,7 +1477,16 @@ fn checkout(git: &Git, src: &Path, commit: &str) -> Result<()> {
             commit.as_ref(),
         ],
     )?;
+    mark_update_commit(src, commit)?;
     Ok(())
+}
+
+/// Stamp the worktree commit for `build.rs` (`cargo:rerun-if-changed`).
+fn mark_update_commit(src: &Path, commit: &str) -> Result<()> {
+    crate::settings::atomic_write(&src.join(".computer-link-commit"), |file| {
+        file.write_all(commit.as_bytes())?;
+        Ok(())
+    })
 }
 
 /// The program path in a cargo `compiler-artifact` message for [`crate::PROGRAM`].
@@ -1705,6 +1759,22 @@ mod tests {
         // A missing file (mid-uninstall, say) is not a new version.
         fs::remove_file(&exe).unwrap();
         assert!(!program.replaced());
+    }
+
+    #[test]
+    fn version_output_must_name_the_built_commit() {
+        assert!(version_mentions_commit(
+            "computer-link 0.1.0 (274eecc)",
+            "274eecc641775ce8439a99d0d543eb963f1500fb"
+        ));
+        assert!(version_mentions_commit(
+            "computer-link 0.1.0 (274eecc641775ce8439a99d0d543eb963f1500fb)",
+            "274eecc641775ce8439a99d0d543eb963f1500fb"
+        ));
+        assert!(!version_mentions_commit(
+            "computer-link 0.1.0 (7e91f0d)",
+            "274eecc641775ce8439a99d0d543eb963f1500fb"
+        ));
     }
 
     #[test]

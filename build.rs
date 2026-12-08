@@ -16,10 +16,10 @@ use std::fs;
 use std::path::{Component, Path, PathBuf};
 use std::process::Command;
 
-fn git(args: &[&str]) -> Option<String> {
+fn git(args: &[&str], root: &Path) -> Option<String> {
     let out = Command::new("git")
         .args(args)
-        .current_dir(env!("CARGO_MANIFEST_DIR"))
+        .current_dir(root)
         .output()
         .ok()?;
     let text = String::from_utf8(out.stdout).ok()?;
@@ -27,11 +27,21 @@ fn git(args: &[&str]) -> Option<String> {
     (out.status.success() && !text.is_empty()).then(|| text.to_string())
 }
 
+/// Package root for this build script run. Must be read at runtime: cargo may
+/// reuse a build-script binary compiled for another checkout that shares the
+/// same `build.rs`, and `env!("CARGO_MANIFEST_DIR")` would stay stuck on that
+/// other path (notably the main clone vs `target/update/src`).
+fn manifest_dir() -> PathBuf {
+    std::env::var_os("CARGO_MANIFEST_DIR")
+        .map(PathBuf::from)
+        .unwrap_or_else(|| PathBuf::from(env!("CARGO_MANIFEST_DIR")))
+}
+
 /// Reruns this script when `path` changes. A path that doesn't exist would
 /// rerun it on every build, so those are skipped.
 fn watch(path: &Path) {
     if path.exists() {
-        println!("cargo:rerun-if-changed={}", path.display());
+        println!("cargo:rerun-if-changed={}", normalize(path).display());
     }
 }
 
@@ -107,8 +117,11 @@ fn normalize(path: &Path) -> PathBuf {
 fn main() {
     println!("cargo:rerun-if-changed=build.rs");
     let version = env!("CARGO_PKG_VERSION");
-    let root = Path::new(env!("CARGO_MANIFEST_DIR"));
-    let dir = GitDir::find(root);
+    let root = manifest_dir();
+    // The updater writes this after checking out a commit in the private
+    // worktree so a shared `CARGO_TARGET_DIR` can't keep a stale commit env.
+    watch(&root.join(".computer-link-commit"));
+    let dir = GitDir::find(&root);
     if let Some(dir) = &dir {
         watch(&dir.own.join("HEAD"));
         watch(&dir.common.join("packed-refs"));
@@ -117,11 +130,14 @@ fn main() {
         }
     }
 
-    let commit = git(&["rev-parse", "HEAD"]).or_else(|| dir.as_ref()?.head_commit());
-    let repo = git(&["rev-parse", "--path-format=absolute", "--git-common-dir"])
-        .map(PathBuf::from)
-        .or_else(|| dir.as_ref().map(|d| normalize(&d.common)))
-        .and_then(|common| common.parent().map(Path::to_path_buf));
+    let commit = git(&["rev-parse", "HEAD"], &root).or_else(|| dir.as_ref()?.head_commit());
+    let repo = git(
+        &["rev-parse", "--path-format=absolute", "--git-common-dir"],
+        &root,
+    )
+    .map(PathBuf::from)
+    .or_else(|| dir.as_ref().map(|d| normalize(&d.common)))
+    .and_then(|common| common.parent().map(Path::to_path_buf));
 
     let Some(commit) = commit else {
         if dir.is_some() {

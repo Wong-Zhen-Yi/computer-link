@@ -770,15 +770,18 @@ only the command is `cl` (`COMMAND` in `src/lib.rs`, also clap's `bin_name`).
 `build.rs` records the commit (`COMPUTER_LINK_COMMIT`) and the main checkout
 (`COMPUTER_LINK_REPO`, from `git rev-parse --git-common-dir`, so a build in a linked
 worktree still points at the user's clone) and adds the short commit to
-`cl --version`. It reruns only when `HEAD` or the branch ref changes, so
-local edits don't trigger a rebuild. A build without `COMPUTER_LINK_COMMIT` can never
-update itself, so when `git` can't run it reads `HEAD`, the loose ref or
-`packed-refs` from `.git` itself (following a worktree's `gitdir:` and
-`commondir`). If that fails too it prints a cargo warning and watches a path
-that never exists, so cargo reruns it on the next build. An earlier version
-cached a failed lookup until `build.rs` itself changed. Without a commit or
-checkout, a plain `cl` prints why updates are off, and the launcher shows it
-once in its notice bar (`update::unavailable`).
+`cl --version`. It reads `CARGO_MANIFEST_DIR` at runtime (not `env!`), so a
+build-script binary cargo reused from another package path still records the
+checkout being built. It reruns when `HEAD`, the branch ref, or the updater's
+`.computer-link-commit` stamp changes, so local edits don't trigger a rebuild.
+A build without `COMPUTER_LINK_COMMIT` can never update itself, so when `git`
+can't run it reads `HEAD`, the loose ref or `packed-refs` from `.git` itself
+(following a worktree's `gitdir:` and `commondir`). If that fails too it prints
+a cargo warning and watches a path that never exists, so cargo reruns it on
+the next build. An earlier version cached a failed lookup until `build.rs`
+itself changed. Without a commit or checkout, a plain `cl` prints why updates
+are off, and the launcher shows it once in its notice bar
+(`update::unavailable`).
 
 A plain `cl` in a terminal runs `update::on_launch` before `launcher::open`.
 `cl update` runs the updater by itself. The plain `cl` steps:
@@ -798,7 +801,11 @@ A plain `cl` in a terminal runs `update::on_launch` before `launcher::open`.
    doesn't retry it.
 3. Build the commit with `cargo build --locked` in a detached worktree,
    `target/update/src`, with `CARGO_TARGET_DIR=target/update/build`, and read the binary's path from
-   cargo's JSON messages. The user's checkout gets only the fetch: its
+   cargo's JSON messages. After checkout it writes `.computer-link-commit` so
+   `build.rs` reruns for that commit, then checks `computer-link --version`
+   names it; a mismatch (cargo reusing a build-script unit from the main
+   checkout in the shared target dir) deletes that package's build artifacts
+   and builds once more. The user's checkout gets only the fetch: its
    branch, index and uncommitted files aren't touched, which keeps
    work-in-progress out of the installed program. The separate target
    directory is also never locked by a running Computer Link, which matters on
