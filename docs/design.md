@@ -532,8 +532,12 @@ watcher that joins a running feed gets the latest reading at once. CPU usage is 
 CPU temperature is the Linux `coretemp` package or `k10temp` `Tdie`/`Tctl`
 sensor, falling back to a CPU thermal zone; Windows reports none. GPU
 readings take the busiest and hottest of `nvidia-smi`'s GPUs and `amdgpu`'s
-`gpu_busy_percent` and hwmon sensor; a host where `nvidia-smi` fails stops
-trying it until the feed restarts. The viewer (`load::Watcher`) reconnects with
+`gpu_busy_percent` and hwmon sensor; a host where `nvidia-smi` is missing
+stops trying it until the feed restarts, but a non-zero exit is treated as a
+brief glitch and retried next sample. The feed primes its sampler before the
+first published reading so CPU %, network and RAPL power already have a
+baseline after the half-second wait. Transient counter read failures keep the
+previous baseline instead of clearing it. The viewer (`load::Watcher`) reconnects with
 backoff up to 30 seconds, which keeps an older host that drops the unknown
 request cheap, hides readings older than 7 seconds, and disconnects when the
 header hasn't been drawn for 5 seconds.

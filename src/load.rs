@@ -161,9 +161,12 @@ struct Meter {
 
 impl Meter {
     async fn new() -> Self {
-        Self {
-            sampler: hardware::Sampler::default(),
-        }
+        // CPU %, network and RAPL need a prior counter. Take a baseline here so
+        // the first published reading (after FIRST_AFTER) already has deltas,
+        // including when the feed restarts after the last watcher leaves.
+        let mut sampler = hardware::Sampler::default();
+        let _ = sampler.sample();
+        Self { sampler }
     }
 
     async fn read(&mut self) -> Reading {
@@ -337,6 +340,23 @@ mod tests {
             "{reading:?}"
         );
         assert!(reading.hardware.memory_total.is_some());
+    }
+
+    /// Priming in `Meter::new` plus the feed's half-second wait means the first
+    /// published sample already has CPU %; without priming it would be blank.
+    #[cfg(any(target_os = "linux", target_os = "macos", windows))]
+    #[test]
+    fn the_first_reading_after_a_short_wait_has_cpu_usage() {
+        let rt = tokio::runtime::Runtime::new().unwrap();
+        let reading = rt.block_on(async {
+            let mut meter = Meter::new().await;
+            tokio::time::sleep(Duration::from_millis(250)).await;
+            meter.read().await
+        });
+        assert!(
+            reading.load.cpu_percent.is_some_and(|p| p <= 100),
+            "expected CPU percent on the first published-style reading: {reading:?}"
+        );
     }
 
     /// Counts its readings, and says which one each was.

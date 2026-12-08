@@ -314,20 +314,34 @@ impl Sampler {
             .map(|then| now.saturating_duration_since(then).as_secs_f64());
         self.at = Some(now);
 
+        // Keep the last good counters when a probe fails. Replacing them with
+        // None/empty would drop the next interval too (no pair to diff).
         let cpu_now = cpu_times();
         let cpu_percent = match (self.cpu, cpu_now, dt) {
             (Some(then), Some(now), Some(dt)) if dt >= 0.2 => now.percent_since(then),
             _ => None,
         };
-        self.cpu = cpu_now;
+        if let Some(now) = cpu_now {
+            self.cpu = Some(now);
+        }
 
-        let net_now = net_counters();
-        let (net_down, net_up) = counter_rates(&self.net, &net_now, dt);
-        self.net = net_now;
+        let (net_down, net_up) = match net_counters() {
+            Some(net_now) => {
+                let rates = counter_rates(&self.net, &net_now, dt);
+                self.net = net_now;
+                rates
+            }
+            None => (None, None),
+        };
 
         let rapl_now = read_rapl();
-        let (package, dram, psys) = rapl_rates(&self.rapl, &rapl_now, dt);
-        self.rapl = rapl_now;
+        let (package, dram, psys) = if rapl_now.is_empty() && !self.rapl.is_empty() {
+            (None, None, None)
+        } else {
+            let rates = rapl_rates(&self.rapl, &rapl_now, dt);
+            self.rapl = rapl_now;
+            rates
+        };
         let package = package.or_else(hwmon_package_watts);
 
         let gpus = gpus(&mut self.nvidia);
@@ -644,7 +658,8 @@ fn nvidia_query() -> Result<String, NvidiaFail> {
                 if status.success() {
                     return Ok(out);
                 }
-                return Err(NvidiaFail::Gone);
+                // Driver/tool glitches are often brief; keep trying next sample.
+                return Err(NvidiaFail::Later);
             }
             Ok(None) if started.elapsed() > Duration::from_secs(3) => {
                 let _ = child.kill();
@@ -1164,7 +1179,9 @@ fn drives() -> Vec<Drive> {
     }
 }
 
-fn net_counters() -> Vec<(String, u64, u64)> {
+/// `None` when the OS counters could not be read; `Some` even if no adapters
+/// qualified (so an empty list still refreshes the baseline).
+fn net_counters() -> Option<Vec<(String, u64, u64)>> {
     #[cfg(target_os = "linux")]
     {
         linux::net_counters()
@@ -1179,7 +1196,7 @@ fn net_counters() -> Vec<(String, u64, u64)> {
     }
     #[cfg(not(any(target_os = "linux", target_os = "macos", windows)))]
     {
-        Vec::new()
+        Some(Vec::new())
     }
 }
 
@@ -1487,12 +1504,14 @@ mod linux {
         None
     }
 
-    pub(super) fn net_counters() -> Vec<(String, u64, u64)> {
-        let text = fs::read_to_string("/proc/net/dev").unwrap_or_default();
-        parse_net_dev(&text)
-            .into_iter()
-            .filter(|(name, _, _)| physical(name))
-            .collect()
+    pub(super) fn net_counters() -> Option<Vec<(String, u64, u64)>> {
+        let text = fs::read_to_string("/proc/net/dev").ok()?;
+        Some(
+            parse_net_dev(&text)
+                .into_iter()
+                .filter(|(name, _, _)| physical(name))
+                .collect(),
+        )
     }
 
     /// A physical adapter has a device symlink. Tunnel, bridge and Tailscale
@@ -1760,11 +1779,11 @@ mod windows {
         drives
     }
 
-    pub(super) fn net_counters() -> Vec<(String, u64, u64)> {
+    pub(super) fn net_counters() -> Option<Vec<(String, u64, u64)>> {
         let mut table = std::ptr::null_mut();
         // SAFETY: a null table pointer is the documented output argument.
         if unsafe { GetIfTable2(&mut table) } != 0 || table.is_null() {
-            return Vec::new();
+            return None;
         }
         let rows = unsafe {
             let count = (*table).NumEntries as usize;
@@ -1790,11 +1809,13 @@ mod windows {
         // SAFETY: `table` came from GetIfTable2.
         unsafe { FreeMibTable(table.cast()) };
         let any_hardware = found.iter().any(|row| row.3);
-        found
-            .into_iter()
-            .filter(|row| !any_hardware || row.3)
-            .map(|row| (row.0, row.1, row.2))
-            .collect()
+        Some(
+            found
+                .into_iter()
+                .filter(|row| !any_hardware || row.3)
+                .map(|row| (row.0, row.1, row.2))
+                .collect(),
+        )
     }
 
     fn wide(buf: &[u16]) -> String {
@@ -1929,18 +1950,18 @@ mod macos {
         drives
     }
 
-    pub(super) fn net_counters() -> Vec<(String, u64, u64)> {
-        let Some(output) = Command::new("netstat").args(["-ibn"]).output().ok() else {
-            return Vec::new();
-        };
+    pub(super) fn net_counters() -> Option<Vec<(String, u64, u64)>> {
+        let output = Command::new("netstat").args(["-ibn"]).output().ok()?;
         if !output.status.success() {
-            return Vec::new();
+            return None;
         }
         let text = String::from_utf8_lossy(&output.stdout);
-        parse_netstat_ib(&text)
-            .into_iter()
-            .filter(|(name, _, _)| mac_physical(name))
-            .collect()
+        Some(
+            parse_netstat_ib(&text)
+                .into_iter()
+                .filter(|(name, _, _)| mac_physical(name))
+                .collect(),
+        )
     }
 }
 
@@ -2175,5 +2196,27 @@ en0        1500  <Link#14>   aa:bb:cc:dd:ee:ff    100     0    5000000      80  
             "nvidia-smi reported no GPU utilization"
         );
         assert!(snap.power_watts.is_some());
+    }
+
+    #[test]
+    fn an_empty_rapl_follow_up_keeps_the_prior_baseline() {
+        let mut sampler = Sampler {
+            rapl: vec![RaplSample {
+                path: PathBuf::from("/tmp/computer-link-fake-rapl"),
+                kind: RaplKind::Package,
+                energy: 1_000,
+                range: 1_000_000,
+            }],
+            at: Some(Instant::now() - Duration::from_millis(500)),
+            nvidia: false,
+            ..Sampler::default()
+        };
+        if !read_rapl().is_empty() {
+            // This host has live RAPL; the preserve-on-empty path isn't exercised.
+            return;
+        }
+        let _ = sampler.sample();
+        assert_eq!(sampler.rapl.len(), 1);
+        assert_eq!(sampler.rapl[0].energy, 1_000);
     }
 }

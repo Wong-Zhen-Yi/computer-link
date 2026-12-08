@@ -1396,11 +1396,9 @@ fn take_extension<E: DeserializeOwned + Default>(rest: &[u8]) -> (E, &[u8]) {
 fn split_ext<T: DeserializeOwned, E: DeserializeOwned + Default>(body: &[u8]) -> Result<(T, E)> {
     let (msg, rest) = postcard::take_from_bytes(body).context("malformed message")?;
     // A newer peer may append fields this side doesn't know; they're ignored.
-    let ext = if rest.is_empty() {
-        E::default()
-    } else {
-        postcard::from_bytes(rest).unwrap_or_default()
-    };
+    // `take_from_bytes` keeps a valid prefix when trailing bytes remain;
+    // `from_bytes` would reject the whole extension and wipe it to Default.
+    let (ext, _) = take_extension(rest);
     Ok((msg, ext))
 }
 
@@ -1776,6 +1774,30 @@ mod tests {
             postcard::to_stdvec(&hello).unwrap(),
             [2, 11, 2, 2, 17, 34, 51, 68, 85]
         );
+    }
+
+    #[test]
+    fn hardware_extension_survives_trailing_bytes() {
+        let load = HostLoad {
+            cpu_percent: Some(40),
+            cpu_celsius: Some(55),
+            gpu_percent: None,
+            gpu_celsius: None,
+        };
+        let hardware = HostHardware {
+            memory_total: Some(8 << 30),
+            memory_used: Some(2 << 30),
+            power_note: "Whole PC".into(),
+            ..HostHardware::default()
+        };
+        let mut body = postcard::to_stdvec(&load).unwrap();
+        body.extend(postcard::to_stdvec(&hardware).unwrap());
+        body.extend([0xAB, 0xCD]);
+        let (decoded, ext): (HostLoad, HostHardware) = split_ext(&body).unwrap();
+        assert_eq!(decoded, load);
+        assert_eq!(ext.memory_total, Some(8 << 30));
+        assert_eq!(ext.memory_used, Some(2 << 30));
+        assert_eq!(ext.power_note, "Whole PC");
     }
 
     #[test]
