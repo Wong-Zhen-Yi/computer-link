@@ -546,7 +546,8 @@ fn apply_event(s: &mut Status, event: crate::events::ChildEvent) -> bool {
             s.text = "Reconnecting…".into();
             s.stats.clear();
             s.stream_stats = None;
-            s.audio = false;
+            // Keep `audio` so Mute stays beside Disconnect while the viewer
+            // rebuilds the stream; SessionConnected refreshes it on resume.
         }
         ChildEvent::SessionRelayed => {
             s.relayed = true;
@@ -3124,6 +3125,9 @@ mod tests {
         assert!(status.muted);
         deliver_event(&mut status, ChildEvent::SessionMuted(false));
         assert!(!status.muted);
+        deliver_event(&mut status, ChildEvent::SessionReconnecting);
+        assert!(status.audio, "Mute stays available while reconnecting");
+        assert_eq!(status.text, "Reconnecting…");
         deliver_event(&mut status, ChildEvent::SessionAudioUnavailable);
         assert!(!status.audio);
     }

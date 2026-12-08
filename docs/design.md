@@ -651,12 +651,15 @@ the connection with its current ticket.
 The launcher sends commands to the selected viewer one per line on stdin
 (`show`, `mute`, `unmute`, `toggle-mute`; `client::read_commands`, skipped when
 stdin is a terminal). **Show** asks the window manager to restore and focus
-the viewer. An X11 launcher includes its window ID in the request, and the
+the viewer (from the selected device beside Disconnect, and from the session
+row). An X11 launcher includes its window ID in the request, and the
 Windows launcher grants the viewer permission to take the foreground. A
 compositor can still decline the focus request. The client mutes through a
 `volume` element in its audio pipeline and emits a typed
 `ChildEvent::SessionMuted` event on `stderr` (alongside its human log line),
-so Ctrl+Alt+M in the window and the launcher's button stay in step.
+so Ctrl+Alt+M in the window and the launcher's Mute buttons (same places as
+Show) stay in step. A reconnect keeps the last `audio` flag so Mute does not
+disappear while the stream rebuilds.
 
 ### Child process events (`src/events.rs`)
 

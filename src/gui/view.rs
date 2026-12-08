@@ -46,15 +46,16 @@ fn unregistered(status: &str) -> bool {
     )
 }
 /// The session window's shortcuts, as keys and what they do.
-const KEYS: [(&str, &str); 4] = [
+const KEYS: [(&str, &str); 5] = [
     ("Ctrl+Alt+G", "mouse"),
     ("Ctrl+Alt+F", "fullscreen"),
     ("Ctrl+Alt+M", "mute"),
+    ("Ctrl+Alt+S", "stats"),
     ("Ctrl+Alt+Q", "disconnect"),
 ];
 const SHORTCUTS: &str = "In the session window: Ctrl+Alt+G captures or releases the mouse, \
-                         Ctrl+Alt+F toggles fullscreen, Ctrl+Alt+M mutes and Ctrl+Alt+Q \
-                         disconnects";
+                         Ctrl+Alt+F toggles fullscreen, Ctrl+Alt+M mutes, Ctrl+Alt+S toggles \
+                         the stats HUD and Ctrl+Alt+Q disconnects";
 
 /// A snapshot of what Tailscale last reported, taken once per frame.
 struct Network {
@@ -1195,7 +1196,15 @@ impl Gui {
         let transfer_sessions = self.sessions.len() - desktop_sessions;
         let active_transfers = transfer_sessions + host_transfers.len();
 
-        self.connection_card(ui, device, state, can_connect, can_share, active_transfers);
+        self.connection_card(
+            ui,
+            device,
+            state,
+            can_connect,
+            can_share,
+            active_transfers,
+            launcher_xid,
+        );
         ui.add_space(GAP - ui.spacing().item_spacing.y);
 
         // The screen takes whatever the backups and active transfers lists leave;
@@ -1241,6 +1250,7 @@ impl Gui {
         }
     }
 
+    #[allow(clippy::too_many_arguments)]
     fn connection_card(
         &mut self,
         ui: &mut Ui,
@@ -1249,6 +1259,7 @@ impl Gui {
         ready: bool,
         can_share: bool,
         active_transfers: usize,
+        launcher_xid: Option<u32>,
     ) {
         let target = self.selection.device.clone();
         let manual = self.manual_target && !target.is_empty();
@@ -1276,6 +1287,10 @@ impl Gui {
                         }
                     } else {
                         let busy = matches!(state, Some(AppState::Busy));
+                        // This launcher's own session there, or anyone's.
+                        let mine = self.sessions.iter_mut().any(|s| {
+                            s.device == target && s.is_desktop() && s.proc.running()
+                        });
                         let connect = Button::new("Connect")
                             .icon(Icon::Arrow)
                             .kind(Kind::Primary)
@@ -1290,7 +1305,10 @@ impl Gui {
                             Some(_) => "Start hosting on that device and check the remote port",
                             None => "Select a device",
                         };
-                        let hover = if busy {
+                        let hover = if mine {
+                            "You already have a session open. Connecting starts another and ends \
+                             the one currently on that desktop"
+                        } else if busy {
                             "Another computer is in a session on this desktop. Connecting ends \
                              that session"
                         } else {
@@ -1304,10 +1322,6 @@ impl Gui {
                         {
                             self.connect(ui.ctx(), target.clone(), target.clone());
                         }
-                        // This launcher's own session there, or anyone's.
-                        let mine = self.sessions.iter_mut().any(|s| {
-                            s.device == target && s.is_desktop() && s.proc.running()
-                        });
                         let ending = self
                             .end_session_job
                             .as_ref()
@@ -1330,6 +1344,39 @@ impl Gui {
                                 .unwrap_or(&target)
                                 .to_owned();
                             self.end_session(ui.ctx(), target.clone(), remote_addr);
+                        }
+                        // Show / Mute for this launcher's viewer on the selected host.
+                        let live = self.sessions.iter_mut().enumerate().find_map(|(i, s)| {
+                            (s.device == target && s.is_desktop() && s.proc.running()).then_some(i)
+                        });
+                        if let Some(i) = live {
+                            let session = &mut self.sessions[i];
+                            let status = session.proc.status();
+                            if !status.route.is_empty()
+                                && ui
+                                    .add(Button::new("Show").height(38.0))
+                                    .on_hover_text(format!(
+                                        "Ask the system to show {}'s session window",
+                                        session.device
+                                    ))
+                                    .clicked()
+                            {
+                                session.proc.show_window(launcher_xid);
+                            }
+                            if status.audio {
+                                let label = if status.muted { "Unmute" } else { "Mute" };
+                                if ui
+                                    .add(Button::new(label).height(38.0))
+                                    .on_hover_text("Ctrl+Alt+M in the session window")
+                                    .clicked()
+                                {
+                                    session.proc.command(if status.muted {
+                                        "unmute"
+                                    } else {
+                                        "mute"
+                                    });
+                                }
+                            }
                         }
                     }
                     if (manual || device.is_some())

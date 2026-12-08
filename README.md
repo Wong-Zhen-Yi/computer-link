@@ -717,6 +717,7 @@ Tailscale before.
 | Ctrl+Alt+G | Capture or release the mouse |
 | Ctrl+Alt+F | Fullscreen |
 | Ctrl+Alt+M | Mute or unmute the host's sound |
+| Ctrl+Alt+S | Show or hide the stats HUD |
 | Ctrl+Alt+Q | Disconnect |
 
 The pointer is drawn by your computer, so it moves with no delay and takes the
@@ -725,9 +726,11 @@ host's shape (arrow, text cursor, hand, and so on). While the mouse is captured
 macOS hosts, and `--view-only` sessions, always show the host's pointer in the
 picture.
 
-The launcher also shows a **Mute** button beside **Disconnect** while a
-session plays the host's sound. Muting only silences this computer; the host
-keeps playing. The window title shows "muted" while it is on.
+While you have a desktop session open, the launcher shows **Show** and
+**Mute** beside **Disconnect** on the selected device (and again on that
+session's row). **Show** brings the session window forward. **Mute** only
+silences this computer; the host keeps playing. The window title shows
+"muted" while mute is on.
 
 The client prints frame rate, bitrate, round-trip time and frame jitter every
 five seconds, followed by where each frame's time went: `encode` (screen
