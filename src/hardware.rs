@@ -17,7 +17,9 @@ use std::process::{Command, Stdio};
 use std::thread;
 use std::time::{Duration, Instant};
 
-use crate::proto::{HostDrive, HostFan, HostGpu, HostHardware, HostLoad};
+use crate::proto::{
+    HostActivity, HostDrive, HostFan, HostGpu, HostHardware, HostLoad, HostProcess,
+};
 
 /// Smaller filesystems than this are not listed, apart from the system volume.
 const MIN_DRIVE: u64 = 512 * 1024 * 1024;
@@ -56,6 +58,8 @@ pub struct Snapshot {
     pub power_detail: String,
     pub fans: Vec<Fan>,
     pub uptime_secs: Option<u64>,
+    /// Processes using CPU or memory. Empty when this computer can't list them.
+    pub processes: Vec<HostProcess>,
 }
 
 #[derive(Clone, Debug)]
@@ -84,8 +88,8 @@ pub struct Fan {
 }
 
 impl Snapshot {
-    /// The load stream body and its hardware extension.
-    pub fn to_host(&self) -> (HostLoad, HostHardware) {
+    /// The load stream body, its hardware extension, and the activity extension.
+    pub fn to_host(&self) -> (HostLoad, HostHardware, HostActivity) {
         let mut gpu_percent = None;
         let mut gpu_celsius = None;
         for gpu in &self.gpus {
@@ -144,12 +148,15 @@ impl Snapshot {
                     .collect(),
                 uptime_secs: self.uptime_secs,
             },
+            HostActivity {
+                processes: self.processes.clone(),
+            },
         )
     }
 
     /// Rebuilds a sample from the load stream, filling a GPU row from
     /// `HostLoad` when an older host omitted the extension's GPU list.
-    pub fn from_host(load: HostLoad, hardware: HostHardware) -> Self {
+    pub fn from_host(load: HostLoad, hardware: HostHardware, activity: HostActivity) -> Self {
         let mut gpus: Vec<Gpu> = hardware
             .gpus
             .into_iter()
@@ -207,6 +214,7 @@ impl Snapshot {
                 })
                 .collect(),
             uptime_secs: hardware.uptime_secs,
+            processes: activity.processes,
         }
     }
 }
@@ -284,6 +292,7 @@ pub(crate) struct Sampler {
     nvidia: bool,
     at: Option<Instant>,
     cpu_sensor: Option<PathBuf>,
+    activity: crate::activity::Tracker,
 }
 
 impl Default for Sampler {
@@ -304,6 +313,7 @@ impl Sampler {
             nvidia: false,
             at: None,
             cpu_sensor: None,
+            activity: crate::activity::Tracker::default(),
         }
     }
 
@@ -367,6 +377,7 @@ impl Sampler {
             power_detail: power.detail,
             fans: fans(),
             uptime_secs: uptime(),
+            processes: self.activity.sample(memory_total),
         }
     }
 }

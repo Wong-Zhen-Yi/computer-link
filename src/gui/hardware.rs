@@ -3,18 +3,62 @@
 use eframe::egui::{self, Align, Color32, CornerRadius, Layout, Margin, RichText, Sense, Ui, vec2};
 
 use super::theme;
-use super::widgets::{self, Icon};
+use super::widgets::{self, Button, Icon, Kind};
 use crate::hardware::{self, Drive, Fan, Gpu, Snapshot};
 use crate::load;
+use crate::proto::HostProcess;
 use crate::traffic;
+
+/// What the Activity list is waiting on.
+#[derive(Default)]
+pub(super) struct ActivityStop {
+    pub(super) device: String,
+    pub(super) ask: Option<(u32, String)>,
+    pub(super) job: super::task::BgTask<anyhow::Result<()>>,
+    pub(super) error: Option<String>,
+}
+
+/// The confirm row and any error for the computer on screen.
+pub(super) struct ActivityControls {
+    pub confirm: Option<(u32, String)>,
+    pub busy: bool,
+    pub error: Option<String>,
+}
+
+impl ActivityStop {
+    pub(super) fn controls(&self, device: &str) -> ActivityControls {
+        let same = self.device == device;
+        ActivityControls {
+            confirm: if same { self.ask.clone() } else { None },
+            busy: same && self.job.is_running(),
+            error: if same { self.error.clone() } else { None },
+        }
+    }
+}
+
+pub(super) enum ActivityEvent {
+    Ask { pid: u32, name: String },
+    Stop,
+    Cancel,
+}
 
 const CPU_HOT: u8 = 85;
 const GPU_HOT: u8 = 83;
 const DRIVE_HOT: u8 = 70;
 
-pub(super) fn show(ui: &mut Ui, target: &str, reading: Option<&load::Reading>) {
-    let snap = reading
-        .map(|reading| hardware::Snapshot::from_host(reading.load, reading.hardware.clone()));
+pub(super) fn show(
+    ui: &mut Ui,
+    target: &str,
+    reading: Option<&load::Reading>,
+    activity: &ActivityControls,
+) -> Option<ActivityEvent> {
+    let snap = reading.map(|reading| {
+        hardware::Snapshot::from_host(
+            reading.load,
+            reading.hardware.clone(),
+            reading.activity.clone(),
+        )
+    });
     let height = ui.available_height();
     widgets::card(ui, Some(height), |ui| {
         let uptime = snap
@@ -55,25 +99,38 @@ pub(super) fn show(ui: &mut Ui, target: &str, reading: Option<&load::Reading>) {
                         ui.set_width(ui.available_width());
                         ui.spacing_mut().item_spacing.y = 3.0;
                         match snap.as_ref() {
-                            Some(snap) => body(ui, target, snap),
+                            Some(snap) => body(ui, target, snap, activity),
                             None if target.is_empty() => {
-                                note(ui, "Select a computer to see its hardware.")
+                                note(ui, "Select a computer to see its hardware.");
+                                None
                             }
-                            None => note(
-                                ui,
-                                &format!("{target} isn't hosting, so its hardware can't be shown."),
-                            ),
+                            None => {
+                                note(
+                                    ui,
+                                    &format!(
+                                        "{target} isn't hosting, so its hardware can't be shown."
+                                    ),
+                                );
+                                None
+                            }
                         }
-                    });
-            });
-    });
+                    })
+                    .inner
+            })
+            .inner
+    })
 }
 
 fn note(ui: &mut Ui, text: &str) {
     ui.add(egui::Label::new(RichText::new(text).color(theme::MUTED)).wrap());
 }
 
-fn body(ui: &mut Ui, target: &str, snap: &Snapshot) {
+fn body(
+    ui: &mut Ui,
+    target: &str,
+    snap: &Snapshot,
+    activity: &ActivityControls,
+) -> Option<ActivityEvent> {
     let cpu_right = temp_text(snap.cpu_celsius);
     let cpu_color = snap
         .cpu_celsius
@@ -170,6 +227,128 @@ fn body(ui: &mut Ui, target: &str, snap: &Snapshot) {
         }
         None => {}
     }
+
+    activity_section(ui, target, &snap.processes, activity)
+}
+
+fn activity_section(
+    ui: &mut Ui,
+    target: &str,
+    processes: &[HostProcess],
+    controls: &ActivityControls,
+) -> Option<ActivityEvent> {
+    section_gap(ui);
+    ui.label(RichText::new("Activity").font(theme::semibold(13.0)))
+        .on_hover_text(format!(
+            "Processes using CPU or memory on {target}. Stop asks that process to exit."
+        ));
+    if let Some(error) = &controls.error {
+        ui.add(egui::Label::new(RichText::new(error).small().color(theme::RED)).wrap());
+    }
+    if processes.is_empty() {
+        ui.label(
+            RichText::new("Nothing is using much.")
+                .small()
+                .color(theme::MUTED),
+        );
+        return None;
+    }
+    let mut event = None;
+    for process in processes {
+        ui.add_space(4.0);
+        if let Some(clicked) = activity_row(ui, target, process, controls) {
+            event = Some(clicked);
+        }
+    }
+    event
+}
+
+fn activity_row(
+    ui: &mut Ui,
+    target: &str,
+    process: &HostProcess,
+    controls: &ActivityControls,
+) -> Option<ActivityEvent> {
+    if controls
+        .confirm
+        .as_ref()
+        .is_some_and(|(pid, _)| *pid == process.pid)
+    {
+        return confirm_stop(ui, target, process, controls.busy);
+    }
+    let mut event = None;
+    ui.horizontal(|ui| {
+        ui.set_width(ui.available_width());
+        ui.add(egui::Label::new(RichText::new(&process.name)).truncate())
+            .on_hover_text(format!("{} · pid {}", process.name, process.pid));
+        ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+            ui.spacing_mut().item_spacing.x = 8.0;
+            if !process.own {
+                let stop = Button::new("Stop").kind(Kind::Ghost).height(22.0);
+                if ui
+                    .add_enabled(!controls.busy, stop)
+                    .on_hover_text(format!("Stop {} on {target}", process.name))
+                    .clicked()
+                {
+                    event = Some(ActivityEvent::Ask {
+                        pid: process.pid,
+                        name: process.name.clone(),
+                    });
+                }
+            }
+            ui.label(
+                RichText::new(hardware::format_bytes(process.memory))
+                    .small()
+                    .color(theme::MUTED),
+            );
+            let cpu = process
+                .cpu_percent
+                .map(|pct| format!("{pct}%"))
+                .unwrap_or_else(|| "–".to_owned());
+            ui.label(RichText::new(cpu).font(theme::mono(12.0)));
+        });
+    });
+    event
+}
+
+fn confirm_stop(
+    ui: &mut Ui,
+    target: &str,
+    process: &HostProcess,
+    busy: bool,
+) -> Option<ActivityEvent> {
+    let mut event = None;
+    ui.horizontal(|ui| {
+        ui.set_width(ui.available_width());
+        let label = if busy {
+            format!("Stopping {}…", process.name)
+        } else {
+            format!("Stop {}?", process.name)
+        };
+        ui.add(egui::Label::new(RichText::new(label).small()).truncate());
+        if !busy {
+            ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                ui.spacing_mut().item_spacing.x = 6.0;
+                if ui
+                    .add(Button::new("Stop").kind(Kind::Danger).height(22.0))
+                    .on_hover_text(format!(
+                        "Asks {} to exit on {target}. Unsaved work in it is lost.",
+                        process.name
+                    ))
+                    .clicked()
+                {
+                    event = Some(ActivityEvent::Stop);
+                }
+                if ui
+                    .add(Button::new("Cancel").kind(Kind::Ghost).height(22.0))
+                    .clicked()
+                {
+                    event = Some(ActivityEvent::Cancel);
+                }
+            });
+        }
+    });
+    event
 }
 
 fn gpu_block(ui: &mut Ui, target: &str, gpu: &Gpu) {

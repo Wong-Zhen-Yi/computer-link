@@ -934,6 +934,8 @@ struct Gui {
     remote_host_job: Option<(String, bool, task::BgTask<Result<&'static str>>)>,
     /// A Disconnect request sent to a host: the device and its answer.
     end_session_job: Option<(String, task::BgTask<Result<bool>>)>,
+    /// Stop a process from the hardware Activity list.
+    activity_stop: hardware::ActivityStop,
     phone_pairing: Option<phone::Pairing>,
     /// The open native file dialog and what it is for.
     picking: Option<(Pick, task::BgTask<Vec<PathBuf>>)>,
@@ -1039,6 +1041,7 @@ impl Gui {
             power_dialog: None,
             remote_host_job: None,
             end_session_job: None,
+            activity_stop: hardware::ActivityStop::default(),
             phone_pairing: None,
             picking: None,
             setup: setup::Setup::default(),
@@ -1449,6 +1452,72 @@ impl Gui {
                 let text = format!("Could not disconnect the session on {device}: {e:#}");
                 push_log(&self.log, text.clone());
                 self.notice = Some(text);
+            }
+        }
+    }
+
+    pub(super) fn poll_activity(&mut self, _ctx: &egui::Context) {
+        let result = match self.activity_stop.job.poll_state() {
+            task::PollState::Pending => return,
+            task::PollState::Ready(result) => result,
+            task::PollState::Closed => Err(anyhow::anyhow!("the stop request ended unexpectedly")),
+        };
+        let name = self
+            .activity_stop
+            .ask
+            .as_ref()
+            .map(|(_, name)| name.clone())
+            .unwrap_or_default();
+        let device = self.activity_stop.device.clone();
+        self.activity_stop.ask = None;
+        match result {
+            Ok(()) => {
+                self.activity_stop.error = None;
+                push_log(&self.log, format!("{device}: stopped {name}"));
+            }
+            Err(e) => {
+                let text = format!("{e:#}");
+                self.activity_stop.error = Some(text.clone());
+                push_log(
+                    &self.log,
+                    format!("{device}: could not stop {name}: {text}"),
+                );
+            }
+        }
+    }
+
+    pub(super) fn on_activity(
+        &mut self,
+        ctx: &egui::Context,
+        device: &str,
+        event: hardware::ActivityEvent,
+    ) {
+        if self.activity_stop.device != device {
+            self.activity_stop = hardware::ActivityStop {
+                device: device.to_owned(),
+                ..hardware::ActivityStop::default()
+            };
+        }
+        if self.activity_stop.job.is_running() {
+            return;
+        }
+        match event {
+            hardware::ActivityEvent::Ask { pid, name } => {
+                self.activity_stop.ask = Some((pid, name));
+                self.activity_stop.error = None;
+            }
+            hardware::ActivityEvent::Cancel => self.activity_stop.ask = None,
+            hardware::ActivityEvent::Stop => {
+                let Some((pid, name)) = self.activity_stop.ask.clone() else {
+                    return;
+                };
+                let device = device.to_owned();
+                let port = self.remote_port;
+                let route = self.route;
+                self.activity_stop.error = None;
+                self.activity_stop.job = task::BgTask::spawn(self.rt.handle(), ctx, async move {
+                    crate::activity::request(&device, port, route, pid, name).await
+                });
             }
         }
     }

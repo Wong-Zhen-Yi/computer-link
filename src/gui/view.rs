@@ -225,6 +225,7 @@ impl Gui {
         self.poll_folder_sync(&ctx);
         self.poll_remote_hosting(&ctx);
         self.poll_end_session(&ctx);
+        self.poll_activity(&ctx);
         self.header(ui, &net);
         self.terminal.poll_hidden(ui);
         self.activity_bar(ui);
@@ -305,7 +306,14 @@ impl Gui {
                             left: GAP as i8,
                             ..Margin::ZERO
                         }))
-                        .show(ui, |ui| hardware::show(ui, &target, reading.as_ref()));
+                        .show(ui, |ui| {
+                            let controls = self.activity_stop.controls(&target);
+                            if let Some(event) =
+                                hardware::show(ui, &target, reading.as_ref(), &controls)
+                            {
+                                self.on_activity(&ctx, &target, event);
+                            }
+                        });
                 }
                 if self.terminal.open {
                     let target = (!self.manual_target)

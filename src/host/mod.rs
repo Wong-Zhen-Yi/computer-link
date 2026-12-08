@@ -773,6 +773,21 @@ async fn handle(
             let ended = shared.end_session(&peer.device);
             return reply(&mut send, Reply::SessionEnded(ended)).await;
         }
+        (Some(peer), Request::StopProcess { pid, name }) => {
+            log::info!("{} asked to stop process {pid} ({name})", peer.device);
+            return stop_activity(&mut send, pid, &name).await;
+        }
+        (None, Request::LanStopProcess { ticket, pid, name }) => {
+            let Some(device) = shared.redeem(ip, ticket) else {
+                return reply(
+                    &mut send,
+                    Reply::Refused("LAN pairing expired or is invalid".into()),
+                )
+                .await;
+            };
+            log::info!("{device} asked to stop process {pid} ({name}) over the LAN");
+            return stop_activity(&mut send, pid, &name).await;
+        }
         (Some(peer), Request::Update) => {
             let Some(program) = shared.program.clone() else {
                 return reply(
@@ -1155,6 +1170,17 @@ fn build() -> proto::HostBuild {
 
 pub(super) async fn reply(send: &mut quinn::SendStream, reply: Reply) -> Result<()> {
     reply_with(send, reply, ()).await
+}
+
+async fn stop_activity(send: &mut quinn::SendStream, pid: u32, name: &str) -> Result<()> {
+    let response = match crate::activity::stop(pid, name) {
+        Ok(()) => Reply::ProcessStopped,
+        Err(e) => {
+            log::warn!("stop process {pid} ({name}) failed: {e:#}");
+            Reply::Refused(format!("{e:#}"))
+        }
+    };
+    reply(send, response).await
 }
 
 /// Like `reply`, with an extension older viewers ignore (`write_msg_with`).
