@@ -12,6 +12,7 @@ mod events;
 mod framelink;
 mod gamepad;
 mod gui;
+mod hardware;
 mod host;
 mod hosting;
 mod lan;

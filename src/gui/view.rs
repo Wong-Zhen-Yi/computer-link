@@ -11,7 +11,7 @@ use eframe::egui::{
 
 use super::widgets::{self, Button, Icon, Kind};
 use super::{
-    AppState, Device, Gui, LOCAL_NETWORK_LABEL, LoadWatch, Session, backups, screen, terminal,
+    AppState, Device, Gui, LOCAL_NETWORK_LABEL, LoadWatch, Session, backups, hardware, screen,
     theme,
 };
 use crate::lan::Route;
@@ -23,12 +23,14 @@ use crate::{hosting, load, media, traffic};
 const RAIL_WIDTH: f32 = 292.0;
 /// Narrower than this, the sidebar folds into the main column.
 const SIDEBAR_FROM: f32 = 820.0;
-/// Minimum workspace width for the screen and terminal to sit side by side.
-const TERMINAL_SPLIT_FROM: f32 = 940.0;
-/// The terminal sidebar's narrowest width, gap included.
-const TERMINAL_MIN_WIDTH: f32 = 300.0;
-/// Room the terminal sidebar always leaves for the screen beside it.
-const TERMINAL_MIN_SCREEN: f32 = 360.0;
+/// Minimum central width for the screen and the hardware column to sit side by side.
+const DASHBOARD_SPLIT_FROM: f32 = 660.0;
+/// The hardware column's narrowest width.
+const DASHBOARD_MIN_WIDTH: f32 = 300.0;
+/// Width the hardware column opens at when the window has room.
+const DASHBOARD_DEFAULT: f32 = 332.0;
+/// Room the hardware column always leaves for the screen beside it.
+const DASHBOARD_MIN_SCREEN: f32 = 360.0;
 const GAP: f32 = 14.0;
 const SESSION_ROW: f32 = 52.0;
 const TRANSFER_ROW: f32 = 66.0;
@@ -249,36 +251,26 @@ impl Gui {
                     self.show_two_pane(ui, me);
                     return;
                 }
+                let width = ui.available_width();
+                if width >= DASHBOARD_SPLIT_FROM {
+                    let widest = width - DASHBOARD_MIN_SCREEN;
+                    egui::Panel::right("hardware_dashboard")
+                        .resizable(widest > DASHBOARD_MIN_WIDTH + 8.0)
+                        .default_size(DASHBOARD_DEFAULT.min(widest))
+                        .size_range(DASHBOARD_MIN_WIDTH..=widest)
+                        .frame(egui::Frame::new().outer_margin(Margin {
+                            left: GAP as i8,
+                            ..Margin::ZERO
+                        }))
+                        .show(ui, hardware::show);
+                }
                 if self.terminal.open {
                     let target = (!self.manual_target)
                         .then_some(self.selection.device.as_str())
                         .and_then(|name| net.devices.iter().find(|d| d.node.short_name() == name))
                         .map(|d| &d.node);
-                    let width = ui.available_width();
-                    if self.terminal.expanded || width < TERMINAL_SPLIT_FROM {
-                        self.terminal.show(ui, target);
-                        return;
-                    }
-                    // Wide enough for a full-width shell when there's room,
-                    // and the user can drag it wider or narrower from there.
-                    let comfortable = self
-                        .terminal
-                        .width_for(ui.ctx(), terminal::COMFORTABLE_COLUMNS)
-                        + GAP;
-                    let widest = width - TERMINAL_MIN_SCREEN;
-                    let default = comfortable.min(width * 0.5).max(TERMINAL_MIN_WIDTH);
-                    // egui saves the width the user drags it to. Not under
-                    // "terminal_pane", where the old fixed-width panel saved
-                    // a narrow one.
-                    egui::Panel::right("terminal_sidebar")
-                        .resizable(true)
-                        .default_size(default)
-                        .size_range(TERMINAL_MIN_WIDTH..=widest)
-                        .frame(egui::Frame::new().outer_margin(Margin {
-                            left: GAP as i8,
-                            ..Margin::ZERO
-                        }))
-                        .show(ui, |ui| self.terminal.show(ui, target));
+                    self.terminal.show(ui, target);
+                    return;
                 }
                 egui::ScrollArea::vertical()
                     .id_salt("workspace")
@@ -344,25 +336,6 @@ impl Gui {
                         self.folder_sync.popup_open = true;
                     }
                     ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                        let open = self.terminal.open;
-                        let toggle = Button::new("Terminal")
-                            .icon(Icon::Terminal)
-                            .kind(if open { Kind::Outline } else { Kind::Normal })
-                            .height(28.0);
-                        let toggle = ui.add(toggle);
-                        toggle.widget_info(|| {
-                            WidgetInfo::selected(Role::Button, true, open, "Terminal")
-                        });
-                        if toggle
-                            .on_hover_text(if open {
-                                "Hide terminal sidebar"
-                            } else {
-                                "Show terminal sidebar"
-                            })
-                            .clicked()
-                        {
-                            self.terminal.toggle(ui.ctx());
-                        }
                         self.app_menu(ui);
                         // Narrower, the link chips' rates need the room.
                         let refresh = if width >= 1000.0 {
@@ -1486,6 +1459,18 @@ impl Gui {
                         .clicked()
                     {
                         self.open_two_pane(ui.ctx(), target.clone());
+                    }
+                    let open = self.terminal.open;
+                    let terminal = Button::new("Terminal")
+                        .icon(Icon::Terminal)
+                        .kind(if open { Kind::Normal } else { Kind::Outline })
+                        .height(38.0);
+                    if ui
+                        .add(terminal)
+                        .on_hover_text("Open a shell on the selected computer")
+                        .clicked()
+                    {
+                        self.terminal.toggle(ui.ctx());
                     }
                 });
                 // Rarely changed, so folded away. The heading says when

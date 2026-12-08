@@ -5,13 +5,11 @@
 //! shell as a window-change request, so both ends agree on columns and rows.
 //! The grid is only ever resized from the visible layout: while the pane is
 //! hidden it keeps draining output at exactly the last visible grid size, so
-//! hiding and showing it never reflows the remote screen.
+//! closing and opening it never reflows the remote screen.
 
 use std::net::IpAddr;
 
-use eframe::egui::{
-    self, FontFamily, FontId, Key, KeyboardShortcut, Margin, Modifiers, RichText, Ui,
-};
+use eframe::egui::{self, Key, KeyboardShortcut, Margin, Modifiers, RichText, Ui};
 use egui_xterm::pty::{PtyBackend, PtyConfig};
 use egui_xterm::{TerminalConfig, TerminalRuntime, TerminalSize};
 
@@ -23,11 +21,6 @@ use crate::tailnet::{Node, is_tailnet_ip};
 const FONT_SIZE: f32 = 13.0;
 const ZOOM_RANGE: std::ops::RangeInclusive<f32> = 0.6..=2.0;
 const ZOOM_STEP: f32 = 0.1;
-/// Horizontal space the card border and padding take around the grid.
-const CHROME_WIDTH: f32 = 20.0;
-/// Columns the sidebar opens wide enough for, room permitting. Narrower
-/// than this, shell prompts and command output start wrapping.
-pub(super) const COMFORTABLE_COLUMNS: u16 = 80;
 
 const ZOOM_IN: [KeyboardShortcut; 2] = [
     KeyboardShortcut::new(Modifiers::COMMAND, Key::Equals),
@@ -38,8 +31,6 @@ const ZOOM_RESET: KeyboardShortcut = KeyboardShortcut::new(Modifiers::COMMAND, K
 
 pub(super) struct Pane {
     pub(super) open: bool,
-    /// Whether the terminal fills the workspace instead of a sidebar.
-    pub(super) expanded: bool,
     /// Font zoom, changed with Ctrl+= / Ctrl+- / Ctrl+0.
     pub(super) zoom: f32,
     selected_ip: Option<IpAddr>,
@@ -51,7 +42,6 @@ impl Default for Pane {
     fn default() -> Self {
         Self {
             open: false,
-            expanded: false,
             zoom: 1.0,
             selected_ip: None,
             error: None,
@@ -112,13 +102,6 @@ impl Pane {
         }
     }
 
-    /// The sidebar width that shows `cols` columns at the current zoom.
-    pub(super) fn width_for(&self, ctx: &egui::Context, cols: u16) -> f32 {
-        let font = FontId::new(FONT_SIZE * self.zoom, FontFamily::Monospace);
-        let cell = ctx.fonts_mut(|f| f.glyph_width(&font, 'M'));
-        f32::from(cols) * cell.ceil() + CHROME_WIDTH
-    }
-
     pub(super) fn poll_hidden(&mut self, ui: &mut Ui) {
         if !self.open
             && let Some(session) = &mut self.session
@@ -176,22 +159,11 @@ impl Pane {
                 "Terminal",
                 |ui| {
                     if ui
-                        .add(Button::icon_only(Icon::Close, "Hide terminal sidebar").height(26.0))
+                        .add(Button::new("Close").kind(Kind::Ghost).height(26.0))
+                        .on_hover_text("Back to this computer")
                         .clicked()
                     {
                         self.toggle(ui.ctx());
-                    }
-                    let (label, hint) = if self.expanded {
-                        ("Dock", "Put the terminal back in the sidebar")
-                    } else {
-                        ("Expand", "Give the terminal the whole workspace")
-                    };
-                    if ui
-                        .add(Button::new(label).kind(Kind::Ghost).height(26.0))
-                        .on_hover_text(hint)
-                        .clicked()
-                    {
-                        self.expanded = !self.expanded;
                     }
                     if running {
                         if ui

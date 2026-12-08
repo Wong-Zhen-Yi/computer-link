@@ -65,6 +65,8 @@ partly tested. The Windows host and client are experimental and untested.
 | `src/seat.rs` | Linux: for a desktop session, brings a desktop that a screen locker switched away from back on screen through logind (`loginctl activate`), only when the seat shows a greeter or lock-screen session, and locks it again when the session ends. An `unlocked-session` marker in the control folder lets the supervisor (when its child exits) or the next host (at startup) lock it after a crash |
 | `src/preview.rs` | The screen preview: the host's one-JPEG-a-second capture (`Request::Preview`, `LanPreview`) and the launcher's viewer, which reconnects, idles while hidden and scales pictures to fit |
 | `src/load.rs` | The host's CPU and GPU usage and temperatures (`Request::Load`, `LanLoad`), streamed to the launcher's header meters every two seconds while someone watches |
+| `src/hardware.rs` | This computer's dashboard sample, taken about once a second on a background thread: CPU usage, clock, load and temperature, NVIDIA and AMD GPUs, memory, mounted disks and drive temperature, physical-adapter throughput, and power (battery discharge, a platform RAPL domain, or the CPU package plus memory and GPU) |
+| `src/gui/hardware.rs` | The hardware column on the right of a wide launcher window |
 | `src/clipboard.rs` | Plain-text clipboard polling and exchange for native desktop sessions |
 | `src/sync/` | Folder mirroring, 1-to-1 folder sync, and single-item get/send (`cl sync`, `cl get`, MCP `sync_folder`, launcher two-pane browser): `scan.rs` (local scan and diff plan), `server.rs` (host `SyncOp` RPC), `peer.rs` (QUIC `Peer`/`Remote` plus `SyncPeer` seam), `engine.rs` (`pass`, `verify_push`, `once`, `run`), and `audit.rs` (hash cache, baseline, mirror, merge) |
 | `src/gui/setup.rs` | The Setup dialog (gear menu): runs `cl config --check`, `cl config --yes --keep-host` and `cl uninstall --yes` as child processes and shows their output by item, and the `askpass` window `sudo` asks through (`SUDO_ASKPASS` points at a temporary script that runs `computer-link askpass`; the child runs in its own session so `sudo` has no terminal) |
@@ -674,31 +676,41 @@ The CLI entry point writes fatal command errors directly to stderr as
 `[cl ERROR] <message>`, even when `RUST_LOG` suppresses logging. The launcher and
 MCP recognize the `ERROR` level in this format.
 
-The launcher's Terminal sidebar opens by default and saves its visibility
-in launcher preferences. When visible, it starts the local OpenSSH client
-in an `egui_xterm` pseudo-terminal on selection of an online peer from the
-owned Tailscale device list. SSH uses strict host-key checking and the SSH
-configuration for the peer's Tailscale IP. An active SSH session stays on
-its original device when the workspace selection changes and continues to
-receive output while the sidebar is hidden. Automatic launcher restarts
-wait for SSH to exit. The sidebar keeps the final output after the client
-exits. The sidebar header can clear that output, disconnect an active
-client or reconnect to the same device (Enter in a finished terminal does
-too).
+On a wide window the launcher's right column is the hardware dashboard
+(`hardware_dashboard`, a resizable `egui::Panel` that opens at 332 points,
+never narrower than 300, and always leaves 360 for the screen). It shows the
+sample from `hardware`: CPU usage, clock, load and temperature; each GPU;
+memory and swap; mounted disks with temperatures the kernel publishes;
+throughput of the physical Ethernet and Wi-Fi adapters; and power. Power is
+battery discharge or a platform RAPL domain when one can be read, and
+otherwise the sum of the CPU package, DRAM and GPU sensors, labelled with
+what that sum includes. A reading this computer doesn't expose is omitted or
+shown as a dash. The column is left out when the central area is narrower
+than 660 points, so a small window keeps the room for the screen.
+
+**Terminal**, beside **File transfers**, opens the shell across the workspace
+and leaves the hardware column in place. **Close** returns to the computers.
+The choice is saved as `terminal_shown` and starts closed; the older
+`terminal_open` sidebar flag is not read. When the terminal is open it starts
+the local OpenSSH client in an `egui_xterm` pseudo-terminal on selection of
+an online peer from the owned Tailscale device list. SSH uses strict host-key
+checking and the SSH configuration for the peer's Tailscale IP. An active SSH
+session stays on its original device when the workspace selection changes and
+continues to receive output while the terminal is closed. Automatic launcher
+restarts wait for SSH to exit. The terminal keeps the final output after the
+client exits. Its header can clear that output, disconnect an active client
+or reconnect to the same device (Enter in a finished terminal does too).
 
 The remote shell's size follows the visible grid: `egui_xterm` resizes the
 local PTY (debounced 150 ms), and ssh forwards that as a window-change
-request. While the sidebar is hidden, `poll_hidden` lays the terminal out
-in room derived from the last visible grid (half a cell of slack per axis),
-so it keeps the same columns and rows and the remote never reflows. The
-sidebar is a resizable `egui::Panel` (`terminal_sidebar`, whose width egui
-persists) that defaults to 80 columns, capped at half the workspace and
-always leaving 360 points for the screen; **Expand** gives the terminal the
-whole workspace. Ctrl+= / Ctrl+- / Ctrl+0 change the terminal font zoom,
-saved as `terminal_zoom`; they are consumed before the terminal sees them
-and before egui's own window zoom. ssh runs with `ServerAliveInterval=15`
-and `ServerAliveCountMax=3`, and PTY errors are logged and shown in the
-status line while ssh is running.
+request. While the terminal is closed, `poll_hidden` lays it out in room
+derived from the last visible grid (half a cell of slack per axis), so it
+keeps the same columns and rows and the remote never reflows. In a narrow
+window the open terminal fills the workspace. Ctrl+= / Ctrl+- / Ctrl+0 change
+the terminal font zoom, saved as `terminal_zoom`; they are consumed before the
+terminal sees them and before egui's own window zoom. ssh runs with
+`ServerAliveInterval=15` and `ServerAliveCountMax=3`, and PTY errors are
+logged and shown in the status line while ssh is running.
 
 The header's Ethernet and Wi-Fi readouts cover every Computer Link process,
 since the host, each session, file transfer and sync run separately. `net`

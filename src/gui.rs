@@ -14,6 +14,7 @@ use eframe::egui;
 mod backups;
 mod dialogs;
 mod files;
+mod hardware;
 #[cfg(any(target_os = "linux", windows))]
 mod internet_sharing;
 mod phone;
@@ -1028,7 +1029,7 @@ impl Gui {
             sessions: Vec::new(),
             next_session_id: 1,
             terminal: terminal::Pane::new(
-                stored("terminal_open").as_deref() != Some("false"),
+                stored("terminal_shown").as_deref() == Some("true"),
                 stored("terminal_zoom").and_then(|z| z.parse().ok()),
             ),
             send_folders: stored("send_folders")
@@ -1882,7 +1883,7 @@ impl eframe::App for Gui {
         storage.set_string("remote_port", self.remote_port.to_string());
         storage.set_string("decoder", self.decoder.clone());
         storage.set_string("debug_logs", self.debug_logs.to_string());
-        storage.set_string("terminal_open", self.terminal.open.to_string());
+        storage.set_string("terminal_shown", self.terminal.open.to_string());
         storage.set_string("terminal_zoom", self.terminal.zoom.to_string());
         if let Ok(json) = serde_json::to_string(&self.send_folders) {
             storage.set_string("send_folders", json);
@@ -2240,7 +2241,7 @@ mod tests {
     use super::*;
 
     #[test]
-    fn terminal_toolbar_toggle_restores_the_sidebar_preference() {
+    fn terminal_button_opens_over_the_workspace_and_keeps_the_dashboard() {
         #[derive(Default)]
         struct Storage(HashMap<String, String>);
         impl eframe::Storage for Storage {
@@ -2276,19 +2277,20 @@ mod tests {
             output.textures_delta.clear();
             output
         };
-        let find = |output: &egui::FullOutput, label, in_header: bool| {
-            output.shapes.iter().find_map(|shape| match &shape.shape {
-                egui::Shape::Text(t)
-                    if t.galley.job.text == label && (t.pos.y < 48.0) == in_header =>
-                {
-                    Some(t.pos + t.galley.size() / 2.0)
-                }
-                _ => None,
-            })
-        };
-        let toggle = |app: &mut Gui, frame: &mut eframe::Frame, width| {
+        let find =
+            |output: &egui::FullOutput, label: &str, in_header: bool| -> Option<egui::Pos2> {
+                output.shapes.iter().find_map(|shape| match &shape.shape {
+                    egui::Shape::Text(t)
+                        if t.galley.job.text == label && (t.pos.y < 48.0) == in_header =>
+                    {
+                        Some(t.pos + t.galley.size() / 2.0)
+                    }
+                    _ => None,
+                })
+            };
+        let click = |app: &mut Gui, frame: &mut eframe::Frame, width, label: &str| {
             let output = render(app, frame, width, vec![]);
-            let button = find(&output, "Terminal", true).expect("Terminal toggle in the header");
+            let button = find(&output, label, false).unwrap_or_else(|| panic!("missing {label}"));
             for pressed in [true, false] {
                 render(
                     app,
@@ -2315,30 +2317,55 @@ mod tests {
         };
 
         let output = render(&mut app, &mut frame, 1600.0, vec![]);
-        let title = find(&output, "Terminal", false).expect("Terminal pane");
+        assert!(find(&output, "Terminal", true).is_none());
+        let hardware = find(&output, "Hardware", false).expect("hardware dashboard");
+        assert!(find(&output, "CPU", false).is_some());
+        assert!(find(&output, "Memory", false).is_some());
+        assert!(find(&output, "Network", false).is_some());
+        assert!(find(&output, "Power", false).is_some());
+        let terminal = find(&output, "Terminal", false).expect("Terminal button");
         let transfers = find(&output, "File transfers", false).expect("File transfers button");
         let screen = find(&output, "Screen", false).expect("Screen card");
-        assert!(title.x > 900.0, "terminal should be on the right");
         assert!(
-            transfers.x < title.x,
-            "file transfers should be in the device toolbar, left of terminal"
+            hardware.x > 900.0,
+            "hardware dashboard should be on the right"
+        );
+        assert!(
+            hardware.x > screen.x,
+            "hardware dashboard should sit to the right of the screen"
+        );
+        assert!(
+            transfers.x < terminal.x && (transfers.y - terminal.y).abs() < 24.0,
+            "Terminal should sit beside File transfers"
         );
         assert!(
             transfers.y < screen.y,
             "file transfers should sit in the connection card above Screen"
         );
-        assert!(restored_visibility(&mut app));
-        toggle(&mut app, &mut frame, 1600.0);
-        assert!(!app.terminal.open);
-        toggle(&mut app, &mut frame, 1600.0);
+        assert!(!restored_visibility(&mut app));
+        click(&mut app, &mut frame, 1600.0, "Terminal");
         assert!(app.terminal.open);
+        let output = render(&mut app, &mut frame, 1600.0, vec![]);
+        assert!(find(&output, "Screen", false).is_none());
+        let title = find(&output, "Terminal", false).expect("terminal title");
+        let hardware = find(&output, "Hardware", false).expect("hardware dashboard");
+        assert!(title.x < hardware.x, "terminal opens in the workspace");
+        assert!(hardware.x > 900.0);
+        assert!(restored_visibility(&mut app));
+        click(&mut app, &mut frame, 1600.0, "Close");
+        assert!(!app.terminal.open);
+        assert!(!restored_visibility(&mut app));
 
         let output = render(&mut app, &mut frame, 560.0, vec![]);
+        assert!(find(&output, "Hardware", false).is_none());
         assert!(find(&output, "Terminal", false).unwrap().x < 560.0);
-        assert!(find(&output, "Screen", false).is_none());
-        toggle(&mut app, &mut frame, 560.0);
+        assert!(find(&output, "Screen", false).is_some());
+        click(&mut app, &mut frame, 560.0, "Terminal");
         let output = render(&mut app, &mut frame, 560.0, vec![]);
-        assert!(find(&output, "Terminal", false).is_none());
+        assert!(find(&output, "Screen", false).is_none());
+        assert!(find(&output, "Terminal", false).is_some());
+        click(&mut app, &mut frame, 560.0, "Close");
+        let output = render(&mut app, &mut frame, 560.0, vec![]);
         assert!(find(&output, "Screen", false).is_some());
         assert!(!restored_visibility(&mut app));
     }

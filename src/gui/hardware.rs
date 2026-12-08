@@ -1,0 +1,336 @@
+//! The right-hand hardware dashboard: this computer's CPU, GPU, memory, disks,
+//! network throughput and power.
+
+use eframe::egui::{self, Align, Color32, CornerRadius, Layout, Margin, RichText, Sense, Ui, vec2};
+
+use super::theme;
+use super::widgets::{self, Icon};
+use crate::hardware::{self, Drive, Fan, Gpu, Snapshot};
+use crate::traffic;
+
+const CPU_HOT: u8 = 85;
+const GPU_HOT: u8 = 83;
+const DRIVE_HOT: u8 = 70;
+
+pub(super) fn show(ui: &mut Ui) {
+    let snap = hardware::latest();
+    if !snap.sampled {
+        ui.ctx()
+            .request_repaint_after(std::time::Duration::from_millis(150));
+    }
+    let height = ui.available_height();
+    widgets::card(ui, Some(height), |ui| {
+        let uptime = snap.uptime_secs.map(hardware::format_uptime);
+        widgets::card_header(
+            ui,
+            Some(Icon::Monitor),
+            "Hardware",
+            |ui| {
+                let label = if let Some(uptime) = &uptime {
+                    uptime.as_str()
+                } else if !snap.sampled {
+                    "Reading…"
+                } else {
+                    ""
+                };
+                if !label.is_empty() {
+                    ui.label(RichText::new(label).small().color(theme::FAINT))
+                        .on_hover_text("How long this computer has been running");
+                }
+            },
+            |_| {},
+        );
+        let remaining = ui.available_height();
+        egui::ScrollArea::vertical()
+            .id_salt("hardware")
+            .auto_shrink([false, false])
+            .max_height(remaining)
+            .show(ui, |ui| {
+                egui::Frame::new()
+                    .inner_margin(Margin::symmetric(14, 10))
+                    .show(ui, |ui| {
+                        ui.set_width(ui.available_width());
+                        ui.spacing_mut().item_spacing.y = 3.0;
+                        body(ui, &snap);
+                    });
+            });
+    });
+}
+
+fn body(ui: &mut Ui, snap: &Snapshot) {
+    let cpu_right = temp_text(snap.cpu_celsius);
+    let cpu_color = snap
+        .cpu_celsius
+        .map(|c| heat_color(c, CPU_HOT))
+        .unwrap_or(theme::FAINT);
+    headline(ui, "CPU", &cpu_right, cpu_color)
+        .on_hover_text("Usage across all cores, and the package temperature");
+    figures(ui, &pct(snap.cpu_percent), &clock_or_empty(snap));
+    bar(ui, snap.cpu_percent.map(|p| f32::from(p) / 100.0));
+    let detail = cpu_detail(snap);
+    if !detail.is_empty() {
+        ui.label(RichText::new(detail).small().color(theme::MUTED));
+    }
+
+    for gpu in &snap.gpus {
+        section_gap(ui);
+        gpu_block(ui, gpu);
+    }
+
+    section_gap(ui);
+    let mem_pct = ratio_pct(snap.memory_used, snap.memory_total);
+    headline(ui, "Memory", &pct(mem_pct), theme::MUTED)
+        .on_hover_text("Memory in use. On Linux this excludes cache that can be freed");
+    figures(ui, &pair(snap.memory_used, snap.memory_total), "");
+    bar(ui, ratio(snap.memory_used, snap.memory_total));
+    if snap.swap_total.is_some_and(|total| total > 0) && snap.swap_used.is_some_and(|used| used > 0)
+    {
+        ui.label(
+            RichText::new(format!("Swap {}", pair(snap.swap_used, snap.swap_total)))
+                .small()
+                .color(theme::MUTED),
+        );
+    }
+
+    section_gap(ui);
+    ui.label(RichText::new("Drives").font(theme::semibold(13.0)))
+        .on_hover_text(
+            "Space used on each mounted disk, and its temperature when the drive reports one",
+        );
+    if snap.drives.is_empty() {
+        ui.label(RichText::new("–").color(theme::FAINT));
+    }
+    for drive in &snap.drives {
+        ui.add_space(6.0);
+        drive_block(ui, drive);
+    }
+
+    section_gap(ui);
+    ui.label(RichText::new("Network").font(theme::semibold(13.0)))
+        .on_hover_text("Throughput of the physical Ethernet and Wi-Fi adapters");
+    ui.add_space(2.0);
+    network(ui, snap);
+
+    section_gap(ui);
+    ui.label(RichText::new("Power").font(theme::semibold(13.0)));
+    let watts = snap
+        .power_watts
+        .map(hardware::format_watts)
+        .unwrap_or_else(|| "–".to_owned());
+    ui.label(RichText::new(watts).font(theme::semibold(22.0)))
+        .on_hover_text(if snap.power_detail.is_empty() {
+            "No power sensor Computer Link can read on this computer."
+        } else {
+            snap.power_detail.as_str()
+        });
+    if !snap.power_note.is_empty() {
+        ui.label(RichText::new(&snap.power_note).small().color(theme::MUTED));
+    }
+}
+
+fn gpu_block(ui: &mut Ui, gpu: &Gpu) {
+    let right = temp_text(gpu.celsius);
+    let color = gpu
+        .celsius
+        .map(|c| heat_color(c, GPU_HOT))
+        .unwrap_or(theme::FAINT);
+    headline(ui, &gpu.name, &right, color).on_hover_text("GPU utilization, temperature and memory");
+    let memory = match (gpu.memory_used, gpu.memory_total) {
+        (Some(used), Some(total)) => format!(
+            "{} / {}",
+            hardware::format_bytes(used),
+            hardware::format_bytes(total)
+        ),
+        _ => String::new(),
+    };
+    figures(ui, &pct(gpu.percent), &memory);
+    bar(ui, gpu.percent.map(|p| f32::from(p) / 100.0));
+    if let Some(watts) = gpu.watts {
+        ui.label(
+            RichText::new(hardware::format_watts(watts))
+                .small()
+                .color(theme::MUTED),
+        );
+    }
+}
+
+fn drive_block(ui: &mut Ui, drive: &Drive) {
+    let right = drive.celsius.map(|c| format!("{c}°C")).unwrap_or_default();
+    let color = drive
+        .celsius
+        .map(|c| heat_color(c, DRIVE_HOT))
+        .unwrap_or(theme::FAINT);
+    headline(ui, &drive.mount, &right, color);
+    let disk = if drive.disk.is_empty() {
+        String::new()
+    } else {
+        format!(" · {}", drive.disk)
+    };
+    ui.label(
+        RichText::new(format!(
+            "{} / {}{disk}",
+            hardware::format_bytes(drive.used),
+            hardware::format_bytes(drive.total)
+        ))
+        .small()
+        .color(theme::MUTED),
+    );
+    bar(ui, ratio(Some(drive.used), Some(drive.total)));
+}
+
+fn network(ui: &mut Ui, snap: &Snapshot) {
+    ui.horizontal(|ui| {
+        ui.spacing_mut().item_spacing.x = 16.0;
+        rate(ui, Icon::Down, "Down", snap.net_down);
+        rate(ui, Icon::Up, "Up", snap.net_up);
+    });
+}
+
+fn rate(ui: &mut Ui, icon: Icon, label: &str, bytes_per_second: Option<f64>) {
+    let text = bytes_per_second
+        .map(traffic::format_rate)
+        .unwrap_or_else(|| "–".to_owned());
+    ui.horizontal(|ui| {
+        ui.spacing_mut().item_spacing.x = 6.0;
+        widgets::icon(ui, icon, 14.0, theme::FAINT);
+        ui.vertical(|ui| {
+            ui.spacing_mut().item_spacing.y = 0.0;
+            ui.label(RichText::new(label).small().color(theme::MUTED));
+            ui.label(RichText::new(text).font(theme::mono(13.0)));
+        });
+    });
+}
+
+fn cpu_detail(snap: &Snapshot) -> String {
+    let mut parts = Vec::new();
+    if let Some(load) = snap.load_1 {
+        parts.push(format!("load {load:.2}"));
+    }
+    if let Some(fans) = fan_line(&snap.fans) {
+        parts.push(fans);
+    }
+    parts.join(" · ")
+}
+
+fn clock_or_empty(snap: &Snapshot) -> String {
+    snap.cpu_ghz.map(hardware::format_clock).unwrap_or_default()
+}
+
+fn fan_line(fans: &[Fan]) -> Option<String> {
+    match fans {
+        [] => None,
+        [one] => Some(format!("{} {} rpm", one.label, one.rpm)),
+        [a, b] => Some(format!("{} {} · {} {}", a.label, a.rpm, b.label, b.rpm)),
+        many => {
+            let min = many.iter().map(|fan| fan.rpm).min()?;
+            let max = many.iter().map(|fan| fan.rpm).max()?;
+            Some(format!("Fans {min}–{max} rpm"))
+        }
+    }
+}
+
+fn headline(ui: &mut Ui, title: &str, right: &str, right_color: Color32) -> egui::Response {
+    ui.horizontal(|ui| {
+        ui.set_width(ui.available_width());
+        let title = RichText::new(title).font(theme::semibold(13.0));
+        let response = ui.add(egui::Label::new(title).truncate());
+        if !right.is_empty() {
+            ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                ui.label(
+                    RichText::new(right)
+                        .font(theme::mono(12.0))
+                        .color(right_color),
+                );
+            });
+        }
+        response
+    })
+    .inner
+}
+
+fn figures(ui: &mut Ui, left: &str, right: &str) {
+    ui.horizontal(|ui| {
+        ui.set_width(ui.available_width());
+        ui.label(
+            RichText::new(left)
+                .font(theme::mono(12.5))
+                .color(theme::TEXT),
+        );
+        if !right.is_empty() {
+            ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                ui.label(
+                    RichText::new(right)
+                        .font(theme::mono(12.0))
+                        .color(theme::MUTED),
+                );
+            });
+        }
+    });
+}
+
+fn bar(ui: &mut Ui, fraction: Option<f32>) {
+    let (rect, _) = ui.allocate_exact_size(vec2(ui.available_width(), 6.0), Sense::hover());
+    let painter = ui.painter();
+    painter.rect_filled(rect, CornerRadius::same(3), theme::LINE);
+    let Some(fraction) = fraction.filter(|f| f.is_finite() && *f > 0.0) else {
+        return;
+    };
+    let fraction = fraction.clamp(0.0, 1.0);
+    let mut done = rect;
+    done.set_width((rect.width() * fraction).max(2.0));
+    let pct = (fraction * 100.0) as u8;
+    let color = match pct {
+        0..75 => theme::GREEN,
+        75..90 => theme::AMBER,
+        _ => theme::RED,
+    };
+    painter.rect_filled(done, CornerRadius::same(3), color);
+}
+
+fn section_gap(ui: &mut Ui) {
+    ui.add_space(12.0);
+}
+
+fn heat_color(celsius: u8, hot: u8) -> Color32 {
+    if celsius >= hot.saturating_add(10) {
+        theme::RED
+    } else if celsius >= hot {
+        theme::AMBER
+    } else {
+        theme::MUTED
+    }
+}
+
+fn temp_text(celsius: Option<u8>) -> String {
+    celsius
+        .map(|c| format!("{c}°C"))
+        .unwrap_or_else(|| "–".to_owned())
+}
+
+fn pct(value: Option<u8>) -> String {
+    value.map_or_else(|| "–".to_owned(), |p| format!("{p}%"))
+}
+
+fn pair(used: Option<u64>, total: Option<u64>) -> String {
+    match (used, total) {
+        (Some(used), Some(total)) => {
+            format!(
+                "{} / {}",
+                hardware::format_bytes(used),
+                hardware::format_bytes(total)
+            )
+        }
+        _ => "–".to_owned(),
+    }
+}
+
+fn ratio(used: Option<u64>, total: Option<u64>) -> Option<f32> {
+    match (used, total) {
+        (Some(used), Some(total)) if total > 0 => Some(used as f32 / total as f32),
+        _ => None,
+    }
+}
+
+fn ratio_pct(used: Option<u64>, total: Option<u64>) -> Option<u8> {
+    ratio(used, total).map(|fraction| (fraction * 100.0).round().clamp(0.0, 100.0) as u8)
+}

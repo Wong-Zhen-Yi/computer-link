@@ -350,23 +350,32 @@ window acts on it.
   and capture the mouse automatically for relative 3D aiming. Hover **Connect**
   for the session window's shortcuts, which the **Sessions** heading also lists
   while a desktop session is open.
-- **Terminal.** The right sidebar opens by default and starts SSH when an
-  online Tailscale computer is selected and no shell is running. The
-  **Terminal** button at the top right shows or hides it. The launcher
-  remembers your choice between restarts. In a narrow window, the terminal
-  fills the workspace. SSH uses the local OpenSSH configuration for the
-  displayed Tailscale IP, including the username. The remote computer needs
-  an SSH server and a host key that OpenSSH already trusts. Desktop hosting
-  is optional. An open shell stays on the computer named in the sidebar
-  while you hide it or select another device. Use **Disconnect** to end the
-  shell, **Clear** to remove the output after it exits, or **Reconnect**
-  (or Enter in the finished terminal) to try again. The sidebar opens wide
-  enough for 80 columns when there's room; drag its left edge to resize it,
-  or use **Expand** to give it the whole workspace. Ctrl+= and Ctrl+- change
-  the terminal's font size and Ctrl+0 resets it. The remote shell always
-  gets the terminal's current size (shown as columns×rows above the
-  output), so full-screen programs fit the window exactly, and hiding the
-  sidebar doesn't resize it. SSH checks the connection every 15 s and ends
+- **Hardware.** On a wide window the right side is a dashboard for this
+  computer. It shows CPU usage, clock, load and temperature; each GPU's
+  usage, temperature, memory and power; memory; disk space and, where the
+  drive reports it, temperature; throughput of the physical Ethernet and
+  Wi-Fi adapters; and power. Power is the battery discharge or the platform
+  sensor when the computer has one, and otherwise the CPU package, memory
+  and GPU figures it can read, labelled with which of those it includes.
+  Anything it can't measure is left out or shown as a dash. Drag the column's
+  left edge to resize it. A window too narrow to keep 360 points for the
+  screen leaves the column out.
+- **Terminal.** **Terminal**, next to **File transfers**, opens an SSH shell
+  for the selected computer across the workspace. The hardware column stays
+  where it is, and **Close** returns to the computers. The launcher remembers
+  whether the terminal was open. It starts SSH when an online Tailscale
+  computer is selected and no shell is running. SSH uses the local OpenSSH
+  configuration for the displayed Tailscale IP, including the username. The
+  remote computer needs an SSH server and a host key that OpenSSH already
+  trusts. Desktop hosting is optional. An open shell stays on the computer
+  named in the terminal while you close it or select another device. Use
+  **Disconnect** to end the shell, **Clear** to remove the output after it
+  exits, or **Reconnect** (or Enter in the finished terminal) to try again.
+  In a narrow window, the terminal fills the workspace. Ctrl+= and Ctrl+-
+  change the terminal's font size and Ctrl+0 resets it. The remote shell
+  always gets the terminal's current size (shown as columns×rows above the
+  output), so full-screen programs fit the window exactly, and closing the
+  terminal doesn't resize it. SSH checks the connection every 15 s and ends
   after 45 s without an answer instead of freezing.
 - **CPU and GPU meters.** While the selected computer is hosting, its header
   shows CPU and GPU usage and temperature, updated every two seconds over the
