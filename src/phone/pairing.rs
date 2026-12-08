@@ -1,19 +1,37 @@
 //! Single-use enrollment codes and revocable browser sessions shared with the launcher.
 
+use std::collections::HashMap;
 use std::fs::{self, OpenOptions};
 use std::io::ErrorKind;
-use std::net::SocketAddr;
+use std::net::{IpAddr, SocketAddr};
 use std::path::{Path, PathBuf};
-use std::time::Duration;
+use std::sync::{LazyLock, Mutex};
+use std::time::{Duration, Instant};
 
 use anyhow::{Context, Result, anyhow};
 use serde::{Deserialize, Deserializer, Serialize};
 use time::OffsetDateTime;
+use zeroize::Zeroize;
 
 use crate::settings;
 
 pub const CODE_LIFETIME: Duration = Duration::from_secs(5 * 60);
 const SESSION_LIFETIME: Duration = Duration::from_secs(365 * 24 * 60 * 60);
+/// Soft cap so a busy phone cannot grow `pairings.json` without bound.
+const MAX_SESSIONS: usize = 32;
+const FAIL_LIMIT: u32 = 20;
+const FAIL_WINDOW: Duration = Duration::from_secs(60);
+const BLOCK_FOR: Duration = Duration::from_secs(60);
+
+static REDEEM_LIMIT: LazyLock<Mutex<HashMap<IpAddr, FailureWindow>>> =
+    LazyLock::new(|| Mutex::new(HashMap::new()));
+
+#[derive(Clone, Copy)]
+struct FailureWindow {
+    count: u32,
+    window_start: Instant,
+    blocked_until: Option<Instant>,
+}
 
 #[derive(Default, Deserialize, Serialize)]
 struct Pairings {
@@ -41,10 +59,10 @@ impl Credential {
     }
 
     fn matches(&self, token: &str, address: SocketAddr, owner: u64, now: i64) -> bool {
-        self.address == address
-            && self.owner == owner
-            && self.expires > now
-            && self.digest == token_digest(token)
+        // Always hash and compare so a wrong token costs the same whether the
+        // address, owner or expiry already ruled this credential out.
+        let digest_ok = eq_secret(&self.digest, &token_digest(token));
+        digest_ok && self.address == address && self.owner == owner && self.expires > now
     }
 }
 
@@ -53,6 +71,18 @@ fn token_digest(token: &str) -> [u8; 32] {
         .as_ref()
         .try_into()
         .expect("SHA-256 digests are 32 bytes")
+}
+
+/// Constant-time equality for digests and other fixed-length secrets.
+fn eq_secret(a: &[u8], b: &[u8]) -> bool {
+    if a.len() != b.len() {
+        return false;
+    }
+    let mut diff = 0u8;
+    for (left, right) in a.iter().zip(b) {
+        diff |= left ^ right;
+    }
+    diff == 0
 }
 
 fn read_digest<'de, D: Deserializer<'de>>(deserializer: D) -> Result<[u8; 32], D::Error> {
@@ -80,11 +110,61 @@ fn token() -> Result<String> {
     for byte in bytes {
         write!(token, "{byte:02x}")?;
     }
+    bytes.zeroize();
     Ok(token)
+}
+
+fn allow_attempt(ip: IpAddr) -> bool {
+    let now = Instant::now();
+    let mut map = REDEEM_LIMIT.lock().unwrap();
+    match map.get(&ip) {
+        Some(window) if window.blocked_until.is_some_and(|until| until > now) => false,
+        Some(window) if now.duration_since(window.window_start) >= FAIL_WINDOW => {
+            map.remove(&ip);
+            true
+        }
+        _ => true,
+    }
+}
+
+fn record_failure(ip: IpAddr) {
+    let now = Instant::now();
+    let mut map = REDEEM_LIMIT.lock().unwrap();
+    let window = map.entry(ip).or_insert(FailureWindow {
+        count: 0,
+        window_start: now,
+        blocked_until: None,
+    });
+    if window.blocked_until.is_some_and(|until| until > now) {
+        return;
+    }
+    if now.duration_since(window.window_start) >= FAIL_WINDOW {
+        *window = FailureWindow {
+            count: 0,
+            window_start: now,
+            blocked_until: None,
+        };
+    }
+    window.count = window.count.saturating_add(1);
+    if window.count >= FAIL_LIMIT {
+        window.blocked_until = Some(now + BLOCK_FOR);
+        window.count = 0;
+        window.window_start = now;
+    }
+}
+
+fn record_success(ip: IpAddr) {
+    REDEEM_LIMIT.lock().unwrap().remove(&ip);
 }
 
 fn token_shape(token: &str) -> bool {
     token.len() == 64 && token.bytes().all(|b| b.is_ascii_hexdigit())
+}
+
+/// Creates `dir` if needed and keeps it owner-only on Unix, so pairing digests
+/// and the lock file are not group- or world-readable.
+fn private_dir(dir: &Path) -> Result<()> {
+    settings::ensure_private_dir(dir)
 }
 
 pub fn new_link(address: SocketAddr, owner: u64) -> Result<String> {
@@ -110,21 +190,47 @@ pub fn unpair_all() -> Result<()> {
 }
 
 pub(super) fn redeem(code: &str, address: SocketAddr, owner: u64) -> Result<Option<String>> {
-    if !token_shape(code) {
+    let ip = address.ip();
+    if !allow_attempt(ip) {
         return Ok(None);
     }
-    Store::open()?.redeem(code, address, owner)
+    if !token_shape(code) {
+        record_failure(ip);
+        return Ok(None);
+    }
+    let session = Store::open()?.redeem(code, address, owner)?;
+    if session.is_some() {
+        record_success(ip);
+    } else {
+        record_failure(ip);
+    }
+    Ok(session)
 }
 
 pub(super) fn valid(token: &str, address: SocketAddr, owner: u64) -> bool {
+    let ip = address.ip();
+    if !allow_attempt(ip) {
+        return false;
+    }
     if !token_shape(token) {
+        record_failure(ip);
         return false;
     }
     let result = Store::open().and_then(|store| store.valid(token, address, owner));
-    result.unwrap_or_else(|e| {
-        log::warn!("could not verify phone pairing: {e:#}");
-        false
-    })
+    match result {
+        Ok(true) => {
+            record_success(ip);
+            true
+        }
+        Ok(false) => {
+            record_failure(ip);
+            false
+        }
+        Err(e) => {
+            log::warn!("could not verify phone pairing: {e:#}");
+            false
+        }
+    }
 }
 
 /// The launcher issues codes while the host redeems them. Serialize writes across
@@ -140,10 +246,16 @@ impl Store {
         })
     }
 
-    fn read(&self) -> Result<Pairings> {
+    fn read(&self) -> Result<(Pairings, bool)> {
         match fs::read(&self.file) {
-            Ok(data) => serde_json::from_slice(&data).context("invalid phone pairings"),
-            Err(e) if e.kind() == ErrorKind::NotFound => Ok(Pairings::default()),
+            Ok(data) => {
+                let pairings = serde_json::from_slice(&data).context("invalid phone pairings")?;
+                // Older builds stored the raw token under `"token"`.
+                let legacy =
+                    std::str::from_utf8(&data).is_ok_and(|text| text.contains("\"token\""));
+                Ok((pairings, legacy))
+            }
+            Err(e) if e.kind() == ErrorKind::NotFound => Ok((Pairings::default(), false)),
             Err(e) => Err(e).context("could not read phone pairings"),
         }
     }
@@ -153,33 +265,50 @@ impl Store {
         change: impl FnOnce(&mut Pairings) -> Result<Option<T>>,
     ) -> Result<Option<T>> {
         let dir: &Path = self.file.parent().context("missing phone data directory")?;
-        fs::create_dir_all(dir)?;
-        let lock = OpenOptions::new()
-            .read(true)
-            .write(true)
-            .create(true)
-            .truncate(false)
-            .open(dir.join("pairings.lock"))?;
+        private_dir(dir)?;
+        let mut options = OpenOptions::new();
+        options.read(true).write(true).create(true).truncate(false);
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::OpenOptionsExt;
+            options.mode(0o600);
+        }
+        let lock = options.open(dir.join("pairings.lock"))?;
         lock.lock()?;
-        let mut pairings = self.read()?;
+        let (mut pairings, legacy) = self.read()?;
         let result = change(&mut pairings)?;
-        if result.is_some() {
+        // Rewrite as soon as a legacy plaintext token is loaded so the secret
+        // leaves disk without waiting for the next enroll or unpair.
+        if result.is_some() || legacy {
             settings::atomic_write(&self.file, |file| {
                 serde_json::to_writer(file, &pairings)?;
                 Ok(())
             })?;
+            settings::ensure_private_file(&self.file)?;
         }
         Ok(result)
+    }
+
+    /// Loads pairings, rewriting any legacy plaintext tokens under the lock.
+    fn load(&self) -> Result<Pairings> {
+        // `Ok(None)` skips a rewrite unless `update` saw a legacy `"token"` field.
+        self.update(|_| Ok(None::<()>))?;
+        Ok(self.read()?.0)
     }
 
     fn redeem(&self, code: &str, address: SocketAddr, owner: u64) -> Result<Option<String>> {
         self.update(|pairings| {
             let now = OffsetDateTime::now_utc().unix_timestamp();
-            if pairings
-                .pending
-                .as_ref()
-                .is_none_or(|pending| !pending.matches(code, address, owner, now))
-            {
+            let accepted = match pairings.pending.as_ref() {
+                Some(pending) => pending.matches(code, address, owner, now),
+                // Still hash the presented code so "nothing pending" isn't a
+                // faster negative than "wrong code".
+                None => {
+                    let _ = eq_secret(&[0u8; 32], &token_digest(code));
+                    false
+                }
+            };
+            if !accepted {
                 return Ok(None);
             }
             let session = token()?;
@@ -188,17 +317,24 @@ impl Store {
             pairings
                 .sessions
                 .push(Credential::new(&session, address, owner, SESSION_LIFETIME));
+            if pairings.sessions.len() > MAX_SESSIONS {
+                let drop = pairings.sessions.len() - MAX_SESSIONS;
+                pairings.sessions.drain(0..drop);
+            }
             Ok(Some(session))
         })
     }
 
     fn valid(&self, token: &str, address: SocketAddr, owner: u64) -> Result<bool> {
         let now = OffsetDateTime::now_utc().unix_timestamp();
-        Ok(self
-            .read()?
-            .sessions
-            .iter()
-            .any(|session| session.matches(token, address, owner, now)))
+        // Check every session so a match's position doesn't change the cost.
+        let mut ok = false;
+        for session in &self.load()?.sessions {
+            if session.matches(token, address, owner, now) {
+                ok = true;
+            }
+        }
+        Ok(ok)
     }
 }
 
@@ -207,7 +343,7 @@ mod tests {
     use super::*;
 
     #[test]
-    fn legacy_session_survives_a_write_without_retaining_its_token() -> Result<()> {
+    fn legacy_session_is_rewritten_without_retaining_its_token() -> Result<()> {
         let dir = tempfile::tempdir()?;
         let store = Store {
             file: dir.path().join("pairings.json"),
@@ -227,8 +363,9 @@ mod tests {
             }))?,
         )?;
         assert!(store.valid(&session, address, 7)?);
-        store.update(|_| Ok(Some(())))?;
-        assert!(!fs::read_to_string(&store.file)?.contains(&session));
+        let saved = fs::read_to_string(&store.file)?;
+        assert!(!saved.contains(&session), "{saved}");
+        assert!(!saved.contains("\"token\""), "{saved}");
         assert!(store.valid(&session, address, 7)?);
         Ok(())
     }

@@ -564,10 +564,21 @@ pub async fn authorize(ip: IpAddr, owner: u64) -> Result<Peer> {
         );
     }
     Ok(Peer {
-        device: who.node.computed_name,
-        node: who.node.stable_id,
-        login: who.user_profile.login_name,
+        // Strip controls so a hostile whois payload cannot inject newlines
+        // into host.log lines that print the device or login.
+        device: sanitize_label(&who.node.computed_name),
+        node: sanitize_label(&who.node.stable_id),
+        login: sanitize_label(&who.user_profile.login_name),
     })
+}
+
+/// Strips ASCII control characters so values from Tailscale or saved LAN
+/// pairings cannot inject newlines into host.log.
+pub(crate) fn sanitize_label(value: &str) -> String {
+    value
+        .chars()
+        .map(|c| if c.is_control() { '?' } else { c })
+        .collect()
 }
 
 /// Recent successful [`authorize`] answers by source address, so a device
@@ -1205,5 +1216,12 @@ mod tests {
             Some("https://login.tailscale.com/a/1234abcd".into())
         );
         assert_eq!(extract_url("no link here"), None);
+    }
+
+    #[test]
+    fn sanitize_label_strips_control_characters() {
+        assert_eq!(sanitize_label("room-pc"), "room-pc");
+        assert_eq!(sanitize_label("evil\nINFO fake"), "evil?INFO fake");
+        assert_eq!(sanitize_label("a\tb\rc"), "a?b?c");
     }
 }

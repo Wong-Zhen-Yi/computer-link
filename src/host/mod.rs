@@ -162,6 +162,7 @@ async fn listen(
             state: state.clone(),
             tickets: Default::default(),
             lan: lan_keys.clone(),
+            redeem_limit: Default::default(),
             lan_server_config: lan_server_config.clone(),
             program: program.clone(),
             authorized: tailnet::Authorized::default(),
@@ -347,6 +348,8 @@ pub(super) struct Shared {
     /// The certificate LAN viewers verify, and the keys saved by viewers that
     /// paired before, which work without Tailscale.
     lan: Arc<lan::saved::HostKeys>,
+    /// Caps failed LAN ticket/key checks per source address.
+    redeem_limit: lan::RedeemLimit,
     /// LAN-tuned QUIC server config with PMTUD enabled for direct LAN links.
     lan_server_config: Arc<quinn::ServerConfig>,
     /// Recent `tailscale whois` answers, cleared when the identity changes
@@ -535,11 +538,42 @@ impl Shared {
         true
     }
 
-    /// The device a LAN ticket or saved LAN key belongs to.
-    fn redeem(&self, ticket: proto::LanTicket) -> Option<String> {
-        self.tickets
+    /// The device a one-time LAN ticket or saved LAN key belongs to.
+    fn redeem(&self, ip: IpAddr, mut ticket: proto::LanTicket) -> Option<String> {
+        use zeroize::Zeroize;
+
+        if !self.redeem_limit.allow(ip) {
+            ticket.zeroize();
+            return None;
+        }
+        let device = self
+            .tickets
             .redeem(ticket)
-            .or_else(|| self.lan.device_for(&ticket))
+            .or_else(|| self.lan.device_for(&ticket));
+        ticket.zeroize();
+        match &device {
+            Some(_) => self.redeem_limit.succeeded(ip),
+            None => self.redeem_limit.failed(ip),
+        }
+        device
+    }
+
+    /// The device a saved LAN key belongs to. Probes must not burn one-time
+    /// tickets, so this skips [`lan::Tickets`].
+    fn redeem_saved_key(&self, ip: IpAddr, mut key: proto::LanTicket) -> Option<String> {
+        use zeroize::Zeroize;
+
+        if !self.redeem_limit.allow(ip) {
+            key.zeroize();
+            return None;
+        }
+        let device = self.lan.device_for(&key);
+        key.zeroize();
+        match &device {
+            Some(_) => self.redeem_limit.succeeded(ip),
+            None => self.redeem_limit.failed(ip),
+        }
+        device
     }
 }
 
@@ -786,7 +820,7 @@ async fn handle(
             return accept_files(conn, send, &shared, peer.device, folder).await;
         }
         (None, Request::LanFiles { ticket, folder }) => {
-            let Some(device) = shared.redeem(ticket) else {
+            let Some(device) = shared.redeem(ip, ticket) else {
                 return reply(
                     &mut send,
                     Reply::Refused("LAN pairing expired or is invalid".into()),
@@ -807,7 +841,7 @@ async fn handle(
                 subfolder,
             },
         ) => {
-            let Some(device) = shared.redeem(ticket) else {
+            let Some(device) = shared.redeem(ip, ticket) else {
                 return reply(
                     &mut send,
                     Reply::Refused("LAN pairing expired or is invalid".into()),
@@ -828,7 +862,7 @@ async fn handle(
             .await;
         }
         (None, Request::LanPreview { ticket, max_width }) => {
-            let Some(device) = shared.redeem(ticket) else {
+            let Some(device) = shared.redeem(ip, ticket) else {
                 return reply(
                     &mut send,
                     Reply::Refused("LAN pairing expired or is invalid".into()),
@@ -840,7 +874,7 @@ async fn handle(
         }
         (Some(_), Request::Load) => return crate::load::serve(conn, send).await,
         (None, Request::LanLoad { ticket }) => {
-            if shared.redeem(ticket).is_none() {
+            if shared.redeem(ip, ticket).is_none() {
                 return reply(
                     &mut send,
                     Reply::Refused("LAN pairing expired or is invalid".into()),
@@ -868,7 +902,7 @@ async fn handle(
             return accept_clipboard(&mut send, &peer.device, text).await;
         }
         (None, Request::LanClipboard { ticket, text }) => {
-            let Some(device) = shared.redeem(ticket) else {
+            let Some(device) = shared.redeem(ip, ticket) else {
                 return reply(
                     &mut send,
                     Reply::Refused("LAN pairing expired or is invalid".into()),
@@ -916,7 +950,7 @@ async fn handle(
             return reply_with(&mut send, pair, access).await;
         }
         (None, Request::LanProbe { key }) => {
-            return match shared.lan.device_for(&key) {
+            return match shared.redeem_saved_key(ip, key) {
                 Some(device) => {
                     let choice =
                         crate::routes::exchange(device, extensions.route_note.choice).await;
@@ -942,7 +976,7 @@ async fn handle(
             (profile, peer.device)
         }
         (None, Request::LanSession { profile, ticket }) => {
-            let Some(device) = shared.redeem(ticket) else {
+            let Some(device) = shared.redeem(ip, ticket) else {
                 return reply(
                     &mut send,
                     Reply::Refused("LAN pairing expired or is invalid".into()),
@@ -2213,6 +2247,7 @@ mod tests {
             program: None,
             tickets: Default::default(),
             lan,
+            redeem_limit: Default::default(),
             lan_server_config,
             authorized: tailnet::Authorized::default(),
             shutdown: Arc::new(tokio::sync::Notify::new()),

@@ -212,6 +212,7 @@ pub fn lan_client(
     certificate: Vec<u8>,
     traffic: Traffic,
 ) -> Result<quinn::Endpoint> {
+    crate::lan::check_certificate(&certificate)?;
     let mut roots = RootCertStore::empty();
     roots.add(CertificateDer::from(certificate))?;
     let tls = rustls::ClientConfig::builder_with_provider(provider())

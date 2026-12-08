@@ -239,11 +239,13 @@ async fn save(
     root: &Path,
 ) -> Result<[u8; 32]> {
     let dest = rel_path(root, &put.path)?;
-    if tokio::fs::symlink_metadata(&dest)
-        .await
-        .is_ok_and(|m| m.is_dir())
-    {
-        bail!("{} is a folder", dest.display());
+    if let Ok(meta) = tokio::fs::symlink_metadata(&dest).await {
+        ensure!(
+            !meta.file_type().is_symlink(),
+            "{} is a link, and sync doesn't follow links",
+            dest.display()
+        );
+        ensure!(!meta.is_dir(), "{} is a folder", dest.display());
     }
     let parent = make_parents(root, &dest).await?;
     let id = transfer::part_id(from, &put.key, &put.path, put.bytes);
@@ -463,6 +465,9 @@ pub fn host_folder(folder: Option<&str>, subfolder: Option<&str>) -> Result<Path
         Some(path) => transfer::chosen_folder(path)?,
         None => transfer::folder()?,
     };
+    // `check_no_links` starts below the root, so a symlink root would let
+    // sync write through to its target. Refuse links here instead.
+    ensure_real_dir(&base)?;
     match subfolder {
         None => Ok(base),
         Some(name) => {
@@ -470,14 +475,27 @@ pub fn host_folder(folder: Option<&str>, subfolder: Option<&str>) -> Result<Path
             let root = base.join(name);
             if let Ok(meta) = std::fs::symlink_metadata(&root) {
                 ensure!(
-                    meta.is_dir() || meta.file_type().is_symlink() && root.is_dir(),
-                    "{} is not a folder",
+                    !meta.file_type().is_symlink(),
+                    "{} is a link, and sync doesn't follow links",
                     root.display()
                 );
+                ensure!(meta.is_dir(), "{} is not a folder", root.display());
             }
             Ok(root)
         }
     }
+}
+
+fn ensure_real_dir(path: &Path) -> Result<()> {
+    let meta = std::fs::symlink_metadata(path)
+        .with_context(|| format!("cannot open {}", path.display()))?;
+    ensure!(
+        !meta.file_type().is_symlink(),
+        "{} is a link, and sync doesn't follow links",
+        path.display()
+    );
+    ensure!(meta.is_dir(), "{} is not a folder", path.display());
+    Ok(())
 }
 
 pub(super) async fn make_dir(root: &Path, rel: &str) -> Result<()> {

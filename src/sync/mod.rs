@@ -57,8 +57,8 @@ mod tests {
     use super::engine::{Done, pass, summary, verify_push};
     use super::peer::{Peer, split_remote};
     use super::scan::{
-        Listing, Meta, excluded, glob, is_valid_windows_name, make_parents, plan, rel_path,
-        same_time, scan,
+        Listing, Meta, check_no_links, excluded, glob, is_valid_windows_name, make_parents, plan,
+        rel_path, same_time, scan,
     };
     use super::server::{make_dir, remove};
     use super::*;
@@ -438,6 +438,30 @@ mod tests {
                 .is_err()
         );
         assert!(make_dir(root.path(), "fine/deeper").await.is_ok());
+        // A symlink leaf at the destination path is refused too.
+        std::fs::write(outside.path().join("secret"), "x")?;
+        std::os::unix::fs::symlink(outside.path().join("secret"), root.path().join("file.txt"))?;
+        assert!(
+            check_no_links(root.path(), &root.path().join("file.txt")).is_err(),
+            "symlink file destinations must be refused"
+        );
+        Ok(())
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn host_folder_refuses_symlink_subfolders() -> Result<()> {
+        let base = tempfile::tempdir()?;
+        let outside = tempfile::tempdir()?;
+        std::os::unix::fs::symlink(outside.path(), base.path().join("escape"))?;
+        let err =
+            server::host_folder(Some(base.path().to_str().unwrap()), Some("escape")).unwrap_err();
+        assert!(
+            err.to_string().contains("link"),
+            "symlink subfolder should be refused: {err:#}"
+        );
+        // A missing subfolder is still fine: the first sync creates it.
+        assert!(server::host_folder(Some(base.path().to_str().unwrap()), Some("fresh")).is_ok());
         Ok(())
     }
 

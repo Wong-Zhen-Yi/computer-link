@@ -265,7 +265,34 @@ pub(crate) struct FolderDates {
     pub files: Vec<i64>,
 }
 
-pub type LanTicket = [u8; 32];
+/// A one-time LAN ticket or long-lived saved LAN key. Debug output is
+/// redacted so logs never print the secret bytes.
+#[derive(Clone, Copy, Default, PartialEq, Eq, Hash, Serialize, Deserialize, zeroize::Zeroize)]
+pub struct LanTicket(pub [u8; 32]);
+
+impl LanTicket {
+    pub fn as_bytes(&self) -> &[u8; 32] {
+        &self.0
+    }
+}
+
+impl std::fmt::Debug for LanTicket {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("LanTicket([redacted])")
+    }
+}
+
+impl AsRef<[u8]> for LanTicket {
+    fn as_ref(&self) -> &[u8] {
+        &self.0
+    }
+}
+
+impl From<[u8; 32]> for LanTicket {
+    fn from(bytes: [u8; 32]) -> Self {
+        Self(bytes)
+    }
+}
 
 #[derive(Debug, Serialize, Deserialize)]
 pub struct EthernetPair {
@@ -1397,6 +1424,24 @@ async fn read_frame(recv: &mut quinn::RecvStream) -> Result<Option<Vec<u8>>> {
 mod tests {
     use super::*;
 
+    #[test]
+    fn lan_ticket_debug_is_redacted_and_wire_matches_raw_bytes() {
+        let ticket = LanTicket([9; 32]);
+        assert_eq!(format!("{ticket:?}"), "LanTicket([redacted])");
+        assert!(!format!("{ticket:?}").contains('9'));
+        let wrapped = postcard::to_stdvec(&ticket).unwrap();
+        let raw = postcard::to_stdvec(&[9u8; 32]).unwrap();
+        assert_eq!(
+            wrapped, raw,
+            "newtype must stay wire-compatible with [u8; 32]"
+        );
+        let hello = Hello {
+            version: VERSION,
+            request: Request::LanLoad { ticket },
+        };
+        assert!(!format!("{hello:?}").contains("9, 9"));
+    }
+
     /// Sends `frames` over a real QUIC stream and reads them back, reading
     /// stage timings only when `timings` was negotiated.
     async fn video_round_trip(frames: Vec<VideoFrame>, timings: bool) -> Vec<VideoFrame> {
@@ -1711,7 +1756,9 @@ mod tests {
         assert_eq!(postcard::to_stdvec(&hello).unwrap(), [2, 18]);
         let hello = Hello {
             version: VERSION,
-            request: Request::LanLoad { ticket: [7; 32] },
+            request: Request::LanLoad {
+                ticket: LanTicket([7; 32]),
+            },
         };
         assert_eq!(postcard::to_stdvec(&hello).unwrap()[..3], [2, 19, 7]);
         assert_eq!(postcard::to_stdvec(&Reply::Load).unwrap(), [12]);

@@ -2,7 +2,7 @@
 
 use std::fs::{self, File, OpenOptions, TryLockError};
 use std::io;
-use std::os::unix::fs::{DirBuilderExt, MetadataExt};
+use std::os::unix::fs::{DirBuilderExt, MetadataExt, PermissionsExt};
 use std::os::unix::process::CommandExt;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
@@ -34,6 +34,23 @@ fn private_directory(dir: &Path, meta: &fs::Metadata) -> Result<()> {
     Ok(())
 }
 
+/// Like [`private_directory`], but closes group/other bits when we own the
+/// directory. Used for folders Computer Link creates, so a leftover `0755`
+/// control dir does not leave sockets and markers world-readable.
+fn ensure_private_directory(dir: &Path) -> Result<()> {
+    let meta = fs::symlink_metadata(dir)?;
+    ensure!(
+        meta.is_dir() && meta.uid() == uid(),
+        "{} must be a directory owned by your account",
+        dir.display()
+    );
+    if meta.mode() & 0o077 != 0 {
+        fs::set_permissions(dir, fs::Permissions::from_mode(0o700))
+            .with_context(|| format!("could not make {} private", dir.display()))?;
+    }
+    private_directory(dir, &fs::symlink_metadata(dir)?)
+}
+
 fn runtime_dir() -> Result<PathBuf> {
     let dir = PathBuf::from(format!("/tmp/computer-link-{}", uid()));
     if let Err(e) = fs::DirBuilder::new()
@@ -43,7 +60,7 @@ fn runtime_dir() -> Result<PathBuf> {
     {
         return Err(e).context("could not create Computer Link's local control directory");
     }
-    private_directory(&dir, &fs::symlink_metadata(&dir)?)?;
+    ensure_private_directory(&dir)?;
     Ok(dir)
 }
 

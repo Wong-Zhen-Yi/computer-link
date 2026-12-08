@@ -272,6 +272,9 @@ async fn serve(address: SocketAddr, owner: u64) {
 
 fn report(address: SocketAddr, owner: u64, problem: Option<String>) {
     let result = status_path().and_then(|path| {
+        if let Some(dir) = path.parent() {
+            settings::ensure_private_dir(dir)?;
+        }
         settings::atomic_write(&path, |file| {
             serde_json::to_writer(
                 file,
@@ -283,7 +286,8 @@ fn report(address: SocketAddr, owner: u64, problem: Option<String>) {
                 },
             )?;
             Ok(())
-        })
+        })?;
+        settings::ensure_private_file(&path)
     });
     if let Err(e) = result {
         log::debug!("could not publish phone power status: {e:#}");
@@ -736,6 +740,12 @@ fn response(
             header::CONTENT_SECURITY_POLICY,
             "default-src 'none'; script-src 'self'; style-src 'self'; connect-src 'self'; base-uri 'none'; frame-ancestors 'none'; form-action 'none'",
         )
+        .header(
+            "permissions-policy",
+            "camera=(), microphone=(), geolocation=(), payment=(), usb=()",
+        )
+        .header("cross-origin-resource-policy", "same-origin")
+        .header("cross-origin-opener-policy", "same-origin")
         .body(Full::new(body.into()))
         .expect("response headers are valid")
 }
@@ -758,6 +768,29 @@ mod tests {
             headers.insert(header::ORIGIN, HeaderValue::from_static(origin));
             assert!(!valid_agent_post(&headers));
         }
+    }
+
+    #[test]
+    fn power_responses_send_hardening_headers() {
+        let response = message(StatusCode::OK, "ok");
+        assert_eq!(
+            response.headers().get("permissions-policy").unwrap(),
+            "camera=(), microphone=(), geolocation=(), payment=(), usb=()"
+        );
+        assert_eq!(
+            response
+                .headers()
+                .get("cross-origin-resource-policy")
+                .unwrap(),
+            "same-origin"
+        );
+        assert_eq!(
+            response
+                .headers()
+                .get("cross-origin-opener-policy")
+                .unwrap(),
+            "same-origin"
+        );
     }
 
     #[test]

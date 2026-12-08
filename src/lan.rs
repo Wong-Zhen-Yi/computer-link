@@ -5,16 +5,35 @@
 pub mod saved;
 
 use std::collections::HashMap;
-use std::net::Ipv4Addr;
+use std::net::{IpAddr, Ipv4Addr};
 use std::sync::Mutex;
 use std::time::{Duration, Instant};
 
 use anyhow::{Result, anyhow, ensure};
+use zeroize::Zeroize;
 
 use crate::proto::LanTicket;
 
 const TICKET_LIFETIME: Duration = Duration::from_secs(20);
 const MAX_PENDING: usize = 32;
+/// Failed LAN ticket/key checks allowed per source address in [`FAIL_WINDOW`].
+const FAIL_LIMIT: u32 = 20;
+const FAIL_WINDOW: Duration = Duration::from_secs(60);
+const BLOCK_FOR: Duration = Duration::from_secs(60);
+/// Largest DER certificate a LAN pairing may carry. Real host certs are about
+/// 1 KiB; anything much larger is treated as abuse / memory DoS.
+pub const MAX_CERTIFICATE: usize = 16 * 1024;
+
+/// Refuses an empty or oversized LAN certificate before it is pinned or saved.
+pub fn check_certificate(cert: &[u8]) -> Result<()> {
+    ensure!(!cert.is_empty(), "missing LAN certificate");
+    ensure!(
+        cert.len() <= MAX_CERTIFICATE,
+        "LAN certificate is too large ({} bytes)",
+        cert.len()
+    );
+    Ok(())
+}
 
 /// How a client reaches the host's desktop. Sent to other computers inside
 /// `proto::RouteNote`, where postcard encodes it by index: only append.
@@ -102,30 +121,134 @@ pub fn routes(local: &[(Ipv4Addr, u8)], host: &[Ipv4Addr]) -> Vec<(Ipv4Addr, Ipv
 }
 
 #[derive(Default)]
-pub struct Tickets(Mutex<HashMap<LanTicket, (Instant, String)>>);
+pub struct Tickets(Mutex<Vec<(LanTicket, Instant, String)>>);
 
 impl Tickets {
     pub fn issue(&self, device: String) -> Result<LanTicket> {
         let mut tickets = self.0.lock().unwrap();
         let now = Instant::now();
-        tickets.retain(|_, (expires, _)| *expires > now);
+        drop_expired(&mut tickets, now);
         ensure!(
             tickets.len() < MAX_PENDING,
             "too many pending LAN connections"
         );
 
-        let mut ticket = [0; 32];
+        let mut bytes = [0; 32];
         rustls::crypto::ring::default_provider()
             .secure_random
-            .fill(&mut ticket)
+            .fill(&mut bytes)
             .map_err(|_| anyhow!("could not generate a LAN ticket"))?;
-        tickets.insert(ticket, (now + TICKET_LIFETIME, device));
+        let ticket = LanTicket(bytes);
+        tickets.push((
+            ticket,
+            now + TICKET_LIFETIME,
+            crate::tailnet::sanitize_label(&device),
+        ));
         Ok(ticket)
     }
 
-    pub fn redeem(&self, ticket: LanTicket) -> Option<String> {
-        let (expires, device) = self.0.lock().unwrap().remove(&ticket)?;
-        (expires > Instant::now()).then_some(device)
+    pub fn redeem(&self, mut presented: LanTicket) -> Option<String> {
+        let mut tickets = self.0.lock().unwrap();
+        let now = Instant::now();
+        // Compare against every pending ticket in constant time so a wrong
+        // guess does not short-circuit on a HashMap lookup path.
+        let mut match_idx = None;
+        let mut live = false;
+        for (i, (ticket, expires, _)) in tickets.iter().enumerate() {
+            if eq_secret(ticket.as_ref(), presented.as_ref()) {
+                match_idx = Some(i);
+                live = *expires > now;
+            }
+        }
+        let device = match_idx.map(|i| {
+            let (mut ticket, _, device) = tickets.remove(i);
+            ticket.zeroize();
+            // Sanitize again for tickets issued before labels were cleaned.
+            crate::tailnet::sanitize_label(&device)
+        });
+        drop_expired(&mut tickets, now);
+        presented.zeroize();
+        device.filter(|_| live)
+    }
+}
+
+fn drop_expired(tickets: &mut Vec<(LanTicket, Instant, String)>, now: Instant) {
+    let mut i = 0;
+    while i < tickets.len() {
+        if tickets[i].1 <= now {
+            tickets.swap_remove(i).0.zeroize();
+        } else {
+            i += 1;
+        }
+    }
+}
+
+fn eq_secret(a: &[u8], b: &[u8]) -> bool {
+    if a.len() != b.len() {
+        return false;
+    }
+    let mut diff = 0u8;
+    for (left, right) in a.iter().zip(b) {
+        diff |= left ^ right;
+    }
+    diff == 0
+}
+
+/// Per-source limits on failed LAN ticket/key checks, so a LAN neighbour
+/// cannot hammer the host with guesses.
+#[derive(Default)]
+pub struct RedeemLimit(Mutex<HashMap<IpAddr, FailureWindow>>);
+
+#[derive(Clone, Copy)]
+struct FailureWindow {
+    count: u32,
+    window_start: Instant,
+    blocked_until: Option<Instant>,
+}
+
+impl RedeemLimit {
+    /// Whether `ip` may attempt another LAN credential check.
+    pub fn allow(&self, ip: IpAddr) -> bool {
+        let now = Instant::now();
+        let mut map = self.0.lock().unwrap();
+        match map.get(&ip) {
+            Some(window) if window.blocked_until.is_some_and(|until| until > now) => false,
+            Some(window) if now.duration_since(window.window_start) >= FAIL_WINDOW => {
+                map.remove(&ip);
+                true
+            }
+            _ => true,
+        }
+    }
+
+    pub fn failed(&self, ip: IpAddr) {
+        let now = Instant::now();
+        let mut map = self.0.lock().unwrap();
+        let window = map.entry(ip).or_insert(FailureWindow {
+            count: 0,
+            window_start: now,
+            blocked_until: None,
+        });
+        if window.blocked_until.is_some_and(|until| until > now) {
+            return;
+        }
+        if now.duration_since(window.window_start) >= FAIL_WINDOW {
+            *window = FailureWindow {
+                count: 0,
+                window_start: now,
+                blocked_until: None,
+            };
+        }
+        window.count = window.count.saturating_add(1);
+        if window.count >= FAIL_LIMIT {
+            window.blocked_until = Some(now + BLOCK_FOR);
+            window.count = 0;
+            window.window_start = now;
+        }
+    }
+
+    pub fn succeeded(&self, ip: IpAddr) {
+        self.0.lock().unwrap().remove(&ip);
     }
 }
 
@@ -175,12 +298,48 @@ mod tests {
     fn tickets_expire_and_can_only_be_used_once() {
         let tickets = Tickets::default();
         let ticket = tickets.issue("viewer".into()).unwrap();
-        assert!(tickets.redeem([0; 32]).is_none());
+        assert!(tickets.redeem(LanTicket::default()).is_none());
         assert_eq!(tickets.redeem(ticket).as_deref(), Some("viewer"));
         assert!(tickets.redeem(ticket).is_none());
 
         let expired = tickets.issue("viewer".into()).unwrap();
-        tickets.0.lock().unwrap().get_mut(&expired).unwrap().0 = Instant::now();
+        tickets
+            .0
+            .lock()
+            .unwrap()
+            .iter_mut()
+            .find(|(t, ..)| t == &expired)
+            .unwrap()
+            .1 = Instant::now();
         assert!(tickets.redeem(expired).is_none());
+    }
+
+    #[test]
+    fn redeem_limit_blocks_after_repeated_failures() {
+        let limit = RedeemLimit::default();
+        let ip: IpAddr = "192.168.1.50".parse().unwrap();
+        for _ in 0..FAIL_LIMIT - 1 {
+            assert!(limit.allow(ip));
+            limit.failed(ip);
+        }
+        assert!(limit.allow(ip));
+        limit.failed(ip);
+        assert!(!limit.allow(ip));
+        limit.succeeded(ip);
+        assert!(limit.allow(ip));
+    }
+
+    #[test]
+    fn tickets_sanitize_device_names_on_redeem() {
+        let tickets = Tickets::default();
+        let ticket = tickets.issue("evil\nINFO fake".into()).unwrap();
+        assert_eq!(tickets.redeem(ticket).as_deref(), Some("evil?INFO fake"));
+    }
+
+    #[test]
+    fn check_certificate_rejects_empty_and_oversized_ders() {
+        assert!(check_certificate(&[]).is_err());
+        assert!(check_certificate(&[1, 2, 3]).is_ok());
+        assert!(check_certificate(&vec![0; MAX_CERTIFICATE + 1]).is_err());
     }
 }

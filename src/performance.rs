@@ -1,6 +1,6 @@
 //! Local performance measurements from the desktop viewer.
 
-use std::fs::{self, File, OpenOptions, TryLockError};
+use std::fs::{File, OpenOptions, TryLockError};
 use std::io::{self, Read, Seek, SeekFrom, Write};
 use std::net::SocketAddr;
 use std::path::PathBuf;
@@ -505,12 +505,14 @@ impl Log {
 
     // The lock stays in place during rotation so it can coordinate all viewers.
     fn lock_file(&self) -> io::Result<File> {
-        OpenOptions::new()
-            .read(true)
-            .write(true)
-            .create(true)
-            .truncate(false)
-            .open(self.path.with_extension("lock"))
+        let mut options = OpenOptions::new();
+        options.read(true).write(true).create(true).truncate(false);
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::OpenOptionsExt;
+            options.mode(0o600);
+        }
+        options.open(self.path.with_extension("lock"))
     }
 
     pub fn record(&self, sample: Sample) -> Result<()> {
@@ -518,7 +520,8 @@ impl Log {
     }
 
     fn record_build(&self, build: &str, sample: Sample) -> Result<()> {
-        fs::create_dir_all(self.path.parent().expect("log has a data directory"))?;
+        let dir = self.path.parent().expect("log has a data directory");
+        settings::ensure_private_dir(dir)?;
         let lock = self.lock_file()?;
         let mut locked = false;
         for attempt in 0..LOCK_ATTEMPTS {
@@ -591,10 +594,14 @@ impl Log {
         let mut file = match OpenOptions::new().read(true).write(true).open(&self.path) {
             Ok(file) => file,
             Err(e) if e.kind() == io::ErrorKind::NotFound => {
-                return settings::atomic_write(&self.path, |out| {
+                if let Some(dir) = self.path.parent() {
+                    settings::ensure_private_dir(dir)?;
+                }
+                settings::atomic_write(&self.path, |out| {
                     out.write_all(&line)?;
                     Ok(())
-                });
+                })?;
+                return settings::ensure_private_file(&self.path);
             }
             Err(e) => return Err(e.into()),
         };
@@ -604,7 +611,7 @@ impl Log {
                 let _ = file.set_len(bytes);
                 return Err(e.into());
             }
-            return Ok(());
+            return settings::ensure_private_file(&self.path);
         }
 
         // Keep the newest half and start at a complete line.
@@ -620,13 +627,15 @@ impl Log {
             out.write_all(&recent[start..])?;
             out.write_all(&line)?;
             Ok(())
-        })
+        })?;
+        settings::ensure_private_file(&self.path)
     }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::fs;
 
     const SAMPLE: Sample = Sample {
         received_fps: 60.0,

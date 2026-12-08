@@ -23,7 +23,16 @@ let settings = {};
 const sessionKey = "ord-power-session";
 let session = "";
 try {
-  session = localStorage.getItem(sessionKey) || "";
+  // Session tokens stay in sessionStorage so closing the tab drops them.
+  // Migrate any leftover localStorage token from older builds.
+  session = sessionStorage.getItem(sessionKey) || "";
+  if (!session) {
+    session = localStorage.getItem(sessionKey) || "";
+    if (session) {
+      sessionStorage.setItem(sessionKey, session);
+      localStorage.removeItem(sessionKey);
+    }
+  }
   settings = JSON.parse(localStorage.getItem("ord-power-settings")) || {};
 } catch {
   // Settings are optional when browser storage is unavailable.
@@ -117,7 +126,8 @@ byId("pair").addEventListener("click", async event => {
     const response = await fetchPanel("pair", { code });
     session = await response.text();
     try {
-      localStorage.setItem(sessionKey, session);
+      sessionStorage.setItem(sessionKey, session);
+      localStorage.removeItem(sessionKey);
     } catch {
       // Keep the session in memory when browser storage is unavailable.
     }
@@ -125,6 +135,8 @@ byId("pair").addEventListener("click", async event => {
     enrollment.hidden = true;
     await loadComputers();
   } catch (error) {
+    // Drop a spent or invalid code so it cannot linger in memory or be retried.
+    if (error.status === 401) code = "";
     showStatus(error.message, true);
     button.disabled = error.status === 401;
   }

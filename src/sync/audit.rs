@@ -299,13 +299,15 @@ pub(super) fn save_folder_baseline_to(
     let dir = store_path
         .parent()
         .context("missing parent directory for folder sync state")?;
-    std::fs::create_dir_all(dir)?;
-    let lock = std::fs::OpenOptions::new()
-        .read(true)
-        .write(true)
-        .create(true)
-        .truncate(false)
-        .open(dir.join("folder-sync-state.lock"))?;
+    crate::settings::ensure_private_dir(dir)?;
+    let mut options = std::fs::OpenOptions::new();
+    options.read(true).write(true).create(true).truncate(false);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        options.mode(0o600);
+    }
+    let lock = options.open(dir.join("folder-sync-state.lock"))?;
     lock.lock()?;
 
     let mut store: FolderSyncStateStore = std::fs::read(store_path)
@@ -329,7 +331,8 @@ pub(super) fn save_folder_baseline_to(
     crate::settings::atomic_write(store_path, |file| {
         serde_json::to_writer(file, &store)?;
         Ok(())
-    })
+    })?;
+    crate::settings::ensure_private_file(store_path)
 }
 
 fn load_folder_baseline(device: &str, local_dir: &Path, remote_dir: &str) -> FolderSyncBaseline {

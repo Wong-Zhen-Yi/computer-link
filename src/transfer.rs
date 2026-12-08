@@ -649,6 +649,9 @@ pub fn folder() -> Result<PathBuf> {
     match Settings::read()?.received {
         Some(dir) => {
             // Don't recreate a chosen folder, which may be on a missing drive.
+            // Symlink inboxes are allowed here: users redirect Downloads onto
+            // external disks. Remote path names still go through `resolve_in`,
+            // which refuses a leaf symlink.
             ensure!(
                 dir.is_dir(),
                 "the folder for received files, {}, is unavailable",
@@ -747,11 +750,47 @@ pub(crate) fn resolve_in(home: &Path, path: &str) -> Result<PathBuf> {
             }
         }
     };
-    ensure!(dir.is_dir(), "there is no folder {}", dir.display());
-    let dir = dir
+    // Refuse a symlink destination so FilesTo / folder picks cannot be
+    // redirected through a planted link. `canonicalize` would otherwise
+    // follow it and write into the target.
+    let meta = std::fs::symlink_metadata(&dir)
+        .with_context(|| format!("there is no folder {}", dir.display()))?;
+    ensure!(
+        !meta.file_type().is_symlink(),
+        "{} is a link, and file transfers don't follow links",
+        dir.display()
+    );
+    ensure!(meta.is_dir(), "there is no folder {}", dir.display());
+    #[cfg(unix)]
+    let before = {
+        use std::os::unix::fs::MetadataExt;
+        (meta.dev(), meta.ino())
+    };
+    let resolved = dir
         .canonicalize()
         .with_context(|| format!("cannot open {}", dir.display()))?;
-    Ok(simplify(dir))
+    // Re-check after canonicalize: a leaf symlink planted in the gap would
+    // make canonicalize return a different directory.
+    let again = std::fs::symlink_metadata(&dir)
+        .with_context(|| format!("cannot open {}", dir.display()))?;
+    ensure!(
+        !again.file_type().is_symlink() && again.is_dir(),
+        "{} is a link, and file transfers don't follow links",
+        dir.display()
+    );
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::MetadataExt;
+        let resolved_meta = std::fs::symlink_metadata(&resolved)
+            .with_context(|| format!("cannot open {}", dir.display()))?;
+        ensure!(
+            (again.dev(), again.ino()) == before
+                && (resolved_meta.dev(), resolved_meta.ino()) == before,
+            "cannot open {}",
+            dir.display()
+        );
+    }
+    Ok(simplify(resolved))
 }
 
 /// Drops the `\\?\` prefix `canonicalize` adds on Windows, where it is safe.
@@ -1375,13 +1414,15 @@ impl Part {
         let unwritable = || format!("could not write to {}", folder.display());
         let (mut file, path, mark, written) = match &claim {
             Some(claim) => {
-                let file = std::fs::OpenOptions::new()
-                    .read(true)
-                    .write(true)
-                    .create(true)
-                    .truncate(false)
-                    .open(&claim.0)
-                    .with_context(unwritable)?;
+                let mut options = std::fs::OpenOptions::new();
+                options.read(true).write(true).create(true).truncate(false);
+                #[cfg(unix)]
+                {
+                    use std::os::unix::fs::OpenOptionsExt;
+                    // Resume parts may be created here; keep them owner-only.
+                    options.mode(0o600);
+                }
+                let file = options.open(&claim.0).with_context(unwritable)?;
                 let mark = claim.0.with_extension("resume");
                 let len = file.metadata()?.len();
                 let written = std::fs::read_to_string(&mark)
@@ -3724,6 +3765,21 @@ mod tests {
         assert!(resolve_in(home.path(), "Missing").is_err());
         std::fs::write(home.path().join("file.txt"), "")?;
         assert!(resolve_in(home.path(), "file.txt").is_err());
+        Ok(())
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn resolve_in_refuses_symlink_destinations() -> Result<()> {
+        let home = tempfile::tempdir()?;
+        let real = tempfile::tempdir()?;
+        let link = home.path().join("linked");
+        std::os::unix::fs::symlink(real.path(), &link)?;
+        let err = resolve_in(home.path(), "linked").unwrap_err();
+        assert!(
+            err.to_string().contains("link"),
+            "symlink FilesTo destination should be refused: {err:#}"
+        );
         Ok(())
     }
 

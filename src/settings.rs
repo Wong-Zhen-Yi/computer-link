@@ -82,7 +82,7 @@ impl Settings {
 
     pub fn update(change: impl FnOnce(&mut Self) -> Result<()>) -> Result<Self> {
         let dir = data_dir()?;
-        fs::create_dir_all(&dir)?;
+        ensure_private_dir(&dir)?;
         let lock = OpenOptions::new()
             .read(true)
             .write(true)
@@ -111,6 +111,135 @@ pub fn atomic_write(path: &Path, write: impl FnOnce(&mut fs::File) -> Result<()>
     Ok(())
 }
 
+/// Makes `dir` owner-only. Used for Computer Link's own data folders that hold
+/// LAN keys, host certificates and phone pairings.
+pub fn ensure_private_dir(dir: &Path) -> Result<()> {
+    fs::create_dir_all(dir)?;
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::{MetadataExt, PermissionsExt};
+        let meta = fs::symlink_metadata(dir)?;
+        if meta.mode() & 0o077 != 0 {
+            fs::set_permissions(dir, fs::Permissions::from_mode(0o700))
+                .with_context(|| format!("could not make {} private", dir.display()))?;
+        }
+    }
+    #[cfg(windows)]
+    owner_only_acl(dir, true)
+        .with_context(|| format!("could not make {} private", dir.display()))?;
+    Ok(())
+}
+
+/// Restricts an existing regular file to the current user (LAN keys, host
+/// certs, phone pairings). Refuses symlinks so a planted link cannot be
+/// "fixed" into leaking the real target's mode.
+pub fn ensure_private_file(path: &Path) -> Result<()> {
+    match fs::symlink_metadata(path) {
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(()),
+        Err(e) => Err(e).with_context(|| format!("could not inspect {}", path.display())),
+        Ok(meta) => {
+            ensure!(
+                meta.is_file() && !meta.file_type().is_symlink(),
+                "{} must be a regular file",
+                path.display()
+            );
+            #[cfg(unix)]
+            {
+                use std::os::unix::fs::{MetadataExt, PermissionsExt};
+                if meta.mode() & 0o077 != 0 {
+                    fs::set_permissions(path, fs::Permissions::from_mode(0o600))
+                        .with_context(|| format!("could not make {} private", path.display()))?;
+                }
+            }
+            #[cfg(windows)]
+            owner_only_acl(path, false)
+                .with_context(|| format!("could not make {} private", path.display()))?;
+            Ok(())
+        }
+    }
+}
+
+/// Replaces the DACL with one that grants only the current user, and blocks
+/// inherited ACEs from a wider parent folder.
+#[cfg(windows)]
+fn owner_only_acl(path: &Path, directory: bool) -> Result<()> {
+    use std::os::windows::ffi::OsStrExt;
+
+    use windows_sys::Win32::Foundation::{CloseHandle, ERROR_SUCCESS, GENERIC_ALL, LocalFree};
+    use windows_sys::Win32::Security::Authorization::{
+        EXPLICIT_ACCESS_W, NO_MULTIPLE_TRUSTEE, SE_FILE_OBJECT, SET_ACCESS, SetEntriesInAclW,
+        SetNamedSecurityInfoW, TRUSTEE_IS_SID, TRUSTEE_IS_USER, TRUSTEE_W,
+    };
+    use windows_sys::Win32::Security::{
+        DACL_SECURITY_INFORMATION, GetTokenInformation, NO_INHERITANCE,
+        PROTECTED_DACL_SECURITY_INFORMATION, SUB_CONTAINERS_AND_OBJECTS_INHERIT, TOKEN_QUERY,
+        TOKEN_USER, TokenUser,
+    };
+    use windows_sys::Win32::System::Threading::{GetCurrentProcess, OpenProcessToken};
+
+    let wide: Vec<u16> = path.as_os_str().encode_wide().chain(Some(0)).collect();
+    // SAFETY: token and ACL pointers follow the documented advapi32 ownership rules.
+    unsafe {
+        let mut token = std::ptr::null_mut::<std::ffi::c_void>();
+        ensure!(
+            OpenProcessToken(GetCurrentProcess(), TOKEN_QUERY, &mut token) != 0,
+            "could not open the process token"
+        );
+        let mut needed = 0u32;
+        GetTokenInformation(token, TokenUser, std::ptr::null_mut(), 0, &mut needed);
+        let mut buf = vec![0u8; needed as usize];
+        let ok = GetTokenInformation(
+            token,
+            TokenUser,
+            buf.as_mut_ptr().cast(),
+            needed,
+            &mut needed,
+        );
+        CloseHandle(token);
+        ensure!(ok != 0, "could not read the current user SID");
+        let user = &*buf.as_ptr().cast::<TOKEN_USER>();
+        let inheritance = if directory {
+            SUB_CONTAINERS_AND_OBJECTS_INHERIT
+        } else {
+            NO_INHERITANCE
+        };
+        let mut access = EXPLICIT_ACCESS_W {
+            grfAccessPermissions: GENERIC_ALL,
+            grfAccessMode: SET_ACCESS,
+            grfInheritance: inheritance,
+            Trustee: TRUSTEE_W {
+                pMultipleTrustee: std::ptr::null_mut(),
+                MultipleTrusteeOperation: NO_MULTIPLE_TRUSTEE,
+                TrusteeForm: TRUSTEE_IS_SID,
+                TrusteeType: TRUSTEE_IS_USER,
+                // Windows stores a SID pointer in ptstrName when TrusteeForm is SID.
+                ptstrName: user.User.Sid.cast(),
+            },
+        };
+        let mut acl = std::ptr::null_mut();
+        let err = SetEntriesInAclW(1, &raw mut access, std::ptr::null(), &mut acl);
+        ensure!(
+            err == ERROR_SUCCESS,
+            "could not build a private ACL ({err})"
+        );
+        let err = SetNamedSecurityInfoW(
+            wide.as_ptr(),
+            SE_FILE_OBJECT,
+            DACL_SECURITY_INFORMATION | PROTECTED_DACL_SECURITY_INFORMATION,
+            std::ptr::null_mut(),
+            std::ptr::null_mut(),
+            acl,
+            std::ptr::null(),
+        );
+        LocalFree(acl.cast());
+        ensure!(
+            err == ERROR_SUCCESS,
+            "could not apply a private ACL ({err})"
+        );
+    }
+    Ok(())
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -119,5 +248,18 @@ mod tests {
     fn older_settings_default_clipboard_sync_to_enabled() {
         let parsed: Settings = serde_json::from_str(r#"{"port":9090}"#).unwrap();
         assert!(parsed.clipboard_sync);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn ensure_private_file_closes_group_and_other_bits() -> Result<()> {
+        use std::os::unix::fs::PermissionsExt;
+        let dir = tempfile::tempdir()?;
+        let path = dir.path().join("secret.json");
+        fs::write(&path, "{}")?;
+        fs::set_permissions(&path, fs::Permissions::from_mode(0o644))?;
+        ensure_private_file(&path)?;
+        assert_eq!(fs::metadata(&path)?.permissions().mode() & 0o777, 0o600);
+        Ok(())
     }
 }

@@ -168,9 +168,15 @@ pub(super) fn rel_path(root: &Path, rel: &str) -> Result<PathBuf> {
     Ok(path)
 }
 
-/// Refuses `path` when a folder between `root` and it is a link, which could
-/// lead outside `root`.
+/// Refuses `path` when it, or a folder between `root` and it, is a link,
+/// which could lead outside `root`.
 pub(super) fn check_no_links(root: &Path, path: &Path) -> Result<()> {
+    if path != root && std::fs::symlink_metadata(path).is_ok_and(|m| m.file_type().is_symlink()) {
+        bail!(
+            "{} is a link, and sync doesn't follow links",
+            path.display()
+        );
+    }
     let mut dir = path.parent();
     while let Some(d) = dir {
         if d == root || !d.starts_with(root) {

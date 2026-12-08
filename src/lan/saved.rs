@@ -20,7 +20,7 @@ use std::path::{Path, PathBuf};
 use std::sync::Mutex;
 use std::time::{Duration, Instant};
 
-use anyhow::{Context, Result, anyhow};
+use anyhow::{Context, Result, anyhow, ensure};
 use serde::{Deserialize, Serialize};
 
 use crate::proto::LanTicket;
@@ -28,6 +28,8 @@ use crate::{settings, tailnet};
 
 const HOST_FILE: &str = "lan-host.json";
 const VIEWER_FILE: &str = "lan-hosts.json";
+/// Caps how much pairing JSON we will load so a planted file cannot blow memory.
+const MAX_PAIRING_FILE: u64 = 256 * 1024;
 const VIEWER_LOCK: &str = "lan-hosts.lock";
 const VIEWER_LOCK_TIMEOUT: Duration = Duration::from_millis(500);
 /// Keys kept per device, so two programs pairing at once both keep working.
@@ -78,14 +80,33 @@ impl HostKeys {
     }
 
     fn load_from(path: Option<PathBuf>) -> Result<Self> {
-        let mut file = match path.as_deref().map(fs::read) {
-            Some(Ok(bytes)) => serde_json::from_slice(&bytes).unwrap_or_else(|e| {
-                log::warn!("ignoring unreadable saved LAN pairings: {e}");
-                HostFile::default()
-            }),
-            _ => HostFile::default(),
+        if let Some(path) = &path {
+            let _ = settings::ensure_private_file(path);
+        }
+        let mut file = match &path {
+            // Missing file: first run. Any other read failure must not fall
+            // through to cert regen, which would overwrite pairings on disk.
+            Some(path) => match read_bounded(path) {
+                Ok(bytes) => serde_json::from_slice(&bytes).with_context(|| {
+                    format!("could not parse saved LAN pairings in {}", path.display())
+                })?,
+                Err(e) if is_not_found(&e) => HostFile::default(),
+                Err(e) => {
+                    return Err(e).context(format!(
+                        "could not read saved LAN pairings in {}",
+                        path.display()
+                    ));
+                }
+            },
+            None => HostFile::default(),
         };
-        if file.certificate.is_empty() || file.private_key.is_empty() {
+        if file.certificate.is_empty()
+            || file.private_key.is_empty()
+            || crate::lan::check_certificate(&file.certificate).is_err()
+            || file.private_key.len() > crate::lan::MAX_CERTIFICATE
+        {
+            use zeroize::Zeroize;
+            file.private_key.zeroize();
             let cert = rcgen::generate_simple_self_signed(vec![crate::net::CERT_NAME.into()])?;
             file.certificate = cert.cert.der().to_vec();
             file.private_key = cert.signing_key.serialize_der();
@@ -146,7 +167,7 @@ impl HostKeys {
     /// without Tailscale.
     pub fn issue(&self, device: &str, node: &str) -> Result<LanTicket> {
         let key = random()?;
-        let hash = sha256(&key);
+        let hash = sha256(key.as_ref());
         let saved = self.update(|file| {
             let found = file.devices.iter().position(|d| {
                 if node.is_empty() || d.node.is_empty() {
@@ -162,9 +183,9 @@ impl HostKeys {
                     file.devices.last_mut().unwrap()
                 }
             };
-            entry.device = device.to_string();
+            entry.device = crate::tailnet::sanitize_label(device);
             if !node.is_empty() {
-                entry.node = node.to_string();
+                entry.node = crate::tailnet::sanitize_label(node);
             }
             entry.hashes.push(hash);
             let extra = entry.hashes.len().saturating_sub(KEYS_PER_DEVICE);
@@ -217,12 +238,20 @@ impl HostKeys {
 
     /// The device a key was issued to.
     pub fn device_for(&self, key: &LanTicket) -> Option<String> {
-        let hash = sha256(key);
+        let hash = sha256(key.as_ref());
         let file = self.file.lock().unwrap();
-        file.devices
-            .iter()
-            .find(|d| d.hashes.contains(&hash))
-            .map(|d| d.device.clone())
+        // Walk every stored hash so a match's position does not change the cost,
+        // and compare digests in constant time.
+        let mut device = None;
+        for entry in &file.devices {
+            for stored in &entry.hashes {
+                if eq_secret(stored, &hash) {
+                    // Sanitize again for keys issued before labels were cleaned.
+                    device = Some(crate::tailnet::sanitize_label(&entry.device));
+                }
+            }
+        }
+        device
     }
 
     /// Applies `change` and saves when it reports a change. Returns false when
@@ -294,7 +323,12 @@ fn viewer_path() -> Result<PathBuf> {
 
 /// The hosts this computer has saved LAN pairings for.
 pub fn saved_hosts() -> Vec<SavedHost> {
-    viewer_path().map(|p| read_hosts(&p)).unwrap_or_default()
+    viewer_path()
+        .map(|p| {
+            let _ = settings::ensure_private_file(&p);
+            read_hosts(&p)
+        })
+        .unwrap_or_default()
 }
 
 /// The saved pairing for a host name, MagicDNS name or Tailscale address.
@@ -304,27 +338,51 @@ pub fn find_host(query: &str) -> Option<SavedHost> {
 
 /// Saves a pairing, replacing any older one for the same host.
 pub fn remember_host(host: SavedHost) -> Result<()> {
+    crate::lan::check_certificate(&host.certificate)?;
     write_host(&viewer_path()?, host)
 }
 
 fn read_hosts(path: &Path) -> Vec<SavedHost> {
-    fs::read(path)
+    read_bounded(path)
         .ok()
-        .and_then(|bytes| serde_json::from_slice(&bytes).ok())
+        .and_then(|bytes| serde_json::from_slice::<Vec<SavedHost>>(&bytes).ok())
         .unwrap_or_default()
+        .into_iter()
+        .filter(|host| crate::lan::check_certificate(&host.certificate).is_ok())
+        .collect()
+}
+
+fn read_bounded(path: &Path) -> Result<Vec<u8>> {
+    let meta = fs::metadata(path)?;
+    ensure!(
+        meta.len() <= MAX_PAIRING_FILE,
+        "{} is too large to be a LAN pairing file",
+        path.display()
+    );
+    Ok(fs::read(path)?)
+}
+
+fn is_not_found(err: &anyhow::Error) -> bool {
+    err.chain().any(|cause| {
+        cause
+            .downcast_ref::<std::io::Error>()
+            .is_some_and(|io| io.kind() == std::io::ErrorKind::NotFound)
+    })
 }
 
 fn write_host(path: &Path, host: SavedHost) -> Result<()> {
     // Each viewer has its own process. Protect the whole read-modify-write
     // so two viewers pairing with different hosts keep both entries.
     let dir = path.parent().context("missing LAN pairing directory")?;
-    fs::create_dir_all(dir)?;
-    let lock = OpenOptions::new()
-        .read(true)
-        .write(true)
-        .create(true)
-        .truncate(false)
-        .open(dir.join(VIEWER_LOCK))?;
+    settings::ensure_private_dir(dir)?;
+    let mut options = OpenOptions::new();
+    options.read(true).write(true).create(true).truncate(false);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        options.mode(0o600);
+    }
+    let lock = options.open(dir.join(VIEWER_LOCK))?;
     // Keep the lock file in place so all writers lock the same file, even
     // while another viewer is between opening it and acquiring the lock.
     let deadline = Instant::now() + VIEWER_LOCK_TIMEOUT;
@@ -356,8 +414,13 @@ fn write_host(path: &Path, host: SavedHost) -> Result<()> {
 }
 
 fn save(path: &Path, value: &impl Serialize) -> Result<()> {
-    // `atomic_write` writes through a temporary file only this user can read.
-    settings::atomic_write(path, |f| Ok(serde_json::to_writer_pretty(f, value)?))
+    // Keep the data folder owner-only; `atomic_write` then uses a temp file
+    // only this user can read for the key material and host certificate.
+    if let Some(dir) = path.parent() {
+        settings::ensure_private_dir(dir)?;
+    }
+    settings::atomic_write(path, |f| Ok(serde_json::to_writer_pretty(f, value)?))?;
+    settings::ensure_private_file(path)
 }
 
 fn random() -> Result<LanTicket> {
@@ -366,13 +429,25 @@ fn random() -> Result<LanTicket> {
         .secure_random
         .fill(&mut key)
         .map_err(|_| anyhow!("could not generate a LAN key"))?;
-    Ok(key)
+    Ok(LanTicket(key))
 }
 
 fn sha256(bytes: &[u8]) -> Vec<u8> {
     ring::digest::digest(&ring::digest::SHA256, bytes)
         .as_ref()
         .to_vec()
+}
+
+/// Constant-time equality for digests of LAN keys.
+fn eq_secret(a: &[u8], b: &[u8]) -> bool {
+    if a.len() != b.len() {
+        return false;
+    }
+    let mut diff = 0u8;
+    for (left, right) in a.iter().zip(b) {
+        diff |= left ^ right;
+    }
+    diff == 0
 }
 
 fn to_hex(bytes: &[u8]) -> String {
@@ -404,14 +479,17 @@ mod hex {
 mod hex_array {
     use serde::{Deserializer, Serializer, de::Error};
 
-    pub fn serialize<S: Serializer>(bytes: &[u8; 32], s: S) -> Result<S::Ok, S::Error> {
-        super::hex::serialize(bytes, s)
+    use crate::proto::LanTicket;
+
+    pub fn serialize<S: Serializer>(ticket: &LanTicket, s: S) -> Result<S::Ok, S::Error> {
+        super::hex::serialize(ticket.as_bytes(), s)
     }
 
-    pub fn deserialize<'de, D: Deserializer<'de>>(d: D) -> Result<[u8; 32], D::Error> {
-        super::hex::deserialize(d)?
+    pub fn deserialize<'de, D: Deserializer<'de>>(d: D) -> Result<LanTicket, D::Error> {
+        let bytes: [u8; 32] = super::hex::deserialize(d)?
             .try_into()
-            .map_err(|_| D::Error::custom("a key is 32 bytes"))
+            .map_err(|_| D::Error::custom("a key is 32 bytes"))?;
+        Ok(LanTicket(bytes))
     }
 }
 
@@ -446,14 +524,14 @@ mod tests {
         keys.adopt(7, "studio");
         let first = keys.issue("viewer", "n1")?;
         assert_eq!(keys.device_for(&first).as_deref(), Some("viewer"));
-        assert_eq!(keys.device_for(&[0; 32]), None);
+        assert_eq!(keys.device_for(&LanTicket::default()), None);
 
         let reloaded = HostKeys::load_from(Some(path.clone()))?;
         assert_eq!(reloaded.certificate(), keys.certificate());
         assert_eq!(reloaded.name(), "studio");
         assert_eq!(reloaded.device_for(&first).as_deref(), Some("viewer"));
         // The file holds hashes, never the key itself.
-        assert!(!fs::read_to_string(&path)?.contains(&to_hex(&first)));
+        assert!(!fs::read_to_string(&path)?.contains(&to_hex(first.as_bytes())));
 
         let later: Vec<_> = (0..KEYS_PER_DEVICE)
             .map(|_| reloaded.issue("viewer", "n1"))
@@ -463,6 +541,28 @@ mod tests {
 
         reloaded.adopt(8, "studio");
         assert!(!reloaded.has_keys(), "a new Tailscale user starts over");
+        Ok(())
+    }
+
+    #[test]
+    fn oversized_host_file_does_not_regenerate_identity() -> Result<()> {
+        let dir = tempfile::tempdir()?;
+        let path = dir.path().join(HOST_FILE);
+        let keys = HostKeys::load_from(Some(path.clone()))?;
+        keys.adopt(7, "studio");
+        let key = keys.issue("viewer", "n1")?;
+        let before = fs::read(&path)?;
+        fs::write(&path, vec![b'x'; MAX_PAIRING_FILE as usize + 1])?;
+        assert!(
+            HostKeys::load_from(Some(path.clone())).is_err(),
+            "oversized lan-host.json must fail closed"
+        );
+        assert_eq!(fs::read(&path)?, vec![b'x'; MAX_PAIRING_FILE as usize + 1]);
+        // Restore a readable file and confirm the earlier write was the only
+        // content we kept from this test's successful save path.
+        fs::write(&path, &before)?;
+        let reloaded = HostKeys::load_from(Some(path))?;
+        assert_eq!(reloaded.device_for(&key).as_deref(), Some("viewer"));
         Ok(())
     }
 
@@ -522,7 +622,7 @@ mod tests {
             tailscale: Some("100.64.0.9".parse().unwrap()),
             addresses: vec![address.parse().unwrap()],
             certificate: vec![1, 2, 3],
-            key: [key; 32],
+            key: LanTicket([key; 32]),
         };
         write_host(&path, host(1, "192.168.1.6"))?;
         write_host(&path, host(2, "192.168.1.7"))?;
@@ -552,7 +652,7 @@ mod tests {
             tailscale: None,
             addresses: vec![Ipv4Addr::new(192, 168, 1, 2)],
             certificate: vec![1],
-            key: [1; 32],
+            key: LanTicket([1; 32]),
         };
 
         let err = write_host(&path, host.clone()).unwrap_err();
@@ -580,7 +680,7 @@ mod tests {
                 tailscale: None,
                 addresses: vec![Ipv4Addr::new(192, 168, 1, n)],
                 certificate: vec![n],
-                key: [n; 32],
+                key: LanTicket([n; 32]),
             })
             .collect();
         let ready = &std::sync::Barrier::new(hosts.len());

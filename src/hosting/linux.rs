@@ -37,6 +37,23 @@ fn private_directory(dir: &Path, meta: &fs::Metadata) -> Result<()> {
     Ok(())
 }
 
+/// Like [`private_directory`], but closes group/other bits when we own the
+/// directory. Used for folders Computer Link creates, so a leftover `0755`
+/// control dir does not leave sockets and markers world-readable.
+fn ensure_private_directory(dir: &Path) -> Result<()> {
+    let meta = fs::symlink_metadata(dir)?;
+    ensure!(
+        meta.is_dir() && meta.uid() == uid(),
+        "{} must be a directory owned by your account",
+        dir.display()
+    );
+    if meta.mode() & 0o077 != 0 {
+        fs::set_permissions(dir, fs::Permissions::from_mode(0o700))
+            .with_context(|| format!("could not make {} private", dir.display()))?;
+    }
+    private_directory(dir, &fs::symlink_metadata(dir)?)
+}
+
 fn runtime_dir() -> Result<PathBuf> {
     let dir = runtime_dir_named(RUNTIME_NAME)?;
     if let Err(e) = fs::DirBuilder::new()
@@ -46,7 +63,7 @@ fn runtime_dir() -> Result<PathBuf> {
     {
         return Err(e).context("could not create Computer Link's local control directory");
     }
-    private_directory(&dir, &fs::symlink_metadata(&dir)?)?;
+    ensure_private_directory(&dir)?;
     Ok(dir)
 }
 
@@ -62,7 +79,9 @@ fn runtime_dir_named(name: &str) -> Result<PathBuf> {
         .filter(|p| p.is_absolute())
         .or_else(|| system.is_dir().then_some(system));
     Ok(if let Some(root) = root {
-        private_directory(&root, &fs::symlink_metadata(&root)?)?;
+        // Only privatize Computer Link's subdirectory (see `runtime_dir`).
+        // chmod'ing the whole XDG_RUNTIME_DIR fails on non-standard roots and
+        // would block background hosting.
         root.join(name)
     } else {
         PathBuf::from(format!("/tmp/{name}-{}", uid()))
@@ -927,5 +946,23 @@ async fn supervise_until_replaced(login: bool) -> Result<Option<Program>> {
             _ = &mut shutdown => return Ok(None),
         }
         delay = (delay * 2).min(Duration::from_secs(30));
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::os::unix::fs::PermissionsExt;
+
+    #[test]
+    fn ensure_private_directory_closes_group_and_other_bits() -> Result<()> {
+        let dir = tempfile::tempdir()?;
+        let path = dir.path().join("control");
+        fs::create_dir(&path)?;
+        fs::set_permissions(&path, fs::Permissions::from_mode(0o755))?;
+        ensure_private_directory(&path)?;
+        let mode = fs::symlink_metadata(&path)?.mode() & 0o777;
+        assert_eq!(mode, 0o700, "{mode:o}");
+        Ok(())
     }
 }

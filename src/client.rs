@@ -812,7 +812,10 @@ async fn pair_lan(
     .context("LAN pairing failed; update Computer Link on the host")?;
     conn.close(0u32.into(), b"LAN pairing done");
     match response {
-        Some((Reply::LanPair(pair), access)) => Ok((pair, access)),
+        Some((Reply::LanPair(pair), access)) => {
+            lan::check_certificate(&pair.certificate)?;
+            Ok((pair, access))
+        }
         Some((Reply::Refused(reason), _)) => bail!("{reason}"),
         _ => bail!("the host does not support LAN sessions; update Computer Link on the host"),
     }
