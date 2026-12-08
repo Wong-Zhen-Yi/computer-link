@@ -2516,6 +2516,14 @@ mod tests {
             .collect();
         assert_eq!(buttons.len(), 2);
         assert!(buttons[1].y - buttons[0].y >= 52.0, "rows overlap");
+        assert!(
+            buttons.iter().all(|pos| pos.x < 292.0),
+            "sessions stay in the left column: {buttons:?}"
+        );
+        assert!(
+            buttons[0].y < 420.0,
+            "sessions stay above the screen: {buttons:?}"
+        );
         for pressed in [true, false] {
             render(
                 &mut app,

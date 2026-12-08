@@ -1,5 +1,6 @@
-//! The launcher window: device sidebar, the selected device's connection
-//! controls and screen (`screen`), outgoing sessions and the activity bar.
+//! The launcher window: device sidebar (devices, outgoing sessions and this
+//! computer), the selected device's connection controls and screen (`screen`),
+//! and the activity bar.
 
 use std::net::SocketAddr;
 use std::sync::Arc;
@@ -33,6 +34,11 @@ const DASHBOARD_DEFAULT: f32 = 332.0;
 const DASHBOARD_MIN_SCREEN: f32 = 360.0;
 const GAP: f32 = 14.0;
 const SESSION_ROW: f32 = 52.0;
+/// Extra height when a narrow session row puts its buttons under the name.
+const SESSION_BUTTONS: f32 = 36.0;
+/// Below this width a session row uses the column layout. The device column
+/// is 292 points, so its rows always do.
+const SESSION_COLUMN_FROM: f32 = 420.0;
 const TRANSFER_ROW: f32 = 66.0;
 /// The device filter's id, so the list's arrow keys know when it has focus.
 const FILTER: &str = "device_filter";
@@ -267,7 +273,7 @@ impl Gui {
 
         let wide = ui.available_width() >= SIDEBAR_FROM;
         if wide {
-            self.sidebar(ui, &net);
+            self.sidebar(ui, &net, launcher_xid);
         }
         egui::CentralPanel::default()
             .frame(
@@ -565,7 +571,7 @@ impl Gui {
         }
     }
 
-    fn sidebar(&mut self, ui: &mut Ui, net: &Network) {
+    fn sidebar(&mut self, ui: &mut Ui, net: &Network, launcher_xid: Option<u32>) {
         egui::Panel::left("devices")
             .exact_size(RAIL_WIDTH)
             .resizable(false)
@@ -590,19 +596,78 @@ impl Gui {
                 }
                 egui::CentralPanel::default()
                     .frame(egui::Frame::new().inner_margin(Margin::symmetric(8, 0)))
-                    .show(ui, |ui| {
-                        egui::ScrollArea::vertical()
-                            .id_salt("device_list")
-                            .auto_shrink(false)
-                            .show(ui, |ui| {
-                                self.device_list(ui, net);
-                                if !pinned {
-                                    ui.add_space(12.0);
-                                    self.local_controls(ui);
-                                }
-                            });
-                    });
+                    .show(ui, |ui| self.sidebar_body(ui, net, pinned, launcher_xid));
             });
+    }
+
+    /// Devices, then outgoing sessions in the gap above this computer.
+    ///
+    /// Sessions used to sit under the screen, which fills the workspace, so
+    /// they only appeared once that view was scrolled. The column already
+    /// has this gap when only a few computers are listed.
+    fn sidebar_body(
+        &mut self,
+        ui: &mut Ui,
+        net: &Network,
+        pinned: bool,
+        launcher_xid: Option<u32>,
+    ) {
+        let sessions = self.sessions.iter().any(|session| !session.is_transfer());
+        if !pinned || !sessions {
+            egui::ScrollArea::vertical()
+                .id_salt("device_list")
+                .auto_shrink(false)
+                .show(ui, |ui| {
+                    self.device_list(ui, net);
+                    if sessions {
+                        ui.add_space(8.0);
+                        self.sessions_card(ui, launcher_xid, true);
+                    }
+                    if !pinned {
+                        ui.add_space(12.0);
+                        self.local_controls(ui);
+                    }
+                });
+            return;
+        }
+
+        // Keep a few device rows on screen, and give the rest of the gap to
+        // the sessions. Each list scrolls on its own.
+        let available = ui.available_height();
+        let wanted = self.sidebar_sessions_height();
+        let min_list = 96.0;
+        let gap = 8.0;
+        let reserve = wanted.min((available - min_list - gap).max(72.0));
+        let list_max = (available - reserve - gap).max(min_list);
+        egui::ScrollArea::vertical()
+            .id_salt("device_list")
+            .auto_shrink([false, true])
+            .max_height(list_max)
+            .show(ui, |ui| self.device_list(ui, net));
+        ui.add_space(gap);
+        egui::ScrollArea::vertical()
+            .id_salt("sidebar_sessions")
+            .auto_shrink([false, true])
+            .max_height(ui.available_height().max(0.0))
+            .show(ui, |ui| self.sessions_card(ui, launcher_xid, true));
+    }
+
+    /// Height of the sessions card in the device column, so the device list
+    /// can leave that room instead of pushing the card below the fold.
+    fn sidebar_sessions_height(&self) -> f32 {
+        let mut height = 44.0;
+        let mut count = 0usize;
+        for session in &self.sessions {
+            if session.is_transfer() {
+                continue;
+            }
+            if count > 0 {
+                height += 1.0;
+            }
+            count += 1;
+            height += sidebar_row_height(session);
+        }
+        height
     }
 
     /// The address field and this computer's hosting controls.
@@ -1306,8 +1371,9 @@ impl Gui {
         );
         ui.add_space(GAP - ui.spacing().item_spacing.y);
 
-        // The screen takes whatever the backups and active transfers lists leave;
-        // active desktop sessions appear below without shrinking the screen card.
+        // The screen takes whatever the backups and active transfers lists leave.
+        // With the sidebar open, sessions live in that column. Folded, they
+        // sit below the screen and don't shrink it.
         let transfers = if active_transfers == 0 {
             0.0
         } else {
@@ -1343,9 +1409,9 @@ impl Gui {
             ui.add_space(GAP - ui.spacing().item_spacing.y);
             self.transfers_card(ui, me, can_share, host_transfers, None);
         }
-        if desktop_sessions > 0 {
+        if !wide && desktop_sessions > 0 {
             ui.add_space(GAP - ui.spacing().item_spacing.y);
-            self.sessions_card(ui, launcher_xid);
+            self.sessions_card(ui, launcher_xid, false);
         }
     }
 
@@ -1653,7 +1719,7 @@ impl Gui {
             });
     }
 
-    fn sessions_card(&mut self, ui: &mut Ui, launcher_xid: Option<u32>) {
+    fn sessions_card(&mut self, ui: &mut Ui, launcher_xid: Option<u32>, compact: bool) {
         let mut dismiss = None;
         widgets::card(ui, None, |ui| {
             let count = self.sessions.iter().filter(|s| !s.is_transfer()).count();
@@ -1661,9 +1727,9 @@ impl Gui {
                 .sessions
                 .iter_mut()
                 .any(|s| s.is_desktop() && s.proc.running());
-            // Inline chips need a wide header; otherwise wrap them below so a
-            // folded window still lists every shortcut.
-            let inline_shortcuts = desktop && ui.available_width() >= SIDEBAR_FROM;
+            // Inline chips need a wide header. The device column keeps the
+            // info icon; a folded window wraps the chips under the heading.
+            let inline_shortcuts = desktop && !compact && ui.available_width() >= SIDEBAR_FROM;
             widgets::card_header(
                 ui,
                 None,
@@ -1692,7 +1758,7 @@ impl Gui {
                     }
                 },
             );
-            if desktop && !inline_shortcuts {
+            if desktop && !inline_shortcuts && !compact {
                 let small = |text: &str| RichText::new(text).small().color(theme::FAINT);
                 egui::Frame::new()
                     .inner_margin(Margin {
@@ -1964,8 +2030,226 @@ fn device_summary(
     );
 }
 
+fn route_badge(route: &str, relayed: bool) -> Option<(&str, Color32, Color32)> {
+    match route {
+        "" => None,
+        "Tailscale" if relayed => Some(("Tailscale relay", theme::AMBER, theme::AMBER_SOFT)),
+        "LAN" => Some((LOCAL_NETWORK_LABEL, theme::GREEN, theme::GREEN_SOFT)),
+        "Wi-Fi" | "Ethernet" | "LAN + Wi-Fi" => Some((route, theme::GREEN, theme::GREEN_SOFT)),
+        _ => Some((route, theme::MUTED, theme::RAISED)),
+    }
+}
+
+fn session_action(running: bool, desktop: bool) -> (&'static str, Kind) {
+    match (running, desktop) {
+        (false, _) => ("Dismiss", Kind::Ghost),
+        (true, true) => ("Disconnect", Kind::Danger),
+        _ => ("Stop", Kind::Normal),
+    }
+}
+
+/// Row height in the device column. Show and Mute sit under the name; a
+/// single Dismiss or Stop stays on the name's row.
+fn sidebar_row_height(session: &Session) -> f32 {
+    let running = session.proc.child.is_some() && session.proc.exited.is_none();
+    let status = session.proc.status();
+    let desktop = running && session.is_desktop();
+    if desktop && (!status.route.is_empty() || status.audio) {
+        SESSION_ROW + SESSION_BUTTONS
+    } else {
+        SESSION_ROW
+    }
+}
+
+enum ColumnCommand {
+    Show,
+    Mute,
+    Primary,
+}
+
+/// A session row for the device column. Show and Mute move under the name
+/// when they would cover it.
+fn session_row_column(ui: &mut Ui, session: &mut Session, launcher_xid: Option<u32>) -> bool {
+    let running = session.proc.running();
+    let status = session.proc.status();
+    let state = session.proc.display_state(running, &status);
+    let waiting = state.starts_with("Connecting") || state.starts_with("No shared");
+    let desktop = running && session.is_desktop();
+    let (action, kind) = session_action(running, session.is_desktop());
+    let primary_tip = if desktop {
+        "Ctrl+Alt+Q in the session window".to_owned()
+    } else {
+        String::new()
+    };
+
+    let mut commands = Vec::new();
+    if desktop && !status.route.is_empty() {
+        commands.push((
+            Button::new("Show"),
+            format!("Ask the system to show {}'s session window", session.device),
+            ColumnCommand::Show,
+        ));
+    }
+    if desktop && status.audio {
+        let label = if status.muted { "Unmute" } else { "Mute" };
+        commands.push((
+            Button::new(label),
+            "Ctrl+Alt+M in the session window".to_owned(),
+            ColumnCommand::Mute,
+        ));
+    }
+    commands.push((
+        Button::new(action).kind(kind),
+        primary_tip,
+        ColumnCommand::Primary,
+    ));
+
+    let gap = 8.0;
+    let buttons_w: f32 = commands
+        .iter()
+        .map(|(button, _, _)| button.width(ui))
+        .sum::<f32>()
+        + gap * commands.len().saturating_sub(1) as f32;
+    let name_room = ui.available_width() - 48.0 - buttons_w;
+    let stacked = name_room < 72.0;
+    let height = if stacked {
+        SESSION_ROW + SESSION_BUTTONS
+    } else {
+        SESSION_ROW
+    };
+    let (rect, response) = widgets::row(ui, height, Sense::hover());
+    let painter = ui.painter();
+    let text_mid = if stacked {
+        rect.top() + SESSION_ROW / 2.0
+    } else {
+        rect.center().y
+    };
+    let dot = if !running {
+        theme::FAINT
+    } else if waiting {
+        theme::AMBER
+    } else {
+        theme::GREEN
+    };
+    painter.circle_filled(pos2(rect.left() + 18.0, text_mid), 4.0, dot);
+
+    let name_x = rect.left() + 34.0;
+    let text_right = if stacked {
+        rect.right() - 14.0
+    } else {
+        rect.right() - 14.0 - buttons_w - gap
+    };
+    let name_w = (text_right - name_x).max(0.0);
+    widgets::text(
+        painter,
+        pos2(name_x, text_mid - 9.0),
+        Align2::LEFT_CENTER,
+        session.device.clone(),
+        theme::semibold(13.0),
+        if running { theme::TEXT } else { theme::MUTED },
+        name_w,
+    );
+
+    let badge = route_badge(&status.route, status.relayed);
+    let badge_w = badge
+        .map(|(label, _, _)| widgets::text_width(ui, label, theme::semibold(11.0)).ceil() + 14.0)
+        .unwrap_or(0.0);
+    let badge_gap = if badge_w > 0.0 { 6.0 } else { 0.0 };
+    let detail_w = (name_w - badge_w - badge_gap).max(0.0);
+    let font = theme::regular(11.5);
+    let with_size = if status.size.is_empty() {
+        None
+    } else {
+        Some(format!("{} · {} · {state}", session.mode, status.size))
+    };
+    let candidates = [
+        with_size,
+        Some(format!("{} · {state}", session.mode)),
+        Some(state.clone()),
+    ];
+    let detail = candidates
+        .into_iter()
+        .flatten()
+        .find(|line| widgets::text_width(ui, line, font.clone()) <= detail_w)
+        .unwrap_or_else(|| state.clone());
+    let drawn = widgets::text(
+        painter,
+        pos2(name_x, text_mid + 10.0),
+        Align2::LEFT_CENTER,
+        detail,
+        font,
+        theme::MUTED,
+        detail_w,
+    );
+    if let Some((label, color, fill)) = badge
+        && name_w >= badge_w
+    {
+        let x = if detail_w > 8.0 {
+            drawn.right() + badge_gap
+        } else {
+            name_x
+        };
+        widgets::paint_badge(painter, pos2(x, text_mid + 10.0), label, color, fill);
+    }
+
+    let details = [state.as_str(), &status.stats, &status.files]
+        .into_iter()
+        .filter(|line| !line.is_empty())
+        .collect::<Vec<_>>()
+        .join("\n");
+    if !details.is_empty() {
+        response.on_hover_text(details);
+    }
+
+    let mut right = rect.right() - 14.0;
+    let button_y = if stacked {
+        rect.bottom() - 32.0
+    } else {
+        rect.center().y - 14.0
+    };
+    let mut show = false;
+    let mut mute = false;
+    let mut primary = false;
+    for (button, tip, command) in commands.into_iter().rev() {
+        let width = button.width(ui);
+        right -= width;
+        let button_rect = Rect::from_min_size(pos2(right, button_y), vec2(width, 28.0));
+        let mut response = widgets::place(ui, button_rect, button);
+        if !tip.is_empty() {
+            response = response.on_hover_text(tip);
+        }
+        if response.clicked() {
+            match command {
+                ColumnCommand::Show => show = true,
+                ColumnCommand::Mute => mute = true,
+                ColumnCommand::Primary => primary = true,
+            }
+        }
+        right -= gap;
+    }
+    if show {
+        session.proc.show_window(launcher_xid);
+    }
+    if mute {
+        session
+            .proc
+            .command(if status.muted { "unmute" } else { "mute" });
+    }
+    if primary {
+        if running {
+            session.proc.stop();
+        } else {
+            return true;
+        }
+    }
+    false
+}
+
 /// One outgoing session. Returns whether a finished one was dismissed.
 fn session_row(ui: &mut Ui, session: &mut Session, launcher_xid: Option<u32>) -> bool {
+    if ui.available_width() < SESSION_COLUMN_FROM {
+        return session_row_column(ui, session, launcher_xid);
+    }
     let running = session.proc.running();
     let status = session.proc.status();
     let state = session.proc.display_state(running, &status);
@@ -1982,11 +2266,7 @@ fn session_row(ui: &mut Ui, session: &mut Session, launcher_xid: Option<u32>) ->
     };
     painter.circle_filled(pos2(rect.left() + 18.0, middle), 4.0, dot);
 
-    let (action, kind) = match (running, session.is_desktop()) {
-        (false, _) => ("Dismiss", Kind::Ghost),
-        (true, true) => ("Disconnect", Kind::Danger),
-        _ => ("Stop", Kind::Normal),
-    };
+    let (action, kind) = session_action(running, session.is_desktop());
     let button = Button::new(action).kind(kind);
     let button_size = vec2(button.width(ui), 28.0);
     let button_rect = Rect::from_min_size(
@@ -2061,15 +2341,7 @@ fn session_row(ui: &mut Ui, session: &mut Session, launcher_xid: Option<u32>) ->
     }
 
     let state_x = name_x + name_width + 14.0;
-    let badge = match status.route.as_str() {
-        "" => None,
-        "Tailscale" if status.relayed => Some(("Tailscale relay", theme::AMBER, theme::AMBER_SOFT)),
-        "LAN" => Some((LOCAL_NETWORK_LABEL, theme::GREEN, theme::GREEN_SOFT)),
-        route @ ("Wi-Fi" | "Ethernet" | "LAN + Wi-Fi") => {
-            Some((route, theme::GREEN, theme::GREEN_SOFT))
-        }
-        route => Some((route, theme::MUTED, theme::RAISED)),
-    };
+    let badge = route_badge(&status.route, status.relayed);
     let badge_width = if badge.is_some() { 104.0 } else { 0.0 };
     let state_width = right - state_x - badge_width;
     let second = !status.files.is_empty();
@@ -2675,7 +2947,7 @@ mod tests {
             refreshing: false,
             probe_port: None,
         };
-        let output = ctx.run_ui(
+        let mut output = ctx.run_ui(
             egui::RawInput {
                 screen_rect: Some(Rect::from_min_size(egui::Pos2::ZERO, vec2(560.0, 720.0))),
                 ..Default::default()
@@ -2716,6 +2988,7 @@ mod tests {
             }),
             "empty selection hint should work for the Device menu; got {texts:?}"
         );
+        output.textures_delta.clear();
     }
 
     #[test]
