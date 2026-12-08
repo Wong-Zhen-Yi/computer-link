@@ -502,6 +502,7 @@ fn rising(prev: u64, now: u64, secs: f64) -> Option<f64> {
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
+#[cfg_attr(not(target_os = "linux"), allow(dead_code))]
 enum RaplKind {
     Package,
     Dram,
@@ -515,6 +516,7 @@ struct RaplSample {
     range: u64,
 }
 
+#[cfg_attr(not(target_os = "linux"), allow(dead_code))]
 fn rapl_kind(name: &str) -> Option<RaplKind> {
     if name.starts_with("psys") {
         Some(RaplKind::Psys)

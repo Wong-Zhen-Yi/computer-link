@@ -601,6 +601,7 @@ pub(crate) fn find_program(name: &str) -> Option<PathBuf> {
 }
 
 /// A command's standard output, if it ran and succeeded.
+#[cfg_attr(target_os = "macos", allow(dead_code))]
 fn output(program: impl AsRef<std::ffi::OsStr>, args: &[&str]) -> Option<String> {
     let mut command = Command::new(program);
     #[cfg(windows)]

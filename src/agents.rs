@@ -143,12 +143,14 @@ impl Agent {
 
     /// Removes the agent's Computer Link server. Returns whether one was
     /// removed.
+    #[cfg_attr(target_os = "macos", allow(dead_code))]
     pub fn unregister(self) -> Result<bool> {
         self.remove(NAME)
     }
 
     /// Removes the server called `name` if it runs Computer Link. Returns
     /// whether it was removed.
+    #[cfg_attr(target_os = "macos", allow(dead_code))]
     fn remove(self, name: &str) -> Result<bool> {
         match self {
             Agent::Claude => {
@@ -367,6 +369,7 @@ fn codex_register(text: &str, exe: &Path) -> Result<String> {
 
 /// `text` without an `[mcp_servers.<name>]` that runs Computer Link, or `None` when
 /// there is nothing to remove.
+#[cfg_attr(target_os = "macos", allow(dead_code))]
 fn codex_unregister(text: &str, name: &str) -> Result<Option<String>> {
     match codex_entry(text, name)? {
         Some(entry) if is_program(Path::new(&entry.command)) => {}

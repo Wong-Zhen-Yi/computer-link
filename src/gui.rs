@@ -67,6 +67,7 @@ pub fn check_display() -> Result<()> {
 }
 
 /// Opens a window for one session. It does not count as the launcher.
+#[cfg_attr(target_os = "macos", allow(dead_code))]
 pub fn run(launch: Launch) -> Result<()> {
     check_display()?;
     open_window(Some(launch), None)

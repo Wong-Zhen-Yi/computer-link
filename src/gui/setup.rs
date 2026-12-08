@@ -13,6 +13,7 @@ use super::{Gui, split_log_line, theme};
 
 /// What the dialog last ran.
 #[derive(Clone, Copy, PartialEq)]
+#[cfg_attr(target_os = "macos", allow(dead_code))]
 enum Job {
     Check,
     Fix,

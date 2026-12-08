@@ -110,21 +110,32 @@ impl Control {
                 continue;
             }
             let request = tokio::time::timeout(Duration::from_millis(300), peer.read_u8()).await;
-            let current = state.borrow().clone();
-            if matches!(request, Ok(Ok(OP_STOP))) {
-                let _ = stop.send(());
-                return;
-            }
-            if matches!(request, Ok(Ok(OP_STATUS)))
-                && let Ok(data) = serde_json::to_vec(&current)
-            {
-                let _ =
-                    tokio::time::timeout(Duration::from_millis(300), peer.write_all(&data)).await;
-            } else if matches!(request, Ok(Ok(OP_TRANSFERS)))
-                && let Ok(data) = serde_json::to_vec(&crate::transfer::active_transfers())
-            {
-                let _ =
-                    tokio::time::timeout(Duration::from_millis(300), peer.write_all(&data)).await;
+            let Ok(Ok(byte)) = request else {
+                continue;
+            };
+            match ControlOp::from_byte(byte) {
+                Some(ControlOp::Stop) => {
+                    let _ = stop.send(());
+                    return;
+                }
+                Some(ControlOp::Status) => {
+                    let current = state.borrow().clone();
+                    if let Ok(data) = control::encode_state(&current) {
+                        let _ =
+                            tokio::time::timeout(Duration::from_millis(300), peer.write_all(&data))
+                                .await;
+                    }
+                }
+                Some(ControlOp::Transfers) => {
+                    if let Ok(data) =
+                        control::encode_transfers(&crate::transfer::active_transfers())
+                    {
+                        let _ =
+                            tokio::time::timeout(Duration::from_millis(300), peer.write_all(&data))
+                                .await;
+                    }
+                }
+                None => {}
             }
         }
     }
@@ -162,10 +173,8 @@ async fn request(socket: &Path, op: u8) -> Result<Option<State>> {
             .await?;
         if op == OP_STOP {
             Ok(Some(State::Stopped))
-        } else if data.is_empty() {
-            Ok(None)
         } else {
-            Ok(Some(serde_json::from_slice(&data)?))
+            Ok(Some(control::decode_state(&data)?))
         }
     })
     .await
@@ -272,10 +281,7 @@ async fn request_transfers(socket: &Path) -> Result<Vec<crate::transfer::ActiveT
             .take(MAX_TRANSFERS_BYTES as u64)
             .read_to_end(&mut data)
             .await?;
-        if data.is_empty() {
-            return Ok(Vec::new());
-        }
-        Ok(serde_json::from_slice(&data)?)
+        control::decode_transfers(&data)
     })
     .await
     .context("local host control did not respond")?

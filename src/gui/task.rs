@@ -44,6 +44,7 @@ impl<T: Send + 'static> BgTask<T> {
 
     /// Spawns a dedicated OS thread (for native dialogs or blocking OS probes)
     /// and wakes egui when done.
+    #[cfg_attr(not(any(target_os = "linux", windows)), allow(dead_code))]
     pub(super) fn spawn_thread<F>(ctx: &egui::Context, work: F) -> Self
     where
         F: FnOnce() -> T + Send + 'static,
