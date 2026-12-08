@@ -42,6 +42,9 @@ pub(super) enum ActivityEvent {
     Cancel,
 }
 
+/// Room kept under the readings so Activity stays on screen and its list can scroll.
+const ACTIVITY_RESERVE: f32 = 96.0;
+
 const CPU_HOT: u8 = 85;
 const GPU_HOT: u8 = 83;
 const DRIVE_HOT: u8 = 70;
@@ -87,35 +90,25 @@ pub(super) fn show(
             },
             |_| {},
         );
-        let remaining = ui.available_height();
-        egui::ScrollArea::vertical()
-            .id_salt("hardware")
-            .auto_shrink([false, false])
-            .max_height(remaining)
+        egui::Frame::new()
+            .inner_margin(Margin::symmetric(14, 10))
             .show(ui, |ui| {
-                egui::Frame::new()
-                    .inner_margin(Margin::symmetric(14, 10))
-                    .show(ui, |ui| {
-                        ui.set_width(ui.available_width());
-                        ui.spacing_mut().item_spacing.y = 3.0;
-                        match snap.as_ref() {
-                            Some(snap) => body(ui, target, snap, activity),
-                            None if target.is_empty() => {
-                                note(ui, "Select a computer to see its hardware.");
-                                None
-                            }
-                            None => {
-                                note(
-                                    ui,
-                                    &format!(
-                                        "{target} isn't hosting, so its hardware can't be shown."
-                                    ),
-                                );
-                                None
-                            }
-                        }
-                    })
-                    .inner
+                ui.set_width(ui.available_width());
+                ui.spacing_mut().item_spacing.y = 3.0;
+                match snap.as_ref() {
+                    Some(snap) => body(ui, target, snap, activity),
+                    None if target.is_empty() => {
+                        note(ui, "Select a computer to see its hardware.");
+                        None
+                    }
+                    None => {
+                        note(
+                            ui,
+                            &format!("{target} isn't hosting, so its hardware can't be shown."),
+                        );
+                        None
+                    }
+                }
             })
             .inner
     })
@@ -131,6 +124,39 @@ fn body(
     snap: &Snapshot,
     activity: &ActivityControls,
 ) -> Option<ActivityEvent> {
+    // The readings do not scroll. Once they are taller than the card, keep a
+    // strip for Activity and clip the rest. Until then the area shrinks to the
+    // readings, so a card that fits them shows every one.
+    let available = ui.available_height();
+    let reserve = ACTIVITY_RESERVE.min(available);
+    let height_id = ui.scope_id().with("hardware_readings_height");
+    let remembered = ui
+        .data(|data| data.get_temp::<f32>(height_id))
+        .unwrap_or(0.0);
+    let cap = if remembered > available {
+        (available - reserve).max(0.0)
+    } else {
+        available
+    };
+    let output = egui::ScrollArea::vertical()
+        .id_salt("hardware_readings")
+        .auto_shrink([false, true])
+        .max_height(cap)
+        .scroll_bar_visibility(egui::scroll_area::ScrollBarVisibility::AlwaysHidden)
+        .scroll_source(egui::scroll_area::ScrollSource::NONE)
+        .show(ui, |ui| {
+            ui.set_width(ui.available_width());
+            readings(ui, target, snap);
+        });
+    let height = output.content_size.y;
+    ui.data_mut(|data| data.insert_temp(height_id, height));
+    if remembered <= available && height > available {
+        ui.ctx().request_repaint();
+    }
+    activity_section(ui, target, &snap.processes, activity)
+}
+
+fn readings(ui: &mut Ui, target: &str, snap: &Snapshot) {
     let cpu_right = temp_text(snap.cpu_celsius);
     let cpu_color = snap
         .cpu_celsius
@@ -227,8 +253,6 @@ fn body(
         }
         None => {}
     }
-
-    activity_section(ui, target, &snap.processes, activity)
 }
 
 fn activity_section(
@@ -253,14 +277,23 @@ fn activity_section(
         );
         return None;
     }
-    let mut event = None;
-    for process in processes {
-        ui.add_space(4.0);
-        if let Some(clicked) = activity_row(ui, target, process, controls) {
-            event = Some(clicked);
-        }
-    }
-    event
+    let remaining = ui.available_height().max(0.0);
+    egui::ScrollArea::vertical()
+        .id_salt("hardware_activity")
+        .auto_shrink([false, true])
+        .max_height(remaining)
+        .show(ui, |ui| {
+            ui.set_width(ui.available_width());
+            let mut event = None;
+            for process in processes {
+                ui.add_space(4.0);
+                if let Some(clicked) = activity_row(ui, target, process, controls) {
+                    event = Some(clicked);
+                }
+            }
+            event
+        })
+        .inner
 }
 
 fn activity_row(
@@ -581,6 +614,96 @@ mod tests {
             total: 1,
             celsius: None,
         }
+    }
+
+    #[test]
+    fn activity_stays_on_screen_when_the_readings_overflow() {
+        let ctx = egui::Context::default();
+        super::super::theme::apply(&ctx);
+        let snap = hardware::Snapshot {
+            cpu_percent: Some(12),
+            cpu_celsius: Some(40),
+            memory_used: Some(4 << 30),
+            memory_total: Some(16 << 30),
+            drives: (0..8)
+                .map(|i| Drive {
+                    mount: format!("/disk{i}"),
+                    disk: format!("Disk {i}"),
+                    used: 1,
+                    total: 2,
+                    celsius: None,
+                })
+                .collect(),
+            power_watts: Some(40.0),
+            processes: (0..8)
+                .map(|i| HostProcess {
+                    pid: i,
+                    name: format!("proc{i}"),
+                    cpu_percent: Some(3),
+                    memory: 1 << 20,
+                    own: false,
+                })
+                .collect(),
+            ..hardware::Snapshot::default()
+        };
+        let (load, hardware, activity) = snap.to_host();
+        let reading = crate::load::Reading {
+            load,
+            hardware,
+            activity,
+        };
+        let controls = ActivityControls {
+            confirm: None,
+            busy: false,
+            error: None,
+        };
+        let texts_at = |height: f32| {
+            let mut output = ctx.run_ui(
+                egui::RawInput {
+                    screen_rect: Some(egui::Rect::from_min_size(
+                        egui::Pos2::ZERO,
+                        vec2(332.0, height),
+                    )),
+                    ..Default::default()
+                },
+                |ui| {
+                    show(ui, "room-pc", Some(&reading), &controls);
+                },
+            );
+            output.textures_delta.clear();
+            output
+                .shapes
+                .iter()
+                .filter_map(|shape| match &shape.shape {
+                    egui::Shape::Text(text) => Some((text.pos, text.galley.job.text.clone())),
+                    _ => None,
+                })
+                .collect::<Vec<_>>()
+        };
+        let at = |texts: &[(egui::Pos2, String)], label: &str| {
+            texts
+                .iter()
+                .find(|(_, text)| text == label)
+                .map(|(pos, _)| *pos)
+        };
+
+        // Measure, then lay out. A tall column keeps Power and Activity.
+        texts_at(980.0);
+        let tall = texts_at(980.0);
+        let power = at(&tall, "Power").expect("Power missing");
+        let activity = at(&tall, "Activity").expect("Activity missing");
+        assert!(power.y < activity.y, "Power should stay above Activity");
+        assert!(activity.y < 980.0, "Activity below the tall column");
+
+        // A short column still shows Activity. The lower readings may be cut off.
+        let short = texts_at(360.0);
+        let activity = at(&short, "Activity").expect("Activity missing on a short column");
+        assert!(
+            activity.y + 18.0 < 360.0,
+            "Activity fell off the short column: {activity:?}"
+        );
+        let cpu = at(&short, "CPU").expect("CPU missing");
+        assert!(cpu.y < activity.y, "CPU should stay above Activity");
     }
 
     #[test]

@@ -366,7 +366,9 @@ window acts on it.
   shows a rough $/hour at $0.15/kWh. Under that, **Activity** lists the
   processes using the most CPU or memory. **Stop** asks that computer to end
   one, after a confirmation. It will not stop Computer Link itself, and a
-  process that has already exited is left alone. Anything the dashboard can't
+  process that has already exited is left alone. The readings above that list
+  stay in place, and only the list scrolls. A short column cuts off the lower
+  readings so the list stays on screen. Anything the dashboard can't
   measure is left out or shown as a dash. Hover a shortened disk path to read
   the full mount.
   Older hosts that only report CPU and GPU still show those. Drag the column's
