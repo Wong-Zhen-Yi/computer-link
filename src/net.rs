@@ -59,6 +59,24 @@ const KEEP_ALIVE: Duration = Duration::from_secs(2);
 /// still ends inside that window, and the viewer then reconnects.
 const IDLE_TIMEOUT: Duration = Duration::from_secs(20);
 
+/// Quinn's pacer emits a burst of `(window * 2 ms) / rtt`, and never more
+/// than 256 packets. A game frame is larger than a 1 ms LAN's
+/// bandwidth-delay product, so a small window trickles the frame out and the
+/// decoder waits for the last packet. 400 KB reaches that 256-packet cap at a
+/// couple of milliseconds of round trip, so the opening frames leave in one
+/// burst and BBR measures the line rate instead of the trickle. Tailscale and
+/// file transfers keep Quinn's default window: a wide burst there fills a
+/// tunnel or a shared link.
+const LAN_VIDEO_BURST: u64 = 400 * 1024;
+
+fn desktop_bbr(traffic: Traffic, tailnet: bool) -> quinn::congestion::BbrConfig {
+    let mut bbr = quinn::congestion::BbrConfig::default();
+    if traffic == Traffic::Desktop && !tailnet {
+        bbr.initial_window(LAN_VIDEO_BURST);
+    }
+    bbr
+}
+
 fn transport(traffic: Traffic, tailnet: bool) -> Arc<quinn::TransportConfig> {
     let mut t = quinn::TransportConfig::default();
     t.keep_alive_interval(Some(KEEP_ALIVE))
@@ -80,15 +98,18 @@ fn transport(traffic: Traffic, tailnet: bool) -> Arc<quinn::TransportConfig> {
         // app-limited, so on Wi-Fi or Tailscale the window shrinks below a
         // frame's worth and paces each frame out over several milliseconds.
         // `pacer::Pacer` also reads `cwnd` as BBR's (about 2 x BDP).
-        .congestion_controller_factory(Arc::new(quinn::congestion::BbrConfig::default()));
+        .congestion_controller_factory(Arc::new(desktop_bbr(traffic, tailnet)));
     if traffic == Traffic::Desktop {
         // Every video frame has its own stream (`framelink`). Send them in the
         // order they were written, not interleaved, so the oldest frame, which
         // the next one needs to decode, arrives first. A few hundred streams
         // cover frames still waiting to be read and cancelled ones.
+        // A LAN hop ACKs a millisecond sooner than Tailscale. The frame is
+        // shown when it arrives; the shorter delay only speeds loss detection.
         let mut ack = quinn::AckFrequencyConfig::default();
+        let ack_delay = if tailnet { 2 } else { 1 };
         ack.ack_eliciting_threshold(quinn::VarInt::from_u32(1))
-            .max_ack_delay(Some(Duration::from_millis(2)))
+            .max_ack_delay(Some(Duration::from_millis(ack_delay)))
             .reordering_threshold(quinn::VarInt::from_u32(1));
         t.send_fairness(false)
             .max_concurrent_uni_streams(quinn::VarInt::from_u32(512))
@@ -458,6 +479,18 @@ mod tests {
         viewer?;
         host?;
         Ok(())
+    }
+
+    #[test]
+    fn lan_video_starts_with_a_wider_burst_than_tailscale() {
+        use quinn::congestion::ControllerFactory;
+        let now = std::time::Instant::now();
+        let lan = std::sync::Arc::new(desktop_bbr(Traffic::Desktop, false)).build(now, 1200);
+        let wan = std::sync::Arc::new(desktop_bbr(Traffic::Desktop, true)).build(now, 1200);
+        let files = std::sync::Arc::new(desktop_bbr(Traffic::Files, false)).build(now, 1200);
+        assert!(lan.initial_window() >= LAN_VIDEO_BURST);
+        assert!(lan.initial_window() > wan.initial_window());
+        assert_eq!(files.initial_window(), wan.initial_window());
     }
 
     #[test]

@@ -1279,15 +1279,48 @@ fn start_video(
         }
         // Leave time for each fallback, including x264, even when a GPU encoder stalls.
         let budget = (remaining / (encoders.len() - i) as u32).min(Duration::from_secs(4));
-        let fps = media::session_fps(enc, settings.profile, viewer.max_fps);
+        let want = media::session_fps(enc, settings.policy(), viewer.max_fps);
+        let base = settings.profile.fps();
+        // A 120 fps pipeline that the capture element cannot negotiate must
+        // not consume the whole startup budget. Give it a short try, then 60.
+        let first_budget = if want > base {
+            budget.min(Duration::from_millis(1500))
+        } else {
+            budget
+        };
         match try_video(
             enc,
             settings,
-            fps,
+            want,
             clock,
             frames.clone(),
             ready.clone(),
-            budget,
+            first_budget,
+            cancelled,
+        ) {
+            Ok(video) => return Ok(video),
+            Err(e) if want > base => {
+                log::warn!("{enc} at {want} fps did not start ({e:#}); retrying at {base} fps");
+            }
+            Err(e) => {
+                log::warn!("encoder {enc} did not work: {e:#}");
+                last = e;
+                continue;
+            }
+        }
+        let remaining = deadline.saturating_duration_since(Instant::now());
+        if remaining.is_zero() {
+            last = anyhow!("{enc} at {want} fps used the startup budget");
+            continue;
+        }
+        match try_video(
+            enc,
+            settings,
+            base,
+            clock,
+            frames.clone(),
+            ready.clone(),
+            remaining.min(budget),
             cancelled,
         ) {
             Ok(video) => return Ok(video),
@@ -1314,6 +1347,7 @@ fn try_video(
     cancelled: &AtomicBool,
 ) -> Result<Video> {
     let deadline = Instant::now() + budget;
+    let settings = settings.with_capture_fps(fps);
     let mut pipe = Pipe::parse(&media::host_video(encoder, fps))?;
     let enc = pipe.get("enc")?;
     let ignored = media::configure_encoder(&enc, encoder, settings);
@@ -1358,7 +1392,7 @@ fn try_video(
                 let host_timings =
                     timing_cb.wire_timings(buffer.pts().map(|pts| pts.nseconds()), Instant::now());
                 // Hold off enqueueing until the viewer has Accepted and VideoOut::stream
-                // is running, so startup frames don't overflow the 4-frame queue while
+                // is running, so startup frames don't overflow the frame queue while
                 // audio and input initialize.
                 if !ready.load(Ordering::Acquire) {
                     return Ok(gst::FlowSuccess::Ok);
@@ -1791,7 +1825,7 @@ impl Desktop {
     ) -> Startup {
         tokio::pin!(closed);
         let profile = encoder_settings.profile;
-        let (frames_tx, frames_rx) = mpsc::channel(4);
+        let (frames_tx, frames_rx) = mpsc::channel(profile.encoded_queue_slots());
         let video_ready = Arc::new(AtomicBool::new(false));
         let (audio_failed, audio_errors) = mpsc::unbounded_channel::<String>();
         let cancelled = Arc::new(AtomicBool::new(false));

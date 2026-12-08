@@ -1092,7 +1092,7 @@ struct Playout {
 }
 
 impl Playout {
-    fn new(profile: Profile) -> Self {
+    fn new(profile: Profile, fps: u32) -> Self {
         let clock = gst::SystemClock::obtain();
         let base = clock.time();
         Self {
@@ -1100,7 +1100,7 @@ impl Playout {
             base,
             shared: Mutex::new(SlidingMin::default()),
             video: Mutex::new(SlidingMin::default()),
-            delay_ns: profile.viewer_playback().playout_delay_ms as i64 * 1_000_000,
+            delay_ns: profile.viewer_playback_at(fps).playout_delay_ms as i64 * 1_000_000,
         }
     }
 
@@ -1584,11 +1584,11 @@ impl App {
         };
 
         let profile = self.session.profile;
-        let playout = Arc::new(Playout::new(profile));
+        let playout = Arc::new(Playout::new(profile, self.session.fps));
         let telemetry = ViewerTelemetry::new();
 
         let mut video = Pipe::parse(&media::client_video(self.decoder(), profile))?;
-        media::configure_client_video(&video, profile)?;
+        media::configure_client_video(&video, profile, self.session.fps)?;
         playout.attach(&video);
         let sink = video.get("sink")?;
         let sink_pad = sink
@@ -2752,23 +2752,22 @@ async fn receive_gamepad_rumble(
     }
 }
 
-/// Opus packet frame duration sent by the host (`opusenc frame-size=10`).
-const AUDIO_FRAME_US: u64 = 10_000;
 /// Maximum consecutive missing audio packets to conceal with PLC.
 const MAX_PLC_FRAMES: u64 = 6;
 
-/// How many 10 ms Opus packets were lost between `prev_ts` and `ts`, or `None`
-/// if the packet is out of order/duplicate (`ts <= prev_ts`).
-fn missing_audio_frames(prev_ts: u64, ts: u64) -> Option<u64> {
-    if ts <= prev_ts {
+/// How many Opus packets of `frame_us` were lost between `prev_ts` and `ts`,
+/// or `None` if the packet is out of order or a duplicate (`ts <= prev_ts`).
+fn missing_audio_frames(prev_ts: u64, ts: u64, frame_us: u64) -> Option<u64> {
+    if ts <= prev_ts || frame_us == 0 {
         return None;
     }
     let delta = ts - prev_ts;
     // Ignore normal pacing jitter (< 1.5 frames) and long silences (> 200 ms).
-    if !(15_000..=200_000).contains(&delta) {
+    let jitter = frame_us + frame_us / 2;
+    if !(jitter..=200_000).contains(&delta) {
         return Some(0);
     }
-    let missing = ((delta + AUDIO_FRAME_US / 2) / AUDIO_FRAME_US).saturating_sub(1);
+    let missing = ((delta + frame_us / 2) / frame_us).saturating_sub(1);
     Some(missing.min(MAX_PLC_FRAMES))
 }
 
@@ -2820,10 +2819,12 @@ async fn receive_audio(
     telemetry: Arc<ViewerTelemetry>,
     profile: Profile,
 ) {
+    let frame_us = profile.audio_frame_us();
+    let frame_ms = (frame_us / 1_000).max(1);
     let max_keep = if profile.playback_policy().playout_delay_ms > 0 {
         None
     } else {
-        Some((profile.playback_policy().audio_queue_ms / 10) as usize)
+        Some((profile.playback_policy().audio_queue_ms / frame_ms) as usize)
     };
     let mut prev_ts: Option<u64> = None;
     while let Some(burst) = read_audio_burst(&conn).await {
@@ -2839,7 +2840,7 @@ async fn receive_audio(
                 continue;
             };
             if let Some(prev) = prev_ts {
-                let Some(missing) = missing_audio_frames(prev, ts) else {
+                let Some(missing) = missing_audio_frames(prev, ts, frame_us) else {
                     continue;
                 };
                 if missing > 0 {
@@ -2847,8 +2848,8 @@ async fn receive_audio(
                     let mut gap = gst::Buffer::new();
                     {
                         let b = gap.get_mut().unwrap();
-                        b.set_pts(playout.stamp_audio(prev + AUDIO_FRAME_US));
-                        b.set_duration(gst::ClockTime::from_useconds(missing * AUDIO_FRAME_US));
+                        b.set_pts(playout.stamp_audio(prev + frame_us));
+                        b.set_duration(gst::ClockTime::from_useconds(missing * frame_us));
                         b.set_flags(gst::BufferFlags::GAP);
                     }
                     if src.push_buffer(gap).is_err() {
@@ -2861,7 +2862,7 @@ async fn receive_audio(
             {
                 let b = buffer.get_mut().unwrap();
                 b.set_pts(playout.stamp_audio(ts));
-                b.set_duration(gst::ClockTime::from_useconds(AUDIO_FRAME_US));
+                b.set_duration(gst::ClockTime::from_useconds(frame_us));
             }
             if src.push_buffer(buffer).is_err() {
                 return;
@@ -3264,14 +3265,23 @@ mod tests {
 
     #[test]
     fn detects_missing_and_out_of_order_audio_packets() {
-        assert_eq!(missing_audio_frames(100_000, 100_000), None);
-        assert_eq!(missing_audio_frames(100_000, 90_000), None);
-        assert_eq!(missing_audio_frames(100_000, 110_000), Some(0));
-        assert_eq!(missing_audio_frames(100_000, 114_000), Some(0));
-        assert_eq!(missing_audio_frames(100_000, 120_000), Some(1));
-        assert_eq!(missing_audio_frames(100_000, 140_000), Some(3));
-        assert_eq!(missing_audio_frames(100_000, 200_000), Some(MAX_PLC_FRAMES));
-        assert_eq!(missing_audio_frames(100_000, 500_000), Some(0));
+        let work = 10_000;
+        assert_eq!(missing_audio_frames(100_000, 100_000, work), None);
+        assert_eq!(missing_audio_frames(100_000, 90_000, work), None);
+        assert_eq!(missing_audio_frames(100_000, 110_000, work), Some(0));
+        assert_eq!(missing_audio_frames(100_000, 114_000, work), Some(0));
+        assert_eq!(missing_audio_frames(100_000, 120_000, work), Some(1));
+        assert_eq!(missing_audio_frames(100_000, 140_000, work), Some(3));
+        assert_eq!(
+            missing_audio_frames(100_000, 200_000, work),
+            Some(MAX_PLC_FRAMES)
+        );
+        assert_eq!(missing_audio_frames(100_000, 500_000, work), Some(0));
+        // Game packets are 5 ms. A 10 ms jump is one lost packet, not jitter.
+        let game = 5_000;
+        assert_eq!(missing_audio_frames(100_000, 107_000, game), Some(0));
+        assert_eq!(missing_audio_frames(100_000, 110_000, game), Some(1));
+        assert_eq!(missing_audio_frames(100_000, 120_000, game), Some(3));
     }
 
     #[test]

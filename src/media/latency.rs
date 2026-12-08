@@ -106,7 +106,7 @@ fn game_latency() {
         "fakesink name=sink sync=false",
     );
     let mut view = Pipe::parse(&view_desc).unwrap();
-    super::configure_client_video(&view, Profile::Game).ok();
+    super::configure_client_video(&view, Profile::Game, Profile::Game.fps()).ok();
     let src: AppSrc = view.get("src").unwrap().downcast().unwrap();
     let f = frames.clone();
     view.get("sink")
