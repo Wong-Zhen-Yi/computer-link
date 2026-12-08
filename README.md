@@ -364,8 +364,9 @@ window acts on it.
   platform or CPU/memory/GPU sensors plus an allowance for drives, fans, the
   board and typical PSU loss, labelled as an estimate. Under the watts it
   shows a rough $/hour at $0.15/kWh. Under that, **Activity** lists the
-  processes using the most CPU or memory. **Stop** asks that computer to end
-  one, after a confirmation. It will not stop Computer Link itself, and a
+  processes using the most CPU or memory, with each row showing memory size and
+  a labelled CPU share (for example `12% CPU`). **Stop** asks that computer to
+  end one, after a confirmation. It will not stop Computer Link itself, and a
   process that has already exited is left alone. The readings above that list
   stay in place, and only the list scrolls. A short column cuts off the lower
   readings so the list stays on screen. Anything the dashboard can't

@@ -333,12 +333,13 @@ fn activity_row(
                 RichText::new(hardware::format_bytes(process.memory))
                     .small()
                     .color(theme::MUTED),
-            );
-            let cpu = process
-                .cpu_percent
-                .map(|pct| format!("{pct}%"))
-                .unwrap_or_else(|| "–".to_owned());
-            ui.label(RichText::new(cpu).font(theme::mono(12.0)));
+            )
+            .on_hover_text(format!("Memory in use by {} on {target}", process.name));
+            ui.label(RichText::new(activity_cpu(process.cpu_percent)).font(theme::mono(12.0)))
+                .on_hover_text(format!(
+                    "Share of the whole computer's CPU used by {} on {target}",
+                    process.name
+                ));
         });
     });
     event
@@ -578,6 +579,12 @@ fn pct(value: Option<u8>) -> String {
     value.map_or_else(|| "–".to_owned(), |p| format!("{p}%"))
 }
 
+/// Process CPU share in the Activity list. The bare `%` looked like an unlabeled
+/// figure next to the memory size, so the unit stays in the text.
+fn activity_cpu(value: Option<u8>) -> String {
+    value.map_or_else(|| "– CPU".to_owned(), |p| format!("{p}% CPU"))
+}
+
 fn pair(used: Option<u64>, total: Option<u64>) -> String {
     match (used, total) {
         (Some(used), Some(total)) => {
@@ -704,6 +711,17 @@ mod tests {
         );
         let cpu = at(&short, "CPU").expect("CPU missing");
         assert!(cpu.y < activity.y, "CPU should stay above Activity");
+        assert!(
+            short.iter().any(|(_, text)| text == "3% CPU"),
+            "Activity rows should label the CPU share: {short:?}"
+        );
+    }
+
+    #[test]
+    fn activity_cpu_keeps_the_unit_in_the_text() {
+        assert_eq!(activity_cpu(Some(0)), "0% CPU");
+        assert_eq!(activity_cpu(Some(12)), "12% CPU");
+        assert_eq!(activity_cpu(None), "– CPU");
     }
 
     #[test]
