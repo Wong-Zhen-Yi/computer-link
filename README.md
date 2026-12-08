@@ -353,8 +353,8 @@ window acts on it.
   default. Work sessions open windowed with the mouse uncaptured; Game sessions
   open in borderless fullscreen (with a **Fullscreen** switch in the launcher)
   and capture the mouse automatically for relative 3D aiming. Hover **Connect**
-  for the session window's shortcuts, which the **Sessions** heading also lists
-  while a desktop session is open.
+  for the session window's shortcuts. The **Sessions** heading's info icon
+  lists them too, while a desktop session is open.
 - **Hardware.** On a wide window the right side is a dashboard for the
   selected computer while it is hosting. It shows CPU usage, clock, load and
   temperature; each GPU's usage, temperature, memory and power; memory; disk
@@ -452,10 +452,14 @@ window acts on it.
   folder, and **Show** on a finished download opens it. Folder transfers
   show the current file, the number of files confirmed in the current pass, and
   the estimated time left across that pass once enough data has moved.
-- **Sessions** shows outgoing sessions, file transfers and desktop streaming
-  stats. **Activity**, at the bottom, shows session logs. Its one-line
-  summary leaves out the causes of an error; expand it or hover the line for
-  the full text.
+- **Sessions** lists outgoing desktop sessions in the left column, under the
+  device list and above **This computer**, so they stay on screen while the
+  screen preview fills the middle. Each row shows the computer, the mode and
+  the route. **Show** focuses that session's window, **Mute** toggles its
+  sound, and **Disconnect** ends it. Hover a row for the stream numbers. In a
+  narrow window the column folds away and **Sessions** sits below the screen.
+  **Activity**, at the bottom, shows session logs. Its one-line summary leaves
+  out the causes of an error; expand it or hover the line for the full text.
 - **The header** has an **Ethernet** and a **Wi-Fi** readout next to the
   Tailscale status. Each icon is green while this computer is connected
   through that link, and shows how fast Computer Link is receiving (↓) and
