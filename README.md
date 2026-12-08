@@ -766,8 +766,9 @@ If an established desktop connection times out, the viewer keeps its window
 open and tries to reconnect for up to 20 seconds. Closing the window or
 pressing Ctrl+Alt+Q ends the session, including during reconnection.
 
-`--profile work` and `--profile game` now select separate 60 fps remote modes
-with distinct tuning. In the launcher, the Mode switch (`Work` or `Game`) is
+`--profile work` and `--profile game` select separate remote modes. Work is
+60 fps. Game is 60 fps as well, and 120 fps on a wired LAN when both computers
+use a hardware codec. In the launcher, the Mode switch (`Work` or `Game`) is
 saved per device.
 
 - **Work** focuses on crisp text and UI clarity and uses more of the link's
@@ -779,18 +780,23 @@ saved per device.
   retransmit windows (180 ms host stale-frame age and up to 480 ms viewer
   reorder grace) so one lost frame can be retransmitted on a long-distance or
   relayed path. Audio waits up to 80 ms, which covers a jitter spike on hotel Wi-Fi.
-- **Game** focuses on minimum input-to-photon latency (up to 80 Mbit/s on
-  direct LAN and 60 Mbit/s over Tailscale). It picks the fastest encoder
-  presets (`preset=p3`, `ultra-low-latency` on NVENC, `target-usage=7` on
-  VA-API/QSV, `speed` on AMF, `ultrafast` on x264), holds a tight 2-frame VBV
-  (1 frame on Wi-Fi, or when the round trip is long),
-  keeps a ~15% bandwidth headroom margin so queues stay empty, recovers
-  quickly on stalls (60 ms stale-frame age and at most 60 ms viewer reorder
-  grace). On a Mac the picture waits one frame and is shown on that clock,
-  so a frame that arrives early does not make the next late one feel like a
-  hitch, and captured mouse motion is delivered as it happens instead of
-  combined into one event per screen refresh. It starts in borderless
-  fullscreen by default (`--windowed` or the
+- **Game** focuses on minimum input-to-photon latency. On a wired LAN it
+  captures at 120 fps and may climb to 120 Mbit/s, so each picture still has
+  about as many bits as 60 fps at 80 Mbit/s and the wait for the next capture
+  is half as long. Wi-Fi stays at 60 fps and 80 Mbit/s, and Tailscale at
+  60 fps and 60 Mbit/s. It picks the fastest encoder presets (`preset=p1`,
+  `ultra-low-latency`, multi-pass off and spatial AQ off on NVENC,
+  `target-usage=7` on VA-API/QSV, `speed` on AMF, `ultrafast` on x264) and
+  holds a one-frame VBV on a wired LAN, on Wi-Fi, and on a long round trip
+  (two frames on a short Tailscale path), so a keyframe cannot take an extra
+  picture's time to leave the NIC. It keeps about 15% of the link unused so
+  queues stay empty, and recovers quickly on stalls (60 ms stale-frame age and
+  at most 60 ms viewer reorder grace). Sound is 5 ms Opus with 10 ms capture
+  and playback buffers. On a Mac the picture waits one frame at the capture
+  rate and is shown on that clock, so a frame that arrives early does not make
+  the next late one feel like a hitch, and captured mouse motion is delivered
+  as it happens instead of combined into one event per screen refresh. It
+  starts in borderless fullscreen by default (`--windowed` or the
   launcher's **Fullscreen** switch overrides this), captures the mouse
   automatically so first-person and 3D games receive true relative deltas
   instead of absolute jumps (`Ctrl+Alt+G` releases or re-captures anytime, and
@@ -811,13 +817,16 @@ Linux and Windows hosts. Run `cl config` on Linux or Windows hosts to check or
 set up controller hosting.
 
 Both modes stream 128 kbit/s Opus audio and show the newest decoded frame
-immediately on the client with zero playout delay. Each video frame goes on its
+immediately on the client with zero playout delay (on a Mac, Game holds one
+frame). Game audio packets are 5 ms and the capture and playback devices hold
+10 ms; Work audio packets are 10 ms and the devices hold 20 ms, with the
+playback queue allowed to reach 80 ms. Each video frame goes on its
 own QUIC stream. The viewer reports queueing delay every 50 ms, and the host
 combines that feedback with measured delivered throughput, app-limited
 detection (so static screens do not inflate the target rate blindly) and
 Quinn's BBR path stats (`cwnd`, `min_rtt`, loss) to ramp up quickly on fast
 links and snap cleanly below bottlenecks during congestion. Sound waiting to
-play is capped at 60 ms, and mouse movement that piles up is merged, so neither
+play is capped at that same queue, and mouse movement that piles up is merged, so neither
 can fall behind for the rest of a session.
 
 This build uses desktop protocol version 2. Both computers need it: an older
@@ -826,8 +835,12 @@ updates) with a version-mismatch error until it updates itself.
 
 Direct LAN desktop sessions on Ethernet start at 50 Mbit/s in Work mode and
 45 Mbit/s in Game mode. If either computer is on Wi-Fi, or the link's round
-trip is long, the session starts at 12 Mbit/s and then probes up to the same
-ceiling. That keeps the first frames from filling an access point's queue.
+trip is long, the session starts at 12 Mbit/s and then probes up to that
+path's ceiling (120 Mbit/s for wired LAN Game, 80 Mbit/s for Wi-Fi Game,
+60 Mbit/s for Game over Tailscale). That keeps the first frames from filling
+an access point's queue. On a direct LAN the host also opens Quinn's
+congestion window wide enough that a video frame leaves in one burst instead
+of being paced out over the whole frame.
 Desktop packets are marked as interactive video, so Wi-Fi can keep them ahead
 of bulk traffic. The measured bitrate can be lower when little on screen
 changes. The host scales its QUIC send window to the bitrate it is sending

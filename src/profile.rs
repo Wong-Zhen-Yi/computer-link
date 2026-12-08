@@ -76,8 +76,11 @@ pub struct EncoderPolicy {
     pub max_kbps: u32,
     /// Minimum bitrate floor, in kbit/s.
     pub min_kbps: u32,
-    /// VBV/CPB burst headroom in frame intervals at `profile.fps()`.
+    /// VBV/CPB burst headroom in frame intervals at the capture rate.
     pub vbv_frames: u32,
+    /// Highest capture rate for this path. Wired LAN Game uses 120; every
+    /// other session stays at [`Profile::fps`].
+    pub max_fps: u32,
 }
 
 /// Viewer stream-reordering bounds for `framelink`.
@@ -210,6 +213,34 @@ impl Profile {
         60
     }
 
+    /// Opus packet duration. Game uses 5 ms (restricted low delay); a 10 ms
+    /// packet would add as much delay as half a 120 fps frame.
+    pub const fn audio_frame_us(self) -> u64 {
+        match self {
+            Self::Game => 5_000,
+            Self::Work | Self::Video => 10_000,
+        }
+    }
+
+    /// Capture and playback device buffer `(buffer_us, period_us)`.
+    /// Game holds about two 5 ms packets. Work and Video keep 20 ms, which
+    /// covers a jitter spike on a long Wi-Fi hop.
+    pub const fn audio_device_us(self) -> (u64, u64) {
+        match self {
+            Self::Game => (10_000, 2_500),
+            Self::Work | Self::Video => (20_000, 5_000),
+        }
+    }
+
+    /// Encoded frames waiting to be handed to QUIC. Game keeps two so a
+    /// scheduling hiccup cannot become a backlog of pictures.
+    pub const fn encoded_queue_slots(self) -> usize {
+        match self {
+            Self::Game => 2,
+            Self::Work | Self::Video => 4,
+        }
+    }
+
     /// Baseline non-LAN starting bitrate in kbit/s on a low-RTT path.
     pub const fn bitrate_kbps(self) -> u32 {
         match self {
@@ -271,7 +302,17 @@ impl Profile {
                 3,
             ),
         };
-        let max_kbps = if path.direct_lan { lan_max } else { wan_max };
+        let mut max_kbps = if path.direct_lan { lan_max } else { wan_max };
+        // Wired LAN Game captures at 120 fps, so the same 80 Mbit/s ceiling
+        // would halve the bits in each picture. 120 Mbit/s keeps a similar
+        // frame on a gigabit link. Wi-Fi stays at 80: that ceiling is already
+        // enough to fill an access point.
+        let max_fps = if self == Self::Game && path.direct_lan && !path.wireless {
+            max_kbps = 120_000;
+            120
+        } else {
+            self.fps()
+        };
         // Wi-Fi and a long round trip share one gentle start. A cable on the
         // LAN, and a short Tailscale path, keep the higher start.
         let initial_kbps = if path.direct_lan && !path.wireless {
@@ -281,19 +322,19 @@ impl Profile {
         } else {
             wan_start.min(max_kbps)
         };
-        // A Wi-Fi hop, and high-RTT Game, keep the keyframe budget short so a
-        // scene cut cannot fill the queue. Work still gets more frames than
-        // Game. The ceiling is unchanged, so a fast link can still climb.
-        let vbv_frames = if path.wireless {
-            match self {
-                Self::Game => 1,
-                Self::Work | Self::Video => 2,
-            }
-        } else if self == Self::Game && path.is_high_rtt_wan() {
-            1
-        } else {
-            vbv_frames
-        };
+        // One frame of VBV on every Game path except a short wired Tailscale
+        // hop: a keyframe cannot be larger than one picture, so it cannot
+        // take an extra frame-time to leave the NIC. Wi-Fi Work keeps two
+        // frames. A short Tailscale Game hop keeps two so a clean fiber path
+        // still has a little headroom.
+        let vbv_frames =
+            if self == Self::Game && (path.direct_lan || path.wireless || path.is_high_rtt_wan()) {
+                1
+            } else if path.wireless {
+                2
+            } else {
+                vbv_frames
+            };
         EncoderPolicy {
             profile: self,
             tier,
@@ -301,6 +342,7 @@ impl Profile {
             max_kbps,
             min_kbps: 1_000.min(max_kbps),
             vbv_frames,
+            max_fps,
         }
     }
 
@@ -383,9 +425,15 @@ impl Profile {
     /// Playback on this computer. Game on macOS uses [`PlaybackPolicy::with_steady_frame`]:
     /// one frame of delay is kept, and it does not vary with arrival time.
     pub fn viewer_playback(self) -> PlaybackPolicy {
+        self.viewer_playback_at(self.fps())
+    }
+
+    /// Same as [`Self::viewer_playback`], sized to the capture rate. A 120 fps
+    /// Game session on macOS holds one of those frames (8 ms), not a 60 fps one.
+    pub fn viewer_playback_at(self, fps: u32) -> PlaybackPolicy {
         let policy = self.playback_policy();
         if cfg!(target_os = "macos") && self == Self::Game {
-            policy.with_steady_frame(self.fps())
+            policy.with_steady_frame(fps.max(1))
         } else {
             policy
         }
@@ -492,8 +540,19 @@ mod tests {
         assert_eq!(Profile::Game.client_request(), Profile::Game);
         assert_eq!(work_enc.tier, EncoderTier::SharpText);
         assert_eq!(game_enc.tier, EncoderTier::UltraLowLatency);
-        assert!(work_enc.max_kbps > game_enc.max_kbps);
+        // Wired LAN Game spends a higher bitrate on twice as many frames.
+        // Work still gets more bits in each picture (100 Mbit/s at 60 fps).
+        assert_eq!(work_enc.max_kbps, 100_000);
+        assert_eq!(game_enc.max_kbps, 120_000);
+        assert_eq!(work_enc.max_fps, 60);
+        assert_eq!(game_enc.max_fps, 120);
+        assert_eq!(game_enc.vbv_frames, 1);
         assert!(work_enc.vbv_frames > game_enc.vbv_frames);
+        assert_eq!(Profile::Game.audio_frame_us(), 5_000);
+        assert_eq!(Profile::Work.audio_frame_us(), 10_000);
+        assert_eq!(Profile::Game.audio_device_us(), (10_000, 2_500));
+        assert_eq!(Profile::Game.encoded_queue_slots(), 2);
+        assert_eq!(Profile::Work.encoded_queue_slots(), 4);
 
         let work_pacer = Profile::Work.pacer_policy();
         let game_pacer = Profile::Game.pacer_policy();
@@ -558,8 +617,18 @@ mod tests {
             let wired = profile.encoder_policy(cable);
             let wireless = profile.encoder_policy(wifi);
             assert_eq!(wireless.initial_kbps, 12_000, "{profile}");
-            assert_eq!(wireless.max_kbps, wired.max_kbps, "{profile}");
             assert!(wireless.initial_kbps < wired.initial_kbps, "{profile}");
+            assert_eq!(wireless.max_fps, profile.fps(), "{profile}");
+            if profile == Profile::Game {
+                // Wi-Fi keeps the 80 Mbit/s ceiling and 60 fps. Only the cable
+                // steps up to 120 fps and 120 Mbit/s.
+                assert_eq!(wired.max_kbps, 120_000, "{profile}");
+                assert_eq!(wireless.max_kbps, 80_000, "{profile}");
+                assert_eq!(wired.max_fps, 120);
+            } else {
+                assert_eq!(wireless.max_kbps, wired.max_kbps, "{profile}");
+                assert_eq!(wired.max_fps, profile.fps());
+            }
             assert!(
                 profile.transport_policy(wifi).send_window
                     < profile.transport_policy(cable).send_window,
@@ -578,6 +647,7 @@ mod tests {
         let near = PathHint::new(false, Duration::from_millis(10));
         assert_eq!(Profile::Game.encoder_policy(near).initial_kbps, 30_000);
         assert_eq!(Profile::Game.encoder_policy(near).vbv_frames, 2);
+        assert_eq!(Profile::Game.encoder_policy(near).max_fps, 60);
     }
 
     #[test]

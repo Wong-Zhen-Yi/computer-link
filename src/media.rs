@@ -153,9 +153,10 @@ pub fn encoder_candidates() -> Vec<&'static str> {
         .collect()
 }
 
-/// The highest frame rate a viewer asks for. Capped at 60: the handshake can
-/// carry more, but sessions capture at no more than 60 fps.
-pub const HIGH_FPS: u32 = 60;
+/// Capture rate for Game on a wired LAN when both sides have a hardware
+/// codec. The handshake field can carry it; the host clamps every other
+/// session back to [`Profile::fps`].
+pub const LAN_GAME_FPS: u32 = 120;
 
 /// Threads for software color conversion, x264, and software decode.
 /// One core stays free when the machine has more than two, and the count
@@ -178,28 +179,29 @@ fn threaded_convert(suffix: &str) -> String {
     }
 }
 
-/// The frame rate a viewer decoding with `decoder` asks for. Software decoders
-/// keep to the profile's rate, and so does a profile that adds playout delay,
-/// since it shows every frame.
+/// The frame rate a viewer decoding with `decoder` asks for. Game with a
+/// hardware decoder asks for [`LAN_GAME_FPS`]; the host uses that only on a
+/// wired LAN. Software decoders, and Work, stay at the profile rate.
 pub fn viewer_fps(decoder: &str, profile: Profile) -> u32 {
     let software = matches!(decoder, "avdec_h264" | "openh264dec");
-    if software || !profile.playback_policy().leaky_queue {
-        profile.fps()
+    if profile == Profile::Game && !software {
+        LAN_GAME_FPS
     } else {
-        HIGH_FPS
+        profile.fps()
     }
 }
 
 /// The frame rate to capture at with `encoder` for a viewer that asked for
-/// `requested` (0 from viewers that don't say). Software encoders can't keep up
-/// beyond the profile's rate. Windows capture hasn't been tried faster yet.
-pub fn session_fps(encoder: &str, profile: Profile, requested: u32) -> u32 {
-    let base = profile.fps();
+/// `requested` (0 from viewers that don't say). Software encoders stay at the
+/// profile rate. Hardware encoders follow `policy.max_fps`, which is 120 only
+/// for Game on a wired LAN.
+pub fn session_fps(encoder: &str, policy: EncoderPolicy, requested: u32) -> u32 {
+    let base = policy.profile.fps();
     let software = matches!(encoder, "x264enc" | "openh264enc" | "mfh264enc");
-    if software || !cfg!(any(target_os = "linux", target_os = "macos")) {
+    if software || requested == 0 {
         return base;
     }
-    requested.clamp(base, HIGH_FPS)
+    requested.clamp(base, policy.max_fps.max(base))
 }
 
 pub fn decoder_candidates() -> Vec<&'static str> {
@@ -354,14 +356,24 @@ pub fn host_preview(max_width: u32) -> String {
 pub struct EncoderSettings {
     pub profile: Profile,
     policy: EncoderPolicy,
+    /// Rate the VBV window is sized to. Defaults to [`Profile::fps`]; the host
+    /// sets the negotiated capture rate before configuring the encoder.
+    fps: u32,
 }
 
 impl EncoderSettings {
     pub fn from_policy(policy: EncoderPolicy) -> Self {
         Self {
             profile: policy.profile,
+            fps: policy.profile.fps(),
             policy,
         }
+    }
+
+    /// Size the rate-control window to the rate capture is actually running at.
+    pub fn with_capture_fps(mut self, fps: u32) -> Self {
+        self.fps = fps.max(1);
+        self
     }
 
     pub fn policy(&self) -> EncoderPolicy {
@@ -471,7 +483,9 @@ pub fn encoder_tuning(factory: &str, settings: EncoderSettings) -> EncoderTuning
             (
                 "preset",
                 match tier {
-                    EncoderTier::UltraLowLatency => "p3",
+                    // P1 is NVENC's fastest preset. Game has to finish a frame
+                    // inside 8 ms at 120 fps; P3 often cannot.
+                    EncoderTier::UltraLowLatency => "p1",
                     EncoderTier::SharpText => "p5",
                     EncoderTier::Smooth => "p4",
                 },
@@ -484,7 +498,15 @@ pub fn encoder_tuning(factory: &str, settings: EncoderSettings) -> EncoderTuning
                 },
             ),
             ("rc-mode", "cbr"),
-            ("spatial-aq", "true"),
+            // Spatial AQ costs encoder time and fights a one-frame CBR budget.
+            // Work keeps it for text edges.
+            (
+                "spatial-aq",
+                match tier {
+                    EncoderTier::UltraLowLatency => "false",
+                    EncoderTier::SharpText | EncoderTier::Smooth => "true",
+                },
+            ),
             ("gop-size", "-1"),
             ("bframes", "0"),
             ("rc-lookahead", "0"),
@@ -580,6 +602,11 @@ pub fn encoder_tuning(factory: &str, settings: EncoderSettings) -> EncoderTuning
     // follow this machine so a 2-core host is not oversubscribed.
     if matches!(factory, "nvh264enc" | "nvd3d11h264enc" | "nvautogpuh264enc") {
         props.push(("num-slices", "4".to_string()));
+        if tier == EncoderTier::UltraLowLatency {
+            // Two-pass NVENC encodes the frame twice. CBR already disables it
+            // on current drivers; set it so an older driver cannot turn it back on.
+            props.push(("multi-pass", "disabled".to_string()));
+        }
     }
     if factory == "openh264enc" {
         props.push(("num-slices", software_threads().to_string()));
@@ -587,14 +614,14 @@ pub fn encoder_tuning(factory: &str, settings: EncoderSettings) -> EncoderTuning
     if factory == "x264enc" {
         props.push(("threads", software_threads().to_string()));
     }
-    // The frame-size limit follows the profile's rate rather than the capture
-    // rate, so it holds the same burst window when a viewer asks for fewer frames.
+    // The frame-size limit follows the capture rate. A 120 fps session budgets
+    // one picture at that rate; sizing it at 60 fps would allow a two-frame burst.
     props.extend(initial_rate_control_props(
         factory,
         policy.initial_kbps,
         policy.max_kbps,
         policy.vbv_frames,
-        policy.profile.fps(),
+        settings.fps,
     ));
     EncoderTuning { props }
 }
@@ -630,18 +657,28 @@ pub fn apply(el: &gst::Element, props: &[(&'static str, String)]) -> Vec<&'stati
 /// Captures what the computer is playing (not the microphone) as Opus.
 /// Returns `None` where this isn't implemented yet.
 pub fn host_audio(profile: Profile) -> Option<String> {
+    let (buffer_us, period_us) = profile.audio_device_us();
     let src = if cfg!(target_os = "windows") {
-        "wasapi2src loopback=true low-latency=true buffer-time=20000 latency-time=5000"
+        format!(
+            "wasapi2src loopback=true low-latency=true buffer-time={buffer_us} latency-time={period_us}"
+        )
     } else if cfg!(target_os = "macos") {
         // System audio capture on macOS needs ScreenCaptureKit; not done yet.
         return None;
     } else {
-        "pulsesrc device=@DEFAULT_MONITOR@ buffer-time=20000 latency-time=5000"
+        format!(
+            "pulsesrc device=@DEFAULT_MONITOR@ buffer-time={buffer_us} latency-time={period_us}"
+        )
     };
+    let frame_ms = profile.audio_frame_us() / 1_000;
+    // Two packets in Game, four in Work. A full sink drops the newest packet
+    // (`drop=true`); the short Game queue means a stall cannot leave 40 ms of
+    // sound waiting.
+    let sink_buffers = if profile == Profile::Game { 2 } else { 4 };
     Some(format!(
         "{src} ! audioconvert ! audioresample ! audio/x-raw,rate=48000,channels=2 \
-         ! opusenc bitrate={} frame-size=10 audio-type=restricted-lowdelay \
-         ! appsink name=sink sync=false max-buffers=4 drop=true",
+         ! opusenc bitrate={} frame-size={frame_ms} audio-type=restricted-lowdelay \
+         ! appsink name=sink sync=false max-buffers={sink_buffers} drop=true",
         profile.audio_bitrate()
     ))
 }
@@ -671,9 +708,9 @@ pub fn client_video(decoder: &str, profile: Profile) -> String {
     )
 }
 
-pub fn configure_client_video(pipe: &Pipe, profile: Profile) -> Result<()> {
+pub fn configure_client_video(pipe: &Pipe, profile: Profile, fps: u32) -> Result<()> {
     let sink = pipe.get("sink")?;
-    let policy = profile.viewer_playback();
+    let policy = profile.viewer_playback_at(fps);
     let sync = policy.sync_to_clock.to_string();
     set(&sink, "sync", &sync);
     // One frame late is still shown. Later than that is dropped, so a late
@@ -700,6 +737,8 @@ pub fn configure_client_video(pipe: &Pipe, profile: Profile) -> Result<()> {
     // Frame threading holds frames back; slice threading doesn't.
     set(&dec, "thread-type", "slice");
     set(&dec, "max-display-delay", "0");
+    // NVDEC and VA-API ignore this when the element has no such property.
+    set(&dec, "low-latency", "true");
     if dec
         .factory()
         .is_some_and(|f| matches!(f.name().as_str(), "avdec_h264" | "openh264dec"))
@@ -723,10 +762,15 @@ pub fn client_audio() -> String {
     )
 }
 
-fn configure_audio_sink(el: &gst::Element, sync: bool) {
-    set(el, "sync", &sync.to_string());
-    set(el, "buffer-time", "20000");
-    set(el, "latency-time", "5000");
+fn configure_audio_sink(el: &gst::Element, profile: Profile) {
+    let (buffer_us, period_us) = profile.audio_device_us();
+    set(
+        el,
+        "sync",
+        &profile.playback_policy().sync_to_clock.to_string(),
+    );
+    set(el, "buffer-time", &buffer_us.to_string());
+    set(el, "latency-time", &period_us.to_string());
     set(el, "low-latency", "true");
 }
 
@@ -737,17 +781,16 @@ pub fn configure_client_audio(pipe: &Pipe, profile: Profile) -> Result<()> {
         set(&src, "max-time", &(max_time_ms * 1_000_000).to_string());
     }
     let sink = pipe.get("sink")?;
-    let sync = policy.sync_to_clock;
-    configure_audio_sink(&sink, sync);
+    configure_audio_sink(&sink, profile);
     // Wrapper sinks like autoaudiosink don't expose buffer/latency properties
     // themselves; apply them to the real audio sink when it is added.
     if let Some(bin) = sink.downcast_ref::<gst::Bin>() {
         for child in bin.iterate_elements().into_iter().flatten() {
-            configure_audio_sink(&child, sync);
+            configure_audio_sink(&child, profile);
         }
         bin.connect_child_added(move |_, obj, _| {
             if let Some(child) = obj.downcast_ref::<gst::Element>() {
-                configure_audio_sink(child, sync);
+                configure_audio_sink(child, profile);
             }
         });
     }
@@ -894,7 +937,7 @@ mod element_tests {
         let work_wan = super::EncoderSettings::new(Profile::Work, false);
 
         assert_eq!(game_lan.initial_bitrate_kbps(), 45_000);
-        assert_eq!(game_lan.bitrate_kbps(), 80_000);
+        assert_eq!(game_lan.bitrate_kbps(), 120_000);
         assert_eq!(game_wan.initial_bitrate_kbps(), 30_000);
         assert_eq!(game_wan.bitrate_kbps(), 60_000);
 
@@ -986,9 +1029,15 @@ mod element_tests {
     fn host_audio_uses_low_delay_opus_and_bounded_appsink() {
         super::init().unwrap();
         if let Some(audio) = super::host_audio(Profile::Game) {
-            assert!(audio.contains("buffer-time=20000"), "{audio}");
-            assert!(audio.contains("latency-time=5000"), "{audio}");
+            assert!(audio.contains("buffer-time=10000"), "{audio}");
+            assert!(audio.contains("latency-time=2500"), "{audio}");
+            assert!(audio.contains("frame-size=5"), "{audio}");
             assert!(audio.contains("audio-type=restricted-lowdelay"), "{audio}");
+            assert!(audio.contains("max-buffers=2 drop=true"), "{audio}");
+        }
+        if let Some(audio) = super::host_audio(Profile::Work) {
+            assert!(audio.contains("buffer-time=20000"), "{audio}");
+            assert!(audio.contains("frame-size=10"), "{audio}");
             assert!(audio.contains("max-buffers=4 drop=true"), "{audio}");
         }
     }
@@ -1036,7 +1085,7 @@ mod element_tests {
 
         super::init()?;
         let pipe = super::Pipe::parse("identity name=dec ! fakesink name=sink")?;
-        super::configure_client_video(&pipe, Profile::Game)?;
+        super::configure_client_video(&pipe, Profile::Game, Profile::Game.fps())?;
         let policy = Profile::Game.viewer_playback();
         let sink = pipe.get("sink")?;
         assert_eq!(sink.property::<bool>("sync"), policy.sync_to_clock);
@@ -1067,7 +1116,7 @@ mod element_tests {
         use gstreamer::prelude::*;
 
         let pipe = super::Pipe::parse("identity name=dec ! glimagesink name=sink")?;
-        super::configure_client_video(&pipe, Profile::Game)?;
+        super::configure_client_video(&pipe, Profile::Game, Profile::Game.fps())?;
         let sink = pipe.get("sink")?;
         assert_eq!(sink.property::<f64>("contrast"), 1.025);
         assert_eq!(sink.property::<f64>("saturation"), 1.04);
@@ -1083,7 +1132,7 @@ mod element_tests {
             return Ok(());
         }
         let pipe = super::Pipe::parse("avdec_h264 name=dec ! fakesink name=sink")?;
-        super::configure_client_video(&pipe, Profile::Work)?;
+        super::configure_client_video(&pipe, Profile::Work, Profile::Work.fps())?;
         let dec = pipe.get("dec")?;
         assert!(!dec.property::<bool>("qos"));
         assert_eq!(
@@ -1094,16 +1143,35 @@ mod element_tests {
     }
 
     #[test]
-    fn frame_rate_is_capped_at_60() {
+    fn wired_lan_game_captures_at_120_and_everything_else_stays_at_60() {
+        use std::time::Duration;
+
+        use crate::profile::PathHint;
+
+        let wired = Profile::Game.encoder_policy(PathHint::new(true, Duration::from_millis(1)));
+        let wifi = Profile::Game
+            .encoder_policy(PathHint::new(true, Duration::from_millis(4)).with_wireless(true));
+        let wan = Profile::Game.encoder_policy(PathHint::new(false, Duration::from_millis(30)));
+        assert_eq!(super::viewer_fps("nvh264dec", Profile::Game), 120);
+        assert_eq!(super::viewer_fps("d3d11h264dec", Profile::Game), 120);
         assert_eq!(super::viewer_fps("avdec_h264", Profile::Game), 60);
+        assert_eq!(super::viewer_fps("nvh264dec", Profile::Work), 60);
         assert_eq!(super::viewer_fps("nvh264dec", Profile::Video), 60);
-        assert_eq!(super::viewer_fps("d3d11h264dec", Profile::Game), 60);
-        // Viewers that don't say get the profile's rate.
-        assert_eq!(super::session_fps("nvh264enc", Profile::Game, 0), 60);
-        assert_eq!(super::session_fps("x264enc", Profile::Game, 120), 60);
-        // Higher requests are clamped.
-        assert_eq!(super::session_fps("nvh264enc", Profile::Game, 120), 60);
-        assert_eq!(super::session_fps("vah264enc", Profile::Game, 1000), 60);
+        // Viewers that don't say, and software encoders, stay at 60.
+        assert_eq!(super::session_fps("nvh264enc", wired, 0), 60);
+        assert_eq!(super::session_fps("x264enc", wired, 120), 60);
+        assert_eq!(super::session_fps("nvh264enc", wired, 120), 120);
+        assert_eq!(super::session_fps("vah264enc", wired, 1000), 120);
+        assert_eq!(super::session_fps("nvh264enc", wifi, 120), 60);
+        assert_eq!(super::session_fps("nvh264enc", wan, 120), 60);
+        assert_eq!(
+            super::session_fps(
+                "nvh264enc",
+                Profile::Work.encoder_policy(PathHint::new(true, Duration::from_millis(1))),
+                120
+            ),
+            60
+        );
     }
 
     #[test]
@@ -1125,9 +1193,10 @@ mod element_tests {
         assert_eq!(wan.initial_bitrate_kbps(), 12_000);
         assert_eq!(wan.bitrate_kbps(), 60_000);
         let tuning = super::encoder_tuning("nvh264enc", wan);
-        assert_eq!(prop(&tuning, "preset"), Some("p3"));
+        assert_eq!(prop(&tuning, "preset"), Some("p1"));
         assert_eq!(prop(&tuning, "tune"), Some("ultra-low-latency"));
-        assert_eq!(prop(&tuning, "spatial-aq"), Some("true"));
+        assert_eq!(prop(&tuning, "spatial-aq"), Some("false"));
+        assert_eq!(prop(&tuning, "multi-pass"), Some("disabled"));
         assert_eq!(prop(&tuning, "bitrate"), Some("12000"));
         // High-RTT WAN Game uses a 1-frame VBV (1000 kbit = 125 KB) to cut
         // keyframe/scene-cut serialization spikes in half while still allowing
@@ -1150,6 +1219,8 @@ mod element_tests {
             .for_path(false, Duration::from_millis(60));
         let work_tuning = super::encoder_tuning("nvh264enc", work_wan);
         assert_eq!(prop(&work_tuning, "vbv-buffer-size"), Some("5333"));
+        assert_eq!(prop(&work_tuning, "spatial-aq"), Some("true"));
+        assert_eq!(prop(&work_tuning, "preset"), Some("p5"));
 
         // Direct LAN and low-RTT Tailscale keep their fast starting bitrates.
         let lan = super::EncoderSettings::new(Profile::Game, true)
@@ -1181,6 +1252,15 @@ mod element_tests {
         // 80 Mbit/s ceiling, 1 frame, 60 fps.
         assert_eq!(prop(&game_tuning, "vbv-buffer-size"), Some("1333"));
         assert_eq!(game.bitrate_kbps(), 80_000);
+
+        // Wired LAN Game is one frame at the 120 fps capture rate and the
+        // 120 Mbit/s ceiling: 120000 / 120 = 1000 kbit.
+        let cable = PathHint::new(true, Duration::from_millis(1));
+        let lan = super::EncoderSettings::from_policy(Profile::Game.encoder_policy(cable))
+            .with_capture_fps(120);
+        let lan_tuning = super::encoder_tuning("nvh264enc", lan);
+        assert_eq!(prop(&lan_tuning, "vbv-buffer-size"), Some("1000"));
+        assert_eq!(prop(&lan_tuning, "preset"), Some("p1"));
     }
 }
 

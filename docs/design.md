@@ -167,9 +167,12 @@ after capture.
   LAN session. Only a different Tailscale user signing in restarts the
   endpoint, ending the previous user's connections.
 - The client opens a control stream and sends `Hello` with the profile and a
-  `proto::Viewer { max_fps }` extension. Sessions are capped at 60 fps
-  (`media::HIGH_FPS`), so viewers ask for 60 and the host clamps any higher
-  request to 60 (`media::session_fps`). The field stays so the ceiling can be raised without a protocol change. The host
+  `proto::Viewer { max_fps }` extension. A Game viewer with a hardware decoder
+  asks for 120 fps (`media::LAN_GAME_FPS`). The host captures that fast only
+  for Game on a wired LAN with a hardware encoder (`media::session_fps`);
+  software codecs, Wi-Fi, Tailscale, and Work stay at 60. If 120 fps capture
+  does not produce a frame quickly, that encoder is retried at 60. The field
+  already carried the request, so this did not change the protocol. The host
   starts capture, then replies with the screen size, encoder and whether audio
   is on.
 - After accepting the session, the host offers clipboard sync on the control
@@ -244,17 +247,23 @@ after capture.
   `profile.rs` derives mode- and path-specific `EncoderPolicy`,
   `TransportPolicy`, `PacerPolicy`, and `PlaybackPolicy` structs from
   `Profile` (`Work`, `Game`, or legacy `Video`) and `PathHint` (direct LAN,
-  handshake RTT, and whether either computer's hop is Wi-Fi). Both `Work` and
-  `Game` run at 60 fps with zero playout delay
+  handshake RTT, and whether either computer's hop is Wi-Fi). `Work`
+  runs at 60 fps with zero playout delay
   and 4:2:0 chroma so hardware decode works across Linux, Windows, and macOS.
+  `Game` does too, except on a wired LAN with hardware codecs, where capture
+  is 120 fps.
   `Work` targets sharper text and higher link utilization (up to 100 Mbit/s on
   LAN, 80 Mbit/s on non-LAN, 4-frame VBV on a cable and 2 on Wi-Fi,
   quality-oriented low-latency presets,
   up to 480 ms viewer reorder grace so one retransmission can finish on an
-  overseas path). `Game` targets minimum latency (up to
-  80 Mbit/s on LAN, 60 Mbit/s on non-LAN, 2-frame VBV on a cable and 1 on
-  Wi-Fi or a high-RTT path, fastest presets, up to
-  60 ms viewer reorder grace).
+  overseas path). `Game` targets minimum latency (120 Mbit/s and 120 fps on a
+  wired LAN, 80 Mbit/s and 60 fps on Wi-Fi LAN, 60 Mbit/s and 60 fps otherwise,
+  1-frame VBV on a wired LAN, on Wi-Fi, and on a high-RTT path, 2-frame VBV on
+  a short Tailscale path, fastest presets including NVENC P1 with multi-pass
+  and spatial AQ off, up to 60 ms viewer reorder grace). Direct LAN desktop
+  connections start Quinn's congestion window at 400 KB so a frame is paced
+  out as one burst. Game keeps two encoded frames queued for the network;
+  Work keeps four.
   `proto::VideoFrame` owns framing on both sides. The host reserves a queue
   slot before copying an encoded frame out of GStreamer, then hands that
   payload directly to Quinn along with its header.
@@ -262,7 +271,8 @@ after capture.
   `host::VideoOut` and the viewer's `receive_video` feed it events and carry
   out its decisions.
   - The appsink callback numbers every encoded frame. A frame dropped because
-    the four-frame queue to the network is full leaves a gap in the numbers.
+    the frame queue to the network is full leaves a gap in the numbers
+    (`Game` keeps two slots, `Work` four).
   - The `Pacer` sends each frame unless it is waiting for a keyframe. A gap
     or a viewer report of `need_keyframe` starts that wait. While waiting it
     asks the encoder for a keyframe, repeating on the mode's retry interval
@@ -303,13 +313,15 @@ after capture.
       `Work` on LAN, 60 or 80 Mbit/s over Tailscale) and never drop below
       1 Mbit/s. Wi-Fi on either computer, and non-LAN connections with
       handshake RTT >= 20 ms, start at 12 Mbit/s. A cable on the LAN keeps the
-      higher start (50 Mbit/s `Work`, 45 Mbit/s `Game`). The ceiling does not
-      change. The viewer sends `LinkHint` on its session `Hello` (older
+      higher start (50 Mbit/s `Work`, 45 Mbit/s `Game`). The wired-LAN Game
+      ceiling is 120 Mbit/s; Wi-Fi Game stays at 80 and other Game paths at 60.
+      The viewer sends `LinkHint` on its session `Hello` (older
       viewers send none); the host also checks its own interface, including
       the internet uplink when the socket is a Tailscale address.
     - Initial encoder setup sets the mode's VBV / CPB burst limit (1 frame for
-      `Game` on Wi-Fi or high-RTT WAN, 2 frames for `Game` on a wired
-      low-RTT path and for `Work` on Wi-Fi, 4 frames for `Work` on a cable),
+      `Game` on a wired LAN, on Wi-Fi, or on a high-RTT path, 2 frames for
+      `Game` on a short Tailscale path and for `Work` on Wi-Fi, 4 frames for
+      `Work` on a cable), sized to the capture rate,
       while runtime `media::bitrate_props`
       updates only `bitrate` so hardware encoders such as NVENC reconfigure in
       place without tearing down the session. Keyframe requests and runtime
@@ -332,16 +344,17 @@ after capture.
     the live target bitrate and RTT (and updates it dynamically with hysteresis
     as bitrate or RTT shifts), keeping Quinn's in-flight queue bounded to a
     keyframe burst plus BDP on both LAN and adapted Wi-Fi links.
-- Audio uses QUIC datagrams: 10 ms Opus (`restricted-lowdelay`) packets, with
-  loss concealed by the decoder. Capture and playback sinks use 20 ms buffers
-  with 5 ms periods (including `wasapi2src` on Windows and child sinks inside
-  `autoaudiosink`), and the host waits until `Reply::Accepted` is sent before
+- Audio uses QUIC datagrams. `Game` sends 5 ms Opus (`restricted-lowdelay`)
+  packets and uses 10 ms capture and playback buffers with a 2.5 ms period.
+  `Work` and legacy `Video` send 10 ms packets and use 20 ms buffers with a
+  5 ms period (including `wasapi2src` on Windows and child sinks inside
+  `autoaudiosink`). The host waits until `Reply::Accepted` is sent before
   emitting datagrams into bounded QUIC datagram queues. On the viewer,
   `receive_audio` drains already-queued datagram bursts to keep only the
   freshest packet at startup, and then at most the profile's audio queue
   (20 ms in `Game`, 80 ms in `Work`) so startup or stall backlogs cannot pin
-  the sink full. It detects missing 10 ms
-  packets from timestamp jumps (and drops out-of-order packets) and injects
+  the sink full. It detects missing packets from timestamp jumps, using that
+  profile's packet duration (and drops out-of-order packets) and injects
   serialized `GST_EVENT_GAP` events on the audio `appsrc` streaming thread so
   `opusdec plc=true` runs packet loss concealment. The viewer's audio `appsrc`
   uses that same cap and drops the oldest sound (`Video` raises it to 200 ms
@@ -434,7 +447,7 @@ after capture.
   shared with `pacer::Receiver`), so audio and video share a timeline without long-term clock drift inflating
   reported jitter (and video arrival jitter uses a video-only window so small
   audio datagrams do not bias it).   Work plays frames as soon as decoding finishes. Game does too, except on
-  macOS, where the viewer holds one frame (16 ms at 60 fps) and presents on
+  macOS, where the viewer holds one frame (8 ms at 120 fps, 16 ms at 60) and presents on
   the clock: a frame that arrives early waits out that frame, and a frame
   more than one frame late is dropped, so the delay stays put instead of
   jumping. Both use a one-picture leaky queue between decoder and sink, so a
