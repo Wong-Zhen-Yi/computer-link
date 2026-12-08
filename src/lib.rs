@@ -1,6 +1,7 @@
 //! Computer Link: remote desktop, file transfer and folder sync between your own
 //! computers. `src/main.rs` (the `computer-link` program) calls [`main`].
 
+mod activity;
 mod agents;
 #[cfg(any(target_os = "linux", windows))]
 mod chrome;

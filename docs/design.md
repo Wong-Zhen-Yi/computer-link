@@ -64,8 +64,8 @@ partly tested. The Windows host and client are experimental and untested.
 | `src/screen.rs` | Linux: `clxshmsrc`, the GStreamer element that captures the X11 screen for sessions and previews through a zero-copy MIT-SHM buffer ring without grabbing the X server (which held up games on the host). It tracks root resizes via `StructureNotify` and caches cursor images via XFIXES notifications so steady-state capture avoids per-frame geometry and cursor-image round trips. `media` falls back to `ximagesrc` on displays without MIT-SHM or a 32-bit BGRx screen |
 | `src/seat.rs` | Linux: for a desktop session, brings a desktop that a screen locker switched away from back on screen through logind (`loginctl activate`), only when the seat shows a greeter or lock-screen session, and locks it again when the session ends. An `unlocked-session` marker in the control folder lets the supervisor (when its child exits) or the next host (at startup) lock it after a crash |
 | `src/preview.rs` | The screen preview: the host's one-JPEG-a-second capture (`Request::Preview`, `LanPreview`) and the launcher's viewer, which reconnects, idles while hidden and scales pictures to fit |
-| `src/load.rs` | The selected host's hardware (`Request::Load`, `LanLoad`): `HostLoad` plus a `HostHardware` extension every two seconds while the launcher watches |
-| `src/hardware.rs` | Host-side sampling behind that feed: CPU usage, clock, load and temperature, NVIDIA and AMD GPUs, memory, mounted disks and drive temperature, physical-adapter throughput, and power (battery discharge, or a whole-PC wall estimate from RAPL/GPU sensors) |
+| `src/load.rs` | The selected host's hardware (`Request::Load`, `LanLoad`): `HostLoad` plus a `HostHardware` extension and a `HostActivity` extension every two seconds while the launcher watches |
+| `src/hardware.rs` | Host-side sampling behind that feed: CPU usage, clock, load and temperature, NVIDIA and AMD GPUs, memory, mounted disks and drive temperature, physical-adapter throughput, and power (battery discharge, or a whole-PC wall estimate from RAPL/GPU sensors). Busy processes are sampled beside it (`src/activity.rs`) |
 | `src/gui/hardware.rs` | The hardware column on the right of a wide launcher window, showing the selected computer |
 | `src/clipboard.rs` | Plain-text clipboard polling and exchange for native desktop sessions |
 | `src/sync/` | Folder mirroring, 1-to-1 folder sync, and single-item get/send (`cl sync`, `cl get`, MCP `sync_folder`, launcher two-pane browser): `scan.rs` (local scan and diff plan), `server.rs` (host `SyncOp` RPC), `peer.rs` (QUIC `Peer`/`Remote` plus `SyncPeer` seam), `engine.rs` (`pass`, `verify_push`, `once`, `run`), and `audit.rs` (hash cache, baseline, mirror, merge) |
@@ -721,7 +721,12 @@ power. Power is a whole-PC best guess: battery discharge while unplugged, or
 else the platform RAPL domain (plus discrete GPU) or CPU package, DRAM and GPU
 sensors, inflated by a fixed unmetered allowance and typical PSU efficiency and
 labelled `Whole PC · estimate`. The dashboard also shows a rough $/hour at
-`$0.15/kWh`. A reading the host doesn't expose is omitted or shown as a dash.
+`$0.15/kWh`. Under that, Activity lists up to eight processes using at least
+1% of the CPU or a noticeable amount of memory (`HostActivity`, the extension
+after `HostHardware`). Stop sends `Request::StopProcess` (or `LanStopProcess`
+on a direct LAN connection) and the host signals the process only when its
+name still matches; it refuses pid 1 and its own process. A reading the host
+doesn't expose is omitted or shown as a dash.
 Hover a shortened disk path to read the full mount. Older hosts that only
 send `HostLoad` still show CPU and GPU.
 The column is left out when the sidebar has folded away (under 820 points) or

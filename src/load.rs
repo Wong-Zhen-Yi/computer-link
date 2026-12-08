@@ -2,13 +2,13 @@
 //!
 //! A `Load` or `LanLoad` connection asks the host to measure about every two
 //! seconds and send each reading as a `HostLoad` plus a `HostHardware`
-//! extension on the control stream. The host measures only while someone
-//! watches, and like previews it doesn't take the desktop session slot. Every
-//! watcher shares one measuring task ([`Feed`]), so `nvidia-smi` runs at most
-//! once per reading however many launchers are watching.
+//! extension and a `HostActivity` extension on the control stream. The host
+//! measures only while someone watches, and like previews it doesn't take the
+//! desktop session slot. Every watcher shares one measuring task ([`Feed`]),
+//! so `nvidia-smi` runs at most once per reading however many launchers are watching.
 //!
 //! Measurements come from [`crate::hardware`]. Older hosts that only send
-//! `HostLoad` still work: the extension defaults to empty.
+//! `HostLoad` still work: the extensions default to empty.
 
 use std::future::Future;
 use std::sync::{Arc, Mutex, Weak};
@@ -21,7 +21,7 @@ use crate::hardware;
 use crate::lan::Route;
 use crate::net::Traffic;
 use crate::peer;
-use crate::proto::{self, HostHardware, HostLoad, Reply, Request};
+use crate::proto::{self, HostActivity, HostHardware, HostLoad, Reply, Request};
 
 /// How often the host measures.
 const EVERY: Duration = Duration::from_secs(2);
@@ -41,6 +41,7 @@ const STALE: Duration = Duration::from_secs(7);
 pub struct Reading {
     pub load: HostLoad,
     pub hardware: HostHardware,
+    pub activity: HostActivity,
 }
 
 // Host
@@ -65,10 +66,18 @@ pub async fn serve(conn: quinn::Connection, mut send: quinn::SendStream) -> Resu
             // A watcher that joins a running feed gets its latest reading at
             // once instead of waiting for the next.
             let latest = readings.borrow_and_update().clone();
-            if let Some(Reading { load, hardware }) = latest {
-                tokio::time::timeout(STALL, proto::write_msg_with(&mut send, &load, &hardware))
-                    .await
-                    .context("the viewer stopped reading")??;
+            if let Some(Reading {
+                load,
+                hardware,
+                activity,
+            }) = latest
+            {
+                tokio::time::timeout(
+                    STALL,
+                    proto::write_load(&mut send, &load, &hardware, &activity),
+                )
+                .await
+                .context("the viewer stopped reading")??;
             }
             tokio::select! {
                 changed = readings.changed() => {
@@ -172,8 +181,12 @@ impl Meter {
     async fn read(&mut self) -> Reading {
         // File and `nvidia-smi` reads are brief; the feed waits two seconds
         // between samples anyway.
-        let (load, hardware) = self.sampler.sample().to_host();
-        Reading { load, hardware }
+        let (load, hardware, activity) = self.sampler.sample().to_host();
+        Reading {
+            load,
+            hardware,
+            activity,
+        }
     }
 }
 
@@ -299,18 +312,23 @@ async fn watch(
         _ => bail!(OLD_HOST),
     }
     loop {
-        let Some((load, hardware)) = tokio::time::timeout(
-            STALL,
-            proto::read_msg_with::<HostLoad, HostHardware>(&mut recv),
-        )
-        .await
-        .context("the host stopped sending its load")??
+        let Some((load, hardware, activity)) =
+            tokio::time::timeout(STALL, proto::read_load(&mut recv))
+                .await
+                .context("the host stopped sending its load")??
         else {
             bail!("the host stopped sending its load");
         };
         let idle = {
             let mut shared = shared.lock().unwrap();
-            shared.load = Some((Reading { load, hardware }, Instant::now()));
+            shared.load = Some((
+                Reading {
+                    load,
+                    hardware,
+                    activity,
+                },
+                Instant::now(),
+            ));
             shared.wanted.elapsed() > IDLE
         };
         repaint();
@@ -455,7 +473,7 @@ mod tests {
         };
         assert_eq!(decoded, load);
         assert_eq!(hardware, HostHardware::default());
-        let snap = hardware::Snapshot::from_host(decoded, hardware);
+        let snap = hardware::Snapshot::from_host(decoded, hardware, HostActivity::default());
         assert_eq!(snap.cpu_percent, Some(40));
         assert_eq!(snap.gpus.len(), 1);
         assert_eq!(snap.gpus[0].percent, Some(12));

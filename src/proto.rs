@@ -22,7 +22,7 @@
 //! - load (the control stream of a `Load` or `LanLoad` connection): after
 //!   `Reply::Load`, a `HostLoad` about every two seconds, with an optional
 //!   `HostHardware` extension for memory, disks, network, power and per-GPU
-//!   detail.
+//!   detail, then an optional `HostActivity` extension listing busy processes.
 //! - sync (bidirectional, client opens one per operation, on a `Sync` or
 //!   `LanSync` connection): a `SyncOp`, then what that operation describes.
 //!
@@ -184,6 +184,18 @@ pub enum Request {
     /// one. The viewer is closed with `TAKEN_OVER`, so it doesn't reconnect.
     /// Accepted only over Tailscale.
     EndSession,
+    /// Asks the host to stop a process from the hardware Activity list.
+    /// `name` must still match, so a reused pid is refused.
+    StopProcess {
+        pid: u32,
+        name: String,
+    },
+    /// Like `StopProcess`, on a direct LAN connection with a saved LAN key.
+    LanStopProcess {
+        ticket: LanTicket,
+        pid: u32,
+        name: String,
+    },
 }
 
 #[derive(Debug, Serialize, Deserialize)]
@@ -221,6 +233,8 @@ pub enum Reply {
     HostingAccepted,
     /// Answers `EndSession`: true when a session was running and was ended.
     SessionEnded(bool),
+    /// The process from `StopProcess` was asked to exit.
+    ProcessStopped,
 }
 
 #[derive(Debug, Clone, Copy, Serialize, Deserialize)]
@@ -407,6 +421,25 @@ pub struct HostHardware {
     pub power_detail: String,
     pub fans: Vec<HostFan>,
     pub uptime_secs: Option<u64>,
+}
+
+/// The second extension after each `HostLoad`, following `HostHardware`:
+/// processes using CPU or memory. Older viewers ignore it. Older hosts omit it.
+#[derive(Debug, Default, Clone, PartialEq, Serialize, Deserialize)]
+pub struct HostActivity {
+    pub processes: Vec<HostProcess>,
+}
+
+/// One process in [`HostActivity`].
+#[derive(Debug, Default, Clone, PartialEq, Serialize, Deserialize)]
+pub struct HostProcess {
+    pub pid: u32,
+    pub name: String,
+    /// Share of the whole computer's CPU. Absent until a second sample.
+    pub cpu_percent: Option<u8>,
+    pub memory: u64,
+    /// This is the Computer Link process that measured the reading.
+    pub own: bool,
 }
 
 #[derive(Debug, Default, Clone, PartialEq, Serialize, Deserialize)]
@@ -957,6 +990,36 @@ pub async fn write_msg_with<T: Serialize, E: Serialize>(
     let mut body = postcard::to_stdvec(msg)?;
     body.extend(postcard::to_stdvec(ext)?);
     write_frame(send, body).await
+}
+
+/// Writes one load reading: `HostLoad`, then `HostHardware`, then `HostActivity`.
+pub async fn write_load(
+    send: &mut quinn::SendStream,
+    load: &HostLoad,
+    hardware: &HostHardware,
+    activity: &HostActivity,
+) -> Result<()> {
+    let mut body = postcard::to_stdvec(load)?;
+    body.extend(postcard::to_stdvec(hardware)?);
+    body.extend(postcard::to_stdvec(activity)?);
+    write_frame(send, body).await
+}
+
+/// Reads one load reading. A missing extension, from an older host, is empty.
+pub async fn read_load(
+    recv: &mut quinn::RecvStream,
+) -> Result<Option<(HostLoad, HostHardware, HostActivity)>> {
+    let Some(body) = read_frame(recv).await? else {
+        return Ok(None);
+    };
+    Ok(Some(split_load(&body)?))
+}
+
+fn split_load(body: &[u8]) -> Result<(HostLoad, HostHardware, HostActivity)> {
+    let (load, rest) = postcard::take_from_bytes(body).context("malformed message")?;
+    let (hardware, rest) = take_extension(rest);
+    let (activity, _) = take_extension(rest);
+    Ok((load, hardware, activity))
 }
 
 async fn write_frame(send: &mut quinn::SendStream, body: Vec<u8>) -> Result<()> {
@@ -1862,6 +1925,64 @@ mod tests {
         assert_eq!(ext.memory_total, Some(8 << 30));
         assert_eq!(ext.memory_used, Some(2 << 30));
         assert_eq!(ext.power_note, "Whole PC");
+    }
+
+    #[test]
+    fn activity_follows_hardware_and_older_readers_skip_it() {
+        let load = HostLoad {
+            cpu_percent: Some(40),
+            ..HostLoad::default()
+        };
+        let hardware = HostHardware {
+            memory_total: Some(8 << 30),
+            ..HostHardware::default()
+        };
+        let activity = HostActivity {
+            processes: vec![HostProcess {
+                pid: 42,
+                name: "ffmpeg".into(),
+                cpu_percent: Some(80),
+                memory: 1 << 30,
+                own: false,
+            }],
+        };
+        let mut body = postcard::to_stdvec(&load).unwrap();
+        body.extend(postcard::to_stdvec(&hardware).unwrap());
+        body.extend(postcard::to_stdvec(&activity).unwrap());
+
+        let (decoded, hw, got) = split_load(&body).unwrap();
+        assert_eq!(decoded, load);
+        assert_eq!(hw.memory_total, Some(8 << 30));
+        assert_eq!(got, activity);
+
+        let (decoded, hw): (HostLoad, HostHardware) = split_ext(&body).unwrap();
+        assert_eq!(decoded.cpu_percent, Some(40));
+        assert_eq!(hw.memory_total, Some(8 << 30));
+
+        let mut plain = postcard::to_stdvec(&load).unwrap();
+        plain.extend(postcard::to_stdvec(&hardware).unwrap());
+        let (_, _, missing) = split_load(&plain).unwrap();
+        assert!(missing.processes.is_empty());
+
+        assert_eq!(
+            postcard::to_stdvec(&Request::StopHosting).unwrap(),
+            vec![24]
+        );
+        assert_eq!(postcard::to_stdvec(&Request::EndSession).unwrap(), vec![25]);
+        let stop = postcard::to_stdvec(&Request::StopProcess {
+            pid: 42,
+            name: "ffmpeg".into(),
+        })
+        .unwrap();
+        assert_eq!(stop[0], 26);
+        assert!(matches!(
+            postcard::from_bytes::<Request>(&stop).unwrap(),
+            Request::StopProcess { pid: 42, .. }
+        ));
+        assert_eq!(
+            postcard::to_stdvec(&Reply::ProcessStopped).unwrap(),
+            vec![18]
+        );
     }
 
     #[test]

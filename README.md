@@ -363,8 +363,12 @@ window acts on it.
   whole-PC wall draw: battery discharge while unplugged, otherwise the
   platform or CPU/memory/GPU sensors plus an allowance for drives, fans, the
   board and typical PSU loss, labelled as an estimate. Under the watts it
-  shows a rough $/hour at $0.15/kWh. Anything it can't measure is left out or
-  shown as a dash. Hover a shortened disk path to read the full mount.
+  shows a rough $/hour at $0.15/kWh. Under that, **Activity** lists the
+  processes using the most CPU or memory. **Stop** asks that computer to end
+  one, after a confirmation. It will not stop Computer Link itself, and a
+  process that has already exited is left alone. Anything the dashboard can't
+  measure is left out or shown as a dash. Hover a shortened disk path to read
+  the full mount.
   Older hosts that only report CPU and GPU still show those. Drag the column's
   left edge to resize it. A window too narrow to keep 360 points for the
   screen, or one where the device sidebar has folded away, leaves the column
