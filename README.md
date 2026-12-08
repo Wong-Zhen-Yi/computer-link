@@ -865,8 +865,13 @@ reaching the video sink.
 `cl config --check` lists the candidates found on each machine. The connection
 log names the encoder and decoder selected for the session.
 
-Viewers that use OpenGL apply a slight contrast and saturation boost through
-the video sink, without adding another frame queue.
+The launcher's Picture row turns Contrast and Color on or off and chooses
+Subtle or Strong. Subtle is a small lift (contrast 1.025, color 1.04). Strong
+is larger (contrast 1.08, color 1.12). OpenGL viewers apply it on the video
+sink, with no extra element or queue, and a change updates a session that is
+already open. `cl connect` starts at Subtle with both on. `--no-contrast`,
+`--no-color` and `--picture strong` change that. The Windows Direct3D sink has
+no color controls, so that viewer leaves the decoded picture unchanged.
 
 On a direct cable, check that the link runs at gigabit
 (`cat /sys/class/net/<interface>/speed` should print `1000`). A link that falls
@@ -875,8 +880,9 @@ about 5 ms sending each frame of motion instead of half a millisecond.
 
 Options: `--port` on every command, `cl host --encoder x264enc` and
 `cl connect --decoder avdec_h264` to force an element, `cl connect --view-only`
-to watch without sending input, and `cl connect --fullscreen` / `--windowed`
-to override whether a session starts fullscreen. `RUST_LOG=computer_link=debug`
+to watch without sending input, `cl connect --fullscreen` / `--windowed`
+to override whether a session starts fullscreen, and `cl connect --no-contrast`,
+`--no-color` and `--picture strong` for the viewer's picture. `RUST_LOG=computer_link=debug`
 shows more detail. Fatal command errors appear on stderr even with `RUST_LOG=off`.
 
 ### Performance logging

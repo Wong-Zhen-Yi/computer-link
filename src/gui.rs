@@ -890,6 +890,8 @@ struct Gui {
     view_only: bool,
     /// Whether Game mode sessions start in borderless fullscreen.
     game_fullscreen: bool,
+    /// Contrast and color on this computer's viewer.
+    picture: media::Picture,
     /// Per-device remote mode (`Work` or `Game`), keyed by lowercase device name.
     profiles: HashMap<String, Profile>,
     /// Per-device monitor name. Missing means the host's default capture.
@@ -995,6 +997,14 @@ impl Gui {
             selection: Selection::default(),
             view_only: stored("view_only").as_deref() == Some("true"),
             game_fullscreen: stored("game_fullscreen").as_deref() != Some("false"),
+            picture: media::Picture {
+                contrast: stored("picture_contrast").as_deref() != Some("false"),
+                color: stored("picture_color").as_deref() != Some("false"),
+                strength: stored("picture_strength")
+                    .as_deref()
+                    .and_then(media::PictureStrength::from_arg)
+                    .unwrap_or_default(),
+            },
             profiles: stored("profiles")
                 .and_then(|json| serde_json::from_str(&json).ok())
                 .unwrap_or_default(),
@@ -1580,11 +1590,22 @@ impl Gui {
                 "--windowed".into()
             });
         }
+        self.picture.append_args(&mut args);
         args.push(via);
         if let Some(index) = monitor {
             args.push(format!("--monitor={index}"));
         }
         (profile, args)
+    }
+
+    /// Tells every open desktop session to use the current picture settings.
+    fn push_picture(&mut self) {
+        let line = self.picture.command();
+        for session in &mut self.sessions {
+            if session.is_desktop() && session.proc.running() {
+                session.proc.command(&line);
+            }
+        }
     }
 
     /// The saved monitor name for `device`, if the user picked one.
@@ -2025,6 +2046,9 @@ impl eframe::App for Gui {
         }
         storage.set_string("view_only", self.view_only.to_string());
         storage.set_string("game_fullscreen", self.game_fullscreen.to_string());
+        storage.set_string("picture_contrast", self.picture.contrast.to_string());
+        storage.set_string("picture_color", self.picture.color.to_string());
+        storage.set_string("picture_strength", self.picture.strength.as_arg().into());
         storage.set_string("profile", self.default_profile.as_arg().into());
         if let Ok(json) = serde_json::to_string(&self.profiles) {
             storage.set_string("profiles", json);
@@ -2850,6 +2874,50 @@ mod tests {
         cc.storage = Some(&storage);
         let restored = Gui::new(&cc).unwrap();
         assert!(!restored.game_fullscreen);
+    }
+
+    #[test]
+    fn picture_preference_persists_and_shapes_connect_args() {
+        #[derive(Default)]
+        struct Storage(HashMap<String, String>);
+        impl eframe::Storage for Storage {
+            fn get_string(&self, key: &str) -> Option<String> {
+                self.0.get(key).cloned()
+            }
+            fn set_string(&mut self, key: &str, value: String) {
+                self.0.insert(key.into(), value);
+            }
+            fn remove_string(&mut self, key: &str) {
+                self.0.remove(key);
+            }
+            fn flush(&mut self) {}
+        }
+
+        let ctx = egui::Context::default();
+        let mut app = Gui::new(&eframe::CreationContext::_new_kittest(ctx)).unwrap();
+        assert_eq!(app.picture, media::Picture::default());
+        let (_, args) = app.connect_args("room-pc".into());
+        assert!(!args.iter().any(|arg| {
+            arg == "--no-contrast" || arg == "--no-color" || arg.starts_with("--picture")
+        }));
+
+        app.picture.contrast = false;
+        app.picture.strength = media::PictureStrength::Strong;
+        let (_, args) = app.connect_args("room-pc".into());
+        assert!(args.iter().any(|arg| arg == "--no-contrast"));
+        assert!(args.iter().any(|arg| arg == "--picture=strong"));
+        assert!(!args.iter().any(|arg| arg == "--no-color"));
+        assert_eq!(
+            app.picture.command(),
+            "picture contrast=off color=on strength=strong"
+        );
+
+        let mut storage = Storage::default();
+        eframe::App::save(&mut app, &mut storage);
+        let mut cc = eframe::CreationContext::_new_kittest(egui::Context::default());
+        cc.storage = Some(&storage);
+        let restored = Gui::new(&cc).unwrap();
+        assert_eq!(restored.picture, app.picture);
     }
 
     fn deliver_event(status: &mut Status, event: crate::events::ChildEvent) {

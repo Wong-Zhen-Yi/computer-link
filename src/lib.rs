@@ -126,6 +126,16 @@ enum Command {
         /// Keep the session window in a regular window (overrides Game mode's fullscreen default).
         #[arg(long, conflicts_with = "fullscreen")]
         windowed: bool,
+        /// How far Contrast and Color push the picture. Subtle is a small lift;
+        /// Strong is a larger one.
+        #[arg(long, value_enum, default_value = "subtle")]
+        picture: media::PictureStrength,
+        /// Leave contrast at the decoded picture.
+        #[arg(long)]
+        no_contrast: bool,
+        /// Leave color (saturation) at the decoded picture.
+        #[arg(long)]
+        no_color: bool,
         /// Capture this monitor when the host has several. 0 is the first one
         /// it reports. Omit it to capture the whole desktop on Linux, or the
         /// host's default monitor on Windows and macOS.
@@ -442,6 +452,9 @@ fn run(cli: Cli) -> Result<()> {
             view_only,
             fullscreen,
             windowed,
+            picture,
+            no_contrast,
+            no_color,
             via,
             monitor,
         } => client::run(client::Options {
@@ -452,6 +465,11 @@ fn run(cli: Cli) -> Result<()> {
             view_only,
             fullscreen: client::default_fullscreen(profile, fullscreen, windowed),
             route: via,
+            picture: media::Picture {
+                contrast: !no_contrast,
+                color: !no_color,
+                strength: picture,
+            },
             monitor,
         }),
         Command::Performance { command } => performance::configure(command),
@@ -648,5 +666,52 @@ mod tests {
             panic!("expected connect command");
         };
         assert_eq!(monitor, None);
+    }
+
+    #[test]
+    fn connect_parses_picture_adjustments() {
+        let cli = Cli::try_parse_from(["cl", "connect", "room-pc"]).unwrap();
+        let Some(Command::Connect {
+            picture,
+            no_contrast,
+            no_color,
+            ..
+        }) = cli.command
+        else {
+            panic!("expected connect command");
+        };
+        assert_eq!(picture, media::PictureStrength::Subtle);
+        assert!(!no_contrast);
+        assert!(!no_color);
+
+        let cli = Cli::try_parse_from([
+            "cl",
+            "connect",
+            "room-pc",
+            "--no-contrast",
+            "--no-color",
+            "--picture",
+            "strong",
+        ])
+        .unwrap();
+        let Some(Command::Connect {
+            picture,
+            no_contrast,
+            no_color,
+            ..
+        }) = cli.command
+        else {
+            panic!("expected connect command");
+        };
+        assert_eq!(picture, media::PictureStrength::Strong);
+        assert!(no_contrast);
+        assert!(no_color);
+
+        let cli = Cli::try_parse_from(["cl", "connect", "room-pc", "--picture=strong"]).unwrap();
+        let Some(Command::Connect { picture, .. }) = cli.command else {
+            panic!("expected connect command");
+        };
+        assert_eq!(picture, media::PictureStrength::Strong);
+        assert!(Cli::try_parse_from(["cl", "connect", "room-pc", "--picture", "vivid"]).is_err());
     }
 }

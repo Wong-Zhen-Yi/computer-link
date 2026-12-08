@@ -478,14 +478,16 @@ pub fn segmented<T: PartialEq + Copy>(ui: &mut Ui, value: &mut T, options: &[(T,
         let rect = Rect::from_min_size(pos2(x, outer.top() + 2.0), vec2(width, 26.0));
         x += width;
         let response = ui.interact(rect, ui.scope_id().with(("segment", label)), Sense::click());
-        if response.clicked() {
+        let enabled = ui.is_enabled();
+        if enabled && response.clicked() {
             *value = option;
         }
         let selected = *value == option;
-        let enabled = ui.is_enabled();
         response.widget_info(|| WidgetInfo::selected(Role::RadioButton, enabled, selected, label));
-        if selected || response.hovered() || response.has_focus() {
-            let fill = if selected {
+        if selected || (enabled && (response.hovered() || response.has_focus())) {
+            let fill = if !enabled {
+                theme::BG
+            } else if selected {
                 theme::HOVER
             } else {
                 theme::RAISED
@@ -516,11 +518,18 @@ pub fn segmented<T: PartialEq + Copy>(ui: &mut Ui, value: &mut T, options: &[(T,
             Align2::CENTER_CENTER,
             label,
             font.clone(),
-            if selected { theme::TEXT } else { theme::MUTED },
+            if !enabled {
+                theme::FAINT
+            } else if selected {
+                theme::TEXT
+            } else {
+                theme::MUTED
+            },
         );
-        response
-            .on_hover_cursor(CursorIcon::PointingHand)
-            .on_hover_text(hint);
+        let response = response.on_hover_text(hint).on_disabled_hover_text(hint);
+        if enabled {
+            response.on_hover_cursor(CursorIcon::PointingHand);
+        }
     }
 }
 

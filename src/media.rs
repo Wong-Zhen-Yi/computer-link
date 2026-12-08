@@ -683,6 +683,138 @@ pub fn host_audio(profile: Profile) -> Option<String> {
     ))
 }
 
+/// How far the Contrast and Color lifts push the picture.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, clap::ValueEnum)]
+pub enum PictureStrength {
+    /// Contrast 1.025 and saturation 1.04, the previous always-on lift.
+    #[default]
+    Subtle,
+    /// Contrast 1.08 and saturation 1.12.
+    Strong,
+}
+
+impl PictureStrength {
+    pub const fn as_arg(self) -> &'static str {
+        match self {
+            Self::Subtle => "subtle",
+            Self::Strong => "strong",
+        }
+    }
+
+    pub fn from_arg(value: &str) -> Option<Self> {
+        match value.trim().to_ascii_lowercase().as_str() {
+            "subtle" => Some(Self::Subtle),
+            "strong" => Some(Self::Strong),
+            _ => None,
+        }
+    }
+
+    const fn contrast_arg(self) -> &'static str {
+        match self {
+            Self::Subtle => "1.025",
+            Self::Strong => "1.08",
+        }
+    }
+
+    const fn saturation_arg(self) -> &'static str {
+        match self {
+            Self::Subtle => "1.04",
+            Self::Strong => "1.12",
+        }
+    }
+}
+
+/// Contrast and color for the viewer. OpenGL sinks apply this with their own
+/// GPU color balance, so the pipeline gains no element and no queue. A sink
+/// without those properties leaves the decoded picture as it is.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Picture {
+    pub contrast: bool,
+    pub color: bool,
+    pub strength: PictureStrength,
+}
+
+impl Default for Picture {
+    fn default() -> Self {
+        Self {
+            contrast: true,
+            color: true,
+            strength: PictureStrength::Subtle,
+        }
+    }
+}
+
+impl Picture {
+    pub const fn contrast_arg(self) -> &'static str {
+        if self.contrast {
+            self.strength.contrast_arg()
+        } else {
+            "1"
+        }
+    }
+
+    pub const fn saturation_arg(self) -> &'static str {
+        if self.color {
+            self.strength.saturation_arg()
+        } else {
+            "1"
+        }
+    }
+
+    /// Launcher command for a session that is already open.
+    pub fn command(self) -> String {
+        format!(
+            "picture contrast={} color={} strength={}",
+            if self.contrast { "on" } else { "off" },
+            if self.color { "on" } else { "off" },
+            self.strength.as_arg()
+        )
+    }
+
+    pub fn from_command(line: &str) -> Option<Self> {
+        let rest = line.trim().strip_prefix("picture")?;
+        let rest = rest.strip_prefix(' ')?.trim();
+        let mut contrast = None;
+        let mut color = None;
+        let mut strength = None;
+        for part in rest.split_whitespace() {
+            let (key, value) = part.split_once('=')?;
+            match key {
+                "contrast" => contrast = Some(parse_switch(value)?),
+                "color" => color = Some(parse_switch(value)?),
+                "strength" => strength = Some(PictureStrength::from_arg(value)?),
+                _ => return None,
+            }
+        }
+        Some(Self {
+            contrast: contrast?,
+            color: color?,
+            strength: strength?,
+        })
+    }
+
+    /// Flags for `cl connect`. The defaults add nothing.
+    pub fn append_args(self, args: &mut Vec<String>) {
+        if !self.contrast {
+            args.push("--no-contrast".into());
+        }
+        if !self.color {
+            args.push("--no-color".into());
+        }
+        if self.strength != PictureStrength::Subtle {
+            args.push(format!("--picture={}", self.strength.as_arg()));
+        }
+    }
+}
+
+fn parse_switch(value: &str) -> Option<bool> {
+    match value {
+        "on" | "true" => Some(true),
+        "off" | "false" => Some(false),
+        _ => None,
+    }
+}
+
 /// H.264 from an appsrc named `src` to a video sink named `sink`.
 pub fn client_video(decoder: &str, profile: Profile) -> String {
     let download = if decoder == "vulkanh264dec" {
@@ -708,7 +840,12 @@ pub fn client_video(decoder: &str, profile: Profile) -> String {
     )
 }
 
-pub fn configure_client_video(pipe: &Pipe, profile: Profile, fps: u32) -> Result<()> {
+pub fn configure_client_video(
+    pipe: &Pipe,
+    profile: Profile,
+    fps: u32,
+    picture: Picture,
+) -> Result<()> {
     let sink = pipe.get("sink")?;
     let policy = profile.viewer_playback_at(fps);
     let sync = policy.sync_to_clock.to_string();
@@ -724,11 +861,9 @@ pub fn configure_client_video(pipe: &Pipe, profile: Profile, fps: u32) -> Result
     set(&sink, "handle-events", "false");
     set(&sink, "qos", "false");
     set(&sink, "enable-last-sample", "false");
-    if sink.factory().is_some_and(|f| f.name() == "glimagesink") {
-        // Use the sink's GPU color balance without adding a pipeline stage.
-        set(&sink, "contrast", "1.025");
-        set(&sink, "saturation", "1.04");
-    }
+    // The sink's own color balance. No extra element, so a Game frame does not
+    // pick up another queue on the way to the screen.
+    apply_picture(pipe, picture);
     let dec = pipe.get("dec")?;
     // A live picture that arrives late is not a reason to drop a reference
     // frame. QoS does that, and on a slow decoder the next frames then stay
@@ -746,6 +881,25 @@ pub fn configure_client_video(pipe: &Pipe, profile: Profile, fps: u32) -> Result
         set(&dec, "max-threads", &software_threads().to_string());
     }
     Ok(())
+}
+
+/// Sets contrast and saturation on the video sink when it has those controls.
+/// Returns false when this sink leaves the decoded picture unchanged.
+pub fn apply_picture(pipe: &Pipe, picture: Picture) -> bool {
+    let Ok(sink) = pipe.get("sink") else {
+        return false;
+    };
+    if sink.find_property("contrast").is_none() || sink.find_property("saturation").is_none() {
+        log::info!("picture adjustments are not available on this video sink");
+        return false;
+    }
+    let contrast = picture.contrast_arg();
+    let saturation = picture.saturation_arg();
+    let ok = set(&sink, "contrast", contrast) && set(&sink, "saturation", saturation);
+    if ok {
+        log::info!("picture contrast {contrast}, color {saturation}");
+    }
+    ok
 }
 
 pub fn client_audio() -> String {
@@ -1137,7 +1291,12 @@ mod element_tests {
 
         super::init()?;
         let pipe = super::Pipe::parse("identity name=dec ! fakesink name=sink")?;
-        super::configure_client_video(&pipe, Profile::Game, Profile::Game.fps())?;
+        super::configure_client_video(
+            &pipe,
+            Profile::Game,
+            Profile::Game.fps(),
+            super::Picture::default(),
+        )?;
         let policy = Profile::Game.viewer_playback();
         let sink = pipe.get("sink")?;
         assert_eq!(sink.property::<bool>("sync"), policy.sync_to_clock);
@@ -1168,11 +1327,57 @@ mod element_tests {
         use gstreamer::prelude::*;
 
         let pipe = super::Pipe::parse("identity name=dec ! glimagesink name=sink")?;
-        super::configure_client_video(&pipe, Profile::Game, Profile::Game.fps())?;
+        super::configure_client_video(
+            &pipe,
+            Profile::Game,
+            Profile::Game.fps(),
+            super::Picture::default(),
+        )?;
         let sink = pipe.get("sink")?;
         assert_eq!(sink.property::<f64>("contrast"), 1.025);
         assert_eq!(sink.property::<f64>("saturation"), 1.04);
+
+        let strong = super::Picture {
+            contrast: true,
+            color: false,
+            strength: super::PictureStrength::Strong,
+        };
+        assert!(super::apply_picture(&pipe, strong));
+        assert_eq!(sink.property::<f64>("contrast"), 1.08);
+        assert_eq!(sink.property::<f64>("saturation"), 1.0);
+
+        let off = super::Picture {
+            contrast: false,
+            color: false,
+            strength: super::PictureStrength::Strong,
+        };
+        assert!(super::apply_picture(&pipe, off));
+        assert_eq!(sink.property::<f64>("contrast"), 1.0);
+        assert_eq!(sink.property::<f64>("saturation"), 1.0);
         Ok(())
+    }
+
+    #[test]
+    fn picture_command_roundtrips_and_defaults_add_no_flags() {
+        let picture = super::Picture {
+            contrast: false,
+            color: true,
+            strength: super::PictureStrength::Strong,
+        };
+        assert_eq!(
+            super::Picture::from_command(&picture.command()),
+            Some(picture)
+        );
+        assert!(super::Picture::from_command("picture contrast=on").is_none());
+        assert!(
+            super::Picture::from_command("picture contrast=yes color=on strength=subtle").is_none()
+        );
+
+        let mut args = Vec::new();
+        super::Picture::default().append_args(&mut args);
+        assert!(args.is_empty());
+        picture.append_args(&mut args);
+        assert_eq!(args, ["--no-contrast", "--picture=strong"]);
     }
 
     #[test]
@@ -1184,7 +1389,12 @@ mod element_tests {
             return Ok(());
         }
         let pipe = super::Pipe::parse("avdec_h264 name=dec ! fakesink name=sink")?;
-        super::configure_client_video(&pipe, Profile::Work, Profile::Work.fps())?;
+        super::configure_client_video(
+            &pipe,
+            Profile::Work,
+            Profile::Work.fps(),
+            super::Picture::default(),
+        )?;
         let dec = pipe.get("dec")?;
         assert!(!dec.property::<bool>("qos"));
         assert_eq!(

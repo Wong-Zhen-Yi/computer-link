@@ -49,6 +49,8 @@ pub struct Options {
     pub view_only: bool,
     pub fullscreen: bool,
     pub route: Route,
+    /// Contrast and color for this viewer.
+    pub picture: media::Picture,
     /// Capture this monitor. `None` keeps the host's default: the whole X
     /// screen, or the capture element's own monitor.
     pub monitor: Option<u32>,
@@ -157,6 +159,7 @@ pub fn run(opts: Options) -> Result<()> {
         scroll: (0.0, 0.0),
         motion: (0.0, 0.0),
         clipboard_focus,
+        picture: opts.picture,
         opts,
         viewer,
         reconnecting: false,
@@ -1249,6 +1252,8 @@ enum UserEvent {
     FileDone(usize),
     /// Mute (`Some(true)`), unmute or toggle (`None`) the sound.
     Mute(Option<bool>),
+    /// Contrast and color from the launcher, applied on the video sink.
+    Picture(media::Picture),
     /// Bring this session's window forward at the launcher's request.
     Show(Option<u32>),
     /// The host's pointer changed shape.
@@ -1282,13 +1287,19 @@ fn read_commands(proxy: EventLoopProxy<UserEvent>) {
                 "unmute" => UserEvent::Mute(Some(false)),
                 "toggle-mute" => UserEvent::Mute(None),
                 "show" => UserEvent::Show(None),
-                other => match other.strip_prefix("show ").and_then(|id| id.parse().ok()) {
-                    Some(xid) => UserEvent::Show(Some(xid)),
-                    None => {
-                        log::debug!("unknown command {other:?}");
-                        continue;
+                other => {
+                    if let Some(picture) = media::Picture::from_command(other) {
+                        UserEvent::Picture(picture)
+                    } else {
+                        match other.strip_prefix("show ").and_then(|id| id.parse().ok()) {
+                            Some(xid) => UserEvent::Show(Some(xid)),
+                            None => {
+                                log::debug!("unknown command {other:?}");
+                                continue;
+                            }
+                        }
                     }
-                },
+                }
             };
             if proxy.send_event(event).is_err() {
                 return;
@@ -1559,6 +1570,7 @@ struct App {
     scroll: (f64, f64),
     motion: (f64, f64),
     clipboard_focus: watch::Sender<bool>,
+    picture: media::Picture,
     opts: Options,
     viewer: proto::Viewer,
     reconnecting: bool,
@@ -1604,7 +1616,7 @@ impl App {
         let telemetry = ViewerTelemetry::new();
 
         let mut video = Pipe::parse(&media::client_video(self.decoder(), profile))?;
-        media::configure_client_video(&video, profile, self.session.fps)?;
+        media::configure_client_video(&video, profile, self.session.fps, self.picture)?;
         playout.attach(&video);
         let sink = video.get("sink")?;
         let sink_pad = sink
@@ -2002,6 +2014,13 @@ impl App {
         }
     }
 
+    fn set_picture(&mut self, picture: media::Picture) {
+        self.picture = picture;
+        if let Some(media) = &self.media {
+            media::apply_picture(&media._video, picture);
+        }
+    }
+
     fn set_muted(&mut self, on: bool) {
         let Some(volume) = self.media.as_ref().and_then(|m| m.volume.as_ref()) else {
             return;
@@ -2233,6 +2252,7 @@ impl ApplicationHandler<UserEvent> for App {
                 Err(e) => self.fail(event_loop, e),
             },
             UserEvent::Mute(on) => self.set_muted(on.unwrap_or(!self.muted)),
+            UserEvent::Picture(picture) => self.set_picture(picture),
             UserEvent::Show(source) => {
                 if let Some(window) = &self.window {
                     show_window(window, source);

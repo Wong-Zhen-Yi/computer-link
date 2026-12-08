@@ -1641,6 +1641,7 @@ impl Gui {
                                 "Start Game sessions in borderless fullscreen (Ctrl+Alt+F toggles anytime)",
                             );
                     }
+                    self.picture_controls(ui);
                     if let Some(device) = device.filter(|device| device.displays.screens.len() > 1)
                     {
                         self.monitor_picker(ui, &target, device);
@@ -1736,6 +1737,47 @@ impl Gui {
                         });
                     });
             });
+    }
+
+    /// Contrast and color for this computer's viewer. A change reaches a session
+    /// that is already open.
+    fn picture_controls(&mut self, ui: &mut Ui) {
+        let mut picture = self.picture;
+        keep_together(ui, 520.0);
+        ui.label(RichText::new("Picture").color(theme::MUTED))
+            .on_hover_text(
+                "Contrast and color on this computer. OpenGL applies this on the video sink \
+                 with no extra queue, and an open session updates immediately",
+            );
+        ui.add(widgets::switch(&mut picture.contrast, "Contrast"))
+            .on_hover_text("Raise contrast. Subtle is 1.025, Strong is 1.08");
+        ui.add(widgets::switch(&mut picture.color, "Color"))
+            .on_hover_text("Raise saturation. Subtle is 1.04, Strong is 1.12");
+        let adjustable = picture.contrast || picture.color;
+        let subtle = if adjustable {
+            "Small lift: contrast 1.025, color 1.04"
+        } else {
+            "Turn on Contrast or Color to use this"
+        };
+        let strong = if adjustable {
+            "Larger lift: contrast 1.08, color 1.12"
+        } else {
+            "Turn on Contrast or Color to use this"
+        };
+        ui.add_enabled_ui(adjustable, |ui| {
+            widgets::segmented(
+                ui,
+                &mut picture.strength,
+                &[
+                    (media::PictureStrength::Subtle, "Subtle", subtle),
+                    (media::PictureStrength::Strong, "Strong", strong),
+                ],
+            );
+        });
+        if picture != self.picture {
+            self.picture = picture;
+            self.push_picture();
+        }
     }
 
     /// Monitor menu for a host that reported more than one screen.

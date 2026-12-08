@@ -53,7 +53,7 @@ partly tested. The Windows host and client are experimental and untested.
 | `src/phone.rs`, `src/phone/pairing.rs`, `src/gui/phone.rs`, `web/power/` | Tailscale HTTP power panel, browser enrollment and launcher pairing. The relay persists SHA-256 digests of pairing codes and browser credentials and converts legacy tokens on the next pairing-store write |
 | `src/proto.rs`, `src/profile.rs` | Wire framing and remote mode policies (`Work`, `Game`, hidden `Video`): encoder tier and bitrate bounds, pacer thresholds, transport send window, viewer reorder grace, and playback policy |
 | `src/routes.rs` | The "Connect over" choice for each other computer (`routes.json`, shared by the launcher and the host process), swapped with that computer on every launcher probe (`RouteNote`) so both keep the newer one |
-| `src/media.rs`, `src/host/`, `src/client.rs` | Desktop capture, audio, input (`host/input.rs`), clipboard (`host/clipboard.rs`), update propagation (`host/updates.rs`), and playback |
+| `src/media.rs`, `src/host/`, `src/client.rs` | Desktop capture, audio, input (`host/input.rs`), clipboard (`host/clipboard.rs`), update propagation (`host/updates.rs`), and playback, including the viewer's contrast and color on an OpenGL sink |
 | `src/gamepad.rs`, `src/gamepad/{linux,windows,macos}.rs` | Game-mode controller capture on the viewer (`GameController.framework` + `CoreHaptics` on macOS, `gilrs` on Linux/Windows; up to 4 slots, loopback filtering, rumble playback) and host virtual Xbox 360 emulation (Linux `/dev/uinput` with `EV_FF` rumble, Windows ViGEmBus via `vigem-rust` with rumble notifications; macOS host reports unsupported) |
 | `src/pacer.rs` | Video latency and bandwidth-utilization policy, with no I/O: the host's `Pacer` (frame sending, stale-frame cancellation, keyframe requests, goodput + BBR-guided adaptive bitrate, app-limited gating) and the viewer's `Receiver` (which frames reach the decoder, queueing delay for `Feedback`). Its tests drive both over a simulated link |
 | `src/framelink.rs` | Desktop video on the wire: a QUIC stream per frame that the host can cancel, the pointer-shape stream, and the viewer's feedback datagrams |
@@ -466,8 +466,14 @@ after capture.
   frame. A Game session on macOS also marks the process latency-critical, so
   timer coalescing does not bunch wakes, and stops combining mouse motion
   into one event per display refresh while the pointer is captured.
-- The OpenGL viewer applies a small contrast and saturation boost using
-  `glimagesink`'s GPU color balance. It adds no pipeline elements or queues.
+- The viewer's Picture setting lifts contrast and saturation on an OpenGL
+  video sink (`glimagesink`'s GPU color balance). Subtle is contrast 1.025
+  and saturation 1.04; Strong is 1.08 and 1.12. Either channel can be turned
+  off, which uses 1. It adds no pipeline elements or queues. The launcher
+  stores the choice and sends it to an open session, which applies it on the
+  next frame. `cl connect` defaults to Subtle with both on (`--no-contrast`,
+  `--no-color`, `--picture strong`). Windows `d3d11videosink` has no color
+  controls, so that viewer leaves the decoded picture unchanged and logs it.
 
 After a QUIC idle timeout, the viewer drops the old media pipelines, releases
 mouse capture, and retries the original connection options for up to 20
