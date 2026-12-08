@@ -445,11 +445,11 @@ mod windows {
     pub(super) fn signal(pid: u32) -> anyhow::Result<()> {
         let Some(handle) = open(pid, PROCESS_TERMINATE) else {
             let err = std::io::Error::last_os_error();
-            return match err.raw_os_error().unwrap_or(0) as u32 {
+            match err.raw_os_error().unwrap_or(0) as u32 {
                 ERROR_ACCESS_DENIED => bail!("This computer's account can't stop that process."),
                 ERROR_INVALID_PARAMETER => bail!("That process has already exited."),
                 _ => bail!("Couldn't stop it: {err}"),
-            };
+            }
         };
         // SAFETY: `handle` is a live process handle opened with terminate rights.
         let ok = unsafe { TerminateProcess(handle.0, 1) };
