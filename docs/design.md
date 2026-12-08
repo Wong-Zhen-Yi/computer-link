@@ -720,8 +720,9 @@ logged and shown in the status line while ssh is running.
 which adds each datagram's size to process-wide counters per remote address. A
 process that has opened one writes `<ip> <received> <sent>` lines to a file
 named after its PID once a second while the counters change, and every 30 s
-regardless (in `$XDG_RUNTIME_DIR/computer-link-traffic`, or `traffic` in the
-data folder where there is none). `traffic::Meter` can read those totals;
+regardless (in `$XDG_RUNTIME_DIR/computer-link-traffic` when set, otherwise a
+per-user temp folder on macOS and Windows, or `traffic` in the data folder
+elsewhere). `traffic::Meter` can read those totals;
 `traffic::link_for` and `traffic::links` still classify which physical
 Ethernet or Wi-Fi interface a remote address used. The selected computer's
 own adapter throughput for the hardware dashboard is measured on the host
@@ -840,8 +841,9 @@ autostart, the tray and the Chrome extension open it without a terminal, so
 on Windows no full-screen program in front (`fullscreen_app`:
 `SHQueryUserNotificationState` reports busy, full-screen Direct3D or
 presentation mode, or the foreground window covers its whole monitor, which
-catches borderless games). While that's false, nothing below happens by
-itself; due work waits, and Activity says so once. Then it:
+catches borderless games). Builds and restarts wait while that's false;
+fetches still run on schedule so new commits are already known when idle
+returns. Activity says once when a found update is waiting to build. Then it:
 
 1. Restarts onto its program file if something replaced it
    (`update::Program` compares size, mtime and inode with what it saw at
@@ -857,11 +859,12 @@ itself; due work waits, and Activity says so once. Then it:
    On Windows the launcher has no console, so git, cargo and the
    post-update `cl config` start with `CREATE_NO_WINDOW`
    (`update::hide_console`); otherwise each would open a terminal window.
-3. Starts `update::check` once idle, when `CHECK_EVERY` (4 hours) has passed or
-   `update::remote_stamp` changed: the mtimes of
-   `.git/refs/remotes/origin/<branch>` and `.git/packed-refs` in
-   `COMPUTER_LINK_REPO`, which a push or pull in the clone updates. The stamp is
-   re-read after each check so Computer Link's own fetch doesn't trigger another.
+3. Starts `update::check` when `CHECK_EVERY` (10 minutes, same as the
+   background host's upstream fetch) has passed or `update::remote_stamp`
+   changed: the mtimes of `.git/refs/remotes/origin/<branch>` and
+   `.git/packed-refs` in `COMPUTER_LINK_REPO`, which a push or pull in the
+   clone updates. The stamp is re-read after each check so Computer Link's
+   own fetch doesn't trigger another. Fetches do not wait for idle.
    Automatic results other than a newer commit, including fetch errors when
    offline, go to the Activity log only.
 

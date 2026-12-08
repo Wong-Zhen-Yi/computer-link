@@ -40,7 +40,10 @@ const FILTER: &str = "device_filter";
 /// startup entry is missing, which turning the switch on fixes.
 #[cfg(any(target_os = "linux", windows))]
 fn unregistered(status: &str) -> bool {
-    cfg!(target_os = "linux") && status == "Run cl config to register startup"
+    matches!(
+        status,
+        "Run cl config to register startup" | "Turn on Host at sign-in to register startup"
+    )
 }
 /// The session window's shortcuts, as keys and what they do.
 const KEYS: [(&str, &str); 4] = [
@@ -2586,6 +2589,15 @@ mod tests {
                 .iter()
                 .any(|line| line == "workshop: installed Computer Link cafed00")
         );
+    }
+
+    #[cfg(any(target_os = "linux", windows))]
+    #[test]
+    fn unregistered_matches_linux_and_windows_startup_status() {
+        assert!(unregistered("Run cl config to register startup"));
+        assert!(unregistered("Turn on Host at sign-in to register startup"));
+        assert!(!unregistered("Enabled"));
+        assert!(!unregistered("Off"));
     }
 
     #[test]

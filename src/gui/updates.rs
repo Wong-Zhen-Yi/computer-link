@@ -5,18 +5,19 @@
 //! usually opened without a terminal (autostart, the tray, the Chrome
 //! extension), where a plain `cl`'s check doesn't run:
 //!
-//! - It checks when it opens, every [`CHECK_EVERY`] after, and as soon as
+//! - It fetches when it opens, every [`CHECK_EVERY`] after, and as soon as
 //!   the source checkout's copy of the remote branch moves (a push or pull
-//!   there).
+//!   there). Fetches run even while a session or full-screen program is up,
+//!   so new commits are already known when that ends.
 //! - A newer commit builds by itself once nothing is connected through this
 //!   computer, at low priority. The button builds it straight away.
 //! - Installing runs `cl config` from the new program ([`update::reconfigure`]).
 //! - When its program file is replaced, by this or by `cl update` or
 //!   `cl config`, it restarts onto the new one once no session is open
 //!   from here. The background host does the same for itself.
-//! - None of this happens by itself while something is connected through
-//!   this computer or a full-screen program, usually a game, is in front
-//!   ([`fullscreen_app`]). It waits until that ends.
+//! - Builds and restarts wait while something is connected through this
+//!   computer or a full-screen program, usually a game, is in front
+//!   ([`fullscreen_app`]).
 
 use std::collections::HashSet;
 use std::net::SocketAddr;
@@ -36,7 +37,8 @@ use crate::update::{self, Check};
 /// How long "Up to date" shows before the button comes back.
 const SHOW_RESULT: Duration = Duration::from_secs(10);
 /// How often an open launcher fetches to look for a newer commit.
-const CHECK_EVERY: Duration = Duration::from_secs(4 * 60 * 60);
+/// Matches the background host's upstream fetch interval.
+const CHECK_EVERY: Duration = Duration::from_secs(10 * 60);
 /// How often it looks at its program file and the checkout's remote branch,
 /// which costs only a few file reads.
 const LOOK_EVERY: Duration = Duration::from_secs(3);
@@ -60,8 +62,8 @@ pub(super) struct Watch {
     program: Option<update::Program>,
     /// Whether [`Gui::idle_for_update`] held when the launcher last looked.
     idle: bool,
-    /// Whether Activity already says the update is waiting for a
-    /// full-screen program.
+    /// Whether Activity already said a found update is waiting to build
+    /// until the session or full-screen program ends.
     told_waiting: bool,
     /// Commits other hosts reported that differ from this build and already
     /// led to a check, so each one checks once instead of on every look.
@@ -163,8 +165,9 @@ impl Gui {
     }
 
     /// Whether nothing is connected through this computer and no
-    /// full-screen program is in front, so an update may check, build and
-    /// restart without getting in anyone's way.
+    /// full-screen program is in front, so an update may build and
+    /// restart without getting in anyone's way. Fetches still run when
+    /// this is false.
     fn idle_for_update(&mut self) -> bool {
         #[cfg(any(target_os = "linux", windows))]
         if matches!(self.host, crate::hosting::State::Busy(_)) {
@@ -181,15 +184,7 @@ impl Gui {
         {
             return false;
         }
-        let fullscreen = update::fullscreen_app();
-        if fullscreen && !self.update_watch.told_waiting {
-            push_log(
-                &self.log,
-                "update: waiting until the full-screen program closes".into(),
-            );
-        }
-        self.update_watch.told_waiting = fullscreen;
-        !fullscreen
+        !update::fullscreen_app()
     }
 
     /// Whether a plain `cl` may restart this launcher without asking:
@@ -245,9 +240,21 @@ impl Gui {
         {
             let (commit, summary) = (commit.clone(), summary.clone());
             if idle {
+                self.update_watch.told_waiting = false;
                 self.build_update(ctx, commit, summary);
                 return;
             }
+            if !self.update_watch.told_waiting {
+                let why = if update::fullscreen_app() {
+                    "waiting until the full-screen program closes to build it"
+                } else {
+                    "waiting until nothing is connected to build it"
+                };
+                push_log(&self.log, format!("update: {why}"));
+                self.update_watch.told_waiting = true;
+            }
+        } else {
+            self.update_watch.told_waiting = false;
         }
 
         // When background hosting is off (e.g. macOS or client-only setups),
@@ -264,11 +271,9 @@ impl Gui {
             self.propagate_peer_updates(ctx);
         }
 
-        // A due check, or a move of the remote branch, waits for idle too:
-        // the stamp stays unread, so the move is still seen afterwards.
-        if !idle {
-            return;
-        }
+        // Fetch on schedule even while busy, so new commits are downloaded
+        // before the session or full-screen program ends. Build and restart
+        // stay idle-gated above and in [`poll_updates`].
         let remote = update::remote_stamp();
         let moved = self.update_watch.remote.is_some() && remote != self.update_watch.remote;
         self.update_watch.remote = remote;
@@ -281,6 +286,14 @@ impl Gui {
                 .update_watch
                 .checked
                 .is_none_or(|at| at.elapsed() >= CHECK_EVERY);
+        // Keep a found update on screen while busy; only re-fetch early when
+        // the remote moved or another device disagrees.
+        if matches!(self.updates, Updates::Checked(Check::Available { .. }, _))
+            && !moved
+            && deviation.is_none()
+        {
+            return;
+        }
         if !due || !checking {
             return;
         }
@@ -547,11 +560,21 @@ impl Gui {
             Updates::Checked(Check::Available { commit, summary }, _) => {
                 let label = format!("Update to {summary}");
                 let button = Button::new(&label).kind(Kind::Outline).height(26.0);
-                let response = ui.add(button).on_hover_text(
+                let hover = if update::failed_before(commit) {
+                    "An earlier build of this commit failed. Click to try again, which can take \
+                     several minutes."
+                        .to_owned()
+                } else if !self.update_watch.idle {
+                    "New commit fetched. Computer Link builds it by itself once nothing is \
+                     connected. Click to build it now, which can take several minutes."
+                        .to_owned()
+                } else {
                     "Computer Link builds this by itself once nothing is connected. Click to build it \
                      now, which can take several minutes. Computer Link restarts when no session is \
-                     open from here, and hosting restarts once nobody is connected.",
-                );
+                     open from here, and hosting restarts once nobody is connected."
+                        .to_owned()
+                };
+                let response = ui.add(button).on_hover_text(hover);
                 if response.clicked() {
                     let (commit, summary) = (commit.clone(), summary.clone());
                     self.build_update(&ctx, commit, summary);
@@ -568,10 +591,14 @@ impl Gui {
                 let button = Button::new("Restart to update")
                     .kind(Kind::Outline)
                     .height(26.0);
-                let ending = format!(
-                    "The update is installed. Restarting ends {open} open session{}.",
-                    if open == 1 { "" } else { "s" }
-                );
+                let ending = if open == 0 {
+                    "The update is installed. Click to restart onto it now.".to_owned()
+                } else {
+                    format!(
+                        "The update is installed. Restarting ends {open} open session{}.",
+                        if open == 1 { "" } else { "s" }
+                    )
+                };
                 if ui.add(button).on_hover_text(ending).clicked() {
                     self.restart_for_update(&ctx);
                 }

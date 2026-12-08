@@ -221,18 +221,20 @@ The launcher keeps itself current without a click, because it's usually
 opened without a terminal (sign-in, the tray, the Chrome extension), where
 `cl`'s check doesn't run:
 
-- It checks GitHub when it opens, every 4 hours after, and within a few
+- It fetches GitHub when it opens, every 10 minutes after, and within a few
   seconds of the clone's copy of `origin/master` moving, as a `git push` or
-  `git pull` in that clone does.
+  `git pull` in that clone does. Fetches keep going while a session or
+  full-screen program is up, so new commits are already downloaded when
+  that ends.
 - A newer commit builds by itself once nothing is connected through this
   computer, at low priority so it doesn't slow down whatever else runs.
   Cargo's progress shows under **Activity**. Then it installs, runs
   `cl config`, and restarts as described above.
 - A commit that failed to build is built again only when you click, or once
   GitHub has a newer one.
-- None of this happens by itself while a full-screen program, such as a game,
-  is in front on Windows, or while someone is connected. Checks, builds and
-  the restart wait until it closes. No terminal windows open, and the
+- Builds and the restart wait while a full-screen program, such as a game,
+  is in front on Windows, or while someone is connected. **Activity** says
+  when a found update is waiting. No terminal windows open, and the
   restarted launcher doesn't take focus (it stays minimized if it was).
 
 **Check for updates** (the arrow-into-tray icon next to the version) checks

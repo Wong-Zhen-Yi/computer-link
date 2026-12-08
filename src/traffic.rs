@@ -123,8 +123,10 @@ impl AsyncUdpSocket for Counted {
     }
 }
 
-/// Where processes leave their totals: memory-backed on Linux, per-user temp
-/// directory on macOS so 1 s updates do not churn persistent Application Support.
+/// Where processes leave their totals: memory-backed on Linux (`XDG_RUNTIME_DIR`),
+/// otherwise a per-user temp directory on macOS and Windows so 1 s updates do
+/// not churn persistent Application Support / AppData. Other platforms fall
+/// back to the data directory.
 fn totals_dir() -> Option<PathBuf> {
     if let Some(runtime) = std::env::var_os("XDG_RUNTIME_DIR").map(PathBuf::from)
         && runtime.is_absolute()
@@ -132,11 +134,11 @@ fn totals_dir() -> Option<PathBuf> {
     {
         return Some(runtime.join("computer-link-traffic"));
     }
-    #[cfg(target_os = "macos")]
+    #[cfg(any(target_os = "macos", windows))]
     {
         Some(std::env::temp_dir().join("computer-link-traffic"))
     }
-    #[cfg(not(target_os = "macos"))]
+    #[cfg(not(any(target_os = "macos", windows)))]
     crate::settings::data_dir()
         .ok()
         .map(|dir| dir.join("traffic"))
@@ -420,7 +422,6 @@ fn format_bytes(bytes: u64) -> String {
         format!("{bytes} B")
     }
 }
-
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub enum Medium {
