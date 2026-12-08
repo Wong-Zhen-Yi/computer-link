@@ -132,7 +132,12 @@ fn body(ui: &mut Ui, target: &str, snap: &Snapshot) {
     network(ui, snap);
 
     section_gap(ui);
-    ui.label(RichText::new("Power").font(theme::semibold(13.0)));
+    ui.label(RichText::new("Power").font(theme::semibold(13.0)))
+        .on_hover_text(format!(
+            "Best-guess whole-PC draw on {target}, and rough running cost at \
+             ${:.2}/kWh",
+            hardware::DEFAULT_KWH_PRICE_USD
+        ));
     let watts = snap
         .power_watts
         .map(hardware::format_watts)
@@ -140,12 +145,30 @@ fn body(ui: &mut Ui, target: &str, snap: &Snapshot) {
     let power_tip = if snap.power_detail.is_empty() {
         format!("No power sensor Computer Link can read on {target}.")
     } else {
-        snap.power_detail.clone()
+        format!(
+            "{}\n\nRunning cost assumes ${:.2}/kWh (a typical residential average). \
+             Neither the watts nor the price is a live meter reading.",
+            snap.power_detail,
+            hardware::DEFAULT_KWH_PRICE_USD
+        )
     };
     ui.label(RichText::new(watts).font(theme::semibold(22.0)))
-        .on_hover_text(power_tip);
-    if !snap.power_note.is_empty() {
-        ui.label(RichText::new(&snap.power_note).small().color(theme::MUTED));
+        .on_hover_text(&power_tip);
+    match snap.power_watts {
+        Some(watts) => {
+            let cost = hardware::format_cost_per_hour(watts);
+            let line = if snap.power_note.is_empty() {
+                cost
+            } else {
+                format!("{cost} · {}", snap.power_note)
+            };
+            ui.label(RichText::new(line).small().color(theme::MUTED))
+                .on_hover_text(&power_tip);
+        }
+        None if !snap.power_note.is_empty() => {
+            ui.label(RichText::new(&snap.power_note).small().color(theme::MUTED));
+        }
+        None => {}
     }
 }
 

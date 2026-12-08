@@ -8,8 +8,9 @@
 //! CPU usage comes from `/proc/stat` on Linux, `GetSystemTimes` on Windows and
 //! `host_statistics` on macOS. GPU readings come from `nvidia-smi`, and on
 //! Linux also from `amdgpu`. Disk temperatures come from the kernel's hardware
-//! monitors. Power prefers battery discharge, then a platform RAPL domain, then
-//! the sum of the CPU package, memory and GPU sensors that can be read.
+//! monitors. Power prefers battery discharge (near whole-PC while unplugged),
+//! otherwise a best-guess wall estimate from the platform or CPU/memory/GPU
+//! sensors plus a fixed allowance for the rest of the machine and PSU loss.
 
 use std::path::PathBuf;
 use std::process::{Command, Stdio};
@@ -22,6 +23,12 @@ use crate::proto::{HostDrive, HostFan, HostGpu, HostHardware, HostLoad};
 const MIN_DRIVE: u64 = 512 * 1024 * 1024;
 /// A power figure above this is a counter glitch, not a reading.
 const MAX_WATTS: f64 = 2_000.0;
+/// Drives, fans, chipset, USB and board draw that RAPL/GPU sensors miss.
+const UNMETERED_WATTS: f64 = 20.0;
+/// Typical consumer PSU efficiency used to turn component watts into wall draw.
+const PSU_EFFICIENCY: f64 = 0.88;
+/// Rough US residential average, used only for the dashboard's $/h guess.
+pub(crate) const DEFAULT_KWH_PRICE_USD: f64 = 0.15;
 
 /// One sample of this computer.
 #[derive(Clone, Debug, Default)]
@@ -43,7 +50,7 @@ pub struct Snapshot {
     /// Bytes a second leaving on the physical adapters.
     pub net_up: Option<f64>,
     pub power_watts: Option<f64>,
-    /// Short label under the power figure, such as `GPU only`.
+    /// Short label under the power figure, such as `Whole PC · estimate`.
     pub power_note: String,
     /// What the power figure includes, for the tooltip.
     pub power_detail: String,
@@ -232,6 +239,21 @@ pub(crate) fn format_watts(watts: f64) -> String {
     }
 }
 
+/// Rough running cost at [`DEFAULT_KWH_PRICE_USD`], e.g. `~$0.02/h`.
+pub(crate) fn format_cost_per_hour(watts: f64) -> String {
+    let dollars = watts / 1000.0 * DEFAULT_KWH_PRICE_USD;
+    if dollars < 0.01 {
+        let mills = (dollars * 1000.0).round() / 1000.0;
+        format!("~${mills:.3}/h")
+    } else if dollars < 1.0 {
+        let cents = (dollars * 100.0).round() / 100.0;
+        format!("~${cents:.2}/h")
+    } else {
+        let tenths = (dollars * 10.0).round() / 10.0;
+        format!("~${tenths:.1}/h")
+    }
+}
+
 pub(crate) fn format_clock(ghz: f32) -> String {
     if ghz >= 1.0 {
         format!("{ghz:.2} GHz")
@@ -341,8 +363,11 @@ struct Power {
     detail: String,
 }
 
-/// Picks the broadest power figure available. Battery discharge and a platform
-/// domain already include the GPU, so those aren't added again.
+/// Picks the broadest whole-PC figure available. Battery discharge is already
+/// close to wall-equivalent while unplugged; otherwise sensors are turned into
+/// a wall estimate (unmetered board/drives/fans plus typical PSU loss).
+/// Discrete GPU watts are added on top of a platform reading — RAPL `psys`
+/// usually stops at the board and misses a plug-in GPU.
 fn combine_power(
     battery: Option<f64>,
     psys: Option<f64>,
@@ -353,32 +378,30 @@ fn combine_power(
     if let Some(watts) = battery.filter(|w| *w > 0.0 && *w < MAX_WATTS) {
         return Power {
             watts: Some(watts),
-            note: "Battery".into(),
-            detail: "Power leaving the battery, close to the whole computer while it is not \
-                     charging."
+            note: "Whole PC".into(),
+            detail: "Power leaving the battery — close to what the whole computer draws while \
+                     it is not charging."
                 .into(),
         };
     }
-    if let Some(watts) = psys.filter(|w| *w >= 0.0 && *w < MAX_WATTS) {
-        return Power {
-            watts: Some(watts),
-            note: "Platform".into(),
-            detail: "The processor's platform sensor, covering the chip and much of the board."
-                .into(),
-        };
-    }
-    let mut watts = 0.0;
+
+    let mut measured = 0.0;
     let mut parts = Vec::new();
-    if let Some(w) = package.filter(|w| *w >= 0.0 && *w < MAX_WATTS) {
-        watts += w;
-        parts.push("CPU package");
-    }
-    if let Some(w) = dram.filter(|w| *w >= 0.0 && *w < MAX_WATTS) {
-        watts += w;
-        parts.push("memory");
+    if let Some(w) = psys.filter(|w| *w >= 0.0 && *w < MAX_WATTS) {
+        measured += w;
+        parts.push("platform");
+    } else {
+        if let Some(w) = package.filter(|w| *w >= 0.0 && *w < MAX_WATTS) {
+            measured += w;
+            parts.push("CPU package");
+        }
+        if let Some(w) = dram.filter(|w| *w >= 0.0 && *w < MAX_WATTS) {
+            measured += w;
+            parts.push("memory");
+        }
     }
     if let Some(w) = gpu.filter(|w| *w >= 0.0 && *w < MAX_WATTS) {
-        watts += w;
+        measured += w;
         parts.push("GPU");
     }
     if parts.is_empty() {
@@ -388,20 +411,26 @@ fn combine_power(
             detail: "No power sensor Computer Link can read on this computer.".into(),
         };
     }
-    let note = if parts == ["GPU"] {
-        "GPU only".to_owned()
-    } else {
-        parts.join(" + ")
-    };
-    let detail = if parts == ["GPU"] {
-        "Only the GPU reports power. The wall draw is higher.".into()
-    } else {
-        format!("{note}. Fans, storage and the power supply's own use are not included.")
-    };
+
+    let wall = (measured + UNMETERED_WATTS) / PSU_EFFICIENCY;
+    if !(0.0..MAX_WATTS).contains(&wall) {
+        return Power {
+            watts: None,
+            note: String::new(),
+            detail: "No power sensor Computer Link can read on this computer.".into(),
+        };
+    }
     Power {
-        watts: Some(watts),
-        note,
-        detail,
+        watts: Some(wall),
+        note: "Whole PC · estimate".into(),
+        detail: format!(
+            "Best-guess wall draw from {} ({}) plus ~{:.0} W for drives, fans and the board, \
+             assuming a {:.0}% efficient PSU. Not a meter reading.",
+            parts.join(" + "),
+            format_watts(measured),
+            UNMETERED_WATTS,
+            PSU_EFFICIENCY * 100.0
+        ),
     }
 }
 
@@ -1995,21 +2024,26 @@ NVIDIA GeForce RTX 3060, 12, 59.50, 888, 12288, 51.19
     }
 
     #[test]
-    fn power_prefers_battery_then_platform_then_parts() {
+    fn power_prefers_battery_then_estimates_wall_draw() {
         let battery = combine_power(Some(30.0), Some(40.0), Some(10.0), None, Some(20.0));
-        assert_eq!(battery.note, "Battery");
+        assert_eq!(battery.note, "Whole PC");
         assert!((battery.watts.unwrap() - 30.0).abs() < 0.01);
 
+        // Platform 40 W + GPU 20 W + 20 W unmetered, at 88% PSU → 90.9 W.
         let platform = combine_power(None, Some(40.0), Some(10.0), None, Some(20.0));
-        assert_eq!(platform.note, "Platform");
-        assert!((platform.watts.unwrap() - 40.0).abs() < 0.01);
+        assert_eq!(platform.note, "Whole PC · estimate");
+        assert!((platform.watts.unwrap() - 90.909).abs() < 0.1);
+        assert!(platform.detail.contains("platform + GPU"));
 
+        // CPU 10 + memory 2 + GPU 20 + 20 unmetered / 0.88 → 59.1 W.
         let parts = combine_power(None, None, Some(10.0), Some(2.0), Some(20.0));
-        assert_eq!(parts.note, "CPU package + memory + GPU");
-        assert!((parts.watts.unwrap() - 32.0).abs() < 0.01);
+        assert_eq!(parts.note, "Whole PC · estimate");
+        assert!((parts.watts.unwrap() - 59.091).abs() < 0.1);
+        assert!(parts.detail.contains("CPU package + memory + GPU"));
 
         let gpu = combine_power(None, None, None, None, Some(51.0));
-        assert_eq!(gpu.note, "GPU only");
+        assert_eq!(gpu.note, "Whole PC · estimate");
+        assert!((gpu.watts.unwrap() - 80.682).abs() < 0.1);
 
         let none = combine_power(None, None, None, None, None);
         assert!(none.watts.is_none());
@@ -2069,6 +2103,8 @@ en0        1500  <Link#14>   aa:bb:cc:dd:ee:ff    100     0    5000000      80  
         assert_eq!(format_bytes(1500 * 1024 * 1024 * 1024), "1.46 TB");
         assert_eq!(format_watts(51.19), "51.2 W");
         assert_eq!(format_watts(120.4), "120 W");
+        assert_eq!(format_cost_per_hour(100.0), "~$0.02/h");
+        assert_eq!(format_cost_per_hour(50.0), "~$0.008/h");
         assert_eq!(format_clock(3.608), "3.61 GHz");
         assert_eq!(format_uptime(3_600 + 120), "1h 2m");
         assert_eq!(format_uptime(86_400 + 3_600), "1d 1h");

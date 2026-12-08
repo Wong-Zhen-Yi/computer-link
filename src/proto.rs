@@ -373,7 +373,7 @@ pub struct HostHardware {
     /// Bytes a second leaving on the host's physical adapters.
     pub net_up: Option<f64>,
     pub power_watts: Option<f64>,
-    /// Short label under the power figure, such as `GPU only`.
+    /// Short label under the power figure, such as `Whole PC · estimate`.
     pub power_note: String,
     /// What the power figure includes, for the tooltip.
     pub power_detail: String,

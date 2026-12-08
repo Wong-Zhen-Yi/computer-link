@@ -357,10 +357,12 @@ window acts on it.
   selected computer while it is hosting. It shows CPU usage, clock, load and
   temperature; each GPU's usage, temperature, memory and power; memory; disk
   space and, where the drive reports it, temperature; throughput of the
-  physical Ethernet and Wi-Fi adapters; and power. Power is the battery
-  discharge or the platform sensor when the computer has one, and otherwise
-  the CPU package, memory and GPU figures it can read, labelled with which of
-  those it includes. Anything it can't measure is left out or shown as a dash.
+  physical Ethernet and Wi-Fi adapters; and power. Power is a best-guess
+  whole-PC wall draw: battery discharge while unplugged, otherwise the
+  platform or CPU/memory/GPU sensors plus an allowance for drives, fans, the
+  board and typical PSU loss, labelled as an estimate. Under the watts it
+  shows a rough $/hour at $0.15/kWh. Anything it can't measure is left out or
+  shown as a dash.
   Older hosts that only report CPU and GPU still show those. Drag the column's
   left edge to resize it. A window too narrow to keep 360 points for the
   screen leaves the column out.
