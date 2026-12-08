@@ -659,6 +659,10 @@ status). MCP's detached `start_session` watches for
 `ChildEvent::SessionConnected` and skips `@cl-event` lines when extracting
 failure reasons.
 
+The CLI entry point writes fatal command errors directly to stderr as
+`[cl ERROR] <message>`, even when `RUST_LOG` suppresses logging. The launcher and
+MCP recognize the `ERROR` level in this format.
+
 The launcher's Terminal sidebar opens by default and saves its visibility
 in launcher preferences. When visible, it starts the local OpenSSH client
 in an `egui_xterm` pseudo-terminal on selection of an online peer from the

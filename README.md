@@ -808,7 +808,7 @@ Options: `--port` on every command, `cl host --encoder x264enc` and
 `cl connect --decoder avdec_h264` to force an element, `cl connect --view-only`
 to watch without sending input, and `cl connect --fullscreen` / `--windowed`
 to override whether a session starts fullscreen. `RUST_LOG=computer_link=debug`
-shows more detail.
+shows more detail. Fatal command errors appear on stderr even with `RUST_LOG=off`.
 
 ### Performance logging
 

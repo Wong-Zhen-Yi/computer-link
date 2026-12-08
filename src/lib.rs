@@ -319,7 +319,7 @@ pub fn main() {
     .format_target(false)
     .init();
     if let Err(e) = entry() {
-        log::error!("{e:#}");
+        eprintln!("[cl ERROR] {e:#}");
         std::process::exit(1);
     }
 }
