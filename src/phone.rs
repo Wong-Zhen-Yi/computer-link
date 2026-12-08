@@ -1,6 +1,7 @@
 //! The phone power panel uses HTTP inside the encrypted Tailscale tunnel.
 
 mod pairing;
+mod status;
 
 use std::convert::Infallible;
 use std::net::{IpAddr, Ipv4Addr, SocketAddr};
@@ -25,8 +26,9 @@ use tokio::net::{TcpListener, TcpStream};
 use tokio::task::JoinSet;
 use tokio::time::timeout;
 
-use crate::proto::{DEFAULT_PORT, Power};
-use crate::{hosting, power, settings, tailnet};
+use crate::proto::{self, DEFAULT_PORT, Power, Reply};
+use crate::{client, hosting, net, peer, power, settings, tailnet};
+use status::{ComputerStatus, StatusReason};
 
 pub use pairing::{CODE_LIFETIME, new_link, unpair_all};
 
@@ -462,6 +464,23 @@ impl Site {
                     Err(e) => message(StatusCode::SERVICE_UNAVAILABLE, &format!("{e:#}")),
                 }
             }
+            (&Method::GET, "/power/status") => {
+                if !paired(&request, self.address, self.owner) {
+                    return needs_pairing();
+                }
+                let (address, port) = match status::parse_status_query(request.uri().query()) {
+                    Ok(target) => target,
+                    Err(e) => return message(StatusCode::BAD_REQUEST, &e.to_string()),
+                };
+                match self.computer_status(address, port.get()).await {
+                    Ok(status) => response(
+                        StatusCode::OK,
+                        "application/json",
+                        serde_json::to_vec(&status).expect("status fields are serializable"),
+                    ),
+                    Err(e) => message(StatusCode::BAD_REQUEST, &format!("{e:#}")),
+                }
+            }
             (&Method::POST, "/power/request") => {
                 if !paired(&request, self.address, self.owner) {
                     return needs_pairing();
@@ -497,6 +516,7 @@ impl Site {
                     address: ip,
                     name: node.short_name().to_owned(),
                     relay,
+                    online: node.online,
                     port: if relay {
                         self.address.port()
                     } else {
@@ -507,6 +527,50 @@ impl Site {
             .collect();
         devices.sort_by(|a, b| (a.relay, &a.name, a.address).cmp(&(b.relay, &b.name, b.address)));
         Ok(devices)
+    }
+
+    /// Probe + one Load reading for the selected phone-panel computer.
+    async fn computer_status(&self, address: Ipv4Addr, port: u16) -> Result<ComputerStatus> {
+        let device = self
+            .devices()
+            .await?
+            .into_iter()
+            .find(|d| d.address == IpAddr::V4(address))
+            .context("Choose a computer on your Tailscale account.")?;
+        if !device.online {
+            return Ok(status::status_offline());
+        }
+        let addr = SocketAddr::new(device.address, port);
+        let endpoint = net::client()?;
+        let probed =
+            match timeout(Duration::from_secs(5), client::probe(&endpoint, addr, None)).await {
+                Ok(Ok(probed)) => probed,
+                Ok(Err(_)) => {
+                    return Ok(status::status_unreachable(true, StatusReason::Unreachable));
+                }
+                Err(_) => {
+                    return Ok(status::status_unreachable(true, StatusReason::Timeout));
+                }
+            };
+        let (load, hardware) =
+            match timeout(Duration::from_secs(5), one_load(&endpoint, addr)).await {
+                Ok(Ok(reading)) => (Some(reading.0), Some(reading.1)),
+                Ok(Err(e)) => {
+                    log::debug!("phone status load for {}: {e:#}", device.name);
+                    (None, None)
+                }
+                Err(_) => {
+                    log::debug!("phone status load for {} timed out", device.name);
+                    (None, None)
+                }
+            };
+        Ok(status::status_reachable(
+            probed.info.busy,
+            probed.info.os,
+            probed.commit,
+            load,
+            hardware.as_ref(),
+        ))
     }
 
     async fn run_power(&self, request: PowerRequest, peer: &str) -> Result<&'static str> {
@@ -555,7 +619,34 @@ struct Device {
     address: IpAddr,
     name: String,
     relay: bool,
+    online: bool,
     port: u16,
+}
+
+async fn one_load(
+    endpoint: &quinn::Endpoint,
+    addr: SocketAddr,
+) -> Result<(proto::HostLoad, proto::HostHardware)> {
+    let conn = client::open(endpoint, addr).await?;
+    let (_send, mut recv) = peer::open_control_stream(&conn, proto::Request::Load).await?;
+    let reply = timeout(Duration::from_secs(5), proto::read_msg::<Reply>(&mut recv))
+        .await
+        .context("the host did not answer load")?
+        .context("the host closed before answering load")?;
+    match reply {
+        Some(Reply::Load) => {}
+        Some(Reply::Refused(why)) => anyhow::bail!("{why}"),
+        _ => anyhow::bail!("unexpected load reply"),
+    }
+    let Some((load, hardware, _activity)) =
+        timeout(Duration::from_secs(5), proto::read_load(&mut recv))
+            .await
+            .context("the host stopped sending load")??
+    else {
+        anyhow::bail!("the host stopped sending load");
+    };
+    conn.close(0u32.into(), b"phone status load done");
+    Ok((load, hardware))
 }
 
 #[derive(Deserialize)]

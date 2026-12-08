@@ -546,10 +546,13 @@ cl power shutdown room-pc
 3. Scan the QR code or use **Copy link** and open the link on your phone.
    The HTTP link uses the computer’s Tailscale IPv4 address, so MagicDNS and
    Tailscale DNS can be off. Tailscale’s WireGuard tunnel encrypts the traffic.
-4. Tap **Pair this phone**, then choose a computer and an action. The pairing
-   code expires after five minutes and works once. Bookmark the power panel
-   after pairing to return to it in the same browser. Use **Unpair all
-   phones** in the launcher to revoke access on that relay.
+4. Tap **Pair this phone**, then choose a computer. The panel shows whether
+   that computer is online, whether Computer Link is hosting, whether a
+   desktop session is busy, and light hardware readings (CPU, GPU, memory,
+   power) while hosting. Use Wake, Sleep, Restart or Shut down as needed.
+   The pairing code expires after five minutes and works once. Bookmark the
+   power panel after pairing to return to it in the same browser. Use
+   **Unpair all phones** in the launcher to revoke access on that relay.
 
 The relay stores hashes of pairing codes and browser credentials. Existing
 pairings still work and are converted when the relay next saves its pairings.

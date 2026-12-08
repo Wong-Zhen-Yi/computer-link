@@ -13,6 +13,8 @@ const shutdown = byId("shutdown");
 const status = byId("status");
 const refresh = byId("refresh");
 const confirm = byId("confirm");
+const computerStatus = byId("computer-status");
+const hardware = byId("hardware");
 
 let code = location.hash.slice(1);
 if (location.hash) history.replaceState(null, "", location.pathname);
@@ -22,6 +24,9 @@ let busy = false;
 let settings = {};
 const sessionKey = "ord-power-session";
 let session = "";
+let statusGeneration = 0;
+let statusTimer = 0;
+let lastHardware = null;
 try {
   // Session tokens stay in sessionStorage so closing the tab drops them.
   // Migrate any leftover localStorage token from older builds.
@@ -65,6 +70,8 @@ function showDevice() {
     ? "This computer serves the panel. To wake it, pair with another awake computer running Computer Link on its LAN."
     : "Wake sends a packet from the relay. The relay must share this computer’s LAN, and Wake-on-LAN must be enabled.";
   updateButtons();
+  lastHardware = null;
+  void refreshComputerStatus();
 }
 
 function updateButtons() {
@@ -78,7 +85,7 @@ function updateButtons() {
 async function fetchPanel(path, body) {
   const headers = {};
   if (body !== undefined) headers["Content-Type"] = "application/json";
-  if (session && path !== "pair") headers.Authorization = "Bearer " + session;
+  if (session && !path.startsWith("pair")) headers.Authorization = "Bearer " + session;
   const response = await fetch("/power/" + path, {
     method: body === undefined ? "GET" : "POST",
     headers,
@@ -95,13 +102,148 @@ async function fetchPanel(path, body) {
   return response;
 }
 
+function formatBytes(bytes) {
+  if (bytes == null) return null;
+  const units = ["B", "KB", "MB", "GB", "TB"];
+  let value = bytes;
+  let unit = 0;
+  while (value >= 1024 && unit < units.length - 1) {
+    value /= 1024;
+    unit += 1;
+  }
+  const digits = value >= 10 || unit === 0 ? 0 : 1;
+  return value.toFixed(digits) + " " + units[unit];
+}
+
+function tile(label, value) {
+  const el = document.createElement("div");
+  el.className = "tile";
+  const name = document.createElement("span");
+  name.className = "label";
+  name.textContent = label;
+  const reading = document.createElement("span");
+  reading.className = "value";
+  reading.textContent = value;
+  el.append(name, reading);
+  return el;
+}
+
+function renderHardware(load, hw) {
+  const tiles = [];
+  if (load) {
+    const cpu = [];
+    if (load.cpu_percent != null) cpu.push(load.cpu_percent + "%");
+    if (load.cpu_celsius != null) cpu.push(load.cpu_celsius + "°C");
+    if (cpu.length) tiles.push(tile("CPU", cpu.join(" · ")));
+    const gpu = [];
+    if (load.gpu_percent != null) gpu.push(load.gpu_percent + "%");
+    if (load.gpu_celsius != null) gpu.push(load.gpu_celsius + "°C");
+    if (gpu.length) tiles.push(tile("GPU", gpu.join(" · ")));
+  }
+  if (hw) {
+    const used = formatBytes(hw.memory_used);
+    const total = formatBytes(hw.memory_total);
+    if (used && total) tiles.push(tile("Memory", used + " / " + total));
+    else if (total) tiles.push(tile("Memory", total));
+    if (hw.power_watts != null) {
+      const note = hw.power_note ? " · " + hw.power_note : "";
+      tiles.push(tile("Power", Math.round(hw.power_watts) + " W" + note));
+    }
+  }
+  hardware.replaceChildren(...tiles);
+  hardware.hidden = tiles.length === 0;
+}
+
+function renderComputerStatus(reading, updating) {
+  computerStatus.hidden = false;
+  computerStatus.dataset.updating = updating ? "true" : "false";
+  if (!reading) {
+    computerStatus.textContent = updating ? "Updating…" : "";
+    if (!updating) hardware.hidden = true;
+    return;
+  }
+  let label;
+  if (!reading.online || reading.reason === "offline") {
+    label = "Offline";
+  } else if (!reading.reachable) {
+    label = "Online · Not hosting";
+  } else if (reading.busy) {
+    label = "Online · Hosting · Busy";
+  } else {
+    label = "Online · Hosting · Idle";
+  }
+  if (updating) label += " · Updating…";
+  computerStatus.textContent = label;
+  if (reading.load || reading.hardware) {
+    lastHardware = { load: reading.load, hardware: reading.hardware };
+    renderHardware(reading.load, reading.hardware);
+  } else if (!reading.reachable) {
+    lastHardware = null;
+    hardware.hidden = true;
+    hardware.replaceChildren();
+  } else if (lastHardware) {
+    renderHardware(lastHardware.load, lastHardware.hardware);
+  } else if (!updating) {
+    hardware.hidden = false;
+    hardware.replaceChildren(tile("Hardware", "Readings unavailable"));
+  }
+}
+
+async function refreshComputerStatus() {
+  const target = computers[device.selectedIndex];
+  if (!target || controls.hidden || document.hidden) {
+    computerStatus.hidden = true;
+    hardware.hidden = true;
+    return;
+  }
+  const generation = ++statusGeneration;
+  const targetPort = target.relay ? target.port : (port.valueAsNumber || target.port);
+  renderComputerStatus(null, true);
+  if (lastHardware) renderHardware(lastHardware.load, lastHardware.hardware);
+  try {
+    const path = "status?address=" + encodeURIComponent(target.address)
+      + "&port=" + encodeURIComponent(String(targetPort));
+    const reading = await (await fetchPanel(path)).json();
+    if (generation !== statusGeneration) return;
+    renderComputerStatus(reading, false);
+  } catch (error) {
+    if (generation !== statusGeneration) return;
+    if (error.status === 401) {
+      controls.hidden = true;
+      stopStatusPolling();
+      showStatus(error.message, true);
+      refresh.hidden = false;
+      return;
+    }
+    computerStatus.hidden = false;
+    computerStatus.dataset.updating = "false";
+    computerStatus.textContent = error.message || "Status unavailable.";
+  }
+}
+
+function stopStatusPolling() {
+  if (statusTimer) {
+    clearInterval(statusTimer);
+    statusTimer = 0;
+  }
+}
+
+function startStatusPolling() {
+  stopStatusPolling();
+  if (controls.hidden || document.hidden) return;
+  statusTimer = setInterval(() => void refreshComputerStatus(), 2000);
+}
+
 async function loadComputers() {
   refresh.hidden = true;
   showStatus("Loading computers…");
   try {
     computers = await (await fetchPanel("devices")).json();
     device.replaceChildren(...computers.map(target => new Option(
-      target.name + (target.relay ? " (relay)" : ""), target.address,
+      target.name
+        + (target.relay ? " (relay)" : "")
+        + (target.online === false ? " · offline" : ""),
+      target.address,
     )));
     if (computers.some(target => target.address === settings.selected)) {
       device.value = settings.selected;
@@ -111,8 +253,10 @@ async function loadComputers() {
     showDevice();
     controls.hidden = false;
     showStatus("");
+    startStatusPolling();
   } catch (error) {
     controls.hidden = true;
+    stopStatusPolling();
     showStatus(error.message, true);
     refresh.hidden = error.status === 401;
   }
@@ -202,12 +346,22 @@ device.addEventListener("change", () => {
   showStatus("");
 });
 mac.addEventListener("change", saveSettings);
-port.addEventListener("change", saveSettings);
+port.addEventListener("change", () => {
+  saveSettings();
+  void refreshComputerStatus();
+});
 wake.addEventListener("click", () => void send("wake"));
 sleep.addEventListener("click", () => ask("sleep", "Sleep"));
 restart.addEventListener("click", () => ask("restart", "Restart"));
 shutdown.addEventListener("click", () => ask("shutdown", "Shut down"));
 refresh.addEventListener("click", () => void loadComputers());
+document.addEventListener("visibilitychange", () => {
+  if (document.hidden) stopStatusPolling();
+  else {
+    startStatusPolling();
+    void refreshComputerStatus();
+  }
+});
 
 if (code) {
   enrollment.hidden = false;

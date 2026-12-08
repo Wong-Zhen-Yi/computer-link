@@ -50,7 +50,7 @@ partly tested. The Windows host and client are experimental and untested.
 | `src/lan/saved.rs` | Saved LAN pairings: the host's lasting certificate and issued LAN keys, and the viewer's saved hosts, so the LAN works without Tailscale |
 | `src/power.rs`, `src/gui/power.rs` | Power requests, Wake-on-LAN broadcasts, and the launcher's per-device controls, including the **Wake** button that replaces **Connect** for an offline device with a saved MAC address, and the Power dialog's watch on the device list for the computer coming online or going offline afterwards |
 | `src/gui/internet_sharing.rs`, `src/gui/internet_sharing/{linux,windows}.rs` | Launcher toggle that shares internet on a dedicated Ethernet port. Linux: reads and manages a persistent NetworkManager shared IPv4 profile per port through `nmcli`. NetworkManager provides DHCP, DNS and NAT and autoconnects after reboot, and turning sharing off deletes the profile. Windows: Internet Connection Sharing through the `HNetCfg.HNetShare` COM object in an elevated PowerShell. The uplink is the adapter with the lowest-metric IPv4 default route (not Tailscale). It sets `EnableRebootPersistConnection` and starts the SharedAccess service automatically. Status is read without elevation: a port is shared when its saved TCP/IP settings hold the ICS scope address. Both refuse only the port that carries the preferred non-VPN IPv4 default route, so a port with a backup gateway can still be shared. On Linux the dialog warns when ufw is on with its default forward policy, which drops the shared traffic. |
-| `src/phone.rs`, `src/phone/pairing.rs`, `src/gui/phone.rs`, `web/power/` | Tailscale HTTP power panel, browser enrollment and launcher pairing. The relay persists SHA-256 digests of pairing codes and browser credentials and converts legacy tokens on the next pairing-store write |
+| `src/phone.rs`, `src/phone/pairing.rs`, `src/phone/status.rs`, `src/gui/phone.rs`, `web/power/` | Tailscale HTTP power panel, browser enrollment and launcher pairing, and selected-computer status (Probe + one Load). The relay persists SHA-256 digests of pairing codes and browser credentials and converts legacy tokens on the next pairing-store write |
 | `src/proto.rs`, `src/profile.rs` | Wire framing and remote mode policies (`Work`, `Game`, hidden `Video`): encoder tier and bitrate bounds, pacer thresholds, transport send window, viewer reorder grace, and playback policy |
 | `src/routes.rs` | The "Connect over" choice for each other computer (`routes.json`, shared by the launcher and the host process), swapped with that computer on every launcher probe (`RouteNote`) so both keep the newer one |
 | `src/media.rs`, `src/host/`, `src/client.rs` | Desktop capture, audio, input (`host/input.rs`), clipboard (`host/clipboard.rs`), update propagation (`host/updates.rs`), and playback, including the viewer's contrast and color on an OpenGL sink |
@@ -635,12 +635,17 @@ updates prevent concurrent redemption. The server checks the exact origin
 and JSON content type for POSTs. The browser keeps the selected computer, its
 Computer Link port and its Wake-on-LAN MAC address in local storage.
 
-The panel lists same-owner computers from Tailscale, including offline ones.
-Sleep, shutdown and restart run locally for the relay or use the target's power
-agent over HTTP. The native endpoint requires a non-safelisted identifying
-header, accepts no browser Origin, and uses the same-owner Tailscale check
-before dispatch. Clients can fall back to the existing QUIC power request
-for older hosts when the agent is absent or explicitly rejects the route. Wake sends the magic packet from the relay's LAN,
+The panel lists same-owner computers from Tailscale, including offline ones,
+with each row's Tailscale `online` flag. For the selected computer, a paired
+`GET /power/status?address=&port=` has the relay Probe that host over QUIC
+(5 s budget) and, when Probe succeeds, take one `Load` reading (`HostLoad` +
+`HostHardware`, no Activity list). The browser polls that endpoint about every
+two seconds while the tab is visible. Sleep, shutdown and restart run locally
+for the relay or use the target's power agent over HTTP. The native endpoint
+requires a non-safelisted identifying header, accepts no browser Origin, and
+uses the same-owner Tailscale check before dispatch. Clients can fall back to
+the existing QUIC power request for older hosts when the agent is absent or
+explicitly rejects the route. Wake sends the magic packet from the relay's LAN,
 so the relay must stay online separately from the sleeping computer. The
 panel never opens a desktop session or claims its slot. The retired
 `Request::RetiredPhoneLink` and matching reply keep their existing wire tags.

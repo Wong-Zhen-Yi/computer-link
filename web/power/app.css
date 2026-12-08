@@ -47,3 +47,37 @@ summary { color: #a6c7ff; cursor: pointer; }
 #network-fields { margin-top: 1rem; }
 #network-fields input + label { margin-top: .9rem; }
 #status[data-error="true"] { color: #ffd0cd; }
+.computer-status {
+  margin: .85rem 0 0;
+  font-weight: 650;
+  color: #eff3ff;
+}
+.computer-status[data-updating="true"] { color: #b5bfd3; font-weight: 500; }
+.hardware {
+  display: flex;
+  flex-wrap: wrap;
+  gap: .55rem;
+  margin-top: .75rem;
+}
+.hardware .tile {
+  flex: 1 1 7rem;
+  background: #252e42;
+  border: 1px solid #363f53;
+  border-radius: .7rem;
+  padding: .55rem .7rem;
+  min-width: 0;
+}
+.hardware .tile .label {
+  display: block;
+  color: #b5bfd3;
+  font-size: .8rem;
+  font-weight: 650;
+  letter-spacing: .04em;
+  text-transform: uppercase;
+}
+.hardware .tile .value {
+  display: block;
+  margin-top: .2rem;
+  font-weight: 700;
+  font-variant-numeric: tabular-nums;
+}
