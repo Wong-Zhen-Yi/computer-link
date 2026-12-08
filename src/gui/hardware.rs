@@ -53,6 +53,9 @@ pub(super) fn show(
     ui: &mut Ui,
     target: &str,
     reading: Option<&load::Reading>,
+    // True while Ready, Busy, or Checking: a missing reading means "not here
+    // yet", not "isn't hosting".
+    expecting: bool,
     activity: &ActivityControls,
 ) -> Option<ActivityEvent> {
     let snap = reading.map(|reading| {
@@ -74,10 +77,10 @@ pub(super) fn show(
             |ui| {
                 let label = if let Some(uptime) = &uptime {
                     uptime.as_str()
-                } else if reading.is_none() {
-                    ""
-                } else {
+                } else if expecting || reading.is_some() {
                     "Reading…"
+                } else {
+                    ""
                 };
                 if !label.is_empty() {
                     ui.label(RichText::new(label).small().color(theme::FAINT))
@@ -99,6 +102,10 @@ pub(super) fn show(
                     Some(snap) => body(ui, target, snap, activity),
                     None if target.is_empty() => {
                         note(ui, "Select a computer to see its hardware.");
+                        None
+                    }
+                    None if expecting => {
+                        note(ui, &format!("Waiting for the first reading from {target}."));
                         None
                     }
                     None => {
@@ -674,7 +681,7 @@ mod tests {
                     ..Default::default()
                 },
                 |ui| {
-                    show(ui, "room-pc", Some(&reading), &controls);
+                    show(ui, "room-pc", Some(&reading), true, &controls);
                 },
             );
             output.textures_delta.clear();
@@ -714,6 +721,57 @@ mod tests {
         assert!(
             short.iter().any(|(_, text)| text == "3% CPU"),
             "Activity rows should label the CPU share: {short:?}"
+        );
+    }
+
+    #[test]
+    fn empty_hardware_waits_instead_of_claiming_not_hosting() {
+        let ctx = egui::Context::default();
+        super::super::theme::apply(&ctx);
+        let controls = ActivityControls {
+            confirm: None,
+            busy: false,
+            error: None,
+        };
+        let texts = |expecting: bool| {
+            let mut output = ctx.run_ui(
+                egui::RawInput {
+                    screen_rect: Some(egui::Rect::from_min_size(
+                        egui::Pos2::ZERO,
+                        vec2(332.0, 240.0),
+                    )),
+                    ..Default::default()
+                },
+                |ui| {
+                    show(ui, "room-pc", None, expecting, &controls);
+                },
+            );
+            output.textures_delta.clear();
+            output
+                .shapes
+                .iter()
+                .filter_map(|shape| match &shape.shape {
+                    egui::Shape::Text(text) => Some(text.galley.job.text.clone()),
+                    _ => None,
+                })
+                .collect::<Vec<_>>()
+        };
+        let waiting = texts(true);
+        assert!(
+            waiting
+                .iter()
+                .any(|text| text.contains("Waiting for the first reading from room-pc")),
+            "expecting a host should wait, not blame hosting; got {waiting:?}"
+        );
+        assert!(
+            !waiting.iter().any(|text| text.contains("isn't hosting")),
+            "got {waiting:?}"
+        );
+        let idle = texts(false);
+        assert!(
+            idle.iter()
+                .any(|text| text.contains("isn't hosting, so its hardware can't be shown")),
+            "a computer that is not hosting should still say so; got {idle:?}"
         );
     }
 
