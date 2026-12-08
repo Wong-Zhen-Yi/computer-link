@@ -723,12 +723,14 @@ sensors, inflated by a fixed unmetered allowance and typical PSU efficiency and
 labelled `Whole PC · estimate`. The dashboard also shows a rough $/hour at
 `$0.15/kWh`. Under that, Activity lists up to eight processes using at least
 1% of the CPU or a noticeable amount of memory (`HostActivity`, the extension
-after `HostHardware`). Stop sends `Request::StopProcess` (or `LanStopProcess`
-on a direct LAN connection) and the host signals the process only when its
-name still matches; it refuses pid 1 and its own process. The readings above
-Activity stay put, and only the process list scrolls. A column too short for
-every reading cuts off the lower readings so that list stays on screen. A
-reading the host doesn't expose is omitted or shown as a dash.
+after `HostHardware`). Each row shows resident memory and a labelled CPU share
+(`12% CPU`, or `– CPU` before the second sample). Stop sends
+`Request::StopProcess` (or `LanStopProcess` on a direct LAN connection) and the
+host signals the process only when its name still matches; it refuses pid 1 and
+its own process. The readings above Activity stay put, and only the process
+list scrolls. A column too short for every reading cuts off the lower readings
+so that list stays on screen. A reading the host doesn't expose is omitted or
+shown as a dash.
 Hover a shortened disk path to read the full mount. Older hosts that only
 send `HostLoad` still show CPU and GPU.
 The column is left out when the sidebar has folded away (under 820 points) or
