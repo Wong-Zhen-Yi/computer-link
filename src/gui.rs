@@ -2316,6 +2316,15 @@ mod tests {
         assert!(!app.terminal.open);
         assert!(!restored_visibility(&mut app));
 
+        // Sidebar folds under 820; hardware must not reappear just because the
+        // central column alone is still ≥ 660.
+        let output = render(&mut app, &mut frame, 780.0, vec![]);
+        assert!(
+            find(&output, "Hardware", false).is_none(),
+            "hardware column stays hidden while the device sidebar is folded"
+        );
+        assert!(find(&output, "Device", false).is_some());
+
         let output = render(&mut app, &mut frame, 560.0, vec![]);
         assert!(find(&output, "Hardware", false).is_none());
         assert!(find(&output, "Terminal", false).unwrap().x < 560.0);

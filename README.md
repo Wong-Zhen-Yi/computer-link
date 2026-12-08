@@ -332,7 +332,9 @@ window acts on it.
   once it is ready. Click **Clear filter** beside the query or press **Escape**
   while the filter has focus to clear it. To open an unlisted computer, type its
   Tailscale name or IP below the list and click **Open**. In a narrow window,
-  the list becomes a **Device** menu at the top.
+  the list becomes a filter box and **Device** menu at the top (Ctrl+K still
+  focuses the filter), and **This computer** (address field and hosting
+  controls) sits under an open heading below it.
 - **This computer**, below the list, shows host status and the **Host at
   sign-in** switch. **Stop hosting** ends incoming desktop sessions and file
   transfers for the current login. **Start hosting** resumes it. Closing the
@@ -365,7 +367,8 @@ window acts on it.
   shown as a dash.
   Older hosts that only report CPU and GPU still show those. Drag the column's
   left edge to resize it. A window too narrow to keep 360 points for the
-  screen leaves the column out.
+  screen, or one where the device sidebar has folded away, leaves the column
+  out.
 - **Terminal.** **Terminal**, next to **File transfers**, opens an SSH shell
   for the selected computer across the workspace. The hardware column stays
   where it is, and **Close** returns to the computers. The launcher remembers

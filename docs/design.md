@@ -39,7 +39,7 @@ partly tested. The Windows host and client are experimental and untested.
 | `src/gui.rs` | Launcher state: device probing, host control, outgoing session processes and settings changes |
 | `src/client/stats_border.rs`, `src/client/stats_hud.rs` | Displays live streaming statistics in the Linux viewer's right video border when pillarbox space exists, plus a cross-platform `Ctrl+Alt+S` toggleable input-transparent stats HUD (reusing `fullscreen_bar::OverlaySurface` on Linux X11, Windows Win32, and macOS AppKit) |
 | `src/gui/terminal.rs` | The Terminal pane and its interactive OpenSSH process |
-| `src/gui/` | Launcher window: layout, the device list and its keyboard navigation, the narrow window's Device menu and the activity bar's error headlines (`view.rs`), the Screen card with the selected device's preview (`screen.rs`), the File transfers card's Send and Get lanes and running transfers (`transfers.rs`) and the Get lane's received-files list (`receiver.rs`), the Host settings modal (`dialogs.rs`), Check for updates (`updates.rs`), colours and fonts (`theme.rs`, which the Chrome extension's `popup.css` copies), painted controls and icons, and the dialog frame and title row every dialog shares (`widgets.rs`) |
+| `src/gui/` | Launcher window: layout, the device list and its keyboard navigation, the narrow window's filter + Device menu (grouped like the sidebar, closed value shows hosting state, **This computer** under an open heading) and the activity bar's error headlines (`view.rs`), the Screen card with the selected device's preview (`screen.rs`), the File transfers card's Send and Get lanes and running transfers (`transfers.rs`) and the Get lane's received-files list (`receiver.rs`), the Host settings modal (`dialogs.rs`), Check for updates (`updates.rs`), colours and fonts (`theme.rs`, which the Chrome extension's `popup.css` copies), painted controls and icons, and the dialog frame and title row every dialog shares (`widgets.rs`) |
 | `src/hosting/`, `src/settings.rs` | Background host supervision, shared local control codec (`control.rs`), OS backends (`linux.rs`, `macos.rs`, `windows.rs`), startup registration, and shared settings |
 | `src/hosting/windows.rs`, `src/tray.rs` | Windows background hosting: Run-key startup (Task Manager's Startup apps), named-pipe control, a job object for the managed host, and the tray icon |
 | `src/tailnet.rs`, `src/net.rs`, `src/peer.rs` | Tailscale identity, CLI calls (`status`, `whois`, `debug prefs`, `up`/`down`/`set`/`login`, serialized only on macOS, where the CLI rejects concurrent calls), the host's `whois` cache (`Authorized`), QUIC transport (`net`), and shared peer connection opening (`peer`: `auto`/`lan`/`tailscale` route fallback, multipath lanes, link labeling, traffic profile sizing, and one-shot Tailscale RPC) |
@@ -694,9 +694,10 @@ sensors, inflated by a fixed unmetered allowance and typical PSU efficiency and
 labelled `Whole PC · estimate`. The dashboard also shows a rough $/hour at
 `$0.15/kWh`. A reading the host doesn't expose is omitted or shown as a dash.
 Older hosts that only send `HostLoad` still show CPU and GPU.
-The column is left out when the central area is narrower than 660 points, so a
-small window keeps the room for the screen. The header no longer shows the
-compact CPU/GPU meters or the Ethernet/Wi-Fi Computer Link rate chips.
+The column is left out when the sidebar has folded away (under 820 points) or
+the central area is narrower than 660 points, so a small window keeps the room
+for the screen. The header no longer shows the compact CPU/GPU meters or the
+Ethernet/Wi-Fi Computer Link rate chips.
 
 **Terminal**, beside **File transfers**, opens the shell across the workspace
 and leaves the hardware column in place. **Close** returns to the computers.

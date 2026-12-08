@@ -196,6 +196,17 @@ fn note(ui: &mut Ui, text: &str) {
         });
 }
 
+/// Why the device list or the narrow Device menu is empty.
+fn no_devices_yet(net: &Network) -> &'static str {
+    if net.error.is_some() {
+        "Devices appear here once Tailscale is connected."
+    } else if net.refreshing {
+        "Looking for devices…"
+    } else {
+        "No other computers signed in to your tailnet yet."
+    }
+}
+
 impl Gui {
     pub(super) fn show(&mut self, ui: &mut Ui, _frame: &eframe::Frame) {
         let ctx = ui.ctx().clone();
@@ -282,7 +293,9 @@ impl Gui {
                         && matches!(state, Some(AppState::Ready | AppState::Busy)));
                 let watched = can_share && !target.is_empty();
                 let reading = self.follow_load(ui.ctx(), watched.then_some(target.as_str()));
-                if width >= DASHBOARD_SPLIT_FROM {
+                // Only beside the sidebar: a folded window's full width would
+                // otherwise squeeze the screen between 660 and 820.
+                if wide && width >= DASHBOARD_SPLIT_FROM {
                     let widest = width - DASHBOARD_MIN_SCREEN;
                     egui::Panel::right("hardware_dashboard")
                         .resizable(widest > DASHBOARD_MIN_WIDTH + 8.0)
@@ -477,12 +490,17 @@ impl Gui {
                     vec2(width, 26.0),
                     Layout::right_to_left(Align::Center),
                     |ui| {
+                        // At the min window width the long label crowds the headline.
+                        let debug_label = if width < SIDEBAR_FROM {
+                            "Debug logs"
+                        } else {
+                            "Debug logs for new sessions"
+                        };
                         ui.checkbox(
                             &mut self.debug_logs,
-                            RichText::new("Debug logs for new sessions")
-                                .small()
-                                .color(theme::MUTED),
-                        );
+                            RichText::new(debug_label).small().color(theme::MUTED),
+                        )
+                        .on_hover_text("Write verbose logs for sessions started from this window");
                         ui.with_layout(Layout::left_to_right(Align::Center), |ui| {
                             let chevron = if self.show_log {
                                 Icon::ChevronDown
@@ -740,34 +758,65 @@ impl Gui {
     /// The narrow window's device switcher: every listed device with its
     /// state, in the sidebar's order.
     fn device_menu(&mut self, ui: &mut Ui, net: &Network) {
-        // The filter box is in the sidebar, so it doesn't apply here.
-        let groups = self.listed(net, "");
-        let current = if self.selection.device.is_empty() {
-            "Select a device".to_owned()
-        } else {
-            self.selection.device.clone()
+        let groups = self.listed(net, &self.filter);
+        let selected_device = (!self.manual_target)
+            .then_some(self.selection.device.as_str())
+            .filter(|name| !name.is_empty())
+            .and_then(|name| net.devices.iter().find(|d| d.node.short_name() == name));
+        let current = {
+            let mut job = egui::text::LayoutJob::default();
+            let strong = |color| egui::TextFormat::simple(theme::semibold(13.0), color);
+            let regular = |color| egui::TextFormat::simple(theme::regular(13.0), color);
+            if self.selection.device.is_empty() {
+                job.append("Select a device", 0.0, strong(theme::TEXT));
+            } else if let Some(device) = selected_device {
+                let name = device.node.short_name();
+                let (label, color, _) = state_style(device.state(self.remote_port, net.probe_port));
+                job.append(name, 0.0, strong(theme::TEXT));
+                job.append(&format!("  {label}"), 0.0, regular(color));
+            } else {
+                job.append(&self.selection.device, 0.0, strong(theme::TEXT));
+                if self.manual_target {
+                    job.append("  Manual address", 0.0, regular(theme::MUTED));
+                }
+            }
+            job
         };
         let mut chosen = None;
         ui.horizontal(|ui| {
             let device_label = ui.label(RichText::new("Device").color(theme::MUTED));
             egui::ComboBox::from_id_salt("device_menu")
-                .selected_text(RichText::new(current).font(theme::semibold(13.0)))
+                .selected_text(current)
                 .width((ui.available_width() - 8.0).min(360.0))
                 .show_ui(ui, |ui| {
                     if groups.is_empty() {
-                        ui.label(RichText::new("No devices yet").color(theme::FAINT));
+                        let text = if !self.filter.trim().is_empty() {
+                            "No matching devices."
+                        } else {
+                            no_devices_yet(net)
+                        };
+                        ui.label(RichText::new(text).color(theme::FAINT));
                     }
-                    for device in groups.iter().flat_map(|(_, rows)| rows) {
-                        let name = device.node.short_name();
-                        let (label, color, _) =
-                            state_style(device.state(self.remote_port, net.probe_port));
-                        let selected = !self.manual_target && self.selection.device == name;
-                        let mut job = egui::text::LayoutJob::default();
-                        let format = |color| egui::TextFormat::simple(theme::regular(13.0), color);
-                        job.append(name, 0.0, format(theme::TEXT));
-                        job.append(&format!("  {label}"), 0.0, format(color));
-                        if ui.selectable_label(selected, job).clicked() {
-                            chosen = Some(name.to_owned());
+                    for (title, rows) in &groups {
+                        // Match the sidebar's state groups so a long menu stays scannable.
+                        ui.label(
+                            RichText::new(*title)
+                                .font(theme::semibold(11.0))
+                                .color(theme::FAINT),
+                        );
+                        for device in rows {
+                            let name = device.node.short_name();
+                            let (label, color, _) =
+                                state_style(device.state(self.remote_port, net.probe_port));
+                            let selected = !self.manual_target && self.selection.device == name;
+                            let mut job = egui::text::LayoutJob::default();
+                            let format =
+                                |color| egui::TextFormat::simple(theme::regular(13.0), color);
+                            job.append(name, 0.0, format(theme::TEXT));
+                            job.append(&format!("  {label}"), 0.0, format(color));
+                            if ui.selectable_label(selected, job).clicked() {
+                                chosen = Some(name.to_owned());
+                            }
                         }
                     }
                 })
@@ -808,12 +857,8 @@ impl Gui {
         if !any {
             let text = if !query.is_empty() {
                 "No matching devices."
-            } else if net.error.is_some() {
-                "Devices appear here once Tailscale is connected."
-            } else if net.refreshing {
-                "Looking for devices…"
             } else {
-                "No other computers signed in to your tailnet yet."
+                no_devices_yet(net)
             };
             note(ui, text);
         }
@@ -1209,13 +1254,18 @@ impl Gui {
         launcher_xid: Option<u32>,
     ) {
         if !wide {
-            // Without the sidebar, a menu switches devices and the rest of
-            // the sidebar folds away.
+            // Without the sidebar, filter + menu switch devices and the rest
+            // of the sidebar folds away.
+            self.search_field(ui, net);
+            ui.add_space(6.0);
             self.device_menu(ui, net);
-            egui::CollapsingHeader::new("Typed address and this computer").show(ui, |ui| {
-                self.manual_address(ui);
-                self.host_card(ui);
-            });
+            // Open by default so Start hosting and the address field aren't buried.
+            egui::CollapsingHeader::new("This computer")
+                .default_open(true)
+                .show(ui, |ui| {
+                    self.manual_address(ui);
+                    self.host_card(ui);
+                });
             ui.add_space(GAP - ui.spacing().item_spacing.y);
         }
 
@@ -1468,7 +1518,10 @@ impl Gui {
                     }
                     ui.add(widgets::switch(&mut self.view_only, "View only"))
                         .on_hover_text("Watch without sending keyboard or mouse input");
-                    keep_together(ui, 180.0);
+                    // Label + Work/Game (~200) or Connect-over trio (~410):
+                    // reserve the whole group so a mid-row leftover never clips
+                    // the segmented control at the min window width.
+                    keep_together(ui, 200.0);
                     ui.label(RichText::new("Mode").color(theme::MUTED))
                         .on_hover_text("Saved per device");
                     let mut mode = self.profile_for(&target);
@@ -1498,7 +1551,7 @@ impl Gui {
                                 "Start Game sessions in borderless fullscreen (Ctrl+Alt+F toggles anytime)",
                             );
                     }
-                    keep_together(ui, 340.0);
+                    keep_together(ui, 410.0);
                     ui.label(RichText::new("Connect over").color(theme::MUTED))
                         .on_hover_text("Shared with this device, which uses it to connect back");
                     let route = self.route;
@@ -1599,6 +1652,9 @@ impl Gui {
                 .sessions
                 .iter_mut()
                 .any(|s| s.is_desktop() && s.proc.running());
+            // Inline chips need a wide header; otherwise wrap them below so a
+            // folded window still lists every shortcut.
+            let inline_shortcuts = desktop && ui.available_width() >= SIDEBAR_FROM;
             widgets::card_header(
                 ui,
                 None,
@@ -1608,7 +1664,6 @@ impl Gui {
                     if count > 0 {
                         ui.label(RichText::new(count.to_string()).color(theme::FAINT));
                     }
-                    // The session window's shortcuts, while one is open.
                     if desktop {
                         let small = |text: &str| RichText::new(text).small().color(theme::FAINT);
                         ui.spacing_mut().item_spacing.x = 6.0;
@@ -1617,18 +1672,36 @@ impl Gui {
                             "{SHORTCUTS}.\nDrop files on a session window to send them to that host."
                         );
                         widgets::icon(ui, Icon::Info, 14.0, theme::FAINT);
-                        ui.label(small("Shortcuts")).on_hover_text(tip);
-                        for (keys, action) in KEYS {
-                            if ui.available_size_before_wrap().x < 130.0 {
-                                break;
+                        ui.label(small("Shortcuts")).on_hover_text(&tip);
+                        if inline_shortcuts {
+                            for (keys, action) in KEYS {
+                                ui.add_space(4.0);
+                                widgets::key(ui, keys);
+                                ui.label(small(action));
                             }
-                            ui.add_space(4.0);
-                            widgets::key(ui, keys);
-                            ui.label(small(action));
                         }
                     }
                 },
             );
+            if desktop && !inline_shortcuts {
+                let small = |text: &str| RichText::new(text).small().color(theme::FAINT);
+                egui::Frame::new()
+                    .inner_margin(Margin {
+                        left: 14,
+                        right: 14,
+                        top: 2,
+                        bottom: 8,
+                    })
+                    .show(ui, |ui| {
+                        ui.horizontal_wrapped(|ui| {
+                            ui.spacing_mut().item_spacing = vec2(8.0, 4.0);
+                            for (keys, action) in KEYS {
+                                widgets::key(ui, keys);
+                                ui.label(small(action));
+                            }
+                        });
+                    });
+            }
             let mut row_index = 0usize;
             for (i, session) in self.sessions.iter_mut().enumerate() {
                 if session.is_transfer() {
@@ -1869,8 +1942,10 @@ fn device_summary(
                         } else if manual {
                             ui.label(muted("Typed address".to_owned()));
                         } else {
+                            // "List" is wrong in a narrow window, where devices are a menu.
                             ui.label(muted(
-                                "Pick a computer from the list, or type its address.".to_owned(),
+                                "Pick a computer, or type its Tailscale name or address."
+                                    .to_owned(),
                             ));
                         }
                     });
@@ -2536,6 +2611,180 @@ mod tests {
                 ("12.5".into(), "Mbit/s"),
                 ("240.0".into(), "ms RTT"),
             ]
+        );
+    }
+
+    #[test]
+    fn activity_bar_shortens_debug_label_when_narrow() {
+        let ctx = egui::Context::default();
+        theme::apply(&ctx);
+        let mut app = Gui::new(&eframe::CreationContext::_new_kittest(ctx.clone())).unwrap();
+        let mut paint = |width: f32| {
+            let mut output = ctx.run_ui(
+                egui::RawInput {
+                    screen_rect: Some(Rect::from_min_size(egui::Pos2::ZERO, vec2(width, 80.0))),
+                    ..Default::default()
+                },
+                |ui| app.activity_bar(ui),
+            );
+            output.textures_delta.clear();
+            output
+                .shapes
+                .iter()
+                .filter_map(|shape| match &shape.shape {
+                    egui::Shape::Text(text) => Some(text.galley.job.text.clone()),
+                    _ => None,
+                })
+                .collect::<Vec<_>>()
+        };
+        let narrow = paint(560.0);
+        assert!(
+            narrow.iter().any(|t| t == "Debug logs"),
+            "narrow texts: {narrow:?}"
+        );
+        assert!(
+            !narrow.iter().any(|t| t == "Debug logs for new sessions"),
+            "narrow texts: {narrow:?}"
+        );
+        let wide = paint(900.0);
+        assert!(
+            wide.iter().any(|t| t == "Debug logs for new sessions"),
+            "wide texts: {wide:?}"
+        );
+    }
+
+    #[test]
+    fn narrow_workspace_opens_this_computer_section() {
+        let ctx = egui::Context::default();
+        ctx.enable_accesskit();
+        let mut app = Gui::new(&eframe::CreationContext::_new_kittest(ctx.clone())).unwrap();
+        let net = Network {
+            me: None,
+            error: None,
+            shields_up: false,
+            devices: Arc::default(),
+            refreshing: false,
+            probe_port: None,
+        };
+        let output = ctx.run_ui(
+            egui::RawInput {
+                screen_rect: Some(Rect::from_min_size(egui::Pos2::ZERO, vec2(560.0, 720.0))),
+                ..Default::default()
+            },
+            |ui| app.workspace(ui, &net, "This computer", &[], false, None),
+        );
+        let labels: Vec<_> = output
+            .platform_output
+            .accesskit_update
+            .unwrap()
+            .nodes
+            .into_iter()
+            .filter_map(|(_, node)| node.label().map(str::to_owned))
+            .collect();
+        assert!(
+            labels.iter().any(|label| label == "This computer"),
+            "missing This computer header among {labels:?}"
+        );
+        assert!(
+            labels.iter().any(|label| label == "Computer address"),
+            "address field should be visible when This computer starts open; got {labels:?}"
+        );
+        assert!(
+            labels.iter().any(|label| label == "Filter devices"),
+            "narrow layout should keep the filter (Ctrl+K); got {labels:?}"
+        );
+        let texts: Vec<_> = output
+            .shapes
+            .iter()
+            .filter_map(|shape| match &shape.shape {
+                egui::Shape::Text(text) => Some(text.galley.job.text.clone()),
+                _ => None,
+            })
+            .collect();
+        assert!(
+            texts.iter().any(|text| {
+                text.contains("Pick a computer, or type its Tailscale name or address.")
+            }),
+            "empty selection hint should work for the Device menu; got {texts:?}"
+        );
+    }
+
+    #[test]
+    fn device_menu_closed_value_includes_hosting_state() {
+        let ctx = egui::Context::default();
+        theme::apply(&ctx);
+        let mut app = Gui::new(&eframe::CreationContext::_new_kittest(ctx.clone())).unwrap();
+        app.selection.device = "workshop".into();
+        let device = Device {
+            node: Node {
+                host_name: "workshop".into(),
+                online: true,
+                ..Node::default()
+            },
+            app: AppState::Ready,
+            lan: None,
+            commit: None,
+            can_update: false,
+        };
+        let net = Network {
+            me: None,
+            error: None,
+            shields_up: false,
+            devices: Arc::new(vec![device]),
+            refreshing: false,
+            probe_port: Some(app.remote_port),
+        };
+        let mut output = ctx.run_ui(
+            egui::RawInput {
+                screen_rect: Some(Rect::from_min_size(egui::Pos2::ZERO, vec2(560.0, 80.0))),
+                ..Default::default()
+            },
+            |ui| app.device_menu(ui, &net),
+        );
+        output.textures_delta.clear();
+        let texts: Vec<_> = output
+            .shapes
+            .iter()
+            .filter_map(|shape| match &shape.shape {
+                egui::Shape::Text(text) => Some(text.galley.job.text.clone()),
+                _ => None,
+            })
+            .collect();
+        assert!(
+            texts
+                .iter()
+                .any(|text| text.contains("workshop") && text.contains("Hosting · ready")),
+            "closed Device menu should show name and hosting state; texts: {texts:?}"
+        );
+    }
+
+    #[test]
+    fn no_devices_yet_explains_tailscale_and_refresh() {
+        let blank = || Network {
+            me: None,
+            error: None,
+            shields_up: false,
+            devices: Arc::default(),
+            refreshing: false,
+            probe_port: None,
+        };
+        assert_eq!(
+            no_devices_yet(&blank()),
+            "No other computers signed in to your tailnet yet."
+        );
+        assert_eq!(
+            no_devices_yet(&Network {
+                refreshing: true,
+                ..blank()
+            }),
+            "Looking for devices…"
+        );
+        assert_eq!(
+            no_devices_yet(&Network {
+                error: Some("tailscaled is not running".into()),
+                ..blank()
+            }),
+            "Devices appear here once Tailscale is connected."
         );
     }
 
