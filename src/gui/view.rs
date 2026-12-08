@@ -142,15 +142,10 @@ fn build_label(ui: &mut Ui, device: &Device) {
     let Some((text, color, hover)) = build_mark(device) else {
         return;
     };
-    ui.add(
-        egui::Label::new(
-            RichText::new(format!("Runs {text}"))
-                .color(color)
-                .monospace(),
-        )
-        .truncate(),
-    )
-    .on_hover_text(hover);
+    // Same short commit as the device list. A "Runs …" prefix truncated the
+    // hash away in the card subtitle next to the path.
+    ui.add(egui::Label::new(RichText::new(text).color(color).monospace()).truncate())
+        .on_hover_text(hover);
 }
 
 fn path_label(path: &tailnet::Path) -> (String, Color32) {
@@ -300,6 +295,13 @@ impl Gui {
                         && matches!(state, Some(AppState::Ready | AppState::Busy)));
                 let watched = can_share && !target.is_empty();
                 let reading = self.follow_load(ui.ctx(), watched.then_some(target.as_str()));
+                // Ready/Busy/Checking should not claim "isn't hosting" while the
+                // first hardware reading is still in flight.
+                let expecting_hardware = !target.is_empty()
+                    && matches!(
+                        state,
+                        Some(AppState::Ready | AppState::Busy | AppState::Checking)
+                    );
                 // Only beside the sidebar: a folded window's full width would
                 // otherwise squeeze the screen between 660 and 820.
                 if wide && width >= DASHBOARD_SPLIT_FROM {
@@ -314,9 +316,13 @@ impl Gui {
                         }))
                         .show(ui, |ui| {
                             let controls = self.activity_stop.controls(&target);
-                            if let Some(event) =
-                                hardware::show(ui, &target, reading.as_ref(), &controls)
-                            {
+                            if let Some(event) = hardware::show(
+                                ui,
+                                &target,
+                                reading.as_ref(),
+                                expecting_hardware,
+                                &controls,
+                            ) {
                                 self.on_activity(&ctx, &target, event);
                             }
                         });
@@ -1140,13 +1146,14 @@ impl Gui {
             self.select_device(name, false);
         }
         let address = node.ipv4().map(|ip| ip.to_string()).unwrap_or_default();
+        // Lead with the full name: the row truncates long MagicDNS names.
         let mut hover = match state {
-            AppState::Refused(why) => format!("{address}\n{why}"),
+            AppState::Refused(why) => format!("{name}\n{address}\n{why}"),
             _ if device.lan.is_some() => format!(
-                "{address}\n{label} over the local network. Tailscale can't reach it, \
+                "{name}\n{address}\n{label} over the local network. Tailscale can't reach it, \
                  so this uses the pairing saved the last time both were on Tailscale"
             ),
-            _ => format!("{address}\n{label}"),
+            _ => format!("{name}\n{address}\n{label}"),
         };
         if let Some((_, _, build_hover)) = build {
             hover.push('\n');
@@ -2012,14 +2019,23 @@ fn device_summary(
                                 } else {
                                     theme::MUTED
                                 };
-                                let text =
-                                    RichText::new(format!("Tailscale path: {path}")).color(color);
+                                // Same short wording as the device list. The old
+                                // "Tailscale path: …" prefix truncated away the
+                                // Direct / Relay value in the card subtitle.
+                                let text = RichText::new(&path).color(color);
                                 let label = ui.add(egui::Label::new(text).truncate());
-                                if color == theme::AMBER {
-                                    label.on_hover_text(
-                                        "Traffic goes through a Tailscale relay, which adds delay. The path stays encrypted",
-                                    );
-                                }
+                                let hover = match d.node.path() {
+                                    tailnet::Path::Relay(_) => {
+                                        "Traffic goes through a Tailscale relay, which adds delay. The path stays encrypted"
+                                    }
+                                    tailnet::Path::Direct(_) => {
+                                        "Direct Tailscale path (peer-to-peer)."
+                                    }
+                                    tailnet::Path::Unknown => {
+                                        "Tailscale has not reported a path to this computer yet."
+                                    }
+                                };
+                                label.on_hover_text(hover);
                             }
                             build_label(ui, d);
                         } else if manual {
@@ -2997,6 +3013,68 @@ mod tests {
             "empty selection hint should work for the Device menu; got {texts:?}"
         );
         output.textures_delta.clear();
+    }
+
+    #[test]
+    fn device_summary_keeps_tailscale_path_readable() {
+        let ctx = egui::Context::default();
+        theme::apply(&ctx);
+        let device = Device {
+            node: Node {
+                host_name: "wongs-macbook-air".into(),
+                online: true,
+                cur_addr: "100.78.134.53:41641".into(),
+                tailscale_ips: vec!["100.78.134.53".parse().unwrap()],
+                os: "macOS".into(),
+                ..Node::default()
+            },
+            app: AppState::Ready,
+            lan: None,
+            // A commit label sits beside the path and used to crowd it out.
+            commit: Some("7e91f0d000000000000000000000000000000000".into()),
+            can_update: false,
+        };
+        let mut output = ctx.run_ui(
+            egui::RawInput {
+                // Middle-column width that truncated "Tailscale path: Direct".
+                screen_rect: Some(Rect::from_min_size(egui::Pos2::ZERO, vec2(420.0, 80.0))),
+                ..Default::default()
+            },
+            |ui| {
+                device_summary(
+                    ui,
+                    "wongs-macbook-air",
+                    false,
+                    Some(&device),
+                    Some(&AppState::Ready),
+                );
+            },
+        );
+        output.textures_delta.clear();
+        let texts: Vec<_> = output
+            .shapes
+            .iter()
+            .filter_map(|shape| match &shape.shape {
+                egui::Shape::Text(text) => Some(text.galley.job.text.clone()),
+                _ => None,
+            })
+            .collect();
+        assert!(
+            texts.iter().any(|text| text == "Direct"),
+            "path value should stay readable beside the commit; got {texts:?}"
+        );
+        assert!(
+            texts.iter().any(|text| text == "7e91f0d"),
+            "short commit should stay readable beside the path; got {texts:?}"
+        );
+        assert!(
+            !texts.iter().any(|text| {
+                text.contains("Tailscale pat")
+                    || text.starts_with("Tailscale path:")
+                    || text.starts_with("Runs ")
+            }),
+            "verbose prefixes should not crowd the subtitle; got {texts:?}"
+        );
     }
 
     #[test]
