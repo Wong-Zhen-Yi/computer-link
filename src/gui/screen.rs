@@ -20,6 +20,7 @@ pub(super) struct Preview {
     device: String,
     port: u16,
     route: Route,
+    monitor: Option<u32>,
     viewer: preview::Viewer,
     texture: Option<egui::TextureHandle>,
     /// The size of the picture the host sends.
@@ -41,8 +42,9 @@ impl Gui {
             return;
         };
         let (port, route) = (self.remote_port, self.route);
+        let monitor = self.monitor_index(device);
         if let Some(p) = &self.preview
-            && (p.device.as_str(), p.port, p.route) == (device, port, route)
+            && (p.device.as_str(), p.port, p.route, p.monitor) == (device, port, route, monitor)
         {
             return;
         }
@@ -56,12 +58,14 @@ impl Gui {
             device.to_owned(),
             port,
             route,
+            monitor,
             move || ctx.request_repaint(),
         );
         self.preview = Some(Preview {
             device: device.to_owned(),
             port,
             route,
+            monitor,
             viewer,
             texture,
             screen,

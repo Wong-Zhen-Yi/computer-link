@@ -37,10 +37,10 @@
 //! know, and newer readers default absent trailing slots.
 //! The `Hello` of a probe carries `Viewer` then `RouteNote`, and the probe's
 //! `Reply::Info` carries `HostBuild`, `RouteNote`, an optional remote update
-//! capability flag (false when missing). `Reply::Accepted` carries `FileFeatures`, then
+//! capability flag (false when missing), then `HostDisplays`. `Reply::Accepted` carries `FileFeatures`, then
 //! `InputFeatures`, then `MediaFeatures`, then `GamepadFeatures`. A desktop session's `Hello` carries
 //! `Viewer`, an empty `RouteNote`, then `MediaFeatures`, then empty `Stages`
-//! and `TelemetryDetails` slots, then `LinkHint`. A forwarded
+//! and `TelemetryDetails` slots, then `LinkHint`, then `DisplayChoice`. A forwarded
 //! performance sample's `Hello` carries empty ones of the first three, then the
 //! sample's `Stages` (`HelloExtensions`).
 //!
@@ -580,6 +580,38 @@ pub struct LinkHint {
     pub wireless: bool,
 }
 
+/// One monitor the host can capture, in the order it lists them.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct HostDisplay {
+    pub index: u32,
+    pub name: String,
+    pub x: i32,
+    pub y: i32,
+    pub width: u32,
+    pub height: u32,
+    pub primary: bool,
+}
+
+/// The fourth extension on a probe's `Reply::Info`, after the remote-update
+/// flag. Older hosts send none, which reads as no list.
+#[derive(Debug, Default, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct HostDisplays {
+    pub screens: Vec<HostDisplay>,
+    /// The host can capture every screen as one picture (the X virtual screen).
+    pub whole: bool,
+}
+
+/// The seventh extension on a desktop session's `Hello`, after `LinkHint`,
+/// and on a preview `Hello` when the viewer has chosen a monitor. Older
+/// viewers send none, and older hosts ignore it.
+#[derive(Debug, Default, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub struct DisplayChoice {
+    /// `None` keeps the host's current capture: the whole X screen, or the
+    /// capture element's default monitor. `Some(index)` captures that screen
+    /// from [`HostDisplays`].
+    pub index: Option<u32>,
+}
+
 /// The fourth extension on `Reply::Accepted`, after `MediaFeatures`: whether
 /// the host can emulate virtual game controllers for Game sessions and return
 /// rumble feedback. Older hosts send none.
@@ -1099,9 +1131,9 @@ where
     Ok((msg, first, second, third, fourth))
 }
 
-/// Writes a desktop session `Hello` with `Viewer`, `MediaFeatures`, and
-/// `LinkHint` in their wire slots. `RouteNote`, `Stages`, and
-/// `TelemetryDetails` stay empty between them so each extension keeps the
+/// Writes a desktop session `Hello` with `Viewer`, `MediaFeatures`,
+/// `LinkHint`, and `DisplayChoice` in their wire slots. `RouteNote`, `Stages`,
+/// and `TelemetryDetails` stay empty between them so each extension keeps the
 /// slot an older peer already reads.
 pub async fn write_session_hello(
     send: &mut quinn::SendStream,
@@ -1109,6 +1141,7 @@ pub async fn write_session_hello(
     viewer: Viewer,
     media: MediaFeatures,
     link: LinkHint,
+    display: DisplayChoice,
 ) -> Result<()> {
     write_msg_with(
         send,
@@ -1123,6 +1156,7 @@ pub async fn write_session_hello(
             crate::performance::Stages::default(),
             Option::<crate::performance::TelemetryDetails>::None,
             link,
+            display,
         ),
     )
     .await
@@ -1375,17 +1409,23 @@ pub(crate) async fn write_probe_reply(
     build: HostBuild,
     route_note: RouteNote,
     can_update: Option<bool>,
+    displays: HostDisplays,
 ) -> Result<()> {
-    match can_update {
-        Some(flag) => write_msg_with(send, &Reply::Info(info), &(build, route_note, flag)).await,
-        None => write_msg_with(send, &Reply::Info(info), &(build, route_note)).await,
-    }
+    // Always write the flag so `HostDisplays` stays in the next slot. A missing
+    // flag used to read as false, which is what an omitted one still means.
+    let flag = can_update.unwrap_or(false);
+    write_msg_with(
+        send,
+        &Reply::Info(info),
+        &(build, route_note, flag, displays),
+    )
+    .await
 }
 
 /// Everything a `Hello` can carry after its body, each falling back to its
 /// default when the peer sent none: `Viewer`, `RouteNote`, `MediaFeatures`,
 /// a forwarded performance sample's `Stages`, optional `TelemetryDetails`,
-/// then `LinkHint`.
+/// then `LinkHint`, then `DisplayChoice`.
 #[derive(Debug, Default, Clone)]
 pub struct HelloExtensions {
     pub viewer: Viewer,
@@ -1394,6 +1434,7 @@ pub struct HelloExtensions {
     pub stages: crate::performance::Stages,
     pub details: Option<crate::performance::TelemetryDetails>,
     pub link: LinkHint,
+    pub display: DisplayChoice,
 }
 
 /// Reads a connection's `Hello` and its extensions.
@@ -1411,7 +1452,8 @@ fn split_hello(body: &[u8]) -> Result<(Hello, HelloExtensions)> {
     let (media, rest) = take_extension(rest);
     let (stages, rest) = take_extension(rest);
     let (details, rest) = take_extension(rest);
-    let (link, _) = take_extension(rest);
+    let (link, rest) = take_extension(rest);
+    let (display, _) = take_extension(rest);
     Ok((
         hello,
         HelloExtensions {
@@ -1421,6 +1463,7 @@ fn split_hello(body: &[u8]) -> Result<(Hello, HelloExtensions)> {
             stages,
             details,
             link,
+            display,
         },
     ))
 }
@@ -1451,6 +1494,7 @@ pub(crate) struct ProbeReply {
     pub build: HostBuild,
     pub route_note: RouteNote,
     pub can_update: bool,
+    pub displays: HostDisplays,
 }
 
 pub(crate) async fn read_probe_reply(recv: &mut quinn::RecvStream) -> Result<Option<ProbeReply>> {
@@ -1465,13 +1509,16 @@ fn split_probe_reply(body: &[u8]) -> Result<ProbeReply> {
     let (reply, rest) = postcard::take_from_bytes(body).context("malformed message")?;
     let (build, rest) = take_extension(rest);
     let (route_note, rest) = take_extension(rest);
-    // Hosts that ran linked apps append their names after this; it's ignored.
-    let (can_update, _) = take_extension(rest);
+    let (can_update, rest) = take_extension(rest);
+    // Hosts that ran linked apps append their names after the flag. That
+    // payload doesn't decode as `HostDisplays`, so it reads as no list.
+    let (displays, _) = take_extension(rest);
     Ok(ProbeReply {
         reply,
         build,
         route_note,
         can_update,
+        displays,
     })
 }
 
@@ -2101,6 +2148,81 @@ mod tests {
         let older = split_probe_reply(&body).unwrap();
         assert!(older.can_update);
         assert_eq!(older.build.commit, build.commit);
+        assert!(older.displays.screens.is_empty());
+        assert!(!older.displays.whole);
+    }
+
+    #[test]
+    fn probe_replies_list_monitors_without_moving_earlier_slots() {
+        let build = HostBuild {
+            commit: Some("af5f0b8".into()),
+        };
+        let note = RouteNote { choice: None };
+        let displays = HostDisplays {
+            whole: true,
+            screens: vec![HostDisplay {
+                index: 1,
+                name: "HDMI-0".into(),
+                x: 1920,
+                y: 0,
+                width: 1920,
+                height: 1080,
+                primary: false,
+            }],
+        };
+        let mut body = postcard::to_stdvec(&Reply::Refused("x".into())).unwrap();
+        body.extend(postcard::to_stdvec(&(&build, note, true, &displays)).unwrap());
+        let reply = split_probe_reply(&body).unwrap();
+        assert!(reply.can_update);
+        assert_eq!(reply.build.commit.as_deref(), Some("af5f0b8"));
+        assert!(reply.displays.whole);
+        assert_eq!(reply.displays.screens[0].name, "HDMI-0");
+        assert_eq!(reply.displays.screens[0].index, 1);
+
+        // An older host sends no list.
+        let mut older = postcard::to_stdvec(&Reply::Refused("x".into())).unwrap();
+        older.extend(postcard::to_stdvec(&(&build, note, true)).unwrap());
+        let older = split_probe_reply(&older).unwrap();
+        assert!(older.displays.screens.is_empty());
+        assert!(older.can_update);
+    }
+
+    #[test]
+    fn display_choice_follows_link_hint_and_is_optional() {
+        let viewer = Viewer {
+            max_fps: 60,
+            cursor: true,
+        };
+        let old_hello = body(
+            &session_hello(),
+            &(
+                viewer,
+                RouteNote::default(),
+                MediaFeatures { timings: true },
+                crate::performance::Stages::default(),
+                Option::<crate::performance::TelemetryDetails>::None,
+                LinkHint { wireless: true },
+            ),
+        );
+        let new_hello = body(
+            &session_hello(),
+            &(
+                viewer,
+                RouteNote::default(),
+                MediaFeatures { timings: true },
+                crate::performance::Stages::default(),
+                Option::<crate::performance::TelemetryDetails>::None,
+                LinkHint { wireless: true },
+                DisplayChoice { index: Some(1) },
+            ),
+        );
+        let (_, ext) = split_hello(&new_hello).unwrap();
+        assert_eq!(ext.display.index, Some(1));
+        assert!(ext.link.wireless);
+        assert_eq!(ext.viewer.max_fps, 60);
+        let (_, ext) = split_hello(&old_hello).unwrap();
+        assert_eq!(ext.display.index, None);
+        assert!(ext.link.wireless);
     }
 
     #[test]

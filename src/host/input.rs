@@ -41,13 +41,26 @@ impl Injector {
         Ok(Self { conn, enigo: None })
     }
 
-    fn move_abs(&mut self, x: f32, y: f32, screen: (u32, u32)) -> Result<(), ()> {
+    fn move_abs(
+        &mut self,
+        x: f32,
+        y: f32,
+        screen: (u32, u32),
+        capture: Option<crate::displays::Area>,
+    ) -> Result<(), ()> {
         use x11rb::protocol::xproto::MOTION_NOTIFY_EVENT;
         use x11rb::protocol::xtest::ConnectionExt as _;
-        let w = screen.0.max(1) as f32;
-        let h = screen.1.max(1) as f32;
-        let px = (x.clamp(0.0, 1.0) * (w - 1.0)).round() as i32;
-        let py = (y.clamp(0.0, 1.0) * (h - 1.0)).round() as i32;
+        let (px, py) = match capture {
+            Some(area) => crate::displays::pointer_pixel(x, y, area),
+            None => {
+                let w = screen.0.max(1) as f32;
+                let h = screen.1.max(1) as f32;
+                (
+                    (x.clamp(0.0, 1.0) * (w - 1.0)).round() as i32,
+                    (y.clamp(0.0, 1.0) * (h - 1.0)).round() as i32,
+                )
+            }
+        };
         let x = px.clamp(i16::MIN as i32, i16::MAX as i32) as i16;
         let y = py.clamp(i16::MIN as i32, i16::MAX as i32) as i16;
         self.conn
@@ -227,12 +240,25 @@ impl Injector {
         });
     }
 
-    fn move_abs(&mut self, x: f32, y: f32, _screen: (u32, u32)) -> Result<(), ()> {
+    fn move_abs(
+        &mut self,
+        x: f32,
+        y: f32,
+        _screen: (u32, u32),
+        capture: Option<crate::displays::Area>,
+    ) -> Result<(), ()> {
         use windows_sys::Win32::UI::Input::KeyboardAndMouse::{
             MOUSEEVENTF_ABSOLUTE, MOUSEEVENTF_MOVE,
         };
-        let dx = (x.clamp(0.0, 1.0) * 65535.0).round() as i32;
-        let dy = (y.clamp(0.0, 1.0) * 65535.0).round() as i32;
+        let (dx, dy) = match capture {
+            Some(area) => {
+                crate::displays::windows_absolute(x, y, area, crate::displays::virtual_desktop())
+            }
+            None => (
+                (x.clamp(0.0, 1.0) * 65535.0).round() as i32,
+                (y.clamp(0.0, 1.0) * 65535.0).round() as i32,
+            ),
+        };
         self.push_mouse(dx, dy, 0, MOUSEEVENTF_MOVE | MOUSEEVENTF_ABSOLUTE);
         Ok(())
     }
@@ -725,17 +751,32 @@ impl Injector {
         Ok(())
     }
 
-    fn move_abs(&mut self, x: f32, y: f32, _screen: (u32, u32)) -> Result<(), ()> {
+    fn move_abs(
+        &mut self,
+        x: f32,
+        y: f32,
+        _screen: (u32, u32),
+        capture: Option<crate::displays::Area>,
+    ) -> Result<(), ()> {
         use core_graphics::display::{CGDisplay, CGPoint};
-        let bounds = CGDisplay::main().bounds();
-        let (px, py) = macos_abs_point(
-            x,
-            y,
-            bounds.origin.x,
-            bounds.origin.y,
-            bounds.size.width,
-            bounds.size.height,
-        );
+        let (origin_x, origin_y, width, height) = match capture {
+            Some(area) => (
+                f64::from(area.x),
+                f64::from(area.y),
+                f64::from(area.width),
+                f64::from(area.height),
+            ),
+            None => {
+                let bounds = CGDisplay::main().bounds();
+                (
+                    bounds.origin.x,
+                    bounds.origin.y,
+                    bounds.size.width,
+                    bounds.size.height,
+                )
+            }
+        };
+        let (px, py) = macos_abs_point(x, y, origin_x, origin_y, width, height);
         let cur = self.current_cursor();
         let dest = CGPoint::new(px, py);
         let dx = (dest.x - cur.x).round() as i64;
@@ -908,11 +949,24 @@ impl Injector {
         Ok(Self { enigo })
     }
 
-    fn move_abs(&mut self, x: f32, y: f32, screen: (u32, u32)) -> Result<(), ()> {
-        let w = screen.0.max(1) as f32;
-        let h = screen.1.max(1) as f32;
-        let px = (x.clamp(0.0, 1.0) * (w - 1.0)).round() as i32;
-        let py = (y.clamp(0.0, 1.0) * (h - 1.0)).round() as i32;
+    fn move_abs(
+        &mut self,
+        x: f32,
+        y: f32,
+        screen: (u32, u32),
+        capture: Option<crate::displays::Area>,
+    ) -> Result<(), ()> {
+        let (px, py) = match capture {
+            Some(area) => crate::displays::pointer_pixel(x, y, area),
+            None => {
+                let w = screen.0.max(1) as f32;
+                let h = screen.1.max(1) as f32;
+                (
+                    (x.clamp(0.0, 1.0) * (w - 1.0)).round() as i32,
+                    (y.clamp(0.0, 1.0) * (h - 1.0)).round() as i32,
+                )
+            }
+        };
         self.enigo
             .move_mouse(px, py, Coordinate::Abs)
             .map_err(|_| ())
@@ -958,6 +1012,7 @@ pub(super) fn inject(
     mut rx: mpsc::Receiver<Input>,
     rumble: mpsc::UnboundedSender<proto::GamepadRumble>,
     screen: Arc<AtomicU64>,
+    capture: Option<crate::displays::Area>,
     ready: oneshot::Sender<Result<(), String>>,
     cancelled: Arc<AtomicBool>,
 ) {
@@ -986,7 +1041,7 @@ pub(super) fn inject(
         let current_screen = unpack_size(screen.load(Ordering::Relaxed));
         for msg in crate::client::merge_motion(batch) {
             let result = match msg {
-                Input::MouseAbs { x, y } => injector.move_abs(x, y, current_screen),
+                Input::MouseAbs { x, y } => injector.move_abs(x, y, current_screen, capture),
                 Input::MouseRel { dx, dy } => injector.move_rel(dx, dy),
                 Input::Button { button, down } => {
                     if down {

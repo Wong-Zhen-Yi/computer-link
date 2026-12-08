@@ -7,7 +7,11 @@
 //! redrawing at 20-30 fps while the session still reported 60. `clxshmsrc`
 //! copies the root window through MIT-SHM without a grab instead. It keeps
 //! `ximagesrc`'s interface: a `show-pointer` property and its frame rate set by
-//! a caps filter after it.
+//! a caps filter after it. `capture-x`, `capture-y`, `capture-width` and
+//! `capture-height` copy one rectangle of the root window (a zero size copies
+//! the whole screen). `pointer-x` and `pointer-y` are that rectangle's origin
+//! in pointer coordinates, which is what gets subtracted when the pointer is
+//! drawn into the picture.
 
 use gstreamer as gst;
 use gstreamer::glib;
@@ -33,7 +37,7 @@ glib::wrapper! {
 }
 
 mod imp {
-    use std::sync::atomic::{AtomicBool, Ordering};
+    use std::sync::atomic::{AtomicBool, AtomicI32, Ordering};
     use std::sync::{Arc, LazyLock, Mutex};
 
     use gst_base::prelude::*;
@@ -51,6 +55,12 @@ mod imp {
 
     pub struct ScreenSrc {
         show_pointer: AtomicBool,
+        capture_x: AtomicI32,
+        capture_y: AtomicI32,
+        capture_w: AtomicI32,
+        capture_h: AtomicI32,
+        pointer_x: AtomicI32,
+        pointer_y: AtomicI32,
         x11: Mutex<Option<X11>>,
         stream: Mutex<Stream>,
         wait: Mutex<Wait>,
@@ -60,11 +70,28 @@ mod imp {
         fn default() -> Self {
             Self {
                 show_pointer: AtomicBool::new(true),
+                capture_x: AtomicI32::new(0),
+                capture_y: AtomicI32::new(0),
+                capture_w: AtomicI32::new(0),
+                capture_h: AtomicI32::new(0),
+                pointer_x: AtomicI32::new(0),
+                pointer_y: AtomicI32::new(0),
                 x11: Mutex::new(None),
                 stream: Mutex::new(Stream::default()),
                 wait: Mutex::new(Wait::default()),
             }
         }
+    }
+
+    /// One monitor's rectangle. A missing crop copies the whole root window.
+    #[derive(Clone, Copy)]
+    struct Crop {
+        capture_x: i32,
+        capture_y: i32,
+        pointer_x: i32,
+        pointer_y: i32,
+        width: u32,
+        height: u32,
     }
 
     /// What negotiation settled and how far the stream has got.
@@ -185,6 +212,13 @@ mod imp {
         cursor: Option<CachedCursor>,
         width: u16,
         height: u16,
+        /// Top-left of the copied rectangle in the root drawable.
+        origin_x: i16,
+        origin_y: i16,
+        /// Top-left in pointer coordinates, subtracted when drawing the cursor.
+        pointer_x: i32,
+        pointer_y: i32,
+        crop: Option<Crop>,
         shm_pool: Arc<Mutex<ShmPool>>,
         attached_segs: Vec<u32>,
     }
@@ -233,15 +267,22 @@ mod imp {
                 cursor: None,
                 width: 0,
                 height: 0,
+                origin_x: 0,
+                origin_y: 0,
+                pointer_x: 0,
+                pointer_y: 0,
+                crop: None,
                 shm_pool: Arc::new(Mutex::new(ShmPool::default())),
                 attached_segs: Vec::new(),
             })
         }
 
         /// Connects, subscribes to root resize and cursor-change events, and
-        /// attaches the initial shared-memory buffer.
-        fn open() -> anyhow::Result<Self> {
+        /// attaches the initial shared-memory buffer. `crop` limits the copy
+        /// to one monitor.
+        fn open(crop: Option<Crop>) -> anyhow::Result<Self> {
             let mut x11 = Self::connect()?;
+            x11.crop = crop;
             x11.structure_notify = x11
                 .conn
                 .change_window_attributes(
@@ -327,14 +368,42 @@ mod imp {
         /// Returns whether the dimensions changed.
         fn resize(&mut self) -> anyhow::Result<bool> {
             let geometry = self.conn.get_geometry(self.root)?.reply()?;
-            if (geometry.width, geometry.height) == (self.width, self.height)
+            let (origin_x, origin_y, width, height, pointer_x, pointer_y) = match self.crop {
+                Some(crop) => {
+                    let (x, y, w, h) = crate::displays::clamp_capture(
+                        u32::from(geometry.width),
+                        u32::from(geometry.height),
+                        crop.capture_x,
+                        crop.capture_y,
+                        crop.width,
+                        crop.height,
+                    );
+                    (
+                        x.clamp(0, i16::MAX as i32) as i16,
+                        y.clamp(0, i16::MAX as i32) as i16,
+                        w.min(u16::MAX as u32) as u16,
+                        h.min(u16::MAX as u32) as u16,
+                        crop.pointer_x,
+                        crop.pointer_y,
+                    )
+                }
+                None => (0, 0, geometry.width, geometry.height, 0, 0),
+            };
+            if (origin_x, origin_y, width, height)
+                == (self.origin_x, self.origin_y, self.width, self.height)
                 && !self.attached_segs.is_empty()
             {
+                self.pointer_x = pointer_x;
+                self.pointer_y = pointer_y;
                 return Ok(false);
             }
             self.detach();
-            self.width = geometry.width;
-            self.height = geometry.height;
+            self.origin_x = origin_x;
+            self.origin_y = origin_y;
+            self.pointer_x = pointer_x;
+            self.pointer_y = pointer_y;
+            self.width = width;
+            self.height = height;
             let generation = self.shm_pool.lock().unwrap().generation;
             let slot = self.alloc_slot(generation)?;
             self.shm_pool.lock().unwrap().free.push(slot);
@@ -432,8 +501,8 @@ mod imp {
                     self.width.into(),
                     self.height.into(),
                     &Pointer {
-                        left: x - cursor.xhot,
-                        top: y - cursor.yhot,
+                        left: x - self.pointer_x - cursor.xhot,
+                        top: y - self.pointer_y - cursor.yhot,
                         width: cursor.width,
                         height: cursor.height,
                         argb: &cursor.argb,
@@ -451,8 +520,8 @@ mod imp {
                     .conn
                     .shm_get_image(
                         self.root,
-                        0,
-                        0,
+                        self.origin_x,
+                        self.origin_y,
                         self.width,
                         self.height,
                         !0,
@@ -487,8 +556,8 @@ mod imp {
                 .conn
                 .shm_get_image(
                     self.root,
-                    0,
-                    0,
+                    self.origin_x,
+                    self.origin_y,
                     self.width,
                     self.height,
                     !0,
@@ -531,6 +600,15 @@ mod imp {
     impl ObjectImpl for ScreenSrc {
         fn properties() -> &'static [glib::ParamSpec] {
             static PROPS: LazyLock<Vec<glib::ParamSpec>> = LazyLock::new(|| {
+                let int = |name, nick, blurb| {
+                    glib::ParamSpecInt::builder(name)
+                        .nick(nick)
+                        .blurb(blurb)
+                        .minimum(i32::MIN)
+                        .maximum(i32::MAX)
+                        .default_value(0)
+                        .build()
+                };
                 vec![
                     glib::ParamSpecBoolean::builder("show-pointer")
                         .nick("Show pointer")
@@ -538,21 +616,70 @@ mod imp {
                         .default_value(true)
                         .mutable_playing()
                         .build(),
+                    int(
+                        "capture-x",
+                        "Capture x",
+                        "Left edge of the rectangle to copy, in root-drawable coordinates",
+                    ),
+                    int(
+                        "capture-y",
+                        "Capture y",
+                        "Top edge of the rectangle to copy, in root-drawable coordinates",
+                    ),
+                    int(
+                        "capture-width",
+                        "Capture width",
+                        "Width of the rectangle to copy; 0 copies the whole screen",
+                    ),
+                    int(
+                        "capture-height",
+                        "Capture height",
+                        "Height of the rectangle to copy; 0 copies the whole screen",
+                    ),
+                    int(
+                        "pointer-x",
+                        "Pointer origin x",
+                        "Left edge of the rectangle in pointer coordinates",
+                    ),
+                    int(
+                        "pointer-y",
+                        "Pointer origin y",
+                        "Top edge of the rectangle in pointer coordinates",
+                    ),
                 ]
             });
             PROPS.as_ref()
         }
 
         fn set_property(&self, _id: usize, value: &glib::Value, pspec: &glib::ParamSpec) {
-            if pspec.name() == "show-pointer" {
-                let on = value.get().expect("type checked upstream");
-                self.show_pointer.store(on, Ordering::Relaxed);
+            let store = |slot: &AtomicI32| {
+                let n = value.get().expect("type checked upstream");
+                slot.store(n, Ordering::Relaxed);
+            };
+            match pspec.name() {
+                "show-pointer" => {
+                    let on = value.get().expect("type checked upstream");
+                    self.show_pointer.store(on, Ordering::Relaxed);
+                }
+                "capture-x" => store(&self.capture_x),
+                "capture-y" => store(&self.capture_y),
+                "capture-width" => store(&self.capture_w),
+                "capture-height" => store(&self.capture_h),
+                "pointer-x" => store(&self.pointer_x),
+                "pointer-y" => store(&self.pointer_y),
+                _ => unimplemented!(),
             }
         }
 
         fn property(&self, _id: usize, pspec: &glib::ParamSpec) -> glib::Value {
             match pspec.name() {
                 "show-pointer" => self.show_pointer.load(Ordering::Relaxed).to_value(),
+                "capture-x" => self.capture_x.load(Ordering::Relaxed).to_value(),
+                "capture-y" => self.capture_y.load(Ordering::Relaxed).to_value(),
+                "capture-width" => self.capture_w.load(Ordering::Relaxed).to_value(),
+                "capture-height" => self.capture_h.load(Ordering::Relaxed).to_value(),
+                "pointer-x" => self.pointer_x.load(Ordering::Relaxed).to_value(),
+                "pointer-y" => self.pointer_y.load(Ordering::Relaxed).to_value(),
                 _ => unimplemented!(),
             }
         }
@@ -665,7 +792,21 @@ mod imp {
 
     impl BaseSrcImpl for ScreenSrc {
         fn start(&self) -> Result<(), gst::ErrorMessage> {
-            let x11 = X11::open()
+            let width = self.capture_w.load(Ordering::Relaxed);
+            let height = self.capture_h.load(Ordering::Relaxed);
+            let crop = if width > 0 && height > 0 {
+                Some(Crop {
+                    capture_x: self.capture_x.load(Ordering::Relaxed),
+                    capture_y: self.capture_y.load(Ordering::Relaxed),
+                    pointer_x: self.pointer_x.load(Ordering::Relaxed),
+                    pointer_y: self.pointer_y.load(Ordering::Relaxed),
+                    width: width as u32,
+                    height: height as u32,
+                })
+            } else {
+                None
+            };
+            let x11 = X11::open(crop)
                 .map_err(|e| gst::error_msg!(gst::ResourceError::OpenRead, ["{e:#}"]))?;
             *self.x11.lock().unwrap() = Some(x11);
             *self.stream.lock().unwrap() = Stream::default();
@@ -833,6 +974,21 @@ pub fn draw_pointer(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use gstreamer as gst;
+
+    #[test]
+    fn capture_rectangle_properties_round_trip() {
+        gst::init().unwrap();
+        register().unwrap();
+        let element = gst::ElementFactory::make("clxshmsrc").build().unwrap();
+        element.set_property("capture-x", 10i32);
+        element.set_property("capture-width", 800i32);
+        element.set_property("pointer-x", -1920i32);
+        assert_eq!(element.property::<i32>("capture-x"), 10);
+        assert_eq!(element.property::<i32>("capture-width"), 800);
+        assert_eq!(element.property::<i32>("pointer-x"), -1920);
+        assert_eq!(element.property::<i32>("capture-height"), 0);
+    }
 
     const RED: u32 = 0xFFFF_0000;
     const HALF_WHITE: u32 = 0x8080_8080;

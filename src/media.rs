@@ -332,16 +332,16 @@ fn x11_capture() -> &'static str {
 /// to `max_width` when wider. 4:4:4 chroma keeps coloured text sharp.
 pub fn host_preview(max_width: u32) -> String {
     let src = if cfg!(target_os = "windows") {
-        "d3d11screencapturesrc show-cursor=true ! video/x-raw(memory:D3D11Memory),framerate=1/1 \
+        "d3d11screencapturesrc name=cap show-cursor=true ! video/x-raw(memory:D3D11Memory),framerate=1/1 \
          ! d3d11download"
     } else if cfg!(target_os = "macos") {
         // Capture once a second rather than dropping frames afterwards, and
         // ask for a pixel aspect ratio: the source's own makes videoscale fail.
-        "avfvideosrc capture-screen=true capture-screen-cursor=true \
+        "avfvideosrc name=cap capture-screen=true capture-screen-cursor=true \
          ! video/x-raw,format=NV12,framerate=1/1,pixel-aspect-ratio=1/1"
     } else {
         &format!(
-            "{} show-pointer=true ! video/x-raw,framerate=1/1",
+            "{} name=cap show-pointer=true ! video/x-raw,framerate=1/1",
             x11_capture()
         )
     };
@@ -795,6 +795,58 @@ pub fn configure_client_audio(pipe: &Pipe, profile: Profile) -> Result<()> {
         });
     }
     Ok(())
+}
+
+/// Points the capture element named `cap` at one monitor. `None`, and a
+/// zero-size area, leave an X11 source on the whole screen. Windows and macOS
+/// sources still get the monitor index so they capture that output.
+pub fn select_monitor(pipe: &Pipe, area: Option<crate::displays::Area>) {
+    let Some(area) = area else {
+        return;
+    };
+    let Ok(cap) = pipe.get("cap") else {
+        log::debug!("the capture pipeline has no element named cap");
+        return;
+    };
+    let kind = cap.factory().map(|factory| factory.name());
+    match kind.as_deref() {
+        Some("clxshmsrc") if area.width > 0 && area.height > 0 => {
+            set(&cap, "capture-x", &area.capture_x.to_string());
+            set(&cap, "capture-y", &area.capture_y.to_string());
+            set(&cap, "capture-width", &area.width.to_string());
+            set(&cap, "capture-height", &area.height.to_string());
+            set(&cap, "pointer-x", &area.x.to_string());
+            set(&cap, "pointer-y", &area.y.to_string());
+        }
+        Some("ximagesrc") if area.width > 0 && area.height > 0 => {
+            set(&cap, "startx", &area.capture_x.to_string());
+            set(&cap, "starty", &area.capture_y.to_string());
+            set(
+                &cap,
+                "endx",
+                &area.capture_x.saturating_add(area.width as i32).to_string(),
+            );
+            set(
+                &cap,
+                "endy",
+                &area
+                    .capture_y
+                    .saturating_add(area.height as i32)
+                    .to_string(),
+            );
+        }
+        Some("d3d11screencapturesrc") => {
+            set(&cap, "monitor-index", &area.index.to_string());
+        }
+        Some("avfvideosrc") => {
+            set(&cap, "device-index", &area.index.to_string());
+        }
+        _ => {
+            if !set(&cap, "monitor-index", &area.index.to_string()) {
+                set(&cap, "device-index", &area.index.to_string());
+            }
+        }
+    }
 }
 
 /// Sets a property from its text form. Returns false, and logs why, when the

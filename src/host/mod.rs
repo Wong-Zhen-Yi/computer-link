@@ -711,10 +711,9 @@ async fn handle(
             let choice = crate::routes::exchange(peer.device, extensions.route_note.choice).await;
             let note = proto::RouteNote { choice };
             let _ = tokio::time::timeout(Duration::from_secs(2), async {
-                proto::write_probe_reply(
+                reply_probe(
                     &mut send,
                     shared.info(),
-                    build(),
                     note,
                     Some(shared.program.is_some()),
                 )
@@ -872,6 +871,7 @@ async fn handle(
                 send,
                 peer.device,
                 max_width,
+                extensions.display.index,
                 shared.in_session.subscribe(),
             )
             .await;
@@ -884,8 +884,15 @@ async fn handle(
                 )
                 .await;
             };
-            return preview::serve(conn, send, device, max_width, shared.in_session.subscribe())
-                .await;
+            return preview::serve(
+                conn,
+                send,
+                device,
+                max_width,
+                extensions.display.index,
+                shared.in_session.subscribe(),
+            )
+            .await;
         }
         (Some(_), Request::Load) => return crate::load::serve(conn, send).await,
         (None, Request::LanLoad { ticket }) => {
@@ -971,8 +978,7 @@ async fn handle(
                         crate::routes::exchange(device, extensions.route_note.choice).await;
                     let note = proto::RouteNote { choice };
                     let _ = tokio::time::timeout(Duration::from_secs(2), async {
-                        proto::write_probe_reply(&mut send, shared.info(), build(), note, None)
-                            .await?;
+                        reply_probe(&mut send, shared.info(), note, None).await?;
                         send.finish()?;
                         let _ = send.stopped().await;
                         anyhow::Ok(())
@@ -1033,6 +1039,7 @@ async fn handle(
         direct_lan,
         extensions.viewer,
         extensions.media.timings,
+        extensions.display.index,
         &shared,
         &device,
     )
@@ -1161,6 +1168,19 @@ async fn accept_sync(
     Ok(())
 }
 
+/// Answers a probe with this computer's monitors.
+async fn reply_probe(
+    send: &mut quinn::SendStream,
+    info: proto::HostInfo,
+    note: proto::RouteNote,
+    can_update: Option<bool>,
+) -> Result<()> {
+    let displays = tokio::task::spawn_blocking(crate::displays::report)
+        .await
+        .unwrap_or_default();
+    proto::write_probe_reply(send, info, build(), note, can_update, displays).await
+}
+
 /// The commit this host runs, for `Reply::Info`.
 fn build() -> proto::HostBuild {
     proto::HostBuild {
@@ -1246,10 +1266,12 @@ pub(super) fn unpack_size(packed: u64) -> (u32, u32) {
 }
 
 /// Tries each encoder in turn until one actually produces a frame.
+#[allow(clippy::too_many_arguments)]
 fn start_video(
     encoder: Option<String>,
     settings: media::EncoderSettings,
     viewer: proto::Viewer,
+    capture: Option<crate::displays::Area>,
     clock: Instant,
     frames: mpsc::Sender<EncodedFrame>,
     ready: Arc<AtomicBool>,
@@ -1292,6 +1314,7 @@ fn start_video(
             enc,
             settings,
             want,
+            capture,
             clock,
             frames.clone(),
             ready.clone(),
@@ -1317,6 +1340,7 @@ fn start_video(
             enc,
             settings,
             base,
+            capture,
             clock,
             frames.clone(),
             ready.clone(),
@@ -1340,6 +1364,7 @@ fn try_video(
     encoder: &str,
     settings: media::EncoderSettings,
     fps: u32,
+    capture: Option<crate::displays::Area>,
     clock: Instant,
     frames: mpsc::Sender<EncodedFrame>,
     ready: Arc<AtomicBool>,
@@ -1349,6 +1374,7 @@ fn try_video(
     let deadline = Instant::now() + budget;
     let settings = settings.with_capture_fps(fps);
     let mut pipe = Pipe::parse(&media::host_video(encoder, fps))?;
+    media::select_monitor(&pipe, capture);
     let enc = pipe.get("enc")?;
     let ignored = media::configure_encoder(&enc, encoder, settings);
     if !ignored.is_empty() {
@@ -1820,6 +1846,7 @@ impl Desktop {
         clock: Instant,
         encoder_settings: media::EncoderSettings,
         viewer: proto::Viewer,
+        monitor: Option<u32>,
         audio_out: AudioOut,
         closed: impl Future<Output = ()>,
     ) -> Startup {
@@ -1842,10 +1869,24 @@ impl Desktop {
                     .unwrap()
                     .take()
                     .or_else(seat::bring_forward);
+                let capture = crate::displays::choose(monitor);
+                match capture {
+                    Some(area) if area.width > 0 => log::info!(
+                        "capturing monitor {} at {},{} ({}x{})",
+                        area.index,
+                        area.x,
+                        area.y,
+                        area.width,
+                        area.height
+                    ),
+                    Some(area) => log::info!("capturing monitor {}", area.index),
+                    None => {}
+                }
                 let video = start_video(
                     encoder,
                     encoder_settings,
                     viewer,
+                    capture,
                     clock,
                     frames_tx,
                     video_ready,
@@ -1861,7 +1902,7 @@ impl Desktop {
                 } else {
                     proto::GamepadFeatures::default()
                 };
-                Ok::<_, anyhow::Error>((video, audio, relock, pointer, gamepad_features))
+                Ok::<_, anyhow::Error>((video, audio, relock, pointer, gamepad_features, capture))
             }
         });
         let deadline = tokio::time::Instant::from_std(clock + START_BUDGET);
@@ -1883,7 +1924,7 @@ impl Desktop {
                 );
             }
         };
-        let (video, audio, relock, pointer, gamepad_features) = match result {
+        let (video, audio, relock, pointer, gamepad_features, capture) = match result {
             Ok(media) => media,
             Err(e) => return Startup::Refused(format!("{e:#}")),
         };
@@ -1905,7 +1946,8 @@ impl Desktop {
         let (ready, input_ready) = oneshot::channel();
         let injector = std::thread::spawn({
             let cancelled = cancelled.clone();
-            move || inject(input_rx, rumble_tx, screen, ready, cancelled)
+            let capture = capture.filter(|area| area.width > 0 && area.height > 0);
+            move || inject(input_rx, rumble_tx, screen, capture, ready, cancelled)
         });
         let encoder_control = EncoderControl::start(
             keyframes.clone(),
@@ -2015,6 +2057,7 @@ async fn session(
     direct_lan: bool,
     viewer: proto::Viewer,
     timings: bool,
+    monitor: Option<u32>,
     shared: &Shared,
     device: &str,
 ) -> Result<()> {
@@ -2034,12 +2077,21 @@ async fn session(
     let closed = async {
         conn.closed().await;
     };
-    let mut desktop =
-        match Desktop::start(shared, clock, encoder_settings, viewer, audio, closed).await {
-            Startup::Ready(desktop) => *desktop,
-            Startup::Refused(why) => return reply(&mut ctl_send, Reply::Refused(why)).await,
-            Startup::Closed => return Ok(()),
-        };
+    let mut desktop = match Desktop::start(
+        shared,
+        clock,
+        encoder_settings,
+        viewer,
+        monitor,
+        audio,
+        closed,
+    )
+    .await
+    {
+        Startup::Ready(desktop) => *desktop,
+        Startup::Refused(why) => return reply(&mut ctl_send, Reply::Refused(why)).await,
+        Startup::Closed => return Ok(()),
+    };
     let result = async {
         tokio::time::timeout_at(
             desktop.deadline + Duration::from_secs(1),

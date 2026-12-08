@@ -61,7 +61,8 @@ partly tested. The Windows host and client are experimental and untested.
 | `src/tailscale_log.rs` | Shared `tailscale-cli.jsonl` diagnostic log of every Tailscale CLI call, across processes |
 | `src/telemetry.rs`, `src/telemetry/{host,viewer}.rs` | Shared latency distribution percentiles (`StageDistribution`), sliding-minimum clock tracker (`SlidingMin`), host-side video timing (`HostTiming` plus `Pacer` adaptation diagnostics in 5-second `host timing:` logs), and viewer-side streaming telemetry (`ViewerTelemetry`: per-stage tails, reorder waits, drop/skip counts, audio PLC/trims, and QUIC path deltas) |
 | `src/cursor.rs` | The X11 host's pointer shape (XFIXES), sent to a viewer that draws the pointer itself |
-| `src/screen.rs` | Linux: `clxshmsrc`, the GStreamer element that captures the X11 screen for sessions and previews through a zero-copy MIT-SHM buffer ring without grabbing the X server (which held up games on the host). It tracks root resizes via `StructureNotify` and caches cursor images via XFIXES notifications so steady-state capture avoids per-frame geometry and cursor-image round trips. `media` falls back to `ximagesrc` on displays without MIT-SHM or a 32-bit BGRx screen |
+| `src/screen.rs` | Linux: `clxshmsrc`, the GStreamer element that captures the X11 screen for sessions and previews through a zero-copy MIT-SHM buffer ring without grabbing the X server (which held up games on the host). It tracks root resizes via `StructureNotify` and caches cursor images via XFIXES notifications so steady-state capture avoids per-frame geometry and cursor-image round trips. `capture-width` and `capture-height` copy one monitor instead of the whole root window. `media` falls back to `ximagesrc` on displays without MIT-SHM or a 32-bit BGRx screen |
+| `src/displays.rs` | The host's monitors (`XRandR` on Linux, `EnumDisplayMonitors` on Windows, `CGDisplay` on macOS). A probe's `HostDisplays` extension lists them. A session or preview `DisplayChoice` picks one; the pointer is mapped into that screen |
 | `src/seat.rs` | Linux: for a desktop session, brings a desktop that a screen locker switched away from back on screen through logind (`loginctl activate`), only when the seat shows a greeter or lock-screen session, and locks it again when the session ends. An `unlocked-session` marker in the control folder lets the supervisor (when its child exits) or the next host (at startup) lock it after a crash |
 | `src/preview.rs` | The screen preview: the host's one-JPEG-a-second capture (`Request::Preview`, `LanPreview`) and the launcher's viewer, which reconnects, idles while hidden and scales pictures to fit |
 | `src/load.rs` | The selected host's hardware (`Request::Load`, `LanLoad`): `HostLoad` plus a `HostHardware` extension and a `HostActivity` extension every two seconds while the launcher watches |
@@ -155,7 +156,10 @@ after capture.
   `LanProbe`) appends `Viewer` and then `RouteNote` with its choice for that
   host. The host merges it with the one it holds for the viewer, named by
   `whois` or by the LAN key, and answers `Reply::Info` with `HostBuild` and
-  then `RouteNote` holding the newer one, which the viewer saves too. The host
+  then `RouteNote` holding the newer one, which the viewer saves too. After the
+  remote-update flag, the reply carries `HostDisplays`: each connected monitor's
+  name, origin, size and whether it is primary, plus `whole` when one capture
+  can include every screen (Linux). The host
   process and the launcher share the file under `routes.lock`, and the
   launcher re-reads the selected device's choice every two seconds, so a
   choice made on either computer reaches the other within a refresh as long as
@@ -174,7 +178,13 @@ after capture.
   does not produce a frame quickly, that encoder is retried at 60. The field
   already carried the request, so this did not change the protocol. The host
   starts capture, then replies with the screen size, encoder and whether audio
-  is on.
+  is on. The same hello ends with `DisplayChoice`. `None` (what older viewers
+  send) captures the whole X screen, or the capture element's default monitor
+  on Windows and macOS. `Some(index)` captures that monitor from `HostDisplays`
+  and maps the pointer into it. The launcher's screen preview sends the same
+  choice, so the picture matches the session. An index that isn't in the layout
+  is still given to the capture element; on Linux, with no rectangle to copy,
+  that falls back to the whole screen.
 - After accepting the session, the host offers clipboard sync on the control
   stream. An interactive viewer that supports it opts in and both sides exchange
   length-prefixed plain text on that stream. Each side takes a local baseline
@@ -1400,7 +1410,7 @@ See the [automatic background hosting spec and acceptance checks](always-on-host
 3. Measure end-to-end latency (glass to glass) and tune NVENC and the send
    window for the game profile.
 4. Draw the pointer on the viewer for Windows and macOS hosts too.
-5. Multi-monitor selection, Wayland portal capture.
+5. Wayland portal capture.
 6. Two-way folder sync, which needs a record of the last synced state on
    each side to tell deletions from additions and to detect conflicts.
 
@@ -1421,7 +1431,8 @@ See the [automatic background hosting spec and acceptance checks](always-on-host
 - The viewer reads each stream's kind byte in order. If the first packet of a
   frame's stream is lost, the pointer-shape stream (opened once, at the start)
   and later frames wait one retransmit for it.
-- Multi-monitor Linux hosts stream the whole X screen.
+- Until a monitor is chosen, a Linux host streams the whole X screen. Wayland
+  capture is not done.
 - Login screens, Windows administrator prompts and Wayland need extra work.
 - macOS hosting requires Screen Recording and Accessibility permissions.
 - Simulated wheel clicks (for example from `xdotool`) scroll twice because winit

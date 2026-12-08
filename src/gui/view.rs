@@ -1641,6 +1641,10 @@ impl Gui {
                                 "Start Game sessions in borderless fullscreen (Ctrl+Alt+F toggles anytime)",
                             );
                     }
+                    if let Some(device) = device.filter(|device| device.displays.screens.len() > 1)
+                    {
+                        self.monitor_picker(ui, &target, device);
+                    }
                     keep_together(ui, 410.0);
                     ui.label(RichText::new("Connect over").color(theme::MUTED))
                         .on_hover_text("Shared with this device, which uses it to connect back");
@@ -1732,6 +1736,62 @@ impl Gui {
                         });
                     });
             });
+    }
+
+    /// Monitor menu for a host that reported more than one screen.
+    fn monitor_picker(&mut self, ui: &mut Ui, target: &str, device: &Device) {
+        let screens = &device.displays.screens;
+        let saved = self.monitor_for(target);
+        if saved
+            .as_ref()
+            .is_some_and(|name| screens.iter().all(|screen| &screen.name != name))
+        {
+            self.set_monitor_for(target, None);
+        }
+        let saved = self.monitor_for(target);
+        let label = |screen: &crate::proto::HostDisplay| {
+            if screen.primary {
+                format!(
+                    "{} {}x{}, primary",
+                    screen.name, screen.width, screen.height
+                )
+            } else {
+                format!("{} {}x{}", screen.name, screen.width, screen.height)
+            }
+        };
+        let caption = if let Some(name) = saved.as_deref()
+            && let Some(screen) = screens.iter().find(|screen| screen.name == name)
+        {
+            label(screen)
+        } else if device.displays.whole {
+            "All displays".to_string()
+        } else {
+            "Default".to_string()
+        };
+        keep_together(ui, 280.0);
+        ui.label(RichText::new("Monitor").color(theme::MUTED))
+            .on_hover_text("Saved per device");
+        let mut chosen = saved.clone();
+        let response = egui::ComboBox::from_id_salt(("host-monitor", target))
+            .width(240.0)
+            .selected_text(caption)
+            .show_ui(ui, |ui| {
+                if device.displays.whole {
+                    ui.selectable_value(&mut chosen, None, "All displays");
+                }
+                for screen in screens {
+                    ui.selectable_value(&mut chosen, Some(screen.name.clone()), label(screen));
+                }
+            });
+        let hover = if device.displays.whole {
+            "All displays captures the whole desktop. A named monitor captures only that screen."
+        } else {
+            "Default is the monitor this computer already captures. Pick one to choose."
+        };
+        response.response.on_hover_text(hover);
+        if chosen != saved {
+            self.set_monitor_for(target, chosen);
+        }
     }
 
     fn sessions_card(&mut self, ui: &mut Ui, launcher_xid: Option<u32>, compact: bool) {
@@ -2903,6 +2963,83 @@ mod tests {
     use std::time::Duration;
 
     #[test]
+    fn monitor_menu_names_the_saved_screen_when_the_host_has_several() {
+        let ctx = egui::Context::default();
+        theme::apply(&ctx);
+        let mut app = Gui::new(&eframe::CreationContext::_new_kittest(ctx.clone())).unwrap();
+        app.selection.device = "room-pc".into();
+        app.set_monitor_for("room-pc", Some("HDMI-0".into()));
+        let device = Device {
+            node: Node {
+                host_name: "room-pc".into(),
+                online: true,
+                ..Node::default()
+            },
+            app: AppState::Ready,
+            lan: None,
+            commit: None,
+            can_update: false,
+            displays: crate::proto::HostDisplays {
+                whole: true,
+                screens: vec![
+                    crate::proto::HostDisplay {
+                        index: 0,
+                        name: "DP-1".into(),
+                        x: 0,
+                        y: 0,
+                        width: 1920,
+                        height: 1080,
+                        primary: true,
+                    },
+                    crate::proto::HostDisplay {
+                        index: 1,
+                        name: "HDMI-0".into(),
+                        x: 1920,
+                        y: 0,
+                        width: 1920,
+                        height: 1080,
+                        primary: false,
+                    },
+                ],
+            },
+        };
+        let mut output = ctx.run_ui(
+            egui::RawInput {
+                screen_rect: Some(Rect::from_min_size(egui::Pos2::ZERO, vec2(980.0, 420.0))),
+                ..Default::default()
+            },
+            |ui| {
+                app.connection_card(
+                    ui,
+                    Some(&device),
+                    Some(&AppState::Ready),
+                    true,
+                    true,
+                    0,
+                    None,
+                );
+            },
+        );
+        let texts: Vec<_> = output
+            .shapes
+            .iter()
+            .filter_map(|shape| match &shape.shape {
+                egui::Shape::Text(text) => Some(text.galley.job.text.clone()),
+                _ => None,
+            })
+            .collect();
+        output.textures_delta.clear();
+        assert!(
+            texts.iter().any(|text| text == "Monitor"),
+            "the monitor menu should be labelled; got {texts:?}"
+        );
+        assert!(
+            texts.iter().any(|text| text.contains("HDMI-0")),
+            "the saved monitor should be the closed value; got {texts:?}"
+        );
+    }
+
+    #[test]
     fn stream_stats_label_the_round_trip() {
         let stats = stream_stats(Some(super::super::StreamStats {
             fps: 60.0,
@@ -3033,6 +3170,7 @@ mod tests {
             // A commit label sits beside the path and used to crowd it out.
             commit: Some("7e91f0d000000000000000000000000000000000".into()),
             can_update: false,
+            displays: crate::proto::HostDisplays::default(),
         };
         let mut output = ctx.run_ui(
             egui::RawInput {
@@ -3093,6 +3231,7 @@ mod tests {
             lan: None,
             commit: None,
             can_update: false,
+            displays: crate::proto::HostDisplays::default(),
         };
         let net = Network {
             me: None,
@@ -3303,6 +3442,7 @@ mod tests {
             lan: None,
             commit: None,
             can_update: true,
+            displays: crate::proto::HostDisplays::default(),
         };
 
         let mut button = egui::Pos2::ZERO;

@@ -52,6 +52,7 @@ pub async fn serve(
     mut send: quinn::SendStream,
     device: String,
     max_width: u32,
+    monitor: Option<u32>,
     mut paused: watch::Receiver<bool>,
 ) -> Result<()> {
     let Ok(_slot) = SLOTS.try_acquire() else {
@@ -68,7 +69,7 @@ pub async fn serve(
         let (errors, mut failed) = mpsc::unbounded_channel();
         let started = tokio::task::spawn_blocking({
             let frames = frames.clone();
-            move || capture(max_width, frames, errors)
+            move || capture(max_width, monitor, frames, errors)
         })
         .await?;
         let started_pipe = match started {
@@ -128,7 +129,7 @@ pub async fn serve(
                 let (errors, mut failed) = mpsc::unbounded_channel();
                 let started = tokio::task::spawn_blocking({
                     let frames = frames.clone();
-                    move || capture(max_width, frames, errors)
+                    move || capture(max_width, monitor, frames, errors)
                 })
                 .await?
                 .context("could not resume screen preview")?;
@@ -213,11 +214,13 @@ pub async fn serve(
 /// slow network skips pictures instead of queueing them.
 fn capture(
     max_width: u32,
+    monitor: Option<u32>,
     frames: watch::Sender<Bytes>,
     errors: mpsc::UnboundedSender<String>,
 ) -> Result<Pipe> {
     media::init()?;
     let mut pipe = Pipe::parse(&media::host_preview(max_width))?;
+    media::select_monitor(&pipe, crate::displays::choose(monitor));
     let sink = pipe
         .get("sink")?
         .downcast::<AppSink>()
@@ -300,6 +303,7 @@ impl Viewer {
         device: String,
         port: u16,
         route: Route,
+        monitor: Option<u32>,
         repaint: impl Fn() + Send + Sync + 'static,
     ) -> Self {
         let shared = Arc::new(Mutex::new(Shared {
@@ -314,6 +318,7 @@ impl Viewer {
             device,
             port,
             route,
+            monitor,
             shared.clone(),
             Box::new(repaint),
             stopped,
@@ -352,6 +357,7 @@ async fn run(
     device: String,
     port: u16,
     route: Route,
+    monitor: Option<u32>,
     shared: Arc<Mutex<Shared>>,
     repaint: Repaint,
     mut stop: oneshot::Receiver<()>,
@@ -366,7 +372,7 @@ async fn run(
         }
         let started = Instant::now();
         let result = tokio::select! {
-            result = watch(&device, port, route, &shared, &repaint) => result,
+            result = watch(&device, port, route, monitor, &shared, &repaint) => result,
             _ = &mut stop => return,
         };
         let Err(e) = result else {
@@ -397,11 +403,45 @@ impl Drop for PreviewConnection {
     }
 }
 
+/// Writes a preview `Hello`. A chosen monitor rides in the `DisplayChoice`
+/// slot, after the empty slots a session hello uses, so an older host ignores
+/// it and a new host reads it from the same place.
+async fn write_preview_hello(
+    send: &mut quinn::SendStream,
+    request: Request,
+    monitor: Option<u32>,
+) -> Result<()> {
+    let hello = proto::Hello {
+        version: proto::VERSION,
+        request,
+    };
+    match monitor {
+        Some(index) => {
+            proto::write_msg_with(
+                send,
+                &hello,
+                &(
+                    proto::Viewer::default(),
+                    proto::RouteNote::default(),
+                    proto::MediaFeatures::default(),
+                    crate::performance::Stages::default(),
+                    Option::<crate::performance::TelemetryDetails>::None,
+                    proto::LinkHint::default(),
+                    proto::DisplayChoice { index: Some(index) },
+                ),
+            )
+            .await
+        }
+        None => proto::write_msg(send, &hello).await,
+    }
+}
+
 /// One preview connection. Returns `Ok` when the launcher stopped showing it.
 async fn watch(
     device: &str,
     port: u16,
     route: Route,
+    monitor: Option<u32>,
     shared: &Mutex<Shared>,
     repaint: &Repaint,
 ) -> Result<()> {
@@ -417,7 +457,8 @@ async fn watch(
             max_width: MAX_WIDTH,
         },
     };
-    let (_send, mut recv) = peer::open_control_stream(&opened.conn, request).await?;
+    let (mut send, mut recv) = opened.conn.open_bi().await?;
+    write_preview_hello(&mut send, request, monitor).await?;
     const OLD_HOST: &str = "this host can't show its screen yet; update Computer Link on it";
     let reply = tokio::time::timeout(Duration::from_secs(15), proto::read_msg(&mut recv))
         .await
@@ -539,6 +580,7 @@ mod tests {
                     send,
                     "test".into(),
                     max_width,
+                    None,
                     watch::channel(false).1,
                 )
                 .await
@@ -600,7 +642,7 @@ mod tests {
             let Request::Preview { max_width } = hello.request else {
                 bail!("expected a preview request");
             };
-            serve(conn, send, "test".into(), max_width, pause_rx).await
+            serve(conn, send, "test".into(), max_width, None, pause_rx).await
         });
 
         let endpoint = crate::net::client()?;

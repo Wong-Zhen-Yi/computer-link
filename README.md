@@ -352,7 +352,11 @@ window acts on it.
   remote port and decoder, and its heading names either one when it isn't the
   default. Work sessions open windowed with the mouse uncaptured; Game sessions
   open in borderless fullscreen (with a **Fullscreen** switch in the launcher)
-  and capture the mouse automatically for relative 3D aiming. Hover **Connect**
+  and capture the mouse automatically for relative 3D aiming. When the host
+  reports more than one monitor, **Monitor** lists them and is saved per
+  device. **All displays** (Linux) captures the whole desktop. Choosing a
+  monitor captures only that screen, and the screen preview follows it.
+  Hover **Connect**
   for the session window's shortcuts. The **Sessions** heading's info icon
   lists them too, while a desktop session is open.
 - **Hardware.** On a wide window the right side is a dashboard for the
@@ -490,7 +494,12 @@ find a device and open a session, run these commands from the client.
 cl devices
 cl connect room-pc
 cl connect room-pc --profile game
+cl connect room-pc --monitor 1
 ```
+
+`--monitor` is the monitor's index from the host, starting at 0. Leave it out
+to capture the whole desktop on Linux, or the host's default monitor on
+Windows and macOS.
 
 `cl config --check` shows the encoders and decoders found on this computer.
 

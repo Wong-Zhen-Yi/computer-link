@@ -49,6 +49,9 @@ pub struct Options {
     pub view_only: bool,
     pub fullscreen: bool,
     pub route: Route,
+    /// Capture this monitor. `None` keeps the host's default: the whole X
+    /// screen, or the capture element's own monitor.
+    pub monitor: Option<u32>,
 }
 
 /// Whether a desktop session should open in fullscreen. Game sessions start
@@ -105,7 +108,7 @@ pub fn run(opts: Options) -> Result<()> {
         cursor: !opts.view_only,
     };
     let (conn, session, control, via, (features, _, media_features, gamepad_features)) =
-        rt.block_on(connect(&target, profile, viewer, opts.route))?;
+        rt.block_on(connect(&target, profile, viewer, opts.route, opts.monitor))?;
     announce(&session, via, decoder);
     log::info!(
         "Ctrl+Alt+G captures or releases the mouse, Ctrl+Alt+F toggles fullscreen, Ctrl+Alt+M mutes, \
@@ -271,7 +274,14 @@ async fn reconnect(opts: Options, viewer: proto::Viewer) -> Result<Connected> {
         loop {
             let attempt = async {
                 let target = locate(&opts.device, opts.port).await?;
-                connect(&target, opts.profile.client_request(), viewer, opts.route).await
+                connect(
+                    &target,
+                    opts.profile.client_request(),
+                    viewer,
+                    opts.route,
+                    opts.monitor,
+                )
+                .await
             };
             if let Ok(connected) = attempt.await {
                 return connected;
@@ -413,6 +423,7 @@ async fn connect(
     profile: Profile,
     viewer: proto::Viewer,
     route: Route,
+    monitor: Option<u32>,
 ) -> Result<Connected> {
     let opened = crate::peer::open_target_route(target, route, Traffic::Desktop).await?;
     let request = match opened.ticket {
@@ -433,6 +444,7 @@ async fn connect(
         viewer,
         proto::MediaFeatures { timings: true },
         link,
+        proto::DisplayChoice { index: monitor },
     )
     .await?;
     let reply = tokio::time::timeout(
@@ -835,6 +847,8 @@ pub struct Probed {
     /// The git commit the host runs, `None` from older hosts.
     pub commit: Option<String>,
     pub can_update: bool,
+    /// Monitors the host reported. Empty from a host that doesn't list them.
+    pub displays: proto::HostDisplays,
     /// The interface label for a probe that used a saved LAN pairing.
     pub lan_label: Option<&'static str>,
 }
@@ -902,6 +916,7 @@ async fn ask_probe(
             build,
             route_note,
             can_update,
+            displays,
         }) => {
             if let Some(peer) = peer {
                 crate::routes::exchange(peer.to_owned(), route_note.choice).await;
@@ -910,6 +925,7 @@ async fn ask_probe(
                 info,
                 commit: build.commit,
                 can_update,
+                displays,
                 lan_label: None,
             })
         }

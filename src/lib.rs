@@ -9,6 +9,7 @@ mod client;
 mod clipboard;
 mod config;
 mod cursor;
+mod displays;
 mod events;
 mod framelink;
 mod gamepad;
@@ -125,6 +126,11 @@ enum Command {
         /// Keep the session window in a regular window (overrides Game mode's fullscreen default).
         #[arg(long, conflicts_with = "fullscreen")]
         windowed: bool,
+        /// Capture this monitor when the host has several. 0 is the first one
+        /// it reports. Omit it to capture the whole desktop on Linux, or the
+        /// host's default monitor on Windows and macOS.
+        #[arg(long)]
+        monitor: Option<u32>,
         /// How to reach the host: over a shared LAN when possible (auto), the
         /// LAN only, or Tailscale only. Devices always pair over Tailscale.
         #[arg(long, value_enum, default_value_t = lan::Route::Auto)]
@@ -437,6 +443,7 @@ fn run(cli: Cli) -> Result<()> {
             fullscreen,
             windowed,
             via,
+            monitor,
         } => client::run(client::Options {
             device,
             port,
@@ -445,6 +452,7 @@ fn run(cli: Cli) -> Result<()> {
             view_only,
             fullscreen: client::default_fullscreen(profile, fullscreen, windowed),
             route: via,
+            monitor,
         }),
         Command::Performance { command } => performance::configure(command),
         Command::Send {
@@ -629,5 +637,16 @@ mod tests {
             Cli::try_parse_from(["cl", "connect", "room-pc", "--fullscreen", "--windowed"])
                 .is_err()
         );
+
+        let cli = Cli::try_parse_from(["cl", "connect", "room-pc", "--monitor", "1"]).unwrap();
+        let Some(Command::Connect { monitor, .. }) = cli.command else {
+            panic!("expected connect command");
+        };
+        assert_eq!(monitor, Some(1));
+        let cli = Cli::try_parse_from(["cl", "connect", "room-pc"]).unwrap();
+        let Some(Command::Connect { monitor, .. }) = cli.command else {
+            panic!("expected connect command");
+        };
+        assert_eq!(monitor, None);
     }
 }

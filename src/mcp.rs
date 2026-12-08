@@ -382,6 +382,11 @@ fn tools() -> Value {
                     },
                     "via": via_schema(),
                     "port": port_schema(),
+                    "monitor": {
+                        "type": "integer",
+                        "minimum": 0,
+                        "description": "Which monitor to capture when the host has several, starting at 0. Omit it for the whole desktop on Linux, or the host's default monitor on Windows and macOS.",
+                    },
                 },
                 "required": ["device"],
             },
@@ -743,6 +748,8 @@ struct SessionArgs {
     via: Option<String>,
     #[serde(default = "default_port")]
     port: u16,
+    #[serde(default)]
+    monitor: Option<u32>,
 }
 
 /// Runs `cl connect` as a detached process, as the launcher's Connect does,
@@ -772,6 +779,9 @@ fn start_session(args: SessionArgs) -> Result<Reply> {
         .stderr(log);
     if args.view_only {
         command.arg("--view-only");
+    }
+    if let Some(monitor) = args.monitor {
+        command.arg(format!("--monitor={monitor}"));
     }
     launcher::detach(&mut command);
     let mut child = command.spawn().context("could not start the session")?;

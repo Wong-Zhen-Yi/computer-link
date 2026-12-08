@@ -165,6 +165,9 @@ struct Device {
     /// hosts that don't report one.
     commit: Option<String>,
     can_update: bool,
+    /// Monitors the host reported. Empty until a probe answers, or from a host
+    /// that doesn't list them.
+    displays: crate::proto::HostDisplays,
 }
 
 impl Device {
@@ -889,6 +892,8 @@ struct Gui {
     game_fullscreen: bool,
     /// Per-device remote mode (`Work` or `Game`), keyed by lowercase device name.
     profiles: HashMap<String, Profile>,
+    /// Per-device monitor name. Missing means the host's default capture.
+    monitors: HashMap<String, String>,
     /// Fallback mode for devices without a saved choice yet.
     default_profile: Profile,
     /// "Connect over" for the selected device: its shared choice (`routes`)
@@ -991,6 +996,9 @@ impl Gui {
             view_only: stored("view_only").as_deref() == Some("true"),
             game_fullscreen: stored("game_fullscreen").as_deref() != Some("false"),
             profiles: stored("profiles")
+                .and_then(|json| serde_json::from_str(&json).ok())
+                .unwrap_or_default(),
+            monitors: stored("monitors")
                 .and_then(|json| serde_json::from_str(&json).ok())
                 .unwrap_or_default(),
             default_profile: stored("profile")
@@ -1121,6 +1129,7 @@ impl Gui {
                             lan: None,
                             commit: None,
                             can_update: false,
+                            displays: crate::proto::HostDisplays::default(),
                         })
                         .collect();
                     (Some(status.self_node.clone()), devices, None)
@@ -1139,6 +1148,7 @@ impl Gui {
                         lan: None,
                         commit: None,
                         can_update: false,
+                        displays: crate::proto::HostDisplays::default(),
                     });
                 }
             }
@@ -1162,6 +1172,7 @@ impl Gui {
                         d.lan = old.lan;
                         d.commit = old.commit.clone();
                         d.can_update = old.can_update;
+                        d.displays = old.displays.clone();
                     }
                 }
                 if me.is_some() {
@@ -1182,19 +1193,30 @@ impl Gui {
                     let endpoint = endpoint.clone();
                     let saved = saved.iter().find(|s| s.matches(&name)).cloned();
                     tokio::spawn(async move {
-                        let (mut app, mut commit, can_update) = match (tailnet, endpoint) {
-                            (Some(ip), Some(endpoint)) => {
-                                let addr = SocketAddr::new(ip, port);
-                                let answer = tokio::time::timeout(
-                                    Duration::from_secs(3),
-                                    client::probe(&endpoint, addr, Some(&name)),
-                                )
-                                .await;
-                                hosting_state(answer, true)
-                            }
-                            (Some(_), None) => (AppState::NotHosting, None, false),
-                            (None, _) => (AppState::Offline, None, false),
-                        };
+                        let (mut app, mut commit, can_update, mut displays) =
+                            match (tailnet, endpoint) {
+                                (Some(ip), Some(endpoint)) => {
+                                    let addr = SocketAddr::new(ip, port);
+                                    let answer = tokio::time::timeout(
+                                        Duration::from_secs(3),
+                                        client::probe(&endpoint, addr, Some(&name)),
+                                    )
+                                    .await;
+                                    hosting_state(answer, true)
+                                }
+                                (Some(_), None) => (
+                                    AppState::NotHosting,
+                                    None,
+                                    false,
+                                    crate::proto::HostDisplays::default(),
+                                ),
+                                (None, _) => (
+                                    AppState::Offline,
+                                    None,
+                                    false,
+                                    crate::proto::HostDisplays::default(),
+                                ),
+                            };
                         let mut lan = None;
                         if !matches!(app, AppState::Ready | AppState::Busy)
                             && let Some(saved) = saved
@@ -1209,17 +1231,18 @@ impl Gui {
                                 .ok()
                                 .and_then(|answer| answer.as_ref().ok())
                                 .and_then(|probed| probed.lan_label);
-                            let (over_lan, lan_commit, _) = hosting_state(answer, false);
+                            let (over_lan, lan_commit, _, lan_displays) =
+                                hosting_state(answer, false);
                             if matches!(over_lan, AppState::Ready | AppState::Busy) {
-                                (app, commit) = (over_lan, lan_commit);
+                                (app, commit, displays) = (over_lan, lan_commit, lan_displays);
                             }
                         }
-                        (name, app, lan, commit, can_update)
+                        (name, app, lan, commit, can_update, displays)
                     })
                 })
                 .collect();
             for probe in probes {
-                if let Ok((name, app, lan, commit, can_update)) = probe.await {
+                if let Ok((name, app, lan, commit, can_update, displays)) = probe.await {
                     if let Some(d) = Arc::make_mut(&mut state.lock().unwrap().devices)
                         .iter_mut()
                         .find(|d| d.node.short_name() == name)
@@ -1228,6 +1251,7 @@ impl Gui {
                         d.lan = lan;
                         d.commit = commit;
                         d.can_update = can_update;
+                        d.displays = displays;
                     }
                     ctx.request_repaint();
                 }
@@ -1238,14 +1262,22 @@ impl Gui {
         fn hosting_state(
             answer: Result<Result<client::Probed>, tokio::time::error::Elapsed>,
             tailnet: bool,
-        ) -> (AppState, Option<String>, bool) {
+        ) -> (AppState, Option<String>, bool, crate::proto::HostDisplays) {
             match answer {
-                Ok(Ok(p)) if p.info.busy => (AppState::Busy, p.commit, p.can_update),
-                Ok(Ok(p)) => (AppState::Ready, p.commit, p.can_update),
-                Ok(Err(e)) if tailnet && e.to_string().contains("refused") => {
-                    (AppState::Refused(format!("{e:#}")), None, false)
-                }
-                _ => (AppState::NotHosting, None, false),
+                Ok(Ok(p)) if p.info.busy => (AppState::Busy, p.commit, p.can_update, p.displays),
+                Ok(Ok(p)) => (AppState::Ready, p.commit, p.can_update, p.displays),
+                Ok(Err(e)) if tailnet && e.to_string().contains("refused") => (
+                    AppState::Refused(format!("{e:#}")),
+                    None,
+                    false,
+                    crate::proto::HostDisplays::default(),
+                ),
+                _ => (
+                    AppState::NotHosting,
+                    None,
+                    false,
+                    crate::proto::HostDisplays::default(),
+                ),
             }
         }
         fn finish(state: &Mutex<Tailnet>, ctx: &egui::Context, f: impl FnOnce(&mut Tailnet)) {
@@ -1525,6 +1557,7 @@ impl Gui {
     fn connect_args(&self, target: String) -> (Profile, Vec<String>) {
         let profile = self.profile_for(&target);
         let via = format!("--via={}", self.route_to(&target).as_arg());
+        let monitor = self.monitor_index(&target);
         let mut args = vec![
             "connect".to_string(),
             target,
@@ -1548,7 +1581,48 @@ impl Gui {
             });
         }
         args.push(via);
+        if let Some(index) = monitor {
+            args.push(format!("--monitor={index}"));
+        }
         (profile, args)
+    }
+
+    /// The saved monitor name for `device`, if the user picked one.
+    fn monitor_for(&self, device: &str) -> Option<String> {
+        let key = device.trim().to_ascii_lowercase();
+        self.monitors.get(&key).cloned()
+    }
+
+    fn set_monitor_for(&mut self, device: &str, name: Option<String>) {
+        let key = device.trim().to_ascii_lowercase();
+        if key.is_empty() {
+            return;
+        }
+        match name.filter(|name| !name.is_empty()) {
+            Some(name) => {
+                self.monitors.insert(key, name);
+            }
+            None => {
+                self.monitors.remove(&key);
+            }
+        }
+    }
+
+    /// The host's index for the monitor saved for `device`, when that monitor
+    /// is in the latest probe.
+    fn monitor_index(&self, device: &str) -> Option<u32> {
+        let saved = self.monitor_for(device)?;
+        let tailnet = self.tailnet.lock().unwrap();
+        let found = tailnet
+            .devices
+            .iter()
+            .find(|candidate| candidate.node.matches_name(device))?;
+        found
+            .displays
+            .screens
+            .iter()
+            .find(|screen| screen.name == saved)
+            .map(|screen| screen.index)
     }
 
     fn connect(&mut self, ctx: &egui::Context, target: String, label: String) {
@@ -1954,6 +2028,9 @@ impl eframe::App for Gui {
         storage.set_string("profile", self.default_profile.as_arg().into());
         if let Ok(json) = serde_json::to_string(&self.profiles) {
             storage.set_string("profiles", json);
+        }
+        if let Ok(json) = serde_json::to_string(&self.monitors) {
+            storage.set_string("monitors", json);
         }
         storage.set_string("route", self.route.as_arg().into());
         storage.set_string("remote_port", self.remote_port.to_string());
@@ -2468,6 +2545,7 @@ mod tests {
                     lan: None,
                     commit: None,
                     can_update: false,
+                    displays: crate::proto::HostDisplays::default(),
                 })
                 .collect::<Vec<_>>()
                 .into();
@@ -2645,6 +2723,83 @@ mod tests {
         assert_eq!(restored.profile_for("room-pc"), Profile::Game);
         assert_eq!(restored.profile_for("macbook"), Profile::Work);
         assert!(restored.game_fullscreen);
+    }
+
+    #[test]
+    fn monitor_choice_is_saved_per_device_and_passed_to_connect() {
+        #[derive(Default)]
+        struct Storage(HashMap<String, String>);
+        impl eframe::Storage for Storage {
+            fn get_string(&self, key: &str) -> Option<String> {
+                self.0.get(key).cloned()
+            }
+            fn set_string(&mut self, key: &str, value: String) {
+                self.0.insert(key.into(), value);
+            }
+            fn remove_string(&mut self, key: &str) {
+                self.0.remove(key);
+            }
+            fn flush(&mut self) {}
+        }
+
+        let ctx = egui::Context::default();
+        let mut app = Gui::new(&eframe::CreationContext::_new_kittest(ctx)).unwrap();
+        assert!(app.monitor_for("room-pc").is_none());
+        let (_, args) = app.connect_args("room-pc".into());
+        assert!(!args.iter().any(|arg| arg.starts_with("--monitor")));
+
+        app.set_monitor_for("Room-PC", Some("HDMI-0".into()));
+        assert_eq!(app.monitor_for("room-pc").as_deref(), Some("HDMI-0"));
+        assert!(app.monitor_for("macbook").is_none());
+        // The name isn't a monitor the host has reported, so connect omits it.
+        let (_, args) = app.connect_args("room-pc".into());
+        assert!(!args.iter().any(|arg| arg.starts_with("--monitor")));
+
+        app.tailnet.lock().unwrap().devices = Arc::new(vec![Device {
+            node: serde_json::from_value(serde_json::json!({"HostName":"room-pc","OS":"linux"}))
+                .unwrap(),
+            app: AppState::Ready,
+            lan: None,
+            commit: None,
+            can_update: false,
+            displays: crate::proto::HostDisplays {
+                whole: true,
+                screens: vec![
+                    crate::proto::HostDisplay {
+                        index: 0,
+                        name: "DP-1".into(),
+                        x: 0,
+                        y: 0,
+                        width: 1920,
+                        height: 1080,
+                        primary: true,
+                    },
+                    crate::proto::HostDisplay {
+                        index: 1,
+                        name: "HDMI-0".into(),
+                        x: 1920,
+                        y: 0,
+                        width: 1920,
+                        height: 1080,
+                        primary: false,
+                    },
+                ],
+            },
+        }]);
+        let (_, args) = app.connect_args("room-pc".into());
+        assert!(args.iter().any(|arg| arg == "--monitor=1"));
+
+        app.set_monitor_for("room-pc", None);
+        let (_, args) = app.connect_args("room-pc".into());
+        assert!(!args.iter().any(|arg| arg.starts_with("--monitor")));
+
+        app.set_monitor_for("room-pc", Some("HDMI-0".into()));
+        let mut storage = Storage::default();
+        eframe::App::save(&mut app, &mut storage);
+        let mut cc = eframe::CreationContext::_new_kittest(egui::Context::default());
+        cc.storage = Some(&storage);
+        let restored = Gui::new(&cc).unwrap();
+        assert_eq!(restored.monitor_for("room-pc").as_deref(), Some("HDMI-0"));
     }
 
     #[test]
