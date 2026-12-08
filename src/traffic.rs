@@ -4,11 +4,9 @@
 //! adds each datagram's size to process-wide totals per remote address. The
 //! host, each session, file transfer and sync run in separate processes, so
 //! each one that has used the network writes its totals to a small file
-//! named after its process ID, and the launcher adds them up ([`Meter`]).
-//!
-//! [`links`] reports the Ethernet and Wi-Fi interfaces this computer is
-//! connected through, and [`link_for`] which one traffic to an address
-//! leaves by, for the launcher's Ethernet and Wi-Fi readouts.
+//! named after its process ID. [`Meter`] can add those up by link; the
+//! selected computer's own adapter rates for the hardware dashboard are
+//! measured on the host instead.
 
 use std::collections::{HashMap, VecDeque};
 use std::fmt::Debug;
@@ -42,12 +40,15 @@ const PUBLISH_EVERY: Duration = Duration::from_secs(1);
 /// process from one that has exited.
 const HEARTBEAT: Duration = Duration::from_secs(30);
 /// Totals files older than this belong to processes that have exited.
+#[allow(dead_code)]
 const STALE_AFTER: Duration = Duration::from_secs(120);
 /// The rate is averaged over this long, because writers and the launcher
 /// sample on their own unaligned seconds.
+#[allow(dead_code)]
 const RATE_WINDOW: Duration = Duration::from_secs(3);
 /// Where traffic relayed by Tailscale, or sent to a peer whose direct path
 /// isn't known, leaves this computer: the same way as the internet.
+#[allow(dead_code)]
 const INTERNET: IpAddr = IpAddr::V4(Ipv4Addr::new(1, 1, 1, 1));
 
 /// Wraps `socket` for quinn, counting every byte it sends and receives.
@@ -204,11 +205,14 @@ fn parse_totals(text: &str) -> Vec<(IpAddr, u64, u64)> {
 
 /// Received and sent bytes over each kind of link. `None` is traffic that
 /// left through neither Ethernet nor Wi-Fi, such as a Tailscale exit node.
+#[allow(dead_code)]
 type ByLink = HashMap<Option<Medium>, (u64, u64)>;
 
 /// Adds up what every Computer Link process on this computer has sent and
-/// received, by the link it went over, for the launcher.
+/// received, by the link it went over. Kept for tests and callers that still
+/// want process-wide Computer Link rates.
 #[derive(Default)]
+#[allow(dead_code)]
 pub struct Meter {
     /// Each process's totals per remote address at the last sample.
     seen: HashMap<(String, IpAddr), (u64, u64)>,
@@ -219,6 +223,7 @@ pub struct Meter {
     history: VecDeque<(Instant, ByLink)>,
 }
 
+#[allow(dead_code)]
 impl Meter {
     /// Reads the totals files, at most once a second. `link` says which kind
     /// of link traffic to a remote address goes over.
@@ -314,6 +319,7 @@ fn growth(old: u64, new: u64) -> u64 {
 /// Which of `links` traffic to `remote` leaves through. For a Tailscale
 /// address that is the link to the peer's direct address (`tailnet_paths`,
 /// from `tailscale status`), or the internet route when it is relayed.
+#[allow(dead_code)]
 pub fn link_for(
     remote: IpAddr,
     tailnet_paths: &HashMap<IpAddr, IpAddr>,
@@ -377,6 +383,7 @@ fn direct_link_label(local: Option<IpAddr>, links: &[Link]) -> &'static str {
 
 /// The local address the system would send from to reach `remote`.
 /// Connecting a UDP socket only looks up the route, sending nothing.
+#[allow(dead_code)]
 fn source_address(remote: IpAddr) -> Option<IpAddr> {
     let any: SocketAddr = match remote {
         IpAddr::V4(_) => (Ipv4Addr::UNSPECIFIED, 0).into(),
@@ -400,7 +407,8 @@ pub fn format_rate(bytes_per_second: f64) -> String {
 }
 
 /// `1.2 GB` for a byte count.
-pub fn format_bytes(bytes: u64) -> String {
+#[cfg(test)]
+fn format_bytes(bytes: u64) -> String {
     let b = bytes as f64;
     if b >= 1e9 {
         format!("{:.2} GB", b / 1e9)
@@ -412,6 +420,7 @@ pub fn format_bytes(bytes: u64) -> String {
         format!("{bytes} B")
     }
 }
+
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub enum Medium {
@@ -430,6 +439,7 @@ pub struct Link {
 /// The Ethernet and Wi-Fi interfaces that have an IPv4 address, leaving out
 /// virtual ones (Tailscale, containers, VPNs) where the system says which
 /// those are.
+#[allow(dead_code)]
 pub fn links() -> Vec<Link> {
     let mut found = interface_links();
     found.dedup_by(|a, b| a.name == b.name);

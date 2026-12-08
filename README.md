@@ -350,14 +350,15 @@ window acts on it.
   and capture the mouse automatically for relative 3D aiming. Hover **Connect**
   for the session window's shortcuts, which the **Sessions** heading also lists
   while a desktop session is open.
-- **Hardware.** On a wide window the right side is a dashboard for this
-  computer. It shows CPU usage, clock, load and temperature; each GPU's
-  usage, temperature, memory and power; memory; disk space and, where the
-  drive reports it, temperature; throughput of the physical Ethernet and
-  Wi-Fi adapters; and power. Power is the battery discharge or the platform
-  sensor when the computer has one, and otherwise the CPU package, memory
-  and GPU figures it can read, labelled with which of those it includes.
-  Anything it can't measure is left out or shown as a dash. Drag the column's
+- **Hardware.** On a wide window the right side is a dashboard for the
+  selected computer while it is hosting. It shows CPU usage, clock, load and
+  temperature; each GPU's usage, temperature, memory and power; memory; disk
+  space and, where the drive reports it, temperature; throughput of the
+  physical Ethernet and Wi-Fi adapters; and power. Power is the battery
+  discharge or the platform sensor when the computer has one, and otherwise
+  the CPU package, memory and GPU figures it can read, labelled with which of
+  those it includes. Anything it can't measure is left out or shown as a dash.
+  Older hosts that only report CPU and GPU still show those. Drag the column's
   left edge to resize it. A window too narrow to keep 360 points for the
   screen leaves the column out.
 - **Terminal.** **Terminal**, next to **File transfers**, opens an SSH shell
@@ -377,14 +378,12 @@ window acts on it.
   output), so full-screen programs fit the window exactly, and closing the
   terminal doesn't resize it. SSH checks the connection every 15 s and ends
   after 45 s without an answer instead of freezing.
-- **CPU and GPU meters.** While the selected computer is hosting, its header
-  shows CPU and GPU usage and temperature, updated every two seconds over the
-  same route as the screen. A temperature turns amber when it runs hot (85 °C
-  for the CPU, 83 °C for the GPU). Linux hosts report CPU usage and
-  temperature (Intel `coretemp`, AMD `k10temp`, or a board thermal zone), and
-  AMD GPUs through `amdgpu`. Windows hosts report CPU usage but not its
-  temperature. NVIDIA GPUs are read through `nvidia-smi` on both systems. A
-  meter with nothing to report is left out, and older hosts show none.
+- **CPU and GPU.** Those readings live in the **Hardware** column for the
+  selected computer. A temperature turns amber when it runs hot (85 °C for the
+  CPU, 83 °C for the GPU). Linux hosts report CPU usage and temperature (Intel
+  `coretemp`, AMD `k10temp`, or a board thermal zone), and AMD GPUs through
+  `amdgpu`. Windows hosts report CPU usage but not its temperature. NVIDIA
+  GPUs are read through `nvidia-smi` on both systems.
 - **Take over and Disconnect.** One computer at a time uses a host's desktop.
   While another computer is in a session there, **Connect** takes it over:
   connecting ends that session, and its window closes saying which computer

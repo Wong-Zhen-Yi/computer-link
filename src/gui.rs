@@ -35,7 +35,7 @@ use crate::lan::{Route, saved};
 use crate::profile::Profile;
 use crate::settings::{APP_ID, Settings};
 use crate::tailnet::{self, Node};
-use crate::{client, launcher, media, net, proto, traffic};
+use crate::{client, launcher, media, net, proto};
 
 #[cfg(target_os = "linux")]
 pub use setup::askpass;
@@ -958,11 +958,6 @@ struct Gui {
     remote_updates: Vec<updates::RemoteUpdate>,
     /// What the launcher watches to update by itself.
     update_watch: updates::Watch,
-    /// Data every Computer Link process on this computer moves.
-    meter: traffic::Meter,
-    /// The Ethernet and Wi-Fi links, and when they were last read.
-    links: Vec<traffic::Link>,
-    links_read: Option<Instant>,
 }
 
 impl Gui {
@@ -1061,9 +1056,6 @@ impl Gui {
             updates: updates::Updates::default(),
             remote_updates: Vec::new(),
             update_watch: updates::Watch::default(),
-            meter: traffic::Meter::default(),
-            links: Vec::new(),
-            links_read: None,
         })
     }
 
@@ -1906,15 +1898,7 @@ impl eframe::App for Gui {
         self.poll_host(&ctx);
         self.poll_updates(&ctx);
         self.poll_remote_updates();
-        if self
-            .links_read
-            .is_none_or(|at| at.elapsed() >= Duration::from_secs(5))
-        {
-            self.links = traffic::links();
-            self.links_read = Some(Instant::now());
-        }
         self.follow_route();
-        self.sample_traffic();
         self.take_picked();
         // Keep child-process state and timers current even when idle.
         ctx.request_repaint_after(Duration::from_secs(1));
@@ -2000,31 +1984,6 @@ impl Gui {
             return;
         }
         self.refresh(ctx.clone(), true);
-    }
-
-    /// Reads what Computer Link has moved, split by the link it went over.
-    fn sample_traffic(&mut self) {
-        // Tailscale peers reached directly: Tailscale address → the peer's
-        // address on the network Tailscale's packets cross.
-        let paths: HashMap<std::net::IpAddr, std::net::IpAddr> = {
-            let t = self.tailnet.lock().unwrap();
-            t.devices
-                .iter()
-                .filter_map(|d| {
-                    let direct = d.node.cur_addr.parse::<SocketAddr>().ok()?;
-                    Some(
-                        d.node
-                            .tailscale_ips
-                            .iter()
-                            .map(move |&ip| (ip, direct.ip())),
-                    )
-                })
-                .flatten()
-                .collect()
-        };
-        let links = &self.links;
-        self.meter
-            .sample(|remote| traffic::link_for(remote, &paths, links));
     }
 
     /// Saves `folder` as where received files go, or Downloads for `None`.
@@ -2319,10 +2278,10 @@ mod tests {
         let output = render(&mut app, &mut frame, 1600.0, vec![]);
         assert!(find(&output, "Terminal", true).is_none());
         let hardware = find(&output, "Hardware", false).expect("hardware dashboard");
-        assert!(find(&output, "CPU", false).is_some());
-        assert!(find(&output, "Memory", false).is_some());
-        assert!(find(&output, "Network", false).is_some());
-        assert!(find(&output, "Power", false).is_some());
+        assert!(
+            find(&output, "Select a computer to see its hardware.", false).is_some(),
+            "empty dashboard until a hosting computer is selected"
+        );
         let terminal = find(&output, "Terminal", false).expect("Terminal button");
         let transfers = find(&output, "File transfers", false).expect("File transfers button");
         let screen = find(&output, "Screen", false).expect("Screen card");

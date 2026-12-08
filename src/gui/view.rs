@@ -15,10 +15,10 @@ use super::{
     theme,
 };
 use crate::lan::Route;
+use crate::load;
 use crate::profile::Profile;
-use crate::proto::HostLoad;
 use crate::tailnet::{self, Node};
-use crate::{hosting, load, media, traffic};
+use crate::{hosting, media};
 
 const RAIL_WIDTH: f32 = 292.0;
 /// Narrower than this, the sidebar folds into the main column.
@@ -252,6 +252,18 @@ impl Gui {
                     return;
                 }
                 let width = ui.available_width();
+                let target = self.selection.device.clone();
+                let manual = self.manual_target && !target.is_empty();
+                let device = net
+                    .devices
+                    .iter()
+                    .find(|d| !manual && d.node.short_name() == target);
+                let state = device.map(|d| d.state(self.remote_port, net.probe_port));
+                let can_share = manual
+                    || (net.probe_port == Some(self.remote_port)
+                        && matches!(state, Some(AppState::Ready | AppState::Busy)));
+                let watched = can_share && !target.is_empty();
+                let reading = self.follow_load(ui.ctx(), watched.then_some(target.as_str()));
                 if width >= DASHBOARD_SPLIT_FROM {
                     let widest = width - DASHBOARD_MIN_SCREEN;
                     egui::Panel::right("hardware_dashboard")
@@ -262,7 +274,7 @@ impl Gui {
                             left: GAP as i8,
                             ..Margin::ZERO
                         }))
-                        .show(ui, hardware::show);
+                        .show(ui, |ui| hardware::show(ui, &target, reading.as_ref()));
                 }
                 if self.terminal.open {
                     let target = (!self.manual_target)
@@ -309,7 +321,6 @@ impl Gui {
                 let roomy = width >= 760.0;
                 ui.horizontal_centered(|ui| {
                     widgets::tile(ui, Icon::Monitor, 26.0, theme::ACCENT, theme::ACCENT_INK);
-                    // The narrowest windows keep the room for the link rates.
                     if width >= 620.0 {
                         ui.label(RichText::new("Computer Link").font(theme::semibold(14.0)));
                     }
@@ -351,9 +362,6 @@ impl Gui {
                         }
                         if tailscale_chip(ui, net, width) {
                             self.tailscale.open(self.rt.handle(), ui.ctx());
-                        }
-                        for medium in [traffic::Medium::WiFi, traffic::Medium::Ethernet] {
-                            link_chip(ui, medium, &self.meter, &self.links, width);
                         }
                     });
                 });
@@ -1184,17 +1192,7 @@ impl Gui {
         let transfer_sessions = self.sessions.len() - desktop_sessions;
         let active_transfers = transfer_sessions + host_transfers.len();
 
-        let watched = can_share && !target.is_empty();
-        let load = self.follow_load(ui.ctx(), watched.then_some(target.as_str()));
-        self.connection_card(
-            ui,
-            device,
-            state,
-            can_connect,
-            can_share,
-            active_transfers,
-            load,
-        );
+        self.connection_card(ui, device, state, can_connect, can_share, active_transfers);
         ui.add_space(GAP - ui.spacing().item_spacing.y);
 
         // The screen takes whatever the backups and active transfers lists leave;
@@ -1240,7 +1238,6 @@ impl Gui {
         }
     }
 
-    #[allow(clippy::too_many_arguments)]
     fn connection_card(
         &mut self,
         ui: &mut Ui,
@@ -1249,7 +1246,6 @@ impl Gui {
         ready: bool,
         can_share: bool,
         active_transfers: usize,
-        load: Option<HostLoad>,
     ) {
         let target = self.selection.device.clone();
         let manual = self.manual_target && !target.is_empty();
@@ -1257,7 +1253,7 @@ impl Gui {
             .inner_margin(Margin::symmetric(18, 14))
             .show(ui, |ui| {
                 ui.set_width(ui.available_width());
-                device_summary(ui, &target, manual, device, state, load);
+                device_summary(ui, &target, manual, device, state);
                 ui.add_space(4.0);
                 widgets::rule(ui);
                 ui.add_space(4.0);
@@ -1687,167 +1683,10 @@ fn tailscale_chip(ui: &mut Ui, net: &Network, width: f32) -> bool {
     response.on_hover_text(hover).clicked()
 }
 
-/// A rate in bits a second as `850k`, `12.3M` or `1.25G`, for a narrow
-/// header. The chip's tooltip has the full figures.
-fn short_rate(bytes_per_second: f64) -> String {
-    let bits = bytes_per_second * 8.0;
-    if bits >= 1e9 {
-        format!("{:.2}G", bits / 1e9)
-    } else if bits >= 1e6 {
-        format!("{:.1}M", bits / 1e6)
-    } else {
-        format!("{:.0}k", bits / 1e3)
-    }
-}
-
-/// One kind of network link: lit when this computer is connected through
-/// it, with how fast Computer Link is receiving and sending over it. The
-/// rates show at every window size, stacked and shortened when narrow.
-fn link_chip(
-    ui: &mut Ui,
-    medium: traffic::Medium,
-    meter: &traffic::Meter,
-    links: &[traffic::Link],
-    width: f32,
-) {
-    let (icon, name) = match medium {
-        traffic::Medium::Ethernet => (Icon::Ethernet, "Ethernet"),
-        traffic::Medium::WiFi => (Icon::Wifi, "Wi-Fi"),
-    };
-    let connected: Vec<_> = links.iter().filter(|l| l.medium == medium).collect();
-    let (down, up) = meter.rate(Some(medium));
-    let response = egui::Frame::new()
-        .stroke(Stroke::new(1.0, theme::LINE_STRONG))
-        .corner_radius(14.0)
-        .inner_margin(Margin::symmetric(10, 4))
-        .show(ui, |ui| {
-            ui.spacing_mut().interact_size.y = 18.0;
-            ui.spacing_mut().item_spacing.x = 5.0;
-            // Laid out from the right, so the last item is added first.
-            ui.horizontal(|ui| {
-                let color = |rate: f64| {
-                    if rate >= 125_000.0 {
-                        theme::TEXT
-                    } else {
-                        theme::MUTED
-                    }
-                };
-                if connected.is_empty() {
-                    let text = RichText::new("Off").small().color(theme::FAINT);
-                    ui.add(egui::Label::new(text).selectable(false));
-                } else if width >= 1000.0 {
-                    for (rate, arrow) in [(up, Icon::Up), (down, Icon::Down)] {
-                        // Fixed width, so the chip doesn't twitch as the
-                        // numbers change.
-                        let text = RichText::new(format!("{:<11}", traffic::format_rate(rate)))
-                            .font(theme::mono(11.5))
-                            .color(color(rate));
-                        ui.add(egui::Label::new(text).selectable(false));
-                        widgets::icon(ui, arrow, 12.0, theme::FAINT);
-                    }
-                } else {
-                    // Short of room, the rates stack, down over up, in a
-                    // box sized for the widest figure so it doesn't twitch.
-                    let font = theme::mono(10.5);
-                    let text_width = widgets::text_width(ui, "999.9M", font.clone());
-                    let size = vec2(10.0 + 3.0 + text_width, 26.0);
-                    let (rect, _) = ui.allocate_exact_size(size, Sense::hover());
-                    let painter = ui.painter();
-                    for (row, (rate, arrow)) in
-                        [(down, Icon::Down), (up, Icon::Up)].into_iter().enumerate()
-                    {
-                        let middle = rect.top() + 6.5 + row as f32 * 13.0;
-                        let square = Rect::from_center_size(
-                            pos2(rect.left() + 5.0, middle),
-                            Vec2::splat(10.0),
-                        );
-                        widgets::paint_icon(painter, square, arrow, theme::FAINT);
-                        widgets::text(
-                            painter,
-                            pos2(rect.left() + 13.0, middle),
-                            Align2::LEFT_CENTER,
-                            short_rate(rate),
-                            font.clone(),
-                            color(rate),
-                            text_width,
-                        );
-                    }
-                }
-                if width >= 1240.0 {
-                    let color = if connected.is_empty() {
-                        theme::FAINT
-                    } else {
-                        theme::TEXT
-                    };
-                    let text = RichText::new(name).font(theme::semibold(12.0)).color(color);
-                    ui.add(egui::Label::new(text).selectable(false));
-                }
-                let color = if connected.is_empty() {
-                    theme::LINE_STRONG
-                } else {
-                    theme::GREEN
-                };
-                widgets::icon(ui, icon, 16.0, color);
-            });
-        })
-        .response;
-    let mut detail = if connected.is_empty() {
-        format!("{name}: not connected")
-    } else {
-        let (received, sent) = meter.total(Some(medium));
-        let mut lines: Vec<String> = connected
-            .iter()
-            .map(|l| format!("{name}: {} ({})", l.ip, l.name))
-            .collect();
-        lines.push(format!(
-            "Computer Link over {name}: receiving {}, sending {}",
-            traffic::format_rate(down),
-            traffic::format_rate(up),
-        ));
-        lines.push(format!(
-            "Since this window opened: {} received, {} sent",
-            traffic::format_bytes(received),
-            traffic::format_bytes(sent),
-        ));
-        lines.join("\n")
-    };
-    let (received, sent) = meter.total(None);
-    if received + sent > 0 {
-        detail.push_str(&format!(
-            "\nOver neither link (such as a Tailscale exit node): {} received, {} sent",
-            traffic::format_bytes(received),
-            traffic::format_bytes(sent),
-        ));
-    }
-    response.on_hover_text(detail);
-}
-
-/// The host's CPU and GPU meters, in a right-to-left layout. A meter with
-/// neither reading is left out.
-fn load_meters(ui: &mut Ui, target: &str, load: &HostLoad) {
-    let unknown = |what: &str| format!("{target} doesn't report its {what}");
-    let gpu = (load.gpu_percent, load.gpu_celsius);
-    if gpu != (None, None) {
-        let mut hover = format!("GPU utilization and temperature on {target}");
-        if gpu.1.is_none() {
-            hover = format!("{hover}. {}", unknown("GPU temperature"));
-        }
-        widgets::meter(ui, "GPU", gpu.0, gpu.1, 83).on_hover_text(hover);
-    }
-    let cpu = (load.cpu_percent, load.cpu_celsius);
-    if cpu != (None, None) {
-        let mut hover = format!("CPU usage across all cores and package temperature on {target}");
-        if cpu.1.is_none() {
-            hover = format!("{hover}. {}", unknown("CPU temperature"));
-        }
-        widgets::meter(ui, "CPU", cpu.0, cpu.1, 85).on_hover_text(hover);
-    }
-}
-
 impl Gui {
     /// Watches `device`'s load, or stops when `None`, and returns the latest
     /// reading. A new route or port reconnects.
-    fn follow_load(&mut self, ctx: &egui::Context, device: Option<&str>) -> Option<HostLoad> {
+    fn follow_load(&mut self, ctx: &egui::Context, device: Option<&str>) -> Option<load::Reading> {
         let Some(device) = device else {
             self.load = None;
             return None;
@@ -1884,7 +1723,6 @@ fn device_summary(
     manual: bool,
     device: Option<&Device>,
     state: Option<&AppState>,
-    load: Option<HostLoad>,
 ) {
     let width = ui.available_width();
     ui.allocate_ui_with_layout(
@@ -1899,11 +1737,6 @@ fn device_summary(
                 }
             } else if manual {
                 widgets::pill(ui, "Manual address", theme::MUTED, theme::RAISED);
-            }
-            // Leave the name room on narrow windows.
-            if let Some(load) = load.filter(|_| width >= 760.0) {
-                ui.add_space(6.0);
-                load_meters(ui, target, &load);
             }
             ui.with_layout(Layout::left_to_right(Align::Center), |ui| {
                 let symbol = device.map_or(Icon::Monitor, |d| device_icon(&d.node.os));

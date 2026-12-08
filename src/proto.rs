@@ -20,7 +20,9 @@
 //! - preview (the control stream of a `Preview` or `LanPreview` connection):
 //!   after `Reply::Preview`, a JPEG of the host's screen about once a second.
 //! - load (the control stream of a `Load` or `LanLoad` connection): after
-//!   `Reply::Load`, a `HostLoad` about every two seconds.
+//!   `Reply::Load`, a `HostLoad` about every two seconds, with an optional
+//!   `HostHardware` extension for memory, disks, network, power and per-GPU
+//!   detail.
 //! - sync (bidirectional, client opens one per operation, on a `Sync` or
 //!   `LanSync` connection): a `SyncOp`, then what that operation describes.
 //!
@@ -151,9 +153,9 @@ pub enum Request {
         build: String,
         sample: crate::performance::Sample,
     },
-    /// Watches the host's CPU and GPU load and temperatures. The host answers
-    /// `Reply::Load`, then sends a `HostLoad` on the control stream about every
-    /// two seconds until the viewer closes the connection.
+    /// Watches the host's hardware. The host answers `Reply::Load`, then sends
+    /// a `HostLoad` (with a `HostHardware` extension) on the control stream
+    /// about every two seconds until the viewer closes the connection.
     Load,
     /// Redeems a `LanPair` ticket or a saved LAN key on the direct LAN
     /// connection to watch the host's load, like `Load`.
@@ -352,6 +354,56 @@ pub struct HostLoad {
     pub gpu_percent: Option<u8>,
     /// The hottest GPU's temperature, in degrees Celsius.
     pub gpu_celsius: Option<u8>,
+}
+
+/// The extension after each `HostLoad`: memory, disks, network, power and
+/// per-GPU detail for the launcher's hardware dashboard. Older hosts omit it.
+#[derive(Debug, Default, Clone, PartialEq, Serialize, Deserialize)]
+pub struct HostHardware {
+    pub cpu_ghz: Option<f32>,
+    pub load_1: Option<f32>,
+    pub memory_used: Option<u64>,
+    pub memory_total: Option<u64>,
+    pub swap_used: Option<u64>,
+    pub swap_total: Option<u64>,
+    pub gpus: Vec<HostGpu>,
+    pub drives: Vec<HostDrive>,
+    /// Bytes a second arriving on the host's physical adapters.
+    pub net_down: Option<f64>,
+    /// Bytes a second leaving on the host's physical adapters.
+    pub net_up: Option<f64>,
+    pub power_watts: Option<f64>,
+    /// Short label under the power figure, such as `GPU only`.
+    pub power_note: String,
+    /// What the power figure includes, for the tooltip.
+    pub power_detail: String,
+    pub fans: Vec<HostFan>,
+    pub uptime_secs: Option<u64>,
+}
+
+#[derive(Debug, Default, Clone, PartialEq, Serialize, Deserialize)]
+pub struct HostGpu {
+    pub name: String,
+    pub percent: Option<u8>,
+    pub celsius: Option<u8>,
+    pub memory_used: Option<u64>,
+    pub memory_total: Option<u64>,
+    pub watts: Option<f64>,
+}
+
+#[derive(Debug, Default, Clone, PartialEq, Serialize, Deserialize)]
+pub struct HostDrive {
+    pub mount: String,
+    pub disk: String,
+    pub used: u64,
+    pub total: u64,
+    pub celsius: Option<u8>,
+}
+
+#[derive(Debug, Default, Clone, PartialEq, Serialize, Deserialize)]
+pub struct HostFan {
+    pub label: String,
+    pub rpm: u32,
 }
 
 /// A placeholder for a removed message. It reads any payload an older peer

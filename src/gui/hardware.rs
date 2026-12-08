@@ -1,26 +1,25 @@
-//! The right-hand hardware dashboard: this computer's CPU, GPU, memory, disks,
-//! network throughput and power.
+//! The right-hand hardware dashboard for the selected computer.
 
 use eframe::egui::{self, Align, Color32, CornerRadius, Layout, Margin, RichText, Sense, Ui, vec2};
 
 use super::theme;
 use super::widgets::{self, Icon};
 use crate::hardware::{self, Drive, Fan, Gpu, Snapshot};
+use crate::load;
 use crate::traffic;
 
 const CPU_HOT: u8 = 85;
 const GPU_HOT: u8 = 83;
 const DRIVE_HOT: u8 = 70;
 
-pub(super) fn show(ui: &mut Ui) {
-    let snap = hardware::latest();
-    if !snap.sampled {
-        ui.ctx()
-            .request_repaint_after(std::time::Duration::from_millis(150));
-    }
+pub(super) fn show(ui: &mut Ui, target: &str, reading: Option<&load::Reading>) {
+    let snap = reading
+        .map(|reading| hardware::Snapshot::from_host(reading.load, reading.hardware.clone()));
     let height = ui.available_height();
     widgets::card(ui, Some(height), |ui| {
-        let uptime = snap.uptime_secs.map(hardware::format_uptime);
+        let uptime = snap
+            .as_ref()
+            .and_then(|snap| snap.uptime_secs.map(hardware::format_uptime));
         widgets::card_header(
             ui,
             Some(Icon::Monitor),
@@ -28,14 +27,18 @@ pub(super) fn show(ui: &mut Ui) {
             |ui| {
                 let label = if let Some(uptime) = &uptime {
                     uptime.as_str()
-                } else if !snap.sampled {
-                    "Reading…"
-                } else {
+                } else if reading.is_none() {
                     ""
+                } else {
+                    "Reading…"
                 };
                 if !label.is_empty() {
                     ui.label(RichText::new(label).small().color(theme::FAINT))
-                        .on_hover_text("How long this computer has been running");
+                        .on_hover_text(if uptime.is_some() {
+                            format!("How long {target} has been running")
+                        } else {
+                            format!("Waiting for the first reading from {target}")
+                        });
                 }
             },
             |_| {},
@@ -51,20 +54,34 @@ pub(super) fn show(ui: &mut Ui) {
                     .show(ui, |ui| {
                         ui.set_width(ui.available_width());
                         ui.spacing_mut().item_spacing.y = 3.0;
-                        body(ui, &snap);
+                        match snap.as_ref() {
+                            Some(snap) => body(ui, target, snap),
+                            None if target.is_empty() => {
+                                note(ui, "Select a computer to see its hardware.")
+                            }
+                            None => note(
+                                ui,
+                                &format!("{target} isn't hosting, so its hardware can't be shown."),
+                            ),
+                        }
                     });
             });
     });
 }
 
-fn body(ui: &mut Ui, snap: &Snapshot) {
+fn note(ui: &mut Ui, text: &str) {
+    ui.add(egui::Label::new(RichText::new(text).color(theme::MUTED)).wrap());
+}
+
+fn body(ui: &mut Ui, target: &str, snap: &Snapshot) {
     let cpu_right = temp_text(snap.cpu_celsius);
     let cpu_color = snap
         .cpu_celsius
         .map(|c| heat_color(c, CPU_HOT))
         .unwrap_or(theme::FAINT);
-    headline(ui, "CPU", &cpu_right, cpu_color)
-        .on_hover_text("Usage across all cores, and the package temperature");
+    headline(ui, "CPU", &cpu_right, cpu_color).on_hover_text(format!(
+        "Usage across all cores and the package temperature on {target}"
+    ));
     figures(ui, &pct(snap.cpu_percent), &clock_or_empty(snap));
     bar(ui, snap.cpu_percent.map(|p| f32::from(p) / 100.0));
     let detail = cpu_detail(snap);
@@ -74,13 +91,14 @@ fn body(ui: &mut Ui, snap: &Snapshot) {
 
     for gpu in &snap.gpus {
         section_gap(ui);
-        gpu_block(ui, gpu);
+        gpu_block(ui, target, gpu);
     }
 
     section_gap(ui);
     let mem_pct = ratio_pct(snap.memory_used, snap.memory_total);
-    headline(ui, "Memory", &pct(mem_pct), theme::MUTED)
-        .on_hover_text("Memory in use. On Linux this excludes cache that can be freed");
+    headline(ui, "Memory", &pct(mem_pct), theme::MUTED).on_hover_text(format!(
+        "Memory in use on {target}. On Linux this excludes cache that can be freed"
+    ));
     figures(ui, &pair(snap.memory_used, snap.memory_total), "");
     bar(ui, ratio(snap.memory_used, snap.memory_total));
     if snap.swap_total.is_some_and(|total| total > 0) && snap.swap_used.is_some_and(|used| used > 0)
@@ -94,9 +112,9 @@ fn body(ui: &mut Ui, snap: &Snapshot) {
 
     section_gap(ui);
     ui.label(RichText::new("Drives").font(theme::semibold(13.0)))
-        .on_hover_text(
-            "Space used on each mounted disk, and its temperature when the drive reports one",
-        );
+        .on_hover_text(format!(
+            "Space used on each mounted disk on {target}, and its temperature when the drive reports one"
+        ));
     if snap.drives.is_empty() {
         ui.label(RichText::new("–").color(theme::FAINT));
     }
@@ -107,7 +125,9 @@ fn body(ui: &mut Ui, snap: &Snapshot) {
 
     section_gap(ui);
     ui.label(RichText::new("Network").font(theme::semibold(13.0)))
-        .on_hover_text("Throughput of the physical Ethernet and Wi-Fi adapters");
+        .on_hover_text(format!(
+            "Throughput of the physical Ethernet and Wi-Fi adapters on {target}"
+        ));
     ui.add_space(2.0);
     network(ui, snap);
 
@@ -117,24 +137,27 @@ fn body(ui: &mut Ui, snap: &Snapshot) {
         .power_watts
         .map(hardware::format_watts)
         .unwrap_or_else(|| "–".to_owned());
+    let power_tip = if snap.power_detail.is_empty() {
+        format!("No power sensor Computer Link can read on {target}.")
+    } else {
+        snap.power_detail.clone()
+    };
     ui.label(RichText::new(watts).font(theme::semibold(22.0)))
-        .on_hover_text(if snap.power_detail.is_empty() {
-            "No power sensor Computer Link can read on this computer."
-        } else {
-            snap.power_detail.as_str()
-        });
+        .on_hover_text(power_tip);
     if !snap.power_note.is_empty() {
         ui.label(RichText::new(&snap.power_note).small().color(theme::MUTED));
     }
 }
 
-fn gpu_block(ui: &mut Ui, gpu: &Gpu) {
+fn gpu_block(ui: &mut Ui, target: &str, gpu: &Gpu) {
     let right = temp_text(gpu.celsius);
     let color = gpu
         .celsius
         .map(|c| heat_color(c, GPU_HOT))
         .unwrap_or(theme::FAINT);
-    headline(ui, &gpu.name, &right, color).on_hover_text("GPU utilization, temperature and memory");
+    headline(ui, &gpu.name, &right, color).on_hover_text(format!(
+        "GPU utilization, temperature and memory on {target}"
+    ));
     let memory = match (gpu.memory_used, gpu.memory_total) {
         (Some(used), Some(total)) => format!(
             "{} / {}",

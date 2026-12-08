@@ -25,8 +25,6 @@ pub enum Icon {
     ChevronDown,
     ChevronUp,
     Info,
-    Wifi,
-    Ethernet,
     Down,
     Up,
     Home,
@@ -136,36 +134,6 @@ pub fn paint_icon(painter: &Painter, rect: Rect, icon: Icon, color: Color32) {
             ring(12.0, 12.0, 9.0);
             path(&[(12.0, 11.0), (12.0, 16.5)]);
             path(&[(12.0, 7.5), (12.0, 8.5)]);
-        }
-        Icon::Wifi => {
-            // Three arcs opening upwards from a dot.
-            for radius in [4.5_f32, 9.0, 13.5] {
-                let points: Vec<_> = (0..=12)
-                    .map(|i| {
-                        let angle = (-135.0 + 90.0 * i as f32 / 12.0_f32).to_radians();
-                        (12.0 + radius * angle.cos(), 19.5 + radius * angle.sin())
-                    })
-                    .collect();
-                path(&points);
-            }
-            painter.circle_filled(at(12.0, 19.5), 1.6 * unit, color);
-        }
-        Icon::Ethernet => {
-            // An RJ45 socket with its contacts.
-            path(&[
-                (4.0, 6.0),
-                (20.0, 6.0),
-                (20.0, 16.0),
-                (16.0, 16.0),
-                (16.0, 19.5),
-                (8.0, 19.5),
-                (8.0, 16.0),
-                (4.0, 16.0),
-                (4.0, 6.0),
-            ]);
-            for x in [8.5, 11.0, 13.5, 16.0] {
-                path(&[(x, 6.0), (x, 9.5)]);
-            }
         }
         Icon::Down => {
             path(&[(12.0, 4.0), (12.0, 19.0)]);
@@ -610,68 +578,6 @@ pub fn pill_button(ui: &mut Ui, label: &str, color: Color32, fill: Color32) -> R
         color,
     );
     response.on_hover_cursor(CursorIcon::PointingHand)
-}
-
-/// A compact usage meter: `label`, the usage in percent over a bar, and a
-/// temperature that turns amber at `hot` degrees and red ten degrees later.
-/// Readings the host didn't send show as a dash.
-pub fn meter(
-    ui: &mut Ui,
-    label: &str,
-    percent: Option<u8>,
-    celsius: Option<u8>,
-    hot: u8,
-) -> Response {
-    let (rect, response) = ui.allocate_exact_size(vec2(132.0, 40.0), Sense::hover());
-    let painter = ui.painter();
-    painter.rect_filled(rect, CornerRadius::same(8), theme::RAISED);
-    let inner = rect.shrink2(vec2(10.0, 0.0));
-    let line = rect.top() + 15.0;
-    painter.text(
-        pos2(inner.left(), line),
-        Align2::LEFT_CENTER,
-        label,
-        theme::semibold(11.0),
-        theme::MUTED,
-    );
-    let usage = percent.map_or("–".to_owned(), |p| format!("{p}%"));
-    painter.text(
-        pos2(inner.left() + 34.0, line),
-        Align2::LEFT_CENTER,
-        usage,
-        theme::mono(12.5),
-        theme::TEXT,
-    );
-    let (heat, color) = match celsius {
-        Some(c) if c >= hot.saturating_add(10) => (format!("{c}°C"), theme::RED),
-        Some(c) if c >= hot => (format!("{c}°C"), theme::AMBER),
-        Some(c) => (format!("{c}°C"), theme::MUTED),
-        None => ("–".to_owned(), theme::FAINT),
-    };
-    painter.text(
-        pos2(inner.right(), line),
-        Align2::RIGHT_CENTER,
-        heat,
-        theme::mono(11.5),
-        color,
-    );
-
-    let track = Rect::from_min_size(
-        pos2(inner.left(), rect.top() + 27.0),
-        vec2(inner.width(), 4.0),
-    );
-    painter.rect_filled(track, CornerRadius::same(2), theme::LINE);
-    if let Some(p) = percent.filter(|&p| p > 0) {
-        let fill = match p {
-            0..75 => theme::GREEN,
-            75..90 => theme::AMBER,
-            _ => theme::RED,
-        };
-        let mut done = track;
-        done.set_width((track.width() * f32::from(p.min(100)) / 100.0).max(2.0));
-        painter.rect_filled(done, CornerRadius::same(2), fill);
-    }
-    response
 }
 
 /// A small filled label painted with the middle of its left edge at `left`.

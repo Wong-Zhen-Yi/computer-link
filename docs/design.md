@@ -44,7 +44,7 @@ partly tested. The Windows host and client are experimental and untested.
 | `src/hosting/windows.rs`, `src/tray.rs` | Windows background hosting: Run-key startup (Task Manager's Startup apps), named-pipe control, a job object for the managed host, and the tray icon |
 | `src/tailnet.rs`, `src/net.rs`, `src/peer.rs` | Tailscale identity, CLI calls (`status`, `whois`, `debug prefs`, `up`/`down`/`set`/`login`, serialized only on macOS, where the CLI rejects concurrent calls), the host's `whois` cache (`Authorized`), QUIC transport (`net`), and shared peer connection opening (`peer`: `auto`/`lan`/`tailscale` route fallback, multipath lanes, link labeling, traffic profile sizing, and one-shot Tailscale RPC) |
 | `src/gui/tailscale.rs` | Launcher dialog (opened from the header Tailscale chip or gear menu) that reads Tailscale status and preferences and applies changes through the Tailscale CLI on Linux, Windows and macOS (with Linux `sudo -A` askpass fallback when needed) |
-| `src/traffic.rs` | Counting the bytes every QUIC socket sends to and receives from each address, sharing each process's totals with the launcher, and working out which Ethernet or Wi-Fi link they went over for the header |
+| `src/traffic.rs` | Counting the bytes every QUIC socket sends to and receives from each address, sharing each process's totals, and working out which Ethernet or Wi-Fi link they went over |
 | `src/config.rs` | `cl config`: the shared check flow and per-OS setup. On Linux the firewall step reads `ufw status verbose` once, and one pure function (`linux::verdicts`) turns it, the port and the LAN addresses into three verdicts: UDP on Tailscale, TCP on Tailscale (phone power) and the LAN subnets ufw doesn't let UDP in from. It reads the default incoming policy and the IPv4 incoming rules in order (allow, limit, deny, reject; ports, lists and ranges; protocol, also on a port-less address such as `192.168.1.0/24/udp`; interface; destination; source; logged and application-profile rows by their ports), and the first matching rule decides. Over Tailscale only rules covering the whole Tailscale range decide, so an allow from one Tailscale device doesn't count and a deny for some devices above a broad allow doesn't block. From a LAN subnet, traffic counts as let in when some of the subnet is, so a narrower rule is respected rather than widened. When it can't tell whether a rule applies, an allow doesn't count and a deny does, and a deny row it can't read blocks everything |
 | `src/lan.rs` | LAN addresses, connection routes and one-time session tickets |
 | `src/lan/saved.rs` | Saved LAN pairings: the host's lasting certificate and issued LAN keys, and the viewer's saved hosts, so the LAN works without Tailscale |
@@ -64,9 +64,9 @@ partly tested. The Windows host and client are experimental and untested.
 | `src/screen.rs` | Linux: `clxshmsrc`, the GStreamer element that captures the X11 screen for sessions and previews through a zero-copy MIT-SHM buffer ring without grabbing the X server (which held up games on the host). It tracks root resizes via `StructureNotify` and caches cursor images via XFIXES notifications so steady-state capture avoids per-frame geometry and cursor-image round trips. `media` falls back to `ximagesrc` on displays without MIT-SHM or a 32-bit BGRx screen |
 | `src/seat.rs` | Linux: for a desktop session, brings a desktop that a screen locker switched away from back on screen through logind (`loginctl activate`), only when the seat shows a greeter or lock-screen session, and locks it again when the session ends. An `unlocked-session` marker in the control folder lets the supervisor (when its child exits) or the next host (at startup) lock it after a crash |
 | `src/preview.rs` | The screen preview: the host's one-JPEG-a-second capture (`Request::Preview`, `LanPreview`) and the launcher's viewer, which reconnects, idles while hidden and scales pictures to fit |
-| `src/load.rs` | The host's CPU and GPU usage and temperatures (`Request::Load`, `LanLoad`), streamed to the launcher's header meters every two seconds while someone watches |
-| `src/hardware.rs` | This computer's dashboard sample, taken about once a second on a background thread: CPU usage, clock, load and temperature, NVIDIA and AMD GPUs, memory, mounted disks and drive temperature, physical-adapter throughput, and power (battery discharge, a platform RAPL domain, or the CPU package plus memory and GPU) |
-| `src/gui/hardware.rs` | The hardware column on the right of a wide launcher window |
+| `src/load.rs` | The selected host's hardware (`Request::Load`, `LanLoad`): `HostLoad` plus a `HostHardware` extension every two seconds while the launcher watches |
+| `src/hardware.rs` | Host-side sampling behind that feed: CPU usage, clock, load and temperature, NVIDIA and AMD GPUs, memory, mounted disks and drive temperature, physical-adapter throughput, and power (battery discharge, a platform RAPL domain, or the CPU package plus memory and GPU) |
+| `src/gui/hardware.rs` | The hardware column on the right of a wide launcher window, showing the selected computer |
 | `src/clipboard.rs` | Plain-text clipboard polling and exchange for native desktop sessions |
 | `src/sync/` | Folder mirroring, 1-to-1 folder sync, and single-item get/send (`cl sync`, `cl get`, MCP `sync_folder`, launcher two-pane browser): `scan.rs` (local scan and diff plan), `server.rs` (host `SyncOp` RPC), `peer.rs` (QUIC `Peer`/`Remote` plus `SyncPeer` seam), `engine.rs` (`pass`, `verify_push`, `once`, `run`), and `audit.rs` (hash cache, baseline, mirror, merge) |
 | `src/gui/setup.rs` | The Setup dialog (gear menu): runs `cl config --check`, `cl config --yes --keep-host` and `cl uninstall --yes` as child processes and shows their output by item, and the `askpass` window `sudo` asks through (`SUDO_ASKPASS` points at a temporary script that runs `computer-link askpass`; the child runs in its own session so `sudo` has no terminal) |
@@ -676,17 +676,21 @@ The CLI entry point writes fatal command errors directly to stderr as
 `[cl ERROR] <message>`, even when `RUST_LOG` suppresses logging. The launcher and
 MCP recognize the `ERROR` level in this format.
 
-On a wide window the launcher's right column is the hardware dashboard
-(`hardware_dashboard`, a resizable `egui::Panel` that opens at 332 points,
-never narrower than 300, and always leaves 360 for the screen). It shows the
-sample from `hardware`: CPU usage, clock, load and temperature; each GPU;
-memory and swap; mounted disks with temperatures the kernel publishes;
-throughput of the physical Ethernet and Wi-Fi adapters; and power. Power is
-battery discharge or a platform RAPL domain when one can be read, and
-otherwise the sum of the CPU package, DRAM and GPU sensors, labelled with
-what that sum includes. A reading this computer doesn't expose is omitted or
-shown as a dash. The column is left out when the central area is narrower
-than 660 points, so a small window keeps the room for the screen.
+On a wide window the launcher's right column is the hardware dashboard for
+the selected computer (`hardware_dashboard`, a resizable `egui::Panel` that
+opens at 332 points, never narrower than 300, and always leaves 360 for the
+screen). While that computer is hosting, the same `Load` / `LanLoad` feed
+that used to fill the header CPU/GPU meters carries `HostLoad` plus a
+`HostHardware` extension from `hardware`: CPU usage, clock, load and
+temperature; each GPU; memory and swap; mounted disks with temperatures the
+kernel publishes; throughput of the physical Ethernet and Wi-Fi adapters; and
+power. Power is battery discharge or a platform RAPL domain when one can be
+read, and otherwise the sum of the CPU package, DRAM and GPU sensors, labelled
+with what that sum includes. A reading the host doesn't expose is omitted or
+shown as a dash. Older hosts that only send `HostLoad` still show CPU and GPU.
+The column is left out when the central area is narrower than 660 points, so a
+small window keeps the room for the screen. The header no longer shows the
+compact CPU/GPU meters or the Ethernet/Wi-Fi Computer Link rate chips.
 
 **Terminal**, beside **File transfers**, opens the shell across the workspace
 and leaves the hardware column in place. **Close** returns to the computers.
@@ -712,30 +716,16 @@ terminal sees them and before egui's own window zoom. ssh runs with
 `ServerAliveInterval=15` and `ServerAliveCountMax=3`, and PTY errors are
 logged and shown in the status line while ssh is running.
 
-The header's Ethernet and Wi-Fi readouts cover every Computer Link process,
-since the host, each session, file transfer and sync run separately. `net`
-builds every QUIC endpoint on a socket wrapped by `traffic::counted`, which
-adds each datagram's size to process-wide counters per remote address. A
+`net` builds every QUIC endpoint on a socket wrapped by `traffic::counted`,
+which adds each datagram's size to process-wide counters per remote address. A
 process that has opened one writes `<ip> <received> <sent>` lines to a file
 named after its PID once a second while the counters change, and every 30 s
 regardless (in `$XDG_RUNTIME_DIR/computer-link-traffic`, or `traffic` in the
-data folder where there is none). The launcher's `traffic::Meter` reads them
-each second, adds up how much each grew, averages the rate over 3 s, and
-deletes files untouched for 2 minutes, whose processes have exited. A process
-that appears after the launcher opened counts from zero. Ones already running
-count from the first reading.
-
-`traffic::link_for` decides which link a remote address's traffic used: it
-connects an unbound UDP socket to the address (a route lookup, nothing is
-sent) and matches the chosen source address to an interface. For a Tailscale
-address it looks up the peer's direct address (`CurAddr` from `tailscale
-status`) instead, or a public address when the peer is relayed, since that is
-the path WireGuard's packets take. Traffic that matches neither link, such as
-through an exit node, shows only in the readouts' tooltips. `traffic::links`
-finds the interfaces: on Linux one is Wi-Fi when
-`/sys/class/net/<name>/wireless` exists and Ethernet when it is backed by a
-device, so bridges, containers and Tailscale don't count. Windows goes by the
-adapter's name and macOS by `SCNetworkInterfaceCopyAll` (`SystemConfiguration`).
+data folder where there is none). `traffic::Meter` can read those totals;
+`traffic::link_for` and `traffic::links` still classify which physical
+Ethernet or Wi-Fi interface a remote address used. The selected computer's
+own adapter throughput for the hardware dashboard is measured on the host
+instead (`hardware`, via `HostHardware`).
 
 When `cl` or `cl gui` starts from a terminal (stdin or stderr is a TTY), it
 does not run the window itself. If a launcher is already open, `cl gui` asks

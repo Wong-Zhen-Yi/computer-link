@@ -1,9 +1,9 @@
-//! This computer's hardware, for the launcher's dashboard.
+//! Readings of one computer's hardware, for the host's load feed and the
+//! launcher's selected-device dashboard.
 //!
-//! A background thread samples about once a second. CPU usage, network
-//! throughput and RAPL power need two readings, so they appear on the second
-//! sample; temperatures, memory, disks and GPU power are available on the
-//! first. Whatever this computer doesn't expose is left unset.
+//! CPU usage, network throughput and RAPL power need two readings, so they
+//! appear on the second sample; temperatures, memory, disks and GPU power are
+//! available on the first. Whatever this computer doesn't expose is left unset.
 //!
 //! CPU usage comes from `/proc/stat` on Linux, `GetSystemTimes` on Windows and
 //! `host_statistics` on macOS. GPU readings come from `nvidia-smi`, and on
@@ -13,45 +13,19 @@
 
 use std::path::PathBuf;
 use std::process::{Command, Stdio};
-use std::sync::{LazyLock, Mutex, Once};
 use std::thread;
 use std::time::{Duration, Instant};
+
+use crate::proto::{HostDrive, HostFan, HostGpu, HostHardware, HostLoad};
 
 /// Smaller filesystems than this are not listed, apart from the system volume.
 const MIN_DRIVE: u64 = 512 * 1024 * 1024;
 /// A power figure above this is a counter glitch, not a reading.
 const MAX_WATTS: f64 = 2_000.0;
 
-static LATEST: LazyLock<Mutex<Snapshot>> = LazyLock::new(|| Mutex::new(Snapshot::default()));
-
-/// The most recent sample. The first call starts the sampler thread.
-pub fn latest() -> Snapshot {
-    static START: Once = Once::new();
-    START.call_once(|| {
-        thread::Builder::new()
-            .name("hardware".into())
-            .spawn(|| {
-                let mut sampler = Sampler::default();
-                loop {
-                    let snap = sampler.sample();
-                    *lock() = snap;
-                    thread::sleep(Duration::from_secs(1));
-                }
-            })
-            .ok();
-    });
-    lock().clone()
-}
-
-fn lock() -> std::sync::MutexGuard<'static, Snapshot> {
-    LATEST.lock().unwrap_or_else(|err| err.into_inner())
-}
-
 /// One sample of this computer.
 #[derive(Clone, Debug, Default)]
 pub struct Snapshot {
-    /// Set once a sample has been stored, so the window can wait for it.
-    pub sampled: bool,
     pub cpu_percent: Option<u8>,
     pub cpu_celsius: Option<u8>,
     /// Current average clock, in GHz.
@@ -100,6 +74,134 @@ pub struct Drive {
 pub struct Fan {
     pub label: String,
     pub rpm: u32,
+}
+
+impl Snapshot {
+    /// The load stream body and its hardware extension.
+    pub fn to_host(&self) -> (HostLoad, HostHardware) {
+        let mut gpu_percent = None;
+        let mut gpu_celsius = None;
+        for gpu in &self.gpus {
+            gpu_percent = gpu_percent.max(gpu.percent);
+            gpu_celsius = gpu_celsius.max(gpu.celsius);
+        }
+        (
+            HostLoad {
+                cpu_percent: self.cpu_percent,
+                cpu_celsius: self.cpu_celsius,
+                gpu_percent,
+                gpu_celsius,
+            },
+            HostHardware {
+                cpu_ghz: self.cpu_ghz,
+                load_1: self.load_1,
+                memory_used: self.memory_used,
+                memory_total: self.memory_total,
+                swap_used: self.swap_used,
+                swap_total: self.swap_total,
+                gpus: self
+                    .gpus
+                    .iter()
+                    .map(|gpu| HostGpu {
+                        name: gpu.name.clone(),
+                        percent: gpu.percent,
+                        celsius: gpu.celsius,
+                        memory_used: gpu.memory_used,
+                        memory_total: gpu.memory_total,
+                        watts: gpu.watts,
+                    })
+                    .collect(),
+                drives: self
+                    .drives
+                    .iter()
+                    .map(|drive| HostDrive {
+                        mount: drive.mount.clone(),
+                        disk: drive.disk.clone(),
+                        used: drive.used,
+                        total: drive.total,
+                        celsius: drive.celsius,
+                    })
+                    .collect(),
+                net_down: self.net_down,
+                net_up: self.net_up,
+                power_watts: self.power_watts,
+                power_note: self.power_note.clone(),
+                power_detail: self.power_detail.clone(),
+                fans: self
+                    .fans
+                    .iter()
+                    .map(|fan| HostFan {
+                        label: fan.label.clone(),
+                        rpm: fan.rpm,
+                    })
+                    .collect(),
+                uptime_secs: self.uptime_secs,
+            },
+        )
+    }
+
+    /// Rebuilds a sample from the load stream, filling a GPU row from
+    /// `HostLoad` when an older host omitted the extension's GPU list.
+    pub fn from_host(load: HostLoad, hardware: HostHardware) -> Self {
+        let mut gpus: Vec<Gpu> = hardware
+            .gpus
+            .into_iter()
+            .map(|gpu| Gpu {
+                name: gpu.name,
+                percent: gpu.percent,
+                celsius: gpu.celsius,
+                memory_used: gpu.memory_used,
+                memory_total: gpu.memory_total,
+                watts: gpu.watts,
+            })
+            .collect();
+        if gpus.is_empty() && (load.gpu_percent.is_some() || load.gpu_celsius.is_some()) {
+            gpus.push(Gpu {
+                name: "GPU".into(),
+                percent: load.gpu_percent,
+                celsius: load.gpu_celsius,
+                memory_used: None,
+                memory_total: None,
+                watts: None,
+            });
+        }
+        Self {
+            cpu_percent: load.cpu_percent,
+            cpu_celsius: load.cpu_celsius,
+            cpu_ghz: hardware.cpu_ghz,
+            load_1: hardware.load_1,
+            memory_used: hardware.memory_used,
+            memory_total: hardware.memory_total,
+            swap_used: hardware.swap_used,
+            swap_total: hardware.swap_total,
+            gpus,
+            drives: hardware
+                .drives
+                .into_iter()
+                .map(|drive| Drive {
+                    mount: drive.mount,
+                    disk: drive.disk,
+                    used: drive.used,
+                    total: drive.total,
+                    celsius: drive.celsius,
+                })
+                .collect(),
+            net_down: hardware.net_down,
+            net_up: hardware.net_up,
+            power_watts: hardware.power_watts,
+            power_note: hardware.power_note,
+            power_detail: hardware.power_detail,
+            fans: hardware
+                .fans
+                .into_iter()
+                .map(|fan| Fan {
+                    label: fan.label,
+                    rpm: fan.rpm,
+                })
+                .collect(),
+            uptime_secs: hardware.uptime_secs,
+        }
+    }
 }
 
 /// `15.0 GB` using 1024-based units, the way memory and disks are sold.
@@ -151,7 +253,8 @@ pub(crate) fn format_uptime(secs: u64) -> String {
     }
 }
 
-struct Sampler {
+/// Stateful reader used by the host's load feed.
+pub(crate) struct Sampler {
     cpu: Option<CpuTimes>,
     net: Vec<(String, u64, u64)>,
     rapl: Vec<RaplSample>,
@@ -182,7 +285,7 @@ impl Sampler {
         }
     }
 
-    fn sample(&mut self) -> Snapshot {
+    pub(crate) fn sample(&mut self) -> Snapshot {
         let now = Instant::now();
         let dt = self
             .at
@@ -211,7 +314,6 @@ impl Sampler {
         let (memory_total, memory_used, swap_total, swap_used) = memory();
 
         Snapshot {
-            sampled: true,
             cpu_percent,
             cpu_celsius: cpu_celsius(&mut self.cpu_sensor),
             cpu_ghz: cpu_ghz(),
@@ -1994,7 +2096,6 @@ en0        1500  <Link#14>   aa:bb:cc:dd:ee:ff    100     0    5000000      80  
             ..Sampler::default()
         };
         let first = sampler.sample();
-        assert!(first.sampled);
         assert!(first.memory_total.unwrap() > 0);
         let root = first
             .drives
