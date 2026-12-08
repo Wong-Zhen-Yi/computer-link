@@ -253,7 +253,11 @@ after capture.
   advertise the new decoder's frame-rate limit. Fallback also triggers after
   eight seconds of incoming frames without a frame reaching the video sink.
   A gap of more than two seconds in the incoming stream resets that timer. Explicit overrides select
-  one element.
+  one element. `media::codec_description` holds the speed and trade-off copy
+  for each known element; the launcher's Advanced Decoder menu and the host
+  Encoder menu show it on hover (hardware is fast / low CPU and can ask for
+  120 fps Game on a wired LAN; software uses the CPU and stays at the profile
+  rate).
   `profile.rs` derives mode- and path-specific `EncoderPolicy`,
   `TransportPolicy`, `PacerPolicy`, and `PlaybackPolicy` structs from
   `Profile` (`Work`, `Game`, or legacy `Video`) and `PathHint` (direct LAN,

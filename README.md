@@ -862,6 +862,11 @@ and Video4Linux2 decoding. If automatic playback fails, the viewer reconnects
 with the next decoder, using software if the hardware choices fail. It also
 tries the next decoder after eight seconds of incoming video with no frames
 reaching the video sink.
+Hardware decoders are fast and keep CPU use low; Game on a wired LAN can ask
+for 120 fps with them. Software decoders (FFmpeg, then OpenH264) use the CPU,
+stay at 60 fps in Game, and are the reliable fallback when hardware misbehaves.
+In the launcher, Advanced → Decoder and the host Encoder menu show those
+trade-offs on hover.
 `cl config --check` lists the candidates found on each machine. The connection
 log names the encoder and decoder selected for the session.
 

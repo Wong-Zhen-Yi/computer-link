@@ -2954,7 +2954,24 @@ pub(super) fn port_setting(ui: &mut Ui, label: &str, port: &mut u16) {
 }
 
 pub(super) fn codec_setting(ui: &mut Ui, label: &str, value: &mut String, candidates: &[&str]) {
-    let label = ui.label(RichText::new(label).color(theme::MUTED));
+    let kind = if label.eq_ignore_ascii_case("decoder") {
+        "decoder"
+    } else {
+        "encoder"
+    };
+    let automatic = format!(
+        "Try each available {kind} in preference order, hardware first. \
+         Falls back when startup or playback fails."
+    );
+    let label = ui
+        .label(RichText::new(label).color(theme::MUTED))
+        .on_hover_text(if kind == "decoder" {
+            "Which H.264 decoder this computer uses to play the remote desktop. \
+             Hover a choice for speed and trade-offs."
+        } else {
+            "Which H.264 encoder this computer uses when hosting. \
+             Hover a choice for speed and trade-offs."
+        });
     egui::ComboBox::from_id_salt(label.id)
         .selected_text(if value.is_empty() {
             "Automatic"
@@ -2963,15 +2980,23 @@ pub(super) fn codec_setting(ui: &mut Ui, label: &str, value: &mut String, candid
         })
         .close_behavior(egui::PopupCloseBehavior::CloseOnClickOutside)
         .show_ui(ui, |ui| {
-            if ui.selectable_label(value.is_empty(), "Automatic").clicked() {
+            if ui
+                .selectable_label(value.is_empty(), "Automatic")
+                .on_hover_text(&automatic)
+                .clicked()
+            {
                 value.clear();
                 ui.close();
             }
             for &candidate in candidates {
                 let name = media::codec_name(candidate).unwrap_or(candidate);
+                let tip = match media::codec_description(candidate) {
+                    Some(desc) => format!("{desc}\n({candidate})"),
+                    None => candidate.to_string(),
+                };
                 if ui
                     .selectable_label(value == candidate, name)
-                    .on_hover_text(candidate)
+                    .on_hover_text(tip)
                     .clicked()
                 {
                     *value = candidate.into();
@@ -2980,13 +3005,26 @@ pub(super) fn codec_setting(ui: &mut Ui, label: &str, value: &mut String, candid
             }
             ui.separator();
             let edit = ui.label("Custom GStreamer element");
-            let edit = ui.text_edit_singleline(value).labelled_by(edit.id);
+            let edit = ui
+                .text_edit_singleline(value)
+                .labelled_by(edit.id)
+                .on_hover_text(format!(
+                    "Type any GStreamer {kind} element name. Leave blank for Automatic."
+                ));
             if edit.lost_focus() && ui.input(|i| i.key_pressed(egui::Key::Enter)) {
                 ui.close();
             }
         })
         .response
-        .labelled_by(label.id);
+        .labelled_by(label.id)
+        .on_hover_text(if value.is_empty() {
+            automatic
+        } else {
+            match media::codec_description(value) {
+                Some(desc) => format!("{desc}\n({value})"),
+                None => value.clone(),
+            }
+        });
 }
 
 /// Starts a new line unless `width` still fits on this one, so a label stays

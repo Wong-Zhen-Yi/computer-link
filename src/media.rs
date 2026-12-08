@@ -87,6 +87,75 @@ pub fn codec_name(factory: &str) -> Option<&'static str> {
     })
 }
 
+/// Speed and trade-off notes for a known encoder or decoder. The launcher
+/// shows these on the Advanced / Host codec menus.
+pub fn codec_description(factory: &str) -> Option<&'static str> {
+    Some(match factory {
+        "nvh264enc" | "nvautogpuh264enc" | "nvd3d11h264enc" => {
+            "Hardware encode on an NVIDIA GPU. Fast and low CPU; needs NVIDIA drivers."
+        }
+        "amfh264enc" => "Hardware encode on an AMD GPU. Fast and low CPU; needs AMD drivers.",
+        "qsvh264enc" => {
+            "Hardware encode on Intel Quick Sync. Fast and low CPU on supported Intel GPUs."
+        }
+        "mfh264enc" => {
+            "Windows Media Foundation encode. Usually hardware; treated like software for frame-rate limits."
+        }
+        "vah264enc" => {
+            "Hardware encode through VA-API (Intel/AMD on Linux). Fast when the driver works."
+        }
+        "vah264lpenc" => {
+            "VA-API low-power encode. Often preferred over full VA-API; still needs a working driver."
+        }
+        "vulkanh264enc" => {
+            "Vulkan Video encode. Newer stack; needs Vulkan upload support, less proven than NVENC or VA-API."
+        }
+        "vtenc_h264_hw" => {
+            "Apple VideoToolbox, hardware only. Fast on Mac; fails instead of falling back to software."
+        }
+        "vtenc_h264" => {
+            "Apple VideoToolbox encode. Usually hardware; may use software if hardware is unavailable."
+        }
+        "x264enc" => {
+            "Software encode on the CPU. Works everywhere; slower and hotter, and stays at the profile frame rate."
+        }
+        "openh264enc" => {
+            "Software encode (Cisco OpenH264). Last-resort fallback; slower than x264 on most machines."
+        }
+        "nvh264dec" => {
+            "Hardware decode on an NVIDIA GPU. Fast and low CPU; preferred when NVIDIA drivers are present. Game can ask for 120 fps on a wired LAN."
+        }
+        "d3d11h264dec" => {
+            "Windows Direct3D 11 hardware decode. Fast and low CPU; preferred on Windows. Game can ask for 120 fps on a wired LAN."
+        }
+        "vah264dec" => {
+            "Hardware decode through VA-API (Intel/AMD on Linux). Fast when the driver works; Game can ask for 120 fps on a wired LAN."
+        }
+        "qsvh264dec" => {
+            "Hardware decode on Intel Quick Sync. Fast and low CPU on supported Intel GPUs; Game can ask for 120 fps on a wired LAN."
+        }
+        "v4l2slh264dec" | "v4l2h264dec" => {
+            "Video4Linux2 hardware decode, often on SoCs. Fast when the driver supports it; support varies by device."
+        }
+        "vulkanh264dec" => {
+            "Vulkan Video decode. Newer stack that needs a Vulkan download path; less proven than NVDEC or VA-API."
+        }
+        "vtdec_hw" => {
+            "Apple VideoToolbox, hardware only. Fast on Mac; fails instead of falling back to software. Game can ask for 120 fps on a wired LAN."
+        }
+        "vtdec" => {
+            "Apple VideoToolbox decode. Usually hardware; may use software if hardware is unavailable."
+        }
+        "avdec_h264" => {
+            "FFmpeg software decode on the CPU. Works everywhere; uses more CPU and heat, and Game stays at 60 fps. Good forced fallback when hardware misbehaves."
+        }
+        "openh264dec" => {
+            "OpenH264 software decode on the CPU. Last-resort fallback; usually slower than FFmpeg, and Game stays at 60 fps."
+        }
+        _ => return None,
+    })
+}
+
 /// The element factories a `gst::parse::launch` description uses.
 pub fn elements(desc: &str) -> Vec<String> {
     desc.split('!')
@@ -1540,5 +1609,38 @@ mod tests {
             "NVIDIA NVENC (nvh264enc), x264 (software, x264enc), customenc"
         );
         assert_eq!(format_candidates(&[]), "none found");
+    }
+
+    #[test]
+    fn codec_descriptions_cover_known_decoders() {
+        for factory in [
+            "nvh264dec",
+            "d3d11h264dec",
+            "vah264dec",
+            "qsvh264dec",
+            "v4l2slh264dec",
+            "v4l2h264dec",
+            "vulkanh264dec",
+            "vtdec_hw",
+            "vtdec",
+            "avdec_h264",
+            "openh264dec",
+        ] {
+            let tip = codec_description(factory).unwrap_or_else(|| panic!("{factory}"));
+            assert!(
+                tip.contains("CPU")
+                    || tip.contains("hardware")
+                    || tip.contains("Hardware")
+                    || tip.contains("Software")
+                    || tip.contains("software")
+                    || tip.contains("Vulkan")
+                    || tip.contains("Video4Linux")
+                    || tip.contains("VideoToolbox"),
+                "{factory}: {tip}"
+            );
+        }
+        assert!(codec_description("avdec_h264").unwrap().contains("60 fps"));
+        assert!(codec_description("nvh264dec").unwrap().contains("120 fps"));
+        assert_eq!(codec_description("not-a-codec"), None);
     }
 }
