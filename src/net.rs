@@ -133,7 +133,7 @@ pub fn lan_server_config(identity: (Vec<u8>, Vec<u8>)) -> Result<Arc<quinn::Serv
 /// accept with [`lan_server_config`].
 pub fn server(listen: SocketAddr, identity: (Vec<u8>, Vec<u8>)) -> Result<quinn::Endpoint> {
     let config = server_config_for(identity, true)?;
-    udp_socket(listen)
+    udp_socket(listen, true)
         .and_then(|socket| endpoint(socket, Some(config)))
         .with_context(|| format!("could not listen on {listen}"))
 }
@@ -151,9 +151,17 @@ fn endpoint(
     )
 }
 
+/// DSCP AF41 (interactive video) in the TOS byte: DSCP 34 shifted up by two
+/// ECN bits. Wi-Fi WMM maps it to the video queue (RFC 8325).
+const VIDEO_TOS: u32 = 34 << 2;
+
 /// Binds a UDP socket with enlarged kernel send/receive buffers so high-bitrate
 /// video frame bursts don't overflow the default OS receive buffer.
-fn udp_socket(bind: SocketAddr) -> std::io::Result<std::net::UdpSocket> {
+/// `interactive` marks desktop video for the Wi-Fi video queue. File
+/// connections leave the mark off so a transfer doesn't sit in that queue.
+/// The host's one listening socket carries both, and video is what it sends
+/// while someone is connected, so that socket is marked.
+fn udp_socket(bind: SocketAddr, interactive: bool) -> std::io::Result<std::net::UdpSocket> {
     use socket2::{Domain, Protocol, Socket, Type};
     let socket = Socket::new(Domain::for_address(bind), Type::DGRAM, Some(Protocol::UDP))?;
     if bind.is_ipv6()
@@ -171,13 +179,98 @@ fn udp_socket(bind: SocketAddr) -> std::io::Result<std::net::UdpSocket> {
             break;
         }
     }
+    if interactive {
+        mark_interactive_video(&socket);
+    }
     socket.bind(&bind.into())?;
     Ok(socket.into())
 }
 
+/// Asks the network to queue this socket's packets with interactive video.
+/// Failures are ignored: some systems refuse `IP_TOS`, and the socket still works.
+fn mark_interactive_video(socket: &socket2::Socket) {
+    if let Err(e) = socket.set_tos_v4(VIDEO_TOS) {
+        log::debug!("could not set IP_TOS: {e}");
+    }
+    #[cfg(unix)]
+    {
+        let _ = set_ipv6_tclass(socket, VIDEO_TOS);
+    }
+    #[cfg(target_os = "linux")]
+    {
+        // mac80211 maps priority 4 to user priority 4, which is the video queue.
+        let _ = set_socket_priority(socket, 4);
+    }
+    #[cfg(target_os = "macos")]
+    {
+        let _ = set_video_service_type(socket);
+    }
+}
+
+#[cfg(unix)]
+fn set_ipv6_tclass(socket: &socket2::Socket, tclass: u32) -> std::io::Result<()> {
+    use std::os::fd::AsRawFd;
+    let value = tclass as libc::c_int;
+    let rc = unsafe {
+        libc::setsockopt(
+            socket.as_raw_fd(),
+            libc::IPPROTO_IPV6,
+            libc::IPV6_TCLASS,
+            &value as *const _ as *const libc::c_void,
+            std::mem::size_of_val(&value) as libc::socklen_t,
+        )
+    };
+    if rc == 0 {
+        Ok(())
+    } else {
+        Err(std::io::Error::last_os_error())
+    }
+}
+
+#[cfg(target_os = "linux")]
+fn set_socket_priority(socket: &socket2::Socket, priority: i32) -> std::io::Result<()> {
+    use std::os::fd::AsRawFd;
+    let rc = unsafe {
+        libc::setsockopt(
+            socket.as_raw_fd(),
+            libc::SOL_SOCKET,
+            libc::SO_PRIORITY,
+            &priority as *const _ as *const libc::c_void,
+            std::mem::size_of_val(&priority) as libc::socklen_t,
+        )
+    };
+    if rc == 0 {
+        Ok(())
+    } else {
+        Err(std::io::Error::last_os_error())
+    }
+}
+
+#[cfg(target_os = "macos")]
+fn set_video_service_type(socket: &socket2::Socket) -> std::io::Result<()> {
+    use std::os::fd::AsRawFd;
+    // `SO_NET_SERVICE_TYPE` / `NET_SERVICE_TYPE_VI` from `<sys/socket.h>`.
+    const SO_NET_SERVICE_TYPE: libc::c_int = 0x1116;
+    const NET_SERVICE_TYPE_VI: libc::c_int = 3;
+    let rc = unsafe {
+        libc::setsockopt(
+            socket.as_raw_fd(),
+            libc::SOL_SOCKET,
+            SO_NET_SERVICE_TYPE,
+            &NET_SERVICE_TYPE_VI as *const _ as *const libc::c_void,
+            std::mem::size_of_val(&NET_SERVICE_TYPE_VI) as libc::socklen_t,
+        )
+    };
+    if rc == 0 {
+        Ok(())
+    } else {
+        Err(std::io::Error::last_os_error())
+    }
+}
+
 /// What `quinn::Endpoint::client` does, on a counted socket.
-fn client_endpoint(bind: SocketAddr) -> std::io::Result<quinn::Endpoint> {
-    endpoint(udp_socket(bind)?, None)
+fn client_endpoint(bind: SocketAddr, interactive: bool) -> std::io::Result<quinn::Endpoint> {
+    endpoint(udp_socket(bind, interactive)?, None)
 }
 
 /// A server with a throwaway certificate, for tests.
@@ -203,7 +296,9 @@ pub fn client_for(traffic: Traffic) -> Result<quinn::Endpoint> {
         .with_no_client_auth();
     let any6 = SocketAddr::from((std::net::Ipv6Addr::UNSPECIFIED, 0));
     let any4 = SocketAddr::from((std::net::Ipv4Addr::UNSPECIFIED, 0));
-    let endpoint = client_endpoint(any6).or_else(|_| client_endpoint(any4))?;
+    let interactive = traffic == Traffic::Desktop;
+    let endpoint =
+        client_endpoint(any6, interactive).or_else(|_| client_endpoint(any4, interactive))?;
     configure_client(endpoint, tls, traffic, true)
 }
 
@@ -219,7 +314,7 @@ pub fn lan_client(
         .with_protocol_versions(&[&rustls::version::TLS13])?
         .with_root_certificates(roots)
         .with_no_client_auth();
-    let endpoint = client_endpoint(bind)
+    let endpoint = client_endpoint(bind, traffic == Traffic::Desktop)
         .with_context(|| format!("could not bind to LAN address {}", bind.ip()))?;
     configure_client(endpoint, tls, traffic, false)
 }
@@ -367,7 +462,7 @@ mod tests {
 
     #[test]
     fn udp_socket_requests_large_kernel_buffers() -> Result<()> {
-        let std_sock = udp_socket(SocketAddr::from((Ipv4Addr::LOCALHOST, 0)))?;
+        let std_sock = udp_socket(SocketAddr::from((Ipv4Addr::LOCALHOST, 0)), true)?;
         let sock = socket2::SockRef::from(&std_sock);
         // Must be larger than a single 45 Mbit/s 60 fps frame (~96 KB) so LAN
         // bursts don't overflow the default OS receive buffer.
@@ -381,6 +476,46 @@ mod tests {
             "send buffer was {} bytes",
             sock.send_buffer_size()?
         );
+        Ok(())
+    }
+
+    #[test]
+    fn desktop_udp_is_marked_as_interactive_video() -> Result<()> {
+        let std_sock = udp_socket(SocketAddr::from((Ipv4Addr::LOCALHOST, 0)), true)?;
+        let sock = socket2::SockRef::from(&std_sock);
+        match sock.tos_v4() {
+            Ok(tos) => assert_eq!(tos, VIDEO_TOS, "desktop TOS {tos:#x}"),
+            // Windows can refuse IP_TOS. The socket still binds.
+            Err(e) if cfg!(windows) => log::debug!("IP_TOS unavailable: {e}"),
+            Err(e) => return Err(e.into()),
+        }
+        #[cfg(target_os = "linux")]
+        {
+            use std::os::fd::AsRawFd;
+            let mut priority: libc::c_int = 0;
+            let mut len = std::mem::size_of_val(&priority) as libc::socklen_t;
+            let rc = unsafe {
+                libc::getsockopt(
+                    sock.as_raw_fd(),
+                    libc::SOL_SOCKET,
+                    libc::SO_PRIORITY,
+                    &mut priority as *mut _ as *mut libc::c_void,
+                    &mut len,
+                )
+            };
+            assert_eq!(rc, 0);
+            assert_eq!(priority, 4, "Wi-Fi video queue priority");
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn file_udp_stays_best_effort() -> Result<()> {
+        let std_sock = udp_socket(SocketAddr::from((Ipv4Addr::LOCALHOST, 0)), false)?;
+        let sock = socket2::SockRef::from(&std_sock);
+        if let Ok(tos) = sock.tos_v4() {
+            assert_ne!(tos, VIDEO_TOS);
+        }
         Ok(())
     }
 }

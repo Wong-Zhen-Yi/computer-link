@@ -1000,8 +1000,13 @@ async fn handle(
         TakeOver::Refused(why) => return reply(&mut send, Reply::Refused(why)).await,
         TakeOver::Closed => return Ok(()),
     };
-    log::info!("{device} requested {profile}");
-    let path = PathHint::new(direct_lan, conn.rtt());
+    let path = PathHint::new(direct_lan, conn.rtt()).with_wireless(
+        extensions.link.wireless || crate::traffic::hop_is_wireless(conn.local_ip()),
+    );
+    log::info!(
+        "{device} requested {profile}{}",
+        if path.wireless { " over Wi-Fi" } else { "" }
+    );
     conn.set_send_window(profile.transport_policy(path).send_window);
     let encoder_settings = media::EncoderSettings::from_policy(profile.encoder_policy(path));
     let result = session(

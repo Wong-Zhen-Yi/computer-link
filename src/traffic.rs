@@ -48,7 +48,6 @@ const STALE_AFTER: Duration = Duration::from_secs(120);
 const RATE_WINDOW: Duration = Duration::from_secs(3);
 /// Where traffic relayed by Tailscale, or sent to a peer whose direct path
 /// isn't known, leaves this computer: the same way as the internet.
-#[allow(dead_code)]
 const INTERNET: IpAddr = IpAddr::V4(Ipv4Addr::new(1, 1, 1, 1));
 
 /// Wraps `socket` for quinn, counting every byte it sends and receives.
@@ -321,7 +320,6 @@ fn growth(old: u64, new: u64) -> u64 {
 /// Which of `links` traffic to `remote` leaves through. For a Tailscale
 /// address that is the link to the peer's direct address (`tailnet_paths`,
 /// from `tailscale status`), or the internet route when it is relayed.
-#[allow(dead_code)]
 pub fn link_for(
     remote: IpAddr,
     tailnet_paths: &HashMap<IpAddr, IpAddr>,
@@ -346,6 +344,24 @@ fn medium_at(local: IpAddr, links: &[Link]) -> Option<Medium> {
 pub(crate) fn bound_link_label(endpoint: &quinn::Endpoint) -> &'static str {
     let local = endpoint.local_addr().ok().map(|addr| addr.ip());
     direct_link_label(local, &interface_links())
+}
+
+/// Whether packets from `local` leave on Wi-Fi. A Tailscale address, or no
+/// address, uses the internet route: that is the physical hop a relayed path
+/// takes, and the usual hop when a direct Tailscale path shares the uplink.
+pub(crate) fn hop_is_wireless(local: Option<IpAddr>) -> bool {
+    let links = interface_links();
+    let uplink = link_for(INTERNET, &HashMap::new(), &links);
+    wireless_hop(local, &links, uplink)
+}
+
+fn wireless_hop(local: Option<IpAddr>, links: &[Link], uplink: Option<Medium>) -> bool {
+    if let Some(ip) = local.map(|ip| ip.to_canonical())
+        && let Some(medium) = medium_at(ip, links)
+    {
+        return medium == Medium::WiFi;
+    }
+    uplink == Some(Medium::WiFi)
 }
 
 /// The physical medium (`Ethernet` or `WiFi`) of local IPv4 address `ip`, if known.
@@ -385,7 +401,6 @@ fn direct_link_label(local: Option<IpAddr>, links: &[Link]) -> &'static str {
 
 /// The local address the system would send from to reach `remote`.
 /// Connecting a UDP socket only looks up the route, sending nothing.
-#[allow(dead_code)]
 fn source_address(remote: IpAddr) -> Option<IpAddr> {
     let any: SocketAddr = match remote {
         IpAddr::V4(_) => (Ipv4Addr::UNSPECIFIED, 0).into(),
@@ -671,6 +686,43 @@ mod tests {
             "LAN + Wi-Fi"
         );
         assert_eq!(lan_route_label_with(&[wired, wired], &links), "LAN");
+    }
+
+    #[test]
+    fn wireless_hop_uses_the_bound_adapter_and_falls_back_to_the_uplink() {
+        let wired = Ipv4Addr::new(10, 77, 0, 1);
+        let wireless = Ipv4Addr::new(192, 168, 1, 7);
+        let links = [
+            Link {
+                name: "eth0".into(),
+                ip: wired,
+                medium: Medium::Ethernet,
+            },
+            Link {
+                name: "wlan0".into(),
+                ip: wireless,
+                medium: Medium::WiFi,
+            },
+        ];
+        let tailscale: IpAddr = "100.64.0.2".parse().unwrap();
+        assert!(!wireless_hop(
+            Some(wired.into()),
+            &links,
+            Some(Medium::WiFi)
+        ));
+        assert!(wireless_hop(
+            Some(wireless.into()),
+            &links,
+            Some(Medium::Ethernet)
+        ));
+        // A Tailscale address is not a physical adapter, so the uplink decides.
+        assert!(wireless_hop(Some(tailscale), &links, Some(Medium::WiFi)));
+        assert!(!wireless_hop(
+            Some(tailscale),
+            &links,
+            Some(Medium::Ethernet)
+        ));
+        assert!(!wireless_hop(None, &links, None));
     }
 
     #[test]

@@ -23,15 +23,34 @@ pub enum Profile {
 pub struct PathHint {
     pub direct_lan: bool,
     pub rtt: Duration,
+    /// A Wi-Fi hop on the viewer, the host, or both. Startup uses the same
+    /// lower bitrate as a high-RTT link, and a shorter keyframe budget, so
+    /// the first frames don't fill an access point's queue. The ceiling stays
+    /// the path's normal maximum and the pacer climbs to it.
+    pub wireless: bool,
 }
 
 impl PathHint {
     pub const fn new(direct_lan: bool, rtt: Duration) -> Self {
-        Self { direct_lan, rtt }
+        Self {
+            direct_lan,
+            rtt,
+            wireless: false,
+        }
+    }
+
+    pub const fn with_wireless(mut self, wireless: bool) -> Self {
+        self.wireless = wireless;
+        self
     }
 
     pub fn is_high_rtt_wan(self) -> bool {
         !self.direct_lan && self.rtt >= Duration::from_millis(20)
+    }
+
+    /// Startup should not burst: a long round trip, or Wi-Fi on either side.
+    pub fn starts_gently(self) -> bool {
+        self.wireless || self.is_high_rtt_wan()
     }
 }
 
@@ -117,6 +136,19 @@ pub struct PlaybackPolicy {
     /// How much decoded audio may wait, in milliseconds. A leaky queue: older
     /// sound is dropped rather than played late for the rest of the session.
     pub audio_queue_ms: u64,
+}
+
+impl PlaybackPolicy {
+    /// Holds pictures for one frame and shows them on the clock. A frame that
+    /// arrives early waits out the rest of that frame, so the delay stays the
+    /// same instead of jumping when the next one is late. A picture more than
+    /// one frame late is dropped rather than played behind.
+    pub const fn with_steady_frame(mut self, fps: u32) -> Self {
+        let frame_ms = 1000 / if fps == 0 { 60 } else { fps as u64 };
+        self.playout_delay_ms = if frame_ms == 0 { 1 } else { frame_ms };
+        self.sync_to_clock = true;
+        self
+    }
 }
 
 /// Mode-specific pacing and bandwidth-utilization tuning for `pacer::Pacer`.
@@ -240,17 +272,24 @@ impl Profile {
             ),
         };
         let max_kbps = if path.direct_lan { lan_max } else { wan_max };
-        let initial_kbps = if path.direct_lan {
+        // Wi-Fi and a long round trip share one gentle start. A cable on the
+        // LAN, and a short Tailscale path, keep the higher start.
+        let initial_kbps = if path.direct_lan && !path.wireless {
             lan_start.min(max_kbps)
-        } else if path.is_high_rtt_wan() {
+        } else if path.starts_gently() {
             high_rtt_start.min(max_kbps)
         } else {
             wan_start.min(max_kbps)
         };
-        // On high-RTT WAN Game paths (e.g. Tailscale over the internet), keep
-        // VBV to a single frame so keyframes and scene cuts cannot burst to
-        // 250 KB and stall the tunnel while still preserving full ceiling headroom.
-        let vbv_frames = if self == Self::Game && path.is_high_rtt_wan() {
+        // A Wi-Fi hop, and high-RTT Game, keep the keyframe budget short so a
+        // scene cut cannot fill the queue. Work still gets more frames than
+        // Game. The ceiling is unchanged, so a fast link can still climb.
+        let vbv_frames = if path.wireless {
+            match self {
+                Self::Game => 1,
+                Self::Work | Self::Video => 2,
+            }
+        } else if self == Self::Game && path.is_high_rtt_wan() {
             1
         } else {
             vbv_frames
@@ -333,8 +372,22 @@ impl Profile {
     pub fn transport_policy(self, path: PathHint) -> TransportPolicy {
         let enc = self.encoder_policy(path);
         TransportPolicy {
-            send_window: self.send_window_for(path.direct_lan, enc.max_kbps, path.rtt),
+            // The window matches the bitrate the session is actually sending.
+            // `VideoOut` widens it as the pacer climbs, so a Wi-Fi or long
+            // link doesn't open with room for the ceiling.
+            send_window: self.send_window_for(path.direct_lan, enc.initial_kbps, path.rtt),
             reorder: self.reorder_policy(),
+        }
+    }
+
+    /// Playback on this computer. Game on macOS uses [`PlaybackPolicy::with_steady_frame`]:
+    /// one frame of delay is kept, and it does not vary with arrival time.
+    pub fn viewer_playback(self) -> PlaybackPolicy {
+        let policy = self.playback_policy();
+        if cfg!(target_os = "macos") && self == Self::Game {
+            policy.with_steady_frame(self.fps())
+        } else {
+            policy
         }
     }
 
@@ -454,19 +507,77 @@ mod tests {
         assert_eq!(work_reorder.max_grace, Duration::from_millis(480));
         assert_eq!(Profile::Work.playback_policy().audio_queue_ms, 80);
         assert_eq!(Profile::Game.playback_policy().audio_queue_ms, 20);
+        let steady = Profile::Game.playback_policy().with_steady_frame(60);
+        assert_eq!(steady.playout_delay_ms, 16);
+        assert!(steady.sync_to_clock);
+        assert!(steady.leaky_queue);
+        assert_eq!(steady.audio_queue_ms, 20);
+        let shown = Profile::Game.viewer_playback();
+        if cfg!(target_os = "macos") {
+            assert_eq!(shown, steady);
+        } else {
+            assert_eq!(shown.playout_delay_ms, 0);
+            assert!(!shown.sync_to_clock);
+        }
+        assert_eq!(Profile::Work.viewer_playback().playout_delay_ms, 0);
     }
 
     #[test]
-    fn transport_send_window_scales_with_rtt_for_high_bdp_links() {
+    fn transport_send_window_follows_the_starting_bitrate_and_grows_with_rtt() {
         let lan = PathHint::new(true, Duration::from_millis(1));
         let wan = PathHint::new(false, Duration::from_millis(60));
-        let work_lan = Profile::Work.transport_policy(lan).send_window;
-        let work_wan = Profile::Work.transport_policy(wan).send_window;
-        let game_lan = Profile::Game.transport_policy(lan).send_window;
-        let game_wan = Profile::Game.transport_policy(wan).send_window;
-        assert!(work_wan > work_lan);
-        assert!(game_wan > game_lan);
-        assert!(game_lan < work_lan);
+        for profile in [Profile::Work, Profile::Game] {
+            let lan_enc = profile.encoder_policy(lan);
+            let wan_enc = profile.encoder_policy(wan);
+            assert_eq!(
+                profile.transport_policy(lan).send_window,
+                profile.send_window_for(true, lan_enc.initial_kbps, lan.rtt)
+            );
+            assert_eq!(
+                profile.transport_policy(wan).send_window,
+                profile.send_window_for(false, wan_enc.initial_kbps, wan.rtt)
+            );
+            let same = 20_000;
+            assert!(
+                profile.send_window_for(false, same, Duration::from_millis(60))
+                    > profile.send_window_for(false, same, Duration::from_millis(1))
+            );
+        }
+        assert!(
+            Profile::Game.transport_policy(lan).send_window
+                < Profile::Work.transport_policy(lan).send_window
+        );
+    }
+
+    #[test]
+    fn wireless_starts_like_a_long_link_and_keeps_the_wired_ceiling() {
+        let rtt = Duration::from_millis(4);
+        let cable = PathHint::new(true, rtt);
+        let wifi = cable.with_wireless(true);
+        for profile in [Profile::Work, Profile::Game] {
+            let wired = profile.encoder_policy(cable);
+            let wireless = profile.encoder_policy(wifi);
+            assert_eq!(wireless.initial_kbps, 12_000, "{profile}");
+            assert_eq!(wireless.max_kbps, wired.max_kbps, "{profile}");
+            assert!(wireless.initial_kbps < wired.initial_kbps, "{profile}");
+            assert!(
+                profile.transport_policy(wifi).send_window
+                    < profile.transport_policy(cable).send_window,
+                "{profile}"
+            );
+        }
+        assert_eq!(Profile::Game.encoder_policy(wifi).vbv_frames, 1);
+        assert_eq!(Profile::Work.encoder_policy(wifi).vbv_frames, 2);
+        // A long path that is also Wi-Fi stays on the gentle start, and Work
+        // still allows a larger burst than Game.
+        let far = PathHint::new(false, Duration::from_millis(80)).with_wireless(true);
+        assert_eq!(Profile::Work.encoder_policy(far).initial_kbps, 12_000);
+        assert_eq!(Profile::Work.encoder_policy(far).vbv_frames, 2);
+        assert_eq!(Profile::Game.encoder_policy(far).vbv_frames, 1);
+        // A short wired Tailscale path is unchanged.
+        let near = PathHint::new(false, Duration::from_millis(10));
+        assert_eq!(Profile::Game.encoder_policy(near).initial_kbps, 30_000);
+        assert_eq!(Profile::Game.encoder_policy(near).vbv_frames, 2);
     }
 
     #[test]

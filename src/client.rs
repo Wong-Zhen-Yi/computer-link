@@ -125,6 +125,7 @@ pub fn run(opts: Options) -> Result<()> {
     read_commands(event_loop.create_proxy());
     let video_size = Arc::new(AtomicU64::new(pack_size(session.width, session.height)));
     let capture = MouseCapture::new(session.profile, opts.view_only);
+    let pace = GamePace::for_profile(session.profile);
     let fullscreen = opts.fullscreen;
     let mut app = App {
         rt,
@@ -159,6 +160,7 @@ pub fn run(opts: Options) -> Result<()> {
         muted: false,
         pointer: RemotePointer::default(),
         error: None,
+        pace,
     };
     event_loop.run_app(&mut app)?;
     match app.error {
@@ -419,12 +421,18 @@ async fn connect(
     };
     let conn = opened.conn;
     let via = opened.via;
+    let link = proto::LinkHint {
+        wireless: crate::traffic::hop_is_wireless(
+            opened.endpoint.local_addr().ok().map(|a| a.ip()),
+        ),
+    };
     let (mut send, mut recv) = conn.open_bi().await?;
     proto::write_session_hello(
         &mut send,
         request,
         viewer,
         proto::MediaFeatures { timings: true },
+        link,
     )
     .await?;
     let reply = tokio::time::timeout(
@@ -1092,7 +1100,7 @@ impl Playout {
             base,
             shared: Mutex::new(SlidingMin::default()),
             video: Mutex::new(SlidingMin::default()),
-            delay_ns: profile.playback_policy().playout_delay_ms as i64 * 1_000_000,
+            delay_ns: profile.viewer_playback().playout_delay_ms as i64 * 1_000_000,
         }
     }
 
@@ -1396,6 +1404,80 @@ impl MouseCapture {
     }
 }
 
+/// While `steady` is set, mouse events are not combined into one per display
+/// refresh. The first call remembers `currently` and asks for every event.
+/// Clearing `steady` restores that remembered value. A second call either way
+/// changes nothing.
+fn next_coalescing(saved: &mut Option<bool>, currently: bool, steady: bool) -> Option<bool> {
+    if steady {
+        if saved.is_none() {
+            *saved = Some(currently);
+            Some(false)
+        } else {
+            None
+        }
+    } else {
+        saved.take()
+    }
+}
+
+/// Game sessions on macOS keep the process on a latency-critical timer cadence,
+/// and stop combining mouse motion while the pointer is captured.
+struct GamePace {
+    #[cfg(target_os = "macos")]
+    activity: Option<
+        objc2::rc::Retained<objc2::runtime::ProtocolObject<dyn objc2::runtime::NSObjectProtocol>>,
+    >,
+    coalescing: Option<bool>,
+}
+
+impl GamePace {
+    fn for_profile(profile: Profile) -> Self {
+        #[cfg(not(target_os = "macos"))]
+        let _ = profile;
+        Self {
+            #[cfg(target_os = "macos")]
+            activity: (profile == Profile::Game).then(start_game_activity),
+            coalescing: None,
+        }
+    }
+
+    fn set_pointer_steady(&mut self, steady: bool) {
+        #[cfg(target_os = "macos")]
+        let currently = objc2_app_kit::NSEvent::isMouseCoalescingEnabled();
+        #[cfg(not(target_os = "macos"))]
+        let currently = true;
+        if let Some(value) = next_coalescing(&mut self.coalescing, currently, steady) {
+            #[cfg(target_os = "macos")]
+            objc2_app_kit::NSEvent::setMouseCoalescingEnabled(value);
+            #[cfg(not(target_os = "macos"))]
+            let _ = value;
+        }
+    }
+}
+
+#[cfg(target_os = "macos")]
+fn start_game_activity()
+-> objc2::rc::Retained<objc2::runtime::ProtocolObject<dyn objc2::runtime::NSObjectProtocol>> {
+    use objc2_foundation::{NSActivityOptions, NSProcessInfo, NSString};
+    let reason = NSString::from_str("Computer Link game session");
+    NSProcessInfo::processInfo().beginActivityWithOptions_reason(
+        NSActivityOptions::UserInteractive | NSActivityOptions::IdleDisplaySleepDisabled,
+        &reason,
+    )
+}
+
+#[cfg(target_os = "macos")]
+impl Drop for GamePace {
+    fn drop(&mut self) {
+        self.set_pointer_steady(false);
+        if let Some(activity) = self.activity.take() {
+            // SAFETY: `activity` is the token `beginActivityWithOptions` returned.
+            unsafe { objc2_foundation::NSProcessInfo::processInfo().endActivity(&activity) };
+        }
+    }
+}
+
 /// Accumulates fractional relative pointer deltas and returns whole-unit steps
 /// to send as `Input::MouseRel`, ignoring non-finite values.
 fn accumulate_relative_motion(pending: &mut (f64, f64), delta: (f64, f64)) -> Option<(i32, i32)> {
@@ -1467,6 +1549,8 @@ struct App {
     muted: bool,
     pointer: RemotePointer,
     error: Option<anyhow::Error>,
+    /// Keeps Game-mode scheduling and captured mouse motion on a steady cadence.
+    pace: GamePace,
 }
 
 impl App {
@@ -1796,6 +1880,7 @@ impl App {
             let _ = window.set_cursor_grab(CursorGrabMode::None);
         }
         self.capture.set_active(on);
+        self.pace.set_pointer_steady(on);
         self.fullscreen_bar.set_captured(self.is_mouse_captured());
         self.show_pointer();
         // With our own cursor hidden, the host draws its pointer into the video.
@@ -3297,6 +3382,23 @@ mod tests {
             "expected opusdec to conceal lost samples: {stats}"
         );
         Ok(())
+    }
+
+    #[test]
+    fn captured_mouse_stops_coalescing_and_then_restores_it() {
+        let mut saved = None;
+        assert_eq!(super::next_coalescing(&mut saved, true, true), Some(false));
+        assert_eq!(saved, Some(true));
+        assert_eq!(super::next_coalescing(&mut saved, false, true), None);
+        assert_eq!(super::next_coalescing(&mut saved, false, false), Some(true));
+        assert_eq!(saved, None);
+        assert_eq!(super::next_coalescing(&mut saved, false, false), None);
+
+        assert_eq!(super::next_coalescing(&mut saved, false, true), Some(false));
+        assert_eq!(
+            super::next_coalescing(&mut saved, false, false),
+            Some(false)
+        );
     }
 
     #[tokio::test]

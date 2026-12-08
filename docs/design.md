@@ -210,7 +210,11 @@ after capture.
   BBR's), a 2 ms `max_ack_delay`, a 2 s keepalive with a 20 s idle timeout so a
   short hotel-Wi-Fi or relay blackhole does not drop the session, and
   enlarged OS UDP socket buffers (up to 8 MiB) so high-bitrate frame bursts do
-  not overflow default kernel receive buffers. Tailscale desktop connections
+  not overflow default kernel receive buffers. Desktop UDP sockets are marked
+  DSCP AF41 (and Linux `SO_PRIORITY` 4, the Wi-Fi video queue) so an access
+  point does not queue the picture behind bulk traffic. A viewer's file
+  connections stay best-effort. The host listens on one socket, so bytes it
+  sends for a file are marked too. Tailscale desktop connections
   disable QUIC PMTUD so packets stay at 1200 bytes inside WireGuard's 1280-byte
   MTU without blackholed probes or fragmentation, while direct LAN connections
   accept with a LAN-tuned server config that keeps PMTUD enabled for full
@@ -239,14 +243,17 @@ after capture.
   one element.
   `profile.rs` derives mode- and path-specific `EncoderPolicy`,
   `TransportPolicy`, `PacerPolicy`, and `PlaybackPolicy` structs from
-  `Profile` (`Work`, `Game`, or legacy `Video`) and `PathHint` (direct LAN and
-  handshake RTT). Both `Work` and `Game` run at 60 fps with zero playout delay
+  `Profile` (`Work`, `Game`, or legacy `Video`) and `PathHint` (direct LAN,
+  handshake RTT, and whether either computer's hop is Wi-Fi). Both `Work` and
+  `Game` run at 60 fps with zero playout delay
   and 4:2:0 chroma so hardware decode works across Linux, Windows, and macOS.
   `Work` targets sharper text and higher link utilization (up to 100 Mbit/s on
-  LAN, 80 Mbit/s on non-LAN, 4-frame VBV, quality-oriented low-latency presets,
+  LAN, 80 Mbit/s on non-LAN, 4-frame VBV on a cable and 2 on Wi-Fi,
+  quality-oriented low-latency presets,
   up to 480 ms viewer reorder grace so one retransmission can finish on an
   overseas path). `Game` targets minimum latency (up to
-  80 Mbit/s on LAN, 60 Mbit/s on non-LAN, 2-frame VBV, fastest presets, up to
+  80 Mbit/s on LAN, 60 Mbit/s on non-LAN, 2-frame VBV on a cable and 1 on
+  Wi-Fi or a high-RTT path, fastest presets, up to
   60 ms viewer reorder grace).
   `proto::VideoFrame` owns framing on both sides. The host reserves a queue
   slot before copying an encoded frame out of GStreamer, then hands that
@@ -294,12 +301,16 @@ after capture.
     - On clear paths, fast-start and transport headroom (`cwnd / (2 * min_rtt)`)
       climb quickly toward the mode's ceiling (80 Mbit/s `Game` or 100 Mbit/s
       `Work` on LAN, 60 or 80 Mbit/s over Tailscale) and never drop below
-      1 Mbit/s. Non-LAN connections with handshake RTT >= 20 ms start at
-      12 Mbit/s, and `Game` narrows VBV to 1 frame there to cap keyframe bursts
-      over WAN tunnels while preserving the full ceiling.
+      1 Mbit/s. Wi-Fi on either computer, and non-LAN connections with
+      handshake RTT >= 20 ms, start at 12 Mbit/s. A cable on the LAN keeps the
+      higher start (50 Mbit/s `Work`, 45 Mbit/s `Game`). The ceiling does not
+      change. The viewer sends `LinkHint` on its session `Hello` (older
+      viewers send none); the host also checks its own interface, including
+      the internet uplink when the socket is a Tailscale address.
     - Initial encoder setup sets the mode's VBV / CPB burst limit (1 frame for
-      high-RTT WAN `Game`, 2 frames for low-RTT/LAN `Game`, 4 frames for
-      `Work`), while runtime `media::bitrate_props`
+      `Game` on Wi-Fi or high-RTT WAN, 2 frames for `Game` on a wired
+      low-RTT path and for `Work` on Wi-Fi, 4 frames for `Work` on a cable),
+      while runtime `media::bitrate_props`
       updates only `bitrate` so hardware encoders such as NVENC reconfigure in
       place without tearing down the session. Keyframe requests and runtime
       bitrate updates run on a dedicated coalescing control thread so Tokio
@@ -422,12 +433,16 @@ after capture.
   its own clock using a 10–20 s sliding-window minimum offset (`telemetry::SlidingMin`,
   shared with `pacer::Receiver`), so audio and video share a timeline without long-term clock drift inflating
   reported jitter (and video arrival jitter uses a video-only window so small
-  audio datagrams do not bias it). Both Work and Game play frames as soon as decoding
-  finishes, through a one-picture leaky queue between decoder and sink: a sink
-  that waits for the display would otherwise hold up decoding, and frames that
-  arrived bunched together would stay queued for the rest of the session. The
-  legacy desktop Video wire value still adds 120 ms of playout delay and shows
-  every frame.
+  audio datagrams do not bias it).   Work plays frames as soon as decoding finishes. Game does too, except on
+  macOS, where the viewer holds one frame (16 ms at 60 fps) and presents on
+  the clock: a frame that arrives early waits out that frame, and a frame
+  more than one frame late is dropped, so the delay stays put instead of
+  jumping. Both use a one-picture leaky queue between decoder and sink, so a
+  clump of frames cannot queue for the rest of the session. The legacy
+  desktop Video wire value still adds 120 ms of playout delay and shows every
+  frame. A Game session on macOS also marks the process latency-critical, so
+  timer coalescing does not bunch wakes, and stops combining mouse motion
+  into one event per display refresh while the pointer is captured.
 - The OpenGL viewer applies a small contrast and saturation boost using
   `glimagesink`'s GPU color balance. It adds no pipeline elements or queues.
 

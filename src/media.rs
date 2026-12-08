@@ -374,9 +374,9 @@ impl EncoderSettings {
         self.policy.max_kbps
     }
 
-    /// The bitrate the session starts encoding at. Matches the fast-path start
-    /// on low-RTT links, and starts lower on high-RTT non-LAN links so startup
-    /// doesn't flood a slow hotspot or relayed connection.
+    /// The bitrate the session starts encoding at. A cable on a short path
+    /// starts high. Wi-Fi, and a high-RTT link, start lower so the first
+    /// frames don't fill the queue.
     #[cfg(test)]
     pub fn initial_bitrate_kbps(&self) -> u32 {
         self.policy.initial_kbps
@@ -434,10 +434,9 @@ pub fn bitrate_props(factory: &str, kbps: u32) -> Vec<(&'static str, String)> {
 
 /// The initial rate-control properties: the starting `initial_kbps` and, where
 /// the encoder exposes one, a frame-size limit (VBV / CPB) of `vbv_frames`
-/// sized to `vbv_kbps`. On LAN and low-RTT links `vbv_kbps == max_kbps` so
-/// hardware encoders can climb cleanly to the ceiling; on high-RTT WAN `Game`
-/// paths `vbv_kbps` and `vbv_frames` stay tighter so keyframes and scene cuts
-/// cannot spike to 250 KB and stall a Tailscale tunnel.
+/// sized to `vbv_kbps`. `vbv_kbps` is the mode's ceiling so a hardware encoder
+/// can climb to it. Wi-Fi and high-RTT `Game` pass fewer `vbv_frames`, so a
+/// keyframe still cannot fill the queue.
 fn initial_rate_control_props(
     factory: &str,
     initial_kbps: u32,
@@ -659,7 +658,7 @@ pub fn client_video(decoder: &str, profile: Profile) -> String {
     // front of it for the rest of the session. Every frame is still decoded,
     // since later ones depend on it, but only the newest picture is kept. A
     // profile with playout delay shows every frame on time instead.
-    let newest = if profile.playback_policy().leaky_queue {
+    let newest = if profile.viewer_playback().leaky_queue {
         " ! queue max-size-buffers=1 max-size-bytes=0 max-size-time=0 leaky=downstream"
     } else {
         ""
@@ -674,8 +673,15 @@ pub fn client_video(decoder: &str, profile: Profile) -> String {
 
 pub fn configure_client_video(pipe: &Pipe, profile: Profile) -> Result<()> {
     let sink = pipe.get("sink")?;
-    let sync = profile.playback_policy().sync_to_clock.to_string();
+    let policy = profile.viewer_playback();
+    let sync = policy.sync_to_clock.to_string();
     set(&sink, "sync", &sync);
+    // One frame late is still shown. Later than that is dropped, so a late
+    // clump cannot push every following picture back.
+    if policy.sync_to_clock && policy.leaky_queue && policy.playout_delay_ms > 0 {
+        let late_ns = policy.playout_delay_ms.saturating_mul(1_000_000);
+        set(&sink, "max-lateness", &late_ns.to_string());
+    }
     set(&sink, "force-aspect-ratio", "true");
     // Keyboard and mouse belong to our window, not the video sink.
     set(&sink, "handle-events", "false");
@@ -1025,6 +1031,25 @@ mod element_tests {
     }
 
     #[test]
+    fn game_on_this_computer_follows_viewer_playback() -> anyhow::Result<()> {
+        use gstreamer::prelude::*;
+
+        super::init()?;
+        let pipe = super::Pipe::parse("identity name=dec ! fakesink name=sink")?;
+        super::configure_client_video(&pipe, Profile::Game)?;
+        let policy = Profile::Game.viewer_playback();
+        let sink = pipe.get("sink")?;
+        assert_eq!(sink.property::<bool>("sync"), policy.sync_to_clock);
+        if policy.sync_to_clock {
+            assert_eq!(
+                sink.property::<i64>("max-lateness"),
+                policy.playout_delay_ms as i64 * 1_000_000
+            );
+        }
+        Ok(())
+    }
+
+    #[test]
     fn keeps_only_the_newest_picture_without_playout_delay() {
         let game = super::client_video("avdec_h264", Profile::Game);
         assert!(game.contains("name=dec ! queue max-size-buffers=1"));
@@ -1133,6 +1158,29 @@ mod element_tests {
         let fast = super::EncoderSettings::new(Profile::Game, false)
             .for_path(false, Duration::from_millis(10));
         assert_eq!(fast.initial_bitrate_kbps(), 30_000);
+    }
+
+    #[test]
+    fn wifi_uses_the_gentle_start_and_a_shorter_keyframe_budget() {
+        use std::time::Duration;
+
+        use crate::profile::PathHint;
+
+        let wifi = PathHint::new(true, Duration::from_millis(4)).with_wireless(true);
+        let work = super::EncoderSettings::from_policy(Profile::Work.encoder_policy(wifi));
+        let work_tuning = super::encoder_tuning("nvh264enc", work);
+        assert_eq!(prop(&work_tuning, "bitrate"), Some("12000"));
+        // 100 Mbit/s ceiling, 2 frames, 60 fps.
+        assert_eq!(prop(&work_tuning, "vbv-buffer-size"), Some("3333"));
+        let x264 = super::encoder_tuning("x264enc", work);
+        assert_eq!(prop(&x264, "vbv-buf-capacity"), Some("33"));
+
+        let game = super::EncoderSettings::from_policy(Profile::Game.encoder_policy(wifi));
+        let game_tuning = super::encoder_tuning("nvh264enc", game);
+        assert_eq!(prop(&game_tuning, "bitrate"), Some("12000"));
+        // 80 Mbit/s ceiling, 1 frame, 60 fps.
+        assert_eq!(prop(&game_tuning, "vbv-buffer-size"), Some("1333"));
+        assert_eq!(game.bitrate_kbps(), 80_000);
     }
 }
 

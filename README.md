@@ -760,17 +760,23 @@ saved per device.
   available bandwidth (up to 100 Mbit/s on direct LAN and 80 Mbit/s over
   Tailscale). It picks higher-quality encoder presets (`preset=p5`,
   `low-latency` on NVENC, `target-usage=4` on VA-API/QSV, `veryfast` on x264),
-  gives keyframes and redraw bursts a 4-frame VBV budget, and allows wider
+  gives keyframes and redraw bursts a 4-frame VBV budget (2 frames when
+  either computer is on Wi-Fi), and allows wider
   retransmit windows (180 ms host stale-frame age and up to 480 ms viewer
   reorder grace) so one lost frame can be retransmitted on a long-distance or
   relayed path. Audio waits up to 80 ms, which covers a jitter spike on hotel Wi-Fi.
 - **Game** focuses on minimum input-to-photon latency (up to 80 Mbit/s on
   direct LAN and 60 Mbit/s over Tailscale). It picks the fastest encoder
   presets (`preset=p3`, `ultra-low-latency` on NVENC, `target-usage=7` on
-  VA-API/QSV, `speed` on AMF, `ultrafast` on x264), holds a tight 2-frame VBV,
+  VA-API/QSV, `speed` on AMF, `ultrafast` on x264), holds a tight 2-frame VBV
+  (1 frame on Wi-Fi, or when the round trip is long),
   keeps a ~15% bandwidth headroom margin so queues stay empty, recovers
   quickly on stalls (60 ms stale-frame age and at most 60 ms viewer reorder
-  grace), starts in borderless fullscreen by default (`--windowed` or the
+  grace). On a Mac the picture waits one frame and is shown on that clock,
+  so a frame that arrives early does not make the next late one feel like a
+  hitch, and captured mouse motion is delivered as it happens instead of
+  combined into one event per screen refresh. It starts in borderless
+  fullscreen by default (`--windowed` or the
   launcher's **Fullscreen** switch overrides this), captures the mouse
   automatically so first-person and 3D games receive true relative deltas
   instead of absolute jumps (`Ctrl+Alt+G` releases or re-captures anytime, and
@@ -804,12 +810,15 @@ This build uses desktop protocol version 2. Both computers need it: an older
 build refuses its requests (sessions, power, files, previews and remote
 updates) with a version-mismatch error until it updates itself.
 
-Direct LAN desktop sessions start at 50 Mbit/s in Work mode and 45 Mbit/s in
-Game mode, while high-RTT non-LAN links (>= 30 ms) start at 12 Mbit/s before
-probing upward. The measured bitrate can be lower when little on screen
-changes. The host scales its QUIC send window to the mode and measured path
-round-trip time so high-speed links can saturate their capacity without letting
-multi-second queues build up.
+Direct LAN desktop sessions on Ethernet start at 50 Mbit/s in Work mode and
+45 Mbit/s in Game mode. If either computer is on Wi-Fi, or the link's round
+trip is long, the session starts at 12 Mbit/s and then probes up to the same
+ceiling. That keeps the first frames from filling an access point's queue.
+Desktop packets are marked as interactive video, so Wi-Fi can keep them ahead
+of bulk traffic. The measured bitrate can be lower when little on screen
+changes. The host scales its QUIC send window to the bitrate it is sending
+and the measured round-trip time, and widens the window as the bitrate climbs,
+so a fast link can still fill its capacity without opening a multi-second queue.
 
 The host and viewer choose hardware independently. On Linux, the host can use
 NVENC, VA-API, Intel Quick Sync or Vulkan Video. The viewer can also use NVDEC

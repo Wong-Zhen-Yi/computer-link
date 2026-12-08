@@ -39,8 +39,9 @@
 //! `Reply::Info` carries `HostBuild`, `RouteNote`, an optional remote update
 //! capability flag (false when missing). `Reply::Accepted` carries `FileFeatures`, then
 //! `InputFeatures`, then `MediaFeatures`, then `GamepadFeatures`. A desktop session's `Hello` carries
-//! `Viewer`, an empty `RouteNote`, then `MediaFeatures`; a forwarded
-//! performance sample's `Hello` carries empty ones of those, then the
+//! `Viewer`, an empty `RouteNote`, then `MediaFeatures`, then empty `Stages`
+//! and `TelemetryDetails` slots, then `LinkHint`. A forwarded
+//! performance sample's `Hello` carries empty ones of the first three, then the
 //! sample's `Stages` (`HelloExtensions`).
 //!
 //! Audio travels as QUIC datagrams: an 8-byte timestamp followed by one Opus
@@ -538,6 +539,14 @@ pub struct MediaFeatures {
     pub timings: bool,
 }
 
+/// The sixth extension on a desktop session's `Hello`, after `Stages` and
+/// `TelemetryDetails`. The viewer says its own hop is Wi-Fi. Older viewers
+/// send none, and the host also checks its own interface.
+#[derive(Debug, Default, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub struct LinkHint {
+    pub wireless: bool,
+}
+
 /// The fourth extension on `Reply::Accepted`, after `MediaFeatures`: whether
 /// the host can emulate virtual game controllers for Game sessions and return
 /// rumble feedback. Older hosts send none.
@@ -1027,13 +1036,16 @@ where
     Ok((msg, first, second, third, fourth))
 }
 
-/// Writes a desktop session `Hello` with `Viewer` and `MediaFeatures` in their
-/// wire slots (leaving `RouteNote` empty between them).
+/// Writes a desktop session `Hello` with `Viewer`, `MediaFeatures`, and
+/// `LinkHint` in their wire slots. `RouteNote`, `Stages`, and
+/// `TelemetryDetails` stay empty between them so each extension keeps the
+/// slot an older peer already reads.
 pub async fn write_session_hello(
     send: &mut quinn::SendStream,
     request: Request,
     viewer: Viewer,
     media: MediaFeatures,
+    link: LinkHint,
 ) -> Result<()> {
     write_msg_with(
         send,
@@ -1041,7 +1053,14 @@ pub async fn write_session_hello(
             version: VERSION,
             request,
         },
-        &(viewer, RouteNote::default(), media),
+        &(
+            viewer,
+            RouteNote::default(),
+            media,
+            crate::performance::Stages::default(),
+            Option::<crate::performance::TelemetryDetails>::None,
+            link,
+        ),
     )
     .await
 }
@@ -1302,7 +1321,8 @@ pub(crate) async fn write_probe_reply(
 
 /// Everything a `Hello` can carry after its body, each falling back to its
 /// default when the peer sent none: `Viewer`, `RouteNote`, `MediaFeatures`,
-/// a forwarded performance sample's `Stages`, then optional `TelemetryDetails`.
+/// a forwarded performance sample's `Stages`, optional `TelemetryDetails`,
+/// then `LinkHint`.
 #[derive(Debug, Default, Clone)]
 pub struct HelloExtensions {
     pub viewer: Viewer,
@@ -1310,6 +1330,7 @@ pub struct HelloExtensions {
     pub media: MediaFeatures,
     pub stages: crate::performance::Stages,
     pub details: Option<crate::performance::TelemetryDetails>,
+    pub link: LinkHint,
 }
 
 /// Reads a connection's `Hello` and its extensions.
@@ -1326,7 +1347,8 @@ fn split_hello(body: &[u8]) -> Result<(Hello, HelloExtensions)> {
     let (route_note, rest) = take_extension(rest);
     let (media, rest) = take_extension(rest);
     let (stages, rest) = take_extension(rest);
-    let (details, _) = take_extension(rest);
+    let (details, rest) = take_extension(rest);
+    let (link, _) = take_extension(rest);
     Ok((
         hello,
         HelloExtensions {
@@ -1335,6 +1357,7 @@ fn split_hello(body: &[u8]) -> Result<(Hello, HelloExtensions)> {
             media,
             stages,
             details,
+            link,
         },
     ))
 }
@@ -1680,6 +1703,47 @@ mod tests {
         let (_, files, input): (Reply, FileFeatures, InputFeatures) =
             split_ext2(&new_reply).unwrap();
         assert!(files.resume && input.text);
+    }
+
+    #[test]
+    fn link_hint_is_optional_and_does_not_move_earlier_hello_slots() {
+        let viewer = Viewer {
+            max_fps: 60,
+            cursor: true,
+        };
+        let old_hello = body(
+            &session_hello(),
+            &(
+                viewer,
+                RouteNote::default(),
+                MediaFeatures { timings: true },
+            ),
+        );
+        let new_hello = body(
+            &session_hello(),
+            &(
+                viewer,
+                RouteNote::default(),
+                MediaFeatures { timings: true },
+                crate::performance::Stages::default(),
+                Option::<crate::performance::TelemetryDetails>::None,
+                LinkHint { wireless: true },
+            ),
+        );
+
+        let (_, ext) = split_hello(&new_hello).unwrap();
+        assert!(ext.link.wireless);
+        assert!(ext.media.timings);
+        assert_eq!(ext.viewer.max_fps, 60);
+        let (_, ext) = split_hello(&old_hello).unwrap();
+        assert!(!ext.link.wireless);
+        assert!(ext.media.timings);
+
+        // An older host still reads the viewer's frame rate and timing ask.
+        let (_, seen, _, media): (Hello, Viewer, RouteNote, MediaFeatures) =
+            split_ext3(&new_hello).unwrap();
+        assert_eq!(seen.max_fps, 60);
+        assert!(seen.cursor && media.timings);
     }
 
     #[test]

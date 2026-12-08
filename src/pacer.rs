@@ -56,8 +56,9 @@ const JITTER_DEBOUNCE_US: f64 = 2_500.0;
 #[derive(Debug, Clone, Copy)]
 pub struct Config {
     pub policy: PacerPolicy,
-    /// The bitrate the session starts at. Usually `max_kbps`, or lower on
-    /// high-RTT non-LAN links so startup doesn't flood a slow connection.
+    /// The bitrate the session starts at. Lower on Wi-Fi and on high-RTT
+    /// links so startup doesn't flood a slow connection. The ceiling is
+    /// `max_kbps`.
     pub initial_kbps: u32,
     /// The bitrate the session never exceeds.
     pub max_kbps: u32,
@@ -1523,6 +1524,52 @@ mod tests {
         assert!(
             kbps >= 55_000,
             "100 Mbit/s Wi-Fi collapsed to {kbps} kbit/s under airtime jitter"
+        );
+    }
+
+    #[test]
+    fn wireless_start_queues_less_on_a_slow_link_and_still_climbs_on_a_fast_one() {
+        let rtt = 3 * MS;
+        let cable = PathHint::new(true, rtt);
+        let wifi = cable.with_wireless(true);
+        let mut wired = Sim::with_profile(
+            Profile::Game,
+            20.0,
+            3,
+            Config::for_path(Profile::Game, cable),
+        );
+        let mut wireless = Sim::with_profile(
+            Profile::Game,
+            20.0,
+            3,
+            Config::for_path(Profile::Game, wifi),
+        );
+        wired.run(3_000);
+        wireless.run(3_000);
+        let (wired_shown, wired_p95) = wired.shown_since(Duration::from_millis(200));
+        let (wifi_shown, wifi_p95) = wireless.shown_since(Duration::from_millis(200));
+        assert!(wired_shown >= 140, "wired showed {wired_shown}");
+        assert!(wifi_shown >= 140, "wifi showed {wifi_shown}");
+        assert!(
+            wifi_p95 < wired_p95,
+            "Wi-Fi start p95 {wifi_p95:?} was not under the wired start {wired_p95:?}"
+        );
+
+        let mut fast = Sim::with_profile(
+            Profile::Game,
+            100.0,
+            2,
+            Config::for_path(Profile::Game, wifi),
+        );
+        fast.run(12_000);
+        let kbps = fast.bitrate_since(Duration::from_secs(6));
+        assert!(
+            kbps >= 45_000,
+            "fast Wi-Fi stayed at {kbps} kbit/s instead of climbing from the 12 Mbit/s start"
+        );
+        assert_eq!(
+            Profile::Game.encoder_policy(wifi).max_kbps,
+            Profile::Game.encoder_policy(cable).max_kbps
         );
     }
 
