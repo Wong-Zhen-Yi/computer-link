@@ -40,7 +40,8 @@ partly tested. The Windows host and client are experimental and untested.
 | `src/client/stats_border.rs`, `src/client/stats_hud.rs` | Displays live streaming statistics in the Linux viewer's right video border when pillarbox space exists, plus a cross-platform `Ctrl+Alt+S` toggleable input-transparent stats HUD (reusing `fullscreen_bar::OverlaySurface` on Linux X11, Windows Win32, and macOS AppKit) |
 | `src/gui/terminal.rs` | The Terminal pane and its interactive OpenSSH process |
 | `src/gui/` | Launcher window: layout, the device list and its keyboard navigation, outgoing sessions in the sidebar gap under that list, the narrow window's filter + Device menu (grouped like the sidebar, closed value shows hosting state, **This computer** under an open heading) and the activity bar's error headlines (`view.rs`), the Screen card with **Preview** | **Choose Monitor** (`screen.rs`, `choose_monitor.rs`; Preview is the live JPEG, Choose Monitor shows the host's display layout—click a panel or chip to set capture, same store as the connection-row Monitor combo—draws GPU-backed virtual displays as tangible layout monitors, and pauses the preview), the File transfers card's Send and Get lanes and running transfers (`transfers.rs`) and the Get lane's received-files list (`receiver.rs`), the Host settings modal (`dialogs.rs`), Check for updates (`updates.rs`), colours and fonts (`theme.rs`, which the Chrome extension's `popup.css` copies), painted controls and icons, and the dialog frame and title row every dialog shares (`widgets.rs`) |
-| `src/virtual_display/` | GPU-backed virtual monitors (dummy displays) for headless gaming: Windows Virtual Display Driver install/count/GPU plus CCD auto-extend after apply, Linux managed EDID / connector force, macOS unsupported; `cl monitors virtual` and `Request::VirtualDisplay` |
+| `src/monitors.rs` | `cl monitors list` / MCP `list_monitors`: local `displays::report` or remote Tailscale probe, plus virtual-display status when supported; clap nests `cl monitors virtual` |
+| `src/virtual_display/` | GPU-backed virtual monitors (dummy displays) for headless gaming: Windows Virtual Display Driver install/count/GPU plus CCD auto-extend after apply, Linux managed EDID / connector force, macOS unsupported; `cl monitors virtual`, MCP `virtual_display`, and `Request::VirtualDisplay` |
 | `src/hosting/`, `src/settings.rs` | Background host supervision, shared local control codec (`control.rs`), OS backends (`linux.rs`, `macos.rs`, `windows.rs`), startup registration, and shared settings. macOS uses per-user Aqua LaunchAgents (`com.computer-link.host` with `ProcessType=Interactive`, `com.computer-link.power`) and a stable install under Application Support |
 | `src/hosting/windows.rs`, `src/tray.rs` | Windows background hosting: Run-key startup (Task Manager's Startup apps), named-pipe control, a job object for the managed host, and the tray icon |
 | `src/tailnet.rs`, `src/net.rs`, `src/peer.rs` | Tailscale identity, CLI calls (`status`, `whois`, `debug prefs`, `up`/`down`/`set`/`login`, serialized only on macOS, where the CLI rejects concurrent calls), the host's `whois` cache (`Authorized`), QUIC transport (`net`), and shared peer connection opening (`peer`: `auto`/`lan`/`tailscale` route fallback, multipath lanes, link labeling, traffic profile sizing, and one-shot Tailscale RPC) |
@@ -1386,7 +1387,10 @@ agent to read. Only unknown tools and methods are JSON-RPC errors.
 
 Most tools add no new listener. `list_devices`, `send_files` and `sync_folder`
 call the same code as `cl devices`, `cl send` and `cl sync`
-(`client::survey`, `transfer::Target`, `sync::once`). `start_session` starts a
+(`client::survey`, `transfer::Target`, `sync::once`). `list_monitors` uses
+`monitors::snapshot` (local `displays::report` or `client::probe`).
+`virtual_display` calls the same helpers as `cl monitors virtual`
+(`virtual_display::request` / `add_one` / `remove_one`). `start_session` starts a
 detached `cl connect`, logs to a file, and waits up to 25 s for the
 `connected to ` line or for the process to exit. `open_launcher` is
 `launcher::open_detached`. `launch_app` sends `Request::Launch` when the

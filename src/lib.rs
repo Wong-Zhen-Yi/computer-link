@@ -22,6 +22,7 @@ mod launcher;
 mod load;
 mod mcp;
 mod media;
+mod monitors;
 mod net;
 mod pacer;
 mod peer;
@@ -76,23 +77,6 @@ struct Cli {
     skip_checks: bool,
     #[command(subcommand)]
     command: Option<Command>,
-}
-
-#[derive(Subcommand, Debug)]
-enum MonitorsCommand {
-    /// GPU-backed virtual displays for headless gaming (up to four).
-    Virtual {
-        #[command(subcommand)]
-        command: virtual_display::Command,
-    },
-}
-
-impl MonitorsCommand {
-    async fn run(self) -> Result<()> {
-        match self {
-            Self::Virtual { command } => command.run().await,
-        }
-    }
 }
 
 #[derive(Subcommand)]
@@ -278,10 +262,10 @@ enum Command {
         #[command(subcommand)]
         action: power::Command,
     },
-    /// Arrange monitors and GPU-backed virtual displays (dummy monitors).
+    /// List monitors and manage GPU-backed virtual displays (dummy monitors).
     Monitors {
         #[command(subcommand)]
-        command: MonitorsCommand,
+        command: monitors::Command,
     },
     /// Run the phone power service independently of desktop hosting.
     PowerAgent {

@@ -22,7 +22,8 @@ use serde::Deserialize;
 use serde_json::{Value, json};
 
 use crate::lan::Route;
-use crate::{client, launcher, proto, sync, transfer};
+use crate::virtual_display::{self, VirtualDisplayCommand};
+use crate::{client, launcher, monitors, proto, sync, transfer};
 
 /// The name agents list the server under.
 pub const NAME: &str = "computer-link";
@@ -42,7 +43,10 @@ const SESSION_WAIT: Duration = Duration::from_secs(25);
 
 const INSTRUCTIONS: &str = "Computer Link connects this computer to the user's own \
 devices on their Tailscale tailnet. Call list_devices first to find device names and which ones \
-are hosting. send_files copies local files or folders to a device. get_files downloads files or \
+are hosting. list_monitors lists a device's connected monitors (and virtual-display status when \
+supported); use screen indexes with start_session's monitor argument. virtual_display manages \
+GPU-backed dummy monitors on a hosting device (status, install, set_count, add, remove, set_gpu). \
+send_files copies local files or folders to a device. get_files downloads files or \
 folders from a device to this computer. sync_folder mirrors a folder to or from \
 a device, copying only what changed. run_command runs a shell command over \
 SSH on one of the user's devices and returns its exit status and output. On Windows it wraps \
@@ -456,6 +460,65 @@ fn tools() -> Value {
                 "openWorldHint": false,
             },
         },
+        {
+            "name": "list_monitors",
+            "title": "List monitors",
+            "description": "List connected monitors on this computer or a hosting Tailscale device, \
+                including geometry, primary flag, and GPU virtual-display status when the host \
+                supports it. Use screen index values with start_session's monitor argument. Omit \
+                device to list this computer.",
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "device": {
+                        "type": "string",
+                        "description": "Device name from list_devices, MagicDNS name or Tailscale IP. \
+                            Omit for this computer.",
+                    },
+                    "port": port_schema(),
+                },
+            },
+            "annotations": { "readOnlyHint": true, "openWorldHint": false },
+        },
+        {
+            "name": "virtual_display",
+            "title": "Manage virtual displays",
+            "description": "Manage GPU-backed virtual (dummy) monitors on this computer or a hosting \
+                device: status, install (Windows driver), set_count (0–4), add, remove, or set_gpu. \
+                Same actions as `cl monitors virtual`. Omit device for this computer.",
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "action": {
+                        "type": "string",
+                        "enum": ["status", "install", "set_count", "add", "remove", "set_gpu"],
+                        "description": "Virtual display action to run.",
+                    },
+                    "device": {
+                        "type": "string",
+                        "description": "Device name from list_devices. Omit for this computer.",
+                    },
+                    "count": {
+                        "type": "integer",
+                        "minimum": 0,
+                        "maximum": virtual_display::MAX as i64,
+                        "description": "Required for set_count: how many virtual displays (0–4).",
+                    },
+                    "name": {
+                        "type": "string",
+                        "description": "Required for set_gpu: DXGI / adapter name on Windows.",
+                    },
+                    "port": port_schema(),
+                },
+                "required": ["action"],
+            },
+            "annotations": {
+                "readOnlyHint": false,
+                "destructiveHint": false,
+                "idempotentHint": false,
+                "openWorldHint": false,
+            },
+        },
     ])
 }
 
@@ -477,6 +540,8 @@ fn call(params: &Value, runtime: &tokio::runtime::Runtime) -> Result<Value, (i64
         "launch_app" => parse(args).and_then(|a| runtime.block_on(launch::run(a))),
         "start_session" => parse(args).and_then(start_session),
         "open_launcher" => open_launcher(),
+        "list_monitors" => parse(args).and_then(|a| runtime.block_on(list_monitors(a))),
+        "virtual_display" => parse(args).and_then(|a| runtime.block_on(virtual_display_tool(a))),
         _ => return Err((INVALID_PARAMS, format!("unknown tool `{name}`"))),
     };
     let (text, failed) = match outcome {
@@ -547,6 +612,69 @@ async fn list_devices(args: PortArgs) -> Result<Reply> {
         "devices": list,
     }))?;
     Reply::ok(text)
+}
+
+#[derive(Deserialize)]
+struct ListMonitorsArgs {
+    device: Option<String>,
+    #[serde(default = "default_port")]
+    port: u16,
+}
+
+async fn list_monitors(args: ListMonitorsArgs) -> Result<Reply> {
+    let port = check_port(args.port)?;
+    let snap = monitors::snapshot(args.device.as_deref(), port).await?;
+    Reply::ok(serde_json::to_string_pretty(&snap.to_json())?)
+}
+
+#[derive(Deserialize)]
+struct VirtualDisplayArgs {
+    action: String,
+    device: Option<String>,
+    count: Option<u8>,
+    name: Option<String>,
+    #[serde(default = "default_port")]
+    port: u16,
+}
+
+async fn virtual_display_tool(args: VirtualDisplayArgs) -> Result<Reply> {
+    let port = check_port(args.port)?;
+    let device = args.device.as_deref();
+    let state = match args.action.as_str() {
+        "status" => virtual_display::request(device, port, VirtualDisplayCommand::Status).await?,
+        "install" => virtual_display::request(device, port, VirtualDisplayCommand::Install).await?,
+        "set_count" => {
+            let count = args.count.context("set_count requires count (0–4)")?;
+            virtual_display::request(device, port, VirtualDisplayCommand::SetCount { count })
+                .await?
+        }
+        "add" => virtual_display::add_one(device, port).await?,
+        "remove" => virtual_display::remove_one(device, port).await?,
+        "set_gpu" => {
+            let name = args
+                .name
+                .filter(|n| !n.is_empty())
+                .context("set_gpu requires name (DXGI / adapter name)")?;
+            virtual_display::request(device, port, VirtualDisplayCommand::SetGpu { name }).await?
+        }
+        other => bail!(
+            "action must be status, install, set_count, add, remove or set_gpu, not `{other}`"
+        ),
+    };
+    Reply::ok(serde_json::to_string_pretty(&json!({
+        "supported": state.supported,
+        "installed": state.installed,
+        "count": state.count,
+        "max": state.max,
+        "gpu": state.gpu,
+        "displays": state.displays.iter().map(|d| json!({
+            "index": d.index,
+            "width": d.width,
+            "height": d.height,
+            "hz": d.hz,
+        })).collect::<Vec<_>>(),
+        "message": state.message,
+    }))?)
 }
 
 #[derive(Deserialize)]
@@ -986,7 +1114,9 @@ mod tests {
                 "run_command",
                 "launch_app",
                 "start_session",
-                "open_launcher"
+                "open_launcher",
+                "list_monitors",
+                "virtual_display",
             ]
         );
         for tool in tools.as_array().unwrap() {
