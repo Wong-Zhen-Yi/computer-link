@@ -51,7 +51,7 @@ partly tested. The Windows host and client are experimental and untested.
 | `src/lan/saved.rs` | Saved LAN pairings: the host's lasting certificate and issued LAN keys, and the viewer's saved hosts, so the LAN works without Tailscale |
 | `src/power.rs`, `src/gui/power.rs` | Power requests, Wake-on-LAN broadcasts, and the launcher's per-device controls, including the **Wake** button that replaces **Connect** for an offline device with a saved MAC address, and the Power dialog's watch on the device list for the computer coming online or going offline afterwards |
 | `src/gui/internet_sharing.rs`, `src/gui/internet_sharing/{linux,windows}.rs` | Launcher toggle that shares internet on a dedicated Ethernet port. Linux: reads and manages a persistent NetworkManager shared IPv4 profile per port through `nmcli`. NetworkManager provides DHCP, DNS and NAT and autoconnects after reboot, and turning sharing off deletes the profile. Windows: Internet Connection Sharing through the `HNetCfg.HNetShare` COM object in an elevated PowerShell. The uplink is the adapter with the lowest-metric IPv4 default route (not Tailscale). It sets `EnableRebootPersistConnection` and starts the SharedAccess service automatically. Status is read without elevation: a port is shared when its saved TCP/IP settings hold the ICS scope address. Both refuse only the port that carries the preferred non-VPN IPv4 default route, so a port with a backup gateway can still be shared. On Linux the dialog warns when ufw is on with its default forward policy, which drops the shared traffic. |
-| `src/phone.rs`, `src/phone/pairing.rs`, `src/phone/status.rs`, `src/gui/phone.rs`, `web/power/` | Tailscale HTTP power panel, browser enrollment and launcher pairing, and selected-computer status (Probe + one Load). The relay persists SHA-256 digests of pairing codes and browser credentials and converts legacy tokens on the next pairing-store write |
+| `src/phone.rs`, `src/phone/status.rs`, `src/gui/phone.rs`, `web/power/` | Tailscale HTTP phone controller (whois same-owner auth): fixed no-scroll pages for Power, Monitors (layout + virtual displays), and Settings; selected-computer status (Probe + Load + displays); `POST /power/virtual-display` proxies `Request::VirtualDisplay` |
 | `src/proto.rs`, `src/profile.rs` | Wire framing and remote mode policies (`Work`, `Game`, hidden `Video`): encoder tier and bitrate bounds, pacer thresholds, transport send window, viewer reorder grace, and playback policy |
 | `src/routes.rs` | The "Connect over" choice for each other computer (`routes.json`, shared by the launcher and the host process), swapped with that computer on every launcher probe (`RouteNote`) so both keep the newer one |
 | `src/media.rs`, `src/host/`, `src/client.rs` | Desktop capture, audio, input (`host/input.rs`), clipboard (`host/clipboard.rs`), update propagation (`host/updates.rs`), GUI launch (`host/launch.rs`), and playback, including the viewer's contrast and color on an OpenGL sink |
@@ -613,7 +613,7 @@ launcher keeps the target's MAC address and optional relay in its preferences.
 Power protocol variants are appended so existing wire tags stay compatible.
 `Power::Restart` follows `Power::Wake` in the action enum.
 
-### Phone pairing
+### Phone power panel
 
 The separate `cl power-agent` process serves the power panel on its
 Tailscale IPv4 address and configured TCP port. On Linux and Windows,
@@ -623,40 +623,40 @@ Run-key entry, so Task Manager lists `computer-link` once: `background-host --lo
 starts the agent, then hosts only if Host at sign-in is on. The browser uses HTTP inside Tailscale’s encrypted
 WireGuard tunnel. The host checks the connecting address with Tailscale
 before it handles any HTTP requests and accepts only untagged devices from
-the same account. The agent rebinds when the local Tailscale identity or
-configured port changes.
+the same account. That whois check is the only browser access control; there is
+no enrollment code or session token. The agent rebinds when the local Tailscale
+identity or configured port changes.
 
-The launcher creates a reusable enrollment code in the local Computer Link data
-directory. It has no expiry and stays until the launcher generates a new code or
-unpairs all phones. It displays both a QR code and a copyable URL with the code in the
-fragment. Each browser redeems the code by POST and gets its own session token,
-which has no expiry. Re-pairing from a browser that already sends a valid session
-returns that same token, so a second tap does not orphan a slot. The browser
-stores the token in origin-scoped local storage, so pairing survives closing the
-tab, and sends it in the Authorization header for API and pair requests. The
-listener is bound to the Tailscale IPv4 address, and `accepts_peer` refuses any
-peer outside the tailnet (loopback, LAN and public addresses). Codes and sessions
-are scoped to the host address, port and Tailscale user. The launcher can revoke
-all sessions, and serialized updates prevent concurrent writes. At most 32
-sessions are kept; the oldest is dropped when a new phone pairs past that cap.
-The server checks the exact origin and JSON content type for POSTs. The browser
-keeps the selected computer, its Computer Link port and its Wake-on-LAN MAC
-address in local storage.
+The launcher **Phone panel** dialog shows a QR code and copyable URL for
+`http://{tailscale-ipv4}:{port}/power/` with no fragment. Any phone already on
+the same Tailscale account can open it. The listener is bound to the Tailscale
+IPv4 address, and `accepts_peer` refuses any peer outside the tailnet (loopback,
+LAN and public addresses). The server checks the exact origin and JSON content
+type for POSTs. The browser keeps the selected computer, its Computer Link port
+and its Wake-on-LAN MAC address in local storage.
 
-The panel lists same-owner computers from Tailscale, including offline ones,
-with each row's Tailscale `online` flag. For the selected computer, a paired
+The browser is a fixed, no-scroll controller with bottom tabs for **Power**,
+**Monitors**, and **Settings**. Power keeps computer select, status, hardware
+tiles and power actions. Monitors shows the host display layout from Probe and
+virtual-display count controls. Settings holds MAC address and port. The panel
+lists same-owner computers from Tailscale, including offline ones, with each
+row's Tailscale `online` flag. For the selected computer,
 `GET /power/status?address=&port=` has the relay Probe that host over QUIC
 (5 s budget) and, when Probe succeeds, take one `Load` reading (`HostLoad` +
-`HostHardware`, no Activity list). The browser polls that endpoint about every
-two seconds while the tab is visible. Sleep, shutdown and restart run locally
-for the relay or use the target's power agent over HTTP. The native endpoint
-requires a non-safelisted identifying header, accepts no browser Origin, and
-uses the same-owner Tailscale check before dispatch. Clients can fall back to
-the existing QUIC power request for older hosts when the agent is absent or
-explicitly rejects the route. Wake sends the magic packet from the relay's LAN,
-so the relay must stay online separately from the sleeping computer. The
-panel never opens a desktop session or claims its slot. The retired
-`Request::RetiredPhoneLink` and matching reply keep their existing wire tags.
+`HostHardware`, no Activity list) and include `HostDisplays` plus the
+virtual-display capability flag from Probe. The browser polls that endpoint
+about every two seconds while the tab is visible.
+`POST /power/virtual-display` proxies `Request::VirtualDisplay` (status,
+install, set count) over QUIC, or runs locally when the target is the relay.
+Sleep, shutdown and restart run locally for the relay or use the target's power
+agent over HTTP. The native endpoint requires a non-safelisted identifying
+header, accepts no browser Origin, and uses the same-owner Tailscale check
+before dispatch. Clients can fall back to the existing QUIC power request for
+older hosts when the agent is absent or explicitly rejects the route. Wake
+sends the magic packet from the relay's LAN, so the relay must stay online
+separately from the sleeping computer. The panel never opens a desktop session
+or claims its slot. The retired `Request::RetiredPhoneLink` and matching reply
+keep their existing wire tags.
 
 ## Host lifecycle and launcher
 

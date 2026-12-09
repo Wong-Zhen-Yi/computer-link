@@ -1,8 +1,6 @@
 "use strict";
 
 const byId = id => document.getElementById(id);
-const enrollment = byId("enrollment");
-const controls = byId("controls");
 const device = byId("device");
 const mac = byId("mac");
 const port = byId("port");
@@ -15,30 +13,37 @@ const refresh = byId("refresh");
 const confirm = byId("confirm");
 const computerStatus = byId("computer-status");
 const hardware = byId("hardware");
+const pageTitle = byId("page-title");
+const monitorTarget = byId("monitor-target");
+const monitorStatus = byId("monitor-status");
+const monitorLayout = byId("monitor-layout");
+const monitorChips = byId("monitor-chips");
+const virtualNote = byId("virtual-note");
+const virtualCountLabel = byId("virtual-count-label");
+const virtualMinus = byId("virtual-minus");
+const virtualPlus = byId("virtual-plus");
+const virtualInstall = byId("virtual-install");
+const virtualList = byId("virtual-list");
+const settingsTarget = byId("settings-target");
+const wakeNote = byId("wake-note");
 
-let code = location.hash.slice(1);
-if (location.hash) history.replaceState(null, "", location.pathname);
+const PAGE_TITLES = { power: "Power", monitors: "Monitors", settings: "Settings" };
 
 let computers = [];
 let busy = false;
 let settings = {};
-const sessionKey = "ord-power-session";
-let session = "";
 let statusGeneration = 0;
 let statusTimer = 0;
 let lastHardware = null;
+let lastReading = null;
+let virtualState = null;
+let virtualBusy = false;
+let currentPage = "power";
+
 try {
-  // The pairing is permanent until the launcher unpairs all phones, so the
-  // token lives in localStorage. Older builds kept it in sessionStorage.
-  session = localStorage.getItem(sessionKey) || "";
-  if (!session) {
-    session = sessionStorage.getItem(sessionKey) || "";
-    if (session) {
-      localStorage.setItem(sessionKey, session);
-      sessionStorage.removeItem(sessionKey);
-    }
-  }
   settings = JSON.parse(localStorage.getItem("ord-power-settings")) || {};
+  localStorage.removeItem("ord-power-session");
+  sessionStorage.removeItem("ord-power-session");
 } catch {
   // Settings are optional when browser storage is unavailable.
 }
@@ -60,34 +65,40 @@ function showStatus(message, error = false) {
   status.dataset.error = error;
 }
 
-function showDevice() {
-  const target = computers[device.selectedIndex];
-  if (!target) return;
-  const saved = settings[target.address];
-  mac.value = saved?.mac ?? "";
-  port.value = saved?.port || target.port;
-  byId("wake-note").textContent = target.relay
-    ? "This computer serves the panel. To wake it, pair with another awake computer running Computer Link on its LAN."
-    : "Wake sends a packet from the relay. The relay must share this computer’s LAN, and Wake-on-LAN must be enabled.";
-  updateButtons();
-  lastHardware = null;
-  void refreshComputerStatus();
+function selectedTarget() {
+  return computers[device.selectedIndex] || null;
+}
+
+function targetPort(target) {
+  if (!target) return 47820;
+  if (target.relay) return target.port;
+  return port.valueAsNumber || target.port;
 }
 
 function updateButtons() {
-  const target = computers[device.selectedIndex];
+  const target = selectedTarget();
   for (const element of [device, sleep, restart, shutdown, refresh]) {
     element.disabled = busy;
   }
   mac.disabled = port.disabled = wake.disabled = busy || !target || target.relay;
+  updateVirtualButtons();
+}
+
+function updateVirtualButtons() {
+  const target = selectedTarget();
+  const capable = !!(lastReading && lastReading.reachable && lastReading.virtual_display);
+  const state = virtualState;
+  const count = state?.count ?? 0;
+  const max = state?.max ?? 4;
+  virtualMinus.disabled = virtualBusy || busy || !capable || !state || count <= 0;
+  virtualPlus.disabled = virtualBusy || busy || !capable || !state || count >= max;
+  virtualInstall.hidden = !capable || !state || state.installed || !state.supported;
+  virtualInstall.disabled = virtualBusy || busy || !capable;
 }
 
 async function fetchPanel(path, body) {
   const headers = {};
   if (body !== undefined) headers["Content-Type"] = "application/json";
-  // Pairing also sends the session so a re-pair reuses that slot instead of
-  // allocating another permanent credential.
-  if (session) headers.Authorization = "Bearer " + session;
   const response = await fetch("/power/" + path, {
     method: body === undefined ? "GET" : "POST",
     headers,
@@ -191,32 +202,234 @@ function renderComputerStatus(reading, updating) {
   }
 }
 
+function showDevice() {
+  const target = selectedTarget();
+  if (!target) return;
+  const saved = settings[target.address];
+  mac.value = saved?.mac ?? "";
+  port.value = saved?.port || target.port;
+  wakeNote.textContent = target.relay
+    ? "Relay selected — open this panel on another awake LAN computer to wake it."
+    : "";
+  const name = target.name + (target.relay ? " (relay)" : "");
+  monitorTarget.textContent = name;
+  settingsTarget.textContent = name;
+  updateButtons();
+  lastHardware = null;
+  lastReading = null;
+  virtualState = null;
+  void refreshComputerStatus();
+  if (currentPage === "monitors") void refreshVirtualState();
+}
+
+function setPage(page) {
+  currentPage = page;
+  pageTitle.textContent = PAGE_TITLES[page] || page;
+  for (const section of document.querySelectorAll(".page")) {
+    section.hidden = section.dataset.page !== page;
+  }
+  for (const tab of document.querySelectorAll(".tab")) {
+    tab.classList.toggle("active", tab.dataset.tab === page);
+  }
+  if (page === "monitors") void refreshVirtualState();
+}
+
+function paintMonitorLayout(screens) {
+  monitorLayout.replaceChildren();
+  if (!screens?.length) {
+    monitorLayout.hidden = true;
+    return;
+  }
+  monitorLayout.hidden = false;
+  let minX = Infinity, minY = Infinity, maxX = -Infinity, maxY = -Infinity;
+  for (const screen of screens) {
+    minX = Math.min(minX, screen.x);
+    minY = Math.min(minY, screen.y);
+    maxX = Math.max(maxX, screen.x + screen.width);
+    maxY = Math.max(maxY, screen.y + screen.height);
+  }
+  const boundsW = Math.max(1, maxX - minX);
+  const boundsH = Math.max(1, maxY - minY);
+  const pad = 8;
+  const box = monitorLayout.getBoundingClientRect();
+  const innerW = Math.max(1, box.width - pad * 2);
+  const innerH = Math.max(1, box.height - pad * 2);
+  const scale = Math.min(innerW / boundsW, innerH / boundsH);
+  const offsetX = pad + (innerW - boundsW * scale) / 2;
+  const offsetY = pad + (innerH - boundsH * scale) / 2;
+  for (const screen of screens) {
+    const el = document.createElement("div");
+    el.className = "screen" + (screen.primary ? " primary" : "");
+    el.style.left = offsetX + (screen.x - minX) * scale + "px";
+    el.style.top = offsetY + (screen.y - minY) * scale + "px";
+    el.style.width = Math.max(24, screen.width * scale) + "px";
+    el.style.height = Math.max(16, screen.height * scale) + "px";
+    el.textContent = screen.name;
+    monitorLayout.append(el);
+  }
+}
+
+function renderMonitors(reading) {
+  const screens = reading?.displays?.screens || [];
+  if (!reading?.reachable) {
+    monitorStatus.textContent = reading?.online === false
+      ? "Computer is offline."
+      : "Computer Link is not hosting — monitors unavailable.";
+    monitorLayout.hidden = true;
+    monitorChips.hidden = true;
+    virtualNote.textContent = "Host must be online and hosting.";
+    virtualCountLabel.textContent = "—";
+    virtualList.hidden = true;
+    updateVirtualButtons();
+    return;
+  }
+  if (!screens.length) {
+    monitorStatus.textContent = "Host has not reported monitors yet.";
+    monitorLayout.hidden = true;
+    monitorChips.hidden = true;
+  } else {
+    monitorStatus.textContent = screens.length + " display" + (screens.length === 1 ? "" : "s");
+    paintMonitorLayout(screens);
+    monitorChips.hidden = false;
+    monitorChips.replaceChildren(...screens.slice(0, 4).map(screen => {
+      const chip = document.createElement("span");
+      chip.className = "chip";
+      chip.textContent = screen.name
+        + " " + screen.width + "×" + screen.height
+        + (screen.primary ? " · primary" : "");
+      return chip;
+    }));
+  }
+  if (!reading.virtual_display) {
+    virtualNote.textContent = "This host does not support virtual displays yet.";
+    virtualCountLabel.textContent = "—";
+    virtualList.hidden = true;
+  } else if (virtualState) {
+    renderVirtualState(virtualState);
+  } else {
+    virtualNote.textContent = "Loading virtual displays…";
+    virtualCountLabel.textContent = "…";
+  }
+  updateVirtualButtons();
+}
+
+function renderVirtualState(state) {
+  virtualState = state;
+  virtualCountLabel.textContent = state.count + " / " + state.max;
+  if (!state.supported) {
+    virtualNote.textContent = state.message || "Virtual displays are not supported on this host.";
+  } else if (!state.installed) {
+    virtualNote.textContent = state.message || "Install the virtual display driver first.";
+  } else {
+    virtualNote.textContent = state.message || "GPU-backed dummy monitors for headless gaming.";
+  }
+  if (state.displays?.length) {
+    virtualList.hidden = false;
+    virtualList.replaceChildren(...state.displays.map(display => {
+      const row = document.createElement("div");
+      row.className = "row";
+      row.textContent = "#" + display.index + " · "
+        + display.width + "×" + display.height + " @" + display.hz + " Hz";
+      return row;
+    }));
+  } else {
+    virtualList.hidden = true;
+    virtualList.replaceChildren();
+  }
+  updateVirtualButtons();
+}
+
+async function refreshVirtualState() {
+  const target = selectedTarget();
+  if (!target || currentPage !== "monitors") return;
+  if (!lastReading?.reachable || !lastReading.virtual_display) {
+    renderMonitors(lastReading);
+    return;
+  }
+  virtualBusy = true;
+  updateVirtualButtons();
+  try {
+    const response = await fetchPanel("virtual-display", {
+      address: target.address,
+      port: targetPort(target),
+      action: "status",
+    });
+    renderVirtualState(await response.json());
+  } catch (error) {
+    virtualNote.textContent = error.message || "Virtual displays unavailable.";
+    virtualState = null;
+  } finally {
+    virtualBusy = false;
+    updateVirtualButtons();
+  }
+}
+
+async function setVirtualCount(count) {
+  const target = selectedTarget();
+  if (!target || virtualBusy) return;
+  virtualBusy = true;
+  updateVirtualButtons();
+  showStatus("Updating virtual displays…");
+  try {
+    const response = await fetchPanel("virtual-display", {
+      address: target.address,
+      port: targetPort(target),
+      action: "set_count",
+      count,
+    });
+    renderVirtualState(await response.json());
+    showStatus("Virtual displays updated.");
+    void refreshComputerStatus();
+  } catch (error) {
+    showStatus(error.message || "Could not update virtual displays.", true);
+  } finally {
+    virtualBusy = false;
+    updateVirtualButtons();
+  }
+}
+
+async function installVirtualDriver() {
+  const target = selectedTarget();
+  if (!target || virtualBusy) return;
+  virtualBusy = true;
+  updateVirtualButtons();
+  showStatus("Installing virtual display driver…");
+  try {
+    const response = await fetchPanel("virtual-display", {
+      address: target.address,
+      port: targetPort(target),
+      action: "install",
+    });
+    renderVirtualState(await response.json());
+    showStatus("Driver install finished.");
+  } catch (error) {
+    showStatus(error.message || "Could not install driver.", true);
+  } finally {
+    virtualBusy = false;
+    updateVirtualButtons();
+  }
+}
+
 async function refreshComputerStatus() {
-  const target = computers[device.selectedIndex];
-  if (!target || controls.hidden || document.hidden) {
+  const target = selectedTarget();
+  if (!target || document.hidden) {
     computerStatus.hidden = true;
     hardware.hidden = true;
     return;
   }
   const generation = ++statusGeneration;
-  const targetPort = target.relay ? target.port : (port.valueAsNumber || target.port);
   renderComputerStatus(null, true);
   if (lastHardware) renderHardware(lastHardware.load, lastHardware.hardware);
   try {
     const path = "status?address=" + encodeURIComponent(target.address)
-      + "&port=" + encodeURIComponent(String(targetPort));
+      + "&port=" + encodeURIComponent(String(targetPort(target)));
     const reading = await (await fetchPanel(path)).json();
     if (generation !== statusGeneration) return;
+    lastReading = reading;
     renderComputerStatus(reading, false);
+    if (currentPage === "monitors") renderMonitors(reading);
   } catch (error) {
     if (generation !== statusGeneration) return;
-    if (error.status === 401) {
-      controls.hidden = true;
-      stopStatusPolling();
-      showStatus(error.message, true);
-      refresh.hidden = false;
-      return;
-    }
     computerStatus.hidden = false;
     computerStatus.dataset.updating = "false";
     computerStatus.textContent = error.message || "Status unavailable.";
@@ -232,12 +445,11 @@ function stopStatusPolling() {
 
 function startStatusPolling() {
   stopStatusPolling();
-  if (controls.hidden || document.hidden) return;
+  if (document.hidden) return;
   statusTimer = setInterval(() => void refreshComputerStatus(), 2000);
 }
 
 async function loadComputers() {
-  refresh.hidden = true;
   showStatus("Loading computers…");
   try {
     computers = await (await fetchPanel("devices")).json();
@@ -253,56 +465,29 @@ async function loadComputers() {
     const relay = computers.find(target => target.relay);
     byId("relay").textContent = relay ? "Relay · " + relay.name : "";
     showDevice();
-    controls.hidden = false;
     showStatus("");
     startStatusPolling();
   } catch (error) {
-    controls.hidden = true;
     stopStatusPolling();
     showStatus(error.message, true);
-    refresh.hidden = error.status === 401;
   }
 }
 
-byId("pair").addEventListener("click", async event => {
-  const button = event.currentTarget;
-  button.disabled = true;
-  showStatus("Pairing…");
-  try {
-    const response = await fetchPanel("pair", { code });
-    session = await response.text();
-    try {
-      localStorage.setItem(sessionKey, session);
-      sessionStorage.removeItem(sessionKey);
-    } catch {
-      // Keep the session in memory when browser storage is unavailable.
-    }
-    code = "";
-    enrollment.hidden = true;
-    await loadComputers();
-  } catch (error) {
-    // Drop a spent or invalid code so it cannot linger in memory or be retried.
-    if (error.status === 401) code = "";
-    showStatus(error.message, true);
-    button.disabled = error.status === 401;
-  }
-});
-
 async function send(action) {
-  const target = computers[device.selectedIndex];
+  const target = selectedTarget();
   if (busy || !target || (action === "wake" && target.relay)) return;
   const address = target.address;
   const macAddress = mac.value.trim();
-  const targetPort = action === "wake" || target.relay ? target.port : port.valueAsNumber;
+  const chosenPort = action === "wake" || target.relay ? target.port : port.valueAsNumber;
   if (action === "wake" && !/^[\da-f]{2}([:-])(?:[\da-f]{2}\1){4}[\da-f]{2}$/i.test(macAddress)) {
-    showStatus("Enter the wired adapter’s MAC address in Connection settings.", true);
-    mac.closest("details").open = true;
+    showStatus("Enter the wired adapter’s MAC in Settings.", true);
+    setPage("settings");
     mac.focus();
     return;
   }
-  if (!Number.isInteger(targetPort) || targetPort < 1 || targetPort > 65535) {
-    showStatus("Enter a Computer Link port from 1 to 65535.", true);
-    port.closest("details").open = true;
+  if (!Number.isInteger(chosenPort) || chosenPort < 1 || chosenPort > 65535) {
+    showStatus("Enter a Computer Link port from 1 to 65535 in Settings.", true);
+    setPage("settings");
     port.focus();
     return;
   }
@@ -311,10 +496,14 @@ async function send(action) {
   updateButtons();
   showStatus("Sending request…");
   try {
-    const response = await fetchPanel("request", { action, address, port: targetPort, mac: macAddress });
+    const response = await fetchPanel("request", {
+      action,
+      address,
+      port: chosenPort,
+      mac: macAddress,
+    });
     showStatus(await response.text());
   } catch (error) {
-    if (error.status === 401) controls.hidden = true;
     showStatus(error.status ? error.message
       : "The connection dropped. The request may have taken effect. Check the computer before trying again.", true);
   } finally {
@@ -324,7 +513,7 @@ async function send(action) {
 }
 
 function ask(action, label) {
-  const target = computers[device.selectedIndex];
+  const target = selectedTarget();
   if (busy || !target) return;
   byId("confirm-title").textContent = label + " " + target.name + "?";
   byId("confirm-note").textContent = target.relay
@@ -357,6 +546,21 @@ sleep.addEventListener("click", () => ask("sleep", "Sleep"));
 restart.addEventListener("click", () => ask("restart", "Restart"));
 shutdown.addEventListener("click", () => ask("shutdown", "Shut down"));
 refresh.addEventListener("click", () => void loadComputers());
+virtualMinus.addEventListener("click", () => {
+  const count = virtualState?.count ?? 0;
+  if (count > 0) void setVirtualCount(count - 1);
+});
+virtualPlus.addEventListener("click", () => {
+  const count = virtualState?.count ?? 0;
+  const max = virtualState?.max ?? 4;
+  if (count < max) void setVirtualCount(count + 1);
+});
+virtualInstall.addEventListener("click", () => void installVirtualDriver());
+
+for (const tab of document.querySelectorAll(".tab")) {
+  tab.addEventListener("click", () => setPage(tab.dataset.tab));
+}
+
 document.addEventListener("visibilitychange", () => {
   if (document.hidden) stopStatusPolling();
   else {
@@ -365,9 +569,11 @@ document.addEventListener("visibilitychange", () => {
   }
 });
 
-if (code) {
-  enrollment.hidden = false;
-  showStatus("");
-} else {
-  void loadComputers();
-}
+window.addEventListener("resize", () => {
+  if (currentPage === "monitors" && lastReading?.displays?.screens) {
+    paintMonitorLayout(lastReading.displays.screens);
+  }
+});
+
+setPage("power");
+void loadComputers();

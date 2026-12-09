@@ -1,6 +1,10 @@
 //! The phone power panel uses HTTP inside the encrypted Tailscale tunnel.
+//!
+//! Access is Tailscale-only: the listener binds the relay's Tailscale address,
+//! refuses non-tailnet peers, and checks each connection with `tailscale whois`
+//! for an untagged device owned by the same user. There is no separate browser
+//! enrollment step.
 
-mod pairing;
 mod status;
 
 use std::convert::Infallible;
@@ -27,10 +31,9 @@ use tokio::task::JoinSet;
 use tokio::time::timeout;
 
 use crate::proto::{self, DEFAULT_PORT, Power, Reply};
-use crate::{client, hosting, net, peer, power, settings, tailnet};
+use crate::virtual_display::{VirtualDisplayCommand, VirtualDisplayState};
+use crate::{client, hosting, net, peer, power, settings, tailnet, virtual_display};
 use status::{ComputerStatus, StatusReason};
-
-pub use pairing::{new_link, unpair_all};
 
 const AGENT_PATH: &str = "/power/agent";
 const HOSTING_AGENT_PATH: &str = "/hosting/agent";
@@ -348,6 +351,12 @@ fn authority(address: SocketAddr) -> String {
     }
 }
 
+/// Panel URL on this relay. Open it from any phone already on the same
+/// Tailscale account; whois is the access check.
+pub fn panel_url(address: SocketAddr) -> String {
+    format!("http://{}{HOME}", authority(address))
+}
+
 struct Site {
     address: SocketAddr,
     owner: u64,
@@ -454,35 +463,15 @@ impl Site {
                 "text/css; charset=utf-8",
                 include_str!("../web/power/app.css"),
             ),
-            (&Method::POST, "/power/pair") => {
-                let existing = bearer(&request);
-                match json::<Enrollment>(request).await {
-                    Ok(enrollment) => enroll(
-                        &enrollment.code,
-                        existing.as_deref(),
-                        self.address,
-                        self.owner,
-                    ),
-                    Err(e) => message(StatusCode::BAD_REQUEST, &e.to_string()),
-                }
-            }
-            (&Method::GET, "/power/devices") => {
-                if !paired(&request, self.address, self.owner) {
-                    return needs_pairing();
-                }
-                match self.devices().await {
-                    Ok(devices) => response(
-                        StatusCode::OK,
-                        "application/json",
-                        serde_json::to_vec(&devices).expect("device fields are serializable"),
-                    ),
-                    Err(e) => message(StatusCode::SERVICE_UNAVAILABLE, &format!("{e:#}")),
-                }
-            }
+            (&Method::GET, "/power/devices") => match self.devices().await {
+                Ok(devices) => response(
+                    StatusCode::OK,
+                    "application/json",
+                    serde_json::to_vec(&devices).expect("device fields are serializable"),
+                ),
+                Err(e) => message(StatusCode::SERVICE_UNAVAILABLE, &format!("{e:#}")),
+            },
             (&Method::GET, "/power/status") => {
-                if !paired(&request, self.address, self.owner) {
-                    return needs_pairing();
-                }
                 let (address, port) = match status::parse_status_query(request.uri().query()) {
                     Ok(target) => target,
                     Err(e) => return message(StatusCode::BAD_REQUEST, &e.to_string()),
@@ -497,15 +486,27 @@ impl Site {
                 }
             }
             (&Method::POST, "/power/request") => {
-                if !paired(&request, self.address, self.owner) {
-                    return needs_pairing();
-                }
                 let command = match json::<PowerRequest>(request).await {
                     Ok(command) => command,
                     Err(e) => return message(StatusCode::BAD_REQUEST, &e.to_string()),
                 };
                 match self.run_power(command, peer).await {
                     Ok(message_text) => message(StatusCode::OK, message_text),
+                    Err(e) => message(StatusCode::BAD_REQUEST, &format!("{e:#}")),
+                }
+            }
+            (&Method::POST, "/power/virtual-display") => {
+                let command = match json::<VirtualDisplayRequest>(request).await {
+                    Ok(command) => command,
+                    Err(e) => return message(StatusCode::BAD_REQUEST, &e.to_string()),
+                };
+                match self.run_virtual_display(command, peer).await {
+                    Ok(state) => response(
+                        StatusCode::OK,
+                        "application/json",
+                        serde_json::to_vec(&state)
+                            .expect("virtual display fields are serializable"),
+                    ),
                     Err(e) => message(StatusCode::BAD_REQUEST, &format!("{e:#}")),
                 }
             }
@@ -519,7 +520,7 @@ impl Site {
             status.self_node.user_id == self.owner
                 && status.self_node.ipv4() == Some(self.address.ip())
                 && status.self_node.tags.as_ref().is_none_or(Vec::is_empty),
-            "The relay's Tailscale identity changed. Reopen phone pairing on that computer."
+            "The relay's Tailscale identity changed. Restart the phone power service on that computer."
         );
         let mut devices: Vec<_> = status
             .hosts()
@@ -585,7 +586,47 @@ impl Site {
             probed.commit,
             load,
             hardware.as_ref(),
+            probed.displays,
+            probed.virtual_display,
         ))
+    }
+
+    async fn run_virtual_display(
+        &self,
+        request: VirtualDisplayRequest,
+        peer: &str,
+    ) -> Result<VirtualDisplayState> {
+        let device = self
+            .devices()
+            .await?
+            .into_iter()
+            .find(|d| d.address == IpAddr::V4(request.address))
+            .context("Choose a computer on your Tailscale account.")?;
+        ensure!(device.online, "{} is offline on Tailscale.", device.name);
+        let command = request.command.into_proto()?;
+        log::info!(
+            "{peer} requested virtual display {command:?} for {} from the phone panel",
+            device.name
+        );
+        if device.relay {
+            return virtual_display::execute(command);
+        }
+        let address = SocketAddr::new(device.address, request.port.get());
+        match peer::call_tailscale(
+            address,
+            proto::Request::VirtualDisplay(command),
+            Duration::from_secs(60),
+            b"phone virtual display done",
+        )
+        .await?
+        {
+            Some(Reply::VirtualDisplayState(state)) => Ok(state),
+            Some(Reply::Refused(reason)) => anyhow::bail!("{reason}"),
+            _ => anyhow::bail!(
+                "No virtual-display reply from {}. Update Computer Link on that computer if it is old.",
+                device.name
+            ),
+        }
     }
 
     async fn run_power(&self, request: PowerRequest, peer: &str) -> Result<&'static str> {
@@ -602,7 +643,7 @@ impl Site {
             PhoneAction::Wake => {
                 ensure!(
                     !device.relay,
-                    "Pair with another awake computer running Computer Link on this LAN to wake this computer."
+                    "Open the panel on another awake computer running Computer Link on this LAN to wake this computer."
                 );
                 let mac = power::parse_mac(request.mac.as_deref().unwrap_or_default())?;
                 Power::Wake { mac }
@@ -665,16 +706,44 @@ async fn one_load(
 }
 
 #[derive(Deserialize)]
-struct Enrollment {
-    code: String,
-}
-
-#[derive(Deserialize)]
 struct PowerRequest {
     address: Ipv4Addr,
     port: NonZeroU16,
     action: PhoneAction,
     mac: Option<String>,
+}
+
+#[derive(Deserialize)]
+struct VirtualDisplayRequest {
+    address: Ipv4Addr,
+    port: NonZeroU16,
+    #[serde(flatten)]
+    command: PhoneVirtualCommand,
+}
+
+#[derive(Debug, Deserialize)]
+#[serde(tag = "action", rename_all = "snake_case")]
+enum PhoneVirtualCommand {
+    Status,
+    Install,
+    SetCount { count: u8 },
+}
+
+impl PhoneVirtualCommand {
+    fn into_proto(self) -> Result<VirtualDisplayCommand> {
+        Ok(match self {
+            Self::Status => VirtualDisplayCommand::Status,
+            Self::Install => VirtualDisplayCommand::Install,
+            Self::SetCount { count } => {
+                ensure!(
+                    count <= virtual_display::MAX,
+                    "at most {} virtual displays are allowed",
+                    virtual_display::MAX
+                );
+                VirtualDisplayCommand::SetCount { count }
+            }
+        })
+    }
 }
 
 #[derive(Deserialize, Serialize)]
@@ -779,43 +848,6 @@ fn valid_post(headers: &header::HeaderMap, origin: &str) -> bool {
         && headers
             .get(header::CONTENT_TYPE)
             .is_some_and(|value| *value == "application/json")
-}
-
-fn bearer(request: &Request<Incoming>) -> Option<String> {
-    request
-        .headers()
-        .get(header::AUTHORIZATION)
-        .and_then(|value| value.to_str().ok())
-        .and_then(|value| value.strip_prefix("Bearer "))
-        .map(str::to_owned)
-}
-
-fn paired(request: &Request<Incoming>, address: SocketAddr, owner: u64) -> bool {
-    bearer(request).is_some_and(|token| pairing::valid(&token, address, owner))
-}
-
-fn needs_pairing() -> PhoneResponse {
-    message(
-        StatusCode::UNAUTHORIZED,
-        "Open Pair phone in the Computer Link launcher to pair this browser.",
-    )
-}
-
-fn enroll(code: &str, existing: Option<&str>, address: SocketAddr, owner: u64) -> PhoneResponse {
-    match pairing::redeem(code, address, owner, existing) {
-        Ok(Some(token)) => message(StatusCode::OK, &token),
-        Ok(None) => message(
-            StatusCode::UNAUTHORIZED,
-            "This pairing code is not valid. Open Pair phone for the current code.",
-        ),
-        Err(e) => {
-            log::warn!("could not pair phone: {e:#}");
-            message(
-                StatusCode::INTERNAL_SERVER_ERROR,
-                "Could not save phone pairing on this computer.",
-            )
-        }
-    }
 }
 
 async fn json<T: serde::de::DeserializeOwned>(request: Request<Incoming>) -> Result<T> {
@@ -952,6 +984,11 @@ mod tests {
         let address: SocketAddr = "100.64.1.2:47820".parse().unwrap();
         assert_eq!(authority(address), "100.64.1.2:47820");
         assert_eq!(authority("100.64.1.2:80".parse().unwrap()), "100.64.1.2");
+        assert_eq!(panel_url(address), "http://100.64.1.2:47820/power/");
+        assert_eq!(
+            panel_url("100.64.1.2:80".parse().unwrap()),
+            "http://100.64.1.2/power/"
+        );
     }
 
     #[test]

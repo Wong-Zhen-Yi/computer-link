@@ -6,7 +6,7 @@ use std::num::NonZeroU16;
 use anyhow::{Result, anyhow};
 use serde::Serialize;
 
-use crate::proto::{HostHardware, HostLoad};
+use crate::proto::{HostDisplays, HostHardware, HostLoad};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
 #[serde(rename_all = "snake_case")]
@@ -29,6 +29,11 @@ pub(crate) struct ComputerStatus {
     pub load: Option<HostLoad>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub hardware: Option<HostHardwareView>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub displays: Option<HostDisplays>,
+    /// Host reported GPU-backed virtual-display support on Probe.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub virtual_display: bool,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub reason: Option<StatusReason>,
 }
@@ -66,6 +71,8 @@ pub(crate) fn status_offline() -> ComputerStatus {
         commit: None,
         load: None,
         hardware: None,
+        displays: None,
+        virtual_display: false,
         reason: Some(StatusReason::Offline),
     }
 }
@@ -79,6 +86,8 @@ pub(crate) fn status_unreachable(online: bool, reason: StatusReason) -> Computer
         commit: None,
         load: None,
         hardware: None,
+        displays: None,
+        virtual_display: false,
         reason: Some(reason),
     }
 }
@@ -89,6 +98,8 @@ pub(crate) fn status_reachable(
     commit: Option<String>,
     load: Option<HostLoad>,
     hardware: Option<&HostHardware>,
+    displays: HostDisplays,
+    virtual_display: bool,
 ) -> ComputerStatus {
     ComputerStatus {
         online: true,
@@ -98,6 +109,8 @@ pub(crate) fn status_reachable(
         commit,
         load,
         hardware: hardware.map(HostHardwareView::from_host),
+        displays: Some(displays),
+        virtual_display,
         reason: None,
     }
 }
@@ -127,6 +140,7 @@ pub(crate) fn parse_status_query(query: Option<&str>) -> Result<(Ipv4Addr, NonZe
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::proto::HostDisplay;
 
     #[test]
     fn offline_status_serializes_reason() {
@@ -135,14 +149,28 @@ mod tests {
         assert_eq!(json["reachable"], false);
         assert_eq!(json["reason"], "offline");
         assert!(json.get("load").is_none());
+        assert!(json.get("displays").is_none());
+        assert!(json.get("virtual_display").is_none());
     }
 
     #[test]
-    fn reachable_omits_reason_and_includes_load() {
+    fn reachable_omits_reason_and_includes_load_and_displays() {
         let hardware = HostHardware {
             memory_total: Some(8),
             power_note: "note".into(),
             ..HostHardware::default()
+        };
+        let displays = HostDisplays {
+            screens: vec![HostDisplay {
+                index: 0,
+                name: "HDMI-0".into(),
+                x: 0,
+                y: 0,
+                width: 1920,
+                height: 1080,
+                primary: true,
+            }],
+            whole: true,
         };
         let status = status_reachable(
             true,
@@ -153,11 +181,15 @@ mod tests {
                 ..HostLoad::default()
             }),
             Some(&hardware),
+            displays,
+            true,
         );
         let json = serde_json::to_value(status).unwrap();
         assert_eq!(json["busy"], true);
         assert_eq!(json["load"]["cpu_percent"], 10);
         assert_eq!(json["hardware"]["power_note"], "note");
+        assert_eq!(json["displays"]["screens"][0]["name"], "HDMI-0");
+        assert_eq!(json["virtual_display"], true);
         assert!(json.get("reason").is_none());
     }
 

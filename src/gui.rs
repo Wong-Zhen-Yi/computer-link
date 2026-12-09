@@ -948,7 +948,7 @@ struct Gui {
     end_session_job: Option<(String, task::BgTask<Result<bool>>)>,
     /// Stop a process from the hardware Activity list.
     activity_stop: hardware::ActivityStop,
-    phone_pairing: Option<phone::Pairing>,
+    phone_panel: Option<phone::Panel>,
     /// The open native file dialog and what it is for.
     picking: Option<(Pick, task::BgTask<Vec<PathBuf>>)>,
     /// The Setup dialog and the `cl config` run it shows.
@@ -1073,7 +1073,7 @@ impl Gui {
             remote_host_job: None,
             end_session_job: None,
             activity_stop: hardware::ActivityStop::default(),
-            phone_pairing: None,
+            phone_panel: None,
             picking: None,
             setup: setup::Setup::default(),
             show_setup: false,

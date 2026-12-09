@@ -112,7 +112,7 @@ pub fn atomic_write(path: &Path, write: impl FnOnce(&mut fs::File) -> Result<()>
 }
 
 /// Makes `dir` owner-only. Used for Computer Link's own data folders that hold
-/// LAN keys, host certificates and phone pairings.
+/// LAN keys, host certificates and similar secrets.
 pub fn ensure_private_dir(dir: &Path) -> Result<()> {
     fs::create_dir_all(dir)?;
     #[cfg(unix)]
@@ -131,8 +131,8 @@ pub fn ensure_private_dir(dir: &Path) -> Result<()> {
 }
 
 /// Restricts an existing regular file to the current user (LAN keys, host
-/// certs, phone pairings). Refuses symlinks so a planted link cannot be
-/// "fixed" into leaking the real target's mode.
+/// certs). Refuses symlinks so a planted link cannot be "fixed" into leaking
+/// the real target's mode.
 pub fn ensure_private_file(path: &Path) -> Result<()> {
     match fs::symlink_metadata(path) {
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(()),
