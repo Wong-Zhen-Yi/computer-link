@@ -429,15 +429,16 @@ window acts on it.
   nothing. It follows **Connect over** and works while someone else is using
   that desktop. Double-click it to connect. The picture stops while the
   launcher is minimized, and while **Choose Monitor** is selected. **Choose
-  Monitor** shows that computer's display layout in the same space and can add
-  up to four **virtual displays** (GPU-backed dummy monitors) so you can game
-  without an HDMI/DP dummy plug—Windows uses Virtual Display Driver; Linux
-  prepares managed EDID/connector files. Changing which physical displays are
-  on still needs a Windows host with Choose Monitor support. An older host
-  shows a note asking you to update it. Without a picture to show, the card
-  shrinks to a note saying why, such as the device being offline or not
-  hosting. If the preview itself fails, that note wraps the reason and says it
-  is trying again.
+  Monitor** shows that computer's display layout in the same space: **click a
+  display** to choose which screen Connect and Preview capture (same as the
+  **Monitor** menu in the connection controls). It can also add up to four
+  **virtual displays** (GPU-backed dummy monitors) so you can game without an
+  HDMI/DP dummy plug—Windows uses Virtual Display Driver; Linux prepares
+  managed EDID/connector files. Virtual displays show in the layout as tangible
+  monitors you can select once the host reports them. An older host shows a
+  note asking you to update it. Without a picture to show, the card shrinks to
+  a note saying why, such as the device being offline or not hosting. If the
+  preview itself fails, that note wraps the reason and says it is trying again.
 - **File transfers.** The card has two lanes for the selected device.
   **Send to** *device*: drop files or folders on a session window or anywhere
   on the launcher (or click **Files…** or **Folder…** in the drop area), then
