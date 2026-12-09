@@ -986,6 +986,39 @@ async fn request_update_within(addr: SocketAddr, wait: Duration) -> Result<Updat
     }
 }
 
+/// Asks a hosting peer to start a program on its interactive desktop.
+pub(crate) async fn request_launch(
+    addr: SocketAddr,
+    program: String,
+    args: Vec<String>,
+) -> Result<()> {
+    let endpoint = net::client()?;
+    let conn = open(&endpoint, addr).await?;
+    let reply = tokio::time::timeout(Duration::from_secs(15), async {
+        let (mut send, mut recv) = conn.open_bi().await?;
+        proto::write_msg(
+            &mut send,
+            &Hello {
+                version: proto::VERSION,
+                request: Request::Launch { program, args },
+            },
+        )
+        .await?;
+        send.finish()?;
+        proto::read_msg::<Reply>(&mut recv).await
+    })
+    .await;
+    conn.close(0u32.into(), b"launch request done");
+    match reply {
+        Ok(Ok(Some(Reply::Launched))) => Ok(()),
+        Ok(Ok(Some(Reply::Refused(reason)))) => bail!("{reason}"),
+        Ok(Ok(Some(_))) => bail!("the host sent an unexpected launch reply"),
+        Ok(Ok(None)) => bail!("the host closed the launch stream before reporting a result"),
+        Ok(Err(e)) => Err(e.context("the launch connection failed before the host replied")),
+        Err(_) => bail!("the launch request timed out after 15 s"),
+    }
+}
+
 /// A device on the tailnet that could run Computer Link, as `cl devices` lists it.
 pub struct Device {
     pub name: String,

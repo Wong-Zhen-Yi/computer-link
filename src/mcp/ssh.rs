@@ -17,11 +17,11 @@ const OUTPUT_LIMIT: usize = 32 * 1024;
 
 #[derive(Deserialize)]
 pub(super) struct Args {
-    device: String,
-    command: String,
-    user: Option<String>,
-    port: Option<u16>,
-    timeout_seconds: Option<u64>,
+    pub(super) device: String,
+    pub(super) command: String,
+    pub(super) user: Option<String>,
+    pub(super) port: Option<u16>,
+    pub(super) timeout_seconds: Option<u64>,
 }
 
 pub(super) async fn run(args: Args) -> Result<Reply> {
@@ -41,8 +41,16 @@ pub(super) async fn run(args: Args) -> Result<Reply> {
             "user must contain only letters, digits, periods, underscores, @ or hyphens"
         );
     }
-    let ip = address(&tailnet::status().await?, &args.device)?;
+    let status = tailnet::status().await?;
+    let (ip, os) = address_and_os(&status, &args.device)?;
     let ip = ip.to_string();
+    let command = if os.eq_ignore_ascii_case("windows")
+        && super::launch::windows_command_looks_like_gui(&args.command)
+    {
+        super::launch::windows_interactive_command(&args.command)
+    } else {
+        args.command
+    };
     let mut ssh = Command::new("ssh");
     #[cfg(windows)]
     ssh.creation_flags(crate::CREATE_NO_WINDOW);
@@ -70,7 +78,7 @@ pub(super) async fn run(args: Args) -> Result<Reply> {
         ssh.arg("-p").arg(port.to_string());
     }
     // Pass the command as a single argument. SSH hands it to the remote shell.
-    ssh.args(["--", &ip, &args.command]);
+    ssh.args(["--", &ip, &command]);
 
     let (status, (stdout, stdout_truncated), (stderr, stderr_truncated)) =
         tokio::time::timeout(Duration::from_secs(timeout), capture(&mut ssh))
@@ -90,7 +98,7 @@ pub(super) async fn run(args: Args) -> Result<Reply> {
     })
 }
 
-fn address(status: &tailnet::Status, device: &str) -> Result<IpAddr> {
+fn address_and_os(status: &tailnet::Status, device: &str) -> Result<(IpAddr, String)> {
     let device = device.trim().trim_end_matches('.');
     ensure!(!device.is_empty(), "supply a device from list_devices");
     let requested_ip = device.parse::<IpAddr>().ok();
@@ -111,8 +119,10 @@ fn address(status: &tailnet::Status, device: &str) -> Result<IpAddr> {
             .chain(node.tailscale_ips.iter().copied())
             .find(|&ip| tailnet::is_tailnet_ip(ip))
     });
-    ip.filter(|&ip| tailnet::is_tailnet_ip(ip))
-        .with_context(|| format!("{device} has no usable Tailscale address"))
+    let ip = ip
+        .filter(|&ip| tailnet::is_tailnet_ip(ip))
+        .with_context(|| format!("{device} has no usable Tailscale address"))?;
+    Ok((ip, node.os.clone()))
 }
 
 type Captured = (String, bool);
@@ -164,15 +174,21 @@ mod tests {
         }))
         .unwrap();
         assert_eq!(
-            address(&status, "PC.tail.ts.net.").unwrap().to_string(),
+            address_and_os(&status, "PC.tail.ts.net.")
+                .unwrap()
+                .0
+                .to_string(),
             "100.64.0.2"
         );
         assert_eq!(
-            address(&status, "fd7a:115c:a1e0::2").unwrap().to_string(),
+            address_and_os(&status, "fd7a:115c:a1e0::2")
+                .unwrap()
+                .0
+                .to_string(),
             "fd7a:115c:a1e0::2"
         );
         for device in ["100.64.0.1", "100.64.0.3", "tagged", "192.168.1.1"] {
-            assert!(address(&status, device).is_err(), "{device}");
+            assert!(address_and_os(&status, device).is_err(), "{device}");
         }
     }
 
