@@ -1,4 +1,4 @@
-//! Force Windows to extend newly created Virtual Display Driver monitors.
+//! Force Windows to extend newly created Computer Link IddCx monitors.
 //!
 //! After VDD creates a target, Windows often leaves it inactive or cloned.
 //! Choose Monitor then shows a "pending" panel until something activates it.

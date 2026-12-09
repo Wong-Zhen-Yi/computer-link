@@ -601,7 +601,7 @@ impl Gui {
                     if ui
                         .add(Button::new("Install driver").kind(Kind::Outline).height(32.0))
                         .on_hover_text(
-                            "Install Virtual Display Driver on Windows, or prepare managed files on Linux",
+                            "Install Computer Link's virtual display driver on Windows, or prepare managed files on Linux",
                         )
                         .clicked()
                     {
@@ -1749,7 +1749,7 @@ mod tests {
                 height: 1080,
                 hz: 60,
             }],
-            message: "Virtual Display Driver active with 1 virtual display(s); Windows desktop is extended.".into(),
+            message: "Computer Link Virtual Display active with 1 virtual display(s); Windows desktop is extended.".into(),
         };
         // Two physical monitors before Add; third screen is the new virtual.
         let monitors = compose_monitors(&displays, &virtual_state, &empty_topology(), Some(2));
@@ -1817,7 +1817,7 @@ mod tests {
                 height: 1080,
                 hz: 60,
             }],
-            message: "Virtual Display Driver is not installed.".into(),
+            message: "Computer Link Virtual Display is not installed.".into(),
         };
         let monitors = compose_monitors(&displays, &virtual_state, &empty_topology(), None);
         assert_eq!(monitors.len(), 4);
@@ -1889,7 +1889,7 @@ mod tests {
                 height: 1080,
                 hz: 60,
             }],
-            message: "Virtual Display Driver active with 1 virtual display(s); Windows desktop is extended.".into(),
+            message: "Computer Link Virtual Display active with 1 virtual display(s); Windows desktop is extended.".into(),
         };
         let monitors = compose_monitors(&displays, &virtual_state, &empty_topology(), Some(2));
         assert_eq!(monitors.iter().filter(|m| m.is_virtual).count(), 1);
@@ -1936,11 +1936,11 @@ mod tests {
                 height: 1080,
                 hz: 60,
             }],
-            message: "Virtual Display Driver active with 1 virtual display(s); Windows desktop is extended.".into(),
+            message: "Computer Link Virtual Display active with 1 virtual display(s); Windows desktop is extended.".into(),
         };
         assert!(virtuals_likely_in_probe(&state, 4));
         assert!(!virtuals_likely_in_probe(&state, 1));
-        state.message = "Virtual Display Driver is not installed.".into();
+        state.message = "Computer Link Virtual Display is not installed.".into();
         state.installed = false;
         assert!(!virtuals_likely_in_probe(&state, 4));
     }

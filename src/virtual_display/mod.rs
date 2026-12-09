@@ -19,7 +19,7 @@ pub const MAX: u8 = 4;
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub enum VirtualDisplayCommand {
     Status,
-    /// Install the platform backend when missing (Windows: Virtual Display Driver).
+    /// Install the platform backend when missing (Windows: Computer Link IddCx driver).
     Install,
     /// Set how many virtual displays are active (`0..=MAX`).
     SetCount {
@@ -140,8 +140,7 @@ pub fn supported() -> bool {
     cfg!(any(windows, target_os = "linux"))
 }
 
-/// Whether a PnP friendly name is the MikeTheTech / VirtualDrivers IddCx package.
-/// Keeps Parsec and bare "Virtual Display Adapter" matches out.
+/// Whether a PnP friendly name is Computer Link's IddCx device (not Parsec / foreign VDDs).
 #[cfg(any(windows, test))]
 pub(crate) fn is_vdd_friendly_name(name: &str) -> bool {
     let n = name.trim();
@@ -149,9 +148,9 @@ pub(crate) fn is_vdd_friendly_name(name: &str) -> bool {
         return false;
     }
     let lower = n.to_ascii_lowercase();
-    lower.contains("virtual display driver")
-        || lower.contains("mttvdd")
-        || lower.contains("mikethetech")
+    lower == "computer link virtual display"
+        || lower.contains("computerlink_idd")
+        || lower.contains("computerlinkidd")
 }
 
 pub fn status() -> VirtualDisplayState {
@@ -287,7 +286,7 @@ pub enum Command {
         #[arg(long, default_value_t = crate::proto::DEFAULT_PORT, value_parser = clap::value_parser!(u16).range(1..))]
         port: u16,
     },
-    /// Install the Windows Virtual Display Driver (no-op prep on Linux).
+    /// Install the Computer Link Windows virtual display driver (no-op prep on Linux).
     Install {
         device: Option<String>,
         #[arg(long, default_value_t = crate::proto::DEFAULT_PORT, value_parser = clap::value_parser!(u16).range(1..))]
@@ -475,16 +474,18 @@ mod tests {
     }
 
     #[test]
-    fn accepts_mikethetech_virtual_display_driver_names() {
-        assert!(is_vdd_friendly_name("Virtual Display Driver"));
-        assert!(is_vdd_friendly_name("MikeTheTech Virtual Display Driver"));
-        assert!(is_vdd_friendly_name("MttVDD"));
+    fn accepts_computer_link_virtual_display_names() {
+        assert!(is_vdd_friendly_name("Computer Link Virtual Display"));
+        assert!(is_vdd_friendly_name("ComputerLink_Idd"));
+        assert!(is_vdd_friendly_name("ComputerLinkIdd"));
     }
 
     #[test]
-    fn rejects_parsec_and_generic_virtual_adapters() {
+    fn rejects_parsec_foreign_vdd_and_generic_adapters() {
         assert!(!is_vdd_friendly_name("Parsec Virtual Display Adapter"));
         assert!(!is_vdd_friendly_name("Virtual Display Adapter"));
+        assert!(!is_vdd_friendly_name("Virtual Display Driver"));
+        assert!(!is_vdd_friendly_name("MikeTheTech Virtual Display Driver"));
         assert!(!is_vdd_friendly_name(""));
     }
 }
