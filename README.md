@@ -557,24 +557,22 @@ cl power shutdown room-pc
 
 1. Connect the phone to Tailscale using the same account as your computers.
 2. On the Computer Link computer that will serve the panel, run `cl config` to set up
-   the phone power service. In the launcher, open **This computer → Pair phone**,
-   start phone power if prompted, and select **Generate pairing code**.
+   the phone power service. In the launcher, open **This computer → Phone panel**
+   and start phone power if prompted.
 3. Scan the QR code or use **Copy link** and open the link on your phone.
    The HTTP link uses the computer’s Tailscale IPv4 address, so MagicDNS and
-   Tailscale DNS can be off. Tailscale’s WireGuard tunnel encrypts the traffic.
-4. Tap **Pair this phone**, then choose a computer. The panel shows whether
-   that computer is online, whether Computer Link is hosting, whether a
-   desktop session is busy, and light hardware readings (CPU, GPU, memory,
-   power) while hosting. Use Wake, Sleep, Restart or Shut down as needed.
-   The pairing code does not expire and works on any number of phones. Pairings
-   also do not expire: the phone stays paired in that browser until you use
-   **Unpair all phones** in the launcher. Generating a new code replaces the
-   old one but keeps phones that are already paired. The panel is reachable only
-   from this computer's Tailscale address, not from the LAN or the public internet.
-
-The relay stores hashes of pairing codes and browser credentials. Existing
-pairings still work and are converted when the relay next saves its pairings.
-Pairings made by older builds that had an expiry no longer expire.
+   Tailscale DNS can be off. Tailscale’s WireGuard tunnel encrypts the traffic,
+   and whois on the connection is the access check (same account, untagged device).
+4. Choose a computer on the **Power** tab. The panel shows whether that computer
+   is online, whether Computer Link is hosting, whether a desktop session is
+   busy, and light hardware readings (CPU, GPU, memory, power) while hosting.
+   Use Wake, Sleep, Restart or Shut down as needed. The **Monitors** tab shows
+   the host’s display layout and can add or remove GPU-backed virtual displays
+   when the host supports them. **Settings** holds the Wake-on-LAN MAC address
+   and Computer Link port. The UI stays on one fixed page per tab with no
+   scrolling. Any phone on your Tailscale account can open the panel. It is
+   reachable only from this computer's Tailscale address, not from the LAN or
+   the public internet.
 
 For Sleep, Restart and Shut down, set up the power service with `cl config` on each
 target. It runs independently of desktop hosting. **Stop hosting** and
@@ -584,7 +582,7 @@ a custom Computer Link port, enter it under **Connection settings**. If upgradin
 a build that served the phone panel through the desktop host, restart that
 old host once to release the TCP port.
 
-For Wake, pair on a second Computer Link computer that stays awake on the target’s LAN.
+For Wake, open the panel on a second Computer Link computer that stays awake on the target’s LAN.
 Enter the target’s wired adapter MAC address under **Connection settings**.
 That relay sends the Wake-on-LAN packet, including when the phone is away from
 home. The relay's panel goes offline when the relay sleeps, restarts or shuts down.
@@ -1114,7 +1112,7 @@ This works for desktop sessions, `cl send` and folder sync, with **Auto** or
 **LAN only**. The launcher still lists such a host and marks it **Wi-Fi only**,
 **Ethernet only**, or **Local network only** according to the viewer's
 interface. `cl devices` shows the host too. Browsing the host's folders, power
-controls and phone pairing still need Tailscale.
+controls and the phone panel still need Tailscale.
 
 The host keeps listening on the LAN while Tailscale is down, and a LAN session
 carries on when Tailscale drops. Pair each viewer once over Tailscale first: a

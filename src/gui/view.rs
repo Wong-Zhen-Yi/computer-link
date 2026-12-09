@@ -1322,13 +1322,13 @@ impl Gui {
                         }
                     }
                 }
-                let pair = Button::new("Pair phone").kind(Kind::Ghost);
+                let phone = Button::new("Phone panel").kind(Kind::Ghost);
                 if ui
-                    .add(pair)
+                    .add(phone)
                     .on_hover_text("Control sleep, wake, restart and shutdown from your phone")
                     .clicked()
                 {
-                    self.phone_pairing = Some(Default::default());
+                    self.phone_panel = Some(Default::default());
                 }
             });
         });

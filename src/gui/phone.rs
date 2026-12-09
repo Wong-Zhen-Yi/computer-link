@@ -1,4 +1,4 @@
-//! Enroll a phone in the Tailscale power panel.
+//! Share the Tailscale power panel URL with a phone.
 
 use std::net::SocketAddr;
 use std::time::Duration;
@@ -10,9 +10,8 @@ use super::{Gui, theme};
 use crate::{phone, tailnet};
 
 #[derive(Default)]
-pub(super) struct Pairing {
+pub(super) struct Panel {
     link: Option<Link>,
-    confirm_unpair: bool,
     /// What the last action did: a message, or an error.
     notice: Option<Result<String, String>>,
 }
@@ -25,9 +24,9 @@ struct Link {
 
 impl Link {
     fn new(status: &phone::Status) -> anyhow::Result<Self> {
-        let url = phone::new_link(status.address, status.owner)?;
+        let url = phone::panel_url(status.address);
         let code = qrcode::QrCode::new(url.as_bytes())
-            .map_err(|e| anyhow::anyhow!("could not generate pairing QR code: {e}"))?;
+            .map_err(|e| anyhow::anyhow!("could not generate phone panel QR code: {e}"))?;
         Ok(Self {
             url,
             address: status.address,
@@ -47,7 +46,7 @@ impl Link {
             WidgetInfo::labeled(
                 Role::Image,
                 true,
-                "Phone pairing QR code. Scan with your phone camera while connected to Tailscale.",
+                "Phone power panel QR code. Scan with your phone camera while connected to Tailscale.",
             )
         });
         let painter = ui.painter_at(rect);
@@ -74,7 +73,7 @@ fn help(ui: &mut egui::Ui, text: impl Into<String>) {
 
 impl Gui {
     pub(super) fn phone_window(&mut self, ctx: &egui::Context, me: Option<&tailnet::Node>) {
-        let Some(mut pairing) = self.phone_pairing.take() else {
+        let Some(mut panel) = self.phone_panel.take() else {
             return;
         };
         #[cfg(any(target_os = "linux", windows, target_os = "macos"))]
@@ -88,59 +87,36 @@ impl Gui {
                 })
         });
         let mut close = false;
-        let (_, dismissed) = widgets::dialog(ctx, "phone_power_pairing", 400.0, |ui| {
-            close = widgets::dialog_header(ui, "Pair phone", true);
+        let (_, dismissed) = widgets::dialog(ctx, "phone_power_panel", 400.0, |ui| {
+            close = widgets::dialog_header(ui, "Phone panel", true);
             help(
                 ui,
-                "Control sleep, wake, restart and shutdown from your phone. For wake, pair with a \
-                 computer running Computer Link that stays awake on the target's network.",
+                "Control sleep, wake, restart and shutdown from your phone. Tailscale is the \
+                 login: use the same account on the phone. For wake, open the panel on a computer \
+                 running Computer Link that stays awake on the target's network.",
             );
             ui.add_space(4.0);
 
-            if pairing.confirm_unpair {
-                if ui.input_mut(|i| i.consume_key(egui::Modifiers::NONE, egui::Key::Escape)) {
-                    pairing.confirm_unpair = false;
-                    return;
-                }
-                ui.label(
-                    RichText::new("Remove access for every phone paired with this computer?")
-                        .font(theme::semibold(13.0)),
-                );
-                help(ui, "Each phone has to pair again to use the power panel.");
-                ui.add_space(4.0);
-                ui.horizontal(|ui| {
-                    if ui
-                        .add(Button::new("Unpair all").kind(Kind::Danger))
-                        .clicked()
-                    {
-                        match phone::unpair_all() {
-                            Ok(()) => {
-                                pairing.link = None;
-                                pairing.notice = Some(Ok("All phones unpaired.".into()));
-                            }
-                            Err(e) => pairing.notice = Some(Err(format!("{e:#}"))),
-                        }
-                        pairing.confirm_unpair = false;
-                    }
-                    if ui.add(Button::new("Cancel").kind(Kind::Ghost)).clicked() {
-                        pairing.confirm_unpair = false;
-                    }
-                });
-                return;
-            }
-
             match &status {
                 Some(status) if status.problem.is_none() => {
-                    let link = pairing
+                    if panel
                         .link
                         .as_ref()
-                        .filter(|link| link.address == status.address);
-                    if let Some(link) = link {
+                        .is_none_or(|link| link.address != status.address)
+                    {
+                        match Link::new(status) {
+                            Ok(link) => panel.link = Some(link),
+                            Err(e) => {
+                                panel.link = None;
+                                panel.notice = Some(Err(format!("{e:#}")));
+                            }
+                        }
+                    }
+                    if let Some(link) = panel.link.as_ref() {
                         help(
                             ui,
                             "Connect Tailscale on your phone, then scan this code or open the \
-                             link. The code works on any number of phones and stays valid until \
-                             you generate a new one or unpair all phones.",
+                             link. Any phone on your Tailscale account can use the panel.",
                         );
                         ui.add_space(4.0);
                         ui.vertical_centered(|ui| link.draw(ui));
@@ -158,26 +134,12 @@ impl Gui {
                                     .margin(egui::Margin::symmetric(8, 6))
                                     .desired_width(width),
                             )
-                            .accessible_name("Pairing link");
+                            .accessible_name("Phone panel link");
                             if ui.add(copy).clicked() {
                                 ctx.copy_text(link.url.clone());
-                                pairing.notice = Some(Ok("Link copied.".into()));
+                                panel.notice = Some(Ok("Link copied.".into()));
                             }
                         });
-                    }
-                    let (label, kind) = if link.is_some() {
-                        ("Generate new code", Kind::Normal)
-                    } else {
-                        ("Generate pairing code", Kind::Primary)
-                    };
-                    if ui.add(Button::new(label).kind(kind)).clicked() {
-                        match Link::new(status) {
-                            Ok(link) => {
-                                pairing.link = Some(link);
-                                pairing.notice = None;
-                            }
-                            Err(e) => pairing.notice = Some(Err(format!("{e:#}"))),
-                        }
                     }
                 }
                 Some(status) => {
@@ -186,7 +148,7 @@ impl Gui {
                     ui.add(egui::Label::new(text).wrap());
                 }
                 None if !ready => {
-                    ui.label("Start the phone power service to pair a phone.");
+                    ui.label("Start the phone power service to open the panel.");
                     #[cfg(any(target_os = "linux", windows, target_os = "macos"))]
                     if ui
                         .add(Button::new("Start phone power").kind(Kind::Primary))
@@ -196,8 +158,8 @@ impl Gui {
                             .map_err(anyhow::Error::from)
                             .and_then(|exe| phone::start(&exe))
                         {
-                            Ok(()) => pairing.notice = None,
-                            Err(e) => pairing.notice = Some(Err(format!("{e:#}"))),
+                            Ok(()) => panel.notice = None,
+                            Err(e) => panel.notice = Some(Err(format!("{e:#}"))),
                         }
                     }
                 }
@@ -209,28 +171,17 @@ impl Gui {
                     });
                 }
             }
-            if let Some(notice) = &pairing.notice {
+            if let Some(notice) = &panel.notice {
                 let (text, color) = match notice {
                     Ok(text) => (text, theme::GREEN),
                     Err(text) => (text, theme::RED),
                 };
                 ui.add(egui::Label::new(RichText::new(text).color(color)).wrap());
             }
-            ui.add_space(6.0);
-            widgets::rule(ui);
-            ui.add_space(6.0);
-            let unpair = Button::new("Unpair all phones…").kind(Kind::Ghost);
-            if ui
-                .add(unpair)
-                .on_hover_text("Remove access for every phone paired with this computer")
-                .clicked()
-            {
-                pairing.confirm_unpair = true;
-            }
         });
         if !close && !dismissed {
             ctx.request_repaint_after(Duration::from_secs(1));
-            self.phone_pairing = Some(pairing);
+            self.phone_panel = Some(panel);
         }
     }
 }
