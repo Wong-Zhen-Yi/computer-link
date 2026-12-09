@@ -131,21 +131,13 @@ fn body(
     snap: &Snapshot,
     activity: &ActivityControls,
 ) -> Option<ActivityEvent> {
-    // The readings do not scroll. Once they are taller than the card, keep a
-    // strip for Activity and clip the rest. Until then the area shrinks to the
-    // readings, so a card that fits them shows every one.
+    // Readings do not scroll. Always leave a strip for Activity so a near-full
+    // readings column cannot crush the process list into a clipped half-row;
+    // the scroll area still shrinks when the readings are shorter than the cap.
     let available = ui.available_height();
     let reserve = ACTIVITY_RESERVE.min(available);
-    let height_id = ui.scope_id().with("hardware_readings_height");
-    let remembered = ui
-        .data(|data| data.get_temp::<f32>(height_id))
-        .unwrap_or(0.0);
-    let cap = if remembered > available {
-        (available - reserve).max(0.0)
-    } else {
-        available
-    };
-    let output = egui::ScrollArea::vertical()
+    let cap = (available - reserve).max(0.0);
+    egui::ScrollArea::vertical()
         .id_salt("hardware_readings")
         .auto_shrink([false, true])
         .max_height(cap)
@@ -155,11 +147,6 @@ fn body(
             ui.set_width(ui.available_width());
             readings(ui, target, snap);
         });
-    let height = output.content_size.y;
-    ui.data_mut(|data| data.insert_temp(height_id, height));
-    if remembered <= available && height > available {
-        ui.ctx().request_repaint();
-    }
     activity_section(ui, target, &snap.processes, activity)
 }
 
@@ -289,6 +276,9 @@ fn activity_section(
         .id_salt("hardware_activity")
         .auto_shrink([false, true])
         .max_height(remaining)
+        // Same as the readings strip: wheel-scroll only, so the bar does not
+        // sit on top of Stop.
+        .scroll_bar_visibility(egui::scroll_area::ScrollBarVisibility::AlwaysHidden)
         .show(ui, |ui| {
             ui.set_width(ui.available_width());
             let mut event = None;
@@ -317,10 +307,10 @@ fn activity_row(
         return confirm_stop(ui, target, process, controls.busy);
     }
     let mut event = None;
+    // Same shape as the transfer queue row: metrics from the right, then a
+    // nested left-to-right name that only gets the leftover and can truncate.
     ui.horizontal(|ui| {
         ui.set_width(ui.available_width());
-        ui.add(egui::Label::new(RichText::new(&process.name)).truncate())
-            .on_hover_text(format!("{} · pid {}", process.name, process.pid));
         ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
             ui.spacing_mut().item_spacing.x = 8.0;
             if !process.own {
@@ -336,17 +326,40 @@ fn activity_row(
                     });
                 }
             }
-            ui.label(
-                RichText::new(hardware::format_bytes(process.memory))
-                    .small()
-                    .color(theme::MUTED),
-            )
-            .on_hover_text(format!("Memory in use by {} on {target}", process.name));
-            ui.label(RichText::new(activity_cpu(process.cpu_percent)).font(theme::mono(12.0)))
-                .on_hover_text(format!(
-                    "Share of the whole computer's CPU used by {} on {target}",
-                    process.name
-                ));
+            // Fixed slots so "136 MB" / "5.9 GB" and "9% CPU" / "100% CPU"
+            // keep shared columns instead of shoving Stop sideways on every row.
+            let mem = hardware::format_bytes(process.memory);
+            let mem_w = widgets::text_width(ui, "999.9 GB", theme::regular(11.5)).ceil();
+            let (mem_rect, mem_response) =
+                ui.allocate_exact_size(vec2(mem_w, 18.0), Sense::hover());
+            mem_response.on_hover_text(format!("Memory in use by {} on {target}", process.name));
+            let mem_galley = ui
+                .painter()
+                .layout_no_wrap(mem, theme::regular(11.5), theme::MUTED);
+            let mem_pos = egui::pos2(
+                mem_rect.right() - mem_galley.size().x,
+                mem_rect.center().y - mem_galley.size().y / 2.0,
+            );
+            ui.painter().galley(mem_pos, mem_galley, theme::MUTED);
+            let cpu = activity_cpu(process.cpu_percent);
+            let cpu_w = widgets::text_width(ui, "100% CPU", theme::mono(12.0)).ceil();
+            let (cpu_rect, response) = ui.allocate_exact_size(vec2(cpu_w, 18.0), Sense::hover());
+            response.on_hover_text(format!(
+                "Share of the whole computer's CPU used by {} on {target}",
+                process.name
+            ));
+            let galley = ui
+                .painter()
+                .layout_no_wrap(cpu, theme::mono(12.0), theme::TEXT);
+            let pos = egui::pos2(
+                cpu_rect.right() - galley.size().x,
+                cpu_rect.center().y - galley.size().y / 2.0,
+            );
+            ui.painter().galley(pos, galley, theme::TEXT);
+            ui.with_layout(Layout::left_to_right(Align::Center), |ui| {
+                ui.add(egui::Label::new(RichText::new(&process.name)).truncate())
+                    .on_hover_text(format!("{} · pid {}", process.name, process.pid));
+            });
         });
     });
     event
@@ -359,16 +372,15 @@ fn confirm_stop(
     busy: bool,
 ) -> Option<ActivityEvent> {
     let mut event = None;
+    let label = if busy {
+        format!("Stopping {}…", process.name)
+    } else {
+        format!("Stop {}?", process.name)
+    };
     ui.horizontal(|ui| {
         ui.set_width(ui.available_width());
-        let label = if busy {
-            format!("Stopping {}…", process.name)
-        } else {
-            format!("Stop {}?", process.name)
-        };
-        ui.add(egui::Label::new(RichText::new(label).small()).truncate());
-        if !busy {
-            ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+        ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+            if !busy {
                 ui.spacing_mut().item_spacing.x = 6.0;
                 if ui
                     .add(Button::new("Stop").kind(Kind::Danger).height(22.0))
@@ -386,8 +398,11 @@ fn confirm_stop(
                 {
                     event = Some(ActivityEvent::Cancel);
                 }
+            }
+            ui.with_layout(Layout::left_to_right(Align::Center), |ui| {
+                ui.add(egui::Label::new(RichText::new(label).small()).truncate());
             });
-        }
+        });
     });
     event
 }
@@ -701,8 +716,7 @@ mod tests {
                 .map(|(pos, _)| *pos)
         };
 
-        // Measure, then lay out. A tall column keeps Power and Activity.
-        texts_at(980.0);
+        // A tall column keeps Power and Activity.
         let tall = texts_at(980.0);
         let power = at(&tall, "Power").expect("Power missing");
         let activity = at(&tall, "Activity").expect("Activity missing");
@@ -721,6 +735,18 @@ mod tests {
         assert!(
             short.iter().any(|(_, text)| text == "3% CPU"),
             "Activity rows should label the CPU share: {short:?}"
+        );
+
+        // Near-full readings used to leave a sliver that clipped the second
+        // process mid-row. The reserve must keep two full names on screen.
+        let tight = texts_at(520.0);
+        let names: Vec<_> = tight
+            .iter()
+            .filter_map(|(_, text)| text.strip_prefix("proc"))
+            .collect();
+        assert!(
+            names.len() >= 2,
+            "Activity should keep at least two process rows, got {tight:?}"
         );
     }
 
@@ -780,6 +806,265 @@ mod tests {
         assert_eq!(activity_cpu(Some(0)), "0% CPU");
         assert_eq!(activity_cpu(Some(12)), "12% CPU");
         assert_eq!(activity_cpu(None), "– CPU");
+    }
+
+    #[test]
+    fn activity_memory_column_keeps_a_fixed_right_edge() {
+        let ctx = egui::Context::default();
+        super::super::theme::apply(&ctx);
+        let snap = hardware::Snapshot {
+            processes: vec![
+                HostProcess {
+                    pid: 1,
+                    name: "big".into(),
+                    cpu_percent: Some(1),
+                    memory: 5900 << 20,
+                    own: false,
+                },
+                HostProcess {
+                    pid: 2,
+                    name: "small".into(),
+                    cpu_percent: Some(1),
+                    memory: 136 << 20,
+                    own: false,
+                },
+            ],
+            ..hardware::Snapshot::default()
+        };
+        let (load, hardware, activity) = snap.to_host();
+        let reading = crate::load::Reading {
+            load,
+            hardware,
+            activity,
+        };
+        let controls = ActivityControls {
+            confirm: None,
+            busy: false,
+            error: None,
+        };
+        let mut output = ctx.run_ui(
+            egui::RawInput {
+                screen_rect: Some(egui::Rect::from_min_size(
+                    egui::Pos2::ZERO,
+                    vec2(332.0, 640.0),
+                )),
+                ..Default::default()
+            },
+            |ui| {
+                show(ui, "room-pc", Some(&reading), true, &controls);
+            },
+        );
+        output.textures_delta.clear();
+        let mems: Vec<_> = output
+            .shapes
+            .iter()
+            .filter_map(|shape| match &shape.shape {
+                egui::Shape::Text(text)
+                    if text.galley.job.text.ends_with(" MB")
+                        || text.galley.job.text.ends_with(" GB") =>
+                {
+                    Some(text.pos.x + text.galley.size().x)
+                }
+                _ => None,
+            })
+            .collect();
+        assert_eq!(mems.len(), 2, "expected both memory labels");
+        assert!(
+            (mems[0] - mems[1]).abs() <= 1.0,
+            "memory column right edges should match: {mems:?}"
+        );
+    }
+
+    #[test]
+    fn activity_cpu_column_keeps_a_fixed_right_edge() {
+        let ctx = egui::Context::default();
+        super::super::theme::apply(&ctx);
+        let snap = hardware::Snapshot {
+            processes: vec![
+                HostProcess {
+                    pid: 1,
+                    name: "busy".into(),
+                    cpu_percent: Some(66),
+                    memory: 1 << 20,
+                    own: false,
+                },
+                HostProcess {
+                    pid: 2,
+                    name: "idle".into(),
+                    cpu_percent: Some(1),
+                    memory: 1 << 20,
+                    own: false,
+                },
+            ],
+            ..hardware::Snapshot::default()
+        };
+        let (load, hardware, activity) = snap.to_host();
+        let reading = crate::load::Reading {
+            load,
+            hardware,
+            activity,
+        };
+        let controls = ActivityControls {
+            confirm: None,
+            busy: false,
+            error: None,
+        };
+        let mut output = ctx.run_ui(
+            egui::RawInput {
+                screen_rect: Some(egui::Rect::from_min_size(
+                    egui::Pos2::ZERO,
+                    vec2(332.0, 640.0),
+                )),
+                ..Default::default()
+            },
+            |ui| {
+                show(ui, "room-pc", Some(&reading), true, &controls);
+            },
+        );
+        output.textures_delta.clear();
+        let cpus: Vec<_> = output
+            .shapes
+            .iter()
+            .filter_map(|shape| match &shape.shape {
+                egui::Shape::Text(text) if text.galley.job.text.ends_with("% CPU") => {
+                    Some(text.pos.x + text.galley.size().x)
+                }
+                _ => None,
+            })
+            .collect();
+        assert_eq!(cpus.len(), 2, "expected both CPU labels, shapes vary");
+        assert!(
+            (cpus[0] - cpus[1]).abs() <= 1.0,
+            "CPU column right edges should match: {cpus:?}"
+        );
+    }
+
+    #[test]
+    fn activity_row_truncates_a_long_name_instead_of_covering_cpu() {
+        let ctx = egui::Context::default();
+        super::super::theme::apply(&ctx);
+        let long = "EAAntiCheat.GameServiceLauncher";
+        let snap = hardware::Snapshot {
+            processes: vec![HostProcess {
+                pid: 42,
+                name: long.into(),
+                cpu_percent: Some(1),
+                memory: 329 << 20,
+                own: false,
+            }],
+            ..hardware::Snapshot::default()
+        };
+        let (load, hardware, activity) = snap.to_host();
+        let reading = crate::load::Reading {
+            load,
+            hardware,
+            activity,
+        };
+        let controls = ActivityControls {
+            confirm: None,
+            busy: false,
+            error: None,
+        };
+        let mut output = ctx.run_ui(
+            egui::RawInput {
+                screen_rect: Some(egui::Rect::from_min_size(
+                    egui::Pos2::ZERO,
+                    vec2(332.0, 640.0),
+                )),
+                ..Default::default()
+            },
+            |ui| {
+                show(ui, "room-pc", Some(&reading), true, &controls);
+            },
+        );
+        output.textures_delta.clear();
+        let texts: Vec<_> = output
+            .shapes
+            .iter()
+            .filter_map(|shape| match &shape.shape {
+                egui::Shape::Text(text) => {
+                    Some((text.pos, text.galley.size(), text.galley.job.text.clone()))
+                }
+                _ => None,
+            })
+            .collect();
+        let cpu = texts
+            .iter()
+            .find(|(_, _, text)| text == "1% CPU")
+            .expect("CPU share missing");
+        let name = texts
+            .iter()
+            .find(|(_, _, text)| text.starts_with("EAAntiCheat"))
+            .expect("process name missing");
+        let name_right = name.0.x + name.1.x;
+        assert!(
+            name_right <= cpu.0.x + 1.0,
+            "long name galley overlaps CPU: name_right={name_right} cpu.x={} texts={texts:?}",
+            cpu.0.x
+        );
+    }
+
+    #[test]
+    fn confirm_stop_truncates_a_long_name_instead_of_covering_actions() {
+        let ctx = egui::Context::default();
+        super::super::theme::apply(&ctx);
+        let long = "EAAntiCheat.GameServiceLauncher";
+        let snap = hardware::Snapshot {
+            processes: vec![HostProcess {
+                pid: 42,
+                name: long.into(),
+                cpu_percent: Some(1),
+                memory: 329 << 20,
+                own: false,
+            }],
+            ..hardware::Snapshot::default()
+        };
+        let (load, hardware, activity) = snap.to_host();
+        let reading = crate::load::Reading {
+            load,
+            hardware,
+            activity,
+        };
+        let controls = ActivityControls {
+            confirm: Some((42, long.into())),
+            busy: false,
+            error: None,
+        };
+        let mut output = ctx.run_ui(
+            egui::RawInput {
+                screen_rect: Some(egui::Rect::from_min_size(
+                    egui::Pos2::ZERO,
+                    vec2(332.0, 640.0),
+                )),
+                ..Default::default()
+            },
+            |ui| {
+                show(ui, "room-pc", Some(&reading), true, &controls);
+            },
+        );
+        output.textures_delta.clear();
+        let texts: Vec<_> = output
+            .shapes
+            .iter()
+            .filter_map(|shape| match &shape.shape {
+                egui::Shape::Text(text) => {
+                    Some((text.pos, text.galley.size(), text.galley.job.text.clone()))
+                }
+                _ => None,
+            })
+            .collect();
+        let cancel = texts
+            .iter()
+            .find(|(_, _, text)| text == "Cancel")
+            .expect("Cancel missing");
+        let ask = texts
+            .iter()
+            .find(|(_, _, text)| text.starts_with("Stop EAAntiCheat"))
+            .expect("confirm label missing");
+        assert!(
+            ask.0.x + ask.1.x <= cancel.0.x + 1.0,
+            "confirm label overlaps Cancel: ask={ask:?} cancel={cancel:?} texts={texts:?}"
+        );
     }
 
     #[test]
