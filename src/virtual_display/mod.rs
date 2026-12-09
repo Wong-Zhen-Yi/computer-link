@@ -3,12 +3,15 @@
 use anyhow::{Result, bail, ensure};
 use serde::{Deserialize, Serialize};
 
+mod extend_plan;
 #[cfg(target_os = "linux")]
 mod linux;
 #[cfg(target_os = "macos")]
 mod macos;
 #[cfg(windows)]
 mod windows;
+#[cfg(windows)]
+mod windows_extend;
 
 /// Hard product limit for virtual displays on one host.
 pub const MAX: u8 = 4;
@@ -301,48 +304,71 @@ pub enum Command {
 
 impl Command {
     pub async fn run(self) -> Result<()> {
-        let (device, port, command) = match self {
-            Self::Status { device, port } => (device, port, VirtualDisplayCommand::Status),
-            Self::Install { device, port } => (device, port, VirtualDisplayCommand::Install),
+        let state = match self {
+            Self::Status { device, port } => {
+                request(device.as_deref(), port, VirtualDisplayCommand::Status).await?
+            }
+            Self::Install { device, port } => {
+                request(device.as_deref(), port, VirtualDisplayCommand::Install).await?
+            }
             Self::SetCount {
                 count,
                 device,
                 port,
-            } => (device, port, VirtualDisplayCommand::SetCount { count }),
-            Self::Add { device, port } => {
-                let state = request(device.as_deref(), port, VirtualDisplayCommand::Status).await?;
-                if state.count >= MAX {
-                    bail!("already at {MAX} virtual displays");
-                }
-                (
-                    device,
+            } => {
+                request(
+                    device.as_deref(),
                     port,
-                    VirtualDisplayCommand::SetCount {
-                        count: state.count + 1,
-                    },
+                    VirtualDisplayCommand::SetCount { count },
                 )
+                .await?
             }
-            Self::Remove { device, port } => {
-                let state = request(device.as_deref(), port, VirtualDisplayCommand::Status).await?;
-                if state.count == 0 {
-                    bail!("no virtual displays to remove");
-                }
-                (
-                    device,
-                    port,
-                    VirtualDisplayCommand::SetCount {
-                        count: state.count - 1,
-                    },
-                )
-            }
+            Self::Add { device, port } => add_one(device.as_deref(), port).await?,
+            Self::Remove { device, port } => remove_one(device.as_deref(), port).await?,
             Self::SetGpu { name, device, port } => {
-                (device, port, VirtualDisplayCommand::SetGpu { name })
+                request(
+                    device.as_deref(),
+                    port,
+                    VirtualDisplayCommand::SetGpu { name },
+                )
+                .await?
             }
         };
-        let state = request(device.as_deref(), port, command).await?;
         print_state(&state);
         Ok(())
     }
+}
+
+/// Add one virtual display on this computer or a remote host.
+pub(crate) async fn add_one(device: Option<&str>, port: u16) -> Result<VirtualDisplayState> {
+    let state = request(device, port, VirtualDisplayCommand::Status).await?;
+    if state.count >= MAX {
+        bail!("already at {MAX} virtual displays");
+    }
+    request(
+        device,
+        port,
+        VirtualDisplayCommand::SetCount {
+            count: state.count + 1,
+        },
+    )
+    .await
+}
+
+/// Remove one virtual display on this computer or a remote host.
+pub(crate) async fn remove_one(device: Option<&str>, port: u16) -> Result<VirtualDisplayState> {
+    let state = request(device, port, VirtualDisplayCommand::Status).await?;
+    if state.count == 0 {
+        bail!("no virtual displays to remove");
+    }
+    request(
+        device,
+        port,
+        VirtualDisplayCommand::SetCount {
+            count: state.count - 1,
+        },
+    )
+    .await
 }
 
 fn print_state(state: &VirtualDisplayState) {
@@ -369,7 +395,8 @@ fn print_state(state: &VirtualDisplayState) {
     }
 }
 
-async fn request(
+/// Run a virtual-display command on this computer or a remote host.
+pub(crate) async fn request(
     device: Option<&str>,
     port: u16,
     command: VirtualDisplayCommand,

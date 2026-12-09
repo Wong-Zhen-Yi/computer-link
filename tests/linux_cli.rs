@@ -81,6 +81,19 @@ fn mcp_answers_over_stdio() {
         command["inputSchema"]["required"],
         serde_json::json!(["device", "command"])
     );
+    let monitors = tools
+        .iter()
+        .find(|tool| tool["name"] == "list_monitors")
+        .unwrap();
+    assert_eq!(monitors["inputSchema"]["type"], "object");
+    let virtual_display = tools
+        .iter()
+        .find(|tool| tool["name"] == "virtual_display")
+        .unwrap();
+    assert_eq!(
+        virtual_display["inputSchema"]["required"],
+        serde_json::json!(["action"])
+    );
 }
 
 #[test]

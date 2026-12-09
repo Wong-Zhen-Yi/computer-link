@@ -14,8 +14,8 @@ Do not ship a custom IddCx/kernel driver.
 
 | Platform | Mechanism |
 |---|---|
-| Windows | [Virtual Display Driver](https://github.com/VirtualDrivers/Virtual-Display-Driver) (signed). Install via winget when missing; set count/GPU in `vdd_settings.xml` / Control pipe. |
-| Linux | Forced connector + custom EDID (NVIDIA xorg `ConnectedMonitor`/`CustomEDID` first; AMD/Intel DRM path next). Managed files under Computer Link’s data dir; system apply needs confirmation. |
+| Windows | [Virtual Display Driver](https://github.com/VirtualDrivers/Virtual-Display-Driver) (signed). Install via winget when missing; set count/GPU in `vdd_settings.xml` / Control pipe. After apply, auto-extend via CCD (`SetDisplayConfig`) so new targets are not left cloned/inactive. |
+| Linux | Forced connector + custom EDID (NVIDIA xorg `ConnectedMonitor`/`CustomEDID` first; AMD/Intel DRM path next). Managed files under Computer Link’s data dir; system apply needs confirmation. No CCD auto-accept (session/Xorg restart may still be required). |
 | macOS | Unsupported. |
 
 ## Protocol
@@ -32,7 +32,9 @@ Tailscale same-owner only.
 
 ## UI
 
-Choose Monitor → **Virtual displays**: count n/4, Add / Remove, GPU label. Active virtual displays also appear in the layout above as tangible monitors (selectable for capture once they show up in `HostDisplays`; pending panels beforehand). The connection-row Monitor combo stays in sync with layout clicks.
+Choose Monitor → **Virtual displays**: count n/4, Add / Remove, GPU label. Active virtual displays also appear in the layout above as tangible monitors (selectable for capture once they show up in `HostDisplays`; pending panels beforehand). On Windows, apply auto-extends so pending should clear without a manual Display Settings accept. The connection-row Monitor combo stays in sync with layout clicks.
+
+Related issue: [#21](https://github.com/Wong-Zhen-Yi/computer-link/issues/21).
 
 ## Related
 

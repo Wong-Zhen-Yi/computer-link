@@ -95,7 +95,7 @@ Reuse the Screen card body in `src/gui/screen.rs` — the same `allocate_exact_s
 **Capture selection**
 
 - Clicking a layout panel or chip under Choose Monitor sets the same per-device capture preference as the connection-row **Monitor** combo (`DisplayChoice` / `--monitor`).
-- Virtual displays appear in that layout as tangible monitors (badged once the host probe lists them; pending panels until then).
+- Virtual displays appear in that layout as tangible monitors (badged once the host probe lists them; pending panels until then). Windows hosts auto-extend after Add (#21) so pending should clear without a Display Settings accept.
 
 ### Tray, hotkey, wake, import
 
