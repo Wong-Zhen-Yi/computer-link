@@ -959,7 +959,8 @@ with your devices for you:
 | `send_files` | Sends files or folders to a device, as `cl send` does, with optional `to`, `verify` and `via` |
 | `get_files` | Downloads files or folders from a device, as `cl get` does, with optional `to` and `via` |
 | `sync_folder` | Syncs a folder to or from a device once, as `cl sync` does, with `direction` (`push` or `pull`), `delete`, `dry_run`, `exclude` and `via` |
-| `run_command` | Runs a non-interactive shell command over SSH on one of your Tailscale computers and returns the exit code, stdout, and stderr |
+| `run_command` | Runs a non-interactive shell command over SSH on one of your Tailscale computers and returns the exit code, stdout, and stderr. On Windows, GUI-looking launches are started on the interactive desktop |
+| `launch_app` | Starts a GUI program on a device (prefers Computer Link hosting; SSH fallback). Prefer this over `run_command` for apps with windows |
 | `start_session` | Opens a desktop session window on this computer, as `cl connect` does, and waits until it connects. You control the session. The agent can't see the remote screen |
 | `open_launcher` | Opens the Computer Link window, or brings it to the front |
 
@@ -985,7 +986,11 @@ own devices. A session started by an agent logs to
 login on the destination. Set up and verify that login using the destination's
 Tailscale IP before using the tool. The SSH host key must already be trusted,
 and authentication must work without a prompt. Computer Link hosting is optional for
-this tool.
+this tool. `launch_app` prefers hosting when the destination is hosting Computer
+Link, and uses the same SSH requirements only as a fallback.
+
+For example, `{"device":"room-pc","program":"C:\\\\Windows\\\\System32\\\\notepad.exe"}`
+starts Notepad on room-pc.
 
 For example, `{"device":"room-pc","command":"hostname","user":"sam"}` runs
 `hostname` as `sam`. Omit `user` and `port` to use your SSH configuration for

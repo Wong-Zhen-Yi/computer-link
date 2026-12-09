@@ -696,7 +696,11 @@ pub(crate) struct HostUpdate {
 /// Checks and installs from the host's configured upstream under one lock.
 pub(crate) fn install_for_host(program: &Program) -> Result<HostUpdate> {
     let dir = crate::settings::data_dir()?;
-    let lock = require_lock(&dir)?;
+    // Wait out a concurrent local update (launcher or background auto-install)
+    // so peer Request::Update does not immediately refuse and get abandoned.
+    let lock = wait_for_lock(&dir)?.context(
+        "another copy of Computer Link is still updating after waiting. Try again once it has finished",
+    )?;
     let mut result = HostUpdate {
         commit: None,
         restart_pending: program.replaced(),

@@ -2,6 +2,7 @@
 
 mod clipboard;
 mod input;
+mod launch;
 mod updates;
 
 use std::collections::HashSet;
@@ -775,6 +776,25 @@ async fn handle(
         (Some(peer), Request::StopProcess { pid, name }) => {
             log::info!("{} asked to stop process {pid} ({name})", peer.device);
             return stop_activity(&mut send, pid, &name).await;
+        }
+        (Some(peer), Request::Launch { program, args }) => {
+            log::info!(
+                "{} asked to launch {program}{}",
+                peer.device,
+                if args.is_empty() {
+                    String::new()
+                } else {
+                    format!(" ({})", args.join(" "))
+                }
+            );
+            let response = match launch::start(&program, &args) {
+                Ok(()) => Reply::Launched,
+                Err(e) => {
+                    log::warn!("launch {program} failed: {e:#}");
+                    Reply::Refused(format!("{e:#}"))
+                }
+            };
+            return reply(&mut send, response).await;
         }
         (None, Request::LanStopProcess { ticket, pid, name }) => {
             let Some(device) = shared.redeem(ip, ticket) else {

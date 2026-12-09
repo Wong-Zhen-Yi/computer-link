@@ -187,22 +187,69 @@ async fn probe_and_update_peer(
         probed.commit.as_deref().map_or("unknown", update::short),
         update::short(&upstream),
     );
-    match crate::client::request_update(addr).await {
-        Ok(crate::client::UpdateOutcome::Installed(commit)) => {
-            log::info!(
-                "updated Computer Link on {name} to {}",
-                update::short(&commit)
-            );
-        }
-        Ok(crate::client::UpdateOutcome::Current) => {
-            log::debug!("{name} is already up to date");
-        }
-        Ok(crate::client::UpdateOutcome::RestartPending) => {
-            log::info!("{name} already installed an update and is waiting to restart");
+    let outcome = match crate::client::request_update(addr).await {
+        Ok(outcome) => {
+            match &outcome {
+                crate::client::UpdateOutcome::Installed(commit) => {
+                    log::info!(
+                        "updated Computer Link on {name} to {}",
+                        update::short(commit)
+                    );
+                }
+                crate::client::UpdateOutcome::Current => {
+                    log::debug!("{name} is already up to date");
+                }
+                crate::client::UpdateOutcome::RestartPending => {
+                    log::info!("{name} already installed an update and is waiting to restart");
+                }
+            }
+            Ok(outcome)
         }
         Err(e) => {
+            // Transient lock contention and reachability errors must retry; marking
+            // Done here left peers stuck on an old commit until upstream moved again.
             log::warn!("automatic update on {name} failed: {e:#}");
+            Err(())
         }
+    };
+    result_after_update(peer_id, upstream, outcome)
+}
+
+/// Maps a remote update outcome to tracker bookkeeping. Kept separate so tests
+/// cover the Done-vs-retry choice without opening a network connection.
+fn result_after_update(
+    peer_id: String,
+    upstream: String,
+    outcome: Result<crate::client::UpdateOutcome, ()>,
+) -> PeerUpdateResult {
+    match outcome {
+        Ok(_) => PeerUpdateResult::Done { peer_id, upstream },
+        Err(()) => PeerUpdateResult::ProbeFailed { peer_id },
     }
-    PeerUpdateResult::Done { peer_id, upstream }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::client::UpdateOutcome;
+
+    #[test]
+    fn update_errors_retry_instead_of_marking_peer_done() {
+        let failed = result_after_update("peer-1".into(), "commit-b".into(), Err(()));
+        assert!(matches!(
+            failed,
+            PeerUpdateResult::ProbeFailed { peer_id } if peer_id == "peer-1"
+        ));
+
+        let installed = result_after_update(
+            "peer-1".into(),
+            "commit-b".into(),
+            Ok(UpdateOutcome::Installed("commit-b".into())),
+        );
+        assert!(matches!(
+            installed,
+            PeerUpdateResult::Done { peer_id, upstream }
+                if peer_id == "peer-1" && upstream == "commit-b"
+        ));
+    }
 }

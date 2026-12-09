@@ -53,7 +53,7 @@ partly tested. The Windows host and client are experimental and untested.
 | `src/phone.rs`, `src/phone/pairing.rs`, `src/phone/status.rs`, `src/gui/phone.rs`, `web/power/` | Tailscale HTTP power panel, browser enrollment and launcher pairing, and selected-computer status (Probe + one Load). The relay persists SHA-256 digests of pairing codes and browser credentials and converts legacy tokens on the next pairing-store write |
 | `src/proto.rs`, `src/profile.rs` | Wire framing and remote mode policies (`Work`, `Game`, hidden `Video`): encoder tier and bitrate bounds, pacer thresholds, transport send window, viewer reorder grace, and playback policy |
 | `src/routes.rs` | The "Connect over" choice for each other computer (`routes.json`, shared by the launcher and the host process), swapped with that computer on every launcher probe (`RouteNote`) so both keep the newer one |
-| `src/media.rs`, `src/host/`, `src/client.rs` | Desktop capture, audio, input (`host/input.rs`), clipboard (`host/clipboard.rs`), update propagation (`host/updates.rs`), and playback, including the viewer's contrast and color on an OpenGL sink |
+| `src/media.rs`, `src/host/`, `src/client.rs` | Desktop capture, audio, input (`host/input.rs`), clipboard (`host/clipboard.rs`), update propagation (`host/updates.rs`), GUI launch (`host/launch.rs`), and playback, including the viewer's contrast and color on an OpenGL sink |
 | `src/gamepad.rs`, `src/gamepad/{linux,windows,macos}.rs` | Game-mode controller capture on the viewer (`GameController.framework` + `CoreHaptics` on macOS, `gilrs` on Linux/Windows; up to 4 slots, loopback filtering, rumble playback) and host virtual Xbox 360 emulation (Linux `/dev/uinput` with `EV_FF` rumble, Windows ViGEmBus via `vigem-rust` with rumble notifications; macOS host reports unsupported) |
 | `src/pacer.rs` | Video latency and bandwidth-utilization policy, with no I/O: the host's `Pacer` (frame sending, stale-frame cancellation, keyframe requests, goodput + BBR-guided adaptive bitrate, app-limited gating) and the viewer's `Receiver` (which frames reach the decoder, queueing delay for `Feedback`). Its tests drive both over a simulated link |
 | `src/framelink.rs` | Desktop video on the wire: a QUIC stream per frame that the host can cancel, the pointer-shape stream, and the viewer's feedback datagrams |
@@ -75,7 +75,7 @@ partly tested. The Windows host and client are experimental and untested.
 | `src/gui/task.rs` | Shared `BgTask<T>` one-shot background task runner (`spawn`, `spawn_blocking`, `spawn_thread`, `poll_state`) with automatic egui repaint wakeups |
 | `src/gui/backups.rs` | Scheduled backups in the launcher: the saved list (`backups.json`), when each is due, running them with `sync::once`, and the Backups card |
 | `src/transfer.rs` | Sending files to a host's received-files folder or a folder the sender picks, over the LAN or Tailscale (`cl send`, drops on the session window or launcher), resuming interrupted large files, and listing a host's folders |
-| `src/mcp.rs`, `src/agents.rs` | `cl mcp`, the MCP server for coding agents (JSON-RPC over stdio: devices, file sending, sessions, launcher), and registering it with Claude Code and Codex from `cl config` |
+| `src/mcp.rs`, `src/mcp/launch.rs`, `src/agents.rs` | `cl mcp`, the MCP server for coding agents (JSON-RPC over stdio: devices, file sending, `launch_app`, sessions, launcher), and registering it with Claude Code and Codex from `cl config` |
 
 ## Stack
 
@@ -980,7 +980,9 @@ connections and is refused over LAN.
 
 The request carries no update source or commit. The host fetches its own
 configured upstream and holds the existing update lock through fetch, build,
-install, per-user setup and the reply. It sends the installed commit,
+install, per-user setup and the reply. Remote installs wait for
+`update.lock` (same budget as a terminal update) so a concurrent local build
+serializes instead of refusing immediately. It sends the installed commit,
 already-current status, or a failure for the launcher's Activity log. An
 optional flag on the already-current reply distinguishes an update waiting
 for the host to restart. Cargo has a 30-minute limit and non-interactive
@@ -1000,9 +1002,24 @@ comes online that has not been checked for that commit, it probes online owned
 Tailscale hosts and sends `Request::Update` to each capable peer running a
 different commit (`update::PeerUpdateTracker`), and updates itself in the
 background (`update::install_for_host_auto`) when idle and no full-screen app
-is in front. When background hosting is off (such as on macOS or client-only
-setups), the open launcher propagates the latest upstream commit from
-`update::check` to online capable peers in the same way.
+is in front. A failed peer update (lock still busy, unreachable host, refused
+install) applies the probe backoff and is tried again; only a successful
+`Installed` / `Current` / `RestartPending` marks that peer done for the
+upstream commit. When background hosting is off (such as on macOS or
+client-only setups), the open launcher propagates the latest upstream commit
+from `update::check` to online capable peers in the same way.
+
+### Launching a program on another computer
+
+`Request::Launch { program, args }` asks a Tailscale peer host to start a
+program on its interactive desktop without waiting for exit. The host
+validates an absolute path or a PATH name (no directories), spawns detached
+in the hosting process environment, and replies `Reply::Launched` or
+`Refused`. There is no LAN Launch variant. Agents use the MCP `launch_app`
+tool, which prefers this request when the device is hosting and falls back
+to SSH (`open` / `nohup`, or an interactive scheduled task on Windows).
+Windows `run_command` also wraps commands that look like GUI launches in
+that interactive trampoline so SSH session-0 starts still reach the desktop.
 
 ## Old names
 
@@ -1353,20 +1370,25 @@ both. Each `tools/call` runs on its own thread, so a long transfer doesn't hold
 up `ping` or `tools/list`. Tool failures come back as `isError` results for the
 agent to read. Only unknown tools and methods are JSON-RPC errors.
 
-The tools add no new listener or protocol messages. `list_devices`,
-`send_files` and `sync_folder` call the same code as `cl devices`, `cl send`
-and `cl sync` (`client::survey`, `transfer::Target`, `sync::once`). `start_session` starts a detached
-`cl connect`, logs to a file, and waits up to 25 s for the `connected to ` line
-or for the process to exit. `open_launcher` is `launcher::open_detached`.
+Most tools add no new listener. `list_devices`, `send_files` and `sync_folder`
+call the same code as `cl devices`, `cl send` and `cl sync`
+(`client::survey`, `transfer::Target`, `sync::once`). `start_session` starts a
+detached `cl connect`, logs to a file, and waits up to 25 s for the
+`connected to ` line or for the process to exit. `open_launcher` is
+`launcher::open_detached`. `launch_app` sends `Request::Launch` when the
+device is hosting, otherwise falls back to SSH (interactive trampoline on
+Windows).
 
 `run_command` resolves a device from the same owned, untagged computers that
 `list_devices` surveys, then invokes OpenSSH with its Tailscale IP. SSH handles
 host-key verification and user authentication. The command is passed as one
-argument for the remote shell. The connection runs in batch mode without a
-PTY, and both output pipes are drained concurrently with a 32 KiB capture cap
-per pipe. Nonzero SSH exits return the exit code and captured output as a tool
-error. The deadline closes the local SSH process. Remote process lifetime
-after disconnect is controlled by the host and command.
+argument for the remote shell. On Windows, commands that look like GUI app
+launches are wrapped so they start on the interactive desktop. The connection
+runs in batch mode without a PTY, and both output pipes are drained
+concurrently with a 32 KiB capture cap per pipe. Nonzero SSH exits return the
+exit code and captured output as a tool error. The deadline closes the local
+SSH process. Remote process lifetime after disconnect is controlled by the
+host and command.
 
 `cl config` registers the server (`agents.rs`). For Claude Code it uses `claude
 mcp add --scope user`, because Claude Code keeps rewriting `~/.claude.json`

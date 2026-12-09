@@ -196,6 +196,13 @@ pub enum Request {
         pid: u32,
         name: String,
     },
+    /// Starts a program on the host's interactive desktop. `program` is an
+    /// absolute path, or a PATH lookup when it has no directory separator.
+    /// Accepted only over Tailscale. Does not wait for the process to exit.
+    Launch {
+        program: String,
+        args: Vec<String>,
+    },
 }
 
 #[derive(Debug, Serialize, Deserialize)]
@@ -235,6 +242,8 @@ pub enum Reply {
     SessionEnded(bool),
     /// The process from `StopProcess` was asked to exit.
     ProcessStopped,
+    /// The process from `Launch` was started.
+    Launched,
 }
 
 #[derive(Debug, Clone, Copy, Serialize, Deserialize)]
@@ -2030,6 +2039,18 @@ mod tests {
             postcard::to_stdvec(&Reply::ProcessStopped).unwrap(),
             vec![18]
         );
+        let launch = postcard::to_stdvec(&Request::Launch {
+            program: "/usr/bin/xcalc".into(),
+            args: vec!["-geometry".into(), "200x200".into()],
+        })
+        .unwrap();
+        assert_eq!(launch[0], 28);
+        assert!(matches!(
+            postcard::from_bytes::<Request>(&launch).unwrap(),
+            Request::Launch { program, args }
+                if program == "/usr/bin/xcalc" && args == ["-geometry", "200x200"]
+        ));
+        assert_eq!(postcard::to_stdvec(&Reply::Launched).unwrap(), vec![19]);
     }
 
     #[test]

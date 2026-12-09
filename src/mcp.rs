@@ -7,6 +7,7 @@
 //! The desktop and file tools use Computer Link's authenticated connections. Remote
 //! commands use SSH to the selected device's Tailscale IP.
 
+mod launch;
 mod ssh;
 
 use std::fs::{self, File};
@@ -44,7 +45,9 @@ devices on their Tailscale tailnet. Call list_devices first to find device names
 are hosting. send_files copies local files or folders to a device. get_files downloads files or \
 folders from a device to this computer. sync_folder mirrors a folder to or from \
 a device, copying only what changed. run_command runs a shell command over \
-SSH on one of the user's devices and returns its exit status and output. start_session opens a \
+SSH on one of the user's devices and returns its exit status and output. On Windows it wraps \
+GUI launches so they appear on the interactive desktop. launch_app starts a GUI program on a \
+device, preferring Computer Link hosting and falling back to SSH. start_session opens a \
 remote desktop window on this computer that the user watches and controls; the agent cannot see \
 or control the remote screen itself. open_launcher opens the Computer Link app window.";
 
@@ -343,7 +346,8 @@ fn tools() -> Value {
             "description": "Run a non-interactive shell command on one of your Tailscale devices \
                 over SSH. Requires a trusted SSH host key and working non-interactive SSH login. \
                 Returns the exit code, stdout, stderr, and output truncation flags. Use the \
-                remote account's shell syntax.",
+                remote account's shell syntax. On Windows, commands that look like GUI app \
+                launches are started on the interactive desktop.",
             "inputSchema": {
                 "type": "object",
                 "properties": {
@@ -360,6 +364,48 @@ fn tools() -> Value {
             "annotations": {
                 "readOnlyHint": false,
                 "destructiveHint": true,
+                "idempotentHint": false,
+                "openWorldHint": true,
+            },
+        },
+        {
+            "name": "launch_app",
+            "title": "Launch a GUI app",
+            "description": "Start a program on one of your Tailscale devices so it appears on \
+                that computer's interactive desktop. Prefers Computer Link hosting when the \
+                device is hosting; otherwise uses SSH (with an interactive trampoline on \
+                Windows). Prefer this over run_command for GUI apps.",
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "device": device_schema(),
+                    "program": {
+                        "type": "string",
+                        "minLength": 1,
+                        "description": "Absolute path to the program, or a PATH name without directories.",
+                    },
+                    "args": {
+                        "type": "array",
+                        "items": { "type": "string" },
+                        "description": "Arguments passed to the program. Not interpreted by a shell.",
+                    },
+                    "port": port_schema(),
+                    "user": {
+                        "type": "string",
+                        "description": "Optional SSH login used only for the SSH fallback.",
+                    },
+                    "timeout_seconds": {
+                        "type": "integer",
+                        "minimum": 1,
+                        "maximum": ssh::MAX_TIMEOUT,
+                        "description": "SSH fallback timeout. Defaults to 60 seconds.",
+                    },
+                },
+                "required": ["device", "program"],
+            },
+            "annotations": {
+                "readOnlyHint": false,
+                "destructiveHint": false,
                 "idempotentHint": false,
                 "openWorldHint": true,
             },
@@ -428,6 +474,7 @@ fn call(params: &Value, runtime: &tokio::runtime::Runtime) -> Result<Value, (i64
         "get_files" => parse(args).and_then(|a| runtime.block_on(get_files(a))),
         "sync_folder" => parse(args).and_then(|a| runtime.block_on(sync_folder(a))),
         "run_command" => parse(args).and_then(|a| runtime.block_on(ssh::run(a))),
+        "launch_app" => parse(args).and_then(|a| runtime.block_on(launch::run(a))),
         "start_session" => parse(args).and_then(start_session),
         "open_launcher" => open_launcher(),
         _ => return Err((INVALID_PARAMS, format!("unknown tool `{name}`"))),
@@ -937,6 +984,7 @@ mod tests {
                 "get_files",
                 "sync_folder",
                 "run_command",
+                "launch_app",
                 "start_session",
                 "open_launcher"
             ]
