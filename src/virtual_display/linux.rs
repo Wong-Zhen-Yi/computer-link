@@ -126,33 +126,62 @@ fn pick_connectors(count: usize) -> Result<Vec<String>> {
     if count == 0 {
         return Ok(Vec::new());
     }
-    let Ok(entries) = fs::read_dir("/sys/class/drm") else {
-        bail!("could not read /sys/class/drm");
-    };
-    let mut disconnected = Vec::new();
-    for entry in entries.flatten() {
-        let name = entry.file_name().to_string_lossy().into_owned();
-        // Prefer HDMI/DP digital outputs: card0-HDMI-A-1 → HDMI-A-1 for NVIDIA.
-        if !name.contains("HDMI") && !name.contains("DP-") && !name.contains("DisplayPort") {
-            continue;
+    // Prefer RANDR names (`DP-0`, `HDMI-0`): NVIDIA ConnectedMonitor/CustomEDID
+    // must match those, not DRM `DP-1` / `HDMI-A-1`.
+    let mut disconnected = disconnected_x_outputs();
+    if disconnected.is_empty() {
+        let Ok(entries) = fs::read_dir("/sys/class/drm") else {
+            bail!("could not read /sys/class/drm");
+        };
+        for entry in entries.flatten() {
+            let name = entry.file_name().to_string_lossy().into_owned();
+            if !name.contains("HDMI") && !name.contains("DP-") && !name.contains("DisplayPort") {
+                continue;
+            }
+            let status = fs::read_to_string(entry.path().join("status")).unwrap_or_default();
+            if status.trim() == "disconnected"
+                && let Some(connector) = name.split_once('-').map(|(_, rest)| rest.to_owned())
+            {
+                disconnected.push(connector);
+            }
         }
-        let status = fs::read_to_string(entry.path().join("status")).unwrap_or_default();
-        if status.trim() == "disconnected"
-            && let Some(connector) = name.split_once('-').map(|(_, rest)| rest.to_owned())
-        {
-            disconnected.push(connector);
-        }
+        disconnected.sort();
+        disconnected.dedup();
     }
-    disconnected.sort();
-    disconnected.dedup();
     if disconnected.len() < count {
-        // Fall back to synthetic names the NVIDIA snippet can still reference.
         while disconnected.len() < count {
-            let n = disconnected.len() + 1;
-            disconnected.push(format!("HDMI-A-{n}"));
+            let n = disconnected.len();
+            disconnected.push(format!("DP-{n}"));
         }
     }
     Ok(disconnected.into_iter().take(count).collect())
+}
+
+/// Disconnected RANDR outputs suitable for NVIDIA CustomEDID (DP first).
+fn disconnected_x_outputs() -> Vec<String> {
+    let Ok(output) = Command::new("xrandr").arg("--query").output() else {
+        return Vec::new();
+    };
+    let mut dp = Vec::new();
+    let mut other = Vec::new();
+    for line in String::from_utf8_lossy(&output.stdout).lines() {
+        let mut parts = line.split_whitespace();
+        let Some(name) = parts.next() else {
+            continue;
+        };
+        if parts.next() != Some("disconnected") {
+            continue;
+        }
+        if name.starts_with("DP-") || name.starts_with("DisplayPort") {
+            dp.push(name.to_owned());
+        } else if name.starts_with("HDMI") {
+            other.push(name.to_owned());
+        }
+    }
+    dp.sort();
+    other.sort();
+    dp.extend(other);
+    dp
 }
 
 fn write_nvidia_snippet(saved: &Saved, connectors: &[String], edid_dir: &Path) -> Result<()> {
@@ -163,7 +192,18 @@ fn write_nvidia_snippet(saved: &Saved, connectors: &[String], edid_dir: &Path) -
         let _ = fs::remove_file(&path);
         return Ok(());
     }
-    let connected = connectors.join(", ");
+    // ConnectedMonitor replaces the driver's detect list. Keep real outputs or
+    // installing this snippet would blank the physical monitor on next X start.
+    let mut monitor_list = connected_x_outputs();
+    for connector in connectors {
+        if !monitor_list.iter().any(|name| name == connector) {
+            monitor_list.push(connector.clone());
+        }
+    }
+    if monitor_list.is_empty() {
+        monitor_list = connectors.to_vec();
+    }
+    let connected = monitor_list.join(", ");
     let mut custom = String::new();
     for connector in connectors {
         let edid = edid_dir.join(format!("{connector}.bin"));
@@ -172,11 +212,16 @@ fn write_nvidia_snippet(saved: &Saved, connectors: &[String], edid_dir: &Path) -
             edid.display()
         ));
     }
+    let bus = nvidia_bus_id()
+        .map(|id| format!("    BusID \"{id}\"\n"))
+        .unwrap_or_default();
     let body = format!(
         "# Managed by Computer Link. Copy into /etc/X11/xorg.conf.d/ after review.\n\
+# Then re-login (or restart the display manager) so NVIDIA picks up ConnectedMonitor.\n\
 Section \"Device\"\n\
     Identifier \"ComputerLinkVirtual\"\n\
     Driver \"nvidia\"\n\
+{bus}\
     Option \"AllowEmptyInitialConfiguration\" \"true\"\n\
     Option \"ConnectedMonitor\" \"{connected}\"\n\
 {custom}\
@@ -185,6 +230,44 @@ EndSection\n"
     fs::write(&path, body)?;
     let _ = saved;
     Ok(())
+}
+
+/// Currently connected RANDR outputs (e.g. `HDMI-0`), so ConnectedMonitor keeps them.
+fn connected_x_outputs() -> Vec<String> {
+    let Ok(output) = Command::new("xrandr").arg("--query").output() else {
+        return Vec::new();
+    };
+    let mut names = Vec::new();
+    for line in String::from_utf8_lossy(&output.stdout).lines() {
+        let mut parts = line.split_whitespace();
+        let Some(name) = parts.next() else {
+            continue;
+        };
+        // Do not use `contains("connected")` — "disconnected" matches that.
+        if parts.next() == Some("connected") {
+            names.push(name.to_owned());
+        }
+    }
+    names
+}
+
+/// NVIDIA `BusID` for the Device section (`PCI:37:0:0` style).
+fn nvidia_bus_id() -> Option<String> {
+    let output = Command::new("nvidia-xconfig")
+        .arg("--query-gpu-info")
+        .output()
+        .ok()?;
+    let text = String::from_utf8_lossy(&output.stdout);
+    for line in text.lines() {
+        let line = line.trim();
+        if let Some(rest) = line.strip_prefix("PCI BusID :") {
+            return Some(rest.trim().to_owned());
+        }
+        if let Some(rest) = line.strip_prefix("BusID :") {
+            return Some(rest.trim().to_owned());
+        }
+    }
+    None
 }
 
 fn detect_gpu() -> Option<String> {
