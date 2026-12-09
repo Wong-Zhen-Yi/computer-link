@@ -38,7 +38,8 @@
 //! The `Hello` of a probe carries `Viewer` then `RouteNote`, and the probe's
 //! `Reply::Info` carries `HostBuild`, `RouteNote`, an optional remote update
 //! capability flag (false when missing), then `HostDisplays`, then a
-//! virtual-display capability flag (false when missing). `Reply::Accepted` carries `FileFeatures`, then
+//! virtual-display capability flag (false when missing), then a Choose Monitor
+//! topology capability flag (false when missing). `Reply::Accepted` carries `FileFeatures`, then
 //! `InputFeatures`, then `MediaFeatures`, then `GamepadFeatures`. A desktop session's `Hello` carries
 //! `Viewer`, an empty `RouteNote`, then `MediaFeatures`, then empty `Stages`
 //! and `TelemetryDetails` slots, then `LinkHint`, then `DisplayChoice`. A forwarded
@@ -207,6 +208,8 @@ pub enum Request {
     /// Create or manage GPU-backed virtual monitors (dummy displays).
     /// Accepted only over Tailscale. At most four virtual displays.
     VirtualDisplay(crate::virtual_display::VirtualDisplayCommand),
+    /// Arrange Windows display topology (Choose Monitor). Accepted only over Tailscale.
+    Displays(crate::display_topology::DisplayCommand),
 }
 
 #[derive(Debug, Serialize, Deserialize)]
@@ -250,6 +253,8 @@ pub enum Reply {
     Launched,
     /// Answers `Request::VirtualDisplay` with the host's virtual-display state.
     VirtualDisplayState(crate::virtual_display::VirtualDisplayState),
+    /// Answers `Request::Displays` with the host's Choose Monitor topology state.
+    DisplayState(crate::display_topology::DisplayState),
 }
 
 #[derive(Debug, Clone, Copy, Serialize, Deserialize)]
@@ -1417,7 +1422,8 @@ pub(crate) async fn write_probe_hello(
 }
 
 /// Writes `Reply::Info` with `HostBuild`, `RouteNote`, and (for Tailscale probes)
-/// the remote-update capability flag, monitors, and virtual-display support.
+/// the remote-update capability flag, monitors, virtual-display support, and
+/// Choose Monitor topology support.
 pub(crate) async fn write_probe_reply(
     send: &mut quinn::SendStream,
     info: HostInfo,
@@ -1425,15 +1431,24 @@ pub(crate) async fn write_probe_reply(
     route_note: RouteNote,
     can_update: Option<bool>,
     displays: HostDisplays,
-    virtual_display: bool,
+    // `(virtual_display, choose_monitor)` after `HostDisplays`.
+    capabilities: (bool, bool),
 ) -> Result<()> {
     // Always write the update flag so `HostDisplays` stays in the next slot. A
     // missing flag used to read as false, which is what an omitted one still means.
     let flag = can_update.unwrap_or(false);
+    let (virtual_display, choose_monitor) = capabilities;
     write_msg_with(
         send,
         &Reply::Info(info),
-        &(build, route_note, flag, displays, virtual_display),
+        &(
+            build,
+            route_note,
+            flag,
+            displays,
+            virtual_display,
+            choose_monitor,
+        ),
     )
     .await
 }
@@ -1513,6 +1528,8 @@ pub(crate) struct ProbeReply {
     pub displays: HostDisplays,
     /// Host can manage GPU-backed virtual displays. False on older hosts.
     pub virtual_display: bool,
+    /// Host can arrange display topology (Choose Monitor). False on older hosts.
+    pub choose_monitor: bool,
 }
 
 pub(crate) async fn read_probe_reply(recv: &mut quinn::RecvStream) -> Result<Option<ProbeReply>> {
@@ -1531,7 +1548,8 @@ fn split_probe_reply(body: &[u8]) -> Result<ProbeReply> {
     // Hosts that ran linked apps append their names after the flag. That
     // payload doesn't decode as `HostDisplays`, so it reads as no list.
     let (displays, rest) = take_extension(rest);
-    let (virtual_display, _) = take_extension(rest);
+    let (virtual_display, rest) = take_extension(rest);
+    let (choose_monitor, _) = take_extension(rest);
     Ok(ProbeReply {
         reply,
         build,
@@ -1539,6 +1557,7 @@ fn split_probe_reply(body: &[u8]) -> Result<ProbeReply> {
         can_update,
         displays,
         virtual_display,
+        choose_monitor,
     })
 }
 
@@ -2074,6 +2093,18 @@ mod tests {
             .unwrap()[0],
             20
         );
+        let displays = postcard::to_stdvec(&Request::Displays(
+            crate::display_topology::DisplayCommand::State,
+        ))
+        .unwrap();
+        assert_eq!(displays[0], 30);
+        assert_eq!(
+            postcard::to_stdvec(&Reply::DisplayState(
+                crate::display_topology::DisplayState::default()
+            ))
+            .unwrap()[0],
+            21
+        );
     }
 
     #[test]
@@ -2229,6 +2260,31 @@ mod tests {
         let older = split_probe_reply(&older).unwrap();
         assert!(older.displays.screens.is_empty());
         assert!(older.can_update);
+        assert!(!older.virtual_display);
+        assert!(!older.choose_monitor);
+    }
+
+    #[test]
+    fn probe_replies_carry_choose_monitor_after_virtual_display() {
+        let build = HostBuild {
+            commit: Some("af5f0b8".into()),
+        };
+        let note = RouteNote { choice: None };
+        let displays = HostDisplays {
+            whole: false,
+            screens: Vec::new(),
+        };
+        let mut body = postcard::to_stdvec(&Reply::Refused("x".into())).unwrap();
+        body.extend(postcard::to_stdvec(&(&build, note, true, &displays, true)).unwrap());
+        let without_topology = split_probe_reply(&body).unwrap();
+        assert!(without_topology.virtual_display);
+        assert!(!without_topology.choose_monitor);
+
+        body.extend(postcard::to_stdvec(&true).unwrap());
+        let with_topology = split_probe_reply(&body).unwrap();
+        assert!(with_topology.virtual_display);
+        assert!(with_topology.choose_monitor);
+        assert_eq!(with_topology.build.commit.as_deref(), Some("af5f0b8"));
     }
 
     #[test]

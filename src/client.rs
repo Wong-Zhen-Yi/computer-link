@@ -856,6 +856,8 @@ pub struct Probed {
     pub displays: proto::HostDisplays,
     /// Host can manage GPU-backed virtual displays.
     pub virtual_display: bool,
+    /// Host can arrange display topology (Choose Monitor).
+    pub choose_monitor: bool,
     /// The interface label for a probe that used a saved LAN pairing.
     pub lan_label: Option<&'static str>,
 }
@@ -925,6 +927,7 @@ async fn ask_probe(
             can_update,
             displays,
             virtual_display,
+            choose_monitor,
         }) => {
             if let Some(peer) = peer {
                 crate::routes::exchange(peer.to_owned(), route_note.choice).await;
@@ -935,6 +938,7 @@ async fn ask_probe(
                 can_update,
                 displays,
                 virtual_display,
+                choose_monitor,
                 lan_label: None,
             })
         }

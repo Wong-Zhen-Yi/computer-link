@@ -1,12 +1,15 @@
-//! List a computer's monitors for the CLI and MCP agents.
+//! List a computer's monitors for the CLI and MCP agents, plus Choose Monitor
+//! topology commands (`status` / `refresh` / `identify` / `keep` / `revert`).
 //!
 //! Local listing uses [`crate::displays::report`]. Remote listing probes the
 //! host over Tailscale (same path as the launcher). Virtual-display status is
-//! included when the host supports it.
+//! included when the host supports it. Topology apply stays in
+//! [`crate::display_topology`].
 
 use anyhow::{Context, Result};
 use serde_json::{Value, json};
 
+use crate::display_topology;
 use crate::proto::{HostDisplay, HostDisplays};
 use crate::virtual_display::{self, VirtualDisplayCommand, VirtualDisplayState};
 use crate::{client, displays, net, proto};
@@ -205,6 +208,36 @@ pub enum Command {
         #[arg(long)]
         json: bool,
     },
+    /// Show Choose Monitor topology state.
+    Status {
+        device: Option<String>,
+        #[arg(long, default_value_t = proto::DEFAULT_PORT, value_parser = clap::value_parser!(u16).range(1..))]
+        port: u16,
+    },
+    /// Re-scan displays and modes.
+    Refresh {
+        device: Option<String>,
+        #[arg(long, default_value_t = proto::DEFAULT_PORT, value_parser = clap::value_parser!(u16).range(1..))]
+        port: u16,
+    },
+    /// Keep a pending layout change.
+    Keep {
+        device: Option<String>,
+        #[arg(long, default_value_t = proto::DEFAULT_PORT, value_parser = clap::value_parser!(u16).range(1..))]
+        port: u16,
+    },
+    /// Undo a pending layout change, or cancel a queued preset.
+    Revert {
+        device: Option<String>,
+        #[arg(long, default_value_t = proto::DEFAULT_PORT, value_parser = clap::value_parser!(u16).range(1..))]
+        port: u16,
+    },
+    /// Identify connected screens.
+    Identify {
+        device: Option<String>,
+        #[arg(long, default_value_t = proto::DEFAULT_PORT, value_parser = clap::value_parser!(u16).range(1..))]
+        port: u16,
+    },
     /// GPU-backed virtual displays for headless gaming (up to four).
     Virtual {
         #[command(subcommand)]
@@ -223,6 +256,29 @@ impl Command {
                     snap.print_text();
                 }
                 Ok(())
+            }
+            Self::Status { device, port } => {
+                display_topology::Command::Status { device, port }
+                    .run()
+                    .await
+            }
+            Self::Refresh { device, port } => {
+                display_topology::Command::Refresh { device, port }
+                    .run()
+                    .await
+            }
+            Self::Keep { device, port } => {
+                display_topology::Command::Keep { device, port }.run().await
+            }
+            Self::Revert { device, port } => {
+                display_topology::Command::Revert { device, port }
+                    .run()
+                    .await
+            }
+            Self::Identify { device, port } => {
+                display_topology::Command::Identify { device, port }
+                    .run()
+                    .await
             }
             Self::Virtual { command } => command.run().await,
         }

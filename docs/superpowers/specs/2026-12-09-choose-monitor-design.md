@@ -7,7 +7,7 @@ Move the entire [Monitor Chooser](https://github.com/Wong-Zhen-Yi/monitor-choose
 ## Out of scope
 
 - Replacing the connection-row **Monitor** combo (`monitor_picker` in `src/gui/view.rs`). Choose Monitor layout clicks write the same per-device capture preference; the combo stays as a synced control.
-- Linux/macOS topology apply (no CCD equivalent). Those hosts report unsupported; capture listing stays as today.
+- Linux/macOS topology **apply** (no CCD equivalent): those hosts advertise Choose Monitor as supported but `mutable=false`, so the launcher can list displays, Identify in-UI, open OS display settings, and pick capture; enable/disable, modes, and preset apply stay Windows-only.
 - Shipping Electron or a C# helper beside `computer-link`.
 - Deleting the monitor-chooser repo in this change set (document retirement; optional stub later).
 
@@ -65,7 +65,7 @@ Append-only postcard variants in `src/proto.rs` (never reorder existing tags):
 
 - `Request::Displays(DisplayCommand)` — Tailscale same-owner only for mutations (same peer gate as `Request::Power`).
 - `Reply::DisplayState(DisplayState)` — panels, modes, selection, presets, active preset, pending countdown, status message.
-- Probe capability extension after `HostDisplays` so the launcher knows the host supports Choose Monitor.
+- Probe capability extension after the virtual-display flag (itself after `HostDisplays`) so the launcher knows the host supports Choose Monitor topology.
 
 No LAN-ticket path for topology mutations.
 
@@ -90,7 +90,7 @@ Reuse the Screen card body in `src/gui/screen.rs` — the same `allocate_exact_s
 - While this mode is active for the selected device, **stop the preview stream** (`preview = None` / do not call `follow_preview`) so unused JPEGs are not fetched. Switching back to Preview restarts preview.
 - Remote Windows hosts: drive the UI over `Request::Displays` / `Reply::DisplayState`.
 - Local Windows (this machine as host target when applicable): call the engine in-process or via the local host control path; same UI.
-- Non-Windows or capability-missing hosts: show a short unsupported note in the well; toggle remains visible.
+- Linux/macOS hosts (`mutable=false`): same well with capture pick, Identify (launcher highlight), Open display settings, and a short note that apply needs Windows. Capability-missing / older hosts: short update note; toggle remains visible.
 
 **Capture selection**
 
@@ -115,6 +115,19 @@ Reuse the Screen card body in `src/gui/screen.rs` — the same `allocate_exact_s
 3. Protocol + Screen-card **Preview / Choose Monitor** toggle UI.
 4. Wake restore, tray presets, hotkey on Windows background host.
 5. README + `docs/design.md`; document standalone app retirement.
+
+## Status (2026-12-09 follow-up)
+
+Landed in Computer Link so far:
+
+- Screen-card **Preview | Choose Monitor** toggle; capture selection via layout/chips.
+- Full Monitor Chooser UI chrome in the well (on/off, resolution, Hz, presets, Identify, Refresh, Open display settings, Keep/Undo footer, Save current layout).
+- `src/display_topology/` types, countdown helper, preset JSON store, Monitor Chooser XML import parser, `Request::Displays` / `Reply::DisplayState`, host handler, `cl monitors status|refresh|identify|keep|revert`.
+- Windows CCD engine (`src/display_topology/windows/`): Query/SetDisplayConfig selection apply, EnumDisplaySettingsEx modes, remembered layout, process-owned 5s/15s countdowns, wake restore, `mutable=true`.
+- Tray: Monitor presets submenu, Next preset, Ctrl+Shift+M, resume-from-sleep → RestoreWake (not every WM_DISPLAYCHANGE).
+- Virtual GPU displays (separate module) up to four.
+
+Verified on Room-PC (2026-12-09): `cl monitors status` reports `supported=true mutable=true` with three panels; `cl monitors identify` flashes host overlays. Manual enable/disable / preset Keep-Undo on live layouts remains an operator smoke step (avoided here so the desktop session stays put).
 
 ## Verification
 

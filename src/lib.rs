@@ -9,6 +9,7 @@ mod client;
 mod clipboard;
 mod config;
 mod cursor;
+mod display_topology;
 mod displays;
 mod events;
 mod framelink;
@@ -262,7 +263,7 @@ enum Command {
         #[command(subcommand)]
         action: power::Command,
     },
-    /// List monitors and manage GPU-backed virtual displays (dummy monitors).
+    /// List monitors, arrange Choose Monitor topology, and manage virtual displays.
     Monitors {
         #[command(subcommand)]
         command: monitors::Command,

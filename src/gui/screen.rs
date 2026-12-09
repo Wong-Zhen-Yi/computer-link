@@ -122,7 +122,7 @@ impl Gui {
             }
         }
         let status = self.preview.as_ref().map(|p| p.viewer.status());
-        let (displays, os, virtual_capable) = {
+        let (displays, os, virtual_capable, topology_capable) = {
             let tailnet = self.tailnet.lock().unwrap();
             let device = tailnet
                 .devices
@@ -140,6 +140,7 @@ impl Gui {
                         || device.node.os.eq_ignore_ascii_case("windows")
                         || device.node.os.eq_ignore_ascii_case("linux")
                 }),
+                device.is_some_and(|device| device.choose_monitor),
             )
         };
 
@@ -175,7 +176,7 @@ impl Gui {
                         (
                             ScreenMode::ChooseMonitor,
                             "Choose Monitor",
-                            "Arrange which displays are on, and their resolution",
+                            "Pick capture, and arrange displays on a Windows host",
                         ),
                     ],
                 );
@@ -191,7 +192,14 @@ impl Gui {
             if choose {
                 let (rect, _) =
                     ui.allocate_exact_size(vec2(ui.available_width(), picture), Sense::hover());
-                self.choose_monitor_well(ui, rect, &target, &displays, &os, virtual_capable);
+                self.choose_monitor_well(
+                    ui,
+                    rect,
+                    &target,
+                    &displays,
+                    &os,
+                    (virtual_capable, topology_capable),
+                );
                 return;
             }
             let sense = if shown && can_connect {
