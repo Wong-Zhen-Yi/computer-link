@@ -1,7 +1,7 @@
 //! Enroll a phone in the Tailscale power panel.
 
 use std::net::SocketAddr;
-use std::time::{Duration, Instant};
+use std::time::Duration;
 
 use eframe::egui::{self, Color32, CornerRadius, Rect, RichText, Role, Sense, WidgetInfo, vec2};
 
@@ -20,20 +20,17 @@ pub(super) struct Pairing {
 struct Link {
     url: String,
     address: SocketAddr,
-    expires: Instant,
     code: qrcode::QrCode,
 }
 
 impl Link {
     fn new(status: &phone::Status) -> anyhow::Result<Self> {
-        let expires = Instant::now() + phone::CODE_LIFETIME;
         let url = phone::new_link(status.address, status.owner)?;
         let code = qrcode::QrCode::new(url.as_bytes())
             .map_err(|e| anyhow::anyhow!("could not generate pairing QR code: {e}"))?;
         Ok(Self {
             url,
             address: status.address,
-            expires,
             code,
         })
     }
@@ -134,14 +131,16 @@ impl Gui {
 
             match &status {
                 Some(status) if status.problem.is_none() => {
-                    let link = pairing.link.as_ref().filter(|link| {
-                        link.address == status.address && link.expires > Instant::now()
-                    });
+                    let link = pairing
+                        .link
+                        .as_ref()
+                        .filter(|link| link.address == status.address);
                     if let Some(link) = link {
                         help(
                             ui,
                             "Connect Tailscale on your phone, then scan this code or open the \
-                             link. Each code works once and expires in five minutes.",
+                             link. The code works on any number of phones and stays valid until \
+                             you generate a new one or unpair all phones.",
                         );
                         ui.add_space(4.0);
                         ui.vertical_centered(|ui| link.draw(ui));
@@ -165,16 +164,6 @@ impl Gui {
                                 pairing.notice = Some(Ok("Link copied.".into()));
                             }
                         });
-                        let left = link.expires.saturating_duration_since(Instant::now());
-                        ui.label(
-                            RichText::new(format!(
-                                "Expires in {}:{:02}",
-                                left.as_secs() / 60,
-                                left.as_secs() % 60
-                            ))
-                            .font(theme::mono(11.5))
-                            .color(theme::MUTED),
-                        );
                     }
                     let (label, kind) = if link.is_some() {
                         ("Generate new code", Kind::Normal)

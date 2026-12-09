@@ -625,15 +625,22 @@ before it handles any HTTP requests and accepts only untagged devices from
 the same account. The agent rebinds when the local Tailscale identity or
 configured port changes.
 
-The launcher creates a five-minute, single-use code in the local Computer Link data
-directory. It displays both a QR code and a copyable URL with the code in the
-fragment. The browser redeems it by POST and stores the session token in
-origin-scoped local storage. The browser sends the token in the Authorization
-header for API requests. Codes and sessions are scoped to the host address,
-port and Tailscale user. The launcher can revoke all sessions, and serialized
-updates prevent concurrent redemption. The server checks the exact origin
-and JSON content type for POSTs. The browser keeps the selected computer, its
-Computer Link port and its Wake-on-LAN MAC address in local storage.
+The launcher creates a reusable enrollment code in the local Computer Link data
+directory. It has no expiry and stays until the launcher generates a new code or
+unpairs all phones. It displays both a QR code and a copyable URL with the code in the
+fragment. Each browser redeems the code by POST and gets its own session token,
+which has no expiry. Re-pairing from a browser that already sends a valid session
+returns that same token, so a second tap does not orphan a slot. The browser
+stores the token in origin-scoped local storage, so pairing survives closing the
+tab, and sends it in the Authorization header for API and pair requests. The
+listener is bound to the Tailscale IPv4 address, and `accepts_peer` refuses any
+peer outside the tailnet (loopback, LAN and public addresses). Codes and sessions
+are scoped to the host address, port and Tailscale user. The launcher can revoke
+all sessions, and serialized updates prevent concurrent writes. At most 32
+sessions are kept; the oldest is dropped when a new phone pairs past that cap.
+The server checks the exact origin and JSON content type for POSTs. The browser
+keeps the selected computer, its Computer Link port and its Wake-on-LAN MAC
+address in local storage.
 
 The panel lists same-owner computers from Tailscale, including offline ones,
 with each row's Tailscale `online` flag. For the selected computer, a paired

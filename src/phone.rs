@@ -30,7 +30,7 @@ use crate::proto::{self, DEFAULT_PORT, Power, Reply};
 use crate::{client, hosting, net, peer, power, settings, tailnet};
 use status::{ComputerStatus, StatusReason};
 
-pub use pairing::{CODE_LIFETIME, new_link, unpair_all};
+pub use pairing::{new_link, unpair_all};
 
 const AGENT_PATH: &str = "/power/agent";
 const HOSTING_AGENT_PATH: &str = "/hosting/agent";
@@ -302,7 +302,7 @@ async fn listen(listener: TcpListener, site: Arc<Site>) -> Result<()> {
         tokio::select! {
             incoming = listener.accept() => {
                 let (stream, peer) = incoming.context("could not accept a phone connection")?;
-                if connections.len() < MAX_CONNECTIONS && tailnet::is_tailnet_ip(peer.ip()) {
+                if connections.len() < MAX_CONNECTIONS && accepts_peer(peer.ip()) {
                     let site = site.clone();
                     connections.spawn(async move {
                         if let Err(e) = connection(stream, peer.ip(), site).await {
@@ -314,6 +314,13 @@ async fn listen(listener: TcpListener, site: Arc<Site>) -> Result<()> {
             _ = connections.join_next(), if !connections.is_empty() => {}
         }
     }
+}
+
+/// The panel is for this computer's own tailnet only. The listener is bound to
+/// the Tailscale address, and this also refuses loopback, LAN and public peers
+/// (for example a Funnel proxy running on this computer).
+fn accepts_peer(ip: IpAddr) -> bool {
+    tailnet::is_tailnet_ip(ip)
 }
 
 async fn connection(stream: TcpStream, ip: IpAddr, site: Arc<Site>) -> Result<()> {
@@ -447,10 +454,18 @@ impl Site {
                 "text/css; charset=utf-8",
                 include_str!("../web/power/app.css"),
             ),
-            (&Method::POST, "/power/pair") => match json::<Enrollment>(request).await {
-                Ok(enrollment) => enroll(&enrollment.code, self.address, self.owner),
-                Err(e) => message(StatusCode::BAD_REQUEST, &e.to_string()),
-            },
+            (&Method::POST, "/power/pair") => {
+                let existing = bearer(&request);
+                match json::<Enrollment>(request).await {
+                    Ok(enrollment) => enroll(
+                        &enrollment.code,
+                        existing.as_deref(),
+                        self.address,
+                        self.owner,
+                    ),
+                    Err(e) => message(StatusCode::BAD_REQUEST, &e.to_string()),
+                }
+            }
             (&Method::GET, "/power/devices") => {
                 if !paired(&request, self.address, self.owner) {
                     return needs_pairing();
@@ -766,13 +781,17 @@ fn valid_post(headers: &header::HeaderMap, origin: &str) -> bool {
             .is_some_and(|value| *value == "application/json")
 }
 
-fn paired(request: &Request<Incoming>, address: SocketAddr, owner: u64) -> bool {
+fn bearer(request: &Request<Incoming>) -> Option<String> {
     request
         .headers()
         .get(header::AUTHORIZATION)
         .and_then(|value| value.to_str().ok())
         .and_then(|value| value.strip_prefix("Bearer "))
-        .is_some_and(|token| pairing::valid(token, address, owner))
+        .map(str::to_owned)
+}
+
+fn paired(request: &Request<Incoming>, address: SocketAddr, owner: u64) -> bool {
+    bearer(request).is_some_and(|token| pairing::valid(&token, address, owner))
 }
 
 fn needs_pairing() -> PhoneResponse {
@@ -782,12 +801,12 @@ fn needs_pairing() -> PhoneResponse {
     )
 }
 
-fn enroll(code: &str, address: SocketAddr, owner: u64) -> PhoneResponse {
-    match pairing::redeem(code, address, owner) {
+fn enroll(code: &str, existing: Option<&str>, address: SocketAddr, owner: u64) -> PhoneResponse {
+    match pairing::redeem(code, address, owner, existing) {
         Ok(Some(token)) => message(StatusCode::OK, &token),
         Ok(None) => message(
             StatusCode::UNAUTHORIZED,
-            "This pairing code expired or was already used. Open Pair phone for a new code.",
+            "This pairing code is not valid. Open Pair phone for the current code.",
         ),
         Err(e) => {
             log::warn!("could not pair phone: {e:#}");
@@ -906,6 +925,33 @@ mod tests {
         assert!(valid_post(&headers, &site.origin));
         headers.insert(header::CONTENT_TYPE, HeaderValue::from_static("text/plain"));
         assert!(!valid_post(&headers, &site.origin));
+    }
+
+    #[test]
+    fn only_tailscale_peers_reach_the_panel() {
+        for ip in ["100.64.1.2", "100.127.255.254", "fd7a:115c:a1e0::1"] {
+            assert!(accepts_peer(ip.parse().unwrap()), "{ip} should be allowed");
+        }
+        for ip in [
+            "127.0.0.1",
+            "::1",
+            "192.168.1.20",
+            "10.0.0.5",
+            "172.16.0.9",
+            "169.254.1.1",
+            "100.128.0.1",
+            "8.8.8.8",
+            "2001:db8::1",
+        ] {
+            assert!(!accepts_peer(ip.parse().unwrap()), "{ip} should be refused");
+        }
+    }
+
+    #[test]
+    fn panel_links_name_only_the_tailscale_address() {
+        let address: SocketAddr = "100.64.1.2:47820".parse().unwrap();
+        assert_eq!(authority(address), "100.64.1.2:47820");
+        assert_eq!(authority("100.64.1.2:80".parse().unwrap()), "100.64.1.2");
     }
 
     #[test]

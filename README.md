@@ -550,12 +550,15 @@ cl power shutdown room-pc
    that computer is online, whether Computer Link is hosting, whether a
    desktop session is busy, and light hardware readings (CPU, GPU, memory,
    power) while hosting. Use Wake, Sleep, Restart or Shut down as needed.
-   The pairing code expires after five minutes and works once. Bookmark the
-   power panel after pairing to return to it in the same browser. Use
-   **Unpair all phones** in the launcher to revoke access on that relay.
+   The pairing code does not expire and works on any number of phones. Pairings
+   also do not expire: the phone stays paired in that browser until you use
+   **Unpair all phones** in the launcher. Generating a new code replaces the
+   old one but keeps phones that are already paired. The panel is reachable only
+   from this computer's Tailscale address, not from the LAN or the public internet.
 
 The relay stores hashes of pairing codes and browser credentials. Existing
 pairings still work and are converted when the relay next saves its pairings.
+Pairings made by older builds that had an expiry no longer expire.
 
 For Sleep, Restart and Shut down, set up the power service with `cl config` on each
 target. It runs independently of desktop hosting. **Stop hosting** and

@@ -1,4 +1,7 @@
-//! Single-use enrollment codes and revocable browser sessions shared with the launcher.
+//! Reusable enrollment codes and revocable browser sessions shared with the launcher.
+//!
+//! Neither a code nor a session expires on its own. A code is replaced by
+//! [`new_link`] and every credential is removed by [`unpair_all`].
 
 use std::collections::HashMap;
 use std::fs::{self, OpenOptions};
@@ -10,14 +13,12 @@ use std::time::{Duration, Instant};
 
 use anyhow::{Context, Result, anyhow};
 use serde::{Deserialize, Deserializer, Serialize};
-use time::OffsetDateTime;
 use zeroize::Zeroize;
 
 use crate::settings;
 
-pub const CODE_LIFETIME: Duration = Duration::from_secs(5 * 60);
-const SESSION_LIFETIME: Duration = Duration::from_secs(365 * 24 * 60 * 60);
-/// Soft cap so a busy phone cannot grow `pairings.json` without bound.
+/// Soft cap so a busy phone cannot grow `pairings.json` without bound. When
+/// the cap is reached the oldest session is dropped.
 const MAX_SESSIONS: usize = 32;
 const FAIL_LIMIT: u32 = 20;
 const FAIL_WINDOW: Duration = Duration::from_secs(60);
@@ -45,24 +46,24 @@ struct Credential {
     digest: [u8; 32],
     address: SocketAddr,
     owner: u64,
-    expires: i64,
 }
 
 impl Credential {
-    fn new(token: &str, address: SocketAddr, owner: u64, lifetime: Duration) -> Self {
+    /// Credentials are permanent. `expires` fields written by older builds are
+    /// ignored when loading.
+    fn new(token: &str, address: SocketAddr, owner: u64) -> Self {
         Self {
             digest: token_digest(token),
             address,
             owner,
-            expires: OffsetDateTime::now_utc().unix_timestamp() + lifetime.as_secs() as i64,
         }
     }
 
-    fn matches(&self, token: &str, address: SocketAddr, owner: u64, now: i64) -> bool {
+    fn matches(&self, token: &str, address: SocketAddr, owner: u64) -> bool {
         // Always hash and compare so a wrong token costs the same whether the
-        // address, owner or expiry already ruled this credential out.
+        // address or owner already ruled this credential out.
         let digest_ok = eq_secret(&self.digest, &token_digest(token));
-        digest_ok && self.address == address && self.owner == owner && self.expires > now
+        digest_ok && self.address == address && self.owner == owner
     }
 }
 
@@ -169,7 +170,7 @@ fn private_dir(dir: &Path) -> Result<()> {
 
 pub fn new_link(address: SocketAddr, owner: u64) -> Result<String> {
     let code = token()?;
-    let pending = Credential::new(&code, address, owner, CODE_LIFETIME);
+    let pending = Credential::new(&code, address, owner);
     Store::open()?.update(|pairings| {
         pairings.pending = Some(pending);
         Ok(Some(()))
@@ -189,7 +190,12 @@ pub fn unpair_all() -> Result<()> {
     Ok(())
 }
 
-pub(super) fn redeem(code: &str, address: SocketAddr, owner: u64) -> Result<Option<String>> {
+pub(super) fn redeem(
+    code: &str,
+    address: SocketAddr,
+    owner: u64,
+    existing: Option<&str>,
+) -> Result<Option<String>> {
     let ip = address.ip();
     if !allow_attempt(ip) {
         return Ok(None);
@@ -198,7 +204,8 @@ pub(super) fn redeem(code: &str, address: SocketAddr, owner: u64) -> Result<Opti
         record_failure(ip);
         return Ok(None);
     }
-    let session = Store::open()?.redeem(code, address, owner)?;
+    let existing = existing.filter(|token| token_shape(token));
+    let session = Store::open()?.redeem(code, address, owner, existing)?;
     if session.is_some() {
         record_success(ip);
     } else {
@@ -233,8 +240,8 @@ pub(super) fn valid(token: &str, address: SocketAddr, owner: u64) -> bool {
     }
 }
 
-/// The launcher issues codes while the host redeems them. Serialize writes across
-/// both processes so one code can only enroll one browser.
+/// The launcher issues codes while the host redeems them. Serialize writes
+/// across both processes so enroll and unpair never race on `pairings.json`.
 struct Store {
     file: PathBuf,
 }
@@ -296,11 +303,16 @@ impl Store {
         Ok(self.read()?.0)
     }
 
-    fn redeem(&self, code: &str, address: SocketAddr, owner: u64) -> Result<Option<String>> {
+    fn redeem(
+        &self,
+        code: &str,
+        address: SocketAddr,
+        owner: u64,
+        existing: Option<&str>,
+    ) -> Result<Option<String>> {
         self.update(|pairings| {
-            let now = OffsetDateTime::now_utc().unix_timestamp();
             let accepted = match pairings.pending.as_ref() {
-                Some(pending) => pending.matches(code, address, owner, now),
+                Some(pending) => pending.matches(code, address, owner),
                 // Still hash the presented code so "nothing pending" isn't a
                 // faster negative than "wrong code".
                 None => {
@@ -311,12 +323,25 @@ impl Store {
             if !accepted {
                 return Ok(None);
             }
+            // A browser that is already paired sends its session back. Return
+            // that same token so re-tapping Pair does not orphan a slot or
+            // push others out of the 32-session cap.
+            if let Some(token) = existing {
+                let mut known = false;
+                for session in &pairings.sessions {
+                    if session.matches(token, address, owner) {
+                        known = true;
+                    }
+                }
+                if known {
+                    return Ok(Some(token.to_owned()));
+                }
+            }
+            // The code stays valid, so any number of phones can use it.
             let session = token()?;
-            pairings.pending = None;
-            pairings.sessions.retain(|session| session.expires > now);
             pairings
                 .sessions
-                .push(Credential::new(&session, address, owner, SESSION_LIFETIME));
+                .push(Credential::new(&session, address, owner));
             if pairings.sessions.len() > MAX_SESSIONS {
                 let drop = pairings.sessions.len() - MAX_SESSIONS;
                 pairings.sessions.drain(0..drop);
@@ -326,11 +351,10 @@ impl Store {
     }
 
     fn valid(&self, token: &str, address: SocketAddr, owner: u64) -> Result<bool> {
-        let now = OffsetDateTime::now_utc().unix_timestamp();
         // Check every session so a match's position doesn't change the cost.
         let mut ok = false;
         for session in &self.load()?.sessions {
-            if session.matches(token, address, owner, now) {
+            if session.matches(token, address, owner) {
                 ok = true;
             }
         }
@@ -341,6 +365,7 @@ impl Store {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use time::OffsetDateTime;
 
     #[test]
     fn legacy_session_is_rewritten_without_retaining_its_token() -> Result<()> {
@@ -366,12 +391,13 @@ mod tests {
         let saved = fs::read_to_string(&store.file)?;
         assert!(!saved.contains(&session), "{saved}");
         assert!(!saved.contains("\"token\""), "{saved}");
+        assert!(!saved.contains("\"expires\""), "{saved}");
         assert!(store.valid(&session, address, 7)?);
         Ok(())
     }
 
     #[test]
-    fn enrollment_is_single_use_and_bound_to_the_relay_and_owner() -> Result<()> {
+    fn enrollment_code_is_reusable_and_bound_to_the_relay_and_owner() -> Result<()> {
         let dir = tempfile::tempdir()?;
         let file = dir.path().join("pairings.json");
         let store = Store { file: file.clone() };
@@ -380,27 +406,32 @@ mod tests {
         let owner = 7;
         let code = token()?;
         store.update(|pairings| {
-            pairings.pending = Some(Credential::new(&code, address, owner, CODE_LIFETIME));
+            pairings.pending = Some(Credential::new(&code, address, owner));
             Ok(Some(()))
         })?;
         assert!(!fs::read_to_string(&file)?.contains(&code));
-        assert!(store.redeem(&code, other, owner)?.is_none());
-        assert!(store.redeem(&code, address, owner + 1)?.is_none());
-        let session = store
-            .redeem(&code, address, owner)?
+        assert!(store.redeem(&code, other, owner, None)?.is_none());
+        assert!(store.redeem(&code, address, owner + 1, None)?.is_none());
+        let first = store
+            .redeem(&code, address, owner, None)?
             .context("enrollment failed")?;
-        assert!(store.redeem(&code, address, owner)?.is_none());
+        // A second phone can use the same code.
+        let second = store
+            .redeem(&code, address, owner, None)?
+            .context("reuse failed")?;
+        assert_ne!(first, second);
         let reopened = Store { file };
-        assert!(!fs::read_to_string(&reopened.file)?.contains(&session));
-        assert!(reopened.valid(&session, address, owner)?);
+        assert!(!fs::read_to_string(&reopened.file)?.contains(&first));
+        assert!(reopened.valid(&first, address, owner)?);
+        assert!(reopened.valid(&second, address, owner)?);
         assert!(!reopened.valid(&code, address, owner)?);
-        assert!(!reopened.valid(&session, other, owner)?);
-        assert!(!reopened.valid(&session, address, owner + 1)?);
+        assert!(!reopened.valid(&first, other, owner)?);
+        assert!(!reopened.valid(&first, address, owner + 1)?);
         Ok(())
     }
 
     #[test]
-    fn expired_codes_cannot_be_redeemed() -> Result<()> {
+    fn re_pairing_keeps_the_same_session_instead_of_allocating_another() -> Result<()> {
         let dir = tempfile::tempdir()?;
         let store = Store {
             file: dir.path().join("pairings.json"),
@@ -408,10 +439,121 @@ mod tests {
         let address = "100.64.2.3:47820".parse()?;
         let code = token()?;
         store.update(|pairings| {
-            pairings.pending = Some(Credential::new(&code, address, 7, Duration::ZERO));
+            pairings.pending = Some(Credential::new(&code, address, 7));
             Ok(Some(()))
         })?;
-        assert!(store.redeem(&code, address, 7)?.is_none());
+        let first = store
+            .redeem(&code, address, 7, None)?
+            .context("enrollment failed")?;
+        let again = store
+            .redeem(&code, address, 7, Some(&first))?
+            .context("re-pair failed")?;
+        assert_eq!(first, again);
+        assert_eq!(store.load()?.sessions.len(), 1);
+        // A stale or unknown token still enrolls a new session.
+        let other = token()?;
+        let fresh = store
+            .redeem(&code, address, 7, Some(&other))?
+            .context("fresh enrollment failed")?;
+        assert_ne!(fresh, first);
+        assert_eq!(store.load()?.sessions.len(), 2);
+        Ok(())
+    }
+
+    #[test]
+    fn codes_and_sessions_never_expire() -> Result<()> {
+        let dir = tempfile::tempdir()?;
+        let store = Store {
+            file: dir.path().join("pairings.json"),
+        };
+        let address = "100.64.2.3:47820".parse()?;
+        let code = token()?;
+        let session = token()?;
+        // Old builds wrote an expiry in the past; those must not block access.
+        fs::write(
+            &store.file,
+            serde_json::to_vec(&serde_json::json!({
+                "pending": {
+                    "digest": token_digest(&code),
+                    "address": address,
+                    "owner": 7,
+                    "expires": 0,
+                },
+                "sessions": [{
+                    "digest": token_digest(&session),
+                    "address": address,
+                    "owner": 7,
+                    "expires": 0,
+                }],
+            }))?,
+        )?;
+        assert!(store.valid(&session, address, 7)?);
+        assert!(store.redeem(&code, address, 7, None)?.is_some());
+        Ok(())
+    }
+
+    #[test]
+    fn a_new_code_replaces_the_old_one_and_unpairing_revokes_everything() -> Result<()> {
+        let dir = tempfile::tempdir()?;
+        let store = Store {
+            file: dir.path().join("pairings.json"),
+        };
+        let address = "100.64.2.3:47820".parse()?;
+        let old = token()?;
+        let new = token()?;
+        store.update(|pairings| {
+            pairings.pending = Some(Credential::new(&old, address, 7));
+            Ok(Some(()))
+        })?;
+        let session = store
+            .redeem(&old, address, 7, None)?
+            .context("enrollment failed")?;
+        store.update(|pairings| {
+            pairings.pending = Some(Credential::new(&new, address, 7));
+            Ok(Some(()))
+        })?;
+        assert!(store.redeem(&old, address, 7, None)?.is_none());
+        assert!(store.redeem(&new, address, 7, None)?.is_some());
+        // Replacing the code keeps sessions that were already paired.
+        assert!(store.valid(&session, address, 7)?);
+        store.update(|pairings| {
+            *pairings = Pairings::default();
+            Ok(Some(()))
+        })?;
+        assert!(!store.valid(&session, address, 7)?);
+        assert!(store.redeem(&new, address, 7, None)?.is_none());
+        Ok(())
+    }
+
+    #[test]
+    fn sessions_are_capped_by_dropping_the_oldest() -> Result<()> {
+        let dir = tempfile::tempdir()?;
+        let store = Store {
+            file: dir.path().join("pairings.json"),
+        };
+        let address = "100.64.2.3:47820".parse()?;
+        let code = token()?;
+        store.update(|pairings| {
+            pairings.pending = Some(Credential::new(&code, address, 7));
+            Ok(Some(()))
+        })?;
+        let mut sessions = Vec::new();
+        for _ in 0..=MAX_SESSIONS {
+            sessions.push(
+                store
+                    .redeem(&code, address, 7, None)?
+                    .context("enrollment failed")?,
+            );
+        }
+        assert!(!store.valid(&sessions[0], address, 7)?);
+        assert!(store.valid(&sessions[MAX_SESSIONS], address, 7)?);
+        // Re-pairing an active session must not bump anyone else out.
+        let kept = store
+            .redeem(&code, address, 7, Some(&sessions[MAX_SESSIONS]))?
+            .context("re-pair failed")?;
+        assert_eq!(kept, sessions[MAX_SESSIONS]);
+        assert_eq!(store.load()?.sessions.len(), MAX_SESSIONS);
+        assert!(store.valid(&sessions[1], address, 7)?);
         Ok(())
     }
 }

@@ -28,14 +28,14 @@ let statusGeneration = 0;
 let statusTimer = 0;
 let lastHardware = null;
 try {
-  // Session tokens stay in sessionStorage so closing the tab drops them.
-  // Migrate any leftover localStorage token from older builds.
-  session = sessionStorage.getItem(sessionKey) || "";
+  // The pairing is permanent until the launcher unpairs all phones, so the
+  // token lives in localStorage. Older builds kept it in sessionStorage.
+  session = localStorage.getItem(sessionKey) || "";
   if (!session) {
-    session = localStorage.getItem(sessionKey) || "";
+    session = sessionStorage.getItem(sessionKey) || "";
     if (session) {
-      sessionStorage.setItem(sessionKey, session);
-      localStorage.removeItem(sessionKey);
+      localStorage.setItem(sessionKey, session);
+      sessionStorage.removeItem(sessionKey);
     }
   }
   settings = JSON.parse(localStorage.getItem("ord-power-settings")) || {};
@@ -85,7 +85,9 @@ function updateButtons() {
 async function fetchPanel(path, body) {
   const headers = {};
   if (body !== undefined) headers["Content-Type"] = "application/json";
-  if (session && !path.startsWith("pair")) headers.Authorization = "Bearer " + session;
+  // Pairing also sends the session so a re-pair reuses that slot instead of
+  // allocating another permanent credential.
+  if (session) headers.Authorization = "Bearer " + session;
   const response = await fetch("/power/" + path, {
     method: body === undefined ? "GET" : "POST",
     headers,
@@ -270,8 +272,8 @@ byId("pair").addEventListener("click", async event => {
     const response = await fetchPanel("pair", { code });
     session = await response.text();
     try {
-      sessionStorage.setItem(sessionKey, session);
-      localStorage.removeItem(sessionKey);
+      localStorage.setItem(sessionKey, session);
+      sessionStorage.removeItem(sessionKey);
     } catch {
       // Keep the session in memory when browser storage is unavailable.
     }
