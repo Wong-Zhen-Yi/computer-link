@@ -142,6 +142,7 @@ pub fn supported() -> bool {
 
 /// Whether a PnP friendly name is the MikeTheTech / VirtualDrivers IddCx package.
 /// Keeps Parsec and bare "Virtual Display Adapter" matches out.
+#[cfg(any(windows, test))]
 pub(crate) fn is_vdd_friendly_name(name: &str) -> bool {
     let n = name.trim();
     if n.is_empty() || n.to_ascii_lowercase().contains("parsec") {
