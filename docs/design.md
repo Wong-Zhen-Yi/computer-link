@@ -172,9 +172,13 @@ after capture.
   LAN session. Only a different Tailscale user signing in restarts the
   endpoint, ending the previous user's connections.
 - The client opens a control stream and sends `Hello` with the profile and a
-  `proto::Viewer { max_fps }` extension. A Game viewer with a hardware decoder
-  asks for 120 fps (`media::LAN_GAME_FPS`). The host captures that fast only
-  for Game on a wired LAN with a hardware encoder (`media::session_fps`);
+  `proto::Viewer { max_fps }` extension. `media::viewer_fps` fills that from
+  the decoder, profile, and `FpsPreference` (`Auto` / `60` / `120`, launcher
+  FPS control and `--fps`). Auto keeps the old rule: a Game viewer with a
+  hardware decoder asks for 120 fps (`media::LAN_GAME_FPS`); software
+  decoders and Work stay at 60. Preference 60 always asks for 60; preference
+  120 asks for 120 when the decoder is hardware. The host captures that fast
+  only for Game on a wired LAN with a hardware encoder (`media::session_fps`);
   software codecs, Wi-Fi, Tailscale, and Work stay at 60. If 120 fps capture
   does not produce a frame quickly, that encoder is retried at 60. The field
   already carried the request, so this did not change the protocol. The host

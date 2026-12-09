@@ -248,15 +248,30 @@ fn threaded_convert(suffix: &str) -> String {
     }
 }
 
-/// The frame rate a viewer decoding with `decoder` asks for. Game with a
-/// hardware decoder asks for [`LAN_GAME_FPS`]; the host uses that only on a
-/// wired LAN. Software decoders, and Work, stay at the profile rate.
-pub fn viewer_fps(decoder: &str, profile: Profile) -> u32 {
+/// The frame rate a viewer decoding with `decoder` asks for under `preference`.
+/// [`FpsPreference::Auto`] matches the old rule: Game with a hardware decoder
+/// asks for [`LAN_GAME_FPS`]; software decoders and Work stay at the profile
+/// rate. [`FpsPreference::Fps60`] always asks for 60. [`FpsPreference::Fps120`]
+/// asks for 120 when the decoder is hardware (the host still clamps by path
+/// and mode via [`session_fps`]).
+pub fn viewer_fps(
+    decoder: &str,
+    profile: Profile,
+    preference: crate::profile::FpsPreference,
+) -> u32 {
+    use crate::profile::FpsPreference;
+
     let software = matches!(decoder, "avdec_h264" | "openh264dec");
-    if profile == Profile::Game && !software {
+    let auto = if profile == Profile::Game && !software {
         LAN_GAME_FPS
     } else {
         profile.fps()
+    };
+    match preference {
+        FpsPreference::Auto => auto,
+        FpsPreference::Fps60 => profile.fps(),
+        FpsPreference::Fps120 if software => profile.fps(),
+        FpsPreference::Fps120 => LAN_GAME_FPS,
     }
 }
 
@@ -1568,11 +1583,39 @@ mod element_tests {
         let wifi = Profile::Game
             .encoder_policy(PathHint::new(true, Duration::from_millis(4)).with_wireless(true));
         let wan = Profile::Game.encoder_policy(PathHint::new(false, Duration::from_millis(30)));
-        assert_eq!(super::viewer_fps("nvh264dec", Profile::Game), 120);
-        assert_eq!(super::viewer_fps("d3d11h264dec", Profile::Game), 120);
-        assert_eq!(super::viewer_fps("avdec_h264", Profile::Game), 60);
-        assert_eq!(super::viewer_fps("nvh264dec", Profile::Work), 60);
-        assert_eq!(super::viewer_fps("nvh264dec", Profile::Video), 60);
+        use crate::profile::FpsPreference;
+        assert_eq!(
+            super::viewer_fps("nvh264dec", Profile::Game, FpsPreference::Auto),
+            120
+        );
+        assert_eq!(
+            super::viewer_fps("d3d11h264dec", Profile::Game, FpsPreference::Auto),
+            120
+        );
+        assert_eq!(
+            super::viewer_fps("avdec_h264", Profile::Game, FpsPreference::Auto),
+            60
+        );
+        assert_eq!(
+            super::viewer_fps("nvh264dec", Profile::Work, FpsPreference::Auto),
+            60
+        );
+        assert_eq!(
+            super::viewer_fps("nvh264dec", Profile::Video, FpsPreference::Auto),
+            60
+        );
+        assert_eq!(
+            super::viewer_fps("nvh264dec", Profile::Game, FpsPreference::Fps60),
+            60
+        );
+        assert_eq!(
+            super::viewer_fps("nvh264dec", Profile::Work, FpsPreference::Fps120),
+            120
+        );
+        assert_eq!(
+            super::viewer_fps("avdec_h264", Profile::Game, FpsPreference::Fps120),
+            60
+        );
         // Viewers that don't say, and software encoders, stay at 60.
         assert_eq!(super::session_fps("nvh264enc", wired, 0), 60);
         assert_eq!(super::session_fps("x264enc", wired, 120), 60);

@@ -53,7 +53,7 @@ use anyhow::Result;
 use clap::CommandFactory;
 use clap::{Parser, Subcommand};
 
-use profile::Profile;
+use profile::{FpsPreference, Profile};
 
 #[cfg(windows)]
 const CREATE_NO_WINDOW: u32 = 0x08000000;
@@ -129,6 +129,11 @@ enum Command {
         device: String,
         #[arg(long, value_enum, default_value_t = Profile::Work)]
         profile: Profile,
+        /// Capture frame-rate preference. Auto keeps today's Game/hardware
+        /// behavior; 60 always asks for 60; 120 asks for 120 when the decoder
+        /// can (the host still clamps by path and mode).
+        #[arg(long, value_enum, default_value_t = FpsPreference::Auto)]
+        fps: FpsPreference,
         /// UDP port the other computer hosts on.
         #[arg(long, default_value_t = proto::DEFAULT_PORT, value_parser = clap::value_parser!(u16).range(1..))]
         port: u16,
@@ -470,6 +475,7 @@ fn run(cli: Cli) -> Result<()> {
         Command::Connect {
             device,
             profile,
+            fps,
             port,
             decoder,
             view_only,
@@ -484,6 +490,7 @@ fn run(cli: Cli) -> Result<()> {
             device,
             port,
             profile,
+            fps,
             decoder,
             view_only,
             fullscreen: client::default_fullscreen(profile, fullscreen, windowed),
@@ -686,10 +693,22 @@ mod tests {
         };
         assert_eq!(monitor, Some(1));
         let cli = Cli::try_parse_from(["cl", "connect", "room-pc"]).unwrap();
-        let Some(Command::Connect { monitor, .. }) = cli.command else {
+        let Some(Command::Connect { monitor, fps, .. }) = cli.command else {
             panic!("expected connect command");
         };
         assert_eq!(monitor, None);
+        assert_eq!(fps, FpsPreference::Auto);
+
+        let cli = Cli::try_parse_from(["cl", "connect", "room-pc", "--fps", "60"]).unwrap();
+        let Some(Command::Connect { fps, .. }) = cli.command else {
+            panic!("expected connect command");
+        };
+        assert_eq!(fps, FpsPreference::Fps60);
+        let cli = Cli::try_parse_from(["cl", "connect", "room-pc", "--fps", "120"]).unwrap();
+        let Some(Command::Connect { fps, .. }) = cli.command else {
+            panic!("expected connect command");
+        };
+        assert_eq!(fps, FpsPreference::Fps120);
     }
 
     #[test]

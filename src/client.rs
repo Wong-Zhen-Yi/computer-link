@@ -25,7 +25,7 @@ use crate::lan::saved::{self, SavedHost};
 use crate::lan::{self, Route};
 use crate::media::{self, Pipe};
 use crate::net::Traffic;
-use crate::profile::Profile;
+use crate::profile::{FpsPreference, Profile};
 use crate::proto::{
     self, FileFeatures, GamepadFeatures, GamepadRumble, Hello, Input, InputFeatures, MouseButton,
     Reply, Request, Session,
@@ -45,6 +45,8 @@ pub struct Options {
     pub device: String,
     pub port: u16,
     pub profile: Profile,
+    /// Cap or leave automatic the `max_fps` the viewer asks for.
+    pub fps: FpsPreference,
     pub decoder: Option<String>,
     pub view_only: bool,
     pub fullscreen: bool,
@@ -106,7 +108,7 @@ pub fn run(opts: Options) -> Result<()> {
 
     let profile = opts.profile.client_request();
     let viewer = proto::Viewer {
-        max_fps: media::viewer_fps(decoder, profile),
+        max_fps: media::viewer_fps(decoder, profile, opts.fps),
         cursor: !opts.view_only,
     };
     let (conn, session, control, via, (features, _, media_features, gamepad_features)) =
@@ -1848,7 +1850,11 @@ impl App {
             "decoder {failed} failed: {error:#}. Trying {}",
             self.decoder()
         );
-        self.viewer.max_fps = media::viewer_fps(self.decoder(), self.opts.profile.client_request());
+        self.viewer.max_fps = media::viewer_fps(
+            self.decoder(),
+            self.opts.profile.client_request(),
+            self.opts.fps,
+        );
         self.conn.close(0u32.into(), b"retrying video playback");
         self.begin_reconnect("video playback failed");
     }

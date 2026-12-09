@@ -798,7 +798,10 @@ pressing Ctrl+Alt+Q ends the session, including during reconnection.
 `--profile work` and `--profile game` select separate remote modes. Work is
 60 fps. Game is 60 fps as well, and 120 fps on a wired LAN when both computers
 use a hardware codec. In the launcher, the Mode switch (`Work` or `Game`) is
-saved per device.
+saved per device. The FPS control (`Auto`, `60`, or `120`, also
+`--fps auto|60|120`) is saved per device too: Auto keeps the Game/hardware
+behavior above, 60 always asks for 60, and 120 asks for 120 when the viewer
+has a hardware decoder. The host still clamps by path and mode.
 
 - **Work** focuses on crisp text and UI clarity and uses more of the link's
   available bandwidth (up to 100 Mbit/s on direct LAN and 80 Mbit/s over

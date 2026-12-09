@@ -1,0 +1,483 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Computer Link · FPS selector prototype</title>
+<!-- Throwaway prototype. Variant A: always-on Auto | 60 | 120 beside Mode.
+     Open this file directly in a browser. Simulates viewer_fps / session_fps. -->
+<style>
+  :root {
+    color-scheme: dark;
+    --bg: #0f1113;
+    --panel: #181b1f;
+    --raised: #1d2025;
+    --hover: #252a31;
+    --line: #30363e;
+    --line-strong: #404752;
+    --control: #606978;
+    --ink: #e7e9ec;
+    --muted: #a4abb4;
+    --faint: #8a929c;
+    --blue: #7aa7ff;
+    --selection: #22324d;
+    --amber: #f2b84b;
+    --amber-soft: #332b1d;
+    --green: #5fd394;
+    font: 14px/1.45 "Segoe UI", system-ui, sans-serif;
+    color: var(--ink);
+  }
+
+  * { box-sizing: border-box; }
+  body { margin: 0; background: #090a0c; }
+  button { font: inherit; color: inherit; }
+  button:focus-visible, [tabindex]:focus-visible {
+    outline: 2px solid var(--blue); outline-offset: 2px;
+  }
+  button {
+    border: 1px solid var(--line);
+    background: var(--raised);
+    border-radius: 5px;
+    padding: 5px 10px;
+    cursor: pointer;
+  }
+  button:hover:not(:disabled) { background: var(--hover); }
+  button:disabled { color: var(--faint); cursor: default; opacity: .55; }
+  button.primary {
+    color: #0d1626;
+    font-weight: 650;
+    border-color: var(--blue);
+    background: var(--blue);
+  }
+  button.primary:hover:not(:disabled) { background: #94baff; }
+  [hidden] { display: none !important; }
+  h1, h2, p { margin: 0; }
+  h1 { font-size: 28px; font-weight: 650; letter-spacing: -.03em; }
+  h2 { font-size: 15px; font-weight: 650; }
+  small, .muted { color: var(--muted); }
+  .mono { font-variant-numeric: tabular-nums; }
+
+  .shell {
+    max-width: 920px;
+    margin: 0 auto;
+    padding: clamp(12px, 3vw, 32px);
+  }
+  .window-bar {
+    display: flex; align-items: center; justify-content: space-between;
+    gap: 8px; flex-wrap: wrap;
+    padding-bottom: 12px; border-bottom: 1px solid var(--line);
+  }
+  .brand { font-weight: 650; }
+  .page-head { margin: 20px 0 16px; }
+  .page-head p { margin-top: 4px; }
+
+  .card {
+    background: var(--panel);
+    border: 1px solid var(--line);
+    border-radius: 10px;
+    overflow: hidden;
+  }
+  .card-head {
+    display: flex; align-items: center; justify-content: space-between;
+    gap: 10px; flex-wrap: wrap;
+    padding: 12px 14px;
+    border-bottom: 1px solid var(--line);
+    background: var(--raised);
+  }
+  .device {
+    display: flex; align-items: center; gap: 10px; min-width: 0;
+  }
+  .device-dot {
+    width: 8px; height: 8px; border-radius: 50%;
+    background: var(--green); flex: none;
+  }
+  .device h2 { white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+
+  .connect-row {
+    display: flex; flex-wrap: wrap; align-items: center; gap: 10px 14px;
+    padding: 14px;
+  }
+  .field {
+    display: flex; align-items: center; gap: 8px; flex-wrap: wrap;
+  }
+  .field > label {
+    color: var(--muted); font-size: 13px; user-select: none;
+  }
+
+  .segmented {
+    display: inline-flex; align-items: center; gap: 0;
+    padding: 2px;
+    background: var(--bg);
+    border: 1px solid var(--control);
+    border-radius: 8px;
+  }
+  .segmented button {
+    border: 0; background: transparent; border-radius: 6px;
+    padding: 4px 11px; min-height: 26px; color: var(--muted);
+  }
+  .segmented button:hover:not(:disabled) { background: var(--raised); color: var(--ink); }
+  .segmented button[aria-pressed="true"] {
+    background: var(--hover);
+    color: var(--ink);
+    box-shadow: inset 0 0 0 1px var(--control);
+  }
+
+  .switch {
+    display: inline-flex; align-items: center; gap: 8px;
+    cursor: pointer; user-select: none; color: var(--ink);
+  }
+  .switch input {
+    appearance: none; width: 34px; height: 20px; margin: 0;
+    border-radius: 999px; border: 1px solid var(--control);
+    background: var(--bg); position: relative; cursor: pointer; flex: none;
+  }
+  .switch input::after {
+    content: ""; position: absolute; top: 2px; left: 2px;
+    width: 14px; height: 14px; border-radius: 50%; background: var(--muted);
+    transition: transform .12s ease, background .12s ease;
+  }
+  .switch input:checked {
+    background: var(--selection); border-color: var(--blue);
+  }
+  .switch input:checked::after {
+    transform: translateX(14px); background: var(--blue);
+  }
+  .switch input:focus-visible {
+    outline: 2px solid var(--blue); outline-offset: 2px;
+  }
+  .switch[data-disabled="true"] { opacity: .55; cursor: default; pointer-events: none; }
+
+  .card-actions {
+    display: flex; flex-wrap: wrap; gap: 8px; margin-left: auto;
+  }
+
+  .readout {
+    margin: 14px 0 0;
+    padding: 12px 14px;
+    background: var(--panel);
+    border: 1px solid var(--line);
+    border-radius: 10px;
+    display: grid; gap: 10px;
+  }
+  .readout-grid {
+    display: grid;
+    grid-template-columns: repeat(3, minmax(0, 1fr));
+    gap: 10px;
+  }
+  .metric {
+    background: var(--raised);
+    border: 1px solid var(--line);
+    border-radius: 8px;
+    padding: 10px 12px;
+  }
+  .metric .label { display: block; color: var(--muted); font-size: 12px; margin-bottom: 2px; }
+  .metric .value { font-size: 22px; font-weight: 650; letter-spacing: -.02em; }
+  .metric .value small { font-size: 13px; font-weight: 500; color: var(--muted); margin-left: 4px; }
+  .reason {
+    color: var(--muted); font-size: 13px;
+    padding: 8px 10px; border-radius: 6px; background: var(--bg);
+    border: 1px solid var(--line);
+  }
+  .reason.warn {
+    color: var(--amber);
+    background: var(--amber-soft);
+    border-color: #5a4a28;
+  }
+
+  .sim {
+    margin-top: 18px;
+    padding: 12px 14px;
+    border: 1px dashed var(--line-strong);
+    border-radius: 10px;
+    background: #121417;
+  }
+  .sim h2 { font-size: 13px; color: var(--muted); font-weight: 600; margin-bottom: 10px; }
+  .sim-row {
+    display: flex; flex-wrap: wrap; align-items: center; gap: 10px 16px;
+  }
+  .note { margin-top: 10px; color: var(--faint); font-size: 12px; }
+
+  .status {
+    position: absolute; width: 1px; height: 1px;
+    overflow: hidden; clip-path: inset(50%);
+  }
+
+  @media (max-width: 640px) {
+    .readout-grid { grid-template-columns: 1fr; }
+    .card-actions { margin-left: 0; width: 100%; }
+    .card-actions .primary { flex: 1; }
+  }
+</style>
+</head>
+<body>
+<main class="shell">
+  <header class="window-bar">
+    <span class="brand">Computer Link</span>
+    <small>Prototype · Variant A · always-on FPS segmented control</small>
+  </header>
+
+  <div class="page-head">
+    <h1>FPS selector</h1>
+    <p class="muted">Launcher connect row for Room PC. Preference is saved per device; capture rate still follows wired-LAN Game + hardware rules.</p>
+  </div>
+
+  <section class="card" aria-label="Room PC connect controls">
+    <header class="card-head">
+      <div class="device">
+        <span class="device-dot" aria-hidden="true"></span>
+        <div>
+          <h2>Room PC</h2>
+          <small class="muted" id="path-summary">Wired LAN · hardware codecs</small>
+        </div>
+      </div>
+      <small class="muted">Hosting · online</small>
+    </header>
+
+    <div class="connect-row">
+      <label class="switch" id="view-only-wrap">
+        <input type="checkbox" id="view-only">
+        <span>View only</span>
+      </label>
+
+      <div class="field">
+        <label id="mode-label">Mode</label>
+        <div class="segmented" role="group" aria-labelledby="mode-label" id="mode-group">
+          <button type="button" data-mode="work" aria-pressed="false" title="Sharp text and UI clarity">Work</button>
+          <button type="button" data-mode="game" aria-pressed="true" title="Lowest input-to-photon latency">Game</button>
+        </div>
+      </div>
+
+      <label class="switch" id="fullscreen-wrap">
+        <input type="checkbox" id="fullscreen" checked>
+        <span>Fullscreen</span>
+      </label>
+
+      <div class="field" id="fps-field">
+        <label id="fps-label">FPS</label>
+        <div class="segmented" role="group" aria-labelledby="fps-label" id="fps-group">
+          <button type="button" data-fps="auto" aria-pressed="true"
+            title="Current behavior: ask for 120 in Game with hardware decode; host clamps by path">Auto</button>
+          <button type="button" data-fps="60" aria-pressed="false"
+            title="Always request 60 fps">60</button>
+          <button type="button" data-fps="120" aria-pressed="false"
+            title="Request 120 fps when Game and hardware allow; host still clamps">120</button>
+        </div>
+      </div>
+
+      <div class="field">
+        <label id="route-label">Connect over</label>
+        <div class="segmented" role="group" aria-labelledby="route-label" id="route-group">
+          <button type="button" data-route="auto" aria-pressed="true" title="LAN when both share a subnet">Auto</button>
+          <button type="button" data-route="lan" aria-pressed="false" title="LAN only">LAN only</button>
+          <button type="button" data-route="tailscale" aria-pressed="false" title="Always Tailscale">Tailscale only</button>
+        </div>
+      </div>
+
+      <div class="card-actions">
+        <button type="button" class="primary" id="connect">Connect</button>
+      </div>
+    </div>
+  </section>
+
+  <section class="readout" aria-live="polite">
+    <div class="readout-grid">
+      <div class="metric">
+        <span class="label">Preference</span>
+        <div class="value mono" id="pref-value">Auto</div>
+      </div>
+      <div class="metric">
+        <span class="label">Requested max_fps</span>
+        <div class="value mono" id="request-value">120 <small>Hello</small></div>
+      </div>
+      <div class="metric">
+        <span class="label">Effective capture</span>
+        <div class="value mono" id="effective-value">120 <small>fps</small></div>
+      </div>
+    </div>
+    <p class="reason" id="reason">Wired LAN Game with hardware codecs captures at 120 fps.</p>
+    <span class="status" id="announcement" role="status"></span>
+  </section>
+
+  <section class="sim" aria-label="Session conditions simulator">
+    <h2>Simulator · not product UI</h2>
+    <div class="sim-row">
+      <div class="field">
+        <label id="path-label">Path</label>
+        <div class="segmented" role="group" aria-labelledby="path-label" id="path-group">
+          <button type="button" data-path="wired" aria-pressed="true">Wired LAN</button>
+          <button type="button" data-path="wifi" aria-pressed="false">Wi-Fi LAN</button>
+          <button type="button" data-path="tailscale" aria-pressed="false">Tailscale</button>
+        </div>
+      </div>
+      <div class="field">
+        <label id="codec-label">Codecs</label>
+        <div class="segmented" role="group" aria-labelledby="codec-label" id="codec-group">
+          <button type="button" data-codec="hardware" aria-pressed="true">Hardware</button>
+          <button type="button" data-codec="software" aria-pressed="false">Software</button>
+        </div>
+      </div>
+    </div>
+    <p class="note">Mirrors <code>viewer_fps</code> + <code>session_fps</code>: 120 only lands for Game on wired LAN with hardware encode/decode. Preference 120 stays selectable so it applies when the path allows it.</p>
+  </section>
+</main>
+
+<script>
+  const STORAGE_KEY = "cl-fps-proto-a";
+
+  const state = {
+    mode: "game",
+    fps: "auto",
+    route: "auto",
+    path: "wired",
+    codec: "hardware",
+    viewOnly: false,
+    fullscreen: true,
+  };
+
+  function load() {
+    try {
+      const raw = localStorage.getItem(STORAGE_KEY);
+      if (!raw) return;
+      Object.assign(state, JSON.parse(raw));
+    } catch (_) { /* ignore */ }
+  }
+
+  function save() {
+    localStorage.setItem(STORAGE_KEY, JSON.stringify(state));
+  }
+
+  function bindSegmented(groupId, dataKey, stateKey) {
+    const group = document.getElementById(groupId);
+    group.querySelectorAll(`button[data-${dataKey}]`).forEach((button) => {
+      button.addEventListener("click", () => {
+        state[stateKey] = button.getAttribute(`data-${dataKey}`);
+        save();
+        render();
+      });
+    });
+  }
+
+  function syncSegmented(groupId, dataKey, value) {
+    document.querySelectorAll(`#${groupId} button[data-${dataKey}]`).forEach((button) => {
+      const selected = button.getAttribute(`data-${dataKey}`) === value;
+      button.setAttribute("aria-pressed", selected ? "true" : "false");
+    });
+  }
+
+  function requestedMaxFps() {
+    if (state.fps === "60") return 60;
+    if (state.fps === "120") return 120;
+    // Auto: Game + hardware decoder asks for 120; host clamps.
+    if (state.mode === "game" && state.codec === "hardware") return 120;
+    return 60;
+  }
+
+  function effectiveFps(requested) {
+    if (state.mode !== "game") return 60;
+    if (state.codec === "software") return 60;
+    if (state.path !== "wired") return 60;
+    return Math.min(Math.max(requested, 60), 120);
+  }
+
+  function reasonText(requested, effective) {
+    if (state.mode !== "game") {
+      return "Work stays at 60 fps. The FPS preference is kept for the next Game session.";
+    }
+    if (state.codec === "software") {
+      return "Software codecs stay at 60 fps. 120 needs hardware encode and decode.";
+    }
+    if (state.path === "wifi") {
+      return "Wi-Fi LAN Game stays at 60 fps and 80 Mbit/s. 120 needs a wired LAN.";
+    }
+    if (state.path === "tailscale") {
+      return "Tailscale Game stays at 60 fps. 120 needs a wired LAN path.";
+    }
+    if (state.fps === "60") {
+      return "Preference capped the request at 60 fps on a path that could otherwise capture 120.";
+    }
+    if (requested === 120 && effective === 120) {
+      return "Wired LAN Game with hardware codecs captures at 120 fps.";
+    }
+    return "Wired LAN Game with hardware codecs can capture at 120 fps.";
+  }
+
+  function pathSummary() {
+    const path = {
+      wired: "Wired LAN",
+      wifi: "Wi-Fi LAN",
+      tailscale: "Tailscale",
+    }[state.path];
+    const codec = state.codec === "hardware" ? "hardware codecs" : "software codecs";
+    return `${path} · ${codec}`;
+  }
+
+  function prefLabel() {
+    return state.fps === "auto" ? "Auto" : state.fps;
+  }
+
+  function render() {
+    syncSegmented("mode-group", "mode", state.mode);
+    syncSegmented("fps-group", "fps", state.fps);
+    syncSegmented("route-group", "route", state.route);
+    syncSegmented("path-group", "path", state.path);
+    syncSegmented("codec-group", "codec", state.codec);
+
+    const fullscreenWrap = document.getElementById("fullscreen-wrap");
+    const fullscreen = document.getElementById("fullscreen");
+    const game = state.mode === "game";
+    fullscreenWrap.dataset.disabled = game ? "false" : "true";
+    fullscreen.checked = game && state.fullscreen;
+    fullscreen.disabled = !game;
+
+    document.getElementById("view-only").checked = state.viewOnly;
+    document.getElementById("path-summary").textContent = pathSummary();
+
+    const requested = requestedMaxFps();
+    const effective = effectiveFps(requested);
+    const warn =
+      state.mode === "game" &&
+      (state.fps === "120" || (state.fps === "auto" && requested === 120)) &&
+      effective === 60;
+
+    document.getElementById("pref-value").textContent = prefLabel();
+    document.getElementById("request-value").innerHTML =
+      `${requested} <small>Hello</small>`;
+    document.getElementById("effective-value").innerHTML =
+      `${effective} <small>fps</small>`;
+
+    const reason = document.getElementById("reason");
+    reason.textContent = reasonText(requested, effective);
+    reason.classList.toggle("warn", warn);
+
+    document.getElementById("announcement").textContent =
+      `Preference ${prefLabel()}, request ${requested}, capture ${effective} fps.`;
+  }
+
+  load();
+  bindSegmented("mode-group", "mode", "mode");
+  bindSegmented("fps-group", "fps", "fps");
+  bindSegmented("route-group", "route", "route");
+  bindSegmented("path-group", "path", "path");
+  bindSegmented("codec-group", "codec", "codec");
+
+  document.getElementById("view-only").addEventListener("change", (event) => {
+    state.viewOnly = event.target.checked;
+    save();
+    render();
+  });
+  document.getElementById("fullscreen").addEventListener("change", (event) => {
+    state.fullscreen = event.target.checked;
+    save();
+    render();
+  });
+  document.getElementById("connect").addEventListener("click", () => {
+    const requested = requestedMaxFps();
+    const effective = effectiveFps(requested);
+    document.getElementById("announcement").textContent =
+      `Connecting to Room PC · ${state.mode} · ${effective} fps capture`;
+  });
+
+  render();
+</script>
+</body>
+</html>

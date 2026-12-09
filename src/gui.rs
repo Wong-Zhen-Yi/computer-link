@@ -33,7 +33,7 @@ mod widgets;
 
 use crate::hosting;
 use crate::lan::{Route, saved};
-use crate::profile::Profile;
+use crate::profile::{FpsPreference, Profile};
 use crate::settings::{APP_ID, Settings};
 use crate::tailnet::{self, Node};
 use crate::{client, launcher, media, net, proto};
@@ -897,6 +897,8 @@ struct Gui {
     picture: media::Picture,
     /// Per-device remote mode (`Work` or `Game`), keyed by lowercase device name.
     profiles: HashMap<String, Profile>,
+    /// Per-device FPS preference (`Auto`, `60`, or `120`), keyed by lowercase device name.
+    fps_prefs: HashMap<String, FpsPreference>,
     /// Per-device monitor name. Missing means the host's default capture.
     monitors: HashMap<String, String>,
     /// Per-device Screen card mode (`preview` or `choose-monitor`).
@@ -1016,6 +1018,9 @@ impl Gui {
                     .unwrap_or_default(),
             },
             profiles: stored("profiles")
+                .and_then(|json| serde_json::from_str(&json).ok())
+                .unwrap_or_default(),
+            fps_prefs: stored("fps_prefs")
                 .and_then(|json| serde_json::from_str(&json).ok())
                 .unwrap_or_default(),
             monitors: stored("monitors")
@@ -1620,6 +1625,7 @@ impl Gui {
 
     fn connect_args(&self, target: String) -> (Profile, Vec<String>) {
         let profile = self.profile_for(&target);
+        let fps = self.fps_for(&target);
         let via = format!("--via={}", self.route_to(&target).as_arg());
         let monitor = self.monitor_index(&target);
         let mut args = vec![
@@ -1627,6 +1633,8 @@ impl Gui {
             target,
             "--profile".into(),
             profile.as_arg().into(),
+            "--fps".into(),
+            fps.as_arg().into(),
             "--port".into(),
             self.remote_port.to_string(),
         ];
@@ -2128,6 +2136,9 @@ impl eframe::App for Gui {
         if let Ok(json) = serde_json::to_string(&self.profiles) {
             storage.set_string("profiles", json);
         }
+        if let Ok(json) = serde_json::to_string(&self.fps_prefs) {
+            storage.set_string("fps_prefs", json);
+        }
         if let Ok(json) = serde_json::to_string(&self.monitors) {
             storage.set_string("monitors", json);
         }
@@ -2201,6 +2212,30 @@ impl Gui {
             self.default_profile = profile;
         } else {
             self.profiles.insert(key, profile);
+        }
+    }
+
+    /// The saved FPS preference for `device`, defaulting to Auto.
+    fn fps_for(&self, device: &str) -> FpsPreference {
+        let key = device.trim().to_ascii_lowercase();
+        if key.is_empty() {
+            return FpsPreference::Auto;
+        }
+        self.fps_prefs
+            .get(&key)
+            .copied()
+            .unwrap_or(FpsPreference::Auto)
+    }
+
+    fn set_fps_for(&mut self, device: &str, fps: FpsPreference) {
+        let key = device.trim().to_ascii_lowercase();
+        if key.is_empty() {
+            return;
+        }
+        if fps == FpsPreference::Auto {
+            self.fps_prefs.remove(&key);
+        } else {
+            self.fps_prefs.insert(key, fps);
         }
     }
 
@@ -2825,6 +2860,46 @@ mod tests {
         assert_eq!(restored.profile_for("room-pc"), Profile::Game);
         assert_eq!(restored.profile_for("macbook"), Profile::Work);
         assert!(restored.game_fullscreen);
+    }
+
+    #[test]
+    fn fps_preference_is_saved_per_device_and_passed_to_connect() {
+        #[derive(Default)]
+        struct Storage(HashMap<String, String>);
+        impl eframe::Storage for Storage {
+            fn get_string(&self, key: &str) -> Option<String> {
+                self.0.get(key).cloned()
+            }
+            fn set_string(&mut self, key: &str, value: String) {
+                self.0.insert(key.into(), value);
+            }
+            fn remove_string(&mut self, key: &str) {
+                self.0.remove(key);
+            }
+            fn flush(&mut self) {}
+        }
+
+        let ctx = egui::Context::default();
+        let mut app = Gui::new(&eframe::CreationContext::_new_kittest(ctx.clone())).unwrap();
+        assert_eq!(app.fps_for("room-pc"), FpsPreference::Auto);
+        app.set_fps_for("Room-PC", FpsPreference::Fps60);
+        assert_eq!(app.fps_for("room-pc"), FpsPreference::Fps60);
+        assert_eq!(app.fps_for("macbook"), FpsPreference::Auto);
+
+        let (_, args) = app.connect_args("room-pc".into());
+        assert!(
+            args.iter()
+                .zip(args.iter().skip(1))
+                .any(|(flag, value)| { flag == "--fps" && value == "60" })
+        );
+
+        let mut storage = Storage::default();
+        eframe::App::save(&mut app, &mut storage);
+        let mut cc = eframe::CreationContext::_new_kittest(egui::Context::default());
+        cc.storage = Some(&storage);
+        let restored = Gui::new(&cc).unwrap();
+        assert_eq!(restored.fps_for("room-pc"), FpsPreference::Fps60);
+        assert_eq!(restored.fps_for("macbook"), FpsPreference::Auto);
     }
 
     #[test]
