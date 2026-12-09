@@ -778,9 +778,11 @@ after `HostHardware`). Each row shows resident memory and a labelled CPU share
 `Request::StopProcess` (or `LanStopProcess` on a direct LAN connection) and the
 host signals the process only when its name still matches; it refuses pid 1 and
 its own process. The readings above Activity stay put, and only the process
-list scrolls. A column too short for every reading cuts off the lower readings
-so that list stays on screen. A reading the host doesn't expose is omitted or
-shown as a dash.
+list scrolls (with the scroll bar hidden; the wheel still moves it). The
+readings column always leaves a strip for Activity, so a near-full set of
+readings cannot crush that list into a clipped half-row; a column too short for
+every reading cuts off the lower readings so Activity stays on screen. A reading
+the host doesn't expose is omitted or shown as a dash.
 Hover a shortened disk path to read the full mount. Older hosts that only
 send `HostLoad` still show CPU and GPU.
 The column is left out when the sidebar has folded away (under 820 points) or
