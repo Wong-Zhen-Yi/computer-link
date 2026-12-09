@@ -18,6 +18,47 @@ pub enum Profile {
     Video,
 }
 
+/// How hard the viewer asks for capture frame rate in `proto::Viewer::max_fps`.
+/// The host still clamps by path and encoder (`media::session_fps`).
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize, clap::ValueEnum)]
+pub enum FpsPreference {
+    /// Current behavior: Game with a hardware decoder asks for 120; otherwise 60.
+    #[default]
+    Auto,
+    /// Always request 60 fps.
+    #[value(name = "60")]
+    #[serde(rename = "60")]
+    Fps60,
+    /// Request 120 when the decoder can; the host still clamps by path and mode.
+    #[value(name = "120")]
+    #[serde(rename = "120")]
+    Fps120,
+}
+
+impl FpsPreference {
+    pub const fn as_arg(self) -> &'static str {
+        match self {
+            Self::Auto => "auto",
+            Self::Fps60 => "60",
+            Self::Fps120 => "120",
+        }
+    }
+
+    pub const fn label(self) -> &'static str {
+        match self {
+            Self::Auto => "Auto",
+            Self::Fps60 => "60",
+            Self::Fps120 => "120",
+        }
+    }
+}
+
+impl std::fmt::Display for FpsPreference {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(self.as_arg())
+    }
+}
+
 /// Network path characteristics known when a session starts.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct PathHint {
@@ -695,5 +736,27 @@ mod tests {
             assert_eq!(Profile::from_arg(profile.as_arg()), Some(profile));
             assert_eq!(profile.to_string(), profile.as_arg());
         }
+    }
+
+    #[test]
+    fn fps_preference_arg_round_trips() {
+        use clap::ValueEnum;
+        for fps in [
+            FpsPreference::Auto,
+            FpsPreference::Fps60,
+            FpsPreference::Fps120,
+        ] {
+            assert_eq!(
+                FpsPreference::from_str(fps.as_arg(), true).unwrap(),
+                fps
+            );
+            assert_eq!(fps.to_string(), fps.as_arg());
+        }
+        let json = serde_json::to_string(&FpsPreference::Fps60).unwrap();
+        assert_eq!(json, "\"60\"");
+        assert_eq!(
+            serde_json::from_str::<FpsPreference>(&json).unwrap(),
+            FpsPreference::Fps60
+        );
     }
 }

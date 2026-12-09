@@ -17,7 +17,7 @@ use super::{
 };
 use crate::lan::Route;
 use crate::load;
-use crate::profile::Profile;
+use crate::profile::{FpsPreference, Profile};
 use crate::tailnet::{self, Node};
 use crate::{hosting, media};
 
@@ -1641,6 +1641,39 @@ impl Gui {
                             .on_hover_text(
                                 "Start Game sessions in borderless fullscreen (Ctrl+Alt+F toggles anytime)",
                             );
+                    }
+                    keep_together(ui, 180.0);
+                    ui.label(RichText::new("FPS").color(theme::MUTED))
+                        .on_hover_text(
+                            "Saved per device. Auto keeps today's Game/hardware behavior; \
+                             60 always asks for 60; 120 asks for 120 when the decoder can. \
+                             The host still clamps by path and mode.",
+                        );
+                    let mut fps = self.fps_for(&target);
+                    let previous_fps = fps;
+                    widgets::segmented(
+                        ui,
+                        &mut fps,
+                        &[
+                            (
+                                FpsPreference::Auto,
+                                FpsPreference::Auto.label(),
+                                "Ask for 120 in Game with a hardware decoder; otherwise 60",
+                            ),
+                            (
+                                FpsPreference::Fps60,
+                                FpsPreference::Fps60.label(),
+                                "Always request 60 fps",
+                            ),
+                            (
+                                FpsPreference::Fps120,
+                                FpsPreference::Fps120.label(),
+                                "Request 120 fps when the decoder can; the host still clamps",
+                            ),
+                        ],
+                    );
+                    if fps != previous_fps {
+                        self.set_fps_for(&target, fps);
                     }
                     self.picture_controls(ui);
                     if let Some(device) = device.filter(|device| device.displays.screens.len() > 1)
