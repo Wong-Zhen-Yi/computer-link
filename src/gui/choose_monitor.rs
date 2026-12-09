@@ -319,7 +319,11 @@ impl Gui {
                             .kind(Kind::Outline)
                             .height(28.0),
                     )
-                    .on_hover_text("Highlight display numbers in the layout")
+                    .on_hover_text(if mutable {
+                        "Flash layout numbers on each active display on the host"
+                    } else {
+                        "Highlight display numbers in the layout above"
+                    })
                     .clicked()
                 {
                     self.identify_until =
@@ -454,21 +458,31 @@ impl Gui {
                         .desired_width(140.0)
                         .hint_text("Preset name"),
                 );
-                ui.add_enabled_ui(editable, |ui| {
+                let draft = self.save_preset_draft.trim().to_owned();
+                let replacing = !draft.is_empty()
+                    && topology
+                        .presets
+                        .iter()
+                        .any(|p| p.name.eq_ignore_ascii_case(&draft));
+                ui.add_enabled_ui(editable && !draft.is_empty(), |ui| {
+                    let save_label = if replacing { "Replace" } else { "Save" };
                     if ui
-                        .add(Button::new("Save").kind(Kind::Primary).height(28.0))
+                        .add(Button::new(save_label).kind(Kind::Primary).height(28.0))
+                        .on_hover_text(if replacing {
+                            "Overwrite the preset that already uses this name"
+                        } else {
+                            "Save which screens are on as a new preset"
+                        })
                         .clicked()
                     {
-                        let name = self.save_preset_draft.trim().to_owned();
-                        let replace = topology
-                            .presets
-                            .iter()
-                            .any(|p| p.name.eq_ignore_ascii_case(&name));
                         self.show_save_preset = false;
                         self.display_topology_command(
                             ui.ctx(),
                             target.to_owned(),
-                            DisplayCommand::SavePreset { name, replace },
+                            DisplayCommand::SavePreset {
+                                name: draft.clone(),
+                                replace: replacing,
+                            },
                         );
                     }
                 });

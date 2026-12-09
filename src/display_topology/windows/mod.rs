@@ -141,7 +141,8 @@ pub fn execute(command: DisplayCommand) -> Result<DisplayState> {
                 let mut gate = lock_engine()?;
                 gate.cached_modes.clear();
             }
-            snapshot(false, None)
+            // Clear sticky status text (e.g. Identify) so Refresh feels like a fresh read.
+            snapshot(false, Some("Ready when you are.".into()))
         }
         DisplayCommand::Identify => {
             // CCD read + overlays run without holding the engine lock.

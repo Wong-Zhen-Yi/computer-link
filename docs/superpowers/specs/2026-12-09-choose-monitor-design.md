@@ -127,7 +127,7 @@ Landed in Computer Link so far:
 - Tray: Monitor presets submenu, Next preset, Ctrl+Shift+M, resume-from-sleep → RestoreWake (not every WM_DISPLAYCHANGE).
 - Virtual GPU displays (separate module) up to four.
 
-Verified on Room-PC (2026-12-09): `cl monitors status` reports `supported=true mutable=true` with three panels; `cl monitors identify` flashes host overlays. Manual enable/disable / preset Keep-Undo on live layouts remains an operator smoke step (avoided here so the desktop session stays put).
+Verified on Room-PC (2026-12-09 / re-smoke 2026-12-10): `cl monitors list|status|identify|refresh|virtual status` all pass with `supported=true mutable=true` and three panels; Identify flashes host overlays. Refresh clears sticky Identify status text. Manual enable/disable / preset Keep-Undo on live layouts remains an operator smoke step (avoided here so the desktop session stays put).
 
 ## Verification
 
