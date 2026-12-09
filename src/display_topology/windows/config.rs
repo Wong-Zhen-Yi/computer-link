@@ -710,6 +710,92 @@ pub fn preview(current: &Configuration, selected: &HashSet<DisplayId>) -> Result
     Ok(())
 }
 
+/// Move active sources to the given desktop origins without changing modes.
+pub fn apply_positions(positions: &[(String, i32, i32)]) -> Result<()> {
+    ensure!(
+        !positions.is_empty(),
+        "Choose at least one display position to apply."
+    );
+    let current = read(true)?;
+    let connected = list(&current, true);
+    let active: Vec<_> = connected.iter().filter(|m| m.active).cloned().collect();
+    ensure!(!active.is_empty(), "No active displays to arrange.");
+
+    let wanted: HashMap<String, (i32, i32)> = positions
+        .iter()
+        .map(|(path, x, y)| (path.to_ascii_lowercase(), (*x, *y)))
+        .collect();
+    for monitor in &active {
+        ensure!(
+            wanted.contains_key(&monitor.device_path.to_ascii_lowercase()),
+            "Missing a position for {}.",
+            if monitor.name.is_empty() {
+                monitor.device_path.as_str()
+            } else {
+                monitor.name.as_str()
+            }
+        );
+    }
+
+    let before_modes: HashMap<_, _> = active
+        .iter()
+        .filter_map(|m| {
+            let path = current
+                .paths
+                .iter()
+                .find(|p| p.is_active() && p.target_id() == m.id)?;
+            let mode = unsafe {
+                current.modes[source_mode_index(path) as usize]
+                    .Anonymous
+                    .sourceMode
+            };
+            Some((
+                m.device_path.to_ascii_lowercase(),
+                (mode.width, mode.height),
+            ))
+        })
+        .collect();
+
+    let mut remembered = LayoutStore::load();
+    remembered.set_positions(&connected, positions);
+    let arranged = remembered.apply(&current, &connected);
+
+    for monitor in &active {
+        let path = arranged
+            .paths
+            .iter()
+            .find(|p| p.is_active() && p.target_id() == monitor.id)
+            .ok_or_else(|| anyhow::anyhow!("Display path missing after arrange."))?;
+        let mode = unsafe {
+            arranged.modes[source_mode_index(path) as usize]
+                .Anonymous
+                .sourceMode
+        };
+        let Some((width, height)) = before_modes.get(&monitor.device_path.to_ascii_lowercase())
+        else {
+            continue;
+        };
+        ensure!(
+            mode.width == *width && mode.height == *height,
+            "Arranging displays must not change resolution or refresh."
+        );
+    }
+
+    check(
+        set(&arranged, SDC_VALIDATE) as u32,
+        "Validate monitor positions",
+    )?;
+    check(set(&arranged, SDC_APPLY) as u32, "Apply monitor positions")?;
+
+    let after = read(true)?;
+    ensure!(
+        after.active_targets() == current.active_targets(),
+        "The connected displays changed while arranging."
+    );
+    remembered.capture(&list(&after, true));
+    Ok(())
+}
+
 pub fn save(current: &Configuration) -> Result<()> {
     check(
         set(current, SDC_APPLY | SDC_SAVE_TO_DATABASE) as u32,

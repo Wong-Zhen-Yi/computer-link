@@ -992,6 +992,8 @@ struct Gui {
     show_save_preset: bool,
     /// Highlight layout numbers after Identify.
     identify_until: Option<std::time::Instant>,
+    /// Live drag of a Choose Monitor panel: path, live x/y, start x/y.
+    layout_drag: Option<(String, i32, i32, i32, i32)>,
     load: Option<LoadWatch>,
     log: Log,
     show_log: bool,
@@ -1125,6 +1127,7 @@ impl Gui {
             save_preset_draft: String::new(),
             show_save_preset: false,
             identify_until: None,
+            layout_drag: None,
             load: None,
             log: Arc::default(),
             show_log: false,

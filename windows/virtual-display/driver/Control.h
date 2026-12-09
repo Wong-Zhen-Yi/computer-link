@@ -37,7 +37,9 @@ namespace ComputerLink::Vdd
     {
     public:
         virtual ~DeviceController() = default;
-        virtual void ApplyMonitorCount(UINT count) = 0;
+        // Returns true only when the requested count is active (adapter ready
+        // and IddCxMonitorArrival succeeded for each added monitor).
+        virtual bool ApplyMonitorCount(UINT count) = 0;
         virtual void ApplyMonitorMode(UINT index, UINT width, UINT height, UINT hz) = 0;
         virtual void ApplyGpuName(const wchar_t* name) = 0;
     };

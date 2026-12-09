@@ -274,6 +274,8 @@ NTSTATUS IddSampleDeviceD0Entry(WDFDEVICE Device, WDF_POWER_DEVICE_STATE Previou
 
     auto* pContext = WdfObjectGet_IndirectDeviceContextWrapper(Device);
     pContext->pContext->InitAdapter();
+    // Control pipe starts in AdapterInitFinished once m_Adapter is set, so
+    // SETCOUNT cannot report OK before IddCxMonitorCreate can succeed.
 
     return STATUS_SUCCESS;
 }
@@ -501,8 +503,12 @@ IndirectDeviceContext::~IndirectDeviceContext()
     m_MonitorCount = 0;
 }
 
-void IndirectDeviceContext::ApplyMonitorCount(UINT count)
+bool IndirectDeviceContext::ApplyMonitorCount(UINT count)
 {
+    if (!m_Adapter)
+    {
+        return false;
+    }
     if (count > kMaxMonitors)
     {
         count = kMaxMonitors;
@@ -514,13 +520,12 @@ void IndirectDeviceContext::ApplyMonitorCount(UINT count)
     while (m_MonitorCount < count)
     {
         const UINT before = m_MonitorCount;
-        FinishInit(m_MonitorCount);
-        if (m_MonitorCount == before)
+        if (!FinishInit(m_MonitorCount) || m_MonitorCount == before)
         {
-            // Plug-in failed; avoid spinning forever.
-            break;
+            return false;
         }
     }
+    return m_MonitorCount == count;
 }
 
 void IndirectDeviceContext::ApplyMonitorMode(UINT index, UINT width, UINT height, UINT hz)
@@ -618,8 +623,12 @@ void IndirectDeviceContext::InitAdapter()
     }
 }
 
-void IndirectDeviceContext::FinishInit(UINT ConnectorIndex)
+bool IndirectDeviceContext::FinishInit(UINT ConnectorIndex)
 {
+    if (!m_Adapter)
+    {
+        return false;
+    }
     // ==============================
     // TODO: In a real driver, the EDID should be retrieved dynamically from a connected physical monitor. The EDIDs
     // provided here are purely for demonstration.
@@ -661,24 +670,30 @@ void IndirectDeviceContext::FinishInit(UINT ConnectorIndex)
     // Create a monitor object with the specified monitor descriptor
     IDARG_OUT_MONITORCREATE MonitorCreateOut;
     NTSTATUS Status = IddCxMonitorCreate(m_Adapter, &MonitorCreate, &MonitorCreateOut);
-    if (NT_SUCCESS(Status))
+    if (!NT_SUCCESS(Status))
     {
-        // Create a new monitor context object and attach it to the Idd monitor object
-        auto* pMonitorContextWrapper = WdfObjectGet_IndirectMonitorContextWrapper(MonitorCreateOut.MonitorObject);
-        pMonitorContextWrapper->pContext = new IndirectMonitorContext(MonitorCreateOut.MonitorObject);
-
-        // Tell the OS that the monitor has been plugged in
-        IDARG_OUT_MONITORARRIVAL ArrivalOut;
-        Status = IddCxMonitorArrival(MonitorCreateOut.MonitorObject, &ArrivalOut);
-        if (NT_SUCCESS(Status) && ConnectorIndex < kMaxMonitors)
-        {
-            m_Monitors[ConnectorIndex] = MonitorCreateOut.MonitorObject;
-            if (ConnectorIndex >= m_MonitorCount)
-            {
-                m_MonitorCount = ConnectorIndex + 1;
-            }
-        }
+        return false;
     }
+
+    // Create a new monitor context object and attach it to the Idd monitor object
+    auto* pMonitorContextWrapper = WdfObjectGet_IndirectMonitorContextWrapper(MonitorCreateOut.MonitorObject);
+    pMonitorContextWrapper->pContext = new IndirectMonitorContext(MonitorCreateOut.MonitorObject);
+
+    // Tell the OS that the monitor has been plugged in
+    IDARG_OUT_MONITORARRIVAL ArrivalOut;
+    Status = IddCxMonitorArrival(MonitorCreateOut.MonitorObject, &ArrivalOut);
+    if (!NT_SUCCESS(Status) || ConnectorIndex >= kMaxMonitors)
+    {
+        WdfObjectDelete(MonitorCreateOut.MonitorObject);
+        return false;
+    }
+
+    m_Monitors[ConnectorIndex] = MonitorCreateOut.MonitorObject;
+    if (ConnectorIndex >= m_MonitorCount)
+    {
+        m_MonitorCount = ConnectorIndex + 1;
+    }
+    return true;
 }
 
 IndirectMonitorContext::IndirectMonitorContext(_In_ IDDCX_MONITOR Monitor) :

@@ -68,6 +68,12 @@ int wmain(int /*argc*/, wchar_t* /*argv*/[])
         CreationCallback,
         &created,
         &hSwDevice);
+    if (hr == HRESULT_FROM_WIN32(ERROR_ALREADY_EXISTS))
+    {
+        // Another ComputerLinkIddDevice.exe already holds the software device.
+        wprintf(L"Virtual display device already held by another process.\n");
+        return 0;
+    }
     if (FAILED(hr))
     {
         wprintf(L"SwDeviceCreate failed: 0x%08lx\n", hr);

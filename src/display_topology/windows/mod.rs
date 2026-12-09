@@ -5,7 +5,7 @@ mod identify;
 mod layout;
 mod modes;
 
-pub use config::{Configuration, DisplayId};
+pub use config::{Configuration, DisplayId, PathExt};
 
 use std::collections::{HashMap, HashSet};
 use std::sync::{Mutex, OnceLock};
@@ -14,9 +14,9 @@ use std::time::{Duration, Instant};
 use anyhow::{Result, bail, ensure};
 
 use super::{
-    Countdown, DisplayCommand, DisplayModeInfo, DisplayState, MANUAL_COUNTDOWN_SECS,
-    PRESET_COUNTDOWN_SECS, PendingChange, TopologyMonitor, TopologyPreset, load_presets,
-    store_presets, validate_preset_name,
+    Countdown, DisplayCommand, DisplayModeInfo, DisplayPosition, DisplayState,
+    MANUAL_COUNTDOWN_SECS, PRESET_COUNTDOWN_SECS, PendingChange, TopologyMonitor, TopologyPreset,
+    load_presets, store_presets, validate_preset_name,
 };
 
 struct Engine {
@@ -204,6 +204,10 @@ pub fn execute(command: DisplayCommand) -> Result<DisplayState> {
                     interlaced,
                 } => {
                     set_mode(&mut gate, &path, width, height, hz, interlaced)?;
+                    Ok(state_locked(&mut gate))
+                }
+                DisplayCommand::Arrange { positions } => {
+                    arrange(&mut gate, &positions)?;
                     Ok(state_locked(&mut gate))
                 }
                 _ => unreachable!(),
@@ -445,6 +449,56 @@ fn preview(
             let _ = revert(engine);
             Err(e)
         }
+    }
+}
+
+fn arrange(engine: &mut Engine, positions: &[DisplayPosition]) -> Result<()> {
+    let (current, _snapshot) = config::read_settled(Duration::from_millis(config::SETTLE_MS))?;
+    let before = current.clone();
+    let coords: Vec<(String, i32, i32)> = positions
+        .iter()
+        .map(|p| (p.path.clone(), p.x, p.y))
+        .collect();
+    match config::apply_positions(&coords) {
+        Ok(()) => {
+            let after = config::read(true)?;
+            ensure!(
+                after.active_targets() == before.active_targets(),
+                "The connected displays changed. Refresh and try again."
+            );
+            let moved = after.paths.iter().any(|path| {
+                let Some(original) = before
+                    .paths
+                    .iter()
+                    .find(|c| c.is_active() && c.target_id() == path.target_id())
+                else {
+                    return false;
+                };
+                if !path.is_active() {
+                    return false;
+                }
+                let first = unsafe {
+                    after.modes[config::source_mode_index(path) as usize]
+                        .Anonymous
+                        .sourceMode
+                };
+                let second = unsafe {
+                    before.modes[config::source_mode_index(original) as usize]
+                        .Anonymous
+                        .sourceMode
+                };
+                first.position.x != second.position.x || first.position.y != second.position.y
+            });
+            if !moved {
+                engine.message = "Displays are already in that arrangement.".into();
+                return Ok(());
+            }
+            engine.previous = Some(before);
+            engine.selected = Some(engine.previous.as_ref().unwrap().active_targets());
+            begin(engine, false);
+            Ok(())
+        }
+        Err(e) => Err(e),
     }
 }
 

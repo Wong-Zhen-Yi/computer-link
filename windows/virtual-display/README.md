@@ -23,21 +23,26 @@ ComputerLinkIdd.inf
 ComputerLinkIddDevice.exe
 ```
 
-Optional: test-sign the driver package and enable testsigning on the host (`bcdedit /set testsigning on`) until attestation signing is available.
+INF must use a numeric `UmdfLibraryVersion` (e.g. `2.25.0`) and `UmdfExtensions=IddCx0102` (the OS WUDF class name). Build with `iddcx\1.4` headers and matching `IDDCX_VERSION_*` macros.
 
 ## Install
 
-Elevated:
+From Choose Monitor on a Windows host: **Install driver** (or just **Add virtual display**). Computer Link builds/stages the package when needed and asks Windows for administrator permission once — no terminal.
 
-```
-cl monitors virtual install
-```
+That flow:
 
-That stages the INF via `pnputil`, starts `ComputerLinkIddDevice.exe` (Run key), and leaves the named pipe ready for Add/Remove.
+1. Stages a prebuilt or locally built package under `%ProgramData%\Computer Link\vdd` (Choose Monitor never winget-installs the WDK)
+2. Creates a non-exportable local code-signing cert (trusted in LocalMachine Root + TrustedPublisher), runs Inf2Cat, and signs the catalog/DLL — no `bcdedit testsigning`
+3. Installs via `pnputil /add-driver … /install`
+4. Starts one `ComputerLinkIddDevice.exe` from the interactive user session (HKCU Run key)
+
+The control pipe DACL allows Interactive Users read/write and SYSTEM full control (no Everyone).
+
+Auto-extend after Add keeps CCD mode entries for already-active physical monitors (resolution and refresh rate) so the user's FPS settings are not reset; only new virtual paths get Windows-chosen modes.
 
 ## Control protocol
 
-UTF-8 message-mode lines on `\\.\pipe\ComputerLinkVdd`:
+UTF-8 byte-mode lines on `\\.\pipe\ComputerLinkVdd`:
 
 ```
 SETCOUNT 2
