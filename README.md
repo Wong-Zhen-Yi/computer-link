@@ -445,11 +445,12 @@ window acts on it.
   also applies enable/disable, drag-to-arrange positions, resolution, refresh rate,
   and presets with the same 15s Keep/Undo and 5s preset countdowns as Monitor
   Chooser (including tray presets, Ctrl+Shift+M, and wake restore). Linux and
-  macOS hosts stay read-only for those apply actions and show a short note. It can also add up to four **virtual
-  displays** (GPU-backed dummy monitors) so you can game without an HDMI/DP dummy
-  plug—Windows uses Computer Link’s IddCx driver; Linux prepares managed EDID/connector
-  files; macOS shows unsupported. On Windows the host auto-extends the desktop
-  after Add so the new screen is active without opening Display settings.
+  macOS hosts stay read-only for those apply actions and show a short note. It can also add
+  **virtual displays** (GPU-backed dummy monitors) so you can game without an HDMI/DP dummy
+  plug—each computer stays at most **four monitors total** (physical + virtual). Windows uses
+  Computer Link’s IddCx driver; Linux prepares managed EDID/connector files; macOS shows
+  unsupported. On Windows the host auto-extends the desktop after Add so the new screen is
+  active without opening Display settings.
   Virtual displays show in the layout as tangible monitors you can select once
   the host reports them. An older host shows a note asking you to update it.
   Without a picture to show, the card shrinks to a note saying why, such as the

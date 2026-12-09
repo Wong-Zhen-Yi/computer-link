@@ -13,15 +13,17 @@ mod windows;
 #[cfg(windows)]
 mod windows_extend;
 
-/// Hard product limit for virtual displays on one host.
-pub const MAX: u8 = 4;
+/// Hard product limit for *all* monitors on one host (physical + virtual).
+pub const TOTAL_MAX: u8 = 4;
+/// Backend hard cap on virtual displays alone (driver / pipe still allow this many).
+pub const MAX: u8 = TOTAL_MAX;
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub enum VirtualDisplayCommand {
     Status,
     /// Install the platform backend when missing (Windows: Computer Link IddCx driver).
     Install,
-    /// Set how many virtual displays are active (`0..=MAX`).
+    /// Set how many virtual displays are active (`0..=max` for this host).
     SetCount {
         count: u8,
     },
@@ -53,6 +55,7 @@ pub struct VirtualDisplayState {
     /// Backend driver/tooling is installed (Windows VDD, or Linux managed files ready).
     pub installed: bool,
     pub count: u8,
+    /// Max virtual displays allowed right now (TOTAL_MAX minus physical screens).
     pub max: u8,
     /// Selected render GPU name when known.
     pub gpu: String,
@@ -107,12 +110,45 @@ fn store_saved(saved: &Saved) -> Result<()> {
     Ok(())
 }
 
-fn clamp_count(count: u8) -> Result<u8> {
+/// How many non-virtual screens are attached, inferred from the probe.
+///
+/// When virtuals are already extended into the desktop, subtract the saved
+/// virtual count from the probe total. Before any virtuals exist, every
+/// probed screen counts as physical.
+pub(crate) fn physical_monitor_count(virtual_count: u8) -> u8 {
+    let screens = crate::displays::list().len();
+    let physical = if virtual_count == 0 {
+        screens
+    } else {
+        screens.saturating_sub(virtual_count as usize)
+    };
+    physical.min(u8::MAX as usize) as u8
+}
+
+/// Virtual slots left under the total-monitor cap.
+pub(crate) fn max_virtual_for_physical(physical: u8) -> u8 {
+    TOTAL_MAX.saturating_sub(physical).min(MAX)
+}
+
+fn allowed_virtual_max(current_virtual: u8) -> u8 {
+    max_virtual_for_physical(physical_monitor_count(current_virtual))
+}
+
+fn clamp_count_for_physical(count: u8, physical: u8) -> Result<u8> {
+    let max = max_virtual_for_physical(physical);
     ensure!(
-        count <= MAX,
-        "at most {MAX} virtual displays are allowed (got {count})"
+        count <= max,
+        "at most {TOTAL_MAX} monitors total on this computer ({physical} physical + up to {max} virtual; got {count} virtual)"
     );
     Ok(count)
+}
+
+fn clamp_count(count: u8, current_virtual: u8) -> Result<u8> {
+    clamp_count_for_physical(count, physical_monitor_count(current_virtual))
+}
+
+pub(super) fn status_max(virtual_count: u8) -> u8 {
+    allowed_virtual_max(virtual_count)
 }
 
 fn default_mode(index: u8) -> VirtualDisplayInfo {
@@ -165,8 +201,8 @@ pub fn execute(command: VirtualDisplayCommand) -> Result<VirtualDisplayState> {
             Ok(status())
         }
         VirtualDisplayCommand::SetCount { count } => {
-            let count = clamp_count(count)?;
             let mut saved = load_saved();
+            let count = clamp_count(count, saved.count)?;
             let previous = saved.clone();
             saved.count = count;
             sync_modes(&mut saved);
@@ -299,7 +335,7 @@ pub enum Command {
         #[arg(long, default_value_t = crate::proto::DEFAULT_PORT, value_parser = clap::value_parser!(u16).range(1..))]
         port: u16,
     },
-    /// Add one virtual display (up to four).
+    /// Add one virtual display (host total stays at most four monitors).
     Add {
         device: Option<String>,
         #[arg(long, default_value_t = crate::proto::DEFAULT_PORT, value_parser = clap::value_parser!(u16).range(1..))]
@@ -360,8 +396,13 @@ impl Command {
 /// Add one virtual display on this computer or a remote host.
 pub(crate) async fn add_one(device: Option<&str>, port: u16) -> Result<VirtualDisplayState> {
     let state = request(device, port, VirtualDisplayCommand::Status).await?;
-    if state.count >= MAX {
-        bail!("already at {MAX} virtual displays");
+    if state.count >= state.max {
+        bail!(
+            "already at {}/{} virtual displays ({} monitors total on this computer)",
+            state.count,
+            state.max,
+            TOTAL_MAX
+        );
     }
     request(
         device,
@@ -456,9 +497,22 @@ mod tests {
     use super::*;
 
     #[test]
-    fn clamp_rejects_more_than_four() {
-        assert!(clamp_count(4).is_ok());
-        assert!(clamp_count(5).is_err());
+    fn max_virtual_shrinks_with_physical_screens() {
+        assert_eq!(max_virtual_for_physical(0), 4);
+        assert_eq!(max_virtual_for_physical(1), 3);
+        assert_eq!(max_virtual_for_physical(3), 1);
+        assert_eq!(max_virtual_for_physical(4), 0);
+        assert_eq!(max_virtual_for_physical(6), 0);
+    }
+
+    #[test]
+    fn clamp_rejects_virtuals_past_total_cap() {
+        assert!(clamp_count_for_physical(1, 3).is_ok());
+        assert!(clamp_count_for_physical(2, 3).is_err());
+        assert!(clamp_count_for_physical(0, 4).is_ok());
+        assert!(clamp_count_for_physical(1, 4).is_err());
+        assert!(clamp_count_for_physical(4, 0).is_ok());
+        assert!(clamp_count_for_physical(5, 0).is_err());
     }
 
     #[test]

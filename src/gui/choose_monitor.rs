@@ -15,7 +15,7 @@ use crate::display_topology::{
 };
 use crate::proto::HostDisplays;
 use crate::virtual_display::{
-    self, MAX, VirtualDisplayCommand, VirtualDisplayInfo, VirtualDisplayState,
+    self, VirtualDisplayCommand, VirtualDisplayInfo, VirtualDisplayState,
 };
 
 impl Gui {
@@ -579,7 +579,7 @@ impl Gui {
         );
         ui.label(
             RichText::new(
-                "GPU-backed dummy monitors for gaming with no HDMI/DP plug. Up to four. They appear in the layout above.",
+                "GPU-backed dummy monitors for gaming with no HDMI/DP plug. Each computer stays at most four monitors total (physical + virtual). They appear in the layout above.",
             )
             .small()
             .color(theme::MUTED),
@@ -602,11 +602,18 @@ impl Gui {
 
         let state = virtual_state;
         let busy = self.virtual_display_job.is_running();
+        let physical = self
+            .virtual_physical_baseline
+            .get(target)
+            .copied()
+            .unwrap_or_else(|| displays.screens.len().saturating_sub(state.count as usize));
         ui.label(
             RichText::new(format!(
-                "{}/{} active{}",
+                "{}/{} virtual · {} physical (max {} total){}",
                 state.count,
                 state.max,
+                physical,
+                virtual_display::TOTAL_MAX,
                 if state.gpu.is_empty() {
                     String::new()
                 } else {
@@ -621,21 +628,24 @@ impl Gui {
         }
 
         ui.horizontal(|ui| {
-            ui.add_enabled_ui(!busy && state.count < MAX, |ui| {
+            ui.add_enabled_ui(!busy && state.count < state.max, |ui| {
                 if ui
                     .add(
                         Button::new("Add virtual display")
                             .kind(Kind::Outline)
                             .height(32.0),
                     )
-                    .on_hover_text(format!("Add one virtual display (max {MAX})"))
+                    .on_hover_text(format!(
+                        "Add one virtual display (at most {} total monitors on this computer)",
+                        virtual_display::TOTAL_MAX
+                    ))
                     .clicked()
                 {
                     self.virtual_display_command(
                         ui.ctx(),
                         target.to_owned(),
                         VirtualDisplayCommand::SetCount {
-                            count: state.count.saturating_add(1).min(MAX),
+                            count: state.count.saturating_add(1).min(state.max),
                         },
                     );
                 }
@@ -1947,6 +1957,7 @@ fn paint_centered(
 mod tests {
     use super::*;
     use crate::proto::HostDisplay;
+    use crate::virtual_display::MAX;
 
     fn host(name: &str, index: u32, x: i32, primary: bool) -> HostDisplay {
         HostDisplay {

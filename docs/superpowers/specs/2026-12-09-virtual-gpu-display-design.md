@@ -2,11 +2,11 @@
 
 ## Goal
 
-Let a Computer Link host expose up to **four** GPU-backed virtual monitors so remote gaming works with no HDMI/DP dummy plug. Manage them from Choose Monitor and `cl monitors virtual`.
+Let a Computer Link host expose GPU-backed virtual monitors so remote gaming works with no HDMI/DP dummy plug. Manage them from Choose Monitor and `cl monitors virtual`.
 
 ## Limit
 
-Hard cap: **0–4** virtual displays per host. Add is refused at 4.
+Hard cap: **at most four monitors total** on the host (physical + virtual). Virtual count is clamped to `4 − physical`. Add is refused when that total would exceed four.
 
 ## Approach
 
@@ -30,7 +30,7 @@ Tailscale same-owner only.
 
 ## UI
 
-Choose Monitor → **Virtual displays**: count n/4, Add / Remove, GPU label. Active virtual displays also appear in the layout above as tangible monitors (selectable for capture once they show up in `HostDisplays`; pending panels beforehand). On Windows, apply auto-extends so pending should clear without a manual Display Settings accept. The connection-row Monitor combo stays in sync with layout clicks.
+Choose Monitor → **Virtual displays**: `virtual/max · physical (max 4 total)`, Add / Remove, GPU label. Active virtual displays also appear in the layout above as tangible monitors (selectable for capture once they show up in `HostDisplays`; pending panels beforehand). On Windows, apply auto-extends so pending should clear without a manual Display Settings accept. The connection-row Monitor combo stays in sync with layout clicks.
 
 Related issue: [#21](https://github.com/Wong-Zhen-Yi/computer-link/issues/21).
 

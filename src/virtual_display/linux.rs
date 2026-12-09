@@ -6,7 +6,7 @@ use std::process::Command;
 
 use anyhow::{Context, Result, bail};
 
-use super::{MAX, Saved, VirtualDisplayInfo, VirtualDisplayState};
+use super::{Saved, VirtualDisplayInfo, VirtualDisplayState};
 
 pub(super) fn status(saved: Saved) -> VirtualDisplayState {
     let connectors = drm_connectors();
@@ -34,11 +34,12 @@ pub(super) fn status(saved: Saved) -> VirtualDisplayState {
             }
         )
     };
+    let max = super::status_max(saved.count);
     VirtualDisplayState {
         supported: true,
         installed,
-        count: saved.count.min(MAX),
-        max: MAX,
+        count: saved.count,
+        max,
         gpu: detect_gpu().unwrap_or_default(),
         displays: saved.modes.clone(),
         message,

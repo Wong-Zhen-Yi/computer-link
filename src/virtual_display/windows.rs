@@ -58,11 +58,12 @@ pub(super) fn status(saved: Saved) -> VirtualDisplayState {
             saved.count
         )
     };
+    let max = super::status_max(saved.count);
     VirtualDisplayState {
         supported: true,
         installed,
-        count: saved.count.min(MAX),
-        max: MAX,
+        count: saved.count,
+        max,
         gpu: saved.gpu.clone(),
         displays: saved.modes.clone(),
         message,
