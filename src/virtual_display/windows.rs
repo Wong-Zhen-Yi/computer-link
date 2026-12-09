@@ -1,7 +1,7 @@
 //! Windows GPU-backed virtual displays via Virtual Display Driver (IddCx).
 
 use std::fs;
-use std::path::{Path, PathBuf};
+use std::path::PathBuf;
 use std::process::Command;
 
 use anyhow::{Context, Result, bail};
@@ -9,7 +9,6 @@ use anyhow::{Context, Result, bail};
 use super::{MAX, Saved, VirtualDisplayState};
 
 const VDD_SETTINGS: &str = r"C:\VirtualDisplayDriver\vdd_settings.xml";
-const VDD_DEVICE_NAME: &str = "Virtual Display Driver";
 
 pub(super) fn status(saved: Saved) -> VirtualDisplayState {
     let installed = driver_installed();
@@ -19,9 +18,17 @@ pub(super) fn status(saved: Saved) -> VirtualDisplayState {
     } else {
         saved.gpu.clone()
     };
-    let inactive = super::windows_extend::inactive_indirect_count();
+    let inactive = if installed {
+        super::windows_extend::inactive_indirect_count()
+    } else {
+        0
+    };
     let message = if !installed {
-        "Virtual Display Driver is not installed. Run `cl monitors virtual install` (elevated) or install VirtualDrivers.Virtual-Display-Driver with winget.".into()
+        if saved.count > 0 {
+            "Virtual Display Driver is not installed, so the requested virtual displays are not active. Run `cl monitors virtual install` (elevated), then Add again.".into()
+        } else {
+            "Virtual Display Driver is not installed. Run `cl monitors virtual install` (elevated) or install VirtualDrivers.Virtual-Display-Driver with winget.".into()
+        }
     } else if saved.count == 0 {
         "Driver is installed. Add a virtual display to game without an HDMI/DP dummy plug.".into()
     } else if inactive > 0 {
@@ -104,24 +111,24 @@ pub(super) fn install() -> Result<()> {
 }
 
 fn driver_installed() -> bool {
-    if Path::new(VDD_SETTINGS).exists() {
-        return true;
-    }
-    // pnputil / Device Manager style check via driverquery / PowerShell.
+    // Never treat a Computer Link–written settings XML as proof the driver
+    // exists: Add used to create `C:\VirtualDisplayDriver\vdd_settings.xml`
+    // even when only Parsec's virtual adapter was present.
     let Ok(output) = Command::new("powershell.exe")
         .args([
             "-NoProfile",
             "-Command",
-            &format!(
-                "Get-PnpDevice -ErrorAction SilentlyContinue | Where-Object {{ $_.FriendlyName -like '*{VDD_DEVICE_NAME}*' -or $_.FriendlyName -like '*MttVDD*' -or $_.FriendlyName -like '*Virtual Display*' }} | Select-Object -First 1 -ExpandProperty Status"
-            ),
+            r#"Get-PnpDevice -ErrorAction SilentlyContinue |
+  Where-Object { $_.FriendlyName } |
+  Select-Object -ExpandProperty FriendlyName"#,
         ])
         .output()
     else {
         return false;
     };
-    let text = String::from_utf8_lossy(&output.stdout);
-    !text.trim().is_empty()
+    String::from_utf8_lossy(&output.stdout)
+        .lines()
+        .any(super::is_vdd_friendly_name)
 }
 
 fn settings_path() -> PathBuf {

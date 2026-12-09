@@ -140,6 +140,20 @@ pub fn supported() -> bool {
     cfg!(any(windows, target_os = "linux"))
 }
 
+/// Whether a PnP friendly name is the MikeTheTech / VirtualDrivers IddCx package.
+/// Keeps Parsec and bare "Virtual Display Adapter" matches out.
+#[cfg(any(windows, test))]
+pub(crate) fn is_vdd_friendly_name(name: &str) -> bool {
+    let n = name.trim();
+    if n.is_empty() || n.to_ascii_lowercase().contains("parsec") {
+        return false;
+    }
+    let lower = n.to_ascii_lowercase();
+    lower.contains("virtual display driver")
+        || lower.contains("mttvdd")
+        || lower.contains("mikethetech")
+}
+
 pub fn status() -> VirtualDisplayState {
     platform_status(load_saved())
 }
@@ -154,10 +168,15 @@ pub fn execute(command: VirtualDisplayCommand) -> Result<VirtualDisplayState> {
         VirtualDisplayCommand::SetCount { count } => {
             let count = clamp_count(count)?;
             let mut saved = load_saved();
+            let previous = saved.clone();
             saved.count = count;
             sync_modes(&mut saved);
             store_saved(&saved)?;
-            platform_apply(&saved)?;
+            if let Err(e) = platform_apply(&saved) {
+                // Do not leave a desired count that the host rejected (e.g. VDD missing).
+                let _ = store_saved(&previous);
+                return Err(e);
+            }
             Ok(status())
         }
         VirtualDisplayCommand::SetMode {
@@ -453,5 +472,19 @@ mod tests {
         sync_modes(&mut saved);
         assert_eq!(saved.modes.len(), 3);
         assert_eq!(saved.modes[2].width, 1920);
+    }
+
+    #[test]
+    fn accepts_mikethetech_virtual_display_driver_names() {
+        assert!(is_vdd_friendly_name("Virtual Display Driver"));
+        assert!(is_vdd_friendly_name("MikeTheTech Virtual Display Driver"));
+        assert!(is_vdd_friendly_name("MttVDD"));
+    }
+
+    #[test]
+    fn rejects_parsec_and_generic_virtual_adapters() {
+        assert!(!is_vdd_friendly_name("Parsec Virtual Display Adapter"));
+        assert!(!is_vdd_friendly_name("Virtual Display Adapter"));
+        assert!(!is_vdd_friendly_name(""));
     }
 }
