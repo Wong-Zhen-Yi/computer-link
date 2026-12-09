@@ -445,7 +445,7 @@ window acts on it.
   Ctrl+Shift+M, and wake restore). Linux and macOS hosts stay read-only for those
   apply actions and show a short note. It can also add up to four **virtual
   displays** (GPU-backed dummy monitors) so you can game without an HDMI/DP dummy
-  plug—Windows uses Virtual Display Driver; Linux prepares managed EDID/connector
+  plug—Windows uses Computer Link’s IddCx driver; Linux prepares managed EDID/connector
   files; macOS shows unsupported. On Windows the host auto-extends the desktop
   after Add so the new screen is active without opening Display settings.
   Virtual displays show in the layout as tangible monitors you can select once

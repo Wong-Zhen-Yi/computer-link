@@ -1,43 +1,55 @@
-//! Windows GPU-backed virtual displays via Virtual Display Driver (IddCx).
+//! Windows GPU-backed virtual displays via Computer Link's own IddCx driver.
 
-use std::fs;
-use std::path::PathBuf;
+use std::fs::{self, OpenOptions};
+use std::io::{Read, Write};
+use std::path::{Path, PathBuf};
 use std::process::Command;
+use std::thread;
+use std::time::Duration;
 
 use anyhow::{Context, Result, bail};
 
 use super::{MAX, Saved, VirtualDisplayState};
 
-const VDD_SETTINGS: &str = r"C:\VirtualDisplayDriver\vdd_settings.xml";
+const HWID_TOKEN: &str = "ComputerLink_Idd";
+const FRIENDLY_NAME: &str = "Computer Link Virtual Display";
+const PIPE_NAME: &str = r"\\.\pipe\ComputerLinkVdd";
+const DEVICE_EXE: &str = "ComputerLinkIddDevice.exe";
+const DRIVER_DLL: &str = "ComputerLinkIdd.dll";
+const DRIVER_INF: &str = "ComputerLinkIdd.inf";
+const RUN_VALUE: &str = "ComputerLinkIddDevice";
 
 pub(super) fn status(saved: Saved) -> VirtualDisplayState {
     let installed = driver_installed();
-    let xml_count = read_xml_count().unwrap_or(saved.count);
-    let gpu = if saved.gpu.is_empty() {
-        read_xml_gpu().unwrap_or_default()
-    } else {
-        saved.gpu.clone()
-    };
     let inactive = if installed {
         super::windows_extend::inactive_indirect_count()
     } else {
         0
     };
+    let foreign = foreign_vdd_hint();
     let message = if !installed {
         if saved.count > 0 {
-            "Virtual Display Driver is not installed, so the requested virtual displays are not active. Run `cl monitors virtual install` (elevated), then Add again.".into()
+            format!(
+                "{FRIENDLY_NAME} is not installed, so the requested virtual displays are not active. Run `cl monitors virtual install` (elevated), then Add again.{foreign}"
+            )
         } else {
-            "Virtual Display Driver is not installed. Run `cl monitors virtual install` (elevated) or install VirtualDrivers.Virtual-Display-Driver with winget.".into()
+            format!(
+                "{FRIENDLY_NAME} is not installed. Build windows/virtual-display on Windows (VS + WDK), place the package where install can find it, then run `cl monitors virtual install` (elevated).{foreign}"
+            )
         }
     } else if saved.count == 0 {
-        "Driver is installed. Add a virtual display to game without an HDMI/DP dummy plug.".into()
+        format!(
+            "Driver is installed. Add a virtual display to game without an HDMI/DP dummy plug.{foreign}"
+        )
     } else if inactive > 0 {
         format!(
-            "Virtual Display Driver has {xml_count} virtual display(s), but Windows has not extended {inactive} yet. Computer Link will retry on the next Add; or set Multiple displays to Extend in Windows Settings."
+            "{FRIENDLY_NAME} has {} virtual display(s), but Windows has not extended {inactive} yet. Computer Link will retry on the next Add; or set Multiple displays to Extend in Windows Settings.{foreign}",
+            saved.count
         )
     } else {
         format!(
-            "Virtual Display Driver active with {xml_count} virtual display(s); Windows desktop is extended."
+            "{FRIENDLY_NAME} active with {} virtual display(s); Windows desktop is extended.{foreign}",
+            saved.count
         )
     };
     VirtualDisplayState {
@@ -45,7 +57,7 @@ pub(super) fn status(saved: Saved) -> VirtualDisplayState {
         installed,
         count: saved.count.min(MAX),
         max: MAX,
-        gpu,
+        gpu: saved.gpu.clone(),
         displays: saved.modes.clone(),
         message,
     }
@@ -54,17 +66,23 @@ pub(super) fn status(saved: Saved) -> VirtualDisplayState {
 pub(super) fn apply(saved: &Saved) -> Result<()> {
     if !driver_installed() && saved.count > 0 {
         bail!(
-            "Virtual Display Driver is not installed. Run `cl monitors virtual install` as administrator first."
+            "{FRIENDLY_NAME} is not installed. Run `cl monitors virtual install` as administrator first."
         );
     }
     if !driver_installed() {
         return Ok(());
     }
-    write_settings_xml(saved)?;
-    // Prefer the named-pipe control surface when Control/driver exposes it.
-    let _ = pipe_set_count(saved.count);
+    ensure_device_process()?;
+    wait_for_pipe(Duration::from_secs(8))?;
+    pipe_command(&format!("SETCOUNT {}", saved.count))?;
+    for mode in &saved.modes {
+        pipe_command(&format!(
+            "SETMODE {} {} {} {}",
+            mode.index, mode.width, mode.height, mode.hz
+        ))?;
+    }
+    pipe_command(&format!("SETGPU {}", saved.gpu))?;
     if saved.count > 0 {
-        // Auto-accept: force Extend so new VDD targets leave the pending state.
         match super::windows_extend::ensure_virtual_displays_extended(saved.count) {
             Ok(n) if n > 0 => {
                 log::info!(
@@ -73,7 +91,6 @@ pub(super) fn apply(saved: &Saved) -> Result<()> {
             }
             Ok(_) => log::info!("Windows desktop already extended for virtual displays"),
             Err(e) => {
-                // Keep the VDD count; the UI message explains the remaining gap.
                 log::warn!("auto-extend after virtual display apply failed: {e:#}");
             }
         }
@@ -82,38 +99,40 @@ pub(super) fn apply(saved: &Saved) -> Result<()> {
 }
 
 pub(super) fn install() -> Result<()> {
-    if driver_installed() {
+    if driver_installed() && pipe_alive() {
+        ensure_device_process()?;
         return Ok(());
     }
-    // Prefer winget's published package; requires elevation in a normal install.
-    let status = Command::new("winget")
-        .args([
-            "install",
-            "-e",
-            "--id",
-            "VirtualDrivers.Virtual-Display-Driver",
-            "--accept-package-agreements",
-            "--accept-source-agreements",
-        ])
+
+    let package = find_package().context(
+        "Computer Link virtual display package not found. Build windows/virtual-display (Release|x64) and place ComputerLinkIdd.dll, ComputerLinkIdd.inf, and ComputerLinkIddDevice.exe in %ProgramData%\\Computer Link\\vdd\\ or next to computer-link.exe\\vdd\\",
+    )?;
+    let staged = stage_package(&package)?;
+
+    let inf = staged.join(DRIVER_INF);
+    let status = Command::new("pnputil.exe")
+        .args(["/add-driver", &inf.to_string_lossy(), "/install"])
         .status()
-        .context("could not run winget to install Virtual Display Driver")?;
+        .context("could not run pnputil to install ComputerLinkIdd")?;
     if !status.success() {
         bail!(
-            "winget failed to install Virtual Display Driver (exit {status}). Install it from https://github.com/VirtualDrivers/Virtual-Display-Driver/releases then retry."
+            "pnputil failed to install {DRIVER_INF} (exit {status}). Enable testsigning for local builds, or sign the driver package."
         );
     }
+
+    ensure_device_process()?;
+    register_run_key(&staged.join(DEVICE_EXE))?;
+    wait_for_pipe(Duration::from_secs(15))?;
+
     if !driver_installed() {
         bail!(
-            "Virtual Display Driver install finished but the device is not visible yet. Reboot or open Virtual Driver Control, then retry."
+            "Driver package installed but {FRIENDLY_NAME} is not visible yet. Reboot, confirm testsigning if unsigned, then retry."
         );
     }
     Ok(())
 }
 
-fn driver_installed() -> bool {
-    // Never treat a Computer Link–written settings XML as proof the driver
-    // exists: Add used to create `C:\VirtualDisplayDriver\vdd_settings.xml`
-    // even when only Parsec's virtual adapter was present.
+fn foreign_vdd_hint() -> String {
     let Ok(output) = Command::new("powershell.exe")
         .args([
             "-NoProfile",
@@ -124,132 +143,183 @@ fn driver_installed() -> bool {
         ])
         .output()
     else {
+        return String::new();
+    };
+    let names = String::from_utf8_lossy(&output.stdout);
+    let has_mtt = names.lines().any(|n| {
+        let l = n.to_ascii_lowercase();
+        l.contains("mikethetech") || l.contains("mttvdd") || l.contains("virtual display driver")
+    });
+    let has_parsec = names
+        .lines()
+        .any(|n| n.to_ascii_lowercase().contains("parsec"));
+    match (has_mtt, has_parsec) {
+        (true, true) => {
+            " Uninstall MikeTheTech VDD and Parsec Virtual Display so only Computer Link owns virtual monitors.".into()
+        }
+        (true, false) => {
+            " Uninstall MikeTheTech / VirtualDrivers VDD so only Computer Link owns virtual monitors."
+                .into()
+        }
+        (false, true) => {
+            " Uninstall Parsec Virtual Display so only Computer Link owns virtual monitors.".into()
+        }
+        (false, false) => String::new(),
+    }
+}
+
+fn driver_installed() -> bool {
+    let Ok(output) = Command::new("powershell.exe")
+        .args([
+            "-NoProfile",
+            "-Command",
+            &format!(
+                r#"Get-PnpDevice -ErrorAction SilentlyContinue |
+  Where-Object {{
+    $_.InstanceId -match '{HWID_TOKEN}' -or $_.FriendlyName -eq '{FRIENDLY_NAME}'
+  }} |
+  Select-Object -First 1 -ExpandProperty InstanceId"#
+            ),
+        ])
+        .output()
+    else {
         return false;
     };
-    String::from_utf8_lossy(&output.stdout)
-        .lines()
-        .any(super::is_vdd_friendly_name)
+    if !output.status.success() {
+        return false;
+    }
+    !String::from_utf8_lossy(&output.stdout).trim().is_empty()
 }
 
-fn settings_path() -> PathBuf {
-    PathBuf::from(VDD_SETTINGS)
+fn package_dir() -> Result<PathBuf> {
+    let program_data = std::env::var_os("ProgramData")
+        .map(PathBuf::from)
+        .unwrap_or_else(|| PathBuf::from(r"C:\ProgramData"));
+    Ok(program_data.join("Computer Link").join("vdd"))
 }
 
-fn read_xml_count() -> Option<u8> {
-    let text = fs::read_to_string(settings_path()).ok()?;
-    for key in ["<monitors>", "<count>", "<displaycount>", "<DisplayCount>"] {
-        if let Some(rest) = text.split(key).nth(1) {
-            let value = rest.split('<').next()?.trim().parse::<u8>().ok()?;
-            return Some(value.min(MAX));
+fn find_package() -> Option<PathBuf> {
+    let mut candidates = Vec::new();
+    if let Ok(dir) = package_dir() {
+        candidates.push(dir);
+    }
+    if let Ok(exe) = std::env::current_exe() {
+        if let Some(parent) = exe.parent() {
+            candidates.push(parent.join("vdd"));
+            candidates.push(parent.to_path_buf());
         }
     }
-    None
+    // Dev tree next to the repo checkout when running a local build.
+    if let Ok(cwd) = std::env::current_dir() {
+        candidates.push(cwd.join("windows").join("virtual-display").join("out"));
+        candidates.push(
+            cwd.join("windows")
+                .join("virtual-display")
+                .join("driver")
+                .join("x64")
+                .join("Release"),
+        );
+    }
+    candidates.into_iter().find(|dir| package_complete(dir))
 }
 
-fn read_xml_gpu() -> Option<String> {
-    let text = fs::read_to_string(settings_path()).ok()?;
-    for key in ["<gpuname>", "<gpu>", "<GPUName>"] {
-        if let Some(rest) = text.split(key).nth(1) {
-            let value = rest.split('<').next()?.trim();
-            if !value.is_empty() {
-                return Some(value.to_owned());
-            }
+fn package_complete(dir: &Path) -> bool {
+    dir.join(DRIVER_INF).is_file()
+        && dir.join(DRIVER_DLL).is_file()
+        && dir.join(DEVICE_EXE).is_file()
+}
+
+fn stage_package(src: &Path) -> Result<PathBuf> {
+    let dest = package_dir()?;
+    fs::create_dir_all(&dest).with_context(|| format!("create {}", dest.display()))?;
+    for name in [DRIVER_INF, DRIVER_DLL, DEVICE_EXE] {
+        let from = src.join(name);
+        let to = dest.join(name);
+        if from != to {
+            fs::copy(&from, &to)
+                .with_context(|| format!("copy {} → {}", from.display(), to.display()))?;
         }
     }
-    None
+    Ok(dest)
 }
 
-fn write_settings_xml(saved: &Saved) -> Result<()> {
-    let path = settings_path();
-    if let Some(parent) = path.parent() {
-        let _ = fs::create_dir_all(parent);
+fn ensure_device_process() -> Result<()> {
+    if pipe_alive() {
+        return Ok(());
     }
-    let gpu = xml_escape(&saved.gpu);
-    let mut monitors = String::new();
-    for mode in &saved.modes {
-        monitors.push_str(&format!(
-            "    <monitor>\n\
-                  <width>{}</width>\n\
-                  <height>{}</height>\n\
-                  <refresh>{}</refresh>\n\
-                </monitor>\n",
-            mode.width, mode.height, mode.hz
-        ));
-    }
-    let body = format!(
-        "<?xml version=\"1.0\" encoding=\"utf-8\"?>\n\
-<!-- Managed by Computer Link -->\n\
-<vdd_settings>\n\
-  <gpuname>{gpu}</gpuname>\n\
-  <monitors>{}</monitors>\n\
-  <displays>\n\
-{monitors}  </displays>\n\
-</vdd_settings>\n",
-        saved.count
-    );
-    // Merge into an existing file when present so we don't wipe unknown keys.
-    if path.exists() {
-        let existing = fs::read_to_string(&path).unwrap_or_default();
-        let updated = replace_or_insert(&existing, "gpuname", &gpu);
-        let updated = replace_or_insert(&updated, "monitors", &saved.count.to_string());
-        fs::write(&path, updated).with_context(|| format!("write {}", path.display()))?;
-    } else {
-        fs::write(&path, body).with_context(|| format!("write {}", path.display()))?;
-    }
+    let exe = package_dir()
+        .map(|d| d.join(DEVICE_EXE))
+        .ok()
+        .filter(|p| p.is_file())
+        .or_else(|| find_package().map(|d| d.join(DEVICE_EXE)))
+        .context("ComputerLinkIddDevice.exe not found")?;
+
+    Command::new(&exe)
+        .creation_flags(0x08000000) // CREATE_NO_WINDOW
+        .spawn()
+        .with_context(|| format!("start {}", exe.display()))?;
     Ok(())
 }
 
-fn replace_or_insert(xml: &str, tag: &str, value: &str) -> String {
-    let open = format!("<{tag}>");
-    let close = format!("</{tag}>");
-    if let Some(start) = xml.find(&open) {
-        if let Some(rel_end) = xml[start..].find(&close) {
-            let end = start + rel_end + close.len();
-            let mut out = String::new();
-            out.push_str(&xml[..start]);
-            out.push_str(&open);
-            out.push_str(value);
-            out.push_str(&close);
-            out.push_str(&xml[end..]);
-            return out;
-        }
-    }
-    // Insert before the last closing root-ish tag if possible.
-    if let Some(pos) = xml.rfind("</") {
-        let mut out = String::new();
-        out.push_str(&xml[..pos]);
-        out.push_str(&format!("  {open}{value}{close}\n"));
-        out.push_str(&xml[pos..]);
-        out
-    } else {
-        format!("{xml}\n{open}{value}{close}\n")
-    }
-}
-
-fn xml_escape(value: &str) -> String {
-    value
-        .replace('&', "&amp;")
-        .replace('<', "&lt;")
-        .replace('>', "&gt;")
-        .replace('"', "&quot;")
-}
-
-fn pipe_set_count(count: u8) -> Result<()> {
-    // Virtual Driver Control speaks a named pipe; best-effort notify.
-    // If the pipe is absent, XML + driver restart (user) still apply.
+fn register_run_key(device_exe: &Path) -> Result<()> {
     let script = format!(
-        "$pipe = '\\\\.\\pipe\\MttVddControl','\\\\.\\pipe\\VirtualDisplayDriver','\\\\.\\pipe\\VDDControl' | ForEach-Object {{ $_ }}; \
-         foreach ($name in $pipe) {{ \
-           try {{ \
-             $p = New-Object System.IO.Pipes.NamedPipeClientStream('.', ($name -replace '^\\\\\\\\.\\\\pipe\\\\',''), [System.IO.Pipes.PipeDirection]::Out); \
-             $p.Connect(200); \
-             $bytes = [Text.Encoding]::UTF8.GetBytes(\"setcount {count}\"); \
-             $p.Write($bytes,0,$bytes.Length); $p.Close(); return \
-           }} catch {{}} \
-         }}"
+        r#"$path = 'HKCU:\Software\Microsoft\Windows\CurrentVersion\Run'; \
+New-ItemProperty -Path $path -Name '{RUN_VALUE}' -Value '"{}"' -PropertyType String -Force | Out-Null"#,
+        device_exe.display().to_string().replace('\'', "''")
     );
     let _ = Command::new("powershell.exe")
         .args(["-NoProfile", "-Command", &script])
         .status();
     Ok(())
+}
+
+fn pipe_alive() -> bool {
+    pipe_command("PING").is_ok()
+}
+
+fn wait_for_pipe(budget: Duration) -> Result<()> {
+    let start = std::time::Instant::now();
+    while start.elapsed() < budget {
+        if pipe_alive() {
+            return Ok(());
+        }
+        let _ = ensure_device_process();
+        thread::sleep(Duration::from_millis(250));
+    }
+    bail!("timed out waiting for {PIPE_NAME}. Is {DEVICE_EXE} running and the driver loaded?")
+}
+
+fn pipe_command(command: &str) -> Result<String> {
+    let mut file = OpenOptions::new()
+        .read(true)
+        .write(true)
+        .open(PIPE_NAME)
+        .with_context(|| format!("open {PIPE_NAME}"))?;
+    let payload = if command.ends_with('\n') {
+        command.to_owned()
+    } else {
+        format!("{command}\n")
+    };
+    file.write_all(payload.as_bytes())
+        .context("write virtual display pipe")?;
+    let mut buf = vec![0u8; 256];
+    let n = file.read(&mut buf).context("read virtual display pipe")?;
+    let reply = String::from_utf8_lossy(&buf[..n]).trim().to_owned();
+    if reply.starts_with("OK") {
+        Ok(reply)
+    } else {
+        bail!("virtual display pipe: {reply}");
+    }
+}
+
+/// `Command::creation_flags` is Windows-only; keep the helper local.
+trait CreationFlags {
+    fn creation_flags(&mut self, flags: u32) -> &mut Self;
+}
+
+impl CreationFlags for Command {
+    fn creation_flags(&mut self, flags: u32) -> &mut Self {
+        use std::os::windows::process::CommandExt;
+        CommandExt::creation_flags(self, flags)
+    }
 }
