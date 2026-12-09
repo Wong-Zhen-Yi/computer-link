@@ -29,15 +29,28 @@ pub fn ensure_in_background() {
 }
 
 /// Returns a message for the user when something was set up.
-#[cfg(target_os = "linux")]
+#[cfg(any(target_os = "linux", target_os = "macos"))]
 fn ensure() -> Result<Option<String>> {
     let Some(link) = crate::hosting::add_terminal_command()? else {
+        #[cfg(target_os = "macos")]
+        if let Some(home) = std::env::home_dir()
+            && let Some(profile) = ensure_unix_profile_path(&home)?
+        {
+            return Ok(Some(format!(
+                "Added ~/.local/bin to your PATH in {}. Open a new terminal to use cl",
+                profile.display()
+            )));
+        }
         return Ok(None);
     };
+    #[cfg(target_os = "macos")]
+    if let Some(home) = std::env::home_dir() {
+        let _ = ensure_unix_profile_path(&home);
+    }
     let on_path = std::env::var_os("PATH").is_some_and(|path| {
         std::env::split_paths(&path).any(|dir| Some(dir.as_path()) == link.parent())
     });
-    Ok(Some(if on_path {
+    Ok(Some(if on_path || cfg!(target_os = "macos") {
         format!(
             "Added the cl terminal command at {}. Open a new terminal to use it",
             link.display()
@@ -93,7 +106,7 @@ pub(crate) fn write_shim(exe: &std::path::Path) -> Result<bool> {
     Ok(true)
 }
 
-#[cfg(all(unix, not(target_os = "linux")))]
+#[cfg(all(unix, not(any(target_os = "linux", target_os = "macos"))))]
 fn ensure() -> Result<Option<String>> {
     use std::fs;
     use std::os::unix::fs::symlink;
@@ -143,6 +156,16 @@ fn ensure() -> Result<Option<String>> {
             profile.display()
         )),
     })
+}
+
+/// Adds `~/.local/bin` to the login shell profile on Unix systems where it is
+/// not on `PATH` by default (such as macOS). Returns the edited profile path.
+#[cfg(all(unix, not(target_os = "linux")))]
+pub(crate) fn ensure_unix_profile_path(
+    home: &std::path::Path,
+) -> Result<Option<std::path::PathBuf>> {
+    let profile = profile_path(home);
+    Ok(add_to_profile(&profile)?.then_some(profile))
 }
 
 /// The login profile of the user's shell.

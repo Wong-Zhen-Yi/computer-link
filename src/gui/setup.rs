@@ -44,7 +44,7 @@ pub(super) struct Setup {
     /// Set by the Uninstall menu item, for `open_setup`.
     ask_uninstall: bool,
     /// Chrome's user data directory, when it isn't the default.
-    #[cfg(target_os = "linux")]
+    #[cfg(any(target_os = "linux", target_os = "macos"))]
     chrome_dir: String,
 }
 
@@ -208,7 +208,7 @@ impl Gui {
             Job::Fix => vec!["config".into(), "--yes".into(), "--keep-host".into()],
             Job::Uninstall => vec!["uninstall".into(), "--yes".into()],
         };
-        #[cfg(target_os = "linux")]
+        #[cfg(any(target_os = "linux", target_os = "macos"))]
         let args = {
             let mut args = args;
             let dir = self.setup.chrome_dir.trim();
@@ -227,7 +227,7 @@ impl Gui {
     }
 
     /// Opens the Setup dialog at its uninstall question.
-    #[cfg(any(target_os = "linux", windows))]
+    #[cfg(any(target_os = "linux", windows, target_os = "macos"))]
     pub(super) fn setup_uninstall(&mut self) {
         self.setup.ask_uninstall = true;
     }
@@ -315,8 +315,8 @@ impl Gui {
                     "Installs this build and fixes what is missing. System changes ask for \
                      administrator permission. A running host is left alone."
                 } else if cfg!(target_os = "macos") {
-                    "Fixes what Computer Link can set up, including connecting Tailscale \
-                     and allowing incoming connections."
+                    "Installs this build, registers LaunchAgents, connects Tailscale, and fixes \
+                     missing Homebrew plugins. A running host is left alone."
                 } else {
                     "Fixes what Computer Link can set up by itself."
                 };
@@ -336,7 +336,7 @@ impl Gui {
                     start = Some(Job::Check);
                 }
             });
-            #[cfg(target_os = "linux")]
+            #[cfg(any(target_os = "linux", target_os = "macos"))]
             egui::CollapsingHeader::new(
                 RichText::new("Chrome companion")
                     .small()
@@ -361,7 +361,7 @@ impl Gui {
                 )
                 .labelled_by(chrome_label.id);
             });
-            #[cfg(any(target_os = "linux", windows))]
+            #[cfg(any(target_os = "linux", windows, target_os = "macos"))]
             {
                 ui.add_space(4.0);
                 widgets::rule(ui);

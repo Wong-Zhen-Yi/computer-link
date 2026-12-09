@@ -44,12 +44,13 @@ const TRANSFER_ROW: f32 = 66.0;
 const FILTER: &str = "device_filter";
 /// Whether `hosting::startup_status` says Host at sign-in is on but its
 /// startup entry is missing, which turning the switch on fixes.
-#[cfg(any(target_os = "linux", windows))]
+#[cfg(any(target_os = "linux", windows, target_os = "macos"))]
 fn unregistered(status: &str) -> bool {
-    matches!(
-        status,
-        "Run cl config to register startup" | "Turn on Host at sign-in to register startup"
-    )
+    cfg!(any(target_os = "linux", target_os = "macos", windows))
+        && matches!(
+            status,
+            "Run cl config to register startup" | "Turn on Host at sign-in to register startup"
+        )
 }
 /// The session window's shortcuts, as keys and what they do.
 const KEYS: [(&str, &str); 5] = [
@@ -455,7 +456,7 @@ impl Gui {
             if self.launcher.is_some() && ui.button("Internet sharing…").clicked() {
                 self.internet_sharing.open(ui.ctx());
             }
-            #[cfg(any(target_os = "linux", windows))]
+            #[cfg(any(target_os = "linux", windows, target_os = "macos"))]
             if ui
                 .button("Uninstall…")
                 .on_hover_text("Remove Computer Link from this account")
@@ -1188,9 +1189,9 @@ impl Gui {
     }
 
     fn host_card(&mut self, ui: &mut Ui) {
-        #[cfg(any(target_os = "linux", windows))]
+        #[cfg(any(target_os = "linux", windows, target_os = "macos"))]
         let hosting = self.host.active();
-        #[cfg(any(target_os = "linux", windows))]
+        #[cfg(any(target_os = "linux", windows, target_os = "macos"))]
         let changing = self.host_job.is_running();
         widgets::surface().inner_margin(12.0).show(ui, |ui| {
             ui.set_width(ui.available_width());
@@ -1221,8 +1222,8 @@ impl Gui {
                 }
                 hosting::State::Blocked(why) => ("Hosting blocked", why.as_str(), theme::RED),
             };
-            // Linux and Windows have a background host whose state the launcher can read.
-            if cfg!(any(target_os = "linux", windows)) {
+            // Linux, Windows and macOS have a background host whose state the launcher can read.
+            if cfg!(any(target_os = "linux", windows, target_os = "macos")) {
                 ui.horizontal(|ui| {
                     widgets::dot(ui, color);
                     ui.label(RichText::new(text).font(theme::semibold(13.0)));
@@ -1233,7 +1234,7 @@ impl Gui {
                         .on_hover_text(detail);
                 }
             } else {
-                #[cfg(not(any(target_os = "linux", windows)))]
+                #[cfg(not(any(target_os = "linux", windows, target_os = "macos")))]
                 self.foreground_host_controls(ui);
             }
             let host_transfers = self.active_host_transfers();
@@ -1282,7 +1283,7 @@ impl Gui {
                     .on_hover_text(hover);
                 });
             }
-            #[cfg(any(target_os = "linux", windows))]
+            #[cfg(any(target_os = "linux", windows, target_os = "macos"))]
             {
                 let mut enabled = self.settings.autostart && self.registration == "Enabled";
                 ui.horizontal(|ui| {
@@ -1306,7 +1307,7 @@ impl Gui {
             }
             ui.add_space(2.0);
             ui.horizontal_wrapped(|ui| {
-                #[cfg(any(target_os = "linux", windows))]
+                #[cfg(any(target_os = "linux", windows, target_os = "macos"))]
                 {
                     let action = if hosting {
                         "Stop hosting"
@@ -3579,7 +3580,7 @@ mod tests {
         );
     }
 
-    #[cfg(any(target_os = "linux", windows))]
+    #[cfg(any(target_os = "linux", windows, target_os = "macos"))]
     #[test]
     fn unregistered_matches_linux_and_windows_startup_status() {
         assert!(unregistered("Run cl config to register startup"));

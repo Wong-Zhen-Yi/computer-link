@@ -1,12 +1,19 @@
 # Computer Link
 
-Remote desktop and file transfer between your own computers over Tailscale or
-your LAN. One program, `computer-link` (the `cl` terminal command), acts as host
-or client.
+Remote desktop and file transfer between your own computers over Tailscale first
+(with optional direct LAN support). One program, `computer-link` (the `cl`
+terminal command), acts as host or client on macOS, Windows and Linux.
 
-Linux X11 is the primary target for background hosting.
-Windows background hosting (Task Manager startup and a tray icon) is new and
-experimental, as are the Windows and macOS desktop hosts. See [docs/design.md](docs/design.md).
+macOS, Linux X11 and Windows all support background hosting, low-latency 60 fps
+Work / Game streaming, power controls, file transfer, folder sync and the
+launcher UI. See [docs/design.md](docs/design.md).
+
+
+### macOS quick start
+
+Double-click [`Setup Computer Link.command`](Setup%20Computer%20Link.command) to
+install Homebrew dependencies if needed, build Computer Link, and run `cl config`.
+Afterwards open a new Terminal and run `cl`.
 
 ## How it works
 
@@ -56,12 +63,13 @@ or `FAIL` (Computer Link needs it).
 
 | Check | What `cl config` does |
 | --- | --- |
-| GStreamer plugins for hosting and viewing | Installs missing plugins with `apt-get` on Debian and Ubuntu, or `winget` on Windows |
-| Tailscale | Installs it, starts its service, signs in and turns off Shields Up (`--shields-up=false`) so incoming connections are allowed |
-| Firewall | Allows UDP 47820 for desktop sessions and file transfers and TCP 47820 for the phone power panel on Tailscale in ufw, when ufw's rules don't let them in yet. For direct LAN sessions, also allows UDP 47820 from each of this computer's LAN subnets that ufw doesn't let in yet (see [What the ufw check counts as allowed](#what-the-ufw-check-counts-as-allowed)). On Windows, also allows desktop and file traffic from the LAN |
-| Computer Link install (Linux) | Installs a per-user copy, the `cl` terminal command and hosting at X11 sign-in |
-| Background host (Linux) | Reports its state. After an update, offers to restart it on the new version |
-| Phone power (Linux and Windows) | Registers a separate power service at sign-in and starts it from a desktop session |
+| GStreamer plugins for hosting and viewing | Installs missing plugins with Homebrew (`brew install gstreamer`) on macOS, `apt-get` on Debian and Ubuntu, or `winget` on Windows |
+| Tailscale | Installs it (Homebrew cask on macOS, official script on Linux), starts its service/app, signs in and turns off Shields Up (`--shields-up=false`) so incoming connections are allowed |
+| Permissions (macOS) | Checks Screen Recording and Accessibility permissions and offers to open the System Settings privacy panes |
+| Firewall | Reports macOS Application Firewall status; allows UDP 47820 for desktop sessions and file transfers and TCP 47820 for the phone power panel on Tailscale in ufw (Linux) and Windows Firewall. For direct LAN sessions on Linux, also allows UDP 47820 from each of this computer's LAN subnets that ufw doesn't let in yet (see [What the ufw check counts as allowed](#what-the-ufw-check-counts-as-allowed)) |
+| Computer Link install (macOS and Linux) | Installs a per-user copy, the `cl` terminal command and sign-in hosting (`LaunchAgent` on macOS, XDG autostart on Linux) |
+| Background host (macOS, Linux and Windows) | Reports its state. After an update, offers to restart it on the new version |
+| Phone power (macOS, Linux and Windows) | Registers a separate power service at sign-in (`LaunchAgent` on macOS, XDG autostart on Linux, Run key on Windows) and starts it |
 | Background host (Windows) | Adds Computer Link to Task Manager's Startup apps (unless Host at sign-in is off), starts it and reports its state |
 | Chrome companion | Registers the Chrome extension's companion when Chrome is installed |
 | Claude Code, Codex | Registers Computer Link's MCP server (`cl mcp`) with each coding agent that is installed. See [Coding agents](#coding-agents) |
@@ -401,8 +409,9 @@ window acts on it.
   selected computer. A temperature turns amber when it runs hot (85 °C for the
   CPU, 83 °C for the GPU). Linux hosts report CPU usage and temperature (Intel
   `coretemp`, AMD `k10temp`, or a board thermal zone), and AMD GPUs through
-  `amdgpu`. Windows hosts report CPU usage but not its temperature. NVIDIA
-  GPUs are read through `nvidia-smi` on both systems.
+  `amdgpu`. macOS and Windows hosts report CPU usage (Mach `host_processor_info`
+  on macOS, `GetSystemTimes` on Windows) without CPU temperature. NVIDIA GPUs
+  are read through `nvidia-smi` on Linux and Windows.
 - **Take over and Disconnect.** One computer at a time uses a host's desktop.
   While another computer is in a session there, **Connect** takes it over:
   connecting ends that session, and its window closes saying which computer

@@ -78,14 +78,14 @@ pub fn open_launcher(signals: launcher::Signals) -> Result<()> {
     #[cfg(any(target_os = "linux", windows, target_os = "macos"))]
     std::thread::spawn(|| {
         let exe = {
-            #[cfg(target_os = "linux")]
+            #[cfg(any(target_os = "linux", target_os = "macos"))]
             {
                 hosting::binary_path()
                     .ok()
                     .filter(|p| p.is_file())
                     .or_else(|| std::env::current_exe().ok())
             }
-            #[cfg(not(target_os = "linux"))]
+            #[cfg(not(any(target_os = "linux", target_os = "macos")))]
             {
                 std::env::current_exe().ok()
             }
@@ -920,7 +920,7 @@ struct Gui {
     two_pane: Option<files::TwoPaneBrowser>,
     /// Background 1-to-1 folder sync & deep verify state (persists across navigation).
     folder_sync: files::FolderSyncState,
-    #[cfg(any(target_os = "linux", windows))]
+    #[cfg(any(target_os = "linux", windows, target_os = "macos"))]
     registration: String,
     #[cfg(any(target_os = "linux", windows, target_os = "macos"))]
     host_job: task::BgTask<Result<()>>,
@@ -954,7 +954,7 @@ struct Gui {
     #[cfg(any(target_os = "linux", windows))]
     internet_sharing: internet_sharing::Sharing,
     /// `cl host`, where there is no background host to start.
-    #[cfg(not(any(target_os = "linux", windows)))]
+    #[cfg(not(any(target_os = "linux", windows, target_os = "macos")))]
     foreground_host: Option<Proc>,
     /// The selected device's screen, while it is hosting.
     preview: Option<screen::Preview>,
@@ -1035,7 +1035,7 @@ impl Gui {
             speed_limit_input: String::new(),
             two_pane: None,
             folder_sync: files::FolderSyncState::default(),
-            #[cfg(any(target_os = "linux", windows))]
+            #[cfg(any(target_os = "linux", windows, target_os = "macos"))]
             registration: String::new(),
             #[cfg(any(target_os = "linux", windows, target_os = "macos"))]
             host_job: task::BgTask::default(),
@@ -1067,7 +1067,7 @@ impl Gui {
             tailscale: tailscale::Dialog::default(),
             #[cfg(any(target_os = "linux", windows))]
             internet_sharing: internet_sharing::Sharing::default(),
-            #[cfg(not(any(target_os = "linux", windows)))]
+            #[cfg(not(any(target_os = "linux", windows, target_os = "macos")))]
             foreground_host: None,
             preview: None,
             load: None,
@@ -1387,7 +1387,7 @@ impl Gui {
             };
             (state, transfers)
         });
-        #[cfg(any(target_os = "linux", windows))]
+        #[cfg(any(target_os = "linux", windows, target_os = "macos"))]
         {
             if let Ok(settings) = Settings::read() {
                 self.settings.autostart = settings.autostart;
@@ -1655,11 +1655,11 @@ impl Gui {
     /// Also records incoming transfers that just finished so the receiver UI
     /// can show verified files with an Open action.
     fn active_host_transfers(&mut self) -> Vec<crate::transfer::ActiveTransfer> {
-        #[cfg(any(target_os = "linux", windows))]
+        #[cfg(any(target_os = "linux", windows, target_os = "macos"))]
         {
             self.host_transfers.clone()
         }
-        #[cfg(not(any(target_os = "linux", windows)))]
+        #[cfg(not(any(target_os = "linux", windows, target_os = "macos")))]
         {
             if let Some(host) = &mut self.foreground_host
                 && host.running()
@@ -2094,7 +2094,7 @@ impl eframe::App for Gui {
         for s in &mut self.sessions {
             s.proc.stop();
         }
-        #[cfg(not(any(target_os = "linux", windows)))]
+        #[cfg(not(any(target_os = "linux", windows, target_os = "macos")))]
         if let Some(host) = &mut self.foreground_host {
             host.stop();
         }
@@ -2254,14 +2254,13 @@ impl Gui {
         }
     }
 
-    /// Whether this computer is currently hosting (background host or the
-    /// launcher's foreground `cl host` process on macOS).
+    /// Whether this computer is currently hosting.
     pub(super) fn is_hosting(&mut self) -> bool {
-        #[cfg(any(target_os = "linux", windows))]
+        #[cfg(any(target_os = "linux", windows, target_os = "macos"))]
         {
             self.host.active()
         }
-        #[cfg(not(any(target_os = "linux", windows)))]
+        #[cfg(not(any(target_os = "linux", windows, target_os = "macos")))]
         {
             self.foreground_host.as_mut().is_some_and(Proc::running) || self.host.active()
         }
@@ -2269,7 +2268,7 @@ impl Gui {
 
     /// Where there is no always-on supervisor, `cl host` runs either while this
     /// window is open or as a background host started remotely.
-    #[cfg(not(any(target_os = "linux", windows)))]
+    #[cfg(not(any(target_os = "linux", windows, target_os = "macos")))]
     fn foreground_host_controls(&mut self, ui: &mut egui::Ui) {
         use egui::RichText;
         let fg_running = self.foreground_host.as_mut().is_some_and(Proc::running);

@@ -724,7 +724,9 @@ pub fn apply(el: &gst::Element, props: &[(&'static str, String)]) -> Vec<&'stati
 }
 
 /// Captures what the computer is playing (not the microphone) as Opus.
-/// Returns `None` where this isn't implemented yet.
+/// On macOS, uses an installed loopback audio device (such as BlackHole or
+/// Loopback) or `COMPUTER_LINK_MACOS_AUDIO_DEVICE`, returning `None` when none
+/// is available so the microphone is never captured by mistake.
 pub fn host_audio(profile: Profile) -> Option<String> {
     let (buffer_us, period_us) = profile.audio_device_us();
     let src = if cfg!(target_os = "windows") {
@@ -732,8 +734,7 @@ pub fn host_audio(profile: Profile) -> Option<String> {
             "wasapi2src loopback=true low-latency=true buffer-time={buffer_us} latency-time={period_us}"
         )
     } else if cfg!(target_os = "macos") {
-        // System audio capture on macOS needs ScreenCaptureKit; not done yet.
-        return None;
+        macos_loopback_audio_source(buffer_us, period_us)?
     } else {
         format!(
             "pulsesrc device=@DEFAULT_MONITOR@ buffer-time={buffer_us} latency-time={period_us}"
@@ -750,6 +751,71 @@ pub fn host_audio(profile: Profile) -> Option<String> {
          ! appsink name=sink sync=false max-buffers={sink_buffers} drop=true",
         profile.audio_bitrate()
     ))
+}
+
+/// Whether a macOS CoreAudio input device name is a virtual loopback driver
+/// rather than a physical microphone.
+#[cfg_attr(not(target_os = "macos"), allow(dead_code))]
+fn is_macos_loopback_device(name: &str) -> bool {
+    let lower = name.to_ascii_lowercase();
+    [
+        "blackhole",
+        "loopback",
+        "vb-cable",
+        "background music",
+        "soundflower",
+    ]
+    .iter()
+    .any(|driver| lower.contains(driver))
+}
+
+#[cfg(target_os = "macos")]
+fn macos_loopback_audio_source(buffer_us: u64, period_us: u64) -> Option<String> {
+    if !available("osxaudiosrc") {
+        return None;
+    }
+    if let Ok(explicit) = std::env::var("COMPUTER_LINK_MACOS_AUDIO_DEVICE") {
+        let trimmed = explicit.trim();
+        if !trimmed.is_empty() {
+            if let Ok(id) = trimmed.parse::<i32>() {
+                return Some(format!(
+                    "osxaudiosrc device={id} buffer-time={buffer_us} latency-time={period_us}"
+                ));
+            }
+            let escaped = trimmed.replace('\\', "\\\\").replace('"', "\\\"");
+            return Some(format!(
+                "osxaudiosrc unique-id=\"{escaped}\" buffer-time={buffer_us} latency-time={period_us}"
+            ));
+        }
+    }
+    let monitor = gst::DeviceMonitor::new();
+    monitor.add_filter(Some("Audio/Source"), None);
+    if monitor.start().is_err() {
+        return None;
+    }
+    let device = monitor
+        .devices()
+        .into_iter()
+        .find(|d| is_macos_loopback_device(&d.display_name()));
+    monitor.stop();
+    let props = device?.properties()?;
+    if let Ok(uid) = props.get::<String>("unique-id") {
+        let escaped = uid.replace('\\', "\\\\").replace('"', "\\\"");
+        return Some(format!(
+            "osxaudiosrc unique-id=\"{escaped}\" buffer-time={buffer_us} latency-time={period_us}"
+        ));
+    }
+    if let Ok(id) = props.get::<i32>("device") {
+        return Some(format!(
+            "osxaudiosrc device={id} buffer-time={buffer_us} latency-time={period_us}"
+        ));
+    }
+    None
+}
+
+#[cfg(not(target_os = "macos"))]
+fn macos_loopback_audio_source(_buffer_us: u64, _period_us: u64) -> Option<String> {
+    None
 }
 
 /// How far the Contrast and Color lifts push the picture.
@@ -1316,6 +1382,22 @@ mod element_tests {
             assert!(audio.contains("max-buffers=4 drop=true"), "{audio}");
         }
     }
+    #[test]
+    fn recognizes_macos_loopback_audio_devices_only() {
+        for loopback in [
+            "BlackHole 2ch",
+            "Loopback Audio",
+            "VB-Cable",
+            "Background Music",
+            "Soundflower (2ch)",
+        ] {
+            assert!(super::is_macos_loopback_device(loopback), "{loopback}");
+        }
+        for mic in ["MacBook Pro Microphone", "USB Audio Device", "Built-in Input"] {
+            assert!(!super::is_macos_loopback_device(mic), "{mic}");
+        }
+    }
+
 
     #[test]
     fn configure_client_audio_adapts_queue_and_configures_wrapped_sink() -> anyhow::Result<()> {

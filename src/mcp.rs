@@ -178,17 +178,17 @@ fn device_schema() -> Value {
 fn via_schema() -> Value {
     json!({
         "type": "string",
-        "enum": ["auto", "lan", "tailscale"],
-        "description": "auto (the default) uses a LAN both computers share when there is \
-            one, otherwise Tailscale.",
+        "enum": ["tailscale", "auto", "lan"],
+        "description": "tailscale (the default) connects over Tailscale. auto prefers a shared \
+            LAN when available and falls back to Tailscale; lan requires a shared LAN.",
     })
 }
 
 fn route(via: Option<&str>) -> Result<Route> {
     match via {
-        None => Ok(Route::Auto),
+        None => Ok(Route::Tailscale),
         Some(via) => Route::from_arg(via)
-            .with_context(|| format!("via must be auto, lan or tailscale, not `{via}`")),
+            .with_context(|| format!("via must be tailscale, auto or lan, not `{via}`")),
     }
 }
 

@@ -169,7 +169,7 @@ impl Gui {
     /// restart without getting in anyone's way. Fetches still run when
     /// this is false.
     fn idle_for_update(&mut self) -> bool {
-        #[cfg(any(target_os = "linux", windows))]
+        #[cfg(any(target_os = "linux", windows, target_os = "macos"))]
         if matches!(self.host, crate::hosting::State::Busy(_)) {
             return false;
         }

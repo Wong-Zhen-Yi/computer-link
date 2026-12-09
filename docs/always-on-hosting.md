@@ -1,7 +1,7 @@
 # Automatic background hosting
 
-Status — Implemented for Linux X11 and, experimentally, Windows. Two-device
-acceptance is pending.
+Status — Implemented for macOS (LaunchAgent), Linux X11 (XDG autostart) and
+Windows (Startup apps). Two-device physical acceptance is pending.
 
 ## Goal
 
@@ -50,7 +50,7 @@ capture are outside this spec.
 | --- | --- |
 | Linux (X11) | Per-user XDG autostart in the graphical session. Inherit the desktop's X11 and audio environment. [XDG Autostart specification](https://specifications.freedesktop.org/autostart/latest/) |
 | Windows | Per-user `HKCU\Software\Microsoft\Windows\CurrentVersion\Run` value, so Computer Link appears in Task Manager's Startup apps where the user can turn it off (`Explorer\StartupApproved\Run`, which Computer Link reads and clears when Host at sign-in is turned on). Runs in the interactive session with standard user privileges and shows a notification-area icon while hosting. The one value also starts the phone power service, so it stays registered while Host at sign-in is off and Computer Link appears once in Startup apps. Chosen over a Task Scheduler task, which Task Manager doesn't list. |
-| macOS | Per-user LaunchAgent associated with the Computer Link app. Use `SMAppService` on macOS 13 and later and surface any required approval. The background host must be able to use the user's Screen Recording and Accessibility grants. [Apple Service Management documentation](https://developer.apple.com/documentation/servicemanagement/smappservice) |
+| macOS | Per-user `Aqua` LaunchAgents (`~/Library/LaunchAgents/com.computer-link.host.plist` with `ProcessType=Interactive` so App Nap never throttles gaming capture, and `com.computer-link.power.plist` for independent phone power), running the stable installed binary under `~/Library/Application Support/computer-link/bin/computer-link` so Screen Recording and Accessibility grants persist across updates. |
 
 ## Host lifecycle
 

@@ -1604,10 +1604,10 @@ fn remove_old_copies(target: &Path) {
 
 /// The background host restarts onto the new version by itself, but only
 /// once nobody is connected, so it may run the previous one for a while.
-#[cfg(not(any(target_os = "linux", windows)))]
+#[cfg(not(any(target_os = "linux", windows, target_os = "macos")))]
 fn host_note() {}
 
-#[cfg(any(target_os = "linux", windows))]
+#[cfg(any(target_os = "linux", windows, target_os = "macos"))]
 fn host_note() {
     let active = tokio::runtime::Builder::new_current_thread()
         .enable_all()
