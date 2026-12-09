@@ -554,6 +554,22 @@ cl power wake 00:11:22:33:44:55 --via always-on-pc
 cl power shutdown room-pc
 ```
 
+### Monitors
+
+List connected monitors on this computer or a hosting device (indexes match
+`cl connect --monitor` / MCP `start_session`'s `monitor` argument). Manage
+GPU-backed virtual displays with `cl monitors virtual`:
+
+```sh
+cl monitors list
+cl monitors list room-pc
+cl monitors list room-pc --json
+cl monitors virtual status room-pc
+cl monitors virtual add room-pc
+cl monitors virtual remove room-pc
+cl monitors virtual set-count 2 room-pc
+```
+
 ### Phone power controls
 
 1. Connect the phone to Tailscale using the same account as your computers.
@@ -977,6 +993,8 @@ with your devices for you:
 | Tool | What it does |
 | --- | --- |
 | `list_devices` | Lists your devices, as `cl devices` does |
+| `list_monitors` | Lists connected monitors on this computer or a hosting device, as `cl monitors list` does (optional `device`, `port`) |
+| `virtual_display` | Manages GPU virtual displays (`status`, `install`, `set_count`, `add`, `remove`, `set_gpu`), as `cl monitors virtual` does |
 | `send_files` | Sends files or folders to a device, as `cl send` does, with optional `to`, `verify` and `via` |
 | `get_files` | Downloads files or folders from a device, as `cl get` does, with optional `to` and `via` |
 | `sync_folder` | Syncs a folder to or from a device once, as `cl sync` does, with `direction` (`push` or `pull`), `delete`, `dry_run`, `exclude` and `via` |
