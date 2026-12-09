@@ -434,11 +434,13 @@ window acts on it.
   **Monitor** menu in the connection controls). It can also add up to four
   **virtual displays** (GPU-backed dummy monitors) so you can game without an
   HDMI/DP dummy plug—Windows uses Virtual Display Driver; Linux prepares
-  managed EDID/connector files. Virtual displays show in the layout as tangible
-  monitors you can select once the host reports them. An older host shows a
-  note asking you to update it. Without a picture to show, the card shrinks to
-  a note saying why, such as the device being offline or not hosting. If the
-  preview itself fails, that note wraps the reason and says it is trying again.
+  managed EDID/connector files. On Windows the host auto-extends the desktop
+  after Add so the new screen is active without opening Display settings.
+  Virtual displays show in the layout as tangible monitors you can select once
+  the host reports them. An older host shows a note asking you to update it.
+  Without a picture to show, the card shrinks to a note saying why, such as the
+  device being offline or not hosting. If the preview itself fails, that note
+  wraps the reason and says it is trying again.
 - **File transfers.** The card has two lanes for the selected device.
   **Send to** *device*: drop files or folders on a session window or anywhere
   on the launcher (or click **Files…** or **Folder…** in the drop area), then
