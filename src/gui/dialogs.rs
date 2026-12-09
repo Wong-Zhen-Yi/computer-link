@@ -27,9 +27,9 @@ impl Gui {
 
     fn host_options(&mut self, ui: &mut egui::Ui) {
         let hosting = self.is_hosting();
-        #[cfg(any(target_os = "linux", windows))]
+        #[cfg(any(target_os = "linux", windows, target_os = "macos"))]
         let changing = self.host_job.is_running();
-        #[cfg(not(any(target_os = "linux", windows)))]
+        #[cfg(not(any(target_os = "linux", windows, target_os = "macos")))]
         let changing = false;
         if hosting {
             let text =

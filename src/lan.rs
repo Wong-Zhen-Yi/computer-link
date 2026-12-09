@@ -51,11 +51,11 @@ pub fn check_certificate(cert: &[u8]) -> Result<()> {
 #[serde(rename_all = "lowercase")]
 pub enum Route {
     /// Stream over the LAN when both devices share one, otherwise over Tailscale.
-    #[default]
     Auto,
     /// Stream over the LAN only.
     Lan,
-    /// Stream over Tailscale only.
+    /// Stream directly over Tailscale (default).
+    #[default]
     Tailscale,
 }
 
@@ -292,6 +292,14 @@ mod tests {
                 (ip("169.254.219.214"), ip("169.254.13.203")),
             ]
         );
+    }
+
+    #[test]
+    fn route_defaults_to_tailscale_while_preserving_wire_discriminants() {
+        assert_eq!(Route::default(), Route::Tailscale);
+        assert_eq!(postcard::to_allocvec(&Route::Auto).unwrap(), [0]);
+        assert_eq!(postcard::to_allocvec(&Route::Lan).unwrap(), [1]);
+        assert_eq!(postcard::to_allocvec(&Route::Tailscale).unwrap(), [2]);
     }
 
     #[test]

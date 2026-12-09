@@ -40,6 +40,75 @@ pub async fn shutdown_signal() {
 
 mod control;
 
+/// Builds a macOS LaunchAgent property list for an interactive user session.
+///
+/// `ProcessType = Interactive` disables App Nap / background timer coalescing
+/// so macOS does not throttle video capture or frame pacing during gameplay.
+#[cfg_attr(not(target_os = "macos"), allow(dead_code))]
+pub(crate) fn launch_agent_plist(
+    label: &str,
+    exe: &std::path::Path,
+    args: &[&str],
+    log: &std::path::Path,
+) -> anyhow::Result<String> {
+    use anyhow::{Context, ensure};
+
+    let exe = exe
+        .to_str()
+        .context("installation path must be valid UTF-8")?;
+    let log = log.to_str().context("log path must be valid UTF-8")?;
+    ensure!(
+        !exe.contains(['\n', '\r']) && !log.contains(['\n', '\r']),
+        "invalid startup path"
+    );
+    let mut program_args = String::new();
+    program_args.push_str(&format!("        <string>{}</string>\n", xml_escape(exe)));
+    for arg in args {
+        program_args.push_str(&format!("        <string>{}</string>\n", xml_escape(arg)));
+    }
+    Ok(format!(
+        r#"<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<plist version="1.0">
+<dict>
+    <key>Label</key>
+    <string>{label}</string>
+    <key>ProgramArguments</key>
+    <array>
+{program_args}    </array>
+    <key>RunAtLoad</key>
+    <true/>
+    <key>LimitLoadToSessionType</key>
+    <string>Aqua</string>
+    <key>ProcessType</key>
+    <string>Interactive</string>
+    <key>EnvironmentVariables</key>
+    <dict>
+        <key>PATH</key>
+        <string>/opt/homebrew/bin:/usr/local/bin:/usr/bin:/bin:/usr/sbin:/sbin</string>
+    </dict>
+    <key>StandardOutPath</key>
+    <string>{log}</string>
+    <key>StandardErrorPath</key>
+    <string>{log}</string>
+</dict>
+</plist>
+"#,
+        label = xml_escape(label),
+        log = xml_escape(log),
+    ))
+}
+
+#[cfg_attr(not(target_os = "macos"), allow(dead_code))]
+fn xml_escape(text: &str) -> String {
+    text.replace('&', "&amp;")
+        .replace('<', "&lt;")
+        .replace('>', "&gt;")
+        .replace('"', "&quot;")
+        .replace('\'', "&apos;")
+}
+
+
 #[cfg(target_os = "linux")]
 mod linux;
 #[cfg(target_os = "linux")]

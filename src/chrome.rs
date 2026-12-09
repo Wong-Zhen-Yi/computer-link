@@ -4,9 +4,9 @@ use std::fs;
 use std::io::{self, Read, Write};
 use std::net::Ipv4Addr;
 use std::num::NonZeroU16;
-#[cfg(target_os = "linux")]
+#[cfg(any(target_os = "linux", target_os = "macos"))]
 use std::os::unix::fs::PermissionsExt;
-#[cfg(target_os = "linux")]
+#[cfg(any(target_os = "linux", target_os = "macos"))]
 use std::os::unix::process::CommandExt;
 #[cfg(windows)]
 use std::os::windows::process::CommandExt;
@@ -25,11 +25,11 @@ const MAX_REPLY: usize = 1024 * 1024;
 
 /// Where Chrome looks for the Computer Link companion on this computer.
 pub struct Registration {
-    #[cfg(target_os = "linux")]
+    #[cfg(any(target_os = "linux", target_os = "macos"))]
     root: PathBuf,
 }
 
-#[cfg(target_os = "linux")]
+#[cfg(any(target_os = "linux", target_os = "macos"))]
 impl Registration {
     /// `user_data_dir` is Chrome's user data directory, when it isn't the default.
     pub fn new(user_data_dir: Option<PathBuf>) -> Result<Self> {
@@ -191,19 +191,27 @@ fn remove_file(path: &Path) -> Result<()> {
     }
 }
 
-#[cfg(target_os = "linux")]
+#[cfg(any(target_os = "linux", target_os = "macos"))]
 fn chrome_data_dir() -> Result<PathBuf> {
     if let Some(dir) = absolute_env("CHROME_USER_DATA_DIR") {
         return Ok(dir);
     }
-    let config = absolute_env("CHROME_CONFIG_HOME")
-        .or_else(|| absolute_env("XDG_CONFIG_HOME"))
-        .or_else(|| std::env::home_dir().map(|home| home.join(".config")))
-        .context("could not find Chrome's configuration directory")?;
-    Ok(config.join("google-chrome"))
+    #[cfg(target_os = "macos")]
+    {
+        let home = std::env::home_dir().context("could not find your home directory")?;
+        Ok(home.join("Library/Application Support/Google/Chrome"))
+    }
+    #[cfg(target_os = "linux")]
+    {
+        let config = absolute_env("CHROME_CONFIG_HOME")
+            .or_else(|| absolute_env("XDG_CONFIG_HOME"))
+            .or_else(|| std::env::home_dir().map(|home| home.join(".config")))
+            .context("could not find Chrome's configuration directory")?;
+        Ok(config.join("google-chrome"))
+    }
 }
 
-#[cfg(target_os = "linux")]
+#[cfg(any(target_os = "linux", target_os = "macos"))]
 fn absolute_env(key: &str) -> Option<PathBuf> {
     std::env::var_os(key)
         .map(PathBuf::from)
@@ -329,7 +337,7 @@ fn launch_session(address: Ipv4Addr, port: NonZeroU16, option: Option<&str>) -> 
 
 fn launch(args: &[String]) -> Result<Reply> {
     let mut command = Command::new(std::env::current_exe()?);
-    #[cfg(target_os = "linux")]
+    #[cfg(any(target_os = "linux", target_os = "macos"))]
     command.process_group(0);
     #[cfg(windows)]
     command.creation_flags(crate::CREATE_NO_WINDOW);

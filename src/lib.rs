@@ -141,9 +141,9 @@ enum Command {
         /// host's default monitor on Windows and macOS.
         #[arg(long)]
         monitor: Option<u32>,
-        /// How to reach the host: over a shared LAN when possible (auto), the
-        /// LAN only, or Tailscale only. Devices always pair over Tailscale.
-        #[arg(long, value_enum, default_value_t = lan::Route::Auto)]
+        /// How to reach the host: over Tailscale (the default), over a shared
+        /// LAN when possible (auto), or the LAN only. Devices always pair over Tailscale.
+        #[arg(long, value_enum, default_value_t = lan::Route::Tailscale)]
         via: lan::Route,
     },
     /// Find the local performance log or configure central collection.
@@ -151,7 +151,7 @@ enum Command {
         #[command(subcommand)]
         command: Option<performance::Command>,
     },
-    /// Send files or folders to another computer, over your LAN when both are on it.
+    /// Send files or folders to another computer, over Tailscale by default.
     Send {
         /// Tailscale device name or IP.
         device: String,
@@ -172,9 +172,9 @@ enum Command {
         /// instead of saving a numbered copy.
         #[arg(long)]
         replace: bool,
-        /// How to reach the host: over a shared LAN when possible (auto), the
-        /// LAN only, or Tailscale only. Devices always pair over Tailscale.
-        #[arg(long, value_enum, default_value_t = lan::Route::Auto)]
+        /// How to reach the host: over Tailscale (the default), over a shared
+        /// LAN when possible (auto), or the LAN only. Devices always pair over Tailscale.
+        #[arg(long, value_enum, default_value_t = lan::Route::Tailscale)]
         via: lan::Route,
         /// Optional transfer speed limit in MB/s (unlimited when omitted or 0).
         #[arg(long, value_name = "MB/S")]
@@ -199,9 +199,9 @@ enum Command {
         /// instead of saving a numbered copy.
         #[arg(long)]
         replace: bool,
-        /// How to reach the host: over a shared LAN when possible (auto), the
-        /// LAN only, or Tailscale only. Devices always pair over Tailscale.
-        #[arg(long, value_enum, default_value_t = lan::Route::Auto)]
+        /// How to reach the host: over Tailscale (the default), over a shared
+        /// LAN when possible (auto), or the LAN only. Devices always pair over Tailscale.
+        #[arg(long, value_enum, default_value_t = lan::Route::Tailscale)]
         via: lan::Route,
         /// Optional transfer speed limit in MB/s (unlimited when omitted or 0).
         #[arg(long, value_name = "MB/S")]
@@ -242,9 +242,9 @@ enum Command {
         /// `?` are wildcards. Repeat it for more names.
         #[arg(long, value_name = "NAME")]
         exclude: Vec<String>,
-        /// How to reach the host: over a shared LAN when possible (auto), the
-        /// LAN only, or Tailscale only. Devices always pair over Tailscale.
-        #[arg(long, value_enum, default_value_t = lan::Route::Auto)]
+        /// How to reach the host: over Tailscale (the default), over a shared
+        /// LAN when possible (auto), or the LAN only. Devices always pair over Tailscale.
+        #[arg(long, value_enum, default_value_t = lan::Route::Tailscale)]
         via: lan::Route,
         /// UDP port the other computer hosts on.
         #[arg(long, default_value_t = proto::DEFAULT_PORT, value_parser = clap::value_parser!(u16).range(1..))]
@@ -290,18 +290,18 @@ enum Command {
         #[arg(long)]
         keep_host: bool,
         /// Chrome user data directory, when Chrome doesn't use the default.
-        #[cfg(target_os = "linux")]
+        #[cfg(any(target_os = "linux", target_os = "macos"))]
         #[arg(long, value_name = "DIR")]
         chrome_user_data_dir: Option<std::path::PathBuf>,
     },
     /// Stop hosting and remove what `cl config` set up for this account.
-    #[cfg(any(target_os = "linux", windows))]
+    #[cfg(any(target_os = "linux", windows, target_os = "macos"))]
     Uninstall {
         /// Remove system settings, such as firewall rules, without asking.
         #[arg(long, short)]
         yes: bool,
         /// Chrome user data directory, when Chrome doesn't use the default.
-        #[cfg(target_os = "linux")]
+        #[cfg(any(target_os = "linux", target_os = "macos"))]
         #[arg(long, value_name = "DIR")]
         chrome_user_data_dir: Option<std::path::PathBuf>,
     },
@@ -310,10 +310,10 @@ enum Command {
     #[cfg(target_os = "linux")]
     #[command(hide = true)]
     Askpass { prompt: Option<String> },
-    #[cfg(target_os = "linux")]
+    #[cfg(any(target_os = "linux", target_os = "macos"))]
     #[command(hide = true)]
     ChromeNative { origin: String },
-    #[cfg(any(target_os = "linux", windows))]
+    #[cfg(any(target_os = "linux", windows, target_os = "macos"))]
     #[command(hide = true)]
     ChromeLaunch {
         address: std::net::Ipv4Addr,
@@ -321,7 +321,7 @@ enum Command {
         #[arg(long)]
         view_only: bool,
     },
-    #[cfg(any(target_os = "linux", windows))]
+    #[cfg(any(target_os = "linux", windows, target_os = "macos"))]
     #[command(hide = true)]
     BackgroundHost {
         #[arg(long)]
@@ -390,7 +390,7 @@ fn run(cli: Cli) -> Result<()> {
             }
             host_runtime()?.block_on(host::run(host::Options { port, encoder }))
         }
-        #[cfg(target_os = "linux")]
+        #[cfg(any(target_os = "linux", target_os = "macos"))]
         Command::Config {
             check,
             yes,
@@ -402,7 +402,7 @@ fn run(cli: Cli) -> Result<()> {
             keep_host,
             chrome_user_data_dir,
         })),
-        #[cfg(not(target_os = "linux"))]
+        #[cfg(not(any(target_os = "linux", target_os = "macos")))]
         Command::Config {
             check,
             yes,
@@ -412,9 +412,9 @@ fn run(cli: Cli) -> Result<()> {
             yes,
             keep_host,
         })),
-        #[cfg(target_os = "linux")]
+        #[cfg(any(target_os = "linux", target_os = "macos"))]
         Command::Uninstall {
-            // Nothing it removes on Linux needs asking.
+            // Nothing it removes on Linux or macOS needs asking.
             yes: _,
             chrome_user_data_dir,
         } => host_runtime()?.block_on(config::uninstall(chrome_user_data_dir)),
@@ -422,9 +422,9 @@ fn run(cli: Cli) -> Result<()> {
         Command::Uninstall { yes } => config::uninstall(yes),
         #[cfg(target_os = "linux")]
         Command::Askpass { prompt } => gui::askpass(prompt.as_deref().unwrap_or_default()),
-        #[cfg(target_os = "linux")]
+        #[cfg(any(target_os = "linux", target_os = "macos"))]
         Command::ChromeNative { origin } => chrome::run(&origin),
-        #[cfg(any(target_os = "linux", windows))]
+        #[cfg(any(target_os = "linux", windows, target_os = "macos"))]
         Command::ChromeLaunch {
             address,
             port,
@@ -434,7 +434,7 @@ fn run(cli: Cli) -> Result<()> {
             port: port.get(),
             view_only,
         }),
-        #[cfg(target_os = "linux")]
+        #[cfg(any(target_os = "linux", target_os = "macos"))]
         Command::BackgroundHost { login } => host_runtime()?.block_on(hosting::supervise(login)),
         #[cfg(windows)]
         Command::BackgroundHost { login } => {

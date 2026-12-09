@@ -32,7 +32,7 @@ pub struct Options {
     pub yes: bool,
     /// Never restart a running background host, which would end its sessions.
     pub keep_host: bool,
-    #[cfg(target_os = "linux")]
+    #[cfg(any(target_os = "linux", target_os = "macos"))]
     pub chrome_user_data_dir: Option<PathBuf>,
 }
 
@@ -207,25 +207,27 @@ pub async fn run(options: Options) -> Result<()> {
     }
     #[cfg(target_os = "linux")]
     os::session(&mut setup);
+    #[cfg(target_os = "macos")]
+    os::permissions(&mut setup);
     media::init()?;
     gstreamer(&mut setup);
     encoders(&mut setup);
+    #[cfg(target_os = "macos")]
+    os::audio(&mut setup);
     #[cfg(target_os = "linux")]
     os::kernel(&mut setup);
     os::controllers(&mut setup);
     tailscale(&mut setup).await;
     lan(&mut setup);
-    #[cfg(target_os = "linux")]
+    #[cfg(any(target_os = "linux", target_os = "macos"))]
     os::finish(&mut setup, options.chrome_user_data_dir).await?;
     #[cfg(windows)]
     os::finish(&mut setup)?;
     #[cfg(windows)]
     os::host(&mut setup).await;
-    #[cfg(target_os = "macos")]
-    configure_phone_power(&mut setup, &std::env::current_exe()?)?;
-    #[cfg(target_os = "linux")]
+    #[cfg(any(target_os = "linux", target_os = "macos"))]
     agents(&mut setup, &crate::hosting::binary_path()?);
-    #[cfg(not(target_os = "linux"))]
+    #[cfg(not(any(target_os = "linux", target_os = "macos")))]
     agents(&mut setup, &std::env::current_exe()?);
 
     println!();
@@ -249,6 +251,8 @@ pub async fn run(options: Options) -> Result<()> {
 
 #[cfg(target_os = "linux")]
 pub use linux::uninstall;
+#[cfg(target_os = "macos")]
+pub use macos::uninstall;
 #[cfg(windows)]
 pub use windows::{add_to_path, uninstall};
 
@@ -2841,11 +2845,18 @@ mod windows {
 
 #[cfg(target_os = "macos")]
 mod macos {
-    use std::path::Path;
+    use std::path::{Path, PathBuf};
 
-    use super::{Fix, Mark, Setup, Tailscale};
+    use anyhow::Result;
 
-    pub const HARDWARE_HINT: &str = "No hardware encoder found.";
+    use super::{Fix, Mark, Setup, Tailscale, find_program};
+    use crate::chrome::Registration;
+    use crate::hosting::{self, State};
+    use crate::profile::Profile;
+    use crate::settings::Settings;
+
+    pub const HARDWARE_HINT: &str = "No hardware encoder found. Install GStreamer with Homebrew \
+        (`brew install gstreamer`) for Apple VideoToolbox hardware encoding.";
 
     pub fn controllers(setup: &mut Setup) {
         setup.report(
@@ -2855,9 +2866,25 @@ mod macos {
         );
     }
 
+    fn find_brew() -> Option<PathBuf> {
+        find_program("brew").or_else(|| {
+            ["/opt/homebrew/bin/brew", "/usr/local/bin/brew"]
+                .into_iter()
+                .map(PathBuf::from)
+                .find(|p| p.is_file())
+        })
+    }
+
     pub fn gstreamer_fix(setup: &Setup, missing: &[String]) -> Option<Fix> {
+        if let Some(brew) = find_brew() {
+            return Some(Fix::new(
+                "Install GStreamer plugins with Homebrew?",
+                brew,
+                &["install", "gstreamer"],
+            ));
+        }
         setup.say(format!(
-            "Install the GStreamer plugins that provide {}.",
+            "Install Homebrew from https://brew.sh, then run `brew install gstreamer` to provide {}.",
             missing.join(", ")
         ));
         None
@@ -2866,6 +2893,13 @@ mod macos {
     pub fn tailscale_fix(setup: &Setup, state: &Tailscale) -> Option<Fix> {
         match state {
             Tailscale::Missing => {
+                if let Some(brew) = find_brew() {
+                    return Some(Fix::new(
+                        "Install Tailscale with Homebrew?",
+                        brew,
+                        &["install", "--cask", "tailscale"],
+                    ));
+                }
                 setup.say("Install Tailscale from https://tailscale.com/download/mac");
                 None
             }
@@ -2895,9 +2929,216 @@ mod macos {
             Tailscale::Ready(_) => None,
         }
     }
+
+    pub fn permissions(setup: &mut Setup) {
+        #[link(name = "CoreGraphics", kind = "framework")]
+        unsafe extern "C" {
+            fn CGPreflightScreenCaptureAccess() -> bool;
+        }
+        #[link(name = "ApplicationServices", kind = "framework")]
+        unsafe extern "C" {
+            fn AXIsProcessTrusted() -> bool;
+        }
+        // SAFETY: both functions take no arguments and query read-only TCC status.
+        let screen_ok = unsafe { CGPreflightScreenCaptureAccess() };
+        let ax_ok = unsafe { AXIsProcessTrusted() };
+
+        if screen_ok {
+            setup.report(Mark::Ready, "Screen Recording", "allowed");
+        } else {
+            setup.report(
+                Mark::Warning,
+                "Screen Recording",
+                "not granted yet (needed to host this Mac's screen; viewing other computers works)",
+            );
+            setup.say(
+                "Grant access in System Settings > Privacy & Security > Screen & System Audio Recording.",
+            );
+            let fix = Fix::new(
+                "Open Screen Recording settings now?",
+                "open",
+                &["x-apple.systempreferences:com.apple.preference.security?Privacy_ScreenCapture"],
+            );
+            if setup.interactive && !setup.yes {
+                let _ = setup.offer(&fix);
+            }
+        }
+
+        if ax_ok {
+            setup.report(Mark::Ready, "Accessibility", "allowed");
+        } else {
+            setup.report(
+                Mark::Warning,
+                "Accessibility",
+                "not granted yet (needed for remote keyboard and mouse control when hosting)",
+            );
+            setup.say("Grant access in System Settings > Privacy & Security > Accessibility.");
+            let fix = Fix::new(
+                "Open Accessibility settings now?",
+                "open",
+                &["x-apple.systempreferences:com.apple.preference.security?Privacy_Accessibility"],
+            );
+            if setup.interactive && !setup.yes {
+                let _ = setup.offer(&fix);
+            }
+        }
+    }
+
+    pub fn audio(setup: &mut Setup) {
+        const NAME: &str = "Desktop audio";
+        if crate::media::host_audio(Profile::Work).is_some() {
+            setup.report(Mark::Ready, NAME, "loopback audio device available");
+        } else {
+            setup.report(
+                Mark::Note,
+                NAME,
+                "optional: install BlackHole (`brew install blackhole-2ch`) and route system output \
+                 through a Multi-Output Device to stream this Mac's audio",
+            );
+        }
+    }
+
+    fn firewall(setup: &mut Setup) {
+        const NAME: &str = "Firewall";
+        let Some(state) = super::output(
+            "/usr/libexec/ApplicationFirewall/socketfilterfw",
+            &["--getglobalstate"],
+        ) else {
+            return;
+        };
+        if state.to_ascii_lowercase().contains("enabled") {
+            setup.report(
+                Mark::Note,
+                NAME,
+                "macOS Application Firewall is on (Tailscale works over utun; allow incoming \
+                 connections for computer-link if prompted)",
+            );
+        } else {
+            setup.report(Mark::Ready, NAME, "macOS Application Firewall is off");
+        }
+    }
+
+    /// The rest of the setup, after the system checks.
+    pub async fn finish(setup: &mut Setup, chrome_user_data_dir: Option<PathBuf>) -> Result<()> {
+        let settings = Settings::read()?;
+        firewall(setup);
+        let updated = install(setup).await?;
+        host(setup, &settings, updated).await;
+        super::configure_phone_power(setup, &hosting::binary_path()?)?;
+        chrome(
+            setup,
+            &Registration::new(chrome_user_data_dir)?,
+            &hosting::binary_path()?,
+        )?;
+        Ok(())
+    }
+
+    async fn install(setup: &mut Setup) -> Result<bool> {
+        const NAME: &str = "Install";
+        let exe = hosting::binary_path()?;
+        let needed = hosting::install_needed()?;
+        if needed.is_empty() {
+            setup.report(Mark::Ready, NAME, exe.display());
+            return Ok(false);
+        }
+        if !setup.may_change() {
+            setup.report(
+                Mark::Problem,
+                NAME,
+                format!("needs to {}", needed.join(", ")),
+            );
+            return Ok(false);
+        }
+        hosting::install().await?;
+        setup.report(Mark::Ready, NAME, exe.display());
+        Ok(needed.contains(&"update the installed copy"))
+    }
+
+    async fn host(setup: &mut Setup, settings: &Settings, updated: bool) {
+        const NAME: &str = "Background host";
+        let state = match hosting::status().await {
+            Ok(state) => state,
+            Err(e) => {
+                setup.report(Mark::Warning, NAME, format!("{e:#}"));
+                return;
+            }
+        };
+        match &state {
+            State::Ready(address) => setup.report(Mark::Ready, NAME, format!("ready at {address}")),
+            State::Busy(who) => setup.report(Mark::Ready, NAME, format!("in a session with {who}")),
+            State::Starting => setup.report(Mark::Note, NAME, "starting"),
+            State::Waiting(why) => setup.report(Mark::Warning, NAME, format!("waiting: {why}")),
+            State::Blocked(why) => setup.report(Mark::Problem, NAME, why),
+            State::Stopped if !settings.autostart => setup.report(
+                Mark::Note,
+                NAME,
+                "off. Turn on Host at sign-in in the launcher to host this Mac",
+            ),
+            State::Stopped => setup.report(
+                Mark::Note,
+                NAME,
+                "stopped for this login. Click Start hosting in the launcher",
+            ),
+        }
+        if !(updated && state.active()) {
+            return;
+        }
+        setup.say(
+            "It is still running the previous version of Computer Link, and restarts on the new one by \
+             itself once nobody is connected.",
+        );
+        if setup.keep_host || !setup.can_ask() {
+            return;
+        }
+        if setup.confirm(
+            "Restart it now? Incoming sessions will end.",
+            "restart the background host",
+        ) {
+            match async {
+                hosting::stop().await?;
+                hosting::start().await
+            }
+            .await
+            {
+                Ok(()) => setup.say("Restarted the background host."),
+                Err(e) => setup.say(format!("Could not restart the background host: {e:#}")),
+            }
+        }
+    }
+
+    fn chrome(setup: &mut Setup, registration: &Registration, exe: &Path) -> Result<()> {
+        const NAME: &str = "Chrome companion";
+        if !registration.chrome_found() {
+            setup.report(Mark::Note, NAME, "Chrome not found. Skipped");
+            return Ok(());
+        }
+        if registration.points_to(exe) {
+            setup.report(Mark::Ready, NAME, registration.location());
+            return Ok(());
+        }
+        if !setup.may_change() {
+            setup.report(Mark::Warning, NAME, "not registered with Chrome");
+            return Ok(());
+        }
+        registration.install(exe)?;
+        setup.report(Mark::Ready, NAME, registration.location());
+        super::chrome_steps(setup);
+        Ok(())
+    }
+
+    pub async fn uninstall(chrome_user_data_dir: Option<PathBuf>) -> Result<()> {
+        hosting::uninstall().await?;
+        println!("Removed Computer Link's installed copy, terminal command and LaunchAgents.");
+        let registration = Registration::new(chrome_user_data_dir)?;
+        registration.uninstall()?;
+        println!("Removed the Chrome companion. Remove the extension in chrome://extensions.");
+        super::unregister_agents();
+        println!("Your preferences and shared folders are kept.");
+        Ok(())
+    }
 }
 
-/// Other Unix systems: checks only, with hints.
+/// Other Unix/// Other Unix systems: checks only, with hints.
 #[cfg(not(any(target_os = "linux", windows, target_os = "macos")))]
 mod other {
     use super::{Fix, Mark, Setup, Tailscale};

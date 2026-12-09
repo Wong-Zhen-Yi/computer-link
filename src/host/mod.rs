@@ -281,6 +281,8 @@ async fn follow_tailscale(shared: Arc<Shared>) {
     #[cfg(target_os = "linux")]
     let mut addresses = tailnet::AddressChanges::subscribe().ok();
     let mut revoked: Option<Instant> = None;
+    #[cfg(target_os = "macos")]
+    let mut poll_delay = REFRESH;
     loop {
         #[cfg(target_os = "linux")]
         if let Some(watcher) = &addresses {
@@ -290,7 +292,9 @@ async fn follow_tailscale(shared: Arc<Shared>) {
         } else {
             tokio::time::sleep(REFRESH).await;
         }
-        #[cfg(not(target_os = "linux"))]
+        #[cfg(target_os = "macos")]
+        tokio::time::sleep(poll_delay).await;
+        #[cfg(not(any(target_os = "linux", target_os = "macos")))]
         tokio::time::sleep(REFRESH).await;
         let next = identity(shared.port).await;
         let previous = shared.owner();
@@ -300,6 +304,16 @@ async fn follow_tailscale(shared: Arc<Shared>) {
             return;
         }
         let online = next.is_ok();
+        #[cfg(target_os = "macos")]
+        {
+            // Every `tailscale` CLI call on macOS asks macOS to wake the VPN
+            // extension, so back off when Tailscale is stopped.
+            poll_delay = if online {
+                REFRESH
+            } else {
+                (poll_delay * 2).min(Duration::from_secs(60))
+            };
+        }
         shared.set_identity(next);
         // Removing a device from the tailnet also takes away its saved LAN
         // key, once the host can see Tailscale again.
