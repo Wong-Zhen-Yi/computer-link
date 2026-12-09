@@ -1,0 +1,40 @@
+# Virtual GPU display (dummy monitors)
+
+## Goal
+
+Let a Computer Link host expose up to **four** GPU-backed virtual monitors so remote gaming works with no HDMI/DP dummy plug. Manage them from Choose Monitor and `cl monitors virtual`.
+
+## Limit
+
+Hard cap: **0–4** virtual displays per host. Add is refused at 4.
+
+## Approach
+
+Do not ship a custom IddCx/kernel driver.
+
+| Platform | Mechanism |
+|---|---|
+| Windows | [Virtual Display Driver](https://github.com/VirtualDrivers/Virtual-Display-Driver) (signed). Install via winget when missing; set count/GPU in `vdd_settings.xml` / Control pipe. |
+| Linux | Forced connector + custom EDID (NVIDIA xorg `ConnectedMonitor`/`CustomEDID` first; AMD/Intel DRM path next). Managed files under Computer Link’s data dir; system apply needs confirmation. |
+| macOS | Unsupported. |
+
+## Protocol
+
+Append-only:
+
+- `Request::VirtualDisplay(VirtualDisplayCommand)`
+- `Reply::VirtualDisplayState(VirtualDisplayState)`
+- Probe extension after `HostDisplays`: `virtual_display: bool` capability
+
+Commands: `Status`, `Install`, `SetCount { count }`, `SetMode { index, width, height, hz }`, `SetGpu { name }`.
+
+Tailscale same-owner only.
+
+## UI
+
+Choose Monitor → **Virtual displays**: count n/4, Add / Remove, GPU label, per-display resolution note. Capture Monitor combo still picks which screen to stream once outputs appear in `HostDisplays`.
+
+## Related
+
+- [Remote PC Without HDMI Dummy](t3-thread://v2/bfaa45ad-151b-4aa5-87f3-a20b70d07c0b/7adf054b-78ab-45b1-a1e3-f2662d46609d)
+- [Choose Monitor design](2026-12-09-choose-monitor-design.md)

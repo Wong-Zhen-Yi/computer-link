@@ -1,0 +1,226 @@
+//! Windows GPU-backed virtual displays via Virtual Display Driver (IddCx).
+
+use std::fs;
+use std::path::{Path, PathBuf};
+use std::process::Command;
+
+use anyhow::{Context, Result, bail};
+
+use super::{MAX, Saved, VirtualDisplayState};
+
+const VDD_SETTINGS: &str = r"C:\VirtualDisplayDriver\vdd_settings.xml";
+const VDD_DEVICE_NAME: &str = "Virtual Display Driver";
+
+pub(super) fn status(saved: Saved) -> VirtualDisplayState {
+    let installed = driver_installed();
+    let xml_count = read_xml_count().unwrap_or(saved.count);
+    let gpu = if saved.gpu.is_empty() {
+        read_xml_gpu().unwrap_or_default()
+    } else {
+        saved.gpu.clone()
+    };
+    let message = if !installed {
+        "Virtual Display Driver is not installed. Run `cl monitors virtual install` (elevated) or install VirtualDrivers.Virtual-Display-Driver with winget.".into()
+    } else if saved.count == 0 {
+        "Driver is installed. Add a virtual display to game without an HDMI/DP dummy plug.".into()
+    } else {
+        format!("Virtual Display Driver active with {xml_count} virtual display(s).")
+    };
+    VirtualDisplayState {
+        supported: true,
+        installed,
+        count: saved.count.min(MAX),
+        max: MAX,
+        gpu,
+        displays: saved.modes.clone(),
+        message,
+    }
+}
+
+pub(super) fn apply(saved: &Saved) -> Result<()> {
+    if !driver_installed() && saved.count > 0 {
+        bail!(
+            "Virtual Display Driver is not installed. Run `cl monitors virtual install` as administrator first."
+        );
+    }
+    if !driver_installed() {
+        return Ok(());
+    }
+    write_settings_xml(saved)?;
+    // Prefer the named-pipe control surface when Control/driver exposes it.
+    let _ = pipe_set_count(saved.count);
+    Ok(())
+}
+
+pub(super) fn install() -> Result<()> {
+    if driver_installed() {
+        return Ok(());
+    }
+    // Prefer winget's published package; requires elevation in a normal install.
+    let status = Command::new("winget")
+        .args([
+            "install",
+            "-e",
+            "--id",
+            "VirtualDrivers.Virtual-Display-Driver",
+            "--accept-package-agreements",
+            "--accept-source-agreements",
+        ])
+        .status()
+        .context("could not run winget to install Virtual Display Driver")?;
+    if !status.success() {
+        bail!(
+            "winget failed to install Virtual Display Driver (exit {status}). Install it from https://github.com/VirtualDrivers/Virtual-Display-Driver/releases then retry."
+        );
+    }
+    if !driver_installed() {
+        bail!(
+            "Virtual Display Driver install finished but the device is not visible yet. Reboot or open Virtual Driver Control, then retry."
+        );
+    }
+    Ok(())
+}
+
+fn driver_installed() -> bool {
+    if Path::new(VDD_SETTINGS).exists() {
+        return true;
+    }
+    // pnputil / Device Manager style check via driverquery / PowerShell.
+    let Ok(output) = Command::new("powershell.exe")
+        .args([
+            "-NoProfile",
+            "-Command",
+            &format!(
+                "Get-PnpDevice -ErrorAction SilentlyContinue | Where-Object {{ $_.FriendlyName -like '*{VDD_DEVICE_NAME}*' -or $_.FriendlyName -like '*MttVDD*' -or $_.FriendlyName -like '*Virtual Display*' }} | Select-Object -First 1 -ExpandProperty Status"
+            ),
+        ])
+        .output()
+    else {
+        return false;
+    };
+    let text = String::from_utf8_lossy(&output.stdout);
+    !text.trim().is_empty()
+}
+
+fn settings_path() -> PathBuf {
+    PathBuf::from(VDD_SETTINGS)
+}
+
+fn read_xml_count() -> Option<u8> {
+    let text = fs::read_to_string(settings_path()).ok()?;
+    for key in ["<monitors>", "<count>", "<displaycount>", "<DisplayCount>"] {
+        if let Some(rest) = text.split(key).nth(1) {
+            let value = rest.split('<').next()?.trim().parse::<u8>().ok()?;
+            return Some(value.min(MAX));
+        }
+    }
+    None
+}
+
+fn read_xml_gpu() -> Option<String> {
+    let text = fs::read_to_string(settings_path()).ok()?;
+    for key in ["<gpuname>", "<gpu>", "<GPUName>"] {
+        if let Some(rest) = text.split(key).nth(1) {
+            let value = rest.split('<').next()?.trim();
+            if !value.is_empty() {
+                return Some(value.to_owned());
+            }
+        }
+    }
+    None
+}
+
+fn write_settings_xml(saved: &Saved) -> Result<()> {
+    let path = settings_path();
+    if let Some(parent) = path.parent() {
+        let _ = fs::create_dir_all(parent);
+    }
+    let gpu = xml_escape(&saved.gpu);
+    let mut monitors = String::new();
+    for mode in &saved.modes {
+        monitors.push_str(&format!(
+            "    <monitor>\n\
+                  <width>{}</width>\n\
+                  <height>{}</height>\n\
+                  <refresh>{}</refresh>\n\
+                </monitor>\n",
+            mode.width, mode.height, mode.hz
+        ));
+    }
+    let body = format!(
+        "<?xml version=\"1.0\" encoding=\"utf-8\"?>\n\
+<!-- Managed by Computer Link -->\n\
+<vdd_settings>\n\
+  <gpuname>{gpu}</gpuname>\n\
+  <monitors>{}</monitors>\n\
+  <displays>\n\
+{monitors}  </displays>\n\
+</vdd_settings>\n",
+        saved.count
+    );
+    // Merge into an existing file when present so we don't wipe unknown keys.
+    if path.exists() {
+        let existing = fs::read_to_string(&path).unwrap_or_default();
+        let updated = replace_or_insert(&existing, "gpuname", &gpu);
+        let updated = replace_or_insert(&updated, "monitors", &saved.count.to_string());
+        fs::write(&path, updated).with_context(|| format!("write {}", path.display()))?;
+    } else {
+        fs::write(&path, body).with_context(|| format!("write {}", path.display()))?;
+    }
+    Ok(())
+}
+
+fn replace_or_insert(xml: &str, tag: &str, value: &str) -> String {
+    let open = format!("<{tag}>");
+    let close = format!("</{tag}>");
+    if let Some(start) = xml.find(&open) {
+        if let Some(rel_end) = xml[start..].find(&close) {
+            let end = start + rel_end + close.len();
+            let mut out = String::new();
+            out.push_str(&xml[..start]);
+            out.push_str(&open);
+            out.push_str(value);
+            out.push_str(&close);
+            out.push_str(&xml[end..]);
+            return out;
+        }
+    }
+    // Insert before the last closing root-ish tag if possible.
+    if let Some(pos) = xml.rfind("</") {
+        let mut out = String::new();
+        out.push_str(&xml[..pos]);
+        out.push_str(&format!("  {open}{value}{close}\n"));
+        out.push_str(&xml[pos..]);
+        out
+    } else {
+        format!("{xml}\n{open}{value}{close}\n")
+    }
+}
+
+fn xml_escape(value: &str) -> String {
+    value
+        .replace('&', "&amp;")
+        .replace('<', "&lt;")
+        .replace('>', "&gt;")
+        .replace('"', "&quot;")
+}
+
+fn pipe_set_count(count: u8) -> Result<()> {
+    // Virtual Driver Control speaks a named pipe; best-effort notify.
+    // If the pipe is absent, XML + driver restart (user) still apply.
+    let script = format!(
+        "$pipe = '\\\\.\\pipe\\MttVddControl','\\\\.\\pipe\\VirtualDisplayDriver','\\\\.\\pipe\\VDDControl' | ForEach-Object {{ $_ }}; \
+         foreach ($name in $pipe) {{ \
+           try {{ \
+             $p = New-Object System.IO.Pipes.NamedPipeClientStream('.', ($name -replace '^\\\\\\\\.\\\\pipe\\\\',''), [System.IO.Pipes.PipeDirection]::Out); \
+             $p.Connect(200); \
+             $bytes = [Text.Encoding]::UTF8.GetBytes(\"setcount {count}\"); \
+             $p.Write($bytes,0,$bytes.Length); $p.Close(); return \
+           }} catch {{}} \
+         }}"
+    );
+    let _ = Command::new("powershell.exe")
+        .args(["-NoProfile", "-Command", &script])
+        .status();
+    Ok(())
+}

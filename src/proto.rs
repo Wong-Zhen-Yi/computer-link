@@ -37,7 +37,8 @@
 //! know, and newer readers default absent trailing slots.
 //! The `Hello` of a probe carries `Viewer` then `RouteNote`, and the probe's
 //! `Reply::Info` carries `HostBuild`, `RouteNote`, an optional remote update
-//! capability flag (false when missing), then `HostDisplays`. `Reply::Accepted` carries `FileFeatures`, then
+//! capability flag (false when missing), then `HostDisplays`, then a
+//! virtual-display capability flag (false when missing). `Reply::Accepted` carries `FileFeatures`, then
 //! `InputFeatures`, then `MediaFeatures`, then `GamepadFeatures`. A desktop session's `Hello` carries
 //! `Viewer`, an empty `RouteNote`, then `MediaFeatures`, then empty `Stages`
 //! and `TelemetryDetails` slots, then `LinkHint`, then `DisplayChoice`. A forwarded
@@ -203,6 +204,9 @@ pub enum Request {
         program: String,
         args: Vec<String>,
     },
+    /// Create or manage GPU-backed virtual monitors (dummy displays).
+    /// Accepted only over Tailscale. At most four virtual displays.
+    VirtualDisplay(crate::virtual_display::VirtualDisplayCommand),
 }
 
 #[derive(Debug, Serialize, Deserialize)]
@@ -244,6 +248,8 @@ pub enum Reply {
     ProcessStopped,
     /// The process from `Launch` was started.
     Launched,
+    /// Answers `Request::VirtualDisplay` with the host's virtual-display state.
+    VirtualDisplayState(crate::virtual_display::VirtualDisplayState),
 }
 
 #[derive(Debug, Clone, Copy, Serialize, Deserialize)]
@@ -1411,7 +1417,7 @@ pub(crate) async fn write_probe_hello(
 }
 
 /// Writes `Reply::Info` with `HostBuild`, `RouteNote`, and (for Tailscale probes)
-/// the remote-update capability flag.
+/// the remote-update capability flag, monitors, and virtual-display support.
 pub(crate) async fn write_probe_reply(
     send: &mut quinn::SendStream,
     info: HostInfo,
@@ -1419,14 +1425,15 @@ pub(crate) async fn write_probe_reply(
     route_note: RouteNote,
     can_update: Option<bool>,
     displays: HostDisplays,
+    virtual_display: bool,
 ) -> Result<()> {
-    // Always write the flag so `HostDisplays` stays in the next slot. A missing
-    // flag used to read as false, which is what an omitted one still means.
+    // Always write the update flag so `HostDisplays` stays in the next slot. A
+    // missing flag used to read as false, which is what an omitted one still means.
     let flag = can_update.unwrap_or(false);
     write_msg_with(
         send,
         &Reply::Info(info),
-        &(build, route_note, flag, displays),
+        &(build, route_note, flag, displays, virtual_display),
     )
     .await
 }
@@ -1504,6 +1511,8 @@ pub(crate) struct ProbeReply {
     pub route_note: RouteNote,
     pub can_update: bool,
     pub displays: HostDisplays,
+    /// Host can manage GPU-backed virtual displays. False on older hosts.
+    pub virtual_display: bool,
 }
 
 pub(crate) async fn read_probe_reply(recv: &mut quinn::RecvStream) -> Result<Option<ProbeReply>> {
@@ -1521,13 +1530,15 @@ fn split_probe_reply(body: &[u8]) -> Result<ProbeReply> {
     let (can_update, rest) = take_extension(rest);
     // Hosts that ran linked apps append their names after the flag. That
     // payload doesn't decode as `HostDisplays`, so it reads as no list.
-    let (displays, _) = take_extension(rest);
+    let (displays, rest) = take_extension(rest);
+    let (virtual_display, _) = take_extension(rest);
     Ok(ProbeReply {
         reply,
         build,
         route_note,
         can_update,
         displays,
+        virtual_display,
     })
 }
 
@@ -2051,6 +2062,18 @@ mod tests {
                 if program == "/usr/bin/xcalc" && args == ["-geometry", "200x200"]
         ));
         assert_eq!(postcard::to_stdvec(&Reply::Launched).unwrap(), vec![19]);
+        let virtual_display = postcard::to_stdvec(&Request::VirtualDisplay(
+            crate::virtual_display::VirtualDisplayCommand::Status,
+        ))
+        .unwrap();
+        assert_eq!(virtual_display[0], 29);
+        assert_eq!(
+            postcard::to_stdvec(&Reply::VirtualDisplayState(
+                crate::virtual_display::VirtualDisplayState::default()
+            ))
+            .unwrap()[0],
+            20
+        );
     }
 
     #[test]

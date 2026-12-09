@@ -46,6 +46,7 @@ mod transfer;
 #[cfg(windows)]
 mod tray;
 mod update;
+mod virtual_display;
 
 use anyhow::Result;
 #[cfg(target_os = "linux")]
@@ -75,6 +76,23 @@ struct Cli {
     skip_checks: bool,
     #[command(subcommand)]
     command: Option<Command>,
+}
+
+#[derive(Subcommand, Debug)]
+enum MonitorsCommand {
+    /// GPU-backed virtual displays for headless gaming (up to four).
+    Virtual {
+        #[command(subcommand)]
+        command: virtual_display::Command,
+    },
+}
+
+impl MonitorsCommand {
+    async fn run(self) -> Result<()> {
+        match self {
+            Self::Virtual { command } => command.run().await,
+        }
+    }
 }
 
 #[derive(Subcommand)]
@@ -254,6 +272,11 @@ enum Command {
     Power {
         #[command(subcommand)]
         action: power::Command,
+    },
+    /// Arrange monitors and GPU-backed virtual displays (dummy monitors).
+    Monitors {
+        #[command(subcommand)]
+        command: MonitorsCommand,
     },
     /// Run the phone power service independently of desktop hosting.
     PowerAgent {
@@ -529,6 +552,7 @@ fn run(cli: Cli) -> Result<()> {
             sync::run(options, watch)
         }
         Command::Power { action } => host_runtime()?.block_on(action.run()),
+        Command::Monitors { command } => host_runtime()?.block_on(command.run()),
         Command::PowerAgent { port, background } => {
             #[cfg(windows)]
             if background {

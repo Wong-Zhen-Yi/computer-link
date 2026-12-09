@@ -1,12 +1,14 @@
-//! Choose Monitor well: host display layout inside the Screen card.
+//! Choose Monitor well: host display layout and virtual GPU displays.
 
 use eframe::egui::{
     self, Color32, CornerRadius, Rect, RichText, Sense, Stroke, StrokeKind, Ui, Vec2, pos2, vec2,
 };
 
-use super::widgets;
+use super::task::PollState;
+use super::widgets::{Button, Kind};
 use super::{Gui, theme};
 use crate::proto::{HostDisplay, HostDisplays};
+use crate::virtual_display::{self, MAX, VirtualDisplayCommand};
 
 impl Gui {
     /// Paints Choose Monitor into the Screen card well.
@@ -17,7 +19,10 @@ impl Gui {
         target: &str,
         displays: &HostDisplays,
         os: &str,
+        virtual_capable: bool,
     ) {
+        self.poll_virtual_display(ui.ctx());
+
         let painter = ui.painter_at(rect);
         let well = rect.shrink(12.0);
         painter.rect_filled(well, CornerRadius::same(6), theme::BG);
@@ -32,16 +37,6 @@ impl Gui {
             );
             return;
         }
-        if displays.screens.is_empty() {
-            paint_centered(
-                &painter,
-                well,
-                &format!("{target} has not reported its monitors yet"),
-                Some("Connect or wait for a probe, then try again."),
-                theme::MUTED,
-            );
-            return;
-        }
 
         let mut child = ui.new_child(
             egui::UiBuilder::new()
@@ -51,35 +46,209 @@ impl Gui {
         child.set_clip_rect(well);
         child.spacing_mut().item_spacing = vec2(8.0, 8.0);
 
-        let note = capability_note(os);
-        child.label(RichText::new(note).small().color(theme::MUTED));
+        child.label(
+            RichText::new(capability_note(os))
+                .small()
+                .color(theme::MUTED),
+        );
 
-        let layout_h = (child.available_height() - 88.0).max(72.0);
-        let (layout_rect, _) =
-            child.allocate_exact_size(vec2(child.available_width(), layout_h), Sense::hover());
-        paint_layout(&child, layout_rect, &displays.screens);
+        if displays.screens.is_empty() {
+            child.label(
+                RichText::new(format!("{target} has not reported its monitors yet"))
+                    .color(theme::MUTED),
+            );
+        } else {
+            let layout_h = (child.available_height() * 0.45).clamp(72.0, 180.0);
+            let (layout_rect, _) =
+                child.allocate_exact_size(vec2(child.available_width(), layout_h), Sense::hover());
+            paint_layout(&child, layout_rect, &displays.screens);
+            child.horizontal_wrapped(|ui| {
+                ui.spacing_mut().item_spacing.x = 8.0;
+                for screen in &displays.screens {
+                    screen_chip(ui, screen);
+                }
+            });
+        }
 
-        child.add_space(2.0);
-        child.horizontal_wrapped(|ui| {
-            ui.spacing_mut().item_spacing.x = 8.0;
-            for screen in &displays.screens {
-                screen_chip(ui, screen);
+        child.add_space(4.0);
+        child.label(
+            RichText::new("Virtual displays")
+                .font(theme::semibold(12.0))
+                .color(theme::TEXT),
+        );
+        child.label(
+            RichText::new("GPU-backed dummy monitors for gaming with no HDMI/DP plug. Up to four.")
+                .small()
+                .color(theme::MUTED),
+        );
+
+        if !virtual_capable {
+            child.label(
+                RichText::new(
+                    "This host's Computer Link build does not support virtual displays yet. Update it, or use a Windows/Linux host.",
+                )
+                .small()
+                .color(theme::AMBER),
+            );
+            return;
+        }
+
+        if self.virtual_display_for != target {
+            self.refresh_virtual_display(ui.ctx(), target.to_owned());
+        }
+
+        if let Some(err) = &self.virtual_display_error {
+            child.label(RichText::new(err).small().color(theme::AMBER));
+        }
+
+        let state = self.virtual_display.clone().unwrap_or_default();
+        let busy = self.virtual_display_job.is_running();
+        child.label(
+            RichText::new(format!(
+                "{}/{} active{}",
+                state.count,
+                state.max,
+                if state.gpu.is_empty() {
+                    String::new()
+                } else {
+                    format!(" · GPU {}", state.gpu)
+                }
+            ))
+            .small()
+            .color(theme::MUTED),
+        );
+        if !state.message.is_empty() {
+            child.label(RichText::new(&state.message).small().color(theme::MUTED));
+        }
+        for display in &state.displays {
+            child.label(
+                RichText::new(format!(
+                    "Virtual {} · {}×{}@{}Hz",
+                    display.index + 1,
+                    display.width,
+                    display.height,
+                    display.hz
+                ))
+                .small()
+                .color(theme::TEXT),
+            );
+        }
+
+        child.horizontal(|ui| {
+            ui.add_enabled_ui(!busy && state.count < MAX, |ui| {
+                if ui
+                    .add(
+                        Button::new("Add virtual display")
+                            .kind(Kind::Outline)
+                            .height(32.0),
+                    )
+                    .on_hover_text(format!("Add one virtual display (max {MAX})"))
+                    .clicked()
+                {
+                    self.virtual_display_command(
+                        ui.ctx(),
+                        target.to_owned(),
+                        VirtualDisplayCommand::SetCount {
+                            count: state.count.saturating_add(1).min(MAX),
+                        },
+                    );
+                }
+            });
+            ui.add_enabled_ui(!busy && state.count > 0, |ui| {
+                if ui
+                    .add(Button::new("Remove").kind(Kind::Outline).height(32.0))
+                    .on_hover_text("Remove one virtual display")
+                    .clicked()
+                {
+                    self.virtual_display_command(
+                        ui.ctx(),
+                        target.to_owned(),
+                        VirtualDisplayCommand::SetCount {
+                            count: state.count.saturating_sub(1),
+                        },
+                    );
+                }
+            });
+            if !state.installed {
+                ui.add_enabled_ui(!busy, |ui| {
+                    if ui
+                        .add(Button::new("Install driver").kind(Kind::Outline).height(32.0))
+                        .on_hover_text(
+                            "Install Virtual Display Driver on Windows, or prepare managed files on Linux",
+                        )
+                        .clicked()
+                    {
+                        self.virtual_display_command(
+                            ui.ctx(),
+                            target.to_owned(),
+                            VirtualDisplayCommand::Install,
+                        );
+                    }
+                });
+            }
+            if busy {
+                ui.add(egui::Spinner::new().size(14.0));
             }
         });
+    }
 
-        child.add_space(2.0);
-        child.add_enabled_ui(false, |ui| {
-            let mut enabled = true;
-            ui.horizontal_wrapped(|ui| {
-                ui.spacing_mut().item_spacing.x = 10.0;
-                ui.add(widgets::switch(&mut enabled, "On")).on_hover_text(
-                    "Enable or disable this display once Choose Monitor can change the host layout",
-                );
-                ui.label(RichText::new("Resolution").color(theme::MUTED));
-                ui.label(RichText::new("—").color(theme::FAINT));
-                ui.label(RichText::new("Hz").color(theme::MUTED));
-                ui.label(RichText::new("—").color(theme::FAINT));
-            });
+    fn poll_virtual_display(&mut self, ctx: &egui::Context) {
+        match self.virtual_display_job.poll_state() {
+            PollState::Ready(Ok(state)) => {
+                self.virtual_display = Some(state);
+                self.virtual_display_error = None;
+                ctx.request_repaint();
+            }
+            PollState::Ready(Err(e)) => {
+                self.virtual_display_error = Some(format!("{e:#}"));
+                ctx.request_repaint();
+            }
+            PollState::Pending | PollState::Closed => {}
+        }
+    }
+
+    fn refresh_virtual_display(&mut self, ctx: &egui::Context, target: String) {
+        self.virtual_display_command(ctx, target, VirtualDisplayCommand::Status);
+    }
+
+    fn virtual_display_command(
+        &mut self,
+        ctx: &egui::Context,
+        target: String,
+        command: VirtualDisplayCommand,
+    ) {
+        self.virtual_display_for = target.clone();
+        self.virtual_display_error = None;
+        let port = self.remote_port;
+        let me = {
+            let tailnet = self.tailnet.lock().unwrap();
+            tailnet
+                .me
+                .as_ref()
+                .map(|node| node.short_name().to_ascii_lowercase())
+        };
+        let local = me.as_deref() == Some(target.to_ascii_lowercase().as_str())
+            || target.eq_ignore_ascii_case("this computer")
+            || target.is_empty();
+        self.virtual_display_job = super::task::BgTask::spawn(self.rt.handle(), ctx, async move {
+            if local {
+                return virtual_display::execute(command);
+            }
+            let (addr, _) = crate::client::resolve(&target, port).await?;
+            match crate::peer::call_tailscale(
+                addr,
+                crate::proto::Request::VirtualDisplay(command),
+                std::time::Duration::from_secs(60),
+                b"virtual display done",
+            )
+            .await?
+            {
+                Some(crate::proto::Reply::VirtualDisplayState(state)) => Ok(state),
+                Some(crate::proto::Reply::Refused(reason)) => anyhow::bail!("{reason}"),
+                _ => anyhow::bail!(
+                    "No virtual-display reply. Update Computer Link on {target} if it is old."
+                ),
+            }
         });
     }
 }
@@ -87,11 +256,11 @@ impl Gui {
 fn capability_note(os: &str) -> &'static str {
     let windows = os.eq_ignore_ascii_case("windows") || os.to_ascii_lowercase().contains("windows");
     if windows {
-        "Layout changes need a Computer Link host that supports Choose Monitor."
+        "Physical layout changes need Choose Monitor support on the host. Virtual displays work on Windows with Virtual Display Driver."
     } else if os.is_empty() {
-        "Layout changes need a Windows Computer Link host with Choose Monitor support."
+        "Virtual displays need a Windows or Linux Computer Link host."
     } else {
-        "Choose Monitor can rearrange displays only on Windows hosts."
+        "Physical layout changes are Windows-only. Virtual displays work on Linux via managed EDID / connector force."
     }
 }
 
@@ -259,7 +428,14 @@ mod tests {
 
     #[test]
     fn windows_hosts_get_capability_copy() {
-        assert!(capability_note("windows").contains("Choose Monitor"));
-        assert!(capability_note("linux").contains("Windows"));
+        assert!(capability_note("windows").contains("Virtual"));
+        assert!(capability_note("linux").contains("Linux"));
+    }
+
+    #[test]
+    fn default_virtual_state_is_empty() {
+        let state = virtual_display::VirtualDisplayState::default();
+        assert_eq!(state.count, 0);
+        assert_eq!(state.max, MAX);
     }
 }

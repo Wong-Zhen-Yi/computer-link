@@ -3083,6 +3083,7 @@ mod tests {
                     },
                 ],
             },
+            virtual_display: false,
         };
         let mut output = ctx.run_ui(
             egui::RawInput {
@@ -3252,6 +3253,7 @@ mod tests {
             commit: Some("7e91f0d000000000000000000000000000000000".into()),
             can_update: false,
             displays: crate::proto::HostDisplays::default(),
+            virtual_display: false,
         };
         let mut output = ctx.run_ui(
             egui::RawInput {
@@ -3313,6 +3315,7 @@ mod tests {
             commit: None,
             can_update: false,
             displays: crate::proto::HostDisplays::default(),
+            virtual_display: false,
         };
         let net = Network {
             me: None,
@@ -3524,6 +3527,7 @@ mod tests {
             commit: None,
             can_update: true,
             displays: crate::proto::HostDisplays::default(),
+            virtual_display: false,
         };
 
         let mut button = egui::Pos2::ZERO;

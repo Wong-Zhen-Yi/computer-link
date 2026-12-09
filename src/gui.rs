@@ -169,6 +169,8 @@ struct Device {
     /// Monitors the host reported. Empty until a probe answers, or from a host
     /// that doesn't list them.
     displays: crate::proto::HostDisplays,
+    /// Host can manage GPU-backed virtual displays (dummy monitors).
+    virtual_display: bool,
 }
 
 impl Device {
@@ -961,6 +963,11 @@ struct Gui {
     foreground_host: Option<Proc>,
     /// The selected device's screen, while it is hosting.
     preview: Option<screen::Preview>,
+    /// Latest virtual-display status for Choose Monitor, and any in-flight request.
+    virtual_display: Option<crate::virtual_display::VirtualDisplayState>,
+    virtual_display_for: String,
+    virtual_display_job: task::BgTask<anyhow::Result<crate::virtual_display::VirtualDisplayState>>,
+    virtual_display_error: Option<String>,
     load: Option<LoadWatch>,
     log: Log,
     show_log: bool,
@@ -1076,6 +1083,10 @@ impl Gui {
             #[cfg(not(any(target_os = "linux", windows, target_os = "macos")))]
             foreground_host: None,
             preview: None,
+            virtual_display: None,
+            virtual_display_for: String::new(),
+            virtual_display_job: task::BgTask::default(),
+            virtual_display_error: None,
             load: None,
             log: Arc::default(),
             show_log: false,
@@ -1146,6 +1157,7 @@ impl Gui {
                             commit: None,
                             can_update: false,
                             displays: crate::proto::HostDisplays::default(),
+                            virtual_display: false,
                         })
                         .collect();
                     (Some(status.self_node.clone()), devices, None)
@@ -1165,6 +1177,7 @@ impl Gui {
                         commit: None,
                         can_update: false,
                         displays: crate::proto::HostDisplays::default(),
+                        virtual_display: false,
                     });
                 }
             }
@@ -1189,6 +1202,7 @@ impl Gui {
                         d.commit = old.commit.clone();
                         d.can_update = old.can_update;
                         d.displays = old.displays.clone();
+                        d.virtual_display = old.virtual_display;
                     }
                 }
                 if me.is_some() {
@@ -1209,7 +1223,7 @@ impl Gui {
                     let endpoint = endpoint.clone();
                     let saved = saved.iter().find(|s| s.matches(&name)).cloned();
                     tokio::spawn(async move {
-                        let (mut app, mut commit, can_update, mut displays) =
+                        let (mut app, mut commit, can_update, mut displays, mut virtual_display) =
                             match (tailnet, endpoint) {
                                 (Some(ip), Some(endpoint)) => {
                                     let addr = SocketAddr::new(ip, port);
@@ -1225,12 +1239,14 @@ impl Gui {
                                     None,
                                     false,
                                     crate::proto::HostDisplays::default(),
+                                    false,
                                 ),
                                 (None, _) => (
                                     AppState::Offline,
                                     None,
                                     false,
                                     crate::proto::HostDisplays::default(),
+                                    false,
                                 ),
                             };
                         let mut lan = None;
@@ -1247,18 +1263,29 @@ impl Gui {
                                 .ok()
                                 .and_then(|answer| answer.as_ref().ok())
                                 .and_then(|probed| probed.lan_label);
-                            let (over_lan, lan_commit, _, lan_displays) =
+                            let (over_lan, lan_commit, _, lan_displays, _) =
                                 hosting_state(answer, false);
                             if matches!(over_lan, AppState::Ready | AppState::Busy) {
-                                (app, commit, displays) = (over_lan, lan_commit, lan_displays);
+                                (app, commit, displays, virtual_display) =
+                                    (over_lan, lan_commit, lan_displays, false);
                             }
                         }
-                        (name, app, lan, commit, can_update, displays)
+                        (
+                            name,
+                            app,
+                            lan,
+                            commit,
+                            can_update,
+                            displays,
+                            virtual_display,
+                        )
                     })
                 })
                 .collect();
             for probe in probes {
-                if let Ok((name, app, lan, commit, can_update, displays)) = probe.await {
+                if let Ok((name, app, lan, commit, can_update, displays, virtual_display)) =
+                    probe.await
+                {
                     if let Some(d) = Arc::make_mut(&mut state.lock().unwrap().devices)
                         .iter_mut()
                         .find(|d| d.node.short_name() == name)
@@ -1268,6 +1295,7 @@ impl Gui {
                         d.commit = commit;
                         d.can_update = can_update;
                         d.displays = displays;
+                        d.virtual_display = virtual_display;
                     }
                     ctx.request_repaint();
                 }
@@ -1278,21 +1306,41 @@ impl Gui {
         fn hosting_state(
             answer: Result<Result<client::Probed>, tokio::time::error::Elapsed>,
             tailnet: bool,
-        ) -> (AppState, Option<String>, bool, crate::proto::HostDisplays) {
+        ) -> (
+            AppState,
+            Option<String>,
+            bool,
+            crate::proto::HostDisplays,
+            bool,
+        ) {
             match answer {
-                Ok(Ok(p)) if p.info.busy => (AppState::Busy, p.commit, p.can_update, p.displays),
-                Ok(Ok(p)) => (AppState::Ready, p.commit, p.can_update, p.displays),
+                Ok(Ok(p)) if p.info.busy => (
+                    AppState::Busy,
+                    p.commit,
+                    p.can_update,
+                    p.displays,
+                    p.virtual_display,
+                ),
+                Ok(Ok(p)) => (
+                    AppState::Ready,
+                    p.commit,
+                    p.can_update,
+                    p.displays,
+                    p.virtual_display,
+                ),
                 Ok(Err(e)) if tailnet && e.to_string().contains("refused") => (
                     AppState::Refused(format!("{e:#}")),
                     None,
                     false,
                     crate::proto::HostDisplays::default(),
+                    false,
                 ),
                 _ => (
                     AppState::NotHosting,
                     None,
                     false,
                     crate::proto::HostDisplays::default(),
+                    false,
                 ),
             }
         }
@@ -2599,6 +2647,7 @@ mod tests {
                     commit: None,
                     can_update: false,
                     displays: crate::proto::HostDisplays::default(),
+                    virtual_display: false,
                 })
                 .collect::<Vec<_>>()
                 .into();
@@ -2838,6 +2887,7 @@ mod tests {
                     },
                 ],
             },
+            virtual_display: false,
         }]);
         let (_, args) = app.connect_args("room-pc".into());
         assert!(args.iter().any(|arg| arg == "--monitor=1"));

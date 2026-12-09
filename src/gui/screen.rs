@@ -122,7 +122,7 @@ impl Gui {
             }
         }
         let status = self.preview.as_ref().map(|p| p.viewer.status());
-        let (displays, os) = {
+        let (displays, os, virtual_capable) = {
             let tailnet = self.tailnet.lock().unwrap();
             let device = tailnet
                 .devices
@@ -135,6 +135,11 @@ impl Gui {
                 device
                     .map(|device| device.node.os.clone())
                     .unwrap_or_default(),
+                device.is_some_and(|device| {
+                    device.virtual_display
+                        || device.node.os.eq_ignore_ascii_case("windows")
+                        || device.node.os.eq_ignore_ascii_case("linux")
+                }),
             )
         };
 
@@ -186,7 +191,7 @@ impl Gui {
             if choose {
                 let (rect, _) =
                     ui.allocate_exact_size(vec2(ui.available_width(), picture), Sense::hover());
-                self.choose_monitor_well(ui, rect, &target, &displays, &os);
+                self.choose_monitor_well(ui, rect, &target, &displays, &os, virtual_capable);
                 return;
             }
             let sense = if shown && can_connect {
@@ -459,10 +464,7 @@ mod tests {
         app.selection.device = "room-pc".into();
         let mut output = ctx.run_ui(
             egui::RawInput {
-                screen_rect: Some(Rect::from_min_size(
-                    egui::Pos2::ZERO,
-                    vec2(980.0, 520.0),
-                )),
+                screen_rect: Some(Rect::from_min_size(egui::Pos2::ZERO, vec2(980.0, 520.0))),
                 ..Default::default()
             },
             |ui| {

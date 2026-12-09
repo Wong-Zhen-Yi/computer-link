@@ -810,6 +810,24 @@ async fn handle(
             };
             return reply(&mut send, response).await;
         }
+        (Some(peer), Request::VirtualDisplay(command)) => {
+            log::info!("{} requested virtual display {command:?}", peer.device);
+            let response =
+                match tokio::task::spawn_blocking(move || crate::virtual_display::execute(command))
+                    .await
+                {
+                    Ok(Ok(state)) => Reply::VirtualDisplayState(state),
+                    Ok(Err(e)) => {
+                        log::warn!("virtual display request failed: {e:#}");
+                        Reply::Refused(format!("{e:#}"))
+                    }
+                    Err(e) => {
+                        log::warn!("virtual display task failed: {e:#}");
+                        Reply::Refused(format!("{e:#}"))
+                    }
+                };
+            return reply(&mut send, response).await;
+        }
         (None, Request::LanStopProcess { ticket, pid, name }) => {
             let Some(device) = shared.redeem(ip, ticket) else {
                 return reply(
@@ -1212,7 +1230,16 @@ async fn reply_probe(
     let displays = tokio::task::spawn_blocking(crate::displays::report)
         .await
         .unwrap_or_default();
-    proto::write_probe_reply(send, info, build(), note, can_update, displays).await
+    proto::write_probe_reply(
+        send,
+        info,
+        build(),
+        note,
+        can_update,
+        displays,
+        crate::virtual_display::supported(),
+    )
+    .await
 }
 
 /// The commit this host runs, for `Reply::Info`.
