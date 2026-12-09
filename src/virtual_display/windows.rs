@@ -19,12 +19,19 @@ pub(super) fn status(saved: Saved) -> VirtualDisplayState {
     } else {
         saved.gpu.clone()
     };
+    let inactive = super::windows_extend::inactive_indirect_count();
     let message = if !installed {
         "Virtual Display Driver is not installed. Run `cl monitors virtual install` (elevated) or install VirtualDrivers.Virtual-Display-Driver with winget.".into()
     } else if saved.count == 0 {
         "Driver is installed. Add a virtual display to game without an HDMI/DP dummy plug.".into()
+    } else if inactive > 0 {
+        format!(
+            "Virtual Display Driver has {xml_count} virtual display(s), but Windows has not extended {inactive} yet. Computer Link will retry on the next Add; or set Multiple displays to Extend in Windows Settings."
+        )
     } else {
-        format!("Virtual Display Driver active with {xml_count} virtual display(s).")
+        format!(
+            "Virtual Display Driver active with {xml_count} virtual display(s); Windows desktop is extended."
+        )
     };
     VirtualDisplayState {
         supported: true,
@@ -49,6 +56,21 @@ pub(super) fn apply(saved: &Saved) -> Result<()> {
     write_settings_xml(saved)?;
     // Prefer the named-pipe control surface when Control/driver exposes it.
     let _ = pipe_set_count(saved.count);
+    if saved.count > 0 {
+        // Auto-accept: force Extend so new VDD targets leave the pending state.
+        match super::windows_extend::ensure_virtual_displays_extended(saved.count) {
+            Ok(n) if n > 0 => {
+                log::info!(
+                    "extended Windows desktop after virtual display apply ({n} path(s) activated)"
+                )
+            }
+            Ok(_) => log::info!("Windows desktop already extended for virtual displays"),
+            Err(e) => {
+                // Keep the VDD count; the UI message explains the remaining gap.
+                log::warn!("auto-extend after virtual display apply failed: {e:#}");
+            }
+        }
+    }
     Ok(())
 }
 

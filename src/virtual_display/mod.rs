@@ -3,12 +3,15 @@
 use anyhow::{Result, bail, ensure};
 use serde::{Deserialize, Serialize};
 
+mod extend_plan;
 #[cfg(target_os = "linux")]
 mod linux;
 #[cfg(target_os = "macos")]
 mod macos;
 #[cfg(windows)]
 mod windows;
+#[cfg(windows)]
+mod windows_extend;
 
 /// Hard product limit for virtual displays on one host.
 pub const MAX: u8 = 4;
