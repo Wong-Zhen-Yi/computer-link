@@ -32,7 +32,7 @@ Tailscale same-owner only.
 
 ## UI
 
-Choose Monitor → **Virtual displays**: count n/4, Add / Remove, GPU label, per-display resolution note. Capture Monitor combo still picks which screen to stream once outputs appear in `HostDisplays`.
+Choose Monitor → **Virtual displays**: count n/4, Add / Remove, GPU label. Active virtual displays also appear in the layout above as tangible monitors (selectable for capture once they show up in `HostDisplays`; pending panels beforehand). The connection-row Monitor combo stays in sync with layout clicks.
 
 ## Related
 

@@ -49,6 +49,19 @@ impl Screen {
     }
 }
 
+/// A short label for launcher menus. Windows device paths like `\\.\DISPLAY2`
+/// become `Display 2`.
+pub fn friendly_name(screen: &HostDisplay) -> String {
+    for prefix in [r"\\.\DISPLAY", r"\\.\\DISPLAY"] {
+        if let Some(rest) = screen.name.strip_prefix(prefix)
+            && !rest.is_empty()
+        {
+            return format!("Display {rest}");
+        }
+    }
+    screen.name.clone()
+}
+
 /// What a probe tells the viewer. `whole` is set where one capture can include
 /// every screen (the X virtual screen).
 pub fn report() -> HostDisplays {
@@ -432,6 +445,25 @@ mod tests {
         assert_eq!(dy, 0);
         assert_eq!(windows_absolute(0.0, 0.0, desktop, desktop), (0, 0));
         assert_eq!(windows_absolute(1.0, 1.0, desktop, desktop), (65535, 65535));
+    }
+
+    #[test]
+    fn friendly_name_shortens_windows_device_paths() {
+        let screen = HostDisplay {
+            index: 1,
+            name: r"\\.\DISPLAY3".into(),
+            x: 0,
+            y: 0,
+            width: 1920,
+            height: 1080,
+            primary: false,
+        };
+        assert_eq!(friendly_name(&screen), "Display 3");
+        let linux = HostDisplay {
+            name: "HDMI-0".into(),
+            ..screen.clone()
+        };
+        assert_eq!(friendly_name(&linux), "HDMI-0");
     }
 
     /// Needs the signed-in desktop's display. Prints the monitors a probe would report.

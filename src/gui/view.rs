@@ -1785,21 +1785,22 @@ impl Gui {
     fn monitor_picker(&mut self, ui: &mut Ui, target: &str, device: &Device) {
         let screens = &device.displays.screens;
         let saved = self.monitor_for(target);
-        if saved
-            .as_ref()
-            .is_some_and(|name| screens.iter().all(|screen| &screen.name != name))
+        // Only clear when the host reported a non-empty list that no longer
+        // includes the saved name. An empty probe must not wipe the preference.
+        if !screens.is_empty()
+            && saved
+                .as_ref()
+                .is_some_and(|name| screens.iter().all(|screen| &screen.name != name))
         {
             self.set_monitor_for(target, None);
         }
         let saved = self.monitor_for(target);
         let label = |screen: &crate::proto::HostDisplay| {
+            let name = crate::displays::friendly_name(screen);
             if screen.primary {
-                format!(
-                    "{} {}x{}, primary",
-                    screen.name, screen.width, screen.height
-                )
+                format!("{name} {}x{}, primary", screen.width, screen.height)
             } else {
-                format!("{} {}x{}", screen.name, screen.width, screen.height)
+                format!("{name} {}x{}", screen.width, screen.height)
             }
         };
         let caption = if let Some(name) = saved.as_deref()
@@ -1813,7 +1814,9 @@ impl Gui {
         };
         keep_together(ui, 280.0);
         ui.label(RichText::new("Monitor").color(theme::MUTED))
-            .on_hover_text("Saved per device");
+            .on_hover_text(
+                "Which screen to capture. Also set by clicking a display under Choose Monitor.",
+            );
         let mut chosen = saved.clone();
         let response = egui::ComboBox::from_id_salt(("host-monitor", target))
             .width(240.0)

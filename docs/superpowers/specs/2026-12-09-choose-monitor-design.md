@@ -6,7 +6,7 @@ Move the entire [Monitor Chooser](https://github.com/Wong-Zhen-Yi/monitor-choose
 
 ## Out of scope
 
-- Replacing or merging the capture-target **Monitor** combo (`monitor_picker` in `src/gui/view.rs`). That still picks which screen a session/preview streams; Choose Monitor rearranges the host desktop.
+- Replacing the connection-row **Monitor** combo (`monitor_picker` in `src/gui/view.rs`). Choose Monitor layout clicks write the same per-device capture preference; the combo stays as a synced control.
 - Linux/macOS topology apply (no CCD equivalent). Those hosts report unsupported; capture listing stays as today.
 - Shipping Electron or a C# helper beside `computer-link`.
 - Deleting the monitor-chooser repo in this change set (document retirement; optional stub later).
@@ -92,9 +92,10 @@ Reuse the Screen card body in `src/gui/screen.rs` — the same `allocate_exact_s
 - Local Windows (this machine as host target when applicable): call the engine in-process or via the local host control path; same UI.
 - Non-Windows or capability-missing hosts: show a short unsupported note in the well; toggle remains visible.
 
-**Capture Monitor combo**
+**Capture selection**
 
-- Leave the connection-row **Monitor** combo as-is. It only affects `DisplayChoice` / `--monitor` for streaming.
+- Clicking a layout panel or chip under Choose Monitor sets the same per-device capture preference as the connection-row **Monitor** combo (`DisplayChoice` / `--monitor`).
+- Virtual displays appear in that layout as tangible monitors (badged once the host probe lists them; pending panels until then).
 
 ### Tray, hotkey, wake, import
 

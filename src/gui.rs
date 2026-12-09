@@ -968,6 +968,8 @@ struct Gui {
     virtual_display_for: String,
     virtual_display_job: task::BgTask<anyhow::Result<crate::virtual_display::VirtualDisplayState>>,
     virtual_display_error: Option<String>,
+    /// True when the in-flight virtual-display command may change the host layout.
+    virtual_display_needs_probe: bool,
     load: Option<LoadWatch>,
     log: Log,
     show_log: bool,
@@ -1087,6 +1089,7 @@ impl Gui {
             virtual_display_for: String::new(),
             virtual_display_job: task::BgTask::default(),
             virtual_display_error: None,
+            virtual_display_needs_probe: false,
             load: None,
             log: Arc::default(),
             show_log: false,
@@ -1234,20 +1237,8 @@ impl Gui {
                                     .await;
                                     hosting_state(answer, true)
                                 }
-                                (Some(_), None) => (
-                                    AppState::NotHosting,
-                                    None,
-                                    false,
-                                    crate::proto::HostDisplays::default(),
-                                    false,
-                                ),
-                                (None, _) => (
-                                    AppState::Offline,
-                                    None,
-                                    false,
-                                    crate::proto::HostDisplays::default(),
-                                    false,
-                                ),
+                                (Some(_), None) => (AppState::NotHosting, None, false, None, None),
+                                (None, _) => (AppState::Offline, None, false, None, None),
                             };
                         let mut lan = None;
                         if !matches!(app, AppState::Ready | AppState::Busy)
@@ -1263,11 +1254,11 @@ impl Gui {
                                 .ok()
                                 .and_then(|answer| answer.as_ref().ok())
                                 .and_then(|probed| probed.lan_label);
-                            let (over_lan, lan_commit, _, lan_displays, _) =
+                            let (over_lan, lan_commit, _, lan_displays, lan_virtual) =
                                 hosting_state(answer, false);
                             if matches!(over_lan, AppState::Ready | AppState::Busy) {
                                 (app, commit, displays, virtual_display) =
-                                    (over_lan, lan_commit, lan_displays, false);
+                                    (over_lan, lan_commit, lan_displays, lan_virtual);
                             }
                         }
                         (
@@ -1294,8 +1285,14 @@ impl Gui {
                         d.lan = lan;
                         d.commit = commit;
                         d.can_update = can_update;
-                        d.displays = displays;
-                        d.virtual_display = virtual_display;
+                        // Soft failures leave displays/virtual capability unset so
+                        // the last good probe stays on screen for the Monitor menu.
+                        if let Some(displays) = displays {
+                            d.displays = displays;
+                        }
+                        if let Some(virtual_display) = virtual_display {
+                            d.virtual_display = virtual_display;
+                        }
                     }
                     ctx.request_repaint();
                 }
@@ -1310,38 +1307,28 @@ impl Gui {
             AppState,
             Option<String>,
             bool,
-            crate::proto::HostDisplays,
-            bool,
+            Option<crate::proto::HostDisplays>,
+            Option<bool>,
         ) {
             match answer {
                 Ok(Ok(p)) if p.info.busy => (
                     AppState::Busy,
                     p.commit,
                     p.can_update,
-                    p.displays,
-                    p.virtual_display,
+                    Some(p.displays),
+                    Some(p.virtual_display),
                 ),
                 Ok(Ok(p)) => (
                     AppState::Ready,
                     p.commit,
                     p.can_update,
-                    p.displays,
-                    p.virtual_display,
+                    Some(p.displays),
+                    Some(p.virtual_display),
                 ),
-                Ok(Err(e)) if tailnet && e.to_string().contains("refused") => (
-                    AppState::Refused(format!("{e:#}")),
-                    None,
-                    false,
-                    crate::proto::HostDisplays::default(),
-                    false,
-                ),
-                _ => (
-                    AppState::NotHosting,
-                    None,
-                    false,
-                    crate::proto::HostDisplays::default(),
-                    false,
-                ),
+                Ok(Err(e)) if tailnet && e.to_string().contains("refused") => {
+                    (AppState::Refused(format!("{e:#}")), None, false, None, None)
+                }
+                _ => (AppState::NotHosting, None, false, None, None),
             }
         }
         fn finish(state: &Mutex<Tailnet>, ctx: &egui::Context, f: impl FnOnce(&mut Tailnet)) {
