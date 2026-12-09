@@ -141,8 +141,10 @@ unlock it, so they show a black screen while it is locked.
 
 On Windows, Computer Link hosts at sign-in from Task Manager's **Startup apps**, where it
 is listed once as `computer-link`. It runs without a window and shows an icon in the
-notification area (the tray): hover for its status, double-click to open the
-launcher, or right-click for **Open Computer Link** and **Stop hosting**. The same entry
+  notification area (the tray): hover for its status, double-click to open the
+  launcher, or right-click for **Open Computer Link**, **Next monitor preset**
+  (also **Ctrl+Shift+M**), **Monitor presets**, and **Stop hosting**. After resume
+  from sleep, Choose Monitor can restore the last active preset. The same entry
 starts the phone power service, so it stays listed while **Host at sign-in** is
 off. Turning Computer Link off in Task Manager's Startup apps stops both starting at
 sign-in; turning **Host at sign-in** back on in the launcher turns it on there
@@ -431,14 +433,24 @@ window acts on it.
   launcher is minimized, and while **Choose Monitor** is selected. **Choose
   Monitor** shows that computer's display layout in the same space: **click a
   display** to choose which screen Connect and Preview capture (same as the
-  **Monitor** menu in the connection controls). It can also add up to four
-  **virtual displays** (GPU-backed dummy monitors) so you can game without an
-  HDMI/DP dummy plug—Windows uses Virtual Display Driver; Linux prepares
-  managed EDID/connector files. Virtual displays show in the layout as tangible
-  monitors you can select once the host reports them. An older host shows a
-  note asking you to update it. Without a picture to show, the card shrinks to
-  a note saying why, such as the device being offline or not hosting. If the
-  preview itself fails, that note wraps the reason and says it is trying again.
+  **Monitor** menu in the connection controls). It also shows Monitor Chooser
+  chrome—per-display on/off, resolution and refresh rate, presets with Save /
+  Next, Identify, Refresh, Open display settings, and Keep/Undo countdown
+  controls—wired over Tailscale (`cl monitors status|refresh|identify|keep|revert`).
+  On every host, Choose Monitor lists the layout, lets you pick capture, Identify
+  highlights in the launcher, and **Open display settings** opens that OS's display
+  panel (Windows, Linux, or macOS). On a Windows Computer Link host the CCD engine
+  also applies enable/disable, resolution, refresh rate, and presets with the same
+  15s Keep/Undo and 5s preset countdowns as Monitor Chooser (including tray presets,
+  Ctrl+Shift+M, and wake restore). Linux and macOS hosts stay read-only for those
+  apply actions and show a short note. It can also add up to four **virtual
+  displays** (GPU-backed dummy monitors) so you can game without an HDMI/DP dummy
+  plug—Windows uses Virtual Display Driver; Linux prepares managed EDID/connector
+  files; macOS shows unsupported. Virtual displays show in the layout as tangible
+  monitors you can select once the host reports them. An older host shows a note
+  asking you to update it. Without a picture to show, the card shrinks to a note
+  saying why, such as the device being offline or not hosting. If the preview
+  itself fails, that note wraps the reason and says it is trying again.
 - **File transfers.** The card has two lanes for the selected device.
   **Send to** *device*: drop files or folders on a session window or anywhere
   on the launcher (or click **Files…** or **Folder…** in the drop area), then

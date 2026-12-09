@@ -171,6 +171,8 @@ struct Device {
     displays: crate::proto::HostDisplays,
     /// Host can manage GPU-backed virtual displays (dummy monitors).
     virtual_display: bool,
+    /// Host can arrange display topology (Choose Monitor / CCD).
+    choose_monitor: bool,
 }
 
 impl Device {
@@ -972,6 +974,20 @@ struct Gui {
     virtual_display_error: Option<String>,
     /// True when the in-flight virtual-display command may change the host layout.
     virtual_display_needs_probe: bool,
+    /// Latest Choose Monitor topology state, and any in-flight request.
+    display_topology: Option<crate::display_topology::DisplayState>,
+    display_topology_for: String,
+    display_topology_job: task::BgTask<anyhow::Result<crate::display_topology::DisplayState>>,
+    display_topology_error: Option<String>,
+    /// Last Mode command submitted; suppresses combo re-fire until the job finishes.
+    display_mode_inflight: Option<(String, u32, u32, u32, bool)>,
+    /// When we last polled Status during a host-owned countdown.
+    display_topology_status_at: Option<std::time::Instant>,
+    /// Inline name for "Save current layout".
+    save_preset_draft: String,
+    show_save_preset: bool,
+    /// Highlight layout numbers after Identify.
+    identify_until: Option<std::time::Instant>,
     load: Option<LoadWatch>,
     log: Log,
     show_log: bool,
@@ -1095,6 +1111,15 @@ impl Gui {
             virtual_display_job: task::BgTask::default(),
             virtual_display_error: None,
             virtual_display_needs_probe: false,
+            display_topology: None,
+            display_topology_for: String::new(),
+            display_topology_job: task::BgTask::default(),
+            display_topology_error: None,
+            display_mode_inflight: None,
+            display_topology_status_at: None,
+            save_preset_draft: String::new(),
+            show_save_preset: false,
+            identify_until: None,
             load: None,
             log: Arc::default(),
             show_log: false,
@@ -1166,6 +1191,7 @@ impl Gui {
                             can_update: false,
                             displays: crate::proto::HostDisplays::default(),
                             virtual_display: false,
+                            choose_monitor: false,
                         })
                         .collect();
                     (Some(status.self_node.clone()), devices, None)
@@ -1186,6 +1212,7 @@ impl Gui {
                         can_update: false,
                         displays: crate::proto::HostDisplays::default(),
                         virtual_display: false,
+                        choose_monitor: false,
                     });
                 }
             }
@@ -1211,6 +1238,7 @@ impl Gui {
                         d.can_update = old.can_update;
                         d.displays = old.displays.clone();
                         d.virtual_display = old.virtual_display;
+                        d.choose_monitor = old.choose_monitor;
                     }
                 }
                 if me.is_some() {
@@ -1231,20 +1259,28 @@ impl Gui {
                     let endpoint = endpoint.clone();
                     let saved = saved.iter().find(|s| s.matches(&name)).cloned();
                     tokio::spawn(async move {
-                        let (mut app, mut commit, can_update, mut displays, mut virtual_display) =
-                            match (tailnet, endpoint) {
-                                (Some(ip), Some(endpoint)) => {
-                                    let addr = SocketAddr::new(ip, port);
-                                    let answer = tokio::time::timeout(
-                                        Duration::from_secs(3),
-                                        client::probe(&endpoint, addr, Some(&name)),
-                                    )
-                                    .await;
-                                    hosting_state(answer, true)
-                                }
-                                (Some(_), None) => (AppState::NotHosting, None, false, None, None),
-                                (None, _) => (AppState::Offline, None, false, None, None),
-                            };
+                        let (
+                            mut app,
+                            mut commit,
+                            can_update,
+                            mut displays,
+                            mut virtual_display,
+                            mut choose_monitor,
+                        ) = match (tailnet, endpoint) {
+                            (Some(ip), Some(endpoint)) => {
+                                let addr = SocketAddr::new(ip, port);
+                                let answer = tokio::time::timeout(
+                                    Duration::from_secs(3),
+                                    client::probe(&endpoint, addr, Some(&name)),
+                                )
+                                .await;
+                                hosting_state(answer, true)
+                            }
+                            (Some(_), None) => {
+                                (AppState::NotHosting, None, false, None, None, None)
+                            }
+                            (None, _) => (AppState::Offline, None, false, None, None, None),
+                        };
                         let mut lan = None;
                         if !matches!(app, AppState::Ready | AppState::Busy)
                             && let Some(saved) = saved
@@ -1259,11 +1295,11 @@ impl Gui {
                                 .ok()
                                 .and_then(|answer| answer.as_ref().ok())
                                 .and_then(|probed| probed.lan_label);
-                            let (over_lan, lan_commit, _, lan_displays, lan_virtual) =
+                            let (over_lan, lan_commit, _, lan_displays, lan_virtual, lan_choose) =
                                 hosting_state(answer, false);
                             if matches!(over_lan, AppState::Ready | AppState::Busy) {
-                                (app, commit, displays, virtual_display) =
-                                    (over_lan, lan_commit, lan_displays, lan_virtual);
+                                (app, commit, displays, virtual_display, choose_monitor) =
+                                    (over_lan, lan_commit, lan_displays, lan_virtual, lan_choose);
                             }
                         }
                         (
@@ -1274,13 +1310,22 @@ impl Gui {
                             can_update,
                             displays,
                             virtual_display,
+                            choose_monitor,
                         )
                     })
                 })
                 .collect();
             for probe in probes {
-                if let Ok((name, app, lan, commit, can_update, displays, virtual_display)) =
-                    probe.await
+                if let Ok((
+                    name,
+                    app,
+                    lan,
+                    commit,
+                    can_update,
+                    displays,
+                    virtual_display,
+                    choose_monitor,
+                )) = probe.await
                 {
                     if let Some(d) = Arc::make_mut(&mut state.lock().unwrap().devices)
                         .iter_mut()
@@ -1290,13 +1335,16 @@ impl Gui {
                         d.lan = lan;
                         d.commit = commit;
                         d.can_update = can_update;
-                        // Soft failures leave displays/virtual capability unset so
+                        // Soft failures leave displays/capability flags unset so
                         // the last good probe stays on screen for the Monitor menu.
                         if let Some(displays) = displays {
                             d.displays = displays;
                         }
                         if let Some(virtual_display) = virtual_display {
                             d.virtual_display = virtual_display;
+                        }
+                        if let Some(choose_monitor) = choose_monitor {
+                            d.choose_monitor = choose_monitor;
                         }
                     }
                     ctx.request_repaint();
@@ -1314,6 +1362,7 @@ impl Gui {
             bool,
             Option<crate::proto::HostDisplays>,
             Option<bool>,
+            Option<bool>,
         ) {
             match answer {
                 Ok(Ok(p)) if p.info.busy => (
@@ -1322,6 +1371,7 @@ impl Gui {
                     p.can_update,
                     Some(p.displays),
                     Some(p.virtual_display),
+                    Some(p.choose_monitor),
                 ),
                 Ok(Ok(p)) => (
                     AppState::Ready,
@@ -1329,11 +1379,17 @@ impl Gui {
                     p.can_update,
                     Some(p.displays),
                     Some(p.virtual_display),
+                    Some(p.choose_monitor),
                 ),
-                Ok(Err(e)) if tailnet && e.to_string().contains("refused") => {
-                    (AppState::Refused(format!("{e:#}")), None, false, None, None)
-                }
-                _ => (AppState::NotHosting, None, false, None, None),
+                Ok(Err(e)) if tailnet && e.to_string().contains("refused") => (
+                    AppState::Refused(format!("{e:#}")),
+                    None,
+                    false,
+                    None,
+                    None,
+                    None,
+                ),
+                _ => (AppState::NotHosting, None, false, None, None, None),
             }
         }
         fn finish(state: &Mutex<Tailnet>, ctx: &egui::Context, f: impl FnOnce(&mut Tailnet)) {
@@ -2567,7 +2623,24 @@ mod tests {
             "empty dashboard until a hosting computer is selected"
         );
         let terminal = find(&output, "Terminal", false).expect("Terminal button");
-        let transfers = find(&output, "File transfers", false).expect("File transfers button");
+        // Prefer the connection-row button over the File transfers card title.
+        let transfers = output
+            .shapes
+            .iter()
+            .filter_map(|shape| match &shape.shape {
+                egui::Shape::Text(t)
+                    if t.galley.job.text == "File transfers" && t.pos.y >= 48.0 =>
+                {
+                    Some(t.pos + t.galley.size() / 2.0)
+                }
+                _ => None,
+            })
+            .min_by(|a, b| {
+                let da = (a.y - terminal.y).abs() + (a.x - terminal.x).abs() * 0.25;
+                let db = (b.y - terminal.y).abs() + (b.x - terminal.x).abs() * 0.25;
+                da.partial_cmp(&db).unwrap_or(std::cmp::Ordering::Equal)
+            })
+            .expect("File transfers button");
         let screen = find(&output, "Screen", false).expect("Screen card");
         assert!(
             hardware.x > 900.0,
@@ -2670,6 +2743,7 @@ mod tests {
                     can_update: false,
                     displays: crate::proto::HostDisplays::default(),
                     virtual_display: false,
+                    choose_monitor: false,
                 })
                 .collect::<Vec<_>>()
                 .into();
@@ -2950,6 +3024,7 @@ mod tests {
                 ],
             },
             virtual_display: false,
+            choose_monitor: false,
         }]);
         let (_, args) = app.connect_args("room-pc".into());
         assert!(args.iter().any(|arg| arg == "--monitor=1"));

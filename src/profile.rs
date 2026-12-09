@@ -746,10 +746,7 @@ mod tests {
             FpsPreference::Fps60,
             FpsPreference::Fps120,
         ] {
-            assert_eq!(
-                FpsPreference::from_str(fps.as_arg(), true).unwrap(),
-                fps
-            );
+            assert_eq!(FpsPreference::from_str(fps.as_arg(), true).unwrap(), fps);
             assert_eq!(fps.to_string(), fps.as_arg());
         }
         let json = serde_json::to_string(&FpsPreference::Fps60).unwrap();

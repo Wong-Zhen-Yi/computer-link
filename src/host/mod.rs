@@ -828,6 +828,25 @@ async fn handle(
                 };
             return reply(&mut send, response).await;
         }
+        (Some(peer), Request::Displays(command)) => {
+            log::info!("{} requested display topology {command:?}", peer.device);
+            let response = match tokio::task::spawn_blocking(move || {
+                crate::display_topology::execute(command)
+            })
+            .await
+            {
+                Ok(Ok(state)) => Reply::DisplayState(state),
+                Ok(Err(e)) => {
+                    log::warn!("display topology request failed: {e:#}");
+                    Reply::Refused(format!("{e:#}"))
+                }
+                Err(e) => {
+                    log::warn!("display topology task failed: {e:#}");
+                    Reply::Refused(format!("{e:#}"))
+                }
+            };
+            return reply(&mut send, response).await;
+        }
         (None, Request::LanStopProcess { ticket, pid, name }) => {
             let Some(device) = shared.redeem(ip, ticket) else {
                 return reply(
@@ -1237,7 +1256,10 @@ async fn reply_probe(
         note,
         can_update,
         displays,
-        crate::virtual_display::supported(),
+        (
+            crate::virtual_display::supported(),
+            crate::display_topology::supported(),
+        ),
     )
     .await
 }

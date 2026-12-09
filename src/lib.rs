@@ -9,6 +9,7 @@ mod client;
 mod clipboard;
 mod config;
 mod cursor;
+mod display_topology;
 mod displays;
 mod events;
 mod framelink;
@@ -80,6 +81,37 @@ struct Cli {
 
 #[derive(Subcommand, Debug)]
 enum MonitorsCommand {
+    /// Show Choose Monitor topology state.
+    Status {
+        /// Tailscale device name. Omit for this computer.
+        device: Option<String>,
+        #[arg(long, default_value_t = crate::proto::DEFAULT_PORT, value_parser = clap::value_parser!(u16).range(1..))]
+        port: u16,
+    },
+    /// Re-scan displays and modes.
+    Refresh {
+        device: Option<String>,
+        #[arg(long, default_value_t = crate::proto::DEFAULT_PORT, value_parser = clap::value_parser!(u16).range(1..))]
+        port: u16,
+    },
+    /// Keep a pending layout change.
+    Keep {
+        device: Option<String>,
+        #[arg(long, default_value_t = crate::proto::DEFAULT_PORT, value_parser = clap::value_parser!(u16).range(1..))]
+        port: u16,
+    },
+    /// Undo a pending layout change, or cancel a queued preset.
+    Revert {
+        device: Option<String>,
+        #[arg(long, default_value_t = crate::proto::DEFAULT_PORT, value_parser = clap::value_parser!(u16).range(1..))]
+        port: u16,
+    },
+    /// Identify connected screens.
+    Identify {
+        device: Option<String>,
+        #[arg(long, default_value_t = crate::proto::DEFAULT_PORT, value_parser = clap::value_parser!(u16).range(1..))]
+        port: u16,
+    },
     /// GPU-backed virtual displays for headless gaming (up to four).
     Virtual {
         #[command(subcommand)]
@@ -90,6 +122,29 @@ enum MonitorsCommand {
 impl MonitorsCommand {
     async fn run(self) -> Result<()> {
         match self {
+            Self::Status { device, port } => {
+                display_topology::Command::Status { device, port }
+                    .run()
+                    .await
+            }
+            Self::Refresh { device, port } => {
+                display_topology::Command::Refresh { device, port }
+                    .run()
+                    .await
+            }
+            Self::Keep { device, port } => {
+                display_topology::Command::Keep { device, port }.run().await
+            }
+            Self::Revert { device, port } => {
+                display_topology::Command::Revert { device, port }
+                    .run()
+                    .await
+            }
+            Self::Identify { device, port } => {
+                display_topology::Command::Identify { device, port }
+                    .run()
+                    .await
+            }
             Self::Virtual { command } => command.run().await,
         }
     }

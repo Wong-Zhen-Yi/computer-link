@@ -1,0 +1,680 @@
+//! Choose Monitor display topology: list displays, presets, Identify, and open
+//! OS settings on every platform. Enable/disable, modes, Keep/Undo countdowns,
+//! and wake restore apply only on Windows (CCD). Capture listing stays in
+//! [`crate::displays`].
+
+#[cfg(windows)]
+mod windows;
+
+use anyhow::{Result, bail, ensure};
+use serde::{Deserialize, Serialize};
+
+/// Manual layout changes roll back after this many seconds unless kept.
+#[cfg_attr(not(windows), allow(dead_code))]
+pub const MANUAL_COUNTDOWN_SECS: u32 = 15;
+/// Preset switches wait this many seconds, then apply unless cancelled.
+#[cfg_attr(not(windows), allow(dead_code))]
+pub const PRESET_COUNTDOWN_SECS: u32 = 5;
+/// Maximum length of a saved preset name.
+pub const MAX_PRESET_NAME: usize = 60;
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub enum DisplayCommand {
+    /// Full state, including mode lists when the host can enumerate them.
+    State,
+    /// Lightweight poll while a countdown is running (no mode re-enumeration).
+    Status,
+    /// Re-scan connected displays and available modes.
+    Refresh,
+    /// Flash identify markers for connected screens.
+    Identify,
+    /// Enable exactly the displays whose stable paths are listed.
+    Selection { paths: Vec<String> },
+    /// Apply a named preset (starts the 5s delayed switch when mutable).
+    Preset { name: String },
+    /// Save the current enabled-display set as a preset.
+    SavePreset { name: String, replace: bool },
+    /// Change resolution / refresh for one display.
+    Mode {
+        path: String,
+        width: u32,
+        height: u32,
+        hz: u32,
+        interlaced: bool,
+    },
+    /// Keep a pending manual change, or apply a queued preset early.
+    Keep,
+    /// Undo a pending manual change, or cancel a queued preset.
+    Revert,
+    /// Open the OS display settings UI on the host (local Windows only).
+    OpenSettings,
+    /// Schedule wake/reconnect restore of the last active preset (background host).
+    RestoreWake,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct DisplayModeInfo {
+    pub width: u32,
+    pub height: u32,
+    pub hz: u32,
+    pub interlaced: bool,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct TopologyMonitor {
+    /// Stable identity used by presets (Windows device path when known).
+    pub path: String,
+    /// Capture / GStreamer name when this panel maps to a probed screen.
+    pub capture_name: String,
+    pub label: String,
+    pub connection: String,
+    pub number: u32,
+    pub active: bool,
+    pub primary: bool,
+    pub x: i32,
+    pub y: i32,
+    pub width: u32,
+    pub height: u32,
+    pub hz: u32,
+    pub native_width: u32,
+    pub native_height: u32,
+    pub modes: Vec<DisplayModeInfo>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct TopologyPreset {
+    pub name: String,
+    pub paths: Vec<String>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct PendingChange {
+    /// Seconds remaining before auto keep (preset) or auto revert (manual).
+    pub seconds: u32,
+    /// True for the 5s preset countdown; false for the 15s manual rollback.
+    pub delayed: bool,
+    pub detail: String,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, Default)]
+pub struct DisplayState {
+    /// Host answers Choose Monitor state (list / identify / settings / presets).
+    pub supported: bool,
+    /// Host can apply topology mutations (Windows CCD). False on Linux/macOS.
+    pub mutable: bool,
+    pub monitors: Vec<TopologyMonitor>,
+    pub presets: Vec<TopologyPreset>,
+    pub active_preset: String,
+    pub pending: Option<PendingChange>,
+    pub message: String,
+}
+
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+#[serde(default)]
+pub(crate) struct PresetFile {
+    pub presets: Vec<TopologyPreset>,
+    pub active: String,
+}
+
+fn presets_path() -> Result<std::path::PathBuf> {
+    Ok(crate::settings::data_dir()?.join("choose-monitor-presets.json"))
+}
+
+pub(crate) fn load_presets() -> PresetFile {
+    let Ok(path) = presets_path() else {
+        return PresetFile::default();
+    };
+    std::fs::read(&path)
+        .ok()
+        .and_then(|bytes| serde_json::from_slice(&bytes).ok())
+        .unwrap_or_default()
+}
+
+pub(crate) fn store_presets(file: &PresetFile) -> Result<()> {
+    let path = presets_path()?;
+    if let Some(parent) = path.parent() {
+        std::fs::create_dir_all(parent)?;
+    }
+    std::fs::write(&path, serde_json::to_vec_pretty(file)?)?;
+    Ok(())
+}
+
+pub(crate) fn validate_preset_name(name: &str) -> Result<String> {
+    let name = name.trim().to_owned();
+    ensure!(
+        !name.is_empty() && name.len() <= MAX_PRESET_NAME,
+        "Enter a preset name from 1 to {MAX_PRESET_NAME} characters."
+    );
+    ensure!(
+        !name.chars().any(|c| c.is_control()),
+        "Preset names cannot contain control characters."
+    );
+    Ok(name)
+}
+
+/// Pure countdown helper, matching Monitor Chooser's DisplayChangeCountdown.
+#[derive(Debug, Clone)]
+#[allow(dead_code)] // exercised on Windows host path and in unit tests
+pub struct Countdown {
+    duration: u32,
+    automatic: bool,
+    started: Option<std::time::Instant>,
+}
+
+#[allow(dead_code)] // Windows engine + unit tests
+impl Countdown {
+    pub fn new() -> Self {
+        Self {
+            duration: 0,
+            automatic: false,
+            started: None,
+        }
+    }
+
+    pub fn start(&mut self, automatic: bool) {
+        self.automatic = automatic;
+        self.duration = if automatic {
+            PRESET_COUNTDOWN_SECS
+        } else {
+            MANUAL_COUNTDOWN_SECS
+        };
+        self.started = Some(std::time::Instant::now());
+    }
+
+    pub fn stop(&mut self) {
+        self.started = None;
+    }
+
+    pub fn active(&self) -> bool {
+        self.started.is_some()
+    }
+
+    pub fn automatic(&self) -> bool {
+        self.automatic
+    }
+
+    pub fn remaining_secs(&self) -> u32 {
+        let Some(started) = self.started else {
+            return 0;
+        };
+        let elapsed = started.elapsed().as_secs_f64();
+        ((self.duration as f64) - elapsed).ceil().max(0.0) as u32
+    }
+
+    /// When the timer has elapsed: call `keep` for preset switches, `revert` for manual.
+    pub fn tick(&mut self, keep: impl FnOnce(), revert: impl FnOnce()) {
+        if self.started.is_none() || self.remaining_secs() > 0 {
+            return;
+        }
+        self.started = None;
+        if self.automatic {
+            keep();
+        } else {
+            revert();
+        }
+    }
+}
+
+impl Default for Countdown {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+/// Whether this build advertises Choose Monitor (Displays RPC / local engine).
+/// Mutations still require Windows (`DisplayState::mutable`).
+pub fn supported() -> bool {
+    cfg!(any(windows, target_os = "linux", target_os = "macos"))
+}
+
+#[cfg_attr(windows, allow(dead_code))]
+fn monitors_from_probe() -> Vec<TopologyMonitor> {
+    crate::displays::list()
+        .into_iter()
+        .enumerate()
+        .map(|(i, screen)| {
+            let label = crate::displays::friendly_name(&crate::proto::HostDisplay {
+                index: screen.index,
+                name: screen.name.clone(),
+                x: screen.x,
+                y: screen.y,
+                width: screen.width,
+                height: screen.height,
+                primary: screen.primary,
+            });
+            TopologyMonitor {
+                path: screen.name.clone(),
+                capture_name: screen.name.clone(),
+                label,
+                connection: String::new(),
+                number: (i as u32).saturating_add(1),
+                active: true,
+                primary: screen.primary,
+                x: screen.x,
+                y: screen.y,
+                width: screen.width,
+                height: screen.height,
+                hz: 0,
+                native_width: screen.width,
+                native_height: screen.height,
+                modes: Vec::new(),
+            }
+        })
+        .collect()
+}
+
+#[cfg_attr(windows, allow(dead_code))]
+fn read_state(message: impl Into<String>) -> DisplayState {
+    let file = load_presets();
+    let supported = supported();
+    DisplayState {
+        supported,
+        mutable: false,
+        monitors: monitors_from_probe(),
+        presets: file.presets,
+        active_preset: file.active,
+        pending: None,
+        message: message.into(),
+    }
+}
+
+/// Run a topology command on this computer.
+pub fn execute(command: DisplayCommand) -> Result<DisplayState> {
+    #[cfg(windows)]
+    {
+        return windows::execute(command);
+    }
+    #[cfg(not(windows))]
+    {
+        match command {
+            DisplayCommand::State | DisplayCommand::Status | DisplayCommand::Refresh => {
+                Ok(read_state(read_only_message()))
+            }
+            DisplayCommand::Identify => {
+                let mut state = read_state(
+                    "Identify highlights layout numbers in Choose Monitor. On-screen overlays need a Windows host.",
+                );
+                if state.monitors.is_empty() {
+                    state.message = "No displays to identify.".into();
+                }
+                Ok(state)
+            }
+            DisplayCommand::OpenSettings => {
+                open_display_settings()?;
+                Ok(read_state("Opened display settings."))
+            }
+            DisplayCommand::SavePreset { name, replace } => {
+                let name = validate_preset_name(&name)?;
+                let mut file = load_presets();
+                let paths: Vec<String> = monitors_from_probe()
+                    .into_iter()
+                    .filter(|m| m.active)
+                    .map(|m| m.path)
+                    .collect();
+                ensure!(
+                    !paths.is_empty(),
+                    "Enable at least one display before saving a preset."
+                );
+                if let Some(existing) = file
+                    .presets
+                    .iter()
+                    .position(|p| p.name.eq_ignore_ascii_case(&name))
+                {
+                    ensure!(replace, "A preset named \"{name}\" already exists.");
+                    file.presets[existing] = TopologyPreset {
+                        name: name.clone(),
+                        paths,
+                    };
+                } else {
+                    file.presets.push(TopologyPreset {
+                        name: name.clone(),
+                        paths,
+                    });
+                }
+                file.active = name.clone();
+                store_presets(&file)?;
+                let mut state = read_state(format!(
+                    "Saved preset \"{name}\". Applying presets needs a Windows host."
+                ));
+                state.active_preset = name;
+                Ok(state)
+            }
+            DisplayCommand::RestoreWake => Ok(read_state(
+                "Wake restore is only available on a Windows Computer Link host.",
+            )),
+            DisplayCommand::Selection { .. }
+            | DisplayCommand::Preset { .. }
+            | DisplayCommand::Mode { .. }
+            | DisplayCommand::Keep
+            | DisplayCommand::Revert => {
+                bail!(
+                    "Turning displays on/off, changing modes, and applying presets need a Windows Computer Link host."
+                )
+            }
+        }
+    }
+}
+
+#[cfg(not(windows))]
+fn read_only_message() -> &'static str {
+    "Click a display to choose capture. Turning screens on/off and changing resolution need Windows."
+}
+
+#[cfg(not(windows))]
+fn open_display_settings() -> Result<()> {
+    #[cfg(target_os = "linux")]
+    {
+        for cmd in [
+            &["gnome-control-center", "display"][..],
+            &["systemsettings", "kcm_kscreen"][..],
+            &["systemsettings5", "kcm_kscreen"][..],
+            &["xfce4-display-settings"][..],
+            &["mate-display-properties"][..],
+            &["xdg-open", "gnome-control-center://display"][..],
+        ] {
+            if std::process::Command::new(cmd[0])
+                .args(&cmd[1..])
+                .spawn()
+                .is_ok()
+            {
+                return Ok(());
+            }
+        }
+        bail!("Could not open a display settings app on this Linux desktop.")
+    }
+    #[cfg(target_os = "macos")]
+    {
+        // Ventura+ System Settings first; fall back to the older preference pane.
+        for target in [
+            "x-apple.systempreferences:com.apple.Displays-Settings.extension",
+            "/System/Library/PreferencePanes/Displays.prefPane",
+            "x-apple.systempreferences:com.apple.preference.displays",
+        ] {
+            if std::process::Command::new("open")
+                .arg(target)
+                .spawn()
+                .is_ok()
+            {
+                return Ok(());
+            }
+        }
+        bail!("Could not open display settings on this Mac.")
+    }
+    #[cfg(not(any(windows, target_os = "linux", target_os = "macos")))]
+    {
+        bail!("Opening display settings is not supported on this OS.")
+    }
+}
+
+/// Import Monitor Chooser `presets.xml` once when Computer Link has none yet.
+#[cfg_attr(not(windows), allow(dead_code))]
+pub fn import_monitor_chooser_presets_if_empty() -> Result<usize> {
+    let file = load_presets();
+    if !file.presets.is_empty() {
+        return Ok(0);
+    }
+    #[cfg(windows)]
+    {
+        let Some(local) = std::env::var_os("LOCALAPPDATA") else {
+            return Ok(0);
+        };
+        let path = std::path::PathBuf::from(local)
+            .join("Monitor Chooser")
+            .join("presets.xml");
+        let Ok(text) = std::fs::read_to_string(&path) else {
+            return Ok(0);
+        };
+        let imported = parse_monitor_chooser_presets_xml(&text);
+        if imported.is_empty() {
+            return Ok(0);
+        }
+        let count = imported.len();
+        let mut file = file;
+        file.presets = imported;
+        store_presets(&file)?;
+        return Ok(count);
+    }
+    #[cfg(not(windows))]
+    {
+        let _ = file;
+        Ok(0)
+    }
+}
+
+/// Parses Monitor Chooser's presets.xml into topology presets.
+#[cfg_attr(not(windows), allow(dead_code))]
+pub fn parse_monitor_chooser_presets_xml(text: &str) -> Vec<TopologyPreset> {
+    // Minimal pull: <preset name="…"><path>…</path>…</preset>
+    let mut presets = Vec::new();
+    let mut rest = text;
+    while let Some(start) = rest.find("<preset") {
+        rest = &rest[start..];
+        let Some(end) = rest.find("</preset>") else {
+            break;
+        };
+        let block = &rest[..end + "</preset>".len()];
+        rest = &rest[end + "</preset>".len()..];
+        let name = attr_value(block, "name").unwrap_or_default();
+        if name.is_empty() {
+            continue;
+        }
+        let mut paths = Vec::new();
+        let mut path_rest = block;
+        while let Some(p0) = path_rest.find("<path>") {
+            path_rest = &path_rest[p0 + "<path>".len()..];
+            let Some(p1) = path_rest.find("</path>") else {
+                break;
+            };
+            let path = path_rest[..p1].trim();
+            if !path.is_empty() {
+                paths.push(path.to_owned());
+            }
+            path_rest = &path_rest[p1 + "</path>".len()..];
+        }
+        if !paths.is_empty() {
+            presets.push(TopologyPreset { name, paths });
+        }
+    }
+    presets
+}
+
+#[cfg_attr(not(windows), allow(dead_code))]
+fn attr_value(tag: &str, name: &str) -> Option<String> {
+    let key = format!("{name}=\"");
+    let start = tag.find(&key)? + key.len();
+    let end = tag[start..].find('"')? + start;
+    Some(tag[start..end].to_owned())
+}
+
+/// CLI entry for `cl monitors …` topology commands (alongside `virtual`).
+#[derive(clap::Subcommand, Debug)]
+pub enum Command {
+    /// Show display topology state on this computer or a remote host.
+    Status {
+        device: Option<String>,
+        #[arg(long, default_value_t = crate::proto::DEFAULT_PORT, value_parser = clap::value_parser!(u16).range(1..))]
+        port: u16,
+    },
+    /// Re-scan displays and modes.
+    Refresh {
+        device: Option<String>,
+        #[arg(long, default_value_t = crate::proto::DEFAULT_PORT, value_parser = clap::value_parser!(u16).range(1..))]
+        port: u16,
+    },
+    /// Keep a pending layout change.
+    Keep {
+        device: Option<String>,
+        #[arg(long, default_value_t = crate::proto::DEFAULT_PORT, value_parser = clap::value_parser!(u16).range(1..))]
+        port: u16,
+    },
+    /// Undo a pending layout change, or cancel a queued preset.
+    Revert {
+        device: Option<String>,
+        #[arg(long, default_value_t = crate::proto::DEFAULT_PORT, value_parser = clap::value_parser!(u16).range(1..))]
+        port: u16,
+    },
+    /// Identify connected screens.
+    Identify {
+        device: Option<String>,
+        #[arg(long, default_value_t = crate::proto::DEFAULT_PORT, value_parser = clap::value_parser!(u16).range(1..))]
+        port: u16,
+    },
+}
+
+impl Command {
+    pub async fn run(self) -> Result<()> {
+        let (device, port, command) = match self {
+            Self::Status { device, port } => (device, port, DisplayCommand::State),
+            Self::Refresh { device, port } => (device, port, DisplayCommand::Refresh),
+            Self::Keep { device, port } => (device, port, DisplayCommand::Keep),
+            Self::Revert { device, port } => (device, port, DisplayCommand::Revert),
+            Self::Identify { device, port } => (device, port, DisplayCommand::Identify),
+        };
+        let state = request(device.as_deref(), port, command).await?;
+        print_state(&state);
+        Ok(())
+    }
+}
+
+fn print_state(state: &DisplayState) {
+    println!(
+        "supported={} mutable={} monitors={} presets={} active={}",
+        state.supported,
+        state.mutable,
+        state.monitors.len(),
+        state.presets.len(),
+        if state.active_preset.is_empty() {
+            "(none)"
+        } else {
+            state.active_preset.as_str()
+        }
+    );
+    for monitor in &state.monitors {
+        println!(
+            "  [{}] {} {}×{}{}{}",
+            monitor.number,
+            monitor.label,
+            monitor.width,
+            monitor.height,
+            if monitor.active { "" } else { " off" },
+            if monitor.primary { " primary" } else { "" }
+        );
+    }
+    if let Some(pending) = &state.pending {
+        println!(
+            "pending: {}s ({})",
+            pending.seconds,
+            if pending.delayed { "preset" } else { "manual" }
+        );
+    }
+    if !state.message.is_empty() {
+        println!("{}", state.message);
+    }
+}
+
+async fn request(device: Option<&str>, port: u16, command: DisplayCommand) -> Result<DisplayState> {
+    match device {
+        None => execute(command),
+        Some(device) => request_remote(device, port, command).await,
+    }
+}
+
+async fn request_remote(device: &str, port: u16, command: DisplayCommand) -> Result<DisplayState> {
+    use std::time::Duration;
+
+    use crate::proto::{Reply, Request};
+
+    let (addr, _) = crate::client::resolve(device, port).await?;
+    match crate::peer::call_tailscale(
+        addr,
+        Request::Displays(command),
+        Duration::from_secs(30),
+        b"displays done",
+    )
+    .await
+    {
+        Ok(Some(Reply::DisplayState(state))) => Ok(state),
+        Ok(Some(Reply::Refused(reason))) => bail!("{reason}"),
+        _ => bail!(
+            "No display-topology reply from {addr}. Update Computer Link on the host if it is old."
+        ),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn countdown_manual_reverts_when_elapsed() {
+        let mut countdown = Countdown::new();
+        countdown.start(false);
+        assert_eq!(countdown.remaining_secs(), MANUAL_COUNTDOWN_SECS);
+        countdown.started = Some(
+            std::time::Instant::now()
+                - std::time::Duration::from_secs(MANUAL_COUNTDOWN_SECS as u64),
+        );
+        let mut kept = false;
+        let mut reverted = false;
+        countdown.tick(|| kept = true, || reverted = true);
+        assert!(reverted);
+        assert!(!kept);
+        assert!(!countdown.active());
+    }
+
+    #[test]
+    fn countdown_preset_keeps_when_elapsed() {
+        let mut countdown = Countdown::new();
+        countdown.start(true);
+        countdown.started = Some(
+            std::time::Instant::now()
+                - std::time::Duration::from_secs(PRESET_COUNTDOWN_SECS as u64),
+        );
+        let mut kept = false;
+        let mut reverted = false;
+        countdown.tick(|| kept = true, || reverted = true);
+        assert!(kept);
+        assert!(!reverted);
+    }
+
+    #[test]
+    fn preset_name_rejects_empty_and_long() {
+        assert!(validate_preset_name("").is_err());
+        assert!(validate_preset_name(&"x".repeat(MAX_PRESET_NAME + 1)).is_err());
+        assert_eq!(validate_preset_name("  Gaming  ").unwrap(), "Gaming");
+    }
+
+    #[test]
+    fn parses_monitor_chooser_presets_xml() {
+        let xml = r#"
+            <presets>
+              <preset name="Focus"><path>\\?\DISPLAY#1</path></preset>
+              <preset name="All"><path>\\?\DISPLAY#1</path><path>\\?\DISPLAY#2</path></preset>
+            </presets>
+        "#;
+        let presets = parse_monitor_chooser_presets_xml(xml);
+        assert_eq!(presets.len(), 2);
+        assert_eq!(presets[0].name, "Focus");
+        assert_eq!(presets[0].paths, vec![r"\\?\DISPLAY#1"]);
+        assert_eq!(presets[1].paths.len(), 2);
+    }
+
+    #[test]
+    fn supported_on_desktop_targets() {
+        assert_eq!(
+            supported(),
+            cfg!(any(windows, target_os = "linux", target_os = "macos"))
+        );
+    }
+
+    #[test]
+    fn read_only_hosts_still_answer_state() {
+        if cfg!(windows) {
+            return;
+        }
+        let state = execute(DisplayCommand::State).unwrap();
+        assert!(state.supported);
+        assert!(!state.mutable);
+        assert!(!state.message.is_empty());
+    }
+}

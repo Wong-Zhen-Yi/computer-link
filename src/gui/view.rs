@@ -1709,6 +1709,8 @@ impl Gui {
                     if self.route != route {
                         self.choose_route(ui.ctx());
                     }
+                    // Keep the pair on one wrap line so Terminal stays beside Files.
+                    keep_together(ui, 320.0);
                     let file_label = if active_transfers > 0 {
                         format!("File transfers ({active_transfers})")
                     } else {
@@ -3120,6 +3122,7 @@ mod tests {
                 ],
             },
             virtual_display: false,
+            choose_monitor: false,
         };
         let mut output = ctx.run_ui(
             egui::RawInput {
@@ -3290,6 +3293,7 @@ mod tests {
             can_update: false,
             displays: crate::proto::HostDisplays::default(),
             virtual_display: false,
+            choose_monitor: false,
         };
         let mut output = ctx.run_ui(
             egui::RawInput {
@@ -3352,6 +3356,7 @@ mod tests {
             can_update: false,
             displays: crate::proto::HostDisplays::default(),
             virtual_display: false,
+            choose_monitor: false,
         };
         let net = Network {
             me: None,
@@ -3564,6 +3569,7 @@ mod tests {
             can_update: true,
             displays: crate::proto::HostDisplays::default(),
             virtual_display: false,
+            choose_monitor: false,
         };
 
         let mut button = egui::Pos2::ZERO;

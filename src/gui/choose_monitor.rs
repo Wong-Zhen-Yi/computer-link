@@ -1,12 +1,18 @@
-//! Choose Monitor well: host display layout and virtual GPU displays.
+//! Choose Monitor well: host display layout, topology controls, and virtual GPU displays.
 
 use eframe::egui::{
-    self, Color32, CornerRadius, Rect, RichText, Sense, Stroke, StrokeKind, Ui, Vec2, pos2, vec2,
+    self, Color32, ComboBox, CornerRadius, Rect, RichText, Sense, Stroke, StrokeKind, Ui, Vec2,
+    pos2, vec2,
 };
 
 use super::task::PollState;
-use super::widgets::{Button, Kind};
+use super::widgets::{self, Button, Kind};
 use super::{Gui, theme};
+#[cfg(test)]
+use crate::display_topology::TopologyPreset;
+use crate::display_topology::{
+    self, DisplayCommand, DisplayModeInfo, DisplayState, TopologyMonitor,
+};
 use crate::proto::HostDisplays;
 use crate::virtual_display::{
     self, MAX, VirtualDisplayCommand, VirtualDisplayInfo, VirtualDisplayState,
@@ -14,6 +20,7 @@ use crate::virtual_display::{
 
 impl Gui {
     /// Paints Choose Monitor into the Screen card well.
+    /// `capabilities` is `(virtual_display, choose_monitor)` from the device probe.
     pub(super) fn choose_monitor_well(
         &mut self,
         ui: &mut Ui,
@@ -21,9 +28,13 @@ impl Gui {
         target: &str,
         displays: &HostDisplays,
         os: &str,
-        virtual_capable: bool,
+        capabilities: (bool, bool),
     ) {
         self.poll_virtual_display(ui.ctx());
+        self.poll_display_topology(ui.ctx());
+        if !target.is_empty() {
+            self.poll_pending_countdown(ui.ctx(), target);
+        }
 
         let painter = ui.painter_at(rect);
         let well = rect.shrink(12.0);
@@ -40,33 +51,166 @@ impl Gui {
             return;
         }
 
+        // Sticky Keep/Undo strip stays visible while the rest scrolls.
+        let sticky = self
+            .display_topology
+            .as_ref()
+            .filter(|_| self.display_topology_for == target)
+            .and_then(|state| state.pending.clone());
+        let sticky_h = if sticky.is_some() { 48.0 } else { 0.0 };
+        let (sticky_rect, scroll_rect) = if sticky_h > 0.0 {
+            let (top, bottom) = well.split_top_bottom_at_y(well.top() + sticky_h);
+            (top, bottom)
+        } else {
+            (Rect::NOTHING, well)
+        };
+        if let Some(pending) = sticky {
+            let mut sticky_ui = ui.new_child(
+                egui::UiBuilder::new()
+                    .max_rect(sticky_rect)
+                    .layout(egui::Layout::top_down(egui::Align::Min)),
+            );
+            sticky_ui.set_clip_rect(sticky_rect);
+            sticky_ui.painter().rect_filled(sticky_rect, 0.0, theme::BG);
+            sticky_ui.painter().hline(
+                sticky_rect.x_range(),
+                sticky_rect.bottom() - 0.5,
+                Stroke::new(1.0, theme::LINE),
+            );
+            self.paint_pending_bar(&mut sticky_ui, target, &pending);
+        }
+
         let mut child = ui.new_child(
             egui::UiBuilder::new()
-                .max_rect(well)
+                .max_rect(scroll_rect)
                 .layout(egui::Layout::top_down(egui::Align::Min)),
         );
-        child.set_clip_rect(well);
+        child.set_clip_rect(scroll_rect);
         child.spacing_mut().item_spacing = vec2(8.0, 8.0);
 
-        child.label(
-            RichText::new(capability_note(os))
-                .small()
-                .color(theme::MUTED),
-        );
+        egui::ScrollArea::vertical()
+            .id_salt(("choose-monitor-scroll", target))
+            .auto_shrink([false, false])
+            .show(&mut child, |ui| {
+                self.choose_monitor_body(ui, target, displays, os, capabilities);
+            });
+    }
 
+    fn paint_pending_bar(
+        &mut self,
+        ui: &mut Ui,
+        target: &str,
+        pending: &crate::display_topology::PendingChange,
+    ) {
+        let busy = self.display_topology_job.is_running();
+        ui.horizontal(|ui| {
+            let title = if pending.delayed {
+                format!("Switching preset in {}s", pending.seconds)
+            } else {
+                format!("Keep this change? {}s", pending.seconds)
+            };
+            ui.label(RichText::new(title).color(theme::AMBER));
+            ui.add_enabled_ui(!busy, |ui| {
+                let undo_label = if pending.delayed { "Cancel" } else { "Undo" };
+                if ui
+                    .add(Button::new(undo_label).kind(Kind::Outline).height(28.0))
+                    .clicked()
+                {
+                    self.display_topology_command(
+                        ui.ctx(),
+                        target.to_owned(),
+                        DisplayCommand::Revert,
+                    );
+                }
+                if !pending.delayed
+                    && ui
+                        .add(Button::new("Keep changes").kind(Kind::Primary).height(28.0))
+                        .clicked()
+                {
+                    self.display_topology_command(
+                        ui.ctx(),
+                        target.to_owned(),
+                        DisplayCommand::Keep,
+                    );
+                }
+            });
+        });
+        if !pending.detail.is_empty() {
+            ui.label(RichText::new(&pending.detail).small().color(theme::MUTED));
+        }
+    }
+
+    fn choose_monitor_body(
+        &mut self,
+        ui: &mut Ui,
+        target: &str,
+        displays: &HostDisplays,
+        os: &str,
+        capabilities: (bool, bool),
+    ) {
+        let (virtual_capable, topology_capable) = capabilities;
+        let local = self.is_local_topology_target(target);
+        let can_topology = topology_capable || (local && display_topology::supported());
+        if can_topology && self.display_topology_for != target {
+            self.refresh_display_topology(ui.ctx(), target.to_owned());
+        }
         if virtual_capable && self.virtual_display_for != target {
             self.refresh_virtual_display(ui.ctx(), target.to_owned());
         }
 
-        let virtual_state = if virtual_capable {
-            self.virtual_display.clone().unwrap_or_default()
+        // Never paint another device's topology/virtual state onto this target.
+        let topology = if can_topology
+            && self.display_topology_for == target
+            && let Some(state) = &self.display_topology
+        {
+            state.clone()
+        } else {
+            synthesize_topology(displays, os)
+        };
+        let virtual_state = if virtual_capable
+            && self.virtual_display_for == target
+            && let Some(state) = &self.virtual_display
+        {
+            state.clone()
         } else {
             VirtualDisplayState::default()
         };
-        let monitors = compose_monitors(displays, &virtual_state);
+        let monitors = compose_monitors(displays, &virtual_state, &topology);
+        let topology_ready = can_topology && self.display_topology_for == target;
+        let mutable = topology.mutable && topology_ready;
+        let pending_change = topology_ready && topology.pending.is_some();
+        let topology_busy = self.display_topology_job.is_running()
+            || (can_topology && self.display_topology_for != target)
+            || (can_topology && self.display_topology.is_none());
+        let editable = mutable && !topology_busy && !pending_change;
+        let identifying = self
+            .identify_until
+            .is_some_and(|until| until > std::time::Instant::now());
+        if !identifying {
+            self.identify_until = None;
+        }
 
+        if let Some(note) = capability_note(
+            os,
+            topology.supported || can_topology,
+            mutable,
+            can_topology,
+        ) {
+            ui.label(RichText::new(note).small().color(theme::MUTED));
+        }
+
+        if let Some(err) = &self.display_topology_error {
+            ui.label(RichText::new(err).small().color(theme::AMBER));
+        }
+
+        // --- Capture (which screen the next Connect uses) ---
+        ui.label(
+            RichText::new("Capture")
+                .font(theme::semibold(12.0))
+                .color(theme::TEXT),
+        );
         if monitors.is_empty() {
-            child.label(
+            ui.label(
                 RichText::new(format!("{target} has not reported its monitors yet"))
                     .color(theme::MUTED),
             );
@@ -86,17 +230,17 @@ impl Gui {
             } else {
                 "Using the host default — click a display to choose which screen to capture.".into()
             };
-            child.label(RichText::new(capture_note).small().color(theme::TEXT));
+            ui.label(RichText::new(capture_note).small().color(theme::TEXT));
 
-            let layout_h = (child.available_height() * 0.45).clamp(72.0, 180.0);
+            let layout_h = 168.0_f32.min(ui.available_height().max(96.0));
             let (layout_rect, _) =
-                child.allocate_exact_size(vec2(child.available_width(), layout_h), Sense::hover());
+                ui.allocate_exact_size(vec2(ui.available_width(), layout_h), Sense::hover());
             if let Some(name) =
-                interactive_layout(&mut child, layout_rect, &monitors, saved.as_deref())
+                interactive_layout(ui, layout_rect, &monitors, saved.as_deref(), identifying)
             {
                 self.set_monitor_for(target, Some(name));
             }
-            child.horizontal_wrapped(|ui| {
+            ui.horizontal_wrapped(|ui| {
                 ui.spacing_mut().item_spacing.x = 8.0;
                 if displays.whole {
                     let selected = saved.is_none();
@@ -135,13 +279,230 @@ impl Gui {
             });
         }
 
-        child.add_space(4.0);
-        child.label(
+        // --- Arrange on host (topology apply; Windows mutable) ---
+        ui.add_space(8.0);
+        ui.label(
+            RichText::new("Arrange on host")
+                .font(theme::semibold(12.0))
+                .color(theme::TEXT),
+        );
+        if can_topology && topology_ready && !mutable {
+            ui.label(
+                RichText::new("Arranging displays needs a Windows host.")
+                    .small()
+                    .color(theme::AMBER),
+            );
+        } else if mutable {
+            ui.label(
+                RichText::new("On/off, resolution, refresh rate, and presets.")
+                    .small()
+                    .color(theme::MUTED),
+            );
+        }
+
+        ui.horizontal(|ui| {
+            ui.add_enabled_ui(!topology_busy, |ui| {
+                if ui
+                    .add(Button::new("Refresh").kind(Kind::Outline).height(28.0))
+                    .on_hover_text("Re-read connected displays")
+                    .clicked()
+                {
+                    self.display_topology_command(
+                        ui.ctx(),
+                        target.to_owned(),
+                        DisplayCommand::Refresh,
+                    );
+                }
+                if ui
+                    .add(
+                        Button::new("Identify screens")
+                            .kind(Kind::Outline)
+                            .height(28.0),
+                    )
+                    .on_hover_text("Highlight display numbers in the layout")
+                    .clicked()
+                {
+                    self.identify_until =
+                        Some(std::time::Instant::now() + std::time::Duration::from_secs(3));
+                    self.display_topology_command(
+                        ui.ctx(),
+                        target.to_owned(),
+                        DisplayCommand::Identify,
+                    );
+                    ui.ctx()
+                        .request_repaint_after(std::time::Duration::from_secs(3));
+                }
+                if ui
+                    .add(
+                        Button::new("Open display settings")
+                            .kind(Kind::Ghost)
+                            .height(28.0),
+                    )
+                    .on_hover_text("Open the host's OS display settings")
+                    .clicked()
+                {
+                    self.display_topology_command(
+                        ui.ctx(),
+                        target.to_owned(),
+                        DisplayCommand::OpenSettings,
+                    );
+                }
+            });
+            if topology_busy {
+                ui.add(egui::Spinner::new().size(14.0));
+            }
+        });
+
+        if !topology.message.is_empty() {
+            ui.label(RichText::new(&topology.message).small().color(theme::MUTED));
+        }
+
+        let active_count = topology.monitors.iter().filter(|m| m.active).count();
+        let panel_rows: Vec<TopologyMonitor> = if topology.monitors.is_empty() {
+            monitors
+                .iter()
+                .filter(|m| !m.is_virtual || m.capture_name.is_some())
+                .map(|m| TopologyMonitor {
+                    path: m.capture_name.clone().unwrap_or_else(|| m.label.clone()),
+                    capture_name: m.capture_name.clone().unwrap_or_default(),
+                    label: m.short_label(),
+                    connection: String::new(),
+                    number: 0,
+                    active: true,
+                    primary: m.primary,
+                    x: m.x,
+                    y: m.y,
+                    width: m.width,
+                    height: m.height,
+                    hz: 0,
+                    native_width: m.width,
+                    native_height: m.height,
+                    modes: Vec::new(),
+                })
+                .collect()
+        } else {
+            topology.monitors.clone()
+        };
+
+        for (i, monitor) in panel_rows.iter().enumerate() {
+            self.display_card(ui, target, monitor, i, (editable, mutable), active_count);
+        }
+
+        ui.add_space(6.0);
+        ui.label(
+            RichText::new(format!("Presets · {}", topology.presets.len()))
+                .font(theme::semibold(12.0))
+                .color(theme::TEXT),
+        );
+        if topology.presets.is_empty() {
+            ui.label(
+                RichText::new("No saved presets yet. Save the current on/off set.")
+                    .small()
+                    .color(theme::MUTED),
+            );
+        } else {
+            for preset in &topology.presets {
+                let active = topology.active_preset.eq_ignore_ascii_case(&preset.name);
+                let label = format!(
+                    "{} · {} {}",
+                    preset.name,
+                    preset.paths.len(),
+                    if preset.paths.len() == 1 {
+                        "screen"
+                    } else {
+                        "screens"
+                    }
+                );
+                let mut clicked = false;
+                ui.add_enabled_ui(editable, |ui| {
+                    if ui.selectable_label(active, label).clicked() {
+                        clicked = true;
+                    }
+                });
+                if clicked {
+                    self.display_topology_command(
+                        ui.ctx(),
+                        target.to_owned(),
+                        DisplayCommand::Preset {
+                            name: preset.name.clone(),
+                        },
+                    );
+                }
+            }
+        }
+
+        ui.horizontal(|ui| {
+            ui.add_enabled_ui(editable && topology.presets.len() >= 2, |ui| {
+                if ui
+                    .add(Button::new("Next preset").kind(Kind::Outline).height(28.0))
+                    .on_hover_text(
+                        "Cycle to the next preset that can run (Ctrl+Shift+M on the host)",
+                    )
+                    .clicked()
+                    && let Some(next) = next_preset(&topology)
+                {
+                    self.display_topology_command(
+                        ui.ctx(),
+                        target.to_owned(),
+                        DisplayCommand::Preset { name: next },
+                    );
+                }
+            });
+            if self.show_save_preset {
+                ui.add(
+                    egui::TextEdit::singleline(&mut self.save_preset_draft)
+                        .desired_width(140.0)
+                        .hint_text("Preset name"),
+                );
+                ui.add_enabled_ui(editable, |ui| {
+                    if ui
+                        .add(Button::new("Save").kind(Kind::Primary).height(28.0))
+                        .clicked()
+                    {
+                        let name = self.save_preset_draft.trim().to_owned();
+                        let replace = topology
+                            .presets
+                            .iter()
+                            .any(|p| p.name.eq_ignore_ascii_case(&name));
+                        self.show_save_preset = false;
+                        self.display_topology_command(
+                            ui.ctx(),
+                            target.to_owned(),
+                            DisplayCommand::SavePreset { name, replace },
+                        );
+                    }
+                });
+                if ui
+                    .add(Button::new("Cancel").kind(Kind::Ghost).height(28.0))
+                    .clicked()
+                {
+                    self.show_save_preset = false;
+                }
+            } else {
+                ui.add_enabled_ui(editable, |ui| {
+                    if ui
+                        .add(
+                            Button::new("Save current layout")
+                                .kind(Kind::Outline)
+                                .height(28.0),
+                        )
+                        .on_hover_text("Save which screens are on as a named preset")
+                        .clicked()
+                    {
+                        self.save_preset_draft.clear();
+                        self.show_save_preset = true;
+                    }
+                });
+            }
+        });
+
+        ui.add_space(8.0);
+        ui.label(
             RichText::new("Virtual displays")
                 .font(theme::semibold(12.0))
                 .color(theme::TEXT),
         );
-        child.label(
+        ui.label(
             RichText::new(
                 "GPU-backed dummy monitors for gaming with no HDMI/DP plug. Up to four. They appear in the layout above.",
             )
@@ -150,7 +511,7 @@ impl Gui {
         );
 
         if !virtual_capable {
-            child.label(
+            ui.label(
                 RichText::new(
                     "This host's Computer Link build does not support virtual displays yet. Update it, or use a Windows/Linux host.",
                 )
@@ -161,12 +522,12 @@ impl Gui {
         }
 
         if let Some(err) = &self.virtual_display_error {
-            child.label(RichText::new(err).small().color(theme::AMBER));
+            ui.label(RichText::new(err).small().color(theme::AMBER));
         }
 
         let state = virtual_state;
         let busy = self.virtual_display_job.is_running();
-        child.label(
+        ui.label(
             RichText::new(format!(
                 "{}/{} active{}",
                 state.count,
@@ -181,10 +542,10 @@ impl Gui {
             .color(theme::MUTED),
         );
         if !state.message.is_empty() {
-            child.label(RichText::new(&state.message).small().color(theme::MUTED));
+            ui.label(RichText::new(&state.message).small().color(theme::MUTED));
         }
 
-        child.horizontal(|ui| {
+        ui.horizontal(|ui| {
             ui.add_enabled_ui(!busy && state.count < MAX, |ui| {
                 if ui
                     .add(
@@ -242,6 +603,384 @@ impl Gui {
         });
     }
 
+    fn display_card(
+        &mut self,
+        ui: &mut Ui,
+        target: &str,
+        monitor: &TopologyMonitor,
+        index: usize,
+        access: (bool, bool),
+        active_count: usize,
+    ) {
+        let (editable, mutable) = access;
+        egui::Frame::new()
+            .fill(theme::PANEL)
+            .stroke(Stroke::new(1.0, theme::LINE))
+            .corner_radius(CornerRadius::same(6))
+            .inner_margin(egui::Margin::symmetric(10, 10))
+            .show(ui, |ui| {
+                ui.horizontal(|ui| {
+                    let number = if monitor.number > 0 {
+                        monitor.number
+                    } else {
+                        (index as u32).saturating_add(1)
+                    };
+                    ui.label(
+                        RichText::new(format!("{number}"))
+                            .font(theme::semibold(16.0))
+                            .color(theme::ACCENT),
+                    );
+                    ui.vertical(|ui| {
+                        ui.label(
+                            RichText::new(&monitor.label)
+                                .font(theme::semibold(12.5))
+                                .color(theme::TEXT),
+                        );
+                        let mut meta = String::new();
+                        if !monitor.connection.is_empty() {
+                            meta.push_str(&monitor.connection);
+                        }
+                        if monitor.primary {
+                            if !meta.is_empty() {
+                                meta.push_str(" · ");
+                            }
+                            meta.push_str("Primary");
+                        }
+                        if !meta.is_empty() {
+                            ui.label(RichText::new(meta).small().color(theme::MUTED));
+                        }
+                    });
+                    ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                        let last_on = monitor.active && active_count <= 1;
+                        let mut on = monitor.active;
+                        let switch_label = if on { "On" } else { "Off" };
+                        let locked_reason = if !mutable {
+                            "Arranging displays needs a Windows host"
+                        } else if last_on {
+                            "At least one display must stay on"
+                        } else {
+                            "Wait for the current change to finish"
+                        };
+                        ui.add_enabled_ui(editable && !last_on, |ui| {
+                            let response = ui
+                                .add(widgets::switch(&mut on, switch_label))
+                                .on_disabled_hover_text(locked_reason);
+                            if response.changed() {
+                                let mut paths: Vec<String> = self
+                                    .display_topology
+                                    .as_ref()
+                                    .map(|s| {
+                                        s.monitors
+                                            .iter()
+                                            .filter(|m| {
+                                                if m.path == monitor.path { on } else { m.active }
+                                            })
+                                            .map(|m| m.path.clone())
+                                            .collect()
+                                    })
+                                    .unwrap_or_default();
+                                if paths.is_empty() && on {
+                                    paths.push(monitor.path.clone());
+                                }
+                                self.display_topology_command(
+                                    ui.ctx(),
+                                    target.to_owned(),
+                                    DisplayCommand::Selection { paths },
+                                );
+                            }
+                        });
+                    });
+                });
+
+                if !monitor.active {
+                    ui.label(
+                        RichText::new(if mutable {
+                            "Standby · enable this screen to change its settings."
+                        } else {
+                            "Standby"
+                        })
+                        .small()
+                        .color(theme::MUTED),
+                    );
+                    if monitor.native_width > 0 {
+                        ui.label(
+                            RichText::new(format!(
+                                "Native {} × {}",
+                                monitor.native_width, monitor.native_height
+                            ))
+                            .small()
+                            .color(theme::MUTED),
+                        );
+                    }
+                    return;
+                }
+
+                // Read-only hosts: one mode line instead of disabled empty combos.
+                if !mutable {
+                    let mode = if monitor.width > 0 {
+                        format!(
+                            "{} × {}{}",
+                            monitor.width,
+                            monitor.height,
+                            if monitor.hz > 0 {
+                                format!(" · {} Hz", monitor.hz)
+                            } else {
+                                String::new()
+                            }
+                        )
+                    } else {
+                        "Mode unavailable".into()
+                    };
+                    ui.label(RichText::new(mode).small().color(theme::MUTED));
+                    return;
+                }
+
+                let resolutions = unique_resolutions(&monitor.modes, monitor);
+                let rates = rates_for(&monitor.modes, monitor.width, monitor.height, monitor);
+                ui.horizontal(|ui| {
+                    ui.vertical(|ui| {
+                        ui.label(RichText::new("Resolution").small().color(theme::MUTED));
+                        let mut picked_res: Option<(u32, u32)> = None;
+                        ui.add_enabled_ui(editable && !resolutions.is_empty(), |ui| {
+                            ComboBox::from_id_salt(("choose-res", target, &monitor.path))
+                                .selected_text(format!(
+                                    "{} × {}{}",
+                                    monitor.width,
+                                    monitor.height,
+                                    if monitor.width == monitor.native_width
+                                        && monitor.height == monitor.native_height
+                                        && monitor.native_width > 0
+                                    {
+                                        " (native)"
+                                    } else {
+                                        ""
+                                    }
+                                ))
+                                .width(150.0)
+                                .show_ui(ui, |ui| {
+                                    for mode in &resolutions {
+                                        let selected = mode.width == monitor.width
+                                            && mode.height == monitor.height;
+                                        let label = format!(
+                                            "{} × {}{}",
+                                            mode.width,
+                                            mode.height,
+                                            if mode.width == monitor.native_width
+                                                && mode.height == monitor.native_height
+                                            {
+                                                " (native)"
+                                            } else {
+                                                ""
+                                            }
+                                        );
+                                        if ui.selectable_label(selected, label).clicked()
+                                            && !selected
+                                        {
+                                            picked_res = Some((mode.width, mode.height));
+                                        }
+                                    }
+                                });
+                        });
+                        if let Some((width, height)) = picked_res {
+                            let mode = rates_for(&monitor.modes, width, height, monitor)
+                                .into_iter()
+                                .next()
+                                .unwrap_or(DisplayModeInfo {
+                                    width,
+                                    height,
+                                    hz: monitor.hz.max(60),
+                                    interlaced: false,
+                                });
+                            self.request_display_mode(
+                                ui.ctx(),
+                                target,
+                                DisplayCommand::Mode {
+                                    path: monitor.path.clone(),
+                                    width: mode.width,
+                                    height: mode.height,
+                                    hz: mode.hz,
+                                    interlaced: mode.interlaced,
+                                },
+                            );
+                        }
+                    });
+                    ui.vertical(|ui| {
+                        ui.label(
+                            RichText::new("Refresh rate · FPS limit")
+                                .small()
+                                .color(theme::MUTED),
+                        );
+                        let mut picked_hz: Option<(u32, bool)> = None;
+                        ui.add_enabled_ui(editable && !rates.is_empty(), |ui| {
+                            ComboBox::from_id_salt(("choose-hz", target, &monitor.path))
+                                .selected_text(if monitor.hz > 0 {
+                                    format!("{} Hz", monitor.hz)
+                                } else {
+                                    "—".into()
+                                })
+                                .width(110.0)
+                                .show_ui(ui, |ui| {
+                                    for mode in &rates {
+                                        let current = rates
+                                            .iter()
+                                            .find(|m| m.hz == monitor.hz)
+                                            .map(|m| (m.hz, m.interlaced))
+                                            .unwrap_or((monitor.hz, false));
+                                        let selected =
+                                            mode.hz == current.0 && mode.interlaced == current.1;
+                                        let label = if mode.interlaced {
+                                            format!("{} Hz interlaced", mode.hz)
+                                        } else {
+                                            format!("{} Hz", mode.hz)
+                                        };
+                                        if ui.selectable_label(selected, label).clicked()
+                                            && !selected
+                                        {
+                                            picked_hz = Some((mode.hz, mode.interlaced));
+                                        }
+                                    }
+                                });
+                        });
+                        if let Some((hz, interlaced)) = picked_hz {
+                            self.request_display_mode(
+                                ui.ctx(),
+                                target,
+                                DisplayCommand::Mode {
+                                    path: monitor.path.clone(),
+                                    width: monitor.width,
+                                    height: monitor.height,
+                                    hz,
+                                    interlaced,
+                                },
+                            );
+                        }
+                    });
+                });
+            });
+    }
+
+    fn poll_display_topology(&mut self, ctx: &egui::Context) {
+        match self.display_topology_job.poll_state() {
+            PollState::Ready(Ok(state)) => {
+                self.display_mode_inflight = None;
+                self.display_topology = Some(state);
+                self.display_topology_error = None;
+                ctx.request_repaint();
+            }
+            PollState::Ready(Err(e)) => {
+                self.display_mode_inflight = None;
+                self.display_topology_error = Some(format!("{e:#}"));
+                ctx.request_repaint();
+            }
+            PollState::Pending | PollState::Closed => {}
+        }
+    }
+
+    /// Keep the Keep/Undo countdown label live while the host timer runs.
+    fn poll_pending_countdown(&mut self, ctx: &egui::Context, target: &str) {
+        if self.display_topology_job.is_running() {
+            ctx.request_repaint_after(std::time::Duration::from_millis(200));
+            return;
+        }
+        if self.display_topology_for != target {
+            self.display_topology_status_at = None;
+            return;
+        }
+        let pending = self
+            .display_topology
+            .as_ref()
+            .and_then(|state| state.pending.as_ref());
+        let Some(pending) = pending else {
+            self.display_topology_status_at = None;
+            return;
+        };
+        let _ = pending;
+        let now = std::time::Instant::now();
+        let due = self
+            .display_topology_status_at
+            .is_none_or(|at| now.duration_since(at) >= std::time::Duration::from_millis(400));
+        if due {
+            self.display_topology_status_at = Some(now);
+            self.display_topology_command(ctx, target.to_owned(), DisplayCommand::Status);
+        }
+        ctx.request_repaint_after(std::time::Duration::from_millis(200));
+    }
+
+    fn request_display_mode(&mut self, ctx: &egui::Context, target: &str, mode: DisplayCommand) {
+        let DisplayCommand::Mode {
+            path,
+            width,
+            height,
+            hz,
+            interlaced,
+        } = &mode
+        else {
+            self.display_topology_command(ctx, target.to_owned(), mode);
+            return;
+        };
+        let key = (path.clone(), *width, *height, *hz, *interlaced);
+        if self.display_mode_inflight.as_ref() == Some(&key) {
+            return;
+        }
+        self.display_mode_inflight = Some(key);
+        self.display_topology_command(ctx, target.to_owned(), mode);
+    }
+
+    fn is_local_topology_target(&self, target: &str) -> bool {
+        let me = {
+            let tailnet = self.tailnet.lock().unwrap();
+            tailnet
+                .me
+                .as_ref()
+                .map(|node| node.short_name().to_ascii_lowercase())
+        };
+        me.as_deref() == Some(target.to_ascii_lowercase().as_str())
+            || target.eq_ignore_ascii_case("this computer")
+            || target.is_empty()
+    }
+
+    fn refresh_display_topology(&mut self, ctx: &egui::Context, target: String) {
+        self.display_topology_command(ctx, target, DisplayCommand::State);
+    }
+
+    fn display_topology_command(
+        &mut self,
+        ctx: &egui::Context,
+        target: String,
+        command: DisplayCommand,
+    ) {
+        if self.display_topology_for != target {
+            self.display_topology = None;
+            self.display_mode_inflight = None;
+            self.display_topology_status_at = None;
+            self.identify_until = None;
+        }
+        self.display_topology_for = target.clone();
+        self.display_topology_error = None;
+        let port = self.remote_port;
+        let local = self.is_local_topology_target(&target);
+        self.display_topology_job = super::task::BgTask::spawn(self.rt.handle(), ctx, async move {
+            if local {
+                return display_topology::execute(command);
+            }
+            let (addr, _) = crate::client::resolve(&target, port).await?;
+            match crate::peer::call_tailscale(
+                addr,
+                crate::proto::Request::Displays(command),
+                std::time::Duration::from_secs(30),
+                b"displays done",
+            )
+            .await?
+            {
+                Some(crate::proto::Reply::DisplayState(state)) => Ok(state),
+                Some(crate::proto::Reply::Refused(reason)) => anyhow::bail!("{reason}"),
+                _ => anyhow::bail!(
+                    "No Choose Monitor reply. Update Computer Link on {target} if it is old."
+                ),
+            }
+        });
+    }
+
     fn poll_virtual_display(&mut self, ctx: &egui::Context) {
         match self.virtual_display_job.poll_state() {
             PollState::Ready(Ok(state)) => {
@@ -273,6 +1012,9 @@ impl Gui {
         target: String,
         command: VirtualDisplayCommand,
     ) {
+        if self.virtual_display_for != target {
+            self.virtual_display = None;
+        }
         self.virtual_display_for = target.clone();
         self.virtual_display_error = None;
         self.virtual_display_needs_probe = !matches!(command, VirtualDisplayCommand::Status);
@@ -310,15 +1052,146 @@ impl Gui {
     }
 }
 
-fn capability_note(os: &str) -> &'static str {
-    let windows = os.eq_ignore_ascii_case("windows") || os.to_ascii_lowercase().contains("windows");
-    if windows {
-        "Click a display to choose which screen Connect and Preview capture. Virtual displays appear in the layout once added."
+/// Short top-of-well note only when capability is missing or unknown.
+/// Capture and Arrange sections carry their own guidance once state is known.
+fn capability_note(
+    os: &str,
+    supported: bool,
+    mutable: bool,
+    capable: bool,
+) -> Option<&'static str> {
+    if mutable || (capable && supported) {
+        None
+    } else if !capable && (supported || os_is_windows(os)) {
+        Some("Update Computer Link on that host to arrange displays.")
     } else if os.is_empty() {
-        "Click a display to choose which screen to capture. Virtual displays need a Windows or Linux host."
+        None
     } else {
-        "Click a display to choose which screen Connect and Preview capture. Virtual displays appear in the layout once added."
+        Some("Layout changes need a Windows Computer Link host.")
     }
+}
+
+fn os_is_windows(os: &str) -> bool {
+    os.eq_ignore_ascii_case("windows") || os.to_ascii_lowercase().contains("windows")
+}
+
+fn synthesize_topology(displays: &HostDisplays, os: &str) -> DisplayState {
+    let known = !os.is_empty();
+    DisplayState {
+        // Optimistic until a live DisplayState arrives: any modern host can list.
+        supported: known || !displays.screens.is_empty(),
+        mutable: false,
+        monitors: displays
+            .screens
+            .iter()
+            .enumerate()
+            .map(|(i, screen)| TopologyMonitor {
+                path: screen.name.clone(),
+                capture_name: screen.name.clone(),
+                label: crate::displays::friendly_name(screen),
+                connection: String::new(),
+                number: (i as u32).saturating_add(1),
+                active: true,
+                primary: screen.primary,
+                x: screen.x,
+                y: screen.y,
+                width: screen.width,
+                height: screen.height,
+                hz: 0,
+                native_width: screen.width,
+                native_height: screen.height,
+                modes: Vec::new(),
+            })
+            .collect(),
+        presets: Vec::new(),
+        active_preset: String::new(),
+        pending: None,
+        message: String::new(),
+    }
+}
+
+fn next_preset(state: &DisplayState) -> Option<String> {
+    if state.presets.len() < 2 {
+        return None;
+    }
+    let connected: std::collections::HashSet<_> = state
+        .monitors
+        .iter()
+        .map(|m| m.path.to_ascii_lowercase())
+        .collect();
+    let current = state
+        .presets
+        .iter()
+        .position(|p| p.name.eq_ignore_ascii_case(&state.active_preset))
+        .unwrap_or(usize::MAX);
+    for step in 1..=state.presets.len() {
+        let index = current
+            .wrapping_add(step)
+            .checked_rem(state.presets.len())
+            .unwrap_or(0);
+        let preset = &state.presets[index];
+        if preset
+            .paths
+            .iter()
+            .all(|path| connected.contains(&path.to_ascii_lowercase()))
+        {
+            return Some(preset.name.clone());
+        }
+    }
+    None
+}
+
+fn unique_resolutions(
+    modes: &[DisplayModeInfo],
+    monitor: &TopologyMonitor,
+) -> Vec<DisplayModeInfo> {
+    let mut out = Vec::new();
+    for mode in modes {
+        if out
+            .iter()
+            .any(|m: &DisplayModeInfo| m.width == mode.width && m.height == mode.height)
+        {
+            continue;
+        }
+        out.push(DisplayModeInfo {
+            width: mode.width,
+            height: mode.height,
+            hz: mode.hz,
+            interlaced: mode.interlaced,
+        });
+    }
+    if out.is_empty() && monitor.width > 0 {
+        out.push(DisplayModeInfo {
+            width: monitor.width,
+            height: monitor.height,
+            hz: monitor.hz.max(60),
+            interlaced: false,
+        });
+    }
+    out
+}
+
+fn rates_for(
+    modes: &[DisplayModeInfo],
+    width: u32,
+    height: u32,
+    monitor: &TopologyMonitor,
+) -> Vec<DisplayModeInfo> {
+    let mut rates: Vec<_> = modes
+        .iter()
+        .filter(|m| m.width == width && m.height == height)
+        .cloned()
+        .collect();
+    if rates.is_empty() && monitor.width == width && monitor.height == height && monitor.hz > 0 {
+        rates.push(DisplayModeInfo {
+            width,
+            height,
+            hz: monitor.hz,
+            interlaced: false,
+        });
+    }
+    rates.sort_by_key(|m| std::cmp::Reverse(m.hz));
+    rates
 }
 
 /// One panel in the Choose Monitor layout: a host-reported screen and/or a virtual display.
@@ -335,6 +1208,7 @@ struct LayoutMonitor {
     is_virtual: bool,
     /// Ordinal among virtual displays (`1..=count`), when virtual.
     virtual_number: Option<u8>,
+    layout_number: u32,
 }
 
 impl LayoutMonitor {
@@ -358,7 +1232,10 @@ impl LayoutMonitor {
         )
     }
 
-    fn layout_caption(&self) -> String {
+    fn layout_caption(&self, identify: bool) -> String {
+        if identify && self.layout_number > 0 {
+            return format!("{}", self.layout_number);
+        }
         if self.is_virtual {
             let n = self.virtual_number.unwrap_or(1);
             if self.capture_name.is_some() {
@@ -375,28 +1252,21 @@ impl LayoutMonitor {
 }
 
 /// Builds layout panels from probed screens plus active virtual displays.
-///
-/// New GPU dummies usually enumerate after physical monitors, so when the host
-/// reports more screens than virtual displays, the trailing probed screens are
-/// the virtual ones. If the host has not reported them yet, pending panels are
-/// drawn to the right of the current layout so they still show as tangible
-/// monitors.
 fn compose_monitors(
     displays: &HostDisplays,
     virtual_state: &VirtualDisplayState,
+    topology: &DisplayState,
 ) -> Vec<LayoutMonitor> {
     let modes = virtual_modes(virtual_state);
     let virtual_count = modes.len();
     let screens = &displays.screens;
-    // Prefer leaving at least one non-virtual screen when the host reports more
-    // outputs than virtual displays. When counts are equal or the host only
-    // reports virtual outputs, every probed screen is treated as virtual.
-    let claimable = if virtual_count == 0 {
-        0
-    } else if screens.len() > virtual_count {
+    // Claim trailing HostDisplays entries as virtual only once the host lists
+    // more screens than the virtual count (virtuals appeared in the probe).
+    // Otherwise keep probed screens physical and draw pending virtuals beside them.
+    let claimable = if virtual_count > 0 && screens.len() > virtual_count {
         virtual_count
     } else {
-        screens.len()
+        0
     };
     let split = screens.len().saturating_sub(claimable);
 
@@ -410,6 +1280,12 @@ fn compose_monitors(
         } else {
             None
         };
+        let number = topology
+            .monitors
+            .iter()
+            .find(|m| m.capture_name == screen.name || m.path == screen.name)
+            .map(|m| m.number)
+            .unwrap_or((i as u32).saturating_add(1));
         monitors.push(LayoutMonitor {
             capture_name: Some(screen.name.clone()),
             label: crate::displays::friendly_name(screen),
@@ -420,6 +1296,7 @@ fn compose_monitors(
             primary: screen.primary,
             is_virtual,
             virtual_number,
+            layout_number: number,
         });
     }
 
@@ -443,6 +1320,7 @@ fn compose_monitors(
             primary: false,
             is_virtual: true,
             virtual_number: Some(number),
+            layout_number: number as u32,
         });
         next_x += mode.width.max(1) as i32 + 80;
     }
@@ -469,6 +1347,7 @@ fn interactive_layout(
     rect: Rect,
     monitors: &[LayoutMonitor],
     selected: Option<&str>,
+    identify: bool,
 ) -> Option<String> {
     let painter = ui.painter_at(rect);
     painter.rect_filled(rect, CornerRadius::same(4), theme::PANEL);
@@ -527,7 +1406,9 @@ fn interactive_layout(
             .capture_name
             .as_deref()
             .is_some_and(|name| selected == Some(name));
-        let fill = if is_selected {
+        let fill = if identify {
+            theme::ACCENT.gamma_multiply(0.35)
+        } else if is_selected {
             theme::ACCENT.gamma_multiply(0.25)
         } else if monitor.is_virtual {
             theme::ACCENT.gamma_multiply(0.12)
@@ -537,7 +1418,7 @@ fn interactive_layout(
             theme::BG
         };
         painter.rect_filled(at, CornerRadius::same(3), fill);
-        let stroke_color = if is_selected || monitor.primary {
+        let stroke_color = if identify || is_selected || monitor.primary {
             theme::ACCENT
         } else if monitor.is_virtual {
             theme::ACCENT.gamma_multiply(0.7)
@@ -547,11 +1428,13 @@ fn interactive_layout(
         painter.rect_stroke(
             at,
             CornerRadius::same(3),
-            Stroke::new(if is_selected { 2.0 } else { 1.5 }, stroke_color),
+            Stroke::new(
+                if is_selected || identify { 2.0 } else { 1.5 },
+                stroke_color,
+            ),
             StrokeKind::Inside,
         );
-        if monitor.is_virtual && !is_selected {
-            // Inner dashed feel: a second inset stroke.
+        if monitor.is_virtual && !is_selected && !identify {
             painter.rect_stroke(
                 at.shrink(3.0),
                 CornerRadius::same(2),
@@ -559,9 +1442,14 @@ fn interactive_layout(
                 StrokeKind::Inside,
             );
         }
+        let font = if identify {
+            theme::semibold(22.0)
+        } else {
+            theme::regular(11.0)
+        };
         let galley = painter.layout(
-            monitor.layout_caption(),
-            theme::regular(11.0),
+            monitor.layout_caption(identify),
+            font,
             theme::TEXT,
             (at.width() - 8.0).max(20.0),
         );
@@ -654,6 +1542,10 @@ mod tests {
         }
     }
 
+    fn empty_topology() -> DisplayState {
+        DisplayState::default()
+    }
+
     #[test]
     fn union_bounds_covers_every_screen() {
         let monitors = [
@@ -667,6 +1559,7 @@ mod tests {
                 primary: true,
                 is_virtual: false,
                 virtual_number: None,
+                layout_number: 1,
             },
             LayoutMonitor {
                 capture_name: Some("B".into()),
@@ -678,6 +1571,7 @@ mod tests {
                 primary: false,
                 is_virtual: false,
                 virtual_number: None,
+                layout_number: 2,
             },
         ];
         let bounds = union_bounds(&monitors).unwrap();
@@ -686,16 +1580,62 @@ mod tests {
     }
 
     #[test]
-    fn windows_hosts_get_capability_copy() {
-        assert!(capability_note("windows").contains("capture"));
-        assert!(capability_note("linux").contains("capture"));
+    fn capability_note_stays_quiet_once_known() {
+        assert!(capability_note("windows", true, true, true).is_none());
+        assert!(capability_note("linux", true, false, true).is_none());
+        assert!(
+            capability_note("windows", true, false, false)
+                .unwrap()
+                .contains("Update")
+        );
+        assert!(
+            capability_note("linux", false, false, false)
+                .unwrap()
+                .contains("Windows")
+        );
     }
 
     #[test]
-    fn default_virtual_state_is_empty() {
-        let state = virtual_display::VirtualDisplayState::default();
-        assert_eq!(state.count, 0);
-        assert_eq!(state.max, MAX);
+    fn next_preset_skips_disconnected() {
+        let state = DisplayState {
+            supported: true,
+            mutable: true,
+            monitors: vec![TopologyMonitor {
+                path: r"\\?\A".into(),
+                capture_name: String::new(),
+                label: "A".into(),
+                connection: String::new(),
+                number: 1,
+                active: true,
+                primary: true,
+                x: 0,
+                y: 0,
+                width: 1920,
+                height: 1080,
+                hz: 60,
+                native_width: 1920,
+                native_height: 1080,
+                modes: Vec::new(),
+            }],
+            presets: vec![
+                TopologyPreset {
+                    name: "A only".into(),
+                    paths: vec![r"\\?\A".into()],
+                },
+                TopologyPreset {
+                    name: "Needs B".into(),
+                    paths: vec![r"\\?\A".into(), r"\\?\B".into()],
+                },
+                TopologyPreset {
+                    name: "Also A".into(),
+                    paths: vec![r"\\?\A".into()],
+                },
+            ],
+            active_preset: "A only".into(),
+            pending: None,
+            message: String::new(),
+        };
+        assert_eq!(next_preset(&state).as_deref(), Some("Also A"));
     }
 
     #[test]
@@ -710,6 +1650,7 @@ mod tests {
             primary: true,
             is_virtual: false,
             virtual_number: None,
+            layout_number: 3,
         };
         assert_eq!(monitor.chip_label(), "Display 3 2560×1440, primary");
     }
@@ -738,7 +1679,7 @@ mod tests {
             }],
             message: String::new(),
         };
-        let monitors = compose_monitors(&displays, &virtual_state);
+        let monitors = compose_monitors(&displays, &virtual_state, &empty_topology());
         assert_eq!(monitors.len(), 3);
         assert!(!monitors[0].is_virtual);
         assert!(!monitors[1].is_virtual);
@@ -776,15 +1717,16 @@ mod tests {
             ],
             message: String::new(),
         };
-        // One reported screen and two virtuals: the reported screen is treated
-        // as virtual #1, and virtual #2 is a pending panel until the probe grows.
-        let monitors = compose_monitors(&displays, &virtual_state);
-        assert_eq!(monitors.len(), 2);
-        assert!(monitors[0].is_virtual);
+        let monitors = compose_monitors(&displays, &virtual_state, &empty_topology());
+        assert_eq!(monitors.len(), 3);
+        assert!(!monitors[0].is_virtual);
         assert_eq!(monitors[0].capture_name.as_deref(), Some("HDMI-0"));
         assert!(monitors[1].is_virtual);
         assert!(monitors[1].capture_name.is_none());
-        assert_eq!(monitors[1].width, 1920);
+        assert_eq!(monitors[1].width, 2560);
+        assert!(monitors[2].is_virtual);
+        assert!(monitors[2].capture_name.is_none());
+        assert_eq!(monitors[2].width, 1920);
         assert!(monitors[1].x > monitors[0].x);
     }
 
@@ -812,7 +1754,7 @@ mod tests {
             }],
             message: String::new(),
         };
-        let monitors = compose_monitors(&displays, &virtual_state);
+        let monitors = compose_monitors(&displays, &virtual_state, &empty_topology());
         assert_eq!(monitors.iter().filter(|m| m.is_virtual).count(), 1);
         assert!(!monitors[0].is_virtual);
         assert!(!monitors[1].is_virtual);
@@ -836,7 +1778,7 @@ mod tests {
             }],
             message: String::new(),
         };
-        let monitors = compose_monitors(&displays, &virtual_state);
+        let monitors = compose_monitors(&displays, &virtual_state, &empty_topology());
         assert_eq!(monitors.len(), 1);
         assert!(monitors[0].is_virtual);
         assert!(monitors[0].capture_name.is_none());
