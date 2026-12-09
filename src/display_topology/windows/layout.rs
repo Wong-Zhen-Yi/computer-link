@@ -51,6 +51,41 @@ impl LayoutStore {
         store
     }
 
+    /// Remember explicit desktop origins without changing stored sizes.
+    pub fn set_positions(&mut self, connected: &[Monitor], positions: &[(String, i32, i32)]) {
+        let wanted: HashMap<String, (i32, i32)> = positions
+            .iter()
+            .map(|(path, x, y)| (path.to_ascii_lowercase(), (*x, *y)))
+            .collect();
+        for monitor in connected
+            .iter()
+            .filter(|m| m.active && !m.device_path.is_empty())
+        {
+            let key = monitor.device_path.to_ascii_lowercase();
+            let Some(&(x, y)) = wanted.get(&key) else {
+                continue;
+            };
+            let previous = self.entries.get(&key).cloned();
+            self.entries.insert(
+                key,
+                Entry {
+                    path: monitor.device_path.clone(),
+                    x,
+                    y,
+                    width: monitor.width.max(1) as i32,
+                    height: monitor.height.max(1) as i32,
+                    primary: monitor.primary,
+                    rotation: if (1..=4).contains(&monitor.rotation) {
+                        monitor.rotation
+                    } else {
+                        previous.map(|p| p.rotation).unwrap_or(1)
+                    },
+                },
+            );
+        }
+        self.save();
+    }
+
     pub fn capture(&mut self, connected: &[Monitor]) {
         let active: Vec<_> = connected
             .iter()

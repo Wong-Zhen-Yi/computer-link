@@ -86,10 +86,10 @@ namespace Microsoft
             virtual ~IndirectDeviceContext();
 
             void InitAdapter();
-            void FinishInit(UINT ConnectorIndex);
+            bool FinishInit(UINT ConnectorIndex);
             void RemoveMonitor(UINT ConnectorIndex);
 
-            void ApplyMonitorCount(UINT count) override;
+            bool ApplyMonitorCount(UINT count) override;
             void ApplyMonitorMode(UINT index, UINT width, UINT height, UINT hz) override;
             void ApplyGpuName(const wchar_t* name) override;
 

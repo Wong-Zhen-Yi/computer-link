@@ -12,7 +12,7 @@ Hard cap: **0–4** virtual displays per host. Add is refused at 4.
 
 | Platform | Mechanism |
 |---|---|
-| Windows | Computer Link–owned IddCx driver (`windows/virtual-display/`, HWID `Root\ComputerLink_Idd`). Install via elevated `cl monitors virtual install` (pnputil + device holder). Control over `\\.\pipe\ComputerLinkVdd`. After apply, auto-extend via CCD (`SetDisplayConfig`) so new targets are not left cloned/inactive. Do not use MikeTheTech or Parsec VDD. |
+| Windows | Computer Link–owned IddCx driver (`windows/virtual-display/`, HWID `Root\ComputerLink_Idd`). Choose Monitor **Install driver** / **Add** builds or stages the package, elevates via UAC for pnputil/testsigning, and starts the device holder — no terminal. Control over `\\.\pipe\ComputerLinkVdd`. After apply, auto-extend via CCD (`SetDisplayConfig`). Do not use MikeTheTech or Parsec VDD. |
 | Linux | Forced connector + custom EDID (NVIDIA xorg `ConnectedMonitor`/`CustomEDID` first; AMD/Intel DRM path next). Managed files under Computer Link’s data dir; system apply needs confirmation. No CCD auto-accept (session/Xorg restart may still be required). |
 | macOS | Unsupported. |
 

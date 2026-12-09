@@ -5,8 +5,6 @@
 
 #include <mutex>
 #include <string>
-#include <thread>
-#include <vector>
 
 #include <sddl.h>
 
@@ -24,6 +22,8 @@ namespace ComputerLink::Vdd
         {
             DWORD written = 0;
             WriteFile(pipe, text, (DWORD)strlen(text), &written, nullptr);
+            // FlushFileBuffers on a pipe waits until the peer has read the data.
+            FlushFileBuffers(pipe);
         }
 
         void HandleLine(HANDLE pipe, const std::string& line)
@@ -42,13 +42,22 @@ namespace ComputerLink::Vdd
                     Reply(pipe, "ERR count out of range\n");
                     return;
                 }
+                DeviceController* controller = nullptr;
                 {
                     std::lock_guard<std::mutex> lock(g_Mutex);
                     g_State.Count = (UINT)count;
-                    if (g_Controller)
-                    {
-                        g_Controller->ApplyMonitorCount(g_State.Count);
-                    }
+                    controller = g_Controller;
+                }
+                // Do not hold g_Mutex across IddCx monitor create/arrival.
+                if (!controller)
+                {
+                    Reply(pipe, "ERR no controller\n");
+                    return;
+                }
+                if (!controller->ApplyMonitorCount((UINT)count))
+                {
+                    Reply(pipe, "ERR adapter not ready or monitor create failed\n");
+                    return;
                 }
                 Reply(pipe, "OK\n");
                 return;
@@ -116,38 +125,66 @@ namespace ComputerLink::Vdd
 
         void HandleClient(HANDLE pipe)
         {
-            char buffer[512];
-            DWORD bytesRead = 0;
-            if (!ReadFile(pipe, buffer, sizeof(buffer) - 1, &bytesRead, nullptr) || bytesRead == 0)
+            std::string line;
+            char buffer[256];
+            // Byte-mode: read until newline (or buffer full) so partial WriteFile
+            // from the Rust client still forms one command.
+            for (;;)
             {
-                return;
+                DWORD bytesRead = 0;
+                if (!ReadFile(pipe, buffer, sizeof(buffer), &bytesRead, nullptr) || bytesRead == 0)
+                {
+                    break;
+                }
+                line.append(buffer, buffer + bytesRead);
+                if (line.find('\n') != std::string::npos)
+                {
+                    break;
+                }
+                if (line.size() >= 512)
+                {
+                    break;
+                }
             }
-            buffer[bytesRead] = '\0';
-            std::string line(buffer);
             while (!line.empty() && (line.back() == '\n' || line.back() == '\r'))
             {
                 line.pop_back();
             }
-            HandleLine(pipe, line);
+            if (!line.empty())
+            {
+                HandleLine(pipe, line);
+            }
+        }
+
+        DWORD WINAPI ClientWorker(LPVOID param)
+        {
+            HANDLE pipe = static_cast<HANDLE>(param);
+            HandleClient(pipe);
+            DisconnectNamedPipe(pipe);
+            CloseHandle(pipe);
+            return 0;
         }
 
         DWORD WINAPI PipeThread(LPVOID)
         {
             SECURITY_ATTRIBUTES sa{};
             sa.nLength = sizeof(sa);
-            // Local users can talk to the pipe (Computer Link host / CLI).
+            // Interactive users + SYSTEM only. No Everyone / WRITE_DAC.
+            // Medium IL label so low-integrity processes cannot open the pipe.
             ConvertStringSecurityDescriptorToSecurityDescriptorW(
-                L"D:(A;;GA;;;WD)(A;;GA;;;RC)(A;;GA;;;SY)",
+                L"D:(A;;FRFW;;;IU)(A;;FA;;;SY)S:(ML;;NW;;;ME)",
                 SDDL_REVISION_1,
                 &sa.lpSecurityDescriptor,
                 nullptr);
 
             while (g_Running)
             {
+                // Byte mode: Computer Link opens the pipe with std::fs::OpenOptions
+                // (CreateFile), which does not set PIPE_READMODE_MESSAGE.
                 HANDLE pipe = CreateNamedPipeW(
                     kPipeName,
                     PIPE_ACCESS_DUPLEX,
-                    PIPE_TYPE_MESSAGE | PIPE_READMODE_MESSAGE | PIPE_WAIT,
+                    PIPE_TYPE_BYTE | PIPE_READMODE_BYTE | PIPE_WAIT,
                     PIPE_UNLIMITED_INSTANCES,
                     1024,
                     1024,
@@ -162,12 +199,24 @@ namespace ComputerLink::Vdd
                 BOOL connected = ConnectNamedPipe(pipe, nullptr)
                     ? TRUE
                     : (GetLastError() == ERROR_PIPE_CONNECTED);
-                if (connected)
+                if (!connected || !g_Running)
                 {
-                    HandleClient(pipe);
+                    CloseHandle(pipe);
+                    continue;
                 }
-                DisconnectNamedPipe(pipe);
-                CloseHandle(pipe);
+
+                // Hand the connected instance to a worker so this loop can
+                // create the next listening instance immediately (avoids
+                // ERROR_PIPE_BUSY when apply() opens the pipe several times).
+                HANDLE worker = CreateThread(nullptr, 0, ClientWorker, pipe, 0, nullptr);
+                if (!worker)
+                {
+                    ClientWorker(pipe);
+                }
+                else
+                {
+                    CloseHandle(worker);
+                }
             }
 
             if (sa.lpSecurityDescriptor)

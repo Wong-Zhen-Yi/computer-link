@@ -1,4 +1,8 @@
 //! Windows GPU-backed virtual displays via Computer Link's own IddCx driver.
+//!
+//! Choose Monitor Install / Add owns the whole flow: build or stage the package
+//! when possible, elevate for pnputil/testsigning (UAC only), and start the
+//! device holder. No terminal steps are required of the user.
 
 use std::fs::{self, OpenOptions};
 use std::io::{Read, Write};
@@ -17,7 +21,9 @@ const PIPE_NAME: &str = r"\\.\pipe\ComputerLinkVdd";
 const DEVICE_EXE: &str = "ComputerLinkIddDevice.exe";
 const DRIVER_DLL: &str = "ComputerLinkIdd.dll";
 const DRIVER_INF: &str = "ComputerLinkIdd.inf";
+const DRIVER_CAT: &str = "ComputerLinkIdd.cat";
 const RUN_VALUE: &str = "ComputerLinkIddDevice";
+const TEST_CERT_CN: &str = "Computer Link Virtual Display Test";
 
 pub(super) fn status(saved: Saved) -> VirtualDisplayState {
     let installed = driver_installed();
@@ -30,11 +36,11 @@ pub(super) fn status(saved: Saved) -> VirtualDisplayState {
     let message = if !installed {
         if saved.count > 0 {
             format!(
-                "{FRIENDLY_NAME} is not installed, so the requested virtual displays are not active. Run `cl monitors virtual install` (elevated), then Add again.{foreign}"
+                "{FRIENDLY_NAME} is not installed, so the requested virtual displays are not active. Use Install driver (Windows may ask for administrator permission), then Add again.{foreign}"
             )
         } else {
             format!(
-                "{FRIENDLY_NAME} is not installed. Build windows/virtual-display on Windows (VS + WDK), place the package where install can find it, then run `cl monitors virtual install` (elevated).{foreign}"
+                "{FRIENDLY_NAME} is not installed. Use Install driver in Choose Monitor — Windows may ask for administrator permission.{foreign}"
             )
         }
     } else if saved.count == 0 {
@@ -64,12 +70,17 @@ pub(super) fn status(saved: Saved) -> VirtualDisplayState {
 }
 
 pub(super) fn apply(saved: &Saved) -> Result<()> {
+    // Add/Remove should not require a separate Install click when the package
+    // can be provisioned; elevate once via UAC if needed.
     if !driver_installed() && saved.count > 0 {
-        bail!(
-            "{FRIENDLY_NAME} is not installed. Run `cl monitors virtual install` as administrator first."
-        );
+        install()?;
     }
     if !driver_installed() {
+        if saved.count > 0 {
+            bail!(
+                "{FRIENDLY_NAME} is not installed. Use Install driver in Choose Monitor (Windows may ask for administrator permission)."
+            );
+        }
         return Ok(());
     }
     ensure_device_process()?;
@@ -104,32 +115,354 @@ pub(super) fn install() -> Result<()> {
         return Ok(());
     }
 
-    let package = find_package().context(
-        "Computer Link virtual display package not found. Build windows/virtual-display (Release|x64) and place ComputerLinkIdd.dll, ComputerLinkIdd.inf, and ComputerLinkIddDevice.exe in %ProgramData%\\Computer Link\\vdd\\ or next to computer-link.exe\\vdd\\",
+    let package = ensure_package().context(
+        "Could not prepare the Computer Link virtual display package. Install the Windows Driver Kit once on this PC (Visual Studio Installer → Windows Driver Kit), then use Install driver again.",
     )?;
     let staged = stage_package(&package)?;
-
     let inf = staged.join(DRIVER_INF);
-    let status = Command::new("pnputil.exe")
-        .args(["/add-driver", &inf.to_string_lossy(), "/install"])
-        .status()
-        .context("could not run pnputil to install ComputerLinkIdd")?;
-    if !status.success() {
-        bail!(
-            "pnputil failed to install {DRIVER_INF} (exit {status}). Enable testsigning for local builds, or sign the driver package."
-        );
-    }
+    let device = staged.join(DEVICE_EXE);
 
-    ensure_device_process()?;
-    register_run_key(&staged.join(DEVICE_EXE))?;
-    wait_for_pipe(Duration::from_secs(15))?;
+    // pnputil + catalog trust need elevation; UAC is the only user step.
+    install_driver_package(&inf, &device).context(
+        "Administrator permission was needed to install the virtual display driver. Approve the Windows prompt, or try Install driver again.",
+    )?;
+
+    // Register Run + start the holder in this (unelevated) session so HKCU is
+    // the interactive user and we do not double-start after elevated install.
+    let _ = register_run_key(&device);
+    if !pipe_alive() {
+        let _ = ensure_device_process();
+    }
+    wait_for_pipe(Duration::from_secs(20))?;
 
     if !driver_installed() {
         bail!(
-            "Driver package installed but {FRIENDLY_NAME} is not visible yet. Reboot, confirm testsigning if unsigned, then retry."
+            "The driver package was installed but {FRIENDLY_NAME} is not running yet. Use Install driver again."
         );
     }
     Ok(())
+}
+
+fn install_driver_package(inf: &Path, device: &Path) -> Result<()> {
+    if is_elevated() {
+        let package = inf.parent().context("driver package directory")?;
+        sign_driver_package(package)
+            .context("Could not sign the virtual display driver package for this PC")?;
+        // Separate argv entries — a single "/add-driver path /install" string
+        // makes pnputil print help and exit 1 (paths with spaces made this common).
+        let output = Command::new("pnputil.exe")
+            .arg("/add-driver")
+            .arg(inf.as_os_str())
+            .arg("/install")
+            .output()
+            .context("pnputil")?;
+        if !output.status.success() {
+            let stdout = String::from_utf8_lossy(&output.stdout);
+            let stderr = String::from_utf8_lossy(&output.stderr);
+            bail!(
+                "pnputil failed (exit {}): {}{}",
+                output.status,
+                stdout.trim(),
+                stderr.trim()
+            );
+        }
+        // Do not start the device holder here: the unelevated caller starts one
+        // holder so we never race two SwDeviceCreate calls for the same instance.
+        let _ = device;
+        return Ok(());
+    }
+
+    // Elevate a short helper that invokes this same binary elevated so argv
+    // stays correct (cmd.exe quoting around ProgramData\Computer Link broke
+    // pnputil). UAC is the only user step.
+    let exe = std::env::current_exe().context("current exe")?;
+    let script = format!(
+        "$p = Start-Process -FilePath '{}' -Verb RunAs -Wait -PassThru -ArgumentList @('monitors','virtual','install'); exit $p.ExitCode",
+        exe.display().to_string().replace('\'', "''")
+    );
+    let encoded = crate::config::encoded_command(&script);
+    let status = Command::new("powershell.exe")
+        .args(["-NoProfile", "-EncodedCommand", &encoded])
+        .status()
+        .context("request administrator permission")?;
+    if status.success() {
+        Ok(())
+    } else {
+        bail!("administrator install failed or was cancelled (exit {status})")
+    }
+}
+
+/// Build a catalog and sign it with a local Computer Link certificate so
+/// pnputil accepts the package under Secure Boot (no testsigning boot flag).
+fn sign_driver_package(package: &Path) -> Result<()> {
+    let package_q = package.display().to_string().replace('\'', "''");
+    let script = format!(
+        r#"
+$ErrorActionPreference = 'Stop'
+$stage = '{package_q}'
+$certName = '{TEST_CERT_CN}'
+$signtool = Get-ChildItem 'C:\Program Files (x86)\Windows Kits\10\bin' -Recurse -Filter signtool.exe -ErrorAction SilentlyContinue |
+  Where-Object {{ $_.FullName -match '\\x64\\signtool\.exe$' }} |
+  Sort-Object FullName -Descending |
+  Select-Object -First 1 -ExpandProperty FullName
+$inf2cat = Get-ChildItem 'C:\Program Files (x86)\Windows Kits\10\bin' -Recurse -Filter Inf2Cat.exe -ErrorAction SilentlyContinue |
+  Select-Object -First 1 -ExpandProperty FullName
+if (-not $signtool -or -not $inf2cat) {{ throw 'Windows SDK signtool/Inf2Cat not found. Install the Windows SDK once, then use Install driver again.' }}
+$cert = Get-ChildItem Cert:\LocalMachine\My -CodeSigningCert -ErrorAction SilentlyContinue |
+  Where-Object {{ $_.Subject -eq "CN=$certName" }} | Select-Object -First 1
+if (-not $cert) {{
+  $cert = New-SelfSignedCertificate -Type CodeSigningCert -Subject "CN=$certName" `
+    -CertStoreLocation Cert:\LocalMachine\My -KeyExportPolicy NonExportable `
+    -HashAlgorithm SHA256 -NotAfter (Get-Date).AddYears(2)
+}}
+foreach ($storeName in @('Root','TrustedPublisher')) {{
+  $store = New-Object System.Security.Cryptography.X509Certificates.X509Store($storeName,'LocalMachine')
+  $store.Open('ReadWrite')
+  if (-not ($store.Certificates | Where-Object {{ $_.Thumbprint -eq $cert.Thumbprint }})) {{ $store.Add($cert) }}
+  $store.Close()
+}}
+Remove-Item -LiteralPath (Join-Path $stage '{DRIVER_CAT}') -Force -ErrorAction SilentlyContinue
+Push-Location -LiteralPath $stage
+& $inf2cat /driver:. /os:10_X64
+if ($LASTEXITCODE -ne 0) {{ Pop-Location; throw "Inf2Cat failed ($LASTEXITCODE)" }}
+Pop-Location
+$cat = Join-Path $stage '{DRIVER_CAT}'
+if (-not (Test-Path -LiteralPath $cat)) {{ throw 'ComputerLinkIdd.cat was not produced' }}
+& $signtool sign /fd SHA256 /sm /s My /n $certName $cat
+if ($LASTEXITCODE -ne 0) {{ throw "signtool cat failed ($LASTEXITCODE)" }}
+$dll = Join-Path $stage '{DRIVER_DLL}'
+& $signtool sign /fd SHA256 /sm /s My /n $certName $dll
+if ($LASTEXITCODE -ne 0) {{ throw "signtool dll failed ($LASTEXITCODE)" }}
+"#
+    );
+    let encoded = crate::config::encoded_command(&script);
+    let output = Command::new("powershell.exe")
+        .args(["-NoProfile", "-EncodedCommand", &encoded])
+        .output()
+        .context("sign driver package")?;
+    if output.status.success() {
+        Ok(())
+    } else {
+        let stdout = String::from_utf8_lossy(&output.stdout);
+        let stderr = String::from_utf8_lossy(&output.stderr);
+        bail!(
+            "driver signing failed (exit {}): {}{}",
+            output.status,
+            stdout.trim(),
+            stderr.trim()
+        )
+    }
+}
+
+fn register_run_key(device: &Path) -> Result<()> {
+    use windows_registry::CURRENT_USER;
+    let key = CURRENT_USER
+        .create(r"Software\Microsoft\Windows\CurrentVersion\Run")
+        .context("open HKCU Run key")?;
+    // Quote the path so spaces in ProgramData\Computer Link work at logon.
+    let value = format!("\"{}\"", device.display());
+    key.set_string(RUN_VALUE, &value)
+        .context("set ComputerLinkIddDevice Run value")?;
+    Ok(())
+}
+
+/// Locate a complete package, building from the in-repo sources when needed.
+fn ensure_package() -> Result<PathBuf> {
+    if let Some(dir) = find_package() {
+        return Ok(dir);
+    }
+    let source = find_source_tree().context(
+        "Virtual display sources were not found next to Computer Link. Update Computer Link on this PC, then use Install driver again.",
+    )?;
+    build_package(&source)?;
+    let out = source.join("out");
+    if package_complete(&out) {
+        return Ok(out);
+    }
+    bail!(
+        "Building the virtual display driver did not produce {DRIVER_DLL}. Install the Windows Driver Kit via Visual Studio Installer, then use Install driver again."
+    )
+}
+
+fn find_source_tree() -> Option<PathBuf> {
+    let mut candidates = Vec::new();
+    if let Ok(exe) = std::env::current_exe() {
+        if let Some(parent) = exe.parent() {
+            candidates.push(parent.join("windows").join("virtual-display"));
+            // target/release → repo root
+            if let Some(root) = parent.parent().and_then(|p| p.parent()) {
+                candidates.push(root.join("windows").join("virtual-display"));
+            }
+        }
+    }
+    if let Ok(cwd) = std::env::current_dir() {
+        candidates.push(cwd.join("windows").join("virtual-display"));
+    }
+    // Common Room-PC / developer checkout.
+    if let Ok(profile) = std::env::var("USERPROFILE") {
+        candidates.push(
+            PathBuf::from(profile)
+                .join("Documents")
+                .join("GitHub")
+                .join("computer-link")
+                .join("windows")
+                .join("virtual-display"),
+        );
+    }
+    candidates.into_iter().find(|dir| {
+        dir.join("driver").join("ComputerLinkIdd.vcxproj").is_file()
+            && dir
+                .join("device")
+                .join("ComputerLinkIddDevice.vcxproj")
+                .is_file()
+    })
+}
+
+fn build_package(source: &Path) -> Result<()> {
+    let msbuild = find_msbuild().context(
+        "MSBuild was not found. Install Visual Studio Build Tools with the C++ workload, then use Install driver again.",
+    )?;
+    let out = source.join("out");
+    fs::create_dir_all(&out).ok();
+
+    let device_proj = source.join("device").join("ComputerLinkIddDevice.vcxproj");
+    let driver_proj = source.join("driver").join("ComputerLinkIdd.vcxproj");
+    let inf_src = source.join("driver").join(DRIVER_INF);
+
+    run_msbuild(&msbuild, &device_proj)?;
+    // Developer machines may already have a local toolset shim; never winget-
+    // install the WDK or elevate from Choose Monitor Add.
+    let _ = install_toolset_shim_if_present(source);
+    run_msbuild(&msbuild, &driver_proj).with_context(|| {
+        format!(
+            "MSBuild failed for {DRIVER_DLL}. Install the Windows Driver Kit and VS C++ tools on this PC once, build windows/virtual-display, then use Install driver again."
+        )
+    })?;
+
+    let device_built = source
+        .join("device")
+        .join("x64")
+        .join("Release")
+        .join(DEVICE_EXE);
+    let driver_built = [
+        source
+            .join("driver")
+            .join("x64")
+            .join("Release")
+            .join(DRIVER_DLL),
+        source
+            .join("driver")
+            .join("Release")
+            .join("x64")
+            .join(DRIVER_DLL),
+    ]
+    .into_iter()
+    .find(|p| p.is_file());
+
+    let Some(dll) = driver_built else {
+        bail!("MSBuild finished but {DRIVER_DLL} was not found under the driver project output");
+    };
+    if !device_built.is_file() {
+        bail!("{DEVICE_EXE} was not found after building the device holder");
+    }
+
+    fs::copy(&device_built, out.join(DEVICE_EXE))
+        .with_context(|| format!("copy {}", device_built.display()))?;
+    fs::copy(&dll, out.join(DRIVER_DLL)).with_context(|| format!("copy {}", dll.display()))?;
+    fs::copy(&inf_src, out.join(DRIVER_INF))
+        .with_context(|| format!("copy {}", inf_src.display()))?;
+    Ok(())
+}
+
+/// Best-effort local MSBuild shim; never elevates or downloads packages.
+fn install_toolset_shim_if_present(source: &Path) -> Result<()> {
+    let script = source.join("toolset-shim").join("install-shim.ps1");
+    if !script.is_file() {
+        return Ok(());
+    }
+    let status = Command::new("powershell.exe")
+        .args([
+            "-NoProfile",
+            "-ExecutionPolicy",
+            "Bypass",
+            "-File",
+            &script.display().to_string(),
+        ])
+        .status()
+        .context("run MSBuild driver toolset shim")?;
+    if status.success() {
+        Ok(())
+    } else {
+        // Missing admin rights is fine — shipped hosts use a prebuilt package.
+        log::warn!("toolset shim skipped (exit {status})");
+        Ok(())
+    }
+}
+
+fn find_msbuild() -> Option<PathBuf> {
+    let vswhere =
+        PathBuf::from(r"C:\Program Files (x86)\Microsoft Visual Studio\Installer\vswhere.exe");
+    if vswhere.is_file() {
+        let output = Command::new(&vswhere)
+            .args([
+                "-latest",
+                "-products",
+                "*",
+                "-requires",
+                "Microsoft.Component.MSBuild",
+                "-find",
+                r"MSBuild\**\Bin\MSBuild.exe",
+            ])
+            .output()
+            .ok()?;
+        let path = String::from_utf8_lossy(&output.stdout)
+            .lines()
+            .next()
+            .unwrap_or("")
+            .trim()
+            .to_owned();
+        if !path.is_empty() {
+            return Some(PathBuf::from(path));
+        }
+    }
+    let fallback = PathBuf::from(
+        r"C:\Program Files (x86)\Microsoft Visual Studio\2022\BuildTools\MSBuild\Current\Bin\MSBuild.exe",
+    );
+    fallback.is_file().then_some(fallback)
+}
+
+fn run_msbuild(msbuild: &Path, project: &Path) -> Result<()> {
+    let status = Command::new(msbuild)
+        .args([
+            project.to_str().unwrap_or_default(),
+            "/p:Configuration=Release",
+            "/p:Platform=x64",
+            "/v:minimal",
+            "/nologo",
+        ])
+        .status()
+        .with_context(|| format!("run MSBuild on {}", project.display()))?;
+    if !status.success() {
+        bail!(
+            "MSBuild failed for {} (exit {status})",
+            project
+                .file_name()
+                .and_then(|s| s.to_str())
+                .unwrap_or("project")
+        );
+    }
+    Ok(())
+}
+
+fn is_elevated() -> bool {
+    let output = Command::new("powershell.exe")
+        .args([
+            "-NoProfile",
+            "-Command",
+            "([Security.Principal.WindowsPrincipal][Security.Principal.WindowsIdentity]::GetCurrent()).IsInRole([Security.Principal.WindowsBuiltInRole]::Administrator)",
+        ])
+        .output();
+    matches!(output, Ok(o) if String::from_utf8_lossy(&o.stdout).trim().eq_ignore_ascii_case("True"))
 }
 
 fn foreign_vdd_hint() -> String {
@@ -150,9 +483,10 @@ fn foreign_vdd_hint() -> String {
         let l = n.to_ascii_lowercase();
         l.contains("mikethetech") || l.contains("mttvdd") || l.contains("virtual display driver")
     });
-    let has_parsec = names
-        .lines()
-        .any(|n| n.to_ascii_lowercase().contains("parsec"));
+    let has_parsec = names.lines().any(|n| {
+        let l = n.to_ascii_lowercase();
+        l.contains("parsec virtual") || l.contains("parsecvda") || l.contains("parsec vdd")
+    });
     match (has_mtt, has_parsec) {
         (true, true) => {
             " Uninstall MikeTheTech VDD and Parsec Virtual Display so only Computer Link owns virtual monitors.".into()
@@ -176,7 +510,8 @@ fn driver_installed() -> bool {
             &format!(
                 r#"Get-PnpDevice -ErrorAction SilentlyContinue |
   Where-Object {{
-    $_.InstanceId -match '{HWID_TOKEN}' -or $_.FriendlyName -eq '{FRIENDLY_NAME}'
+    ($_.InstanceId -match '{HWID_TOKEN}' -or $_.FriendlyName -eq '{FRIENDLY_NAME}') -and
+    $_.Status -eq 'OK'
   }} |
   Select-Object -First 1 -ExpandProperty InstanceId"#
             ),
@@ -209,7 +544,6 @@ fn find_package() -> Option<PathBuf> {
             candidates.push(parent.to_path_buf());
         }
     }
-    // Dev tree next to the repo checkout when running a local build.
     if let Ok(cwd) = std::env::current_dir() {
         candidates.push(cwd.join("windows").join("virtual-display").join("out"));
         candidates.push(
@@ -219,6 +553,9 @@ fn find_package() -> Option<PathBuf> {
                 .join("x64")
                 .join("Release"),
         );
+    }
+    if let Some(source) = find_source_tree() {
+        candidates.push(source.join("out"));
     }
     candidates.into_iter().find(|dir| package_complete(dir))
 }
@@ -261,18 +598,6 @@ fn ensure_device_process() -> Result<()> {
     Ok(())
 }
 
-fn register_run_key(device_exe: &Path) -> Result<()> {
-    let script = format!(
-        r#"$path = 'HKCU:\Software\Microsoft\Windows\CurrentVersion\Run'; \
-New-ItemProperty -Path $path -Name '{RUN_VALUE}' -Value '"{}"' -PropertyType String -Force | Out-Null"#,
-        device_exe.display().to_string().replace('\'', "''")
-    );
-    let _ = Command::new("powershell.exe")
-        .args(["-NoProfile", "-Command", &script])
-        .status();
-    Ok(())
-}
-
 fn pipe_alive() -> bool {
     pipe_command("PING").is_ok()
 }
@@ -286,30 +611,42 @@ fn wait_for_pipe(budget: Duration) -> Result<()> {
         let _ = ensure_device_process();
         thread::sleep(Duration::from_millis(250));
     }
-    bail!("timed out waiting for {PIPE_NAME}. Is {DEVICE_EXE} running and the driver loaded?")
+    bail!(
+        "Timed out waiting for the virtual display driver. Use Install driver again, or restart Windows if testsigning was just turned on."
+    )
 }
 
 fn pipe_command(command: &str) -> Result<String> {
-    let mut file = OpenOptions::new()
-        .read(true)
-        .write(true)
-        .open(PIPE_NAME)
-        .with_context(|| format!("open {PIPE_NAME}"))?;
     let payload = if command.ends_with('\n') {
         command.to_owned()
     } else {
         format!("{command}\n")
     };
-    file.write_all(payload.as_bytes())
-        .context("write virtual display pipe")?;
-    let mut buf = vec![0u8; 256];
-    let n = file.read(&mut buf).context("read virtual display pipe")?;
-    let reply = String::from_utf8_lossy(&buf[..n]).trim().to_owned();
-    if reply.starts_with("OK") {
-        Ok(reply)
-    } else {
-        bail!("virtual display pipe: {reply}");
+    let mut last = anyhow::anyhow!("open {PIPE_NAME}");
+    // Retry briefly: the driver accepts one ConnectNamedPipe at a time until the
+    // next listening instance is created (ERROR_PIPE_BUSY = 231).
+    for _ in 0..40 {
+        match OpenOptions::new().read(true).write(true).open(PIPE_NAME) {
+            Ok(mut file) => {
+                file.write_all(payload.as_bytes())
+                    .context("write virtual display pipe")?;
+                let _ = file.flush();
+                let mut buf = vec![0u8; 256];
+                let n = file.read(&mut buf).context("read virtual display pipe")?;
+                let reply = String::from_utf8_lossy(&buf[..n]).trim().to_owned();
+                if reply.starts_with("OK") {
+                    return Ok(reply);
+                }
+                bail!("virtual display pipe: {reply}");
+            }
+            Err(e) if e.raw_os_error() == Some(231) || e.kind() == std::io::ErrorKind::NotFound => {
+                last = e.into();
+                thread::sleep(Duration::from_millis(50));
+            }
+            Err(e) => return Err(e).with_context(|| format!("open {PIPE_NAME}")),
+        }
     }
+    Err(last).with_context(|| format!("open {PIPE_NAME}"))
 }
 
 /// `Command::creation_flags` is Windows-only; keep the helper local.

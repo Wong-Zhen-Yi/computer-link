@@ -1,0 +1,5 @@
+// Stub WPP header so the driver builds without the WDK WPP preprocessor.
+#pragma once
+#ifndef TraceEvents
+#define TraceEvents(...) ((void)0)
+#endif

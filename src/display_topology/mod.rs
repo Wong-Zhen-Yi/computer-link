@@ -50,6 +50,16 @@ pub enum DisplayCommand {
     OpenSettings,
     /// Schedule wake/reconnect restore of the last active preset (background host).
     RestoreWake,
+    /// Move displays on the desktop without changing resolution or refresh.
+    Arrange { positions: Vec<DisplayPosition> },
+}
+
+/// One display's desktop origin for [`DisplayCommand::Arrange`].
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct DisplayPosition {
+    pub path: String,
+    pub x: i32,
+    pub y: i32,
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -345,6 +355,7 @@ pub fn execute(command: DisplayCommand) -> Result<DisplayState> {
             DisplayCommand::Selection { .. }
             | DisplayCommand::Preset { .. }
             | DisplayCommand::Mode { .. }
+            | DisplayCommand::Arrange { .. }
             | DisplayCommand::Keep
             | DisplayCommand::Revert => {
                 bail!(
@@ -601,6 +612,93 @@ async fn request_remote(device: &str, port: u16, command: DisplayCommand) -> Res
     }
 }
 
+/// One panel used by [`snap_moved_monitor`] (path, x, y, width, height, primary).
+pub type ArrangePanel = (String, i32, i32, i32, i32, bool);
+
+/// Snap `moved_path` to an adjoining edge and keep the primary at (0, 0).
+/// Resolution and panel sizes are unchanged; only origins move.
+pub fn snap_moved_monitor(
+    panels: &[ArrangePanel],
+    moved_path: &str,
+    desired_x: i32,
+    desired_y: i32,
+) -> Vec<DisplayPosition> {
+    if panels.is_empty() {
+        return Vec::new();
+    }
+    let mut rects: Vec<(String, i32, i32, i32, i32, bool)> = panels.to_vec();
+    let Some(moved_i) = rects
+        .iter()
+        .position(|(path, ..)| path.eq_ignore_ascii_case(moved_path))
+    else {
+        return rects
+            .into_iter()
+            .map(|(path, x, y, ..)| DisplayPosition { path, x, y })
+            .collect();
+    };
+    let (path, _ox, _oy, w, h, primary) = rects[moved_i].clone();
+    let others: Vec<(i32, i32, i32, i32)> = rects
+        .iter()
+        .enumerate()
+        .filter(|(i, _)| *i != moved_i)
+        .map(|(_, p)| (p.1, p.2, p.3, p.4))
+        .collect();
+    let placed = if others.is_empty() {
+        (0, 0, w, h)
+    } else {
+        place_rect((desired_x, desired_y, w, h), &others)
+    };
+    rects[moved_i] = (path, placed.0, placed.1, w, h, primary);
+
+    let origin = rects
+        .iter()
+        .find(|p| p.5)
+        .or_else(|| rects.iter().find(|p| p.1 == 0 && p.2 == 0))
+        .map(|p| (p.1, p.2))
+        .unwrap_or((rects[0].1, rects[0].2));
+    rects
+        .into_iter()
+        .map(|(path, x, y, ..)| DisplayPosition {
+            path,
+            x: x - origin.0,
+            y: y - origin.1,
+        })
+        .collect()
+}
+
+fn place_rect(
+    desired: (i32, i32, i32, i32),
+    placed: &[(i32, i32, i32, i32)],
+) -> (i32, i32, i32, i32) {
+    let (dx, dy, dw, dh) = desired;
+    let mut candidates = vec![desired];
+    for &(nx, ny, nw, nh) in placed {
+        let y = (ny - dh + 1).max(dy.min(ny + nh - 1));
+        let x = (nx - dw + 1).max(dx.min(nx + nw - 1));
+        candidates.push((nx + nw, y, dw, dh));
+        candidates.push((nx - dw, y, dw, dh));
+        candidates.push((x, ny + nh, dw, dh));
+        candidates.push((x, ny - dh, dw, dh));
+    }
+    candidates
+        .into_iter()
+        .filter(|c| {
+            !placed.iter().any(|n| rects_intersect(*c, *n))
+                && placed.iter().any(|n| rects_touch(*c, *n))
+        })
+        .min_by_key(|c| (c.0 as i64 - dx as i64).abs() + (c.1 as i64 - dy as i64).abs())
+        .unwrap_or(desired)
+}
+
+fn rects_intersect(a: (i32, i32, i32, i32), b: (i32, i32, i32, i32)) -> bool {
+    a.0 < b.0 + b.2 && a.0 + a.2 > b.0 && a.1 < b.1 + b.3 && a.1 + a.3 > b.1
+}
+
+fn rects_touch(a: (i32, i32, i32, i32), b: (i32, i32, i32, i32)) -> bool {
+    ((a.0 + a.2 == b.0 || a.0 == b.0 + b.2) && a.1 < b.1 + b.3 && a.1 + a.3 > b.1)
+        || ((a.1 + a.3 == b.1 || a.1 == b.1 + b.3) && a.0 < b.0 + b.2 && a.0 + a.2 > b.0)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -676,5 +774,29 @@ mod tests {
         assert!(state.supported);
         assert!(!state.mutable);
         assert!(!state.message.is_empty());
+    }
+
+    #[test]
+    fn snap_moved_monitor_closes_gap_and_keeps_primary_origin() {
+        let panels = vec![
+            ("primary".into(), 0, 0, 1920, 1080, true),
+            ("right".into(), 1920, 0, 1920, 1080, false),
+        ];
+        let snapped = snap_moved_monitor(&panels, "right", 2200, 0);
+        assert_eq!(
+            snapped,
+            vec![
+                DisplayPosition {
+                    path: "primary".into(),
+                    x: 0,
+                    y: 0,
+                },
+                DisplayPosition {
+                    path: "right".into(),
+                    x: 1920,
+                    y: 0,
+                },
+            ]
+        );
     }
 }

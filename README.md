@@ -433,17 +433,19 @@ window acts on it.
   launcher is minimized, and while **Choose Monitor** is selected. **Choose
   Monitor** shows that computer's display layout in the same space: **click a
   display** to choose which screen Connect and Preview capture (same as the
-  **Monitor** menu in the connection controls). It also shows Monitor Chooser
-  chrome—per-display on/off, resolution and refresh rate, presets with Save /
-  Next, Identify, Refresh, Open display settings, and Keep/Undo countdown
-  controls—wired over Tailscale (`cl monitors status|refresh|identify|keep|revert`).
+  **Monitor** menu in the connection controls), or **drag** a display on a
+  Windows host to rearrange the desktop without changing resolution or refresh.
+  It also shows Monitor Chooser chrome—per-display on/off, resolution and refresh
+  rate, presets with Save / Next, Identify, Refresh, Open display settings, and
+  Keep/Undo countdown controls—wired over Tailscale
+  (`cl monitors status|refresh|identify|keep|revert`).
   On every host, Choose Monitor lists the layout, lets you pick capture, Identify
   highlights in the launcher, and **Open display settings** opens that OS's display
   panel (Windows, Linux, or macOS). On a Windows Computer Link host the CCD engine
-  also applies enable/disable, resolution, refresh rate, and presets with the same
-  15s Keep/Undo and 5s preset countdowns as Monitor Chooser (including tray presets,
-  Ctrl+Shift+M, and wake restore). Linux and macOS hosts stay read-only for those
-  apply actions and show a short note. It can also add up to four **virtual
+  also applies enable/disable, drag-to-arrange positions, resolution, refresh rate,
+  and presets with the same 15s Keep/Undo and 5s preset countdowns as Monitor
+  Chooser (including tray presets, Ctrl+Shift+M, and wake restore). Linux and
+  macOS hosts stay read-only for those apply actions and show a short note. It can also add up to four **virtual
   displays** (GPU-backed dummy monitors) so you can game without an HDMI/DP dummy
   plug—Windows uses Computer Link’s IddCx driver; Linux prepares managed EDID/connector
   files; macOS shows unsupported. On Windows the host auto-extends the desktop

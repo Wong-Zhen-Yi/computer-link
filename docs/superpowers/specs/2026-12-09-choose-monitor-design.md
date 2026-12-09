@@ -120,10 +120,10 @@ Reuse the Screen card body in `src/gui/screen.rs` — the same `allocate_exact_s
 
 Landed in Computer Link so far:
 
-- Screen-card **Preview | Choose Monitor** toggle; capture selection via layout/chips.
+- Screen-card **Preview | Choose Monitor** toggle; capture selection via layout/chips; drag panels to rearrange desktop positions when `mutable` (resolution/Hz unchanged).
 - Full Monitor Chooser UI chrome in the well (on/off, resolution, Hz, presets, Identify, Refresh, Open display settings, Keep/Undo footer, Save current layout).
 - `src/display_topology/` types, countdown helper, preset JSON store, Monitor Chooser XML import parser, `Request::Displays` / `Reply::DisplayState`, host handler, `cl monitors status|refresh|identify|keep|revert`.
-- Windows CCD engine (`src/display_topology/windows/`): Query/SetDisplayConfig selection apply, EnumDisplaySettingsEx modes, remembered layout, process-owned 5s/15s countdowns, wake restore, `mutable=true`.
+- Windows CCD engine (`src/display_topology/windows/`): Query/SetDisplayConfig selection apply, EnumDisplaySettingsEx modes, `DisplayCommand::Arrange` position apply, remembered layout, process-owned 5s/15s countdowns, wake restore, `mutable=true`.
 - Tray: Monitor presets submenu, Next preset, Ctrl+Shift+M, resume-from-sleep → RestoreWake (not every WM_DISPLAYCHANGE).
 - Virtual GPU displays (separate module) up to four.
 
