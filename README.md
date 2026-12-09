@@ -421,13 +421,17 @@ window acts on it.
   (over Tailscale; its window closes saying which computer disconnected it).
 - **Wake.** When the selected computer is offline and its Wake-on-LAN MAC
   address is saved under **Power…**, **Wake** takes the place of **Connect**.
-- **Screen.** Under the connection controls, the launcher shows a view-only
-  picture of the selected device's screen while it is hosting, refreshed once
-  a second. The host sends a sharp JPEG, at most 2560 pixels wide, and only
-  when the screen changed, so a still screen costs almost nothing. It follows
-  **Connect over** and works while someone else is using that desktop.
-  Double-click it to connect. The picture stops while the launcher is
-  minimized. An older host shows a note asking you to update it. Without a
+- **Screen.** Under the connection controls, the launcher shows the selected
+  device's screen card. Use **Preview** | **Choose Monitor** to switch what
+  fills that card. **Preview** is a view-only picture while the device is
+  hosting, refreshed once a second. The host sends a sharp JPEG, at most 2560
+  pixels wide, and only when the screen changed, so a still screen costs almost
+  nothing. It follows **Connect over** and works while someone else is using
+  that desktop. Double-click it to connect. The picture stops while the
+  launcher is minimized, and while **Choose Monitor** is selected. **Choose
+  Monitor** shows that computer's display layout in the same space (changing
+  which displays are on still needs a Windows host with Choose Monitor
+  support). An older host shows a note asking you to update it. Without a
   picture to show, the card shrinks to a note saying why, such as the device
   being offline or not hosting. If the preview itself fails, that note wraps
   the reason and says it is trying again.

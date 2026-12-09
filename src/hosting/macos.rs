@@ -29,10 +29,10 @@ use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::{UnixListener, UnixStream};
 use tokio::sync::{oneshot, watch};
 
-use super::{State, launch_agent_plist, shutdown_signal};
 use super::control::{
     self, ControlOp, MAX_STATE_BYTES, MAX_TRANSFERS_BYTES, OP_STATUS, OP_STOP, OP_TRANSFERS,
 };
+use super::{State, launch_agent_plist, shutdown_signal};
 use crate::settings::{Settings, atomic_write, data_dir};
 use crate::update::Program;
 

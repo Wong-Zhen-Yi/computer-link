@@ -12,6 +12,7 @@ use anyhow::{Context, Result};
 use eframe::egui;
 
 mod backups;
+mod choose_monitor;
 mod dialogs;
 mod files;
 mod hardware;
@@ -896,6 +897,8 @@ struct Gui {
     profiles: HashMap<String, Profile>,
     /// Per-device monitor name. Missing means the host's default capture.
     monitors: HashMap<String, String>,
+    /// Per-device Screen card mode (`preview` or `choose-monitor`).
+    screen_modes: HashMap<String, screen::ScreenMode>,
     /// Fallback mode for devices without a saved choice yet.
     default_profile: Profile,
     /// "Connect over" for the selected device: its shared choice (`routes`)
@@ -1009,6 +1012,9 @@ impl Gui {
                 .and_then(|json| serde_json::from_str(&json).ok())
                 .unwrap_or_default(),
             monitors: stored("monitors")
+                .and_then(|json| serde_json::from_str(&json).ok())
+                .unwrap_or_default(),
+            screen_modes: stored("screen_modes")
                 .and_then(|json| serde_json::from_str(&json).ok())
                 .unwrap_or_default(),
             default_profile: stored("profile")
@@ -1629,6 +1635,27 @@ impl Gui {
         }
     }
 
+    /// Screen card mode for `device` (Preview by default).
+    fn screen_mode_for(&self, device: &str) -> screen::ScreenMode {
+        let key = device.trim().to_ascii_lowercase();
+        self.screen_modes
+            .get(&key)
+            .copied()
+            .unwrap_or(screen::ScreenMode::Preview)
+    }
+
+    fn set_screen_mode_for(&mut self, device: &str, mode: screen::ScreenMode) {
+        let key = device.trim().to_ascii_lowercase();
+        if key.is_empty() {
+            return;
+        }
+        if mode == screen::ScreenMode::Preview {
+            self.screen_modes.remove(&key);
+        } else {
+            self.screen_modes.insert(key, mode);
+        }
+    }
+
     /// The host's index for the monitor saved for `device`, when that monitor
     /// is in the latest probe.
     fn monitor_index(&self, device: &str) -> Option<u32> {
@@ -2055,6 +2082,9 @@ impl eframe::App for Gui {
         }
         if let Ok(json) = serde_json::to_string(&self.monitors) {
             storage.set_string("monitors", json);
+        }
+        if let Ok(json) = serde_json::to_string(&self.screen_modes) {
+            storage.set_string("screen_modes", json);
         }
         storage.set_string("route", self.route.as_arg().into());
         storage.set_string("remote_port", self.remote_port.to_string());

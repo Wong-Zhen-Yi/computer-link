@@ -6,6 +6,7 @@ use eframe::egui::{
     self, Color32, CornerRadius, CursorIcon, Rect, RichText, Role, Sense, Stroke, StrokeKind,
     TextureOptions, Ui, Vec2, WidgetInfo, vec2,
 };
+use serde::{Deserialize, Serialize};
 
 use super::widgets::{self, Icon};
 use super::{Gui, LOCAL_NETWORK_LABEL, theme};
@@ -14,6 +15,15 @@ use crate::preview::{self, Status};
 
 /// Without news from the host for this long, the picture is marked as old.
 const STALE: Duration = Duration::from_secs(4);
+
+/// What the Screen card shows for the selected device.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[serde(rename_all = "kebab-case")]
+pub(super) enum ScreenMode {
+    #[default]
+    Preview,
+    ChooseMonitor,
+}
 
 /// The preview of one host's screen and the picture shown from it.
 pub(super) struct Preview {
@@ -86,8 +96,15 @@ impl Gui {
     ) {
         let target = self.selection.device.clone();
         let ctx = ui.ctx().clone();
+        let mut mode = self.screen_mode_for(&target);
+        let choose = mode == ScreenMode::ChooseMonitor;
         let shown = available && !target.is_empty();
-        self.follow_preview(&ctx, shown.then_some(target.as_str()));
+        // Pause the JPEG preview while Choose Monitor owns the well.
+        if choose {
+            self.follow_preview(&ctx, None);
+        } else {
+            self.follow_preview(&ctx, shown.then_some(target.as_str()));
+        }
         if let Some(p) = &mut self.preview
             && let Some(picture) = p.viewer.take_picture()
         {
@@ -105,6 +122,21 @@ impl Gui {
             }
         }
         let status = self.preview.as_ref().map(|p| p.viewer.status());
+        let (displays, os) = {
+            let tailnet = self.tailnet.lock().unwrap();
+            let device = tailnet
+                .devices
+                .iter()
+                .find(|candidate| candidate.node.matches_name(&target));
+            (
+                device
+                    .map(|device| device.displays.clone())
+                    .unwrap_or_default(),
+                device
+                    .map(|device| device.node.os.clone())
+                    .unwrap_or_default(),
+            )
+        };
 
         widgets::card(ui, Some(height), |ui| {
             widgets::card_header(
@@ -112,7 +144,7 @@ impl Gui {
                 Some(Icon::Monitor),
                 "Screen",
                 |ui| {
-                    if let (Some((status, _)), Some(p)) = (&status, &self.preview) {
+                    if !choose && let (Some((status, _)), Some(p)) = (&status, &self.preview) {
                         status_label(ui, status, p.screen);
                     }
                 },
@@ -124,9 +156,39 @@ impl Gui {
                     }
                 },
             );
+            ui.horizontal(|ui| {
+                ui.add_space(14.0);
+                widgets::segmented(
+                    ui,
+                    &mut mode,
+                    &[
+                        (
+                            ScreenMode::Preview,
+                            "Preview",
+                            "Live picture of the selected computer",
+                        ),
+                        (
+                            ScreenMode::ChooseMonitor,
+                            "Choose Monitor",
+                            "Arrange which displays are on, and their resolution",
+                        ),
+                    ],
+                );
+            });
+            ui.add_space(4.0);
+            if mode != self.screen_mode_for(&target) {
+                self.set_screen_mode_for(&target, mode);
+            }
+            let choose = mode == ScreenMode::ChooseMonitor;
 
             let least = if available { 120.0 } else { 96.0 };
             let picture = ui.available_height().max(least);
+            if choose {
+                let (rect, _) =
+                    ui.allocate_exact_size(vec2(ui.available_width(), picture), Sense::hover());
+                self.choose_monitor_well(ui, rect, &target, &displays, &os);
+                return;
+            }
             let sense = if shown && can_connect {
                 Sense::click()
             } else {
@@ -378,5 +440,51 @@ mod tests {
             vec2(400.0, 225.0)
         ));
         assert_eq!(fit_inside([0, 0], vec2(400.0, 900.0)), vec2(400.0, 900.0));
+    }
+
+    #[test]
+    fn screen_mode_defaults_to_preview() {
+        assert_eq!(ScreenMode::default(), ScreenMode::Preview);
+        assert_eq!(
+            serde_json::to_string(&ScreenMode::ChooseMonitor).unwrap(),
+            "\"choose-monitor\""
+        );
+    }
+
+    #[test]
+    fn screen_card_offers_preview_and_choose_monitor() {
+        let ctx = egui::Context::default();
+        theme::apply(&ctx);
+        let mut app = Gui::new(&eframe::CreationContext::_new_kittest(ctx.clone())).unwrap();
+        app.selection.device = "room-pc".into();
+        let mut output = ctx.run_ui(
+            egui::RawInput {
+                screen_rect: Some(Rect::from_min_size(
+                    egui::Pos2::ZERO,
+                    vec2(980.0, 520.0),
+                )),
+                ..Default::default()
+            },
+            |ui| {
+                app.screen_card(ui, true, true, false, 360.0, "offline");
+            },
+        );
+        let texts: Vec<_> = output
+            .shapes
+            .iter()
+            .filter_map(|shape| match &shape.shape {
+                egui::Shape::Text(text) => Some(text.galley.job.text.clone()),
+                _ => None,
+            })
+            .collect();
+        output.textures_delta.clear();
+        assert!(
+            texts.iter().any(|text| text == "Preview"),
+            "Preview toggle missing; got {texts:?}"
+        );
+        assert!(
+            texts.iter().any(|text| text == "Choose Monitor"),
+            "Choose Monitor toggle missing; got {texts:?}"
+        );
     }
 }

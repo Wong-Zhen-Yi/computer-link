@@ -1393,11 +1393,14 @@ mod element_tests {
         ] {
             assert!(super::is_macos_loopback_device(loopback), "{loopback}");
         }
-        for mic in ["MacBook Pro Microphone", "USB Audio Device", "Built-in Input"] {
+        for mic in [
+            "MacBook Pro Microphone",
+            "USB Audio Device",
+            "Built-in Input",
+        ] {
             assert!(!super::is_macos_loopback_device(mic), "{mic}");
         }
     }
-
 
     #[test]
     fn configure_client_audio_adapts_queue_and_configures_wrapped_sink() -> anyhow::Result<()> {

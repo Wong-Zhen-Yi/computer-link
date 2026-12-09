@@ -108,7 +108,6 @@ fn xml_escape(text: &str) -> String {
         .replace('\'', "&apos;")
 }
 
-
 #[cfg(target_os = "linux")]
 mod linux;
 #[cfg(target_os = "linux")]
