@@ -974,6 +974,10 @@ struct Gui {
     virtual_display_error: Option<String>,
     /// True when the in-flight virtual-display command may change the host layout.
     virtual_display_needs_probe: bool,
+    /// Probed screen count while virtual count was 0 (or inferred after virtuals
+    /// appeared). Choose Monitor uses this so Add does not relabel a physical
+    /// monitor as virtual on multi-monitor hosts.
+    virtual_physical_baseline: std::collections::HashMap<String, usize>,
     /// Latest Choose Monitor topology state, and any in-flight request.
     display_topology: Option<crate::display_topology::DisplayState>,
     display_topology_for: String,
@@ -1111,6 +1115,7 @@ impl Gui {
             virtual_display_job: task::BgTask::default(),
             virtual_display_error: None,
             virtual_display_needs_probe: false,
+            virtual_physical_baseline: std::collections::HashMap::new(),
             display_topology: None,
             display_topology_for: String::new(),
             display_topology_job: task::BgTask::default(),

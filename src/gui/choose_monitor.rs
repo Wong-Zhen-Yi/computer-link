@@ -175,7 +175,9 @@ impl Gui {
         } else {
             VirtualDisplayState::default()
         };
-        let monitors = compose_monitors(displays, &virtual_state, &topology);
+        self.note_virtual_physical_baseline(target, displays, &virtual_state);
+        let baseline = self.virtual_physical_baseline.get(target).copied();
+        let monitors = compose_monitors(displays, &virtual_state, &topology, baseline);
         let topology_ready = can_topology && self.display_topology_for == target;
         let mutable = topology.mutable && topology_ready;
         let pending_change = topology_ready && topology.pending.is_some();
@@ -1020,6 +1022,31 @@ impl Gui {
         self.virtual_display_command(ctx, target, VirtualDisplayCommand::Status);
     }
 
+    /// Remember how many probed screens are physical for this device.
+    fn note_virtual_physical_baseline(
+        &mut self,
+        target: &str,
+        displays: &HostDisplays,
+        virtual_state: &VirtualDisplayState,
+    ) {
+        let screens = displays.screens.len();
+        if virtual_state.count == 0 {
+            self.virtual_physical_baseline
+                .insert(target.to_owned(), screens);
+            return;
+        }
+        if self.virtual_physical_baseline.contains_key(target) {
+            return;
+        }
+        // Cold start with virtuals already active: only infer a baseline when
+        // the host says those virtuals are actually in the probe.
+        if virtuals_likely_in_probe(virtual_state, screens) {
+            let base = screens.saturating_sub(virtual_state.count as usize);
+            self.virtual_physical_baseline
+                .insert(target.to_owned(), base);
+        }
+    }
+
     fn virtual_display_command(
         &mut self,
         ctx: &egui::Context,
@@ -1265,23 +1292,54 @@ impl LayoutMonitor {
     }
 }
 
+/// Whether virtual-display status indicates the host probe already lists them.
+fn virtuals_likely_in_probe(state: &VirtualDisplayState, screen_count: usize) -> bool {
+    if !state.installed || state.count == 0 || screen_count <= state.count as usize {
+        return false;
+    }
+    let msg = state.message.to_ascii_lowercase();
+    if msg.contains("not installed")
+        || msg.contains("has not extended")
+        || msg.contains("not active")
+        || msg.contains("requested virtual displays are not active")
+    {
+        return false;
+    }
+    msg.contains("desktop is extended")
+        || msg.contains("active with")
+        || (msg.contains("forced:") && !msg.contains("forced: none"))
+}
+
+/// How many trailing probed screens to treat as virtual.
+///
+/// Without a physical baseline, never relabel: a 3-monitor host with one
+/// pending virtual used to hit `screens > virtual_count` and mark the third
+/// physical screen as virtual instead of drawing a fourth pending panel.
+fn virtual_claim_count(
+    screen_count: usize,
+    virtual_count: usize,
+    physical_baseline: Option<usize>,
+) -> usize {
+    if virtual_count == 0 || screen_count == 0 {
+        return 0;
+    }
+    let Some(base) = physical_baseline else {
+        return 0;
+    };
+    screen_count.saturating_sub(base).min(virtual_count)
+}
+
 /// Builds layout panels from probed screens plus active virtual displays.
 fn compose_monitors(
     displays: &HostDisplays,
     virtual_state: &VirtualDisplayState,
     topology: &DisplayState,
+    physical_baseline: Option<usize>,
 ) -> Vec<LayoutMonitor> {
     let modes = virtual_modes(virtual_state);
     let virtual_count = modes.len();
     let screens = &displays.screens;
-    // Claim trailing HostDisplays entries as virtual only once the host lists
-    // more screens than the virtual count (virtuals appeared in the probe).
-    // Otherwise keep probed screens physical and draw pending virtuals beside them.
-    let claimable = if virtual_count > 0 && screens.len() > virtual_count {
-        virtual_count
-    } else {
-        0
-    };
+    let claimable = virtual_claim_count(screens.len(), virtual_count, physical_baseline);
     let split = screens.len().saturating_sub(claimable);
 
     let mut monitors = Vec::with_capacity(screens.len() + virtual_count);
@@ -1670,7 +1728,42 @@ mod tests {
     }
 
     #[test]
-    fn compose_marks_trailing_probed_screens_as_virtual() {
+    fn compose_marks_trailing_probed_screens_as_virtual_with_baseline() {
+        let displays = HostDisplays {
+            whole: false,
+            screens: vec![
+                host(r"\\.\DISPLAY1", 0, 0, true),
+                host(r"\\.\DISPLAY2", 1, 1920, false),
+                host(r"\\.\DISPLAY3", 2, 3840, false),
+            ],
+        };
+        let virtual_state = VirtualDisplayState {
+            supported: true,
+            installed: true,
+            count: 1,
+            max: MAX,
+            gpu: String::new(),
+            displays: vec![VirtualDisplayInfo {
+                index: 0,
+                width: 1920,
+                height: 1080,
+                hz: 60,
+            }],
+            message: "Virtual Display Driver active with 1 virtual display(s); Windows desktop is extended.".into(),
+        };
+        // Two physical monitors before Add; third screen is the new virtual.
+        let monitors = compose_monitors(&displays, &virtual_state, &empty_topology(), Some(2));
+        assert_eq!(monitors.len(), 3);
+        assert!(!monitors[0].is_virtual);
+        assert!(!monitors[1].is_virtual);
+        assert!(monitors[2].is_virtual);
+        assert_eq!(monitors[2].virtual_number, Some(1));
+        assert_eq!(monitors[2].capture_name.as_deref(), Some(r"\\.\DISPLAY3"));
+        assert!(monitors[2].chip_label().contains("virtual"));
+    }
+
+    #[test]
+    fn compose_keeps_three_physical_and_draws_pending_virtual() {
         let displays = HostDisplays {
             whole: false,
             screens: vec![
@@ -1693,14 +1786,44 @@ mod tests {
             }],
             message: String::new(),
         };
-        let monitors = compose_monitors(&displays, &virtual_state, &empty_topology());
-        assert_eq!(monitors.len(), 3);
-        assert!(!monitors[0].is_virtual);
-        assert!(!monitors[1].is_virtual);
-        assert!(monitors[2].is_virtual);
-        assert_eq!(monitors[2].virtual_number, Some(1));
-        assert_eq!(monitors[2].capture_name.as_deref(), Some(r"\\.\DISPLAY3"));
-        assert!(monitors[2].chip_label().contains("virtual"));
+        // Baseline 3: Add has not produced a fourth screen yet.
+        let monitors = compose_monitors(&displays, &virtual_state, &empty_topology(), Some(3));
+        assert_eq!(monitors.len(), 4);
+        assert!(monitors.iter().take(3).all(|m| !m.is_virtual));
+        assert!(monitors[3].is_virtual);
+        assert!(monitors[3].capture_name.is_none());
+        assert_eq!(monitors[3].short_label(), "Virtual 1");
+    }
+
+    #[test]
+    fn compose_without_baseline_does_not_relabel_physical_screens() {
+        let displays = HostDisplays {
+            whole: false,
+            screens: vec![
+                host(r"\\.\DISPLAY1", 0, 0, true),
+                host(r"\\.\DISPLAY2", 1, 1920, false),
+                host(r"\\.\DISPLAY3", 2, 3840, false),
+            ],
+        };
+        let virtual_state = VirtualDisplayState {
+            supported: true,
+            installed: false,
+            count: 1,
+            max: MAX,
+            gpu: String::new(),
+            displays: vec![VirtualDisplayInfo {
+                index: 0,
+                width: 1920,
+                height: 1080,
+                hz: 60,
+            }],
+            message: "Virtual Display Driver is not installed.".into(),
+        };
+        let monitors = compose_monitors(&displays, &virtual_state, &empty_topology(), None);
+        assert_eq!(monitors.len(), 4);
+        assert!(monitors.iter().take(3).all(|m| !m.is_virtual));
+        assert!(monitors[3].is_virtual);
+        assert!(monitors[3].capture_name.is_none());
     }
 
     #[test]
@@ -1731,7 +1854,7 @@ mod tests {
             ],
             message: String::new(),
         };
-        let monitors = compose_monitors(&displays, &virtual_state, &empty_topology());
+        let monitors = compose_monitors(&displays, &virtual_state, &empty_topology(), Some(1));
         assert_eq!(monitors.len(), 3);
         assert!(!monitors[0].is_virtual);
         assert_eq!(monitors[0].capture_name.as_deref(), Some("HDMI-0"));
@@ -1766,9 +1889,9 @@ mod tests {
                 height: 1080,
                 hz: 60,
             }],
-            message: String::new(),
+            message: "Virtual Display Driver active with 1 virtual display(s); Windows desktop is extended.".into(),
         };
-        let monitors = compose_monitors(&displays, &virtual_state, &empty_topology());
+        let monitors = compose_monitors(&displays, &virtual_state, &empty_topology(), Some(2));
         assert_eq!(monitors.iter().filter(|m| m.is_virtual).count(), 1);
         assert!(!monitors[0].is_virtual);
         assert!(!monitors[1].is_virtual);
@@ -1792,10 +1915,33 @@ mod tests {
             }],
             message: String::new(),
         };
-        let monitors = compose_monitors(&displays, &virtual_state, &empty_topology());
+        let monitors = compose_monitors(&displays, &virtual_state, &empty_topology(), Some(0));
         assert_eq!(monitors.len(), 1);
         assert!(monitors[0].is_virtual);
         assert!(monitors[0].capture_name.is_none());
         assert_eq!(monitors[0].short_label(), "Virtual 1");
+    }
+
+    #[test]
+    fn virtuals_likely_in_probe_requires_success_signal() {
+        let mut state = VirtualDisplayState {
+            supported: true,
+            installed: true,
+            count: 1,
+            max: MAX,
+            gpu: String::new(),
+            displays: vec![VirtualDisplayInfo {
+                index: 0,
+                width: 1920,
+                height: 1080,
+                hz: 60,
+            }],
+            message: "Virtual Display Driver active with 1 virtual display(s); Windows desktop is extended.".into(),
+        };
+        assert!(virtuals_likely_in_probe(&state, 4));
+        assert!(!virtuals_likely_in_probe(&state, 1));
+        state.message = "Virtual Display Driver is not installed.".into();
+        state.installed = false;
+        assert!(!virtuals_likely_in_probe(&state, 4));
     }
 }
