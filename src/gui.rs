@@ -992,8 +992,8 @@ struct Gui {
     show_save_preset: bool,
     /// Highlight layout numbers after Identify.
     identify_until: Option<std::time::Instant>,
-    /// Live drag of a Choose Monitor panel: path, live x/y, start x/y.
-    layout_drag: Option<(String, i32, i32, i32, i32)>,
+    /// Live drag of a Choose Monitor panel (pointer-tracked, like Windows Settings).
+    layout_drag: Option<crate::gui::choose_monitor::LayoutDrag>,
     load: Option<LoadWatch>,
     log: Log,
     show_log: bool,

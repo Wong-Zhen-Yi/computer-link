@@ -88,9 +88,15 @@ impl Gui {
         child.set_clip_rect(scroll_rect);
         child.spacing_mut().item_spacing = vec2(8.0, 8.0);
 
+        // Wheel/scrollbar only — drag must rearrange monitors, not scroll the well.
         egui::ScrollArea::vertical()
             .id_salt(("choose-monitor-scroll", target))
             .auto_shrink([false, false])
+            .scroll_source(egui::scroll_area::ScrollSource {
+                scroll_bar: true,
+                drag: egui::scroll_area::DragScroll::Never,
+                mouse_wheel: true,
+            })
             .show(&mut child, |ui| {
                 self.choose_monitor_body(ui, target, displays, os, capabilities);
             });
@@ -252,19 +258,23 @@ impl Gui {
             };
             ui.label(RichText::new(capture_note).small().color(theme::TEXT));
 
-            let layout_h = 168.0_f32.min(ui.available_height().max(96.0));
+            let layout_h = if editable {
+                220.0_f32.min(ui.available_height().max(140.0))
+            } else {
+                168.0_f32.min(ui.available_height().max(96.0))
+            };
             let (layout_rect, _) =
                 ui.allocate_exact_size(vec2(ui.available_width(), layout_h), Sense::hover());
             let mut paint_monitors = monitors.clone();
-            if let Some((path, x, y, ..)) = &self.layout_drag
+            if let Some(drag) = &self.layout_drag
                 && let Some(monitor) = paint_monitors.iter_mut().find(|m| {
                     m.path
                         .as_deref()
-                        .is_some_and(|p| p.eq_ignore_ascii_case(path))
+                        .is_some_and(|p| p.eq_ignore_ascii_case(&drag.path))
                 })
             {
-                monitor.x = *x;
-                monitor.y = *y;
+                monitor.x = drag.live_x;
+                monitor.y = drag.live_y;
             }
             match interactive_layout(
                 ui,
@@ -344,7 +354,7 @@ impl Gui {
         } else if mutable {
             ui.label(
                 RichText::new(
-                    "Drag monitors above to rearrange. On/off, resolution, refresh, and presets stay below — modes keep their current order.",
+                    "Drag monitors above to rearrange like Windows Settings. Resolution and refresh stay the same; Keep/Undo confirms the layout.",
                 )
                 .small()
                 .color(theme::MUTED),
@@ -1291,6 +1301,19 @@ enum LayoutAction {
     Arrange(Vec<DisplayPosition>),
 }
 
+/// Pointer-tracked rearrange gesture (Windows Settings style).
+#[derive(Debug, Clone)]
+pub(super) struct LayoutDrag {
+    pub path: String,
+    pub live_x: i32,
+    pub live_y: i32,
+    pub start_x: i32,
+    pub start_y: i32,
+    /// Pointer offset from the panel origin, in desktop pixels.
+    pub grab_dx: f32,
+    pub grab_dy: f32,
+}
+
 /// One panel in the Choose Monitor layout: a host-reported screen and/or a virtual display.
 #[derive(Debug, Clone, PartialEq, Eq)]
 struct LayoutMonitor {
@@ -1388,6 +1411,9 @@ fn virtual_claim_count(
 }
 
 /// Builds layout panels from probed screens plus active virtual displays.
+///
+/// When the host CCD topology lists active paths, those panels are the source of
+/// truth for positions and rearrange identity (same model as Windows Settings).
 fn compose_monitors(
     displays: &HostDisplays,
     virtual_state: &VirtualDisplayState,
@@ -1397,6 +1423,16 @@ fn compose_monitors(
     let modes = virtual_modes(virtual_state);
     let virtual_count = modes.len();
     let screens = &displays.screens;
+
+    let topology_active: Vec<&TopologyMonitor> = topology
+        .monitors
+        .iter()
+        .filter(|m| m.active && !m.path.is_empty() && m.width > 0 && m.height > 0)
+        .collect();
+    if !topology_active.is_empty() {
+        return compose_from_topology(displays, &topology_active, &modes, physical_baseline);
+    }
+
     let claimable = virtual_claim_count(screens.len(), virtual_count, physical_baseline);
     let split = screens.len().saturating_sub(claimable);
 
@@ -1410,10 +1446,7 @@ fn compose_monitors(
         } else {
             None
         };
-        let topology_match = topology
-            .monitors
-            .iter()
-            .find(|m| m.capture_name == screen.name || m.path == screen.name);
+        let topology_match = match_topology_monitor(topology, screen);
         let number = topology_match
             .map(|m| m.number)
             .unwrap_or((i as u32).saturating_add(1));
@@ -1435,6 +1468,83 @@ fn compose_monitors(
         });
     }
 
+    append_pending_virtuals(&mut monitors, &modes, matched_virtual);
+    monitors
+}
+
+fn compose_from_topology(
+    displays: &HostDisplays,
+    topology_active: &[&TopologyMonitor],
+    modes: &[VirtualDisplayInfo],
+    physical_baseline: Option<usize>,
+) -> Vec<LayoutMonitor> {
+    let screens = &displays.screens;
+    let claimable = virtual_claim_count(screens.len(), modes.len(), physical_baseline);
+    let split = screens.len().saturating_sub(claimable);
+    let mut used_screens = vec![false; screens.len()];
+    let mut monitors = Vec::with_capacity(topology_active.len() + modes.len());
+    let mut matched_virtual = 0usize;
+
+    for topo in topology_active {
+        // Match unused probe screens by GDI name, then by desktop geometry.
+        let screen_i = screens.iter().enumerate().position(|(i, screen)| {
+            if used_screens[i] {
+                return false;
+            }
+            names_match(&topo.capture_name, &screen.name)
+                || (topo.x == screen.x
+                    && topo.y == screen.y
+                    && topo.width == screen.width
+                    && topo.height == screen.height)
+        });
+        let (capture_name, label, is_virtual, virtual_number) = if let Some(i) = screen_i {
+            used_screens[i] = true;
+            let is_virtual = i >= split && claimable > 0;
+            let virtual_number = if is_virtual {
+                matched_virtual += 1;
+                Some(matched_virtual as u8)
+            } else {
+                None
+            };
+            (
+                Some(screens[i].name.clone()),
+                crate::displays::friendly_name(&screens[i]),
+                is_virtual,
+                virtual_number,
+            )
+        } else {
+            let label = if topo.label.is_empty() {
+                format!("Display {}", topo.number)
+            } else {
+                topo.label.clone()
+            };
+            (None, label, false, None)
+        };
+        // CCD geometry is the rearrange source of truth (Windows Settings model).
+        monitors.push(LayoutMonitor {
+            path: Some(topo.path.clone()),
+            capture_name,
+            label,
+            x: topo.x,
+            y: topo.y,
+            width: topo.width,
+            height: topo.height,
+            primary: topo.primary,
+            is_virtual,
+            virtual_number,
+            layout_number: topo.number,
+        });
+    }
+
+    append_pending_virtuals(&mut monitors, modes, matched_virtual);
+    monitors
+}
+
+fn append_pending_virtuals(
+    monitors: &mut Vec<LayoutMonitor>,
+    modes: &[VirtualDisplayInfo],
+    matched_virtual: usize,
+) {
     let mut next_x = monitors
         .iter()
         .map(|m| m.x + m.width as i32)
@@ -1460,7 +1570,29 @@ fn compose_monitors(
         });
         next_x += mode.width.max(1) as i32 + 80;
     }
-    monitors
+}
+
+fn names_match(a: &str, b: &str) -> bool {
+    !a.is_empty() && a.eq_ignore_ascii_case(b)
+}
+
+fn match_topology_monitor<'a>(
+    topology: &'a DisplayState,
+    screen: &crate::proto::HostDisplay,
+) -> Option<&'a TopologyMonitor> {
+    topology
+        .monitors
+        .iter()
+        .find(|m| names_match(&m.capture_name, &screen.name) || names_match(&m.path, &screen.name))
+        .or_else(|| {
+            topology.monitors.iter().find(|m| {
+                m.active
+                    && m.x == screen.x
+                    && m.y == screen.y
+                    && m.width == screen.width
+                    && m.height == screen.height
+            })
+        })
 }
 
 fn virtual_modes(virtual_state: &VirtualDisplayState) -> Vec<VirtualDisplayInfo> {
@@ -1483,7 +1615,7 @@ struct LayoutInteract<'a> {
     selected: Option<&'a str>,
     identify: bool,
     arrange_enabled: bool,
-    drag: &'a mut Option<(String, i32, i32, i32, i32)>,
+    drag: &'a mut Option<LayoutDrag>,
 }
 
 /// Draws the host layout; click selects capture, drag rearranges when enabled.
@@ -1499,7 +1631,27 @@ fn interactive_layout(ui: &mut Ui, rect: Rect, interact: LayoutInteract<'_>) -> 
     let painter = ui.painter_at(rect);
     painter.rect_filled(rect, CornerRadius::same(4), theme::PANEL);
 
-    let Some(bounds) = union_bounds(monitors) else {
+    // While dragging, keep the canvas large enough for the free position so the
+    // panel does not clamp against a shrinking union-bounds scale.
+    let bounds_monitors: Vec<LayoutMonitor> = if let Some(active) = drag.as_ref() {
+        originals
+            .iter()
+            .cloned()
+            .map(|mut m| {
+                if m.path
+                    .as_deref()
+                    .is_some_and(|p| p.eq_ignore_ascii_case(&active.path))
+                {
+                    m.x = active.live_x;
+                    m.y = active.live_y;
+                }
+                m
+            })
+            .collect()
+    } else {
+        monitors.to_vec()
+    };
+    let Some(bounds) = union_bounds(&bounds_monitors) else {
         return LayoutAction::None;
     };
     let pad = 10.0;
@@ -1516,7 +1668,60 @@ fn interactive_layout(ui: &mut Ui, rect: Rect, interact: LayoutInteract<'_>) -> 
         inner.center().y - drawn.y / 2.0 - bounds.min.y * scale,
     );
 
+    let pointer = ui.input(|i| i.pointer.interact_pos());
+    let pointer_down = ui.input(|i| i.pointer.any_down());
     let mut action = LayoutAction::None;
+
+    // Finish / update an in-flight drag from the global pointer so a moving
+    // hit-rect cannot lose the grab (Windows Settings behavior).
+    if let Some(active) = drag.as_mut() {
+        if pointer_down {
+            if let Some(pos) = pointer {
+                let desktop_x = (pos.x - origin.x) / scale;
+                let desktop_y = (pos.y - origin.y) / scale;
+                // Free-drag while held; snap to an adjoining edge only on drop.
+                active.live_x = (desktop_x - active.grab_dx).round() as i32;
+                active.live_y = (desktop_y - active.grab_dy).round() as i32;
+                ui.ctx().set_cursor_icon(egui::CursorIcon::Grabbing);
+                ui.ctx().request_repaint();
+            }
+        } else {
+            let finished = drag.take().expect("drag was Some");
+            let traveled = (finished.live_x - finished.start_x).abs() > 8
+                || (finished.live_y - finished.start_y).abs() > 8;
+            if traveled {
+                let panels: Vec<_> = originals
+                    .iter()
+                    .filter_map(|m| {
+                        let path = m.path.clone()?;
+                        let (x, y) = if path.eq_ignore_ascii_case(&finished.path) {
+                            (finished.live_x, finished.live_y)
+                        } else {
+                            (m.x, m.y)
+                        };
+                        Some((path, x, y, m.width as i32, m.height as i32, m.primary))
+                    })
+                    .collect();
+                let positions = display_topology::snap_moved_monitor(
+                    &panels,
+                    &finished.path,
+                    finished.live_x,
+                    finished.live_y,
+                );
+                if !positions.is_empty() {
+                    action = LayoutAction::Arrange(positions);
+                }
+            } else if let Some(monitor) = originals.iter().find(|m| {
+                m.path
+                    .as_deref()
+                    .is_some_and(|p| p.eq_ignore_ascii_case(&finished.path))
+            }) && let Some(name) = monitor.capture_name.clone()
+            {
+                action = LayoutAction::Capture(name);
+            }
+        }
+    }
+
     for (i, monitor) in monitors.iter().enumerate() {
         let at = Rect::from_min_size(
             pos2(
@@ -1527,6 +1732,12 @@ fn interactive_layout(ui: &mut Ui, rect: Rect, interact: LayoutInteract<'_>) -> 
         );
         let selectable = monitor.capture_name.is_some();
         let can_drag = arrange_enabled && monitor.path.is_some();
+        let dragging_this = drag.as_ref().is_some_and(|d| {
+            monitor
+                .path
+                .as_deref()
+                .is_some_and(|p| p.eq_ignore_ascii_case(&d.path))
+        });
         let sense = if can_drag {
             Sense::click_and_drag()
         } else if selectable {
@@ -1550,11 +1761,16 @@ fn interactive_layout(ui: &mut Ui, rect: Rect, interact: LayoutInteract<'_>) -> 
         let response = ui
             .interact(
                 at,
-                ui.scope_id()
-                    .with(("choose-monitor-screen", i, monitor.label.as_str())),
+                ui.scope_id().with((
+                    "choose-monitor-screen",
+                    i,
+                    monitor.path.as_deref().unwrap_or(monitor.label.as_str()),
+                )),
                 sense,
             )
-            .on_hover_cursor(if can_drag {
+            .on_hover_cursor(if dragging_this {
+                egui::CursorIcon::Grabbing
+            } else if can_drag {
                 egui::CursorIcon::Grab
             } else if selectable {
                 egui::CursorIcon::PointingHand
@@ -1572,13 +1788,13 @@ fn interactive_layout(ui: &mut Ui, rect: Rect, interact: LayoutInteract<'_>) -> 
             theme::ACCENT.gamma_multiply(0.25)
         } else if monitor.is_virtual {
             theme::ACCENT.gamma_multiply(0.12)
-        } else if response.hovered() || response.dragged() {
+        } else if response.hovered() || dragging_this {
             theme::PANEL
         } else {
             theme::BG
         };
         painter.rect_filled(at, CornerRadius::same(3), fill);
-        let stroke_color = if identify || is_selected || monitor.primary || response.dragged() {
+        let stroke_color = if identify || is_selected || monitor.primary || dragging_this {
             theme::ACCENT
         } else if monitor.is_virtual {
             theme::ACCENT.gamma_multiply(0.7)
@@ -1589,7 +1805,7 @@ fn interactive_layout(ui: &mut Ui, rect: Rect, interact: LayoutInteract<'_>) -> 
             at,
             CornerRadius::same(3),
             Stroke::new(
-                if is_selected || identify || response.dragged() {
+                if is_selected || identify || dragging_this {
                     2.0
                 } else {
                     1.5
@@ -1623,59 +1839,44 @@ fn interactive_layout(ui: &mut Ui, rect: Rect, interact: LayoutInteract<'_>) -> 
         );
         painter.galley(text_pos, galley, theme::TEXT);
 
-        if can_drag && let Some(path) = monitor.path.as_deref() {
-            if response.drag_started() {
-                let (start_x, start_y) = originals
-                    .iter()
-                    .find(|m| {
-                        m.path
-                            .as_deref()
-                            .is_some_and(|p| p.eq_ignore_ascii_case(path))
-                    })
-                    .map(|m| (m.x, m.y))
-                    .unwrap_or((monitor.x, monitor.y));
-                *drag = Some((path.to_owned(), start_x, start_y, start_x, start_y));
-            }
-            if response.dragged()
-                && let Some(entry) = drag.as_mut()
-                && entry.0.eq_ignore_ascii_case(path)
-            {
-                let delta = response.drag_delta();
-                entry.1 += (delta.x / scale).round() as i32;
-                entry.2 += (delta.y / scale).round() as i32;
-                ui.ctx().request_repaint();
-            }
-            if response.drag_stopped()
-                && let Some((drag_path, live_x, live_y, start_x, start_y)) = drag.take()
-                && drag_path.eq_ignore_ascii_case(path)
-            {
-                let traveled = (live_x - start_x).abs() > 8 || (live_y - start_y).abs() > 8;
-                if traveled {
-                    let panels: Vec<_> = monitors
-                        .iter()
-                        .filter_map(|m| {
-                            let path = m.path.clone()?;
-                            let (x, y) = if path.eq_ignore_ascii_case(&drag_path) {
-                                (live_x, live_y)
-                            } else {
-                                (m.x, m.y)
-                            };
-                            Some((path, x, y, m.width as i32, m.height as i32, m.primary))
-                        })
-                        .collect();
-                    let positions =
-                        display_topology::snap_moved_monitor(&panels, &drag_path, live_x, live_y);
-                    if !positions.is_empty() {
-                        action = LayoutAction::Arrange(positions);
-                    }
-                } else if selectable && let Some(name) = monitor.capture_name.clone() {
-                    action = LayoutAction::Capture(name);
-                }
-            }
+        if can_drag
+            && drag.is_none()
+            && let Some(path) = monitor.path.as_deref()
+            && response.drag_started()
+        {
+            let (start_x, start_y) = originals
+                .iter()
+                .find(|m| {
+                    m.path
+                        .as_deref()
+                        .is_some_and(|p| p.eq_ignore_ascii_case(path))
+                })
+                .map(|m| (m.x, m.y))
+                .unwrap_or((monitor.x, monitor.y));
+            let (grab_dx, grab_dy) = pointer
+                .map(|pos| {
+                    let desktop_x = (pos.x - origin.x) / scale;
+                    let desktop_y = (pos.y - origin.y) / scale;
+                    (desktop_x - start_x as f32, desktop_y - start_y as f32)
+                })
+                .unwrap_or((monitor.width as f32 / 2.0, monitor.height as f32 / 2.0));
+            *drag = Some(LayoutDrag {
+                path: path.to_owned(),
+                live_x: start_x,
+                live_y: start_y,
+                start_x,
+                start_y,
+                grab_dx,
+                grab_dy,
+            });
+            ui.ctx().request_repaint();
         } else if selectable
             && response.clicked()
+            && drag.is_none()
             && let Some(name) = monitor.capture_name.clone()
         {
+            // Pure click (no drag travel) still selects capture, including when
+            // rearrange is enabled — same split as Windows Settings select vs move.
             action = LayoutAction::Capture(name);
         }
     }
@@ -1761,6 +1962,71 @@ mod tests {
 
     fn empty_topology() -> DisplayState {
         DisplayState::default()
+    }
+
+    #[test]
+    fn compose_from_topology_keeps_paths_for_rearrange() {
+        let displays = HostDisplays {
+            whole: false,
+            screens: vec![
+                host(r"\\.\DISPLAY1", 0, 0, true),
+                host(r"\\.\DISPLAY2", 1, 1920, false),
+            ],
+        };
+        let topology = DisplayState {
+            supported: true,
+            mutable: true,
+            monitors: vec![
+                TopologyMonitor {
+                    path: r"\\?\DISPLAY#1".into(),
+                    capture_name: r"\\.\DISPLAY1".into(),
+                    label: "Left".into(),
+                    connection: "DP".into(),
+                    number: 1,
+                    active: true,
+                    primary: true,
+                    x: 0,
+                    y: 0,
+                    width: 1920,
+                    height: 1080,
+                    hz: 144,
+                    native_width: 1920,
+                    native_height: 1080,
+                    modes: Vec::new(),
+                },
+                TopologyMonitor {
+                    path: r"\\?\DISPLAY#2".into(),
+                    capture_name: r"\\.\DISPLAY2".into(),
+                    label: "Right".into(),
+                    connection: "HDMI".into(),
+                    number: 2,
+                    active: true,
+                    primary: false,
+                    x: 1920,
+                    y: 0,
+                    width: 1920,
+                    height: 1080,
+                    hz: 60,
+                    native_width: 1920,
+                    native_height: 1080,
+                    modes: Vec::new(),
+                },
+            ],
+            presets: Vec::new(),
+            active_preset: String::new(),
+            pending: None,
+            message: String::new(),
+        };
+        let monitors = compose_monitors(
+            &displays,
+            &VirtualDisplayState::default(),
+            &topology,
+            Some(2),
+        );
+        assert_eq!(monitors.len(), 2);
+        assert!(monitors.iter().all(|m| m.path.is_some()));
+        assert_eq!(monitors[0].path.as_deref(), Some(r"\\?\DISPLAY#1"));
+        assert_eq!(monitors[1].capture_name.as_deref(), Some(r"\\.\DISPLAY2"));
     }
 
     #[test]
