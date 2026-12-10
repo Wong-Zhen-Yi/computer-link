@@ -11,6 +11,7 @@ use std::net::SocketAddr;
 use std::time::Duration;
 
 use anyhow::Result;
+use serde::de::DeserializeOwned;
 
 use crate::client::{self, Located, OpenedLan};
 use crate::lan::Route;
@@ -173,10 +174,21 @@ pub(crate) async fn call_tailscale(
     timeout: Duration,
     close_reason: &[u8],
 ) -> Result<Option<Reply>> {
+    let reply = call_tailscale_with::<()>(addr, request, timeout, close_reason).await?;
+    Ok(reply.map(|(reply, ())| reply))
+}
+
+/// Like [`call_tailscale`], with the extension after the reply.
+pub(crate) async fn call_tailscale_with<E: DeserializeOwned + Default>(
+    addr: SocketAddr,
+    request: Request,
+    timeout: Duration,
+    close_reason: &[u8],
+) -> Result<Option<(Reply, E)>> {
     let endpoint = net::client()?;
     let conn = client::open(&endpoint, addr).await?;
     let (_send, mut recv) = open_control_stream(&conn, request).await?;
-    let reply = tokio::time::timeout(timeout, proto::read_msg::<Reply>(&mut recv)).await;
+    let reply = tokio::time::timeout(timeout, proto::read_msg_with::<Reply, E>(&mut recv)).await;
     conn.close(0u32.into(), close_reason);
     match reply {
         Ok(result) => result,

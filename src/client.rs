@@ -107,8 +107,16 @@ pub fn run(opts: Options) -> Result<()> {
     }
 
     let profile = opts.profile.client_request();
+    let mut max_fps = media::viewer_fps(decoder, profile, opts.fps);
+    if opts.fps == FpsPreference::Auto
+        && max_fps > profile.fps()
+        && let Some(why) = crate::budget::Machine::here().with_screen().sixty_fps()
+    {
+        max_fps = profile.fps();
+        log::info!("asking for {max_fps} fps, because {why}");
+    }
     let viewer = proto::Viewer {
-        max_fps: media::viewer_fps(decoder, profile, opts.fps),
+        max_fps,
         cursor: !opts.view_only,
     };
     let (conn, session, control, via, (features, _, media_features, gamepad_features)) =

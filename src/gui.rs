@@ -1012,10 +1012,6 @@ struct Gui {
     virtual_display_error: Option<String>,
     /// True when the in-flight virtual-display command may change the host layout.
     virtual_display_needs_probe: bool,
-    /// Probed screen count while virtual count was 0 (or inferred after virtuals
-    /// appeared). Choose Monitor uses this so Add does not relabel a physical
-    /// monitor as virtual on multi-monitor hosts.
-    virtual_physical_baseline: std::collections::HashMap<String, usize>,
     /// Latest Choose Monitor topology state, and any in-flight request.
     display_topology: Option<crate::display_topology::DisplayState>,
     display_topology_for: String,
@@ -1023,8 +1019,17 @@ struct Gui {
     display_topology_error: Option<String>,
     /// Last Mode command submitted; suppresses combo re-fire until the job finishes.
     display_mode_inflight: Option<(String, u32, u32, u32, bool)>,
-    /// When we last polled Status during a host-owned countdown.
-    display_topology_status_at: Option<std::time::Instant>,
+    /// When the shown topology state arrived, so a countdown runs on this
+    /// computer's clock between polls.
+    display_topology_at: Option<std::time::Instant>,
+    /// When the last topology request finished, whether or not it worked.
+    display_topology_checked: Option<std::time::Instant>,
+    /// The in-flight topology request is a background countdown poll, which
+    /// must not lock the controls.
+    display_topology_polling: bool,
+    /// This computer's own layout, kept briefly so painting does not open an X
+    /// connection for every frame.
+    local_displays: Option<(std::time::Instant, crate::proto::HostDisplays)>,
     /// Inline name for "Save current layout".
     save_preset_draft: String,
     show_save_preset: bool,
@@ -1157,13 +1162,15 @@ impl Gui {
             virtual_display_job: task::BgTask::default(),
             virtual_display_error: None,
             virtual_display_needs_probe: false,
-            virtual_physical_baseline: std::collections::HashMap::new(),
             display_topology: None,
             display_topology_for: String::new(),
             display_topology_job: task::BgTask::default(),
             display_topology_error: None,
             display_mode_inflight: None,
-            display_topology_status_at: None,
+            display_topology_at: None,
+            display_topology_checked: None,
+            display_topology_polling: false,
+            local_displays: None,
             save_preset_draft: String::new(),
             show_save_preset: false,
             identify_until: None,

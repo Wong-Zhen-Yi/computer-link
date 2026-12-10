@@ -170,7 +170,7 @@ async fn listen(
     tokio::pin!(shutdown);
     let program = update::Program::running().ok().map(Arc::new);
     log::info!("hosting with Computer Link {}", update::version_label());
-    #[cfg(windows)]
+    #[cfg(any(windows, target_os = "linux"))]
     {
         let _restore = tokio::task::spawn_blocking(crate::virtual_display::restore_saved);
     }
@@ -778,7 +778,12 @@ async fn handle(
                     &mut send,
                     shared.info(),
                     note,
-                    Some(shared.program.is_some()),
+                    // Other computers update this one by themselves, so one
+                    // that wants that to wait says it can't.
+                    Some(
+                        shared.program.is_some()
+                            && crate::budget::Machine::here().updates_wait().is_none(),
+                    ),
                 )
                 .await?;
                 send.finish()?;
@@ -864,7 +869,17 @@ async fn handle(
                 match tokio::task::spawn_blocking(move || crate::virtual_display::execute(command))
                     .await
                 {
-                    Ok(Ok(state)) => Reply::VirtualDisplayState(state),
+                    Ok(Ok(mut state)) => {
+                        let placements = crate::virtual_display::VirtualPlacements(std::mem::take(
+                            &mut state.placements,
+                        ));
+                        return reply_with(
+                            &mut send,
+                            Reply::VirtualDisplayState(state),
+                            placements,
+                        )
+                        .await;
+                    }
                     Ok(Err(e)) => {
                         log::warn!("virtual display request failed: {e:#}");
                         Reply::Refused(format!("{e:#}"))

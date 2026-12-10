@@ -672,6 +672,8 @@ async fn virtual_display_tool(args: VirtualDisplayArgs) -> Result<Reply> {
             "width": d.width,
             "height": d.height,
             "hz": d.hz,
+            "screen": state.placement(d.index).map(|p| p.screen.as_str()),
+            "note": state.placement(d.index).map(|p| p.note.as_str()),
         })).collect::<Vec<_>>(),
         "message": state.message,
     }))?)

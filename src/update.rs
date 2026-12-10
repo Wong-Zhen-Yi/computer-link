@@ -1248,6 +1248,9 @@ fn run_cargo_build(
     // hosts or plays something, so its build gets what CPU is spare.
     if matches!(output, Output::Lines(_)) {
         low_priority(&mut command);
+        if let Some(jobs) = crate::budget::Machine::here().build_jobs() {
+            command.env("CARGO_BUILD_JOBS", jobs.to_string());
+        }
     }
     command
         .args(cargo_build_args())

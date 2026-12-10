@@ -116,6 +116,7 @@ pub(super) async fn propagate_updates(shared: Arc<Shared>) {
             }
 
             if self_update.is_none()
+                && crate::budget::Machine::here().updates_wait().is_none()
                 && update::differs(Some(&upstream))
                 && !update::failed_before(&upstream)
                 && let Some(program) = shared.program.clone()

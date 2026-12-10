@@ -19,6 +19,10 @@ use crate::virtual_display;
 /// Without news from the host for this long, the picture is marked as old.
 const STALE: Duration = Duration::from_secs(4);
 
+/// How long this computer's own layout is reused between paints. Reading it
+/// opens an X connection, and hovering the card paints at the display's rate.
+const LOCAL_DISPLAYS_FOR: Duration = Duration::from_secs(2);
+
 fn local_os_name() -> String {
     if cfg!(windows) {
         "windows".into()
@@ -258,8 +262,20 @@ impl Gui {
         });
     }
 
+    /// This computer's monitors, read at most once per [`LOCAL_DISPLAYS_FOR`].
+    fn local_displays(&mut self) -> crate::proto::HostDisplays {
+        if let Some((at, displays)) = &self.local_displays
+            && at.elapsed() < LOCAL_DISPLAYS_FOR
+        {
+            return displays.clone();
+        }
+        let displays = displays::report();
+        self.local_displays = Some((std::time::Instant::now(), displays.clone()));
+        displays
+    }
+
     fn screen_host_info(
-        &self,
+        &mut self,
         target: &str,
         local: bool,
     ) -> (crate::proto::HostDisplays, String, bool, bool) {
@@ -274,7 +290,7 @@ impl Gui {
                     .unwrap_or_else(local_os_name)
             };
             return (
-                displays::report(),
+                self.local_displays(),
                 os,
                 virtual_display::supported(),
                 display_topology::supported(),
