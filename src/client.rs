@@ -171,6 +171,12 @@ pub fn run(opts: Options) -> Result<()> {
         pace,
     };
     event_loop.run_app(&mut app)?;
+    app.conn.close(0u32.into(), b"bye");
+    let conn = app.conn.clone();
+    app.rt.block_on(async move {
+        let _ = tokio::time::timeout(Duration::from_secs(1), conn.closed()).await;
+    });
+    app.rt.shutdown_timeout(Duration::from_millis(200));
     match app.error {
         Some(e) => Err(e),
         None => Ok(()),
@@ -1135,7 +1141,7 @@ pub async fn survey(port: u16) -> Result<Vec<Device>> {
             commit,
         });
     }
-    endpoint.wait_idle().await;
+    let _ = tokio::time::timeout(Duration::from_secs(1), endpoint.wait_idle()).await;
     Ok(devices)
 }
 
@@ -1343,6 +1349,26 @@ struct RemotePointer {
     forwarded: bool,
 }
 
+fn command_event(line: &str) -> Option<UserEvent> {
+    match line.trim() {
+        "quit" => Some(UserEvent::Ended("closed".into())),
+        "mute" => Some(UserEvent::Mute(Some(true))),
+        "unmute" => Some(UserEvent::Mute(Some(false))),
+        "toggle-mute" => Some(UserEvent::Mute(None)),
+        "show" => Some(UserEvent::Show(None)),
+        other => {
+            if let Some(picture) = media::Picture::from_command(other) {
+                Some(UserEvent::Picture(picture))
+            } else {
+                other
+                    .strip_prefix("show ")
+                    .and_then(|id| id.parse::<u32>().ok())
+                    .map(|xid| UserEvent::Show(Some(xid)))
+            }
+        }
+    }
+}
+
 /// Reads commands from the launcher, one per line on stdin. A terminal's
 /// stdin is left alone.
 fn read_commands(proxy: EventLoopProxy<UserEvent>) {
@@ -1352,24 +1378,9 @@ fn read_commands(proxy: EventLoopProxy<UserEvent>) {
     }
     std::thread::spawn(move || {
         for line in std::io::stdin().lock().lines().map_while(Result::ok) {
-            let event = match line.trim() {
-                "mute" => UserEvent::Mute(Some(true)),
-                "unmute" => UserEvent::Mute(Some(false)),
-                "toggle-mute" => UserEvent::Mute(None),
-                "show" => UserEvent::Show(None),
-                other => {
-                    if let Some(picture) = media::Picture::from_command(other) {
-                        UserEvent::Picture(picture)
-                    } else {
-                        match other.strip_prefix("show ").and_then(|id| id.parse().ok()) {
-                            Some(xid) => UserEvent::Show(Some(xid)),
-                            None => {
-                                log::debug!("unknown command {other:?}");
-                                continue;
-                            }
-                        }
-                    }
-                }
+            let Some(event) = command_event(&line) else {
+                log::debug!("unknown command {line:?}");
+                continue;
             };
             if proxy.send_event(event).is_err() {
                 return;
@@ -3142,6 +3153,15 @@ async fn report(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn quit_command_ends_the_session() {
+        match command_event("quit") {
+            Some(UserEvent::Ended(reason)) => assert_eq!(reason, "closed"),
+            other => panic!("expected Ended, got {other:?}"),
+        }
+        assert!(command_event("not-a-command").is_none());
+    }
 
     #[test]
     fn pointer_motion_waiting_to_be_sent_is_merged() {

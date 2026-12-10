@@ -497,27 +497,20 @@ impl Proc {
         };
         self.stopped = true;
         self.exited.get_or_insert_with(|| "Stopped".into());
-        self.stdin = None;
-        std::thread::spawn(move || {
-            #[cfg(unix)]
-            {
-                if let Ok(pid) = libc::pid_t::try_from(child.id()) {
-                    // SAFETY: `pid` belongs to this live child process.
-                    unsafe {
-                        libc::kill(pid, libc::SIGINT);
-                    }
-                }
-                let deadline = Instant::now() + Duration::from_secs(2);
-                while Instant::now() < deadline {
-                    if matches!(child.try_wait(), Ok(Some(_))) {
-                        return;
-                    }
-                    std::thread::sleep(Duration::from_millis(50));
-                }
+        if let Some(mut stdin) = self.stdin.take() {
+            use std::io::Write;
+            let _ = stdin.write_all(b"quit\n");
+            let _ = stdin.flush();
+        }
+        let deadline = Instant::now() + Duration::from_secs(2);
+        while Instant::now() < deadline {
+            if matches!(child.try_wait(), Ok(Some(_))) {
+                return;
             }
-            let _ = child.kill();
-            let _ = child.wait();
-        });
+            std::thread::sleep(Duration::from_millis(50));
+        }
+        let _ = child.kill();
+        let _ = child.wait();
     }
 }
 
@@ -2296,8 +2289,6 @@ impl eframe::App for Gui {
         if let Some(host) = &mut self.foreground_host {
             host.stop();
         }
-        // Give children a moment to say goodbye before the launcher exits.
-        std::thread::sleep(Duration::from_millis(300));
     }
 }
 
