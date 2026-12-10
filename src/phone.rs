@@ -134,7 +134,10 @@ fn restart_on(exe: &std::path::Path) -> Result<()> {
     {
         use std::os::windows::process::CommandExt;
         command
-            .creation_flags(crate::CREATE_NO_WINDOW)
+            .creation_flags({
+                const DETACHED_PROCESS: u32 = 0x0000_0008;
+                DETACHED_PROCESS | crate::CREATE_NO_WINDOW
+            })
             .stdin(std::process::Stdio::null())
             .stdout(std::process::Stdio::null())
             .stderr(std::process::Stdio::null())
@@ -227,7 +230,10 @@ pub fn start(exe: &std::path::Path) -> Result<()> {
     #[cfg(windows)]
     {
         use std::os::windows::process::CommandExt;
-        command.creation_flags(crate::CREATE_NO_WINDOW);
+        // Detach from this console so `cl config` (and other parents) can exit
+        // even when PowerShell or a pipe is waiting on the process tree.
+        const DETACHED_PROCESS: u32 = 0x0000_0008;
+        command.creation_flags(DETACHED_PROCESS | crate::CREATE_NO_WINDOW);
     }
     #[cfg(unix)]
     {

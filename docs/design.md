@@ -878,15 +878,20 @@ are off, and the launcher shows it once in its notice bar
 (`update::unavailable`).
 
 A plain `cl` in a terminal runs `update::on_launch` before `launcher::open`.
-`cl update` runs the updater by itself. The plain `cl` steps:
+`cl update` runs the updater by itself. `cl update --force` rebuilds and
+reinstalls the upstream commit even when this build already matches it
+(wiping this package's release artifacts first so cargo cannot no-op); it
+still refuses builds that are ahead of upstream. The plain `cl` steps:
 
 1. Skip everything without a terminal on stdin and stdout, or with
    `--skip-checks` or `COMPUTER_LINK_SKIP_CHECKS`. An open launcher doesn't skip
    the steps, since `cl` restarts it afterwards.
    Take `update.lock` in the data directory so two runs don't build at once.
    When the open launcher holds it, usually because it is building the same
-   commit, wait for it. The build below then finds that commit fresh and
-   installs it, so `cl` still ends up on the new version.
+   commit, wait for it (progress notes about every 30 s). The build below then
+   finds that commit fresh and installs it, so `cl` still ends up on the new
+   version. After ten minutes, a plain `cl` opens the installed version; `cl
+   update` errors so scripts don't treat a stuck lock as success.
 2. `git fetch origin master` in `COMPUTER_LINK_REPO`, with `GIT_TERMINAL_PROMPT=0`,
    the `http`, `git` and `ext` transports disallowed (the result is built and run
    without asking, so the server must be authenticated), and a 20 s limit. Build only when the running commit is an ancestor of
