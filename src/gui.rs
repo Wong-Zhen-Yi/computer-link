@@ -50,7 +50,7 @@ const SETTINGS_POLL_EVERY: Duration = Duration::from_secs(5);
 const IDLE_REPAINT_EVERY: Duration = Duration::from_secs(5);
 const LOG_LINES: usize = 500;
 const LOCAL_NETWORK_LABEL: &str = "Local network";
-/// Selection key when the Screen card targets this machine (not a Tailscale peer).
+/// Fallback selection key when Tailscale has not reported this machine's name yet.
 const THIS_COMPUTER: &str = "this computer";
 
 pub struct Launch {
@@ -191,6 +191,41 @@ impl Device {
             &self.app
         }
     }
+
+    fn from_node(node: Node) -> Self {
+        Self {
+            app: if node.online {
+                AppState::Checking
+            } else {
+                AppState::Offline
+            },
+            node,
+            lan: None,
+            commit: None,
+            can_update: false,
+            displays: crate::proto::HostDisplays::default(),
+            virtual_display: false,
+            choose_monitor: false,
+        }
+    }
+}
+
+/// Puts this machine in the device list (READY / NOT HOSTING / …) like peers.
+fn push_self_host(devices: &mut Vec<Device>, node: &Node) {
+    if !node.can_host() {
+        return;
+    }
+    let name = node.short_name();
+    if name.is_empty() {
+        return;
+    }
+    if devices
+        .iter()
+        .any(|device| device.node.short_name().eq_ignore_ascii_case(name))
+    {
+        return;
+    }
+    devices.push(Device::from_node(node.clone()));
 }
 
 #[derive(Default)]
@@ -1208,23 +1243,15 @@ impl Gui {
         self.rt.spawn(async move {
             let (me, mut devices, error) = match tailnet::status().await {
                 Ok(status) => {
-                    let devices: Vec<Device> = status
+                    let mut devices: Vec<Device> = status
                         .hosts()
-                        .map(|p| Device {
-                            node: p.clone(),
-                            app: if p.online {
-                                AppState::Checking
-                            } else {
-                                AppState::Offline
-                            },
-                            lan: None,
-                            commit: None,
-                            can_update: false,
-                            displays: crate::proto::HostDisplays::default(),
-                            virtual_display: false,
-                            choose_monitor: false,
-                        })
+                        .map(|p| Device::from_node(p.clone()))
                         .collect();
+                    // Self is not in hosts(); list it with peers so Choose Monitor
+                    // uses the same Ready row as other computers.
+                    if status.owns(&status.self_node) {
+                        push_self_host(&mut devices, &status.self_node);
+                    }
                     (Some(status.self_node.clone()), devices, None)
                 }
                 Err(e) => (None, Vec::new(), Some(format!("{e:#}"))),
@@ -1235,16 +1262,13 @@ impl Gui {
                 .unwrap_or_default();
             for host in &saved {
                 if !devices.iter().any(|d| d.node.matches_name(&host.name)) {
-                    devices.push(Device {
-                        node: host.node(),
-                        app: AppState::Offline,
-                        lan: None,
-                        commit: None,
-                        can_update: false,
-                        displays: crate::proto::HostDisplays::default(),
-                        virtual_display: false,
-                        choose_monitor: false,
-                    });
+                    devices.push(Device::from_node(host.node()));
+                }
+            }
+            {
+                let previous_me = state.lock().unwrap().me.clone();
+                if let Some(node) = me.as_ref().or(previous_me.as_ref()) {
+                    push_self_host(&mut devices, node);
                 }
             }
             devices.sort_by(|a, b| {
@@ -2587,9 +2611,8 @@ impl Gui {
         };
     }
 
-    /// Selects this machine for Choose Monitor / Screen (uses the Tailscale
-    /// short name when known so capture prefs share the host's usual key).
-    fn select_this_computer(&mut self) {
+    /// Tailscale short name for this machine, or [`THIS_COMPUTER`] when unknown.
+    fn local_device_name(&self) -> String {
         let name = {
             let tailnet = self.tailnet.lock().unwrap();
             tailnet
@@ -2598,15 +2621,48 @@ impl Gui {
                 .map(|node| node.short_name().to_owned())
                 .filter(|name| !name.is_empty())
         };
-        let name = name.unwrap_or_else(|| THIS_COMPUTER.to_owned());
+        name.unwrap_or_else(|| THIS_COMPUTER.to_owned())
+    }
+
+    /// Selects this machine like a Ready-list row (does not force Choose Monitor).
+    fn select_local_device(&mut self) {
+        let name = self.local_device_name();
         self.select_device(&name, false);
-        self.set_screen_mode_for(&name, screen::ScreenMode::ChooseMonitor);
     }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn push_self_host_lists_this_machine_once() {
+        let node: Node = serde_json::from_value(serde_json::json!({
+            "HostName": "room-pc",
+            "OS": "linux",
+            "Online": true,
+        }))
+        .unwrap();
+        let mut devices = Vec::new();
+        push_self_host(&mut devices, &node);
+        push_self_host(&mut devices, &node);
+        assert_eq!(devices.len(), 1);
+        assert_eq!(devices[0].node.short_name(), "room-pc");
+        assert!(matches!(devices[0].app, AppState::Checking));
+    }
+
+    #[test]
+    fn push_self_host_skips_phones() {
+        let phone: Node = serde_json::from_value(serde_json::json!({
+            "HostName": "pixel",
+            "OS": "android",
+            "Online": true,
+        }))
+        .unwrap();
+        let mut devices = Vec::new();
+        push_self_host(&mut devices, &phone);
+        assert!(devices.is_empty());
+    }
 
     #[test]
     fn terminal_button_opens_over_the_workspace_and_keeps_the_dashboard() {

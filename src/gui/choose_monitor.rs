@@ -44,7 +44,7 @@ impl Gui {
             paint_centered(
                 &painter,
                 well,
-                "Select This computer or another device to arrange its monitors",
+                "Select a computer to arrange its monitors",
                 None,
                 theme::FAINT,
             );
