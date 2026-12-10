@@ -985,8 +985,8 @@ Then it:
    (`update::QUIET_START_ENV`, through `cl restart`) and minimized if the old one was.
 2. Builds an offered commit as soon as it is known and `failed_before` is
    false. Builds started here run at low
-   priority (`setpriority` on Linux, `IDLE_PRIORITY_CLASS` on Windows, which
-   cargo's compilers inherit), so a game started mid-build keeps the CPU. A commit named in `update.json` as failed waits for a click.
+   priority (`setpriority` 10 on Linux, `BELOW_NORMAL_PRIORITY_CLASS` on Windows, which
+   cargo's compilers inherit), so a game started mid-build keeps the CPU. Windows does not use idle priority, which would pause the build whenever the desktop is busy. A commit named in `update.json` as failed waits for a click.
    On Windows the launcher has no console, so git, cargo and the
    post-update `cl config` start with `CREATE_NO_WINDOW`
    (`update::hide_console`); otherwise each would open a terminal window.

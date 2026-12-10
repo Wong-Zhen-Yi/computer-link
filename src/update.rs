@@ -1449,6 +1449,10 @@ fn hide_console(command: &mut Command) {
     let _ = command;
 }
 
+/// `BELOW_NORMAL_PRIORITY_CLASS`. Not `IDLE_PRIORITY_CLASS` (`0x40`).
+#[cfg(windows)]
+const UPDATE_PRIORITY_CLASS: u32 = 0x0000_4000;
+
 /// Lowers the priority of `command` and everything it starts. On Windows it
 /// also hides the console window, which the programs cargo starts share.
 fn low_priority(command: &mut Command) {
@@ -1466,11 +1470,11 @@ fn low_priority(command: &mut Command) {
     #[cfg(windows)]
     {
         use std::os::windows::process::CommandExt;
-        // Idle priority, which the compilers cargo starts inherit, so a game
-        // started mid-build keeps the CPU.
-        const IDLE_PRIORITY_CLASS: u32 = 0x0000_0040;
+        // Below normal, which the compilers cargo starts inherit. Idle
+        // priority only runs when the system is idle, so a browser stalls
+        // the update. Below normal still loses to a game.
         // creation_flags replaces the flags, so this includes hide_console's.
-        command.creation_flags(IDLE_PRIORITY_CLASS | crate::CREATE_NO_WINDOW);
+        command.creation_flags(UPDATE_PRIORITY_CLASS | crate::CREATE_NO_WINDOW);
     }
     #[cfg(not(any(unix, windows)))]
     let _ = command;
@@ -1761,6 +1765,13 @@ mod tests {
             "fatal: unable to access"
         );
         assert_eq!(last_line(""), "no details");
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn launcher_builds_are_below_normal_not_idle() {
+        assert_eq!(UPDATE_PRIORITY_CLASS, 0x0000_4000);
+        assert_ne!(UPDATE_PRIORITY_CLASS, 0x0000_0040);
     }
 
     #[cfg(windows)]
