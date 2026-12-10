@@ -7,7 +7,7 @@ Move the entire [Monitor Chooser](https://github.com/Wong-Zhen-Yi/monitor-choose
 ## Out of scope
 
 - Replacing the connection-row **Monitor** combo (`monitor_picker` in `src/gui/view.rs`). Choose Monitor layout clicks write the same per-device capture preference; the combo stays as a synced control.
-- Linux/macOS topology **apply** (no CCD equivalent): those hosts advertise Choose Monitor as supported but `mutable=false`, so the launcher can list displays, Identify in-UI, open OS display settings, and pick capture; enable/disable, modes, and preset apply stay Windows-only.
+- macOS topology **apply** (no public rearrange API equivalent): macOS hosts advertise Choose Monitor as supported but `mutable=false`, so the launcher can list displays, Identify in-UI, open OS display settings, and pick capture. Linux applies via xrandr (`mutable=true`); full CCD-style wake restore stays Windows-only.
 - Shipping Electron or a C# helper beside `computer-link`.
 - Deleting the monitor-chooser repo in this change set (document retirement; optional stub later).
 
@@ -90,7 +90,7 @@ Reuse the Screen card body in `src/gui/screen.rs` — the same `allocate_exact_s
 - While this mode is active for the selected device, **stop the preview stream** (`preview = None` / do not call `follow_preview`) so unused JPEGs are not fetched. Switching back to Preview restarts preview.
 - Remote Windows hosts: drive the UI over `Request::Displays` / `Reply::DisplayState`.
 - Local Windows (this machine as host target when applicable): call the engine in-process or via the local host control path; same UI.
-- Linux/macOS hosts (`mutable=false`): same well with capture pick, Identify (launcher highlight), Open display settings, and a short note that apply needs Windows. Capability-missing / older hosts: short update note; toggle remains visible.
+- Linux hosts (`mutable=true` when xrandr works): same well as Windows for on/off, modes, drag-arrange, presets, Keep/Undo; Identify is launcher highlight (no on-screen overlays). macOS (`mutable=false`): capture pick, Identify, Open display settings, and a short note that apply needs Windows or Linux. Capability-missing / older hosts: short update note; toggle remains visible.
 
 **Capture selection**
 
@@ -124,6 +124,7 @@ Landed in Computer Link so far:
 - Full Monitor Chooser UI chrome in the well (on/off, resolution, Hz, presets, Identify, Refresh, Open display settings, Keep/Undo footer, Save current layout).
 - `src/display_topology/` types, countdown helper, preset JSON store, Monitor Chooser XML import parser, `Request::Displays` / `Reply::DisplayState`, host handler, `cl monitors status|refresh|identify|keep|revert`.
 - Windows CCD engine (`src/display_topology/windows/`): Query/SetDisplayConfig selection apply, EnumDisplaySettingsEx modes, `DisplayCommand::Arrange` position apply, remembered layout, process-owned 5s/15s countdowns, wake restore, `mutable=true`.
+- Linux xrandr engine (`src/display_topology/linux/`): query/parse modes, selection, mode, Arrange, presets, process-owned 5s/15s countdowns, `mutable=true` when xrandr can talk to the display.
 - Tray: Monitor presets submenu, Next preset, Ctrl+Shift+M, resume-from-sleep → RestoreWake (not every WM_DISPLAYCHANGE).
 - Virtual GPU displays (separate module) up to four.
 
@@ -131,10 +132,10 @@ Verified on Room-PC (2026-12-09 / re-smoke 2026-12-10): `cl monitors list|status
 
 ## Verification
 
-- Simulated unit tests for layout math, presets, countdown state machine.
-- Manual smoke on a real multi-monitor Windows host (enable/disable, mode, preset, Keep/Undo, wake).
-- Remote path: launcher on a second machine over Tailscale against that Windows host.
-- Linux/macOS CI: unsupported path only.
+- Simulated unit tests for layout math, presets, countdown state machine; xrandr query parser fixtures on Linux.
+- Manual smoke on a real multi-monitor Windows or Linux host (enable/disable, mode, preset, Keep/Undo; wake on Windows).
+- Remote path: launcher on a second machine over Tailscale against that host.
+- macOS CI: read-only (`mutable=false`) path.
 
 ## Assumptions
 

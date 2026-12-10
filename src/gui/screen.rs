@@ -176,7 +176,7 @@ impl Gui {
                         (
                             ScreenMode::ChooseMonitor,
                             "Choose Monitor",
-                            "Pick capture, and arrange displays on a Windows host",
+                            "Pick capture, and arrange displays on this computer or a Windows/Linux host",
                         ),
                     ],
                 );

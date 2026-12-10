@@ -810,7 +810,9 @@ mod tests {
             .collect();
         output.textures_delta.clear();
         assert!(
-            texts.iter().all(|text| !text.contains("Second use of widget ID")),
+            texts
+                .iter()
+                .all(|text| !text.contains("Second use of widget ID")),
             "duplicate segment ids; got {texts:?}"
         );
         assert_eq!(
