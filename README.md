@@ -180,7 +180,8 @@ remove the firewall rule.
 ## Updates
 
 When you built Computer Link from a git clone, typing `cl` in a terminal checks for a
-newer version, runs setup, and opens the launcher. If the launcher is already open,
+newer version and opens the launcher. Setup runs after an update is installed,
+and whenever you run `cl config`. If the launcher is already open,
 `cl` closes it and opens the new version, so plain `cl` covers `cl update`,
 `cl config` and `cl restart` in one command. If the open launcher is already
 building the update, `cl` waits up to 10 minutes for that build instead of
@@ -190,12 +191,11 @@ asks before closing it, because closing ends that; answer no and it comes
 forward instead.
 
 ```
-Checking for updates before setup. To skip both, run `cl --skip-checks` or set COMPUTER_LINK_SKIP_CHECKS=1.
-[    ] Update             2 new commits on origin/master (8ec327c to b3994d5). Building it
-[ ok ] Update             installed b3994d5 at C:\...\target\release\computer-link.exe
-[ ok ] Update             updated from 8ec327c to b3994d5
-Setting up Computer Link on this computer.
+Checking for updates. To skip that, run `cl --skip-checks` or set COMPUTER_LINK_SKIP_CHECKS=1.
+[ ok ] Update             up to date (8ec327c)
 ```
+
+When `origin/master` is ahead, the same command builds and installs, then the new process prints `updated from …` and runs setup (`Setting up Computer Link on this computer.`). A launch that is already current stops after the `up to date` line and opens the launcher.
 
 1. It fetches `master` from GitHub in the clone Computer Link was built from. Your
    clone gets nothing but the fetch. Its branch, files and uncommitted changes
@@ -216,9 +216,7 @@ Setting up Computer Link on this computer.
    and Codex MCP registrations, the Windows Path entry) follows the new
    version. It runs without asking anything: changes that need `sudo` or an
    administrator are only printed, and hosting isn't restarted by it.
-5. It runs the same interactive setup as `cl config`, including when no update
-   was installed. Setup asks before system changes. The launcher opens or
-   restarts even if setup reports a problem.
+5. After an install, the new process runs the same interactive setup as `cl config`. Setup asks before system changes. The non-interactive `cl config` from step 4 has already refreshed Computer Link's own files. A launch that is already current, ahead of GitHub, or unable to update does not run setup; run `cl config` yourself when you want that. The launcher opens or restarts even if setup reports a problem.
 
 The launcher and the background host each notice when a new program is
 installed over theirs, by an update or by `cl config`, and restart on it

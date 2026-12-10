@@ -935,11 +935,13 @@ still refuses builds that are ahead of upstream. The plain `cl` steps:
 5. Start the new program with the same arguments and `COMPUTER_LINK_UPDATED_FROM` set
    (`exec` on Unix, wait-and-exit on Windows). The new process skips the
    update check.
-6. After the update check or relaunch, run `config::run` with the same
-   interactive defaults as `cl config`. Report setup errors, then open the
-   launcher detached from the terminal, or restart the open one if it is idle
-   (above). On Windows the waiting old process
-   exits as soon as the launcher is ready.
+6. Run `config::run` only when `COMPUTER_LINK_UPDATED_FROM` is set, with the same
+   interactive defaults as `cl config`. That is the process `relaunch` started
+   after an install. A check that installs nothing (already current, ahead,
+   failed before, fetch error, or updates unavailable) opens the launcher
+   without setup. Report setup errors, then open the launcher detached from
+   the terminal, or restart the open one if it is idle (above). On Windows the
+   waiting old process exits as soon as the launcher is ready.
 
 The launcher's **Check for updates** (`gui/updates.rs`) runs the same steps
 on background threads, in two calls. `update::check` takes the lock, fetches

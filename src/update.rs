@@ -145,9 +145,19 @@ fn skip_requested() -> bool {
     std::env::var_os(SKIP_ENV).is_some_and(|value| !value.is_empty() && value != "0")
 }
 
-/// Runs before a plain `cl` opens the launcher: updates Computer Link, then runs
-/// interactive setup. Returns the new program to start instead of opening
-/// the launcher here, after an update was installed.
+/// Whether a plain `cl` should run interactive setup before the launcher.
+///
+/// Only the process an install just started does. Per-user files were
+/// already refreshed without prompts (`reconfigure`); this pass can still
+/// offer system changes. A launch that installed nothing only checks GitHub.
+fn setup_after_update(updated_from: Option<&str>) -> bool {
+    updated_from.is_some()
+}
+
+/// Runs before a plain `cl` opens the launcher: updates Computer Link, then
+/// runs interactive setup when this process was started by that update.
+/// Returns the new program to start instead of opening the launcher here,
+/// after an update was installed.
 ///
 /// Does nothing without a terminal or with `COMPUTER_LINK_SKIP_CHECKS` set. It
 /// also runs when a launcher is already open, since `cl` restarts it after.
@@ -155,19 +165,20 @@ pub fn on_launch() -> Option<PathBuf> {
     if skip_requested() || !(io::stdin().is_terminal() && io::stdout().is_terminal()) {
         return None;
     }
-    match std::env::var(UPDATED_ENV) {
-        Ok(from) => line(
+    let updated_from = std::env::var(UPDATED_ENV).ok();
+    match &updated_from {
+        Some(from) => line(
             Mark::Ready,
             NAME,
             format!(
                 "updated from {} to {}",
-                short(&from),
+                short(from),
                 short(COMMIT.unwrap_or("an unknown commit"))
             ),
         ),
-        Err(_) => {
+        None => {
             println!(
-                "Checking for updates before setup. To skip both, run `cl --skip-checks` \
+                "Checking for updates. To skip that, run `cl --skip-checks` \
                  or set {SKIP_ENV}=1."
             );
             match update(Mode::Launch, false) {
@@ -180,23 +191,25 @@ pub fn on_launch() -> Option<PathBuf> {
             }
         }
     }
-    match tokio::runtime::Builder::new_current_thread()
-        .enable_all()
-        .build()
-    {
-        Ok(runtime) => {
-            let options = crate::config::Options {
-                check_only: false,
-                yes: false,
-                keep_host: false,
-                #[cfg(any(target_os = "linux", target_os = "macos"))]
-                chrome_user_data_dir: None,
-            };
-            if let Err(e) = runtime.block_on(crate::config::run(options)) {
-                log::warn!("Computer Link setup: {e:#}");
+    if setup_after_update(updated_from.as_deref()) {
+        match tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+        {
+            Ok(runtime) => {
+                let options = crate::config::Options {
+                    check_only: false,
+                    yes: false,
+                    keep_host: false,
+                    #[cfg(any(target_os = "linux", target_os = "macos"))]
+                    chrome_user_data_dir: None,
+                };
+                if let Err(e) = runtime.block_on(crate::config::run(options)) {
+                    log::warn!("Computer Link setup: {e:#}");
+                }
             }
+            Err(e) => log::warn!("could not start setup: {e}"),
         }
-        Err(e) => log::warn!("could not start setup: {e}"),
     }
     None
 }
@@ -1643,6 +1656,14 @@ mod tests {
             assert!(differs(Some("d556341")));
         }
         assert!(version_label().starts_with(env!("CARGO_PKG_VERSION")));
+    }
+
+    #[test]
+    fn setup_runs_only_after_an_update_relaunch() {
+        assert!(!setup_after_update(None));
+        assert!(setup_after_update(Some(
+            "274eecc641775ce8439a99d0d543eb963f1500fb"
+        )));
     }
 
     #[test]
