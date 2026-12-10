@@ -895,6 +895,55 @@ fn connection_name(connector: i32) -> String {
     .into()
 }
 
+pub(crate) struct CaptureRow {
+    pub name: String,
+    pub x: i32,
+    pub y: i32,
+    pub width: u32,
+    pub height: u32,
+    pub primary: bool,
+}
+
+/// Active paths that have a GDI source name, `DISPLAY2` before `DISPLAY10`.
+pub(crate) fn to_capture_screens(monitors: &[Monitor]) -> Vec<CaptureRow> {
+    let mut rows: Vec<&Monitor> = monitors
+        .iter()
+        .filter(|monitor| {
+            monitor.active
+                && !monitor.desktop_name.is_empty()
+                && monitor.width > 0
+                && monitor.height > 0
+        })
+        .collect();
+    rows.sort_by(|a, b| {
+        gdi_ordinal(&a.desktop_name)
+            .cmp(&gdi_ordinal(&b.desktop_name))
+            .then_with(|| a.desktop_name.cmp(&b.desktop_name))
+    });
+    rows.into_iter()
+        .map(|monitor| CaptureRow {
+            name: monitor.desktop_name.clone(),
+            x: monitor.x,
+            y: monitor.y,
+            width: monitor.width,
+            height: monitor.height,
+            primary: monitor.primary,
+        })
+        .collect()
+}
+
+fn gdi_ordinal(name: &str) -> u32 {
+    let digits: String = name
+        .chars()
+        .rev()
+        .take_while(|c| c.is_ascii_digit())
+        .collect::<String>()
+        .chars()
+        .rev()
+        .collect();
+    digits.parse().unwrap_or(u32::MAX)
+}
+
 fn check(result: u32, operation: &str) -> Result<()> {
     if result == 0 {
         return Ok(());
@@ -905,4 +954,56 @@ fn check(result: u32, operation: &str) -> Result<()> {
         format!("Win32 error {result}")
     };
     bail!("{operation} failed ({result}). {detail}")
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use windows_sys::Win32::Foundation::LUID;
+
+    fn monitor(name: &str, active: bool, width: u32, height: u32) -> Monitor {
+        Monitor {
+            id: DisplayId::from_luid(
+                LUID {
+                    LowPart: 0,
+                    HighPart: 0,
+                },
+                0,
+            ),
+            name: name.into(),
+            connection: String::new(),
+            device_path: String::new(),
+            desktop_name: name.into(),
+            active,
+            primary: false,
+            number: 1,
+            width,
+            height,
+            native_width: width,
+            native_height: height,
+            x: 0,
+            y: 0,
+            rotation: 1,
+            refresh: 60.0,
+            physical_refresh: 60.0,
+            dynamic_refresh: false,
+        }
+    }
+
+    #[test]
+    fn capture_screens_sort_gdi_names_and_skip_blank_ones() {
+        let mut ten = monitor(r"\\.\DISPLAY10", true, 1920, 1080);
+        ten.x = 1920;
+        let mut two = monitor(r"\\.\DISPLAY2", true, 2560, 1440);
+        two.primary = true;
+        let mut blank = monitor("", true, 800, 600);
+        blank.desktop_name.clear();
+        let inactive = monitor(r"\\.\DISPLAY3", false, 1920, 1080);
+        let rows = to_capture_screens(&[ten, blank, inactive, two]);
+        assert_eq!(rows.len(), 2);
+        assert_eq!(rows[0].name, r"\\.\DISPLAY2");
+        assert!(rows[0].primary);
+        assert_eq!(rows[1].name, r"\\.\DISPLAY10");
+        assert_eq!(rows[1].x, 1920);
+    }
 }

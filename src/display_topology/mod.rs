@@ -244,6 +244,13 @@ pub fn supported() -> bool {
     cfg!(any(windows, target_os = "linux", target_os = "macos"))
 }
 
+/// Active Windows monitors from CCD when `EnumDisplayMonitors` returns none.
+/// Order follows the GDI device name (`DISPLAY2` before `DISPLAY10`).
+#[cfg(windows)]
+pub(crate) fn active_capture_screens() -> Vec<crate::displays::Screen> {
+    windows::capture_screens()
+}
+
 #[cfg(not(any(windows, target_os = "linux")))]
 fn monitors_from_probe() -> Vec<TopologyMonitor> {
     crate::displays::list()

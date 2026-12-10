@@ -7,6 +7,27 @@ mod modes;
 
 pub use config::{Configuration, DisplayId, PathExt};
 
+/// Active CCD paths as capture screens, sorted by GDI name.
+pub(super) fn capture_screens() -> Vec<crate::displays::Screen> {
+    let Ok(config) = config::read(true) else {
+        log::debug!("CCD did not list monitors for the capture probe");
+        return Vec::new();
+    };
+    config::to_capture_screens(&config::list(&config, true))
+        .into_iter()
+        .enumerate()
+        .map(|(index, row)| crate::displays::Screen {
+            index: index as u32,
+            name: row.name,
+            x: row.x,
+            y: row.y,
+            width: row.width,
+            height: row.height,
+            primary: row.primary,
+        })
+        .collect()
+}
+
 use std::collections::{HashMap, HashSet};
 use std::sync::{Mutex, OnceLock};
 use std::time::{Duration, Instant};

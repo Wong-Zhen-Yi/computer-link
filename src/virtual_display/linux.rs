@@ -15,24 +15,42 @@ pub(super) fn status(saved: Saved) -> VirtualDisplayState {
         .map(|dir| dir.join("edid").exists())
         .unwrap_or(false)
         || !forced.is_empty();
-    let message = if !installed && saved.count == 0 {
-        "No virtual displays yet. Use Add or `cl monitors virtual add` (NVIDIA hosts get an xorg.conf.d snippet; a session restart may be required).".into()
+    let live = xrandr_outputs();
+    let outputs = super::xrandr_mode::virtual_outputs_line(&forced, &live);
+    let human = if !installed && saved.count == 0 {
+        "No virtual displays yet. Use Add or `cl monitors virtual add` (NVIDIA hosts get an xorg.conf.d snippet; a session restart may be required).".to_string()
     } else if saved.count > 0 && forced.is_empty() {
-        "Desired virtual displays are saved. Apply needs the managed EDID files and, for NVIDIA, an Xorg restart or re-login.".into()
+        "Desired virtual displays are saved. Apply needs the managed EDID files and, for NVIDIA, an Xorg restart or re-login.".to_string()
     } else {
         format!(
             "DRM connectors: {}. Forced: {}.",
             if connectors.is_empty() {
-                "none".into()
+                "none".to_string()
             } else {
                 connectors.join(", ")
             },
             if forced.is_empty() {
-                "none".into()
+                "none".to_string()
             } else {
                 forced.join(", ")
             }
         )
+    };
+    let pending = forced
+        .iter()
+        .any(|name| !super::xrandr_mode::output_is_active(&live, name));
+    let error = if pending {
+        read_enable_error()
+    } else {
+        String::new()
+    };
+    if !pending {
+        write_enable_error("");
+    }
+    let message = if error.is_empty() {
+        format!("{human}\n{outputs}")
+    } else {
+        format!("{error}\n{human}\n{outputs}")
     };
     let max = super::status_max(saved.count);
     VirtualDisplayState {
@@ -64,7 +82,30 @@ pub(super) fn apply(saved: &Saved) -> Result<()> {
     }
     write_nvidia_snippet(saved, &connectors, &edid_dir)?;
     write_forced_list(&connectors)?;
+    enable_live(saved, &connectors);
     Ok(())
+}
+
+/// Turn each chosen output on in the running X session. A driver that refuses
+/// leaves the saved EDID in place; status reports that connector as pending.
+fn enable_live(saved: &Saved, connectors: &[String]) {
+    if connectors.is_empty() {
+        write_enable_error("");
+        return;
+    }
+    let live = xrandr_outputs();
+    let mut origin = super::xrandr_mode::right_edge(&live);
+    let mut errors = Vec::new();
+    for (mode, connector) in saved.modes.iter().zip(connectors.iter()) {
+        if super::xrandr_mode::output_is_active(&live, connector) {
+            continue;
+        }
+        match enable_output(connector, mode, origin) {
+            Ok(()) => origin = origin.saturating_add(mode.width.max(1) as i32),
+            Err(e) => errors.push(format!("{connector}: {e:#}")),
+        }
+    }
+    write_enable_error(&errors.join(" "));
 }
 
 pub(super) fn install() -> Result<()> {
@@ -314,6 +355,74 @@ fn edid_for(mode: &VirtualDisplayInfo) -> Vec<u8> {
     let sum: u32 = edid[..127].iter().map(|&b| b as u32).sum();
     edid[127] = (256 - (sum % 256) as u32) as u8;
     edid
+}
+
+fn enable_error_path() -> Result<PathBuf> {
+    Ok(managed_dir()?.join("enable-error.txt"))
+}
+
+fn read_enable_error() -> String {
+    let Ok(path) = enable_error_path() else {
+        return String::new();
+    };
+    fs::read_to_string(path)
+        .unwrap_or_default()
+        .replace(['\n', '\r'], " ")
+        .trim()
+        .to_string()
+}
+
+fn write_enable_error(text: &str) {
+    let Ok(path) = enable_error_path() else {
+        return;
+    };
+    if text.is_empty() {
+        let _ = fs::remove_file(path);
+    } else if let Some(parent) = path.parent() {
+        let _ = fs::create_dir_all(parent);
+        let _ = fs::write(path, text);
+    }
+}
+
+fn xrandr_outputs() -> Vec<super::xrandr_mode::RandrOutput> {
+    let Ok(output) = Command::new("xrandr").arg("--query").output() else {
+        return Vec::new();
+    };
+    if !output.status.success() {
+        return Vec::new();
+    }
+    super::xrandr_mode::parse_xrandr_outputs(&String::from_utf8_lossy(&output.stdout))
+}
+
+fn enable_output(output: &str, mode: &VirtualDisplayInfo, origin_x: i32) -> Result<()> {
+    let commands = super::xrandr_mode::enable_commands(output, mode, origin_x);
+    for (step, args) in commands.iter().enumerate() {
+        let output = Command::new("xrandr")
+            .args(args)
+            .output()
+            .context("xrandr is not available")?;
+        if output.status.success() {
+            continue;
+        }
+        let err = String::from_utf8_lossy(&output.stderr);
+        let lower = err.to_ascii_lowercase();
+        let already = step < 2
+            && (lower.contains("already") || lower.contains("exists") || lower.contains("badname"));
+        if already {
+            continue;
+        }
+        let detail = err.trim();
+        let detail = if detail.is_empty() {
+            format!("exit {}", output.status)
+        } else {
+            detail.to_string()
+        };
+        bail!(
+            "xrandr {} failed: {detail}. A re-login may be required for this GPU.",
+            args.join(" ")
+        );
+    }
+    Ok(())
 }
 
 fn detailed_timing(width: u32, height: u32, hz: u32) -> [u8; 18] {

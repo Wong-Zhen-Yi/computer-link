@@ -324,7 +324,7 @@ impl Gui {
                             .on_hover_text(if enabled {
                                 "Capture only this screen when you Connect"
                             } else {
-                                "Waiting for the host to report this virtual display"
+                                unselectable_hover(monitor)
                             })
                             .clicked()
                         {
@@ -1807,6 +1807,7 @@ fn compose_monitors(
     let modes = virtual_modes(virtual_state);
     let virtual_count = modes.len();
     let screens = &displays.screens;
+    let named = parse_virtual_outputs(&virtual_state.message);
 
     let topology_active: Vec<&TopologyMonitor> = topology
         .monitors
@@ -1814,22 +1815,31 @@ fn compose_monitors(
         .filter(|m| m.active && !m.path.is_empty() && m.width > 0 && m.height > 0)
         .collect();
     if !topology_active.is_empty() {
-        return compose_from_topology(displays, &topology_active, &modes, physical_baseline);
+        return compose_from_topology(
+            displays,
+            &topology_active,
+            &modes,
+            physical_baseline,
+            named.as_deref(),
+        );
     }
 
-    let claimable = virtual_claim_count(screens.len(), virtual_count, physical_baseline);
+    let claimable = if named.is_some() {
+        0
+    } else {
+        virtual_claim_count(screens.len(), virtual_count, physical_baseline)
+    };
     let split = screens.len().saturating_sub(claimable);
 
     let mut monitors = Vec::with_capacity(screens.len() + virtual_count);
-    let mut matched_virtual = 0usize;
+    let mut matched = Vec::new();
     for (i, screen) in screens.iter().enumerate() {
-        let is_virtual = i >= split && claimable > 0;
-        let virtual_number = if is_virtual {
-            matched_virtual += 1;
-            Some(matched_virtual as u8)
-        } else {
-            None
-        };
+        let (is_virtual, virtual_number) = virtual_identity(
+            named.as_deref(),
+            &[screen.name.as_str()],
+            i >= split && claimable > 0,
+            &mut matched,
+        );
         let topology_match = match_topology_monitor(topology, screen);
         let number = topology_match
             .map(|m| m.number)
@@ -1852,7 +1862,7 @@ fn compose_monitors(
         });
     }
 
-    append_pending_virtuals(&mut monitors, &modes, matched_virtual);
+    append_pending_virtuals(&mut monitors, &modes, &matched);
     monitors
 }
 
@@ -1861,13 +1871,18 @@ fn compose_from_topology(
     topology_active: &[&TopologyMonitor],
     modes: &[VirtualDisplayInfo],
     physical_baseline: Option<usize>,
+    named: Option<&[VirtualOutput]>,
 ) -> Vec<LayoutMonitor> {
     let screens = &displays.screens;
-    let claimable = virtual_claim_count(screens.len(), modes.len(), physical_baseline);
+    let claimable = if named.is_some() {
+        0
+    } else {
+        virtual_claim_count(screens.len(), modes.len(), physical_baseline)
+    };
     let split = screens.len().saturating_sub(claimable);
     let mut used_screens = vec![false; screens.len()];
     let mut monitors = Vec::with_capacity(topology_active.len() + modes.len());
-    let mut matched_virtual = 0usize;
+    let mut matched = Vec::new();
 
     for topo in topology_active {
         // Match unused probe screens by GDI name, then by desktop geometry.
@@ -1883,13 +1898,16 @@ fn compose_from_topology(
         });
         let (capture_name, label, is_virtual, virtual_number) = if let Some(i) = screen_i {
             used_screens[i] = true;
-            let is_virtual = i >= split && claimable > 0;
-            let virtual_number = if is_virtual {
-                matched_virtual += 1;
-                Some(matched_virtual as u8)
-            } else {
-                None
-            };
+            let (is_virtual, virtual_number) = virtual_identity(
+                named,
+                &[
+                    screens[i].name.as_str(),
+                    topo.capture_name.as_str(),
+                    topo.path.as_str(),
+                ],
+                i >= split && claimable > 0,
+                &mut matched,
+            );
             (
                 Some(screens[i].name.clone()),
                 crate::displays::friendly_name(&screens[i]),
@@ -1902,7 +1920,14 @@ fn compose_from_topology(
             } else {
                 topo.label.clone()
             };
-            (None, label, false, None)
+            let capture_name = (!topo.capture_name.is_empty()).then(|| topo.capture_name.clone());
+            let (is_virtual, virtual_number) = virtual_identity(
+                named,
+                &[topo.capture_name.as_str(), topo.path.as_str()],
+                false,
+                &mut matched,
+            );
+            (capture_name, label, is_virtual, virtual_number)
         };
         // CCD geometry is the rearrange source of truth (Windows Settings model).
         monitors.push(LayoutMonitor {
@@ -1920,14 +1945,100 @@ fn compose_from_topology(
         });
     }
 
-    append_pending_virtuals(&mut monitors, modes, matched_virtual);
+    append_pending_virtuals(&mut monitors, modes, &matched);
     monitors
+}
+
+/// One connector from a Linux `virtual-outputs:` status line.
+struct VirtualOutput {
+    index: u8,
+    name: String,
+    /// Kept so a `connected` token is distinct from `pending` in the status line.
+    #[allow(dead_code)]
+    connected: bool,
+}
+
+/// `None` when the host did not send the line (older hosts keep trailing-index
+/// matching). `Some` empty means the host has no forced connectors.
+fn parse_virtual_outputs(message: &str) -> Option<Vec<VirtualOutput>> {
+    let mut rest = None;
+    for line in message.lines() {
+        let lower = line.to_ascii_lowercase();
+        let Some(pos) = lower.find("virtual-outputs:") else {
+            continue;
+        };
+        rest = Some(
+            line[pos + "virtual-outputs:".len()..]
+                .trim()
+                .trim_end_matches('.')
+                .to_string(),
+        );
+    }
+    let rest = rest?;
+    if rest.is_empty() || rest.eq_ignore_ascii_case("none") {
+        return Some(Vec::new());
+    }
+    let mut outputs = Vec::new();
+    for part in rest.split(',') {
+        let part = part.trim().trim_end_matches('.');
+        if part.is_empty() {
+            continue;
+        }
+        let (index, rest) = part.split_once('=')?;
+        let (name, state) = rest.split_once(':')?;
+        let index = index.trim().parse().ok()?;
+        let name = name.trim();
+        if name.is_empty() {
+            return None;
+        }
+        outputs.push(VirtualOutput {
+            index,
+            name: name.to_string(),
+            connected: state.trim().eq_ignore_ascii_case("connected"),
+        });
+    }
+    Some(outputs)
+}
+
+fn virtual_for_names(outputs: &[VirtualOutput], names: &[&str]) -> Option<u8> {
+    outputs
+        .iter()
+        .find(|output| names.iter().any(|name| names_match(name, &output.name)))
+        .map(|output| output.index)
+}
+
+fn remember(matched: &mut Vec<u8>, index: u8) {
+    if !matched.contains(&index) {
+        matched.push(index);
+    }
+}
+
+/// Named connectors win. Otherwise a trailing probe screen becomes the next
+/// virtual index, which is what Windows hosts still rely on.
+fn virtual_identity(
+    named: Option<&[VirtualOutput]>,
+    names: &[&str],
+    trailing: bool,
+    matched: &mut Vec<u8>,
+) -> (bool, Option<u8>) {
+    if let Some(index) = named.and_then(|outputs| virtual_for_names(outputs, names)) {
+        remember(matched, index);
+        return (true, Some(index.saturating_add(1)));
+    }
+    if named.is_none() && trailing {
+        let number = u8::try_from(matched.len())
+            .unwrap_or(u8::MAX)
+            .saturating_add(1);
+        remember(matched, number.saturating_sub(1));
+        return (true, Some(number));
+    }
+    (false, None)
 }
 
 fn append_pending_virtuals(
     monitors: &mut Vec<LayoutMonitor>,
     modes: &[VirtualDisplayInfo],
-    matched_virtual: usize,
+    matched: &[u8],
 ) {
     let mut next_x = monitors
         .iter()
@@ -1937,7 +2048,7 @@ fn append_pending_virtuals(
     if !monitors.is_empty() {
         next_x += 80;
     }
-    for mode in modes.iter().skip(matched_virtual) {
+    for mode in modes.iter().filter(|mode| !matched.contains(&mode.index)) {
         let number = mode.index.saturating_add(1);
         monitors.push(LayoutMonitor {
             path: None,
@@ -1953,6 +2064,14 @@ fn append_pending_virtuals(
             layout_number: number as u32,
         });
         next_x += mode.width.max(1) as i32 + 80;
+    }
+}
+
+fn unselectable_hover(monitor: &LayoutMonitor) -> &'static str {
+    if monitor.is_virtual {
+        "Waiting for the host to report this virtual display"
+    } else {
+        "This screen is not in the host's capture list yet"
     }
 }
 
@@ -2140,7 +2259,7 @@ fn interactive_layout(ui: &mut Ui, rect: Rect, interact: LayoutInteract<'_>) -> 
                 "Capture this screen when you Connect"
             }
         } else {
-            "Waiting for the host to report this virtual display"
+            unselectable_hover(monitor)
         };
         let response = ui
             .interact(
@@ -2897,5 +3016,79 @@ mod tests {
         state.installed = true;
         state.message = "Computer Link Virtual Display has 1 virtual display(s), but Windows is not showing all of them yet.".into();
         assert!(!virtuals_likely_in_probe(&state, 4));
+    }
+
+    #[test]
+    fn compose_binds_virtual_output_by_connector_name() {
+        let displays = HostDisplays {
+            whole: true,
+            screens: vec![host("DP-0", 0, 0, false), host("HDMI-0", 1, 1920, true)],
+        };
+        let virtual_state = VirtualDisplayState {
+            supported: true,
+            installed: true,
+            count: 1,
+            max: MAX,
+            gpu: String::new(),
+            displays: vec![VirtualDisplayInfo {
+                index: 0,
+                width: 1920,
+                height: 1080,
+                hz: 60,
+            }],
+            message: "Forced: DP-0.\nvirtual-outputs: 0=DP-0:connected".into(),
+        };
+        let monitors = compose_monitors(&displays, &virtual_state, &empty_topology(), None);
+        assert_eq!(monitors.len(), 2);
+        assert!(monitors[0].is_virtual);
+        assert_eq!(monitors[0].virtual_number, Some(1));
+        assert_eq!(monitors[0].capture_name.as_deref(), Some("DP-0"));
+        assert!(!monitors[1].is_virtual);
+        assert_eq!(monitors[1].capture_name.as_deref(), Some("HDMI-0"));
+    }
+
+    #[test]
+    fn compose_one_virtual_screen_is_selectable_without_a_pending_duplicate() {
+        let displays = HostDisplays {
+            whole: true,
+            screens: vec![host("DP-0", 0, 0, true)],
+        };
+        let virtual_state = VirtualDisplayState {
+            supported: true,
+            installed: true,
+            count: 1,
+            max: MAX,
+            gpu: String::new(),
+            displays: vec![VirtualDisplayInfo {
+                index: 0,
+                width: 1920,
+                height: 1080,
+                hz: 60,
+            }],
+            message: "virtual-outputs: 0=DP-0:connected".into(),
+        };
+        let monitors = compose_monitors(&displays, &virtual_state, &empty_topology(), None);
+        assert_eq!(monitors.len(), 1);
+        assert!(monitors[0].is_virtual);
+        assert_eq!(monitors[0].capture_name.as_deref(), Some("DP-0"));
+    }
+
+    #[test]
+    fn compose_from_topology_keeps_gdi_name_when_probe_lists_nothing() {
+        let topology = DisplayState {
+            supported: true,
+            mutable: true,
+            monitors: vec![topo(r"\\?\DISPLAY#1", r"\\.\DISPLAY1", "Left", 0, true)],
+            ..DisplayState::default()
+        };
+        let monitors = compose_monitors(
+            &HostDisplays::default(),
+            &VirtualDisplayState::default(),
+            &topology,
+            None,
+        );
+        assert_eq!(monitors.len(), 1);
+        assert_eq!(monitors[0].capture_name.as_deref(), Some(r"\\.\DISPLAY1"));
+        assert!(!monitors[0].is_virtual);
     }
 }

@@ -12,6 +12,7 @@ mod macos;
 mod windows;
 #[cfg(windows)]
 mod windows_extend;
+mod xrandr_mode;
 
 /// Hard product limit for *all* monitors on one host (physical + virtual).
 pub const TOTAL_MAX: u8 = 4;
