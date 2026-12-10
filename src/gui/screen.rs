@@ -167,6 +167,7 @@ impl Gui {
                 widgets::segmented(
                     ui,
                     &mut mode,
+                    "Screen",
                     &[
                         (
                             ScreenMode::Preview,

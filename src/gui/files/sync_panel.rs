@@ -1131,6 +1131,7 @@ impl FolderSyncState {
                                         widgets::segmented(
                                             ui,
                                             &mut self.merge_conflict,
+                                            "For differing files",
                                             &[
                                                 (
                                                     crate::sync::MergeConflict::Newer,
