@@ -912,7 +912,7 @@ still refuses builds that are ahead of upstream. The plain `cl` steps:
    `origin/master`. A build with unpushed or unknown commits is left alone.
    `update.json` remembers a commit that failed to build, and a plain `cl`
    doesn't retry it.
-3. Build the commit with `cargo build --locked` in a detached worktree,
+3. Build the commit with `cargo build --profile release-update --locked` in a detached worktree,
    `target/update/src`, with `CARGO_TARGET_DIR=target/update/build`, and read the binary's path from
    cargo's JSON messages. After checkout it writes `.computer-link-commit` so
    `build.rs` reruns for that commit, then checks `computer-link --version`
@@ -924,6 +924,7 @@ still refuses builds that are ahead of upstream. The plain `cl` steps:
    directory is also never locked by a running Computer Link, which matters on
    Windows. A worktree already at the commit is left as it is, so an
    unchanged commit costs only cargo's freshness check.
+   `release-update` inherits `release`, enables incremental compilation, and sets `debug = false`. The installed program's path comes from cargo's JSON `executable` field, under `target/update/build/release-update`. The first build there compiles dependencies from scratch.
 4. Replace the running program and, on Linux, the per-user copy, then run
    `cl config` from it (below). A launcher that opened during the build
    starts its sessions from its own program path, so it notices the new file
@@ -935,11 +936,13 @@ still refuses builds that are ahead of upstream. The plain `cl` steps:
 5. Start the new program with the same arguments and `COMPUTER_LINK_UPDATED_FROM` set
    (`exec` on Unix, wait-and-exit on Windows). The new process skips the
    update check.
-6. After the update check or relaunch, run `config::run` with the same
-   interactive defaults as `cl config`. Report setup errors, then open the
-   launcher detached from the terminal, or restart the open one if it is idle
-   (above). On Windows the waiting old process
-   exits as soon as the launcher is ready.
+6. Run `config::run` only when `COMPUTER_LINK_UPDATED_FROM` is set, with the same
+   interactive defaults as `cl config`. That is the process `relaunch` started
+   after an install. A check that installs nothing (already current, ahead,
+   failed before, fetch error, or updates unavailable) opens the launcher
+   without setup. Report setup errors, then open the launcher detached from
+   the terminal, or restart the open one if it is idle (above). On Windows the
+   waiting old process exits as soon as the launcher is ready.
 
 The launcher's **Check for updates** (`gui/updates.rs`) runs the same steps
 on background threads, in two calls. `update::check` takes the lock, fetches
@@ -982,8 +985,8 @@ Then it:
    (`update::QUIET_START_ENV`, through `cl restart`) and minimized if the old one was.
 2. Builds an offered commit as soon as it is known and `failed_before` is
    false. Builds started here run at low
-   priority (`setpriority` on Linux, `IDLE_PRIORITY_CLASS` on Windows, which
-   cargo's compilers inherit), so a game started mid-build keeps the CPU. A commit named in `update.json` as failed waits for a click.
+   priority (`setpriority` 10 on Linux, `BELOW_NORMAL_PRIORITY_CLASS` on Windows, which
+   cargo's compilers inherit), so a game started mid-build keeps the CPU. Windows does not use idle priority, which would pause the build whenever the desktop is busy. A commit named in `update.json` as failed waits for a click.
    On Windows the launcher has no console, so git, cargo and the
    post-update `cl config` start with `CREATE_NO_WINDOW`
    (`update::hide_console`); otherwise each would open a terminal window.

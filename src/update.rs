@@ -145,9 +145,19 @@ fn skip_requested() -> bool {
     std::env::var_os(SKIP_ENV).is_some_and(|value| !value.is_empty() && value != "0")
 }
 
-/// Runs before a plain `cl` opens the launcher: updates Computer Link, then runs
-/// interactive setup. Returns the new program to start instead of opening
-/// the launcher here, after an update was installed.
+/// Whether a plain `cl` should run interactive setup before the launcher.
+///
+/// Only the process an install just started does. Per-user files were
+/// already refreshed without prompts (`reconfigure`); this pass can still
+/// offer system changes. A launch that installed nothing only checks GitHub.
+fn setup_after_update(updated_from: Option<&str>) -> bool {
+    updated_from.is_some()
+}
+
+/// Runs before a plain `cl` opens the launcher: updates Computer Link, then
+/// runs interactive setup when this process was started by that update.
+/// Returns the new program to start instead of opening the launcher here,
+/// after an update was installed.
 ///
 /// Does nothing without a terminal or with `COMPUTER_LINK_SKIP_CHECKS` set. It
 /// also runs when a launcher is already open, since `cl` restarts it after.
@@ -155,19 +165,20 @@ pub fn on_launch() -> Option<PathBuf> {
     if skip_requested() || !(io::stdin().is_terminal() && io::stdout().is_terminal()) {
         return None;
     }
-    match std::env::var(UPDATED_ENV) {
-        Ok(from) => line(
+    let updated_from = std::env::var(UPDATED_ENV).ok();
+    match &updated_from {
+        Some(from) => line(
             Mark::Ready,
             NAME,
             format!(
                 "updated from {} to {}",
-                short(&from),
+                short(from),
                 short(COMMIT.unwrap_or("an unknown commit"))
             ),
         ),
-        Err(_) => {
+        None => {
             println!(
-                "Checking for updates before setup. To skip both, run `cl --skip-checks` \
+                "Checking for updates. To skip that, run `cl --skip-checks` \
                  or set {SKIP_ENV}=1."
             );
             match update(Mode::Launch, false) {
@@ -180,23 +191,25 @@ pub fn on_launch() -> Option<PathBuf> {
             }
         }
     }
-    match tokio::runtime::Builder::new_current_thread()
-        .enable_all()
-        .build()
-    {
-        Ok(runtime) => {
-            let options = crate::config::Options {
-                check_only: false,
-                yes: false,
-                keep_host: false,
-                #[cfg(any(target_os = "linux", target_os = "macos"))]
-                chrome_user_data_dir: None,
-            };
-            if let Err(e) = runtime.block_on(crate::config::run(options)) {
-                log::warn!("Computer Link setup: {e:#}");
+    if setup_after_update(updated_from.as_deref()) {
+        match tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+        {
+            Ok(runtime) => {
+                let options = crate::config::Options {
+                    check_only: false,
+                    yes: false,
+                    keep_host: false,
+                    #[cfg(any(target_os = "linux", target_os = "macos"))]
+                    chrome_user_data_dir: None,
+                };
+                if let Err(e) = runtime.block_on(crate::config::run(options)) {
+                    log::warn!("Computer Link setup: {e:#}");
+                }
             }
+            Err(e) => log::warn!("could not start setup: {e}"),
         }
-        Err(e) => log::warn!("could not start setup: {e}"),
     }
     None
 }
@@ -545,9 +558,10 @@ fn update(mode: Mode, force: bool) -> Result<Option<PathBuf>> {
         );
     }
     let root = source.repo.join("target").join("update");
-    if !root.join("build").exists() {
+    if !root.join("build").join(UPDATE_PROFILE).exists() {
         println!(
-            "       The first build, in {}, takes several minutes.",
+            "       The first build with this profile, in {}, compiles dependencies \
+             from scratch and takes several minutes. Later builds reuse them.",
             root.display()
         );
     }
@@ -1184,10 +1198,27 @@ fn build(
     Ok(exe)
 }
 
+/// Cargo profile for update builds. Defined in `Cargo.toml`. Artifacts land
+/// in `CARGO_TARGET_DIR/release-update`, not `release`.
+const UPDATE_PROFILE: &str = "release-update";
+
+fn cargo_build_args() -> [&'static str; 7] {
+    [
+        "build",
+        "--profile",
+        UPDATE_PROFILE,
+        // The dependency versions the commit pins, never newer ones published since.
+        "--locked",
+        "--bin",
+        crate::PROGRAM,
+        "--message-format=json-render-diagnostics",
+    ]
+}
+
 /// Removes this package's release binary and build-script units so the next
 /// `cargo build` cannot reuse a stale or mislabeled artifact.
 fn wipe_program_artifacts(target: &Path) {
-    let release = target.join("release");
+    let release = target.join(UPDATE_PROFILE);
     let exe_name = format!("{}{}", crate::PROGRAM, std::env::consts::EXE_SUFFIX);
     let _ = fs::remove_file(release.join(&exe_name));
     let _ = fs::remove_file(release.join(format!("{}.pdb", crate::PROGRAM)));
@@ -1219,16 +1250,7 @@ fn run_cargo_build(
         low_priority(&mut command);
     }
     command
-        .args([
-            "build",
-            "--release",
-            // Build with the dependency versions the commit pins, never
-            // newer ones published since.
-            "--locked",
-            "--bin",
-            crate::PROGRAM,
-            "--message-format=json-render-diagnostics",
-        ])
+        .args(cargo_build_args())
         .current_dir(src)
         .env("CARGO_TARGET_DIR", target)
         .stdin(Stdio::null());
@@ -1427,6 +1449,10 @@ fn hide_console(command: &mut Command) {
     let _ = command;
 }
 
+/// `BELOW_NORMAL_PRIORITY_CLASS`. Not `IDLE_PRIORITY_CLASS` (`0x40`).
+#[cfg(windows)]
+const UPDATE_PRIORITY_CLASS: u32 = 0x0000_4000;
+
 /// Lowers the priority of `command` and everything it starts. On Windows it
 /// also hides the console window, which the programs cargo starts share.
 fn low_priority(command: &mut Command) {
@@ -1444,11 +1470,11 @@ fn low_priority(command: &mut Command) {
     #[cfg(windows)]
     {
         use std::os::windows::process::CommandExt;
-        // Idle priority, which the compilers cargo starts inherit, so a game
-        // started mid-build keeps the CPU.
-        const IDLE_PRIORITY_CLASS: u32 = 0x0000_0040;
+        // Below normal, which the compilers cargo starts inherit. Idle
+        // priority only runs when the system is idle, so a browser stalls
+        // the update. Below normal still loses to a game.
         // creation_flags replaces the flags, so this includes hide_console's.
-        command.creation_flags(IDLE_PRIORITY_CLASS | crate::CREATE_NO_WINDOW);
+        command.creation_flags(UPDATE_PRIORITY_CLASS | crate::CREATE_NO_WINDOW);
     }
     #[cfg(not(any(unix, windows)))]
     let _ = command;
@@ -1646,6 +1672,34 @@ mod tests {
     }
 
     #[test]
+    fn update_builds_use_the_incremental_profile() {
+        let args = cargo_build_args();
+        assert_eq!(args[0], "build");
+        assert_eq!(args[1], "--profile");
+        assert_eq!(args[2], UPDATE_PROFILE);
+        assert_eq!(UPDATE_PROFILE, "release-update");
+        assert!(!args.contains(&"--release"));
+        assert!(args.contains(&"--locked"));
+        let toml = include_str!("../Cargo.toml");
+        let profile = toml
+            .split("[profile.release-update]")
+            .nth(1)
+            .expect("Cargo.toml defines [profile.release-update]");
+        let body = profile.split("\n[").next().unwrap();
+        assert!(body.contains("inherits = \"release\""));
+        assert!(body.contains("incremental = true"));
+        assert!(body.contains("debug = false"));
+    }
+
+    #[test]
+    fn setup_runs_only_after_an_update_relaunch() {
+        assert!(!setup_after_update(None));
+        assert!(setup_after_update(Some(
+            "274eecc641775ce8439a99d0d543eb963f1500fb"
+        )));
+    }
+
+    #[test]
     fn plans_only_forward_updates() {
         let launch = Mode::Launch;
         assert_eq!(plan("a", "a", true, None, launch), Plan::Current);
@@ -1711,6 +1765,13 @@ mod tests {
             "fatal: unable to access"
         );
         assert_eq!(last_line(""), "no details");
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn launcher_builds_are_below_normal_not_idle() {
+        assert_eq!(UPDATE_PRIORITY_CLASS, 0x0000_4000);
+        assert_ne!(UPDATE_PRIORITY_CLASS, 0x0000_0040);
     }
 
     #[cfg(windows)]
