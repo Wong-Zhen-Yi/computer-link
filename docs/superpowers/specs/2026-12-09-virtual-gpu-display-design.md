@@ -30,7 +30,7 @@ Tailscale same-owner only.
 
 ## UI
 
-Choose Monitor → **Virtual displays**: `virtual/max · physical (max 4 total)`, Add / Remove, GPU label. Active virtual displays also appear in the layout above as tangible monitors (selectable for capture once they show up in `HostDisplays`; pending panels beforehand). On Windows, apply auto-extends so pending should clear without a manual Display Settings accept. The connection-row Monitor combo stays in sync with layout clicks.
+Choose Monitor lists each virtual display as a card under **Arrange on host**, in the same list as physical monitors: on/off once the OS reports it, resolution, and refresh. Add and Install driver sit under those cards. Remove is on the last virtual card only. Pending displays (not in the host probe yet) are cards labeled waiting, and they still show in the layout above. The phone Monitors tab keeps its separate add/remove controls. On Windows, apply auto-extends so pending should clear without a manual Display Settings accept. The connection-row Monitor combo stays in sync with layout clicks.
 
 Related issue: [#21](https://github.com/Wong-Zhen-Yi/computer-link/issues/21).
 
