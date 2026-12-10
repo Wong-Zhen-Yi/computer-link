@@ -463,8 +463,10 @@ impl Gui {
         let virtual_busy = self.virtual_display_job.is_running();
         if virtual_capable {
             ui.horizontal(|ui| {
-                ui.add_enabled_ui(!virtual_busy && virtual_state.count < virtual_state.max, |ui| {
-                    if ui
+                ui.add_enabled_ui(
+                    !virtual_busy && virtual_state.count < virtual_state.max,
+                    |ui| {
+                        if ui
                         .add(
                             Button::new("Add virtual display")
                                 .kind(Kind::Outline)
@@ -487,28 +489,8 @@ impl Gui {
                             },
                         );
                     }
-                });
-                if !virtual_state.installed {
-                    ui.add_enabled_ui(!virtual_busy, |ui| {
-                        if ui
-                            .add(
-                                Button::new("Install driver")
-                                    .kind(Kind::Outline)
-                                    .height(28.0),
-                            )
-                            .on_hover_text(
-                                "Install Computer Link's virtual display driver (Windows may ask for administrator permission)",
-                            )
-                            .clicked()
-                        {
-                            self.virtual_display_command(
-                                ui.ctx(),
-                                target.to_owned(),
-                                VirtualDisplayCommand::Install,
-                            );
-                        }
-                    });
-                }
+                    },
+                );
                 if virtual_busy {
                     ui.add(egui::Spinner::new().size(14.0));
                 }
@@ -1678,6 +1660,7 @@ fn virtuals_likely_in_probe(state: &VirtualDisplayState, screen_count: usize) ->
     let msg = state.message.to_ascii_lowercase();
     if msg.contains("not installed")
         || msg.contains("has not extended")
+        || msg.contains("not showing")
         || msg.contains("not active")
         || msg.contains("requested virtual displays are not active")
     {
@@ -2910,6 +2893,9 @@ mod tests {
         assert!(!virtuals_likely_in_probe(&state, 1));
         state.message = "Computer Link Virtual Display is not installed.".into();
         state.installed = false;
+        assert!(!virtuals_likely_in_probe(&state, 4));
+        state.installed = true;
+        state.message = "Computer Link Virtual Display has 1 virtual display(s), but Windows is not showing all of them yet.".into();
         assert!(!virtuals_likely_in_probe(&state, 4));
     }
 }

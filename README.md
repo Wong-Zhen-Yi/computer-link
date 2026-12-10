@@ -462,7 +462,8 @@ window acts on it.
   **virtual displays** (GPU-backed dummy monitors) so you can game without an HDMI/DP dummy
   plug—each computer stays at most **four monitors total** (physical + virtual). Each one is a
   card under **Arrange on host**, with the same on/off, resolution, and refresh controls as a
-  real monitor. **Add virtual display** and **Install driver** sit under that list, and Remove
+  real monitor. **Add virtual display** sits under that list and sets the driver up itself
+  (Windows may ask for administrator permission once). Remove
   is on the last virtual card. Windows uses
   Computer Link’s IddCx driver; Linux prepares managed EDID/connector files; macOS shows
   unsupported. On Windows the host auto-extends the desktop after Add so the new screen is

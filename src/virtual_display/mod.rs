@@ -195,11 +195,30 @@ pub fn status() -> VirtualDisplayState {
     platform_status(load_saved())
 }
 
+/// Re-apply a saved virtual-display count after the host process starts.
+///
+/// The Windows device holder does not remember `SETCOUNT` across restarts.
+/// This does not install a missing driver and does not ask for administrator
+/// permission; Add does that when the user asks for a display.
+pub fn restore_saved() {
+    let saved = load_saved();
+    if saved.count == 0 {
+        return;
+    }
+    if let Err(e) = platform_restore(&saved) {
+        log::warn!("could not restore virtual displays: {e:#}");
+    }
+}
+
 pub fn execute(command: VirtualDisplayCommand) -> Result<VirtualDisplayState> {
     match command {
         VirtualDisplayCommand::Status => Ok(status()),
         VirtualDisplayCommand::Install => {
             platform_install()?;
+            let saved = load_saved();
+            if saved.count > 0 {
+                platform_apply(&saved)?;
+            }
             Ok(status())
         }
         VirtualDisplayCommand::SetCount { count } => {
@@ -272,6 +291,18 @@ fn platform_status(saved: Saved) -> VirtualDisplayState {
             message: "Virtual displays are not supported on this OS.".into(),
             ..VirtualDisplayState::default()
         }
+    }
+}
+
+fn platform_restore(saved: &Saved) -> Result<()> {
+    #[cfg(windows)]
+    {
+        windows::restore(saved)
+    }
+    #[cfg(not(windows))]
+    {
+        let _ = saved;
+        Ok(())
     }
 }
 
