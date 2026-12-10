@@ -14,6 +14,7 @@
 
 use std::path::PathBuf;
 use std::process::{Command, Stdio};
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::thread;
 use std::time::{Duration, Instant};
 
@@ -31,6 +32,19 @@ const UNMETERED_WATTS: f64 = 20.0;
 const PSU_EFFICIENCY: f64 = 0.88;
 /// Rough US residential average, used only for the dashboard's $/h guess.
 pub(crate) const DEFAULT_KWH_PRICE_USD: f64 = 0.15;
+/// How long a desktop session reuses the last GPU list and Activity list.
+const EXPENSIVE_EVERY: Duration = Duration::from_secs(10);
+
+static SESSION_ACTIVE: AtomicBool = AtomicBool::new(false);
+
+/// The host sets this for the whole time a desktop session holds the slot.
+pub(crate) fn set_session_active(active: bool) {
+    SESSION_ACTIVE.store(active, Ordering::Relaxed);
+}
+
+fn session_active() -> bool {
+    SESSION_ACTIVE.load(Ordering::Relaxed)
+}
 
 /// One sample of this computer.
 #[derive(Clone, Debug, Default)]
@@ -293,6 +307,10 @@ pub(crate) struct Sampler {
     at: Option<Instant>,
     cpu_sensor: Option<PathBuf>,
     activity: crate::activity::Tracker,
+    gpus_cache: Vec<Gpu>,
+    gpus_at: Option<Instant>,
+    processes_cache: Vec<HostProcess>,
+    processes_at: Option<Instant>,
 }
 
 impl Default for Sampler {
@@ -314,10 +332,18 @@ impl Sampler {
             at: None,
             cpu_sensor: None,
             activity: crate::activity::Tracker::default(),
+            gpus_cache: Vec::new(),
+            gpus_at: None,
+            processes_cache: Vec::new(),
+            processes_at: None,
         }
     }
 
     pub(crate) fn sample(&mut self) -> Snapshot {
+        self.sample_paced(session_active())
+    }
+
+    fn sample_paced(&mut self, stretch: bool) -> Snapshot {
         let now = Instant::now();
         let dt = self
             .at
@@ -354,7 +380,7 @@ impl Sampler {
         };
         let package = package.or_else(hwmon_package_watts);
 
-        let gpus = gpus(&mut self.nvidia);
+        let gpus = self.gpu_rows(stretch);
         let gpu_watts = sum_watts(gpus.iter().filter_map(|gpu| gpu.watts));
         let power = combine_power(battery_watts(), psys, package, dram, gpu_watts);
         let (memory_total, memory_used, swap_total, swap_used) = memory();
@@ -377,8 +403,36 @@ impl Sampler {
             power_detail: power.detail,
             fans: fans(),
             uptime_secs: uptime(),
-            processes: self.activity.sample(memory_total),
+            processes: self.process_rows(stretch, memory_total),
         }
+    }
+
+    fn gpu_rows(&mut self, stretch: bool) -> Vec<Gpu> {
+        if stretch
+            && self
+                .gpus_at
+                .is_some_and(|then| then.elapsed() < EXPENSIVE_EVERY)
+        {
+            return self.gpus_cache.clone();
+        }
+        let gpus = gpus(&mut self.nvidia);
+        self.gpus_cache.clone_from(&gpus);
+        self.gpus_at = Some(Instant::now());
+        gpus
+    }
+
+    fn process_rows(&mut self, stretch: bool, memory_total: Option<u64>) -> Vec<HostProcess> {
+        if stretch
+            && self
+                .processes_at
+                .is_some_and(|then| then.elapsed() < EXPENSIVE_EVERY)
+        {
+            return self.processes_cache.clone();
+        }
+        let processes = self.activity.sample(memory_total);
+        self.processes_cache.clone_from(&processes);
+        self.processes_at = Some(Instant::now());
+        processes
     }
 }
 
@@ -1979,6 +2033,50 @@ mod macos {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::proto::HostProcess;
+
+    #[test]
+    fn a_stretched_sample_reuses_gpus_and_processes() {
+        let mut sampler = Sampler {
+            nvidia: false,
+            gpus_cache: vec![Gpu {
+                name: "cached".into(),
+                percent: Some(7),
+                celsius: Some(40),
+                memory_used: None,
+                memory_total: None,
+                watts: Some(12.0),
+            }],
+            gpus_at: Some(Instant::now()),
+            processes_cache: vec![HostProcess {
+                pid: 9,
+                name: "cached-proc".into(),
+                cpu_percent: Some(3),
+                memory: 1024,
+                own: false,
+            }],
+            processes_at: Some(Instant::now()),
+            ..Sampler::default()
+        };
+        let snap = sampler.sample_paced(true);
+        assert_eq!(snap.gpus.len(), 1);
+        assert_eq!(snap.gpus[0].name, "cached");
+        assert_eq!(snap.gpus[0].percent, Some(7));
+        assert_eq!(snap.processes.len(), 1);
+        assert_eq!(snap.processes[0].name, "cached-proc");
+
+        sampler.gpus_at = Some(Instant::now() - Duration::from_secs(11));
+        sampler.processes_at = Some(Instant::now() - Duration::from_secs(11));
+        let fresh = sampler.sample_paced(true);
+        assert!(
+            fresh.gpus.iter().all(|gpu| gpu.name != "cached"),
+            "a stretch window that has elapsed must sample GPUs again"
+        );
+        assert!(
+            fresh.processes.iter().all(|row| row.name != "cached-proc"),
+            "a stretch window that has elapsed must sample processes again"
+        );
+    }
 
     #[test]
     fn cpu_usage_counts_idle_and_iowait_as_free() {

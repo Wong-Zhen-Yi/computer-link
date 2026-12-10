@@ -499,6 +499,7 @@ impl Shared {
                 conn: conn.clone(),
             });
             self.in_session.send_replace(true);
+            crate::hardware::set_session_active(true);
             publish(&self.state, hosting::State::Busy(device.to_string()));
             true
         });
@@ -694,6 +695,7 @@ impl Drop for BusyGuard<'_> {
             }
             *holder = None;
             shared.in_session.send_replace(false);
+            crate::hardware::set_session_active(false);
             shared.ready();
             if !shared.takeover_waiting() {
                 orphan = shared.relock.lock().unwrap().take();

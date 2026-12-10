@@ -121,6 +121,13 @@ fn device_icon(os: &str) -> Icon {
     }
 }
 
+/// Keep the load stream while this target can take a desktop or file
+/// connection. That includes Ready, Busy, and a manual address. An empty
+/// selection does not.
+fn watch_hardware(can_share: bool, target: &str) -> bool {
+    can_share && !target.is_empty()
+}
+
 /// Short commit (or "Older version") and colors for a hosting device's build.
 fn build_mark(device: &Device) -> Option<(String, Color32, String)> {
     use crate::update;
@@ -312,10 +319,7 @@ impl Gui {
                 let can_share = manual
                     || (net.probe_port == Some(self.remote_port)
                         && matches!(state, Some(AppState::Ready | AppState::Busy)));
-                // Sample hardware only while Ready. A Busy desktop session should
-                // not share the host with nvidia-smi / process scans every 2 s.
-                let watched =
-                    can_share && !target.is_empty() && matches!(state, Some(AppState::Ready));
+                let watched = watch_hardware(can_share, &target);
                 let reading = self.follow_load(ui.ctx(), watched.then_some(target.as_str()));
                 // Ready/Busy/Checking should not claim "isn't hosting" while the
                 // first hardware reading is still in flight.
@@ -3191,6 +3195,13 @@ fn keep_together(ui: &mut Ui, width: f32) {
 mod tests {
     use super::*;
     use std::time::Duration;
+
+    #[test]
+    fn hardware_watch_follows_can_share_including_a_busy_session() {
+        assert!(watch_hardware(true, "room-pc"));
+        assert!(!watch_hardware(false, "room-pc"));
+        assert!(!watch_hardware(true, ""));
+    }
 
     #[test]
     fn listed_includes_self_under_ready() {
