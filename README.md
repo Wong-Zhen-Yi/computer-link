@@ -269,7 +269,12 @@ one behind. `cl devices` lists each host's commit, and the MCP
 `list_devices` tool reports it with this computer's.
 
 `cl update` checks, builds and installs without opening the launcher, and
-works without a graphical session. Startup updates and setup are skipped without a terminal,
+works without a graphical session. When this build already matches GitHub,
+it prints the program path and stops; `cl update --force` rebuilds that same
+commit and reinstalls it anyway (useful when the installed binary looks wrong
+or another update left things half-applied). If another update still holds the
+lock after ten minutes, `cl update` errors instead of exiting quietly.
+Startup updates and setup are skipped without a terminal,
 for example when you double-click Computer Link, and with `cl --skip-checks` or
 `COMPUTER_LINK_SKIP_CHECKS=1`. Without a git clone, `git` or `cargo`, there is nothing
 to update from. `cl update` says which one is missing. To reclaim the space,
@@ -328,7 +333,9 @@ Link** from the gear menu, to close and reopen the launcher, also detached from
 the terminal. The menu item is unavailable while a session, backup or update
 build is running from the window. Its log is in
 `${XDG_DATA_HOME:-$HOME/.local/share}/computer-link/launcher.log` on Linux and
-`%APPDATA%\computer-link\data\launcher.log` on Windows. Restarting the
+`%APPDATA%\computer-link\data\launcher.log` on Windows. The log appends across
+starts and rotates to `launcher.log.1` past 1 MB, so a failed launch stays
+available for analysis. Restarting the
 launcher ends outgoing sessions opened from that window. Background hosting
 continues.
 
@@ -434,18 +441,20 @@ window acts on it.
   Monitor** shows that computer's display layout in the same space: **click a
   display** to choose which screen Connect and Preview capture (same as the
   **Monitor** menu in the connection controls), or **drag** a display on a
-  Windows host to rearrange the desktop without changing resolution or refresh.
+  Windows or Linux host to rearrange the desktop without changing resolution or
+  refresh (including this computer when it is the selected device).
   It also shows Monitor Chooser chrome—per-display on/off, resolution and refresh
   rate, presets with Save / Next, Identify, Refresh, Open display settings, and
   Keep/Undo countdown controls—wired over Tailscale
   (`cl monitors status|refresh|identify|keep|revert`).
   On every host, Choose Monitor lists the layout, lets you pick capture, Identify
   highlights in the launcher, and **Open display settings** opens that OS's display
-  panel (Windows, Linux, or macOS). On a Windows Computer Link host the CCD engine
-  also applies enable/disable, drag-to-arrange positions, resolution, refresh rate,
-  and presets with the same 15s Keep/Undo and 5s preset countdowns as Monitor
-  Chooser (including tray presets, Ctrl+Shift+M, and wake restore). Linux and
-  macOS hosts stay read-only for those apply actions and show a short note. It can also add
+  panel (Windows, Linux, or macOS). On Windows (CCD) and Linux (xrandr) hosts,
+  Choose Monitor also applies enable/disable, drag-to-arrange positions, resolution,
+  refresh rate, and presets with the same 15s Keep/Undo and 5s preset countdowns as
+  Monitor Chooser. Windows adds tray presets, Ctrl+Shift+M, Identify overlays, and
+  wake restore. macOS hosts stay read-only for those apply actions and show a short
+  note. It can also add
   **virtual displays** (GPU-backed dummy monitors) so you can game without an HDMI/DP dummy
   plug—each computer stays at most **four monitors total** (physical + virtual). Windows uses
   Computer Link’s IddCx driver; Linux prepares managed EDID/connector files; macOS shows

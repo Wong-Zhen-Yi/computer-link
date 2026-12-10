@@ -465,7 +465,10 @@ pub fn segmented<T: PartialEq + Copy>(ui: &mut Ui, value: &mut T, options: &[(T,
         .map(|(_, label, _)| text_width(ui, label, font.clone()).ceil() + 22.0)
         .collect();
     let size = vec2(widths.iter().sum::<f32>() + 4.0, 30.0);
-    let (outer, _) = ui.allocate_exact_size(size, Sense::hover());
+    let (outer, outer_response) = ui.allocate_exact_size(size, Sense::hover());
+    // Key segments off this row's allocated id so two rows that share a
+    // label (both have "Auto") do not trip egui's duplicate-id overlay.
+    let group_id = outer_response.id;
     ui.painter().rect(
         outer,
         CornerRadius::same(8),
@@ -474,10 +477,10 @@ pub fn segmented<T: PartialEq + Copy>(ui: &mut Ui, value: &mut T, options: &[(T,
         StrokeKind::Inside,
     );
     let mut x = outer.left() + 2.0;
-    for (&(option, label, hint), width) in options.iter().zip(widths) {
+    for (i, (&(option, label, hint), width)) in options.iter().zip(widths).enumerate() {
         let rect = Rect::from_min_size(pos2(x, outer.top() + 2.0), vec2(width, 26.0));
         x += width;
-        let response = ui.interact(rect, ui.scope_id().with(("segment", label)), Sense::click());
+        let response = ui.interact(rect, group_id.with(i), Sense::click());
         let enabled = ui.is_enabled();
         if enabled && response.clicked() {
             *value = option;
@@ -754,4 +757,67 @@ pub fn place(ui: &mut Ui, rect: Rect, widget: impl egui::Widget) -> Response {
     let layout = egui::Layout::centered_and_justified(egui::Direction::LeftToRight);
     let builder = egui::UiBuilder::new().max_rect(rect).layout(layout);
     ui.new_child(builder).add(widget)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn segmented_rows_may_reuse_labels() {
+        #[derive(Clone, Copy, PartialEq)]
+        enum Choice {
+            Auto,
+            Other,
+        }
+        let ctx = egui::Context::default();
+        theme::apply(&ctx);
+        let mut first = Choice::Auto;
+        let mut second = Choice::Auto;
+        let mut output = ctx.run_ui(
+            egui::RawInput {
+                screen_rect: Some(Rect::from_min_size(pos2(0.0, 0.0), vec2(640.0, 120.0))),
+                ..Default::default()
+            },
+            |ui| {
+                ui.horizontal(|ui| {
+                    segmented(
+                        ui,
+                        &mut first,
+                        &[
+                            (Choice::Auto, "Auto", "first"),
+                            (Choice::Other, "60", "sixty"),
+                        ],
+                    );
+                    segmented(
+                        ui,
+                        &mut second,
+                        &[
+                            (Choice::Auto, "Auto", "second"),
+                            (Choice::Other, "LAN only", "lan"),
+                        ],
+                    );
+                });
+            },
+        );
+        let texts: Vec<_> = output
+            .shapes
+            .iter()
+            .filter_map(|shape| match &shape.shape {
+                egui::Shape::Text(text) => Some(text.galley.job.text.clone()),
+                _ => None,
+            })
+            .collect();
+        output.textures_delta.clear();
+        assert!(
+            texts
+                .iter()
+                .all(|text| !text.contains("Second use of widget ID")),
+            "duplicate segment ids; got {texts:?}"
+        );
+        assert_eq!(
+            texts.iter().filter(|text| text.as_str() == "Auto").count(),
+            2
+        );
+    }
 }

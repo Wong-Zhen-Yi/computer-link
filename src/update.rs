@@ -89,7 +89,7 @@ impl State {
     }
 }
 
-#[derive(Debug, PartialEq)]
+#[derive(Clone, Copy, Debug, PartialEq)]
 enum Plan {
     Current,
     /// This build has commits that upstream doesn't.
@@ -170,7 +170,7 @@ pub fn on_launch() -> Option<PathBuf> {
                 "Checking for updates before setup. To skip both, run `cl --skip-checks` \
                  or set {SKIP_ENV}=1."
             );
-            match update(Mode::Launch) {
+            match update(Mode::Launch, false) {
                 Ok(Some(exe)) => return Some(exe),
                 Ok(None) => {}
                 Err(e) => {
@@ -189,7 +189,7 @@ pub fn on_launch() -> Option<PathBuf> {
                 check_only: false,
                 yes: false,
                 keep_host: false,
-                #[cfg(target_os = "linux")]
+                #[cfg(any(target_os = "linux", target_os = "macos"))]
                 chrome_user_data_dir: None,
             };
             if let Err(e) = runtime.block_on(crate::config::run(options)) {
@@ -202,8 +202,10 @@ pub fn on_launch() -> Option<PathBuf> {
 }
 
 /// `cl update`: updates Computer Link now, without opening the launcher.
-pub fn now() -> Result<()> {
-    if update(Mode::Now)?.is_some() {
+/// With `force`, rebuilds and reinstalls the upstream commit even when this
+/// build already matches it.
+pub fn now(force: bool) -> Result<()> {
+    if update(Mode::Now, force)?.is_some() {
         println!("Run `cl` to open the new version.");
     }
     Ok(())
@@ -303,15 +305,25 @@ impl Source {
     }
 
     /// Builds `commit`, remembering in `update.json` whether it failed.
+    /// When `force_rebuild`, wipes this package's release artifacts first so
+    /// cargo cannot treat an existing binary as fresh.
     fn build(
         &self,
         dir: &Path,
         commit: &str,
         output: &Output,
         timeout: Option<Duration>,
+        force_rebuild: bool,
     ) -> Result<PathBuf> {
         let mut state = State::read(dir);
-        let built = match build(&self.git, &self.repo, commit, output, timeout) {
+        let built = match build(
+            &self.git,
+            &self.repo,
+            commit,
+            output,
+            timeout,
+            force_rebuild,
+        ) {
             Ok(built) => built,
             Err(e) => {
                 state.failed = Some(commit.to_string());
@@ -338,7 +350,7 @@ impl Source {
         for target in &targets {
             remove_old_copies(target);
         }
-        let built = self.build(dir, commit, output, timeout)?;
+        let built = self.build(dir, commit, output, timeout, false)?;
         install_all(&built, &targets)?;
         targets
             .into_iter()
@@ -386,6 +398,7 @@ const LOCK_WAIT: Duration = Duration::from_secs(10 * 60);
 /// still held after `LOCK_WAIT`, by a stuck or suspended update.
 fn wait_for_lock(dir: &Path) -> Result<Option<File>> {
     let deadline = Instant::now() + LOCK_WAIT;
+    let mut next_note = Instant::now() + Duration::from_secs(30);
     loop {
         if let Some(lock) = lock(dir)? {
             return Ok(Some(lock));
@@ -393,7 +406,26 @@ fn wait_for_lock(dir: &Path) -> Result<Option<File>> {
         if Instant::now() >= deadline {
             return Ok(None);
         }
+        if Instant::now() >= next_note {
+            let left = deadline.saturating_duration_since(Instant::now()).as_secs();
+            line(
+                Mark::Note,
+                NAME,
+                format!("still waiting for the other update ({left}s left)"),
+            );
+            next_note = Instant::now() + Duration::from_secs(30);
+        }
         std::thread::sleep(Duration::from_millis(500));
+    }
+}
+
+/// Whether a planned update should build and install, including a forced
+/// reinstall of a commit this build already matches.
+fn should_install(plan: Plan, force: bool) -> bool {
+    match plan {
+        Plan::Build => true,
+        Plan::Current => force,
+        Plan::Ahead | Plan::FailedBefore => false,
     }
 }
 
@@ -407,8 +439,9 @@ fn install_all(built: &Path, targets: &[PathBuf]) -> Result<()> {
 }
 
 /// Fetches, builds and installs a newer commit. Returns the installed
-/// program when it replaced this one.
-fn update(mode: Mode) -> Result<Option<PathBuf>> {
+/// program when it replaced this one. With `force`, also rebuilds when this
+/// build already matches upstream.
+fn update(mode: Mode, force: bool) -> Result<Option<PathBuf>> {
     let Some(source) = Source::find(mode)? else {
         return Ok(None);
     };
@@ -426,12 +459,19 @@ fn update(mode: Mode) -> Result<Option<PathBuf>> {
                  Waiting for it to finish",
             );
             let Some(lock) = wait_for_lock(&dir)? else {
-                line(
-                    Mark::Note,
-                    NAME,
-                    "the other update is still running. Skipped",
+                if mode == Mode::Launch {
+                    line(
+                        Mark::Note,
+                        NAME,
+                        "the other update is still running. Skipped",
+                    );
+                    return Ok(None);
+                }
+                bail!(
+                    "another copy of Computer Link is still updating after {} minutes. \
+                     Stop that update (or wait for it), then run `cl update` again",
+                    LOCK_WAIT.as_secs() / 60
                 );
-                return Ok(None);
             };
             lock
         }
@@ -444,49 +484,66 @@ fn update(mode: Mode) -> Result<Option<PathBuf>> {
 
     let (tracking, upstream) = source.fetch()?;
     let failed = State::read(&dir).failed;
-    match source.plan(&upstream, failed.as_deref(), mode) {
-        Plan::Current => {
-            line(Mark::Ready, NAME, format!("up to date ({})", short(ours)));
-            return Ok(None);
-        }
-        Plan::Ahead => {
-            line(
+    let planned = source.plan(&upstream, failed.as_deref(), mode);
+    if !should_install(planned, force) {
+        match planned {
+            Plan::Current => {
+                line(Mark::Ready, NAME, format!("up to date ({})", short(ours)));
+                if mode == Mode::Now {
+                    if let Ok(exe) = std::env::current_exe() {
+                        println!("       {}", exe.display());
+                    }
+                    println!(
+                        "       Run `cl update --force` to rebuild and reinstall this commit anyway."
+                    );
+                }
+            }
+            Plan::Ahead => line(
                 Mark::Note,
                 NAME,
                 format!(
                     "this build ({}) has commits that aren't on {tracking}. Skipped",
                     short(ours)
                 ),
-            );
-            return Ok(None);
-        }
-        Plan::FailedBefore => {
-            line(
+            ),
+            Plan::FailedBefore => line(
                 Mark::Warning,
                 NAME,
                 format!(
                     "{} on {tracking} failed to build before. Run `cl update` to try again",
                     short(&upstream)
                 ),
-            );
-            return Ok(None);
+            ),
+            Plan::Build => unreachable!("should_install accepts Build"),
         }
-        Plan::Build => {}
+        return Ok(None);
     }
 
-    let new = source
-        .git
-        .count(&format!("{ours}..{upstream}"))
-        .map_or_else(String::new, |n| format!("{} ", commits(n)));
-    line(
-        Mark::Note,
-        NAME,
-        format!(
-            "{new}on {tracking} ({} to {}). Building it",
-            short(ours),
-            short(&upstream)
-        ),
-    );
+    let rebuilding = planned == Plan::Current;
+    if rebuilding {
+        line(
+            Mark::Note,
+            NAME,
+            format!(
+                "rebuilding {} from {tracking} and reinstalling it",
+                short(&upstream)
+            ),
+        );
+    } else {
+        let new = source
+            .git
+            .count(&format!("{ours}..{upstream}"))
+            .map_or_else(String::new, |n| format!("{} ", commits(n)));
+        line(
+            Mark::Note,
+            NAME,
+            format!(
+                "{new}on {tracking} ({} to {}). Building it",
+                short(ours),
+                short(&upstream)
+            ),
+        );
+    }
     let root = source.repo.join("target").join("update");
     if !root.join("build").exists() {
         println!(
@@ -494,7 +551,7 @@ fn update(mode: Mode) -> Result<Option<PathBuf>> {
             root.display()
         );
     }
-    let built = source.build(&dir, &upstream, &Output::Terminal, None)?;
+    let built = source.build(&dir, &upstream, &Output::Terminal, None, rebuilding)?;
 
     // An open launcher (it may have opened during the build) notices its
     // program file change and restarts onto it once no session is open.
@@ -1170,18 +1227,22 @@ fn build(
     commit: &str,
     output: &Output,
     timeout: Option<Duration>,
+    force_rebuild: bool,
 ) -> Result<PathBuf> {
     let root = repo.join("target").join("update");
     let src = root.join("src");
     let target = root.join("build");
     checkout(git, &src, commit)?;
+    if force_rebuild {
+        wipe_program_artifacts(&target);
+    }
     let began = Instant::now();
     let exe = run_cargo_build(&src, &target, commit, output, timeout)?;
     // Cargo can reuse a build-script unit compiled against the main checkout
     // when both share this target dir, leaving the binary labeled with the
     // wrong commit. Wipe that package's artifacts and build once more.
     if !binary_reports_commit(&exe, commit) {
-        let _ = fs::remove_dir_all(target.join("release").join("build").join(crate::PROGRAM));
+        wipe_program_artifacts(&target);
         let exe = run_cargo_build(&src, &target, commit, output, timeout)?;
         ensure!(
             binary_reports_commit(&exe, commit),
@@ -1194,6 +1255,26 @@ fn build(
     }
     println!("       Built in {} s.", began.elapsed().as_secs());
     Ok(exe)
+}
+
+/// Removes this package's release binary and build-script units so the next
+/// `cargo build` cannot reuse a stale or mislabeled artifact.
+fn wipe_program_artifacts(target: &Path) {
+    let release = target.join("release");
+    let exe_name = format!("{}{}", crate::PROGRAM, std::env::consts::EXE_SUFFIX);
+    let _ = fs::remove_file(release.join(&exe_name));
+    let _ = fs::remove_file(release.join(format!("{}.pdb", crate::PROGRAM)));
+    if let Ok(entries) = fs::read_dir(release.join("build")) {
+        for entry in entries.flatten() {
+            if entry
+                .file_name()
+                .to_string_lossy()
+                .starts_with(crate::PROGRAM)
+            {
+                let _ = fs::remove_dir_all(entry.path());
+            }
+        }
+    }
 }
 
 fn run_cargo_build(
@@ -1653,6 +1734,16 @@ mod tests {
             Plan::FailedBefore
         );
         assert_eq!(plan("a", "b", true, Some("b"), Mode::Now), Plan::Build);
+    }
+
+    #[test]
+    fn force_reinstalls_only_the_current_commit() {
+        assert!(should_install(Plan::Build, false));
+        assert!(should_install(Plan::Build, true));
+        assert!(!should_install(Plan::Current, false));
+        assert!(should_install(Plan::Current, true));
+        assert!(!should_install(Plan::Ahead, true));
+        assert!(!should_install(Plan::FailedBefore, true));
     }
 
     #[test]

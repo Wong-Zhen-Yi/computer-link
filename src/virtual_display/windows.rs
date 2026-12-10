@@ -13,7 +13,7 @@ use std::time::Duration;
 
 use anyhow::{Context, Result, bail};
 
-use super::{MAX, Saved, VirtualDisplayState};
+use super::{Saved, VirtualDisplayState};
 
 const HWID_TOKEN: &str = "ComputerLink_Idd";
 const FRIENDLY_NAME: &str = "Computer Link Virtual Display";
@@ -480,11 +480,12 @@ fn foreign_vdd_hint() -> String {
         return String::new();
     };
     let names = String::from_utf8_lossy(&output.stdout);
-    let has_mtt = names.lines().any(|n| {
+    let foreign = |n: &str| !super::is_vdd_friendly_name(n);
+    let has_mtt = names.lines().filter(|n| foreign(n)).any(|n| {
         let l = n.to_ascii_lowercase();
         l.contains("mikethetech") || l.contains("mttvdd") || l.contains("virtual display driver")
     });
-    let has_parsec = names.lines().any(|n| {
+    let has_parsec = names.lines().filter(|n| foreign(n)).any(|n| {
         let l = n.to_ascii_lowercase();
         l.contains("parsec virtual") || l.contains("parsecvda") || l.contains("parsec vdd")
     });

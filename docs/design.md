@@ -40,7 +40,7 @@ partly tested. The Windows host and client are experimental and untested.
 | `src/client/stats_border.rs`, `src/client/stats_hud.rs` | Displays live streaming statistics in the Linux viewer's right video border when pillarbox space exists, plus a cross-platform `Ctrl+Alt+S` toggleable input-transparent stats HUD (reusing `fullscreen_bar::OverlaySurface` on Linux X11, Windows Win32, and macOS AppKit) |
 | `src/gui/terminal.rs` | The Terminal pane and its interactive OpenSSH process |
 | `src/gui/` | Launcher window: layout, the device list and its keyboard navigation, outgoing sessions in the sidebar gap under that list, the narrow window's filter + Device menu (grouped like the sidebar, closed value shows hosting state, **This computer** under an open heading) and the activity bar's error headlines (`view.rs`), the Screen card with **Preview** | **Choose Monitor** (`screen.rs`, `choose_monitor.rs`; Preview is the live JPEG, Choose Monitor shows the host's display layout—click a panel or chip to set capture, same store as the connection-row Monitor combo—plus on/off, resolution, Hz, presets, Identify, Keep/Undo chrome and GPU-backed virtual displays as tangible layout monitors, and pauses the preview), the File transfers card's Send and Get lanes and running transfers (`transfers.rs`) and the Get lane's received-files list (`receiver.rs`), the Host settings modal (`dialogs.rs`), Check for updates (`updates.rs`), colours and fonts (`theme.rs`, which the Chrome extension's `popup.css` copies), painted controls and icons, and the dialog frame and title row every dialog shares (`widgets.rs`) |
-| `src/display_topology/` | Choose Monitor topology (Monitor Chooser port): state/commands on Windows, Linux, and macOS; preset store + Monitor Chooser XML import (Windows); countdown helper; `cl monitors status|refresh|identify|keep|revert`; `Request::Displays` / `Reply::DisplayState`; probe `choose_monitor` capability. Linux/macOS are read-only (`mutable=false`) with Identify/Open display settings; Windows CCD engine (`windows/`) applies selection, modes, drag-to-arrange positions (`DisplayCommand::Arrange`, modes/Hz unchanged), remembered layout, 5s/15s countdowns, Identify overlays, wake restore (`mutable=true`) |
+| `src/display_topology/` | Choose Monitor topology (Monitor Chooser port): state/commands on Windows, Linux, and macOS; preset store + Monitor Chooser XML import (Windows); countdown helper; `cl monitors status|refresh|identify|keep|revert`; `Request::Displays` / `Reply::DisplayState`; probe `choose_monitor` capability. Windows CCD (`windows/`) and Linux xrandr (`linux/`) apply selection, modes, drag-to-arrange (`DisplayCommand::Arrange`, modes/Hz unchanged), remembered layout, and 5s/15s Keep/Undo (`mutable=true`); Windows also has Identify overlays and wake restore. macOS stays read-only (`mutable=false`) with Identify/Open display settings |
 | `src/monitors.rs` | `cl monitors list` / MCP `list_monitors`: local `displays::report` or remote Tailscale probe, plus virtual-display status when supported; clap nests topology (`status`/`refresh`/`identify`/`keep`/`revert`) and `cl monitors virtual` |
 | `src/virtual_display/` | GPU-backed virtual monitors (dummy displays) for headless gaming: Windows Computer Link IddCx driver (`windows/virtual-display/`) install/count/GPU plus CCD auto-extend after apply, Linux managed EDID / connector force, macOS unsupported; at most four monitors total per host (physical + virtual); `cl monitors virtual`, MCP `virtual_display`, and `Request::VirtualDisplay` |
 | `src/hosting/`, `src/settings.rs` | Background host supervision, shared local control codec (`control.rs`), OS backends (`linux.rs`, `macos.rs`, `windows.rs`), startup registration, and shared settings. macOS uses per-user Aqua LaunchAgents (`com.computer-link.host` with `ProcessType=Interactive`, `com.computer-link.power`) and a stable install under Application Support |
@@ -841,9 +841,12 @@ answer, `cl` asks in the terminal whether to close it anyway, which ends what
 is running, and then closes it the way `cl restart` does. A launcher that
 predates the restart request treats it as a focus request, so it gets the
 same question. With no launcher open, either command starts `cl gui --ready-file` in a new session
-(`setsid` on Linux, `DETACHED_PROCESS` on Windows) with its output in
-`launcher.log`, waits up to 15 s for the ready file, and exits. `cl restart`
-uses the same path. `cl gui --foreground` keeps the old attached behaviour.
+(`setsid` on Linux, `DETACHED_PROCESS` on Windows) with its output appended to
+`launcher.log` (rotated to `launcher.log.1` above 1 MiB, like `host.log`), waits
+up to 15 s for the ready file, and exits. A failed start appends a
+`launch failed:` line before the terminal error, so the next attempt does not
+erase the previous one. `cl restart` uses the same path. `cl gui --foreground`
+keeps the old attached behaviour.
 
 When the first launcher of a login opens, a background thread makes the `cl`
 terminal command available, so opening Computer Link by double-click is enough to use the
@@ -878,15 +881,20 @@ are off, and the launcher shows it once in its notice bar
 (`update::unavailable`).
 
 A plain `cl` in a terminal runs `update::on_launch` before `launcher::open`.
-`cl update` runs the updater by itself. The plain `cl` steps:
+`cl update` runs the updater by itself. `cl update --force` rebuilds and
+reinstalls the upstream commit even when this build already matches it
+(wiping this package's release artifacts first so cargo cannot no-op); it
+still refuses builds that are ahead of upstream. The plain `cl` steps:
 
 1. Skip everything without a terminal on stdin and stdout, or with
    `--skip-checks` or `COMPUTER_LINK_SKIP_CHECKS`. An open launcher doesn't skip
    the steps, since `cl` restarts it afterwards.
    Take `update.lock` in the data directory so two runs don't build at once.
    When the open launcher holds it, usually because it is building the same
-   commit, wait for it. The build below then finds that commit fresh and
-   installs it, so `cl` still ends up on the new version.
+   commit, wait for it (progress notes about every 30 s). The build below then
+   finds that commit fresh and installs it, so `cl` still ends up on the new
+   version. After ten minutes, a plain `cl` opens the installed version; `cl
+   update` errors so scripts don't treat a stuck lock as success.
 2. `git fetch origin master` in `COMPUTER_LINK_REPO`, with `GIT_TERMINAL_PROMPT=0`,
    the `http`, `git` and `ext` transports disallowed (the result is built and run
    without asking, so the server must be authenticated), and a 20 s limit. Build only when the running commit is an ancestor of

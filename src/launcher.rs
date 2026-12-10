@@ -10,6 +10,7 @@
 //!   from it ([`RESTART_MARK`]).
 
 use std::fs::{self, File, OpenOptions, TryLockError};
+use std::io::Write;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
@@ -21,6 +22,9 @@ const RESTART: &str = "launcher-restart.lock";
 const CLOSING: &str = "launcher-closing.lock";
 const FOCUS: &str = "launcher-focus";
 const LOG: &str = "launcher.log";
+/// Rotate `launcher.log` into `launcher.log.1` once it grows past this size,
+/// matching `host.log`, so failed launches stay available for analysis.
+const LOG_ROTATE_AT: u64 = 1024 * 1024;
 const POLL_EVERY: Duration = Duration::from_secs(1);
 /// Starts the focus file when a plain `cl` asks the window to restart if idle.
 const RESTART_MARK: &str = "restart";
@@ -266,7 +270,7 @@ fn start_detached(dir: &Path, done: &str) -> Result<()> {
     let ready = dir.join(format!("launcher-ready-{}", std::process::id()));
     let _ = fs::remove_file(&ready);
     let log_path = dir.join(LOG);
-    let log = File::create(&log_path).context("could not create the launcher log")?;
+    let log = open_launcher_log(&log_path).context("could not open the launcher log")?;
     let mut command =
         Command::new(std::env::current_exe().context("cannot find the Computer Link program")?);
     command
@@ -277,7 +281,13 @@ fn start_detached(dir: &Path, done: &str) -> Result<()> {
         .stdout(log.try_clone()?)
         .stderr(log);
     detach(&mut command);
-    let mut child = command.spawn().context("could not start Computer Link")?;
+    let mut child = match command.spawn() {
+        Ok(child) => child,
+        Err(e) => {
+            record_launch_failure(&log_path, &format!("could not start Computer Link: {e}"));
+            return Err(e).context("could not start Computer Link");
+        }
+    };
     let finished = wait_for(Duration::from_secs(15), || {
         Ok(ready.exists() || child.try_wait()?.is_some())
     })?;
@@ -288,19 +298,56 @@ fn start_detached(dir: &Path, done: &str) -> Result<()> {
         return Ok(());
     }
     if !finished {
-        bail!(
+        let detail = format!(
             "Computer Link did not start within 15 seconds. See {}",
             log_path.display()
         );
+        record_launch_failure(&log_path, &detail);
+        bail!("{detail}");
     }
     let output = fs::read_to_string(&log_path).unwrap_or_default();
-    match output.lines().rev().find(|line| !line.trim().is_empty()) {
-        Some(line) => bail!(
-            "Computer Link did not start: {}",
-            line.split_once("] ").map_or(line, |(_, msg)| msg)
-        ),
-        None => bail!("Computer Link did not start. See {}", log_path.display()),
+    let last = output
+        .lines()
+        .rev()
+        .find(|line| !line.trim().is_empty())
+        .map(|line| line.split_once("] ").map_or(line, |(_, msg)| msg));
+    let detail = match last {
+        Some(line) => format!("Computer Link did not start: {line}"),
+        None => format!("Computer Link did not start. See {}", log_path.display()),
+    };
+    record_launch_failure(&log_path, &detail);
+    bail!("{detail}");
+}
+
+/// Opens `launcher.log` for append, rotating a large file to `launcher.log.1`
+/// first so earlier failed launches are kept for analysis.
+fn open_launcher_log(path: &Path) -> Result<File> {
+    rotate_launcher_log(path)?;
+    OpenOptions::new()
+        .create(true)
+        .append(true)
+        .open(path)
+        .map_err(Into::into)
+}
+
+fn rotate_launcher_log(path: &Path) -> Result<()> {
+    if fs::metadata(path).is_ok_and(|meta| meta.len() > LOG_ROTATE_AT) {
+        let _ = fs::rename(path, path.with_extension("log.1"));
     }
+    Ok(())
+}
+
+/// Appends a durable failure line after the child's own log output so a later
+/// successful start does not erase the evidence of this attempt.
+fn record_launch_failure(path: &Path, detail: &str) {
+    let Ok(mut file) = open_launcher_log(path) else {
+        return;
+    };
+    let stamp = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .unwrap_or_default()
+        .as_secs();
+    let _ = writeln!(file, "[{stamp} ERROR] launch failed: {detail}");
 }
 
 /// Starts `command` in its own session so it outlives this terminal.
@@ -407,5 +454,44 @@ fn wait_for(timeout: Duration, mut ready: impl FnMut() -> Result<bool>) -> Resul
             return Ok(false);
         }
         std::thread::sleep(Duration::from_millis(50));
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn launcher_log_appends_and_rotates_instead_of_truncating() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join(LOG);
+
+        record_launch_failure(&path, "first failure");
+        record_launch_failure(&path, "second failure");
+        let text = fs::read_to_string(&path).unwrap();
+        assert!(
+            text.contains("launch failed: first failure"),
+            "first failure was lost: {text}"
+        );
+        assert!(
+            text.contains("launch failed: second failure"),
+            "second failure was lost: {text}"
+        );
+
+        // Force a rotate on the next open.
+        let oversized = vec![b'x'; LOG_ROTATE_AT as usize + 1];
+        fs::write(&path, &oversized).unwrap();
+        record_launch_failure(&path, "after rotate");
+        let rotated = fs::read(dir.path().join("launcher.log.1")).unwrap();
+        assert_eq!(rotated.len(), oversized.len());
+        let text = fs::read_to_string(&path).unwrap();
+        assert!(
+            text.contains("launch failed: after rotate"),
+            "rotated log missing new failure: {text}"
+        );
+        assert!(
+            !text.contains("first failure"),
+            "active log should be fresh after rotate: {text}"
+        );
     }
 }
