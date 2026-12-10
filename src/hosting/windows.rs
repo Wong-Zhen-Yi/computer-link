@@ -644,15 +644,12 @@ fn restart_on(exe: &Path, login: bool) -> Result<()> {
     Ok(())
 }
 
-/// Resolves once `program` was replaced and the managed host has no session,
-/// so moving to the new version ends nothing.
-async fn replaced_while_idle(program: &Program) {
+/// Resolves once `program` was replaced and no install is still writing it.
+/// A live desktop session does not delay the switch.
+async fn replaced_program(program: &Program) {
     loop {
         tokio::time::sleep(super::LOOK_EVERY).await;
-        if program.replaced()
-            && !crate::update::in_progress()
-            && !matches!(request("host", b'S').await, Ok(Some(State::Busy(_))))
-        {
+        if super::switch_to_replaced(program.replaced(), crate::update::in_progress()) {
             return;
         }
     }
@@ -751,7 +748,7 @@ async fn supervise_until_replaced(login: bool) -> Result<Option<Program>> {
                 }
                 break Ok(None);
             }
-            _ = replaced_while_idle(&program) => {
+            _ = replaced_program(&program) => {
                 let _ = request("host", b'Q').await;
                 if tokio::time::timeout(Duration::from_secs(5), child.wait()).await.is_err() {
                     let _ = child.kill().await;

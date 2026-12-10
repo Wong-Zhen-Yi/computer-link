@@ -192,6 +192,13 @@ pub async fn request_remote(device: &str, port: u16, enable: bool) -> anyhow::Re
     }
 }
 
+/// Whether the supervisor should leave this process and start the program
+/// file that replaced it. A live desktop session does not delay this.
+/// `update_in_progress` is true while an install still holds `update.lock`.
+pub(crate) fn switch_to_replaced(replaced: bool, update_in_progress: bool) -> bool {
+    replaced && !update_in_progress
+}
+
 async fn stop_remote_host(addr: std::net::SocketAddr) -> anyhow::Result<()> {
     use std::time::Duration;
 
@@ -237,5 +244,17 @@ pub async fn end_remote_session(device: &str, port: u16) -> anyhow::Result<bool>
         _ => anyhow::bail!(
             "No reply from {device}. Update Computer Link there to disconnect its session from here."
         ),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::switch_to_replaced;
+
+    #[test]
+    fn switch_to_replaced_ignores_whether_anyone_is_connected() {
+        assert!(switch_to_replaced(true, false));
+        assert!(!switch_to_replaced(false, false));
+        assert!(!switch_to_replaced(true, true));
     }
 }

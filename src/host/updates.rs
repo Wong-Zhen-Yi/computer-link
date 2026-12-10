@@ -23,7 +23,7 @@ enum PeerUpdateResult {
 
 /// Watches for new commits on the configured upstream branch and requests
 /// updates on other online Tailscale hosting devices that run a different
-/// commit. Also updates this host in the background when idle.
+/// commit. Also updates this host in the background without waiting for a session to end.
 pub(super) async fn propagate_updates(shared: Arc<Shared>) {
     if let Some(why) = update::unavailable() {
         log::debug!("background update propagation unavailable: {why}");
@@ -118,8 +118,6 @@ pub(super) async fn propagate_updates(shared: Arc<Shared>) {
             if self_update.is_none()
                 && update::differs(Some(&upstream))
                 && !update::failed_before(&upstream)
-                && !*shared.in_session.borrow()
-                && !update::fullscreen_app()
                 && let Some(program) = shared.program.clone()
                 && !program.replaced()
             {
@@ -131,7 +129,7 @@ pub(super) async fn propagate_updates(shared: Arc<Shared>) {
                     {
                         Ok(Ok(Some(commit))) => {
                             log::info!(
-                                "installed {} in the background; host will restart when idle",
+                                "installed {} in the background; the host will restart",
                                 update::short(&commit)
                             );
                         }
