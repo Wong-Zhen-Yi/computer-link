@@ -406,7 +406,18 @@ fn run(cli: Cli) -> Result<()> {
             if managed {
                 log::debug!("starting managed host");
             }
-            host_runtime()?.block_on(host::run(host::Options { port, encoder }))
+            let runtime = host_runtime()?;
+            let result = runtime.block_on(host::run(host::Options { port, encoder }));
+            let code = if result.is_ok() { 0 } else { 1 };
+            if let Err(e) = &result {
+                eprintln!("[cl ERROR] {e:#}");
+            }
+            std::thread::spawn(move || {
+                std::thread::sleep(std::time::Duration::from_secs(2));
+                std::process::exit(code);
+            });
+            runtime.shutdown_timeout(std::time::Duration::from_secs(1));
+            std::process::exit(code);
         }
         #[cfg(any(target_os = "linux", target_os = "macos"))]
         Command::Config {
