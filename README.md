@@ -467,12 +467,15 @@ window acts on it.
   wake restore. macOS hosts stay read-only for those apply actions and show a short
   note. It can also add
   **virtual displays** (GPU-backed dummy monitors) so you can game without an HDMI/DP dummy
-  plug—each computer stays at most **four monitors total** (physical + virtual). Windows uses
+  plug—each computer stays at most **four monitors total** (physical + virtual). Each one is a
+  card under **Arrange on host**, with the same on/off, resolution, and refresh controls as a
+  real monitor. **Add virtual display** and **Install driver** sit under that list, and Remove
+  is on the last virtual card. Windows uses
   Computer Link’s IddCx driver; Linux prepares managed EDID/connector files; macOS shows
   unsupported. On Windows the host auto-extends the desktop after Add so the new screen is
   active without opening Display settings.
-  Virtual displays show in the layout as tangible monitors you can select once
-  the host reports them. An older host shows a note asking you to update it.
+  Virtual displays also show in the layout above those cards. You can select one for capture
+  once the host reports it; until then the card says it is waiting. An older host shows a note asking you to update it.
   Without a picture to show, the card shrinks to a note saying why, such as the
   device being offline or not hosting. If the preview itself fails, that note
   wraps the reason and says it is trying again.
