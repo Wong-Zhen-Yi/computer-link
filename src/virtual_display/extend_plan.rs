@@ -46,6 +46,23 @@ pub fn already_extended(facts: &[PathFact]) -> bool {
     plan_extended_desktop(facts).is_none()
 }
 
+/// Active IddCx targets. A saved virtual count is not "extended" until at least
+/// this many are on the desktop. Physical-only layouts report zero.
+pub fn active_indirect_count(facts: &[PathFact]) -> usize {
+    facts
+        .iter()
+        .filter(|fact| fact.indirect && fact.active && fact.target_available)
+        .count()
+}
+
+/// True when every available target is extended and the saved virtual count is
+/// actually on the desktop. A physical-only layout is not settled while
+/// `expected_virtual` is still greater than zero: the new monitor may not have
+/// arrived in CCD yet.
+pub fn extension_settled(facts: &[PathFact], expected_virtual: u8) -> bool {
+    already_extended(facts) && active_indirect_count(facts) >= expected_virtual as usize
+}
+
 /// Plan an extended desktop: every available target active on its own source.
 ///
 /// Returns `None` when no CCD change is required. Otherwise returns the active
@@ -222,6 +239,24 @@ mod tests {
             fact(1, 1, 1, 11, false, false, true),
         ];
         assert!(plan_extended_desktop(&facts).is_none());
+    }
+
+    #[test]
+    fn physical_layout_is_not_settled_while_a_virtual_is_expected() {
+        let facts = vec![fact(0, 1, 0, 10, true, true, false)];
+        assert!(already_extended(&facts));
+        assert!(!extension_settled(&facts, 1));
+        assert!(extension_settled(&facts, 0));
+    }
+
+    #[test]
+    fn settled_once_the_expected_virtual_is_active() {
+        let facts = vec![
+            fact(0, 1, 0, 10, true, true, false),
+            fact(1, 1, 1, 11, true, true, true),
+        ];
+        assert!(extension_settled(&facts, 1));
+        assert!(!extension_settled(&facts, 2));
     }
 
     #[test]

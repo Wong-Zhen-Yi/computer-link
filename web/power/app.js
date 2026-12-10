@@ -22,7 +22,6 @@ const virtualNote = byId("virtual-note");
 const virtualCountLabel = byId("virtual-count-label");
 const virtualMinus = byId("virtual-minus");
 const virtualPlus = byId("virtual-plus");
-const virtualInstall = byId("virtual-install");
 const virtualList = byId("virtual-list");
 const settingsTarget = byId("settings-target");
 const wakeNote = byId("wake-note");
@@ -92,8 +91,6 @@ function updateVirtualButtons() {
   const max = state?.max ?? 4;
   virtualMinus.disabled = virtualBusy || busy || !capable || !state || count <= 0;
   virtualPlus.disabled = virtualBusy || busy || !capable || !state || count >= max;
-  virtualInstall.hidden = !capable || !state || state.installed || !state.supported;
-  virtualInstall.disabled = virtualBusy || busy || !capable;
 }
 
 async function fetchPanel(path, body) {
@@ -319,7 +316,7 @@ function renderVirtualState(state) {
   if (!state.supported) {
     virtualNote.textContent = state.message || "Virtual displays are not supported on this host.";
   } else if (!state.installed) {
-    virtualNote.textContent = state.message || "Install the virtual display driver first.";
+    virtualNote.textContent = state.message || "Add a virtual display to set the driver up.";
   } else {
     virtualNote.textContent = state.message || "GPU-backed dummy monitors for headless gaming.";
   }
@@ -382,28 +379,6 @@ async function setVirtualCount(count) {
     void refreshComputerStatus();
   } catch (error) {
     showStatus(error.message || "Could not update virtual displays.", true);
-  } finally {
-    virtualBusy = false;
-    updateVirtualButtons();
-  }
-}
-
-async function installVirtualDriver() {
-  const target = selectedTarget();
-  if (!target || virtualBusy) return;
-  virtualBusy = true;
-  updateVirtualButtons();
-  showStatus("Installing virtual display driver…");
-  try {
-    const response = await fetchPanel("virtual-display", {
-      address: target.address,
-      port: targetPort(target),
-      action: "install",
-    });
-    renderVirtualState(await response.json());
-    showStatus("Driver install finished.");
-  } catch (error) {
-    showStatus(error.message || "Could not install driver.", true);
   } finally {
     virtualBusy = false;
     updateVirtualButtons();
@@ -555,7 +530,6 @@ virtualPlus.addEventListener("click", () => {
   const max = virtualState?.max ?? 4;
   if (count < max) void setVirtualCount(count + 1);
 });
-virtualInstall.addEventListener("click", () => void installVirtualDriver());
 
 for (const tab of document.querySelectorAll(".tab")) {
   tab.addEventListener("click", () => setPage(tab.dataset.tab));

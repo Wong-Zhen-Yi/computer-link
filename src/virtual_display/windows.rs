@@ -27,29 +27,30 @@ const TEST_CERT_CN: &str = "Computer Link Virtual Display Test";
 
 pub(super) fn status(saved: Saved) -> VirtualDisplayState {
     let installed = driver_installed();
-    let inactive = if installed {
-        super::windows_extend::inactive_indirect_count()
+    let (active_indirect, inactive) = if installed {
+        super::windows_extend::indirect_counts().unwrap_or((0, 0))
     } else {
-        0
+        (0, 0)
     };
+    let on_desktop = installed && active_indirect >= saved.count as usize && inactive == 0;
     let foreign = foreign_vdd_hint();
     let message = if !installed {
         if saved.count > 0 {
             format!(
-                "{FRIENDLY_NAME} is not installed, so the requested virtual displays are not active. Use Install driver (Windows may ask for administrator permission), then Add again.{foreign}"
+                "{FRIENDLY_NAME} is not installed, so the requested virtual displays are not active. Add the virtual display again — Windows may ask for administrator permission once.{foreign}"
             )
         } else {
             format!(
-                "{FRIENDLY_NAME} is not installed. Use Install driver in Choose Monitor — Windows may ask for administrator permission.{foreign}"
+                "Add a virtual display to set up {FRIENDLY_NAME}. Windows may ask for administrator permission once.{foreign}"
             )
         }
     } else if saved.count == 0 {
         format!(
             "Driver is installed. Add a virtual display to game without an HDMI/DP dummy plug.{foreign}"
         )
-    } else if inactive > 0 {
+    } else if !on_desktop {
         format!(
-            "{FRIENDLY_NAME} has {} virtual display(s), but Windows has not extended {inactive} yet. Computer Link will retry on the next Add; or set Multiple displays to Extend in Windows Settings.{foreign}",
+            "{FRIENDLY_NAME} has {} virtual display(s), but Windows is not showing all of them yet. Add the virtual display again, or set Multiple displays to Extend in Windows Settings.{foreign}",
             saved.count
         )
     } else {
@@ -71,19 +72,32 @@ pub(super) fn status(saved: Saved) -> VirtualDisplayState {
 }
 
 pub(super) fn apply(saved: &Saved) -> Result<()> {
-    // Add/Remove should not require a separate Install click when the package
-    // can be provisioned; elevate once via UAC if needed.
+    // Add sets the driver up itself. UAC is the only prompt, and only when the
+    // device is not already installed.
     if !driver_installed() && saved.count > 0 {
         install()?;
     }
     if !driver_installed() {
         if saved.count > 0 {
             bail!(
-                "{FRIENDLY_NAME} is not installed. Use Install driver in Choose Monitor (Windows may ask for administrator permission)."
+                "{FRIENDLY_NAME} is not installed. Add the virtual display again and approve the Windows permission prompt."
             );
         }
         return Ok(());
     }
+    apply_running(saved)
+}
+
+/// Bring back saved monitors when the host starts. Does not elevate: a login
+/// should not pop UAC. Add still installs the driver when the user asks for one.
+pub(super) fn restore(saved: &Saved) -> Result<()> {
+    if saved.count == 0 || !driver_installed() {
+        return Ok(());
+    }
+    apply_running(saved)
+}
+
+fn apply_running(saved: &Saved) -> Result<()> {
     ensure_device_process()?;
     wait_for_pipe(Duration::from_secs(8))?;
     pipe_command(&format!("SETCOUNT {}", saved.count))?;
@@ -111,13 +125,15 @@ pub(super) fn apply(saved: &Saved) -> Result<()> {
 }
 
 pub(super) fn install() -> Result<()> {
-    if driver_installed() && pipe_alive() {
-        ensure_device_process()?;
-        return Ok(());
+    if !(driver_installed() && pipe_alive()) {
+        install_missing_driver()?;
     }
+    Ok(())
+}
 
+fn install_missing_driver() -> Result<()> {
     let package = ensure_package().context(
-        "Could not prepare the Computer Link virtual display package. Install the Windows Driver Kit once on this PC (Visual Studio Installer → Windows Driver Kit), then use Install driver again.",
+        "Could not prepare the Computer Link virtual display package. Install the Windows Driver Kit once on this PC (Visual Studio Installer → Windows Driver Kit), then add the virtual display again.",
     )?;
     let staged = stage_package(&package)?;
     let inf = staged.join(DRIVER_INF);
@@ -125,7 +141,7 @@ pub(super) fn install() -> Result<()> {
 
     // pnputil + catalog trust need elevation; UAC is the only user step.
     install_driver_package(&inf, &device).context(
-        "Administrator permission was needed to install the virtual display driver. Approve the Windows prompt, or try Install driver again.",
+        "Administrator permission was needed to install the virtual display driver. Approve the Windows prompt, then add the virtual display again.",
     )?;
 
     // Register Run + start the holder in this (unelevated) session so HKCU is
@@ -138,7 +154,7 @@ pub(super) fn install() -> Result<()> {
 
     if !driver_installed() {
         bail!(
-            "The driver package was installed but {FRIENDLY_NAME} is not running yet. Use Install driver again."
+            "The driver package was installed but {FRIENDLY_NAME} is not running yet. Add the virtual display again."
         );
     }
     Ok(())
@@ -147,8 +163,13 @@ pub(super) fn install() -> Result<()> {
 fn install_driver_package(inf: &Path, device: &Path) -> Result<()> {
     if is_elevated() {
         let package = inf.parent().context("driver package directory")?;
-        sign_driver_package(package)
-            .context("Could not sign the virtual display driver package for this PC")?;
+        // A staged catalog is enough. Re-signing deletes that catalog and needs
+        // the Windows SDK, which is why Install failed on machines that already
+        // had a package.
+        if !catalog_ready(package) {
+            sign_driver_package(package)
+                .context("Could not sign the virtual display driver package for this PC")?;
+        }
         // Separate argv entries — a single "/add-driver path /install" string
         // makes pnputil print help and exit 1 (paths with spaces made this common).
         let output = Command::new("pnputil.exe")
@@ -208,7 +229,7 @@ $signtool = Get-ChildItem 'C:\Program Files (x86)\Windows Kits\10\bin' -Recurse 
   Select-Object -First 1 -ExpandProperty FullName
 $inf2cat = Get-ChildItem 'C:\Program Files (x86)\Windows Kits\10\bin' -Recurse -Filter Inf2Cat.exe -ErrorAction SilentlyContinue |
   Select-Object -First 1 -ExpandProperty FullName
-if (-not $signtool -or -not $inf2cat) {{ throw 'Windows SDK signtool/Inf2Cat not found. Install the Windows SDK once, then use Install driver again.' }}
+if (-not $signtool -or -not $inf2cat) {{ throw 'Windows SDK signtool/Inf2Cat not found. Install the Windows SDK once, then add the virtual display again.' }}
 $cert = Get-ChildItem Cert:\LocalMachine\My -CodeSigningCert -ErrorAction SilentlyContinue |
   Where-Object {{ $_.Subject -eq "CN=$certName" }} | Select-Object -First 1
 if (-not $cert) {{
@@ -273,7 +294,7 @@ fn ensure_package() -> Result<PathBuf> {
         return Ok(dir);
     }
     let source = find_source_tree().context(
-        "Virtual display sources were not found next to Computer Link. Update Computer Link on this PC, then use Install driver again.",
+        "Virtual display sources were not found next to Computer Link. Update Computer Link on this PC, then add the virtual display again.",
     )?;
     build_package(&source)?;
     let out = source.join("out");
@@ -281,7 +302,7 @@ fn ensure_package() -> Result<PathBuf> {
         return Ok(out);
     }
     bail!(
-        "Building the virtual display driver did not produce {DRIVER_DLL}. Install the Windows Driver Kit via Visual Studio Installer, then use Install driver again."
+        "Building the virtual display driver did not produce {DRIVER_DLL}. Install the Windows Driver Kit via Visual Studio Installer, then add the virtual display again."
     )
 }
 
@@ -321,7 +342,7 @@ fn find_source_tree() -> Option<PathBuf> {
 
 fn build_package(source: &Path) -> Result<()> {
     let msbuild = find_msbuild().context(
-        "MSBuild was not found. Install Visual Studio Build Tools with the C++ workload, then use Install driver again.",
+        "MSBuild was not found. Install Visual Studio Build Tools with the C++ workload, then add the virtual display again.",
     )?;
     let out = source.join("out");
     fs::create_dir_all(&out).ok();
@@ -336,7 +357,7 @@ fn build_package(source: &Path) -> Result<()> {
     let _ = install_toolset_shim_if_present(source);
     run_msbuild(&msbuild, &driver_proj).with_context(|| {
         format!(
-            "MSBuild failed for {DRIVER_DLL}. Install the Windows Driver Kit and VS C++ tools on this PC once, build windows/virtual-display, then use Install driver again."
+            "MSBuild failed for {DRIVER_DLL}. Install the Windows Driver Kit and VS C++ tools on this PC once, build windows/virtual-display, then add the virtual display again."
         )
     })?;
 
@@ -568,6 +589,10 @@ fn package_complete(dir: &Path) -> bool {
         && dir.join(DEVICE_EXE).is_file()
 }
 
+fn catalog_ready(dir: &Path) -> bool {
+    dir.join(DRIVER_CAT).is_file()
+}
+
 fn stage_package(src: &Path) -> Result<PathBuf> {
     let dest = package_dir()?;
     fs::create_dir_all(&dest).with_context(|| format!("create {}", dest.display()))?;
@@ -614,7 +639,7 @@ fn wait_for_pipe(budget: Duration) -> Result<()> {
         thread::sleep(Duration::from_millis(250));
     }
     bail!(
-        "Timed out waiting for the virtual display driver. Use Install driver again, or restart Windows if testsigning was just turned on."
+        "Timed out waiting for the virtual display driver. Add the virtual display again, or restart Windows if testsigning was just turned on."
     )
 }
 

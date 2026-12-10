@@ -27,14 +27,14 @@ INF must use a numeric `UmdfLibraryVersion` (e.g. `2.25.0`) and `UmdfExtensions=
 
 ## Install
 
-From Choose Monitor on a Windows host: **Install driver** (or just **Add virtual display**). Computer Link builds/stages the package when needed and asks Windows for administrator permission once — no terminal.
+From Choose Monitor on a Windows host: **Add virtual display**. Computer Link stages the package, asks Windows for administrator permission once if the device is missing, starts the holder, and extends the desktop. There is no Install driver button.
 
 That flow:
 
 1. Stages a prebuilt or locally built package under `%ProgramData%\Computer Link\vdd` (Choose Monitor never winget-installs the WDK)
-2. Creates a non-exportable local code-signing cert (trusted in LocalMachine Root + TrustedPublisher), runs Inf2Cat, and signs the catalog/DLL — no `bcdedit testsigning`
+2. If `ComputerLinkIdd.cat` is already in that folder, installs it as-is. Otherwise creates a non-exportable local code-signing cert (trusted in LocalMachine Root + TrustedPublisher), runs Inf2Cat, and signs the catalog/DLL — no `bcdedit testsigning`
 3. Installs via `pnputil /add-driver … /install`
-4. Starts one `ComputerLinkIddDevice.exe` from the interactive user session (HKCU Run key)
+4. Starts one `ComputerLinkIddDevice.exe` from the interactive user session (HKCU Run key) and sends the saved `SETCOUNT`. The host does this again on startup.
 
 The control pipe DACL allows Interactive Users read/write and SYSTEM full control (no Everyone).
 

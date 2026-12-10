@@ -170,6 +170,10 @@ async fn listen(
     tokio::pin!(shutdown);
     let program = update::Program::running().ok().map(Arc::new);
     log::info!("hosting with Computer Link {}", update::version_label());
+    #[cfg(windows)]
+    {
+        let _restore = tokio::task::spawn_blocking(crate::virtual_display::restore_saved);
+    }
     // This host holds the control lock, so no session is running: lock a
     // desktop that a host which died mid-session left unlocked.
     tokio::task::spawn_blocking(crate::seat::relock_left_unlocked);

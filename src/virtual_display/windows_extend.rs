@@ -24,28 +24,30 @@ use windows_sys::Win32::Graphics::Gdi::{
 
 use super::extend_plan::{self, DesiredPath, PathFact};
 
-const POLL_ATTEMPTS: usize = 20;
+const POLL_ATTEMPTS: usize = 40;
 const POLL_GAP: Duration = Duration::from_millis(250);
 const INVALID_MODE: u32 = DISPLAYCONFIG_PATH_MODE_IDX_INVALID;
 
 /// Ensure every available monitor path is active on its own extended source.
 ///
 /// Soft-fails by returning `Err` — callers must not undo the VDD count change.
-pub(super) fn ensure_virtual_displays_extended(_expected_virtual: u8) -> Result<usize> {
+pub(super) fn ensure_virtual_displays_extended(expected_virtual: u8) -> Result<usize> {
     // Do not call SDC_TOPOLOGY_EXTEND here: that topology-only apply lets
     // Windows re-pick modes for every monitor and can change refresh rates.
+    //
+    // A physical-only layout is already "extended", so giving up on the first
+    // empty plan reports success before the new IddCx monitor has arrived.
 
     let mut activated_total = 0usize;
-    for attempt in 0..POLL_ATTEMPTS {
+    for _attempt in 0..POLL_ATTEMPTS {
         let (mut paths, modes) = query_paths()?;
         let facts = path_facts(&paths);
-        let Some(desired) = extend_plan::plan_extended_desktop(&facts) else {
-            if attempt == 0 && activated_total == 0 {
-                // Topology may still be settling after setcount; wait once.
-                std::thread::sleep(POLL_GAP);
-                continue;
-            }
+        if extend_plan::extension_settled(&facts, expected_virtual) {
             return Ok(activated_total);
+        }
+        let Some(desired) = extend_plan::plan_extended_desktop(&facts) else {
+            std::thread::sleep(POLL_GAP);
+            continue;
         };
 
         let before = paths.iter().filter(|p| path_is_active(p)).count();
@@ -58,14 +60,14 @@ pub(super) fn ensure_virtual_displays_extended(_expected_virtual: u8) -> Result<
         }
 
         let facts_after = path_facts(&after_paths);
-        if extend_plan::already_extended(&facts_after) {
+        if extend_plan::extension_settled(&facts_after, expected_virtual) {
             return Ok(activated_total);
         }
         std::thread::sleep(POLL_GAP);
     }
 
     let (paths, _) = query_paths()?;
-    if extend_plan::already_extended(&path_facts(&paths)) {
+    if extend_plan::extension_settled(&path_facts(&paths), expected_virtual) {
         return Ok(activated_total);
     }
     bail!(
@@ -73,15 +75,19 @@ pub(super) fn ensure_virtual_displays_extended(_expected_virtual: u8) -> Result<
     )
 }
 
-/// How many available indirect (IddCx) targets are still inactive.
-pub(super) fn inactive_indirect_count() -> usize {
-    let Ok((paths, _)) = query_paths() else {
-        return 0;
-    };
-    path_facts(&paths)
-        .into_iter()
+/// `(active, inactive-but-available)` IddCx targets currently in CCD.
+pub(super) fn indirect_counts() -> Option<(usize, usize)> {
+    let (paths, _) = query_paths().ok()?;
+    let facts = path_facts(&paths);
+    let active = facts
+        .iter()
+        .filter(|f| f.indirect && f.active && f.target_available)
+        .count();
+    let inactive = facts
+        .iter()
         .filter(|f| f.indirect && f.target_available && !f.active)
-        .count()
+        .count();
+    Some((active, inactive))
 }
 
 fn path_is_active(path: &DISPLAYCONFIG_PATH_INFO) -> bool {
