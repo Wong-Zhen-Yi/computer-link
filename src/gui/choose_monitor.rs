@@ -1259,6 +1259,58 @@ fn next_preset(state: &DisplayState) -> Option<String> {
     None
 }
 
+/// Modes the Windows virtual-display driver advertises before the OS lists any.
+const VIRTUAL_DRIVER_MODES: &[(u32, u32, u32)] = &[
+    (1920, 1080, 60),
+    (1920, 1080, 120),
+    (1920, 1080, 144),
+    (2560, 1440, 60),
+    (2560, 1440, 120),
+    (2560, 1440, 144),
+    (3840, 2160, 60),
+    (1600, 900, 60),
+    (1024, 768, 60),
+];
+
+fn virtual_modes_for(
+    current_width: u32,
+    current_height: u32,
+    current_hz: u32,
+    topology: Option<&TopologyMonitor>,
+) -> Vec<DisplayModeInfo> {
+    let mut modes: Vec<DisplayModeInfo> =
+        if let Some(monitor) = topology.filter(|m| !m.modes.is_empty()) {
+            monitor.modes.clone()
+        } else {
+            VIRTUAL_DRIVER_MODES
+                .iter()
+                .map(|(width, height, hz)| DisplayModeInfo {
+                    width: *width,
+                    height: *height,
+                    hz: *hz,
+                    interlaced: false,
+                })
+                .collect()
+        };
+    if current_width > 0
+        && current_height > 0
+        && !modes.iter().any(|mode| {
+            mode.width == current_width
+                && mode.height == current_height
+                && mode.hz == current_hz
+                && !mode.interlaced
+        })
+    {
+        modes.push(DisplayModeInfo {
+            width: current_width,
+            height: current_height,
+            hz: current_hz,
+            interlaced: false,
+        });
+    }
+    modes
+}
+
 fn unique_resolutions(
     modes: &[DisplayModeInfo],
     monitor: &TopologyMonitor,
@@ -2200,6 +2252,46 @@ mod tests {
                 ..
             }
         ));
+    }
+
+    #[test]
+    fn virtual_modes_use_driver_table_until_the_os_reports_some() {
+        let modes = virtual_modes_for(1920, 1080, 60, None);
+        assert!(
+            modes
+                .iter()
+                .any(|m| m.width == 2560 && m.height == 1440 && m.hz == 144)
+        );
+        assert!(
+            modes
+                .iter()
+                .any(|m| m.width == 1024 && m.height == 768 && m.hz == 60)
+        );
+    }
+
+    #[test]
+    fn virtual_modes_keep_a_custom_current_mode() {
+        let modes = virtual_modes_for(1280, 720, 75, None);
+        assert!(
+            modes
+                .iter()
+                .any(|m| m.width == 1280 && m.height == 720 && m.hz == 75)
+        );
+    }
+
+    #[test]
+    fn virtual_modes_prefer_topology_modes() {
+        let mut monitor = topo(r"\\?\V", r"\\.\DISPLAY2", "Virtual", 1920, true);
+        monitor.modes = vec![DisplayModeInfo {
+            width: 1920,
+            height: 1080,
+            hz: 240,
+            interlaced: false,
+        }];
+        let modes = virtual_modes_for(1920, 1080, 60, Some(&monitor));
+        assert!(modes.iter().any(|m| m.hz == 240));
+        assert!(modes.iter().all(|m| m.hz != 144));
+        assert!(modes.iter().any(|m| m.hz == 60 && m.width == 1920));
     }
 
     #[test]
