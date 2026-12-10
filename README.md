@@ -220,12 +220,11 @@ Setting up Computer Link on this computer.
    was installed. Setup asks before system changes. The launcher opens or
    restarts even if setup reports a problem.
 
-Updates never end a session. The launcher and the background host each
-notice when a new program is installed over theirs, by an update or by
-`cl config`, and restart on it by themselves: the launcher once no session is
-open from it, the background host once nobody is connected to this
-computer. Until then they run the previous version. A build with commits
-that aren't on `origin/master` is left alone.
+The launcher and the background host each notice when a new program is
+installed over theirs, by an update or by `cl config`, and restart on it
+as soon as that file is in place. An open viewer reconnects while the host
+process swaps. A build with commits that aren't on `origin/master` is left
+alone.
 
 The launcher keeps itself current without a click, because it's usually
 opened without a terminal (sign-in, the tray, the Chrome extension), where
@@ -233,27 +232,23 @@ opened without a terminal (sign-in, the tray, the Chrome extension), where
 
 - It fetches GitHub when it opens, every 10 minutes after, and within a few
   seconds of the clone's copy of `origin/master` moving, as a `git push` or
-  `git pull` in that clone does. Fetches keep going while a session or
-  full-screen program is up, so new commits are already downloaded when
-  that ends.
-- A newer commit builds by itself once nothing is connected through this
-  computer, at low priority so it doesn't slow down whatever else runs.
-  Cargo's progress shows under **Activity**. Then it installs, runs
-  `cl config`, and restarts as described above.
+  `git pull` in that clone does.
+- A newer commit builds by itself as soon as it is known, at low priority so
+  it doesn't take the CPU from a game. Cargo's progress shows under
+  **Activity**. Then it installs, runs `cl config`, and restarts.
 - A commit that failed to build is built again only when you click, or once
   GitHub has a newer one.
-- Builds and the restart wait while a full-screen program, such as a game,
-  is in front on Windows, or while someone is connected. **Activity** says
-  when a found update is waiting. No terminal windows open, and the
-  restarted launcher doesn't take focus (it stays minimized if it was).
+- The restart does not wait for a session to end or for a full-screen
+  program to close. An open viewer reconnects while the host process
+  swaps. No terminal windows open, and the restarted launcher doesn't take
+  focus (it stays minimized if it was).
 
 **Check for updates** (the arrow-into-tray icon next to the version) checks
 straight away. When
 `origin/master` has new commits, the button becomes **Update to** the new
-commit, or **Updates when idle** while a session or full-screen program is
-keeping the automatic build waiting; clicking it builds now either way. With a
-session open after the install, the launcher shows **Restart to update**
-and waits. Automatic scheduled checks stay out of **Activity** when this build
+commit. A click builds now. The automatic path builds without a click.
+**Restart to update** shows if that restart could not start on its own.
+Automatic scheduled checks stay out of **Activity** when this build
 is already current. If this build can't update itself, for example because it
 doesn't know which git commit it came from, the launcher says so once at the
 top of the window. `cl --version` and the launcher header show the commit, as
@@ -290,8 +285,8 @@ result in **Activity**. The host allows up to 30 minutes for Cargo and one
 minute for per-user setup. The launcher stops waiting after 32 minutes.
 Setup runs `cl config --keep-host` without prompts. Run `cl config` locally
 if the host log reports a setup warning or system changes are needed.
-A background host switches to the installed version when no desktop session
-is active. If you started hosting with `cl host`, restart that process to
+A background host switches to the installed version as soon as the new
+program file is in place. If you started hosting with `cl host`, restart that process to
 use the new version.
 
 Computer Link also updates other devices on your tailnet automatically once a
@@ -299,7 +294,7 @@ new commit is pushed to the remote default branch. The background host watches
 the source checkout's remote branch and periodically fetches upstream; when a
 new commit appears (or a device comes online running an older commit), it sends
 a remote update request over Tailscale to each capable host running a different
-commit, and updates itself when idle. When background hosting is off, the open
+commit, and updates itself without waiting for a session to end. When background hosting is off, the open
 launcher propagates new commits to your other online devices the same way.
 
 ## Use

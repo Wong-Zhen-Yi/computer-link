@@ -39,7 +39,7 @@ partly tested. The Windows host and client are experimental and untested.
 | `src/gui.rs` | Launcher state: device probing, host control, outgoing session processes and settings changes |
 | `src/client/stats_border.rs`, `src/client/stats_hud.rs` | Displays live streaming statistics in the Linux viewer's right video border when pillarbox space exists, plus a cross-platform `Ctrl+Alt+S` toggleable input-transparent stats HUD (reusing `fullscreen_bar::OverlaySurface` on Linux X11, Windows Win32, and macOS AppKit) |
 | `src/gui/terminal.rs` | The Terminal pane and its interactive OpenSSH process |
-| `src/gui/` | Launcher window: layout, the device list and its keyboard navigation, outgoing sessions in the sidebar gap under that list, the narrow window's filter + Device menu (grouped like the sidebar, closed value shows hosting state, **This computer** hosting controls under an open heading) and the activity bar's error headlines (`view.rs`), the Screen card with **Preview** | **Choose Monitor** (`screen.rs`, `choose_monitor.rs`; Preview is the live JPEG, Choose Monitor shows the host's display layout—click a panel or chip to set capture, same store as the connection-row Monitor combo—plus on/off, resolution, Hz, presets, Identify, Keep/Undo chrome and GPU-backed virtual displays as Arrange on host cards (same on/off, resolution, and refresh as physical monitors; Add under that list), and pauses the preview; this machine is listed under **READY** with peers and runs topology/virtual-display commands locally via `displays::report` when selected), the Transfer activity card (`transfers.rs`), two-pane file browser (`files/`), Host settings modal (`dialogs.rs`), Check for updates (`updates.rs`; **Updates when idle** while a build waits, quiet automatic up-to-date checks), colours and fonts (`theme.rs`, which the Chrome extension's `popup.css` copies), painted controls and icons, and the dialog frame and title row every dialog shares (`widgets.rs`); connection-card primary is **Connect** / **Show** / **Take over** |
+| `src/gui/` | Launcher window: layout, the device list and its keyboard navigation, outgoing sessions in the sidebar gap under that list, the narrow window's filter + Device menu (grouped like the sidebar, closed value shows hosting state, **This computer** hosting controls under an open heading) and the activity bar's error headlines (`view.rs`), the Screen card with **Preview** | **Choose Monitor** (`screen.rs`, `choose_monitor.rs`; Preview is the live JPEG, Choose Monitor shows the host's display layout—click a panel or chip to set capture, same store as the connection-row Monitor combo—plus on/off, resolution, Hz, presets, Identify, Keep/Undo chrome and GPU-backed virtual displays as Arrange on host cards (same on/off, resolution, and refresh as physical monitors; Add under that list), and pauses the preview; this machine is listed under **READY** with peers and runs topology/virtual-display commands locally via `displays::report` when selected), the Transfer activity card (`transfers.rs`), two-pane file browser (`files/`), Host settings modal (`dialogs.rs`), Check for updates (`updates.rs`; **Update to** the new commit, quiet automatic up-to-date checks), colours and fonts (`theme.rs`, which the Chrome extension's `popup.css` copies), painted controls and icons, and the dialog frame and title row every dialog shares (`widgets.rs`); connection-card primary is **Connect** / **Show** / **Take over** |
 | `src/display_topology/` | Choose Monitor topology (Monitor Chooser port): state/commands on Windows, Linux, and macOS; preset store + Monitor Chooser XML import (Windows); countdown helper; `cl monitors status|refresh|identify|keep|revert`; `Request::Displays` / `Reply::DisplayState`; probe `choose_monitor` capability. Windows CCD (`windows/`) and Linux xrandr (`linux/`) apply selection, modes, drag-to-arrange (`DisplayCommand::Arrange`, modes/Hz unchanged), remembered layout, and 5s/15s Keep/Undo (`mutable=true`); Windows also has Identify overlays and wake restore. macOS stays read-only (`mutable=false`) with Identify/Open display settings |
 | `src/monitors.rs` | `cl monitors list` / MCP `list_monitors`: local `displays::report` or remote Tailscale probe, plus virtual-display status when supported; clap nests topology (`status`/`refresh`/`identify`/`keep`/`revert`) and `cl monitors virtual` |
 | `src/virtual_display/` | GPU-backed virtual monitors (dummy displays) for headless gaming: Windows Computer Link IddCx driver (`windows/virtual-display/`) install/count/GPU plus CCD auto-extend after apply, Linux managed EDID / connector force, macOS unsupported; at most four monitors total per host (physical + virtual); `cl monitors virtual`, MCP `virtual_display`, and `Request::VirtualDisplay` |
@@ -944,18 +944,18 @@ still refuses builds that are ahead of upstream. The plain `cl` steps:
 The launcher's **Check for updates** (`gui/updates.rs`) runs the same steps
 on background threads, in two calls. `update::check` takes the lock, fetches
 and compares, and ignores `update.json` because the user asked. When a newer
-commit is offered, the header button reads **Update to** that summary, or
-**Updates when idle** while a session or full-screen program is keeping the
-automatic build waiting; a click still builds now. Automatic scheduled checks
+commit is offered, the header button reads **Update to** that summary. A click
+builds now. Automatic scheduled checks
 do not write Activity lines when the build is already current. When a newer
 commit is offered, `update::install_from_launcher` builds it, sends each line
 of cargo's stderr to the Activity log, and installs it without the
 launcher-open check in step 4: the launcher itself is open, and it restarts
 straight away by starting the installed program as `cl restart`
 (`update::restart_launcher`), which closes this window through
-`launcher::Signals` and opens the new one. With an outgoing session running,
-it waits for the user to click **Restart to update**, and refuses new
-sessions meanwhile, because its own program path is gone.
+`launcher::Signals` and opens the new one. Session children get `quit` on
+stdin and up to 2 s to send `bye`. **Restart to update** is the button shown
+if that restart could not start. New sessions are refused once the state is
+`Installed` or `Restarting`, because the running program file is gone.
 
 Every install, from a terminal or the launcher, then runs `cl config` from
 the installed program (`update::reconfigure`) with stdin closed, so
@@ -967,24 +967,21 @@ failure only warns.
 
 The launcher also updates by itself (`gui/updates.rs`, `Watch`), because
 autostart, the tray and the Chrome extension open it without a terminal, so
-`on_launch` never runs for them. Every 3 s (`LOOK_EVERY`) it works out
-`idle_for_update`: no session from the launcher, no `State::Busy` host, and
-on Windows no full-screen program in front (`fullscreen_app`:
-`SHQueryUserNotificationState` reports busy, full-screen Direct3D or
-presentation mode, or the foreground window covers its whole monitor, which
-catches borderless games). Builds and restarts wait while that's false;
-fetches still run on schedule so new commits are already known when idle
-returns. Activity says once when a found update is waiting to build. Then it:
+`on_launch` never runs for them. Every 3 s (`LOOK_EVERY`) it looks at its
+program file and the checkout's remote branch. A session, a `State::Busy`
+host, and a full-screen program do not delay the build or the restart.
+Then it:
 
 1. Restarts onto its program file if something replaced it
    (`update::Program` compares size, mtime and inode with what it saw at
    start; installs rename a complete file into place, so a changed file is
    ready to run). That covers `cl update` and `cl config` too, so the
    terminal update no longer refuses to install while a launcher is open.
-   It restarts once idle, and refuses new sessions until then. The new
-   launcher opens without taking focus (`update::QUIET_START_ENV`, through
-   `cl restart`) and minimized if the old one was.
-2. Builds an offered commit once idle. Builds started here run at low
+   It restarts as soon as the state is `Installed`, and refuses new sessions
+   until then. The new launcher opens without taking focus
+   (`update::QUIET_START_ENV`, through `cl restart`) and minimized if the old one was.
+2. Builds an offered commit as soon as it is known and `failed_before` is
+   false. Builds started here run at low
    priority (`setpriority` on Linux, `IDLE_PRIORITY_CLASS` on Windows, which
    cargo's compilers inherit), so a game started mid-build keeps the CPU. A commit named in `update.json` as failed waits for a click.
    On Windows the launcher has no console, so git, cargo and the
@@ -995,18 +992,25 @@ returns. Activity says once when a found update is waiting to build. Then it:
    changed: the mtimes of `.git/refs/remotes/origin/<branch>` and
    `.git/packed-refs` in `COMPUTER_LINK_REPO`, which a push or pull in the
    clone updates. The stamp is re-read after each check so Computer Link's
-   own fetch doesn't trigger another. Fetches do not wait for idle.
+   own fetch doesn't trigger another.
    Automatic results other than a newer commit, including fetch errors when
    offline, go to the Activity log only.
 
-Updates never end a session. The background host supervisor, on Linux and
-Windows, keeps an `update::Program` for its own program file and checks it
-every 10 s (`hosting::LOOK_EVERY`). Once it was replaced and the managed
-host isn't `State::Busy`, the supervisor stops the managed host, leaves
-`supervise_until_replaced` so its lock, control socket or pipe, and tray
-icon are released, and starts the new program with the same arguments:
-`exec` on Linux (same PID, so whatever started it doesn't notice), a new
-detached process on Windows. A supervisor older than this does not do this,
+An update restart ends a live session cleanly and the viewer connects again.
+The host closes the endpoint with application code 0 and reason `host stopped`,
+drains workers for 3 s (`host::drain_workers`), relocks a desktop a dead host
+left unlocked, and the host process exits even if a GStreamer thread is still
+stuck. A viewer treats that close like a timeout and calls `begin_reconnect`
+(20 s). A user closing the window, `quit` on stdin, and Ctrl+C still end the
+session. The background host supervisor, on Linux, Windows, and macOS, keeps an
+`update::Program` for its own program file and checks it
+every 10 s (`hosting::LOOK_EVERY`). `switch_to_replaced` is
+`Program::replaced && !update::in_progress()`. It does not read `State::Busy`.
+The supervisor stops the managed host (`SIGTERM` on Linux and macOS, control
+`Q` on Windows), leaves `supervise_until_replaced` so its lock, control socket
+or pipe, and tray icon are released, and starts the new program with the same
+arguments: `exec` on Linux (same PID, so whatever started it doesn't notice), a
+new detached process on Windows. A supervisor older than this does not do this,
 so the first move onto it needs **Stop hosting**, then **Start hosting**. Errors are printed and the launcher
 opens anyway. Only a failure to start the new program stops `cl`.
 
@@ -1029,8 +1033,8 @@ for the host to restart. Cargo has a 30-minute limit and non-interactive
 `cl config --keep-host` has a one-minute limit. Setup warnings go to the
 host log. The viewer allows up to 32 minutes for the update exchange, and
 the launcher defers its own automatic restart while waiting for the result.
-The background supervisor waits for the update lock and an idle host before
-switching versions. Hosts log the running build and session ends, including
+The background supervisor waits until `update::in_progress()` is false, then
+switches versions even if a desktop session is running. Hosts log the running build and session ends, including
 clean viewer disconnects.
 
 When a new commit appears on `origin/<branch>`, Computer Link also propagates
@@ -1041,8 +1045,8 @@ so peers build in parallel). Whenever the upstream commit changes or a peer
 comes online that has not been checked for that commit, it probes online owned
 Tailscale hosts and sends `Request::Update` to each capable peer running a
 different commit (`update::PeerUpdateTracker`), and updates itself in the
-background (`update::install_for_host_auto`) when idle and no full-screen app
-is in front. A failed peer update (lock still busy, unreachable host, refused
+background (`update::install_for_host_auto`) during a session. The log line is
+`the host will restart`. A failed peer update (lock still busy, unreachable host, refused
 install) applies the probe backoff and is tried again; only a successful
 `Installed` / `Current` / `RestartPending` marks that peer done for the
 upstream commit. When background hosting is off (such as on macOS or
@@ -1395,10 +1399,11 @@ while the window is hidden.
 
 Backups run one at a time. Unlike dropped folders, a backup runs inside the
 launcher (`sync::once` on the launcher's runtime) rather than as a child
-`cl sync`, so it gets a structured `Report` back and keeps working after an
-update replaced the program file. The job is a push with no deletions, using
-the launcher's current route and remote port. `idle_for_update` counts a
-running backup as busy, so the launcher never restarts partway through one.
+`cl sync`, so it gets a structured `Report` back. The job is a push with no deletions, using
+the launcher's current route and remote port. A restart for an update does not
+wait for a backup. Closing the launcher stops the one that is running.
+`last_ok` is written only after a run with no failures, so the next schedule
+runs it again.
 
 ## Coding agents (MCP)
 

@@ -691,7 +691,8 @@ fn host_log() -> Result<File> {
 }
 
 /// `computer-link background-host`: keeps `computer-link host --managed`
-/// running until hosting is stopped. Restarts onto a newer binary once idle.
+/// running until hosting is stopped. Restarts onto a newer binary as soon
+/// as the new file is in place.
 pub async fn supervise(login: bool) -> Result<()> {
     let Some(program) = supervise_until_replaced(login).await? else {
         return Ok(());
@@ -703,16 +704,12 @@ pub async fn supervise(login: bool) -> Result<()> {
     Err(e).context("could not restart the background host on the new version")
 }
 
-async fn replaced_while_idle(program: &Program, dir: &Path) {
+/// Resolves once `program` was replaced and no install is still writing it.
+/// A live desktop session does not delay the switch.
+async fn replaced_program(program: &Program) {
     loop {
         tokio::time::sleep(super::LOOK_EVERY).await;
-        if program.replaced()
-            && !crate::update::in_progress()
-            && !matches!(
-                request(&dir.join("host.sock"), OP_STATUS).await,
-                Ok(Some(State::Busy(_)))
-            )
-        {
+        if super::switch_to_replaced(program.replaced(), crate::update::in_progress()) {
             return;
         }
     }
@@ -765,7 +762,7 @@ async fn supervise_until_replaced(login: bool) -> Result<Option<Program>> {
         let replaced = tokio::select! {
             exit = child.wait() => Err(exit?),
             _ = &mut shutdown => Ok(false),
-            _ = replaced_while_idle(&program, &dir) => Ok(true),
+            _ = replaced_program(&program) => Ok(true),
         };
         let exit = match replaced {
             Err(exit) => exit,

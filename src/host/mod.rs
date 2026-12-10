@@ -113,6 +113,47 @@ pub async fn run(opts: Options) -> Result<()> {
     control_task
 }
 
+const STOP_BUDGET: Duration = Duration::from_secs(3);
+
+/// Waits until every worker has finished, or `budget` has passed.
+/// Workers still running are aborted. Their `Drop` runs if it returns
+/// quickly. A `Drop` that blocks in GStreamer is abandoned when the host
+/// process exits (`Command::Host`).
+pub(super) async fn drain_workers(workers: &mut JoinSet<()>, budget: Duration) {
+    let deadline = tokio::time::Instant::now() + budget;
+    loop {
+        if workers.is_empty() {
+            return;
+        }
+        let left = deadline.saturating_duration_since(tokio::time::Instant::now());
+        if left.is_zero() {
+            log::warn!(
+                "{} host worker(s) still running after {} ms",
+                workers.len(),
+                budget.as_millis()
+            );
+            workers.abort_all();
+            return;
+        }
+        tokio::select! {
+            _ = tokio::time::sleep(left) => {
+                log::warn!(
+                    "{} host worker(s) still running after {} ms",
+                    workers.len(),
+                    budget.as_millis()
+                );
+                workers.abort_all();
+                return;
+            }
+            joined = workers.join_next() => {
+                if joined.is_none() {
+                    return;
+                }
+            }
+        }
+    }
+}
+
 async fn listen(
     opts: Options,
     state: watch::Sender<hosting::State>,
@@ -235,12 +276,13 @@ async fn listen(
             b"Tailscale user changed"
         };
         endpoint.close(0u32.into(), reason);
-        while let Some(result) = workers.join_next().await {
-            if let Err(e) = result {
-                log::error!("host worker failed: {e}");
-            }
-        }
+        drain_workers(&mut workers, STOP_BUDGET).await;
         if stopping {
+            // A worker aborted mid-session may not have dropped `Relock`.
+            // The marker covers a host that died while the desktop was unlocked.
+            tokio::task::spawn_blocking(crate::seat::relock_left_unlocked)
+                .await
+                .ok();
             break;
         }
     }
@@ -2113,19 +2155,25 @@ impl Desktop {
         } = self;
         cancelled.store(true, Ordering::Release);
         drop(input);
-        let relock = if shared.takeover_waiting() {
+        if shared.takeover_waiting() {
             shared.stash_relock(relock);
-            None
         } else {
-            relock
-        };
-        let _ = tokio::task::spawn_blocking(move || {
-            drop(video);
-            drop(pointer);
-            drop(pipes);
-            let _ = injector.join();
             drop(relock);
-        })
+        }
+        let (done_tx, done_rx) = std::sync::mpsc::channel();
+        std::thread::spawn(move || {
+            let _ = injector.join();
+            let _ = done_tx.send(());
+        });
+        let _ = done_rx.recv_timeout(Duration::from_secs(1));
+        let _ = tokio::time::timeout(
+            Duration::from_secs(2),
+            tokio::task::spawn_blocking(move || {
+                drop(video);
+                drop(pointer);
+                drop(pipes);
+            }),
+        )
         .await;
     }
 }
@@ -2328,6 +2376,22 @@ async fn session(
 mod tests {
     use super::input::*;
     use super::*;
+    use std::time::Duration;
+    use tokio::task::JoinSet;
+
+    #[tokio::test]
+    async fn drain_workers_returns_after_the_budget_when_a_worker_never_finishes() {
+        let mut workers = JoinSet::new();
+        workers.spawn(std::future::pending::<()>());
+        let budget = Duration::from_millis(50);
+        let started = tokio::time::Instant::now();
+        drain_workers(&mut workers, budget).await;
+        let elapsed = started.elapsed();
+        assert!(
+            elapsed >= budget && elapsed < Duration::from_millis(500),
+            "drain took {elapsed:?}, budget {budget:?}"
+        );
+    }
 
     #[cfg(target_os = "linux")]
     #[test]

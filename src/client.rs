@@ -171,6 +171,12 @@ pub fn run(opts: Options) -> Result<()> {
         pace,
     };
     event_loop.run_app(&mut app)?;
+    app.conn.close(0u32.into(), b"bye");
+    let conn = app.conn.clone();
+    app.rt.block_on(async move {
+        let _ = tokio::time::timeout(Duration::from_secs(1), conn.closed()).await;
+    });
+    app.rt.shutdown_timeout(Duration::from_millis(200));
     match app.error {
         Some(e) => Err(e),
         None => Ok(()),
@@ -1135,7 +1141,7 @@ pub async fn survey(port: u16) -> Result<Vec<Device>> {
             commit,
         });
     }
-    endpoint.wait_idle().await;
+    let _ = tokio::time::timeout(Duration::from_secs(1), endpoint.wait_idle()).await;
     Ok(devices)
 }
 
@@ -1343,6 +1349,26 @@ struct RemotePointer {
     forwarded: bool,
 }
 
+fn command_event(line: &str) -> Option<UserEvent> {
+    match line.trim() {
+        "quit" => Some(UserEvent::Ended("closed".into())),
+        "mute" => Some(UserEvent::Mute(Some(true))),
+        "unmute" => Some(UserEvent::Mute(Some(false))),
+        "toggle-mute" => Some(UserEvent::Mute(None)),
+        "show" => Some(UserEvent::Show(None)),
+        other => {
+            if let Some(picture) = media::Picture::from_command(other) {
+                Some(UserEvent::Picture(picture))
+            } else {
+                other
+                    .strip_prefix("show ")
+                    .and_then(|id| id.parse::<u32>().ok())
+                    .map(|xid| UserEvent::Show(Some(xid)))
+            }
+        }
+    }
+}
+
 /// Reads commands from the launcher, one per line on stdin. A terminal's
 /// stdin is left alone.
 fn read_commands(proxy: EventLoopProxy<UserEvent>) {
@@ -1352,24 +1378,9 @@ fn read_commands(proxy: EventLoopProxy<UserEvent>) {
     }
     std::thread::spawn(move || {
         for line in std::io::stdin().lock().lines().map_while(Result::ok) {
-            let event = match line.trim() {
-                "mute" => UserEvent::Mute(Some(true)),
-                "unmute" => UserEvent::Mute(Some(false)),
-                "toggle-mute" => UserEvent::Mute(None),
-                "show" => UserEvent::Show(None),
-                other => {
-                    if let Some(picture) = media::Picture::from_command(other) {
-                        UserEvent::Picture(picture)
-                    } else {
-                        match other.strip_prefix("show ").and_then(|id| id.parse().ok()) {
-                            Some(xid) => UserEvent::Show(Some(xid)),
-                            None => {
-                                log::debug!("unknown command {other:?}");
-                                continue;
-                            }
-                        }
-                    }
-                }
+            let Some(event) = command_event(&line) else {
+                log::debug!("unknown command {line:?}");
+                continue;
             };
             if proxy.send_event(event).is_err() {
                 return;
@@ -2207,6 +2218,20 @@ impl App {
 
 /// Returns the takeover reason when the host closed `conn` with
 /// `proto::TAKEN_OVER`, or `None` for any other close reason.
+fn is_host_restart_reason(code: u32, reason: &[u8]) -> bool {
+    code == 0 && reason == b"host stopped"
+}
+
+fn host_is_restarting(conn: &quinn::Connection) -> bool {
+    match conn.close_reason() {
+        Some(quinn::ConnectionError::ApplicationClosed(close)) => is_host_restart_reason(
+            u32::try_from(u64::from(close.error_code)).unwrap_or(u32::MAX),
+            close.reason.as_ref(),
+        ),
+        _ => false,
+    }
+}
+
 fn taken_over_reason(conn: &quinn::Connection) -> Option<String> {
     match conn.close_reason() {
         Some(quinn::ConnectionError::ApplicationClosed(close))
@@ -2308,6 +2333,8 @@ impl ApplicationHandler<UserEvent> for App {
                 if let Some(why) = taken_over_reason(&self.conn) {
                     // Another viewer took the desktop: don't take it back.
                     self.user_event(event_loop, UserEvent::Ended(why));
+                } else if host_is_restarting(&self.conn) {
+                    self.begin_reconnect("host is restarting");
                 } else if matches!(
                     self.conn.close_reason(),
                     Some(quinn::ConnectionError::TimedOut)
@@ -3142,6 +3169,23 @@ async fn report(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn host_stopped_reason_is_the_restart_close() {
+        assert!(is_host_restart_reason(0, b"host stopped"));
+        assert!(!is_host_restart_reason(0, b"bye"));
+        assert!(!is_host_restart_reason(0, b"desktop session ended"));
+        assert!(!is_host_restart_reason(1, b"host stopped"));
+    }
+
+    #[test]
+    fn quit_command_ends_the_session() {
+        match command_event("quit") {
+            Some(UserEvent::Ended(reason)) => assert_eq!(reason, "closed"),
+            other => panic!("expected Ended, got {other:?}"),
+        }
+        assert!(command_event("not-a-command").is_none());
+    }
 
     #[test]
     fn pointer_motion_waiting_to_be_sent_is_merged() {

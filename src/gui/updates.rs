@@ -7,17 +7,15 @@
 //!
 //! - It fetches when it opens, every [`CHECK_EVERY`] after, and as soon as
 //!   the source checkout's copy of the remote branch moves (a push or pull
-//!   there). Fetches run even while a session or full-screen program is up,
-//!   so new commits are already known when that ends.
-//! - A newer commit builds by itself once nothing is connected through this
-//!   computer, at low priority. The button builds it straight away.
+//!   there).
+//! - A newer commit builds by itself as soon as it is known, at low priority.
+//!   The button builds it straight away. A commit that failed before waits
+//!   for a click.
 //! - Installing runs `cl config` from the new program ([`update::reconfigure`]).
 //! - When its program file is replaced, by this or by `cl update` or
-//!   `cl config`, it restarts onto the new one once no session is open
-//!   from here. The background host does the same for itself.
-//! - Builds and restarts wait while something is connected through this
-//!   computer or a full-screen program, usually a game, is in front
-//!   ([`fullscreen_app`]).
+//!   `cl config`, it restarts onto the new one as soon as the install is in
+//!   place. An open session is closed and the viewer reconnects. The
+//!   background host does the same for itself.
 
 use std::collections::HashSet;
 use std::net::SocketAddr;
@@ -35,12 +33,8 @@ use crate::client::UpdateOutcome;
 use crate::update::{self, Check};
 
 /// Header label while a newer commit is known.
-fn update_available_label(waiting_for_idle: bool, summary: &str) -> String {
-    if waiting_for_idle {
-        "Updates when idle".into()
-    } else {
-        format!("Update to {summary}")
-    }
+fn update_available_label(summary: &str) -> String {
+    format!("Update to {summary}")
 }
 
 /// How long "Up to date" shows before the button comes back.
@@ -69,11 +63,6 @@ pub(super) struct Watch {
     remote: Option<Vec<Option<SystemTime>>>,
     /// This launcher's program file, read when the launcher first looks.
     program: Option<update::Program>,
-    /// Whether [`Gui::idle_for_update`] held when the launcher last looked.
-    idle: bool,
-    /// Whether Activity already said a found update is waiting to build
-    /// until the session or full-screen program ends.
-    told_waiting: bool,
     /// Commits other hosts reported that differ from this build and already
     /// led to a check, so each one checks once instead of on every look.
     compared: HashSet<String>,
@@ -173,29 +162,6 @@ impl Gui {
         matches!(self.updates, Updates::Installed(_) | Updates::Restarting)
     }
 
-    /// Whether nothing is connected through this computer and no
-    /// full-screen program is in front, so an update may build and
-    /// restart without getting in anyone's way. Fetches still run when
-    /// this is false.
-    fn idle_for_update(&mut self) -> bool {
-        #[cfg(any(target_os = "linux", windows, target_os = "macos"))]
-        if matches!(self.host, crate::hosting::State::Busy(_)) {
-            return false;
-        }
-        #[cfg(not(any(target_os = "linux", windows)))]
-        if self.is_hosting() {
-            return false;
-        }
-        if self.open_sessions() > 0
-            || !self.active_host_transfers().is_empty()
-            || self.backups.running().is_some()
-            || !self.remote_updates.is_empty()
-        {
-            return false;
-        }
-        !update::fullscreen_app()
-    }
-
     /// Whether a plain `cl` may restart this launcher without asking:
     /// nothing it runs would end, meaning no session, backup or update build.
     /// One already restarting for an update agrees too.
@@ -223,8 +189,6 @@ impl Gui {
             return;
         }
         self.update_watch.looked = Some(Instant::now());
-        let idle = self.idle_for_update();
-        self.update_watch.idle = idle;
         if self.update_watch.program.is_none() {
             self.update_watch.program = update::Program::running().ok();
         }
@@ -243,27 +207,13 @@ impl Gui {
             return;
         }
 
-        // A newer commit found earlier builds once nothing is connected.
+        // A newer commit found earlier builds as soon as it is known.
         if let Updates::Checked(Check::Available { commit, summary }, _) = &self.updates
             && !update::failed_before(commit)
         {
             let (commit, summary) = (commit.clone(), summary.clone());
-            if idle {
-                self.update_watch.told_waiting = false;
-                self.build_update(ctx, commit, summary);
-                return;
-            }
-            if !self.update_watch.told_waiting {
-                let why = if update::fullscreen_app() {
-                    "waiting until the full-screen program closes to build it"
-                } else {
-                    "waiting until nothing is connected to build it"
-                };
-                push_log(&self.log, format!("update: {why}"));
-                self.update_watch.told_waiting = true;
-            }
-        } else {
-            self.update_watch.told_waiting = false;
+            self.build_update(ctx, commit, summary);
+            return;
         }
 
         // When background hosting is off (e.g. macOS or client-only setups),
@@ -280,9 +230,7 @@ impl Gui {
             self.propagate_peer_updates(ctx);
         }
 
-        // Fetch on schedule even while busy, so new commits are downloaded
-        // before the session or full-screen program ends. Build and restart
-        // stay idle-gated above and in [`poll_updates`].
+        // Fetch on schedule. A build starts as soon as a newer commit is known.
         let remote = update::remote_stamp();
         let moved = self.update_watch.remote.is_some() && remote != self.update_watch.remote;
         self.update_watch.remote = remote;
@@ -480,12 +428,7 @@ impl Gui {
             }
             _ => {}
         }
-        // Checked every LOOK_EVERY, so a new window never opens over a game
-        // or a remote session.
-        if matches!(self.updates, Updates::Installed(_))
-            && self.update_watch.idle
-            && self.idle_for_update()
-        {
+        if matches!(self.updates, Updates::Installed(_)) {
             self.restart_for_update(ctx);
         }
     }
@@ -565,22 +508,16 @@ impl Gui {
                 ));
             }
             Updates::Checked(Check::Available { commit, summary }, _) => {
-                let waiting = !self.update_watch.idle;
-                let label = update_available_label(waiting, summary);
+                let label = update_available_label(summary);
                 let button = Button::new(&label).kind(Kind::Outline).height(26.0);
                 let hover = if update::failed_before(commit) {
                     "An earlier build of this commit failed. Click to try again, which can take \
                      several minutes."
                         .to_owned()
-                } else if waiting {
-                    format!(
-                        "New commit fetched ({summary}). Computer Link builds it by itself once \
-                         nothing is connected. Click to build it now, which can take several minutes."
-                    )
                 } else {
-                    "Computer Link builds this by itself once nothing is connected. Click to build it \
-                     now, which can take several minutes. Computer Link restarts when no session is \
-                     open from here, and hosting restarts once nobody is connected."
+                    "Computer Link builds this by itself. Click to build it now, which can take \
+                     several minutes. It restarts when the install finishes, and an open session \
+                     reconnects."
                         .to_owned()
                 };
                 let response = ui.add(button).on_hover_text(hover);
@@ -591,8 +528,7 @@ impl Gui {
             }
             Updates::Building { summary, .. } => {
                 busy(ui, &format!("Building {summary}…")).on_hover_text(
-                    "Build progress is under Activity. Computer Link restarts when the build is done, \
-                     nothing is connected and no full-screen program is in front.",
+                    "Build progress is under Activity. Computer Link restarts when the build is done.",
                 );
             }
             Updates::Installed(_) => {
@@ -604,7 +540,7 @@ impl Gui {
                     "The update is installed. Click to restart onto it now.".to_owned()
                 } else {
                     format!(
-                        "The update is installed. Restarting ends {open} open session{}.",
+                        "The update is installed. Restarting ends {open} open session{}, and the viewer reconnects.",
                         if open == 1 { "" } else { "s" }
                     )
                 };
@@ -625,11 +561,7 @@ mod tests {
     use super::update_available_label;
 
     #[test]
-    fn update_available_label_shows_idle_wait() {
-        assert_eq!(update_available_label(true, "abc1234"), "Updates when idle");
-        assert_eq!(
-            update_available_label(false, "abc1234"),
-            "Update to abc1234"
-        );
+    fn update_available_label_names_the_commit() {
+        assert_eq!(update_available_label("abc1234"), "Update to abc1234");
     }
 }
