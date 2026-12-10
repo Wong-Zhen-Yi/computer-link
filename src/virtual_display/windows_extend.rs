@@ -163,17 +163,13 @@ fn apply_desired_preserving_modes(
         };
 
         if keep_modes {
-            unsafe {
-                path.sourceInfo.Anonymous.modeInfoIdx =
-                    copy_mode(src_mode, modes, &mut out_modes, &mut remap);
-                path.targetInfo.Anonymous.modeInfoIdx =
-                    copy_mode(tgt_mode, modes, &mut out_modes, &mut remap);
-            }
+            path.sourceInfo.Anonymous.modeInfoIdx =
+                copy_mode(src_mode, modes, &mut out_modes, &mut remap);
+            path.targetInfo.Anonymous.modeInfoIdx =
+                copy_mode(tgt_mode, modes, &mut out_modes, &mut remap);
         } else {
-            unsafe {
-                path.sourceInfo.Anonymous.modeInfoIdx = INVALID_MODE;
-                path.targetInfo.Anonymous.modeInfoIdx = INVALID_MODE;
-            }
+            path.sourceInfo.Anonymous.modeInfoIdx = INVALID_MODE;
+            path.targetInfo.Anonymous.modeInfoIdx = INVALID_MODE;
         }
     }
     out_modes
@@ -277,10 +273,8 @@ mod tests {
             HighPart: 0,
         };
         path.targetInfo.targetAvailable = 1;
-        unsafe {
-            path.sourceInfo.Anonymous.modeInfoIdx = src_mode;
-            path.targetInfo.Anonymous.modeInfoIdx = tgt_mode;
-        }
+        path.sourceInfo.Anonymous.modeInfoIdx = src_mode;
+        path.targetInfo.Anonymous.modeInfoIdx = tgt_mode;
         path
     }
 

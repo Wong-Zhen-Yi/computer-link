@@ -185,13 +185,11 @@ impl LayoutStore {
                 mode.infoType = DISPLAYCONFIG_MODE_INFO_TYPE_SOURCE;
                 mode.adapterId = path.sourceInfo.adapterId;
                 mode.id = path.sourceInfo.id;
-                unsafe {
-                    mode.Anonymous.sourceMode.width = remembered.width as u32;
-                    mode.Anonymous.sourceMode.height = remembered.height as u32;
-                    mode.Anonymous.sourceMode.position.x = remembered.x;
-                    mode.Anonymous.sourceMode.position.y = remembered.y;
-                    mode.Anonymous.sourceMode.pixelFormat = 4;
-                }
+                mode.Anonymous.sourceMode.width = remembered.width as u32;
+                mode.Anonymous.sourceMode.height = remembered.height as u32;
+                mode.Anonymous.sourceMode.position.x = remembered.x;
+                mode.Anonymous.sourceMode.position.y = remembered.y;
+                mode.Anonymous.sourceMode.pixelFormat = 4;
                 modes.push(mode);
                 path.set_source_mode(index);
                 path.targetInfo.rotation = remembered.rotation as i32;
@@ -282,10 +280,8 @@ impl LayoutStore {
             } else {
                 place(desired, &placed)
             };
-            unsafe {
-                modes[index].Anonymous.sourceMode.position.x = result.0;
-                modes[index].Anonymous.sourceMode.position.y = result.1;
-            }
+            modes[index].Anonymous.sourceMode.position.x = result.0;
+            modes[index].Anonymous.sourceMode.position.y = result.1;
             placed.push(result);
         }
 

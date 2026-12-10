@@ -317,22 +317,25 @@ unsafe fn create_message_window() -> Option<HWND> {
         lpszMenuName: std::ptr::null(),
         lpszClassName: class,
     };
-    RegisterClassW(&wc);
-    let hwnd = CreateWindowExW(
-        0,
-        class,
-        windows_sys::core::w!(""),
-        WS_OVERLAPPED,
-        CW_USEDEFAULT,
-        CW_USEDEFAULT,
-        CW_USEDEFAULT,
-        CW_USEDEFAULT,
-        HWND_MESSAGE,
-        std::ptr::null_mut(),
-        std::ptr::null_mut(),
-        std::ptr::null(),
-    );
-    if hwnd.is_null() { None } else { Some(hwnd) }
+    // SAFETY: message-only window; class and window are created for this process.
+    unsafe {
+        RegisterClassW(&wc);
+        let hwnd = CreateWindowExW(
+            0,
+            class,
+            windows_sys::core::w!(""),
+            WS_OVERLAPPED,
+            CW_USEDEFAULT,
+            CW_USEDEFAULT,
+            CW_USEDEFAULT,
+            CW_USEDEFAULT,
+            HWND_MESSAGE,
+            std::ptr::null_mut(),
+            std::ptr::null_mut(),
+            std::ptr::null(),
+        );
+        if hwnd.is_null() { None } else { Some(hwnd) }
+    }
 }
 
 unsafe extern "system" fn notify_wnd_proc(

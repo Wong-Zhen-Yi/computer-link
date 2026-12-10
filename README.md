@@ -333,7 +333,9 @@ Link** from the gear menu, to close and reopen the launcher, also detached from
 the terminal. The menu item is unavailable while a session, backup or update
 build is running from the window. Its log is in
 `${XDG_DATA_HOME:-$HOME/.local/share}/computer-link/launcher.log` on Linux and
-`%APPDATA%\computer-link\data\launcher.log` on Windows. Restarting the
+`%APPDATA%\computer-link\data\launcher.log` on Windows. The log appends across
+starts and rotates to `launcher.log.1` past 1 MB, so a failed launch stays
+available for analysis. Restarting the
 launcher ends outgoing sessions opened from that window. Background hosting
 continues.
 

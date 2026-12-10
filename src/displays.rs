@@ -125,6 +125,7 @@ pub fn area(screens: &[Screen], index: Option<u32>) -> Option<Area> {
 
 /// Fits a capture rectangle into a root drawable. A zero size means the whole
 /// root. Coordinates the drawable can't include are pulled inside it.
+#[cfg(any(target_os = "linux", test))]
 pub fn clamp_capture(
     root_w: u32,
     root_h: u32,
@@ -252,10 +253,11 @@ fn list_connected() -> anyhow::Result<Vec<Screen>> {
         _: *mut windows_sys::Win32::Foundation::RECT,
         data: isize,
     ) -> i32 {
-        let list = &*(data as *const Mutex<Vec<Screen>>);
-        let mut info = std::mem::MaybeUninit::<MONITORINFOEXW>::zeroed();
-        // SAFETY: `cbSize` tells GetMonitorInfoW the buffer is a MONITORINFOEXW.
+        // SAFETY: EnumDisplayMonitors passes `found` for this call only.
+        // `cbSize` tells GetMonitorInfoW the buffer is a MONITORINFOEXW.
         unsafe {
+            let list = &*(data as *const Mutex<Vec<Screen>>);
+            let mut info = std::mem::MaybeUninit::<MONITORINFOEXW>::zeroed();
             (*info.as_mut_ptr()).monitorInfo.cbSize = std::mem::size_of::<MONITORINFOEXW>() as u32;
             if GetMonitorInfoW(monitor, info.as_mut_ptr().cast::<MONITORINFO>()) == 0 {
                 return 1;
