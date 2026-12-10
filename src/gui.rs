@@ -44,6 +44,8 @@ pub use setup::askpass;
 const REFRESH_EVERY: Duration = Duration::from_secs(15);
 const LOG_LINES: usize = 500;
 const LOCAL_NETWORK_LABEL: &str = "Local network";
+/// Selection key when the Screen card targets this machine (not a Tailscale peer).
+const THIS_COMPUTER: &str = "this computer";
 
 pub struct Launch {
     pub address: String,
@@ -2540,6 +2542,22 @@ impl Gui {
         self.selection = Selection {
             device: target.to_owned(),
         };
+    }
+
+    /// Selects this machine for Choose Monitor / Screen (uses the Tailscale
+    /// short name when known so capture prefs share the host's usual key).
+    fn select_this_computer(&mut self) {
+        let name = {
+            let tailnet = self.tailnet.lock().unwrap();
+            tailnet
+                .me
+                .as_ref()
+                .map(|node| node.short_name().to_owned())
+                .filter(|name| !name.is_empty())
+        };
+        let name = name.unwrap_or_else(|| THIS_COMPUTER.to_owned());
+        self.select_device(&name, false);
+        self.set_screen_mode_for(&name, screen::ScreenMode::ChooseMonitor);
     }
 }
 

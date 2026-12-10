@@ -10,11 +10,26 @@ use serde::{Deserialize, Serialize};
 
 use super::widgets::{self, Icon};
 use super::{Gui, LOCAL_NETWORK_LABEL, theme};
+use crate::display_topology;
+use crate::displays;
 use crate::lan::Route;
 use crate::preview::{self, Status};
+use crate::virtual_display;
 
 /// Without news from the host for this long, the picture is marked as old.
 const STALE: Duration = Duration::from_secs(4);
+
+fn local_os_name() -> String {
+    if cfg!(windows) {
+        "windows".into()
+    } else if cfg!(target_os = "macos") {
+        "macos".into()
+    } else if cfg!(target_os = "linux") {
+        "linux".into()
+    } else {
+        String::new()
+    }
+}
 
 /// What the Screen card shows for the selected device.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
@@ -94,11 +109,12 @@ impl Gui {
         height: f32,
         unavailable: &str,
     ) {
-        let target = self.selection.device.clone();
+        let mut target = self.selection.device.clone();
         let ctx = ui.ctx().clone();
         let mut mode = self.screen_mode_for(&target);
-        let choose = mode == ScreenMode::ChooseMonitor;
-        let shown = available && !target.is_empty();
+        let mut local = self.is_local_topology_target(&target) && !target.is_empty();
+        let mut choose = mode == ScreenMode::ChooseMonitor;
+        let shown = available && !target.is_empty() && !local;
         // Pause the JPEG preview while Choose Monitor owns the well.
         if choose {
             self.follow_preview(&ctx, None);
@@ -122,27 +138,6 @@ impl Gui {
             }
         }
         let status = self.preview.as_ref().map(|p| p.viewer.status());
-        let (displays, os, virtual_capable, topology_capable) = {
-            let tailnet = self.tailnet.lock().unwrap();
-            let device = tailnet
-                .devices
-                .iter()
-                .find(|candidate| candidate.node.matches_name(&target));
-            (
-                device
-                    .map(|device| device.displays.clone())
-                    .unwrap_or_default(),
-                device
-                    .map(|device| device.node.os.clone())
-                    .unwrap_or_default(),
-                device.is_some_and(|device| {
-                    device.virtual_display
-                        || device.node.os.eq_ignore_ascii_case("windows")
-                        || device.node.os.eq_ignore_ascii_case("linux")
-                }),
-                device.is_some_and(|device| device.choose_monitor),
-            )
-        };
 
         widgets::card(ui, Some(height), |ui| {
             widgets::card_header(
@@ -156,7 +151,12 @@ impl Gui {
                 },
                 |ui| {
                     if !target.is_empty() {
-                        let text = RichText::new(&target).small().color(theme::MUTED);
+                        let label = if local {
+                            "This computer".to_owned()
+                        } else {
+                            target.clone()
+                        };
+                        let text = RichText::new(&label).small().color(theme::MUTED);
                         ui.add(egui::Label::new(text).truncate())
                             .on_hover_text(&target);
                     }
@@ -182,12 +182,26 @@ impl Gui {
                 );
             });
             ui.add_space(4.0);
-            if mode != self.screen_mode_for(&target) {
+            // Empty selection can't persist screen mode; Choose Monitor means this PC.
+            if mode == ScreenMode::ChooseMonitor && target.is_empty() {
+                self.select_this_computer();
+                target = self.selection.device.clone();
+                mode = ScreenMode::ChooseMonitor;
+                // Workspace sizes the card from selection; repaint at full height.
+                ui.ctx().request_repaint();
+            } else if mode != self.screen_mode_for(&target) {
                 self.set_screen_mode_for(&target, mode);
             }
-            let choose = mode == ScreenMode::ChooseMonitor;
+            local = self.is_local_topology_target(&target) && !target.is_empty();
+            choose = mode == ScreenMode::ChooseMonitor;
+            let (displays, os, virtual_capable, topology_capable) =
+                self.screen_host_info(&target, local);
 
-            let least = if available { 120.0 } else { 96.0 };
+            let least = if available || (local && choose) {
+                120.0
+            } else {
+                96.0
+            };
             let picture = ui.available_height().max(least);
             if choose {
                 let (rect, _) =
@@ -245,6 +259,49 @@ impl Gui {
                 }
             }
         });
+    }
+
+    fn screen_host_info(
+        &self,
+        target: &str,
+        local: bool,
+    ) -> (crate::proto::HostDisplays, String, bool, bool) {
+        if local {
+            let os = {
+                let tailnet = self.tailnet.lock().unwrap();
+                tailnet
+                    .me
+                    .as_ref()
+                    .map(|node| node.os.clone())
+                    .filter(|os| !os.is_empty())
+                    .unwrap_or_else(local_os_name)
+            };
+            return (
+                displays::report(),
+                os,
+                virtual_display::supported(),
+                display_topology::supported(),
+            );
+        }
+        let tailnet = self.tailnet.lock().unwrap();
+        let device = tailnet
+            .devices
+            .iter()
+            .find(|candidate| candidate.node.matches_name(target));
+        (
+            device
+                .map(|device| device.displays.clone())
+                .unwrap_or_default(),
+            device
+                .map(|device| device.node.os.clone())
+                .unwrap_or_default(),
+            device.is_some_and(|device| {
+                device.virtual_display
+                    || device.node.os.eq_ignore_ascii_case("windows")
+                    || device.node.os.eq_ignore_ascii_case("linux")
+            }),
+            device.is_some_and(|device| device.choose_monitor),
+        )
     }
 
     /// The picture, fitted inside `rect` at its own pixel size, with what is
@@ -495,6 +552,50 @@ mod tests {
         assert!(
             texts.iter().any(|text| text == "Choose Monitor"),
             "Choose Monitor toggle missing; got {texts:?}"
+        );
+    }
+
+    #[test]
+    fn select_this_computer_opens_choose_monitor() {
+        let ctx = egui::Context::default();
+        theme::apply(&ctx);
+        let mut app = Gui::new(&eframe::CreationContext::_new_kittest(ctx.clone())).unwrap();
+        assert!(app.selection.device.is_empty());
+        app.select_this_computer();
+        assert!(
+            app.this_computer_selected(),
+            "This computer should be selected; got {:?}",
+            app.selection.device
+        );
+        assert_eq!(
+            app.screen_mode_for(&app.selection.device),
+            ScreenMode::ChooseMonitor
+        );
+        let mut output = ctx.run_ui(
+            egui::RawInput {
+                screen_rect: Some(Rect::from_min_size(egui::Pos2::ZERO, vec2(980.0, 520.0))),
+                ..Default::default()
+            },
+            |ui| {
+                app.screen_card(ui, false, false, false, 360.0, "offline");
+            },
+        );
+        output.textures_delta.clear();
+        let texts: Vec<_> = output
+            .shapes
+            .iter()
+            .filter_map(|shape| match &shape.shape {
+                egui::Shape::Text(text) => Some(text.galley.job.text.clone()),
+                _ => None,
+            })
+            .collect();
+        assert!(
+            texts.iter().any(|text| text == "This computer"),
+            "Screen header should name This computer; got {texts:?}"
+        );
+        assert!(
+            texts.iter().any(|text| text == "Capture"),
+            "Choose Monitor body should paint for this computer; got {texts:?}"
         );
     }
 }

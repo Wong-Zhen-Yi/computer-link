@@ -858,6 +858,8 @@ impl Gui {
             let regular = |color| egui::TextFormat::simple(theme::regular(13.0), color);
             if self.selection.device.is_empty() {
                 job.append("Select a device", 0.0, strong(theme::TEXT));
+            } else if self.this_computer_selected() {
+                job.append("This computer", 0.0, strong(theme::TEXT));
             } else if let Some(device) = selected_device {
                 let name = device.node.short_name();
                 let (label, color, _) = state_style(device.state(self.remote_port, net.probe_port));
@@ -872,12 +874,20 @@ impl Gui {
             job
         };
         let mut chosen = None;
+        let mut choose_this = false;
         ui.horizontal(|ui| {
             let device_label = ui.label(RichText::new("Device").color(theme::MUTED));
             egui::ComboBox::from_id_salt("device_menu")
                 .selected_text(current)
                 .width((ui.available_width() - 8.0).min(360.0))
                 .show_ui(ui, |ui| {
+                    if ui
+                        .selectable_label(self.this_computer_selected(), "This computer")
+                        .on_hover_text("Arrange this computer's monitors")
+                        .clicked()
+                    {
+                        choose_this = true;
+                    }
                     if groups.is_empty() {
                         let text = if !self.filter.trim().is_empty() {
                             "No matching devices."
@@ -912,7 +922,9 @@ impl Gui {
                 .response
                 .labelled_by(device_label.id);
         });
-        if let Some(name) = chosen {
+        if choose_this {
+            self.select_this_computer();
+        } else if let Some(name) = chosen {
             self.select_device(&name, false);
         }
     }
@@ -1193,14 +1205,26 @@ impl Gui {
         let hosting = self.host.active();
         #[cfg(any(target_os = "linux", windows, target_os = "macos"))]
         let changing = self.host_job.is_running();
+        let selected = self.this_computer_selected();
         widgets::surface().inner_margin(12.0).show(ui, |ui| {
             ui.set_width(ui.available_width());
             ui.horizontal(|ui| {
-                ui.label(
+                let heading = if selected {
                     RichText::new("THIS COMPUTER")
                         .font(theme::semibold(11.0))
-                        .color(theme::FAINT),
-                );
+                        .color(theme::ACCENT)
+                } else {
+                    RichText::new("THIS COMPUTER")
+                        .font(theme::semibold(11.0))
+                        .color(theme::FAINT)
+                };
+                let select = ui
+                    .add(egui::Label::new(heading).sense(Sense::click()))
+                    .on_hover_cursor(CursorIcon::PointingHand)
+                    .on_hover_text("Select this computer to arrange its monitors");
+                if select.clicked() && !selected {
+                    self.select_this_computer();
+                }
                 ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
                     let settings = Button::icon_only(Icon::Gear, "Settings").height(24.0);
                     if ui.add(settings).clicked() {
@@ -1361,16 +1385,19 @@ impl Gui {
 
         let target = self.selection.device.clone();
         let manual = self.manual_target && !target.is_empty();
+        let local = self.this_computer_selected();
         let device = net
             .devices
             .iter()
             .find(|d| !manual && d.node.short_name() == target);
         let state = device.map(|d| d.state(self.remote_port, net.probe_port));
         // Connecting to a busy host takes its desktop over from the viewer there.
-        let can_connect = manual || matches!(state, Some(AppState::Ready | AppState::Busy));
-        let can_share = manual
-            || (net.probe_port == Some(self.remote_port)
-                && matches!(state, Some(AppState::Ready | AppState::Busy)));
+        let can_connect =
+            !local && (manual || matches!(state, Some(AppState::Ready | AppState::Busy)));
+        let can_share = !local
+            && (manual
+                || (net.probe_port == Some(self.remote_port)
+                    && matches!(state, Some(AppState::Ready | AppState::Busy))));
 
         let desktop_sessions = self.sessions.iter().filter(|s| !s.is_transfer()).count();
         let transfer_sessions = self.sessions.len() - desktop_sessions;
@@ -1384,6 +1411,7 @@ impl Gui {
             can_share,
             active_transfers,
             launcher_xid,
+            local,
         );
         ui.add_space(GAP - ui.spacing().item_spacing.y);
 
@@ -1399,14 +1427,21 @@ impl Gui {
             0 => 0.0,
             n => 43.0 + n.min(4) as f32 * (backups::ROW + 1.0) + GAP,
         };
-        // Without a picture to show, the card only needs room for why.
-        let height = if can_share {
+        let choose_local =
+            local && self.screen_mode_for(&target) == screen::ScreenMode::ChooseMonitor;
+        // Without a picture to show, the card only needs room for why — except
+        // Choose Monitor on this computer, which needs the layout well.
+        let height = if can_share || choose_local {
             (ui.available_height() - transfers - backups).max(240.0)
         } else {
             screen::compact_height()
         };
         let why = match state {
             _ if target.is_empty() => "Select a device to see its screen".to_owned(),
+            _ if local => {
+                "Preview is for other computers. Open Choose Monitor to arrange this computer's displays."
+                    .to_owned()
+            }
             Some(AppState::Offline) => format!("{target} is offline"),
             Some(AppState::Checking) => format!("Checking whether {target} is hosting…"),
             Some(AppState::Refused(why)) => why.clone(),
@@ -1441,6 +1476,7 @@ impl Gui {
         can_share: bool,
         active_transfers: usize,
         launcher_xid: Option<u32>,
+        local: bool,
     ) {
         let target = self.selection.device.clone();
         let manual = self.manual_target && !target.is_empty();
@@ -1448,7 +1484,7 @@ impl Gui {
             .inner_margin(Margin::symmetric(18, 14))
             .show(ui, |ui| {
                 ui.set_width(ui.available_width());
-                device_summary(ui, &target, manual, device, state);
+                device_summary(ui, &target, manual, device, state, local);
                 ui.add_space(4.0);
                 widgets::rule(ui);
                 ui.add_space(4.0);
@@ -2117,6 +2153,7 @@ fn device_summary(
     manual: bool,
     device: Option<&Device>,
     state: Option<&AppState>,
+    local: bool,
 ) {
     let width = ui.available_width();
     ui.allocate_ui_with_layout(
@@ -2129,6 +2166,8 @@ fn device_summary(
                 if let AppState::Refused(why) = state {
                     pill.on_hover_text(why);
                 }
+            } else if local {
+                widgets::pill(ui, "This computer", theme::ACCENT, theme::ACCENT_SOFT);
             } else if manual {
                 widgets::pill(ui, "Manual address", theme::MUTED, theme::RAISED);
             }
@@ -2140,6 +2179,8 @@ fn device_summary(
                     ui.spacing_mut().item_spacing.y = 1.0;
                     let title = if target.is_empty() {
                         "Select a device"
+                    } else if local {
+                        "This computer"
                     } else {
                         target
                     };
@@ -2179,6 +2220,10 @@ fn device_summary(
                                 label.on_hover_text(hover);
                             }
                             build_label(ui, d);
+                        } else if local {
+                            ui.label(muted(
+                                "Choose Monitor arranges this computer's displays.".to_owned(),
+                            ));
                         } else if manual {
                             ui.label(muted("Typed address".to_owned()));
                         } else {
@@ -3138,6 +3183,7 @@ mod tests {
                     true,
                     0,
                     None,
+                    false,
                 );
             },
         );
@@ -3308,6 +3354,7 @@ mod tests {
                     false,
                     Some(&device),
                     Some(&AppState::Ready),
+                    false,
                 );
             },
         );

@@ -44,7 +44,7 @@ impl Gui {
             paint_centered(
                 &painter,
                 well,
-                "Select a device to arrange its monitors",
+                "Select This computer or another device to arrange its monitors",
                 None,
                 theme::FAINT,
             );
@@ -1011,7 +1011,7 @@ impl Gui {
         self.display_topology_command(ctx, target.to_owned(), mode);
     }
 
-    fn is_local_topology_target(&self, target: &str) -> bool {
+    pub(crate) fn is_local_topology_target(&self, target: &str) -> bool {
         let me = {
             let tailnet = self.tailnet.lock().unwrap();
             tailnet
@@ -1020,8 +1020,16 @@ impl Gui {
                 .map(|node| node.short_name().to_ascii_lowercase())
         };
         me.as_deref() == Some(target.to_ascii_lowercase().as_str())
-            || target.eq_ignore_ascii_case("this computer")
+            || target.eq_ignore_ascii_case(super::THIS_COMPUTER)
             || target.is_empty()
+    }
+
+    /// True when the Screen card is aimed at this machine (not an empty
+    /// selection and not a typed remote address).
+    pub(crate) fn this_computer_selected(&self) -> bool {
+        !self.manual_target
+            && !self.selection.device.is_empty()
+            && self.is_local_topology_target(&self.selection.device)
     }
 
     fn refresh_display_topology(&mut self, ctx: &egui::Context, target: String) {
@@ -1137,7 +1145,7 @@ impl Gui {
                 .map(|node| node.short_name().to_ascii_lowercase())
         };
         let local = me.as_deref() == Some(target.to_ascii_lowercase().as_str())
-            || target.eq_ignore_ascii_case("this computer")
+            || target.eq_ignore_ascii_case(super::THIS_COMPUTER)
             || target.is_empty();
         self.virtual_display_job = super::task::BgTask::spawn(self.rt.handle(), ctx, async move {
             if local {
