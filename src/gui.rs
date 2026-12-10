@@ -2585,7 +2585,27 @@ mod tests {
         let ctx = egui::Context::default();
         let mut app = Gui::new(&eframe::CreationContext::_new_kittest(ctx.clone())).unwrap();
         app.last_refresh = Some(Instant::now());
-        app.tailnet.lock().unwrap().port = Some(app.remote_port);
+        {
+            let mut tailnet = app.tailnet.lock().unwrap();
+            tailnet.port = Some(app.remote_port);
+            tailnet.devices = vec![Device {
+                node: serde_json::from_value(serde_json::json!({
+                    "HostName": "room-pc",
+                    "OS": "linux",
+                    "Online": true,
+                    "TailscaleIPs": ["100.64.0.20"]
+                }))
+                .unwrap(),
+                app: AppState::Ready,
+                lan: None,
+                commit: None,
+                can_update: false,
+                displays: crate::proto::HostDisplays::default(),
+                virtual_display: false,
+                choose_monitor: false,
+            }]
+            .into();
+        }
         let mut frame = eframe::Frame::_new_kittest();
         let render = |app: &mut Gui, frame: &mut eframe::Frame, width, events| {
             let mut output = ctx.run_ui(
@@ -2641,13 +2661,10 @@ mod tests {
             Gui::new(&cc).unwrap().terminal.open
         };
 
+        app.selection.device = "room-pc".into();
         let output = render(&mut app, &mut frame, 1600.0, vec![]);
         assert!(find(&output, "Terminal", true).is_none());
         let hardware = find(&output, "Hardware", false).expect("hardware dashboard");
-        assert!(
-            find(&output, "Select a computer to see its hardware.", false).is_some(),
-            "empty dashboard until a hosting computer is selected"
-        );
         let terminal = find(&output, "Terminal", false).expect("Terminal button");
         // Prefer the connection-row button over the File transfers card title.
         let transfers = output
@@ -2710,14 +2727,16 @@ mod tests {
         let output = render(&mut app, &mut frame, 560.0, vec![]);
         assert!(find(&output, "Hardware", false).is_none());
         assert!(find(&output, "Terminal", false).unwrap().x < 560.0);
-        assert!(find(&output, "Screen", false).is_some());
+        // Ready selection makes the connection card tall; the Screen card still
+        // shows its mode control below it.
+        assert!(find(&output, "Preview", false).is_some());
         click(&mut app, &mut frame, 560.0, "Terminal");
         let output = render(&mut app, &mut frame, 560.0, vec![]);
-        assert!(find(&output, "Screen", false).is_none());
+        assert!(find(&output, "Preview", false).is_none());
         assert!(find(&output, "Terminal", false).is_some());
         click(&mut app, &mut frame, 560.0, "Close");
         let output = render(&mut app, &mut frame, 560.0, vec![]);
-        assert!(find(&output, "Screen", false).is_some());
+        assert!(find(&output, "Preview", false).is_some());
         assert!(!restored_visibility(&mut app));
     }
 

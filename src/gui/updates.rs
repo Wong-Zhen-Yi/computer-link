@@ -34,6 +34,15 @@ use super::{AppState, Gui, push_log, theme};
 use crate::client::UpdateOutcome;
 use crate::update::{self, Check};
 
+/// Header label while a newer commit is known.
+fn update_available_label(waiting_for_idle: bool, summary: &str) -> String {
+    if waiting_for_idle {
+        "Updates when idle".into()
+    } else {
+        format!("Update to {summary}")
+    }
+}
+
 /// How long "Up to date" shows before the button comes back.
 const SHOW_RESULT: Duration = Duration::from_secs(10);
 /// How often an open launcher fetches to look for a newer commit.
@@ -318,14 +327,12 @@ impl Gui {
             }
             return;
         }
-        if deviation.is_none() {
+        // Routine scheduled checks stay quiet until they find something to do.
+        // Peer-commit deviations already logged above; branch moves still say so.
+        if deviation.is_none() && moved {
             push_log(
                 &self.log,
-                if moved {
-                    "update: the checkout's remote branch moved, checking GitHub".into()
-                } else {
-                    "update: checking GitHub".into()
-                },
+                "update: the checkout's remote branch moved, checking GitHub".into(),
             );
         }
         self.updates = Updates::Checking {
@@ -416,13 +423,13 @@ impl Gui {
                 }
                 self.updates = match result {
                     Ok(check) if automatic && !matches!(check, Check::Available { .. }) => {
-                        let text = match &check {
-                            Check::Ahead { ours, tracking, .. } => {
-                                format!("this build ({ours}) is newer than {tracking}")
-                            }
-                            _ => "Computer Link is up to date".into(),
-                        };
-                        push_log(&self.log, format!("update: {text}"));
+                        // Automatic "already current" stays out of Activity.
+                        if let Check::Ahead { ours, tracking, .. } = &check {
+                            push_log(
+                                &self.log,
+                                format!("update: this build ({ours}) is newer than {tracking}"),
+                            );
+                        }
                         Updates::Idle
                     }
                     Err(e) if automatic => {
@@ -558,16 +565,18 @@ impl Gui {
                 ));
             }
             Updates::Checked(Check::Available { commit, summary }, _) => {
-                let label = format!("Update to {summary}");
+                let waiting = !self.update_watch.idle;
+                let label = update_available_label(waiting, summary);
                 let button = Button::new(&label).kind(Kind::Outline).height(26.0);
                 let hover = if update::failed_before(commit) {
                     "An earlier build of this commit failed. Click to try again, which can take \
                      several minutes."
                         .to_owned()
-                } else if !self.update_watch.idle {
-                    "New commit fetched. Computer Link builds it by itself once nothing is \
-                     connected. Click to build it now, which can take several minutes."
-                        .to_owned()
+                } else if waiting {
+                    format!(
+                        "New commit fetched ({summary}). Computer Link builds it by itself once \
+                         nothing is connected. Click to build it now, which can take several minutes."
+                    )
                 } else {
                     "Computer Link builds this by itself once nothing is connected. Click to build it \
                      now, which can take several minutes. Computer Link restarts when no session is \
@@ -608,5 +617,19 @@ impl Gui {
                     .on_hover_text("Restarting Computer Link onto the new build.");
             }
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::update_available_label;
+
+    #[test]
+    fn update_available_label_shows_idle_wait() {
+        assert_eq!(update_available_label(true, "abc1234"), "Updates when idle");
+        assert_eq!(
+            update_available_label(false, "abc1234"),
+            "Update to abc1234"
+        );
     }
 }

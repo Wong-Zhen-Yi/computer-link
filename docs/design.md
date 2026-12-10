@@ -39,7 +39,7 @@ partly tested. The Windows host and client are experimental and untested.
 | `src/gui.rs` | Launcher state: device probing, host control, outgoing session processes and settings changes |
 | `src/client/stats_border.rs`, `src/client/stats_hud.rs` | Displays live streaming statistics in the Linux viewer's right video border when pillarbox space exists, plus a cross-platform `Ctrl+Alt+S` toggleable input-transparent stats HUD (reusing `fullscreen_bar::OverlaySurface` on Linux X11, Windows Win32, and macOS AppKit) |
 | `src/gui/terminal.rs` | The Terminal pane and its interactive OpenSSH process |
-| `src/gui/` | Launcher window: layout, the device list and its keyboard navigation, outgoing sessions in the sidebar gap under that list, the narrow window's filter + Device menu (grouped like the sidebar, closed value shows hosting state, **This computer** under an open heading) and the activity bar's error headlines (`view.rs`), the Screen card with **Preview** | **Choose Monitor** (`screen.rs`, `choose_monitor.rs`; Preview is the live JPEG, Choose Monitor shows the host's display layout—click a panel or chip to set capture, same store as the connection-row Monitor combo—plus on/off, resolution, Hz, presets, Identify, Keep/Undo chrome and GPU-backed virtual displays as tangible layout monitors, and pauses the preview; **This computer** is selectable in the sidebar/Device menu and runs topology/virtual-display commands locally via `displays::report` without a Tailscale peer probe), the File transfers card's Send and Get lanes and running transfers (`transfers.rs`) and the Get lane's received-files list (`receiver.rs`), the Host settings modal (`dialogs.rs`), Check for updates (`updates.rs`), colours and fonts (`theme.rs`, which the Chrome extension's `popup.css` copies), painted controls and icons, and the dialog frame and title row every dialog shares (`widgets.rs`) |
+| `src/gui/` | Launcher window: layout, the device list and its keyboard navigation, outgoing sessions in the sidebar gap under that list, the narrow window's filter + Device menu (grouped like the sidebar, closed value shows hosting state, **This computer** under an open heading) and the activity bar's error headlines (`view.rs`), the Screen card with **Preview** | **Choose Monitor** (`screen.rs`, `choose_monitor.rs`; Preview is the live JPEG, Choose Monitor shows the host's display layout—click a panel or chip to set capture, same store as the connection-row Monitor combo—plus on/off, resolution, Hz, presets, Identify, Keep/Undo chrome and GPU-backed virtual displays as tangible layout monitors, and pauses the preview; **This computer** is selectable in the sidebar/Device menu and runs topology/virtual-display commands locally via `displays::report` without a Tailscale peer probe), the Transfer activity card (`transfers.rs`), two-pane file browser (`files/`), Host settings modal (`dialogs.rs`), Check for updates (`updates.rs`; **Updates when idle** while a build waits, quiet automatic up-to-date checks), colours and fonts (`theme.rs`, which the Chrome extension's `popup.css` copies), painted controls and icons, and the dialog frame and title row every dialog shares (`widgets.rs`); connection-card primary is **Connect** / **Show** / **Take over** |
 | `src/display_topology/` | Choose Monitor topology (Monitor Chooser port): state/commands on Windows, Linux, and macOS; preset store + Monitor Chooser XML import (Windows); countdown helper; `cl monitors status|refresh|identify|keep|revert`; `Request::Displays` / `Reply::DisplayState`; probe `choose_monitor` capability. Windows CCD (`windows/`) and Linux xrandr (`linux/`) apply selection, modes, drag-to-arrange (`DisplayCommand::Arrange`, modes/Hz unchanged), remembered layout, and 5s/15s Keep/Undo (`mutable=true`); Windows also has Identify overlays and wake restore. macOS stays read-only (`mutable=false`) with Identify/Open display settings |
 | `src/monitors.rs` | `cl monitors list` / MCP `list_monitors`: local `displays::report` or remote Tailscale probe, plus virtual-display status when supported; clap nests topology (`status`/`refresh`/`identify`/`keep`/`revert`) and `cl monitors virtual` |
 | `src/virtual_display/` | GPU-backed virtual monitors (dummy displays) for headless gaming: Windows Computer Link IddCx driver (`windows/virtual-display/`) install/count/GPU plus CCD auto-extend after apply, Linux managed EDID / connector force, macOS unsupported; at most four monitors total per host (physical + virtual); `cl monitors virtual`, MCP `virtual_display`, and `Request::VirtualDisplay` |
@@ -733,16 +733,19 @@ If the lock stays busy for 500 ms, the viewer logs a warning and continues
 the connection with its current ticket.
 The launcher sends commands to the selected viewer one per line on stdin
 (`show`, `mute`, `unmute`, `toggle-mute`; `client::read_commands`, skipped when
-stdin is a terminal). **Show** asks the window manager to restore and focus
-the viewer (from the selected device beside Disconnect, and from the session
-row). An X11 launcher includes its window ID in the request, and the
-Windows launcher grants the viewer permission to take the foreground. A
-compositor can still decline the focus request. The client mutes through a
-`volume` element in its audio pipeline and emits a typed
+stdin is a terminal). On the connection card, the primary button is **Connect**,
+**Show** when this launcher already has a live desktop with a known route on
+the selected host, or **Take over** when another computer holds the session
+slot. **Show** asks the window manager to restore and focus the viewer (from
+that primary button, and from the session row). An X11 launcher includes its
+window ID in the request, and the Windows launcher grants the viewer permission
+to take the foreground. A compositor can still decline the focus request. The
+client mutes through a `volume` element in its audio pipeline and emits a typed
 `ChildEvent::SessionMuted` event on `stderr` (alongside its human log line),
-so Ctrl+Alt+M in the window and the launcher's Mute buttons (same places as
-Show) stay in step. A reconnect keeps the last `audio` flag so Mute does not
-disappear while the stream rebuilds.
+so Ctrl+Alt+M in the window and the launcher's Mute buttons stay in step. A
+reconnect keeps the last `audio` flag so Mute does not disappear while the
+stream rebuilds. While a desktop session is live, the connection card's FPS row
+also shows the effective fps from `ChildEvent` stream stats.
 
 ### Child process events (`src/events.rs`)
 
@@ -794,17 +797,19 @@ for the screen. The header no longer shows the compact CPU/GPU meters or the
 Ethernet/Wi-Fi Computer Link rate chips.
 
 **Terminal**, beside **File transfers**, opens the shell across the workspace
-and leaves the hardware column in place. **Close** returns to the computers.
-The choice is saved as `terminal_shown` and starts closed; the older
-`terminal_open` sidebar flag is not read. When the terminal is open it starts
-the local OpenSSH client in an `egui_xterm` pseudo-terminal on selection of
-an online peer from the owned Tailscale device list. SSH uses strict host-key
-checking and the SSH configuration for the peer's Tailscale IP. An active SSH
-session stays on its original device when the workspace selection changes and
-continues to receive output while the terminal is closed. Automatic launcher
-restarts wait for SSH to exit. The terminal keeps the final output after the
-client exits. Its header can clear that output, disconnect an active client
-or reconnect to the same device (Enter in a finished terminal does too).
+and leaves the hardware column in place. The button stays disabled until an
+online Tailscale peer with a tailnet address is selected. **Close** returns to
+the computers. The choice is saved as `terminal_shown` and starts closed; the
+older `terminal_open` sidebar flag is not read. When the terminal is open it
+starts the local OpenSSH client in an `egui_xterm` pseudo-terminal on selection
+of an online peer from the owned Tailscale device list. SSH uses strict
+host-key checking and the SSH configuration for the peer's Tailscale IP. An
+active SSH session stays on its original device when the workspace selection
+changes and continues to receive output while the terminal is closed.
+Automatic launcher restarts wait for SSH to exit. The terminal keeps the final
+output after the client exits. Its header can clear that output, disconnect an
+active client or reconnect to the same device (Enter in a finished terminal
+does too).
 
 The remote shell's size follows the visible grid: `egui_xterm` resizes the
 local PTY (debounced 150 ms), and ssh forwards that as a window-change
@@ -933,6 +938,10 @@ still refuses builds that are ahead of upstream. The plain `cl` steps:
 The launcher's **Check for updates** (`gui/updates.rs`) runs the same steps
 on background threads, in two calls. `update::check` takes the lock, fetches
 and compares, and ignores `update.json` because the user asked. When a newer
+commit is offered, the header button reads **Update to** that summary, or
+**Updates when idle** while a session or full-screen program is keeping the
+automatic build waiting; a click still builds now. Automatic scheduled checks
+do not write Activity lines when the build is already current. When a newer
 commit is offered, `update::install_from_launcher` builds it, sends each line
 of cargo's stderr to the Activity log, and installs it without the
 launcher-open check in step 4: the launcher itself is open, and it restarts
