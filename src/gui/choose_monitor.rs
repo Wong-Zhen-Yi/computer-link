@@ -446,11 +446,13 @@ impl Gui {
                     self.virtual_card(
                         ui,
                         target,
-                        layout,
-                        topology.as_ref(),
-                        *index,
-                        *can_remove,
-                        &virtual_state,
+                        &VirtualCardRef {
+                            layout,
+                            topology: topology.as_ref(),
+                            index: *index,
+                            can_remove: *can_remove,
+                            state: &virtual_state,
+                        },
                         (editable, mutable),
                         active_count,
                     );
@@ -524,7 +526,11 @@ impl Gui {
             ui.label(RichText::new(err).small().color(theme::AMBER));
         }
         if virtual_capable && !virtual_state.message.is_empty() {
-            ui.label(RichText::new(&virtual_state.message).small().color(theme::MUTED));
+            ui.label(
+                RichText::new(&virtual_state.message)
+                    .small()
+                    .color(theme::MUTED),
+            );
         }
 
         ui.add_space(6.0);
@@ -781,11 +787,13 @@ impl Gui {
                 if let Some(mode) = paint_mode_combos(
                     ui,
                     (target, monitor.path.as_str()),
-                    monitor.width,
-                    monitor.height,
-                    monitor.hz,
-                    monitor.native_width,
-                    monitor.native_height,
+                    ModeFields {
+                        width: monitor.width,
+                        height: monitor.height,
+                        hz: monitor.hz,
+                        native_width: monitor.native_width,
+                        native_height: monitor.native_height,
+                    },
                     &monitor.modes,
                     editable,
                 ) {
@@ -808,37 +816,41 @@ impl Gui {
         &mut self,
         ui: &mut Ui,
         target: &str,
-        layout: &LayoutMonitor,
-        topology: Option<&TopologyMonitor>,
-        index: u8,
-        can_remove: bool,
-        state: &VirtualDisplayState,
+        card: &VirtualCardRef<'_>,
         access: (bool, bool),
         active_count: usize,
     ) {
+        let VirtualCardRef {
+            layout,
+            topology,
+            index,
+            can_remove,
+            state,
+        } = *card;
         let (editable, mutable) = access;
         let busy = self.virtual_display_job.is_running();
         let saved = state.displays.iter().find(|display| display.index == index);
-        let (width, height, hz) = if let Some(monitor) =
-            topology.filter(|monitor| monitor.active && monitor.width > 0)
-        {
-            (
-                monitor.width,
-                monitor.height,
-                if monitor.hz > 0 {
-                    monitor.hz
-                } else {
-                    saved.map(|display| display.hz).unwrap_or(60)
-                },
-            )
-        } else {
-            (
-                layout.width,
-                layout.height,
-                saved.map(|display| display.hz).unwrap_or(60),
-            )
-        };
-        let native_width = topology.map(|monitor| monitor.native_width).unwrap_or(layout.width);
+        let (width, height, hz) =
+            if let Some(monitor) = topology.filter(|monitor| monitor.active && monitor.width > 0) {
+                (
+                    monitor.width,
+                    monitor.height,
+                    if monitor.hz > 0 {
+                        monitor.hz
+                    } else {
+                        saved.map(|display| display.hz).unwrap_or(60)
+                    },
+                )
+            } else {
+                (
+                    layout.width,
+                    layout.height,
+                    saved.map(|display| display.hz).unwrap_or(60),
+                )
+            };
+        let native_width = topology
+            .map(|monitor| monitor.native_width)
+            .unwrap_or(layout.width);
         let native_height = topology
             .map(|monitor| monitor.native_height)
             .unwrap_or(layout.height);
@@ -958,11 +970,13 @@ impl Gui {
                 if let Some(mode) = paint_mode_combos(
                     ui,
                     ("virtual", target, index),
-                    width,
-                    height,
-                    hz,
-                    native_width,
-                    native_height,
+                    ModeFields {
+                        width,
+                        height,
+                        hz,
+                        native_width,
+                        native_height,
+                    },
                     &modes,
                     !busy,
                 ) {
@@ -1429,17 +1443,37 @@ fn rates_for(
     rates
 }
 
-fn paint_mode_combos<H: std::hash::Hash + Copy + std::fmt::Debug>(
-    ui: &mut Ui,
-    id_salt: H,
+struct ModeFields {
     width: u32,
     height: u32,
     hz: u32,
     native_width: u32,
     native_height: u32,
+}
+
+#[derive(Clone, Copy)]
+struct VirtualCardRef<'a> {
+    layout: &'a LayoutMonitor,
+    topology: Option<&'a TopologyMonitor>,
+    index: u8,
+    can_remove: bool,
+    state: &'a VirtualDisplayState,
+}
+
+fn paint_mode_combos<H: std::hash::Hash + Copy + std::fmt::Debug>(
+    ui: &mut Ui,
+    id_salt: H,
+    fields: ModeFields,
     modes: &[DisplayModeInfo],
     editable: bool,
 ) -> Option<DisplayModeInfo> {
+    let ModeFields {
+        width,
+        height,
+        hz,
+        native_width,
+        native_height,
+    } = fields;
     let probe = TopologyMonitor {
         path: String::new(),
         capture_name: String::new(),
@@ -2405,10 +2439,7 @@ mod tests {
             } => {
                 assert_eq!(*index, 0);
                 assert!(!*can_remove);
-                assert_eq!(
-                    topology.as_ref().map(|m| m.path.as_str()),
-                    Some(r"\\?\V")
-                );
+                assert_eq!(topology.as_ref().map(|m| m.path.as_str()), Some(r"\\?\V"));
             }
             ArrangeCard::Physical(_) => panic!("extended virtual must be a virtual card"),
         }
