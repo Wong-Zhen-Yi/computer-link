@@ -269,7 +269,12 @@ one behind. `cl devices` lists each host's commit, and the MCP
 `list_devices` tool reports it with this computer's.
 
 `cl update` checks, builds and installs without opening the launcher, and
-works without a graphical session. Startup updates and setup are skipped without a terminal,
+works without a graphical session. When this build already matches GitHub,
+it prints the program path and stops; `cl update --force` rebuilds that same
+commit and reinstalls it anyway (useful when the installed binary looks wrong
+or another update left things half-applied). If another update still holds the
+lock after ten minutes, `cl update` errors instead of exiting quietly.
+Startup updates and setup are skipped without a terminal,
 for example when you double-click Computer Link, and with `cl --skip-checks` or
 `COMPUTER_LINK_SKIP_CHECKS=1`. Without a git clone, `git` or `cargo`, there is nothing
 to update from. `cl update` says which one is missing. To reclaim the space,

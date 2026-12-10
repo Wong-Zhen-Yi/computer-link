@@ -95,7 +95,12 @@ enum Command {
     Restart,
     /// Build and install the newest Computer Link from GitHub, without opening the
     /// app window.
-    Update,
+    Update {
+        /// Rebuild and reinstall the GitHub commit even when this build already
+        /// matches it.
+        #[arg(long)]
+        force: bool,
+    },
     /// Let your other devices see and control this computer.
     Host {
         /// UDP port to listen on. Defaults to the port saved in settings (47820 unless
@@ -387,7 +392,7 @@ fn run(cli: Cli) -> Result<()> {
         } if launcher::in_terminal() => launcher::open_detached(),
         Command::Gui { ready_file, .. } => launcher::open(ready_file),
         Command::Restart => launcher::restart(),
-        Command::Update => update::now(),
+        Command::Update { force } => update::now(force),
         Command::Host {
             port,
             encoder,
