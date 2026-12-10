@@ -831,7 +831,12 @@ impl Gui {
             match at.map(|i| order[i]) {
                 Some(d) if *d.state(self.remote_port, net.probe_port) == AppState::Ready => {
                     let name = d.node.short_name().to_owned();
-                    self.connect(ui.ctx(), name.clone(), name);
+                    // This machine appears under READY; don't open a self-session.
+                    if self.is_local_topology_target(&name) {
+                        self.select_device(&name, false);
+                    } else {
+                        self.connect(ui.ctx(), name.clone(), name);
+                    }
                 }
                 Some(_) => {}
                 None => self.select_device(order[0].node.short_name(), false),
@@ -879,8 +884,6 @@ impl Gui {
             let regular = |color| egui::TextFormat::simple(theme::regular(13.0), color);
             if self.selection.device.is_empty() {
                 job.append("Select a device", 0.0, strong(theme::TEXT));
-            } else if self.this_computer_selected() {
-                job.append("This computer", 0.0, strong(theme::TEXT));
             } else if let Some(device) = selected_device {
                 let name = device.node.short_name();
                 let (label, color, _) = state_style(device.state(self.remote_port, net.probe_port));
@@ -895,20 +898,12 @@ impl Gui {
             job
         };
         let mut chosen = None;
-        let mut choose_this = false;
         ui.horizontal(|ui| {
             let device_label = ui.label(RichText::new("Device").color(theme::MUTED));
             egui::ComboBox::from_id_salt("device_menu")
                 .selected_text(current)
                 .width((ui.available_width() - 8.0).min(360.0))
                 .show_ui(ui, |ui| {
-                    if ui
-                        .selectable_label(self.this_computer_selected(), "This computer")
-                        .on_hover_text("Arrange this computer's monitors")
-                        .clicked()
-                    {
-                        choose_this = true;
-                    }
                     if groups.is_empty() {
                         let text = if !self.filter.trim().is_empty() {
                             "No matching devices."
@@ -943,9 +938,7 @@ impl Gui {
                 .response
                 .labelled_by(device_label.id);
         });
-        if choose_this {
-            self.select_this_computer();
-        } else if let Some(name) = chosen {
+        if let Some(name) = chosen {
             self.select_device(&name, false);
         }
     }
@@ -1230,21 +1223,21 @@ impl Gui {
         widgets::surface().inner_margin(12.0).show(ui, |ui| {
             ui.set_width(ui.available_width());
             ui.horizontal(|ui| {
-                let heading = if selected {
-                    RichText::new("THIS COMPUTER")
-                        .font(theme::semibold(11.0))
-                        .color(theme::ACCENT)
-                } else {
-                    RichText::new("THIS COMPUTER")
-                        .font(theme::semibold(11.0))
-                        .color(theme::FAINT)
-                };
+                // Hosting controls only — pick this PC from the READY list for Screen /
+                // Choose Monitor. Click still selects the local row for convenience.
+                let heading = RichText::new("THIS COMPUTER")
+                    .font(theme::semibold(11.0))
+                    .color(if selected {
+                        theme::ACCENT
+                    } else {
+                        theme::FAINT
+                    });
                 let select = ui
                     .add(egui::Label::new(heading).sense(Sense::click()))
                     .on_hover_cursor(CursorIcon::PointingHand)
-                    .on_hover_text("Select this computer to arrange its monitors");
+                    .on_hover_text("Select this computer in the device list");
                 if select.clicked() && !selected {
-                    self.select_this_computer();
+                    self.select_local_device();
                 }
                 ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
                     let settings = Button::icon_only(Icon::Gear, "Settings").height(24.0);
@@ -1649,7 +1642,10 @@ impl Gui {
                         Some(AppState::NotHosting) => Some(false),
                         _ => None,
                     };
-                    if let Some(is_hosting) = remote_hosting_state {
+                    // Local hosting is controlled from the sidebar host card.
+                    if !local
+                        && let Some(is_hosting) = remote_hosting_state
+                    {
                         let enable = !is_hosting;
                         let changing_this = self
                             .remote_host_job
@@ -2236,6 +2232,7 @@ fn device_summary(
                     pill.on_hover_text(why);
                 }
             } else if local {
+                // Fallback when Tailscale has not listed this machine yet.
                 widgets::pill(ui, "This computer", theme::ACCENT, theme::ACCENT_SOFT);
             } else if manual {
                 widgets::pill(ui, "Manual address", theme::MUTED, theme::RAISED);
@@ -2248,7 +2245,7 @@ fn device_summary(
                     ui.spacing_mut().item_spacing.y = 1.0;
                     let title = if target.is_empty() {
                         "Select a device"
-                    } else if local {
+                    } else if local && device.is_none() {
                         "This computer"
                     } else {
                         target
@@ -3194,6 +3191,74 @@ fn keep_together(ui: &mut Ui, width: f32) {
 mod tests {
     use super::*;
     use std::time::Duration;
+
+    #[test]
+    fn listed_includes_self_under_ready() {
+        let ctx = egui::Context::default();
+        let app = Gui::new(&eframe::CreationContext::_new_kittest(ctx)).unwrap();
+        let me: Node = serde_json::from_value(serde_json::json!({
+            "HostName": "room-pc",
+            "OS": "linux",
+            "Online": true,
+            "TailscaleIPs": ["100.64.0.20"]
+        }))
+        .unwrap();
+        let peer: Node = serde_json::from_value(serde_json::json!({
+            "HostName": "rbn",
+            "OS": "windows",
+            "Online": true,
+            "TailscaleIPs": ["100.64.0.21"]
+        }))
+        .unwrap();
+        let net = Network {
+            me: Some(me.clone()),
+            error: None,
+            shields_up: false,
+            devices: vec![
+                Device {
+                    node: me,
+                    app: AppState::Ready,
+                    lan: None,
+                    commit: None,
+                    can_update: false,
+                    displays: crate::proto::HostDisplays::default(),
+                    virtual_display: false,
+                    choose_monitor: true,
+                },
+                Device {
+                    node: peer,
+                    app: AppState::Ready,
+                    lan: None,
+                    commit: None,
+                    can_update: false,
+                    displays: crate::proto::HostDisplays::default(),
+                    virtual_display: false,
+                    choose_monitor: false,
+                },
+            ]
+            .into(),
+            refreshing: false,
+            probe_port: Some(app.remote_port),
+        };
+        let groups = app.listed(&net, "");
+        let ready = groups
+            .iter()
+            .find(|(title, _)| *title == "READY")
+            .map(|(_, rows)| {
+                rows.iter()
+                    .map(|device| device.node.short_name())
+                    .collect::<Vec<_>>()
+            })
+            .unwrap_or_default();
+        assert!(
+            ready.contains(&"room-pc"),
+            "self should appear under READY; got {ready:?}"
+        );
+        assert!(
+            ready.contains(&"rbn"),
+            "peers should still appear under READY; got {ready:?}"
+        );
+    }
 
     #[test]
     fn monitor_menu_names_the_saved_screen_when_the_host_has_several() {

@@ -450,13 +450,14 @@ window acts on it.
   display** to choose which screen Connect and Preview capture (same as the
   **Monitor** menu in the connection controls), or **drag** a display on a
   Windows or Linux host to rearrange the desktop without changing resolution or
-  refresh. Select **This computer** (sidebar heading, narrow Device menu, or
-  open **Choose Monitor** with nothing selected) to arrange this machine's
-  displays locally without Tailscale. It also shows Monitor Chooser
-  chrome—per-display on/off, resolution and refresh rate, presets with Save /
-  Next, Identify, Refresh, Open display settings, and Keep/Undo countdown
-  controls—locally for this computer, or over Tailscale for another host
-  (`cl monitors status|refresh|identify|keep|revert`).
+  refresh. This machine appears in the device list under **READY** (when
+  hosting) like any other computer—select it, then **Choose Monitor**, to
+  arrange its displays locally (also works when Tailscale cannot probe peers;
+  opening **Choose Monitor** with nothing selected picks this PC). It also
+  shows Monitor Chooser chrome—per-display on/off, resolution and refresh rate,
+  presets with Save / Next, Identify, Refresh, Open display settings, and
+  Keep/Undo countdown controls—locally for this computer, or over Tailscale for
+  another host (`cl monitors status|refresh|identify|keep|revert`).
   On every host, Choose Monitor lists the layout, lets you pick capture, Identify
   highlights in the launcher, and **Open display settings** opens that OS's display
   panel (Windows, Linux, or macOS). On Windows (CCD) and Linux (xrandr) hosts,

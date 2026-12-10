@@ -151,12 +151,7 @@ impl Gui {
                 },
                 |ui| {
                     if !target.is_empty() {
-                        let label = if local {
-                            "This computer".to_owned()
-                        } else {
-                            target.clone()
-                        };
-                        let text = RichText::new(&label).small().color(theme::MUTED);
+                        let text = RichText::new(&target).small().color(theme::MUTED);
                         ui.add(egui::Label::new(text).truncate())
                             .on_hover_text(&target);
                     }
@@ -185,8 +180,9 @@ impl Gui {
             ui.add_space(4.0);
             // Empty selection can't persist screen mode; Choose Monitor means this PC.
             if mode == ScreenMode::ChooseMonitor && target.is_empty() {
-                self.select_this_computer();
+                self.select_local_device();
                 target = self.selection.device.clone();
+                self.set_screen_mode_for(&target, ScreenMode::ChooseMonitor);
                 mode = ScreenMode::ChooseMonitor;
                 // Workspace sizes the card from selection; repaint at full height.
                 ui.ctx().request_repaint();
@@ -497,6 +493,7 @@ fn fit_inside(screen: [u32; 2], area: Vec2) -> Vec2 {
 
 #[cfg(test)]
 mod tests {
+    use super::super::{AppState, Device};
     use super::*;
 
     #[test]
@@ -557,21 +554,40 @@ mod tests {
     }
 
     #[test]
-    fn select_this_computer_opens_choose_monitor() {
+    fn selecting_self_keeps_preview_until_choose_monitor() {
         let ctx = egui::Context::default();
         theme::apply(&ctx);
         let mut app = Gui::new(&eframe::CreationContext::_new_kittest(ctx.clone())).unwrap();
-        assert!(app.selection.device.is_empty());
-        app.select_this_computer();
+        let me: crate::tailnet::Node =
+            serde_json::from_value(serde_json::json!({"HostName":"room-pc","OS":"linux"})).unwrap();
+        {
+            let mut tailnet = app.tailnet.lock().unwrap();
+            tailnet.me = Some(me.clone());
+            tailnet.port = Some(app.remote_port);
+            tailnet.devices = vec![Device {
+                node: me,
+                app: AppState::Ready,
+                lan: None,
+                commit: None,
+                can_update: false,
+                displays: crate::proto::HostDisplays::default(),
+                virtual_display: false,
+                choose_monitor: true,
+            }]
+            .into();
+        }
+        app.select_device("room-pc", false);
         assert!(
             app.this_computer_selected(),
-            "This computer should be selected; got {:?}",
+            "self row should count as this computer; got {:?}",
             app.selection.device
         );
         assert_eq!(
             app.screen_mode_for(&app.selection.device),
-            ScreenMode::ChooseMonitor
+            ScreenMode::Preview,
+            "Ready-row selection must not force Choose Monitor"
         );
+        app.set_screen_mode_for("room-pc", ScreenMode::ChooseMonitor);
         let mut output = ctx.run_ui(
             egui::RawInput {
                 screen_rect: Some(Rect::from_min_size(egui::Pos2::ZERO, vec2(980.0, 520.0))),
@@ -591,8 +607,8 @@ mod tests {
             })
             .collect();
         assert!(
-            texts.iter().any(|text| text == "This computer"),
-            "Screen header should name This computer; got {texts:?}"
+            texts.iter().any(|text| text == "room-pc"),
+            "Screen header should use the hostname; got {texts:?}"
         );
         assert!(
             texts.iter().any(|text| text == "Capture"),
