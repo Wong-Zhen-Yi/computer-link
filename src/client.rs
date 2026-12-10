@@ -2218,6 +2218,20 @@ impl App {
 
 /// Returns the takeover reason when the host closed `conn` with
 /// `proto::TAKEN_OVER`, or `None` for any other close reason.
+fn is_host_restart_reason(code: u32, reason: &[u8]) -> bool {
+    code == 0 && reason == b"host stopped"
+}
+
+fn host_is_restarting(conn: &quinn::Connection) -> bool {
+    match conn.close_reason() {
+        Some(quinn::ConnectionError::ApplicationClosed(close)) => is_host_restart_reason(
+            u32::try_from(u64::from(close.error_code)).unwrap_or(u32::MAX),
+            close.reason.as_ref(),
+        ),
+        _ => false,
+    }
+}
+
 fn taken_over_reason(conn: &quinn::Connection) -> Option<String> {
     match conn.close_reason() {
         Some(quinn::ConnectionError::ApplicationClosed(close))
@@ -2319,6 +2333,8 @@ impl ApplicationHandler<UserEvent> for App {
                 if let Some(why) = taken_over_reason(&self.conn) {
                     // Another viewer took the desktop: don't take it back.
                     self.user_event(event_loop, UserEvent::Ended(why));
+                } else if host_is_restarting(&self.conn) {
+                    self.begin_reconnect("host is restarting");
                 } else if matches!(
                     self.conn.close_reason(),
                     Some(quinn::ConnectionError::TimedOut)
@@ -3153,6 +3169,14 @@ async fn report(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn host_stopped_reason_is_the_restart_close() {
+        assert!(is_host_restart_reason(0, b"host stopped"));
+        assert!(!is_host_restart_reason(0, b"bye"));
+        assert!(!is_host_restart_reason(0, b"desktop session ended"));
+        assert!(!is_host_restart_reason(1, b"host stopped"));
+    }
 
     #[test]
     fn quit_command_ends_the_session() {
