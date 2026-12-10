@@ -1,19 +1,22 @@
 //! Choose Monitor display topology: list displays, presets, Identify, and open
-//! OS settings on every platform. Enable/disable, modes, Keep/Undo countdowns,
-//! and wake restore apply only on Windows (CCD). Capture listing stays in
-//! [`crate::displays`].
+//! OS settings on every platform. Enable/disable, modes, Arrange, Keep/Undo
+//! countdowns apply on Windows (CCD) and Linux (xrandr); wake restore is
+//! Windows-only. Capture listing stays in [`crate::displays`].
 
 #[cfg(windows)]
 mod windows;
+
+#[cfg(target_os = "linux")]
+mod linux;
 
 use anyhow::{Result, bail, ensure};
 use serde::{Deserialize, Serialize};
 
 /// Manual layout changes roll back after this many seconds unless kept.
-#[cfg_attr(not(windows), allow(dead_code))]
+#[cfg_attr(not(any(windows, target_os = "linux")), allow(dead_code))]
 pub const MANUAL_COUNTDOWN_SECS: u32 = 15;
 /// Preset switches wait this many seconds, then apply unless cancelled.
-#[cfg_attr(not(windows), allow(dead_code))]
+#[cfg_attr(not(any(windows, target_os = "linux")), allow(dead_code))]
 pub const PRESET_COUNTDOWN_SECS: u32 = 5;
 /// Maximum length of a saved preset name.
 pub const MAX_PRESET_NAME: usize = 60;
@@ -110,7 +113,7 @@ pub struct PendingChange {
 pub struct DisplayState {
     /// Host answers Choose Monitor state (list / identify / settings / presets).
     pub supported: bool,
-    /// Host can apply topology mutations (Windows CCD). False on Linux/macOS.
+    /// Host can apply topology mutations (Windows CCD / Linux xrandr).
     pub mutable: bool,
     pub monitors: Vec<TopologyMonitor>,
     pub presets: Vec<TopologyPreset>,
@@ -164,14 +167,17 @@ pub(crate) fn validate_preset_name(name: &str) -> Result<String> {
 
 /// Pure countdown helper, matching Monitor Chooser's DisplayChangeCountdown.
 #[derive(Debug, Clone)]
-#[allow(dead_code)] // exercised on Windows host path and in unit tests
+#[cfg_attr(
+    not(any(windows, target_os = "linux")),
+    allow(dead_code) // unit tests + macOS read-only path
+)]
 pub struct Countdown {
     duration: u32,
     automatic: bool,
     started: Option<std::time::Instant>,
 }
 
-#[allow(dead_code)] // Windows engine + unit tests
+#[cfg_attr(not(any(windows, target_os = "linux")), allow(dead_code))]
 impl Countdown {
     pub fn new() -> Self {
         Self {
@@ -199,6 +205,7 @@ impl Countdown {
         self.started.is_some()
     }
 
+    #[cfg_attr(not(windows), allow(dead_code))] // Windows engine reads this
     pub fn automatic(&self) -> bool {
         self.automatic
     }
@@ -232,12 +239,12 @@ impl Default for Countdown {
 }
 
 /// Whether this build advertises Choose Monitor (Displays RPC / local engine).
-/// Mutations still require Windows (`DisplayState::mutable`).
+/// Mutations require Windows or Linux (`DisplayState::mutable`).
 pub fn supported() -> bool {
     cfg!(any(windows, target_os = "linux", target_os = "macos"))
 }
 
-#[cfg_attr(windows, allow(dead_code))]
+#[cfg(not(any(windows, target_os = "linux")))]
 fn monitors_from_probe() -> Vec<TopologyMonitor> {
     crate::displays::list()
         .into_iter()
@@ -273,7 +280,7 @@ fn monitors_from_probe() -> Vec<TopologyMonitor> {
         .collect()
 }
 
-#[cfg_attr(windows, allow(dead_code))]
+#[cfg(not(any(windows, target_os = "linux")))]
 fn read_state(message: impl Into<String>) -> DisplayState {
     let file = load_presets();
     let supported = supported();
@@ -294,7 +301,11 @@ pub fn execute(command: DisplayCommand) -> Result<DisplayState> {
     {
         return windows::execute(command);
     }
-    #[cfg(not(windows))]
+    #[cfg(target_os = "linux")]
+    {
+        linux::execute(command)
+    }
+    #[cfg(not(any(windows, target_os = "linux")))]
     {
         match command {
             DisplayCommand::State | DisplayCommand::Status | DisplayCommand::Refresh => {
@@ -344,7 +355,7 @@ pub fn execute(command: DisplayCommand) -> Result<DisplayState> {
                 file.active = name.clone();
                 store_presets(&file)?;
                 let mut state = read_state(format!(
-                    "Saved preset \"{name}\". Applying presets needs a Windows host."
+                    "Saved preset \"{name}\". Applying presets needs a Windows or Linux host."
                 ));
                 state.active_preset = name;
                 Ok(state)
@@ -359,40 +370,20 @@ pub fn execute(command: DisplayCommand) -> Result<DisplayState> {
             | DisplayCommand::Keep
             | DisplayCommand::Revert => {
                 bail!(
-                    "Turning displays on/off, changing modes, and applying presets need a Windows Computer Link host."
+                    "Turning displays on/off, changing modes, and applying presets need a Windows or Linux Computer Link host."
                 )
             }
         }
     }
 }
 
-#[cfg(not(windows))]
+#[cfg(not(any(windows, target_os = "linux")))]
 fn read_only_message() -> &'static str {
-    "Click a display to choose capture. Turning screens on/off and changing resolution need Windows."
+    "Click a display to choose capture. Turning screens on/off and changing resolution need Windows or Linux."
 }
 
-#[cfg(not(windows))]
+#[cfg(not(any(windows, target_os = "linux")))]
 fn open_display_settings() -> Result<()> {
-    #[cfg(target_os = "linux")]
-    {
-        for cmd in [
-            &["gnome-control-center", "display"][..],
-            &["systemsettings", "kcm_kscreen"][..],
-            &["systemsettings5", "kcm_kscreen"][..],
-            &["xfce4-display-settings"][..],
-            &["mate-display-properties"][..],
-            &["xdg-open", "gnome-control-center://display"][..],
-        ] {
-            if std::process::Command::new(cmd[0])
-                .args(&cmd[1..])
-                .spawn()
-                .is_ok()
-            {
-                return Ok(());
-            }
-        }
-        bail!("Could not open a display settings app on this Linux desktop.")
-    }
     #[cfg(target_os = "macos")]
     {
         // Ventura+ System Settings first; fall back to the older preference pane.
@@ -766,14 +757,65 @@ mod tests {
     }
 
     #[test]
-    fn read_only_hosts_still_answer_state() {
-        if cfg!(windows) {
-            return;
-        }
+    fn desktop_hosts_answer_state() {
         let state = execute(DisplayCommand::State).unwrap();
         assert!(state.supported);
+        assert!(!state.message.is_empty() || state.mutable);
+        #[cfg(not(any(windows, target_os = "linux")))]
         assert!(!state.mutable);
-        assert!(!state.message.is_empty());
+        #[cfg(target_os = "linux")]
+        {
+            // Mutable when xrandr can talk to the local X display.
+            if std::env::var_os("DISPLAY").is_some() && state.mutable {
+                assert!(
+                    state
+                        .monitors
+                        .iter()
+                        .all(|m| !m.path.is_empty() && m.number > 0)
+                );
+            }
+        }
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn linux_arrange_round_trip_smoke() {
+        if std::env::var_os("CL_SMOKE_DISPLAY_ARRANGE").is_none() {
+            return;
+        }
+        let before = execute(DisplayCommand::State).unwrap();
+        assert!(before.mutable, "xrandr should be mutable for smoke");
+        let active: Vec<_> = before.monitors.iter().filter(|m| m.active).collect();
+        assert!(active.len() >= 2, "need two active displays to rearrange");
+        let moved = active[1];
+        let original = (moved.x, moved.y);
+        let neighbor = active[0];
+        let target_x = neighbor.x + neighbor.width as i32;
+        let positions: Vec<DisplayPosition> = before
+            .monitors
+            .iter()
+            .filter(|m| m.active)
+            .map(|m| DisplayPosition {
+                path: m.path.clone(),
+                x: if m.path == moved.path { target_x } else { m.x },
+                y: m.y,
+            })
+            .collect();
+        let pending = execute(DisplayCommand::Arrange { positions }).unwrap();
+        assert!(pending.pending.is_some(), "{}", pending.message);
+        let reverted = execute(DisplayCommand::Revert).unwrap();
+        assert!(reverted.pending.is_none(), "{}", reverted.message);
+        let after = execute(DisplayCommand::State).unwrap();
+        let restored = after
+            .monitors
+            .iter()
+            .find(|m| m.path == moved.path)
+            .expect("moved display still listed");
+        assert_eq!(
+            (restored.x, restored.y),
+            original,
+            "revert should restore the previous origin"
+        );
     }
 
     #[test]

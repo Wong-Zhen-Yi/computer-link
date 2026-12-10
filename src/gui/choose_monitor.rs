@@ -338,7 +338,7 @@ impl Gui {
             });
         }
 
-        // --- Arrange on host (topology apply; Windows mutable) ---
+        // --- Arrange on host (topology apply when mutable) ---
         ui.add_space(8.0);
         ui.label(
             RichText::new("Arrange on host")
@@ -347,7 +347,7 @@ impl Gui {
         );
         if can_topology && topology_ready && !mutable {
             ui.label(
-                RichText::new("Arranging displays needs a Windows host.")
+                RichText::new("Arranging displays needs a Windows or Linux host.")
                     .small()
                     .color(theme::AMBER),
             );
@@ -740,7 +740,7 @@ impl Gui {
                         let mut on = monitor.active;
                         let switch_label = if on { "On" } else { "Off" };
                         let locked_reason = if !mutable {
-                            "Arranging displays needs a Windows host"
+                            "Arranging displays needs a Windows or Linux host"
                         } else if last_on {
                             "At least one display must stay on"
                         } else {
@@ -1177,7 +1177,7 @@ fn capability_note(
     } else if os.is_empty() {
         None
     } else {
-        Some("Layout changes need a Windows Computer Link host.")
+        Some("Layout changes need a Windows or Linux Computer Link host.")
     }
 }
 
