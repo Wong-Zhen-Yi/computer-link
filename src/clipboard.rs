@@ -14,7 +14,11 @@ use tokio::sync::watch;
 
 use crate::proto;
 
+/// How often an interactive desktop session reads the clipboard.
 const POLL_INTERVAL: Duration = Duration::from_millis(150);
+/// How often the always-on host watches for copies to push to other devices.
+/// Slower than a live session: idle wakeups matter more than sub-second lag.
+const BACKGROUND_POLL_INTERVAL: Duration = Duration::from_secs(1);
 const RETRY_INTERVAL: Duration = Duration::from_secs(2);
 // Leave room for Postcard's string length within the control frame limit.
 pub const MAX_TEXT: usize = 63 * 1024;
@@ -171,7 +175,7 @@ fn watch_local(outgoing: watch::Sender<Update>) -> Result<()> {
     let (origin, lock) = open_origin_lock()?;
     let mut copies = LocalCopies::default();
     while !outgoing.is_closed() {
-        let mut sleep = POLL_INTERVAL;
+        let mut sleep = BACKGROUND_POLL_INTERVAL;
         match lock.try_lock() {
             Ok(()) => {
                 let mut guard = CLIPBOARD.lock().unwrap();

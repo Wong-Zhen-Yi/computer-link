@@ -110,6 +110,10 @@ and can be toggled with Ctrl+Alt+G.
   required by the platform. Keep capture, codec discovery, desktop audio,
   input injection, GUI rendering and outbound discovery scans dormant. The
   host's main loop blocks while waiting for work.
+- Background clipboard sync polls about once a second (interactive desktop
+  sessions still poll every 150 ms). Host update look wakes about every
+  30 seconds; fetch and peer scan stay on their longer intervals. The
+  Windows tray supervisor timer wakes about once a second.
 - On each supported platform, a release build ready to accept connections
   must average at most 0.5% of one logical CPU core and use at most 50 MiB
   of private resident memory across Computer Link background processes during a

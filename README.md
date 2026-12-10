@@ -377,22 +377,24 @@ window acts on it.
   for the session window's shortcuts. The **Sessions** heading's info icon
   lists them too, while a desktop session is open.
 - **Hardware.** On a wide window the right side is a dashboard for the
-  selected computer while it is hosting. It shows CPU usage, clock, load and
-  temperature; each GPU's usage, temperature, memory and power; memory; disk
-  space and, where the drive reports it, temperature; throughput of the
-  physical Ethernet and Wi-Fi adapters; and power. Power is a best-guess
-  whole-PC wall draw: battery discharge while unplugged, otherwise the
-  platform or CPU/memory/GPU sensors plus an allowance for drives, fans, the
-  board and typical PSU loss, labelled as an estimate. Under the watts it
-  shows a rough $/hour at $0.15/kWh. Under that, **Activity** lists the
-  processes using the most CPU or memory, with each row showing memory size and
-  a labelled CPU share (for example `12% CPU`). **Stop** asks that computer to
-  end one, after a confirmation. It will not stop Computer Link itself, and a
-  process that has already exited is left alone. The readings above that list
-  stay in place, and only the list scrolls. A short column cuts off the lower
-  readings so the list stays on screen. Anything the dashboard can't
-  measure is left out or shown as a dash. Hover a shortened disk path to read
-  the full mount.
+  selected computer while it is hosting and free for a new session. Live
+  readings pause while that computer is Busy in a desktop session, so
+  sampling does not compete with streaming. When sampling, it shows CPU
+  usage, clock, load and temperature; each GPU's usage, temperature, memory
+  and power; memory; disk space and, where the drive reports it, temperature;
+  throughput of the physical Ethernet and Wi-Fi adapters; and power. Power is
+  a best-guess whole-PC wall draw: battery discharge while unplugged,
+  otherwise the platform or CPU/memory/GPU sensors plus an allowance for
+  drives, fans, the board and typical PSU loss, labelled as an estimate.
+  Under the watts it shows a rough $/hour at $0.15/kWh. Under that,
+  **Activity** lists the processes using the most CPU or memory, with each
+  row showing memory size and a labelled CPU share (for example `12% CPU`).
+  **Stop** asks that computer to end one, after a confirmation. It will not
+  stop Computer Link itself, and a process that has already exited is left
+  alone. The readings above that list stay in place, and only the list
+  scrolls. A short column cuts off the lower readings so the list stays on
+  screen. Anything the dashboard can't measure is left out or shown as a
+  dash. Hover a shortened disk path to read the full mount.
   Older hosts that only report CPU and GPU still show those. Drag the column's
   left edge to resize it. A window too narrow to keep 360 points for the
   screen, or one where the device sidebar has folded away, leaves the column
@@ -641,17 +643,17 @@ Run `cl config` on the relay if its firewall blocks TCP access to the host port.
 
 While hosting, Computer Link keeps plain-text copies (up to 63 KiB) synced in
 the background across all of your online hosting devices, even when the launcher
-window is closed. Local copies are pushed over Tailscale (or saved LAN pairings
-when Tailscale is unavailable), and copies received from another device are
-fingerprinted so they are never relayed back in a loop. You can turn background
-clipboard sync off per computer under **Settings → Sync clipboard across
-devices**.
+window is closed. Background sync checks the clipboard about once a second.
+Local copies are pushed over Tailscale (or saved LAN pairings when Tailscale is
+unavailable), and copies received from another device are fingerprinted so they
+are never relayed back in a loop. You can turn background clipboard sync off per
+computer under **Settings → Sync clipboard across devices**.
 
 During an interactive desktop session, clipboard sync also runs directly over
-the session stream: copy text in a local app, then focus the session window to
-send the copy to that host. Text copied on the host reaches the local clipboard
-even if you switch away before it arrives. View-only sessions keep their
-session clipboards separate.
+the session stream (about every 150 ms): copy text in a local app, then focus
+the session window to send the copy to that host. Text copied on the host
+reaches the local clipboard even if you switch away before it arrives.
+View-only sessions keep their session clipboards separate.
 
 ### File transfer
 

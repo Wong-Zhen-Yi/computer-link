@@ -68,7 +68,7 @@ partly tested. The Windows host and client are experimental and untested.
 | `src/displays.rs` | The host's monitors (`XRandR` on Linux, `EnumDisplayMonitors` on Windows, `CGDisplay` on macOS). A probe's `HostDisplays` extension lists them. A session or preview `DisplayChoice` picks one; the pointer is mapped into that screen |
 | `src/seat.rs` | Linux: for a desktop session, brings a desktop that a screen locker switched away from back on screen through logind (`loginctl activate`), only when the seat shows a greeter or lock-screen session, and locks it again when the session ends. An `unlocked-session` marker in the control folder lets the supervisor (when its child exits) or the next host (at startup) lock it after a crash |
 | `src/preview.rs` | The screen preview: the host's one-JPEG-a-second capture (`Request::Preview`, `LanPreview`) and the launcher's viewer, which reconnects, idles while hidden and scales pictures to fit |
-| `src/load.rs` | The selected host's hardware (`Request::Load`, `LanLoad`): `HostLoad` plus a `HostHardware` extension and a `HostActivity` extension every two seconds while the launcher watches |
+| `src/load.rs` | The selected host's hardware (`Request::Load`, `LanLoad`): `HostLoad` plus a `HostHardware` extension and a `HostActivity` extension every two seconds while the launcher watches a Ready host (not while that host is Busy with a desktop session) |
 | `src/hardware.rs` | Host-side sampling behind that feed: CPU usage, clock, load and temperature, NVIDIA and AMD GPUs, memory, mounted disks and drive temperature, physical-adapter throughput, and power (battery discharge, or a whole-PC wall estimate from RAPL/GPU sensors). Busy processes are sampled beside it (`src/activity.rs`) |
 | `src/gui/hardware.rs` | The hardware column on the right of a wide launcher window, showing the selected computer |
 | `src/clipboard.rs` | Plain-text clipboard polling and exchange for native desktop sessions |
@@ -204,12 +204,13 @@ after capture.
   when choosing which local copies to send. The host orders concurrent updates.
   Older builds can still connect using the original handshake.
 - Always-on background clipboard sync: each running host also watches local
-  plain-text clipboard changes via `clipboard::Watcher` and pushes new local
-  copies (up to 63 KiB) to the user's other online hosting devices over
-  Tailscale (`Request::Clipboard`) or saved LAN pairings
+  plain-text clipboard changes via `clipboard::Watcher` (about once a second)
+  and pushes new local copies (up to 63 KiB) to the user's other online
+  hosting devices over Tailscale (`Request::Clipboard`) or saved LAN pairings
   (`Request::LanClipboard`). Receiving hosts verify ownership, check
   `Settings::clipboard_sync`, apply the text through the shared origin lock so
-  it is never re-broadcast, and answer `Reply::Clipboard`.
+  it is never re-broadcast, and answer `Reply::Clipboard`. Interactive desktop
+  sessions still poll the clipboard every 150 ms.
 - Video: every H.264 access unit goes on its own reliable QUIC uni stream
   (`framelink`). Each stream the host opens starts with a kind byte (0 video,
   1 pointer shapes, 2 gamepad rumble). A video stream then carries the frame's id (the encoder's
@@ -527,24 +528,28 @@ The viewer also sends each sample to its window event loop. Pressing
 `Ctrl+Alt+S` toggles a compact, input-transparent top-right stats HUD
 (`client::stats_hud::StatsHud`, backed by `fullscreen_bar::OverlaySurface` on
 Linux X11, Windows Win32, and macOS AppKit) that works even in fullscreen
-`Game` sessions. On Linux, `StatsBorder` also continues stacking received FPS,
-video bitrate, round-trip time and measured stage times in the right black
-border when pillarbox space exists.
+`Game` sessions. On Linux, `StatsBorder` also stacks received FPS, video
+bitrate, round-trip time and measured stage times in the right black border
+when the HUD is on and pillarbox space exists; the border window is created
+the first time the HUD opens.
 
-The first sample creates `performance.jsonl` if needed, and `cl performance`
-prints the path. Viewer processes share a file lock when writing and retry
-briefly on lock contention instead of dropping samples. At the 256 KiB limit
-the writer replaces the file atomically with the newest half starting at a
-complete line and the new sample. A non-blocking `performance::PerformanceReporter`
-handles both local writes and Tailscale forwarding off the 5-second tick loop,
-reusing one QUIC endpoint and connection to the performance master.
+The 5-second viewer tick still logs a summary and emits launcher
+`SessionStats`. Local `performance.jsonl` writes and Tailscale forwarding
+start only when `cl performance forward` has configured a destination.
+`cl performance` still prints the log path. Viewer processes share a file
+lock when writing and retry briefly on lock contention instead of dropping
+samples. At the 256 KiB limit the writer replaces the file atomically with
+the newest half starting at a complete line and the new sample. A
+non-blocking `performance::PerformanceReporter` handles both local writes
+and Tailscale forwarding off the 5-second tick loop, reusing one QUIC
+endpoint and connection to the performance master.
 
-A viewer configured with `cl performance forward` also sends each new
-sample to the specified Tailscale address. The host accepts
-`Request::Performance` only from Tailscale peers owned by the same user
-and when configured as a performance master. It validates and stores the
-same fields as the local viewer and adds no peer metadata. The viewer
-uses a short timeout and keeps its local sample if forwarding fails.
+A viewer configured with `cl performance forward` sends each new sample to
+the specified Tailscale address. The host accepts `Request::Performance`
+only from Tailscale peers owned by the same user and when configured as a
+performance master. It validates and stores the same fields as the local
+viewer and adds no peer metadata. The viewer uses a short timeout and keeps
+its local sample if forwarding fails.
 
 ### Screen preview
 
@@ -765,8 +770,9 @@ MCP recognize the `ERROR` level in this format.
 On a wide window the launcher's right column is the hardware dashboard for
 the selected computer (`hardware_dashboard`, a resizable `egui::Panel` that
 opens at 332 points, never narrower than 300, and always leaves 360 for the
-screen). While that computer is hosting, the same `Load` / `LanLoad` feed
-that used to fill the header CPU/GPU meters carries `HostLoad` plus a
+screen). While that computer is hosting and Ready (not mid-desktop-session
+Busy), the same `Load` / `LanLoad` feed that used to fill the header CPU/GPU
+meters carries `HostLoad` plus a
 `HostHardware` extension from `hardware`: CPU usage, clock, load and
 temperature; each GPU; memory and swap; mounted disks with temperatures the
 kernel publishes; throughput of the physical Ethernet and Wi-Fi adapters; and
@@ -1020,7 +1026,7 @@ clean viewer disconnects.
 
 When a new commit appears on `origin/<branch>`, Computer Link also propagates
 updates automatically across the tailnet. The background host (`host::propagate_updates`)
-watches `update::remote_stamp` every 5 seconds and fetches upstream every
+watches `update::remote_stamp` every 30 seconds and fetches upstream every
 10 minutes (reading the local tracking ref if another update holds `update.lock`
 so peers build in parallel). Whenever the upstream commit changes or a peer
 comes online that has not been checked for that commit, it probes online owned

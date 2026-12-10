@@ -441,6 +441,10 @@ impl StatsHud {
         self.enabled
     }
 
+    pub(super) fn enabled(&self) -> bool {
+        self.enabled
+    }
+
     pub(super) fn set_layout(&mut self, window: &Window) {
         self.window_size = window.inner_size();
         self.scale_factor = window.scale_factor();

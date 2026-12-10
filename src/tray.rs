@@ -167,7 +167,7 @@ fn run(mut icons: Icons, mut state: watch::Receiver<State>, stop: oneshot::Sende
     let notify_hwnd = register_hotkey_and_notify_window();
     // SAFETY: a thread timer with no window posts WM_TIMER to this thread's
     // queue, which the loop below reads.
-    unsafe { SetTimer(std::ptr::null_mut(), 0, 300, None) };
+    unsafe { SetTimer(std::ptr::null_mut(), 0, 1000, None) };
     // SAFETY: MSG is plain data, and the loop follows the usual Win32 pattern.
     let mut msg: MSG = unsafe { std::mem::zeroed() };
     while unsafe { GetMessageW(&mut msg, std::ptr::null_mut(), 0, 0) } > 0 {

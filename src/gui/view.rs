@@ -294,7 +294,10 @@ impl Gui {
                 let can_share = manual
                     || (net.probe_port == Some(self.remote_port)
                         && matches!(state, Some(AppState::Ready | AppState::Busy)));
-                let watched = can_share && !target.is_empty();
+                // Sample hardware only while Ready. A Busy desktop session should
+                // not share the host with nvidia-smi / process scans every 2 s.
+                let watched =
+                    can_share && !target.is_empty() && matches!(state, Some(AppState::Ready));
                 let reading = self.follow_load(ui.ctx(), watched.then_some(target.as_str()));
                 // Ready/Busy/Checking should not claim "isn't hosting" while the
                 // first hardware reading is still in flight.
