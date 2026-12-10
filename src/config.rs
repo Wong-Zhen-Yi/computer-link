@@ -314,7 +314,7 @@ fn agents(setup: &mut Setup, exe: &Path) {
 }
 
 /// Removes Computer Link's MCP server from Claude Code and Codex, for `cl uninstall`.
-#[cfg(any(target_os = "linux", windows))]
+#[cfg(any(target_os = "linux", windows, target_os = "macos"))]
 fn unregister_agents() {
     for agent in crate::agents::Agent::ALL {
         match agent.unregister() {
@@ -625,7 +625,7 @@ fn output(program: impl AsRef<std::ffi::OsStr>, args: &[&str]) -> Option<String>
 }
 
 /// The unpacked Chrome extension, next to the Computer Link program or its build folder.
-#[cfg(any(target_os = "linux", windows))]
+#[cfg(any(target_os = "linux", windows, target_os = "macos"))]
 fn chrome_extension() -> Option<PathBuf> {
     let exe = std::env::current_exe().ok()?;
     exe.ancestors()
@@ -637,7 +637,7 @@ fn chrome_extension() -> Option<PathBuf> {
         .find(|dir| dir.join("manifest.json").is_file())
 }
 
-#[cfg(any(target_os = "linux", windows))]
+#[cfg(any(target_os = "linux", windows, target_os = "macos"))]
 fn chrome_steps(setup: &Setup) {
     match chrome_extension() {
         Some(dir) => {

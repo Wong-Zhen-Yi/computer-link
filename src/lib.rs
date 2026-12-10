@@ -3,7 +3,7 @@
 
 mod activity;
 mod agents;
-#[cfg(any(target_os = "linux", windows))]
+#[cfg(any(target_os = "linux", windows, target_os = "macos"))]
 mod chrome;
 mod client;
 mod clipboard;
