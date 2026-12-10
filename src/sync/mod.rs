@@ -57,9 +57,10 @@ mod tests {
     use super::engine::{Done, pass, summary, verify_push};
     use super::peer::{Peer, split_remote};
     use super::scan::{
-        Listing, Meta, excluded, glob, is_valid_windows_name, plan, rel_path, same_time, scan,
+        Listing, Meta, check_no_links, excluded, glob, is_valid_windows_name, make_parents, plan,
+        rel_path, same_time, scan,
     };
-    use super::server::remove;
+    use super::server::{make_dir, remove};
     use super::*;
     use crate::net::{self, Traffic};
     use crate::proto::{self, SyncEntry, SyncListing, SyncOp};
