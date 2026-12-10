@@ -78,3 +78,10 @@ windows-sys = { version = "0.61.2", features = ["Win32_Foundation", "Win32_Secur
 
 [profile.release]
 debug = 1
+
+# Updater builds. Incremental so a one-commit update does not recompile the
+# whole crate. No debug info, unlike a manual `cargo build --release`.
+[profile.release-update]
+inherits = "release"
+incremental = true
+debug = false

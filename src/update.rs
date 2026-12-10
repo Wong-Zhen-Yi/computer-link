@@ -558,9 +558,10 @@ fn update(mode: Mode, force: bool) -> Result<Option<PathBuf>> {
         );
     }
     let root = source.repo.join("target").join("update");
-    if !root.join("build").exists() {
+    if !root.join("build").join(UPDATE_PROFILE).exists() {
         println!(
-            "       The first build, in {}, takes several minutes.",
+            "       The first build with this profile, in {}, compiles dependencies \
+             from scratch and takes several minutes. Later builds reuse them.",
             root.display()
         );
     }
@@ -1197,10 +1198,27 @@ fn build(
     Ok(exe)
 }
 
+/// Cargo profile for update builds. Defined in `Cargo.toml`. Artifacts land
+/// in `CARGO_TARGET_DIR/release-update`, not `release`.
+const UPDATE_PROFILE: &str = "release-update";
+
+fn cargo_build_args() -> [&'static str; 7] {
+    [
+        "build",
+        "--profile",
+        UPDATE_PROFILE,
+        // The dependency versions the commit pins, never newer ones published since.
+        "--locked",
+        "--bin",
+        crate::PROGRAM,
+        "--message-format=json-render-diagnostics",
+    ]
+}
+
 /// Removes this package's release binary and build-script units so the next
 /// `cargo build` cannot reuse a stale or mislabeled artifact.
 fn wipe_program_artifacts(target: &Path) {
-    let release = target.join("release");
+    let release = target.join(UPDATE_PROFILE);
     let exe_name = format!("{}{}", crate::PROGRAM, std::env::consts::EXE_SUFFIX);
     let _ = fs::remove_file(release.join(&exe_name));
     let _ = fs::remove_file(release.join(format!("{}.pdb", crate::PROGRAM)));
@@ -1232,16 +1250,7 @@ fn run_cargo_build(
         low_priority(&mut command);
     }
     command
-        .args([
-            "build",
-            "--release",
-            // Build with the dependency versions the commit pins, never
-            // newer ones published since.
-            "--locked",
-            "--bin",
-            crate::PROGRAM,
-            "--message-format=json-render-diagnostics",
-        ])
+        .args(cargo_build_args())
         .current_dir(src)
         .env("CARGO_TARGET_DIR", target)
         .stdin(Stdio::null());
@@ -1656,6 +1665,26 @@ mod tests {
             assert!(differs(Some("d556341")));
         }
         assert!(version_label().starts_with(env!("CARGO_PKG_VERSION")));
+    }
+
+    #[test]
+    fn update_builds_use_the_incremental_profile() {
+        let args = cargo_build_args();
+        assert_eq!(args[0], "build");
+        assert_eq!(args[1], "--profile");
+        assert_eq!(args[2], UPDATE_PROFILE);
+        assert_eq!(UPDATE_PROFILE, "release-update");
+        assert!(!args.contains(&"--release"));
+        assert!(args.contains(&"--locked"));
+        let toml = include_str!("../Cargo.toml");
+        let profile = toml
+            .split("[profile.release-update]")
+            .nth(1)
+            .expect("Cargo.toml defines [profile.release-update]");
+        let body = profile.split("\n[").next().unwrap();
+        assert!(body.contains("inherits = \"release\""));
+        assert!(body.contains("incremental = true"));
+        assert!(body.contains("debug = false"));
     }
 
     #[test]

@@ -912,7 +912,7 @@ still refuses builds that are ahead of upstream. The plain `cl` steps:
    `origin/master`. A build with unpushed or unknown commits is left alone.
    `update.json` remembers a commit that failed to build, and a plain `cl`
    doesn't retry it.
-3. Build the commit with `cargo build --locked` in a detached worktree,
+3. Build the commit with `cargo build --profile release-update --locked` in a detached worktree,
    `target/update/src`, with `CARGO_TARGET_DIR=target/update/build`, and read the binary's path from
    cargo's JSON messages. After checkout it writes `.computer-link-commit` so
    `build.rs` reruns for that commit, then checks `computer-link --version`
@@ -924,6 +924,7 @@ still refuses builds that are ahead of upstream. The plain `cl` steps:
    directory is also never locked by a running Computer Link, which matters on
    Windows. A worktree already at the commit is left as it is, so an
    unchanged commit costs only cargo's freshness check.
+   `release-update` inherits `release`, enables incremental compilation, and sets `debug = false`. The installed program's path comes from cargo's JSON `executable` field, under `target/update/build/release-update`. The first build there compiles dependencies from scratch.
 4. Replace the running program and, on Linux, the per-user copy, then run
    `cl config` from it (below). A launcher that opened during the build
    starts its sessions from its own program path, so it notices the new file

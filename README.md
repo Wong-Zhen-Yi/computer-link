@@ -204,8 +204,8 @@ When `origin/master` is ahead, the same command builds and installs, then the ne
    that commit in a separate worktree, `target/update/src`, with its own build
    folder, `target/update/build`. It fetches only over authenticated
    transports (HTTPS or SSH, never `http://` or `git://`) and builds with
-   `--locked`, so the dependency versions are the ones the commit pins. The
-   first build takes several minutes and later ones are incremental. The
+   `--locked`, so the dependency versions are the ones the commit pins.
+   It builds with Cargo profile `release-update` (incremental, no debug info) into `target/update/build/release-update`. The first build into that folder compiles dependencies from scratch and takes several minutes. A later commit recompiles what changed. A manual `cargo build --release` is unchanged and still includes line numbers. The
    cargo output shows in the terminal. A build
    that fails isn't retried on each launch. Run `cl update` to retry it.
 3. It replaces the program you ran, and on Linux the per-user copy that
