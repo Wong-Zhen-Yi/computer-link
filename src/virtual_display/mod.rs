@@ -130,6 +130,7 @@ pub(crate) fn max_virtual_for_physical(physical: u8) -> u8 {
     TOTAL_MAX.saturating_sub(physical).min(MAX)
 }
 
+#[cfg(any(windows, target_os = "linux"))]
 fn allowed_virtual_max(current_virtual: u8) -> u8 {
     max_virtual_for_physical(physical_monitor_count(current_virtual))
 }
@@ -147,6 +148,7 @@ fn clamp_count(count: u8, current_virtual: u8) -> Result<u8> {
     clamp_count_for_physical(count, physical_monitor_count(current_virtual))
 }
 
+#[cfg(any(windows, target_os = "linux"))]
 pub(super) fn status_max(virtual_count: u8) -> u8 {
     allowed_virtual_max(virtual_count)
 }

@@ -148,6 +148,7 @@ pub fn clamp_capture(
 }
 
 /// A normalized `[0.0, 1.0]` pointer position as a pixel in `area`.
+#[cfg(any(not(target_os = "macos"), test))]
 pub fn pointer_pixel(x: f32, y: f32, area: Area) -> (i32, i32) {
     let w = area.width.max(1) as f32;
     let h = area.height.max(1) as f32;

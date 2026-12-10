@@ -618,13 +618,17 @@ pub(super) fn macos_clamp_point(
     (x.clamp(ox, max_x), y.clamp(oy, max_y))
 }
 
+/// Click count plus the last press time/position used for double-click detection.
+#[cfg(target_os = "macos")]
+type MacClickState = (i64, Option<(Instant, f64, f64)>);
+
 #[cfg(target_os = "macos")]
 pub(super) struct Injector {
     source: core_graphics::event_source::CGEventSource,
     flags: MacModifierFlags,
     pressed: u8,
     cursor: Option<(core_graphics::display::CGPoint, Instant)>,
-    clicks: [(i64, Option<(Instant, f64, f64)>); 5],
+    clicks: [MacClickState; 5],
 }
 
 #[cfg(target_os = "macos")]
