@@ -377,9 +377,11 @@ window acts on it.
   **Connect** for the session window's shortcuts. The **Sessions** heading's
   info icon lists them too, while a desktop session is open.
 - **Hardware.** On a wide window the right side is a dashboard for the
-  selected computer while it is hosting and free for a new session. Live
-  readings pause while that computer is Busy in a desktop session, so
-  sampling does not compete with streaming. When sampling, it shows CPU
+  selected computer while it is hosting, including during a desktop session.
+  CPU, memory, disks, network, temperatures, and power still update about
+  every two seconds. GPU details and the Activity list update about every
+  ten seconds while a session is running, so `nvidia-smi` and a process
+  walk do not land on every sample. It shows CPU
   usage, clock, load and temperature; each GPU's usage, temperature, memory
   and power; memory; disk space and, where the drive reports it, temperature;
   throughput of the physical Ethernet and Wi-Fi adapters; and power. Power is
