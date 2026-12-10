@@ -217,7 +217,7 @@ impl StatsBorder {
         Ok(())
     }
 
-    fn hide(&mut self) -> Result<()> {
+    pub(super) fn hide(&mut self) -> Result<()> {
         if self.visible {
             self.conn.unmap_window(self.window)?;
             self.conn.flush()?;

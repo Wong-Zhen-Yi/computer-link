@@ -10,7 +10,7 @@ use crate::{net, tailnet, update};
 
 use super::Shared;
 
-const UPDATE_LOOK_EVERY: Duration = Duration::from_secs(5);
+const UPDATE_LOOK_EVERY: Duration = Duration::from_secs(30);
 const UPDATE_FETCH_EVERY: Duration = Duration::from_secs(10 * 60);
 const PEER_SCAN_EVERY: Duration = Duration::from_secs(60);
 const PEER_PROBE_TIMEOUT: Duration = Duration::from_secs(4);

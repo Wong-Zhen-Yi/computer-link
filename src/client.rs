@@ -1267,10 +1267,28 @@ struct ClientMedia {
     overlay: gstreamer_video::VideoOverlay,
     #[cfg(target_os = "linux")]
     stats_border: Option<stats_border::StatsBorder>,
+    /// Kept so the X11 stats border can be created the first time the HUD opens.
+    #[cfg(target_os = "linux")]
+    stats_border_parts: Option<(u32, gst::Element)>,
 }
 
 #[cfg(target_os = "linux")]
 impl ClientMedia {
+    fn ensure_stats_border(&mut self, proxy: EventLoopProxy<UserEvent>, id: usize) {
+        if self.stats_border.is_some() {
+            return;
+        }
+        let Some((parent, sink)) = self.stats_border_parts.as_ref() else {
+            return;
+        };
+        match stats_border::StatsBorder::new(*parent, sink, move || {
+            let _ = proxy.send_event(UserEvent::StatsSample(id, None));
+        }) {
+            Ok(border) => self.stats_border = Some(border),
+            Err(e) => log::debug!("could not show stats in the video border: {e:#}"),
+        }
+    }
+
     fn update_stats_border(
         &mut self,
         size: PhysicalSize<u32>,
@@ -1280,6 +1298,15 @@ impl ClientMedia {
             && let Err(e) = border.update(size, sample)
         {
             log::debug!("could not update stats in the video border: {e:#}");
+            self.stats_border = None;
+        }
+    }
+
+    fn hide_stats_border(&mut self) {
+        if let Some(border) = &mut self.stats_border
+            && let Err(e) = border.hide()
+        {
+            log::debug!("could not hide stats in the video border: {e:#}");
             self.stats_border = None;
         }
     }
@@ -1701,19 +1728,12 @@ impl App {
             });
         }
         let id = self.conn.stable_id();
+        // Defer the X11 stats border until Ctrl+Alt+S; an idle session should not
+        // open an extra window for HUD text that starts hidden.
         #[cfg(target_os = "linux")]
-        let stats_border = match x11_window_id(window).and_then(|parent| {
-            let proxy = self.proxy.clone();
-            stats_border::StatsBorder::new(parent, &sink, move || {
-                let _ = proxy.send_event(UserEvent::StatsSample(id, None));
-            })
-        }) {
-            Ok(border) => Some(border),
-            Err(e) => {
-                log::debug!("could not show stats in the video border: {e:#}");
-                None
-            }
-        };
+        let stats_border_parts = x11_window_id(window)
+            .ok()
+            .map(|parent| (parent, sink.clone()));
         let overlay = sink
             .dynamic_cast::<gstreamer_video::VideoOverlay>()
             .map_err(|_| anyhow!("video sink cannot draw into a window"))?;
@@ -1837,7 +1857,9 @@ impl App {
             volume,
             overlay,
             #[cfg(target_os = "linux")]
-            stats_border,
+            stats_border: None,
+            #[cfg(target_os = "linux")]
+            stats_border_parts,
         });
         Ok(())
     }
@@ -2158,6 +2180,17 @@ impl App {
                 release_mods(self);
                 let on = self.stats_hud.toggle();
                 log::info!("stats HUD {}", if on { "on" } else { "off" });
+                #[cfg(target_os = "linux")]
+                if let Some(media) = &mut self.media {
+                    if on {
+                        media.ensure_stats_border(self.proxy.clone(), self.conn.stable_id());
+                        if let Some(window) = &self.window {
+                            media.update_stats_border(window.inner_size(), None);
+                        }
+                    } else {
+                        media.hide_stats_border();
+                    }
+                }
             }
             KeyCode::KeyQ => {
                 self.sent_shortcut_mods.clear();
@@ -2320,7 +2353,10 @@ impl ApplicationHandler<UserEvent> for App {
                         self.stats_hud.update_sample(hud_sample);
                     }
                     #[cfg(target_os = "linux")]
-                    if let (Some(window), Some(media)) = (&self.window, &mut self.media) {
+                    if self.stats_hud.enabled()
+                        && let (Some(window), Some(media)) = (&self.window, &mut self.media)
+                    {
+                        media.ensure_stats_border(self.proxy.clone(), id);
                         media.update_stats_border(window.inner_size(), sample);
                     }
                 }
@@ -2340,38 +2376,47 @@ impl ApplicationHandler<UserEvent> for App {
                 self.conn.close(0u32.into(), b"bye");
                 event_loop.exit();
             }
-            WindowEvent::Resized(_)
-            | WindowEvent::ScaleFactorChanged { .. }
-            | WindowEvent::RedrawRequested => {
+            WindowEvent::Resized(size) => {
                 if let Some(m) = &mut self.media {
                     #[cfg(target_os = "linux")]
-                    if let WindowEvent::Resized(size) = event {
+                    if self.stats_hud.enabled() {
                         m.update_stats_border(size, None);
                     }
                     m.overlay.expose();
                 }
-                if matches!(
-                    event,
-                    WindowEvent::Resized(_) | WindowEvent::ScaleFactorChanged { .. }
-                ) {
-                    if let Some(window) = self.window.clone() {
-                        let fs = window.fullscreen().is_some();
-                        if fs != self.fullscreen {
-                            self.fullscreen = fs;
-                            self.fullscreen_bar.set_fullscreen(fs, Instant::now());
-                        }
-                        self.fullscreen_bar.set_layout(&window);
-                        self.stats_hud.set_layout(&window);
+                if let Some(window) = self.window.clone() {
+                    let fs = window.fullscreen().is_some();
+                    if fs != self.fullscreen {
+                        self.fullscreen = fs;
+                        self.fullscreen_bar.set_fullscreen(fs, Instant::now());
                     }
-                } else {
-                    self.fullscreen_bar.raise();
-                    self.stats_hud.raise();
+                    self.fullscreen_bar.set_layout(&window);
+                    self.stats_hud.set_layout(&window);
                 }
-                if matches!(event, WindowEvent::Resized(_))
-                    && self.capture.should_retry_grab(self.reconnecting)
-                {
+                if self.capture.should_retry_grab(self.reconnecting) {
                     self.set_captured(true);
                 }
+            }
+            WindowEvent::ScaleFactorChanged { .. } => {
+                if let Some(m) = &mut self.media {
+                    m.overlay.expose();
+                }
+                if let Some(window) = self.window.clone() {
+                    let fs = window.fullscreen().is_some();
+                    if fs != self.fullscreen {
+                        self.fullscreen = fs;
+                        self.fullscreen_bar.set_fullscreen(fs, Instant::now());
+                    }
+                    self.fullscreen_bar.set_layout(&window);
+                    self.stats_hud.set_layout(&window);
+                }
+            }
+            WindowEvent::RedrawRequested => {
+                if let Some(m) = &mut self.media {
+                    m.overlay.expose();
+                }
+                self.fullscreen_bar.raise();
+                self.stats_hud.raise();
             }
             WindowEvent::Focused(focused) => {
                 self.clipboard_focus.send_replace(focused);
@@ -3029,11 +3074,15 @@ async fn report(
     proxy: EventLoopProxy<UserEvent>,
 ) {
     const EVERY: Duration = Duration::from_secs(5);
-    let performance_log = performance::Log::local().ok();
     let destination = crate::settings::Settings::read()
         .ok()
         .and_then(|settings| settings.performance_destination);
-    let reporter = performance::PerformanceReporter::start(performance_log, destination);
+    // Persist / forward only when a master is configured. The 5 s tick still
+    // feeds the HUD and launcher SessionStats without opening a JSONL file.
+    let reporter = destination.map(|destination| {
+        let performance_log = performance::Log::local().ok();
+        performance::PerformanceReporter::start(performance_log, Some(destination))
+    });
     let mut tick = tokio::time::interval(EVERY);
     tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
     tick.tick().await;
@@ -3082,7 +3131,9 @@ async fn report(
             rtt_ms: sample.rtt_ms,
             summary,
         });
-        if snapshot.has_frames {
+        if snapshot.has_frames
+            && let Some(reporter) = &reporter
+        {
             reporter.submit(sample);
         }
     }

@@ -42,6 +42,12 @@ use crate::{client, launcher, media, net, proto};
 pub use setup::askpass;
 
 const REFRESH_EVERY: Duration = Duration::from_secs(15);
+/// Host status IPC while the launcher is open.
+const HOST_POLL_EVERY: Duration = Duration::from_secs(2);
+/// Settings / startup registration disk reads.
+const SETTINGS_POLL_EVERY: Duration = Duration::from_secs(5);
+/// UI floor when no child sessions or short-lived timers need a faster wake.
+const IDLE_REPAINT_EVERY: Duration = Duration::from_secs(5);
 const LOG_LINES: usize = 500;
 const LOCAL_NETWORK_LABEL: &str = "Local network";
 /// Selection key when the Screen card targets this machine (not a Tailscale peer).
@@ -939,6 +945,8 @@ struct Gui {
     host_poll: task::BgTask<(Result<hosting::State>, Vec<crate::transfer::ActiveTransfer>)>,
     #[cfg(any(target_os = "linux", windows, target_os = "macos"))]
     last_host_poll: Option<Instant>,
+    #[cfg(any(target_os = "linux", windows, target_os = "macos"))]
+    last_settings_poll: Option<Instant>,
     sessions: Vec<Session>,
     next_session_id: u64,
     terminal: terminal::Pane,
@@ -1087,6 +1095,8 @@ impl Gui {
             host_poll: task::BgTask::default(),
             #[cfg(any(target_os = "linux", windows, target_os = "macos"))]
             last_host_poll: None,
+            #[cfg(any(target_os = "linux", windows, target_os = "macos"))]
+            last_settings_poll: None,
             sessions: Vec::new(),
             next_session_id: 1,
             terminal: terminal::Pane::new(
@@ -1158,7 +1168,7 @@ impl Gui {
     fn refresh(&mut self, ctx: egui::Context, force: bool) {
         let state = self.tailnet.clone();
         let port = self.remote_port;
-        {
+        let force = {
             let mut s = state.lock().unwrap();
             if s.refreshing {
                 if force {
@@ -1182,6 +1192,17 @@ impl Gui {
                 return;
             }
             s.refreshing = true;
+            force
+        };
+        // Devices with a live outgoing desktop session from this launcher already
+        // report Busy; skip re-probing them on periodic refresh.
+        let mut live_desktop = Vec::new();
+        if !force {
+            for session in &mut self.sessions {
+                if session.is_desktop() && session.proc.running() {
+                    live_desktop.push(session.device.clone());
+                }
+            }
         }
         self.last_refresh = Some(Instant::now());
         self.rt.spawn(async move {
@@ -1263,6 +1284,10 @@ impl Gui {
             let endpoint = net::client().ok();
             let probes: Vec<_> = devices
                 .iter()
+                .filter(|d| {
+                    let name = d.node.short_name();
+                    !live_desktop.iter().any(|live| live == name)
+                })
                 .map(|d| {
                     let name = d.node.short_name().to_string();
                     let tailnet = d.node.ipv4().filter(|_| d.node.online);
@@ -1484,7 +1509,7 @@ impl Gui {
         }
         if self
             .last_host_poll
-            .is_some_and(|t| t.elapsed() < Duration::from_secs(1))
+            .is_some_and(|t| t.elapsed() < HOST_POLL_EVERY)
         {
             return;
         }
@@ -1501,13 +1526,19 @@ impl Gui {
         });
         #[cfg(any(target_os = "linux", windows, target_os = "macos"))]
         {
-            if let Ok(settings) = Settings::read() {
-                self.settings.autostart = settings.autostart;
+            let refresh_settings = self
+                .last_settings_poll
+                .is_none_or(|t| t.elapsed() >= SETTINGS_POLL_EVERY);
+            if refresh_settings {
+                self.last_settings_poll = Some(Instant::now());
+                if let Ok(settings) = Settings::read() {
+                    self.settings.autostart = settings.autostart;
+                }
+                self.registration = match hosting::startup_status(&self.settings) {
+                    Ok(text) => text.into(),
+                    Err(e) => e.to_string(),
+                };
             }
-            self.registration = match hosting::startup_status(&self.settings) {
-                Ok(text) => text.into(),
-                Err(e) => e.to_string(),
-            };
         }
     }
 
@@ -2227,8 +2258,9 @@ impl eframe::App for Gui {
         self.poll_remote_updates();
         self.follow_route();
         self.take_picked();
-        // Keep child-process state and timers current even when idle.
-        ctx.request_repaint_after(Duration::from_secs(1));
+        // Child sessions and short-lived dialogs request faster wakes themselves;
+        // keep a slower floor so an idle launcher does not paint at 1 Hz forever.
+        ctx.request_repaint_after(self.idle_repaint_after());
         self.show(ui, frame);
     }
 
@@ -2246,6 +2278,17 @@ impl eframe::App for Gui {
 }
 
 impl Gui {
+    /// Baseline UI wake cadence. Dialogs and jobs that need a faster tick call
+    /// `request_repaint_after` themselves; this only raises the idle floor.
+    fn idle_repaint_after(&mut self) -> Duration {
+        for session in &mut self.sessions {
+            if session.proc.running() {
+                return Duration::from_secs(1);
+            }
+        }
+        IDLE_REPAINT_EVERY
+    }
+
     /// The saved remote mode (`Work` or `Game`) for `device`, falling back to
     /// `default_profile` for devices without a saved choice yet.
     fn profile_for(&self, device: &str) -> Profile {
