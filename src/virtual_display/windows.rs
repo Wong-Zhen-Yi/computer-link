@@ -8,12 +8,13 @@ use std::fs::{self, OpenOptions};
 use std::io::{Read, Write};
 use std::path::{Path, PathBuf};
 use std::process::Command;
+use std::sync::Mutex;
 use std::thread;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use anyhow::{Context, Result, bail};
 
-use super::{Saved, VirtualDisplayState};
+use super::{Backend, Saved, VirtualPlacement};
 
 const HWID_TOKEN: &str = "ComputerLink_Idd";
 const FRIENDLY_NAME: &str = "Computer Link Virtual Display";
@@ -25,79 +26,90 @@ const DRIVER_CAT: &str = "ComputerLinkIdd.cat";
 const RUN_VALUE: &str = "ComputerLinkIddDevice";
 const TEST_CERT_CN: &str = "Computer Link Virtual Display Test";
 
-pub(super) fn status(saved: Saved) -> VirtualDisplayState {
-    let installed = driver_installed();
-    let (active_indirect, inactive) = if installed {
-        super::windows_extend::indirect_counts().unwrap_or((0, 0))
-    } else {
-        (0, 0)
-    };
-    let on_desktop = installed && active_indirect >= saved.count as usize && inactive == 0;
-    let foreign = foreign_vdd_hint();
-    let message = if !installed {
+pub(super) struct Windows;
+
+impl Backend for Windows {
+    fn supported(&self) -> bool {
+        true
+    }
+
+    fn installed(&self) -> bool {
+        driver_installed()
+    }
+
+    fn install(&self) -> Result<()> {
+        install()
+    }
+
+    fn apply(&self, saved: &mut Saved) -> Result<()> {
+        // Add sets the driver up itself. UAC is the only prompt, and only when
+        // the device is not already installed.
+        if !driver_installed() && saved.count > 0 {
+            install()?;
+        }
+        if !driver_installed() {
+            if saved.count > 0 {
+                bail!(
+                    "{FRIENDLY_NAME} is not installed. Add the virtual display again and approve the Windows permission prompt."
+                );
+            }
+            return Ok(());
+        }
+        apply_running(saved)
+    }
+
+    fn placements(&self, saved: &Saved) -> Vec<VirtualPlacement> {
+        let monitors = if saved.modes.is_empty() {
+            Vec::new()
+        } else {
+            crate::display_topology::computer_link_monitors()
+        };
+        saved
+            .modes
+            .iter()
+            .enumerate()
+            .map(|(i, mode)| match monitors.get(i) {
+                Some((path, screen)) => VirtualPlacement {
+                    index: mode.index,
+                    screen: screen.clone(),
+                    path: path.clone(),
+                    note: String::new(),
+                },
+                None => VirtualPlacement {
+                    index: mode.index,
+                    note: if driver_installed() {
+                        "Windows is not showing it yet. Add it again, or set Multiple displays to Extend in Windows Settings.".into()
+                    } else {
+                        format!(
+                            "{FRIENDLY_NAME} is not installed. Add it again; Windows may ask for administrator permission once."
+                        )
+                    },
+                    ..VirtualPlacement::default()
+                },
+            })
+            .collect()
+    }
+
+    fn gpu(&self, saved: &Saved) -> String {
+        saved.gpu.clone()
+    }
+
+    fn hint(&self, saved: &Saved) -> String {
+        let foreign = foreign_vdd_hint();
         if saved.count > 0 {
-            format!(
-                "{FRIENDLY_NAME} is not installed, so the requested virtual displays are not active. Add the virtual display again — Windows may ask for administrator permission once.{foreign}"
-            )
+            foreign.trim().to_owned()
+        } else if driver_installed() {
+            format!("Add a virtual display to play without an HDMI or DP dummy plug.{foreign}")
         } else {
             format!(
                 "Add a virtual display to set up {FRIENDLY_NAME}. Windows may ask for administrator permission once.{foreign}"
             )
         }
-    } else if saved.count == 0 {
-        format!(
-            "Driver is installed. Add a virtual display to game without an HDMI/DP dummy plug.{foreign}"
-        )
-    } else if !on_desktop {
-        format!(
-            "{FRIENDLY_NAME} has {} virtual display(s), but Windows is not showing all of them yet. Add the virtual display again, or set Multiple displays to Extend in Windows Settings.{foreign}",
-            saved.count
-        )
-    } else {
-        format!(
-            "{FRIENDLY_NAME} active with {} virtual display(s); Windows desktop is extended.{foreign}",
-            saved.count
-        )
-    };
-    let max = super::status_max(saved.count);
-    VirtualDisplayState {
-        supported: true,
-        installed,
-        count: saved.count,
-        max,
-        gpu: saved.gpu.clone(),
-        displays: saved.modes.clone(),
-        message,
     }
-}
-
-pub(super) fn apply(saved: &Saved) -> Result<()> {
-    // Add sets the driver up itself. UAC is the only prompt, and only when the
-    // device is not already installed.
-    if !driver_installed() && saved.count > 0 {
-        install()?;
-    }
-    if !driver_installed() {
-        if saved.count > 0 {
-            bail!(
-                "{FRIENDLY_NAME} is not installed. Add the virtual display again and approve the Windows permission prompt."
-            );
-        }
-        return Ok(());
-    }
-    apply_running(saved)
-}
-
-/// Bring back saved monitors when the host starts. Does not elevate: a login
-/// should not pop UAC. Add still installs the driver when the user asks for one.
-pub(super) fn restore(saved: &Saved) -> Result<()> {
-    if saved.count == 0 || !driver_installed() {
-        return Ok(());
-    }
-    apply_running(saved)
 }
 
 fn apply_running(saved: &Saved) -> Result<()> {
+    forget_devices();
     ensure_device_process()?;
     wait_for_pipe(Duration::from_secs(8))?;
     pipe_command(&format!("SETCOUNT {}", saved.count))?;
@@ -124,7 +136,7 @@ fn apply_running(saved: &Saved) -> Result<()> {
     Ok(())
 }
 
-pub(super) fn install() -> Result<()> {
+fn install() -> Result<()> {
     if !(driver_installed() && pipe_alive()) {
         install_missing_driver()?;
     }
@@ -152,6 +164,7 @@ fn install_missing_driver() -> Result<()> {
     }
     wait_for_pipe(Duration::from_secs(20))?;
 
+    forget_devices();
     if !driver_installed() {
         bail!(
             "The driver package was installed but {FRIENDLY_NAME} is not running yet. Add the virtual display again."
@@ -487,20 +500,71 @@ fn is_elevated() -> bool {
     matches!(output, Ok(o) if String::from_utf8_lossy(&o.stdout).trim().eq_ignore_ascii_case("True"))
 }
 
-fn foreign_vdd_hint() -> String {
+/// One display or bus device Windows knows about.
+#[derive(Clone)]
+struct PnpDevice {
+    ok: bool,
+    id: String,
+    name: String,
+}
+
+/// How long one list of devices is good for. Reading it starts PowerShell,
+/// which takes a second or more of CPU on a small laptop.
+const DEVICES_FOR: Duration = Duration::from_secs(30);
+
+static DEVICES: Mutex<Option<(Instant, Vec<PnpDevice>)>> = Mutex::new(None);
+
+/// Makes the next [`devices`] read again, after something changed them.
+fn forget_devices() {
+    *DEVICES.lock().unwrap_or_else(|e| e.into_inner()) = None;
+}
+
+fn devices() -> Vec<PnpDevice> {
+    let mut kept = DEVICES.lock().unwrap_or_else(|e| e.into_inner());
+    if let Some((at, devices)) = &*kept
+        && at.elapsed() < DEVICES_FOR
+    {
+        return devices.clone();
+    }
     let Ok(output) = Command::new("powershell.exe")
         .args([
             "-NoProfile",
             "-Command",
             r#"Get-PnpDevice -ErrorAction SilentlyContinue |
-  Where-Object { $_.FriendlyName } |
-  Select-Object -ExpandProperty FriendlyName"#,
+  Where-Object { $_.FriendlyName -or $_.InstanceId -match 'ComputerLink' } |
+  ForEach-Object { "$($_.Status)`t$($_.InstanceId)`t$($_.FriendlyName)" }"#,
         ])
+        .creation_flags(0x08000000) // CREATE_NO_WINDOW
         .output()
     else {
-        return String::new();
+        return Vec::new();
     };
-    let names = String::from_utf8_lossy(&output.stdout);
+    if !output.status.success() {
+        return Vec::new();
+    }
+    let devices = parse_devices(&String::from_utf8_lossy(&output.stdout));
+    *kept = Some((Instant::now(), devices.clone()));
+    devices
+}
+
+fn parse_devices(text: &str) -> Vec<PnpDevice> {
+    text.lines()
+        .filter_map(|line| {
+            let mut parts = line.splitn(3, '\t');
+            Some(PnpDevice {
+                ok: parts.next()?.trim() == "OK",
+                id: parts.next()?.trim().to_owned(),
+                name: parts.next().unwrap_or_default().trim().to_owned(),
+            })
+        })
+        .collect()
+}
+
+fn foreign_vdd_hint() -> String {
+    let names: String = devices()
+        .iter()
+        .map(|device| format!("{}\n", device.name))
+        .collect();
     let foreign = |n: &str| !super::is_vdd_friendly_name(n);
     let has_mtt = names.lines().filter(|n| foreign(n)).any(|n| {
         let l = n.to_ascii_lowercase();
@@ -526,27 +590,11 @@ fn foreign_vdd_hint() -> String {
 }
 
 fn driver_installed() -> bool {
-    let Ok(output) = Command::new("powershell.exe")
-        .args([
-            "-NoProfile",
-            "-Command",
-            &format!(
-                r#"Get-PnpDevice -ErrorAction SilentlyContinue |
-  Where-Object {{
-    ($_.InstanceId -match '{HWID_TOKEN}' -or $_.FriendlyName -eq '{FRIENDLY_NAME}') -and
-    $_.Status -eq 'OK'
-  }} |
-  Select-Object -First 1 -ExpandProperty InstanceId"#
-            ),
-        ])
-        .output()
-    else {
-        return false;
-    };
-    if !output.status.success() {
-        return false;
-    }
-    !String::from_utf8_lossy(&output.stdout).trim().is_empty()
+    let token = HWID_TOKEN.to_ascii_uppercase();
+    devices().iter().any(|device| {
+        device.ok
+            && (device.id.to_ascii_uppercase().contains(&token) || device.name == FRIENDLY_NAME)
+    })
 }
 
 fn package_dir() -> Result<PathBuf> {
@@ -685,5 +733,21 @@ impl CreationFlags for Command {
     fn creation_flags(&mut self, flags: u32) -> &mut Self {
         use std::os::windows::process::CommandExt;
         CommandExt::creation_flags(self, flags)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn devices_are_read_from_one_list() {
+        let found = parse_devices(
+            "OK\tSWD\\COMPUTERLINKIDD\\COMPUTERLINK_IDD\tComputer Link Virtual Display\r\nUnknown\tROOT\\USB\\0000\t\r\n",
+        );
+        assert_eq!(found.len(), 2);
+        assert!(found[0].ok);
+        assert_eq!(found[0].name, FRIENDLY_NAME);
+        assert!(!found[1].ok);
     }
 }

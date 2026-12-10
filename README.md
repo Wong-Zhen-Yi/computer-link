@@ -234,6 +234,10 @@ opened without a terminal (sign-in, the tray, the Chrome extension), where
 - A newer commit builds by itself as soon as it is known, at low priority so
   it doesn't take the CPU from a game. Cargo's progress shows under
   **Activity**. Then it installs, runs `cl config`, and restarts.
+- A laptop on battery waits until it is plugged in, and asks your other
+  computers not to update it until then. Clicking **Update to** or running
+  `cl update` on it builds anyway. A laptop's background builds use half its
+  cores.
 - A commit that failed to build is built again only when you click, or once
   GitHub has a newer one.
 - The restart does not wait for a session to end or for a full-screen
@@ -438,14 +442,15 @@ window acts on it.
   fills that card. **Preview** is a view-only picture while the device is
   hosting, refreshed once a second. The host sends a sharp JPEG, at most 2560
   pixels wide, and only when the screen changed, so a still screen costs almost
-  nothing. It follows **Connect over** and works while someone else is using
+  nothing. When the host can't capture its screen, as when it is locked or off,
+  it stops trying for up to a minute at a time. It follows **Connect over** and works while someone else is using
   that desktop. Double-click it to connect. The picture stops while the
   launcher is minimized, and while **Choose Monitor** is selected. **Choose
   Monitor** shows that computer's display layout in the same space: **click a
   display** to choose which screen Connect and Preview capture (same as the
   **Monitor** menu in the connection controls), or **drag** a display on a
   Windows or Linux host to rearrange the desktop without changing resolution or
-  refresh. This machine appears in the device list under **READY** (when
+  refresh. An outline shows where it will land, and Esc cancels the drag. This machine appears in the device list under **READY** (when
   hosting) like any other computer—select it, then **Choose Monitor**, to
   arrange its displays locally (also works when Tailscale cannot probe peers;
   opening **Choose Monitor** with nothing selected picks this PC). It also
@@ -467,13 +472,15 @@ window acts on it.
   real monitor. **Add virtual display** sits under that list and sets the driver up itself
   (Windows may ask for administrator permission once). Remove
   is on the last virtual card. Windows uses
-  Computer Link’s IddCx driver; Linux turns the output on in the current session with xrandr
-  when the driver allows it, and keeps managed EDID files for a re-login when it does not;
-  macOS shows unsupported. On Windows the host auto-extends the desktop after Add so the new
+  Computer Link’s IddCx driver. Linux turns a free video output on in the current session,
+  remembers which one, and turns it off again on Remove, unless a real monitor has been plugged
+  into it since. NVIDIA's Linux driver can't add a display while you are signed in, so there the
+  card says which file to copy and to sign out and back in. macOS shows unsupported.
+  Displays come back when the host starts after you sign in. On Windows the host auto-extends the desktop after Add so the new
   screen is active without opening Display settings. A Windows probe lists the same active
   monitors Choose Monitor arranges.
   Virtual displays also show in the layout above those cards. You can select one for capture
-  once the host reports it; until then the card says it is waiting. An older host shows a note asking you to update it.
+  once it is on; until then its card says why it isn't. An older host shows a note asking you to update it.
   Without a picture to show, the card shrinks to a note saying why, such as the
   device being offline or not hosting. If the preview itself fails, that note
   wraps the reason and says it is trying again.
@@ -838,7 +845,8 @@ pressing Ctrl+Alt+Q ends the session, including during reconnection.
 use a hardware codec. In the launcher, the Mode switch (`Work` or `Game`) is
 saved per device. The FPS control (`Auto`, `60`, or `120`, also
 `--fps auto|60|120`) is saved per device too: Auto keeps the Game/hardware
-behavior above, 60 always asks for 60, and 120 asks for 120 when the viewer
+behavior above, but asks for 60 when this computer is on battery or its
+fastest screen is below 90 Hz. 60 always asks for 60, and 120 asks for 120 when the viewer
 has a hardware decoder. The host still clamps by path and mode.
 
 - **Work** focuses on crisp text and UI clarity and uses more of the link's
@@ -1307,6 +1315,16 @@ pointer only when asked, run:
 
 ```sh
 cargo test --lib screen::xvfb -- --ignored --test-threads=1
+```
+
+To check Choose Monitor and virtual displays on a real X server without
+touching your own screen, start one nobody is looking at, with Xorg's `dummy`
+driver and `VideoRam 256000`, then run the test with its own data folder:
+
+```sh
+/usr/lib/xorg/Xorg :97 -config dummy.conf -noreset -novtswitch -sharevts &
+DISPLAY=:97 XDG_DATA_HOME=$(mktemp -d) COMPUTER_LINK_SPARE_X=1 \
+  cargo test --lib on_a_spare_x_server -- --ignored
 ```
 
 To exercise desktop sessions end to end, start hosting on a second computer

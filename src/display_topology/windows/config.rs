@@ -5,6 +5,7 @@ use std::time::{Duration, Instant};
 
 use anyhow::{Result, bail, ensure};
 use windows_sys::Win32::Devices::Display::{
+    DISPLAYCONFIG_ADAPTER_NAME, DISPLAYCONFIG_DEVICE_INFO_GET_ADAPTER_NAME,
     DISPLAYCONFIG_DEVICE_INFO_GET_SOURCE_NAME, DISPLAYCONFIG_DEVICE_INFO_GET_TARGET_NAME,
     DISPLAYCONFIG_DEVICE_INFO_GET_TARGET_PREFERRED_MODE, DISPLAYCONFIG_DEVICE_INFO_HEADER,
     DISPLAYCONFIG_MODE_INFO, DISPLAYCONFIG_MODE_INFO_TYPE_SOURCE,
@@ -837,6 +838,21 @@ fn target_name(path: &DISPLAYCONFIG_PATH_INFO) -> (String, String, String) {
     let device_path = utf16_nul(&request.monitorDevicePath);
     let connection = connection_name(path.targetInfo.outputTechnology);
     (name, device_path, connection)
+}
+
+/// The device path of a graphics adapter. Empty when Windows won't say.
+pub fn adapter_path(adapter: LUID) -> String {
+    let mut request = DISPLAYCONFIG_ADAPTER_NAME {
+        header: DISPLAYCONFIG_DEVICE_INFO_HEADER {
+            r#type: DISPLAYCONFIG_DEVICE_INFO_GET_ADAPTER_NAME,
+            size: std::mem::size_of::<DISPLAYCONFIG_ADAPTER_NAME>() as u32,
+            adapterId: adapter,
+            id: 0,
+        },
+        ..unsafe { std::mem::zeroed() }
+    };
+    let _ = unsafe { DisplayConfigGetDeviceInfo(&mut request.header) };
+    utf16_nul(&request.adapterDevicePath)
 }
 
 fn source_name(path: &DISPLAYCONFIG_PATH_INFO) -> String {

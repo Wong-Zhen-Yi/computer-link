@@ -210,6 +210,7 @@ impl Gui {
         // A newer commit found earlier builds as soon as it is known.
         if let Updates::Checked(Check::Available { commit, summary }, _) = &self.updates
             && !update::failed_before(commit)
+            && crate::budget::Machine::here().updates_wait().is_none()
         {
             let (commit, summary) = (commit.clone(), summary.clone());
             self.build_update(ctx, commit, summary);
@@ -514,6 +515,11 @@ impl Gui {
                     "An earlier build of this commit failed. Click to try again, which can take \
                      several minutes."
                         .to_owned()
+                } else if let Some(why) = crate::budget::Machine::here().updates_wait() {
+                    format!(
+                        "This waits until the computer is plugged in, because {why}. Click to \
+                         build it now, which can take several minutes."
+                    )
                 } else {
                     "Computer Link builds this by itself. Click to build it now, which can take \
                      several minutes. It restarts when the install finishes, and an open session \

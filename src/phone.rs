@@ -618,21 +618,7 @@ impl Site {
             return virtual_display::execute(command);
         }
         let address = SocketAddr::new(device.address, request.port.get());
-        match peer::call_tailscale(
-            address,
-            proto::Request::VirtualDisplay(command),
-            Duration::from_secs(60),
-            b"phone virtual display done",
-        )
-        .await?
-        {
-            Some(Reply::VirtualDisplayState(state)) => Ok(state),
-            Some(Reply::Refused(reason)) => anyhow::bail!("{reason}"),
-            _ => anyhow::bail!(
-                "No virtual-display reply from {}. Update Computer Link on that computer if it is old.",
-                device.name
-            ),
-        }
+        virtual_display::request_at(address, command).await
     }
 
     async fn run_power(&self, request: PowerRequest, peer: &str) -> Result<&'static str> {

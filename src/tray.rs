@@ -223,42 +223,11 @@ fn cycle_next_preset(icons: &mut Icons) {
     let Ok(state) = display_topology::execute(DisplayCommand::Status) else {
         return;
     };
-    let Some(name) = next_preset_name(&state) else {
+    let Some(name) = state.next_preset() else {
         return;
     };
-    apply_preset(&name);
+    apply_preset(name);
     icons.refresh_presets();
-}
-
-fn next_preset_name(state: &display_topology::DisplayState) -> Option<String> {
-    if state.presets.len() < 2 {
-        return None;
-    }
-    let connected: std::collections::HashSet<_> = state
-        .monitors
-        .iter()
-        .map(|m| m.path.to_ascii_lowercase())
-        .collect();
-    let current = state
-        .presets
-        .iter()
-        .position(|p| p.name.eq_ignore_ascii_case(&state.active_preset))
-        .unwrap_or(usize::MAX);
-    for step in 1..=state.presets.len() {
-        let index = current
-            .wrapping_add(step)
-            .checked_rem(state.presets.len())
-            .unwrap_or(0);
-        let preset = &state.presets[index];
-        if preset
-            .paths
-            .iter()
-            .all(|path| connected.contains(&path.to_ascii_lowercase()))
-        {
-            return Some(preset.name.clone());
-        }
-    }
-    None
 }
 
 fn apply_preset(name: &str) {

@@ -14,7 +14,7 @@ pub struct PathFact {
     pub target_id: u32,
     pub active: bool,
     pub target_available: bool,
-    /// `DISPLAYCONFIG_OUTPUT_TECHNOLOGY_INDIRECT_VIRTUAL` or `_WIRED`.
+    /// One of Computer Link's own virtual monitors.
     pub indirect: bool,
 }
 
@@ -23,13 +23,6 @@ pub struct PathFact {
 pub struct DesiredPath {
     pub path_index: usize,
     pub source_id: u32,
-}
-
-/// True when this output technology is an IddCx / virtual monitor.
-pub fn is_indirect_tech(output_technology: i32) -> bool {
-    // DISPLAYCONFIG_OUTPUT_TECHNOLOGY_INDIRECT_WIRED = 16
-    // DISPLAYCONFIG_OUTPUT_TECHNOLOGY_INDIRECT_VIRTUAL = 17
-    output_technology == 16 || output_technology == 17
 }
 
 fn target_key(fact: &PathFact) -> (u32, i32, u32) {
@@ -257,13 +250,5 @@ mod tests {
         ];
         assert!(extension_settled(&facts, 1));
         assert!(!extension_settled(&facts, 2));
-    }
-
-    #[test]
-    fn is_indirect_tech_matches_iddcx_values() {
-        assert!(is_indirect_tech(16));
-        assert!(is_indirect_tech(17));
-        assert!(!is_indirect_tech(5)); // HDMI
-        assert!(!is_indirect_tech(0));
     }
 }

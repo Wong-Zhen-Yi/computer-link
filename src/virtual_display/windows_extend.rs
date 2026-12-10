@@ -75,26 +75,12 @@ pub(super) fn ensure_virtual_displays_extended(expected_virtual: u8) -> Result<u
     )
 }
 
-/// `(active, inactive-but-available)` IddCx targets currently in CCD.
-pub(super) fn indirect_counts() -> Option<(usize, usize)> {
-    let (paths, _) = query_paths().ok()?;
-    let facts = path_facts(&paths);
-    let active = facts
-        .iter()
-        .filter(|f| f.indirect && f.active && f.target_available)
-        .count();
-    let inactive = facts
-        .iter()
-        .filter(|f| f.indirect && f.target_available && !f.active)
-        .count();
-    Some((active, inactive))
-}
-
 fn path_is_active(path: &DISPLAYCONFIG_PATH_INFO) -> bool {
     path.flags & DISPLAYCONFIG_PATH_ACTIVE != 0
 }
 
 fn path_facts(paths: &[DISPLAYCONFIG_PATH_INFO]) -> Vec<PathFact> {
+    let mut ours: HashMap<(u32, i32), bool> = HashMap::new();
     paths
         .iter()
         .enumerate()
@@ -106,7 +92,12 @@ fn path_facts(paths: &[DISPLAYCONFIG_PATH_INFO]) -> Vec<PathFact> {
             target_id: path.targetInfo.id,
             active: path_is_active(path),
             target_available: path.targetInfo.targetAvailable != 0,
-            indirect: extend_plan::is_indirect_tech(path.targetInfo.outputTechnology),
+            indirect: {
+                let adapter = path.targetInfo.adapterId;
+                *ours
+                    .entry((adapter.LowPart, adapter.HighPart))
+                    .or_insert_with(|| crate::display_topology::is_computer_link_adapter(adapter))
+            },
         })
         .collect()
 }

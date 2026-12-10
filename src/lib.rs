@@ -3,6 +3,7 @@
 
 mod activity;
 mod agents;
+mod budget;
 #[cfg(any(target_os = "linux", windows, target_os = "macos"))]
 mod chrome;
 mod client;
@@ -33,6 +34,8 @@ mod power;
 mod preview;
 mod profile;
 mod proto;
+#[cfg(target_os = "linux")]
+mod randr;
 mod routes;
 #[cfg(target_os = "linux")]
 mod screen;

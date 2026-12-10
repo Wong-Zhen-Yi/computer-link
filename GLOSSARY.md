@@ -23,6 +23,17 @@ Settled domain terms for Computer Link, used across code, proposals, and tests.
 
 - **Child event** (`events::ChildEvent`): Typed JSONL record emitted on child `stderr` with the `@cl-event ` prefix when `COMPUTER_LINK_EVENTS=1` is set. Drives launcher session, transfer, sync, and foreground host status (`gui::apply_event`) as well as MCP detached session startup (`mcp::start_session`) without scraping human log prose.
 
+## Displays
+
+- **Display topology** (`display_topology::engine::Engine`): The rules of Choose Monitor, which are the same on every platform: a change counts down and goes back unless kept, a preset counts down before it applies, and only one happens at a time.
+- **Desktop** (`display_topology::engine::Desktop`): The seam under display topology. Reads, changes and restores one platform's layout.
+- **Virtual display** (`virtual_display`): A monitor Computer Link adds to a host that has nothing plugged in for it. **Virtual placement** (`VirtualPlacement`) is where one ended up: its screen, its topology path, or why it is off.
+- **Output** (`randr::Output`): A video connector on a Linux computer, with or without a monitor.
+
+## Power
+
+- **Power budget** (`budget::Machine`): What this computer should do less of, decided from its power source, cores and screen. An update somebody asks for is never held back.
+
 ## Folder sync
 
 - **Sync peer seam** (`sync::peer::SyncPeer`): Transport-independent trait implemented by the QUIC `Peer` adapter and in-memory test mocks so `sync::engine::pass` and `sync::engine::verify_push` run deterministically without sockets.
