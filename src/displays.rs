@@ -298,7 +298,12 @@ fn list_connected() -> anyhow::Result<Vec<Screen>> {
             &found as *const Mutex<Vec<Screen>> as isize,
         );
     }
-    Ok(found.into_inner().unwrap_or_else(|e| e.into_inner()))
+    let screens = found.into_inner().unwrap_or_else(|e| e.into_inner());
+    if !screens.is_empty() {
+        return Ok(screens);
+    }
+    log::debug!("EnumDisplayMonitors returned no monitors; reading active CCD paths");
+    Ok(crate::display_topology::active_capture_screens())
 }
 
 /// The virtual screen `MOUSEEVENTF_ABSOLUTE` is normalized across.

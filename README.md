@@ -467,9 +467,11 @@ window acts on it.
   real monitor. **Add virtual display** sits under that list and sets the driver up itself
   (Windows may ask for administrator permission once). Remove
   is on the last virtual card. Windows uses
-  Computer Link’s IddCx driver; Linux prepares managed EDID/connector files; macOS shows
-  unsupported. On Windows the host auto-extends the desktop after Add so the new screen is
-  active without opening Display settings.
+  Computer Link’s IddCx driver; Linux turns the output on in the current session with xrandr
+  when the driver allows it, and keeps managed EDID files for a re-login when it does not;
+  macOS shows unsupported. On Windows the host auto-extends the desktop after Add so the new
+  screen is active without opening Display settings. A Windows probe lists the same active
+  monitors Choose Monitor arranges.
   Virtual displays also show in the layout above those cards. You can select one for capture
   once the host reports it; until then the card says it is waiting. An older host shows a note asking you to update it.
   Without a picture to show, the card shrinks to a note saying why, such as the
