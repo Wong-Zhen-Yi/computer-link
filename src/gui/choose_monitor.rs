@@ -1428,6 +1428,110 @@ fn virtual_claim_count(
     screen_count.saturating_sub(base).min(virtual_count)
 }
 
+/// One Arrange on host card. Virtual rows keep their layout identity so the
+/// card can call `SetMode` by index even before the OS reports the display.
+enum ArrangeCard {
+    Physical(TopologyMonitor),
+    Virtual {
+        layout: LayoutMonitor,
+        topology: Option<TopologyMonitor>,
+        /// `VirtualDisplayCommand::SetMode` index (`virtual_number - 1`).
+        index: u8,
+        /// Only the highest virtual index can be removed (`SetCount` drops the tail).
+        can_remove: bool,
+    },
+}
+
+fn arrange_cards(layout: &[LayoutMonitor], topology: &[TopologyMonitor]) -> Vec<ArrangeCard> {
+    let mut cards = Vec::new();
+    if topology.is_empty() {
+        for panel in layout {
+            cards.push(card_from_layout(panel, None));
+        }
+    } else {
+        let mut used = vec![false; layout.len()];
+        for monitor in topology {
+            if let Some((i, panel)) = layout.iter().enumerate().find(|(i, panel)| {
+                !used[*i] && panel.is_virtual && layout_matches_topology(panel, monitor)
+            }) {
+                used[i] = true;
+                cards.push(card_from_layout(panel, Some(monitor.clone())));
+            } else {
+                cards.push(ArrangeCard::Physical(monitor.clone()));
+            }
+        }
+        for (i, panel) in layout.iter().enumerate() {
+            if panel.is_virtual && !used[i] {
+                cards.push(card_from_layout(panel, None));
+            }
+        }
+    }
+    mark_last_virtual_removable(&mut cards);
+    cards
+}
+
+fn card_from_layout(panel: &LayoutMonitor, topology: Option<TopologyMonitor>) -> ArrangeCard {
+    if panel.is_virtual {
+        let index = panel.virtual_number.unwrap_or(1).saturating_sub(1);
+        ArrangeCard::Virtual {
+            layout: panel.clone(),
+            topology,
+            index,
+            can_remove: false,
+        }
+    } else if let Some(monitor) = topology {
+        ArrangeCard::Physical(monitor)
+    } else {
+        ArrangeCard::Physical(TopologyMonitor {
+            path: panel.path.clone().unwrap_or_else(|| panel.label.clone()),
+            capture_name: panel.capture_name.clone().unwrap_or_default(),
+            label: panel.short_label(),
+            connection: String::new(),
+            number: panel.layout_number,
+            active: true,
+            primary: panel.primary,
+            x: panel.x,
+            y: panel.y,
+            width: panel.width,
+            height: panel.height,
+            hz: 0,
+            native_width: panel.width,
+            native_height: panel.height,
+            modes: Vec::new(),
+        })
+    }
+}
+
+fn layout_matches_topology(panel: &LayoutMonitor, monitor: &TopologyMonitor) -> bool {
+    panel
+        .path
+        .as_deref()
+        .is_some_and(|path| names_match(path, &monitor.path))
+        || panel
+            .capture_name
+            .as_deref()
+            .is_some_and(|name| names_match(name, &monitor.capture_name))
+        || (monitor.active
+            && panel.x == monitor.x
+            && panel.y == monitor.y
+            && panel.width == monitor.width
+            && panel.height == monitor.height)
+}
+
+fn mark_last_virtual_removable(cards: &mut [ArrangeCard]) {
+    let last = cards
+        .iter()
+        .rev()
+        .position(|card| matches!(card, ArrangeCard::Virtual { .. }));
+    let Some(from_end) = last else {
+        return;
+    };
+    let index = cards.len() - 1 - from_end;
+    if let ArrangeCard::Virtual { can_remove, .. } = &mut cards[index] {
+        *can_remove = true;
+    }
+}
+
 /// Builds layout panels from probed screens plus active virtual displays.
 ///
 /// When the host CCD topology lists active paths, those panels are the source of
@@ -1981,6 +2085,121 @@ mod tests {
 
     fn empty_topology() -> DisplayState {
         DisplayState::default()
+    }
+
+    fn layout_panel(
+        path: Option<&str>,
+        capture: Option<&str>,
+        label: &str,
+        x: i32,
+        virtual_number: Option<u8>,
+    ) -> LayoutMonitor {
+        LayoutMonitor {
+            path: path.map(str::to_owned),
+            capture_name: capture.map(str::to_owned),
+            label: label.to_owned(),
+            x,
+            y: 0,
+            width: 1920,
+            height: 1080,
+            primary: virtual_number.is_none() && x == 0,
+            is_virtual: virtual_number.is_some(),
+            virtual_number,
+            layout_number: virtual_number.map(|n| n as u32).unwrap_or(1),
+        }
+    }
+
+    fn topo(path: &str, capture: &str, label: &str, x: i32, active: bool) -> TopologyMonitor {
+        TopologyMonitor {
+            path: path.into(),
+            capture_name: capture.into(),
+            label: label.into(),
+            connection: "DP".into(),
+            number: 1,
+            active,
+            primary: x == 0,
+            x,
+            y: 0,
+            width: 1920,
+            height: 1080,
+            hz: 60,
+            native_width: 1920,
+            native_height: 1080,
+            modes: Vec::new(),
+        }
+    }
+
+    #[test]
+    fn arrange_cards_puts_virtuals_in_the_monitor_list() {
+        let layout = vec![
+            layout_panel(Some(r"\\?\A"), Some(r"\\.\DISPLAY1"), "Left", 0, None),
+            layout_panel(
+                Some(r"\\?\V"),
+                Some(r"\\.\DISPLAY2"),
+                "Virtual 1",
+                1920,
+                Some(1),
+            ),
+            layout_panel(None, None, "Virtual 2", 3840, Some(2)),
+        ];
+        let topology = vec![
+            topo(r"\\?\A", r"\\.\DISPLAY1", "Left", 0, true),
+            topo(r"\\?\OFF", r"\\.\DISPLAY9", "Shelf", 0, false),
+            topo(r"\\?\V", r"\\.\DISPLAY2", "DELL", 1920, true),
+        ];
+        let cards = arrange_cards(&layout, &topology);
+        assert_eq!(cards.len(), 4);
+        assert!(matches!(&cards[0], ArrangeCard::Physical(m) if m.path == r"\\?\A"));
+        assert!(matches!(&cards[1], ArrangeCard::Physical(m) if m.path == r"\\?\OFF" && !m.active));
+        match &cards[2] {
+            ArrangeCard::Virtual {
+                index,
+                can_remove,
+                topology,
+                ..
+            } => {
+                assert_eq!(*index, 0);
+                assert!(!*can_remove);
+                assert_eq!(
+                    topology.as_ref().map(|m| m.path.as_str()),
+                    Some(r"\\?\V")
+                );
+            }
+            ArrangeCard::Physical(_) => panic!("extended virtual must be a virtual card"),
+        }
+        match &cards[3] {
+            ArrangeCard::Virtual {
+                index,
+                can_remove,
+                topology,
+                layout,
+            } => {
+                assert_eq!(*index, 1);
+                assert!(*can_remove);
+                assert!(topology.is_none());
+                assert!(layout.capture_name.is_none());
+            }
+            ArrangeCard::Physical(_) => panic!("pending virtual must be a virtual card"),
+        }
+    }
+
+    #[test]
+    fn arrange_cards_without_topology_keeps_layout_order() {
+        let layout = vec![
+            layout_panel(None, Some(r"\\.\DISPLAY1"), "Left", 0, None),
+            layout_panel(None, None, "Virtual 1", 1920, Some(1)),
+        ];
+        let cards = arrange_cards(&layout, &[]);
+        assert!(matches!(&cards[0], ArrangeCard::Physical(m) if m.label == "Left" && m.active));
+        assert!(matches!(
+            &cards[1],
+            ArrangeCard::Virtual {
+                index: 0,
+                can_remove: true,
+                topology: None,
+                ..
+            }
+        ));
     }
 
     #[test]
