@@ -189,7 +189,7 @@ pub fn on_launch() -> Option<PathBuf> {
                 check_only: false,
                 yes: false,
                 keep_host: false,
-                #[cfg(target_os = "linux")]
+                #[cfg(any(target_os = "linux", target_os = "macos"))]
                 chrome_user_data_dir: None,
             };
             if let Err(e) = runtime.block_on(crate::config::run(options)) {
