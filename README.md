@@ -250,12 +250,14 @@ opened without a terminal (sign-in, the tray, the Chrome extension), where
 **Check for updates** (the arrow-into-tray icon next to the version) checks
 straight away. When
 `origin/master` has new commits, the button becomes **Update to** the new
-commit, and clicking it builds now, even with a session open. With a
+commit, or **Updates when idle** while a session or full-screen program is
+keeping the automatic build waiting; clicking it builds now either way. With a
 session open after the install, the launcher shows **Restart to update**
-and waits. If this build can't update itself, for example because it doesn't
-know which git commit it came from, the launcher says so once at the top of
-the window. `cl --version` and the launcher header show the commit, as in
-`0.1.0 (74addb1)`.
+and waits. Automatic scheduled checks stay out of **Activity** when this build
+is already current. If this build can't update itself, for example because it
+doesn't know which git commit it came from, the launcher says so once at the
+top of the window. `cl --version` and the launcher header show the commit, as
+in `0.1.0 (74addb1)`.
 
 Every host reports its commit when the launcher asks whether it's hosting.
 Each device in the sidebar shows that short commit next to its path, and the
@@ -359,23 +361,26 @@ window acts on it.
   settings** for the host port, encoder, received files and diagnostics
   (Escape closes it). The port and encoder can only change while hosting is
   stopped.
-- **Connect** opens a desktop session in its own window. To connect to more
-  than one PC, return to the launcher, select another computer, and click
-  **Connect** again. Use **Show** in **Sessions** to ask the window manager
-  to restore and focus a session. Use **Disconnect** to end that connection.
-  You can turn on **View only**, and
-  **Connect over** picks **Auto** (the default: LAN when possible, otherwise
-  Tailscale), **LAN only** or **Tailscale only**. **Advanced** holds the
-  remote port and decoder, and its heading names either one when it isn't the
-  default. Work sessions open windowed with the mouse uncaptured; Game sessions
-  open in borderless fullscreen (with a **Fullscreen** switch in the launcher)
-  and capture the mouse automatically for relative 3D aiming. When the host
-  reports more than one monitor, **Monitor** lists them and is saved per
-  device. **All displays** (Linux) captures the whole desktop. Choosing a
-  monitor captures only that screen, and the screen preview follows it.
-  Hover **Connect**
-  for the session window's shortcuts. The **Sessions** heading's info icon
-  lists them too, while a desktop session is open.
+- **Connect** opens a desktop session in its own window. When this launcher
+  already has a live desktop on the selected computer, the primary button
+  becomes **Show** and focuses that session window instead of starting another.
+  While another computer is in a session there, it becomes **Take over**. To
+  connect to more than one PC, return to the launcher, select another computer,
+  and click **Connect** again. **Sessions** also has **Show** for each outgoing
+  desktop. Use **Disconnect** to end the session on that desktop. You can turn
+  on **View only**, and **Connect over** picks **Auto** (the default: LAN when
+  possible, otherwise Tailscale), **LAN only** or **Tailscale only**. **FPS**
+  (`Auto`, `60`, or `120`) is saved per device; during a live session the row
+  shows the effective fps the host is streaming. **Advanced** holds the remote
+  port and decoder, and its heading names either one when it isn't the default.
+  Work sessions open windowed with the mouse uncaptured; Game sessions open in
+  borderless fullscreen (with a **Fullscreen** switch in the launcher) and
+  capture the mouse automatically for relative 3D aiming. When the host reports
+  more than one monitor, **Monitor** lists them and is saved per device.
+  **All displays** (Linux) captures the whole desktop. Choosing a monitor
+  captures only that screen, and the screen preview follows it. Hover
+  **Connect** for the session window's shortcuts. The **Sessions** heading's
+  info icon lists them too, while a desktop session is open.
 - **Hardware.** On a wide window the right side is a dashboard for the
   selected computer while it is hosting and free for a new session. Live
   readings pause while that computer is Busy in a desktop session, so
@@ -400,22 +405,23 @@ window acts on it.
   screen, or one where the device sidebar has folded away, leaves the column
   out.
 - **Terminal.** **Terminal**, next to **File transfers**, opens an SSH shell
-  for the selected computer across the workspace. The hardware column stays
-  where it is, and **Close** returns to the computers. The launcher remembers
-  whether the terminal was open. It starts SSH when an online Tailscale
-  computer is selected and no shell is running. SSH uses the local OpenSSH
-  configuration for the displayed Tailscale IP, including the username. The
-  remote computer needs an SSH server and a host key that OpenSSH already
-  trusts. Desktop hosting is optional. An open shell stays on the computer
-  named in the terminal while you close it or select another device. Use
-  **Disconnect** to end the shell, **Clear** to remove the output after it
-  exits, or **Reconnect** (or Enter in the finished terminal) to try again.
-  In a narrow window, the terminal fills the workspace. Ctrl+= and Ctrl+-
-  change the terminal's font size and Ctrl+0 resets it. The remote shell
-  always gets the terminal's current size (shown as columns×rows above the
-  output), so full-screen programs fit the window exactly, and closing the
-  terminal doesn't resize it. SSH checks the connection every 15 s and ends
-  after 45 s without an answer instead of freezing.
+  for the selected computer across the workspace. It stays disabled until an
+  online Tailscale computer is selected. The hardware column stays where it is,
+  and **Close** returns to the computers. The launcher remembers whether the
+  terminal was open. It starts SSH when an online Tailscale computer is
+  selected and no shell is running. SSH uses the local OpenSSH configuration
+  for the displayed Tailscale IP, including the username. The remote computer
+  needs an SSH server and a host key that OpenSSH already trusts. Desktop
+  hosting is optional. An open shell stays on the computer named in the
+  terminal while you close it or select another device. Use **Disconnect** to
+  end the shell, **Clear** to remove the output after it exits, or
+  **Reconnect** (or Enter in the finished terminal) to try again. In a narrow
+  window, the terminal fills the workspace. Ctrl+= and Ctrl+- change the
+  terminal's font size and Ctrl+0 resets it. The remote shell always gets the
+  terminal's current size (shown as columns×rows above the output), so
+  full-screen programs fit the window exactly, and closing the terminal doesn't
+  resize it. SSH checks the connection every 15 s and ends after 45 s without
+  an answer instead of freezing.
 - **CPU and GPU.** Those readings live in the **Hardware** column for the
   selected computer. A temperature turns amber when it runs hot (85 °C for the
   CPU, 83 °C for the GPU). Linux hosts report CPU usage and temperature (Intel
@@ -424,11 +430,11 @@ window acts on it.
   on macOS, `GetSystemTimes` on Windows) without CPU temperature. NVIDIA GPUs
   are read through `nvidia-smi` on Linux and Windows.
 - **Take over and Disconnect.** One computer at a time uses a host's desktop.
-  While another computer is in a session there, **Connect** takes it over:
-  connecting ends that session, and its window closes saying which computer
-  took over. `cl connect` does the same. **Disconnect**, next to **Connect**,
-  ends the session on the selected desktop without starting one: this
-  computer's own session there, or otherwise whichever computer is in it
+  While another computer is in a session there, the primary button becomes
+  **Take over**: connecting ends that session, and its window closes saying
+  which computer took over. `cl connect` does the same. **Disconnect**, next to
+  that button, ends the session on the selected desktop without starting one:
+  this computer's own session there, or otherwise whichever computer is in it
   (over Tailscale; its window closes saying which computer disconnected it).
 - **Wake.** When the selected computer is offline and its Wake-on-LAN MAC
   address is saved under **Power…**, **Wake** takes the place of **Connect**.
@@ -469,21 +475,6 @@ window acts on it.
   Without a picture to show, the card shrinks to a note saying why, such as the
   device being offline or not hosting. If the preview itself fails, that note
   wraps the reason and says it is trying again.
-- **File transfers.** The card has two lanes for the selected device.
-  **Send to** *device*: drop files or folders on a session window or anywhere
-  on the launcher (or click **Files…** or **Folder…** in the drop area), then
-  click **Send**. The lane's **into** line shows where they land on that
-  device; **Change…** browses its folders, **Default** goes back to its
-  received-files folder, and the launcher remembers the folder for each device.
-  Sent folders are copied into a folder of the same name without deleting
-  anything. **Get from** *device*: **Browse** *device***…** browses its folders
-  and files and downloads selected items (or the whole open folder) to this
-  computer. Its **saves to** line is this computer's received-files folder
-  (click the path to open it, **Change…** to pick another), and the lane lists
-  files arriving now and recently verified ones. Both lanes work even while the
-  device's desktop is in use and follow the **Connect over** choice (LAN when
-  both devices share one, by default). Running transfers show below the lanes,
-  and **Speed:** in the card header limits how fast they go.
 - **File transfers.** Click **File transfers** in the device toolbar to open the
   two-pane file browser (the sole file-transfer interface). Each computer has its
   own folder history, Up button, shortcuts, a dedicated **Drives** bar that
@@ -518,16 +509,10 @@ window acts on it.
   narrow window the column folds away and **Sessions** sits below the screen.
   **Activity**, at the bottom, shows session logs. Its one-line summary leaves
   out the causes of an error; expand it or hover the line for the full text.
-- **The header** has an **Ethernet** and a **Wi-Fi** readout next to the
-  Tailscale status. Each icon is green while this computer is connected
-  through that link, and shows how fast Computer Link is receiving (↓) and
-  sending (↑) over it right now. That covers everything Computer Link does on
-  this computer: hosting, outgoing sessions, file transfers and syncs.
-  Traffic to a Tailscale peer counts on the link Tailscale's direct path to
-  it uses, or the internet link when Tailscale relays it. The rates show at
-  every window size; in a narrow window they stack (↓ over ↑) and shorten to
-  `850k` or `12.3M` bits a second. Hover a readout for the interface, its
-  address, the full rates and the totals since the launcher opened.
+- **The header** shows the product name and version, Tailscale status,
+  **Refresh**, **Check for updates**, and the gear for host settings. Link
+  rates and CPU/GPU meters live in the **Hardware** column for the selected
+  computer, not in the header.
 
 Both ports default to 47820. Set the client remote port to match the host port.
 The launcher refreshes devices every 15 seconds.

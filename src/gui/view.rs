@@ -64,6 +64,24 @@ const SHORTCUTS: &str = "In the session window: Ctrl+Alt+G captures or releases 
                          Ctrl+Alt+F toggles fullscreen, Ctrl+Alt+M mutes, Ctrl+Alt+S toggles \
                          the stats HUD and Ctrl+Alt+Q disconnects";
 
+/// Primary connection-card action for a selected desktop host.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum DesktopPrimary {
+    Connect,
+    Show,
+    TakeOver,
+}
+
+fn desktop_primary(mine: bool, showable: bool, busy: bool) -> DesktopPrimary {
+    if mine && showable {
+        DesktopPrimary::Show
+    } else if busy && !mine {
+        DesktopPrimary::TakeOver
+    } else {
+        DesktopPrimary::Connect
+    }
+}
+
 /// A snapshot of what Tailscale last reported, taken once per frame.
 struct Network {
     me: Option<Node>,
@@ -1497,7 +1515,11 @@ impl Gui {
                     let offline = matches!(state, Some(AppState::Offline));
                     if offline && !manual && self.can_wake(&target, device) {
                         // Waking is the only thing an offline computer can do.
-                        let wake = Button::new("Wake").kind(Kind::Primary).height(38.0);
+                        let wake_name = format!("Wake {target}");
+                        let wake = Button::new("Wake")
+                            .name(&wake_name)
+                            .kind(Kind::Primary)
+                            .height(38.0);
                         if ui
                             .add(wake)
                             .on_hover_text("Send the Wake-on-LAN packet saved under Power…")
@@ -1508,13 +1530,14 @@ impl Gui {
                     } else {
                         let busy = matches!(state, Some(AppState::Busy));
                         // This launcher's own session there, or anyone's.
-                        let mine = self.sessions.iter_mut().any(|s| {
-                            s.device == target && s.is_desktop() && s.proc.running()
+                        let live = self.sessions.iter_mut().enumerate().find_map(|(i, s)| {
+                            (s.device == target && s.is_desktop() && s.proc.running()).then_some(i)
                         });
-                        let connect = Button::new("Connect")
-                            .icon(Icon::Arrow)
-                            .kind(Kind::Primary)
-                            .height(38.0);
+                        let mine = live.is_some();
+                        let showable = live.is_some_and(|i| {
+                            !self.sessions[i].proc.status().route.is_empty()
+                        });
+                        let primary = desktop_primary(mine, showable, busy);
                         let why = match state {
                             Some(AppState::Checking) => "Checking whether this device is hosting",
                             Some(AppState::Offline) => {
@@ -1525,29 +1548,61 @@ impl Gui {
                             Some(_) => "Start hosting on that device and check the remote port",
                             None => "Select a device",
                         };
-                        let hover = if mine {
-                            "You already have a session open. Connecting starts another and ends \
-                             the one currently on that desktop"
-                        } else if busy {
-                            "Another computer is in a session on this desktop. Connecting ends \
-                             that session"
-                        } else {
-                            SHORTCUTS
+                        let show_name = format!("Show {target}'s session window");
+                        let take_over_name = format!("Take over desktop session on {target}");
+                        let connect_name = format!("Connect to {target}");
+                        let (label, access_name, hover, icon) = match primary {
+                            DesktopPrimary::Show => (
+                                "Show",
+                                show_name.as_str(),
+                                "Ask the system to show this session window",
+                                None,
+                            ),
+                            DesktopPrimary::TakeOver => (
+                                "Take over",
+                                take_over_name.as_str(),
+                                "Another computer is in a session on this desktop. Take over ends \
+                                 that session",
+                                Some(Icon::Arrow),
+                            ),
+                            DesktopPrimary::Connect => {
+                                ("Connect", connect_name.as_str(), SHORTCUTS, Some(Icon::Arrow))
+                            }
                         };
+                        let mut primary_btn = Button::new(label)
+                            .name(access_name)
+                            .kind(Kind::Primary)
+                            .height(38.0);
+                        if let Some(icon) = icon {
+                            primary_btn = primary_btn.icon(icon);
+                        }
                         if ui
-                            .add_enabled(ready, connect)
+                            .add_enabled(ready, primary_btn)
                             .on_hover_text(hover)
                             .on_disabled_hover_text(why)
                             .clicked()
                         {
-                            self.connect(ui.ctx(), target.clone(), target.clone());
+                            match primary {
+                                DesktopPrimary::Show => {
+                                    if let Some(i) = live {
+                                        self.sessions[i].proc.show_window(launcher_xid);
+                                    }
+                                }
+                                DesktopPrimary::Connect | DesktopPrimary::TakeOver => {
+                                    self.connect(ui.ctx(), target.clone(), target.clone());
+                                }
+                            }
                         }
                         let ending = self
                             .end_session_job
                             .as_ref()
                             .is_some_and(|(d, _)| d == &target);
                         let label = if ending { "Disconnecting…" } else { "Disconnect" };
-                        let disconnect = Button::new(label).kind(Kind::Danger).height(38.0);
+                        let disconnect_name = format!("Disconnect desktop session on {target}");
+                        let disconnect = Button::new(label)
+                            .name(&disconnect_name)
+                            .kind(Kind::Danger)
+                            .height(38.0);
                         if ui
                             .add_enabled((busy || mine) && !ending, disconnect)
                             .on_hover_text("End the session on this desktop, whichever computer is in it")
@@ -1565,24 +1620,9 @@ impl Gui {
                                 .to_owned();
                             self.end_session(ui.ctx(), target.clone(), remote_addr);
                         }
-                        // Show / Mute for this launcher's viewer on the selected host.
-                        let live = self.sessions.iter_mut().enumerate().find_map(|(i, s)| {
-                            (s.device == target && s.is_desktop() && s.proc.running()).then_some(i)
-                        });
+                        // Mute for this launcher's viewer. Show is the primary when live.
                         if let Some(i) = live {
-                            let session = &mut self.sessions[i];
-                            let status = session.proc.status();
-                            if !status.route.is_empty()
-                                && ui
-                                    .add(Button::new("Show").height(38.0))
-                                    .on_hover_text(format!(
-                                        "Ask the system to show {}'s session window",
-                                        session.device
-                                    ))
-                                    .clicked()
-                            {
-                                session.proc.show_window(launcher_xid);
-                            }
+                            let status = self.sessions[i].proc.status();
                             if status.audio {
                                 let label = if status.muted { "Unmute" } else { "Mute" };
                                 if ui
@@ -1590,7 +1630,7 @@ impl Gui {
                                     .on_hover_text("Ctrl+Alt+M in the session window")
                                     .clicked()
                                 {
-                                    session.proc.command(if status.muted {
+                                    self.sessions[i].proc.command(if status.muted {
                                         "unmute"
                                     } else {
                                         "mute"
@@ -1659,6 +1699,7 @@ impl Gui {
                     widgets::segmented(
                         ui,
                         &mut mode,
+                        "Mode",
                         &[
                             (
                                 Profile::Work,
@@ -1681,7 +1722,7 @@ impl Gui {
                                 "Start Game sessions in borderless fullscreen (Ctrl+Alt+F toggles anytime)",
                             );
                     }
-                    keep_together(ui, 180.0);
+                    keep_together(ui, 220.0);
                     ui.label(RichText::new("FPS").color(theme::MUTED))
                         .on_hover_text(
                             "Saved per device. Auto keeps today's Game/hardware behavior; \
@@ -1693,6 +1734,7 @@ impl Gui {
                     widgets::segmented(
                         ui,
                         &mut fps,
+                        "FPS",
                         &[
                             (
                                 FpsPreference::Auto,
@@ -1714,6 +1756,16 @@ impl Gui {
                     if fps != previous_fps {
                         self.set_fps_for(&target, fps);
                     }
+                    if let Some(effective) = self.live_desktop_fps(&target) {
+                        let clamped = fps == FpsPreference::Fps120 && effective + 0.5 < 120.0;
+                        let note = format!("Effective {effective:.0} fps");
+                        let response = ui.label(RichText::new(note).color(theme::MUTED));
+                        if clamped {
+                            response.on_hover_text(
+                                "The host clamped this below 120 by path, mode, or decoder",
+                            );
+                        }
+                    }
                     self.picture_controls(ui);
                     if let Some(device) = device.filter(|device| device.displays.screens.len() > 1)
                     {
@@ -1726,6 +1778,7 @@ impl Gui {
                     widgets::segmented(
                         ui,
                         &mut self.route,
+                        "Connect over",
                         &[
                             (
                                 Route::Auto,
@@ -1770,15 +1823,18 @@ impl Gui {
                         self.open_two_pane(ui.ctx(), target.clone());
                     }
                     let open = self.terminal.open;
+                    let terminal_ready = device.is_some_and(super::terminal::can_open);
                     let terminal = Button::new("Terminal")
                         .icon(Icon::Terminal)
                         .kind(if open { Kind::Normal } else { Kind::Outline })
                         .height(38.0);
-                    if ui
-                        .add(terminal)
+                    let terminal_click = ui
+                        .add_enabled(terminal_ready, terminal)
                         .on_hover_text("Open a shell on the selected computer")
-                        .clicked()
-                    {
+                        .on_disabled_hover_text("Select an online Tailscale device first");
+                    // Custom buttons allocate their own click sense; ignore clicks
+                    // while the control is disabled.
+                    if terminal_ready && terminal_click.clicked() {
                         self.terminal.toggle(ui.ctx());
                     }
                 });
@@ -1843,6 +1899,7 @@ impl Gui {
             widgets::segmented(
                 ui,
                 &mut picture.strength,
+                "Picture strength",
                 &[
                     (media::PictureStrength::Subtle, "Subtle", subtle),
                     (media::PictureStrength::Strong, "Strong", strong),
@@ -2117,6 +2174,15 @@ fn tailscale_chip(ui: &mut Ui, net: &Network, width: f32) -> bool {
 }
 
 impl Gui {
+    /// Live stream fps for this launcher's desktop session on `device`, if any.
+    fn live_desktop_fps(&mut self, device: &str) -> Option<f64> {
+        self.sessions.iter_mut().find_map(|session| {
+            (session.device == device && session.is_desktop() && session.proc.running())
+                .then(|| session.proc.status().stream_stats.map(|s| s.fps))
+                .flatten()
+        })
+    }
+
     /// Watches `device`'s load, or stops when `None`, and returns the latest
     /// reading. A new route or port reconnects.
     fn follow_load(&mut self, ctx: &egui::Context, device: Option<&str>) -> Option<load::Reading> {
@@ -3755,6 +3821,28 @@ mod tests {
         assert!(
             texts.iter().any(|t| t == "about 12 s left"),
             "texts: {texts:?}"
+        );
+    }
+
+    #[test]
+    fn desktop_primary_prefers_show_then_take_over() {
+        assert_eq!(
+            desktop_primary(true, true, true),
+            DesktopPrimary::Show,
+            "own live session wins over busy"
+        );
+        assert_eq!(
+            desktop_primary(true, false, true),
+            DesktopPrimary::Connect,
+            "own session without a window still connects"
+        );
+        assert_eq!(
+            desktop_primary(false, false, true),
+            DesktopPrimary::TakeOver
+        );
+        assert_eq!(
+            desktop_primary(false, false, false),
+            DesktopPrimary::Connect
         );
     }
 }

@@ -253,6 +253,12 @@ impl<'a> Button<'a> {
         }
     }
 
+    /// Screen-reader name when it should differ from the visible label.
+    pub fn name(mut self, name: &'a str) -> Self {
+        self.name = name;
+        self
+    }
+
     pub fn icon(mut self, icon: Icon) -> Self {
         self.icon = Some(icon);
         self
@@ -458,7 +464,13 @@ pub fn switch<'a>(on: &'a mut bool, label: &'a str) -> impl egui::Widget + 'a {
 }
 
 /// A row of mutually exclusive choices: `(value, label, tooltip)`.
-pub fn segmented<T: PartialEq + Copy>(ui: &mut Ui, value: &mut T, options: &[(T, &str, &str)]) {
+/// `group` prefixes each option's accessible name (for example `Mode: Work`).
+pub fn segmented<T: PartialEq + Copy>(
+    ui: &mut Ui,
+    value: &mut T,
+    group: &str,
+    options: &[(T, &str, &str)],
+) {
     let font = theme::regular(12.5);
     let widths: Vec<f32> = options
         .iter()
@@ -486,7 +498,14 @@ pub fn segmented<T: PartialEq + Copy>(ui: &mut Ui, value: &mut T, options: &[(T,
             *value = option;
         }
         let selected = *value == option;
-        response.widget_info(|| WidgetInfo::selected(Role::RadioButton, enabled, selected, label));
+        let access_name = if group.is_empty() {
+            label.to_owned()
+        } else {
+            format!("{group}: {label}")
+        };
+        response.widget_info(|| {
+            WidgetInfo::selected(Role::RadioButton, enabled, selected, access_name.clone())
+        });
         if selected || (enabled && (response.hovered() || response.has_focus())) {
             let fill = if !enabled {
                 theme::BG
@@ -784,6 +803,7 @@ mod tests {
                     segmented(
                         ui,
                         &mut first,
+                        "FPS",
                         &[
                             (Choice::Auto, "Auto", "first"),
                             (Choice::Other, "60", "sixty"),
@@ -792,6 +812,7 @@ mod tests {
                     segmented(
                         ui,
                         &mut second,
+                        "Connect over",
                         &[
                             (Choice::Auto, "Auto", "second"),
                             (Choice::Other, "LAN only", "lan"),

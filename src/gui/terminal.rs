@@ -407,6 +407,11 @@ impl Session {
     }
 }
 
+/// Whether the launcher can open SSH to this Tailscale node.
+pub(super) fn can_open(device: &super::Device) -> bool {
+    device.node.online && terminal_ip(&device.node).is_some()
+}
+
 fn terminal_ip(node: &Node) -> Option<IpAddr> {
     node.ipv4()
         .into_iter()
@@ -454,7 +459,35 @@ fn ssh_config(ip: IpAddr) -> PtyConfig {
 
 #[cfg(test)]
 mod tests {
+    use super::super::{AppState, Device};
     use super::*;
+
+    #[test]
+    fn can_open_requires_online_tailnet_address() {
+        let online = Device {
+            node: serde_json::from_value(serde_json::json!({
+                "HostName": "room-pc",
+                "OS": "linux",
+                "Online": true,
+                "TailscaleIPs": ["100.64.0.20"]
+            }))
+            .unwrap(),
+            app: AppState::Ready,
+            lan: None,
+            commit: None,
+            can_update: false,
+            displays: crate::proto::HostDisplays::default(),
+            virtual_display: false,
+            choose_monitor: false,
+        };
+        assert!(can_open(&online));
+        let mut offline = online.clone();
+        offline.node.online = false;
+        assert!(!can_open(&offline));
+        let mut no_ip = online;
+        no_ip.node.tailscale_ips.clear();
+        assert!(!can_open(&no_ip));
+    }
 
     #[test]
     fn hidden_room_lays_out_to_the_same_grid() {
