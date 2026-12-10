@@ -841,9 +841,12 @@ answer, `cl` asks in the terminal whether to close it anyway, which ends what
 is running, and then closes it the way `cl restart` does. A launcher that
 predates the restart request treats it as a focus request, so it gets the
 same question. With no launcher open, either command starts `cl gui --ready-file` in a new session
-(`setsid` on Linux, `DETACHED_PROCESS` on Windows) with its output in
-`launcher.log`, waits up to 15 s for the ready file, and exits. `cl restart`
-uses the same path. `cl gui --foreground` keeps the old attached behaviour.
+(`setsid` on Linux, `DETACHED_PROCESS` on Windows) with its output appended to
+`launcher.log` (rotated to `launcher.log.1` above 1 MiB, like `host.log`), waits
+up to 15 s for the ready file, and exits. A failed start appends a
+`launch failed:` line before the terminal error, so the next attempt does not
+erase the previous one. `cl restart` uses the same path. `cl gui --foreground`
+keeps the old attached behaviour.
 
 When the first launcher of a login opens, a background thread makes the `cl`
 terminal command available, so opening Computer Link by double-click is enough to use the
