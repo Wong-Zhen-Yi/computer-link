@@ -813,8 +813,11 @@ online Tailscale peer with a tailnet address is selected. **Close** returns to
 the computers. The choice is saved as `terminal_shown` and starts closed; the
 older `terminal_open` sidebar flag is not read. When the terminal is open it
 starts the local OpenSSH client in an `egui_xterm` pseudo-terminal on selection
-of an online peer from the owned Tailscale device list. SSH uses strict
-host-key checking and the SSH configuration for the peer's Tailscale IP. An
+of an online peer from the owned Tailscale device list. SSH asks in
+the terminal before it trusts a new host key (`StrictHostKeyChecking=ask`) and
+refuses a changed one. It uses the SSH configuration for the peer's Tailscale
+IP, plus the user name set for that computer in the header, saved as
+`terminal_users`. An
 active SSH session stays on its original device when the workspace selection
 changes and continues to receive output while the terminal is closed.
 Automatic launcher restarts wait for SSH to exit. The terminal keeps the final
