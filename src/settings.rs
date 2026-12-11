@@ -45,6 +45,23 @@ pub fn data_dir() -> Result<PathBuf> {
     eframe::storage_dir(APP_ID).context("could not find Computer Link's user data directory")
 }
 
+/// The account to sign in to `device` as over SSH, as saved by the launcher's
+/// terminal.
+pub fn ssh_user(device: &str) -> Option<String> {
+    let bytes = fs::read(data_dir().ok()?.join("app.ron")).ok()?;
+    let stored: HashMap<String, String> = ron::de::from_bytes(&bytes).ok()?;
+    ssh_user_in(stored.get("terminal_users")?, device)
+}
+
+fn ssh_user_in(saved: &str, device: &str) -> Option<String> {
+    let users: HashMap<String, String> = serde_json::from_str(saved).ok()?;
+    users
+        .into_iter()
+        .find(|(name, _)| name.eq_ignore_ascii_case(device))
+        .map(|(_, user)| user.trim().to_owned())
+        .filter(|user| !user.is_empty())
+}
+
 impl Settings {
     pub fn read() -> Result<Self> {
         let dir = data_dir()?;
@@ -248,6 +265,18 @@ mod tests {
     fn older_settings_default_clipboard_sync_to_enabled() {
         let parsed: Settings = serde_json::from_str(r#"{"port":9090}"#).unwrap();
         assert!(parsed.clipboard_sync);
+    }
+
+    #[test]
+    fn finds_the_saved_ssh_user() {
+        let saved = r#"{"room-pc":" Wong Remote Box ","mac":" "}"#;
+        assert_eq!(
+            ssh_user_in(saved, "Room-PC").as_deref(),
+            Some("Wong Remote Box")
+        );
+        assert_eq!(ssh_user_in(saved, "mac"), None);
+        assert_eq!(ssh_user_in(saved, "rbn"), None);
+        assert_eq!(ssh_user_in("junk", "mac"), None);
     }
 
     #[cfg(unix)]

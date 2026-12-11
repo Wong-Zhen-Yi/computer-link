@@ -1006,14 +1006,25 @@ async fn request_update_within(addr: SocketAddr, wait: Duration) -> Result<Updat
     }
 }
 
+/// Why a program was not confirmed to have started on a host.
+pub(crate) enum LaunchError {
+    /// The host didn't start it.
+    NotStarted(anyhow::Error),
+    /// The host was asked, but its answer didn't arrive. Asking again could
+    /// start the program twice.
+    Unknown(anyhow::Error),
+}
+
 /// Asks a hosting peer to start a program on its interactive desktop.
 pub(crate) async fn request_launch(
     addr: SocketAddr,
     program: String,
     args: Vec<String>,
-) -> Result<()> {
-    let endpoint = net::client()?;
-    let conn = open(&endpoint, addr).await?;
+) -> Result<(), LaunchError> {
+    let endpoint = net::client().map_err(LaunchError::NotStarted)?;
+    let conn = open(&endpoint, addr)
+        .await
+        .map_err(LaunchError::NotStarted)?;
     let reply = tokio::time::timeout(Duration::from_secs(15), async {
         let (mut send, mut recv) = conn.open_bi().await?;
         proto::write_msg(
@@ -1029,14 +1040,19 @@ pub(crate) async fn request_launch(
     })
     .await;
     conn.close(0u32.into(), b"launch request done");
-    match reply {
-        Ok(Ok(Some(Reply::Launched))) => Ok(()),
-        Ok(Ok(Some(Reply::Refused(reason)))) => bail!("{reason}"),
-        Ok(Ok(Some(_))) => bail!("the host sent an unexpected launch reply"),
-        Ok(Ok(None)) => bail!("the host closed the launch stream before reporting a result"),
-        Ok(Err(e)) => Err(e.context("the launch connection failed before the host replied")),
-        Err(_) => bail!("the launch request timed out after 15 s"),
-    }
+    let unknown = match reply {
+        Ok(Ok(Some(Reply::Launched))) => return Ok(()),
+        Ok(Ok(Some(Reply::Refused(reason)))) => {
+            return Err(LaunchError::NotStarted(anyhow::anyhow!("{reason}")));
+        }
+        Ok(Ok(Some(_))) => anyhow::anyhow!("the host sent an unexpected launch reply"),
+        Ok(Ok(None)) => {
+            anyhow::anyhow!("the host closed the launch stream before reporting a result")
+        }
+        Ok(Err(e)) => e.context("the launch connection failed before the host replied"),
+        Err(_) => anyhow::anyhow!("the launch request timed out after 15 s"),
+    };
+    Err(LaunchError::Unknown(unknown))
 }
 
 /// A device on the tailnet that could run Computer Link, as `cl devices` lists it.
@@ -1051,6 +1067,28 @@ pub struct Device {
     pub app: Option<String>,
     /// The git commit its host runs, when it is hosting and reports one.
     pub commit: Option<String>,
+}
+
+/// `devices` as JSON, for `cl devices --json` and the MCP `list_devices` tool.
+pub fn devices_json(devices: Vec<Device>) -> serde_json::Value {
+    let list: Vec<_> = devices
+        .into_iter()
+        .map(|d| {
+            serde_json::json!({
+                "name": d.name,
+                "os": d.os,
+                "address": d.address.map(|ip| ip.to_string()),
+                "online": d.online,
+                "path": d.path,
+                "computer_link": d.app.unwrap_or_else(|| "offline".into()),
+                "commit": d.commit,
+            })
+        })
+        .collect();
+    serde_json::json!({
+        "this_computer_commit": crate::update::commit(),
+        "devices": list,
+    })
 }
 
 /// Lists this account's devices, online ones first, and asks each online

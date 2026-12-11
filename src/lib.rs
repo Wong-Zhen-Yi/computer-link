@@ -290,12 +290,36 @@ enum Command {
     WindowsSuspend,
     /// Serve Computer Link's tools to coding agents such as Claude Code and Codex, as an
     /// MCP server on stdin and stdout. `cl config` registers it with both.
-    Mcp,
+    Mcp {
+        #[command(subcommand)]
+        command: Option<mcp::Subcommand>,
+    },
     /// List your Tailscale devices and which ones are hosting.
     Devices {
         /// UDP port the other computer hosts on.
         #[arg(long, default_value_t = proto::DEFAULT_PORT, value_parser = clap::value_parser!(u16).range(1..))]
         port: u16,
+        /// Print JSON instead of a table, for scripts and agents.
+        #[arg(long)]
+        json: bool,
+    },
+    /// Run a command on another computer over SSH and show its output.
+    ///
+    /// Put options before the device: everything after it is the command.
+    /// Ends with the command's exit code.
+    Run {
+        /// Your account's name on the other computer. Defaults to the one saved
+        /// in the launcher's Terminal, or else your SSH configuration.
+        #[arg(long, short)]
+        user: Option<String>,
+        /// SSH port. Defaults to your SSH configuration (normally 22).
+        #[arg(long, value_parser = clap::value_parser!(u16).range(1..))]
+        port: Option<u16>,
+        /// Tailscale device name or IP.
+        device: String,
+        /// The command, in the other computer's shell syntax.
+        #[arg(required = true, trailing_var_arg = true, allow_hyphen_values = true)]
+        command: Vec<String>,
     },
     /// Check everything Computer Link needs on this computer and set up what is missing.
     Config {
@@ -574,8 +598,24 @@ fn run(cli: Cli) -> Result<()> {
         }
         #[cfg(windows)]
         Command::WindowsSuspend => power::suspend_windows(),
-        Command::Mcp => mcp::run(),
-        Command::Devices { port } => tokio::runtime::Runtime::new()?.block_on(devices(port)),
+        Command::Mcp { command } => mcp::main(command),
+        Command::Devices { port, json } => {
+            tokio::runtime::Runtime::new()?.block_on(devices(port, json))
+        }
+        Command::Run {
+            user,
+            port,
+            device,
+            command,
+        } => {
+            let code = tokio::runtime::Runtime::new()?.block_on(mcp::ssh::run_in_terminal(
+                &device,
+                command.join(" "),
+                user,
+                port,
+            ))?;
+            std::process::exit(code)
+        }
     }
 }
 
@@ -603,8 +643,15 @@ fn host_runtime() -> std::io::Result<tokio::runtime::Runtime> {
         .build()
 }
 
-async fn devices(port: u16) -> Result<()> {
+async fn devices(port: u16, json: bool) -> Result<()> {
     let devices = client::survey(port).await?;
+    if json {
+        println!(
+            "{}",
+            serde_json::to_string_pretty(&client::devices_json(devices))?
+        );
+        return Ok(());
+    }
     println!("This computer runs {}", update::version_label());
     // Long Tailscale names would otherwise push their row out of line.
     let width = devices
@@ -712,6 +759,27 @@ mod tests {
             panic!("expected connect command");
         };
         assert_eq!(fps, FpsPreference::Fps120);
+    }
+
+    #[test]
+    fn run_passes_the_commands_own_options_on() {
+        let cli = Cli::try_parse_from([
+            "cl", "run", "--user", "sam", "room-pc", "ls", "-la", "--user", "x",
+        ])
+        .unwrap();
+        let Some(Command::Run {
+            user,
+            device,
+            command,
+            ..
+        }) = cli.command
+        else {
+            panic!("expected run command");
+        };
+        assert_eq!(user.as_deref(), Some("sam"));
+        assert_eq!(device, "room-pc");
+        assert_eq!(command, ["ls", "-la", "--user", "x"]);
+        assert!(Cli::try_parse_from(["cl", "run", "room-pc"]).is_err());
     }
 
     #[test]

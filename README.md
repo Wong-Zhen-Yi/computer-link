@@ -524,6 +524,20 @@ cl connect room-pc --monitor 1
 to capture the whole desktop on Linux, or the host's default monitor on
 Windows and macOS.
 
+`cl devices --json` prints the list as JSON, for scripts. To run one command on
+another computer over SSH:
+
+```sh
+cl run room-pc hostname
+cl run --user sam room-pc "dir /b"
+```
+
+Options go before the computer's name; everything after it is the command, in
+that computer's shell syntax. `cl run` ends with the command's exit code.
+Without `--user` it signs in with the user name saved in the launcher's
+Terminal, or else your SSH configuration. It needs the same SSH setup as the
+Terminal.
+
 `cl config --check` shows the encoders and decoders found on this computer.
 
 ### Power controls
@@ -1025,6 +1039,18 @@ pairing), the same as the terminal commands, so hosts still accept only your
 own devices. A session started by an agent logs to
 `agent-session-<device>.log` in Computer Link's data directory.
 
+Everything an agent sends to `cl mcp` is logged on the agent's computer. Run
+`cl mcp log` to see the newest 50 tool calls: the UTC time, the agent, the tool
+and its arguments, and whether it worked. `-n 200` shows more, `--all` adds
+messages that run no tool, such as `tools/list`, and `--json` prints JSON. A
+call with `no answer` is still running, or its agent quit first. The log is
+`mcp-commands.jsonl` in Computer Link's data directory. At 5 MiB it moves to
+`mcp-commands.1.jsonl` and a new one starts. It keeps arguments, including whole
+`run_command` command lines, so a password typed into a command ends up in it.
+On Linux and macOS only your account can read the file. Command output isn't
+logged. Terminal commands an agent runs itself, such as `cl send`, don't go
+through `cl mcp` and aren't in the log.
+
 `run_command` requires OpenSSH on the agent's computer and a working SSH
 login on the destination. Set up and verify that login using the destination's
 Tailscale IP before using the tool. The SSH host key must already be trusted,
@@ -1036,11 +1062,19 @@ For example, `{"device":"room-pc","program":"C:\\\\Windows\\\\System32\\\\notepa
 starts Notepad on room-pc.
 
 For example, `{"device":"room-pc","command":"hostname","user":"sam"}` runs
-`hostname` as `sam`. Omit `user` and `port` to use your SSH configuration for
-the Tailscale IP. `timeout_seconds` defaults to 20 and accepts 1–120. The tool
-returns up to 32 KiB each of stdout and stderr, with flags indicating when
-either was truncated. On timeout the tool closes its SSH connection. The remote
+`hostname` as `sam`. Without `user`, the tool uses the user name saved
+for that computer in the launcher's Terminal, or else your SSH configuration for
+the Tailscale IP. `timeout_seconds` defaults to 20 and accepts 1–570. The tool
+returns up to 32 KiB each of stdout and stderr: the first 8 KiB and the last
+24 KiB, with flags indicating when anything between was left out. On timeout
+the tool returns the output so far and closes its SSH connection. The remote
 command may still be running.
+
+Cancelling a tool call in the agent stops its transfer, sync or SSH connection,
+but a remote command may keep running. Tools refuse arguments they don't know,
+so a misspelled `dry_run` can't make a sync change files. If a host doesn't
+answer a `launch_app` request, the app may have started, so the tool says so
+instead of launching it again over SSH.
 
 ## Share internet over Ethernet
 

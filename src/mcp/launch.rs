@@ -3,7 +3,7 @@
 use std::net::SocketAddr;
 use std::time::{SystemTime, UNIX_EPOCH};
 
-use anyhow::{Context, Result, ensure};
+use anyhow::{Context, Result, bail, ensure};
 use serde::Deserialize;
 use serde_json::json;
 
@@ -12,6 +12,7 @@ use super::{Reply, check_port, default_port};
 use crate::client;
 
 #[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
 pub(super) struct Args {
     device: String,
     program: String,
@@ -44,7 +45,12 @@ pub(super) async fn run(args: Args) -> Result<Reply> {
                     "args": args.args,
                 }))?);
             }
-            Err(e) => {
+            Err(client::LaunchError::Unknown(e)) => bail!(
+                "{} may or may not have started {}: {e:#}. Check there before trying again.",
+                device.name,
+                args.program
+            ),
+            Err(client::LaunchError::NotStarted(e)) => {
                 log::warn!(
                     "host launch on {} failed ({e:#}); falling back to SSH",
                     device.name
