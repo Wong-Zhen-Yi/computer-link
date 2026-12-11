@@ -49,6 +49,7 @@ winit = { version = "0.30.13", features = ["serde"] }
 if-addrs = { version = "0.15", features = ["link-local"] }
 toml_edit = "0.25.21"
 zeroize = { version = "1.8.2", features = ["derive"] }
+str0m = { version = "0.26.0", default-features = false, features = ["rust-crypto"] }
 
 [target.'cfg(unix)'.dependencies]
 libc = "0.2.191"

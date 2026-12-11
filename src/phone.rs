@@ -5,6 +5,7 @@
 //! for an untagged device owned by the same user. There is no separate browser
 //! enrollment step.
 
+mod desktop;
 mod status;
 
 use std::convert::Infallible;
@@ -104,7 +105,7 @@ async fn run_until_replaced(port: Option<u16>) -> Result<Option<crate::update::P
         match &program {
             Some(program) => loop {
                 tokio::time::sleep(hosting::LOOK_EVERY).await;
-                if program.replaced() && !crate::update::in_progress() {
+                if program.replaced() && !crate::update::in_progress() && !desktop::in_use() {
                     return;
                 }
             },
@@ -334,7 +335,7 @@ fn accepts_peer(ip: IpAddr) -> bool {
 async fn connection(stream: TcpStream, ip: IpAddr, site: Arc<Site>) -> Result<()> {
     let peer = tailnet::authorize(ip, site.owner).await?;
     let service = service_fn(|request| async {
-        Ok::<_, Infallible>(site.respond(request, &peer.device).await)
+        Ok::<_, Infallible>(site.respond(request, &peer.device, ip).await)
     });
     timeout(
         Duration::from_secs(60),
@@ -380,7 +381,7 @@ impl Site {
         }
     }
 
-    async fn respond(&self, request: Request<Incoming>, peer: &str) -> PhoneResponse {
+    async fn respond(&self, request: Request<Incoming>, peer: &str, ip: IpAddr) -> PhoneResponse {
         let headers = request.headers();
         if headers
             .get(header::HOST)
@@ -468,6 +469,31 @@ impl Site {
                 "text/css; charset=utf-8",
                 include_str!("../web/power/app.css"),
             ),
+            (&Method::GET, "/power/desktop") => response(
+                StatusCode::OK,
+                "text/html; charset=utf-8",
+                include_str!("../web/power/desktop.html"),
+            ),
+            (&Method::GET, "/power/desktop.js") => response(
+                StatusCode::OK,
+                "text/javascript; charset=utf-8",
+                include_str!("../web/power/desktop.js"),
+            ),
+            (&Method::GET, "/power/desktop.css") => response(
+                StatusCode::OK,
+                "text/css; charset=utf-8",
+                include_str!("../web/power/desktop.css"),
+            ),
+            (&Method::POST, "/power/desktop/offer") => {
+                let offer = match json_within::<desktop::Offer>(request, 32 * 1024).await {
+                    Ok(offer) => offer,
+                    Err(e) => return message(StatusCode::BAD_REQUEST, &e.to_string()),
+                };
+                match self.desktop(offer, peer, ip).await {
+                    Ok(answer) => response(StatusCode::OK, "application/sdp", answer),
+                    Err(e) => message(StatusCode::BAD_REQUEST, &format!("{e:#}")),
+                }
+            }
             (&Method::GET, "/power/devices") => match self.devices().await {
                 Ok(devices) => response(
                     StatusCode::OK,
@@ -578,6 +604,20 @@ impl Site {
             hardware.as_ref(),
             probed.displays,
         ))
+    }
+
+    async fn desktop(&self, offer: desktop::Offer, peer: &str, phone: IpAddr) -> Result<String> {
+        let device = self
+            .devices()
+            .await?
+            .into_iter()
+            .find(|d| d.address == IpAddr::V4(offer.address))
+            .context("Choose a computer on your Tailscale account.")?;
+        log::info!(
+            "{peer} opened the desktop of {} from a browser",
+            device.name
+        );
+        desktop::start(offer, self.address.ip(), phone).await
     }
 
     async fn run_power(&self, request: PowerRequest, peer: &str) -> Result<&'static str> {
@@ -769,9 +809,16 @@ fn valid_post(headers: &header::HeaderMap, origin: &str) -> bool {
 }
 
 async fn json<T: serde::de::DeserializeOwned>(request: Request<Incoming>) -> Result<T> {
+    json_within(request, 2048).await
+}
+
+async fn json_within<T: serde::de::DeserializeOwned>(
+    request: Request<Incoming>,
+    limit: usize,
+) -> Result<T> {
     let body = timeout(
         IO_TIMEOUT,
-        Limited::new(request.into_body(), 2048).collect(),
+        Limited::new(request.into_body(), limit).collect(),
     )
     .await
     .context("Request body timed out.")?

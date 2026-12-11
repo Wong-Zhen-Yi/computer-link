@@ -4,6 +4,8 @@
   <meta charset="utf-8">
   <meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
   <meta name="theme-color" content="#11151c">
+  <meta name="apple-mobile-web-app-capable" content="yes">
+  <meta name="apple-mobile-web-app-status-bar-style" content="black-translucent">
   <title>Computer Link Power</title>
   <link rel="stylesheet" href="/power/app.css">
   <script src="/power/app.js" defer></script>
@@ -21,9 +23,10 @@
         <label class="field-label" for="device">Computer</label>
         <select id="device"></select>
         <p id="computer-status" class="computer-status" hidden></p>
+        <button class="primary connect" id="connect" type="button" disabled>Connect</button>
         <div id="hardware" class="hardware" hidden></div>
         <div class="actions">
-          <button class="primary" id="wake" type="button">Wake</button>
+          <button id="wake" type="button">Wake</button>
           <button id="sleep" type="button">Sleep…</button>
           <button id="restart" type="button">Restart…</button>
           <button class="danger" id="shutdown" type="button">Shut down…</button>

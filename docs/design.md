@@ -7,8 +7,7 @@ over Tailscale or the LAN. Hosts: Linux, Windows and macOS. A fresh codebase
 with its own streaming pipeline, built on standard libraries.
 
 Out of scope: connections over the public internet, our own relay or NAT
-traversal, support sessions for other people, and desktop streaming to phones
-or tablets.
+traversal, support sessions for other people, and native phone or tablet apps.
 
 ## Status
 
@@ -54,6 +53,7 @@ partly tested. The Windows host and client are experimental and untested.
 | `src/lan/saved.rs` | Saved LAN pairings: the host's lasting certificate and issued LAN keys, and the viewer's saved hosts, so the LAN works without Tailscale |
 | `src/power.rs`, `src/gui/power.rs` | Power requests, Wake-on-LAN broadcasts, and the launcher's per-device controls, including the **Wake** button that replaces **Connect** for an offline device with a saved MAC address, and the Power dialog's watch on the device list for the computer coming online or going offline afterwards |
 | `src/gui/internet_sharing.rs`, `src/gui/internet_sharing/{linux,windows}.rs` | Launcher toggle that shares internet on a dedicated Ethernet port. Linux: reads and manages a persistent NetworkManager shared IPv4 profile per port through `nmcli`. NetworkManager provides DHCP, DNS and NAT and autoconnects after reboot, and turning sharing off deletes the profile. Windows: Internet Connection Sharing through the `HNetCfg.HNetShare` COM object in an elevated PowerShell. The uplink is the adapter with the lowest-metric IPv4 default route (not Tailscale). It sets `EnableRebootPersistConnection` and starts the SharedAccess service automatically. Status is read without elevation: a port is shared when its saved TCP/IP settings hold the ICS scope address. Both refuse only the port that carries the preferred non-VPN IPv4 default route, so a port with a backup gateway can still be shared. On Linux the dialog warns when ufw is on with its default forward policy, which drops the shared traffic. |
+| `src/phone/desktop.rs`, `web/power/desktop.*` | A computer's desktop in a phone's browser: joins the host as a viewer and passes its H.264 and Opus on over WebRTC |
 | `src/phone.rs`, `src/phone/status.rs`, `src/gui/phone.rs`, `web/power/` | Tailscale HTTP phone controller (whois same-owner auth): fixed no-scroll pages for Power, Monitors (layout), and Settings; selected-computer status (Probe + Load + displays) |
 | `src/proto.rs`, `src/profile.rs` | Wire framing and remote mode policies (`Work`, `Game`, hidden `Video`): encoder tier and bitrate bounds, pacer thresholds, transport send window, viewer reorder grace, and playback policy |
 | `src/routes.rs` | The "Connect over" choice for each other computer (`routes.json`, shared by the launcher and the host process), swapped with that computer on every launcher probe (`RouteNote`) so both keep the newer one |
@@ -673,6 +673,31 @@ sends the magic packet from the relay's LAN, so the relay must stay online
 separately from the sleeping computer. The panel never opens a desktop session
 or claims its slot. The retired `Request::RetiredPhoneLink` and matching reply
 keep their existing wire tags.
+
+### Phone desktop
+
+`/power/desktop` shows a computer's desktop in a phone's or tablet's browser.
+The page is plain `http://`, where browsers refuse WebCodecs, WebTransport and
+the async clipboard. They allow WebRTC that only receives, so video and sound
+use that.
+
+- **Bridge.** The page posts an SDP offer to `/power/desktop/offer`. The power
+  service answers it (`str0m`), and once the browser's data channel opens it
+  joins the host over Tailscale as an ordinary viewer with the Work profile.
+  Frames and Opus packets are passed on without decoding. The host needs no
+  code for this, and a try that fails never takes over a session.
+- **Addresses.** Browsers hide their addresses behind `.local` names there.
+  The bridge uses each candidate's port with the Tailscale address the request
+  came from. It listens on a fresh UDP port on its own Tailscale address and
+  sends first, which opens this computer's firewall for the replies, so no
+  firewall rule is added.
+- **Bitrate.** `str0m` estimates what the phone's link carries. The bridge
+  works out how much sent video that leaves waiting and reports it to the
+  host's pacer as queueing delay, so the pacer adapts as for any viewer. Past
+  500 ms it skips to a keyframe.
+- **Input.** JSON on the data channel becomes `Input` messages. The page moves
+  its own pointer, drawn from the host's shapes, and sends absolute positions.
+- The service doesn't restart onto a new version while a desktop is open.
 
 ## Host lifecycle and launcher
 

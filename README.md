@@ -640,6 +640,24 @@ That relay sends the Wake-on-LAN packet, including when the phone is away from
 home. The relay's panel goes offline when the relay sleeps, restarts or shuts down.
 Run `cl config` on the relay if its firewall blocks TCP access to the host port.
 
+
+### Desktop on a phone or tablet
+
+Choose a computer in the phone panel and tap **Connect**. The desktop opens in
+the browser: no app, certificate or pairing. Connecting takes over from
+whoever is using that computer's desktop, as it does from another computer.
+
+- Drag one finger to move the pointer and tap to click. Tap, then touch again
+  and drag, to drag something.
+- Tap with two fingers to right-click, drag two fingers to scroll, pinch to
+  zoom.
+- **Keyboard** opens the on-screen keyboard with a row of extra keys. Tap
+  **Ctrl**, **Alt**, **Shift** or **Win** once for the next key, or twice to
+  hold it.
+- Add the panel to the Home Screen to use it without the browser's bars.
+
+Game controllers, the clipboard and files aren't available there yet.
+
 ### Clipboard sync
 
 While hosting, Computer Link keeps plain-text copies (up to 63 KiB) synced in
