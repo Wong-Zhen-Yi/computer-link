@@ -7,12 +7,10 @@
 //! The desktop and file tools use Computer Link's authenticated connections. Remote
 //! commands use SSH to the selected device's Tailscale IP.
 
-mod forward;
 mod jobs;
 mod launch;
 mod log;
 mod policy;
-mod power;
 pub mod ssh;
 
 use std::collections::HashMap;
@@ -59,8 +57,7 @@ a device, copying only what changed. run_command runs a shell command over \
 SSH on one of the user's devices and returns its exit status and output. On Windows it wraps \
 GUI launches so they appear on the interactive desktop. start_job runs a command that may take \
 longer than a tool call; job_status, job_logs and stop_job follow it, and pull_job copies its \
-results here. start_forward makes a server on a device reachable on this computer. \
-power_device sleeps, restarts, shuts down or wakes a device. launch_app starts a GUI program on a \
+results here. launch_app starts a GUI program on a \
 device, preferring Computer Link hosting and falling back to SSH. start_session opens a \
 remote desktop window on this computer that the user watches and controls; the agent cannot see \
 or control the remote screen itself. open_launcher opens the Computer Link app window.";
@@ -143,7 +140,6 @@ fn run() -> Result<()> {
         }
     }
     // The client closed stdin, which is how MCP clients shut a server down.
-    forward::stop_all();
     ::log::debug!("MCP client disconnected");
     Ok(())
 }
@@ -577,8 +573,6 @@ fn tools() -> Value {
     ]);
     let list = tools.as_array_mut().expect("the tools are a list");
     list.extend(jobs::tools());
-    list.extend(forward::tools());
-    list.push(power::tool());
     for tool in list {
         tool["inputSchema"]["additionalProperties"] = false.into();
     }
@@ -610,10 +604,6 @@ async fn call(params: &Value) -> Result<Value, (i64, String)> {
         "stop_job" => with(args, jobs::stop).await,
         "pull_job" => with(args, jobs::pull).await,
         "list_jobs" => with(args, jobs::list).await,
-        "start_forward" => with(args, forward::start).await,
-        "list_forwards" => with(args, forward::list).await,
-        "stop_forward" => with(args, forward::stop).await,
-        "power_device" => with(args, power::run).await,
         _ => return Err((INVALID_PARAMS, format!("unknown tool `{name}`"))),
     };
     let (text, failed) = match outcome {
@@ -1197,10 +1187,6 @@ mod tests {
                 "stop_job",
                 "pull_job",
                 "list_jobs",
-                "start_forward",
-                "list_forwards",
-                "stop_forward",
-                "power_device",
             ]
         );
         for tool in tools.as_array().unwrap() {
@@ -1237,10 +1223,7 @@ mod tests {
                 .flatten()
             {
                 let name = name.as_str().unwrap();
-                let schema = &tool["inputSchema"]["properties"][name];
-                arguments[name] = match schema["type"].as_str() {
-                    _ if schema["enum"].is_array() => schema["enum"][0].clone(),
-                    Some("integer") => json!(1),
+                arguments[name] = match tool["inputSchema"]["properties"][name]["type"].as_str() {
                     Some("array") => json!(["x"]),
                     _ => json!("x"),
                 };

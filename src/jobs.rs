@@ -231,7 +231,7 @@ impl State {
     }
 
     /// Whether a job in this state stays in it.
-    pub fn is_final(self) -> bool {
+    fn is_final(self) -> bool {
         matches!(self, Self::Finished | Self::Stopped)
     }
 }
@@ -327,7 +327,8 @@ impl Job {
             ..Request::default()
         };
         let script = request.script(remote.is_windows());
-        // A connection can hang. Only reading is safe to repeat, and only when nobody could
+        // OpenSSH on Windows has been seen, rarely, to leave a connection
+        // hanging. Only reading is safe to repeat, and only when nobody could
         // be busy typing a password.
         if matches!(action, "status" | "logs") && !show && !could_prompt(attended) {
             match remote
@@ -408,7 +409,7 @@ impl Request<'_> {
     }
 }
 
-pub fn base64(bytes: &[u8]) -> String {
+fn base64(bytes: &[u8]) -> String {
     const ALPHABET: &[u8; 64] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
     let mut text = String::new();
     for group in bytes.chunks(3) {
@@ -610,11 +611,6 @@ pub fn load(id: &str) -> Result<Job> {
         }
         Err(e) => Err(e).with_context(|| format!("could not read the record of job {id}")),
     }
-}
-
-/// Takes a job off the list. Its files on the other computer stay.
-pub fn forget(id: &str) -> Result<()> {
-    fs::remove_file(file(id)?).with_context(|| format!("could not remove the record of job {id}"))
 }
 
 fn folder() -> Result<PathBuf> {

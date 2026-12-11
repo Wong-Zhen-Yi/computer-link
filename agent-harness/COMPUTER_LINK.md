@@ -41,8 +41,7 @@ leaves alone because they aren't read-only:
 | `cl job stop <id>` | `stop_job` |
 | `cl job pull <id> [--to FOLDER]` | `pull_job` |
 | `cl job list` | `list_jobs` |
-| `cl forward <device> <remote-port> [local-port]` | `start_forward`, `list_forwards`, `stop_forward` |
-| `cl power <action> <device>` | `power_device` |
+| `cl forward <device> <remote-port> [local-port]` | none |
 
 The user can limit the MCP tools with `agent-policy.json`. See
 [docs/agent-environments.md](../docs/agent-environments.md).
