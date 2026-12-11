@@ -50,7 +50,7 @@ pub(super) enum Action {
 }
 
 impl Action {
-    fn name(self) -> &'static str {
+    pub(super) fn name(self) -> &'static str {
         match self {
             Self::Delete => "deleting files with a sync",
             Self::Restart => "a restart",

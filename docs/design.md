@@ -82,6 +82,7 @@ partly tested. The Windows host and client are experimental and untested.
 | `src/transfer.rs` | Sending files to a host's received-files folder or a folder the sender picks, over the LAN or Tailscale (`cl send`, drops on the session window or launcher), resuming interrupted large files, and listing a host's folders |
 | `src/forward.rs` | `cl forward`: a loopback port here to a loopback port on another computer, with `ssh -L` |
 | `src/jobs.rs`, `src/jobs/`, `src/mcp/jobs.rs` | `cl job` and the MCP job tools: detached commands on another computer, run by the scripts `posix.sh` and `windows.ps1` sent over SSH |
+| `src/mcp/forward.rs`, `src/mcp/power.rs` | The MCP tools for port forwards and for power |
 | `src/mcp/policy.rs` | `agent-policy.json`: the folders agents may use on each computer, and what needs confirming |
 | `src/mcp/log.rs` | `mcp-commands.jsonl`, the log of everything agents send to `cl mcp`, and `cl mcp log`, which prints it |
 | `src/mcp.rs`, `src/mcp/launch.rs`, `src/agents.rs` | `cl mcp`, the MCP server for coding agents (JSON-RPC over stdio: devices, file sending, `launch_app`, sessions, launcher), and registering it with Claude Code and Codex from `cl config` |
@@ -1531,8 +1532,14 @@ computer. It first finds the computer among the user's own, so an IP address or
 MagicDNS name gets the same entry as the short name. Anything it can't read or
 place is an error, so a broken policy never becomes no policy. Folders are
 compared by name only: links aren't resolved, since they are on the other
-computer. There is no MCP power tool, so the power actions apply to
-commands that look like one. The command line isn't covered.
+computer. The power actions apply to commands that look like one;
+`power_device` always needs confirming. The command line isn't covered.
+
+`start_forward` (`mcp/forward.rs`) holds each forward on a thread of its own,
+because on Linux ssh ends with the thread that started it and a tool call's
+thread ends with its answer. Closing standard input closes them all.
+`power_device` (`mcp/power.rs`) is `power::request`, with the launcher's saved
+Wake-on-LAN settings for `wake`.
 
 `cl config` registers the server (`agents.rs`). For Claude Code it uses `claude
 mcp add --scope user`, because Claude Code keeps rewriting `~/.claude.json`

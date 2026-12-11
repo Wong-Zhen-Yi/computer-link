@@ -1125,6 +1125,8 @@ with your devices for you:
 | `sync_folder` | Syncs a folder to or from a device once, as `cl sync` does, with `direction` (`push` or `pull`), `delete`, `dry_run`, `exclude` and `via` |
 | `run_command` | Runs a non-interactive shell command over SSH on one of your Tailscale computers and returns the exit code, stdout, and stderr. On Windows, GUI-looking launches are started on the interactive desktop |
 | `start_job`, `job_status`, `job_logs`, `stop_job`, `pull_job`, `list_jobs` | Work that takes longer than a tool call, as `cl job` does. `job_logs` returns the last 200 lines unless given `tail`. `pull_job` with `delete` needs `dry_run` or `confirm` |
+| `start_forward`, `list_forwards`, `stop_forward` | Reaches a server on a device's `127.0.0.1` from this computer's, as `cl forward` does, until it is stopped or the agent disconnects |
+| `power_device` | Sleeps, restarts, shuts down or wakes a device, as `cl power` does. All but `wake` need `confirm`, with or without a policy. `wake` uses the MAC address saved in the launcher's **Power…** dialog |
 | `launch_app` | Starts a GUI program on a device (prefers Computer Link hosting; SSH fallback). Prefer this over `run_command` for apps with windows |
 | `start_session` | Opens a desktop session window on this computer, as `cl connect` does, and waits until it connects. You control the session. The agent can't see the remote screen |
 | `open_launcher` | Opens the Computer Link window, or brings it to the front |
@@ -1209,7 +1211,8 @@ optional, and without the file nothing is limited.
 - `folders`: agents may send, get and sync files, and start jobs, only in these
   folders on that computer. `~` is its home folder. A path written another way
   (`/home/sam/work` for `~/work`) doesn't match, and neither does one with `..`.
-  `run_command` and `launch_app`, which can't say where they work, are refused.
+  `run_command`, `launch_app` and `start_forward`, which can't be kept to a
+  folder, are refused.
 - `confirm`: the agent has to ask you before a sync that deletes files, or a
   command that looks like it restarts, shuts down or sleeps the computer. The
   tool refuses until the agent calls it again with `confirm`.

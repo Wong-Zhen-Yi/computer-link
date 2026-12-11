@@ -255,6 +255,8 @@ impl Remote {
     pub async fn check_forwards(&self) -> Result<()> {
         let mut ssh = self.login(&[]);
         ssh.arg("-G").arg("--").arg(self.ip.to_string());
+        #[cfg(windows)]
+        ssh.creation_flags(crate::CREATE_NO_WINDOW);
         let output = ssh
             .stdin(Stdio::null())
             .output()
@@ -283,8 +285,9 @@ impl Remote {
 
     /// ssh that makes port `remote` of that computer's loopback address this
     /// computer's port `local`, reachable only from this computer.
-    pub fn forward(&self, local: u16, remote: u16) -> Command {
-        let mut ssh = self.login(terminal_options());
+    /// `attended` allows prompts in a terminal.
+    pub fn forward(&self, local: u16, remote: u16, attended: bool) -> Command {
+        let mut ssh = self.login(if attended { terminal_options() } else { BATCH });
         ssh.args([
             "-N",
             "-oExitOnForwardFailure=yes",
@@ -383,7 +386,10 @@ fn check_user(user: &str) -> Result<()> {
     Ok(())
 }
 
-fn find<'a>(status: &'a tailnet::Status, device: &str) -> Result<(IpAddr, &'a tailnet::Node)> {
+pub(super) fn find<'a>(
+    status: &'a tailnet::Status,
+    device: &str,
+) -> Result<(IpAddr, &'a tailnet::Node)> {
     let device = device.trim().trim_end_matches('.');
     ensure!(!device.is_empty(), "supply a device from list_devices");
     let requested_ip = device.parse::<IpAddr>().ok();
