@@ -131,6 +131,8 @@ function received(data) {
     live = true;
     remote = { width: message.width, height: message.height };
     layout();
+    // Bring the pointer to this screen; it may be on another.
+    moveTo(cursor.x, cursor.y);
     show("Waiting for the picture…");
   } else if (message.t === "ended") {
     const why = message.why.charAt(0).toUpperCase() + message.why.slice(1);
@@ -146,10 +148,15 @@ async function loadMonitors() {
   const reading = await response.json();
   if (!reading.reachable) throw new Error(name + " isn't hosting. Check that it is awake and Computer Link is running.");
   const screens = reading.displays?.screens ?? [];
-  for (const screen of screens) monitor.add(new Option(screen.name, screen.index));
-  if (!screens.length || reading.displays.whole) monitor.add(new Option("All", ""));
+  const whole = reading.displays?.whole;
   const primary = screens.find(screen => screen.primary) ?? screens[0];
-  monitor.value = primary ? primary.index : "";
+  // Without a choice, a computer that can't show every screen shows its main
+  // one. Asking for that by number misplaces the pointer on Windows hosts
+  // that predate the MOUSEEVENTF_VIRTUALDESK fix.
+  const value = screen => !whole && screen.primary ? "" : screen.index;
+  for (const screen of screens) monitor.add(new Option(screen.name.replace(/^\\\\\.\\DISPLAY/, "Display "), value(screen)));
+  if (!screens.length || whole) monitor.add(new Option("All", ""));
+  monitor.value = primary ? value(primary) : "";
   monitor.hidden = monitor.options.length < 2 || screens.length < 2;
 }
 
