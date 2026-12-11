@@ -215,6 +215,12 @@ pub struct Peer {
 }
 
 pub fn tailscale_bin() -> PathBuf {
+    // The stand-in that `tests/linux_cli.rs` runs. Never in a release build,
+    // where this program decides who may connect.
+    #[cfg(debug_assertions)]
+    if let Some(path) = std::env::var_os("COMPUTER_LINK_TEST_TAILSCALE") {
+        return path.into();
+    }
     #[cfg(target_os = "linux")]
     for path in [
         "/usr/bin/tailscale",

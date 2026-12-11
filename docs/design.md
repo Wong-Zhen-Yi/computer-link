@@ -42,6 +42,7 @@ partly tested. The Windows host and client are experimental and untested.
 | `src/display_topology/` | Choose Monitor topology (Monitor Chooser port): state/commands on Windows, Linux, and macOS; preset store + Monitor Chooser XML import (Windows); countdown helper; `cl monitors status|refresh|identify|keep|revert`; `Request::Displays` / `Reply::DisplayState`; probe `choose_monitor` capability. `engine.rs` holds the Keep/Undo, preset and wake rules once; its `Desktop` trait is the seam, with adapters in `windows/` (CCD), `linux.rs` (RandR), `read_only.rs` (macOS) and an in-memory one in its tests. Windows and Linux apply selection, modes, drag-to-arrange (`DisplayCommand::Arrange`, modes/Hz unchanged), remembered layout (saved on Keep; `order.rs` holds preset places, kept in the preset file and not sent to viewers, and the Linux store, which `background-host --login` puts back at a new sign-in), and 5s/15s Keep/Undo (`mutable=true`; the host's timer thread is parked unless a countdown or wake restore is running, and the launcher counts down on its own clock and polls `Status` every 5 s); Windows also has Identify overlays and wake restore, and turns a display on without its remembered place if Windows refuses the two together. macOS stays read-only (`mutable=false`) with Identify/Open display settings |
 | `src/randr.rs` | Linux: the one reader of the X server's outputs (monitors, modes, EDIDs), used by capture and Choose Monitor, and the one place that runs `xrandr` |
 | `src/budget.rs` | What a laptop on battery or with a slow screen does less of: automatic updates wait for mains power, background builds use half the cores, and Auto FPS asks for 60 |
+| `src/capabilities.rs` | What a computer can do (`HostCapabilities`: cores, battery, GPUs, NVENC, free disk), measured by the host for probes with the probes in `budget`, `hardware`, `media` and `transfer`, and listed by `cl devices --json` and MCP `list_devices` |
 | `src/monitors.rs` | `cl monitors list` / MCP `list_monitors`: local `displays::report` or remote Tailscale probe; clap nests topology (`status`/`refresh`/`identify`/`keep`/`revert`) |
 | `src/hosting/`, `src/settings.rs` | Background host supervision, shared local control codec (`control.rs`), OS backends (`linux.rs`, `macos.rs`, `windows.rs`), startup registration, and shared settings. macOS uses per-user Aqua LaunchAgents (`com.computer-link.host` with `ProcessType=Interactive`, `com.computer-link.power`) and a stable install under Application Support |
 | `src/hosting/windows.rs`, `src/tray.rs` | Windows background hosting: Run-key startup (Task Manager's Startup apps), named-pipe control, a job object for the managed host, and the tray icon (Open / Stop, Choose Monitor presets + Ctrl+Shift+M, resume-from-sleep wake restore) |
@@ -79,6 +80,9 @@ partly tested. The Windows host and client are experimental and untested.
 | `src/gui/task.rs` | Shared `BgTask<T>` one-shot background task runner (`spawn`, `spawn_blocking`, `spawn_thread`, `poll_state`) with automatic egui repaint wakeups |
 | `src/gui/backups.rs` | Scheduled backups in the launcher: the saved list (`backups.json`), when each is due, running them with `sync::once`, and the Backups card |
 | `src/transfer.rs` | Sending files to a host's received-files folder or a folder the sender picks, over the LAN or Tailscale (`cl send`, drops on the session window or launcher), resuming interrupted large files, and listing a host's folders |
+| `src/forward.rs` | `cl forward`: a loopback port here to a loopback port on another computer, with `ssh -L` |
+| `src/jobs.rs`, `src/jobs/`, `src/mcp/jobs.rs` | `cl job` and the MCP job tools: detached commands on another computer, run by the scripts `posix.sh` and `windows.ps1` sent over SSH |
+| `src/mcp/policy.rs` | `agent-policy.json`: the folders agents may use on each computer, and what needs confirming |
 | `src/mcp/log.rs` | `mcp-commands.jsonl`, the log of everything agents send to `cl mcp`, and `cl mcp log`, which prints it |
 | `src/mcp.rs`, `src/mcp/launch.rs`, `src/agents.rs` | `cl mcp`, the MCP server for coding agents (JSON-RPC over stdio: devices, file sending, `launch_app`, sessions, launcher), and registering it with Claude Code and Codex from `cl config` |
 
@@ -165,7 +169,9 @@ after capture.
   remote-update flag, the reply carries `HostDisplays`: each connected monitor's
   name, origin, size and whether it is primary, plus `whole` when one capture
   can include every screen (Linux), then a retired flag that is
-  always false, then a Choose Monitor topology capability flag (false when missing). The host
+  always false, then a Choose Monitor topology capability flag (false when missing),
+  then an optional `HostCapabilities` for agents. The host gives measuring those
+  800 ms and sends none rather than hold the probe up. The host
   process and the launcher share the file under `routes.lock`, and the
   launcher re-reads the selected device's choice every two seconds, so a
   choice made on either computer reaches the other within a refresh as long as
@@ -1489,6 +1495,38 @@ for passwords and host keys only when there is a terminal. Nonzero SSH exits ret
 exit code and captured output as a tool error. The deadline closes the local
 SSH process and returns the output so far. Remote process lifetime after disconnect is controlled by the
 host and command.
+
+`cl job` and the MCP job tools (`jobs.rs`) send a script over the same SSH
+connection, on the remote shell's standard input so that no shell in between
+has to quote it. On Linux and macOS the script starts the command with `nohup`
+in a process group of its own (`setsid`, or job control on macOS). OpenSSH for
+Windows ends every process of a connection when it closes, including ones from
+`Start-Process`, so there the script has Windows' management service
+(`Win32_Process.Create`) start a hidden `powershell -NoProfile`. A runner
+process wraps the command and records its exit code and end time. Stopping
+signals the process group, or runs `taskkill /T`. A process ID alone isn't
+trusted after a restart: on Windows the process's start time must match too,
+elsewhere the job's ID must be in the runner's arguments. The record in
+`jobs/<id>.json` is saved before the script is sent, so a start whose answer
+was lost can still be asked about. `cl job pull` is `sync::once` from the job's
+output folder. It names that folder whole rather than as a `subfolder`, because
+the host lists a missing `subfolder` as empty, and `--delete` would then empty
+the local copy.
+
+`cl forward` runs one `ssh -N -L 127.0.0.1:L:127.0.0.1:R` to a device found
+like `run_command`'s. Everything else over SSH sets `ClearAllForwardings`, which
+would drop this forward as well, so it first reads `ssh -G` and refuses a
+configuration that forwards ports of its own. ssh ends with `cl`: by a job
+object on Windows, and on Linux by a parent-death signal. It adds no listener
+to the host and no protocol message.
+
+`mcp/policy.rs` reads `agent-policy.json` for every tool that acts on a
+computer. It first finds the computer among the user's own, so an IP address or
+MagicDNS name gets the same entry as the short name. Anything it can't read or
+place is an error, so a broken policy never becomes no policy. Folders are
+compared by name only: links aren't resolved, since they are on the other
+computer. There is no MCP power tool, so the power actions apply to
+commands that look like one. The command line isn't covered.
 
 `cl config` registers the server (`agents.rs`). For Claude Code it uses `claude
 mcp add --scope user`, because Claude Code keeps rewriting `~/.claude.json`
