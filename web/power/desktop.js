@@ -12,7 +12,6 @@ const pointer = byId("pointer");
 const overlay = byId("overlay");
 const state = byId("state");
 const again = byId("again");
-const monitor = byId("monitor");
 const typing = byId("typing");
 const keys = byId("keys");
 const stats = byId("stats");
@@ -109,7 +108,7 @@ async function connect() {
       headers: { "Content-Type": "application/json" },
       body: JSON.stringify({
         ...target,
-        monitor: monitor.value === "" ? null : Number(monitor.value),
+        monitor: chosen && chosen.index !== null ? chosen.index : null,
         sdp: connection.localDescription.sdp,
       }),
       mode: "same-origin",
@@ -140,24 +139,41 @@ function received(data) {
   }
 }
 
+// The screen showing: `index` is what the host is asked for, and null its
+// default. `screen` is the one it shows, unless it shows them all.
+let chosen = null;
+
 async function loadMonitors() {
-  if (monitor.options.length) return;
+  if (chosen) return;
   const params = new URLSearchParams(target);
   const response = await fetch("/power/status?" + params);
   if (!response.ok) throw new Error(await response.text());
   const reading = await response.json();
   if (!reading.reachable) throw new Error(name + " isn't hosting. Check that it is awake and Computer Link is running.");
+  setSystem(reading.os);
   const screens = reading.displays?.screens ?? [];
   const whole = reading.displays?.whole;
-  const primary = screens.find(screen => screen.primary) ?? screens[0];
-  // Without a choice, a computer that can't show every screen shows its main
-  // one. Asking for that by number misplaces the pointer on Windows hosts
-  // that predate the MOUSEEVENTF_VIRTUALDESK fix.
-  const value = screen => !whole && screen.primary ? "" : screen.index;
-  for (const screen of screens) monitor.add(new Option(screen.name.replace(/^\\\\\.\\DISPLAY/, "Display "), value(screen)));
-  if (!screens.length || whole) monitor.add(new Option("All", ""));
-  monitor.value = primary ? value(primary) : "";
-  monitor.hidden = monitor.options.length < 2 || screens.length < 2;
+  const choose = screen => {
+    // Without a choice, a computer that can't show every screen shows its main
+    // one. Asking for that by number misplaces the pointer on Windows hosts
+    // that predate the MOUSEEVENTF_VIRTUALDESK fix.
+    chosen = { screen, index: !screen || !whole && screen.primary ? null : screen.index };
+    drawScreens(byId("screens"), screens, { current: screen?.index, label: "Show", pick });
+    byId("whole").classList.toggle("primary", !screen);
+  };
+  const pick = screen => {
+    byId("screens-sheet").close();
+    choose(screen);
+    connect();
+  };
+  byId("whole").hidden = !whole;
+  byId("whole").onclick = () => pick(null);
+  byId("choose").hidden = screens.length < 2;
+  const asked = query.get("screen");
+  if (screens.length) {
+    choose(screens.find(screen => asked !== null && screen.index === Number(asked))
+      ?? screens.find(screen => screen.primary) ?? screens[0]);
+  } else chosen = { screen: null, index: null };
 }
 
 function shown() {
@@ -173,11 +189,10 @@ video.addEventListener("resize", () => {
 });
 
 again.addEventListener("click", connect);
-monitor.addEventListener("change", connect);
 byId("leave").addEventListener("click", () => {
   attempt++;
   hangUp();
-  location.href = "/power/";
+  location.href = "/power/#" + target.address;
 });
 document.addEventListener("visibilitychange", () => {
   if (document.hidden) send({ t: "release" });
@@ -201,7 +216,9 @@ function layout() {
   view.w = remote.width * scale;
   view.h = remote.height * scale;
   view.x = view.w <= width ? (width - view.w) / 2 : clamp(view.x, width - view.w, 0);
-  view.y = view.h <= height ? (height - view.h) / 2 : clamp(view.y, height - view.h, 0);
+  // Upright, a phone has room to spare: leave it under the picture, for the thumb.
+  const above = height > width && height < 800 ? 0.25 : 0.5;
+  view.y = view.h <= height ? (height - view.h) * above : clamp(view.y, height - view.h, 0);
   video.style.width = view.w + "px";
   video.style.height = view.h + "px";
   video.style.transform = `translate(${view.x}px, ${view.y}px)`;
@@ -241,9 +258,13 @@ function followPointer() {
 function fitViewport() {
   const area = window.visualViewport;
   if (area) {
+    app.classList.toggle("covered", window.innerHeight - area.height > 100);
     app.style.height = area.height + "px";
     app.style.top = area.offsetTop + "px";
   }
+  // The bar goes beside the picture on a phone held sideways, away from the
+  // camera cut-out: on the left when the phone is turned to the right.
+  app.dataset.rail = window.orientation === -90 ? "left" : "right";
   window.scrollTo(0, 0);
   layout();
   followPointer();
@@ -342,6 +363,60 @@ const SCROLL_STEP = 28;
 
 const touches = new Map();
 let gesture = null;
+
+// An iPad starts with direct touch; a phone's screen is too small for it.
+const GESTURES = {
+  trackpad: [
+    ["Drag", "Move the pointer"],
+    ["Tap", "Click"],
+    ["Tap, then drag", "Drag something"],
+    ["Two-finger tap", "Right-click"],
+    ["Two-finger drag", "Scroll"],
+    ["Pinch", "Zoom"],
+  ],
+  touch: [
+    ["Tap", "Click there"],
+    ["Swipe", "Scroll"],
+    ["Hold, then drag", "Drag something"],
+    ["Hold, then let go", "Right-click"],
+    ["Pinch", "Zoom"],
+  ],
+};
+let mode = null;
+try {
+  mode = localStorage.getItem("ord-touch-mode");
+} catch {
+  // Choosing still works without browser storage.
+}
+setMode(mode in GESTURES ? mode : Math.min(window.screen.width, window.screen.height) >= 700 ? "touch" : "trackpad");
+
+function setMode(next) {
+  mode = next;
+  const label = mode === "touch" ? "Touch" : "Trackpad";
+  byId("mode").querySelector("span").textContent = label;
+  byId("mode").querySelector("use").setAttribute("href", "#i-" + mode);
+  byId("mode").setAttribute("aria-label", "Touch control: " + label);
+  for (const choice of document.querySelectorAll("[data-mode]")) choice.setAttribute("aria-pressed", choice.dataset.mode === mode);
+  byId("gestures").replaceChildren(...GESTURES[mode].map(([gesture, does]) => {
+    const row = document.createElement("div");
+    const term = document.createElement("dt");
+    term.textContent = gesture;
+    const meaning = document.createElement("dd");
+    meaning.textContent = does;
+    row.append(term, meaning);
+    return row;
+  }));
+}
+for (const choice of document.querySelectorAll("[data-mode]")) {
+  choice.addEventListener("click", () => {
+    setMode(choice.dataset.mode);
+    try {
+      localStorage.setItem("ord-touch-mode", mode);
+    } catch {
+      // See above.
+    }
+  });
+}
 let lastTap = { time: 0, x: 0, y: 0 };
 
 function point(touch) {
@@ -362,7 +437,7 @@ function spread() {
 }
 
 stage.addEventListener("touchstart", event => {
-  if (event.target === again) return;
+  if (event.target.closest("button")) return;
   event.preventDefault();
   // Sound and, in Low Power Mode, video may only start from a touch.
   if (audio.srcObject && audio.paused) audio.play().catch(() => {});
@@ -372,13 +447,15 @@ stage.addEventListener("touchstart", event => {
     const p = point(event.changedTouches[0]);
     const now = performance.now();
     gesture = { kind: "one", start: now, origin: p, last: p, lastTime: event.timeStamp, moved: false, dragging: false };
+    if (mode === "touch") startDirect(event.changedTouches[0].touchType === "stylus");
     // Tap, then touch again and hold, to drag.
-    if (now - lastTap.time < 300 && Math.hypot(p.x - lastTap.x, p.y - lastTap.y) < 48) {
+    else if (now - lastTap.time < 300 && Math.hypot(p.x - lastTap.x, p.y - lastTap.y) < 48) {
       gesture.dragging = true;
       button("Left", true);
     }
   } else if (touches.size >= 2) {
     if (gesture?.dragging) button("Left", false);
+    stopHold();
     if (gesture?.kind !== "many") gesture = { kind: "many", count: 0, start: performance.now(), mode: null };
     gesture.count = Math.max(gesture.count, touches.size);
     const at = middle();
@@ -396,21 +473,25 @@ stage.addEventListener("touchmove", event => {
 }, { passive: false });
 
 function touchEnded(event) {
-  if (event.target === again) return;
+  if (event.target.closest("button")) return;
   event.preventDefault();
   for (const touch of event.changedTouches) touches.delete(touch.identifier);
   if (touches.size || !gesture) return;
   const done = gesture;
   gesture = null;
+  stopHold();
   const took = performance.now() - done.start;
   const cancelled = event.type === "touchcancel";
   if (done.kind === "one") {
     if (done.dragging) button("Left", false);
-    else if (!cancelled && !done.moved && took < TAP_MS) {
+    else if (cancelled) return;
+    else if (done.direct) endDirect(done);
+    else if (!done.moved && took < TAP_MS) {
       click("Left");
       lastTap = { time: performance.now(), x: done.origin.x, y: done.origin.y };
     }
   } else if (!cancelled && !done.mode && took < 350) {
+    if (mode === "touch") pointAt(done.origin);
     click(done.count >= 3 ? "Middle" : "Right");
   }
 }
@@ -419,6 +500,7 @@ stage.addEventListener("touchcancel", touchEnded, { passive: false });
 
 function moveOne(p, time) {
   const g = gesture;
+  if (g.direct) return moveDirect(p);
   const dx = p.x - g.last.x;
   const dy = p.y - g.last.y;
   const speed = Math.hypot(dx, dy) / Math.max(1, time - g.lastTime);
@@ -438,7 +520,10 @@ function moveMany() {
   const wide = spread();
   if (!g.mode) {
     if (g.count === 2 && Math.abs(wide - g.startSpread) > 24) g.mode = "pinch";
-    else if (Math.hypot(at.x - g.origin.x, at.y - g.origin.y) > TAP_SLOP) g.mode = "scroll";
+    else if (Math.hypot(at.x - g.origin.x, at.y - g.origin.y) > TAP_SLOP) {
+      g.mode = "scroll";
+      if (mode === "touch") pointAt(g.origin);
+    }
   }
   const dx = at.x - g.last.x;
   const dy = at.y - g.last.y;
@@ -446,20 +531,95 @@ function moveMany() {
     zoomAt(wide / g.lastSpread, at.x, at.y);
     pan(dx, dy);
   } else if (g.mode === "scroll") {
-    // The content follows the fingers.
-    g.scrollX -= dx;
-    g.scrollY -= dy;
-    const nx = Math.trunc(g.scrollX / SCROLL_STEP);
-    const ny = Math.trunc(g.scrollY / SCROLL_STEP);
-    if (nx || ny) {
-      flushMove();
-      send({ t: "scroll", dx: nx, dy: ny });
-      g.scrollX -= nx * SCROLL_STEP;
-      g.scrollY -= ny * SCROLL_STEP;
-    }
+    scroll(g, dx, dy);
   }
   g.last = at;
   g.lastSpread = wide;
+}
+
+/** The content follows the fingers. */
+function scroll(g, dx, dy) {
+  g.scrollX -= dx;
+  g.scrollY -= dy;
+  const nx = Math.trunc(g.scrollX / SCROLL_STEP);
+  const ny = Math.trunc(g.scrollY / SCROLL_STEP);
+  if (!nx && !ny) return;
+  flushMove();
+  send({ t: "scroll", dx: nx, dy: ny });
+  g.scrollX -= nx * SCROLL_STEP;
+  g.scrollY -= ny * SCROLL_STEP;
+}
+
+// ------------------------------------------------------------- Direct touch
+
+// Tap to click there, swipe to scroll, hold to right-click or drag. An Apple
+// Pencil presses as soon as it lands, to draw.
+const HOLD_MS = 450;
+const ring = byId("ring");
+let holdTimer = 0;
+
+function pointAt(p) {
+  moveTo((p.x - view.x) / view.w, (p.y - view.y) / view.h);
+}
+
+function onPicture(p) {
+  return p.x >= view.x && p.x <= view.x + view.w && p.y >= view.y && p.y <= view.y + view.h;
+}
+
+function startDirect(pencil) {
+  const g = gesture;
+  Object.assign(g, { direct: true, held: false, scrollX: 0, scrollY: 0, on: onPicture(g.origin) });
+  if (!g.on) return;
+  if (pencil) {
+    g.dragging = true;
+    pointAt(g.origin);
+    button("Left", true);
+    return;
+  }
+  holdTimer = setTimeout(() => {
+    g.held = true;
+    pointAt(g.origin);
+    ring.style.transform = `translate(${g.origin.x}px, ${g.origin.y}px)`;
+    ring.hidden = false;
+  }, HOLD_MS);
+}
+
+function stopHold() {
+  clearTimeout(holdTimer);
+  ring.hidden = true;
+}
+
+function moveDirect(p) {
+  const g = gesture;
+  const dx = p.x - g.last.x;
+  const dy = p.y - g.last.y;
+  g.last = p;
+  if (!g.on) return;
+  if (g.dragging) return pointAt(p);
+  if (!g.moved) {
+    if (Math.hypot(p.x - g.origin.x, p.y - g.origin.y) <= TAP_SLOP) return;
+    g.moved = true;
+    stopHold();
+    pointAt(g.origin);
+    if (g.held) {
+      g.dragging = true;
+      button("Left", true);
+      return pointAt(p);
+    }
+  }
+  scroll(g, dx, dy);
+}
+
+function endDirect(g) {
+  if (!g.on || g.moved) return;
+  if (g.held) return click("Right");
+  // The second tap of a double-click lands exactly where the first did.
+  const now = performance.now();
+  const twice = now - lastTap.time < 400 && Math.hypot(g.origin.x - lastTap.x, g.origin.y - lastTap.y) < 30;
+  const at = twice ? lastTap : g.origin;
+  pointAt(at);
+  click("Left");
+  lastTap = twice ? { time: 0, x: 0, y: 0 } : { time: now, x: at.x, y: at.y };
 }
 
 // A mouse or trackpad attached to an iPad points where it is.
@@ -470,13 +630,13 @@ stage.addEventListener("pointermove", event => {
   moveTo((p.x - view.x) / view.w, (p.y - view.y) / view.h);
 });
 stage.addEventListener("pointerdown", event => {
-  if (event.pointerType !== "mouse" || event.target === again) return;
+  if (event.pointerType !== "mouse" || event.target.closest("button")) return;
   stage.setPointerCapture(event.pointerId);
   if (audio.srcObject && audio.paused) audio.play().catch(() => {});
   if (MOUSE[event.button]) button(MOUSE[event.button], true);
 });
 stage.addEventListener("pointerup", event => {
-  if (event.pointerType === "mouse" && event.target !== again && MOUSE[event.button]) button(MOUSE[event.button], false);
+  if (event.pointerType === "mouse" && !event.target.closest("button") && MOUSE[event.button]) button(MOUSE[event.button], false);
 });
 const wheel = { x: 0, y: 0 };
 stage.addEventListener("wheel", event => {
@@ -581,7 +741,7 @@ const NAMED = /^(Backspace|Enter|Tab|Escape|Delete|Home|End|PageUp|PageDown|Arro
 // On the page, so an iPad's hardware keyboard works without the field.
 document.addEventListener("keydown", event => {
   if (!live || event.isComposing || event.keyCode === 229) return;
-  if (event.target instanceof HTMLSelectElement) return;
+  if (document.querySelector("dialog[open]")) return;
   const extra = [];
   if (event.ctrlKey) extra.push("ControlLeft");
   if (event.altKey) extra.push("AltLeft");
@@ -631,6 +791,66 @@ for (const key of keys.querySelectorAll("[data-key]")) {
   key.addEventListener("click", () => tapKey(key.dataset.key));
 }
 
+// ------------------------------------------------------------------- Sheets
+
+for (const [opener, id] of [["choose", "screens-sheet"], ["mode", "mode-sheet"], ["more", "more-sheet"]]) {
+  const sheet = byId(id);
+  byId(opener).addEventListener("click", () => {
+    sheet.showModal();
+    // Safari marks the first button as focused otherwise.
+    document.activeElement?.blur();
+  });
+  sheet.addEventListener("click", event => {
+    const box = sheet.getBoundingClientRect();
+    const inside = event.clientX >= box.left && event.clientX <= box.right && event.clientY >= box.top && event.clientY <= box.bottom;
+    if (event.target === sheet && !inside) sheet.close();
+  });
+}
+
+const C = "ControlLeft";
+const A = "AltLeft";
+const S = "ShiftLeft";
+const M = "MetaLeft";
+const COMMON = mod => [
+  ["Copy", "KeyC", mod], ["Paste", "KeyV", mod], ["Cut", "KeyX", mod], ["Undo", "KeyZ", mod],
+];
+const SHORTCUTS = {
+  macos: [
+    ...COMMON(M),
+    ["Switch app", "Tab", M], ["Spotlight", "Space", M], ["Mission Control", "ArrowUp", C],
+    ["Close window", "KeyW", M], ["Quit app", "KeyQ", M], ["Force quit", "Escape", M, A], ["Lock", "KeyQ", C, M],
+  ],
+  windows: [
+    ...COMMON(C),
+    ["Switch window", "Tab", A], ["Close window", "F4", A], ["Show desktop", "KeyD", M], ["File Explorer", "KeyE", M],
+    ["Task Manager", "Escape", C, S], ["Run", "KeyR", M], ["Snip", "KeyS", M, S],
+  ],
+  linux: [
+    ...COMMON(C),
+    ["Switch window", "Tab", A], ["Close window", "F4", A], ["Terminal", "KeyT", C, A],
+    ["Show desktop", "KeyD", M], ["Find", "KeyF", C],
+  ],
+};
+
+/** Names the keys and shortcuts for the computer's system. */
+function setSystem(os) {
+  const label = (mod, text) => { keys.querySelector(`[data-mod="${mod}"]`).textContent = text; };
+  if (os === "macos") {
+    label(A, "Option");
+    label(M, "Cmd");
+  } else if (os === "linux") label(M, "Super");
+  byId("shortcuts").replaceChildren(...(SHORTCUTS[os] ?? COMMON(C)).map(([text, code, ...mods]) => {
+    const button = document.createElement("button");
+    button.type = "button";
+    button.textContent = text;
+    button.addEventListener("click", () => {
+      byId("more-sheet").close();
+      tapKey(code, mods);
+    });
+    return button;
+  }));
+}
+
 // -------------------------------------------------------------------- Stats
 
 let before = null;
@@ -660,7 +880,11 @@ async function showStats() {
   }
   before = picture;
 }
-byId("info").addEventListener("click", () => { stats.hidden = !stats.hidden; });
+byId("info").addEventListener("click", () => {
+  stats.hidden = !stats.hidden;
+  byId("info").textContent = stats.hidden ? "Show connection stats" : "Hide connection stats";
+  byId("more-sheet").close();
+});
 setInterval(showStats, 1000);
 
 fitViewport();

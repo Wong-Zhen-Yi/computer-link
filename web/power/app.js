@@ -1,51 +1,29 @@
 "use strict";
 
 const byId = id => document.getElementById(id);
-const device = byId("device");
-const mac = byId("mac");
-const port = byId("port");
+const app = byId("app");
 const connect = byId("connect");
-const wake = byId("wake");
-const sleep = byId("sleep");
-const restart = byId("restart");
-const shutdown = byId("shutdown");
-const status = byId("status");
-const refresh = byId("refresh");
 const confirm = byId("confirm");
-const computerStatus = byId("computer-status");
-const hardware = byId("hardware");
-const pageTitle = byId("page-title");
-const monitorTarget = byId("monitor-target");
-const monitorStatus = byId("monitor-status");
-const monitorLayout = byId("monitor-layout");
-const monitorChips = byId("monitor-chips");
-const settingsTarget = byId("settings-target");
-const wakeNote = byId("wake-note");
+const settingsDialog = byId("settings");
+const toast = byId("toast");
+const wide = matchMedia("(min-width: 700px)");
 
-const PAGE_TITLES = { power: "Power", monitors: "Monitors", settings: "Settings" };
+const READING_EVERY = 2000;
+const LIST_EVERY = 15000;
 
 let computers = [];
+/** Address to the last reading of that computer. */
+const readings = new Map();
+let selected = null;
 let busy = false;
-let settings = {};
-let statusGeneration = 0;
-let statusTimer = 0;
-let lastHardware = null;
-let lastReading = null;
-let currentPage = "power";
 
+let settings = {};
 try {
   settings = JSON.parse(localStorage.getItem("ord-power-settings")) || {};
-  localStorage.removeItem("ord-power-session");
-  sessionStorage.removeItem("ord-power-session");
 } catch {
   // Settings are optional when browser storage is unavailable.
 }
-
 function saveSettings() {
-  const target = computers[device.selectedIndex];
-  if (!target) return;
-  settings.selected = target.address;
-  settings[target.address] = { mac: mac.value.trim(), port: port.value };
   try {
     localStorage.setItem("ord-power-settings", JSON.stringify(settings));
   } catch {
@@ -53,36 +31,12 @@ function saveSettings() {
   }
 }
 
-function showStatus(message, error = false) {
-  status.textContent = message;
-  status.dataset.error = error;
-}
-
-function selectedTarget() {
-  return computers[device.selectedIndex] || null;
-}
-
-function targetPort(target) {
-  if (!target) return 47820;
-  if (target.relay) return target.port;
-  return port.valueAsNumber || target.port;
-}
-
-function updateButtons() {
-  const target = selectedTarget();
-  for (const element of [device, sleep, restart, shutdown, refresh]) {
-    element.disabled = busy;
-  }
-  mac.disabled = port.disabled = wake.disabled = busy || !target || target.relay;
-}
-
 async function fetchPanel(path, body) {
-  const headers = {};
-  if (body !== undefined) headers["Content-Type"] = "application/json";
+  const post = body !== undefined;
   const response = await fetch("/power/" + path, {
-    method: body === undefined ? "GET" : "POST",
-    headers,
-    body: body === undefined ? undefined : JSON.stringify(body),
+    method: post ? "POST" : "GET",
+    headers: post ? { "Content-Type": "application/json" } : {},
+    body: post ? JSON.stringify(body) : undefined,
     mode: "same-origin",
     credentials: "omit",
     redirect: "error",
@@ -95,353 +49,409 @@ async function fetchPanel(path, body) {
   return response;
 }
 
-function formatBytes(bytes) {
-  if (bytes == null) return null;
-  const units = ["B", "KB", "MB", "GB", "TB"];
-  let value = bytes;
-  let unit = 0;
-  while (value >= 1024 && unit < units.length - 1) {
-    value /= 1024;
-    unit += 1;
-  }
-  const digits = value >= 10 || unit === 0 ? 0 : 1;
-  return value.toFixed(digits) + " " + units[unit];
+let toastTimer = 0;
+function say(message, error = false) {
+  clearTimeout(toastTimer);
+  toast.textContent = message;
+  toast.dataset.error = error;
+  toast.hidden = !message;
+  if (message) toastTimer = setTimeout(() => { toast.hidden = true; }, error ? 12000 : 5000);
+}
+toast.addEventListener("click", () => say(""));
+
+function icon(id) {
+  const svg = document.createElementNS("http://www.w3.org/2000/svg", "svg");
+  svg.setAttribute("class", "icon");
+  svg.setAttribute("aria-hidden", "true");
+  const use = document.createElementNS("http://www.w3.org/2000/svg", "use");
+  use.setAttribute("href", "#" + id);
+  svg.append(use);
+  return svg;
 }
 
-function tile(label, value) {
-  const el = document.createElement("div");
-  el.className = "tile";
-  const name = document.createElement("span");
-  name.className = "label";
-  name.textContent = label;
-  const reading = document.createElement("span");
-  reading.className = "value";
-  reading.textContent = value;
-  el.append(name, reading);
-  return el;
+// --------------------------------------------------------------- Computers
+
+const find = address => computers.find(computer => computer.address === address) ?? null;
+
+function portOf(computer) {
+  return computer.relay ? computer.port : Number(settings[computer.address]?.port) || computer.port;
 }
 
-function renderHardware(load, hw) {
-  const tiles = [];
-  if (load) {
-    const cpu = [];
-    if (load.cpu_percent != null) cpu.push(load.cpu_percent + "%");
-    if (load.cpu_celsius != null) cpu.push(load.cpu_celsius + "°C");
-    if (cpu.length) tiles.push(tile("CPU", cpu.join(" · ")));
-    const gpu = [];
-    if (load.gpu_percent != null) gpu.push(load.gpu_percent + "%");
-    if (load.gpu_celsius != null) gpu.push(load.gpu_celsius + "°C");
-    if (gpu.length) tiles.push(tile("GPU", gpu.join(" · ")));
-  }
-  if (hw) {
-    const used = formatBytes(hw.memory_used);
-    const total = formatBytes(hw.memory_total);
-    if (used && total) tiles.push(tile("Memory", used + " / " + total));
-    else if (total) tiles.push(tile("Memory", total));
-    if (hw.power_watts != null) {
-      const note = hw.power_note ? " · " + hw.power_note : "";
-      tiles.push(tile("Power", Math.round(hw.power_watts) + " W" + note));
-    }
-  }
-  hardware.replaceChildren(...tiles);
-  hardware.hidden = tiles.length === 0;
+/** A short word for what can be done with it, and the text for it. */
+function stateOf(computer) {
+  const reading = readings.get(computer.address);
+  if (reading?.error) return ["unknown", reading.error];
+  if (reading ? !reading.online : !computer.online) return ["offline", "Offline"];
+  if (!reading) return ["checking", "Checking…"];
+  if (!reading.reachable) return ["idle", "Not hosting"];
+  return reading.busy ? ["busy", "In use"] : ["ready", "Ready"];
 }
 
-function renderComputerStatus(reading, updating) {
-  computerStatus.hidden = false;
-  computerStatus.dataset.updating = updating ? "true" : "false";
-  if (!reading) {
-    computerStatus.textContent = updating ? "Updating…" : "";
-    if (!updating) hardware.hidden = true;
-    return;
-  }
-  let label;
-  if (!reading.online || reading.reason === "offline") {
-    label = "Offline";
-  } else if (!reading.reachable) {
-    label = "Online · Not hosting";
-  } else if (reading.busy) {
-    label = "Online · Hosting · Busy";
-  } else {
-    label = "Online · Hosting · Idle";
-  }
-  if (updating) label += " · Updating…";
-  computerStatus.textContent = label;
-  if (reading.load || reading.hardware) {
-    lastHardware = { load: reading.load, hardware: reading.hardware };
-    renderHardware(reading.load, reading.hardware);
-  } else if (!reading.reachable) {
-    lastHardware = null;
-    hardware.hidden = true;
-    hardware.replaceChildren();
-  } else if (lastHardware) {
-    renderHardware(lastHardware.load, lastHardware.hardware);
-  } else if (!updating) {
-    hardware.hidden = false;
-    hardware.replaceChildren(tile("Hardware", "Readings unavailable"));
-  }
+/** Sets only what changed, so a tap is never lost to a redraw. */
+function setText(element, text) {
+  if (element.textContent !== text) element.textContent = text;
 }
 
-function showDevice() {
-  const target = selectedTarget();
-  if (!target) return;
-  const saved = settings[target.address];
-  mac.value = saved?.mac ?? "";
-  port.value = saved?.port || target.port;
-  wakeNote.textContent = target.relay
-    ? "Relay selected — open this panel on another awake LAN computer to wake it."
-    : "";
-  const name = target.name + (target.relay ? " (relay)" : "");
-  monitorTarget.textContent = name;
-  settingsTarget.textContent = name;
-  updateButtons();
-  lastHardware = null;
-  lastReading = null;
-  connect.disabled = true;
-  void refreshComputerStatus();
-  if (currentPage === "monitors") renderMonitors(lastReading);
+function showState(element, computer) {
+  const [state, text] = stateOf(computer);
+  element.dataset.state = state;
+  setText(element.querySelector("span"), text);
 }
 
-function setPage(page) {
-  currentPage = page;
-  pageTitle.textContent = PAGE_TITLES[page] || page;
-  for (const section of document.querySelectorAll(".page")) {
-    section.hidden = section.dataset.page !== page;
-  }
-  for (const tab of document.querySelectorAll(".tab")) {
-    tab.classList.toggle("active", tab.dataset.tab === page);
-  }
-  if (page === "monitors") renderMonitors(lastReading);
-}
-
-function paintMonitorLayout(screens) {
-  monitorLayout.replaceChildren();
-  if (!screens?.length) {
-    monitorLayout.hidden = true;
-    return;
-  }
-  monitorLayout.hidden = false;
-  let minX = Infinity, minY = Infinity, maxX = -Infinity, maxY = -Infinity;
-  for (const screen of screens) {
-    minX = Math.min(minX, screen.x);
-    minY = Math.min(minY, screen.y);
-    maxX = Math.max(maxX, screen.x + screen.width);
-    maxY = Math.max(maxY, screen.y + screen.height);
-  }
-  const boundsW = Math.max(1, maxX - minX);
-  const boundsH = Math.max(1, maxY - minY);
-  const pad = 8;
-  const box = monitorLayout.getBoundingClientRect();
-  const innerW = Math.max(1, box.width - pad * 2);
-  const innerH = Math.max(1, box.height - pad * 2);
-  const scale = Math.min(innerW / boundsW, innerH / boundsH);
-  const offsetX = pad + (innerW - boundsW * scale) / 2;
-  const offsetY = pad + (innerH - boundsH * scale) / 2;
-  for (const screen of screens) {
-    const el = document.createElement("div");
-    el.className = "screen" + (screen.primary ? " primary" : "");
-    el.style.left = offsetX + (screen.x - minX) * scale + "px";
-    el.style.top = offsetY + (screen.y - minY) * scale + "px";
-    el.style.width = Math.max(24, screen.width * scale) + "px";
-    el.style.height = Math.max(16, screen.height * scale) + "px";
-    el.textContent = screen.name;
-    monitorLayout.append(el);
-  }
-}
-
-function renderMonitors(reading) {
-  const screens = reading?.displays?.screens || [];
-  if (!reading?.reachable) {
-    monitorStatus.textContent = reading?.online === false
-      ? "Computer is offline."
-      : "Computer Link is not hosting — monitors unavailable.";
-    monitorLayout.hidden = true;
-    monitorChips.hidden = true;
-    return;
-  }
-  if (!screens.length) {
-    monitorStatus.textContent = "Host has not reported monitors yet.";
-    monitorLayout.hidden = true;
-    monitorChips.hidden = true;
-  } else {
-    monitorStatus.textContent = screens.length + " display" + (screens.length === 1 ? "" : "s");
-    paintMonitorLayout(screens);
-    monitorChips.hidden = false;
-    monitorChips.replaceChildren(...screens.slice(0, 4).map(screen => {
-      const chip = document.createElement("span");
-      chip.className = "chip";
-      chip.textContent = screen.name
-        + " " + screen.width + "×" + screen.height
-        + (screen.primary ? " · primary" : "");
-      return chip;
+let rowsDrawn = "";
+function showList() {
+  const rows = byId("rows");
+  const key = JSON.stringify(computers.map(c => [c.address, c.name]));
+  if (key !== rowsDrawn) {
+    rowsDrawn = key;
+    rows.replaceChildren(...computers.map(computer => {
+      const item = document.createElement("li");
+      const row = document.createElement("button");
+      row.type = "button";
+      row.className = "row";
+      row.dataset.address = computer.address;
+      const words = document.createElement("span");
+      const name = document.createElement("b");
+      name.textContent = computer.name;
+      const state = document.createElement("span");
+      state.className = "state";
+      state.append(document.createElement("i"), document.createElement("span"));
+      words.append(name, state);
+      row.append(words, icon("i-next"));
+      row.addEventListener("click", () => open(computer.address));
+      item.append(row);
+      return item;
     }));
   }
-}
-
-async function refreshComputerStatus() {
-  const target = selectedTarget();
-  if (!target || document.hidden) {
-    computerStatus.hidden = true;
-    hardware.hidden = true;
-    return;
-  }
-  const generation = ++statusGeneration;
-  renderComputerStatus(null, true);
-  if (lastHardware) renderHardware(lastHardware.load, lastHardware.hardware);
-  try {
-    const path = "status?address=" + encodeURIComponent(target.address)
-      + "&port=" + encodeURIComponent(String(targetPort(target)));
-    const reading = await (await fetchPanel(path)).json();
-    if (generation !== statusGeneration) return;
-    lastReading = reading;
-    connect.disabled = !reading.reachable;
-    renderComputerStatus(reading, false);
-    if (currentPage === "monitors") renderMonitors(reading);
-  } catch (error) {
-    if (generation !== statusGeneration) return;
-    computerStatus.hidden = false;
-    computerStatus.dataset.updating = "false";
-    computerStatus.textContent = error.message || "Status unavailable.";
+  for (const row of rows.querySelectorAll(".row")) {
+    const computer = find(row.dataset.address);
+    showState(row.querySelector(".state"), computer);
+    row.toggleAttribute("data-off", stateOf(computer)[0] === "offline");
+    if (row.dataset.address === selected) row.setAttribute("aria-current", "true");
+    else row.removeAttribute("aria-current");
   }
 }
 
-function stopStatusPolling() {
-  if (statusTimer) {
-    clearInterval(statusTimer);
-    statusTimer = 0;
+function formatBytes(bytes) {
+  const units = ["B", "KB", "MB", "GB", "TB"];
+  let unit = 0;
+  while (bytes >= 1024 && unit < units.length - 1) {
+    bytes /= 1024;
+    unit++;
   }
+  return bytes.toFixed(bytes >= 10 || unit === 0 ? 0 : 1) + " " + units[unit];
 }
 
-function startStatusPolling() {
-  stopStatusPolling();
-  if (document.hidden) return;
-  statusTimer = setInterval(() => void refreshComputerStatus(), 2000);
+/** Label, value, smaller note and how full a bar is, for each reading. */
+function hardwareOf({ load, hardware } = {}) {
+  const rows = [];
+  for (const [label, part] of [["CPU", "cpu"], ["GPU", "gpu"]]) {
+    const percent = load?.[part + "_percent"];
+    const celsius = load?.[part + "_celsius"];
+    if (percent == null && celsius == null) continue;
+    rows.push(percent == null ? [label, celsius + " °C", "", null]
+      : [label, percent + "%", celsius == null ? "" : celsius + " °C", percent]);
+  }
+  const { memory_used: used, memory_total: total, power_watts: watts, power_note: note } = hardware ?? {};
+  if (total) {
+    rows.push(used == null ? ["Memory", formatBytes(total), "", null]
+      : ["Memory", formatBytes(used), "of " + formatBytes(total), used / total * 100]);
+  }
+  if (watts != null) rows.push(["Power", Math.round(watts) + " W", note ?? "", null]);
+  return rows;
 }
 
-async function loadComputers() {
-  showStatus("Loading computers…");
-  try {
-    computers = await (await fetchPanel("devices")).json();
-    device.replaceChildren(...computers.map(target => new Option(
-      target.name
-        + (target.relay ? " (relay)" : "")
-        + (target.online === false ? " · offline" : ""),
-      target.address,
-    )));
-    if (computers.some(target => target.address === settings.selected)) {
-      device.value = settings.selected;
+function showHardware(reading) {
+  const list = byId("readings");
+  const rows = reading?.reachable ? hardwareOf(reading) : [];
+  list.hidden = !rows.length;
+  list.replaceChildren(...rows.map(([label, value, note, percent]) => {
+    const box = document.createElement("div");
+    const term = document.createElement("dt");
+    term.textContent = label;
+    const amount = document.createElement("dd");
+    amount.append(value);
+    if (note) {
+      const small = document.createElement("small");
+      small.textContent = note;
+      amount.append(small);
     }
-    const relay = computers.find(target => target.relay);
-    byId("relay").textContent = relay ? "Relay · " + relay.name : "";
-    showDevice();
-    showStatus("");
-    startStatusPolling();
-  } catch (error) {
-    stopStatusPolling();
-    showStatus(error.message, true);
-  }
+    if (percent != null) {
+      const bar = document.createElement("progress");
+      bar.max = 100;
+      bar.value = percent;
+      bar.toggleAttribute("data-hot", percent >= 90);
+      bar.setAttribute("aria-label", label);
+      amount.append(bar);
+    }
+    box.append(term, amount);
+    return box;
+  }));
 }
 
-async function send(action) {
-  const target = selectedTarget();
-  if (busy || !target || (action === "wake" && target.relay)) return;
-  const address = target.address;
-  const macAddress = mac.value.trim();
-  const chosenPort = action === "wake" || target.relay ? target.port : port.valueAsNumber;
-  if (action === "wake" && !/^[\da-f]{2}([:-])(?:[\da-f]{2}\1){4}[\da-f]{2}$/i.test(macAddress)) {
-    showStatus("Enter the wired adapter’s MAC in Settings.", true);
-    setPage("settings");
-    mac.focus();
-    return;
+let screensDrawn = "";
+function showComputer() {
+  const computer = find(selected);
+  byId("computer").hidden = !computer;
+  if (!computer) return;
+  const reading = readings.get(selected);
+  const [state] = stateOf(computer);
+  setText(byId("name"), computer.name);
+  showState(byId("state"), computer);
+
+  const screens = reading?.reachable ? reading.displays?.screens ?? [] : [];
+  const box = byId("screens");
+  box.hidden = !screens.length;
+  const key = JSON.stringify([selected, screens]);
+  if (key !== screensDrawn) {
+    screensDrawn = key;
+    if (screens.length) drawScreens(box, screens, { label: "Connect to", pick: screen => connectTo(screen) });
   }
-  if (!Number.isInteger(chosenPort) || chosenPort < 1 || chosenPort > 65535) {
-    showStatus("Enter a Computer Link port from 1 to 65535 in Settings.", true);
-    setPage("settings");
-    port.focus();
-    return;
+
+  // A sleeping computer can look online for a while, so waking it stays
+  // available until it answers.
+  const asleep = (state === "offline" || state === "idle") && !computer.relay;
+  const hints = {
+    offline: computer.relay ? "" : "It’s off, asleep or not connected to Tailscale.",
+    idle: "It’s online, but Computer Link isn’t hosting there. Start hosting on that computer, or wake it if it’s asleep.",
+    busy: "Someone is using this desktop. Connecting takes it over.",
+    ready: screens.length > 1 ? "Tap a screen to connect to it." : "",
+  };
+  setText(byId("hint"), hints[state] ?? "");
+  byId("hint").hidden = !hints[state];
+
+  connect.hidden = !reading?.reachable && !asleep;
+  setText(connect, asleep ? "Wake" : state === "busy" ? "Take over" : "Connect");
+  connect.disabled = busy;
+  for (const item of document.querySelectorAll("[data-power]")) {
+    item.hidden = state === "offline";
+    item.firstElementChild.disabled = busy;
   }
-  saveSettings();
-  busy = true;
-  updateButtons();
-  showStatus("Sending request…");
+  byId("setup-group").hidden = computer.relay;
+  byId("relay-note").hidden = !computer.relay;
+  showHardware(reading);
+}
+
+function show() {
+  app.dataset.view = selected ? "detail" : "list";
+  showList();
+  showComputer();
+}
+
+// ------------------------------------------------- Choosing (in the address)
+
+function open(address) {
+  if (selected === address) return;
+  const url = "/power/#" + address;
+  if (wide.matches) history.replaceState(null, "", url);
+  else history.pushState(null, "", url);
+  route();
+}
+
+function route() {
+  const before = selected;
+  selected = find(location.hash.slice(1))?.address ?? null;
+  if (!selected && wide.matches && computers.length) {
+    selected = find(settings.selected)?.address ?? (computers.find(c => c.online) ?? computers[0]).address;
+  }
+  if (selected && selected !== settings.selected) {
+    settings.selected = selected;
+    saveSettings();
+  }
+  if (selected !== before) {
+    byId("detail").scrollTop = 0;
+    readSelected();
+  }
+  show();
+}
+
+byId("back").addEventListener("click", () => {
+  history.replaceState(null, "", "/power/");
+  route();
+});
+window.addEventListener("popstate", route);
+window.addEventListener("hashchange", route);
+wide.addEventListener("change", route);
+
+// ---------------------------------------------------------------- Readings
+
+const reading = new Set();
+async function read(computer) {
+  const { address } = computer;
+  if (reading.has(address)) return;
+  reading.add(address);
   try {
-    const response = await fetchPanel("request", {
-      action,
-      address,
-      port: chosenPort,
-      mac: macAddress,
-    });
-    showStatus(await response.text());
+    const port = portOf(computer);
+    const result = await (await fetchPanel(`status?address=${encodeURIComponent(address)}&port=${port}`)).json();
+    // Keep the last hardware readings when one is missed.
+    if (result.reachable && !result.load) {
+      const last = readings.get(address);
+      result.load = last?.load;
+      result.hardware ??= last?.hardware;
+    }
+    readings.set(address, result);
   } catch (error) {
-    showStatus(error.status ? error.message
+    readings.set(address, { error: error.status ? error.message : "Can’t reach the panel" });
+  } finally {
+    reading.delete(address);
+  }
+  show();
+}
+
+let selectedTimer = 0;
+async function readSelected() {
+  clearTimeout(selectedTimer);
+  const computer = find(selected);
+  if (!computer || document.hidden) return;
+  const { address } = computer;
+  await read(computer);
+  if (selected !== address) return;
+  clearTimeout(selectedTimer);
+  selectedTimer = setTimeout(readSelected, READING_EVERY);
+}
+
+let listTimer = 0;
+let loading = 0;
+async function loadComputers() {
+  clearTimeout(listTimer);
+  if (document.hidden) return;
+  const mine = ++loading;
+  const note = byId("list-note");
+  try {
+    const found = await (await fetchPanel("devices")).json();
+    if (mine !== loading) return;
+    found.sort((a, b) => b.online - a.online);
+    const first = !computers.length;
+    computers = found;
+    for (const computer of computers) if (!computer.online) readings.delete(computer.address);
+    note.hidden = computers.length > 1;
+    note.textContent = "To see other computers here, install Computer Link on them and sign in to the same Tailscale account.";
+    route();
+    if (first) say("");
+    // The selected one is read more often by `readSelected`.
+    for (const computer of computers) {
+      if (computer.online && computer.address !== selected) void read(computer);
+    }
+  } catch (error) {
+    if (mine !== loading) return;
+    const why = error.status ? error.message : "Can’t reach the panel. Check that Tailscale is on.";
+    note.hidden = computers.length > 0;
+    note.textContent = why;
+    if (computers.length) say(why, true);
+  }
+  listTimer = setTimeout(loadComputers, LIST_EVERY);
+}
+
+byId("refresh").addEventListener("click", () => {
+  say("");
+  void loadComputers();
+});
+document.addEventListener("visibilitychange", () => {
+  if (document.hidden) return;
+  void loadComputers();
+  void readSelected();
+});
+
+// ----------------------------------------------------------------- Actions
+
+function connectTo(screen) {
+  const computer = find(selected);
+  if (!computer) return;
+  const query = new URLSearchParams({ address: computer.address, port: portOf(computer), name: computer.name });
+  if (screen) query.set("screen", screen.index);
+  location.href = "/power/desktop?" + query;
+}
+
+const MAC = /^[\da-f]{2}([:-])(?:[\da-f]{2}\1){4}[\da-f]{2}$/i;
+
+async function send(computer, action) {
+  if (busy) return;
+  const mac = settings[computer.address]?.mac ?? "";
+  if (action === "wake" && !MAC.test(mac)) return editSettings(computer, true);
+  busy = true;
+  show();
+  say("Sending…");
+  try {
+    const port = action === "wake" ? computer.port : portOf(computer);
+    const response = await fetchPanel("request", { action, address: computer.address, port, mac });
+    say(await response.text());
+  } catch (error) {
+    say(error.status ? error.message
       : "The connection dropped. The request may have taken effect. Check the computer before trying again.", true);
   } finally {
     busy = false;
-    updateButtons();
+    show();
   }
 }
 
+let confirmed = null;
 function ask(action, label) {
-  const target = selectedTarget();
-  if (busy || !target) return;
-  byId("confirm-title").textContent = label + " " + target.name + "?";
-  byId("confirm-note").textContent = target.relay
-    ? "Save your work first. The power panel will be unavailable while this relay is offline."
-    : "Save your work first. Active sessions and file transfers will end.";
+  const computer = find(selected);
+  if (busy || !computer) return;
+  byId("confirm-title").textContent = `${label} ${computer.name}?`;
+  byId("confirm-note").textContent = computer.relay
+    ? "Save your work first. The panel won’t work until this computer is back."
+    : "Save your work first. Open desktops and file transfers will end.";
   const button = byId("confirm-action");
-  button.onclick = () => confirm.close("confirm");
   button.textContent = label;
   button.className = action === "sleep" ? "primary" : "danger";
-  confirm.returnValue = "cancel";
-  confirm.addEventListener("close", () => {
-    if (confirm.returnValue === "confirm") void send(action);
-  }, { once: true });
+  confirmed = () => send(computer, action);
   confirm.showModal();
 }
+byId("confirm-action").addEventListener("click", () => {
+  confirm.close();
+  void confirmed();
+});
 
-byId("confirm-cancel").addEventListener("click", () => confirm.close("cancel"));
-device.addEventListener("change", () => {
-  showDevice();
+let editing = null;
+function editSettings(computer, forWake = false) {
+  editing = { computer, forWake };
+  const saved = settings[computer.address];
+  byId("settings-title").textContent = forWake ? `Set up waking ${computer.name}` : `${computer.name} settings`;
+  byId("mac").value = saved?.mac ?? "";
+  byId("port").value = portOf(computer);
+  byId("port-note").textContent = `Normally ${computer.port}.`;
+  byId("settings-save").textContent = forWake ? "Save and wake" : "Save";
+  byId("settings-error").textContent = "";
+  settingsDialog.showModal();
+}
+byId("settings-form").addEventListener("submit", event => {
+  event.preventDefault();
+  const { computer, forWake } = editing;
+  const mac = byId("mac").value.trim();
+  const port = Number(byId("port").value);
+  const wrong = (id, text) => {
+    byId("settings-error").textContent = text;
+    byId(id).focus();
+  };
+  if ((mac || forWake) && !MAC.test(mac)) return wrong("mac", "Enter a MAC address like 00:11:22:33:44:55.");
+  if (!Number.isInteger(port) || port < 1 || port > 65535) return wrong("port", "Enter a port from 1 to 65535.");
+  settings[computer.address] = { mac, port };
   saveSettings();
-  showStatus("");
+  settingsDialog.close();
+  if (forWake) void send(computer, "wake");
+  else void readSelected();
 });
-mac.addEventListener("change", saveSettings);
-port.addEventListener("change", () => {
-  saveSettings();
-  void refreshComputerStatus();
-});
-connect.addEventListener("click", () => {
-  const target = selectedTarget();
-  if (!target) return;
-  const query = new URLSearchParams({
-    address: target.address,
-    port: String(targetPort(target)),
-    name: target.name,
+
+for (const dialog of [confirm, settingsDialog]) {
+  dialog.querySelector("[data-close]").addEventListener("click", () => dialog.close());
+  // A tap outside lands on the dialog's backdrop.
+  dialog.addEventListener("click", event => {
+    const box = dialog.getBoundingClientRect();
+    const inside = event.clientX >= box.left && event.clientX <= box.right && event.clientY >= box.top && event.clientY <= box.bottom;
+    if (event.target === dialog && !inside) dialog.close();
   });
-  location.href = "/power/desktop?" + query;
-});
-wake.addEventListener("click", () => void send("wake"));
-sleep.addEventListener("click", () => ask("sleep", "Sleep"));
-restart.addEventListener("click", () => ask("restart", "Restart"));
-shutdown.addEventListener("click", () => ask("shutdown", "Shut down"));
-refresh.addEventListener("click", () => void loadComputers());
-for (const tab of document.querySelectorAll(".tab")) {
-  tab.addEventListener("click", () => setPage(tab.dataset.tab));
 }
 
-document.addEventListener("visibilitychange", () => {
-  if (document.hidden) stopStatusPolling();
-  else {
-    startStatusPolling();
-    void refreshComputerStatus();
-  }
+connect.addEventListener("click", () => {
+  const computer = find(selected);
+  if (!computer) return;
+  if (readings.get(selected)?.reachable) connectTo();
+  else void send(computer, "wake");
 });
+byId("sleep").addEventListener("click", () => ask("sleep", "Sleep"));
+byId("restart").addEventListener("click", () => ask("restart", "Restart"));
+byId("shutdown").addEventListener("click", () => ask("shutdown", "Shut down"));
+byId("setup").addEventListener("click", () => editSettings(find(selected)));
 
-window.addEventListener("resize", () => {
-  if (currentPage === "monitors" && lastReading?.displays?.screens) {
-    paintMonitorLayout(lastReading.displays.screens);
-  }
-});
-
-setPage("power");
 void loadComputers();

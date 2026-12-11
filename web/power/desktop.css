@@ -1,11 +1,4 @@
-:root {
-  color-scheme: dark;
-  font-family: system-ui, sans-serif;
-  background: #000;
-  color: #eff3ff;
-}
-* { box-sizing: border-box; -webkit-tap-highlight-color: transparent; }
-[hidden] { display: none !important; }
+:root { background: #000; --bar: var(--rail); }
 html, body {
   position: fixed;
   inset: 0;
@@ -24,27 +17,27 @@ html, body {
   height: 100%;
   display: flex;
   flex-direction: column;
-  padding: env(safe-area-inset-top) env(safe-area-inset-right) 0 env(safe-area-inset-left);
+  padding: var(--top) var(--right) 0 var(--left);
 }
-#stage {
-  position: relative;
-  flex: 1 1 auto;
-  min-height: 0;
-  overflow: hidden;
-  touch-action: none;
-}
+
+/* ---------------------------------------------------------------- Picture */
+
+#stage { position: relative; flex: 1 1 auto; min-width: 0; min-height: 0; overflow: hidden; touch-action: none; }
 #video { position: absolute; top: 0; left: 0; object-fit: fill; pointer-events: none; }
 #pointer { position: absolute; top: 0; left: 0; transform-origin: 0 0; pointer-events: none; }
-#stats {
+/* Shows that a hold has taken, under the finger. */
+#ring {
   position: absolute;
-  top: 0;
-  left: 0;
-  margin: 0;
-  padding: .3rem .5rem;
-  background: #000b;
-  font: 12px ui-monospace, monospace;
+  top: -36px;
+  left: -36px;
+  width: 72px;
+  height: 72px;
+  border: 3px solid var(--accent);
+  border-radius: 50%;
   pointer-events: none;
 }
+#stats { position: absolute; top: 0; left: 0; padding: .3rem .5rem; background: #000b; font: 12px ui-monospace, monospace; pointer-events: none; }
+#fit { position: absolute; top: 8px; left: 50%; translate: -50% 0; background: #1d2025e6; font-size: .9rem; border-radius: 22px; }
 #overlay {
   position: absolute;
   inset: 0;
@@ -57,55 +50,77 @@ html, body {
   background: #000c;
   text-align: center;
 }
-#state { margin: 0; max-width: 26rem; overflow-wrap: anywhere; }
-button, select {
-  min-height: 44px;
-  min-width: 44px;
-  padding: 0 .85rem;
-  border: 0;
-  border-radius: 10px;
-  background: #232a36;
-  color: inherit;
-  font: inherit;
-  touch-action: manipulation;
-}
-button:active { background: #35405a; }
-#again { background: #2f6df6; }
+#state { max-width: 26rem; overflow-wrap: anywhere; }
+
+/* ----------------------------------------------------------- Bar and keys */
+
 #bar {
-  flex: 0 0 auto;
+  flex: none;
   display: flex;
-  gap: .4rem;
-  padding: .3rem .4rem max(.3rem, env(safe-area-inset-bottom));
-  background: #11151c;
+  padding: 2px 4px max(4px, var(--bottom));
+  margin: 0 calc(-1 * var(--right)) 0 calc(-1 * var(--left));
+  background: var(--bar);
 }
-#keyboard { margin-left: auto; }
-#monitor { min-width: 0; max-width: 9rem; font-size: 16px; }
-#keys {
-  flex: 0 0 auto;
+#bar button {
+  flex: 1;
   display: flex;
-  gap: .3rem;
-  padding: .3rem .4rem 0;
-  overflow-x: auto;
-  background: #11151c;
-  scrollbar-width: none;
+  flex-direction: column;
+  align-items: center;
+  justify-content: center;
+  gap: 1px;
+  min-width: 44px;
+  min-height: 52px;
+  padding: 0 2px;
+  background: none;
+  color: var(--muted);
+  font-size: 11px;
 }
-#keys button { flex: 0 0 auto; padding: 0 .7rem; touch-action: pan-x; }
-#keys [data-state="armed"] { background: #2f6df6; }
-#keys [data-state="locked"] { background: #2f6df6; box-shadow: inset 0 -3px #fff; }
+#bar button:active { background: var(--hover); color: var(--text); }
+
+#keys { flex: none; display: flex; gap: 6px; padding: 6px max(6px, var(--right)) 6px max(6px, var(--left)); margin: 0 calc(-1 * var(--right)) 0 calc(-1 * var(--left)); background: var(--bar); }
+#keys button { flex: 0 0 auto; padding: 0 .75rem; font-size: 16px; touch-action: pan-x; }
+#keys > div { display: flex; gap: 6px; overflow-x: auto; scrollbar-width: none; }
+#keys [data-state="armed"], #keys [data-state="locked"] { background: var(--accent); color: var(--ink); }
+#keys [data-state="locked"] { box-shadow: inset 0 -4px #fff; }
 .typing #bar { display: none; }
-.typing #keys { padding-bottom: .3rem; }
-#done { position: sticky; left: 0; background: #2f6df6; }
+/* An iPad with a keyboard attached has no on-screen one to sit on. */
+.typing:not(.covered) #keys { padding-bottom: max(6px, var(--bottom)); }
+
 /* Kept on screen, or iOS scrolls the page to reach it. */
-#typing {
-  position: absolute;
-  top: 40%;
-  left: 0;
-  width: 1px;
-  height: 1px;
-  padding: 0;
-  border: 0;
-  opacity: 0;
-  font-size: 16px;
-  resize: none;
-  pointer-events: none;
+#typing { position: absolute; top: 40%; left: 0; width: 1px; height: 1px; padding: 0; border: 0; opacity: 0; font-size: 16px; resize: none; pointer-events: none; }
+
+/* ----------------------------------------------------------------- Sheets */
+
+dialog .screens { --max-height: 220px; margin-top: 1rem; }
+.switch { display: grid; grid-template-columns: 1fr 1fr; margin-top: 1rem; padding: 3px; border-radius: 14px; background: var(--bg); }
+.switch button { background: none; border-radius: 11px; color: var(--muted); }
+.switch [aria-pressed="true"] { background: var(--selected); color: var(--text); font-weight: 600; }
+#gestures { margin-top: .75rem; }
+#gestures div { display: flex; justify-content: space-between; gap: 1rem; padding: .5rem 0; }
+#gestures div + div { border-top: 1px solid var(--line); }
+#gestures dt { color: var(--muted); }
+#gestures dd { text-align: right; }
+#shortcuts { display: grid; grid-template-columns: 1fr 1fr; gap: 6px; margin-top: 1rem; }
+#shortcuts button { padding: 0 .5rem; }
+
+/* iPad: the words sit beside the icons. */
+@media (min-width: 700px) and (min-height: 501px) {
+  #bar { gap: 4px; padding: 6px 8px max(6px, var(--bottom)); }
+  #bar button { flex: none; flex-direction: row; gap: 8px; min-height: 44px; padding: 0 14px; font-size: 15px; }
+  #keyboard { margin-left: auto; }
+  dialog { inset: auto 0 calc(var(--bottom) + 72px); margin: 0 auto; }
+}
+
+/* A phone on its side: the bar stands beside the picture, where a wide screen
+   leaves room, and takes the edge without the camera cut-out. */
+@media (min-aspect-ratio: 1/1) and (max-height: 500px) {
+  #app:not(.typing) { flex-direction: row; }
+  #app:not(.typing)[data-rail="right"] { padding-right: 0; }
+  #app:not(.typing)[data-rail="left"] { flex-direction: row-reverse; padding-left: 0; }
+  #bar { flex-direction: column; width: max(52px, var(--right)); margin: 0; padding: 14px 0; align-items: center; background: none; }
+  #bar button { flex: none; width: 48px; min-height: 48px; }
+  #bar span { display: none; }
+  #keyboard { margin-top: auto; }
+  dialog { inset: 8px calc(max(52px, var(--right)) + 8px) 8px auto; width: 22rem; max-height: none; margin: 0; height: fit-content; max-height: calc(100% - 16px); padding: 1rem; border-radius: 20px; }
+  body:has([data-rail="left"]) dialog { inset: 8px auto 8px calc(max(52px, var(--left)) + 8px); }
 }

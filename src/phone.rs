@@ -469,6 +469,21 @@ impl Site {
                 "text/css; charset=utf-8",
                 include_str!("../web/power/app.css"),
             ),
+            (&Method::GET, "/power/screens.js") => response(
+                StatusCode::OK,
+                "text/javascript; charset=utf-8",
+                include_str!("../web/power/screens.js"),
+            ),
+            (&Method::GET, "/power/base.css") => response(
+                StatusCode::OK,
+                "text/css; charset=utf-8",
+                include_str!("../web/power/base.css"),
+            ),
+            (&Method::GET, "/power/icon.png") => response(
+                StatusCode::OK,
+                "image/png",
+                include_bytes!("../chrome-extension/icons/128.png").as_slice(),
+            ),
             (&Method::GET, "/power/desktop") => response(
                 StatusCode::OK,
                 "text/html; charset=utf-8",
@@ -845,7 +860,7 @@ fn response(
         .header(header::X_FRAME_OPTIONS, "DENY")
         .header(
             header::CONTENT_SECURITY_POLICY,
-            "default-src 'none'; script-src 'self'; style-src 'self'; connect-src 'self'; base-uri 'none'; frame-ancestors 'none'; form-action 'none'",
+            "default-src 'none'; script-src 'self'; style-src 'self'; connect-src 'self'; img-src 'self'; base-uri 'none'; frame-ancestors 'none'; form-action 'none'",
         )
         .header(
             "permissions-policy",

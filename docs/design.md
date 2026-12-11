@@ -55,7 +55,7 @@ partly tested. The Windows host and client are experimental and untested.
 | `src/power.rs`, `src/gui/power.rs` | Power requests, Wake-on-LAN broadcasts, and the launcher's per-device controls, including the **Wake** button that replaces **Connect** for an offline device with a saved MAC address, and the Power dialog's watch on the device list for the computer coming online or going offline afterwards |
 | `src/gui/internet_sharing.rs`, `src/gui/internet_sharing/{linux,windows}.rs` | Launcher toggle that shares internet on a dedicated Ethernet port. Linux: reads and manages a persistent NetworkManager shared IPv4 profile per port through `nmcli`. NetworkManager provides DHCP, DNS and NAT and autoconnects after reboot, and turning sharing off deletes the profile. Windows: Internet Connection Sharing through the `HNetCfg.HNetShare` COM object in an elevated PowerShell. The uplink is the adapter with the lowest-metric IPv4 default route (not Tailscale). It sets `EnableRebootPersistConnection` and starts the SharedAccess service automatically. Status is read without elevation: a port is shared when its saved TCP/IP settings hold the ICS scope address. Both refuse only the port that carries the preferred non-VPN IPv4 default route, so a port with a backup gateway can still be shared. On Linux the dialog warns when ufw is on with its default forward policy, which drops the shared traffic. |
 | `src/phone/desktop.rs`, `web/power/desktop.*` | A computer's desktop in a phone's browser: joins the host as a viewer and passes its H.264 and Opus on over WebRTC |
-| `src/phone.rs`, `src/phone/status.rs`, `src/gui/phone.rs`, `web/power/` | Tailscale HTTP phone controller (whois same-owner auth): fixed no-scroll pages for Power, Monitors (layout), and Settings; selected-computer status (Probe + Load + displays) |
+| `src/phone.rs`, `src/phone/status.rs`, `src/gui/phone.rs`, `web/power/` | Tailscale HTTP phone controller (whois same-owner auth): a computer list and a page per computer, for iPhone and iPad; selected-computer status (Probe + Load + displays) |
 | `src/proto.rs`, `src/profile.rs` | Wire framing and remote mode policies (`Work`, `Game`, hidden `Video`): encoder tier and bitrate bounds, pacer thresholds, transport send window, viewer reorder grace, and playback policy |
 | `src/routes.rs` | The "Connect over" choice for each other computer (`routes.json`, shared by the launcher and the host process), swapped with that computer on every launcher probe (`RouteNote`) so both keep the newer one |
 | `src/media.rs`, `src/host/`, `src/client.rs` | Desktop capture, audio, input (`host/input.rs`), clipboard (`host/clipboard.rs`), update propagation (`host/updates.rs`), GUI launch (`host/launch.rs`), and playback, including the viewer's contrast and color on an OpenGL sink |
@@ -660,16 +660,19 @@ LAN and public addresses). The server checks the exact origin and JSON content
 type for POSTs. The browser keeps the selected computer, its Computer Link port
 and its Wake-on-LAN MAC address in local storage.
 
-The browser is a fixed, no-scroll controller with bottom tabs for **Power**,
-**Monitors**, and **Settings**. Power keeps computer select, status, hardware
-tiles and power actions. Monitors shows the host display layout from Probe.
-Settings holds MAC address and port. The panel
+On an iPhone the page shows a list of computers, then the chosen one
+(`/power/#<address>`). From 700 points wide, as on an iPad, both stay side by
+side. A computer's page draws its screens to scale (`screens.js`, shared with
+the desktop page), and tapping one opens the desktop on it. Below are the
+hardware readings and power actions, and a sheet for the MAC address and port.
+The colours in `base.css` are the launcher's (`src/gui/theme.rs`). The panel
 lists same-owner computers from Tailscale, including offline ones, with each
 row's Tailscale `online` flag. For the selected computer,
 `GET /power/status?address=&port=` has the relay Probe that host over QUIC
 (5 s budget) and, when Probe succeeds, take one `Load` reading (`HostLoad` +
 `HostHardware`, no Activity list) and include `HostDisplays`. The browser polls that endpoint
-about every two seconds while the tab is visible.
+two seconds after each answer while the tab is visible, and reads the list
+and the other online computers every 15 seconds.
 Sleep, shutdown and restart run locally for the relay or use the target's power
 agent over HTTP. The native endpoint requires a non-safelisted identifying
 header, accepts no browser Origin, and uses the same-owner Tailscale check
@@ -703,6 +706,9 @@ use that.
   500 ms it skips to a keyframe.
 - **Input.** JSON on the data channel becomes `Input` messages. The page moves
   its own pointer, drawn from the host's shapes, and sends absolute positions.
+- **Touch.** An iPhone starts as a trackpad and an iPad with direct touch; the
+  choice is kept in local storage. The toolbar is under the picture, or beside
+  it on a phone held sideways, on the side without the camera cut-out.
 - The service doesn't restart onto a new version while a desktop is open.
 
 ## Host lifecycle and launcher

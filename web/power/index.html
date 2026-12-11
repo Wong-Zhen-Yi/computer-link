@@ -3,73 +3,93 @@
 <head>
   <meta charset="utf-8">
   <meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
-  <meta name="theme-color" content="#11151c">
+  <meta name="theme-color" content="#0f1113">
   <meta name="apple-mobile-web-app-capable" content="yes">
   <meta name="apple-mobile-web-app-status-bar-style" content="black-translucent">
-  <title>Computer Link Power</title>
+  <title>Computer Link</title>
+  <link rel="apple-touch-icon" href="/power/icon.png">
+  <link rel="icon" href="/power/icon.png">
+  <link rel="stylesheet" href="/power/base.css">
   <link rel="stylesheet" href="/power/app.css">
+  <script src="/power/screens.js" defer></script>
   <script src="/power/app.js" defer></script>
 </head>
 <body>
-  <div class="app">
-    <header class="top">
-      <span class="brand">Computer Link</span>
-      <h1 id="page-title">Power</h1>
-      <p id="relay"></p>
-    </header>
+  <svg hidden>
+    <symbol id="i-back" viewBox="0 0 24 24"><path d="M15 5l-7 7 7 7"/></symbol>
+    <symbol id="i-next" viewBox="0 0 24 24"><path d="M9 6l6 6-6 6"/></symbol>
+    <symbol id="i-reload" viewBox="0 0 24 24"><path d="M19.5 12a7.5 7.5 0 1 1-2.2-5.3L19.5 9M19.5 4v5h-5"/></symbol>
+    <symbol id="i-sleep" viewBox="0 0 24 24"><path d="M20 14.5A8.5 8.5 0 0 1 9.5 4 8.5 8.5 0 1 0 20 14.5z"/></symbol>
+    <symbol id="i-restart" viewBox="0 0 24 24"><path d="M4.5 12a7.5 7.5 0 1 0 2.2-5.300L4.5 9M4.5 4v5h5"/></symbol>
+    <symbol id="i-power" viewBox="0 0 24 24"><path d="M12 3v8M6.7 6.7a7.5 7.5 0 1 0 10.6 0"/></symbol>
+    <symbol id="i-settings" viewBox="0 0 24 24"><path d="M4 7h9M19 7h1M4 17h1M11 17h9"/><circle cx="16" cy="7" r="2.5"/><circle cx="8" cy="17" r="2.5"/></symbol>
+  </svg>
 
-    <div class="pages">
-      <section class="page" id="page-power" data-page="power">
-        <label class="field-label" for="device">Computer</label>
-        <select id="device"></select>
-        <p id="computer-status" class="computer-status" hidden></p>
-        <button class="primary connect" id="connect" type="button" disabled>Connect</button>
-        <div id="hardware" class="hardware" hidden></div>
-        <div class="actions">
-          <button id="wake" type="button">Wake</button>
-          <button id="sleep" type="button">Sleep…</button>
-          <button id="restart" type="button">Restart…</button>
-          <button class="danger" id="shutdown" type="button">Shut down…</button>
-        </div>
-        <p id="wake-note" class="hint"></p>
-      </section>
-
-      <section class="page" id="page-monitors" data-page="monitors" hidden>
-        <p id="monitor-target" class="computer-status"></p>
-        <p id="monitor-status" class="hint"></p>
-        <div id="monitor-layout" class="monitor-layout" hidden></div>
-        <div id="monitor-chips" class="monitor-chips" hidden></div>
-      </section>
-
-      <section class="page" id="page-settings" data-page="settings" hidden>
-        <p id="settings-target" class="computer-status"></p>
-        <div id="network-fields">
-          <label class="field-label" for="mac">Wired adapter MAC</label>
-          <input id="mac" type="text" placeholder="00:11:22:33:44:55" maxlength="17" autocapitalize="off" spellcheck="false">
-          <label class="field-label" for="port">Computer Link port</label>
-          <input id="port" type="number" min="1" max="65535" inputmode="numeric">
-        </div>
-        <p class="hint">Wake needs the target’s wired MAC. Port defaults to the device list.</p>
-        <button id="refresh" type="button">Reload computers</button>
-      </section>
-    </div>
-
-    <p id="status" role="status" aria-live="polite"></p>
-
-    <nav class="tabs" aria-label="Panel pages">
-      <button type="button" class="tab active" data-tab="power">Power</button>
-      <button type="button" class="tab" data-tab="monitors">Monitors</button>
-      <button type="button" class="tab" data-tab="settings">Settings</button>
+  <div id="app" data-view="list">
+    <nav id="list" aria-label="Computers">
+      <header>
+        <h1>Computers</h1>
+        <button id="refresh" class="round" type="button" aria-label="Reload computers"><svg class="icon"><use href="#i-reload"/></svg></button>
+      </header>
+      <ul id="rows"></ul>
+      <p id="list-note" role="status">Looking for your computers…</p>
     </nav>
+
+    <main id="detail">
+      <div id="computer" hidden>
+        <header>
+          <button id="back" class="round" type="button" aria-label="All computers"><svg class="icon"><use href="#i-back"/></svg></button>
+          <div>
+            <h1 id="name"></h1>
+            <p id="state" class="state"><i></i><span></span></p>
+          </div>
+        </header>
+
+        <div id="screens" class="screens" hidden></div>
+        <p id="hint" hidden></p>
+        <button id="connect" class="primary" type="button" hidden></button>
+
+        <dl id="readings" aria-label="Hardware" hidden></dl>
+
+        <ul class="group">
+          <li data-power><button id="sleep" type="button"><svg class="icon"><use href="#i-sleep"/></svg>Sleep</button></li>
+          <li data-power><button id="restart" type="button"><svg class="icon"><use href="#i-restart"/></svg>Restart</button></li>
+          <li data-power><button id="shutdown" class="danger" type="button"><svg class="icon"><use href="#i-power"/></svg>Shut down</button></li>
+        </ul>
+        <ul class="group" id="setup-group">
+          <li><button id="setup" type="button"><svg class="icon"><use href="#i-settings"/></svg>Wake and port settings<svg class="icon chevron"><use href="#i-next"/></svg></button></li>
+        </ul>
+        <p id="relay-note" hidden>This computer runs the panel. While it sleeps or is off, the panel doesn’t work.</p>
+      </div>
+    </main>
+
+    <p id="toast" role="status" aria-live="polite" hidden></p>
   </div>
 
   <dialog id="confirm" aria-labelledby="confirm-title" aria-describedby="confirm-note">
     <h2 id="confirm-title"></h2>
     <p id="confirm-note"></p>
-    <div class="actions">
-      <button id="confirm-cancel" type="button" autofocus>Cancel</button>
+    <div class="choices">
       <button id="confirm-action" type="button"></button>
+      <button data-close type="button" autofocus>Cancel</button>
     </div>
+  </dialog>
+
+  <dialog id="settings" aria-labelledby="settings-title">
+    <form id="settings-form" novalidate>
+      <h2 id="settings-title"></h2>
+      <label for="mac">MAC address</label>
+      <input id="mac" type="text" placeholder="00:11:22:33:44:55" maxlength="17" autocapitalize="off" autocorrect="off" autocomplete="off" spellcheck="false" aria-describedby="mac-note">
+      <p id="mac-note">For waking it. Use the address of its wired network adapter.</p>
+      <label for="port">Computer Link port</label>
+      <input id="port" type="text" inputmode="numeric" maxlength="5" autocomplete="off" aria-describedby="port-note">
+      <p id="port-note"></p>
+      <p id="settings-error" role="alert"></p>
+      <div class="choices">
+        <button id="settings-save" class="primary" type="submit">Save</button>
+        <button data-close type="button">Cancel</button>
+      </div>
+    </form>
   </dialog>
 </body>
 </html>
