@@ -843,6 +843,15 @@ async fn supervise_until_replaced(login: bool) -> Result<Option<Program>> {
     if login && current_login.is_some() && stopped_this_login(&dir) {
         return Ok(None);
     }
+    // A restart onto a new version also comes here, and must leave displays
+    // moved since the sign-in alone.
+    let new_login = login
+        && current_login.as_ref().is_some_and(|id| {
+            fs::read_to_string(dir.join("login")).unwrap_or_default() != id.to_string_lossy()
+        });
+    if new_login {
+        std::thread::spawn(crate::display_topology::restore_order_at_sign_in);
+    }
     match fs::remove_file(&stopped) {
         Ok(()) => {}
         Err(e) if e.kind() == io::ErrorKind::NotFound => {}

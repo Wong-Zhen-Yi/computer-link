@@ -1,11 +1,13 @@
 //! Saved sets of displays, by name.
 
+use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
 
 use anyhow::{Result, ensure};
 use serde::{Deserialize, Serialize};
 
 use super::TopologyPreset;
+use super::order::Place;
 
 /// Maximum length of a saved preset name.
 const MAX_NAME: usize = 60;
@@ -15,6 +17,10 @@ const MAX_NAME: usize = 60;
 pub struct PresetFile {
     pub presets: Vec<TopologyPreset>,
     pub active: String,
+    /// Where each preset's displays go, by its name in lower case. Apart from
+    /// `presets`, which other computers read in a fixed format. A preset saved
+    /// before this was has none.
+    pub places: BTreeMap<String, Vec<Place>>,
 }
 
 impl PresetFile {
@@ -24,11 +30,17 @@ impl PresetFile {
             .find(|preset| preset.name.eq_ignore_ascii_case(name))
     }
 
-    /// Saves `paths` as `name`, and makes it the active preset.
-    pub fn put(&mut self, name: String, paths: Vec<String>, replace: bool) -> Result<()> {
+    pub fn places(&self, name: &str) -> &[Place] {
+        self.places
+            .get(&name.to_ascii_lowercase())
+            .map_or(&[], Vec::as_slice)
+    }
+
+    /// Saves the displays in `places` as `name`, and makes it the active preset.
+    pub fn put(&mut self, name: String, places: Vec<Place>, replace: bool) -> Result<()> {
         let preset = TopologyPreset {
             name: name.clone(),
-            paths,
+            paths: places.iter().map(|place| place.path.clone()).collect(),
         };
         match self
             .presets
@@ -41,6 +53,7 @@ impl PresetFile {
             }
             None => self.presets.push(preset),
         }
+        self.places.insert(name.to_ascii_lowercase(), places);
         self.active = name;
         Ok(())
     }
@@ -168,6 +181,14 @@ mod tests {
         assert!(valid_name("").is_err());
         assert!(valid_name(&"x".repeat(MAX_NAME + 1)).is_err());
         assert_eq!(valid_name("  Gaming  ").unwrap(), "Gaming");
+    }
+
+    #[test]
+    fn presets_saved_before_they_had_places_still_load() {
+        let old = r#"{"presets":[{"name":"Desk","paths":["A"]}],"active":"Desk"}"#;
+        let file: PresetFile = serde_json::from_str(old).unwrap();
+        assert!(file.find("desk").is_some());
+        assert!(file.places("desk").is_empty());
     }
 
     #[test]

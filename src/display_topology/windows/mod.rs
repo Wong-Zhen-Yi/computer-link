@@ -47,6 +47,8 @@ pub struct Here {
 /// What has to be in place for the last change to be kept.
 struct Expected {
     targets: HashSet<DisplayId>,
+    /// Displays were moved, so their places are remembered once kept.
+    arranged: bool,
     /// A changed mode and the device it was changed on.
     mode: Option<(String, modes::DisplayMode)>,
 }
@@ -81,6 +83,7 @@ impl Desktop for Here {
             let before = config::read(true)?;
             let expected = Expected {
                 targets,
+                arranged: false,
                 mode: None,
             };
             let applied = config::preview(&current, &expected.targets)
@@ -95,7 +98,8 @@ impl Desktop for Here {
     }
 
     fn arrange(&mut self, positions: &[DisplayPosition]) -> Result<bool> {
-        self.expected = None;
+        // Nothing is cleared here: a preset turns displays on and then moves
+        // them, and that first half still has to be saved if none move.
         let (before, _) = config::read_settled(SETTLE)?;
         let positions: Vec<_> = positions
             .iter()
@@ -123,6 +127,7 @@ impl Desktop for Here {
         if moved {
             self.expected = Some(Expected {
                 targets,
+                arranged: true,
                 mode: None,
             });
         }
@@ -169,16 +174,22 @@ impl Desktop for Here {
         }
         self.expected = Some(Expected {
             targets,
+            arranged: false,
             mode: Some((device, mode)),
         });
         Ok(true)
     }
 
     fn keep(&mut self) -> Result<()> {
-        match self.expected.take() {
-            Some(expected) => config::save(&expected.in_place()?),
-            None => Ok(()),
+        let Some(expected) = self.expected.take() else {
+            return Ok(());
+        };
+        let kept = expected.in_place()?;
+        config::save(&kept)?;
+        if expected.arranged {
+            config::remember_positions(&kept);
         }
+        Ok(())
     }
 
     fn restore(&mut self, before: &Configuration) -> Result<()> {
