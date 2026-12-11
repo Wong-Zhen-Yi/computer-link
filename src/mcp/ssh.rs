@@ -1,3 +1,7 @@
+//! MCP `run_command` and `cl run`: a command on another computer, over SSH.
+
+use std::collections::VecDeque;
+use std::io::IsTerminal;
 use std::net::IpAddr;
 use std::process::{ExitStatus, Stdio};
 use std::time::Duration;
@@ -9,13 +13,22 @@ use tokio::io::{AsyncRead, AsyncReadExt};
 use tokio::process::Command;
 
 use super::Reply;
-use crate::tailnet;
+use crate::{settings, tailnet};
 
 pub(super) const DEFAULT_TIMEOUT: u64 = 20;
-pub(super) const MAX_TIMEOUT: u64 = 120;
-const OUTPUT_LIMIT: usize = 32 * 1024;
+/// Just under the 600 s that Codex waits for a tool (`agents.rs`), so a
+/// command that hits the limit still gets its output back.
+pub(super) const MAX_TIMEOUT: u64 = 570;
+/// How much of the start and the end of each output stream is kept. Errors
+/// are usually at the end.
+const OUTPUT_HEAD: usize = 8 * 1024;
+const OUTPUT_TAIL: usize = 24 * 1024;
+
+/// Never asks for anything: logs in with a key, to a computer already trusted.
+const BATCH: &[&str] = &["-oBatchMode=yes", "-oStrictHostKeyChecking=yes"];
 
 #[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
 pub(super) struct Args {
     pub(super) device: String,
     pub(super) command: String,
@@ -25,80 +38,206 @@ pub(super) struct Args {
 }
 
 pub(super) async fn run(args: Args) -> Result<Reply> {
-    ensure!(!args.command.trim().is_empty(), "supply a command to run");
     let timeout = args.timeout_seconds.unwrap_or(DEFAULT_TIMEOUT);
     ensure!(
         (1..=MAX_TIMEOUT).contains(&timeout),
         "timeout_seconds must be between 1 and {MAX_TIMEOUT}"
     );
-    let port = args.port.map(super::check_port).transpose()?;
-    if let Some(user) = &args.user {
-        ensure!(
-            !user.is_empty()
-                && user
-                    .bytes()
-                    .all(|c| c.is_ascii_alphanumeric() || b"._@-".contains(&c)),
-            "user must contain only letters, digits, periods, underscores, @ or hyphens"
-        );
-    }
-    let status = tailnet::status().await?;
-    let (ip, os) = address_and_os(&status, &args.device)?;
-    let ip = ip.to_string();
-    let command = if os.eq_ignore_ascii_case("windows")
-        && super::launch::windows_command_looks_like_gui(&args.command)
-    {
-        super::launch::windows_interactive_command(&args.command)
-    } else {
-        args.command
-    };
-    let mut ssh = Command::new("ssh");
+    let remote = Remote::prepare(&args.device, args.command, args.user, args.port).await?;
+    let mut ssh = remote.ssh(BATCH);
     #[cfg(windows)]
     ssh.creation_flags(crate::CREATE_NO_WINDOW);
-    ssh.args([
-        "-T",
-        "-a",
-        "-x",
-        "-oBatchMode=yes",
-        "-oStrictHostKeyChecking=yes",
-        "-oConnectTimeout=5",
-        "-oClearAllForwardings=yes",
-        "-oControlPath=none",
-        "-oForkAfterAuthentication=no",
-        "-oPermitLocalCommand=no",
-        "-oTunnel=no",
-        "-oProxyCommand=none",
-        "-oProxyJump=none",
-        "-oRemoteCommand=none",
-    ])
-    .arg(format!("-oHostName={ip}"));
-    if let Some(user) = args.user {
-        ssh.arg("-l").arg(user);
-    }
-    if let Some(port) = port {
-        ssh.arg("-p").arg(port.to_string());
-    }
-    // Pass the command as a single argument. SSH hands it to the remote shell.
-    ssh.args(["--", &ip, &command]);
 
-    let (status, (stdout, stdout_truncated), (stderr, stderr_truncated)) =
-        tokio::time::timeout(Duration::from_secs(timeout), capture(&mut ssh))
-            .await
-            .with_context(|| {
-                format!("SSH timed out after {timeout} s. The remote command may still be running.")
-            })??;
+    let mut stdout = Captured::default();
+    let mut stderr = Captured::default();
+    let limit = Duration::from_secs(timeout);
+    let status =
+        match tokio::time::timeout(limit, capture(&mut ssh, &mut stdout, &mut stderr)).await {
+            Ok(status) => Some(status?),
+            Err(_) => None,
+        };
+    let stderr_text = stderr.text();
+    let mut answer = json!({
+        "exit_code": status.and_then(|s| s.code()),
+        "stdout": stdout.text(),
+        "stdout_truncated": stdout.truncated(),
+        "stderr_truncated": stderr.truncated(),
+    });
+    let hint = match status {
+        Some(status) => remote.hint(status, &stderr_text),
+        None => {
+            answer["timed_out"] = true.into();
+            Some(format!(
+                "SSH timed out after {timeout} s. The remote command may still be running."
+            ))
+        }
+    };
+    answer["stderr"] = stderr_text.into();
+    if let Some(hint) = hint {
+        answer["hint"] = hint.into();
+    }
     Ok(Reply {
-        text: serde_json::to_string_pretty(&json!({
-            "exit_code": status.code(),
-            "stdout": stdout,
-            "stderr": stderr,
-            "stdout_truncated": stdout_truncated,
-            "stderr_truncated": stderr_truncated,
-        }))?,
-        failed: !status.success(),
+        text: serde_json::to_string_pretty(&answer)?,
+        failed: !status.is_some_and(|s| s.success()),
     })
 }
 
-fn address_and_os(status: &tailnet::Status, device: &str) -> Result<(IpAddr, String)> {
+/// `cl run`: runs the command with this terminal's input and output, and
+/// returns its exit code.
+pub async fn run_in_terminal(
+    device: &str,
+    command: String,
+    user: Option<String>,
+    port: Option<u16>,
+) -> Result<i32> {
+    let remote = Remote::prepare(device, command, user, port).await?;
+    // Someone at a terminal can answer a password or host key prompt. An agent
+    // or a script can't.
+    let options: &[&str] = if std::io::stderr().is_terminal() {
+        &["-oStrictHostKeyChecking=ask"]
+    } else {
+        BATCH
+    };
+    let status = remote
+        .ssh(options)
+        .env("SSH_ASKPASS_REQUIRE", "never")
+        .status()
+        .await
+        .context("could not start the OpenSSH client (ssh)")?;
+    if status.code() == Some(255) {
+        // Usually ssh's own failure, which it has already explained.
+        eprintln!(
+            "[cl] ssh exited with 255. If the login was refused, pass --user with your \
+             account's name on {0}, or save it in Computer Link's Terminal for {0}.",
+            remote.name
+        );
+    }
+    Ok(status.code().unwrap_or(255))
+}
+
+/// A command ready to run on one of the user's computers.
+struct Remote {
+    name: String,
+    ip: IpAddr,
+    user: Option<String>,
+    port: Option<u16>,
+    command: String,
+}
+
+impl Remote {
+    async fn prepare(
+        device: &str,
+        command: String,
+        user: Option<String>,
+        port: Option<u16>,
+    ) -> Result<Self> {
+        ensure!(!command.trim().is_empty(), "supply a command to run");
+        let port = port.map(super::check_port).transpose()?;
+        if let Some(user) = &user {
+            check_user(user)?;
+        }
+        let status = tailnet::status().await?;
+        let (ip, node) = find(&status, device)?;
+        let name = node.short_name().to_owned();
+        let user = match user {
+            Some(user) => Some(user),
+            None => settings::ssh_user(&name),
+        };
+        if let Some(user) = &user {
+            check_user(user)?;
+        }
+        let command = if node.os.eq_ignore_ascii_case("windows")
+            && super::launch::windows_command_looks_like_gui(&command)
+        {
+            super::launch::windows_interactive_command(&command)
+        } else {
+            command
+        };
+        Ok(Self {
+            name,
+            ip,
+            user,
+            port,
+            command,
+        })
+    }
+
+    fn ssh(&self, options: &[&str]) -> Command {
+        let mut ssh = Command::new("ssh");
+        ssh.args([
+            "-T",
+            "-a",
+            "-x",
+            "-oConnectTimeout=5",
+            "-oClearAllForwardings=yes",
+            "-oControlPath=none",
+            "-oForkAfterAuthentication=no",
+            "-oPermitLocalCommand=no",
+            "-oTunnel=no",
+            "-oProxyCommand=none",
+            "-oProxyJump=none",
+            "-oRemoteCommand=none",
+            // The warning about a server without post-quantum key exchange
+            // would bury the real error. Older clients lack the option.
+            "-oIgnoreUnknown=WarnWeakCrypto",
+            "-oWarnWeakCrypto=no",
+        ])
+        .args(options)
+        .arg(format!("-oHostName={}", self.ip));
+        if let Some(user) = &self.user {
+            ssh.arg("-l").arg(user);
+        }
+        if let Some(port) = self.port {
+            ssh.arg("-p").arg(port.to_string());
+        }
+        // Pass the command as a single argument. SSH hands it to the remote shell.
+        ssh.arg("--").arg(self.ip.to_string()).arg(&self.command);
+        ssh
+    }
+
+    /// How to fix a failure of ssh itself.
+    fn hint(&self, status: ExitStatus, stderr: &str) -> Option<String> {
+        if status.code() != Some(255) {
+            return None;
+        }
+        let name = &self.name;
+        if stderr.contains("Host key verification failed") {
+            return Some(format!(
+                "{name}'s SSH host key is not trusted on this computer. Ask the user to open \
+                 {name} in Computer Link's Terminal to check the key and accept it."
+            ));
+        }
+        if stderr.contains("Permission denied (") {
+            let login = match &self.user {
+                Some(user) => format!("the SSH login for `{user}`"),
+                None => "the SSH login".to_owned(),
+            };
+            return Some(format!(
+                "{name} refused {login}. Pass the account's name on {name} as `user`, or ask \
+                 the user to save it in Computer Link's Terminal for {name}. The login must \
+                 also work without a password prompt, with an SSH key."
+            ));
+        }
+        None
+    }
+}
+
+/// Windows account names can hold spaces, and domain ones a backslash.
+fn check_user(user: &str) -> Result<()> {
+    ensure!(
+        !user.trim().is_empty()
+            && !user.starts_with('-')
+            && !user.ends_with('\\')
+            && user
+                .chars()
+                .all(|c| c.is_alphanumeric() || "._@-\\ ".contains(c)),
+        "the SSH user name must contain only letters, digits, spaces, periods, underscores, @, \
+         hyphens or backslashes"
+    );
+    Ok(())
+}
+
+fn find<'a>(status: &'a tailnet::Status, device: &str) -> Result<(IpAddr, &'a tailnet::Node)> {
     let device = device.trim().trim_end_matches('.');
     ensure!(!device.is_empty(), "supply a device from list_devices");
     let requested_ip = device.parse::<IpAddr>().ok();
@@ -122,12 +261,48 @@ fn address_and_os(status: &tailnet::Status, device: &str) -> Result<(IpAddr, Str
     let ip = ip
         .filter(|&ip| tailnet::is_tailnet_ip(ip))
         .with_context(|| format!("{device} has no usable Tailscale address"))?;
-    Ok((ip, node.os.clone()))
+    Ok((ip, node))
 }
 
-type Captured = (String, bool);
+/// One output stream: its start and its end.
+#[derive(Default)]
+struct Captured {
+    head: Vec<u8>,
+    tail: VecDeque<u8>,
+    omitted: usize,
+}
 
-async fn capture(command: &mut Command) -> Result<(ExitStatus, Captured, Captured)> {
+impl Captured {
+    fn push(&mut self, bytes: &[u8]) {
+        let (head, tail) = bytes.split_at(bytes.len().min(OUTPUT_HEAD - self.head.len()));
+        self.head.extend_from_slice(head);
+        self.tail.extend(tail);
+        let excess = self.tail.len().saturating_sub(OUTPUT_TAIL);
+        self.tail.drain(..excess);
+        self.omitted += excess;
+    }
+
+    fn truncated(&self) -> bool {
+        self.omitted > 0
+    }
+
+    fn text(&self) -> String {
+        let mut bytes = self.head.clone();
+        if self.truncated() {
+            bytes.extend(format!("\n[… {} bytes left out …]\n", self.omitted).bytes());
+        }
+        bytes.extend(&self.tail);
+        String::from_utf8_lossy(&bytes).into_owned()
+    }
+}
+
+/// Runs `command`. Output read before a timeout drops this stays in
+/// `stdout` and `stderr`.
+async fn capture(
+    command: &mut Command,
+    stdout: &mut Captured,
+    stderr: &mut Captured,
+) -> Result<ExitStatus> {
     let mut child = command
         .stdin(Stdio::null())
         .stdout(Stdio::piped())
@@ -135,25 +310,25 @@ async fn capture(command: &mut Command) -> Result<(ExitStatus, Captured, Capture
         .kill_on_drop(true)
         .spawn()
         .context("could not start the OpenSSH client (ssh)")?;
-    let stdout = child.stdout.take().expect("stdout is piped");
-    let stderr = child.stderr.take().expect("stderr is piped");
-    tokio::try_join!(child.wait(), read_output(stdout), read_output(stderr))
-        .context("could not collect SSH command output")
+    let out = child.stdout.take().expect("stdout is piped");
+    let err = child.stderr.take().expect("stderr is piped");
+    let (status, (), ()) = tokio::try_join!(
+        child.wait(),
+        read_output(out, stdout),
+        read_output(err, stderr)
+    )
+    .context("could not collect SSH command output")?;
+    Ok(status)
 }
 
-async fn read_output(mut pipe: impl AsyncRead + Unpin) -> std::io::Result<Captured> {
-    let mut retained = Vec::new();
-    let mut truncated = false;
+async fn read_output(mut pipe: impl AsyncRead + Unpin, kept: &mut Captured) -> std::io::Result<()> {
     let mut buf = [0; 8192];
     loop {
         let read = pipe.read(&mut buf).await?;
         if read == 0 {
-            return Ok((String::from_utf8_lossy(&retained).into_owned(), truncated));
+            return Ok(());
         }
-        // Keep draining even after the cap, so the child never blocks on a full pipe.
-        let keep = read.min(OUTPUT_LIMIT - retained.len());
-        retained.extend_from_slice(&buf[..keep]);
-        truncated |= keep < read;
+        kept.push(&buf[..read]);
     }
 }
 
@@ -174,34 +349,85 @@ mod tests {
         }))
         .unwrap();
         assert_eq!(
-            address_and_os(&status, "PC.tail.ts.net.")
-                .unwrap()
-                .0
-                .to_string(),
+            find(&status, "PC.tail.ts.net.").unwrap().0.to_string(),
             "100.64.0.2"
         );
         assert_eq!(
-            address_and_os(&status, "fd7a:115c:a1e0::2")
-                .unwrap()
-                .0
-                .to_string(),
+            find(&status, "fd7a:115c:a1e0::2").unwrap().0.to_string(),
             "fd7a:115c:a1e0::2"
         );
         for device in ["100.64.0.1", "100.64.0.3", "tagged", "192.168.1.1"] {
-            assert!(address_and_os(&status, device).is_err(), "{device}");
+            assert!(find(&status, device).is_err(), "{device}");
         }
     }
 
+    #[test]
+    fn long_output_keeps_its_start_and_end() {
+        let mut kept = Captured::default();
+        kept.push(&[b'a'; OUTPUT_HEAD]);
+        kept.push(&[b'b'; OUTPUT_TAIL]);
+        assert!(!kept.truncated());
+        assert_eq!(kept.text().len(), OUTPUT_HEAD + OUTPUT_TAIL);
+
+        kept.push(b"the error");
+        assert!(kept.truncated());
+        let text = kept.text();
+        assert!(text.starts_with("aaa") && text.ends_with("bthe error"));
+        assert!(text.contains("[… 9 bytes left out …]"));
+    }
+
+    #[cfg(unix)]
     #[tokio::test]
-    async fn output_truncation_counts_only_discarded_bytes() {
-        let input = vec![b'x'; OUTPUT_LIMIT + 1];
-        assert_eq!(
-            read_output(&input[..OUTPUT_LIMIT]).await.unwrap(),
-            ("x".repeat(OUTPUT_LIMIT), false)
+    async fn a_timeout_keeps_the_output_so_far() {
+        let (mut out, mut err) = (Captured::default(), Captured::default());
+        let mut command = Command::new("sh");
+        command.args(["-c", "echo begun; echo odd >&2; exec sleep 30"]);
+        let timed = tokio::time::timeout(
+            Duration::from_secs(2),
+            capture(&mut command, &mut out, &mut err),
         );
-        assert_eq!(
-            read_output(input.as_slice()).await.unwrap(),
-            ("x".repeat(OUTPUT_LIMIT), true)
+        assert!(timed.await.is_err());
+        assert_eq!((out.text(), err.text()), ("begun\n".into(), "odd\n".into()));
+    }
+
+    #[test]
+    fn user_names_can_be_windows_accounts() {
+        for user in [
+            "sam",
+            "Wong Remote Box",
+            "OFFICE\\sam",
+            "sam@example.com",
+            "josé",
+        ] {
+            assert!(check_user(user).is_ok(), "{user}");
+        }
+        for user in ["", " ", "-oProxyCommand=x", "a;b", "$(x)", "a\\"] {
+            assert!(check_user(user).is_err(), "{user}");
+        }
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn refused_logins_say_how_to_fix_them() {
+        use std::os::unix::process::ExitStatusExt;
+        let remote = Remote {
+            name: "pc".into(),
+            ip: "100.64.0.2".parse().unwrap(),
+            user: Some("sam".into()),
+            port: None,
+            command: "ls".into(),
+        };
+        let ended = |code: i32| ExitStatus::from_raw(code << 8);
+        let denied = "sam@100.64.0.2: Permission denied (publickey).";
+        assert!(remote.hint(ended(255), denied).unwrap().contains("`sam`"));
+        let key = "Host key verification failed.";
+        assert!(
+            remote
+                .hint(ended(255), key)
+                .unwrap()
+                .contains("not trusted")
         );
+        // The remote command's own error.
+        assert_eq!(remote.hint(ended(1), denied), None);
     }
 }

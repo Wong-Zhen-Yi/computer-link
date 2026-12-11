@@ -79,6 +79,7 @@ partly tested. The Windows host and client are experimental and untested.
 | `src/gui/task.rs` | Shared `BgTask<T>` one-shot background task runner (`spawn`, `spawn_blocking`, `spawn_thread`, `poll_state`) with automatic egui repaint wakeups |
 | `src/gui/backups.rs` | Scheduled backups in the launcher: the saved list (`backups.json`), when each is due, running them with `sync::once`, and the Backups card |
 | `src/transfer.rs` | Sending files to a host's received-files folder or a folder the sender picks, over the LAN or Tailscale (`cl send`, drops on the session window or launcher), resuming interrupted large files, and listing a host's folders |
+| `src/mcp/log.rs` | `mcp-commands.jsonl`, the log of everything agents send to `cl mcp`, and `cl mcp log`, which prints it |
 | `src/mcp.rs`, `src/mcp/launch.rs`, `src/agents.rs` | `cl mcp`, the MCP server for coding agents (JSON-RPC over stdio: devices, file sending, `launch_app`, sessions, launcher), and registering it with Claude Code and Codex from `cl config` |
 
 ## Stack
@@ -1414,8 +1415,17 @@ stderr only. It answers `initialize` with the client's protocol version when it
 knows it (2024-11-05 to 2025-11-25) and its newest otherwise, and it offers only
 tools. Claude Code and Codex speak the same transport, so one server works for
 both. Each `tools/call` runs on its own thread, so a long transfer doesn't hold
-up `ping` or `tools/list`. Tool failures come back as `isError` results for the
+up `ping` or `tools/list`. `notifications/cancelled` drops that call's future,
+which closes its connection or ends its SSH process, and sends no reply. Tool failures come back as `isError` results for the
 agent to read. Only unknown tools and methods are JSON-RPC errors.
+
+`mcp/log.rs` appends every request and notification to `mcp-commands.jsonl`
+before acting on it, and its outcome before answering, so a call that hangs or
+outlives its agent still leaves a line. The two lines share a `call` ID.
+Arguments are kept (up to 16 KiB). Output isn't, only the exit code or error.
+Each agent session is its own process, so appends and rotation hold a lock
+file. A log that can't be written is a warning on stderr and never fails the
+request. `cl mcp log` pairs the lines up and prints them.
 
 Most tools add no new listener. `list_devices`, `send_files` and `sync_folder`
 call the same code as `cl devices`, `cl send` and `cl sync`
@@ -1426,7 +1436,9 @@ detached `cl connect`, logs to a file, and waits up to 25 s for the
 `connected to ` line or for the process to exit. `open_launcher` is
 `launcher::open_detached`. `launch_app` sends `Request::Launch` when the
 device is hosting, otherwise falls back to SSH (interactive trampoline on
-Windows).
+Windows). When the host was asked but didn't answer (`LaunchError::Unknown`), it
+doesn't fall back, which could start the program twice. Argument structs deny
+unknown fields, so a misspelled `dry_run` is an error.
 
 `run_command` resolves a device from the same owned, untagged computers that
 `list_devices` surveys, then invokes OpenSSH with its Tailscale IP. SSH handles
@@ -1434,9 +1446,13 @@ host-key verification and user authentication. The command is passed as one
 argument for the remote shell. On Windows, commands that look like GUI app
 launches are wrapped so they start on the interactive desktop. The connection
 runs in batch mode without a PTY, and both output pipes are drained
-concurrently with a 32 KiB capture cap per pipe. Nonzero SSH exits return the
+concurrently, keeping the first 8 KiB and last 24 KiB of each. The login is
+the caller's `user`, or else the one the launcher's Terminal saved for the
+device (`settings::ssh_user`), or else OpenSSH's. `cl run` builds the same
+command (`mcp/ssh.rs`) but inherits the terminal's input and output, and asks
+for passwords and host keys only when there is a terminal. Nonzero SSH exits return the
 exit code and captured output as a tool error. The deadline closes the local
-SSH process. Remote process lifetime after disconnect is controlled by the
+SSH process and returns the output so far. Remote process lifetime after disconnect is controlled by the
 host and command.
 
 `cl config` registers the server (`agents.rs`). For Claude Code it uses `claude

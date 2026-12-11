@@ -256,7 +256,7 @@ fn backend_state(stdout: &[u8]) -> Option<String> {
         .filter(|s| !s.is_empty())
 }
 
-fn one_line(text: &str) -> String {
+pub(crate) fn one_line(text: &str) -> String {
     let mut line = text.split_whitespace().collect::<Vec<_>>().join(" ");
     if line.len() > 300 {
         let mut end = 300;
@@ -269,7 +269,7 @@ fn one_line(text: &str) -> String {
     line
 }
 
-fn utc(since_epoch: Duration) -> String {
+pub(crate) fn utc(since_epoch: Duration) -> String {
     let at = time::OffsetDateTime::UNIX_EPOCH + since_epoch;
     format!(
         "{:04}-{:02}-{:02}T{:02}:{:02}:{:02}.{:03}Z",
