@@ -1446,6 +1446,9 @@ pub(crate) async fn write_probe_reply(
             // The slot of the retired virtual-display flag.
             false,
             choose_monitor,
+            // The slot of the retired capabilities, an `Option` some hosts still
+            // fill. Append after it.
+            false,
         ),
     )
     .await
