@@ -409,9 +409,13 @@ window acts on it.
   and **Close** returns to the computers. The launcher remembers whether the
   terminal was open. It starts SSH when an online Tailscale computer is
   selected and no shell is running. SSH uses the local OpenSSH configuration
-  for the displayed Tailscale IP, including the username. The remote computer
-  needs an SSH server and a host key that OpenSSH already trusts. Desktop
-  hosting is optional. An open shell stays on the computer named in the
+  for the displayed Tailscale IP. If your account has another name on that
+  computer, type it in **User name** (shown while no shell is running) and press
+  Enter; the launcher remembers it. The first connection asks you to trust the computer's host key (type
+  `yes`), and a key that changed later is refused. The remote computer needs
+  an SSH server: on Windows, add the optional feature **OpenSSH Server** and
+  start its service; on macOS, turn on **Remote Login**. Desktop hosting is
+  optional. An open shell stays on the computer named in the
   terminal while you close it or select another device. Use **Disconnect** to
   end the shell, **Clear** to remove the output after it exits, or
   **Reconnect** (or Enter in the finished terminal) to try again. In a narrow

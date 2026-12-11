@@ -1125,6 +1125,9 @@ impl Gui {
             terminal: terminal::Pane::new(
                 stored("terminal_shown").as_deref() == Some("true"),
                 stored("terminal_zoom").and_then(|z| z.parse().ok()),
+                stored("terminal_users")
+                    .and_then(|json| serde_json::from_str(&json).ok())
+                    .unwrap_or_default(),
             ),
             send_folders: stored("send_folders")
                 .and_then(|json| serde_json::from_str(&json).ok())
@@ -2207,6 +2210,9 @@ impl eframe::App for Gui {
         storage.set_string("debug_logs", self.debug_logs.to_string());
         storage.set_string("terminal_shown", self.terminal.open.to_string());
         storage.set_string("terminal_zoom", self.terminal.zoom.to_string());
+        if let Ok(json) = serde_json::to_string(&self.terminal.users) {
+            storage.set_string("terminal_users", json);
+        }
         if let Ok(json) = serde_json::to_string(&self.send_folders) {
             storage.set_string("send_folders", json);
         }
