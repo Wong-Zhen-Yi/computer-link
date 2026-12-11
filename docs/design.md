@@ -37,6 +37,7 @@ partly tested. The Windows host and client are experimental and untested.
 | `src/update.rs`, `build.rs` | Updating from GitHub before a plain `cl` opens the launcher, `cl update`, and the launcher's Check for updates; `cl config` after each install; `Program`, which the launcher and background host watch to restart onto a new install |
 | `src/gui.rs` | Launcher state: device probing, host control, outgoing session processes and settings changes |
 | `src/client/stats_border.rs`, `src/client/stats_hud.rs` | Displays live streaming statistics in the Linux viewer's right video border when pillarbox space exists, plus a cross-platform `Ctrl+Alt+S` toggleable input-transparent stats HUD (reusing `fullscreen_bar::OverlaySurface` on Linux X11, Windows Win32, and macOS AppKit) |
+| `src/gui/jobs.rs` | The Jobs dialog: lists, starts, follows, stops and collects jobs through `jobs.rs` |
 | `src/gui/terminal.rs` | The Terminal pane and its interactive OpenSSH process |
 | `src/gui/` | Launcher window: layout, the device list and its keyboard navigation, outgoing sessions in the sidebar gap under that list, the narrow window's filter + Device menu (grouped like the sidebar, closed value shows hosting state, **This computer** hosting controls under an open heading) and the activity bar's error headlines (`view.rs`), the Screen card with **Preview** | **Choose Monitor** (`screen.rs`, `choose_monitor.rs`; Preview is the live JPEG, Choose Monitor shows the host's display layout—click a panel or chip to set capture, same store as the connection-row Monitor combo—plus on/off, resolution, Hz, presets, Identify, Keep/Undo chrome, and pauses the preview; this machine is listed under **READY** with peers and runs topology commands locally via `displays::report` when selected), the Transfer activity card (`transfers.rs`), two-pane file browser (`files/`), Host settings modal (`dialogs.rs`), Check for updates (`updates.rs`; **Update to** the new commit, quiet automatic up-to-date checks), colours and fonts (`theme.rs`, which the Chrome extension's `popup.css` copies), painted controls and icons, and the dialog frame and title row every dialog shares (`widgets.rs`); connection-card primary is **Connect** / **Show** / **Take over** |
 | `src/display_topology/` | Choose Monitor topology (Monitor Chooser port): state/commands on Windows, Linux, and macOS; preset store + Monitor Chooser XML import (Windows); countdown helper; `cl monitors status|refresh|identify|keep|revert`; `Request::Displays` / `Reply::DisplayState`; probe `choose_monitor` capability. `engine.rs` holds the Keep/Undo, preset and wake rules once; its `Desktop` trait is the seam, with adapters in `windows/` (CCD), `linux.rs` (RandR), `read_only.rs` (macOS) and an in-memory one in its tests. Windows and Linux apply selection, modes, drag-to-arrange (`DisplayCommand::Arrange`, modes/Hz unchanged), remembered layout (saved on Keep; `order.rs` holds preset places, kept in the preset file and not sent to viewers, and the Linux store, which `background-host --login` puts back at a new sign-in), and 5s/15s Keep/Undo (`mutable=true`; the host's timer thread is parked unless a countdown or wake restore is running, and the launcher counts down on its own clock and polls `Status` every 5 s); Windows also has Identify overlays and wake restore, and turns a display on without its remembered place if Windows refuses the two together. macOS stays read-only (`mutable=false`) with Identify/Open display settings |
@@ -82,6 +83,7 @@ partly tested. The Windows host and client are experimental and untested.
 | `src/transfer.rs` | Sending files to a host's received-files folder or a folder the sender picks, over the LAN or Tailscale (`cl send`, drops on the session window or launcher), resuming interrupted large files, and listing a host's folders |
 | `src/forward.rs` | `cl forward`: a loopback port here to a loopback port on another computer, with `ssh -L` |
 | `src/jobs.rs`, `src/jobs/`, `src/mcp/jobs.rs` | `cl job` and the MCP job tools: detached commands on another computer, run by the scripts `posix.sh` and `windows.ps1` sent over SSH |
+| `src/mcp/forward.rs`, `src/mcp/power.rs` | The MCP tools for port forwards and for power |
 | `src/mcp/policy.rs` | `agent-policy.json`: the folders agents may use on each computer, and what needs confirming |
 | `src/mcp/log.rs` | `mcp-commands.jsonl`, the log of everything agents send to `cl mcp`, and `cl mcp log`, which prints it |
 | `src/mcp.rs`, `src/mcp/launch.rs`, `src/agents.rs` | `cl mcp`, the MCP server for coding agents (JSON-RPC over stdio: devices, file sending, `launch_app`, sessions, launcher), and registering it with Claude Code and Codex from `cl config` |
@@ -1512,7 +1514,9 @@ Windows ends every process of a connection when it closes, including ones from
 process wraps the command and records its exit code and end time. Stopping
 signals the process group, or runs `taskkill /T`. A process ID alone isn't
 trusted after a restart: on Windows the process's start time must match too,
-elsewhere the job's ID must be in the runner's arguments. The record in
+elsewhere the job's ID must be in the runner's arguments. A Windows script ends with a marker line rather than the end of standard
+input, because OpenSSH there sometimes loses that and PowerShell would wait for
+ever. The record in
 `jobs/<id>.json` is saved before the script is sent, so a start whose answer
 was lost can still be asked about. `cl job pull` is `sync::once` from the job's
 output folder. It names that folder whole rather than as a `subfolder`, because
@@ -1531,8 +1535,17 @@ computer. It first finds the computer among the user's own, so an IP address or
 MagicDNS name gets the same entry as the short name. Anything it can't read or
 place is an error, so a broken policy never becomes no policy. Folders are
 compared by name only: links aren't resolved, since they are on the other
-computer. There is no MCP power tool, so the power actions apply to
-commands that look like one. The command line isn't covered.
+computer. The power actions apply to commands that look like one;
+`power_device` always needs confirming. The command line isn't covered.
+
+`start_forward` (`mcp/forward.rs`) holds each forward on a thread of its own,
+because on Linux ssh ends with the thread that started it and a tool call's
+thread ends with its answer. Closing standard input closes them all.
+`power_device` (`mcp/power.rs`) is `power::request`, with the launcher's saved
+Wake-on-LAN settings for `wake`.
+
+The launcher's Jobs dialog (`gui/jobs.rs`) calls `jobs.rs` in its own process. It
+asks about one job at a time, every 4 s, and only while it is open.
 
 `cl config` registers the server (`agents.rs`). For Claude Code it uses `claude
 mcp add --scope user`, because Claude Code keeps rewriting `~/.claude.json`

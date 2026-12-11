@@ -379,6 +379,7 @@ impl Gui {
         #[cfg(any(target_os = "linux", windows))]
         self.internet_sharing.show(&ctx);
         self.power_window(&ctx);
+        self.jobs_window(&ctx, &net.devices);
         self.phone_window(&ctx, net.me.as_ref());
         if self.folder_sync.popup_open {
             self.show_sync_dialog(&ctx, me);
@@ -467,6 +468,13 @@ impl Gui {
                 .clicked()
             {
                 setup = true;
+            }
+            if ui
+                .button("Jobs…")
+                .on_hover_text("Run long commands on your other computers")
+                .clicked()
+            {
+                self.open_jobs();
             }
             if ui
                 .button("Tailscale…")
@@ -1640,6 +1648,15 @@ impl Gui {
                         && ui.add(Button::new("Power…").height(38.0)).clicked()
                     {
                         self.open_power_dialog(target.clone(), device);
+                    }
+                    if !local
+                        && device.is_some()
+                        && ui
+                            .add(Button::new("Jobs…").height(38.0))
+                            .on_hover_text("Run long commands on this computer")
+                            .clicked()
+                    {
+                        self.open_jobs();
                     }
                     let remote_hosting_state = match state {
                         Some(AppState::Ready | AppState::Busy) => Some(true),

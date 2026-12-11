@@ -137,6 +137,9 @@ Limits:
   (`2>&1`) as failed, so such a job can end with exit code 1. The log has both
   streams without that.
 
+The launcher's **Jobs…** dialog shows the same jobs to the user, who can stop
+them there.
+
 ## Getting results back
 
 A job leaves results in `CL_JOB_OUT`: its own `out` folder, or the one given
@@ -160,9 +163,12 @@ format.
 | `send_files` | `to` is required and must be inside one | |
 | `get_files` | Every path must be inside one | |
 | `run_command`, `launch_app` | Refused | Commands that look like a power action |
+| `start_forward` | Refused | |
+| `power_device` | | `sleep`, `restart` and `shutdown` always need `confirm`, policy or not |
 
 `list_devices`, `list_monitors`, `start_session`, `open_launcher`, `job_status`,
-`job_logs`, `stop_job` and `list_jobs` aren't limited.
+`job_logs`, `stop_job`, `list_jobs`, `list_forwards` and `stop_forward` aren't
+limited.
 
 It catches mistakes and doesn't contain a hostile agent. What a job does once
 running isn't checked, `confirm` is the agent's word, and an agent with a
@@ -173,8 +179,9 @@ unchanged.
 
 `cl forward <device> <remote-port> [local-port]` makes a server on the device's
 `127.0.0.1` reachable at this computer's `127.0.0.1`, such as a headless Budget
-Terminal. It runs in the foreground until stopped. There is no MCP tool: an
-agent runs it in a terminal.
+Terminal. It runs in the foreground until stopped. MCP `start_forward`
+returns once the port is open, and keeps it open until `stop_forward` or until
+the agent disconnects; `list_forwards` lists them.
 
 - Both ends are loopback addresses, so neither network sees the port. Every
   program on this computer can use it, though, so the server still needs its own
@@ -182,6 +189,12 @@ agent runs it in a terminal.
 - It reaches only the user's own untagged Tailscale computers, and only those
   with a working SSH login and a trusted host key.
 - If `cl` is killed rather than stopped on macOS, its `ssh` keeps running.
+
+## Power
+
+MCP `power_device` takes `sleep`, `restart`, `shutdown` or `wake`. All but
+`wake` need `confirm`. `wake` works only where `capabilities.can_wake` is true,
+which means the user saved the device's MAC address in the launcher.
 
 ## Platforms
 

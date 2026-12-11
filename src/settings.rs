@@ -64,7 +64,15 @@ fn ssh_user_in(saved: &str, device: &str) -> Option<String> {
 
 /// The computers with a MAC address saved in the launcher's Power dialog.
 #[derive(Default)]
-pub struct WakeTargets(std::collections::HashSet<String>);
+pub struct WakeTargets(HashMap<String, WakeTarget>);
+
+/// How to wake one of them.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct WakeTarget {
+    pub mac: [u8; 6],
+    /// The computer that sends the packet, and its port. `None` is this one.
+    pub relay: Option<(String, u16)>,
+}
 
 impl WakeTargets {
     pub fn read() -> Self {
@@ -80,13 +88,19 @@ impl WakeTargets {
         #[derive(Deserialize)]
         struct Wake {
             mac: String,
+            relay: String,
+            port: u16,
         }
         let saved: HashMap<String, Wake> = serde_json::from_str(saved).unwrap_or_default();
         Self(
             saved
                 .into_iter()
-                .filter(|(_, wake)| crate::power::parse_mac(&wake.mac).is_ok())
-                .map(|(key, _)| key)
+                .filter_map(|(key, wake)| {
+                    let mac = crate::power::parse_mac(&wake.mac).ok()?;
+                    let relay = wake.relay.trim();
+                    let relay = (!relay.is_empty()).then(|| (relay.to_owned(), wake.port));
+                    Some((key, WakeTarget { mac, relay }))
+                })
                 .collect(),
         )
     }
@@ -94,9 +108,14 @@ impl WakeTargets {
     /// Whether `node` is one of them. The launcher files it under the node's
     /// ID, or else its MagicDNS or plain name.
     pub fn covers(&self, node: &crate::tailnet::Node) -> bool {
+        self.get(node).is_some()
+    }
+
+    pub fn get(&self, node: &crate::tailnet::Node) -> Option<&WakeTarget> {
         [node.id.as_str(), node.dns(), node.short_name()]
             .iter()
-            .any(|key| !key.is_empty() && self.0.contains(*key))
+            .filter(|key| !key.is_empty())
+            .find_map(|key| self.0.get(*key))
     }
 }
 
@@ -309,6 +328,9 @@ mod tests {
             ..Default::default()
         };
         assert!(wake.covers(&node("n1")));
+        let target = wake.get(&node("n1")).unwrap();
+        assert_eq!(target.mac, [0, 0x11, 0x22, 0x33, 0x44, 0x55]);
+        assert_eq!(target.relay, None);
         assert!(!wake.covers(&node("n2")));
         assert!(!wake.covers(&node("")));
         assert!(!WakeTargets::parse("junk").covers(&node("n1")));
