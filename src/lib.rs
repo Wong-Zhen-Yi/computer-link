@@ -4,6 +4,7 @@
 mod activity;
 mod agents;
 mod budget;
+mod capabilities;
 #[cfg(any(target_os = "linux", windows, target_os = "macos"))]
 mod chrome;
 mod client;

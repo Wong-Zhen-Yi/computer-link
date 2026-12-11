@@ -82,3 +82,18 @@ agent's side limits which folders or actions it may use.
    as soon as an agent asks.
 5. **Loopback services are out of reach.** A headless server bound to
    `127.0.0.1` on one computer can't be used from another without exposing it.
+
+## Choosing a computer
+
+`cl devices --json` and MCP `list_devices` add a `capabilities` object to each
+device: `os`, `online`, `hosting`, `can_wake`, `display_available`, `cores`,
+`on_battery`, `gpu` (names), `nvenc` and `free_disk_bytes`. Every field is
+present. `null` means unknown, which isn't the same as no: the device is off,
+isn't hosting, or runs a host from before this existed.
+
+The host measures `cores`, `on_battery`, `gpu`, `nvenc` and `free_disk_bytes`
+and appends them to its probe reply as an optional extension
+(`proto::HostCapabilities`), so no request or reply variant changed and older
+computers ignore it. GPUs and NVENC are looked up once per host process.
+`can_wake` comes from this computer's launcher settings, so it is also known
+for a computer that is off. On macOS `nvenc` is always false.

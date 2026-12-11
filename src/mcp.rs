@@ -274,7 +274,10 @@ fn tools() -> Value {
             "description": "List this account's devices on the tailnet: OS, Tailscale address, \
                 whether Tailscale reaches it directly or through a relay, and whether Computer Link is \
                 hosting there (and free, or already in a session), and the git commit each host and \
-                this computer run, so mismatched versions are easy to spot.",
+                this computer run, so mismatched versions are easy to spot. `capabilities` says \
+                what each can do: cores, gpu, nvenc, on_battery, display_available, can_wake and \
+                free_disk_bytes. Choose a device by these rather than by its name. null means \
+                unknown.",
             "inputSchema": {
                 "type": "object",
                 "properties": { "port": port_schema() },

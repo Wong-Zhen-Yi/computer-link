@@ -541,8 +541,20 @@ cl connect room-pc --monitor 1
 to capture the whole desktop on Linux, or the host's default monitor on
 Windows and macOS.
 
-`cl devices --json` prints the list as JSON, for scripts. To run one command on
-another computer over SSH:
+`cl devices --json` prints the list as JSON, for scripts, with what each computer
+can do under `capabilities`:
+
+| Field | Meaning |
+| --- | --- |
+| `os`, `online`, `hosting` | As in the list. `hosting` is true when its host answered |
+| `cores`, `gpu`, `nvenc` | CPU threads, GPU names, and whether an NVENC encoder is installed |
+| `on_battery` | It is a laptop running on battery |
+| `display_available` | Its host has a monitor to show |
+| `free_disk_bytes` | Free space on the drive that holds the home folder |
+| `can_wake` | Wake-on-LAN is set up for it in this computer's launcher |
+
+`null` means unknown: the computer is off, isn't hosting, or its host is older
+than this. To run one command on another computer over SSH:
 
 ```sh
 cl run room-pc hostname
@@ -1046,7 +1058,7 @@ with your devices for you:
 
 | Tool | What it does |
 | --- | --- |
-| `list_devices` | Lists your devices, as `cl devices` does |
+| `list_devices` | Lists your devices and what each can do, as `cl devices --json` does |
 | `list_monitors` | Lists connected monitors on this computer or a hosting device, as `cl monitors list` does (optional `device`, `port`) |
 | `send_files` | Sends files or folders to a device, as `cl send` does, with optional `to`, `verify` and `via` |
 | `get_files` | Downloads files or folders from a device, as `cl get` does, with optional `to` and `via` |
