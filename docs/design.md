@@ -1018,7 +1018,12 @@ the installed program (`update::reconfigure`) with stdin closed, so
 copy, `cl` link, startup entry, Chrome companion, MCP registrations, Windows
 Path), prints the system changes it would make, and never offers the host
 restart. Its output goes to the terminal or the Activity log, and a
-failure only warns.
+failure only warns. Without a terminal, setup's output goes to files and
+setup gets 60 s (`SETUP_TIMEOUT`), because setup starts the phone power
+service, which keeps running. On Windows a child is handed every
+inheritable handle, so each program first stops its own standard handles
+being inherited (`keep_std_handles` in `lib.rs`), and the job the update
+puts setup in no longer kills what setup started once setup exits.
 
 The launcher also updates by itself (`gui/updates.rs`, `Watch`), because
 autostart, the tray and the Chrome extension open it without a terminal, so
