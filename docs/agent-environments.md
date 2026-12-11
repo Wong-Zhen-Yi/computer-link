@@ -1,0 +1,84 @@
+# Agent environments
+
+How a coding agent (Claude Code, Codex, or a headless server) uses the user's
+other computers as environments: pick one, run work on it, get results back.
+
+## Audit
+
+What existed at commit `34029f0`, before the work described in this document.
+
+### What `list_devices` returns
+
+`cl devices --json` and MCP `list_devices` print the same object, built by
+`client::survey` and `client::devices_json`:
+
+| Field | Source |
+| --- | --- |
+| `this_computer_commit` | The commit this build was made from |
+| `devices[].name`, `os`, `address`, `online` | `tailscale status --json`: the user's own untagged devices that can host (no phones), plus saved LAN pairings. This computer isn't listed |
+| `devices[].path` | `direct` or `relay …` from the same status, or `offline` |
+| `devices[].computer_link` | A QUIC probe (`Request::Probe`, or `LanProbe` with a saved key), given 3 s: `hosting, ready`, `hosting, in a session`, `not hosting (…)` or `offline` |
+| `devices[].commit` | The probe reply's `HostBuild` |
+
+The probe reply also carries the host's monitors, remote-update and Choose
+Monitor flags, which this list drops. Hardware (`hardware.rs`) is only sent on
+the launcher's `Load` stream, and `budget.rs` is only read locally. An agent
+choosing a computer sees its name and operating system, and nothing about what
+it can do.
+
+### The other MCP tools
+
+| Tool | Returns | Implementation |
+| --- | --- | --- |
+| `list_monitors` | JSON screens | `displays::report` locally, or a probe |
+| `send_files`, `get_files` | A line per item | `transfer::Target`, `sync::get_items` over QUIC |
+| `sync_folder` | Changes, capped at 100 lines, and a summary | `sync::once` over QUIC |
+| `run_command` | JSON: `exit_code`, `stdout`, `stderr`, truncation flags, `hint` | OpenSSH (`mcp/ssh.rs`) |
+| `launch_app` | JSON: how it was started | `Request::Launch` to a host, else SSH |
+| `start_session` | Text | A detached `cl connect` on this computer |
+| `open_launcher` | Text | `launcher::open_detached` |
+
+### How remote work is done
+
+- **`run_command`** runs the `ssh` program against the device's Tailscale IP,
+  in batch mode with `StrictHostKeyChecking=yes` and every kind of forwarding
+  off. The command is one string for the account's login shell. The timeout
+  defaults to 20 s and stops at 570 s (some agent notes say 120 s, which is out
+  of date). On timeout the local `ssh` is killed and the remote command is left
+  in an unknown state. Output keeps the first 8 KiB and last 24 KiB of each
+  stream. On Windows, a command that mentions `.exe` without `&&`, a pipe or a
+  wait is taken for a GUI launch and started through `schtasks` on the desktop,
+  so its output is lost. `cl run` is the same without a timeout.
+- **`sync_folder`** is a one-way mirror over the file-transfer QUIC connection.
+  It compares size and modification time, skips links, and with `delete`
+  removes what the source lacks, with no confirmation.
+- **`send_files`** sends files with numbered names instead of replacing, and
+  folders through the sync engine with SHA-256 checks.
+- **`power`** (`cl power`, no MCP tool) sends `Request::Power` to the phone
+  power agent or the host, which runs `systemctl`, `pmset`/`osascript` or
+  `shutdown.exe`. Wake broadcasts a magic packet locally or from a relay host.
+
+### Trust
+
+The host answers a Tailscale address only when `tailscale whois` says it is an
+untagged device of the host's own user. Such a device has full control: desktop,
+files anywhere the account can write, `Launch`, power and process kill. A LAN
+address needs a ticket or key that the host issued over Tailscale. `run_command`
+doesn't use this at all: it reaches the same set of devices, but the login is
+SSH's own. Nothing distinguishes an agent from its user, and nothing on the
+agent's side limits which folders or actions it may use.
+
+### Top five gaps
+
+1. **No long work.** A command past its timeout is cut off with no way to find
+   it again. On Windows, anything started over SSH, including with
+   `Start-Process`, is killed when the connection ends (measured on Windows 11,
+   build 26300).
+2. **Devices are only names.** An agent can't ask for "a computer with NVENC,
+   on mains power, with 50 GB free".
+3. **No path for results.** Output is truncated at 32 KiB, and files come back
+   only if the agent knows where the command put them.
+4. **No guard rails.** A `delete` sync to the wrong folder, or a restart, runs
+   as soon as an agent asks.
+5. **Loopback services are out of reach.** A headless server bound to
+   `127.0.0.1` on one computer can't be used from another without exposing it.
