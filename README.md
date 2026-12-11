@@ -102,15 +102,15 @@ leaves a running background host alone instead of offering to restart it.
 - **Tailscale settings**: installing or starting Tailscale, signing in, and
   turning off Shields Up, after asking.
 
-The launcher does the same from its window: the gear at the top right opens
-**Setup and diagnostics…**, which runs `cl config --check` and shows each item
+The launcher does the same from its window: **Settings** > **Updates and setup**
+has **Setup and diagnostics**, which runs `cl config --check` and shows each item
 with its status. **Set up** runs `cl config --yes --keep-host`, so it never ends
 a session. On Linux, system changes ask for your password in a Computer Link
 window (as `sudo`'s askpass helper); on Windows they ask for administrator
 permission. The dialog also takes Chrome's user data folder (Linux) and has
 **Uninstall…**, which runs `cl uninstall --yes` after you confirm.
 
-Clicking the Tailscale pill in the top bar (or **Tailscale…** in the gear menu)
+Clicking the Tailscale pill in the top bar (or **Settings** > **Network**)
 opens Tailscale configuration powered by the Tailscale CLI on Linux, Windows
 and macOS. It shows live connection state, account, health warnings and whether
 Shields Up is blocking incoming connections, with one-click **Configure for
@@ -233,7 +233,7 @@ opened without a terminal (sign-in, the tray, the Chrome extension), where
   `git pull` in that clone does.
 - A newer commit builds by itself as soon as it is known, at low priority so
   it doesn't take the CPU from a game. Cargo's progress shows under
-  **Activity**. Then it installs, runs `cl config`, and restarts.
+  **Settings** > **Log**. Then it installs, runs `cl config`, and restarts.
 - A laptop on battery waits until it is plugged in, and asks your other
   computers not to update it until then. Clicking **Update to** or running
   `cl update` on it builds anyway. A laptop's background builds use half its
@@ -245,20 +245,19 @@ opened without a terminal (sign-in, the tray, the Chrome extension), where
   swaps. No terminal windows open, and the restarted launcher doesn't take
   focus (it stays minimized if it was).
 
-**Check for updates** (the arrow-into-tray icon next to the version) checks
+**Check for updates** (the arrow-into-tray icon in the header) checks
 straight away. When
 `origin/main` has new commits, the button becomes **Update to** the new
 commit. A click builds now. The automatic path builds without a click.
 **Restart to update** shows if that restart could not start on its own.
-Automatic scheduled checks stay out of **Activity** when this build
+Automatic scheduled checks stay out of the log when this build
 is already current. If this build can't update itself, for example because it
 doesn't know which git commit it came from, the launcher says so once at the
-top of the window. `cl --version` and the launcher header show the commit, as
+top of the window. `cl --version` and **Settings** > **Updates and setup** show the commit, as
 in `0.1.0 (74addb1)`.
 
 Every host reports its commit when the launcher asks whether it's hosting.
-Each device in the sidebar shows that short commit next to its path, and the
-selected device also shows it next to its address, in amber when it differs
+The selected computer's panel shows that short commit next to its address, in amber when it differs
 from this computer's (**Older version** for a host from before hosts
 reported it, shown only when this build knows its own commit). A different commit means one of the two computers is behind,
 so the launcher checks GitHub right away instead of at its next scheduled
@@ -283,7 +282,7 @@ To update another computer, click the arrow-into-tray icon beside its status
 dot in the device list. The host must be reachable over Tailscale and running
 a version that supports remote updates. Update older hosts locally once to
 enable the button. The target builds from its own Git checkout and reports the
-result in **Activity**. The host allows up to 30 minutes for Cargo and one
+result in the log. The host allows up to 30 minutes for Cargo and one
 minute for per-user setup. The launcher stops waiting after 32 minutes.
 Setup runs `cl config --keep-host` without prompts. Run `cl config` locally
 if the host log reports a setup warning or system changes are needed.
@@ -328,8 +327,8 @@ backup or update build is running from it.
 `cl gui` only opens it or brings the open one forward. Run
 `cl gui --foreground` to keep it attached and print its log in the terminal.
 Run `cl restart` from your desktop terminal, or choose **Restart Computer
-Link** from the gear menu, to close and reopen the launcher, also detached from
-the terminal. The menu item is unavailable while a session, backup or update
+Link** under **Settings** > **Updates and setup**, to close and reopen the launcher, also detached from
+the terminal. The button is unavailable while a session, backup or update
 build is running from the window. Its log is in
 `${XDG_DATA_HOME:-$HOME/.local/share}/computer-link/launcher.log` on Linux and
 `%APPDATA%\computer-link\data\launcher.log` on Windows. The log appends across
@@ -338,48 +337,61 @@ available for analysis. Restarting the
 launcher ends outgoing sessions opened from that window. Background hosting
 continues.
 
-The launcher lists your computers on the left. Pick one, and the rest of the
-window acts on it.
+The launcher shows every hosting computer's screen at once. Click one to open
+its panel on the right, or double-click it to connect. The header switches
+between **Computers**, **Transfers** and **Settings**.
 
-- **The device list** groups your computers by hosting status, marks relayed
-  Tailscale paths and says when an offline computer was last seen. Filter by
-  name or address with **Ctrl+K**. **Up** and **Down** move through the list,
-  and **Enter** in the filter selects the first match, then connects to it
-  once it is ready. Click **Clear filter** beside the query or press **Escape**
-  while the filter has focus to clear it. To open an unlisted computer, type its
-  Tailscale name or IP below the list and click **Open**. In a narrow window,
-  the list becomes a filter box and **Device** menu at the top (Ctrl+K still
-  focuses the filter), and **This computer** (address field and hosting
-  controls) sits under an open heading below it.
-- **This computer**, below the list, shows host status and the **Host at
+- **The screens** are view-only pictures, refreshed once a second and at most
+  1280 pixels wide. A host sends one only when its screen changed, so a still
+  screen costs almost nothing. A host that can't capture its screen, as when it
+  is locked or off, stops trying for up to a minute at a time; its tile says
+  why. The pictures follow **Connect over**. They stop while the launcher is
+  minimized, while another page covers them, and while you play in a Game
+  session with the launcher in the background. Under each screen are the
+  computer's name and path, with relayed Tailscale paths in amber. The selected
+  screen, or the one under the pointer, has **Connect**, **Files** and
+  **Terminal** buttons.
+- **Not available now** lists computers that are offline (and when they were
+  last seen) or not hosting, with **Start hosting** or **Wake** where that can
+  help. **This computer** is under it.
+- **Finding a computer.** Filter by name or address with **Ctrl+K**. The arrow
+  keys move through the screens and the list under them, and **Enter** in the
+  filter selects the first match, then connects to it once it is ready. Click
+  **Clear filter** beside the query or press **Escape** while the filter has
+  focus to clear it. To open an unlisted computer, type its Tailscale name or IP
+  under **Not listed?** and click **Open**.
+- **The panel** has everything for the selected computer: connecting, its tools
+  and settings, its hardware, and its power. In a window too narrow for both,
+  it takes the place of the screens until you close it.
+- **Settings** > **This computer** shows host status and the **Host at
   sign-in** switch. **Stop hosting** ends incoming desktop sessions and file
   transfers for the current login. **Start hosting** resumes it. Closing the
-  launcher leaves the background host running. The gear opens **Host
-  settings** for the host port, encoder, received files and diagnostics
-  (Escape closes it). The port and encoder can only change while hosting is
-  stopped.
+  launcher leaves the background host running. The host port, encoder,
+  clipboard, received files and diagnostics are under it. The port and encoder
+  can only change while hosting is stopped.
 - **Connect** opens a desktop session in its own window. When this launcher
   already has a live desktop on the selected computer, the primary button
-  becomes **Show** and focuses that session window instead of starting another.
+  becomes **Show window** and focuses that session window instead of starting another.
   While another computer is in a session there, it becomes **Take over**. To
   connect to more than one PC, return to the launcher, select another computer,
-  and click **Connect** again. **Sessions** also has **Show** for each outgoing
-  desktop. Use **Disconnect** to end the session on that desktop. You can turn
-  on **View only**, and **Connect over** picks **Auto** (the default: LAN when
-  possible, otherwise Tailscale), **LAN only** or **Tailscale only**. **FPS**
-  (`Auto`, `60`, or `120`) is saved per device; during a live session the row
-  shows the effective fps the host is streaming. **Advanced** holds the remote
-  port and decoder, and its heading names either one when it isn't the default.
+  and click **Connect** again. Use **Disconnect** to end the session on that
+  desktop. The settings under **Only for** that computer are saved for it:
+  **Mode**, **Frame rate** (`Auto`, `60`, or `120`; during a live session the row
+  also shows the fps the host is streaming), **Monitor**, and **Connect over**:
+  **Auto** (the default: LAN when possible, otherwise Tailscale), **LAN** only or
+  **Tailscale** only. **Picture**, **View only** and **Fullscreen** apply to
+  every computer. The remote port is under **Settings** > **Network** and the
+  decoder under **Settings** > **Viewing**.
   Work sessions open windowed with the mouse uncaptured; Game sessions open in
   borderless fullscreen (with a **Fullscreen** switch in the launcher) and
   capture the mouse automatically for relative 3D aiming. When the host reports
   more than one monitor, **Monitor** lists them and is saved per device.
   **All displays** (Linux) captures the whole desktop. Choosing a monitor
   captures only that screen, and the screen preview follows it. Hover
-  **Connect** for the session window's shortcuts. The **Sessions** heading's
-  info icon lists them too, while a desktop session is open.
-- **Hardware.** On a wide window the right side is a dashboard for the
-  selected computer while it is hosting, including during a desktop session.
+  **Connect** for the session window's shortcuts, which the panel also lists
+  while a session is open.
+- **Hardware.** The panel shows the selected computer's readings while it is
+  hosting, including during a desktop session.
   CPU, memory, disks, network, temperatures, and power still update about
   every two seconds. GPU details and the Activity list update about every
   ten seconds while a session is running, so `nvidia-smi` and a process
@@ -395,19 +407,13 @@ window acts on it.
   row showing memory size and a labelled CPU share (for example `12% CPU`).
   **Stop** asks that computer to end one, after a confirmation. It will not
   stop Computer Link itself, and a process that has already exited is left
-  alone. The readings above that list stay in place, and only the list
-  scrolls. A short column cuts off the lower readings so the list stays on
-  screen. Anything the dashboard can't measure is left out or shown as a
+  alone. Anything it can't measure is left out or shown as a
   dash. Hover a shortened disk path to read the full mount.
-  Older hosts that only report CPU and GPU still show those. Drag the column's
-  left edge to resize it. A window too narrow to keep 360 points for the
-  screen, or one where the device sidebar has folded away, leaves the column
-  out.
-- **Terminal.** **Terminal**, next to **File transfers**, opens an SSH shell
-  for the selected computer across the workspace. It stays disabled until an
-  online Tailscale computer is selected. The hardware column stays where it is,
-  and **Close** returns to the computers. The launcher remembers whether the
-  terminal was open. It starts SSH when an online Tailscale computer is
+  Older hosts that only report CPU and GPU still show those.
+- **Terminal.** **Terminal** opens an SSH shell for the
+  selected computer in place of the screens. It stays disabled until an online
+  Tailscale computer is selected. **All computers** returns to the screens, and
+  the menu beside it switches to another computer. It starts SSH when an online Tailscale computer is
   selected and no shell is running. SSH uses the local OpenSSH configuration
   for the displayed Tailscale IP. If your account has another name on that
   computer, type it in **User name** (shown while no shell is running) and press
@@ -418,15 +424,13 @@ window acts on it.
   optional. An open shell stays on the computer named in the
   terminal while you close it or select another device. Use **Disconnect** to
   end the shell, **Clear** to remove the output after it exits, or
-  **Reconnect** (or Enter in the finished terminal) to try again. In a narrow
-  window, the terminal fills the workspace. Ctrl+= and Ctrl+- change the
+  **Reconnect** (or Enter in the finished terminal) to try again. Ctrl+= and Ctrl+- change the
   terminal's font size and Ctrl+0 resets it. The remote shell always gets the
   terminal's current size (shown as columns×rows above the output), so
   full-screen programs fit the window exactly, and closing the terminal doesn't
   resize it. SSH checks the connection every 15 s and ends after 45 s without
   an answer instead of freezing.
-- **CPU and GPU.** Those readings live in the **Hardware** column for the
-  selected computer. A temperature turns amber when it runs hot (85 °C for the
+- **CPU and GPU.** Those readings are under **Hardware** in the panel. A temperature turns amber when it runs hot (85 °C for the
   CPU, 83 °C for the GPU). Linux hosts report CPU usage and temperature (Intel
   `coretemp`, AMD `k10temp`, or a board thermal zone), and AMD GPUs through
   `amdgpu`. macOS hosts report CPU and GPU usage and temperature,
@@ -446,40 +450,27 @@ window acts on it.
   (over Tailscale; its window closes saying which computer disconnected it).
 - **Wake.** When the selected computer is offline and its Wake-on-LAN MAC
   address is saved under **Power…**, **Wake** takes the place of **Connect**.
-- **Screen.** Under the connection controls, the launcher shows the selected
-  device's screen card. Use **Preview** | **Choose Monitor** to switch what
-  fills that card. **Preview** is a view-only picture while the device is
-  hosting, refreshed once a second. The host sends a sharp JPEG, at most 2560
-  pixels wide, and only when the screen changed, so a still screen costs almost
-  nothing. When the host can't capture its screen, as when it is locked or off,
-  it stops trying for up to a minute at a time. It follows **Connect over** and works while someone else is using
-  that desktop. Double-click it to connect. The picture stops while the
-  launcher is minimized, and while **Choose Monitor** is selected. **Choose
-  Monitor** shows that computer's display layout in the same space: **click a
+- **Displays.** **Displays** shows the selected computer's layout: **click a
   display** to choose which screen Connect and Preview capture (same as the
-  **Monitor** menu in the connection controls), or **drag** a display on a
+  **Monitor** menu in the panel), or **drag** a display on a
   Windows or Linux host to rearrange the desktop without changing resolution or
-  refresh. An outline shows where it will land, and Esc cancels the drag. This machine appears in the device list under **READY** (when
-  hosting) like any other computer—select it, then **Choose Monitor**, to
-  arrange its displays locally (also works when Tailscale cannot probe peers;
-  opening **Choose Monitor** with nothing selected picks this PC). It also
+  refresh. An outline shows where it will land, and Esc cancels the drag. To arrange this computer's own
+  displays, click **Arrange displays** beside it. This works
+  locally (also when Tailscale cannot probe peers). It also
   shows Monitor Chooser chrome—per-display on/off, resolution and refresh rate,
   presets with Save / Next, Identify, Refresh, Open display settings, and
   Keep/Undo countdown controls—locally for this computer, or over Tailscale for
   another host (`cl monitors status|refresh|identify|keep|revert`).
-  On every host, Choose Monitor lists the layout, lets you pick capture, Identify
+  On every host, Displays lists the layout, lets you pick capture, Identify
   highlights in the launcher, and **Open display settings** opens that OS's display
   panel (Windows, Linux, or macOS). On Windows (CCD) and Linux (xrandr) hosts,
-  Choose Monitor also applies enable/disable, drag-to-arrange positions, resolution,
+  Displays also applies enable/disable, drag-to-arrange positions, resolution,
   refresh rate, and presets with the same 15s Keep/Undo and 5s preset countdowns as
   Monitor Chooser. Windows adds tray presets, Ctrl+Shift+M, Identify overlays, and
   wake restore. macOS hosts stay read-only for those apply actions and show a short
-  note. A Windows probe lists the same active monitors Choose Monitor arranges.
+  note. A Windows probe lists the same active monitors Displays arranges.
   To use a computer with no monitor, plug in an HDMI or DisplayPort dummy plug.
-  Without a picture to show, the card shrinks to a note saying why, such as the
-  device being offline or not hosting. If the preview itself fails, that note
-  wraps the reason and says it is trying again.
-- **File transfers.** Click **File transfers** in the device toolbar to open the
+- **File transfers.** Click **Files** to open the
   two-pane file browser (the sole file-transfer interface). Each computer has its
   own folder history, Up button, shortcuts, a dedicated **Drives** bar that
   auto-refreshes when volumes are mounted or unmounted (with an active drive
@@ -505,18 +496,14 @@ window acts on it.
   folder, and **Show** on a finished download opens it. Folder transfers
   show the current file, the number of files confirmed in the current pass, and
   the estimated time left across that pass once enough data has moved.
-- **Sessions** lists outgoing desktop sessions in the left column, under the
-  device list and above **This computer**, so they stay on screen while the
-  screen preview fills the middle. Each row shows the computer, the mode and
-  the route. **Show** focuses that session's window, **Mute** toggles its
-  sound, and **Disconnect** ends it. Hover a row for the stream numbers. In a
-  narrow window the column folds away and **Sessions** sits below the screen.
-  **Activity**, at the bottom, shows session logs. Its one-line summary leaves
-  out the causes of an error; expand it or hover the line for the full text.
-- **The header** shows the product name and version, Tailscale status,
-  **Refresh**, **Check for updates**, and the gear for host settings. Link
-  rates and CPU/GPU meters live in the **Hardware** column for the selected
-  computer, not in the header.
+- **The dock** along the bottom lists open desktop sessions and running
+  transfers, and is hidden when there are none. A session shows the computer,
+  the mode and the route. **Show** focuses its window, **Mute** toggles its
+  sound, and **Disconnect** ends it. Hover it for the stream numbers.
+- **The header** shows this computer's hosting state, Tailscale status,
+  **Refresh** and **Check for updates**. An error appears in a strip under it
+  until you dismiss it; hover it for the full text. **Settings** > **Log** has
+  the session logs.
 
 Both ports default to 47820. Set the client remote port to match the host port.
 The launcher refreshes devices every 15 seconds.
@@ -923,7 +910,7 @@ reaching the video sink.
 Hardware decoders are fast and keep CPU use low; Game on a wired LAN can ask
 for 120 fps with them. Software decoders (FFmpeg, then OpenH264) use the CPU,
 stay at 60 fps in Game, and are the reliable fallback when hardware misbehaves.
-In the launcher, Advanced → Decoder and the host Encoder menu show those
+In the launcher, Settings → Viewing → Decoder and the host Encoder menu show those
 trade-offs on hover.
 `cl config --check` lists the candidates found on each machine. The connection
 log names the encoder and decoder selected for the session.
@@ -1057,8 +1044,8 @@ command may still be running.
 
 ## Share internet over Ethernet
 
-On Linux with NetworkManager, or on Windows, open the launcher's gear menu,
-choose **Internet sharing…**, and turn on the switch for the Ethernet port
+On Linux with NetworkManager, or on Windows, open **Settings** > **Network** in
+the launcher, open **Internet sharing**, and turn on the switch for the Ethernet port
 connected to the other computer. Use a direct cable or an isolated switch and
 leave the other computer's IPv4 settings on automatic (DHCP). The sharing
 computer uses its existing internet connection, such as Wi-Fi, as the uplink.
