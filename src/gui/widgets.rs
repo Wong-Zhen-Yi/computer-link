@@ -182,6 +182,46 @@ pub fn tile(ui: &mut Ui, icon: Icon, size: f32, fill: Color32, color: Color32) {
     paint_tile(ui.painter(), rect, icon, fill, color);
 }
 
+/// How often a [`Spinner`] moves. egui's own repaints the whole window at the
+/// display's refresh rate, which costs about half a CPU core at 143 Hz.
+const SPIN_EVERY: std::time::Duration = std::time::Duration::from_millis(80);
+
+/// A small turning arc for work in progress.
+#[derive(Default)]
+pub struct Spinner {
+    color: Option<Color32>,
+}
+
+impl Spinner {
+    pub fn color(mut self, color: Color32) -> Self {
+        self.color = Some(color);
+        self
+    }
+}
+
+impl egui::Widget for Spinner {
+    fn ui(self, ui: &mut Ui) -> Response {
+        let (rect, response) = ui.allocate_exact_size(Vec2::splat(14.0), Sense::hover());
+        response.widget_info(|| WidgetInfo::new(Role::ProgressIndicator));
+        if ui.is_rect_visible(rect) {
+            ui.ctx().request_repaint_after(SPIN_EVERY);
+            let start = ui.input(|i| i.time) * std::f64::consts::TAU;
+            let points = (0..=12)
+                .map(|i| {
+                    let angle = (start + f64::from(i) / 12.0 * 4.2) as f32;
+                    rect.center() + 5.0 * Vec2::angled(angle)
+                })
+                .collect();
+            let color = self
+                .color
+                .unwrap_or_else(|| ui.visuals().strong_text_color());
+            ui.painter()
+                .add(Shape::line(points, Stroke::new(2.5, color)));
+        }
+        response
+    }
+}
+
 pub fn dot(ui: &mut Ui, color: Color32) {
     let (rect, _) = ui.allocate_exact_size(Vec2::splat(10.0), Sense::hover());
     ui.painter().circle_filled(rect.center(), 4.0, color);
@@ -781,6 +821,21 @@ pub fn place(ui: &mut Ui, rect: Rect, widget: impl egui::Widget) -> Response {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_spinner_does_not_repaint_on_every_display_refresh() {
+        let ctx = egui::Context::default();
+        let mut delay = std::time::Duration::ZERO;
+        // The first passes repaint at once for egui's own layout.
+        for _ in 0..5 {
+            let mut output = ctx.run_ui(egui::RawInput::default(), |ui| {
+                ui.add(Spinner::default());
+            });
+            output.textures_delta.clear();
+            delay = output.viewport_output[&egui::ViewportId::ROOT].repaint_delay;
+        }
+        assert!(delay >= SPIN_EVERY / 2 && delay <= SPIN_EVERY, "{delay:?}");
+    }
 
     #[test]
     fn segmented_rows_may_reuse_labels() {

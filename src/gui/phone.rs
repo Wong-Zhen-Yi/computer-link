@@ -165,7 +165,7 @@ impl Gui {
                 }
                 None => {
                     ui.horizontal(|ui| {
-                        ui.spinner();
+                        ui.add(widgets::Spinner::default());
                         let text = "Waiting for the phone power service and Tailscale…";
                         ui.label(RichText::new(text).color(theme::MUTED));
                     });

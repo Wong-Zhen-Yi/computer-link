@@ -440,7 +440,7 @@ impl Gui {
                             self.refresh(ui.ctx().clone(), true);
                         }
                         if net.refreshing {
-                            ui.add(egui::Spinner::new().size(14.0));
+                            ui.add(widgets::Spinner::default());
                         }
                         if tailscale_chip(ui, net, width) {
                             self.tailscale.open(self.rt.handle(), ui.ctx());
@@ -1160,7 +1160,7 @@ impl Gui {
 
         if let Some(addr) = update_addr {
             if self.remote_updates.iter().any(|job| job.addr == addr) {
-                widgets::place(ui, update_rect, egui::Spinner::new().size(14.0))
+                widgets::place(ui, update_rect, widgets::Spinner::default())
                     .on_hover_text(format!("Updating Computer Link on {name}…"));
             } else {
                 let label = format!("Update Computer Link on {name}");

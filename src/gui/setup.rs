@@ -298,7 +298,7 @@ impl Gui {
                         ),
                     };
                     if run.finished().is_none() {
-                        ui.add(egui::Spinner::new().size(14.0));
+                        ui.add(widgets::Spinner::default());
                     } else {
                         widgets::dot(ui, color);
                     }

@@ -1046,8 +1046,18 @@ fn open_launcher() -> Result<Reply> {
 
 /// Whether `path` is Computer Link, for telling its agent registration
 /// apart from another server with the same name.
+/// Cargo's builds of the library and its tests (`computer_link`, or
+/// `computer_link-<hash>` under `deps`) count too: an agent pointed at one
+/// while testing would otherwise keep it, as a server `cl config` leaves alone.
 pub fn is_program(path: &Path) -> bool {
-    path.file_stem().is_some_and(|stem| stem == crate::PROGRAM)
+    let path = path.to_string_lossy();
+    let name = path.rsplit(['/', '\\']).next().unwrap_or_default();
+    let stem = name.strip_suffix(".exe").unwrap_or(name);
+    let crate_name = crate::PROGRAM.replace('-', "_");
+    stem == crate::PROGRAM
+        || stem
+            .strip_prefix(crate_name.as_str())
+            .is_some_and(|rest| rest.is_empty() || rest.starts_with('-'))
 }
 
 #[cfg(test)]
@@ -1262,6 +1272,13 @@ mod tests {
             "/home/u/.local/share/computer-link/bin/computer-link"
         )));
         assert!(is_program(Path::new("computer-link.exe")));
+        // Cargo names the library's own builds and test programs after the
+        // crate, so a registration made from one is still Computer Link's.
+        assert!(is_program(Path::new(
+            r"C:\Users\u\target\release\deps\computer_link.exe"
+        )));
+        assert!(is_program(Path::new("deps/computer_link-22174c9226740879")));
+        assert!(!is_program(Path::new("computer_linker.exe")));
         assert!(!is_program(Path::new("ord.exe")));
         assert!(!is_program(Path::new("/usr/bin/node")));
     }

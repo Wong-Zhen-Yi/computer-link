@@ -27,7 +27,7 @@ use anyhow::Result;
 use eframe::egui::{self, RichText, Ui};
 
 use super::task::{BgTask, PollState};
-use super::widgets::{Button, Icon, Kind};
+use super::widgets::{self, Button, Icon, Kind};
 use super::{AppState, Gui, push_log, theme};
 use crate::client::UpdateOutcome;
 use crate::update::{self, Check};
@@ -469,7 +469,7 @@ impl Gui {
             ui.add(egui::Label::new(RichText::new(text).color(theme::FAINT)).truncate())
         };
         let busy = |ui: &mut Ui, text: &str| {
-            ui.add(egui::Spinner::new().size(14.0));
+            ui.add(widgets::Spinner::default());
             status(ui, text)
         };
         match &self.updates {

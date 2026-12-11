@@ -396,7 +396,7 @@ impl Gui {
                 }
             });
             if topology_busy {
-                ui.add(egui::Spinner::new().size(14.0));
+                ui.add(widgets::Spinner::default());
             }
         });
 
