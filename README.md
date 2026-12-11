@@ -1355,6 +1355,13 @@ is not implemented on macOS yet.
 cargo test
 ```
 
+To measure what building costs, the way updates build it, run
+`scripts/bench-build.sh [FROM] [TO]` (Git Bash on Windows). It builds FROM with
+the `release-update` profile in a private checkout under `target/bench`, moves
+that checkout to TO and builds again, which is what an update from FROM to TO
+pays, and prints the times, the program's size and the release test times as
+one JSON line. FROM and TO default to `HEAD~1` and `HEAD`.
+
 To check that the Linux viewer draws statistics in the video borders and
 passes mouse input through, run:
 
