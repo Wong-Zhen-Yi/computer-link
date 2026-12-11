@@ -21,6 +21,9 @@ const target = { address: query.get("address"), port: Number(query.get("port")) 
 const name = query.get("name") || "the computer";
 document.title = name;
 
+// Covers the uneven gaps between a computer's sound packets.
+const SOUND_BUFFER_MS = 60;
+
 const clamp = (n, low, high) => Math.min(high, Math.max(low, n));
 
 // -------------------------------------------------------------- Connection
@@ -87,10 +90,12 @@ async function connect() {
       }
     };
     connection.ontrack = ({ track, receiver }) => {
-      // Show frames as they come rather than smoothing them out. Browsers
-      // without these ignore them.
-      receiver.jitterBufferTarget = 0;
-      receiver.playoutDelayHint = 0;
+      // Show frames as they come rather than smoothing them out, but hold
+      // sound long enough that a late packet isn't heard. Browsers without
+      // these ignore them.
+      const hold = track.kind === "video" ? 0 : SOUND_BUFFER_MS;
+      receiver.jitterBufferTarget = hold;
+      receiver.playoutDelayHint = hold / 1000;
       const element = track.kind === "video" ? video : audio;
       element.srcObject = new MediaStream([track]);
       element.play().catch(() => {});
@@ -854,13 +859,16 @@ function setSystem(os) {
 // -------------------------------------------------------------------- Stats
 
 let before = null;
+let soundBefore = null;
 async function showStats() {
   if (stats.hidden || !pc) return;
   let pair = null;
   let picture = null;
+  let sound = null;
   for (const report of (await pc.getStats()).values()) {
     if (report.type === "candidate-pair" && report.nominated && report.state === "succeeded") pair = report;
     if (report.type === "inbound-rtp" && report.kind === "video") picture = report;
+    if (report.type === "inbound-rtp" && report.kind === "audio") sound = report;
   }
   if (!picture) return;
   if (before && picture.timestamp > before.timestamp) {
@@ -876,10 +884,27 @@ async function showStats() {
       `buffer ${mean("jitterBufferDelay", since("jitterBufferEmittedCount"))} ms`,
       `decode ${mean("totalDecodeTime", shownFrames)} ms`,
       `lost ${since("packetsLost")}`,
+      ...soundStats(sound),
     ].join(" · ");
   }
   before = picture;
+  soundBefore = sound;
 }
+
+// How much of the sound the browser had to make up, and how long it waits.
+function soundStats(sound) {
+  if (!sound || !soundBefore) return [];
+  const since = field => (sound[field] ?? 0) - (soundBefore[field] ?? 0);
+  const samples = since("totalSamplesReceived");
+  const madeUp = samples > 0 ? 100 * since("concealedSamples") / samples : 0;
+  const buffer = 1000 * since("jitterBufferDelay") / Math.max(1, since("jitterBufferEmittedCount"));
+  return [
+    `sound made up ${madeUp.toFixed(1)}%`,
+    `sound buffer ${Math.round(buffer)} ms`,
+    `sound lost ${since("packetsLost")}`,
+  ];
+}
+
 byId("info").addEventListener("click", () => {
   stats.hidden = !stats.hidden;
   byId("info").textContent = stats.hidden ? "Show connection stats" : "Hide connection stats";
