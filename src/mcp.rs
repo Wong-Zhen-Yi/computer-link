@@ -7,12 +7,8 @@
 //! The desktop and file tools use Computer Link's authenticated connections. Remote
 //! commands use SSH to the selected device's Tailscale IP.
 
-mod forward;
-mod jobs;
 mod launch;
 mod log;
-mod policy;
-mod power;
 pub mod ssh;
 
 use std::collections::HashMap;
@@ -27,8 +23,6 @@ use anyhow::{Context, Result, bail, ensure};
 use serde::Deserialize;
 use serde_json::{Value, json};
 use tokio::sync::oneshot;
-
-use policy::{Action, Policy};
 
 use crate::lan::Route;
 use crate::{client, launcher, monitors, proto, sync, transfer};
@@ -57,10 +51,7 @@ send_files copies local files or folders to a device. get_files downloads files 
 folders from a device to this computer. sync_folder mirrors a folder to or from \
 a device, copying only what changed. run_command runs a shell command over \
 SSH on one of the user's devices and returns its exit status and output. On Windows it wraps \
-GUI launches so they appear on the interactive desktop. start_job runs a command that may take \
-longer than a tool call; job_status, job_logs and stop_job follow it, and pull_job copies its \
-results here. start_forward makes a server on a device reachable on this computer. \
-power_device sleeps, restarts, shuts down or wakes a device. launch_app starts a GUI program on a \
+GUI launches so they appear on the interactive desktop. launch_app starts a GUI program on a \
 device, preferring Computer Link hosting and falling back to SSH. start_session opens a \
 remote desktop window on this computer that the user watches and controls; the agent cannot see \
 or control the remote screen itself. open_launcher opens the Computer Link app window.";
@@ -143,7 +134,6 @@ fn run() -> Result<()> {
         }
     }
     // The client closed stdin, which is how MCP clients shut a server down.
-    forward::stop_all();
     ::log::debug!("MCP client disconnected");
     Ok(())
 }
@@ -268,14 +258,6 @@ fn via_schema() -> Value {
     })
 }
 
-fn confirm_schema() -> Value {
-    json!({
-        "type": "boolean",
-        "description": "The user has agreed to this exact action. Set it only when a call was \
-            refused for lack of it, after asking them.",
-    })
-}
-
 fn route(via: Option<&str>) -> Result<Route> {
     match via {
         None => Ok(Route::Tailscale),
@@ -292,10 +274,7 @@ fn tools() -> Value {
             "description": "List this account's devices on the tailnet: OS, Tailscale address, \
                 whether Tailscale reaches it directly or through a relay, and whether Computer Link is \
                 hosting there (and free, or already in a session), and the git commit each host and \
-                this computer run, so mismatched versions are easy to spot. `capabilities` says \
-                what each can do: cores, gpu, nvenc, on_battery, display_available, can_wake and \
-                free_disk_bytes. Choose a device by these rather than by its name. null means \
-                unknown.",
+                this computer run, so mismatched versions are easy to spot.",
             "inputSchema": {
                 "type": "object",
                 "properties": { "port": port_schema() },
@@ -423,7 +402,6 @@ fn tools() -> Value {
                         "description": "File and folder names to leave out on both sides; \
                             `*` and `?` are wildcards, e.g. `node_modules` or `*.tmp`.",
                     },
-                    "confirm": confirm_schema(),
                     "via": via_schema(),
                     "port": port_schema(),
                 },
@@ -455,7 +433,6 @@ fn tools() -> Value {
                               "description": "Optional SSH port. Defaults to the SSH client's configured port (normally 22)." },
                     "timeout_seconds": { "type": "integer", "minimum": 1, "maximum": ssh::MAX_TIMEOUT,
                                          "default": ssh::DEFAULT_TIMEOUT },
-                    "confirm": confirm_schema(),
                 },
                 "required": ["device", "command"],
             },
@@ -498,7 +475,6 @@ fn tools() -> Value {
                         "maximum": ssh::MAX_TIMEOUT,
                         "description": "SSH fallback timeout. Defaults to 60 seconds.",
                     },
-                    "confirm": confirm_schema(),
                 },
                 "required": ["device", "program"],
             },
@@ -575,11 +551,7 @@ fn tools() -> Value {
             "annotations": { "readOnlyHint": true, "openWorldHint": false },
         },
     ]);
-    let list = tools.as_array_mut().expect("the tools are a list");
-    list.extend(jobs::tools());
-    list.extend(forward::tools());
-    list.push(power::tool());
-    for tool in list {
+    for tool in tools.as_array_mut().into_iter().flatten() {
         tool["inputSchema"]["additionalProperties"] = false.into();
     }
     tools
@@ -599,21 +571,11 @@ async fn call(params: &Value) -> Result<Value, (i64, String)> {
         "send_files" => with(args, send_files).await,
         "get_files" => with(args, get_files).await,
         "sync_folder" => with(args, sync_folder).await,
-        "run_command" => with(args, ssh::run_command).await,
+        "run_command" => with(args, ssh::run).await,
         "launch_app" => with(args, launch::run).await,
         "start_session" => with(args, start_session).await,
         "open_launcher" => parse(args).and_then(|NoArgs {}| open_launcher()),
         "list_monitors" => with(args, list_monitors).await,
-        "start_job" => with(args, jobs::start).await,
-        "job_status" => with(args, jobs::status).await,
-        "job_logs" => with(args, jobs::logs).await,
-        "stop_job" => with(args, jobs::stop).await,
-        "pull_job" => with(args, jobs::pull).await,
-        "list_jobs" => with(args, jobs::list).await,
-        "start_forward" => with(args, forward::start).await,
-        "list_forwards" => with(args, forward::list).await,
-        "stop_forward" => with(args, forward::stop).await,
-        "power_device" => with(args, power::run).await,
         _ => return Err((INVALID_PARAMS, format!("unknown tool `{name}`"))),
     };
     let (text, failed) = match outcome {
@@ -735,8 +697,6 @@ async fn send_files(args: SendArgs) -> Result<Reply> {
             bail!("{} is neither a file nor a folder", path.display());
         }
     }
-    let policy = Policy::of(&args.device).await?;
-    Policy::named_folder(policy.as_ref(), args.to.as_deref(), "to")?;
     let route = route(args.via.as_deref())?;
     let port = check_port(args.port)?;
     let mut lines = Vec::new();
@@ -845,10 +805,6 @@ async fn get_files(args: GetArgs) -> Result<Reply> {
         },
         None => transfer::folder()?,
     };
-    let policy = Policy::of(&args.device).await?;
-    for path in &args.paths {
-        Policy::folder(policy.as_ref(), path)?;
-    }
     let route = route(args.via.as_deref())?;
     let report = sync::get_items(
         &args.device,
@@ -900,8 +856,6 @@ struct SyncArgs {
     dry_run: bool,
     #[serde(default)]
     exclude: Vec<String>,
-    #[serde(default)]
-    confirm: bool,
     via: Option<String>,
     #[serde(default = "default_port")]
     port: u16,
@@ -915,11 +869,6 @@ async fn sync_folder(args: SyncArgs) -> Result<Reply> {
         Ok(cwd) if args.local.is_relative() => cwd.join(&args.local),
         _ => args.local.clone(),
     };
-    let policy = Policy::of(&args.device).await?;
-    Policy::named_folder(policy.as_ref(), args.remote.as_deref(), "remote")?;
-    if args.delete && !args.dry_run {
-        Policy::confirm(policy.as_ref(), Action::Delete, args.confirm)?;
-    }
     let job = sync::Job {
         delete: args.delete,
         dry_run: args.dry_run,
@@ -935,11 +884,7 @@ async fn sync_folder(args: SyncArgs) -> Result<Reply> {
         matches!(args.direction, Some(Direction::Pull)),
         job,
     )?;
-    sync_reply(sync::once(&options).await?)
-}
-
-/// What a sync did, for the agent.
-fn sync_reply(report: sync::Report) -> Result<Reply> {
+    let report = sync::once(&options).await?;
     let mut lines = vec![format!(
         "From {} to {} over {}.",
         report.source, report.destination, report.via
@@ -1191,16 +1136,6 @@ mod tests {
                 "start_session",
                 "open_launcher",
                 "list_monitors",
-                "start_job",
-                "job_status",
-                "job_logs",
-                "stop_job",
-                "pull_job",
-                "list_jobs",
-                "start_forward",
-                "list_forwards",
-                "stop_forward",
-                "power_device",
             ]
         );
         for tool in tools.as_array().unwrap() {
@@ -1237,10 +1172,7 @@ mod tests {
                 .flatten()
             {
                 let name = name.as_str().unwrap();
-                let schema = &tool["inputSchema"]["properties"][name];
-                arguments[name] = match schema["type"].as_str() {
-                    _ if schema["enum"].is_array() => schema["enum"][0].clone(),
-                    Some("integer") => json!(1),
+                arguments[name] = match tool["inputSchema"]["properties"][name]["type"].as_str() {
                     Some("array") => json!(["x"]),
                     _ => json!("x"),
                 };
@@ -1288,28 +1220,6 @@ mod tests {
         assert_eq!(reply["result"]["isError"], true);
         let text = reply["result"]["content"][0]["text"].as_str().unwrap();
         assert!(text.contains("name the folder on nowhere"), "{text}");
-    }
-
-    #[test]
-    fn pulling_with_delete_needs_a_dry_run_or_confirmation() {
-        let ask = |extra: Value| {
-            let mut arguments = json!({ "id": "pc-none", "delete": true });
-            arguments
-                .as_object_mut()
-                .unwrap()
-                .extend(extra.as_object().unwrap().clone());
-            let params = json!({ "name": "pull_job", "arguments": arguments });
-            let reply = handle(request(json!(1), "tools/call", params), &rt()).unwrap();
-            assert_eq!(reply["result"]["isError"], true);
-            reply["result"]["content"][0]["text"]
-                .as_str()
-                .unwrap()
-                .to_owned()
-        };
-        assert!(ask(json!({})).contains("dry_run"));
-        // These get as far as looking for the job.
-        assert!(ask(json!({ "dry_run": true })).contains("no job"));
-        assert!(ask(json!({ "confirm": true })).contains("no job"));
     }
 
     #[test]

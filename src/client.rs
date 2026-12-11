@@ -880,8 +880,6 @@ pub struct Probed {
     pub displays: proto::HostDisplays,
     /// Host can arrange display topology (Choose Monitor).
     pub choose_monitor: bool,
-    /// What the host can do. `None` from older hosts.
-    pub capabilities: Option<proto::HostCapabilities>,
     /// The interface label for a probe that used a saved LAN pairing.
     pub lan_label: Option<&'static str>,
 }
@@ -951,7 +949,6 @@ async fn ask_probe(
             can_update,
             displays,
             choose_monitor,
-            capabilities,
         }) => {
             if let Some(peer) = peer {
                 crate::routes::exchange(peer.to_owned(), route_note.choice).await;
@@ -962,7 +959,6 @@ async fn ask_probe(
                 can_update,
                 displays,
                 choose_monitor,
-                capabilities,
                 lan_label: None,
             })
         }
@@ -1081,13 +1077,6 @@ pub struct Device {
     pub app: Option<String>,
     /// The git commit its host runs, when it is hosting and reports one.
     pub commit: Option<String>,
-    /// Its Computer Link host answered.
-    pub hosting: bool,
-    /// Wake-on-LAN is set up for it in this computer's launcher.
-    pub can_wake: bool,
-    /// Whether its host listed a monitor, when it could say.
-    pub display_available: Option<bool>,
-    pub capabilities: Option<proto::HostCapabilities>,
 }
 
 /// `devices` as JSON, for `cl devices --json` and the MCP `list_devices` tool.
@@ -1095,7 +1084,6 @@ pub fn devices_json(devices: Vec<Device>) -> serde_json::Value {
     let list: Vec<_> = devices
         .into_iter()
         .map(|d| {
-            let capabilities = crate::capabilities::json(&d);
             serde_json::json!({
                 "name": d.name,
                 "os": d.os,
@@ -1104,7 +1092,6 @@ pub fn devices_json(devices: Vec<Device>) -> serde_json::Value {
                 "path": d.path,
                 "computer_link": d.app.unwrap_or_else(|| "offline".into()),
                 "commit": d.commit,
-                "capabilities": capabilities,
             })
         })
         .collect();
@@ -1118,11 +1105,9 @@ pub fn devices_json(devices: Vec<Device>) -> serde_json::Value {
 /// one whether it is hosting. A device with a saved LAN pairing is also asked
 /// over the LAN when Tailscale can't reach it.
 pub async fn survey(port: u16) -> Result<Vec<Device>> {
-    let (saved, wake) = tokio::task::spawn_blocking(|| {
-        (saved::saved_hosts(), crate::settings::WakeTargets::read())
-    })
-    .await
-    .unwrap_or_default();
+    let saved = tokio::task::spawn_blocking(saved::saved_hosts)
+        .await
+        .unwrap_or_default();
     let mut peers: Vec<tailnet::Node> = match tailnet::status().await {
         Ok(status) => status.hosts().cloned().collect(),
         // Hosts with a saved LAN pairing can still be reached without Tailscale.
@@ -1171,39 +1156,29 @@ pub async fn survey(port: u16) -> Result<Vec<Device>> {
                     } else {
                         "hosting, ready (LAN only)"
                     };
-                    return Some((app.to_string(), Some(p)));
+                    return (Some(app.to_string()), p.commit);
                 }
-                Some(match tailnet? {
+                let Some(tailnet) = tailnet else {
+                    return (None, None);
+                };
+                match tailnet {
                     Ok(Ok(p)) => {
                         let state = if p.info.busy {
                             "hosting, in a session"
                         } else {
                             "hosting, ready"
                         };
-                        (state.into(), Some(p))
+                        (Some(state.into()), p.commit)
                     }
-                    Ok(Err(e)) => (format!("not hosting ({e})"), None),
-                    Err(_) => ("not hosting".into(), None),
-                })
+                    Ok(Err(e)) => (Some(format!("not hosting ({e})")), None),
+                    Err(_) => (Some("not hosting".into()), None),
+                }
             })
         })
         .collect();
     let mut devices = Vec::with_capacity(peers.len());
     for (p, probe) in peers.iter().zip(probes) {
-        let (app, host) = match probe.await.context("probe task panicked")? {
-            Some((app, host)) => (Some(app), host),
-            None => (None, None),
-        };
-        let hosting = host.is_some();
-        // Hosts that don't send capabilities may not list monitors either.
-        let display_available = host.as_ref().and_then(|h| {
-            let listed = !h.displays.screens.is_empty();
-            (listed || h.capabilities.is_some()).then_some(listed)
-        });
-        let (commit, capabilities) = match host {
-            Some(host) => (host.commit, host.capabilities),
-            None => (None, None),
-        };
+        let (app, commit) = probe.await.context("probe task panicked")?;
         devices.push(Device {
             name: p.short_name().to_string(),
             os: p.os.clone(),
@@ -1216,10 +1191,6 @@ pub async fn survey(port: u16) -> Result<Vec<Device>> {
             },
             app,
             commit,
-            hosting,
-            can_wake: wake.covers(p),
-            display_available,
-            capabilities,
         });
     }
     let _ = tokio::time::timeout(Duration::from_secs(1), endpoint.wait_idle()).await;

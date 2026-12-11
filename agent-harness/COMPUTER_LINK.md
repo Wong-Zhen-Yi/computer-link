@@ -29,24 +29,6 @@ be the Visual C++ compiler. The process wrapper bounds each invocation
 and preserves backend diagnostics on failure. MCP tool descriptions describe
 the installed server. The harness has no tool-call command.
 
-Agents run work on other computers with native commands, which the harness
-leaves alone because they aren't read-only:
-
-| Native command | MCP tool |
-| --- | --- |
-| `cl devices --json` | `list_devices` |
-| `cl job start <device> -- <command>` | `start_job` |
-| `cl job status <id>` | `job_status` |
-| `cl job logs <id> [--tail N]` | `job_logs` |
-| `cl job stop <id>` | `stop_job` |
-| `cl job pull <id> [--to FOLDER]` | `pull_job` |
-| `cl job list` | `list_jobs` |
-| `cl forward <device> <remote-port> [local-port]` | `start_forward`, `list_forwards`, `stop_forward` |
-| `cl power <action> <device>` | `power_device` |
-
-The user can limit the MCP tools with `agent-policy.json`. See
-[docs/agent-environments.md](../docs/agent-environments.md).
-
 The performance log is append-only between rotations. Read its complete
 records in file order and retain the requested number of recent records.
 The performance reader has no project state or edits to persist. The REPL

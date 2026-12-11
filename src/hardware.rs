@@ -497,16 +497,6 @@ impl Sampler {
     }
 }
 
-/// The GPUs in this computer.
-pub(crate) fn gpu_names() -> Vec<String> {
-    let mut sampler = Sampler::default();
-    let system = sampler.read_sensors().gpus;
-    merge_gpus(system, sampler.nvidia_rows(false))
-        .into_iter()
-        .map(|gpu| gpu.name)
-        .collect()
-}
-
 /// What each system's own sensors reported. Linux reads RAPL and drive
 /// temperatures elsewhere.
 #[derive(Default)]

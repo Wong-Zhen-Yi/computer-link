@@ -620,22 +620,6 @@ pub struct HostDisplays {
     pub whole: bool,
 }
 
-/// The sixth extension on a probe's `Reply::Info` after `HostBuild`, following
-/// the Choose Monitor flag: what the computer can do, for agents choosing
-/// where to run work. Written as an `Option`, so a host that couldn't measure
-/// in time and one too old to know both read as `None`.
-#[derive(Debug, Default, Clone, PartialEq, Eq, Serialize, Deserialize)]
-pub struct HostCapabilities {
-    pub cores: u32,
-    pub on_battery: bool,
-    /// GPU names, where the host can list them.
-    pub gpus: Vec<String>,
-    /// An NVENC encoder is installed.
-    pub nvenc: bool,
-    /// Bytes free on the drive that holds the home folder.
-    pub free_disk: Option<u64>,
-}
-
 /// The seventh extension on a desktop session's `Hello`, after `LinkHint`,
 /// and on a preview `Hello` when the viewer has chosen a monitor. Older
 /// viewers send none, and older hosts ignore it.
@@ -1437,25 +1421,34 @@ pub(crate) async fn write_probe_hello(
 }
 
 /// Writes `Reply::Info` with `HostBuild`, `RouteNote`, and (for Tailscale probes)
-/// the remote-update capability flag, monitors, Choose Monitor topology
-/// support, and `HostCapabilities`.
+/// the remote-update capability flag, monitors, and Choose Monitor topology
+/// support.
 pub(crate) async fn write_probe_reply(
     send: &mut quinn::SendStream,
-    reply: ProbeReply,
+    info: HostInfo,
+    build: HostBuild,
+    route_note: RouteNote,
+    can_update: Option<bool>,
+    displays: HostDisplays,
+    choose_monitor: bool,
 ) -> Result<()> {
+    // Always write the update flag so `HostDisplays` stays in the next slot. A
+    // missing flag used to read as false, which is what an omitted one still means.
+    let flag = can_update.unwrap_or(false);
     write_msg_with(
         send,
-        &reply.reply,
+        &Reply::Info(info),
         &(
-            reply.build,
-            reply.route_note,
-            // Always written, so `HostDisplays` stays in the next slot.
-            reply.can_update,
-            reply.displays,
+            build,
+            route_note,
+            flag,
+            displays,
             // The slot of the retired virtual-display flag.
             false,
-            reply.choose_monitor,
-            reply.capabilities,
+            choose_monitor,
+            // The slot of the retired capabilities, an `Option` some hosts still
+            // fill. Append after it.
+            false,
         ),
     )
     .await
@@ -1536,8 +1529,6 @@ pub(crate) struct ProbeReply {
     pub displays: HostDisplays,
     /// Host can arrange display topology (Choose Monitor). False on older hosts.
     pub choose_monitor: bool,
-    /// `None` on older hosts.
-    pub capabilities: Option<HostCapabilities>,
 }
 
 pub(crate) async fn read_probe_reply(recv: &mut quinn::RecvStream) -> Result<Option<ProbeReply>> {
@@ -1558,8 +1549,7 @@ fn split_probe_reply(body: &[u8]) -> Result<ProbeReply> {
     let (displays, rest) = take_extension(rest);
     // Hosts that had virtual displays say here whether they could add them.
     let (_, rest) = take_extension::<bool>(rest);
-    let (choose_monitor, rest) = take_extension(rest);
-    let (capabilities, _) = take_extension(rest);
+    let (choose_monitor, _) = take_extension(rest);
     Ok(ProbeReply {
         reply,
         build,
@@ -1567,7 +1557,6 @@ fn split_probe_reply(body: &[u8]) -> Result<ProbeReply> {
         can_update,
         displays,
         choose_monitor,
-        capabilities,
     })
 }
 
@@ -2293,19 +2282,6 @@ mod tests {
         let with_topology = split_probe_reply(&body).unwrap();
         assert!(with_topology.choose_monitor);
         assert_eq!(with_topology.build.commit.as_deref(), Some("af5f0b8"));
-        assert_eq!(with_topology.capabilities, None, "an older host sends none");
-
-        let capabilities = HostCapabilities {
-            cores: 12,
-            on_battery: true,
-            gpus: vec!["RTX 3060".into()],
-            nvenc: true,
-            free_disk: Some(1 << 40),
-        };
-        body.extend(postcard::to_stdvec(&Some(&capabilities)).unwrap());
-        let with_capabilities = split_probe_reply(&body).unwrap();
-        assert!(with_capabilities.choose_monitor);
-        assert_eq!(with_capabilities.capabilities, Some(capabilities));
     }
 
     #[test]

@@ -7,7 +7,6 @@ use anyhow::{Context, Result, bail, ensure};
 use serde::Deserialize;
 use serde_json::json;
 
-use super::policy::Policy;
 use super::ssh;
 use super::{Reply, check_port, default_port};
 use crate::client;
@@ -24,8 +23,6 @@ pub(super) struct Args {
     user: Option<String>,
     #[serde(default)]
     timeout_seconds: Option<u64>,
-    #[serde(default)]
-    confirm: bool,
 }
 
 pub(super) async fn run(args: Args) -> Result<Reply> {
@@ -34,11 +31,6 @@ pub(super) async fn run(args: Args) -> Result<Reply> {
         "supply a program to launch"
     );
     ensure!(args.args.len() <= 64, "too many arguments (max 64)");
-    let policy = Policy::of(&args.device).await?;
-    let policy = policy.as_ref();
-    Policy::anywhere(policy, "ask the user to start it")?;
-    let command = format!("{} {}", args.program, args.args.join(" "));
-    Policy::confirm_command(policy, &command, args.confirm)?;
     let port = check_port(args.port)?;
     let devices = client::survey(port).await?;
     let device = find_device(&devices, &args.device)?;
@@ -74,7 +66,6 @@ pub(super) async fn run(args: Args) -> Result<Reply> {
         user: args.user,
         port: None,
         timeout_seconds: args.timeout_seconds.or(Some(60)),
-        confirm: args.confirm,
     })
     .await?;
     if ssh_reply.failed {
