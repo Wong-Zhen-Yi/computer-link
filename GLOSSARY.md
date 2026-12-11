@@ -27,7 +27,6 @@ Settled domain terms for Computer Link, used across code, proposals, and tests.
 
 - **Display topology** (`display_topology::engine::Engine`): The rules of Choose Monitor, which are the same on every platform: a change counts down and goes back unless kept, a preset counts down before it applies, and only one happens at a time.
 - **Desktop** (`display_topology::engine::Desktop`): The seam under display topology. Reads, changes and restores one platform's layout.
-- **Virtual display** (`virtual_display`): A monitor Computer Link adds to a host that has nothing plugged in for it. **Virtual placement** (`VirtualPlacement`) is where one ended up: its screen, its topology path, or why it is off.
 - **Output** (`randr::Output`): A video connector on a Linux computer, with or without a monitor.
 
 ## Power

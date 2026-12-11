@@ -13,10 +13,10 @@ impl Desktop for Here {
     type Layout = Vec<Output>;
 
     fn read(&mut self, refresh: bool) -> Result<Vec<TopologyMonitor>> {
-        Ok(listed(refresh)?
+        Ok(outputs(refresh)?
             .iter()
             .enumerate()
-            .map(|(i, (output, ours))| to_topology(output, *ours, i as u32 + 1))
+            .map(|(i, output)| to_topology(output, i as u32 + 1))
             .collect())
     }
 
@@ -25,7 +25,7 @@ impl Desktop for Here {
     }
 
     fn select(&mut self, paths: &[String]) -> Result<bool> {
-        let outputs = outputs()?;
+        let outputs = outputs(false)?;
         match select_args(&outputs, paths)? {
             Some(args) => randr::change(&args).map(|()| true),
             None => Ok(false),
@@ -33,14 +33,14 @@ impl Desktop for Here {
     }
 
     fn arrange(&mut self, positions: &[DisplayPosition]) -> Result<bool> {
-        match arrange_args(&outputs()?, positions)? {
+        match arrange_args(&outputs(false)?, positions)? {
             Some(args) => randr::change(&args).map(|()| true),
             None => Ok(false),
         }
     }
 
     fn set_mode(&mut self, path: &str, mode: &DisplayModeInfo) -> Result<bool> {
-        match mode_args(&outputs()?, path, mode)? {
+        match mode_args(&outputs(false)?, path, mode)? {
             Some(args) => randr::change(&args).map(|()| true),
             None => Ok(false),
         }
@@ -53,7 +53,7 @@ impl Desktop for Here {
     }
 
     fn identify(&mut self) -> Result<String> {
-        Ok(if outputs()?.iter().any(Output::on) {
+        Ok(if outputs(false)?.iter().any(Output::on) {
             "Identify highlights layout numbers in Choose Monitor.".into()
         } else {
             "No displays to identify.".into()
@@ -87,30 +87,14 @@ impl Desktop for Here {
     }
 }
 
-/// Displays a person would call connected, and whether each is a virtual one.
-/// A virtual display's output has no monitor on it, so X calls it
-/// disconnected; it is listed while it is on, and once it has a mode to come
-/// back with.
-fn listed(probe: bool) -> Result<Vec<(Output, bool)>> {
-    let ours = crate::virtual_display::owned_outputs();
-    Ok(randr::read(probe)?
-        .into_iter()
-        .filter_map(|output| {
-            let ours = !output.connected && ours.contains(&output.name);
-            let shown = output.connected || output.on() || (ours && !output.modes.is_empty());
-            shown.then_some((output, ours))
-        })
-        .collect())
+/// Displays a person would call connected, and any that is on regardless.
+fn outputs(probe: bool) -> Result<Vec<Output>> {
+    let mut outputs = randr::read(probe)?;
+    outputs.retain(|output| output.connected || output.on());
+    Ok(outputs)
 }
 
-fn outputs() -> Result<Vec<Output>> {
-    Ok(listed(false)?
-        .into_iter()
-        .map(|(output, _)| output)
-        .collect())
-}
-
-fn to_topology(output: &Output, ours: bool, number: u32) -> TopologyMonitor {
+fn to_topology(output: &Output, number: u32) -> TopologyMonitor {
     let mut modes: Vec<DisplayModeInfo> = Vec::new();
     for mode in &output.modes {
         let info = mode_info(mode);
@@ -124,7 +108,7 @@ fn to_topology(output: &Output, ours: bool, number: u32) -> TopologyMonitor {
         path: output.name.clone(),
         capture_name: output.name.clone(),
         label: output.name.clone(),
-        connection: if ours { "" } else { connection(&output.name) }.into(),
+        connection: connection(&output.name).into(),
         number,
         active: output.on(),
         primary: output.primary,
@@ -332,7 +316,6 @@ mod tests {
                 mode: modes[0].clone(),
             }),
             modes,
-            ..Output::default()
         }
     }
 
@@ -414,12 +397,12 @@ mod tests {
     }
 
     #[test]
-    fn restore_names_the_mode_a_virtual_display_had() {
-        let mut virt = output("DP-0", Some(1920));
-        virt.area.as_mut().unwrap().mode = mode("2560x1440_60", 2560, 1440, 60.0);
+    fn restore_names_the_mode_a_display_had() {
+        let mut second = output("DP-0", Some(1920));
+        second.area.as_mut().unwrap().mode = mode("2560x1440_60", 2560, 1440, 60.0);
         let before = [
             output("HDMI-0", Some(0)),
-            virt.clone(),
+            second.clone(),
             output("DP-1", None),
         ];
         let now = [
@@ -434,12 +417,12 @@ mod tests {
              --output DP-1 --off"
         );
         // Unplugged since: nothing to put back.
-        assert_eq!(restore_args(&[virt], &[]), Vec::<String>::new());
+        assert_eq!(restore_args(&[second], &[]), Vec::<String>::new());
     }
 
     #[test]
     fn rates_that_round_the_same_are_listed_once() {
-        let monitor = to_topology(&output("HDMI-0", Some(0)), false, 1);
+        let monitor = to_topology(&output("HDMI-0", Some(0)), 1);
         let rates: Vec<u32> = monitor
             .modes
             .iter()
@@ -450,84 +433,70 @@ mod tests {
         assert_eq!(monitor.connection, "HDMI");
     }
 
-    /// Choose Monitor and virtual displays on a real X server that nobody is
-    /// looking at. README "Tests" says how to start one.
+    /// Choose Monitor on a real X server that nobody is looking at. README
+    /// "Tests" says how to start one.
     #[test]
     #[ignore = "changes the displays of a spare X server; see README"]
     fn on_a_spare_x_server() {
         use super::super::{DisplayCommand, DisplayState};
-        use crate::virtual_display::{self, VirtualDisplayCommand};
 
         assert!(
             std::env::var_os("COMPUTER_LINK_SPARE_X").is_some(),
             "set COMPUTER_LINK_SPARE_X=1 once DISPLAY is a spare X server"
         );
         let topology = |command| super::super::execute(command).unwrap();
-        let virtuals = |command| virtual_display::execute(command).unwrap();
         let at = |state: &DisplayState, path: &str| {
             let found = state.monitors.iter().find(|m| m.path == path);
-            found.map(|m| (m.active, m.x, m.width, m.hz))
+            found.map(|m| (m.active, m.x, m.width))
         };
-        virtuals(VirtualDisplayCommand::SetCount { count: 0 });
         let start = topology(DisplayCommand::Refresh);
         let on = |state: &DisplayState| state.monitors.iter().filter(|m| m.active).count();
         assert_eq!(on(&start), 1, "one monitor to start with");
-        let real = start.monitors[0].path.clone();
+        let first = start.monitors[0].path.clone();
 
-        let added = virtuals(VirtualDisplayCommand::SetCount { count: 1 });
-        let placed = added.placements[0].clone();
-        assert_eq!(placed.screen, placed.path, "{added:?}");
-        assert_eq!(added.max, 3);
-        let virt = placed.path;
-
-        // A new resolution reaches a display that is already on.
-        virtuals(VirtualDisplayCommand::SetMode {
-            index: 0,
-            width: 2560,
-            height: 1440,
-            hz: 60,
-        });
-        let state = topology(DisplayCommand::State);
-        assert_eq!(at(&state, &virt), Some((true, 1920, 2560, 60)));
-
-        // Dragged to the left of the real one, and undone.
-        let left = |x| DisplayPosition {
-            path: virt.clone(),
-            x,
-            y: 0,
+        // Plugs a second monitor into a spare output of the `dummy` driver.
+        let now = randr::read(true).unwrap();
+        let area = now.iter().find_map(|o| o.area.clone()).unwrap();
+        let spare = now.iter().find(|o| !o.connected && !o.on());
+        let second = spare.expect("a spare output").name.clone();
+        let wide = area.width as i32;
+        let run = |args: &[&str]| {
+            let args: Vec<String> = args.iter().map(|arg| (*arg).to_owned()).collect();
+            randr::change(&args).unwrap();
         };
-        let positions = vec![position(&real, 0), left(-2560)];
+        let place = format!("{wide}x0");
+        run(&["--addmode", &second, &area.mode.name]);
+        run(&[
+            "--output",
+            &second,
+            "--mode",
+            &area.mode.name,
+            "--pos",
+            &place,
+        ]);
+        let state = topology(DisplayCommand::Refresh);
+        assert_eq!(at(&state, &second), Some((true, wide, area.width)));
+
+        // Dragged to the left of the first one, and undone.
+        let positions = vec![position(&first, 0), position(&second, -wide)];
         let state = topology(DisplayCommand::Arrange { positions });
         assert!(state.pending.is_some());
-        assert_eq!(at(&state, &virt).unwrap().1, 0);
-        assert_eq!(at(&state, &real).unwrap().1, 2560);
+        assert_eq!(at(&state, &second).unwrap().1, 0);
+        assert_eq!(at(&state, &first).unwrap().1, wide);
         let state = topology(DisplayCommand::Revert);
-        assert_eq!(at(&state, &virt), Some((true, 1920, 2560, 60)));
-        assert_eq!(at(&state, &real).unwrap().1, 0);
-
-        // Off, kept, and on again: still listed, with its resolution, beside
-        // the other one.
-        let paths = vec![real.clone()];
-        topology(DisplayCommand::Selection { paths });
-        let state = topology(DisplayCommand::Keep);
-        assert!(!at(&state, &virt).unwrap().0);
-        let status = virtuals(VirtualDisplayCommand::Status);
-        assert_eq!((status.placements[0].screen.as_str(), status.max), ("", 3));
-        let paths = vec![real.clone(), virt.clone()];
-        topology(DisplayCommand::Selection { paths });
-        let state = topology(DisplayCommand::Keep);
-        assert_eq!(at(&state, &virt), Some((true, 1920, 2560, 60)));
+        assert_eq!(at(&state, &second), Some((true, wide, area.width)));
+        assert_eq!(at(&state, &first).unwrap().1, 0);
 
         // Off, and back by itself.
-        let paths = vec![real.clone()];
-        topology(DisplayCommand::Selection { paths });
+        let paths = vec![first.clone()];
+        let state = topology(DisplayCommand::Selection { paths });
+        assert_eq!(on(&state), 1);
         std::thread::sleep(std::time::Duration::from_millis(15_500));
         let state = topology(DisplayCommand::Status);
         assert!(state.pending.is_none());
-        assert_eq!(at(&state, &virt), Some((true, 1920, 2560, 60)));
+        assert_eq!(at(&state, &second), Some((true, wide, area.width)));
 
-        let gone = virtuals(VirtualDisplayCommand::SetCount { count: 0 });
-        assert!(gone.placements.is_empty());
+        run(&["--output", &second, "--off"]);
         assert_eq!(on(&topology(DisplayCommand::Refresh)), 1);
     }
 }

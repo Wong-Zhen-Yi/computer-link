@@ -128,12 +128,12 @@ pub fn supported() -> bool {
     cfg!(any(windows, target_os = "linux", target_os = "macos"))
 }
 
+#[cfg(windows)]
+pub(crate) use here::active_rates;
 /// Active Windows monitors from CCD when `EnumDisplayMonitors` returns none.
 /// Order follows the GDI device name (`DISPLAY2` before `DISPLAY10`).
 #[cfg(windows)]
 pub(crate) use here::capture_screens as active_capture_screens;
-#[cfg(windows)]
-pub(crate) use here::{active_rates, computer_link_monitors, is_computer_link_adapter};
 #[cfg(windows)]
 pub use presets::import_monitor_chooser_presets_if_empty;
 
@@ -223,7 +223,7 @@ fn wake_timer() {
     }
 }
 
-/// CLI entry for `cl monitors …` topology commands (alongside `virtual`).
+/// CLI entry for `cl monitors …` topology commands.
 #[derive(clap::Subcommand, Debug)]
 pub enum Command {
     /// Show display topology state on this computer or a remote host.

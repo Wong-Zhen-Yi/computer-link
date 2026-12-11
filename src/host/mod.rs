@@ -170,10 +170,6 @@ async fn listen(
     tokio::pin!(shutdown);
     let program = update::Program::running().ok().map(Arc::new);
     log::info!("hosting with Computer Link {}", update::version_label());
-    #[cfg(any(windows, target_os = "linux"))]
-    {
-        let _restore = tokio::task::spawn_blocking(crate::virtual_display::restore_saved);
-    }
     // This host holds the control lock, so no session is running: lock a
     // desktop that a host which died mid-session left unlocked.
     tokio::task::spawn_blocking(crate::seat::relock_left_unlocked);
@@ -863,33 +859,9 @@ async fn handle(
             };
             return reply(&mut send, response).await;
         }
-        (Some(peer), Request::VirtualDisplay(command)) => {
-            log::info!("{} requested virtual display {command:?}", peer.device);
-            let response =
-                match tokio::task::spawn_blocking(move || crate::virtual_display::execute(command))
-                    .await
-                {
-                    Ok(Ok(mut state)) => {
-                        let placements = crate::virtual_display::VirtualPlacements(std::mem::take(
-                            &mut state.placements,
-                        ));
-                        return reply_with(
-                            &mut send,
-                            Reply::VirtualDisplayState(state),
-                            placements,
-                        )
-                        .await;
-                    }
-                    Ok(Err(e)) => {
-                        log::warn!("virtual display request failed: {e:#}");
-                        Reply::Refused(format!("{e:#}"))
-                    }
-                    Err(e) => {
-                        log::warn!("virtual display task failed: {e:#}");
-                        Reply::Refused(format!("{e:#}"))
-                    }
-                };
-            return reply(&mut send, response).await;
+        (Some(_), Request::RetiredVirtualDisplay(_)) => {
+            let reason = "Computer Link no longer adds virtual displays.";
+            return reply(&mut send, Reply::Refused(reason.into())).await;
         }
         (Some(peer), Request::Displays(command)) => {
             log::info!("{} requested display topology {command:?}", peer.device);
@@ -1319,10 +1291,7 @@ async fn reply_probe(
         note,
         can_update,
         displays,
-        (
-            crate::virtual_display::supported(),
-            crate::display_topology::supported(),
-        ),
+        crate::display_topology::supported(),
     )
     .await
 }

@@ -3233,7 +3233,6 @@ mod tests {
                     commit: None,
                     can_update: false,
                     displays: crate::proto::HostDisplays::default(),
-                    virtual_display: false,
                     choose_monitor: true,
                 },
                 Device {
@@ -3243,7 +3242,6 @@ mod tests {
                     commit: None,
                     can_update: false,
                     displays: crate::proto::HostDisplays::default(),
-                    virtual_display: false,
                     choose_monitor: false,
                 },
             ]
@@ -3311,7 +3309,6 @@ mod tests {
                     },
                 ],
             },
-            virtual_display: false,
             choose_monitor: false,
         };
         let mut output = ctx.run_ui(
@@ -3483,7 +3480,6 @@ mod tests {
             commit: Some("7e91f0d000000000000000000000000000000000".into()),
             can_update: false,
             displays: crate::proto::HostDisplays::default(),
-            virtual_display: false,
             choose_monitor: false,
         };
         let mut output = ctx.run_ui(
@@ -3547,7 +3543,6 @@ mod tests {
             commit: None,
             can_update: false,
             displays: crate::proto::HostDisplays::default(),
-            virtual_display: false,
             choose_monitor: false,
         };
         let net = Network {
@@ -3760,7 +3755,6 @@ mod tests {
             commit: None,
             can_update: true,
             displays: crate::proto::HostDisplays::default(),
-            virtual_display: false,
             choose_monitor: false,
         };
 

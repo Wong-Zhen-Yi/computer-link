@@ -477,7 +477,6 @@ mod tests {
             commit: None,
             can_update: false,
             displays: crate::proto::HostDisplays::default(),
-            virtual_display: false,
             choose_monitor: false,
         };
         assert!(can_open(&online));

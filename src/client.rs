@@ -868,8 +868,6 @@ pub struct Probed {
     pub can_update: bool,
     /// Monitors the host reported. Empty from a host that doesn't list them.
     pub displays: proto::HostDisplays,
-    /// Host can manage GPU-backed virtual displays.
-    pub virtual_display: bool,
     /// Host can arrange display topology (Choose Monitor).
     pub choose_monitor: bool,
     /// The interface label for a probe that used a saved LAN pairing.
@@ -940,7 +938,6 @@ async fn ask_probe(
             route_note,
             can_update,
             displays,
-            virtual_display,
             choose_monitor,
         }) => {
             if let Some(peer) = peer {
@@ -951,7 +948,6 @@ async fn ask_probe(
                 commit: build.commit,
                 can_update,
                 displays,
-                virtual_display,
                 choose_monitor,
                 lan_label: None,
             })

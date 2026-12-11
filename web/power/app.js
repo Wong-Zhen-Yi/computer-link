@@ -18,11 +18,6 @@ const monitorTarget = byId("monitor-target");
 const monitorStatus = byId("monitor-status");
 const monitorLayout = byId("monitor-layout");
 const monitorChips = byId("monitor-chips");
-const virtualNote = byId("virtual-note");
-const virtualCountLabel = byId("virtual-count-label");
-const virtualMinus = byId("virtual-minus");
-const virtualPlus = byId("virtual-plus");
-const virtualList = byId("virtual-list");
 const settingsTarget = byId("settings-target");
 const wakeNote = byId("wake-note");
 
@@ -35,8 +30,6 @@ let statusGeneration = 0;
 let statusTimer = 0;
 let lastHardware = null;
 let lastReading = null;
-let virtualState = null;
-let virtualBusy = false;
 let currentPage = "power";
 
 try {
@@ -80,17 +73,6 @@ function updateButtons() {
     element.disabled = busy;
   }
   mac.disabled = port.disabled = wake.disabled = busy || !target || target.relay;
-  updateVirtualButtons();
-}
-
-function updateVirtualButtons() {
-  const target = selectedTarget();
-  const capable = !!(lastReading && lastReading.reachable && lastReading.virtual_display);
-  const state = virtualState;
-  const count = state?.count ?? 0;
-  const max = state?.max ?? 4;
-  virtualMinus.disabled = virtualBusy || busy || !capable || !state || count <= 0;
-  virtualPlus.disabled = virtualBusy || busy || !capable || !state || count >= max;
 }
 
 async function fetchPanel(path, body) {
@@ -214,9 +196,8 @@ function showDevice() {
   updateButtons();
   lastHardware = null;
   lastReading = null;
-  virtualState = null;
   void refreshComputerStatus();
-  if (currentPage === "monitors") void refreshVirtualState();
+  if (currentPage === "monitors") renderMonitors(lastReading);
 }
 
 function setPage(page) {
@@ -228,7 +209,7 @@ function setPage(page) {
   for (const tab of document.querySelectorAll(".tab")) {
     tab.classList.toggle("active", tab.dataset.tab === page);
   }
-  if (page === "monitors") void refreshVirtualState();
+  if (page === "monitors") renderMonitors(lastReading);
 }
 
 function paintMonitorLayout(screens) {
@@ -274,10 +255,6 @@ function renderMonitors(reading) {
       : "Computer Link is not hosting — monitors unavailable.";
     monitorLayout.hidden = true;
     monitorChips.hidden = true;
-    virtualNote.textContent = "Host must be online and hosting.";
-    virtualCountLabel.textContent = "—";
-    virtualList.hidden = true;
-    updateVirtualButtons();
     return;
   }
   if (!screens.length) {
@@ -296,92 +273,6 @@ function renderMonitors(reading) {
         + (screen.primary ? " · primary" : "");
       return chip;
     }));
-  }
-  if (!reading.virtual_display) {
-    virtualNote.textContent = "This host does not support virtual displays yet.";
-    virtualCountLabel.textContent = "—";
-    virtualList.hidden = true;
-  } else if (virtualState) {
-    renderVirtualState(virtualState);
-  } else {
-    virtualNote.textContent = "Loading virtual displays…";
-    virtualCountLabel.textContent = "…";
-  }
-  updateVirtualButtons();
-}
-
-function renderVirtualState(state) {
-  virtualState = state;
-  virtualCountLabel.textContent = state.count + " / " + state.max;
-  if (!state.supported) {
-    virtualNote.textContent = state.message || "Virtual displays are not supported on this host.";
-  } else if (!state.installed) {
-    virtualNote.textContent = state.message || "Add a virtual display to set the driver up.";
-  } else {
-    virtualNote.textContent = state.message || "GPU-backed dummy monitors for headless gaming.";
-  }
-  if (state.displays?.length) {
-    virtualList.hidden = false;
-    virtualList.replaceChildren(...state.displays.map(display => {
-      const row = document.createElement("div");
-      row.className = "row";
-      row.textContent = "#" + display.index + " · "
-        + display.width + "×" + display.height + " @" + display.hz + " Hz";
-      return row;
-    }));
-  } else {
-    virtualList.hidden = true;
-    virtualList.replaceChildren();
-  }
-  updateVirtualButtons();
-}
-
-async function refreshVirtualState() {
-  const target = selectedTarget();
-  if (!target || currentPage !== "monitors") return;
-  if (!lastReading?.reachable || !lastReading.virtual_display) {
-    renderMonitors(lastReading);
-    return;
-  }
-  virtualBusy = true;
-  updateVirtualButtons();
-  try {
-    const response = await fetchPanel("virtual-display", {
-      address: target.address,
-      port: targetPort(target),
-      action: "status",
-    });
-    renderVirtualState(await response.json());
-  } catch (error) {
-    virtualNote.textContent = error.message || "Virtual displays unavailable.";
-    virtualState = null;
-  } finally {
-    virtualBusy = false;
-    updateVirtualButtons();
-  }
-}
-
-async function setVirtualCount(count) {
-  const target = selectedTarget();
-  if (!target || virtualBusy) return;
-  virtualBusy = true;
-  updateVirtualButtons();
-  showStatus("Updating virtual displays…");
-  try {
-    const response = await fetchPanel("virtual-display", {
-      address: target.address,
-      port: targetPort(target),
-      action: "set_count",
-      count,
-    });
-    renderVirtualState(await response.json());
-    showStatus("Virtual displays updated.");
-    void refreshComputerStatus();
-  } catch (error) {
-    showStatus(error.message || "Could not update virtual displays.", true);
-  } finally {
-    virtualBusy = false;
-    updateVirtualButtons();
   }
 }
 
@@ -521,16 +412,6 @@ sleep.addEventListener("click", () => ask("sleep", "Sleep"));
 restart.addEventListener("click", () => ask("restart", "Restart"));
 shutdown.addEventListener("click", () => ask("shutdown", "Shut down"));
 refresh.addEventListener("click", () => void loadComputers());
-virtualMinus.addEventListener("click", () => {
-  const count = virtualState?.count ?? 0;
-  if (count > 0) void setVirtualCount(count - 1);
-});
-virtualPlus.addEventListener("click", () => {
-  const count = virtualState?.count ?? 0;
-  const max = virtualState?.max ?? 4;
-  if (count < max) void setVirtualCount(count + 1);
-});
-
 for (const tab of document.querySelectorAll(".tab")) {
   tab.addEventListener("click", () => setPage(tab.dataset.tab));
 }

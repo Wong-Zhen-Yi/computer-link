@@ -51,7 +51,6 @@ mod transfer;
 #[cfg(windows)]
 mod tray;
 mod update;
-mod virtual_display;
 
 use anyhow::Result;
 #[cfg(target_os = "linux")]
@@ -271,7 +270,7 @@ enum Command {
         #[command(subcommand)]
         action: power::Command,
     },
-    /// List monitors, arrange Choose Monitor topology, and manage virtual displays.
+    /// List monitors and arrange Choose Monitor topology.
     Monitors {
         #[command(subcommand)]
         command: monitors::Command,

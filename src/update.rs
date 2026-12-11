@@ -1,9 +1,9 @@
-//! Keeps `cl` current with this repository's `master` on GitHub.
+//! Keeps `cl` current with this repository's `main` on GitHub.
 //!
 //! A plain `cl` in a terminal calls [`on_launch`] before it opens the
 //! launcher, and `cl update` calls [`now`]. An update:
 //!
-//! 1. fetches `origin/master` in the checkout this program was built from
+//! 1. fetches `origin/main` in the checkout this program was built from
 //!    (`COMPUTER_LINK_REPO`, recorded by `build.rs`);
 //! 2. builds the new commit in a private worktree, `target/update/src`, with
 //!    its own target directory, `target/update/build`. The user's checkout
@@ -34,7 +34,9 @@ use crate::config::{Mark, line};
 
 const NAME: &str = "Update";
 const REMOTE: &str = "origin";
-const DEFAULT_BRANCH: &str = "master";
+const DEFAULT_BRANCH: &str = "main";
+/// What the default branch was called before. Clones from then still say so.
+const OLD_BRANCH: &str = "master";
 const FETCH_TIMEOUT: Duration = Duration::from_secs(20);
 const REMOTE_BUILD_TIMEOUT: Duration = Duration::from_secs(30 * 60);
 const REMOTE_SETUP_TIMEOUT: Duration = Duration::from_secs(60);
@@ -300,8 +302,7 @@ impl Source {
     /// Fetches the default branch. Returns its name on the remote and its
     /// newest commit.
     fn fetch(&self) -> Result<(String, String)> {
-        let branch = self.git.default_branch();
-        self.git.fetch(&branch)?;
+        let branch = self.git.fetch_default()?;
         let tracking = format!("{REMOTE}/{branch}");
         let upstream = self.git.rev_parse(&tracking)?;
         Ok((tracking, upstream))
@@ -1057,7 +1058,7 @@ impl Git {
         self.run(&self.repo, &args)
     }
 
-    /// The branch `origin/HEAD` points to, usually `master`.
+    /// The branch `origin/HEAD` points to, usually `main`.
     fn default_branch(&self) -> String {
         self.git(&[
             "symbolic-ref",
@@ -1069,6 +1070,32 @@ impl Git {
         .and_then(|name| name.strip_prefix("origin/").map(str::to_string))
         .filter(|name| !name.is_empty())
         .unwrap_or_else(|| DEFAULT_BRANCH.to_string())
+    }
+
+    /// Fetches the default branch and returns its name.
+    ///
+    /// A clone keeps the name the branch had when it was made. One that says
+    /// `master` looks for `main` first, and moves to it for good once it is
+    /// there.
+    fn fetch_default(&self) -> Result<String> {
+        let branch = self.default_branch();
+        if branch == OLD_BRANCH {
+            let tracking = format!("{REMOTE}/{DEFAULT_BRANCH}");
+            match self.fetch(DEFAULT_BRANCH).and(self.rev_parse(&tracking)) {
+                Ok(_) => {
+                    self.git(&[
+                        "symbolic-ref",
+                        "refs/remotes/origin/HEAD",
+                        &format!("refs/remotes/{tracking}"),
+                    ])?;
+                    log::info!("updates now come from {tracking} instead of {REMOTE}/{branch}");
+                    return Ok(DEFAULT_BRANCH.to_string());
+                }
+                Err(e) => log::debug!("no {tracking} yet: {e:#}"),
+            }
+        }
+        self.fetch(&branch)?;
+        Ok(branch)
     }
 
     fn fetch(&self, branch: &str) -> Result<()> {
@@ -1912,12 +1939,53 @@ mod tests {
     }
 
     #[test]
+    fn a_clone_that_says_master_moves_to_main() -> Result<()> {
+        let dir = tempfile::tempdir()?;
+        let run = |args: &[&str]| -> Result<()> {
+            let out = Command::new("git")
+                .current_dir(dir.path())
+                .args(["-c", "user.name=t", "-c", "user.email=t@example.com"])
+                .args(args)
+                .output()?;
+            ensure!(
+                out.status.success(),
+                "git {args:?}: {}",
+                String::from_utf8_lossy(&out.stderr)
+            );
+            Ok(())
+        };
+        run(&["init", "-q", "-b", "master", "remote"])?;
+        run(&["-C", "remote", "commit", "-q", "--allow-empty", "-m", "one"])?;
+        run(&["clone", "-q", "remote", "clone"])?;
+        let git = Git::find(&dir.path().join("clone"))?;
+
+        // Not renamed yet.
+        assert_eq!(git.fetch_default()?, "master");
+        assert_eq!(git.default_branch(), "master");
+
+        // `main` is there, and `master` stays behind for other clones.
+        run(&["-C", "remote", "checkout", "-q", "-b", "main"])?;
+        run(&["-C", "remote", "commit", "-q", "--allow-empty", "-m", "two"])?;
+        assert_eq!(git.fetch_default()?, "main");
+        assert_eq!(git.default_branch(), "main");
+        assert_ne!(
+            git.rev_parse("origin/main")?,
+            git.rev_parse("origin/master")?
+        );
+
+        // Then `master` goes.
+        run(&["-C", "remote", "branch", "-D", "master"])?;
+        assert_eq!(git.fetch_default()?, "main");
+        Ok(())
+    }
+
+    #[test]
     fn check_reports_full_upstream_commit() {
         assert_eq!(Check::Current("full-a".into()).upstream(), "full-a");
         assert_eq!(
             Check::Ahead {
                 ours: "local".into(),
-                tracking: "origin/master".into(),
+                tracking: "origin/main".into(),
                 upstream: "full-b".into(),
             }
             .upstream(),

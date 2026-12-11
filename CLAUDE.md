@@ -18,7 +18,7 @@ COMPUTER_LINK_SMOKE_ADDR=100.x.y.z:47820 cargo test desktop_sessions -- --ignore
 
 `tests/linux_cli.rs` runs the built binary with `HOME` and the `XDG_*` variables pointed at a temp dir, so it never touches the real install.
 
-Running `computer-link config` (without `--check`) installs the build as `~/.local/share/computer-link/bin/computer-link` and offers to restart the background host. **Restarting the host ends any live desktop session**, and the user often controls this machine through Computer Link from Room-PC. Don't restart the installed host without asking. Installing a new copy is enough: the background host and the launcher restart onto it by themselves once nobody is connected (`update::Program`), and the launcher also builds new commits from `origin/master` by itself.
+Running `computer-link config` (without `--check`) installs the build as `~/.local/share/computer-link/bin/computer-link` and offers to restart the background host. **Restarting the host ends any live desktop session**, and the user often controls this machine through Computer Link from Room-PC. Don't restart the installed host without asking. Installing a new copy is enough: the background host and the launcher restart onto it by themselves once nobody is connected (`update::Program`), and the launcher also builds new commits from `origin/main` by itself.
 
 ## Architecture
 

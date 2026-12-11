@@ -38,7 +38,7 @@
 //! The `Hello` of a probe carries `Viewer` then `RouteNote`, and the probe's
 //! `Reply::Info` carries `HostBuild`, `RouteNote`, an optional remote update
 //! capability flag (false when missing), then `HostDisplays`, then a
-//! virtual-display capability flag (false when missing), then a Choose Monitor
+//! retired virtual-display flag (always false), then a Choose Monitor
 //! topology capability flag (false when missing). `Reply::Accepted` carries `FileFeatures`, then
 //! `InputFeatures`, then `MediaFeatures`, then `GamepadFeatures`. A desktop session's `Hello` carries
 //! `Viewer`, an empty `RouteNote`, then `MediaFeatures`, then empty `Stages`
@@ -205,9 +205,8 @@ pub enum Request {
         program: String,
         args: Vec<String>,
     },
-    /// Create or manage GPU-backed virtual monitors (dummy displays).
-    /// Accepted only over Tailscale. At most four virtual displays.
-    VirtualDisplay(crate::virtual_display::VirtualDisplayCommand),
+    /// Retired virtual-display request. Kept to reserve its wire tag; hosts refuse it.
+    RetiredVirtualDisplay(Retired),
     /// Arrange Windows display topology (Choose Monitor). Accepted only over Tailscale.
     Displays(crate::display_topology::DisplayCommand),
 }
@@ -251,8 +250,8 @@ pub enum Reply {
     ProcessStopped,
     /// The process from `Launch` was started.
     Launched,
-    /// Answers `Request::VirtualDisplay` with the host's virtual-display state.
-    VirtualDisplayState(crate::virtual_display::VirtualDisplayState),
+    /// Retired virtual-display reply. Kept to reserve its wire tag.
+    RetiredVirtualDisplay(Retired),
     /// Answers `Request::Displays` with the host's Choose Monitor topology state.
     DisplayState(crate::display_topology::DisplayState),
 }
@@ -1422,8 +1421,8 @@ pub(crate) async fn write_probe_hello(
 }
 
 /// Writes `Reply::Info` with `HostBuild`, `RouteNote`, and (for Tailscale probes)
-/// the remote-update capability flag, monitors, virtual-display support, and
-/// Choose Monitor topology support.
+/// the remote-update capability flag, monitors, and Choose Monitor topology
+/// support.
 pub(crate) async fn write_probe_reply(
     send: &mut quinn::SendStream,
     info: HostInfo,
@@ -1431,13 +1430,11 @@ pub(crate) async fn write_probe_reply(
     route_note: RouteNote,
     can_update: Option<bool>,
     displays: HostDisplays,
-    // `(virtual_display, choose_monitor)` after `HostDisplays`.
-    capabilities: (bool, bool),
+    choose_monitor: bool,
 ) -> Result<()> {
     // Always write the update flag so `HostDisplays` stays in the next slot. A
     // missing flag used to read as false, which is what an omitted one still means.
     let flag = can_update.unwrap_or(false);
-    let (virtual_display, choose_monitor) = capabilities;
     write_msg_with(
         send,
         &Reply::Info(info),
@@ -1446,7 +1443,8 @@ pub(crate) async fn write_probe_reply(
             route_note,
             flag,
             displays,
-            virtual_display,
+            // The slot of the retired virtual-display flag.
+            false,
             choose_monitor,
         ),
     )
@@ -1526,8 +1524,6 @@ pub(crate) struct ProbeReply {
     pub route_note: RouteNote,
     pub can_update: bool,
     pub displays: HostDisplays,
-    /// Host can manage GPU-backed virtual displays. False on older hosts.
-    pub virtual_display: bool,
     /// Host can arrange display topology (Choose Monitor). False on older hosts.
     pub choose_monitor: bool,
 }
@@ -1548,7 +1544,8 @@ fn split_probe_reply(body: &[u8]) -> Result<ProbeReply> {
     // Hosts that ran linked apps append their names after the flag. That
     // payload doesn't decode as `HostDisplays`, so it reads as no list.
     let (displays, rest) = take_extension(rest);
-    let (virtual_display, rest) = take_extension(rest);
+    // Hosts that had virtual displays say here whether they could add them.
+    let (_, rest) = take_extension::<bool>(rest);
     let (choose_monitor, _) = take_extension(rest);
     Ok(ProbeReply {
         reply,
@@ -1556,7 +1553,6 @@ fn split_probe_reply(body: &[u8]) -> Result<ProbeReply> {
         route_note,
         can_update,
         displays,
-        virtual_display,
         choose_monitor,
     })
 }
@@ -2081,18 +2077,19 @@ mod tests {
                 if program == "/usr/bin/xcalc" && args == ["-geometry", "200x200"]
         ));
         assert_eq!(postcard::to_stdvec(&Reply::Launched).unwrap(), vec![19]);
-        let virtual_display = postcard::to_stdvec(&Request::VirtualDisplay(
-            crate::virtual_display::VirtualDisplayCommand::Status,
-        ))
-        .unwrap();
-        assert_eq!(virtual_display[0], 29);
         assert_eq!(
-            postcard::to_stdvec(&Reply::VirtualDisplayState(
-                crate::virtual_display::VirtualDisplayState::default()
-            ))
-            .unwrap()[0],
-            20
+            postcard::to_stdvec(&Request::RetiredVirtualDisplay(Retired)).unwrap(),
+            vec![29]
         );
+        assert_eq!(
+            postcard::to_stdvec(&Reply::RetiredVirtualDisplay(Retired)).unwrap(),
+            vec![20]
+        );
+        // An older launcher's `SetCount { count: 2 }` still reads, to be refused.
+        assert!(matches!(
+            postcard::take_from_bytes::<Request>(&[29, 2, 2]).unwrap().0,
+            Request::RetiredVirtualDisplay(Retired)
+        ));
         let displays = postcard::to_stdvec(&Request::Displays(
             crate::display_topology::DisplayCommand::State,
         ))
@@ -2260,12 +2257,11 @@ mod tests {
         let older = split_probe_reply(&older).unwrap();
         assert!(older.displays.screens.is_empty());
         assert!(older.can_update);
-        assert!(!older.virtual_display);
         assert!(!older.choose_monitor);
     }
 
     #[test]
-    fn probe_replies_carry_choose_monitor_after_virtual_display() {
+    fn probe_replies_carry_choose_monitor_after_the_retired_flag() {
         let build = HostBuild {
             commit: Some("af5f0b8".into()),
         };
@@ -2277,12 +2273,10 @@ mod tests {
         let mut body = postcard::to_stdvec(&Reply::Refused("x".into())).unwrap();
         body.extend(postcard::to_stdvec(&(&build, note, true, &displays, true)).unwrap());
         let without_topology = split_probe_reply(&body).unwrap();
-        assert!(without_topology.virtual_display);
         assert!(!without_topology.choose_monitor);
 
         body.extend(postcard::to_stdvec(&true).unwrap());
         let with_topology = split_probe_reply(&body).unwrap();
-        assert!(with_topology.virtual_display);
         assert!(with_topology.choose_monitor);
         assert_eq!(with_topology.build.commit.as_deref(), Some("af5f0b8"));
     }
