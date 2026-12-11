@@ -143,7 +143,6 @@ impl Gui {
             collect_remote_overlays(&mut self.sessions, &device, remote_path_now.as_deref());
 
         let mut close_browser = false;
-        let mut switch_to = None;
         let mut local_nav = None;
         let mut remote_nav = None;
         let mut send_selected = false;
@@ -180,8 +179,8 @@ impl Gui {
             ui.set_width(total_width);
             ui.spacing_mut().item_spacing.x = 8.0;
             if ui
-                .add(Button::new("All computers").icon(Icon::Back).kind(Kind::Ghost).height(28.0))
-                .on_hover_text("Back to every screen (Esc)")
+                .add(Button::new("← Back").kind(Kind::Ghost).height(28.0))
+                .on_hover_text("Return to device view (Esc)")
                 .clicked()
             {
                 close_browser = true;
@@ -191,13 +190,6 @@ impl Gui {
                     .font(theme::semibold(15.0))
                     .color(theme::TEXT),
             );
-
-            if total_width >= 900.0
-                && let Some(device) =
-                    self.sheet_device_menu(ui, crate::gui::wall::Sheet::Files)
-            {
-                switch_to = Some(device);
-            }
 
             let sync_running_pill = self.folder_sync.running_pill();
             let sync_busy = sync_running_pill.is_some();
@@ -656,10 +648,6 @@ impl Gui {
         }
         if close_browser {
             self.two_pane = None;
-        }
-        if let Some(device) = switch_to {
-            let ctx = ui.ctx().clone();
-            self.open_sheet(&ctx, crate::gui::wall::Sheet::Files, &device);
         }
     }
 }

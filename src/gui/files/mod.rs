@@ -429,7 +429,6 @@ impl Gui {
             Navigation::to(remote_start),
         );
         self.two_pane = Some(browser);
-        self.page = super::wall::Page::Computers;
     }
 
     fn finished_transfer_ids(&mut self) -> BTreeSet<u64> {

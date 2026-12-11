@@ -145,8 +145,10 @@ impl Pane {
         }
     }
 
-    pub(super) fn poll_hidden(&mut self, ui: &mut Ui, visible: bool) {
-        if !visible && let Some(session) = &mut self.session {
+    pub(super) fn poll_hidden(&mut self, ui: &mut Ui) {
+        if !self.open
+            && let Some(session) = &mut self.session
+        {
             // Keep draining the PTY at its last visible grid, so the remote
             // never sees a resize while the pane is hidden.
             let room = session.grid.map_or(egui::vec2(320.0, 400.0), Grid::room);
@@ -199,6 +201,13 @@ impl Pane {
                 Some(Icon::Terminal),
                 "Terminal",
                 |ui| {
+                    if ui
+                        .add(Button::new("Close").kind(Kind::Ghost).height(26.0))
+                        .on_hover_text("Close the terminal and return to the device view")
+                        .clicked()
+                    {
+                        self.toggle(ui.ctx());
+                    }
                     if running {
                         if ui
                             .add(Button::new("Disconnect").kind(Kind::Danger).height(26.0))
@@ -238,6 +247,9 @@ impl Pane {
                 },
                 |_| {},
             );
+            if !self.open {
+                return;
+            }
             let Some(session) = &mut self.session else {
                 self.status(ui, target);
                 return;

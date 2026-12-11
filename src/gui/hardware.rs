@@ -1,6 +1,6 @@
-//! The selected computer's hardware, in its side panel.
+//! The right-hand hardware dashboard for the selected computer.
 
-use eframe::egui::{self, Align, Color32, CornerRadius, Layout, RichText, Sense, Ui, vec2};
+use eframe::egui::{self, Align, Color32, CornerRadius, Layout, Margin, RichText, Sense, Ui, vec2};
 
 use super::theme;
 use super::widgets::{self, Button, Icon, Kind};
@@ -42,6 +42,9 @@ pub(super) enum ActivityEvent {
     Cancel,
 }
 
+/// Room kept under the readings so Activity stays on screen and its list can scroll.
+const ACTIVITY_RESERVE: f32 = 96.0;
+
 const CPU_HOT: u8 = 85;
 const GPU_HOT: u8 = 83;
 const DRIVE_HOT: u8 = 70;
@@ -62,37 +65,89 @@ pub(super) fn show(
             reading.activity.clone(),
         )
     });
-    ui.scope(|ui| {
-        ui.set_width(ui.available_width());
-        ui.spacing_mut().item_spacing.y = 3.0;
-        match snap.as_ref() {
-            Some(snap) => {
-                if let Some(secs) = snap.uptime_secs {
-                    let uptime = format!("On for {}", hardware::format_uptime(secs));
-                    ui.label(RichText::new(uptime).small().color(theme::FAINT))
-                        .on_hover_text(format!("How long {target} has been running"));
+    let height = ui.available_height();
+    widgets::card(ui, Some(height), |ui| {
+        let uptime = snap
+            .as_ref()
+            .and_then(|snap| snap.uptime_secs.map(hardware::format_uptime));
+        widgets::card_header(
+            ui,
+            Some(Icon::Monitor),
+            "Hardware",
+            |ui| {
+                let label = if let Some(uptime) = &uptime {
+                    uptime.as_str()
+                } else if expecting || reading.is_some() {
+                    "Reading…"
+                } else {
+                    ""
+                };
+                if !label.is_empty() {
+                    ui.label(RichText::new(label).small().color(theme::FAINT))
+                        .on_hover_text(if uptime.is_some() {
+                            format!("How long {target} has been running")
+                        } else {
+                            format!("Waiting for the first reading from {target}")
+                        });
                 }
-                readings(ui, target, snap);
-                activity_section(ui, target, &snap.processes, activity)
-            }
-            None if expecting => {
-                note(ui, &format!("Waiting for the first reading from {target}."));
-                None
-            }
-            None => {
-                note(
-                    ui,
-                    &format!("{target} isn't hosting, so its hardware can't be shown."),
-                );
-                None
-            }
-        }
+            },
+            |_| {},
+        );
+        egui::Frame::new()
+            .inner_margin(Margin::symmetric(14, 10))
+            .show(ui, |ui| {
+                ui.set_width(ui.available_width());
+                ui.spacing_mut().item_spacing.y = 3.0;
+                match snap.as_ref() {
+                    Some(snap) => body(ui, target, snap, activity),
+                    None if target.is_empty() => {
+                        note(ui, "Select a computer to see its hardware.");
+                        None
+                    }
+                    None if expecting => {
+                        note(ui, &format!("Waiting for the first reading from {target}."));
+                        None
+                    }
+                    None => {
+                        note(
+                            ui,
+                            &format!("{target} isn't hosting, so its hardware can't be shown."),
+                        );
+                        None
+                    }
+                }
+            })
+            .inner
     })
-    .inner
 }
 
 fn note(ui: &mut Ui, text: &str) {
     ui.add(egui::Label::new(RichText::new(text).color(theme::MUTED)).wrap());
+}
+
+fn body(
+    ui: &mut Ui,
+    target: &str,
+    snap: &Snapshot,
+    activity: &ActivityControls,
+) -> Option<ActivityEvent> {
+    // Readings do not scroll. Always leave a strip for Activity so a near-full
+    // readings column cannot crush the process list into a clipped half-row;
+    // the scroll area still shrinks when the readings are shorter than the cap.
+    let available = ui.available_height();
+    let reserve = ACTIVITY_RESERVE.min(available);
+    let cap = (available - reserve).max(0.0);
+    egui::ScrollArea::vertical()
+        .id_salt("hardware_readings")
+        .auto_shrink([false, true])
+        .max_height(cap)
+        .scroll_bar_visibility(egui::scroll_area::ScrollBarVisibility::AlwaysHidden)
+        .scroll_source(egui::scroll_area::ScrollSource::NONE)
+        .show(ui, |ui| {
+            ui.set_width(ui.available_width());
+            readings(ui, target, snap);
+        });
+    activity_section(ui, target, &snap.processes, activity)
 }
 
 fn readings(ui: &mut Ui, target: &str, snap: &Snapshot) {
@@ -216,14 +271,26 @@ fn activity_section(
         );
         return None;
     }
-    let mut event = None;
-    for process in processes {
-        ui.add_space(4.0);
-        if let Some(clicked) = activity_row(ui, target, process, controls) {
-            event = Some(clicked);
-        }
-    }
-    event
+    let remaining = ui.available_height().max(0.0);
+    egui::ScrollArea::vertical()
+        .id_salt("hardware_activity")
+        .auto_shrink([false, true])
+        .max_height(remaining)
+        // Same as the readings strip: wheel-scroll only, so the bar does not
+        // sit on top of Stop.
+        .scroll_bar_visibility(egui::scroll_area::ScrollBarVisibility::AlwaysHidden)
+        .show(ui, |ui| {
+            ui.set_width(ui.available_width());
+            let mut event = None;
+            for process in processes {
+                ui.add_space(4.0);
+                if let Some(clicked) = activity_row(ui, target, process, controls) {
+                    event = Some(clicked);
+                }
+            }
+            event
+        })
+        .inner
 }
 
 fn activity_row(
@@ -578,6 +645,111 @@ mod tests {
             total: 1,
             celsius: None,
         }
+    }
+
+    #[test]
+    fn activity_stays_on_screen_when_the_readings_overflow() {
+        let ctx = egui::Context::default();
+        super::super::theme::apply(&ctx);
+        let snap = hardware::Snapshot {
+            cpu_percent: Some(12),
+            cpu_celsius: Some(40),
+            memory_used: Some(4 << 30),
+            memory_total: Some(16 << 30),
+            drives: (0..8)
+                .map(|i| Drive {
+                    mount: format!("/disk{i}"),
+                    disk: format!("Disk {i}"),
+                    used: 1,
+                    total: 2,
+                    celsius: None,
+                })
+                .collect(),
+            power_watts: Some(40.0),
+            processes: (0..8)
+                .map(|i| HostProcess {
+                    pid: i,
+                    name: format!("proc{i}"),
+                    cpu_percent: Some(3),
+                    memory: 1 << 20,
+                    own: false,
+                })
+                .collect(),
+            ..hardware::Snapshot::default()
+        };
+        let (load, hardware, activity) = snap.to_host();
+        let reading = crate::load::Reading {
+            load,
+            hardware,
+            activity,
+        };
+        let controls = ActivityControls {
+            confirm: None,
+            busy: false,
+            error: None,
+        };
+        let texts_at = |height: f32| {
+            let mut output = ctx.run_ui(
+                egui::RawInput {
+                    screen_rect: Some(egui::Rect::from_min_size(
+                        egui::Pos2::ZERO,
+                        vec2(332.0, height),
+                    )),
+                    ..Default::default()
+                },
+                |ui| {
+                    show(ui, "room-pc", Some(&reading), true, &controls);
+                },
+            );
+            output.textures_delta.clear();
+            output
+                .shapes
+                .iter()
+                .filter_map(|shape| match &shape.shape {
+                    egui::Shape::Text(text) => Some((text.pos, text.galley.job.text.clone())),
+                    _ => None,
+                })
+                .collect::<Vec<_>>()
+        };
+        let at = |texts: &[(egui::Pos2, String)], label: &str| {
+            texts
+                .iter()
+                .find(|(_, text)| text == label)
+                .map(|(pos, _)| *pos)
+        };
+
+        // A tall column keeps Power and Activity.
+        let tall = texts_at(980.0);
+        let power = at(&tall, "Power").expect("Power missing");
+        let activity = at(&tall, "Activity").expect("Activity missing");
+        assert!(power.y < activity.y, "Power should stay above Activity");
+        assert!(activity.y < 980.0, "Activity below the tall column");
+
+        // A short column still shows Activity. The lower readings may be cut off.
+        let short = texts_at(360.0);
+        let activity = at(&short, "Activity").expect("Activity missing on a short column");
+        assert!(
+            activity.y + 18.0 < 360.0,
+            "Activity fell off the short column: {activity:?}"
+        );
+        let cpu = at(&short, "CPU").expect("CPU missing");
+        assert!(cpu.y < activity.y, "CPU should stay above Activity");
+        assert!(
+            short.iter().any(|(_, text)| text == "3% CPU"),
+            "Activity rows should label the CPU share: {short:?}"
+        );
+
+        // Near-full readings used to leave a sliver that clipped the second
+        // process mid-row. The reserve must keep two full names on screen.
+        let tight = texts_at(520.0);
+        let names: Vec<_> = tight
+            .iter()
+            .filter_map(|(_, text)| text.strip_prefix("proc"))
+            .collect();
+        assert!(
+            names.len() >= 2,
+            "Activity should keep at least two process rows, got {tight:?}"
+        );
     }
 
     #[test]

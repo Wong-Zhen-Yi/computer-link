@@ -16,13 +16,11 @@ mod choose_monitor;
 mod dialogs;
 mod files;
 mod hardware;
-mod inspector;
 #[cfg(any(target_os = "linux", windows))]
 mod internet_sharing;
 mod phone;
 mod power;
 mod screen;
-mod settings_page;
 mod setup;
 mod tailscale;
 mod task;
@@ -31,7 +29,6 @@ mod theme;
 mod transfers;
 mod updates;
 mod view;
-mod wall;
 mod widgets;
 
 use crate::hosting;
@@ -926,17 +923,7 @@ struct Gui {
     last_refresh: Option<Instant>,
     manual_target: bool,
     filter: String,
-    /// Which page the window shows.
-    page: wall::Page,
-    /// The open part of the Settings page.
-    section: settings_page::Section,
-    /// Whether the selected computer's panel is open. `None` leaves it to the
-    /// window: open where it fits beside the screens.
-    inspector: Option<bool>,
-    /// The selected computer's display layout is open over the screens.
-    displays_open: bool,
-    /// How many screens the wall has in a row, for the arrow keys.
-    wall_columns: usize,
+    host_settings: bool,
     selection: Selection,
     view_only: bool,
     /// Whether Game mode sessions start in borderless fullscreen.
@@ -949,6 +936,8 @@ struct Gui {
     fps_prefs: HashMap<String, FpsPreference>,
     /// Per-device monitor name. Missing means the host's default capture.
     monitors: HashMap<String, String>,
+    /// Per-device Screen card mode (`preview` or `choose-monitor`).
+    screen_modes: HashMap<String, screen::ScreenMode>,
     /// Fallback mode for devices without a saved choice yet.
     default_profile: Profile,
     /// "Connect over" for the selected device: its shared choice (`routes`)
@@ -1011,8 +1000,8 @@ struct Gui {
     /// `cl host`, where there is no background host to start.
     #[cfg(not(any(target_os = "linux", windows, target_os = "macos")))]
     foreground_host: Option<Proc>,
-    /// The screens on the wall, by device.
-    previews: HashMap<String, screen::Preview>,
+    /// The selected device's screen, while it is hosting.
+    preview: Option<screen::Preview>,
     /// Latest Choose Monitor topology state, and any in-flight request.
     display_topology: Option<crate::display_topology::DisplayState>,
     display_topology_for: String,
@@ -1040,6 +1029,7 @@ struct Gui {
     layout_drag: Option<crate::gui::choose_monitor::LayoutDrag>,
     load: Option<LoadWatch>,
     log: Log,
+    show_log: bool,
     debug_logs: bool,
     save_preferences: bool,
     notice: Option<String>,
@@ -1072,11 +1062,7 @@ impl Gui {
             last_refresh: None,
             manual_target: false,
             filter: String::new(),
-            page: wall::Page::default(),
-            section: settings_page::Section::default(),
-            inspector: None,
-            displays_open: false,
-            wall_columns: 1,
+            host_settings: false,
             selection: Selection::default(),
             view_only: stored("view_only").as_deref() == Some("true"),
             game_fullscreen: stored("game_fullscreen").as_deref() != Some("false"),
@@ -1095,6 +1081,9 @@ impl Gui {
                 .and_then(|json| serde_json::from_str(&json).ok())
                 .unwrap_or_default(),
             monitors: stored("monitors")
+                .and_then(|json| serde_json::from_str(&json).ok())
+                .unwrap_or_default(),
+            screen_modes: stored("screen_modes")
                 .and_then(|json| serde_json::from_str(&json).ok())
                 .unwrap_or_default(),
             default_profile: stored("profile")
@@ -1134,7 +1123,7 @@ impl Gui {
             sessions: Vec::new(),
             next_session_id: 1,
             terminal: terminal::Pane::new(
-                false,
+                stored("terminal_shown").as_deref() == Some("true"),
                 stored("terminal_zoom").and_then(|z| z.parse().ok()),
                 stored("terminal_users")
                     .and_then(|json| serde_json::from_str(&json).ok())
@@ -1160,7 +1149,7 @@ impl Gui {
             internet_sharing: internet_sharing::Sharing::default(),
             #[cfg(not(any(target_os = "linux", windows, target_os = "macos")))]
             foreground_host: None,
-            previews: HashMap::new(),
+            preview: None,
             display_topology: None,
             display_topology_for: String::new(),
             display_topology_job: task::BgTask::default(),
@@ -1176,6 +1165,7 @@ impl Gui {
             layout_drag: None,
             load: None,
             log: Arc::default(),
+            show_log: false,
             debug_logs: stored("debug_logs").as_deref() == Some("true"),
             save_preferences: true,
             notice,
@@ -1760,6 +1750,27 @@ impl Gui {
         }
     }
 
+    /// Screen card mode for `device` (Preview by default).
+    fn screen_mode_for(&self, device: &str) -> screen::ScreenMode {
+        let key = device.trim().to_ascii_lowercase();
+        self.screen_modes
+            .get(&key)
+            .copied()
+            .unwrap_or(screen::ScreenMode::Preview)
+    }
+
+    fn set_screen_mode_for(&mut self, device: &str, mode: screen::ScreenMode) {
+        let key = device.trim().to_ascii_lowercase();
+        if key.is_empty() {
+            return;
+        }
+        if mode == screen::ScreenMode::Preview {
+            self.screen_modes.remove(&key);
+        } else {
+            self.screen_modes.insert(key, mode);
+        }
+    }
+
     /// The host's index for the monitor saved for `device`, when that monitor
     /// is in the latest probe.
     fn monitor_index(&self, device: &str) -> Option<u32> {
@@ -2190,10 +2201,14 @@ impl eframe::App for Gui {
         if let Ok(json) = serde_json::to_string(&self.monitors) {
             storage.set_string("monitors", json);
         }
+        if let Ok(json) = serde_json::to_string(&self.screen_modes) {
+            storage.set_string("screen_modes", json);
+        }
         storage.set_string("route", self.route.as_arg().into());
         storage.set_string("remote_port", self.remote_port.to_string());
         storage.set_string("decoder", self.decoder.clone());
         storage.set_string("debug_logs", self.debug_logs.to_string());
+        storage.set_string("terminal_shown", self.terminal.open.to_string());
         storage.set_string("terminal_zoom", self.terminal.zoom.to_string());
         if let Ok(json) = serde_json::to_string(&self.terminal.users) {
             storage.set_string("terminal_users", json);
@@ -2542,7 +2557,6 @@ impl Gui {
 
     fn select_device(&mut self, target: &str, manual: bool) {
         self.two_pane = None;
-        self.displays_open = false;
         self.manual_target = manual;
         self.selection = Selection {
             device: target.to_owned(),
@@ -2560,6 +2574,12 @@ impl Gui {
                 .filter(|name| !name.is_empty())
         };
         name.unwrap_or_else(|| THIS_COMPUTER.to_owned())
+    }
+
+    /// Selects this machine like a Ready-list row (does not force Choose Monitor).
+    fn select_local_device(&mut self) {
+        let name = self.local_device_name();
+        self.select_device(&name, false);
     }
 }
 
@@ -2597,37 +2617,47 @@ mod tests {
     }
 
     #[test]
-    fn the_wall_opens_one_computers_tools_and_leads_back() {
+    fn terminal_button_opens_over_the_workspace_and_keeps_the_dashboard() {
+        #[derive(Default)]
+        struct Storage(HashMap<String, String>);
+        impl eframe::Storage for Storage {
+            fn get_string(&self, key: &str) -> Option<String> {
+                self.0.get(key).cloned()
+            }
+            fn set_string(&mut self, key: &str, value: String) {
+                self.0.insert(key.into(), value);
+            }
+            fn remove_string(&mut self, key: &str) {
+                self.0.remove(key);
+            }
+            fn flush(&mut self) {}
+        }
+
         let ctx = egui::Context::default();
-        ctx.enable_accesskit();
         let mut app = Gui::new(&eframe::CreationContext::_new_kittest(ctx.clone())).unwrap();
         app.last_refresh = Some(Instant::now());
         {
-            let device = |name: &str, ip: &str, app| Device {
+            let mut tailnet = app.tailnet.lock().unwrap();
+            tailnet.port = Some(app.remote_port);
+            tailnet.devices = vec![Device {
                 node: serde_json::from_value(serde_json::json!({
-                    "HostName": name,
+                    "HostName": "room-pc",
                     "OS": "linux",
                     "Online": true,
-                    "TailscaleIPs": [ip]
+                    "TailscaleIPs": ["100.64.0.20"]
                 }))
                 .unwrap(),
-                app,
+                app: AppState::Ready,
                 lan: None,
                 commit: None,
                 can_update: false,
                 displays: crate::proto::HostDisplays::default(),
                 choose_monitor: false,
-            };
-            let mut tailnet = app.tailnet.lock().unwrap();
-            tailnet.port = Some(app.remote_port);
-            tailnet.devices = vec![
-                device("room-pc", "100.64.0.20", AppState::Ready),
-                device("attic", "100.64.0.21", AppState::NotHosting),
-            ]
+            }]
             .into();
         }
         let mut frame = eframe::Frame::_new_kittest();
-        let mut render = |app: &mut Gui, width, events| {
+        let render = |app: &mut Gui, frame: &mut eframe::Frame, width, events| {
             let mut output = ctx.run_ui(
                 egui::RawInput {
                     screen_rect: Some(egui::Rect::from_min_size(
@@ -2637,77 +2667,127 @@ mod tests {
                     events,
                     ..Default::default()
                 },
-                |ui| eframe::App::ui(app, ui, &mut frame),
+                |ui| eframe::App::ui(app, ui, frame),
             );
             output.textures_delta.clear();
             output
         };
-        let find = |output: &egui::FullOutput, label: &str| {
-            output.shapes.iter().find_map(|shape| match &shape.shape {
-                egui::Shape::Text(t) if t.galley.job.text == label => {
+        let find =
+            |output: &egui::FullOutput, label: &str, in_header: bool| -> Option<egui::Pos2> {
+                output.shapes.iter().find_map(|shape| match &shape.shape {
+                    egui::Shape::Text(t)
+                        if t.galley.job.text == label && (t.pos.y < 48.0) == in_header =>
+                    {
+                        Some(t.pos + t.galley.size() / 2.0)
+                    }
+                    _ => None,
+                })
+            };
+        let click = |app: &mut Gui, frame: &mut eframe::Frame, width, label: &str| {
+            let output = render(app, frame, width, vec![]);
+            let button = find(&output, label, false).unwrap_or_else(|| panic!("missing {label}"));
+            for pressed in [true, false] {
+                render(
+                    app,
+                    frame,
+                    width,
+                    vec![
+                        egui::Event::PointerMoved(button),
+                        egui::Event::PointerButton {
+                            pos: button,
+                            button: egui::PointerButton::Primary,
+                            pressed,
+                            modifiers: Default::default(),
+                        },
+                    ],
+                );
+            }
+        };
+        let restored_visibility = |app: &mut Gui| {
+            let mut storage = Storage::default();
+            eframe::App::save(app, &mut storage);
+            let mut cc = eframe::CreationContext::_new_kittest(egui::Context::default());
+            cc.storage = Some(&storage);
+            Gui::new(&cc).unwrap().terminal.open
+        };
+
+        app.selection.device = "room-pc".into();
+        let output = render(&mut app, &mut frame, 1600.0, vec![]);
+        assert!(find(&output, "Terminal", true).is_none());
+        let hardware = find(&output, "Hardware", false).expect("hardware dashboard");
+        let terminal = find(&output, "Terminal", false).expect("Terminal button");
+        // Prefer the connection-row button over the File transfers card title.
+        let transfers = output
+            .shapes
+            .iter()
+            .filter_map(|shape| match &shape.shape {
+                egui::Shape::Text(t)
+                    if t.galley.job.text == "File transfers" && t.pos.y >= 48.0 =>
+                {
                     Some(t.pos + t.galley.size() / 2.0)
                 }
                 _ => None,
             })
-        };
-        let click =
-            |app: &mut Gui,
-             render: &mut dyn FnMut(&mut Gui, f32, Vec<egui::Event>) -> egui::FullOutput,
-             width,
-             label: &str| {
-                let output = render(app, width, vec![]);
-                let pos = find(&output, label).unwrap_or_else(|| panic!("missing {label}"));
-                for pressed in [true, false] {
-                    render(
-                        app,
-                        width,
-                        vec![
-                            egui::Event::PointerMoved(pos),
-                            egui::Event::PointerButton {
-                                pos,
-                                button: egui::PointerButton::Primary,
-                                pressed,
-                                modifiers: Default::default(),
-                            },
-                        ],
-                    );
-                }
-            };
+            .min_by(|a, b| {
+                let da = (a.y - terminal.y).abs() + (a.x - terminal.x).abs() * 0.25;
+                let db = (b.y - terminal.y).abs() + (b.x - terminal.x).abs() * 0.25;
+                da.partial_cmp(&db).unwrap_or(std::cmp::Ordering::Equal)
+            })
+            .expect("File transfers button");
+        let screen = find(&output, "Screen", false).expect("Screen card");
+        assert!(
+            hardware.x > 900.0,
+            "hardware dashboard should be on the right"
+        );
+        assert!(
+            hardware.x > screen.x,
+            "hardware dashboard should sit to the right of the screen"
+        );
+        assert!(
+            transfers.x < terminal.x && (transfers.y - terminal.y).abs() < 24.0,
+            "Terminal should sit beside File transfers"
+        );
+        assert!(
+            transfers.y < screen.y,
+            "file transfers should sit in the connection card above Screen"
+        );
+        assert!(!restored_visibility(&mut app));
+        click(&mut app, &mut frame, 1600.0, "Terminal");
+        assert!(app.terminal.open);
+        let output = render(&mut app, &mut frame, 1600.0, vec![]);
+        assert!(find(&output, "Screen", false).is_none());
+        let title = find(&output, "Terminal", false).expect("terminal title");
+        let hardware = find(&output, "Hardware", false).expect("hardware dashboard");
+        assert!(title.x < hardware.x, "terminal opens in the workspace");
+        assert!(hardware.x > 900.0);
+        assert!(restored_visibility(&mut app));
+        click(&mut app, &mut frame, 1600.0, "Close");
+        assert!(!app.terminal.open);
+        assert!(!restored_visibility(&mut app));
 
-        // The screens, the rest, and the panel of the first that is ready.
-        render(&mut app, 1400.0, vec![]);
-        let output = render(&mut app, 1400.0, vec![]);
-        assert_eq!(app.selection.device, "room-pc");
-        assert!(find(&output, "Not available now").is_some());
-        assert!(find(&output, "Connect over").is_some());
-        assert!(app.previews.contains_key("room-pc"));
-        assert!(!app.previews.contains_key("attic"));
+        // Sidebar folds under 820; hardware must not reappear just because the
+        // central column alone is still ≥ 660.
+        let output = render(&mut app, &mut frame, 780.0, vec![]);
+        assert!(
+            find(&output, "Hardware", false).is_none(),
+            "hardware column stays hidden while the device sidebar is folded"
+        );
+        assert!(find(&output, "Device", false).is_some());
 
-        click(&mut app, &mut render, 1400.0, "Displays");
-        assert!(app.sheet() == Some(wall::Sheet::Displays));
-        let output = render(&mut app, 1400.0, vec![]);
-        assert!(find(&output, "Not available now").is_none());
-        click(&mut app, &mut render, 1400.0, "All computers");
-        assert!(app.sheet().is_none());
-
-        // Settings covers an open tool, which is still there on return.
-        click(&mut app, &mut render, 1400.0, "Displays");
-        click(&mut app, &mut render, 1400.0, "Settings");
-        assert!(app.page == wall::Page::Settings);
-        assert!(app.sheet().is_none());
-        click(&mut app, &mut render, 1400.0, "Computers");
-        assert!(app.sheet() == Some(wall::Sheet::Displays));
-        click(&mut app, &mut render, 1400.0, "Computers");
-        assert!(app.sheet().is_none());
-
-        // Too narrow for both: the screens until a computer is picked.
-        let output = render(&mut app, 560.0, vec![]);
-        assert!(find(&output, "Connect over").is_none());
-        click(&mut app, &mut render, 560.0, "attic");
-        let output = render(&mut app, 560.0, vec![]);
-        assert_eq!(app.selection.device, "attic");
-        assert!(find(&output, "Connect over").is_some());
-        assert!(find(&output, "Not available now").is_none());
+        let output = render(&mut app, &mut frame, 560.0, vec![]);
+        assert!(find(&output, "Hardware", false).is_none());
+        assert!(find(&output, "Terminal", false).unwrap().x < 560.0);
+        // Ready selection makes the connection card tall; the Screen card still
+        // shows its mode control below it.
+        assert!(find(&output, "Preview", false).is_some());
+        click(&mut app, &mut frame, 560.0, "Terminal");
+        let output = render(&mut app, &mut frame, 560.0, vec![]);
+        assert!(find(&output, "Preview", false).is_none());
+        assert!(find(&output, "Terminal", false).is_some());
+        click(&mut app, &mut frame, 560.0, "Close");
+        let output = render(&mut app, &mut frame, 560.0, vec![]);
+        assert!(find(&output, "Preview", false).is_some());
+        assert!(!restored_visibility(&mut app));
     }
 
     #[test]
@@ -2810,7 +2890,7 @@ mod tests {
     }
 
     #[test]
-    fn docked_sessions_stay_apart_and_their_buttons_work() {
+    fn session_rows_keep_their_height_and_their_buttons_work() {
         let ctx = egui::Context::default();
         let mut app = Gui::new(&eframe::CreationContext::_new_kittest(ctx.clone())).unwrap();
         app.last_refresh = Some(Instant::now());
@@ -2874,10 +2954,14 @@ mod tests {
             })
             .collect();
         assert_eq!(buttons.len(), 2);
-        assert!(buttons[1].x - buttons[0].x >= 400.0, "sessions overlap");
+        assert!(buttons[1].y - buttons[0].y >= 52.0, "rows overlap");
         assert!(
-            buttons.iter().all(|pos| pos.y > 780.0),
-            "sessions stay in the dock: {buttons:?}"
+            buttons.iter().all(|pos| pos.x < 292.0),
+            "sessions stay in the left column: {buttons:?}"
+        );
+        assert!(
+            buttons[0].y < 420.0,
+            "sessions stay above the screen: {buttons:?}"
         );
         for pressed in [true, false] {
             render(

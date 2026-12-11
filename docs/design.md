@@ -39,7 +39,7 @@ partly tested. The Windows host and client are experimental and untested.
 | `src/gui.rs` | Launcher state: device probing, host control, outgoing session processes and settings changes |
 | `src/client/stats_border.rs`, `src/client/stats_hud.rs` | Displays live streaming statistics in the Linux viewer's right video border when pillarbox space exists, plus a cross-platform `Ctrl+Alt+S` toggleable input-transparent stats HUD (reusing `fullscreen_bar::OverlaySurface` on Linux X11, Windows Win32, and macOS AppKit) |
 | `src/gui/terminal.rs` | The Terminal pane and its interactive OpenSSH process |
-| `src/gui/` | Launcher window: the header, pages, dock and the wall of screens with its keyboard navigation (`wall.rs`), the selected computer's side panel (`inspector.rs`), the Settings page (`settings_page.rs`, with host options from `dialogs.rs`), the rows and controls those share (`view.rs`), each computer's live picture and the Displays view (`screen.rs`, `choose_monitor.rs`; Displays shows the host's layout: click a panel or chip to set capture, same store as the panel's Monitor menu, plus on/off, resolution, Hz, presets, Identify and Keep/Undo; this machine runs topology commands locally via `displays::report`), the Transfers page (`transfers.rs`), two-pane file browser (`files/`), Check for updates (`updates.rs`; **Update to** the new commit, quiet automatic up-to-date checks), colours and fonts (`theme.rs`, which the Chrome extension's `popup.css` copies), painted controls and icons, and the dialog frame and title row every dialog shares (`widgets.rs`); the primary button is **Connect** / **Show window** / **Take over** |
+| `src/gui/` | Launcher window: layout, the device list and its keyboard navigation, outgoing sessions in the sidebar gap under that list, the narrow window's filter + Device menu (grouped like the sidebar, closed value shows hosting state, **This computer** hosting controls under an open heading) and the activity bar's error headlines (`view.rs`), the Screen card with **Preview** | **Choose Monitor** (`screen.rs`, `choose_monitor.rs`; Preview is the live JPEG, Choose Monitor shows the host's display layout—click a panel or chip to set capture, same store as the connection-row Monitor combo—plus on/off, resolution, Hz, presets, Identify, Keep/Undo chrome, and pauses the preview; this machine is listed under **READY** with peers and runs topology commands locally via `displays::report` when selected), the Transfer activity card (`transfers.rs`), two-pane file browser (`files/`), Host settings modal (`dialogs.rs`), Check for updates (`updates.rs`; **Update to** the new commit, quiet automatic up-to-date checks), colours and fonts (`theme.rs`, which the Chrome extension's `popup.css` copies), painted controls and icons, and the dialog frame and title row every dialog shares (`widgets.rs`); connection-card primary is **Connect** / **Show** / **Take over** |
 | `src/display_topology/` | Choose Monitor topology (Monitor Chooser port): state/commands on Windows, Linux, and macOS; preset store + Monitor Chooser XML import (Windows); countdown helper; `cl monitors status|refresh|identify|keep|revert`; `Request::Displays` / `Reply::DisplayState`; probe `choose_monitor` capability. `engine.rs` holds the Keep/Undo, preset and wake rules once; its `Desktop` trait is the seam, with adapters in `windows/` (CCD), `linux.rs` (RandR), `read_only.rs` (macOS) and an in-memory one in its tests. Windows and Linux apply selection, modes, drag-to-arrange (`DisplayCommand::Arrange`, modes/Hz unchanged), remembered layout, and 5s/15s Keep/Undo (`mutable=true`; the host's timer thread is parked unless a countdown or wake restore is running, and the launcher counts down on its own clock and polls `Status` every 5 s); Windows also has Identify overlays and wake restore, and turns a display on without its remembered place if Windows refuses the two together. macOS stays read-only (`mutable=false`) with Identify/Open display settings |
 | `src/randr.rs` | Linux: the one reader of the X server's outputs (monitors, modes, EDIDs), used by capture and Choose Monitor, and the one place that runs `xrandr` |
 | `src/budget.rs` | What a laptop on battery or with a slow screen does less of: automatic updates wait for mains power, background builds use half the cores, and Auto FPS asks for 60 |
@@ -47,7 +47,7 @@ partly tested. The Windows host and client are experimental and untested.
 | `src/hosting/`, `src/settings.rs` | Background host supervision, shared local control codec (`control.rs`), OS backends (`linux.rs`, `macos.rs`, `windows.rs`), startup registration, and shared settings. macOS uses per-user Aqua LaunchAgents (`com.computer-link.host` with `ProcessType=Interactive`, `com.computer-link.power`) and a stable install under Application Support |
 | `src/hosting/windows.rs`, `src/tray.rs` | Windows background hosting: Run-key startup (Task Manager's Startup apps), named-pipe control, a job object for the managed host, and the tray icon (Open / Stop, Choose Monitor presets + Ctrl+Shift+M, resume-from-sleep wake restore) |
 | `src/tailnet.rs`, `src/net.rs`, `src/peer.rs` | Tailscale identity, CLI calls (`status`, `whois`, `debug prefs`, `up`/`down`/`set`/`login`, serialized only on macOS, where the CLI rejects concurrent calls), the host's `whois` cache (`Authorized`), QUIC transport (`net`), and shared peer connection opening (`peer`: `auto`/`lan`/`tailscale` route fallback, multipath lanes, link labeling, traffic profile sizing, and one-shot Tailscale RPC) |
-| `src/gui/tailscale.rs` | Launcher dialog (opened from the header Tailscale chip or Settings) that reads Tailscale status and preferences and applies changes through the Tailscale CLI on Linux, Windows and macOS (with Linux `sudo -A` askpass fallback when needed) |
+| `src/gui/tailscale.rs` | Launcher dialog (opened from the header Tailscale chip or gear menu) that reads Tailscale status and preferences and applies changes through the Tailscale CLI on Linux, Windows and macOS (with Linux `sudo -A` askpass fallback when needed) |
 | `src/traffic.rs` | Counting the bytes every QUIC socket sends to and receives from each address, sharing each process's totals, and working out which Ethernet or Wi-Fi link they went over |
 | `src/config.rs` | `cl config`: the shared check flow and per-OS setup. On Linux the firewall step reads `ufw status verbose` once, and one pure function (`linux::verdicts`) turns it, the port and the LAN addresses into three verdicts: UDP on Tailscale, TCP on Tailscale (phone power) and the LAN subnets ufw doesn't let UDP in from. It reads the default incoming policy and the IPv4 incoming rules in order (allow, limit, deny, reject; ports, lists and ranges; protocol, also on a port-less address such as `192.168.1.0/24/udp`; interface; destination; source; logged and application-profile rows by their ports), and the first matching rule decides. Over Tailscale only rules covering the whole Tailscale range decide, so an allow from one Tailscale device doesn't count and a deny for some devices above a broad allow doesn't block. From a LAN subnet, traffic counts as let in when some of the subnet is, so a narrower rule is respected rather than widened. When it can't tell whether a rule applies, an allow doesn't count and a deny does, and a deny row it can't read blocks everything |
 | `src/lan.rs` | LAN addresses, connection routes and one-time session tickets |
@@ -74,7 +74,7 @@ partly tested. The Windows host and client are experimental and untested.
 | `src/gui/hardware.rs` | The hardware column on the right of a wide launcher window, showing the selected computer |
 | `src/clipboard.rs` | Plain-text clipboard polling and exchange for native desktop sessions |
 | `src/sync/` | Folder mirroring, 1-to-1 folder sync, and single-item get/send (`cl sync`, `cl get`, MCP `sync_folder`, launcher two-pane browser): `scan.rs` (local scan and diff plan), `server.rs` (host `SyncOp` RPC), `peer.rs` (QUIC `Peer`/`Remote` plus `SyncPeer` seam), `engine.rs` (`pass`, `verify_push`, `once`, `run`), and `audit.rs` (hash cache, baseline, mirror, merge) |
-| `src/gui/setup.rs` | The Setup dialog (opened from Settings): runs `cl config --check`, `cl config --yes --keep-host` and `cl uninstall --yes` as child processes and shows their output by item, and the `askpass` window `sudo` asks through (`SUDO_ASKPASS` points at a temporary script that runs `computer-link askpass`; the child runs in its own session so `sudo` has no terminal) |
+| `src/gui/setup.rs` | The Setup dialog (gear menu): runs `cl config --check`, `cl config --yes --keep-host` and `cl uninstall --yes` as child processes and shows their output by item, and the `askpass` window `sudo` asks through (`SUDO_ASKPASS` points at a temporary script that runs `computer-link askpass`; the child runs in its own session so `sudo` has no terminal) |
 | `src/gui/files/` | Split file browser (`mod.rs` core state and `TwoPaneBrowser`, `sync_panel.rs` self-contained `FolderSyncState` and 1-to-1 sync dialog, `view.rs` pane/row/queue rendering) |
 | `src/gui/task.rs` | Shared `BgTask<T>` one-shot background task runner (`spawn`, `spawn_blocking`, `spawn_thread`, `poll_state`) with automatic egui repaint wakeups |
 | `src/gui/backups.rs` | Scheduled backups in the launcher: the saved list (`backups.json`), when each is due, running them with `sync::once`, and the Backups card |
@@ -265,7 +265,7 @@ after capture.
   eight seconds of incoming frames without a frame reaching the video sink.
   A gap of more than two seconds in the incoming stream resets that timer. Explicit overrides select
   one element. `media::codec_description` holds the speed and trade-off copy
-  for each known element; the launcher's Viewing Decoder menu and the host
+  for each known element; the launcher's Advanced Decoder menu and the host
   Encoder menu show it on hover (hardware is fast / low CPU and can ask for
   120 fps Game on a wired LAN; software uses the CPU and stays at the profile
   rate).
@@ -555,7 +555,7 @@ its local sample if forwarding fails.
 
 ### Screen preview
 
-The launcher asks every hosting computer for `Request::Preview {
+The launcher's Screen card asks the selected host for `Request::Preview {
 max_width }` over Tailscale, or `LanPreview { ticket, max_width }` with a LAN
 ticket or saved key, through `peer::open_route` with `Traffic::Desktop`. The host checks the same identity as for a session
 but doesn't take the session slot, and serves up to four previews at once.
@@ -563,18 +563,17 @@ While a desktop session is active, previews stop their capture pipeline and
 send length-0 unchanged keepalives every two seconds until the session ends, so
 they do not compete with gameplay for capture, CPU or bandwidth. It
 runs `media::host_preview`: the screen at 1 fps, scaled down with Lanczos to
-`max_width` (the launcher asks for 1280, since it shows several at once) and encoded as a 4:4:4 JPEG at
+`max_width` (the launcher asks for 2560) and encoded as a 4:4:4 JPEG at
 quality 92, so coloured text stays sharp. It waits for the first picture
 before answering `Reply::Preview`, so a capture failure arrives as a refusal.
 Then each picture follows on the control stream as a `u32` length and the
 JPEG. An unchanged screen encodes to the same bytes, so the host sends a
 length of 0 instead. The viewer (`preview::Viewer`) decodes each picture off
-the UI thread and scales it with Lanczos to its tile's size in physical
+the UI thread and scales it with Lanczos to the card's size in physical
 pixels, which the launcher draws at 1:1. It reconnects with backoff after
-failures. The empty tile wraps that error and keeps "Trying again…" visible
-under it. It closes the connection when the tile hasn't been on screen for 5
-seconds (for example when the launcher is minimized, or in the background of a
-Game session: `Gui::previews_wanted`). Replacing the preview
+failures. The empty card wraps that error and keeps "Trying again…" visible
+under it. It closes the connection when the card hasn't been drawn for 5
+seconds (for example when the launcher is minimized). Replacing the preview
 closes its QUIC connection. The host logs a connection number with each
 preview so overlapping starts and stops can be matched. An older host drops
 a preview request it can't read, which the viewer reports as a host that
@@ -677,17 +676,14 @@ keep their existing wire tags.
 
 ## Host lifecycle and launcher
 
-The launcher (`Gui::show`) is a header with three pages and a dock. The
-Computers page is a wall of live screens (`Gui::wall`): hosting computers by
-name, so a tile stays put when a session starts on it, then the rest and this
-computer as plain rows. The selected computer's panel (`inspector.rs`) sits
-beside it from 760 points of width and replaces it when narrower. Files,
-Terminal and Displays are sheets (`wall::Sheet`) that cover the wall for the
-selected computer. The dock lists outgoing desktop sessions and running
-transfers, and takes no room when there are none.
+The launcher's device sidebar shows a **Clear filter** button while a query is
+present. Activating it restores the full list and focuses the filter field.
+Outgoing desktop sessions are listed in that same column, in the gap under the
+device list and above **This computer** (`sidebar_body`). The device list and
+the session list scroll separately, so a long device list doesn't push the
+sessions off screen. A window under 820 points folds the column away and shows
+**Sessions** below the screen instead.
 
-The filter shows a **Clear filter** button while a query is present.
-Activating it restores every computer and focuses the filter field.
 The shortcut beside an empty filter is as wide as its key cap, so **Ctrl K**
 stays inside the field. **Refresh** says it is already looking for devices
 while a refresh is running.
@@ -699,7 +695,7 @@ The listener waits for Tailscale and replaces its endpoint when the local
 Tailscale address or identity changes. Probe requests use listener state.
 `Reply::Info` to `Probe` and `LanProbe` carries the `proto::HostBuild`
 extension, the host's git commit (`update::commit`). The launcher stores it
-per device and shows it in the selected computer's panel and each tile's tooltip
+per device and shows it on each sidebar row and on the selected device card
 (`view::build_mark` / `view::build_label`). A commit that `update::differs`
 from its own and that it hasn't compared before starts an update check at once
 (`updates::Watch::compared`), still only while idle, so whichever computer is
@@ -746,10 +742,10 @@ If the lock stays busy for 500 ms, the viewer logs a warning and continues
 the connection with its current ticket.
 The launcher sends commands to the selected viewer one per line on stdin
 (`show`, `mute`, `unmute`, `toggle-mute`; `client::read_commands`, skipped when
-stdin is a terminal). On a tile and in the panel, the primary button is **Connect**,
-**Show window** when this launcher already has a live desktop with a known route on
+stdin is a terminal). On the connection card, the primary button is **Connect**,
+**Show** when this launcher already has a live desktop with a known route on
 the selected host, or **Take over** when another computer holds the session
-slot. It asks the window manager to restore and focus the viewer (from
+slot. **Show** asks the window manager to restore and focus the viewer (from
 that primary button, and from the session row). An X11 launcher includes its
 window ID in the request, and the Windows launcher grants the viewer permission
 to take the foreground. A compositor can still decline the focus request. The
@@ -757,7 +753,7 @@ client mutes through a `volume` element in its audio pipeline and emits a typed
 `ChildEvent::SessionMuted` event on `stderr` (alongside its human log line),
 so Ctrl+Alt+M in the window and the launcher's Mute buttons stay in step. A
 reconnect keeps the last `audio` flag so Mute does not disappear while the
-stream rebuilds. While a desktop session is live, the panel's frame rate row
+stream rebuilds. While a desktop session is live, the connection card's FPS row
 also shows the effective fps from `ChildEvent` stream stats.
 
 ### Child process events (`src/events.rs`)
@@ -768,7 +764,7 @@ child's environment. Emitters (`client`, `peer`, `transfer`, `sync`) write
 single-line `@cl-event <json>` records of `events::ChildEvent` directly to
 `stderr`, bypassing `env_logger` formatting and `RUST_LOG` filtering. The
 launcher's reader thread (`gui::Proc::spawn`) parses `@cl-event` lines through
-`gui::apply_event` and keeps them out of the launcher log; human log lines
+`gui::apply_event` and keeps them out of the Activity log; human log lines
 remain cosmetic (apart from `ERROR` lines and non-timing foreground host
 status). MCP's detached `start_session` watches for
 `ChildEvent::SessionConnected` and skips `@cl-event` lines when extracting
@@ -778,8 +774,10 @@ The CLI entry point writes fatal command errors directly to stderr as
 `[cl ERROR] <message>`, even when `RUST_LOG` suppresses logging. The launcher and
 MCP recognize the `ERROR` level in this format.
 
-The side panel's Hardware section shows the selected computer's readings.
-While that computer is hosting, including when it is Busy in a desktop
+On a wide window the launcher's right column is the hardware dashboard for
+the selected computer (`hardware_dashboard`, a resizable `egui::Panel` that
+opens at 332 points, never narrower than 300, and always leaves 360 for the
+screen). While that computer is hosting, including when it is Busy in a desktop
 session, the same `Load` / `LanLoad` feed that used to fill the header CPU/GPU
 meters carries `HostLoad` plus a
 `HostHardware` extension from `hardware`: CPU usage, clock, load and
@@ -788,7 +786,7 @@ kernel publishes; throughput of the physical Ethernet and Wi-Fi adapters; and
 power. Power is a whole-PC best guess: battery discharge while unplugged, or
 else the platform RAPL domain (plus discrete GPU) or CPU package, DRAM and GPU
 sensors, inflated by a fixed unmetered allowance and typical PSU efficiency and
-labelled `Whole PC · estimate`. It also shows a rough $/hour at
+labelled `Whole PC · estimate`. The dashboard also shows a rough $/hour at
 `$0.15/kWh`. Under that, Activity lists up to eight processes using at least
 1% of the CPU or a noticeable amount of memory (`HostActivity`, the extension
 after `HostHardware`). Each row shows resident memory and a labelled CPU share
@@ -797,13 +795,24 @@ after `HostHardware`). Each row shows resident memory and a labelled CPU share
 host signals the process only when its name still matches; it refuses pid 1 and
 its own process. During a desktop session the host repeats the GPU rows and
 the Activity list for up to ten seconds and still measures CPU, memory, disks,
-network, temperatures, and power on each sample. The panel scrolls as a whole. A reading
+network, temperatures, and power on each sample. The readings above Activity stay put, and only the process
+list scrolls (with the scroll bar hidden; the wheel still moves it). The
+readings column always leaves a strip for Activity, so a near-full set of
+readings cannot crush that list into a clipped half-row; a column too short for
+every reading cuts off the lower readings so Activity stays on screen. A reading
 the host doesn't expose is omitted or shown as a dash.
 Hover a shortened disk path to read the full mount. Older hosts that only
 send `HostLoad` still show CPU and GPU.
-**Terminal** opens the shell as a sheet over the wall. The button stays disabled
-until an online Tailscale peer with a tailnet address is selected. The launcher
-always starts on the wall. When the terminal is open it
+The column is left out when the sidebar has folded away (under 820 points) or
+the central area is narrower than 660 points, so a small window keeps the room
+for the screen. The header no longer shows the compact CPU/GPU meters or the
+Ethernet/Wi-Fi Computer Link rate chips.
+
+**Terminal**, beside **File transfers**, opens the shell across the workspace
+and leaves the hardware column in place. The button stays disabled until an
+online Tailscale peer with a tailnet address is selected. **Close** returns to
+the computers. The choice is saved as `terminal_shown` and starts closed; the
+older `terminal_open` sidebar flag is not read. When the terminal is open it
 starts the local OpenSSH client in an `egui_xterm` pseudo-terminal on selection
 of an online peer from the owned Tailscale device list. SSH asks in
 the terminal before it trusts a new host key (`StrictHostKeyChecking=ask`) and
@@ -952,7 +961,7 @@ commit is offered, the header button reads **Update to** that summary. A click
 builds now. Automatic scheduled checks
 do not write Activity lines when the build is already current. When a newer
 commit is offered, `update::install_from_launcher` builds it, sends each line
-of cargo's stderr to the launcher's log, and installs it without the
+of cargo's stderr to the Activity log, and installs it without the
 launcher-open check in step 4: the launcher itself is open, and it restarts
 straight away by starting the installed program as `cl restart`
 (`update::restart_launcher`), which closes this window through
@@ -966,7 +975,7 @@ the installed program (`update::reconfigure`) with stdin closed, so
 `Setup::can_ask` is false: it refreshes Computer Link's own per-user files (installed
 copy, `cl` link, startup entry, Chrome companion, MCP registrations, Windows
 Path), prints the system changes it would make, and never offers the host
-restart. Its output goes to the terminal or the launcher log, and a
+restart. Its output goes to the terminal or the Activity log, and a
 failure only warns.
 
 The launcher also updates by itself (`gui/updates.rs`, `Watch`), because
@@ -998,7 +1007,7 @@ Then it:
    clone updates. The stamp is re-read after each check so Computer Link's
    own fetch doesn't trigger another.
    Automatic results other than a newer commit, including fetch errors when
-   offline, go to the launcher log only.
+   offline, go to the Activity log only.
 
 An update restart ends a live session cleanly and the viewer connects again.
 The host closes the endpoint with application code 0 and reason `host stopped`,
@@ -1031,7 +1040,7 @@ configured upstream and holds the existing update lock through fetch, build,
 install, per-user setup and the reply. Remote installs wait for
 `update.lock` (same budget as a terminal update) so a concurrent local build
 serializes instead of refusing immediately. It sends the installed commit,
-already-current status, or a failure for the launcher log. An
+already-current status, or a failure for the launcher's Activity log. An
 optional flag on the already-current reply distinguishes an update waiting
 for the host to restart. Cargo has a 30-minute limit and non-interactive
 `cl config --keep-host` has a one-minute limit. Setup warnings go to the
@@ -1338,8 +1347,9 @@ listing and has stayed the same across two looks, and does a full pass every
 10 minutes, or 1 minute after a pass with failures.
 
 The launcher's sole file-transfer UI is the two-pane split browser, opened via
-**Files** (running transfers also show in the dock and on the Transfers
-page; dropped files also send directly via `cl send --replace`). Each pane
+**File transfers** in the device toolbar (an activity card only appears on the
+device view while transfers are active, leaving full height for the terminal
+sidebar; dropped files also send directly via `cl send --replace`). Each pane
 lists the current folder independently, renders mounted drives on a dedicated
 wrapped **Drives** row with an active-drive badge in the pane header, silently
 refreshes mounted volumes on focus and periodically while idle, and uses the

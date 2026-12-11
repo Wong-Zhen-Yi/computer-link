@@ -1,12 +1,15 @@
-//! Every hosting computer's screen, refreshed about once a second, and the
-//! Displays view of one computer's layout.
+//! The selected device's screen, refreshed about once a second.
 
-use std::time::{Duration, Instant};
+use std::time::Duration;
 
-use eframe::egui::{self, Color32, CornerRadius, Rect, Sense, TextureOptions, Ui, Vec2, vec2};
+use eframe::egui::{
+    self, Color32, CornerRadius, CursorIcon, Rect, RichText, Role, Sense, Stroke, StrokeKind,
+    TextureOptions, Ui, Vec2, WidgetInfo, vec2,
+};
+use serde::{Deserialize, Serialize};
 
-use super::widgets;
-use super::{Gui, theme};
+use super::widgets::{self, Icon};
+use super::{Gui, LOCAL_NETWORK_LABEL, theme};
 use crate::display_topology;
 use crate::displays;
 use crate::lan::Route;
@@ -16,11 +19,8 @@ use crate::preview::{self, Status};
 const STALE: Duration = Duration::from_secs(4);
 
 /// How long this computer's own layout is reused between paints. Reading it
-/// opens an X connection, and hovering the view paints at the display's rate.
+/// opens an X connection, and hovering the card paints at the display's rate.
 const LOCAL_DISPLAYS_FOR: Duration = Duration::from_secs(2);
-
-/// How long a route to a computer is used before it is read again.
-const ROUTE_FOR: Duration = Duration::from_secs(2);
 
 fn local_os_name() -> String {
     if cfg!(windows) {
@@ -34,12 +34,20 @@ fn local_os_name() -> String {
     }
 }
 
+/// What the Screen card shows for the selected device.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[serde(rename_all = "kebab-case")]
+pub(super) enum ScreenMode {
+    #[default]
+    Preview,
+    ChooseMonitor,
+}
+
 /// The preview of one host's screen and the picture shown from it.
 pub(super) struct Preview {
+    device: String,
     port: u16,
     route: Route,
-    /// When `route` was last read.
-    route_read: Instant,
     monitor: Option<u32>,
     viewer: preview::Viewer,
     texture: Option<egui::TextureHandle>,
@@ -47,28 +55,30 @@ pub(super) struct Preview {
     screen: [u32; 2],
 }
 
+/// The Screen card's height when it only shows why there is no picture.
+pub(super) fn compact_height() -> f32 {
+    // Header and message.
+    41.0 + 96.0 + 2.0
+}
+
 impl Gui {
-    /// Opens the preview of `device`'s screen, or keeps the one it has. A new
-    /// route, port or monitor reconnects, keeping the last picture until a
-    /// new one arrives.
-    fn follow_preview(&mut self, ctx: &egui::Context, device: &str) {
-        let (port, monitor) = (self.remote_port, self.monitor_index(device));
-        let selected = !self.manual_target && self.selection.device == device;
-        let old = self.previews.get(device);
-        // The route is saved in a file, which not every frame should read.
-        let known = old.filter(|p| !selected && p.route_read.elapsed() < ROUTE_FOR);
-        let route = known.map_or_else(|| self.route_to(device), |p| p.route);
-        if let Some(p) = old
-            && (p.port, p.route, p.monitor) == (port, route, monitor)
+    /// Points the preview at `device`, or closes it when `None`. A new route
+    /// or port reconnects, keeping the last picture until a new one arrives.
+    fn follow_preview(&mut self, ctx: &egui::Context, device: Option<&str>) {
+        let Some(device) = device else {
+            self.preview = None;
+            return;
+        };
+        let (port, route) = (self.remote_port, self.route);
+        let monitor = self.monitor_index(device);
+        if let Some(p) = &self.preview
+            && (p.device.as_str(), p.port, p.route, p.monitor) == (device, port, route, monitor)
         {
-            if known.is_none() {
-                self.previews.get_mut(device).unwrap().route_read = Instant::now();
-            }
             return;
         }
-        let (texture, screen) = match self.previews.remove(device) {
-            Some(p) => (p.texture, p.screen),
-            None => (None, [0, 0]),
+        let (texture, screen) = match self.preview.take() {
+            Some(p) if p.device == device => (p.texture, p.screen),
+            _ => (None, [0, 0]),
         };
         let ctx = ctx.clone();
         let viewer = preview::Viewer::start(
@@ -79,53 +89,44 @@ impl Gui {
             monitor,
             move || ctx.request_repaint(),
         );
-        let preview = Preview {
+        self.preview = Some(Preview {
+            device: device.to_owned(),
             port,
             route,
-            route_read: Instant::now(),
             monitor,
             viewer,
             texture,
             screen,
-        };
-        self.previews.insert(device.to_owned(), preview);
-    }
-
-    /// Whether the screens should keep refreshing. A game played here from
-    /// another computer gets the network to itself while it has the focus.
-    fn previews_wanted(&mut self, ctx: &egui::Context) -> bool {
-        let (minimized, focused) = ctx.input(|i| {
-            let viewport = i.viewport();
-            (
-                viewport.minimized.unwrap_or(false),
-                viewport.focused.unwrap_or(true),
-            )
         });
-        !minimized
-            && (focused
-                || !self
-                    .sessions
-                    .iter_mut()
-                    .any(|s| s.mode == "Game" && s.proc.running()))
     }
 
-    /// Paints `device`'s screen fitted inside `rect`, with what is happening
-    /// laid over it. Returns a description of the picture. One that isn't
-    /// `visible` closes its connection after a few seconds.
-    pub(super) fn paint_screen(
+    /// The selected device's screen. `available` says whether the device is
+    /// hosting where it can be reached.
+    #[allow(clippy::too_many_arguments)]
+    pub(super) fn screen_card(
         &mut self,
-        ui: &Ui,
-        rect: Rect,
-        device: &str,
-        visible: bool,
-    ) -> Option<String> {
+        ui: &mut Ui,
+        available: bool,
+        can_connect: bool,
+        busy: bool,
+        height: f32,
+        unavailable: &str,
+    ) {
+        let mut target = self.selection.device.clone();
         let ctx = ui.ctx().clone();
-        self.follow_preview(&ctx, device);
-        let wanted = visible && self.previews_wanted(&ctx);
-        let painter = ui.painter_at(rect);
-        painter.rect_filled(rect, CornerRadius::same(10), Color32::BLACK);
-        let p = self.previews.get_mut(device)?;
-        if let Some(picture) = p.viewer.take_picture() {
+        let mut mode = self.screen_mode_for(&target);
+        let mut local = self.is_local_topology_target(&target) && !target.is_empty();
+        let mut choose = mode == ScreenMode::ChooseMonitor;
+        let shown = available && !target.is_empty() && !local;
+        // Pause the JPEG preview while Choose Monitor owns the well.
+        if choose {
+            self.follow_preview(&ctx, None);
+        } else {
+            self.follow_preview(&ctx, shown.then_some(target.as_str()));
+        }
+        if let Some(p) = &mut self.preview
+            && let Some(picture) = p.viewer.take_picture()
+        {
             let image = egui::ColorImage::from_rgba_unmultiplied(
                 [picture.width, picture.height],
                 &picture.rgba,
@@ -139,71 +140,116 @@ impl Gui {
                 }
             }
         }
-        let (status, heard) = p.viewer.status();
-        let ppp = ctx.pixels_per_point();
-        // Ask for a picture that fills the space exactly in physical pixels.
-        let fit = fit_inside(p.screen, rect.size());
-        if wanted {
-            p.viewer
-                .show_at([(fit.x * ppp).round() as u32, (fit.y * ppp).round() as u32]);
-        }
-        let mut drawn = None;
-        if let Some(texture) = &p.texture {
-            let [w, h] = texture.size();
-            let mut size = vec2(w as f32, h as f32) / ppp;
-            // A picture made for another size is scaled until the next one.
-            size *= (rect.width() / size.x).min(rect.height() / size.y);
-            // Whole physical pixels keep the picture sharp.
-            let min = ((rect.center() - size / 2.0) * ppp).round() / ppp;
-            let at = Rect::from_min_size(min, size);
-            egui::Image::new((texture.id(), size))
-                .corner_radius(10)
-                .paint_at(ui, at);
-            drawn = Some(at);
-        }
+        let status = self.preview.as_ref().map(|p| p.viewer.status());
 
-        let note = |text: &str, footer: Option<&str>, color: Color32| {
-            paint_note(&painter, rect, text, footer, color);
-        };
-        match (&status, drawn) {
-            (Status::Connecting, None) => note("Connecting to the screen…", None, theme::MUTED),
-            (Status::Live(_), None) => note(
-                "The preview is paused while someone is connected.",
-                None,
-                theme::MUTED,
-            ),
-            (Status::Failed(why), None) => note(why, Some("Trying again…"), theme::MUTED),
-            (Status::Failed(why), Some(at)) => {
-                painter.rect_filled(at, CornerRadius::same(10), theme::SCRIM);
-                badge(&painter, at, &format!("Reconnecting: {why}"), theme::AMBER);
+        widgets::card(ui, Some(height), |ui| {
+            widgets::card_header(
+                ui,
+                Some(Icon::Monitor),
+                "Screen",
+                |ui| {
+                    if !choose && let (Some((status, _)), Some(p)) = (&status, &self.preview) {
+                        status_label(ui, status, p.screen);
+                    }
+                },
+                |ui| {
+                    if !target.is_empty() {
+                        let text = RichText::new(&target).small().color(theme::MUTED);
+                        ui.add(egui::Label::new(text).truncate())
+                            .on_hover_text(&target);
+                    }
+                },
+            );
+            ui.horizontal(|ui| {
+                ui.add_space(14.0);
+                widgets::segmented(
+                    ui,
+                    &mut mode,
+                    "Screen",
+                    &[
+                        (
+                            ScreenMode::Preview,
+                            "Preview",
+                            "Live picture of the selected computer",
+                        ),
+                        (
+                            ScreenMode::ChooseMonitor,
+                            "Choose Monitor",
+                            "Pick capture, and arrange displays on this computer or a Windows/Linux host",
+                        ),
+                    ],
+                );
+            });
+            ui.add_space(4.0);
+            // Empty selection can't persist screen mode; Choose Monitor means this PC.
+            if mode == ScreenMode::ChooseMonitor && target.is_empty() {
+                self.select_local_device();
+                target = self.selection.device.clone();
+                self.set_screen_mode_for(&target, ScreenMode::ChooseMonitor);
+                mode = ScreenMode::ChooseMonitor;
+                // Workspace sizes the card from selection; repaint at full height.
+                ui.ctx().request_repaint();
+            } else if mode != self.screen_mode_for(&target) {
+                self.set_screen_mode_for(&target, mode);
             }
-            (Status::Live(_), Some(at)) => {
-                if wanted && let Some(age) = heard.map(|h| h.elapsed()).filter(|a| *a >= STALE) {
-                    let text = format!("No new screen update for {} s", age.as_secs());
-                    badge(&painter, at, &text, theme::AMBER);
+            local = self.is_local_topology_target(&target) && !target.is_empty();
+            choose = mode == ScreenMode::ChooseMonitor;
+            let (displays, os, topology_capable) = self.screen_host_info(&target, local);
+
+            let least = if available || (local && choose) {
+                120.0
+            } else {
+                96.0
+            };
+            let picture = ui.available_height().max(least);
+            if choose {
+                let (rect, _) =
+                    ui.allocate_exact_size(vec2(ui.available_width(), picture), Sense::hover());
+                self.choose_monitor_well(ui, rect, &target, &displays, &os, topology_capable);
+                return;
+            }
+            let sense = if shown && can_connect {
+                Sense::click()
+            } else {
+                Sense::hover()
+            };
+            let (rect, response) =
+                ui.allocate_exact_size(vec2(ui.available_width(), picture), sense);
+            let focused = shown && can_connect && response.has_focus();
+            self.paint_screen(
+                ui,
+                rect,
+                &target,
+                available,
+                unavailable,
+                status.as_ref(),
+                focused,
+            );
+            if shown && can_connect {
+                let action_name = if busy {
+                    format!("Take over desktop session on {target}")
+                } else {
+                    format!("Connect to {target}")
+                };
+                response
+                    .widget_info(|| WidgetInfo::labeled(Role::Button, true, action_name.as_str()));
+                let hover = if busy {
+                    "Double-click or press Enter to take over"
+                } else {
+                    "Double-click or press Enter to connect"
+                };
+                let response = response
+                    .on_hover_cursor(CursorIcon::PointingHand)
+                    .on_hover_text(hover);
+                let activate = response.double_clicked()
+                    || (response.has_focus()
+                        && ui.input(|i| {
+                            i.key_pressed(egui::Key::Enter) || i.key_pressed(egui::Key::Space)
+                        }));
+                if activate {
+                    self.connect(&ctx, target.clone(), target.clone());
                 }
             }
-            _ => {}
-        }
-        match status {
-            Status::Live(via) if p.screen != [0, 0] => {
-                Some(format!("Preview over {via}, once a second"))
-            }
-            Status::Failed(why) => Some(why),
-            _ => None,
-        }
-    }
-
-    /// The selected computer's display layout.
-    pub(super) fn displays_sheet(&mut self, ui: &mut Ui) {
-        let target = self.selection.device.clone();
-        let local = !self.manual_target && self.is_local_topology_target(&target);
-        let (displays, os, capable) = self.screen_host_info(&target, local);
-        let height = ui.available_height().max(120.0);
-        widgets::card(ui, Some(height), |ui| {
-            let size = vec2(ui.available_width(), ui.available_height());
-            let (rect, _) = ui.allocate_exact_size(size, Sense::hover());
-            self.choose_monitor_well(ui, rect, &target, &displays, &os, capable);
         });
     }
 
@@ -251,6 +297,98 @@ impl Gui {
             device.is_some_and(|device| device.choose_monitor),
         )
     }
+
+    /// The picture, fitted inside `rect` at its own pixel size, with what is
+    /// happening laid over it.
+    #[allow(clippy::too_many_arguments)]
+    fn paint_screen(
+        &mut self,
+        ui: &Ui,
+        rect: Rect,
+        target: &str,
+        available: bool,
+        unavailable: &str,
+        status: Option<&(Status, Option<std::time::Instant>)>,
+        focused: bool,
+    ) {
+        let painter = ui.painter_at(rect);
+        let well = rect.shrink(12.0);
+        painter.rect_filled(well, CornerRadius::same(6), theme::BG);
+        if focused {
+            painter.rect_stroke(
+                well,
+                CornerRadius::same(6),
+                Stroke::new(2.0, theme::ACCENT),
+                StrokeKind::Inside,
+            );
+        }
+        let ppp = ui.ctx().pixels_per_point();
+
+        let mut drawn = None;
+        if let Some(p) = &self.preview {
+            // Ask for a picture that fills the well exactly in physical pixels.
+            let fit = fit_inside(p.screen, well.size());
+            let pixels = [(fit.x * ppp).round() as u32, (fit.y * ppp).round() as u32];
+            if !ui.ctx().input(|i| i.viewport().minimized.unwrap_or(false)) {
+                p.viewer.show_at(if p.screen == [0, 0] {
+                    [(well.width() * ppp) as u32, (well.height() * ppp) as u32]
+                } else {
+                    pixels
+                });
+            }
+            if let Some(texture) = &p.texture {
+                let [w, h] = texture.size();
+                let mut size = vec2(w as f32, h as f32) / ppp;
+                // A picture made for a larger window is shrunk until the next one.
+                let shrink = (well.width() / size.x).min(well.height() / size.y).min(1.0);
+                size *= shrink;
+                // Whole physical pixels keep the picture sharp.
+                let min = ((well.center() - size / 2.0) * ppp).round() / ppp;
+                let at = Rect::from_min_size(min, size);
+                egui::Image::new((texture.id(), size))
+                    .corner_radius(4)
+                    .paint_at(ui, at);
+                painter.rect_stroke(
+                    at,
+                    CornerRadius::same(4),
+                    Stroke::new(1.0, theme::LINE),
+                    StrokeKind::Outside,
+                );
+                drawn = Some(at);
+            }
+        }
+
+        // Wrapped, so a long reason and the retry line both stay readable.
+        // `widgets::text` is a single line and would clip "Trying again…".
+        let note = |text: &str, footer: Option<&str>, color: Color32| {
+            paint_note(&painter, well, text, footer, color);
+        };
+        match (status, drawn) {
+            _ if target.is_empty() || !available => note(unavailable, None, theme::FAINT),
+            (Some((Status::Connecting, _)) | None, None) => {
+                note("Connecting to the screen…", None, theme::MUTED)
+            }
+            (Some((Status::Failed(why), _)), None) => {
+                note(why, Some("Trying again…"), theme::MUTED)
+            }
+            (Some((Status::Failed(why), _)), Some(at)) => {
+                painter.rect_filled(at, CornerRadius::same(4), theme::SCRIM);
+                badge(&painter, at, &format!("Reconnecting: {why}"), theme::AMBER);
+            }
+            (Some((Status::Live(_), heard)), Some(at))
+                if heard.is_some_and(|h| h.elapsed() >= STALE) =>
+            {
+                let age = heard.map_or(0, |h| h.elapsed().as_secs());
+                badge(
+                    &painter,
+                    at,
+                    &format!("No new screen update for {age} s"),
+                    theme::AMBER,
+                );
+            }
+            _ => {}
+        }
+    }
 }
 
 /// A centered note inside `well`. `footer` sits under `text` and stays
@@ -289,6 +427,38 @@ fn paint_note(
     }
 }
 
+/// How the preview is doing, at the right of the card's title.
+fn status_label(ui: &mut Ui, status: &Status, screen: [u32; 2]) {
+    let small = |text: String, color| RichText::new(text).small().color(color);
+    match status {
+        Status::Live(via) => {
+            let route = if *via == "LAN" {
+                LOCAL_NETWORK_LABEL
+            } else {
+                via
+            };
+            let size = if screen == [0, 0] {
+                String::new()
+            } else {
+                format!(" · {}×{}", screen[0], screen[1])
+            };
+            ui.label(
+                RichText::new(format!("{route}{size} · 1 fps"))
+                    .font(theme::mono(11.5))
+                    .color(theme::MUTED),
+            );
+            widgets::dot(ui, theme::GREEN);
+        }
+        Status::Connecting => {
+            ui.label(small("Connecting…".into(), theme::FAINT));
+        }
+        Status::Failed(why) => {
+            ui.label(small("Reconnecting…".into(), theme::AMBER))
+                .on_hover_text(why);
+        }
+    }
+}
+
 /// A short note in the picture's bottom-left corner.
 fn badge(painter: &egui::Painter, picture: Rect, text: &str, color: Color32) {
     let galley = painter.layout(
@@ -320,6 +490,7 @@ fn fit_inside(screen: [u32; 2], area: Vec2) -> Vec2 {
 
 #[cfg(test)]
 mod tests {
+    use super::super::{AppState, Device};
     use super::*;
 
     #[test]
@@ -334,5 +505,110 @@ mod tests {
             vec2(400.0, 225.0)
         ));
         assert_eq!(fit_inside([0, 0], vec2(400.0, 900.0)), vec2(400.0, 900.0));
+    }
+
+    #[test]
+    fn screen_mode_defaults_to_preview() {
+        assert_eq!(ScreenMode::default(), ScreenMode::Preview);
+        assert_eq!(
+            serde_json::to_string(&ScreenMode::ChooseMonitor).unwrap(),
+            "\"choose-monitor\""
+        );
+    }
+
+    #[test]
+    fn screen_card_offers_preview_and_choose_monitor() {
+        let ctx = egui::Context::default();
+        theme::apply(&ctx);
+        let mut app = Gui::new(&eframe::CreationContext::_new_kittest(ctx.clone())).unwrap();
+        app.selection.device = "room-pc".into();
+        let mut output = ctx.run_ui(
+            egui::RawInput {
+                screen_rect: Some(Rect::from_min_size(egui::Pos2::ZERO, vec2(980.0, 520.0))),
+                ..Default::default()
+            },
+            |ui| {
+                app.screen_card(ui, true, true, false, 360.0, "offline");
+            },
+        );
+        let texts: Vec<_> = output
+            .shapes
+            .iter()
+            .filter_map(|shape| match &shape.shape {
+                egui::Shape::Text(text) => Some(text.galley.job.text.clone()),
+                _ => None,
+            })
+            .collect();
+        output.textures_delta.clear();
+        assert!(
+            texts.iter().any(|text| text == "Preview"),
+            "Preview toggle missing; got {texts:?}"
+        );
+        assert!(
+            texts.iter().any(|text| text == "Choose Monitor"),
+            "Choose Monitor toggle missing; got {texts:?}"
+        );
+    }
+
+    #[test]
+    fn selecting_self_keeps_preview_until_choose_monitor() {
+        let ctx = egui::Context::default();
+        theme::apply(&ctx);
+        let mut app = Gui::new(&eframe::CreationContext::_new_kittest(ctx.clone())).unwrap();
+        let me: crate::tailnet::Node =
+            serde_json::from_value(serde_json::json!({"HostName":"room-pc","OS":"linux"})).unwrap();
+        {
+            let mut tailnet = app.tailnet.lock().unwrap();
+            tailnet.me = Some(me.clone());
+            tailnet.port = Some(app.remote_port);
+            tailnet.devices = vec![Device {
+                node: me,
+                app: AppState::Ready,
+                lan: None,
+                commit: None,
+                can_update: false,
+                displays: crate::proto::HostDisplays::default(),
+                choose_monitor: true,
+            }]
+            .into();
+        }
+        app.select_device("room-pc", false);
+        assert!(
+            app.this_computer_selected(),
+            "self row should count as this computer; got {:?}",
+            app.selection.device
+        );
+        assert_eq!(
+            app.screen_mode_for(&app.selection.device),
+            ScreenMode::Preview,
+            "Ready-row selection must not force Choose Monitor"
+        );
+        app.set_screen_mode_for("room-pc", ScreenMode::ChooseMonitor);
+        let mut output = ctx.run_ui(
+            egui::RawInput {
+                screen_rect: Some(Rect::from_min_size(egui::Pos2::ZERO, vec2(980.0, 520.0))),
+                ..Default::default()
+            },
+            |ui| {
+                app.screen_card(ui, false, false, false, 360.0, "offline");
+            },
+        );
+        output.textures_delta.clear();
+        let texts: Vec<_> = output
+            .shapes
+            .iter()
+            .filter_map(|shape| match &shape.shape {
+                egui::Shape::Text(text) => Some(text.galley.job.text.clone()),
+                _ => None,
+            })
+            .collect();
+        assert!(
+            texts.iter().any(|text| text == "room-pc"),
+            "Screen header should use the hostname; got {texts:?}"
+        );
+        assert!(
+            texts.iter().any(|text| text == "Capture"),
+            "Choose Monitor body should paint for this computer; got {texts:?}"
+        );
     }
 }
