@@ -615,3 +615,59 @@ fn agents_keep_to_the_users_policy() {
             .contains("agent-policy.json")
     );
 }
+
+#[cfg(debug_assertions)]
+#[test]
+fn forwards_open_one_port_and_only_on_this_computer() {
+    let net = FakeTailnet::new();
+    let home = net.0.path();
+    // Notes how it was called, and listens as ssh would.
+    net.program(
+        "ssh",
+        r#"case " $* " in *" -G "*) cat "$HOME/config" 2>/dev/null; exit 0;; esac
+        echo "$@" >"$HOME/called"; exec sleep 60"#,
+    );
+    let server = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+    let taken = server.local_addr().unwrap().port().to_string();
+    let run = |args: &[&str]| {
+        let output = net.run(args);
+        assert!(!output.status.success());
+        String::from_utf8(output.stderr).unwrap()
+    };
+    // A port in use here, and a computer that isn't yours.
+    let why = run(&["forward", "pc", "8080", &taken]);
+    assert!(why.contains("in use"), "{why}");
+    let why = run(&["forward", "192.168.1.9", "8080"]);
+    assert!(why.contains("no owned Tailscale computer"), "{why}");
+    drop(server);
+
+    // Ports from the SSH configuration would be opened along with it.
+    fs::write(
+        home.join("config"),
+        "port 22\nlocalforward 9000 [db]:5432\n",
+    )
+    .unwrap();
+    let why = run(&["forward", "pc", "8080", &taken]);
+    assert!(why.contains("localforward"), "{why}");
+    fs::remove_file(home.join("config")).unwrap();
+    assert!(!home.join("called").exists());
+
+    let mut child = net
+        .command(&["forward", "pc", "8080", &taken])
+        .stdout(Stdio::null())
+        .spawn()
+        .unwrap();
+    assert!(wait_until(|| {
+        fs::read_to_string(home.join("called")).is_ok_and(|args| args.ends_with('\n'))
+    }));
+    let called = fs::read_to_string(home.join("called")).unwrap();
+    let _ = child.kill();
+    let _ = child.wait();
+    let only = format!(
+        "-N -oExitOnForwardFailure=yes -oServerAliveInterval=15 \
+                        -oServerAliveCountMax=3 -oGatewayPorts=no \
+                        -L 127.0.0.1:{taken}:127.0.0.1:8080 -- 100.64.0.2"
+    );
+    assert!(called.trim_end().ends_with(&only), "{called}");
+    assert!(called.contains("StrictHostKeyChecking=yes"), "{called}");
+}

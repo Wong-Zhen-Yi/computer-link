@@ -80,6 +80,7 @@ partly tested. The Windows host and client are experimental and untested.
 | `src/gui/task.rs` | Shared `BgTask<T>` one-shot background task runner (`spawn`, `spawn_blocking`, `spawn_thread`, `poll_state`) with automatic egui repaint wakeups |
 | `src/gui/backups.rs` | Scheduled backups in the launcher: the saved list (`backups.json`), when each is due, running them with `sync::once`, and the Backups card |
 | `src/transfer.rs` | Sending files to a host's received-files folder or a folder the sender picks, over the LAN or Tailscale (`cl send`, drops on the session window or launcher), resuming interrupted large files, and listing a host's folders |
+| `src/forward.rs` | `cl forward`: a loopback port here to a loopback port on another computer, with `ssh -L` |
 | `src/jobs.rs`, `src/jobs/`, `src/mcp/jobs.rs` | `cl job` and the MCP job tools: detached commands on another computer, run by the scripts `posix.sh` and `windows.ps1` sent over SSH |
 | `src/mcp/policy.rs` | `agent-policy.json`: the folders agents may use on each computer, and what needs confirming |
 | `src/mcp/log.rs` | `mcp-commands.jsonl`, the log of everything agents send to `cl mcp`, and `cl mcp log`, which prints it |
@@ -1511,6 +1512,13 @@ was lost can still be asked about. `cl job pull` is `sync::once` from the job's
 output folder. It names that folder whole rather than as a `subfolder`, because
 the host lists a missing `subfolder` as empty, and `--delete` would then empty
 the local copy.
+
+`cl forward` runs one `ssh -N -L 127.0.0.1:L:127.0.0.1:R` to a device found
+like `run_command`'s. Everything else over SSH sets `ClearAllForwardings`, which
+would drop this forward as well, so it first reads `ssh -G` and refuses a
+configuration that forwards ports of its own. ssh ends with `cl`: by a job
+object on Windows, and on Linux by a parent-death signal. It adds no listener
+to the host and no protocol message.
 
 `mcp/policy.rs` reads `agent-policy.json` for every tool that acts on a
 computer. It first finds the computer among the user's own, so an IP address or

@@ -23,6 +23,12 @@ Settled domain terms for Computer Link, used across code, proposals, and tests.
 
 - **Child event** (`events::ChildEvent`): Typed JSONL record emitted on child `stderr` with the `@cl-event ` prefix when `COMPUTER_LINK_EVENTS=1` is set. Drives launcher session, transfer, sync, and foreground host status (`gui::apply_event`) as well as MCP detached session startup (`mcp::start_session`) without scraping human log prose.
 
+## Agents
+
+- **Job** (`jobs::Job`): A command started on another computer that outlasts the connection that started it. Recorded on the computer that started it. Unrelated to `sync::Job`, the settings of one sync.
+- **Capabilities** (`proto::HostCapabilities`): What a computer can do (cores, battery, GPUs, NVENC, free disk), for choosing where to run work.
+- **Agent policy** (`mcp::policy::Policy`): The user's limits on what the MCP tools may do on one computer.
+
 ## Displays
 
 - **Display topology** (`display_topology::engine::Engine`): The rules of Choose Monitor, which are the same on every platform: a change counts down and goes back unless kept, a preset counts down before it applies, and only one happens at a time.

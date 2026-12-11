@@ -604,6 +604,22 @@ Computer Link's data directory, readable only by you. The output and results
 stay on the other computer, in `jobs` in its own data directory, until you
 delete them.
 
+### Port forwarding
+
+To use a server that listens only on its own computer, such as a headless app
+on `127.0.0.1`:
+
+```sh
+cl forward room-pc 8080         # http://127.0.0.1:8080 here reaches room-pc's
+cl forward room-pc 8080 9000    # as port 9000 here
+```
+
+It runs until you press Ctrl+C. Only programs on this computer can use the
+port, and only your own Tailscale computers can be reached. It uses the same
+SSH setup as `cl run`, and the other computer's SSH server must allow
+forwarding (it does by default). If your SSH configuration forwards ports for
+that computer, `cl forward` refuses, because those would open too.
+
 ### Power controls
 
 Select a computer and open **Power…** in the launcher. **Sleep**, **Restart**

@@ -133,6 +133,9 @@ Limits:
 - A Linux system whose `logind.conf` sets `KillUserProcesses=yes` (not the
   default on Debian and Ubuntu) ends jobs when the connection closes.
 - Jobs don't keep their computer awake.
+- PowerShell counts a program whose errors are redirected inside PowerShell
+  (`2>&1`) as failed, so such a job can end with exit code 1. The log has both
+  streams without that.
 
 ## Getting results back
 
@@ -165,3 +168,30 @@ It catches mistakes and doesn't contain a hostile agent. What a job does once
 running isn't checked, `confirm` is the agent's word, and an agent with a
 terminal can use `cl` or `ssh` directly. The trust model between computers is
 unchanged.
+
+## Reaching a server
+
+`cl forward <device> <remote-port> [local-port]` makes a server on the device's
+`127.0.0.1` reachable at this computer's `127.0.0.1`, such as a headless Budget
+Terminal. It runs in the foreground until stopped. There is no MCP tool: an
+agent runs it in a terminal.
+
+- Both ends are loopback addresses, so neither network sees the port. Every
+  program on this computer can use it, though, so the server still needs its own
+  login if it has anything to protect from them.
+- It reaches only the user's own untagged Tailscale computers, and only those
+  with a working SSH login and a trusted host key.
+- If `cl` is killed rather than stopped on macOS, its `ssh` keeps running.
+
+## Platforms
+
+Any of Linux, Windows and macOS can be the computer an agent runs on or the one
+that does the work. Both need OpenSSH. On the working
+computer:
+
+| | Linux | Windows | macOS |
+| --- | --- | --- | --- |
+| Job runs in | The account's shell | Windows PowerShell 5.1 | The account's shell |
+| Detached by | `nohup setsid` | `Win32_Process.Create`, hidden | `nohup`, own process group |
+| Stopped by | Signal to the process group | `taskkill /T /F` | Signal to the process group |
+| `cl forward` needs | `sshd` | OpenSSH Server | Remote Login |

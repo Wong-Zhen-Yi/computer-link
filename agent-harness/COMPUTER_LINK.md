@@ -41,8 +41,10 @@ leaves alone because they aren't read-only:
 | `cl job stop <id>` | `stop_job` |
 | `cl job pull <id> [--to FOLDER]` | `pull_job` |
 | `cl job list` | `list_jobs` |
+| `cl forward <device> <remote-port> [local-port]` | none |
 
-See [docs/agent-environments.md](../docs/agent-environments.md).
+The user can limit the MCP tools with `agent-policy.json`. See
+[docs/agent-environments.md](../docs/agent-environments.md).
 
 The performance log is append-only between rotations. Read its complete
 records in file order and retain the requested number of recent records.

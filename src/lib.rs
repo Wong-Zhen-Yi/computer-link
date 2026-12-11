@@ -14,6 +14,7 @@ mod cursor;
 mod display_topology;
 mod displays;
 mod events;
+mod forward;
 mod framelink;
 mod gamepad;
 mod gui;
@@ -328,6 +329,28 @@ enum Command {
         #[command(subcommand)]
         command: jobs::Command,
     },
+    /// Reach a server on another computer through a port on this one.
+    ///
+    /// Connects this computer's 127.0.0.1:LOCAL_PORT to 127.0.0.1:REMOTE_PORT
+    /// there, over SSH, until it is stopped. Nothing else on your network can
+    /// use it.
+    Forward {
+        /// Your account's name on the other computer. Defaults to the one saved
+        /// in the launcher's Terminal, or else your SSH configuration.
+        #[arg(long, short)]
+        user: Option<String>,
+        /// SSH port. Defaults to your SSH configuration (normally 22).
+        #[arg(long, value_parser = clap::value_parser!(u16).range(1..))]
+        port: Option<u16>,
+        /// Tailscale device name or IP.
+        device: String,
+        /// The server's port on the other computer.
+        #[arg(value_parser = clap::value_parser!(u16).range(1..))]
+        remote_port: u16,
+        /// The port here. Defaults to the same number.
+        #[arg(value_parser = clap::value_parser!(u16).range(1..))]
+        local_port: Option<u16>,
+    },
     /// Check everything Computer Link needs on this computer and set up what is missing.
     Config {
         /// Only report. Change nothing.
@@ -623,6 +646,19 @@ fn run(cli: Cli) -> Result<()> {
             ))?;
             std::process::exit(code)
         }
+        Command::Forward {
+            user,
+            port,
+            device,
+            remote_port,
+            local_port,
+        } => tokio::runtime::Runtime::new()?.block_on(forward::run(
+            &device,
+            remote_port,
+            local_port.unwrap_or(remote_port),
+            user,
+            port,
+        )),
         Command::Job { command } => tokio::runtime::Runtime::new()?.block_on(command.run()),
     }
 }

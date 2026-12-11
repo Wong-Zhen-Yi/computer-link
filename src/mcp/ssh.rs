@@ -7,7 +7,7 @@ use std::net::IpAddr;
 use std::process::{ExitStatus, Stdio};
 use std::time::Duration;
 
-use anyhow::{Context, Result, ensure};
+use anyhow::{Context, Result, bail, ensure};
 use serde::Deserialize;
 use serde_json::json;
 use tokio::io::{AsyncRead, AsyncReadExt, AsyncWriteExt};
@@ -250,14 +250,74 @@ impl Remote {
         })
     }
 
+    /// Refuses a computer whose SSH configuration opens ports of its own,
+    /// which [`Self::forward`] would open too.
+    pub async fn check_forwards(&self) -> Result<()> {
+        let mut ssh = self.login(&[]);
+        ssh.arg("-G").arg("--").arg(self.ip.to_string());
+        let output = ssh
+            .stdin(Stdio::null())
+            .output()
+            .await
+            .context("could not start the OpenSSH client (ssh)")?;
+        ensure!(
+            output.status.success(),
+            "could not read the SSH configuration: {}",
+            String::from_utf8_lossy(&output.stderr).trim()
+        );
+        let settings = String::from_utf8_lossy(&output.stdout);
+        let opens = |line: &&str| {
+            let name = line.split_whitespace().next().unwrap_or_default();
+            ["localforward", "remoteforward", "dynamicforward"].contains(&name)
+        };
+        if let Some(line) = settings.lines().find(opens) {
+            bail!(
+                "your SSH configuration opens other ports on {} (`{}`), which would open too. \
+                 Remove that first",
+                self.name,
+                line.trim()
+            );
+        }
+        Ok(())
+    }
+
+    /// ssh that makes port `remote` of that computer's loopback address this
+    /// computer's port `local`, reachable only from this computer.
+    pub fn forward(&self, local: u16, remote: u16) -> Command {
+        let mut ssh = self.login(terminal_options());
+        ssh.args([
+            "-N",
+            "-oExitOnForwardFailure=yes",
+            "-oServerAliveInterval=15",
+            "-oServerAliveCountMax=3",
+            "-oGatewayPorts=no",
+            "-L",
+        ])
+        .arg(format!("127.0.0.1:{local}:127.0.0.1:{remote}"))
+        .arg("--")
+        .arg(self.ip.to_string())
+        .env("SSH_ASKPASS_REQUIRE", "never");
+        ssh
+    }
+
     fn ssh(&self, options: &[&str], command: &str) -> Command {
+        let mut ssh = self.login(&["-oClearAllForwardings=yes"]);
+        // Pass the command as a single argument. SSH hands it to the remote shell.
+        ssh.args(options)
+            .arg("--")
+            .arg(self.ip.to_string())
+            .arg(command);
+        ssh
+    }
+
+    /// ssh with everything but where to go and what to do there.
+    fn login(&self, options: &[&str]) -> Command {
         let mut ssh = Command::new("ssh");
         ssh.args([
             "-T",
             "-a",
             "-x",
             "-oConnectTimeout=5",
-            "-oClearAllForwardings=yes",
             "-oControlPath=none",
             "-oForkAfterAuthentication=no",
             "-oPermitLocalCommand=no",
@@ -278,8 +338,6 @@ impl Remote {
         if let Some(port) = self.port {
             ssh.arg("-p").arg(port.to_string());
         }
-        // Pass the command as a single argument. SSH hands it to the remote shell.
-        ssh.arg("--").arg(self.ip.to_string()).arg(command);
         ssh
     }
 
