@@ -23,6 +23,7 @@ const WAKE_ATTEMPTS: u32 = 8;
 const WAKE_SETTLED: u32 = 3;
 
 const READY: &str = "Ready when you are.";
+pub(super) const PRESET_FAILED: &str = "Could not switch preset";
 const CHECK: &str = "Check your displays, then keep the change.";
 
 /// The displays of one kind of computer. The methods that change something
@@ -194,7 +195,8 @@ impl<D: Desktop> Engine<D> {
         if self.queued.is_some() {
             if self.countdown.over() {
                 if let Err(e) = self.apply_queued() {
-                    self.message = format!("Could not switch preset: {e:#}");
+                    log::warn!("could not switch preset: {e:#}");
+                    self.message = format!("{PRESET_FAILED}: {e:#}");
                 }
                 self.look(false);
             }
@@ -672,6 +674,21 @@ mod tests {
         let state = test.run(DisplayCommand::Status);
         assert_eq!(Test::on(&state), ["A", "B"]);
         assert_eq!(state.active_preset, "Both");
+        assert!(state.pending.is_none());
+    }
+
+    #[test]
+    fn a_preset_that_fails_says_so() {
+        let mut test = Test::new();
+        test.save("Both");
+        test.run(DisplayCommand::Preset {
+            name: "Both".into(),
+        });
+        test.engine.desktop.fails = true;
+        test.wait();
+        let state = test.run(DisplayCommand::Status);
+        assert!(state.preset_failed());
+        assert!(state.message.contains("the driver said no"));
         assert!(state.pending.is_none());
     }
 
