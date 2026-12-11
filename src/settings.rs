@@ -62,44 +62,6 @@ fn ssh_user_in(saved: &str, device: &str) -> Option<String> {
         .filter(|user| !user.is_empty())
 }
 
-/// The computers with a MAC address saved in the launcher's Power dialog.
-#[derive(Default)]
-pub struct WakeTargets(std::collections::HashSet<String>);
-
-impl WakeTargets {
-    pub fn read() -> Self {
-        data_dir()
-            .ok()
-            .and_then(|dir| fs::read(dir.join("app.ron")).ok())
-            .and_then(|bytes| ron::de::from_bytes::<HashMap<String, String>>(&bytes).ok())
-            .and_then(|stored| stored.get("wake_settings").map(|saved| Self::parse(saved)))
-            .unwrap_or_default()
-    }
-
-    fn parse(saved: &str) -> Self {
-        #[derive(Deserialize)]
-        struct Wake {
-            mac: String,
-        }
-        let saved: HashMap<String, Wake> = serde_json::from_str(saved).unwrap_or_default();
-        Self(
-            saved
-                .into_iter()
-                .filter(|(_, wake)| crate::power::parse_mac(&wake.mac).is_ok())
-                .map(|(key, _)| key)
-                .collect(),
-        )
-    }
-
-    /// Whether `node` is one of them. The launcher files it under the node's
-    /// ID, or else its MagicDNS or plain name.
-    pub fn covers(&self, node: &crate::tailnet::Node) -> bool {
-        [node.id.as_str(), node.dns(), node.short_name()]
-            .iter()
-            .any(|key| !key.is_empty() && self.0.contains(*key))
-    }
-}
-
 impl Settings {
     pub fn read() -> Result<Self> {
         let dir = data_dir()?;
@@ -298,21 +260,6 @@ fn owner_only_acl(path: &Path, directory: bool) -> Result<()> {
 #[cfg(test)]
 mod tests {
     use super::*;
-
-    #[test]
-    fn wake_targets_need_a_usable_mac_address() {
-        let wake = WakeTargets::parse(
-            r#"{"n1":{"mac":"00:11:22:33:44:55","relay":"","port":1},"n2":{"mac":"","relay":"","port":1}}"#,
-        );
-        let node = |id: &str| crate::tailnet::Node {
-            id: id.into(),
-            ..Default::default()
-        };
-        assert!(wake.covers(&node("n1")));
-        assert!(!wake.covers(&node("n2")));
-        assert!(!wake.covers(&node("")));
-        assert!(!WakeTargets::parse("junk").covers(&node("n1")));
-    }
 
     #[test]
     fn older_settings_default_clipboard_sync_to_enabled() {

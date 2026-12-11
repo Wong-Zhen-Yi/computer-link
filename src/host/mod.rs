@@ -1281,22 +1281,17 @@ async fn reply_probe(
     note: proto::RouteNote,
     can_update: Option<bool>,
 ) -> Result<()> {
-    let (displays, capabilities) = tokio::join!(
-        tokio::task::spawn_blocking(crate::displays::report),
-        crate::capabilities::here(),
-    );
-    let displays = displays.unwrap_or_default();
+    let displays = tokio::task::spawn_blocking(crate::displays::report)
+        .await
+        .unwrap_or_default();
     proto::write_probe_reply(
         send,
-        proto::ProbeReply {
-            reply: Reply::Info(info),
-            build: build(),
-            route_note: note,
-            can_update: can_update.unwrap_or(false),
-            displays,
-            choose_monitor: crate::display_topology::supported(),
-            capabilities,
-        },
+        info,
+        build(),
+        note,
+        can_update,
+        displays,
+        crate::display_topology::supported(),
     )
     .await
 }
