@@ -39,9 +39,10 @@ const DEFAULT_BRANCH: &str = "main";
 const OLD_BRANCH: &str = "master";
 const FETCH_TIMEOUT: Duration = Duration::from_secs(20);
 const REMOTE_BUILD_TIMEOUT: Duration = Duration::from_secs(30 * 60);
-const REMOTE_SETUP_TIMEOUT: Duration = Duration::from_secs(60);
+/// How long setup may take after an update, when no terminal shows it.
+const SETUP_TIMEOUT: Duration = Duration::from_secs(60);
 pub(crate) const REMOTE_REPLY_TIMEOUT: Duration =
-    Duration::from_secs(REMOTE_BUILD_TIMEOUT.as_secs() + REMOTE_SETUP_TIMEOUT.as_secs() + 60);
+    Duration::from_secs(REMOTE_BUILD_TIMEOUT.as_secs() + SETUP_TIMEOUT.as_secs() + 60);
 /// Set to a value other than `0` to skip the checks before the launcher opens.
 const SKIP_ENV: &str = "COMPUTER_LINK_SKIP_CHECKS";
 /// Given to the new version an update starts: the commit it replaced.
@@ -797,7 +798,7 @@ pub(crate) fn install_for_host(program: &Program) -> Result<HostUpdate> {
     }));
     let exe = source.build_and_install(&dir, &upstream, &output, Some(REMOTE_BUILD_TIMEOUT))?;
     log::info!("installed {} by remote request", short(&upstream));
-    reconfigure_within(&exe, &output, Some(REMOTE_SETUP_TIMEOUT));
+    reconfigure(&exe, &output);
     result.commit = Some(upstream);
     Ok(result)
 }
@@ -831,7 +832,7 @@ pub(crate) fn install_for_host_auto(program: &Program) -> Result<Option<String>>
         "installed {} automatically in the background",
         short(&upstream)
     );
-    reconfigure_within(&exe, &output, Some(REMOTE_SETUP_TIMEOUT));
+    reconfigure(&exe, &output);
     Ok(Some(upstream))
 }
 
@@ -850,10 +851,6 @@ pub fn failed_before(commit: &str) -> bool {
 /// own files, prints the system changes it would make, and never restarts
 /// hosting. A failure is reported and the update stands.
 pub fn reconfigure(exe: &Path, output: &Output) {
-    reconfigure_within(exe, output, None);
-}
-
-fn reconfigure_within(exe: &Path, output: &Output, timeout: Option<Duration>) {
     let mut command = Command::new(exe);
     command.args(["config", "--keep-host"]).stdin(Stdio::null());
     let result = match output {
@@ -867,31 +864,11 @@ fn reconfigure_within(exe: &Path, output: &Output, timeout: Option<Duration>) {
         Output::Lines(progress) => {
             hide_console(&mut command);
             (|| -> Result<_> {
-                if let Some(timeout) = timeout {
-                    let (status, stdout, stderr) = capture_timed(&mut command, timeout)?;
-                    for text in stderr.lines().map_while(Result::ok) {
-                        progress(text);
-                    }
-                    return Ok((status, setup_output(stdout, progress.as_ref())));
+                let (status, stdout, stderr) = capture_timed(&mut command, SETUP_TIMEOUT)?;
+                for text in stderr.lines().map_while(Result::ok) {
+                    progress(text);
                 }
-
-                let mut child = command
-                    .stdout(Stdio::piped())
-                    .stderr(Stdio::piped())
-                    .spawn()?;
-                let stdout = child.stdout.take().context("missing setup output")?;
-                let stderr = child.stderr.take().context("missing setup diagnostics")?;
-                let errors = std::thread::spawn({
-                    let progress = progress.clone();
-                    move || {
-                        for text in BufReader::new(stderr).lines().map_while(Result::ok) {
-                            progress(text);
-                        }
-                    }
-                });
-                let last = setup_output(BufReader::new(stdout), progress.as_ref());
-                let _ = errors.join();
-                Ok((child.wait()?, last))
+                Ok((status, setup_output(stdout, progress.as_ref())))
             })()
         }
     };
@@ -1447,6 +1424,9 @@ fn wait_for_process(child: &mut Child, timeout: Duration) -> Result<ExitStatus> 
     let deadline = Instant::now() + timeout;
     loop {
         if let Some(status) = child.try_wait()? {
+            // Setup starts services that are meant to outlive it.
+            #[cfg(windows)]
+            job.release()?;
             return Ok(status);
         }
         if Instant::now() >= deadline {
@@ -1688,6 +1668,38 @@ fn host_note() {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// Setup starts the phone power service, which keeps running. On Windows
+    /// it used to inherit setup's output pipe, so the update never finished.
+    #[test]
+    fn a_service_setup_leaves_running_does_not_hold_up_the_update() {
+        let dir = tempfile::tempdir().unwrap();
+        #[cfg(unix)]
+        let (exe, script) = (
+            dir.path().join("setup"),
+            "#!/bin/sh\necho done\nsleep 20 &\n",
+        );
+        #[cfg(windows)]
+        let (exe, script) = (
+            dir.path().join("setup.cmd"),
+            "@echo off\r\necho done\r\nstart /b ping -n 20 127.0.0.1\r\nexit /b 0\r\n",
+        );
+        fs::write(&exe, script).unwrap();
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            fs::set_permissions(&exe, fs::Permissions::from_mode(0o755)).unwrap();
+        }
+        let lines = Arc::new(std::sync::Mutex::new(Vec::new()));
+        let output = Output::Lines(Arc::new({
+            let lines = lines.clone();
+            move |line: String| lines.lock().unwrap().push(line.trim().to_owned())
+        }));
+        let started = Instant::now();
+        reconfigure(&exe, &output);
+        assert!(started.elapsed() < Duration::from_secs(10), "still waiting");
+        assert!(lines.lock().unwrap().contains(&"done".to_owned()));
+    }
 
     #[test]
     fn only_a_known_other_commit_differs() {

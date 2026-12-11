@@ -375,6 +375,8 @@ enum Command {
 
 /// Runs the command line.
 pub fn main() {
+    #[cfg(windows)]
+    keep_std_handles();
     env_logger::Builder::from_env(
         env_logger::Env::default().default_filter_or("computer_link=info"),
     )
@@ -383,6 +385,23 @@ pub fn main() {
     if let Err(e) = entry() {
         eprintln!("[cl ERROR] {e:#}");
         std::process::exit(1);
+    }
+}
+
+/// Stops long-lived programs this one starts from inheriting its output.
+/// Windows hands a child every inheritable handle, even when the child's own
+/// streams are null, so a service started by `cl config` held the pipe the
+/// launcher read setup through and the launcher waited forever. Children that
+/// are meant to share the output still do: `Stdio::inherit` copies the handle.
+#[cfg(windows)]
+fn keep_std_handles() {
+    use windows_sys::Win32::Foundation::{HANDLE_FLAG_INHERIT, SetHandleInformation};
+    use windows_sys::Win32::System::Console::{
+        GetStdHandle, STD_ERROR_HANDLE, STD_INPUT_HANDLE, STD_OUTPUT_HANDLE,
+    };
+    for id in [STD_INPUT_HANDLE, STD_OUTPUT_HANDLE, STD_ERROR_HANDLE] {
+        // SAFETY: both calls accept any value; a missing handle just fails.
+        unsafe { SetHandleInformation(GetStdHandle(id), HANDLE_FLAG_INHERIT, 0) };
     }
 }
 

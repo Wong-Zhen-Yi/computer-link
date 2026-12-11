@@ -553,10 +553,8 @@ impl Job {
     pub(crate) fn new() -> Result<Self> {
         use windows_sys::Win32::System::JobObjects::{
             CreateJobObjectW, JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE,
-            JOBOBJECT_EXTENDED_LIMIT_INFORMATION, JobObjectExtendedLimitInformation,
-            SetInformationJobObject,
         };
-        // SAFETY: plain Win32 calls with valid arguments; `info` outlives them.
+        // SAFETY: a plain Win32 call with valid arguments.
         unsafe {
             let job = CreateJobObjectW(std::ptr::null(), std::ptr::null());
             if job.is_null() {
@@ -565,21 +563,38 @@ impl Job {
                     io::Error::last_os_error()
                 );
             }
+            let job = Self(job);
+            job.limit(JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE)?;
+            Ok(job)
+        }
+    }
+
+    /// Lets processes still in the job outlive it.
+    pub(crate) fn release(&self) -> Result<()> {
+        self.limit(0)
+    }
+
+    fn limit(&self, flags: u32) -> Result<()> {
+        use windows_sys::Win32::System::JobObjects::{
+            JOBOBJECT_EXTENDED_LIMIT_INFORMATION, JobObjectExtendedLimitInformation,
+            SetInformationJobObject,
+        };
+        // SAFETY: the job handle is open, and `info` outlives the call.
+        unsafe {
             let mut info: JOBOBJECT_EXTENDED_LIMIT_INFORMATION = std::mem::zeroed();
-            info.BasicLimitInformation.LimitFlags = JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE;
+            info.BasicLimitInformation.LimitFlags = flags;
             if SetInformationJobObject(
-                job,
+                self.0,
                 JobObjectExtendedLimitInformation,
                 (&raw const info).cast(),
                 size_of::<JOBOBJECT_EXTENDED_LIMIT_INFORMATION>() as u32,
             ) == 0
             {
                 let e = io::Error::last_os_error();
-                windows_sys::Win32::Foundation::CloseHandle(job);
                 bail!("could not set up a job object: {e}");
             }
-            Ok(Self(job))
         }
+        Ok(())
     }
 
     fn assign(&self, child: &tokio::process::Child) {

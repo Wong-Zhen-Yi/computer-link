@@ -171,7 +171,7 @@ impl Sharing {
                     refresh = true;
                 }
                 if busy {
-                    ui.add(egui::Spinner::new().size(14.0));
+                    ui.add(widgets::Spinner::default());
                     ui.label(egui::RichText::new("Updating…").small().color(theme::MUTED));
                 }
             });

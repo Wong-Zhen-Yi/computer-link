@@ -548,7 +548,7 @@ fn backup_row(ui: &mut Ui, backup: &Backup, state: &State, now: i64) -> Option<A
                     ui.with_layout(Layout::left_to_right(Align::Center), |ui| {
                         ui.add_space(2.0);
                         if state.running {
-                            ui.add(egui::Spinner::new().size(14.0).color(dot));
+                            ui.add(widgets::Spinner::default().color(dot));
                         } else {
                             widgets::dot(ui, dot);
                         }

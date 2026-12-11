@@ -96,7 +96,7 @@ fn help(ui: &mut Ui, text: impl Into<String>) {
 fn status(ui: &mut Ui, spinner: bool, text: impl Into<String>, color: egui::Color32) {
     ui.horizontal_top(|ui| {
         if spinner {
-            ui.add(egui::Spinner::new().size(14.0));
+            ui.add(widgets::Spinner::default());
         }
         ui.add(egui::Label::new(RichText::new(text.into()).color(color)).wrap());
     });
