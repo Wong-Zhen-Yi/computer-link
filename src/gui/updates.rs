@@ -173,6 +173,7 @@ impl Gui {
         self.open_sessions() == 0
             && self.backups.running().is_none()
             && !self.folder_sync.is_running()
+            && !self.jobs.busy()
             && self.remote_updates.is_empty()
             && !matches!(self.updates, Updates::Building { .. })
     }

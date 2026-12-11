@@ -18,6 +18,7 @@ mod files;
 mod hardware;
 #[cfg(any(target_os = "linux", windows))]
 mod internet_sharing;
+mod jobs;
 mod phone;
 mod power;
 mod screen;
@@ -982,6 +983,7 @@ struct Gui {
     backups: backups::Backups,
     wake_settings: HashMap<String, power::WakeSettings>,
     power_dialog: Option<power::Dialog>,
+    jobs: jobs::Dialog,
     remote_host_job: Option<(String, bool, task::BgTask<Result<&'static str>>)>,
     /// A Disconnect request sent to a host: the device and its answer.
     end_session_job: Option<(String, task::BgTask<Result<bool>>)>,
@@ -1137,6 +1139,7 @@ impl Gui {
                 .and_then(|json| serde_json::from_str(&json).ok())
                 .unwrap_or_default(),
             power_dialog: None,
+            jobs: jobs::Dialog::default(),
             remote_host_job: None,
             end_session_job: None,
             activity_stop: hardware::ActivityStop::default(),

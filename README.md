@@ -599,6 +599,12 @@ shell. Jobs use the same SSH setup as `cl run`. On Windows a job has no desktop,
 `cl job stop` ends the processes the job started. A job is `lost` when its
 computer restarted or something else ended it before it could finish.
 
+In the launcher, **Jobs…** (beside **Power…**, or in the gear menu) does the
+same: it lists the jobs started from this computer, including by coding agents
+and the terminal, and starts new ones. Select a job to see its output, stop it,
+copy its results to your received-files folder, or remove it from the list.
+Closing the window leaves jobs running.
+
 This computer keeps a record of each job, with its command, in `jobs` in
 Computer Link's data directory, readable only by you. The output and results
 stay on the other computer, in `jobs` in its own data directory, until you

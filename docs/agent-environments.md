@@ -137,6 +137,9 @@ Limits:
   (`2>&1`) as failed, so such a job can end with exit code 1. The log has both
   streams without that.
 
+The launcher's **Jobs…** dialog shows the same jobs to the user, who can stop
+them there.
+
 ## Getting results back
 
 A job leaves results in `CL_JOB_OUT`: its own `out` folder, or the one given
