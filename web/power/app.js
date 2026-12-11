@@ -4,6 +4,7 @@ const byId = id => document.getElementById(id);
 const device = byId("device");
 const mac = byId("mac");
 const port = byId("port");
+const connect = byId("connect");
 const wake = byId("wake");
 const sleep = byId("sleep");
 const restart = byId("restart");
@@ -196,6 +197,7 @@ function showDevice() {
   updateButtons();
   lastHardware = null;
   lastReading = null;
+  connect.disabled = true;
   void refreshComputerStatus();
   if (currentPage === "monitors") renderMonitors(lastReading);
 }
@@ -292,6 +294,7 @@ async function refreshComputerStatus() {
     const reading = await (await fetchPanel(path)).json();
     if (generation !== statusGeneration) return;
     lastReading = reading;
+    connect.disabled = !reading.reachable;
     renderComputerStatus(reading, false);
     if (currentPage === "monitors") renderMonitors(reading);
   } catch (error) {
@@ -406,6 +409,16 @@ mac.addEventListener("change", saveSettings);
 port.addEventListener("change", () => {
   saveSettings();
   void refreshComputerStatus();
+});
+connect.addEventListener("click", () => {
+  const target = selectedTarget();
+  if (!target) return;
+  const query = new URLSearchParams({
+    address: target.address,
+    port: String(targetPort(target)),
+    name: target.name,
+  });
+  location.href = "/power/desktop?" + query;
 });
 wake.addEventListener("click", () => void send("wake"));
 sleep.addEventListener("click", () => ask("sleep", "Sleep"));

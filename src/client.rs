@@ -119,8 +119,15 @@ pub fn run(opts: Options) -> Result<()> {
         max_fps,
         cursor: !opts.view_only,
     };
-    let (conn, session, control, via, (features, _, media_features, gamepad_features)) =
-        rt.block_on(connect(&target, profile, viewer, opts.route, opts.monitor))?;
+    let (conn, session, control, via, (features, _, media_features, gamepad_features)) = rt
+        .block_on(connect(
+            &target,
+            profile,
+            viewer,
+            opts.route,
+            opts.monitor,
+            false,
+        ))?;
     announce(&session, via, decoder);
     log::info!(
         "Ctrl+Alt+G captures or releases the mouse, Ctrl+Alt+F toggles fullscreen, Ctrl+Alt+M mutes, \
@@ -247,8 +254,8 @@ fn announce(session: &Session, via: &str, decoder: &str) {
     });
 }
 
-type Control = (quinn::SendStream, quinn::RecvStream);
-type Connected = (
+pub(crate) type Control = (quinn::SendStream, quinn::RecvStream);
+pub(crate) type Connected = (
     quinn::Connection,
     Session,
     Control,
@@ -299,6 +306,7 @@ async fn reconnect(opts: Options, viewer: proto::Viewer) -> Result<Connected> {
                     viewer,
                     opts.route,
                     opts.monitor,
+                    false,
                 )
                 .await
             };
@@ -437,12 +445,15 @@ pub(crate) async fn open(
     }
 }
 
-async fn connect(
+/// `gentle_start` asks the host to start at a Wi-Fi bitrate whatever this
+/// computer's own link is, for a viewer behind it on a slower one.
+pub(crate) async fn connect(
     target: &Located,
     profile: Profile,
     viewer: proto::Viewer,
     route: Route,
     monitor: Option<u32>,
+    gentle_start: bool,
 ) -> Result<Connected> {
     let opened = crate::peer::open_target_route(target, route, Traffic::Desktop).await?;
     let request = match opened.ticket {
@@ -452,9 +463,8 @@ async fn connect(
     let conn = opened.conn;
     let via = opened.via;
     let link = proto::LinkHint {
-        wireless: crate::traffic::hop_is_wireless(
-            opened.endpoint.local_addr().ok().map(|a| a.ip()),
-        ),
+        wireless: gentle_start
+            || crate::traffic::hop_is_wireless(opened.endpoint.local_addr().ok().map(|a| a.ip())),
     };
     let (mut send, mut recv) = conn.open_bi().await?;
     proto::write_session_hello(
@@ -3097,7 +3107,7 @@ pub(crate) fn merge_motion(queued: impl IntoIterator<Item = Input>) -> Vec<Input
     out
 }
 
-async fn send_input(conn: quinn::Connection, mut rx: mpsc::UnboundedReceiver<Input>) {
+pub(crate) async fn send_input(conn: quinn::Connection, mut rx: mpsc::UnboundedReceiver<Input>) {
     let result = async {
         let mut send = conn.open_uni().await?;
         // Input goes ahead of anything else this viewer sends, such as files
