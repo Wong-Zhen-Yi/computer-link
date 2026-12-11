@@ -679,13 +679,12 @@ cl monitors identify room-pc
    The HTTP link uses the computer’s Tailscale IPv4 address, so MagicDNS and
    Tailscale DNS can be off. Tailscale’s WireGuard tunnel encrypts the traffic,
    and whois on the connection is the access check (same account, untagged device).
-4. Choose a computer on the **Power** tab. The panel shows whether that computer
-   is online, whether Computer Link is hosting, whether a desktop session is
-   busy, and light hardware readings (CPU, GPU, memory, power) while hosting.
-   Use Wake, Sleep, Restart or Shut down as needed. The **Monitors** tab shows
-   the host’s display layout. **Settings** holds the Wake-on-LAN MAC address
-   and Computer Link port. The UI stays on one fixed page per tab with no
-   scrolling. Any phone on your Tailscale account can open the panel. It is
+4. Choose a computer. Its page shows whether it is online, hosting or in use,
+   its screens, and light hardware readings (CPU, GPU, memory, power) while
+   hosting. Use Wake, Sleep, Restart or Shut down as needed. **Wake and port
+   settings** holds the Wake-on-LAN MAC address and Computer Link port. On an
+   iPad the list of computers stays beside the one you chose.
+   Any phone on your Tailscale account can open the panel. It is
    reachable only from this computer's Tailscale address, not from the LAN or
    the public internet.
 
@@ -706,14 +705,21 @@ Run `cl config` on the relay if its firewall blocks TCP access to the host port.
 
 ### Desktop on a phone or tablet
 
-Choose a computer in the phone panel and tap **Connect**. The desktop opens in
-the browser: no app, certificate or pairing. Connecting takes over from
-whoever is using that computer's desktop, as it does from another computer.
+Choose a computer in the phone panel and tap **Connect**, or tap the screen you
+want. The desktop opens in the browser: no app, certificate or pairing.
+Connecting takes over from whoever is using that computer's desktop, as it does
+from another computer.
 
-- Drag one finger to move the pointer and tap to click. Tap, then touch again
-  and drag, to drag something.
-- Tap with two fingers to right-click, drag two fingers to scroll, pinch to
-  zoom.
+An iPhone starts as a **trackpad** and an iPad with **direct touch**. The button
+in the toolbar switches between them.
+
+- **Trackpad:** drag one finger to move the pointer and tap to click. Tap, then
+  touch again and drag, to drag something.
+- **Direct touch:** tap to click there and swipe to scroll. Hold, then drag, to
+  drag something, or let go to right-click. An Apple Pencil draws.
+- In both, tap with two fingers to right-click, drag two fingers to scroll and
+  pinch to zoom.
+- **More** has shortcuts for that computer, such as Copy or Task Manager.
 - **Keyboard** opens the on-screen keyboard with a row of extra keys. Tap
   **Ctrl**, **Alt**, **Shift** or **Win** once for the next key, or twice to
   hold it.
