@@ -1506,7 +1506,10 @@ signals the process group, or runs `taskkill /T`. A process ID alone isn't
 trusted after a restart: on Windows the process's start time must match too,
 elsewhere the job's ID must be in the runner's arguments. The record in
 `jobs/<id>.json` is saved before the script is sent, so a start whose answer
-was lost can still be asked about.
+was lost can still be asked about. `cl job pull` is `sync::once` from the job's
+output folder. It names that folder whole rather than as a `subfolder`, because
+the host lists a missing `subfolder` as empty, and `--delete` would then empty
+the local copy.
 
 `cl config` registers the server (`agents.rs`). For Claude Code it uses `claude
 mcp add --scope user`, because Claude Code keeps rewriting `~/.claude.json`

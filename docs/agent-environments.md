@@ -133,3 +133,12 @@ Limits:
 - A Linux system whose `logind.conf` sets `KillUserProcesses=yes` (not the
   default on Debian and Ubuntu) ends jobs when the connection closes.
 - Jobs don't keep their computer awake.
+
+## Getting results back
+
+A job leaves results in `CL_JOB_OUT`: its own `out` folder, or the one given
+with `--output`. `cl job pull <id>` (MCP `pull_job`) mirrors that folder here
+over the file connection, so the device must be hosting. It is one-way. With
+`--delete`, the command line lists the files that would go and asks (or takes
+`--yes`), and the MCP tool needs `dry_run` or `confirm`. A missing output folder
+is an error, never an empty one.

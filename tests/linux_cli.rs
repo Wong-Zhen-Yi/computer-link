@@ -451,6 +451,11 @@ fn jobs_outlive_the_command_that_starts_them() {
     }));
     assert_eq!(net.out(&["job", "logs", id, "--tail", "5"]), "begun\n");
 
+    // Deleting needs a look or a yes before anything is contacted.
+    let deleting = net.run(&["job", "pull", id, "--delete"]);
+    assert!(!deleting.status.success());
+    assert!(String::from_utf8_lossy(&deleting.stderr).contains("--dry-run"));
+
     // Its end is remembered, so the other computer isn't asked again.
     net.program("ssh", "exit 255");
     let job = net.json(&["job", "status", id, "--json"]);

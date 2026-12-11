@@ -39,6 +39,7 @@ leaves alone because they aren't read-only:
 | `cl job status <id>` | `job_status` |
 | `cl job logs <id> [--tail N]` | `job_logs` |
 | `cl job stop <id>` | `stop_job` |
+| `cl job pull <id> [--to FOLDER]` | `pull_job` |
 | `cl job list` | `list_jobs` |
 
 See [docs/agent-environments.md](../docs/agent-environments.md).

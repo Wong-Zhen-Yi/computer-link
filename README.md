@@ -579,6 +579,7 @@ cl job start room-pc -- cargo build --release   # prints the job's ID
 cl job status room-pc-04ccdb97                  # running, or finished with its exit code
 cl job logs room-pc-04ccdb97 --tail 20
 cl job stop room-pc-04ccdb97
+cl job pull room-pc-04ccdb97 --to results      # copy its results here
 cl job list
 ```
 
@@ -586,9 +587,15 @@ cl job list
 leave results in the folder named by the `CL_JOB_OUT` environment variable, or
 in one you choose with `--output`. Options go before the computer's name.
 
+`cl job pull` copies that folder here, like `cl sync --pull`: one way, and only
+what changed. Without `--to` it goes to a folder named after the job in your
+received-files folder. `--delete` also removes local files the job's folder
+doesn't have. It lists them and asks first, or needs `--yes` when there is no
+terminal; `--dry-run` only lists. Pulling is the one part of jobs that needs the
+other computer to be hosting.
+
 On Windows the command is Windows PowerShell; elsewhere it is the account's own
-shell. Jobs use the same SSH setup as `cl run`, and the other computer doesn't
-need to be hosting. On Windows a job has no desktop, so it can't show windows.
+shell. Jobs use the same SSH setup as `cl run`. On Windows a job has no desktop, so it can't show windows.
 `cl job stop` ends the processes the job started. A job is `lost` when its
 computer restarted or something else ended it before it could finish.
 
@@ -1095,7 +1102,7 @@ with your devices for you:
 | `get_files` | Downloads files or folders from a device, as `cl get` does, with optional `to` and `via` |
 | `sync_folder` | Syncs a folder to or from a device once, as `cl sync` does, with `direction` (`push` or `pull`), `delete`, `dry_run`, `exclude` and `via` |
 | `run_command` | Runs a non-interactive shell command over SSH on one of your Tailscale computers and returns the exit code, stdout, and stderr. On Windows, GUI-looking launches are started on the interactive desktop |
-| `start_job`, `job_status`, `job_logs`, `stop_job`, `list_jobs` | Work that takes longer than a tool call, as `cl job` does. `job_logs` returns the last 200 lines unless given `tail` |
+| `start_job`, `job_status`, `job_logs`, `stop_job`, `pull_job`, `list_jobs` | Work that takes longer than a tool call, as `cl job` does. `job_logs` returns the last 200 lines unless given `tail`. `pull_job` with `delete` needs `dry_run` or `confirm` |
 | `launch_app` | Starts a GUI program on a device (prefers Computer Link hosting; SSH fallback). Prefer this over `run_command` for apps with windows |
 | `start_session` | Opens a desktop session window on this computer, as `cl connect` does, and waits until it connects. You control the session. The agent can't see the remote screen |
 | `open_launcher` | Opens the Computer Link window, or brings it to the front |

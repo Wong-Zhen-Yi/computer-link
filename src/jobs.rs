@@ -16,9 +16,10 @@ use std::time::{Duration, SystemTime, UNIX_EPOCH};
 use anyhow::{Context, Result, bail, ensure};
 use serde::{Deserialize, Serialize};
 
+use crate::lan::Route;
 use crate::mcp::ssh::{Remote, ScriptOutput};
-use crate::settings;
 use crate::tailscale_log::utc;
+use crate::{proto, settings, sync, transfer};
 
 const POSIX: &str = include_str!("jobs/posix.sh");
 const WINDOWS: &str = include_str!("jobs/windows.ps1");
@@ -76,6 +77,34 @@ pub enum Command {
     },
     /// Stop a job and everything it started.
     Stop { id: String },
+    /// Copy a job's output folder to this computer.
+    ///
+    /// A one-way sync: only what changed is copied, and nothing goes back.
+    /// Needs Computer Link hosting on the job's computer.
+    Pull {
+        id: String,
+        /// Folder on this computer to copy into, created when missing.
+        /// Without it, a folder named after the job in your received-files
+        /// folder (Downloads unless changed).
+        #[arg(long, value_name = "FOLDER")]
+        to: Option<PathBuf>,
+        /// Also delete what the job's output folder doesn't have from the
+        /// local one. Shows what that is and asks first.
+        #[arg(long)]
+        delete: bool,
+        /// List what would change, and change nothing.
+        #[arg(long, short = 'n')]
+        dry_run: bool,
+        /// Don't ask before deleting.
+        #[arg(long, short)]
+        yes: bool,
+        /// How to reach the host, as for `cl sync`.
+        #[arg(long, value_enum, default_value_t = Route::Tailscale)]
+        via: Route,
+        /// UDP port the other computer hosts on.
+        #[arg(long, default_value_t = proto::DEFAULT_PORT, value_parser = clap::value_parser!(u16).range(1..))]
+        port: u16,
+    },
     /// List the jobs started from this computer, newest first.
     List {
         /// Print JSON.
@@ -123,6 +152,38 @@ impl Command {
                 logs(&id, tail, true, true).await?;
             }
             Self::Stop { id } => print!("{}", stop(&id, true).await?.describe()),
+            Self::Pull {
+                id,
+                to,
+                delete,
+                dry_run,
+                yes,
+                via,
+                port,
+            } => {
+                let mut pull = Pull {
+                    id,
+                    to,
+                    delete,
+                    dry_run,
+                    via,
+                    port,
+                };
+                if delete && !dry_run && !yes {
+                    ensure!(
+                        std::io::stdin().is_terminal(),
+                        "--delete removes local files: look with --dry-run first, then add --yes"
+                    );
+                    pull.dry_run = true;
+                    print_report(&pull.run(true).await?)?;
+                    if !confirmed("Make these changes?")? {
+                        eprintln!("[cl] nothing was changed");
+                        return Ok(());
+                    }
+                    pull.dry_run = false;
+                }
+                print_report(&pull.run(true).await?)?;
+            }
             Self::List { json } => {
                 let jobs = list()?;
                 if json {
@@ -459,6 +520,70 @@ pub async fn stop(id: &str, attended: bool) -> Result<Job> {
 /// What a job has printed. With `show`, it goes to standard output.
 pub async fn logs(id: &str, tail: Option<u32>, attended: bool, show: bool) -> Result<ScriptOutput> {
     load(id)?.ask("logs", tail, attended, show).await
+}
+
+/// A job's output folder to copy here.
+pub struct Pull {
+    pub id: String,
+    pub to: Option<PathBuf>,
+    pub delete: bool,
+    pub dry_run: bool,
+    pub via: Route,
+    pub port: u16,
+}
+
+impl Pull {
+    pub async fn run(&self, attended: bool) -> Result<sync::Report> {
+        let mut job = load(&self.id)?;
+        if job.output.is_none() {
+            job = status(&self.id, attended).await?;
+        }
+        let output = job
+            .output
+            .with_context(|| format!("job {} has no output folder", job.id))?;
+        let local = match &self.to {
+            Some(to) => to.clone(),
+            None => transfer::folder()?.join(&job.id),
+        };
+        let mut options = sync::Options::new(
+            job.device,
+            self.port,
+            self.via,
+            &local,
+            Some(&output),
+            true,
+            sync::Job {
+                delete: self.delete,
+                dry_run: self.dry_run,
+                ..Default::default()
+            },
+        )?;
+        // Named whole, the folder has to exist. A missing subfolder would
+        // read as empty, and `delete` would then empty the local copy.
+        options.folder = Some(output);
+        options.subfolder = None;
+        sync::once(&options).await
+    }
+}
+
+/// The sync has already logged each change.
+fn print_report(report: &sync::Report) -> Result<()> {
+    for failure in &report.failed {
+        eprintln!("{failure}");
+    }
+    println!(
+        "{} to {}: {}",
+        report.source, report.destination, report.summary
+    );
+    ensure!(report.failed.is_empty(), "some files were not copied");
+    Ok(())
+}
+
+fn confirmed(question: &str) -> Result<bool> {
+    eprint!("{question} [y/N] ");
+    let mut answer = String::new();
+    std::io::stdin().read_line(&mut answer)?;
+    Ok(matches!(answer.trim(), "y" | "Y" | "yes"))
 }
 
 /// The jobs started from this computer, newest first.

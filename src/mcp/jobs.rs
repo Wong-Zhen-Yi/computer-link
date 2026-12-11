@@ -1,5 +1,7 @@
 //! MCP tools for work that outlasts a tool call (`crate::jobs`).
 
+use std::path::PathBuf;
+
 use anyhow::{Result, ensure};
 use serde::Deserialize;
 use serde_json::{Value, json};
@@ -70,6 +72,39 @@ pub(super) async fn logs(args: LogsArgs) -> Result<Reply> {
         "log": output.stdout,
         "truncated": output.truncated,
     }))?)
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+pub(super) struct PullArgs {
+    id: String,
+    to: Option<PathBuf>,
+    #[serde(default)]
+    delete: bool,
+    #[serde(default)]
+    dry_run: bool,
+    #[serde(default)]
+    confirm: bool,
+    via: Option<String>,
+    #[serde(default = "super::default_port")]
+    port: u16,
+}
+
+pub(super) async fn pull(args: PullArgs) -> Result<Reply> {
+    ensure!(
+        !args.delete || args.dry_run || args.confirm,
+        "delete removes files on this computer. Call again with dry_run to see which, ask the \
+         user, and then set confirm"
+    );
+    let pull = jobs::Pull {
+        id: args.id,
+        to: args.to,
+        delete: args.delete,
+        dry_run: args.dry_run,
+        via: super::route(args.via.as_deref())?,
+        port: super::check_port(args.port)?,
+    };
+    super::sync_reply(pull.run(false).await?)
 }
 
 fn answer(job: &jobs::Job) -> Result<Reply> {
@@ -165,6 +200,43 @@ pub(super) fn tools() -> Vec<Value> {
             "inputSchema": {
                 "type": "object",
                 "properties": { "id": id_schema() },
+                "required": ["id"],
+            },
+            "annotations": {
+                "readOnlyHint": false,
+                "destructiveHint": true,
+                "idempotentHint": true,
+                "openWorldHint": false,
+            },
+        }),
+        json!({
+            "name": "pull_job",
+            "title": "Get a job's results",
+            "description": "Copy a job's output folder to this computer, only what is new or \
+                changed. One-way: nothing is copied back. The device must be hosting. With \
+                `delete`, also needs `dry_run`, or `confirm` once the user has agreed.",
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "id": id_schema(),
+                    "to": {
+                        "type": "string",
+                        "description": "Folder on this computer, created when missing. Use an \
+                            absolute path. Defaults to a folder named after the job in this \
+                            computer's received-files folder.",
+                    },
+                    "delete": {
+                        "type": "boolean",
+                        "description": "Also delete local files the output folder doesn't have.",
+                    },
+                    "dry_run": {
+                        "type": "boolean",
+                        "description": "Only list what would change.",
+                    },
+                    "confirm": super::confirm_schema(),
+                    "via": super::via_schema(),
+                    "port": super::port_schema(),
+                },
                 "required": ["id"],
             },
             "annotations": {

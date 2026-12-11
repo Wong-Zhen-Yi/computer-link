@@ -53,7 +53,8 @@ folders from a device to this computer. sync_folder mirrors a folder to or from 
 a device, copying only what changed. run_command runs a shell command over \
 SSH on one of the user's devices and returns its exit status and output. On Windows it wraps \
 GUI launches so they appear on the interactive desktop. start_job runs a command that may take \
-longer than a tool call; job_status, job_logs and stop_job follow it. launch_app starts a GUI program on a \
+longer than a tool call; job_status, job_logs and stop_job follow it, and pull_job copies its \
+results here. launch_app starts a GUI program on a \
 device, preferring Computer Link hosting and falling back to SSH. start_session opens a \
 remote desktop window on this computer that the user watches and controls; the agent cannot see \
 or control the remote screen itself. open_launcher opens the Computer Link app window.";
@@ -257,6 +258,13 @@ fn via_schema() -> Value {
         "enum": ["tailscale", "auto", "lan"],
         "description": "tailscale (the default) connects over Tailscale. auto prefers a shared \
             LAN when available and falls back to Tailscale; lan requires a shared LAN.",
+    })
+}
+
+fn confirm_schema() -> Value {
+    json!({
+        "type": "boolean",
+        "description": "Set only after the user has agreed to this exact action.",
     })
 }
 
@@ -587,6 +595,7 @@ async fn call(params: &Value) -> Result<Value, (i64, String)> {
         "job_status" => with(args, jobs::status).await,
         "job_logs" => with(args, jobs::logs).await,
         "stop_job" => with(args, jobs::stop).await,
+        "pull_job" => with(args, jobs::pull).await,
         "list_jobs" => with(args, jobs::list).await,
         _ => return Err((INVALID_PARAMS, format!("unknown tool `{name}`"))),
     };
@@ -896,7 +905,11 @@ async fn sync_folder(args: SyncArgs) -> Result<Reply> {
         matches!(args.direction, Some(Direction::Pull)),
         job,
     )?;
-    let report = sync::once(&options).await?;
+    sync_reply(sync::once(&options).await?)
+}
+
+/// What a sync did, for the agent.
+fn sync_reply(report: sync::Report) -> Result<Reply> {
     let mut lines = vec![format!(
         "From {} to {} over {}.",
         report.source, report.destination, report.via
@@ -1152,6 +1165,7 @@ mod tests {
                 "job_status",
                 "job_logs",
                 "stop_job",
+                "pull_job",
                 "list_jobs",
             ]
         );
@@ -1237,6 +1251,28 @@ mod tests {
         assert_eq!(reply["result"]["isError"], true);
         let text = reply["result"]["content"][0]["text"].as_str().unwrap();
         assert!(text.contains("name the folder on nowhere"), "{text}");
+    }
+
+    #[test]
+    fn pulling_with_delete_needs_a_dry_run_or_confirmation() {
+        let ask = |extra: Value| {
+            let mut arguments = json!({ "id": "pc-none", "delete": true });
+            arguments
+                .as_object_mut()
+                .unwrap()
+                .extend(extra.as_object().unwrap().clone());
+            let params = json!({ "name": "pull_job", "arguments": arguments });
+            let reply = handle(request(json!(1), "tools/call", params), &rt()).unwrap();
+            assert_eq!(reply["result"]["isError"], true);
+            reply["result"]["content"][0]["text"]
+                .as_str()
+                .unwrap()
+                .to_owned()
+        };
+        assert!(ask(json!({})).contains("dry_run"));
+        // These get as far as looking for the job.
+        assert!(ask(json!({ "dry_run": true })).contains("no job"));
+        assert!(ask(json!({ "confirm": true })).contains("no job"));
     }
 
     #[test]
