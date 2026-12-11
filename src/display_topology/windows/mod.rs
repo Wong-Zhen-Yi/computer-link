@@ -32,7 +32,6 @@ use std::collections::{HashMap, HashSet};
 use std::time::Duration;
 
 use anyhow::{Result, bail, ensure};
-use windows_sys::Win32::Foundation::LUID;
 
 use super::engine::Desktop;
 use super::{DisplayModeInfo, DisplayPosition, TopologyMonitor};
@@ -260,30 +259,6 @@ pub(crate) fn active_rates() -> Vec<f64> {
         .unwrap_or_default()
         .iter()
         .map(|monitor| monitor.refresh)
-        .collect()
-}
-
-/// Whether `adapter` is Computer Link's virtual display device.
-pub(crate) fn is_computer_link_adapter(adapter: LUID) -> bool {
-    config::adapter_path(adapter)
-        .to_ascii_uppercase()
-        .contains("COMPUTERLINK")
-}
-
-/// Computer Link's own virtual monitors, in the order the driver made them:
-/// each one's topology path, and its screen name while it is on.
-pub(crate) fn computer_link_monitors() -> Vec<(String, String)> {
-    let Ok(current) = config::read(false) else {
-        return Vec::new();
-    };
-    let mut ours: Vec<_> = config::list(&current, true)
-        .into_iter()
-        .filter(|monitor| is_computer_link_adapter(monitor.id.adapter))
-        .collect();
-    // The target is the driver's connector, numbered as they are added.
-    ours.sort_by_key(|monitor| monitor.id.id);
-    ours.into_iter()
-        .map(|monitor| (monitor.device_path, monitor.desktop_name))
         .collect()
 }
 

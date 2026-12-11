@@ -31,8 +31,7 @@ use tokio::task::JoinSet;
 use tokio::time::timeout;
 
 use crate::proto::{self, DEFAULT_PORT, Power, Reply};
-use crate::virtual_display::{VirtualDisplayCommand, VirtualDisplayState};
-use crate::{client, hosting, net, peer, power, settings, tailnet, virtual_display};
+use crate::{client, hosting, net, peer, power, settings, tailnet};
 use status::{ComputerStatus, StatusReason};
 
 const AGENT_PATH: &str = "/power/agent";
@@ -501,21 +500,6 @@ impl Site {
                     Err(e) => message(StatusCode::BAD_REQUEST, &format!("{e:#}")),
                 }
             }
-            (&Method::POST, "/power/virtual-display") => {
-                let command = match json::<VirtualDisplayRequest>(request).await {
-                    Ok(command) => command,
-                    Err(e) => return message(StatusCode::BAD_REQUEST, &e.to_string()),
-                };
-                match self.run_virtual_display(command, peer).await {
-                    Ok(state) => response(
-                        StatusCode::OK,
-                        "application/json",
-                        serde_json::to_vec(&state)
-                            .expect("virtual display fields are serializable"),
-                    ),
-                    Err(e) => message(StatusCode::BAD_REQUEST, &format!("{e:#}")),
-                }
-            }
             _ => message(StatusCode::NOT_FOUND, "Page not found."),
         }
     }
@@ -593,32 +577,7 @@ impl Site {
             load,
             hardware.as_ref(),
             probed.displays,
-            probed.virtual_display,
         ))
-    }
-
-    async fn run_virtual_display(
-        &self,
-        request: VirtualDisplayRequest,
-        peer: &str,
-    ) -> Result<VirtualDisplayState> {
-        let device = self
-            .devices()
-            .await?
-            .into_iter()
-            .find(|d| d.address == IpAddr::V4(request.address))
-            .context("Choose a computer on your Tailscale account.")?;
-        ensure!(device.online, "{} is offline on Tailscale.", device.name);
-        let command = request.command.into_proto()?;
-        log::info!(
-            "{peer} requested virtual display {command:?} for {} from the phone panel",
-            device.name
-        );
-        if device.relay {
-            return virtual_display::execute(command);
-        }
-        let address = SocketAddr::new(device.address, request.port.get());
-        virtual_display::request_at(address, command).await
     }
 
     async fn run_power(&self, request: PowerRequest, peer: &str) -> Result<&'static str> {
@@ -703,39 +662,6 @@ struct PowerRequest {
     port: NonZeroU16,
     action: PhoneAction,
     mac: Option<String>,
-}
-
-#[derive(Deserialize)]
-struct VirtualDisplayRequest {
-    address: Ipv4Addr,
-    port: NonZeroU16,
-    #[serde(flatten)]
-    command: PhoneVirtualCommand,
-}
-
-#[derive(Debug, Deserialize)]
-#[serde(tag = "action", rename_all = "snake_case")]
-enum PhoneVirtualCommand {
-    Status,
-    Install,
-    SetCount { count: u8 },
-}
-
-impl PhoneVirtualCommand {
-    fn into_proto(self) -> Result<VirtualDisplayCommand> {
-        Ok(match self {
-            Self::Status => VirtualDisplayCommand::Status,
-            Self::Install => VirtualDisplayCommand::Install,
-            Self::SetCount { count } => {
-                ensure!(
-                    count <= virtual_display::MAX,
-                    "at most {} virtual displays are allowed",
-                    virtual_display::MAX
-                );
-                VirtualDisplayCommand::SetCount { count }
-            }
-        })
-    }
 }
 
 #[derive(Deserialize, Serialize)]

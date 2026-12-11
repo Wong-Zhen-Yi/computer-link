@@ -10,7 +10,6 @@ use std::process::Command;
 use anyhow::{Context, Result, bail};
 use x11rb::connection::Connection;
 use x11rb::protocol::randr::{self, ConnectionExt as _, ModeFlag};
-use x11rb::protocol::xproto::{AtomEnum, ConnectionExt as _};
 
 /// One video output, with or without a monitor on it.
 #[derive(Debug, Clone, Default, PartialEq)]
@@ -24,7 +23,6 @@ pub struct Output {
     pub preferred: Option<usize>,
     /// Where the output is on the desktop, when it is on.
     pub area: Option<Area>,
-    pub edid: Vec<u8>,
 }
 
 #[derive(Debug, Clone, Default, PartialEq)]
@@ -88,7 +86,6 @@ pub fn read(probe: bool) -> Result<Vec<Output>> {
         .reply()
         .map(|reply| reply.output)
         .unwrap_or(0);
-    let edid_atom = conn.intern_atom(false, b"EDID")?.reply()?.atom;
 
     let mut found = Vec::with_capacity(outputs.len());
     for id in outputs {
@@ -110,11 +107,6 @@ pub fn read(probe: bool) -> Result<Vec<Output>> {
                 })
             }
         };
-        let edid = conn
-            .randr_get_output_property(id, edid_atom, AtomEnum::ANY, 0, 64, false, false)?
-            .reply()
-            .map(|reply| reply.data)
-            .unwrap_or_default();
         found.push(Output {
             name: String::from_utf8_lossy(&info.name).trim().to_owned(),
             connected: info.connection == randr::Connection::CONNECTED,
@@ -127,7 +119,6 @@ pub fn read(probe: bool) -> Result<Vec<Output>> {
                 .collect(),
             preferred: (info.num_preferred > 0).then_some(0),
             area,
-            edid,
         });
     }
     Ok(found)

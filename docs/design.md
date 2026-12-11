@@ -39,12 +39,11 @@ partly tested. The Windows host and client are experimental and untested.
 | `src/gui.rs` | Launcher state: device probing, host control, outgoing session processes and settings changes |
 | `src/client/stats_border.rs`, `src/client/stats_hud.rs` | Displays live streaming statistics in the Linux viewer's right video border when pillarbox space exists, plus a cross-platform `Ctrl+Alt+S` toggleable input-transparent stats HUD (reusing `fullscreen_bar::OverlaySurface` on Linux X11, Windows Win32, and macOS AppKit) |
 | `src/gui/terminal.rs` | The Terminal pane and its interactive OpenSSH process |
-| `src/gui/` | Launcher window: layout, the device list and its keyboard navigation, outgoing sessions in the sidebar gap under that list, the narrow window's filter + Device menu (grouped like the sidebar, closed value shows hosting state, **This computer** hosting controls under an open heading) and the activity bar's error headlines (`view.rs`), the Screen card with **Preview** | **Choose Monitor** (`screen.rs`, `choose_monitor.rs`; Preview is the live JPEG, Choose Monitor shows the host's display layout—click a panel or chip to set capture, same store as the connection-row Monitor combo—plus on/off, resolution, Hz, presets, Identify, Keep/Undo chrome and GPU-backed virtual displays as Arrange on host cards (same on/off, resolution, and refresh as physical monitors; Add under that list), and pauses the preview; this machine is listed under **READY** with peers and runs topology/virtual-display commands locally via `displays::report` when selected), the Transfer activity card (`transfers.rs`), two-pane file browser (`files/`), Host settings modal (`dialogs.rs`), Check for updates (`updates.rs`; **Update to** the new commit, quiet automatic up-to-date checks), colours and fonts (`theme.rs`, which the Chrome extension's `popup.css` copies), painted controls and icons, and the dialog frame and title row every dialog shares (`widgets.rs`); connection-card primary is **Connect** / **Show** / **Take over** |
+| `src/gui/` | Launcher window: layout, the device list and its keyboard navigation, outgoing sessions in the sidebar gap under that list, the narrow window's filter + Device menu (grouped like the sidebar, closed value shows hosting state, **This computer** hosting controls under an open heading) and the activity bar's error headlines (`view.rs`), the Screen card with **Preview** | **Choose Monitor** (`screen.rs`, `choose_monitor.rs`; Preview is the live JPEG, Choose Monitor shows the host's display layout—click a panel or chip to set capture, same store as the connection-row Monitor combo—plus on/off, resolution, Hz, presets, Identify, Keep/Undo chrome, and pauses the preview; this machine is listed under **READY** with peers and runs topology commands locally via `displays::report` when selected), the Transfer activity card (`transfers.rs`), two-pane file browser (`files/`), Host settings modal (`dialogs.rs`), Check for updates (`updates.rs`; **Update to** the new commit, quiet automatic up-to-date checks), colours and fonts (`theme.rs`, which the Chrome extension's `popup.css` copies), painted controls and icons, and the dialog frame and title row every dialog shares (`widgets.rs`); connection-card primary is **Connect** / **Show** / **Take over** |
 | `src/display_topology/` | Choose Monitor topology (Monitor Chooser port): state/commands on Windows, Linux, and macOS; preset store + Monitor Chooser XML import (Windows); countdown helper; `cl monitors status|refresh|identify|keep|revert`; `Request::Displays` / `Reply::DisplayState`; probe `choose_monitor` capability. `engine.rs` holds the Keep/Undo, preset and wake rules once; its `Desktop` trait is the seam, with adapters in `windows/` (CCD), `linux.rs` (RandR), `read_only.rs` (macOS) and an in-memory one in its tests. Windows and Linux apply selection, modes, drag-to-arrange (`DisplayCommand::Arrange`, modes/Hz unchanged), remembered layout, and 5s/15s Keep/Undo (`mutable=true`; the host's timer thread is parked unless a countdown or wake restore is running, and the launcher counts down on its own clock and polls `Status` every 5 s); Windows also has Identify overlays and wake restore. macOS stays read-only (`mutable=false`) with Identify/Open display settings |
-| `src/randr.rs` | Linux: the one reader of the X server's outputs (monitors, modes, EDIDs), used by capture, Choose Monitor and virtual displays, and the one place that runs `xrandr` |
+| `src/randr.rs` | Linux: the one reader of the X server's outputs (monitors, modes, EDIDs), used by capture and Choose Monitor, and the one place that runs `xrandr` |
 | `src/budget.rs` | What a laptop on battery or with a slow screen does less of: automatic updates wait for mains power, background builds use half the cores, and Auto FPS asks for 60 |
-| `src/monitors.rs` | `cl monitors list` / MCP `list_monitors`: local `displays::report` or remote Tailscale probe, plus virtual-display status when supported; clap nests topology (`status`/`refresh`/`identify`/`keep`/`revert`) and `cl monitors virtual` |
-| `src/virtual_display/` | GPU-backed virtual monitors (dummy displays) for headless gaming: Windows Computer Link IddCx driver (`windows/virtual-display/`) installed by Add (no separate Install button), count/GPU, CCD auto-extend that waits for the new monitor, and startup restore of the saved count; Linux turns free RandR outputs on, saves their names so later changes reach the same ones, and writes an Xorg snippet and EDIDs for NVIDIA, whose driver refuses modes while X runs. `Manager` holds the rules and `Backend` is the seam. Where each display ended up (`VirtualPlacement`: its screen, its topology path, or why it is off) travels as the extension after `Reply::VirtualDisplayState`; nothing reads the status message to find out; macOS unsupported; at most four monitors total per host (physical + virtual, where a saved virtual display only counts as one of the probed screens once it is on the desktop); `cl monitors virtual`, MCP `virtual_display`, and `Request::VirtualDisplay` |
+| `src/monitors.rs` | `cl monitors list` / MCP `list_monitors`: local `displays::report` or remote Tailscale probe; clap nests topology (`status`/`refresh`/`identify`/`keep`/`revert`) |
 | `src/hosting/`, `src/settings.rs` | Background host supervision, shared local control codec (`control.rs`), OS backends (`linux.rs`, `macos.rs`, `windows.rs`), startup registration, and shared settings. macOS uses per-user Aqua LaunchAgents (`com.computer-link.host` with `ProcessType=Interactive`, `com.computer-link.power`) and a stable install under Application Support |
 | `src/hosting/windows.rs`, `src/tray.rs` | Windows background hosting: Run-key startup (Task Manager's Startup apps), named-pipe control, a job object for the managed host, and the tray icon (Open / Stop, Choose Monitor presets + Ctrl+Shift+M, resume-from-sleep wake restore) |
 | `src/tailnet.rs`, `src/net.rs`, `src/peer.rs` | Tailscale identity, CLI calls (`status`, `whois`, `debug prefs`, `up`/`down`/`set`/`login`, serialized only on macOS, where the CLI rejects concurrent calls), the host's `whois` cache (`Authorized`), QUIC transport (`net`), and shared peer connection opening (`peer`: `auto`/`lan`/`tailscale` route fallback, multipath lanes, link labeling, traffic profile sizing, and one-shot Tailscale RPC) |
@@ -55,7 +54,7 @@ partly tested. The Windows host and client are experimental and untested.
 | `src/lan/saved.rs` | Saved LAN pairings: the host's lasting certificate and issued LAN keys, and the viewer's saved hosts, so the LAN works without Tailscale |
 | `src/power.rs`, `src/gui/power.rs` | Power requests, Wake-on-LAN broadcasts, and the launcher's per-device controls, including the **Wake** button that replaces **Connect** for an offline device with a saved MAC address, and the Power dialog's watch on the device list for the computer coming online or going offline afterwards |
 | `src/gui/internet_sharing.rs`, `src/gui/internet_sharing/{linux,windows}.rs` | Launcher toggle that shares internet on a dedicated Ethernet port. Linux: reads and manages a persistent NetworkManager shared IPv4 profile per port through `nmcli`. NetworkManager provides DHCP, DNS and NAT and autoconnects after reboot, and turning sharing off deletes the profile. Windows: Internet Connection Sharing through the `HNetCfg.HNetShare` COM object in an elevated PowerShell. The uplink is the adapter with the lowest-metric IPv4 default route (not Tailscale). It sets `EnableRebootPersistConnection` and starts the SharedAccess service automatically. Status is read without elevation: a port is shared when its saved TCP/IP settings hold the ICS scope address. Both refuse only the port that carries the preferred non-VPN IPv4 default route, so a port with a backup gateway can still be shared. On Linux the dialog warns when ufw is on with its default forward policy, which drops the shared traffic. |
-| `src/phone.rs`, `src/phone/status.rs`, `src/gui/phone.rs`, `web/power/` | Tailscale HTTP phone controller (whois same-owner auth): fixed no-scroll pages for Power, Monitors (layout + virtual displays), and Settings; selected-computer status (Probe + Load + displays); `POST /power/virtual-display` proxies `Request::VirtualDisplay` |
+| `src/phone.rs`, `src/phone/status.rs`, `src/gui/phone.rs`, `web/power/` | Tailscale HTTP phone controller (whois same-owner auth): fixed no-scroll pages for Power, Monitors (layout), and Settings; selected-computer status (Probe + Load + displays) |
 | `src/proto.rs`, `src/profile.rs` | Wire framing and remote mode policies (`Work`, `Game`, hidden `Video`): encoder tier and bitrate bounds, pacer thresholds, transport send window, viewer reorder grace, and playback policy |
 | `src/routes.rs` | The "Connect over" choice for each other computer (`routes.json`, shared by the launcher and the host process), swapped with that computer on every launcher probe (`RouteNote`) so both keep the newer one |
 | `src/media.rs`, `src/host/`, `src/client.rs` | Desktop capture, audio, input (`host/input.rs`), clipboard (`host/clipboard.rs`), update propagation (`host/updates.rs`), GUI launch (`host/launch.rs`), and playback, including the viewer's contrast and color on an OpenGL sink |
@@ -164,8 +163,8 @@ after capture.
   then `RouteNote` holding the newer one, which the viewer saves too. After the
   remote-update flag, the reply carries `HostDisplays`: each connected monitor's
   name, origin, size and whether it is primary, plus `whole` when one capture
-  can include every screen (Linux), then a virtual-display capability flag, then
-  a Choose Monitor topology capability flag (both false when missing). The host
+  can include every screen (Linux), then a retired flag that is
+  always false, then a Choose Monitor topology capability flag (false when missing). The host
   process and the launcher share the file under `routes.lock`, and the
   launcher re-reads the selected device's choice every two seconds, so a
   choice made on either computer reaches the other within a refresh as long as
@@ -651,17 +650,14 @@ and its Wake-on-LAN MAC address in local storage.
 
 The browser is a fixed, no-scroll controller with bottom tabs for **Power**,
 **Monitors**, and **Settings**. Power keeps computer select, status, hardware
-tiles and power actions. Monitors shows the host display layout from Probe and
-virtual-display count controls. Settings holds MAC address and port. The panel
+tiles and power actions. Monitors shows the host display layout from Probe.
+Settings holds MAC address and port. The panel
 lists same-owner computers from Tailscale, including offline ones, with each
 row's Tailscale `online` flag. For the selected computer,
 `GET /power/status?address=&port=` has the relay Probe that host over QUIC
 (5 s budget) and, when Probe succeeds, take one `Load` reading (`HostLoad` +
-`HostHardware`, no Activity list) and include `HostDisplays` plus the
-virtual-display capability flag from Probe. The browser polls that endpoint
+`HostHardware`, no Activity list) and include `HostDisplays`. The browser polls that endpoint
 about every two seconds while the tab is visible.
-`POST /power/virtual-display` proxies `Request::VirtualDisplay` (status,
-install, set count) over QUIC, or runs locally when the target is the relay.
 Sleep, shutdown and restart run locally for the relay or use the target's power
 agent over HTTP. The native endpoint requires a non-safelisted identifying
 header, accepts no browser Origin, and uses the same-owner Tailscale check
@@ -910,10 +906,11 @@ still refuses builds that are ahead of upstream. The plain `cl` steps:
    finds that commit fresh and installs it, so `cl` still ends up on the new
    version. After ten minutes, a plain `cl` opens the installed version; `cl
    update` errors so scripts don't treat a stuck lock as success.
-2. `git fetch origin master` in `COMPUTER_LINK_REPO`, with `GIT_TERMINAL_PROMPT=0`,
+2. `git fetch origin main` (a clone from before the branch was renamed moves from
+   `master` to it by itself) in `COMPUTER_LINK_REPO`, with `GIT_TERMINAL_PROMPT=0`,
    the `http`, `git` and `ext` transports disallowed (the result is built and run
    without asking, so the server must be authenticated), and a 20 s limit. Build only when the running commit is an ancestor of
-   `origin/master`. A build with unpushed or unknown commits is left alone.
+   `origin/main`. A build with unpushed or unknown commits is left alone.
    `update.json` remembers a commit that failed to build, and a plain `cl`
    doesn't retry it.
 3. Build the commit with `cargo build --profile release-update --locked` in a detached worktree,
@@ -1426,8 +1423,7 @@ Most tools add no new listener. `list_devices`, `send_files` and `sync_folder`
 call the same code as `cl devices`, `cl send` and `cl sync`
 (`client::survey`, `transfer::Target`, `sync::once`). `list_monitors` uses
 `monitors::snapshot` (local `displays::report` or `client::probe`).
-`virtual_display` calls the same helpers as `cl monitors virtual`
-(`virtual_display::request` / `add_one` / `remove_one`). `start_session` starts a
+`start_session` starts a
 detached `cl connect`, logs to a file, and waits up to 25 s for the
 `connected to ` line or for the process to exit. `open_launcher` is
 `launcher::open_detached`. `launch_app` sends `Request::Launch` when the

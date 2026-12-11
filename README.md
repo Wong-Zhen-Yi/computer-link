@@ -51,7 +51,7 @@ Afterwards open a new Terminal and run `cl`.
   controlled as above whenever you are signed in. macOS has no background
   host: it hosts only while you run **Start hosting** or `cl host`. A build
   from a git clone also updates itself: the launcher fetches the GitHub
-  `master` branch, builds new commits and installs them by itself (see
+  `main` branch, builds new commits and installs them by itself (see
   [Updates](#updates)).
 
 ## Set up
@@ -195,12 +195,12 @@ Checking for updates. To skip that, run `cl --skip-checks` or set COMPUTER_LINK_
 [ ok ] Update             up to date (8ec327c)
 ```
 
-When `origin/master` is ahead, the same command builds and installs, then the new process prints `updated from …` and runs setup (`Setting up Computer Link on this computer.`). A launch that is already current stops after the `up to date` line and opens the launcher.
+When `origin/main` is ahead, the same command builds and installs, then the new process prints `updated from …` and runs setup (`Setting up Computer Link on this computer.`). A launch that is already current stops after the `up to date` line and opens the launcher.
 
-1. It fetches `master` from GitHub in the clone Computer Link was built from. Your
+1. It fetches `main` from GitHub in the clone Computer Link was built from. Your
    clone gets nothing but the fetch. Its branch, files and uncommitted changes
    stay as they are.
-2. When `origin/master` has commits that the running build doesn't, it builds
+2. When `origin/main` has commits that the running build doesn't, it builds
    that commit in a separate worktree, `target/update/src`, with its own build
    folder, `target/update/build`. It fetches only over authenticated
    transports (HTTPS or SSH, never `http://` or `git://`) and builds with
@@ -221,7 +221,7 @@ When `origin/master` is ahead, the same command builds and installs, then the ne
 The launcher and the background host each notice when a new program is
 installed over theirs, by an update or by `cl config`, and restart on it
 as soon as that file is in place. An open viewer reconnects while the host
-process swaps. A build with commits that aren't on `origin/master` is left
+process swaps. A build with commits that aren't on `origin/main` is left
 alone.
 
 The launcher keeps itself current without a click, because it's usually
@@ -229,7 +229,7 @@ opened without a terminal (sign-in, the tray, the Chrome extension), where
 `cl`'s check doesn't run:
 
 - It fetches GitHub when it opens, every 10 minutes after, and within a few
-  seconds of the clone's copy of `origin/master` moving, as a `git push` or
+  seconds of the clone's copy of `origin/main` moving, as a `git push` or
   `git pull` in that clone does.
 - A newer commit builds by itself as soon as it is known, at low priority so
   it doesn't take the CPU from a game. Cargo's progress shows under
@@ -247,7 +247,7 @@ opened without a terminal (sign-in, the tray, the Chrome extension), where
 
 **Check for updates** (the arrow-into-tray icon next to the version) checks
 straight away. When
-`origin/master` has new commits, the button becomes **Update to** the new
+`origin/main` has new commits, the button becomes **Update to** the new
 commit. A click builds now. The automatic path builds without a click.
 **Restart to update** shows if that restart could not start on its own.
 Automatic scheduled checks stay out of **Activity** when this build
@@ -465,22 +465,8 @@ window acts on it.
   refresh rate, and presets with the same 15s Keep/Undo and 5s preset countdowns as
   Monitor Chooser. Windows adds tray presets, Ctrl+Shift+M, Identify overlays, and
   wake restore. macOS hosts stay read-only for those apply actions and show a short
-  note. It can also add
-  **virtual displays** (GPU-backed dummy monitors) so you can game without an HDMI/DP dummy
-  plug—each computer stays at most **four monitors total** (physical + virtual). Each one is a
-  card under **Arrange on host**, with the same on/off, resolution, and refresh controls as a
-  real monitor. **Add virtual display** sits under that list and sets the driver up itself
-  (Windows may ask for administrator permission once). Remove
-  is on the last virtual card. Windows uses
-  Computer Link’s IddCx driver. Linux turns a free video output on in the current session,
-  remembers which one, and turns it off again on Remove, unless a real monitor has been plugged
-  into it since. NVIDIA's Linux driver can't add a display while you are signed in, so there the
-  card says which file to copy and to sign out and back in. macOS shows unsupported.
-  Displays come back when the host starts after you sign in. On Windows the host auto-extends the desktop after Add so the new
-  screen is active without opening Display settings. A Windows probe lists the same active
-  monitors Choose Monitor arranges.
-  Virtual displays also show in the layout above those cards. You can select one for capture
-  once it is on; until then its card says why it isn't. An older host shows a note asking you to update it.
+  note. A Windows probe lists the same active monitors Choose Monitor arranges.
+  To use a computer with no monitor, plug in an HDMI or DisplayPort dummy plug.
   Without a picture to show, the card shrinks to a note saying why, such as the
   device being offline or not hosting. If the preview itself fails, that note
   wraps the reason and says it is trying again.
@@ -582,8 +568,7 @@ cl power shutdown room-pc
 
 List connected monitors on this computer or a hosting device (indexes match
 `cl connect --monitor` / MCP `start_session`'s `monitor` argument). Arrange
-Choose Monitor topology with `status` / `refresh` / `identify` / `keep` /
-`revert`, and manage GPU-backed virtual displays with `cl monitors virtual`:
+Choose Monitor topology with `status` / `refresh` / `identify` / `keep` / `revert`:
 
 ```sh
 cl monitors list
@@ -592,10 +577,6 @@ cl monitors list room-pc --json
 cl monitors status room-pc
 cl monitors refresh room-pc
 cl monitors identify room-pc
-cl monitors virtual status room-pc
-cl monitors virtual add room-pc
-cl monitors virtual remove room-pc
-cl monitors virtual set-count 2 room-pc
 ```
 
 ### Phone power controls
@@ -612,8 +593,7 @@ cl monitors virtual set-count 2 room-pc
    is online, whether Computer Link is hosting, whether a desktop session is
    busy, and light hardware readings (CPU, GPU, memory, power) while hosting.
    Use Wake, Sleep, Restart or Shut down as needed. The **Monitors** tab shows
-   the host’s display layout and can add or remove GPU-backed virtual displays
-   when the host supports them. **Settings** holds the Wake-on-LAN MAC address
+   the host’s display layout. **Settings** holds the Wake-on-LAN MAC address
    and Computer Link port. The UI stays on one fixed page per tab with no
    scrolling. Any phone on your Tailscale account can open the panel. It is
    reachable only from this computer's Tailscale address, not from the LAN or
@@ -1023,7 +1003,6 @@ with your devices for you:
 | --- | --- |
 | `list_devices` | Lists your devices, as `cl devices` does |
 | `list_monitors` | Lists connected monitors on this computer or a hosting device, as `cl monitors list` does (optional `device`, `port`) |
-| `virtual_display` | Manages GPU virtual displays (`status`, `install`, `set_count`, `add`, `remove`, `set_gpu`), as `cl monitors virtual` does |
 | `send_files` | Sends files or folders to a device, as `cl send` does, with optional `to`, `verify` and `via` |
 | `get_files` | Downloads files or folders from a device, as `cl get` does, with optional `to` and `via` |
 | `sync_folder` | Syncs a folder to or from a device once, as `cl sync` does, with `direction` (`push` or `pull`), `delete`, `dry_run`, `exclude` and `via` |
@@ -1317,8 +1296,7 @@ pointer only when asked, run:
 cargo test --lib screen::xvfb -- --ignored --test-threads=1
 ```
 
-To check Choose Monitor and virtual displays on a real X server without
-touching your own screen, start one nobody is looking at, with Xorg's `dummy`
+To check Choose Monitor on a real X server without touching your own screen, start one nobody is looking at, with Xorg's `dummy`
 driver and `VideoRam 256000`, then run the test with its own data folder:
 
 ```sh

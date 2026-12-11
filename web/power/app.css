@@ -212,38 +212,6 @@ button:disabled { opacity: .5; cursor: default; }
   max-width: 100%;
 }
 
-.virtual-block {
-  flex: 0 0 auto;
-  border-top: 1px solid #363f53;
-  padding-top: .55rem;
-  display: flex;
-  flex-direction: column;
-  gap: .4rem;
-}
-.virtual-head {
-  display: flex;
-  justify-content: space-between;
-  align-items: baseline;
-  font-weight: 650;
-}
-.virtual-controls {
-  display: flex;
-  gap: .45rem;
-}
-.virtual-controls button { flex: 1 1 auto; min-width: 2.75rem; }
-.virtual-list {
-  display: flex;
-  flex-direction: column;
-  gap: .3rem;
-  max-height: 4.5rem;
-  overflow: hidden;
-}
-.virtual-list .row {
-  font-size: .8rem;
-  color: #b5bfd3;
-  font-variant-numeric: tabular-nums;
-}
-
 #status {
   flex: 0 0 auto;
   margin: .4rem 0 0;

@@ -201,8 +201,8 @@ pub fn list() -> Vec<Screen> {
 
 #[cfg(target_os = "linux")]
 fn list_connected() -> anyhow::Result<Vec<Screen>> {
-    // Every output that is on the desktop. A virtual display can be one
-    // without the server calling it connected.
+    // Every output that is on the desktop. One can be on without the server
+    // calling it connected.
     Ok(crate::randr::read(false)?
         .into_iter()
         .filter_map(|output| Some((output.area?, output.name, output.primary)))
