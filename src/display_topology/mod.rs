@@ -138,6 +138,12 @@ pub(crate) use here::capture_screens as active_capture_screens;
 pub use presets::import_monitor_chooser_presets_if_empty;
 
 impl DisplayState {
+    /// Whether `message` is about a preset that could not be applied. It fails
+    /// after its countdown, when there is no request left to answer.
+    pub fn preset_failed(&self) -> bool {
+        self.message.starts_with(engine::PRESET_FAILED)
+    }
+
     /// The preset after the active one whose displays are all connected.
     pub fn next_preset(&self) -> Option<&str> {
         let count = self.presets.len();

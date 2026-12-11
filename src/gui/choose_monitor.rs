@@ -401,7 +401,12 @@ impl Gui {
         });
 
         if !topology.message.is_empty() {
-            ui.label(RichText::new(&topology.message).small().color(theme::MUTED));
+            let color = if topology.preset_failed() {
+                theme::AMBER
+            } else {
+                theme::MUTED
+            };
+            ui.label(RichText::new(&topology.message).small().color(color));
         }
 
         // Until the host's topology arrives, the panels stand in for it.

@@ -8,6 +8,7 @@ use windows_sys::Win32::Devices::Display::{
     DISPLAYCONFIG_MODE_INFO, DISPLAYCONFIG_MODE_INFO_TYPE_SOURCE, DISPLAYCONFIG_PATH_INFO,
 };
 
+use super::super::presets::{attr_value, unescape};
 use super::config::{Configuration, Monitor, PathExt, source_mode_index};
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -48,7 +49,48 @@ impl LayoutStore {
         if store.entries.is_empty() {
             import_monitor_chooser_layout(&mut store);
         }
+        store.drop_escaped();
         store
+    }
+
+    #[cfg(test)]
+    pub fn remembering(displays: &[(&str, i32)]) -> Self {
+        let entries = displays.iter().map(|&(path, x)| {
+            let entry = Entry {
+                path: path.into(),
+                x,
+                y: 0,
+                width: 1920,
+                height: 1080,
+                primary: x == 0,
+                rotation: 1,
+            };
+            (path.to_owned(), entry)
+        });
+        Self {
+            entries: entries.collect(),
+        }
+    }
+
+    /// The Monitor Chooser import once kept paths as XML spells them. Such an
+    /// entry matches no display, so it looked like one that is always off, and
+    /// nothing after it was remembered.
+    fn drop_escaped(&mut self) {
+        let escaped: Vec<_> = self
+            .entries
+            .keys()
+            .filter(|key| key.contains("&amp;"))
+            .cloned()
+            .collect();
+        for key in escaped {
+            let Some(mut entry) = self.entries.remove(&key) else {
+                continue;
+            };
+            entry.path = unescape(&entry.path);
+            let primary = entry.primary && !self.entries.values().any(|e| e.primary);
+            let kept = self.entries.entry(unescape(&key)).or_insert(entry);
+            kept.primary = primary || kept.primary;
+        }
     }
 
     /// Remember explicit desktop origins without changing stored sizes.
@@ -322,11 +364,11 @@ fn parse_monitor_chooser_layout_xml(text: &str) -> Vec<Entry> {
         };
         let tag = &rest[..=end_rel];
         rest = &rest[end_rel + 1..];
-        let path = xml_attr(tag, "path").unwrap_or_default();
-        let width = xml_attr(tag, "width")
+        let path = attr_value(tag, "path").unwrap_or_default();
+        let width = attr_value(tag, "width")
             .and_then(|v| v.parse().ok())
             .unwrap_or(0);
-        let height = xml_attr(tag, "height")
+        let height = attr_value(tag, "height")
             .and_then(|v| v.parse().ok())
             .unwrap_or(0);
         if path.is_empty() || width <= 0 || height <= 0 {
@@ -334,26 +376,23 @@ fn parse_monitor_chooser_layout_xml(text: &str) -> Vec<Entry> {
         }
         entries.push(Entry {
             path,
-            x: xml_attr(tag, "x").and_then(|v| v.parse().ok()).unwrap_or(0),
-            y: xml_attr(tag, "y").and_then(|v| v.parse().ok()).unwrap_or(0),
+            x: attr_value(tag, "x")
+                .and_then(|v| v.parse().ok())
+                .unwrap_or(0),
+            y: attr_value(tag, "y")
+                .and_then(|v| v.parse().ok())
+                .unwrap_or(0),
             width,
             height,
-            primary: xml_attr(tag, "primary")
+            primary: attr_value(tag, "primary")
                 .map(|v| v.eq_ignore_ascii_case("true"))
                 .unwrap_or(false),
-            rotation: xml_attr(tag, "rotation")
+            rotation: attr_value(tag, "rotation")
                 .and_then(|v| v.parse().ok())
                 .unwrap_or(1),
         });
     }
     entries
-}
-
-fn xml_attr(tag: &str, name: &str) -> Option<String> {
-    let key = format!("{name}=\"");
-    let start = tag.find(&key)? + key.len();
-    let end = tag[start..].find('"')? + start;
-    Some(tag[start..end].to_owned())
 }
 
 fn place(desired: (i32, i32, i32, i32), placed: &[(i32, i32, i32, i32)]) -> (i32, i32, i32, i32) {
@@ -394,6 +433,22 @@ mod tests {
         let placed = [(0, 0, 1920, 1080)];
         let at = place((2000, 0, 1920, 1080), &placed);
         assert_eq!(at, (1920, 0, 1920, 1080));
+    }
+
+    #[test]
+    fn imported_paths_are_unescaped_and_old_ones_are_mended() {
+        let xml =
+            r#"<display path="\\?\A#5&amp;1" x="0" y="0" width="9" height="9" primary="true"/>"#;
+        assert_eq!(parse_monitor_chooser_layout_xml(xml)[0].path, r"\\?\A#5&1");
+
+        let mut store = LayoutStore::remembering(&[("a&1", 1920), ("a&amp;1", 0), ("b&amp;1", 5)]);
+        store.drop_escaped();
+        let mut paths: Vec<_> = store.entries.keys().map(String::as_str).collect();
+        paths.sort_unstable();
+        assert_eq!(paths, ["a&1", "b&1"]);
+        let kept = &store.entries["a&1"];
+        assert_eq!((kept.x, kept.primary), (1920, true));
+        assert_eq!(store.entries["b&1"].path, "b&1");
     }
 
     #[test]

@@ -130,7 +130,7 @@ pub fn parse_monitor_chooser_presets_xml(text: &str) -> Vec<TopologyPreset> {
             };
             let path = path_rest[..p1].trim();
             if !path.is_empty() {
-                paths.push(path.to_owned());
+                paths.push(unescape(path));
             }
             path_rest = &path_rest[p1 + "</path>".len()..];
         }
@@ -142,11 +142,21 @@ pub fn parse_monitor_chooser_presets_xml(text: &str) -> Vec<TopologyPreset> {
 }
 
 #[cfg(any(windows, test))]
-fn attr_value(tag: &str, name: &str) -> Option<String> {
+pub fn attr_value(tag: &str, name: &str) -> Option<String> {
     let key = format!("{name}=\"");
     let start = tag.find(&key)? + key.len();
     let end = tag[start..].find('"')? + start;
-    Some(tag[start..end].to_owned())
+    Some(unescape(&tag[start..end]))
+}
+
+/// Undoes XML escaping. Windows display paths are full of `&`.
+#[cfg(any(windows, test))]
+pub fn unescape(text: &str) -> String {
+    text.replace("&lt;", "<")
+        .replace("&gt;", ">")
+        .replace("&quot;", "\"")
+        .replace("&apos;", "'")
+        .replace("&amp;", "&")
 }
 
 #[cfg(test)]
@@ -158,6 +168,14 @@ mod tests {
         assert!(valid_name("").is_err());
         assert!(valid_name(&"x".repeat(MAX_NAME + 1)).is_err());
         assert_eq!(valid_name("  Gaming  ").unwrap(), "Gaming");
+    }
+
+    #[test]
+    fn display_paths_are_unescaped() {
+        let xml = r#"<preset name="A &amp; B"><path>\\?\DISPLAY#5&amp;1</path></preset>"#;
+        let presets = parse_monitor_chooser_presets_xml(xml);
+        assert_eq!(presets[0].name, "A & B");
+        assert_eq!(presets[0].paths, [r"\\?\DISPLAY#5&1"]);
     }
 
     #[test]

@@ -1310,6 +1310,14 @@ DISPLAY=:97 XDG_DATA_HOME=$(mktemp -d) COMPUTER_LINK_SPARE_X=1 \
   cargo test --lib on_a_spare_x_server -- --ignored
 ```
 
+To check that Windows accepts every set of the connected displays Choose
+Monitor could turn on, run this on a Windows computer with more than one
+display, whether or not they are on. It asks Windows without changing anything:
+
+```sh
+cargo test --lib windows_accepts_every_set_of_displays -- --ignored --nocapture
+```
+
 To exercise desktop sessions end to end, start hosting on a second computer
 with an X11 desktop, then run:
 

@@ -154,8 +154,9 @@ impl PathExt for DISPLAYCONFIG_PATH_INFO {
 
     fn set_source_mode(&mut self, index: u32) {
         if self.has_virtual_mode() {
-            let clone = unsafe { self.sourceInfo.Anonymous.modeInfoIdx } & 0xFFFF;
-            self.sourceInfo.Anonymous.modeInfoIdx = (index << 16) | clone;
+            // A path has a source mode or a clone group. Windows refuses both
+            // together with ERROR_INVALID_PARAMETER.
+            self.sourceInfo.Anonymous.modeInfoIdx = (index << 16) | INVALID_VIRTUAL_MODE;
         } else {
             self.sourceInfo.Anonymous.modeInfoIdx = index;
         }
@@ -632,18 +633,15 @@ pub fn preview(current: &Configuration, selected: &HashSet<DisplayId>) -> Result
     let mut remembered = LayoutStore::load();
     let connected = list(current, true);
     remembered.capture(&connected);
-    let mut plan = remembered.apply(&build(current, selected)?, &connected);
-    let mut options = 0u32;
-    let mut result = set(&plan, SDC_VALIDATE);
-    if result == 1610 {
-        options = SDC_ALLOW_CHANGES;
-        result = set(&plan, SDC_VALIDATE | options);
-    }
-    if result == 1610 && !plan.modes.is_empty() {
-        plan = choose_modes(plan);
-        result = set(&plan, SDC_VALIDATE | options);
-    }
-    check(result as u32, "Validate selected displays")?;
+    let built = build(current, selected)?;
+    // Where displays go must never decide whether they can be turned on.
+    let (plan, options) = match validate(remembered.apply(&built, &connected)) {
+        Ok(accepted) => accepted,
+        Err(e) => {
+            log::warn!("turning on displays without their remembered positions: {e:#}");
+            validate(built)?
+        }
+    };
     check(
         set(&plan, SDC_APPLY | options) as u32,
         "Apply selected displays",
@@ -675,6 +673,30 @@ pub fn preview(current: &Configuration, selected: &HashSet<DisplayId>) -> Result
             );
         }
     }
+    if let Err(e) = put_in_place(&remembered) {
+        log::warn!("the displays are on, but not where they were: {e:#}");
+    }
+    Ok(())
+}
+
+/// The plan as Windows will accept it, and the flags to apply it with.
+fn validate(mut plan: Configuration) -> Result<(Configuration, u32)> {
+    let mut options = 0u32;
+    let mut result = set(&plan, SDC_VALIDATE);
+    if result == 1610 {
+        options = SDC_ALLOW_CHANGES;
+        result = set(&plan, SDC_VALIDATE | options);
+    }
+    if result == 1610 && !plan.modes.is_empty() {
+        plan = choose_modes(plan);
+        result = set(&plan, SDC_VALIDATE | options);
+    }
+    check(result as u32, "Validate selected displays")?;
+    Ok((plan, options))
+}
+
+/// Moves the displays that are on to their remembered positions.
+fn put_in_place(remembered: &LayoutStore) -> Result<()> {
     let applied = read(true)?;
     let arranged = remembered.apply(&applied, &list(&applied, true));
     let moved = arranged.paths.iter().any(|path| {
@@ -1005,5 +1027,103 @@ mod tests {
         assert!(rows[0].primary);
         assert_eq!(rows[1].name, r"\\.\DISPLAY10");
         assert_eq!(rows[1].x, 1920);
+    }
+
+    /// What Windows checks first, and answers with ERROR_INVALID_PARAMETER.
+    fn assert_well_formed(plan: &Configuration) {
+        for path in &plan.paths {
+            let index = source_mode_index(path);
+            if path.has_virtual_mode() {
+                let group = unsafe { path.sourceInfo.Anonymous.modeInfoIdx } & 0xFFFF;
+                assert!(
+                    (index == INVALID_VIRTUAL_MODE) != (group == INVALID_VIRTUAL_MODE),
+                    "a source mode or a clone group, not {index:#x} and {group:#x}"
+                );
+            }
+            if let Some(mode) = plan.modes.get(index as usize) {
+                assert_eq!(mode.infoType, DISPLAYCONFIG_MODE_INFO_TYPE_SOURCE);
+                assert_eq!(mode.id, path.sourceInfo.id, "another source's mode");
+            }
+        }
+    }
+
+    #[test]
+    fn a_display_turned_on_at_its_remembered_place_is_well_formed() {
+        for virtual_mode in [0, DISPLAYCONFIG_PATH_SUPPORT_VIRTUAL_MODE] {
+            let mut on = DISPLAYCONFIG_PATH_INFO {
+                flags: DISPLAYCONFIG_PATH_ACTIVE | virtual_mode,
+                ..Default::default()
+            };
+            on.sourceInfo.id = 1;
+            on.targetInfo.id = 10;
+            on.targetInfo.Anonymous.modeInfoIdx = INVALID_MODE;
+            on.set_source_mode(0);
+            let mut off = without_modes(on);
+            off.flags = virtual_mode;
+            off.sourceInfo.id = 0;
+            off.targetInfo.id = 20;
+            off.targetInfo.targetAvailable = 1;
+            let mut mode = DISPLAYCONFIG_MODE_INFO {
+                infoType: DISPLAYCONFIG_MODE_INFO_TYPE_SOURCE,
+                id: 1,
+                ..Default::default()
+            };
+            mode.Anonymous.sourceMode.width = 1920;
+            mode.Anonymous.sourceMode.height = 1080;
+            let current = Configuration {
+                paths: vec![on, off],
+                modes: vec![mode],
+            };
+            let connected = [("on", on), ("off", off)].map(|(name, path)| Monitor {
+                id: path.target_id(),
+                device_path: name.into(),
+                ..monitor(name, path.is_active(), 1920, 1080)
+            });
+            let remembered = LayoutStore::remembering(&[("on", 0), ("off", 1920)]);
+            let select = |monitors: &[Monitor]| {
+                let targets = monitors.iter().map(|monitor| monitor.id).collect();
+                let plan = remembered.apply(&build(&current, &targets).unwrap(), &connected);
+                assert_eq!(plan.active_targets(), targets);
+                assert_well_formed(&plan);
+                plan.paths
+                    .iter()
+                    .map(|path| {
+                        let mode = plan.modes[source_mode_index(path) as usize];
+                        unsafe { mode.Anonymous.sourceMode.position.x }
+                    })
+                    .collect::<Vec<_>>()
+            };
+            assert_eq!(select(&connected), [0, 1920], "both");
+            assert_eq!(select(&connected[1..]), [0], "only the one that was off");
+            assert_eq!(select(&connected[..1]), [0], "nothing turned on");
+        }
+    }
+
+    /// Asks Windows, and changes nothing. README "Tests" says when to run it.
+    #[test]
+    #[ignore = "needs a Windows desktop with more than one display"]
+    fn windows_accepts_every_set_of_displays() {
+        let current = read(false).unwrap();
+        let connected = list(&current, true);
+        let remembered = LayoutStore::load();
+        let mut refused = Vec::new();
+        for set_of in 1u32..1 << connected.len() {
+            let chosen: Vec<_> = (0..connected.len())
+                .filter(|i| set_of & (1 << i) != 0)
+                .map(|i| &connected[i])
+                .collect();
+            let targets = chosen.iter().map(|monitor| monitor.id).collect();
+            let plan = build(&current, &targets).map(|plan| remembered.apply(&plan, &connected));
+            let accepted = plan.and_then(|plan| {
+                assert_well_formed(&plan);
+                validate(plan)
+            });
+            let names: Vec<_> = chosen.iter().map(|monitor| &monitor.name).collect();
+            println!("{names:?}: {}", accepted.is_ok());
+            if let Err(e) = accepted {
+                refused.push(format!("{names:?}: {e:#}"));
+            }
+        }
+        assert!(refused.is_empty(), "{}", refused.join("\n"));
     }
 }

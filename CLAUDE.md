@@ -35,6 +35,7 @@ Running `computer-link config` (without `--check`) installs the build as `~/.loc
 
 ## Conventions
 
+- GitHub Actions is off on purpose and stays off, so nothing is tested automatically. After changing `src/display_topology/windows/`, run on a Windows computer with several displays: `cargo test --lib display_topology` and `cargo test --lib windows_accepts_every_set_of_displays -- --ignored --nocapture` (asks Windows, changes nothing). If you can't, say so.
 - When behaviour changes, update `README.md` (user-facing) and `docs/design.md` (code table and connection design).
 - Direct LAN sessions and file transfers need a credential the host issued over Tailscale: a single-use ticket or a saved per-device LAN key. Never accept LAN connections without one, but don't make the LAN path depend on Tailscale being reachable at connect time.
 - The project was called Open Remote Desktop (ORD). Names other machines see keep the old spelling on purpose: the ALPN `ord/1`, the certificate name `ord`, the `x-ord-power-agent` header and the `.ord-` partial file prefix. Code that migrated installs from before the rename has been removed; don't add it back.
