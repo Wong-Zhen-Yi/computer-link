@@ -531,6 +531,20 @@ impl Site {
                     Err(e) => message(StatusCode::BAD_REQUEST, &format!("{e:#}")),
                 }
             }
+            (&Method::GET, "/power/picture") => {
+                let query = request.uri().query();
+                let (address, port) = match status::parse_status_query(query) {
+                    Ok(target) => target,
+                    Err(e) => return message(StatusCode::BAD_REQUEST, &e.to_string()),
+                };
+                match self
+                    .picture(address, port.get(), status::parse_screen(query))
+                    .await
+                {
+                    Ok(jpeg) => response(StatusCode::OK, "image/jpeg", jpeg),
+                    Err(e) => message(StatusCode::NOT_FOUND, &format!("{e:#}")),
+                }
+            }
             (&Method::POST, "/power/request") => {
                 let command = match json::<PowerRequest>(request).await {
                     Ok(command) => command,
@@ -619,6 +633,18 @@ impl Site {
             hardware.as_ref(),
             probed.displays,
         ))
+    }
+
+    /// A picture of one of a computer's screens.
+    async fn picture(&self, address: Ipv4Addr, port: u16, screen: Option<u32>) -> Result<Vec<u8>> {
+        let device = self
+            .devices()
+            .await?
+            .into_iter()
+            .find(|d| d.address == IpAddr::V4(address))
+            .context("Choose a computer on your Tailscale account.")?;
+        ensure!(device.online, "That computer is offline.");
+        crate::preview::still(SocketAddr::new(device.address, port), screen).await
     }
 
     async fn desktop(&self, offer: desktop::Offer, peer: &str, phone: IpAddr) -> Result<String> {

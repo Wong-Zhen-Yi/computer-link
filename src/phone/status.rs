@@ -130,6 +130,13 @@ pub(crate) fn parse_status_query(query: Option<&str>) -> Result<(Ipv4Addr, NonZe
     Ok((address, port))
 }
 
+/// The screen asked for, if any: its index in `HostDisplays`.
+pub(crate) fn parse_screen(query: Option<&str>) -> Option<u32> {
+    query?
+        .split('&')
+        .find_map(|pair| pair.strip_prefix("screen=")?.parse().ok())
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -181,6 +188,14 @@ mod tests {
         assert_eq!(json["hardware"]["power_note"], "note");
         assert_eq!(json["displays"]["screens"][0]["name"], "HDMI-0");
         assert!(json.get("reason").is_none());
+    }
+
+    #[test]
+    fn parse_screen_reads_an_optional_index() {
+        assert_eq!(parse_screen(Some("address=100.64.0.1&screen=2")), Some(2));
+        assert_eq!(parse_screen(Some("address=100.64.0.1")), None);
+        assert_eq!(parse_screen(Some("screen=x")), None);
+        assert_eq!(parse_screen(None), None);
     }
 
     #[test]

@@ -54,7 +54,7 @@ partly tested. The Windows host and client are experimental and untested.
 | `src/power.rs`, `src/gui/power.rs` | Power requests, Wake-on-LAN broadcasts, and the launcher's per-device controls, including the **Wake** button that replaces **Connect** for an offline device with a saved MAC address, and the Power dialog's watch on the device list for the computer coming online or going offline afterwards |
 | `src/gui/internet_sharing.rs`, `src/gui/internet_sharing/{linux,windows}.rs` | Launcher toggle that shares internet on a dedicated Ethernet port. Linux: reads and manages a persistent NetworkManager shared IPv4 profile per port through `nmcli`. NetworkManager provides DHCP, DNS and NAT and autoconnects after reboot, and turning sharing off deletes the profile. Windows: Internet Connection Sharing through the `HNetCfg.HNetShare` COM object in an elevated PowerShell. The uplink is the adapter with the lowest-metric IPv4 default route (not Tailscale). It sets `EnableRebootPersistConnection` and starts the SharedAccess service automatically. Status is read without elevation: a port is shared when its saved TCP/IP settings hold the ICS scope address. Both refuse only the port that carries the preferred non-VPN IPv4 default route, so a port with a backup gateway can still be shared. On Linux the dialog warns when ufw is on with its default forward policy, which drops the shared traffic. |
 | `src/phone/desktop.rs`, `web/power/desktop.*` | A computer's desktop in a phone's browser: joins the host as a viewer and passes its H.264 and Opus on over WebRTC |
-| `src/phone.rs`, `src/phone/status.rs`, `src/gui/phone.rs`, `web/power/` | Tailscale HTTP phone controller (whois same-owner auth): a computer list and a page per computer, for iPhone and iPad; selected-computer status (Probe + Load + displays) |
+| `src/phone.rs`, `src/phone/status.rs`, `src/gui/phone.rs`, `web/power/` | Tailscale HTTP phone controller (whois same-owner auth): a page per computer to swipe between, for iPhone and iPad; selected-computer status (Probe + Load + displays) |
 | `src/proto.rs`, `src/profile.rs` | Wire framing and remote mode policies (`Work`, `Game`, hidden `Video`): encoder tier and bitrate bounds, pacer thresholds, transport send window, viewer reorder grace, and playback policy |
 | `src/routes.rs` | The "Connect over" choice for each other computer (`routes.json`, shared by the launcher and the host process), swapped with that computer on every launcher probe (`RouteNote`) so both keep the newer one |
 | `src/media.rs`, `src/host/`, `src/client.rs` | Desktop capture, audio, input (`host/input.rs`), clipboard (`host/clipboard.rs`), update propagation (`host/updates.rs`), GUI launch (`host/launch.rs`), and playback, including the viewer's contrast and color on an OpenGL sink |
@@ -657,11 +657,15 @@ LAN and public addresses). The server checks the exact origin and JSON content
 type for POSTs. The browser keeps the selected computer, its Computer Link port
 and its Wake-on-LAN MAC address in local storage.
 
-On an iPhone the page shows a list of computers, then the chosen one
-(`/power/#<address>`). From 700 points wide, as on an iPad, both stay side by
-side. A computer's page draws its screens to scale (`screens.js`, shared with
-the desktop page), and tapping one opens the desktop on it. Below are the
-hardware readings and power actions, and a sheet for the MAC address and port.
+Each computer is a page of a sideways-scrolling deck, and the chosen one is in
+the address (`/power/#<address>`). On an iPad the neighbours show at the edges.
+A page draws the computer's screens to scale (`screens.js`, shared with the
+desktop page), and tapping one opens the desktop on it. Below are the hardware
+readings and power actions, and a sheet for the MAC address and port.
+`GET /power/picture?address=&port=&screen=` returns one JPEG of a screen: the
+relay opens a `Preview` of that host, takes the first picture and closes it. The
+page asks for the chosen computer's screens every 20 seconds, and not while its
+desktop is in use, when hosts pause previews.
 The colours in `base.css` are the launcher's (`src/gui/theme.rs`). The panel
 lists same-owner computers from Tailscale, including offline ones, with each
 row's Tailscale `online` flag. For the selected computer,
@@ -704,9 +708,12 @@ use that.
   500 ms it skips to a keyframe.
 - **Input.** JSON on the data channel becomes `Input` messages. The page moves
   its own pointer, drawn from the host's shapes, and sends absolute positions.
-- **Touch.** An iPhone starts as a trackpad and an iPad with direct touch; the
-  choice is kept in local storage. The toolbar is under the picture, or beside
-  it on a phone held sideways, on the side without the camera cut-out.
+- **Touch.** An iPhone starts with a trackpad and an iPad with direct touch; the
+  choice is kept in local storage. The trackpad is under the picture, or beside
+  it on a phone held sideways. The picture takes the same gestures.
+- **Keyboard.** The device's own, over a hidden field whose edits are sent as
+  text. A row above it has the keys it lacks. Key codes are `winit`'s names, so
+  the Windows key is `SuperLeft`.
 - The service doesn't restart onto a new version while a desktop is open.
 
 ## Host lifecycle and launcher

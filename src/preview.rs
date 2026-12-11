@@ -527,6 +527,37 @@ async fn write_preview_hello(
     }
 }
 
+/// One JPEG of a host's screen, over Tailscale. Fails when the host can't show
+/// it, as while somebody is using its desktop.
+pub async fn still(address: std::net::SocketAddr, monitor: Option<u32>) -> Result<Vec<u8>> {
+    let endpoint = crate::net::client()?;
+    let conn = crate::client::open(&endpoint, address).await?;
+    let picture = tokio::time::timeout(Duration::from_secs(12), async {
+        let (mut send, mut recv) = conn.open_bi().await?;
+        let request = Request::Preview { max_width: 1280 };
+        write_preview_hello(&mut send, request, monitor).await?;
+        match proto::read_msg(&mut recv).await? {
+            Some(Reply::Preview) => {}
+            Some(Reply::Refused(why)) => bail!(Refused(why)),
+            _ => bail!("this host can't show its screen yet; update Computer Link on it"),
+        }
+        let mut len = [0u8; 4];
+        recv.read_exact(&mut len).await?;
+        let len = u32::from_le_bytes(len) as usize;
+        ensure!(len > 0, "its desktop is in use");
+        ensure!(
+            len <= proto::MAX_FRAME,
+            "the host sent a picture of {len} bytes"
+        );
+        let mut jpeg = vec![0; len];
+        recv.read_exact(&mut jpeg).await?;
+        Ok(jpeg)
+    })
+    .await;
+    conn.close(0u32.into(), b"preview closed");
+    picture.context("the host did not send a picture")?
+}
+
 /// One preview connection. Returns `Ok` when the launcher stopped showing it.
 async fn watch(
     device: &str,
