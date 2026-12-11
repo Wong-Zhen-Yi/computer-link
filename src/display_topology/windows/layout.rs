@@ -93,7 +93,8 @@ impl LayoutStore {
         }
     }
 
-    /// Remember explicit desktop origins without changing stored sizes.
+    /// Puts displays at explicit desktop origins. Not saved until
+    /// [`save`](Self::save).
     pub fn set_positions(&mut self, connected: &[Monitor], positions: &[(String, i32, i32)]) {
         let wanted: HashMap<String, (i32, i32)> = positions
             .iter()
@@ -125,7 +126,6 @@ impl LayoutStore {
                 },
             );
         }
-        self.save();
     }
 
     pub fn capture(&mut self, connected: &[Monitor]) {
@@ -186,7 +186,7 @@ impl LayoutStore {
         self.save();
     }
 
-    fn save(&self) {
+    pub fn save(&self) {
         let Ok(path) = layout_path() else {
             return;
         };

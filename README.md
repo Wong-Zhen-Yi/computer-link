@@ -473,7 +473,11 @@ window acts on it.
   Choose Monitor also applies enable/disable, drag-to-arrange positions, resolution,
   refresh rate, and presets with the same 15s Keep/Undo and 5s preset countdowns as
   Monitor Chooser. Windows adds tray presets, Ctrl+Shift+M, Identify overlays, and
-  wake restore. macOS hosts stay read-only for those apply actions and show a short
+  wake restore. The order you keep is saved: a display turned off and on again
+  returns to its place, and each preset keeps its own order. A preset saved by an
+  older version has none until you save it again. On Linux, the order is also put
+  back when you sign in, which needs **Host at sign-in** and replaces an order
+  set in the desktop's own display settings. macOS hosts stay read-only for those apply actions and show a short
   note. A Windows probe lists the same active monitors Choose Monitor arranges.
   To use a computer with no monitor, plug in an HDMI or DisplayPort dummy plug.
   Without a picture to show, the card shrinks to a note saying why, such as the

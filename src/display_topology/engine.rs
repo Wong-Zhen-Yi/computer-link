@@ -7,6 +7,7 @@ use std::time::Instant;
 
 use anyhow::{Context, Result, bail, ensure};
 
+use super::order::{self, Place};
 use super::presets::{self, PresetFile};
 use super::{
     DisplayCommand, DisplayModeInfo, DisplayPosition, DisplayState, PendingChange, TopologyMonitor,
@@ -228,7 +229,9 @@ impl<D: Desktop> Engine<D> {
     }
 
     fn state(&self) -> DisplayState {
-        let PresetFile { presets, active } = presets::load(&self.presets);
+        let PresetFile {
+            presets, active, ..
+        } = presets::load(&self.presets);
         DisplayState {
             supported: super::supported(),
             mutable: self.readable && D::READ_ONLY.is_none(),
@@ -304,7 +307,15 @@ impl<D: Desktop> Engine<D> {
         let preset = self.queued.take().context("No preset is waiting.")?;
         self.countdown.stop();
         let before = self.desktop.layout()?;
-        if !self.desktop.select(&preset.paths)? {
+        let places = presets::load(&self.presets).places(&preset.name).to_vec();
+        let mut changed = self.desktop.select(&preset.paths)?;
+        match self.put_in_order(&places) {
+            Ok(moved) => changed |= moved,
+            // Where displays go must never decide whether they can be turned on.
+            Err(e) if changed => log::warn!("the displays are on, but not where they were: {e:#}"),
+            Err(e) => return Err(e),
+        }
+        if !changed {
             self.set_active(&preset.name)?;
             self.message = format!("Preset active: {}", preset.name);
             return Ok(());
@@ -315,6 +326,14 @@ impl<D: Desktop> Engine<D> {
             preset: Some(preset),
         });
         self.keep()
+    }
+
+    fn put_in_order(&mut self, places: &[Place]) -> Result<bool> {
+        if places.is_empty() {
+            return Ok(false);
+        }
+        let on = order::places(&self.desktop.read(false)?);
+        self.desktop.arrange(&order::fit(&on, places))
     }
 
     fn keep(&mut self) -> Result<()> {
@@ -355,18 +374,13 @@ impl<D: Desktop> Engine<D> {
 
     fn save_preset(&mut self, name: &str, replace: bool) -> Result<()> {
         let name = presets::valid_name(name)?;
-        let paths: Vec<String> = self
-            .monitors
-            .iter()
-            .filter(|m| m.active)
-            .map(|m| m.path.clone())
-            .collect();
+        let places = order::places(&self.monitors);
         ensure!(
-            !paths.is_empty(),
+            !places.is_empty(),
             "Enable at least one display before saving a preset."
         );
         let mut file = presets::load(&self.presets);
-        file.put(name.clone(), paths, replace)?;
+        file.put(name.clone(), places, replace)?;
         presets::store(&self.presets, &file)?;
         self.message = format!("Saved preset \"{name}\".");
         Ok(())
@@ -492,14 +506,16 @@ mod tests {
         }
 
         fn arrange(&mut self, positions: &[DisplayPosition]) -> Result<bool> {
+            let mut moved = false;
             for to in positions {
                 for (name, x) in &mut self.on {
                     if *name == to.path {
+                        moved |= *x != to.x;
                         *x = to.x;
                     }
                 }
             }
-            Ok(true)
+            Ok(moved)
         }
 
         fn set_mode(&mut self, _: &str, _: &DisplayModeInfo) -> Result<bool> {
@@ -557,6 +573,16 @@ mod tests {
             })
         }
 
+        fn arrange_b(&mut self, x: i32) -> DisplayState {
+            self.run(DisplayCommand::Arrange {
+                positions: vec![DisplayPosition {
+                    path: "B".into(),
+                    x,
+                    y: 0,
+                }],
+            })
+        }
+
         fn save(&mut self, name: &str) {
             self.run(DisplayCommand::SavePreset {
                 name: name.into(),
@@ -609,13 +635,7 @@ mod tests {
     #[test]
     fn undo_puts_the_positions_back() {
         let mut test = Test::new();
-        test.run(DisplayCommand::Arrange {
-            positions: vec![DisplayPosition {
-                path: "B".into(),
-                x: -1920,
-                y: 0,
-            }],
-        });
+        test.arrange_b(-1920);
         let state = test.run(DisplayCommand::Revert);
         assert_eq!(state.monitors[1].x, 1920);
     }
@@ -678,6 +698,23 @@ mod tests {
     }
 
     #[test]
+    fn presets_of_the_same_displays_each_keep_their_order() {
+        let mut test = Test::new();
+        test.save("Right");
+        test.arrange_b(-1920);
+        test.run(DisplayCommand::Keep);
+        test.save("Left");
+        for (name, x) in [("right", 1920), ("LEFT", -1920), ("LEFT", -1920)] {
+            test.run(DisplayCommand::Preset { name: name.into() });
+            test.wait();
+            let state = test.run(DisplayCommand::Status);
+            assert_eq!(state.monitors[1].x, x, "{}", state.message);
+            assert!(state.active_preset.eq_ignore_ascii_case(name));
+            assert!(state.pending.is_none());
+        }
+    }
+
+    #[test]
     fn a_preset_that_fails_says_so() {
         let mut test = Test::new();
         test.save("Both");
@@ -707,9 +744,7 @@ mod tests {
     fn turning_a_screen_off_by_hand_leaves_the_preset_but_moving_one_does_not() {
         let mut test = Test::new();
         test.save("Both");
-        test.run(DisplayCommand::Arrange {
-            positions: Vec::new(),
-        });
+        assert!(test.arrange_b(-1920).pending.is_some());
         assert_eq!(test.run(DisplayCommand::Keep).active_preset, "Both");
         test.select(&["A"]).unwrap();
         assert_eq!(test.run(DisplayCommand::Keep).active_preset, "");
@@ -719,7 +754,14 @@ mod tests {
     fn a_preset_with_an_unplugged_display_is_refused() {
         let mut test = Test::new();
         let mut file = PresetFile::default();
-        file.put("Gone".into(), vec!["C".into()], false).unwrap();
+        let place = Place {
+            path: "C".into(),
+            x: 0,
+            y: 0,
+            width: 1920,
+            height: 1080,
+        };
+        file.put("Gone".into(), vec![place], false).unwrap();
         presets::store(&test.engine.presets, &file).unwrap();
         let preset = DisplayCommand::Preset {
             name: "Gone".into(),

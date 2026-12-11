@@ -4,6 +4,7 @@
 //! Windows-only. Capture listing stays in [`crate::displays`].
 
 mod engine;
+mod order;
 mod presets;
 
 #[cfg(target_os = "linux")]
@@ -134,6 +135,8 @@ pub(crate) use here::active_rates;
 /// Order follows the GDI device name (`DISPLAY2` before `DISPLAY10`).
 #[cfg(windows)]
 pub(crate) use here::capture_screens as active_capture_screens;
+#[cfg(target_os = "linux")]
+pub(crate) use here::restore_order_at_sign_in;
 #[cfg(windows)]
 pub use presets::import_monitor_chooser_presets_if_empty;
 

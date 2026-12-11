@@ -814,8 +814,22 @@ pub fn apply_positions(positions: &[(String, i32, i32)]) -> Result<()> {
         after.active_targets() == current.active_targets(),
         "The connected displays changed while arranging."
     );
-    remembered.capture(&list(&after, true));
     Ok(())
+}
+
+/// Saves where the displays that are on are, for when one is turned off and
+/// on again. Only once a person kept them there: a move that is undone must
+/// leave nothing behind.
+pub fn remember_positions(kept: &Configuration) {
+    let connected = list(kept, true);
+    let positions: Vec<_> = connected
+        .iter()
+        .filter(|monitor| monitor.active)
+        .map(|monitor| (monitor.device_path.clone(), monitor.x, monitor.y))
+        .collect();
+    let mut remembered = LayoutStore::load();
+    remembered.set_positions(&connected, &positions);
+    remembered.save();
 }
 
 pub fn save(current: &Configuration) -> Result<()> {

@@ -3,11 +3,15 @@
 use anyhow::{Context, Result, bail, ensure};
 
 use super::engine::Desktop;
+use super::order::{self, Place};
 use super::{DisplayModeInfo, DisplayPosition, TopologyMonitor};
 use crate::randr::{self, Mode, Output};
 
 #[derive(Default)]
-pub struct Here;
+pub struct Here {
+    /// The last change moved displays, rather than turning them on or off.
+    arranged: bool,
+}
 
 impl Desktop for Here {
     type Layout = Vec<Output>;
@@ -25,28 +29,38 @@ impl Desktop for Here {
     }
 
     fn select(&mut self, paths: &[String]) -> Result<bool> {
+        self.arranged = false;
         let outputs = outputs(false)?;
-        match select_args(&outputs, paths)? {
+        match select_args(&outputs, paths, &remember(&outputs, false))? {
             Some(args) => randr::change(&args).map(|()| true),
             None => Ok(false),
         }
     }
 
     fn arrange(&mut self, positions: &[DisplayPosition]) -> Result<bool> {
-        match arrange_args(&outputs(false)?, positions)? {
-            Some(args) => randr::change(&args).map(|()| true),
-            None => Ok(false),
-        }
+        let Some(args) = arrange_args(&outputs(false)?, positions)? else {
+            return Ok(false);
+        };
+        randr::change(&args)?;
+        self.arranged = true;
+        Ok(true)
     }
 
     fn set_mode(&mut self, path: &str, mode: &DisplayModeInfo) -> Result<bool> {
+        self.arranged = false;
         match mode_args(&outputs(false)?, path, mode)? {
             Some(args) => randr::change(&args).map(|()| true),
             None => Ok(false),
         }
     }
 
+    fn keep(&mut self) -> Result<()> {
+        remember(&outputs(false)?, std::mem::take(&mut self.arranged));
+        Ok(())
+    }
+
     fn restore(&mut self, before: &Vec<Output>) -> Result<()> {
+        self.arranged = false;
         let args = restore_args(before, &randr::read(false)?);
         ensure!(!args.is_empty(), "there is no layout to go back to");
         randr::change(&args)
@@ -85,6 +99,83 @@ impl Desktop for Here {
         }
         bail!("Could not open a display settings app on this Linux desktop.")
     }
+}
+
+fn places(outputs: &[Output]) -> Vec<Place> {
+    outputs
+        .iter()
+        .filter_map(|output| {
+            let area = output.area.as_ref()?;
+            Some(Place {
+                path: output.name.clone(),
+                x: area.x,
+                y: area.y,
+                width: area.width,
+                height: area.height,
+            })
+        })
+        .collect()
+}
+
+/// Saves where the displays are, and answers with every saved place. Not
+/// being able to save must not stop a change.
+fn remember(outputs: &[Output], arranged: bool) -> Vec<Place> {
+    match order::path() {
+        Ok(file) => {
+            let saved = order::load(&file);
+            let off: Vec<&str> = outputs
+                .iter()
+                .filter(|output| !output.on())
+                .map(|output| output.name.as_str())
+                .collect();
+            let merged = order::merge(&saved, &places(outputs), &off, arranged);
+            if merged != saved
+                && let Err(e) = order::store(&file, &merged)
+            {
+                log::warn!("could not save where the displays are: {e:#}");
+            }
+            merged
+        }
+        Err(e) => {
+            log::warn!("could not save where the displays are: {e:#}");
+            Vec::new()
+        }
+    }
+}
+
+/// X starts every sign-in without the order that was kept. Puts it back once
+/// the desktop has finished setting up its displays, which takes it a moment.
+pub(crate) fn restore_order_at_sign_in() {
+    const LOOKS: u32 = 5;
+    const BETWEEN: std::time::Duration = std::time::Duration::from_secs(3);
+
+    for _ in 0..LOOKS {
+        if let Err(e) = restore_order() {
+            log::warn!("could not put the displays back in order: {e:#}");
+        }
+        std::thread::sleep(BETWEEN);
+    }
+}
+
+fn restore_order() -> Result<()> {
+    let outputs = outputs(false)?;
+    let saved = order::load(&order::path()?);
+    if let Some(args) = sign_in_args(&outputs, &saved)? {
+        randr::change(&args)?;
+        log::info!("put the displays back in the order that was kept");
+    }
+    Ok(())
+}
+
+/// `None` when nothing has to move, or a display is on that was never saved:
+/// there is no telling where that one belongs.
+fn sign_in_args(outputs: &[Output], saved: &[Place]) -> Result<Option<Vec<String>>> {
+    let on = places(outputs);
+    let known = |now: &Place| saved.iter().any(|then| then.path == now.path);
+    if on.len() < 2 || !on.iter().all(known) {
+        return Ok(None);
+    }
+    arrange_args(outputs, &order::fit(&on, saved))
 }
 
 /// Displays a person would call connected, and any that is on regardless.
@@ -167,8 +258,13 @@ fn push_mode(args: &mut Vec<String>, mode: &Mode) {
     }
 }
 
-/// Turns on exactly `paths`. `None` when they already are.
-fn select_args(outputs: &[Output], paths: &[String]) -> Result<Option<Vec<String>>> {
+/// Turns on exactly `paths`, in the order `saved`. `None` when they already
+/// are on.
+fn select_args(
+    outputs: &[Output],
+    paths: &[String],
+    saved: &[Place],
+) -> Result<Option<Vec<String>>> {
     ensure!(!paths.is_empty(), "Enable at least one display.");
     let wanted = |output: &Output| paths.iter().any(|p| p.eq_ignore_ascii_case(&output.name));
     for path in paths {
@@ -180,6 +276,20 @@ fn select_args(outputs: &[Output], paths: &[String]) -> Result<Option<Vec<String
     if outputs.iter().all(|output| output.on() == wanted(output)) {
         return Ok(None);
     }
+    let returning = outputs.iter().any(|output| {
+        !output.on() && wanted(output) && saved.iter().any(|place| place.path == output.name)
+    });
+    let positions = if returning {
+        ordered(outputs.iter().filter(|output| wanted(output)), saved)
+    } else {
+        Vec::new()
+    };
+    let position = |output: &Output| {
+        positions
+            .iter()
+            .find(|to| to.path == output.name)
+            .map(|to| (to.x, to.y))
+    };
     let mut args = Vec::new();
     let mut edge = randr::right_edge(outputs);
     for output in outputs {
@@ -191,13 +301,55 @@ fn select_args(outputs: &[Output], paths: &[String]) -> Result<Option<Vec<String
                 push(&mut args, &["--output", &output.name]);
                 push_mode(&mut args, mode);
                 // Without a place it would land on top of the first display.
-                push(&mut args, &["--pos", &format!("{edge}x0")]);
+                let (x, y) = position(output).unwrap_or((edge, 0));
+                push(&mut args, &["--pos", &format!("{x}x{y}")]);
                 edge = edge.saturating_add(mode.width as i32);
             }
-            _ => {}
+            // Makes room for one that goes before it.
+            (true, true) => {
+                let now = output.area.as_ref().map(|area| (area.x, area.y));
+                if let Some((x, y)) = position(output)
+                    && now != Some((x, y))
+                {
+                    let at = format!("{x}x{y}");
+                    push(&mut args, &["--output", &output.name, "--pos", &at]);
+                }
+            }
+            (false, false) => {}
         }
     }
     Ok(Some(args))
+}
+
+/// Where `outputs` go to be in the order `saved`, starting at (0, 0). The
+/// ones that are off as they will be once they are on.
+fn ordered<'a>(outputs: impl Iterator<Item = &'a Output>, saved: &[Place]) -> Vec<DisplayPosition> {
+    let mut displays = Vec::new();
+    for output in outputs {
+        match &output.area {
+            Some(_) => displays.extend(places(std::slice::from_ref(output))),
+            None => {
+                let Some(mode) = preferred(output) else {
+                    continue;
+                };
+                displays.push(Place {
+                    path: output.name.clone(),
+                    x: 0,
+                    y: 0,
+                    width: mode.width,
+                    height: mode.height,
+                });
+            }
+        }
+    }
+    let mut positions = order::fit(&displays, saved);
+    let left = positions.iter().map(|to| to.x).min().unwrap_or(0);
+    let top = positions.iter().map(|to| to.y).min().unwrap_or(0);
+    for to in &mut positions {
+        to.x -= left;
+        to.y -= top;
+    }
+    positions
 }
 
 /// Moves displays. `None` when they are already there.
@@ -340,7 +492,7 @@ mod tests {
         ];
         let paths = ["HDMI-0".to_owned(), "dp-0".to_owned(), "DP-1".to_owned()];
         assert_eq!(
-            line(select_args(&outputs, &paths).unwrap()),
+            line(select_args(&outputs, &paths, &[]).unwrap()),
             "--output DP-0 --mode 1920x1080 --rate 60.00 --pos 1920x0 \
              --output DP-1 --mode 1920x1080 --rate 60.00 --pos 3840x0"
         );
@@ -350,16 +502,45 @@ mod tests {
     fn a_display_turned_off_leaves_the_others_alone() {
         let outputs = [output("HDMI-0", Some(0)), output("DP-0", Some(1920))];
         assert_eq!(
-            line(select_args(&outputs, &["HDMI-0".to_owned()]).unwrap()),
+            line(select_args(&outputs, &["HDMI-0".to_owned()], &[]).unwrap()),
             "--output DP-0 --off"
         );
         assert!(
-            select_args(&outputs, &["HDMI-0".into(), "DP-0".into()])
+            select_args(&outputs, &["HDMI-0".into(), "DP-0".into()], &[])
                 .unwrap()
                 .is_none()
         );
-        assert!(select_args(&outputs, &[]).is_err());
-        assert!(select_args(&outputs, &["DP-9".into()]).is_err());
+        assert!(select_args(&outputs, &[], &[]).is_err());
+        assert!(select_args(&outputs, &["DP-9".into()], &[]).is_err());
+    }
+
+    #[test]
+    fn a_display_turned_on_returns_to_its_saved_place() {
+        let saved = places(&[output("DP-0", Some(0)), output("HDMI-0", Some(1920))]);
+        let outputs = [output("HDMI-0", Some(0)), output("DP-0", None)];
+        let paths = ["HDMI-0".to_owned(), "DP-0".to_owned()];
+        assert_eq!(
+            line(select_args(&outputs, &paths, &saved).unwrap()),
+            "--output HDMI-0 --pos 1920x0 \
+             --output DP-0 --mode 1920x1080 --rate 60.00 --pos 0x0"
+        );
+    }
+
+    #[test]
+    fn signing_in_puts_only_known_displays_in_order() {
+        let saved = places(&[output("DP-0", Some(0)), output("HDMI-0", Some(1920))]);
+        let reset = [output("HDMI-0", Some(0)), output("DP-0", Some(1920))];
+        assert_eq!(
+            line(sign_in_args(&reset, &saved).unwrap()),
+            "--output HDMI-0 --pos 1920x0 --output DP-0 --pos 0x0"
+        );
+        let right = [output("HDMI-0", Some(1920)), output("DP-0", Some(0))];
+        let one = [output("HDMI-0", Some(0)), output("DP-0", None)];
+        let new = [output("HDMI-0", Some(0)), output("DP-9", Some(1920))];
+        for outputs in [&right, &one, &new] {
+            assert!(sign_in_args(outputs, &saved).unwrap().is_none());
+        }
+        assert!(sign_in_args(&reset, &[]).unwrap().is_none());
     }
 
     #[test]
@@ -486,6 +667,45 @@ mod tests {
         let state = topology(DisplayCommand::Revert);
         assert_eq!(at(&state, &second), Some((true, wide, area.width)));
         assert_eq!(at(&state, &first).unwrap().1, 0);
+
+        // Dragged there again and kept. Turned off and on, it comes back
+        // there, and so it does after the desktop forgets.
+        let positions = vec![position(&first, 0), position(&second, -wide)];
+        let swapped = |state: &DisplayState| {
+            assert_eq!(at(state, &second), Some((true, 0, area.width)));
+            assert_eq!(at(state, &first).unwrap().1, wide);
+        };
+        topology(DisplayCommand::Arrange { positions });
+        swapped(&topology(DisplayCommand::Keep));
+        for paths in [vec![first.clone()], vec![first.clone(), second.clone()]] {
+            topology(DisplayCommand::Selection { paths });
+            topology(DisplayCommand::Keep);
+        }
+        swapped(&topology(DisplayCommand::State));
+        let reset = |run: &dyn Fn(&[&str])| {
+            run(&[
+                "--output", &first, "--pos", "0x0", "--output", &second, "--pos", &place,
+            ]);
+        };
+        reset(&run);
+        restore_order().unwrap();
+        swapped(&topology(DisplayCommand::State));
+
+        // A preset of the other order, and the two of them in turn.
+        let save = |name: &str| DisplayCommand::SavePreset {
+            name: name.into(),
+            replace: true,
+        };
+        topology(save("Swapped"));
+        reset(&run);
+        topology(save("Plain"));
+        for (name, second_x) in [("Swapped", 0), ("Plain", wide)] {
+            topology(DisplayCommand::Preset { name: name.into() });
+            std::thread::sleep(std::time::Duration::from_millis(6_000));
+            let state = topology(DisplayCommand::Status);
+            assert_eq!(state.active_preset, name, "{}", state.message);
+            assert_eq!(at(&state, &second).unwrap().1, second_x);
+        }
 
         // Off, and back by itself.
         let paths = vec![first.clone()];
