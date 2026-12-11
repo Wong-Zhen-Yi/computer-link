@@ -1,0 +1,441 @@
+//! macOS readings that need no administrator rights. Temperatures come from the
+//! HID event system and the SMC, fans from the SMC, the CPU clock from IOReport,
+//! and the GPU and battery from the I/O registry. Apple documents none of these,
+//! so anything that stops answering is left unset.
+
+use std::ffi::{CString, c_char, c_void};
+use std::process::Command;
+use std::ptr::null;
+
+use super::{Fan, celsius, clock_table, parse_mac_gpu, parse_mac_power, residency_ghz};
+
+type CFRef = *const c_void;
+
+const UTF8: u32 = 0x0800_0100;
+const CF_INT: isize = 9;
+
+#[repr(C)]
+struct Opaque([u8; 0]);
+
+#[link(name = "CoreFoundation", kind = "framework")]
+unsafe extern "C" {
+    static kCFTypeDictionaryKeyCallBacks: Opaque;
+    static kCFTypeDictionaryValueCallBacks: Opaque;
+    fn CFStringCreateWithCString(alloc: CFRef, text: *const c_char, encoding: u32) -> CFRef;
+    fn CFStringGetCString(text: CFRef, buffer: *mut c_char, size: isize, encoding: u32) -> bool;
+    fn CFNumberCreate(alloc: CFRef, kind: isize, value: *const c_void) -> CFRef;
+    fn CFDictionaryCreate(
+        alloc: CFRef,
+        keys: *const CFRef,
+        values: *const CFRef,
+        count: isize,
+        key_callbacks: *const Opaque,
+        value_callbacks: *const Opaque,
+    ) -> CFRef;
+    fn CFDictionaryGetValue(dict: CFRef, key: CFRef) -> CFRef;
+    fn CFArrayGetCount(array: CFRef) -> isize;
+    fn CFArrayGetValueAtIndex(array: CFRef, index: isize) -> CFRef;
+    fn CFRelease(object: CFRef);
+}
+
+#[link(name = "IOKit", kind = "framework")]
+unsafe extern "C" {
+    fn IOHIDEventSystemClientCreate(alloc: CFRef) -> CFRef;
+    fn IOHIDEventSystemClientSetMatching(client: CFRef, matching: CFRef) -> i32;
+    fn IOHIDEventSystemClientCopyServices(client: CFRef) -> CFRef;
+    fn IOHIDServiceClientCopyProperty(service: CFRef, key: CFRef) -> CFRef;
+    fn IOHIDServiceClientCopyEvent(service: CFRef, kind: i64, options: i32, time: i64) -> CFRef;
+    fn IOHIDEventGetFloatValue(event: CFRef, field: i32) -> f64;
+    fn IOServiceMatching(name: *const c_char) -> CFRef;
+    fn IOServiceGetMatchingService(port: u32, matching: CFRef) -> u32;
+    fn IOServiceOpen(service: u32, task: u32, kind: u32, connection: *mut u32) -> i32;
+    fn IOServiceClose(connection: u32) -> i32;
+    fn IOObjectRelease(object: u32) -> i32;
+    fn IOConnectCallStructMethod(
+        connection: u32,
+        selector: u32,
+        input: *const c_void,
+        input_size: usize,
+        output: *mut c_void,
+        output_size: *mut usize,
+    ) -> i32;
+    static mach_task_self_: u32;
+}
+
+#[link(name = "IOReport")]
+unsafe extern "C" {
+    fn IOReportCopyChannelsInGroup(group: CFRef, sub: CFRef, a: u64, b: u64, c: u64) -> CFRef;
+    fn IOReportCreateSubscription(
+        a: CFRef,
+        channels: CFRef,
+        subscribed: *mut CFRef,
+        id: u64,
+        b: CFRef,
+    ) -> CFRef;
+    fn IOReportCreateSamples(subscription: CFRef, channels: CFRef, a: CFRef) -> CFRef;
+    fn IOReportCreateSamplesDelta(then: CFRef, now: CFRef, a: CFRef) -> CFRef;
+    fn IOReportChannelGetChannelName(channel: CFRef) -> CFRef;
+    fn IOReportStateGetCount(channel: CFRef) -> i32;
+    fn IOReportStateGetNameForIndex(channel: CFRef, index: i32) -> CFRef;
+    fn IOReportStateGetResidency(channel: CFRef, index: i32) -> i64;
+}
+
+/// A Core Foundation object this code owns.
+struct Owned(CFRef);
+
+impl Owned {
+    fn new(object: CFRef) -> Option<Self> {
+        (!object.is_null()).then(|| Self(object))
+    }
+
+    fn string(text: &str) -> Option<Self> {
+        let text = CString::new(text).ok()?;
+        // SAFETY: `text` is null-terminated UTF-8.
+        Self::new(unsafe { CFStringCreateWithCString(null(), text.as_ptr(), UTF8) })
+    }
+
+    fn number(value: i32) -> Option<Self> {
+        // SAFETY: CF_INT reads one C int.
+        Self::new(unsafe { CFNumberCreate(null(), CF_INT, (&raw const value).cast()) })
+    }
+}
+
+impl Drop for Owned {
+    fn drop(&mut self) {
+        // SAFETY: the reference is owned and released once.
+        unsafe { CFRelease(self.0) };
+    }
+}
+
+/// # Safety
+/// `text` must be null or a CFString.
+unsafe fn rust_string(text: CFRef) -> Option<String> {
+    if text.is_null() {
+        return None;
+    }
+    let mut buffer = [0u8; 128];
+    // SAFETY: `buffer` is writable for its length.
+    let ok = unsafe {
+        CFStringGetCString(
+            text,
+            buffer.as_mut_ptr().cast(),
+            buffer.len() as isize,
+            UTF8,
+        )
+    };
+    let end = buffer.iter().position(|&b| b == 0)?;
+    ok.then(|| String::from_utf8_lossy(&buffer[..end]).into_owned())
+}
+
+/// # Safety
+/// `array` must be a CFArray that outlives the iterator.
+unsafe fn items(array: CFRef) -> impl Iterator<Item = CFRef> {
+    // SAFETY: `array` is a CFArray, and every index is below its count.
+    let count = unsafe { CFArrayGetCount(array) };
+    (0..count).map(move |index| unsafe { CFArrayGetValueAtIndex(array, index) })
+}
+
+pub(super) struct Sensors {
+    hid: Option<Owned>,
+    smc: Option<Smc>,
+    clock: Option<Clock>,
+}
+
+// SAFETY: these objects aren't tied to a thread, and `&mut self` keeps use exclusive.
+unsafe impl Send for Sensors {}
+
+impl Sensors {
+    pub(super) fn open() -> Self {
+        Self {
+            hid: hid_client(),
+            smc: Smc::open(),
+            clock: Clock::open(),
+        }
+    }
+
+    pub(super) fn read(&mut self) -> super::Sensors {
+        let (mut cpu, mut drive) = (None, None);
+        for (name, degrees) in self.hid.as_ref().map(hid_temperatures).unwrap_or_default() {
+            // `PMU tdie` sensors sit on an Apple silicon die.
+            if name.contains("tdie") {
+                cpu = cpu.max(celsius(degrees));
+            } else if name.starts_with("NAND") {
+                drive = drive.max(celsius(degrees));
+            }
+        }
+        let mut gpus = ioreg(&["-rc", "IOAccelerator", "-d", "1", "-w0"])
+            .map(|text| parse_mac_gpu(&text))
+            .unwrap_or_default();
+        let mut fans = Vec::new();
+        if let Some(smc) = &self.smc {
+            // Intel Macs have no die sensors in the HID system.
+            cpu = cpu.or_else(|| smc.hottest(&["TC0P", "TC0D", "TC0E", "TC0F"]));
+            if let Some(gpu) = gpus.first_mut() {
+                gpu.celsius = smc.hottest(GPU_KEYS);
+            }
+            fans = smc.fans();
+        }
+        super::Sensors {
+            cpu_ghz: self.clock.as_mut().and_then(Clock::ghz),
+            cpu_celsius: cpu,
+            internal_disk_celsius: drive,
+            whole_watts: ioreg(&["-rn", "AppleSmartBattery", "-d", "1", "-w0"])
+                .and_then(|text| parse_mac_power(&text)),
+            gpus,
+            fans,
+            ..super::Sensors::default()
+        }
+    }
+}
+
+/// GPU sensors on Intel, M1, M2, M3 and M4 Macs. A Mac has only some of them.
+const GPU_KEYS: &[&str] = &[
+    "TG0P", "TG0D", "Tg05", "Tg0D", "Tg0L", "Tg0T", "Tg0f", "Tg0j", "Tf14", "Tf18", "Tf19", "Tf1A",
+    "Tf24", "Tf28", "Tg0G", "Tg0H", "Tg1U", "Tg1k", "Tg0K", "Tg0d", "Tg0e", "Tg0k",
+];
+
+fn ioreg(args: &[&str]) -> Option<String> {
+    let output = Command::new("/usr/sbin/ioreg").args(args).output().ok()?;
+    output
+        .status
+        .success()
+        .then(|| String::from_utf8_lossy(&output.stdout).into_owned())
+}
+
+fn hid_client() -> Option<Owned> {
+    // Apple's vendor usage page and its temperature sensor usage.
+    let keys = [
+        Owned::string("PrimaryUsagePage")?,
+        Owned::string("PrimaryUsage")?,
+    ];
+    let values = [Owned::number(0xff00)?, Owned::number(5)?];
+    // SAFETY: the keys and values are live, and the dictionary retains them.
+    unsafe {
+        let matching = Owned::new(CFDictionaryCreate(
+            null(),
+            [keys[0].0, keys[1].0].as_ptr(),
+            [values[0].0, values[1].0].as_ptr(),
+            2,
+            &raw const kCFTypeDictionaryKeyCallBacks,
+            &raw const kCFTypeDictionaryValueCallBacks,
+        ))?;
+        let client = Owned::new(IOHIDEventSystemClientCreate(null()))?;
+        IOHIDEventSystemClientSetMatching(client.0, matching.0);
+        Some(client)
+    }
+}
+
+fn hid_temperatures(client: &Owned) -> Vec<(String, f64)> {
+    const TEMPERATURE: i64 = 15;
+    let Some(product) = Owned::string("Product") else {
+        return Vec::new();
+    };
+    // SAFETY: every object comes from the live client, and copies are released.
+    unsafe {
+        let Some(services) = Owned::new(IOHIDEventSystemClientCopyServices(client.0)) else {
+            return Vec::new();
+        };
+        items(services.0)
+            .filter_map(|service| {
+                let name = Owned::new(IOHIDServiceClientCopyProperty(service, product.0))?;
+                let name = rust_string(name.0)?;
+                let event = Owned::new(IOHIDServiceClientCopyEvent(service, TEMPERATURE, 0, 0))?;
+                let degrees = IOHIDEventGetFloatValue(event.0, (TEMPERATURE as i32) << 16);
+                Some((name, degrees))
+            })
+            .collect()
+    }
+}
+
+/// CPU core frequency residency, from IOReport.
+struct Clock {
+    subscription: Owned,
+    channels: Owned,
+    last: Option<Owned>,
+    efficiency: Vec<f64>,
+    performance: Vec<f64>,
+}
+
+impl Clock {
+    fn open() -> Option<Self> {
+        let pmgr = ioreg(&["-p", "IODeviceTree", "-rn", "pmgr", "-d", "1", "-w0"])?;
+        let efficiency = clock_table(&pmgr, "voltage-states1-sram");
+        let performance = clock_table(&pmgr, "voltage-states5-sram");
+        if efficiency.is_empty() || performance.is_empty() {
+            return None;
+        }
+        let group = Owned::string("CPU Stats")?;
+        let sub = Owned::string("CPU Core Performance States")?;
+        // SAFETY: the strings are live; every result is checked for null.
+        unsafe {
+            let channels = Owned::new(IOReportCopyChannelsInGroup(group.0, sub.0, 0, 0, 0))?;
+            let mut subscribed = null();
+            let subscription = Owned::new(IOReportCreateSubscription(
+                null(),
+                channels.0,
+                &mut subscribed,
+                0,
+                null(),
+            ))?;
+            Some(Self {
+                subscription,
+                channels: Owned::new(subscribed)?,
+                last: None,
+                efficiency,
+                performance,
+            })
+        }
+    }
+
+    /// The cores' average clock while busy since the previous call.
+    fn ghz(&mut self) -> Option<f32> {
+        // SAFETY: the subscription, channels and samples are live, and channels
+        // are read only while the delta that holds them is.
+        unsafe {
+            let now = Owned::new(IOReportCreateSamples(
+                self.subscription.0,
+                self.channels.0,
+                null(),
+            ))?;
+            let delta = self
+                .last
+                .as_ref()
+                .and_then(|last| Owned::new(IOReportCreateSamplesDelta(last.0, now.0, null())));
+            self.last = Some(now);
+            let delta = delta?;
+            let key = Owned::string("IOReportChannels")?;
+            let list = CFDictionaryGetValue(delta.0, key.0);
+            if list.is_null() {
+                return None;
+            }
+            let mut cores = Vec::new();
+            for channel in items(list) {
+                let Some(name) = rust_string(IOReportChannelGetChannelName(channel)) else {
+                    continue;
+                };
+                let table = if name.starts_with('E') {
+                    &self.efficiency
+                } else {
+                    &self.performance
+                };
+                let states: Vec<(String, i64)> = (0..IOReportStateGetCount(channel))
+                    .filter_map(|index| {
+                        let state = rust_string(IOReportStateGetNameForIndex(channel, index))?;
+                        Some((state, IOReportStateGetResidency(channel, index)))
+                    })
+                    .collect();
+                cores.push((table.as_slice(), states));
+            }
+            residency_ghz(&cores)
+        }
+    }
+}
+
+/// A connection to the System Management Controller.
+struct Smc(u32);
+
+/// The SMC driver's 80-byte request and reply.
+#[repr(C)]
+#[derive(Clone, Copy, Default)]
+struct SmcData {
+    key: u32,
+    version: [u8; 6],
+    limits: [u32; 4],
+    size: u32,
+    kind: u32,
+    attributes: [u8; 4],
+    result: u8,
+    status: u8,
+    command: u8,
+    index: u32,
+    bytes: [u8; 32],
+}
+
+const _: () = assert!(std::mem::offset_of!(SmcData, command) == 42);
+const _: () = assert!(std::mem::size_of::<SmcData>() == 80);
+
+impl Smc {
+    fn open() -> Option<Self> {
+        // SAFETY: the name is null-terminated; IOServiceGetMatchingService
+        // consumes the dictionary, and the service is released once.
+        unsafe {
+            let matching = IOServiceMatching(c"AppleSMC".as_ptr());
+            let service = IOServiceGetMatchingService(0, matching);
+            if service == 0 {
+                return None;
+            }
+            let mut connection = 0;
+            let rc = IOServiceOpen(service, mach_task_self_, 0, &mut connection);
+            IOObjectRelease(service);
+            (rc == 0).then(|| Self(connection))
+        }
+    }
+
+    fn call(&self, input: &SmcData) -> Option<SmcData> {
+        let mut output = SmcData::default();
+        let mut size = std::mem::size_of::<SmcData>();
+        // SAFETY: both structs are `size` bytes and live through the call.
+        let rc = unsafe {
+            IOConnectCallStructMethod(
+                self.0,
+                2,
+                (input as *const SmcData).cast(),
+                size,
+                (&raw mut output).cast(),
+                &mut size,
+            )
+        };
+        (rc == 0 && output.result == 0).then_some(output)
+    }
+
+    fn value(&self, key: &str) -> Option<f64> {
+        const READ_VALUE: u8 = 5;
+        const READ_INFO: u8 = 9;
+        let key = u32::from_be_bytes(key.as_bytes().try_into().ok()?);
+        let info = self.call(&SmcData {
+            key,
+            command: READ_INFO,
+            ..SmcData::default()
+        })?;
+        let reply = self.call(&SmcData {
+            key,
+            size: info.size,
+            command: READ_VALUE,
+            ..SmcData::default()
+        })?;
+        let b = reply.bytes;
+        match &info.kind.to_be_bytes() {
+            b"flt " => Some(f64::from(f32::from_le_bytes([b[0], b[1], b[2], b[3]]))),
+            b"ui8 " => Some(f64::from(b[0])),
+            b"sp78" => Some(f64::from(i16::from_be_bytes([b[0], b[1]])) / 256.0),
+            b"fpe2" => Some(f64::from(u16::from_be_bytes([b[0], b[1]])) / 4.0),
+            _ => None,
+        }
+    }
+
+    fn hottest(&self, keys: &[&str]) -> Option<u8> {
+        keys.iter()
+            .filter_map(|key| celsius(self.value(key)?))
+            .max()
+    }
+
+    fn fans(&self) -> Vec<Fan> {
+        let count = self.value("FNum").unwrap_or(0.0).clamp(0.0, 8.0) as u8;
+        (0..count)
+            .filter_map(|index| {
+                let rpm = self.value(&format!("F{index}Ac"))?;
+                (0.0..20_000.0).contains(&rpm).then(|| Fan {
+                    label: format!("Fan {}", index + 1),
+                    rpm: rpm as u32,
+                })
+            })
+            .collect()
+    }
+}
+
+impl Drop for Smc {
+    fn drop(&mut self) {
+        // SAFETY: the connection is open and closed once.
+        unsafe { IOServiceClose(self.0) };
+    }
+}

@@ -425,9 +425,14 @@ window acts on it.
   selected computer. A temperature turns amber when it runs hot (85 °C for the
   CPU, 83 °C for the GPU). Linux hosts report CPU usage and temperature (Intel
   `coretemp`, AMD `k10temp`, or a board thermal zone), and AMD GPUs through
-  `amdgpu`. macOS and Windows hosts report CPU usage (Mach `host_processor_info`
-  on macOS, `GetSystemTimes` on Windows) without CPU temperature. NVIDIA GPUs
-  are read through `nvidia-smi` on Linux and Windows.
+  `amdgpu`. macOS hosts report CPU and GPU usage and temperature,
+  the CPU clock, the internal disk's temperature, fans, and the whole computer's
+  power as its battery system measures it. Windows hosts report CPU usage and
+  clock, the ACPI thermal zone as the CPU temperature, drive temperatures, every
+  GPU's usage and memory, and power from the battery or the CPU's energy meter.
+  Some hardware doesn't offer all of these: Windows can't read fans, and Intel
+  graphics there has no temperature. None of it needs administrator rights.
+  NVIDIA GPUs are read through `nvidia-smi` on Linux and Windows.
 - **Take over and Disconnect.** One computer at a time uses a host's desktop.
   While another computer is in a session there, the primary button becomes
   **Take over**: connecting ends that session, and its window closes saying
