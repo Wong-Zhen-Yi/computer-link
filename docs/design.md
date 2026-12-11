@@ -369,6 +369,9 @@ after capture.
     the live target bitrate and RTT (and updates it dynamically with hysteresis
     as bitrate or RTT shifts), keeping Quinn's in-flight queue bounded to a
     keyframe burst plus BDP on both LAN and adapted Wi-Fi links.
+- Each Opus packet carries its capture time from GStreamer, mapped onto the
+  session clock (`host::AudioStamps`), because packets reach the host's callback
+  unevenly. Stamps are whole packets apart, and drift past 50 ms is corrected.
 - Audio uses QUIC datagrams. `Game` sends 5 ms Opus (`restricted-lowdelay`)
   packets and uses 10 ms capture and playback buffers with a 2.5 ms period.
   `Work` and legacy `Video` send 10 ms packets and use 20 ms buffers with a
@@ -687,7 +690,8 @@ use that.
 - **Bridge.** The page posts an SDP offer to `/power/desktop/offer`. The power
   service answers it (`str0m`), and once the browser's data channel opens it
   joins the host over Tailscale as an ordinary viewer with the Work profile.
-  Frames and Opus packets are passed on without decoding. The host needs no
+  Frames and Opus packets are passed on without decoding. The page asks its
+  browser to hold sound for 60 ms, and video not at all. The host needs no
   code for this, and a try that fails never takes over a session.
 - **Addresses.** Browsers hide their addresses behind `.local` names there.
   The bridge uses each candidate's port with the Tailscale address the request

@@ -1600,6 +1600,65 @@ fn try_video(
 /// Receives each Opus packet with its session timestamp.
 type AudioOut = Box<dyn Fn(u64, &[u8]) + Send + Sync>;
 
+/// Turns capture times into session timestamps. Packets reach us unevenly
+/// (often 5 or 11 ms apart), so their arrival says little about when their
+/// sound belongs, and a browser garbles sound whose timestamps wobble.
+///
+/// Stamps lie a whole number of packets apart: back to back unless sound is
+/// really missing.
+struct AudioStamps {
+    frame_us: i64,
+    /// Smallest recent (session clock - capture time), which tracks how far
+    /// the sound card's clock has drifted.
+    fastest: telemetry::SlidingMin,
+    offset_us: Option<i64>,
+    last_us: Option<i64>,
+}
+
+impl AudioStamps {
+    /// Drift corrected at once. Smaller is inaudible next to the picture.
+    const MAX_DRIFT_US: i64 = 50_000;
+
+    fn new(frame_us: u64) -> Self {
+        Self {
+            frame_us: frame_us as i64,
+            fastest: Default::default(),
+            offset_us: None,
+            last_us: None,
+        }
+    }
+
+    /// `captured_us` is the packet's time on the capture pipeline and `now_us`
+    /// the session clock. A stamp at or before the last one means the sound
+    /// overlaps what was already sent; viewers skip it.
+    fn stamp(&mut self, captured_us: u64, now_us: u64) -> u64 {
+        let captured = captured_us as i64;
+        let lag = now_us as i64 - captured;
+        let fastest = self.fastest.add(now_us * 1_000, lag);
+        let mut offset = self.offset_us.unwrap_or(lag);
+        if (fastest - offset).abs() > Self::MAX_DRIFT_US {
+            offset = fastest;
+        }
+        self.offset_us = Some(offset);
+        let target = captured + offset;
+        let stamp = match self.last_us {
+            None => target,
+            Some(last) => {
+                let ahead = target - last;
+                // Off by less than most of a packet is rounding, not a gap.
+                let packets = if (ahead - self.frame_us).abs() <= self.frame_us * 3 / 4 {
+                    1
+                } else {
+                    (ahead as f64 / self.frame_us as f64).round() as i64
+                };
+                last + packets * self.frame_us
+            }
+        };
+        self.last_us = Some(stamp);
+        stamp.max(0) as u64
+    }
+}
+
 fn start_audio(
     profile: Profile,
     clock: Instant,
@@ -1616,6 +1675,7 @@ fn start_audio(
         let (ready, first_sample) = std::sync::mpsc::sync_channel(1);
         let started = AtomicBool::new(false);
         let first = ready.clone();
+        let mut stamps = AudioStamps::new(profile.audio_frame_us());
         sink.set_callbacks(
             AppSinkCallbacks::builder()
                 .new_sample(move |sink| {
@@ -1625,7 +1685,9 @@ fn start_audio(
                     if !started.swap(true, Ordering::Relaxed) {
                         let _ = first.try_send(Ok(()));
                     }
-                    out(clock.elapsed().as_micros() as u64, map.as_slice());
+                    let now = clock.elapsed().as_micros() as u64;
+                    let captured = buffer.pts().ok_or(gst::FlowError::Error)?;
+                    out(stamps.stamp(captured.useconds(), now), map.as_slice());
                     Ok(gst::FlowSuccess::Ok)
                 })
                 .build(),
@@ -2834,5 +2896,53 @@ mod local_host_smoke {
         profile: Profile,
     ) -> Result<(quinn::Connection, quinn::SendStream, Reply)> {
         request(endpoint, addr, Request::Session { profile }).await
+    }
+}
+
+#[cfg(test)]
+mod audio_stamps {
+    use super::AudioStamps;
+
+    #[test]
+    fn ignore_uneven_callbacks() {
+        let mut stamps = AudioStamps::new(10_000);
+        let sent: Vec<u64> = [0, 11, 5, 31, 9, 2, 14, 10]
+            .iter()
+            .enumerate()
+            .map(|(n, late)| {
+                let captured = 500_000 + n as u64 * 10_000;
+                stamps.stamp(captured, 2_000_000 + n as u64 * 10_000 + late * 1_000)
+            })
+            .collect();
+        let even: Vec<u64> = (0..8).map(|n| 2_000_000 + n * 10_000).collect();
+        assert_eq!(sent, even);
+    }
+
+    #[test]
+    fn keep_real_gaps_on_the_packet_grid() {
+        let mut stamps = AudioStamps::new(10_000);
+        assert_eq!(stamps.stamp(0, 1_000_000), 1_000_000);
+        assert_eq!(stamps.stamp(10_001, 1_010_000), 1_010_000);
+        // Two packets never came, and the next is a hair off the grid.
+        assert_eq!(stamps.stamp(39_999, 1_040_000), 1_040_000);
+        assert_eq!(stamps.stamp(50_000, 1_050_000), 1_050_000);
+    }
+
+    #[test]
+    fn follow_clock_drift_in_whole_packets() {
+        for drift in [0.9995, 1.0005] {
+            let mut stamps = AudioStamps::new(10_000);
+            let mut last = None;
+            for n in 0..60_000u64 {
+                let captured = n * 10_000;
+                let now = 1_000_000 + (captured as f64 * drift) as u64;
+                let stamp = stamps.stamp(captured, now);
+                if let Some(last) = last {
+                    assert_eq!((stamp as i64 - last as i64) % 10_000, 0);
+                }
+                last = Some(stamp);
+                assert!(stamp.abs_diff(now) < 80_000, "{stamp} at {now}");
+            }
+        }
     }
 }
