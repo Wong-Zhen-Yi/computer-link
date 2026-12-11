@@ -206,13 +206,13 @@ impl Remote {
         attended: bool,
         show: bool,
     ) -> Result<ScriptOutput> {
-        let shell = if self.is_windows() {
-            "powershell -NoProfile -NonInteractive -Command \"iex ([Console]::In.ReadToEnd())\""
+        let (shell, input) = if self.is_windows() {
+            (windows_shell(), Input::Held(format!("{script}\n{END}\n")))
         } else {
-            "sh"
+            ("sh".to_owned(), Input::Whole(script))
         };
         let options = if attended { terminal_options() } else { BATCH };
-        let mut ssh = self.ssh(options, shell);
+        let mut ssh = self.ssh(options, &shell);
         ssh.env("SSH_ASKPASS_REQUIRE", "never");
         #[cfg(windows)]
         if !attended {
@@ -221,9 +221,9 @@ impl Remote {
         let (mut stdout, mut stderr) = (Captured::default(), Captured::default());
         let running = async {
             if show {
-                run_shown(&mut ssh, script).await
+                run_shown(&mut ssh, input).await
             } else {
-                capture(&mut ssh, Some(script), &mut stdout, &mut stderr).await
+                capture(&mut ssh, Some(input), &mut stdout, &mut stderr).await
             }
         };
         let status = match timeout {
@@ -452,7 +452,7 @@ impl Captured {
 /// `stdout` and `stderr`.
 async fn capture(
     command: &mut Command,
-    input: Option<String>,
+    input: Option<Input>,
     stdout: &mut Captured,
     stderr: &mut Captured,
 ) -> Result<ExitStatus> {
@@ -470,7 +470,7 @@ async fn capture(
     let err = child.stderr.take().expect("stderr is piped");
     let stdin = child.stdin.take();
     // Waiting closes standard input otherwise, so it comes after it's taken.
-    let (status, (), (), ()) = tokio::try_join!(
+    let (status, _held, (), ()) = tokio::try_join!(
         child.wait(),
         write_input(stdin, input),
         read_output(out, stdout),
@@ -481,25 +481,68 @@ async fn capture(
 }
 
 /// Like [`capture`], with the output going to this program's own.
-async fn run_shown(command: &mut Command, input: String) -> Result<ExitStatus> {
+async fn run_shown(command: &mut Command, input: Input) -> Result<ExitStatus> {
     let mut child = command
         .stdin(Stdio::piped())
         .kill_on_drop(true)
         .spawn()
         .context("could not start the OpenSSH client (ssh)")?;
     let stdin = child.stdin.take();
-    let (status, ()) = tokio::try_join!(child.wait(), write_input(stdin, Some(input)))
+    let (status, _held) = tokio::try_join!(child.wait(), write_input(stdin, Some(input)))
         .context("could not collect SSH command output")?;
     Ok(status)
 }
 
-async fn write_input(pipe: Option<ChildStdin>, input: Option<String>) -> std::io::Result<()> {
-    if let (Some(mut pipe), Some(input)) = (pipe, input) {
-        // ssh that couldn't connect has closed it, and says why itself.
-        let _ = pipe.write_all(input.as_bytes()).await;
-        let _ = pipe.shutdown().await;
-    }
-    Ok(())
+/// What a script's shell reads.
+enum Input {
+    /// Ends where the script does.
+    Whole(String),
+    /// Stays open after it. OpenSSH on Windows now and then loses the end of
+    /// standard input, and a shell waiting for it would wait forever.
+    Held(String),
+}
+
+/// The line after a script for Windows.
+const END: &str = "#computer-link-end#";
+
+/// PowerShell that runs the script it reads, once [`END`] has arrived.
+fn windows_shell() -> String {
+    let bootstrap = format!(
+        "$ProgressPreference = 'SilentlyContinue'
+$lines = New-Object Collections.Generic.List[string]
+while ($true) {{
+    $line = [Console]::In.ReadLine()
+    if ($null -eq $line) {{ [Console]::Error.WriteLine('the script was cut short'); exit 3 }}
+    if ($line -ceq '{END}') {{ break }}
+    $lines.Add($line)
+}}
+Invoke-Expression ($lines -join [char]10)"
+    );
+    // Encoded, so that neither cmd nor PowerShell, whichever the account's
+    // shell is, changes it on the way.
+    let utf16: Vec<u8> = bootstrap
+        .encode_utf16()
+        .flat_map(u16::to_le_bytes)
+        .collect();
+    format!(
+        "powershell -NoProfile -NonInteractive -OutputFormat Text -EncodedCommand {}",
+        crate::jobs::base64(&utf16)
+    )
+}
+
+/// Writes `input`, and returns the pipe if it is to stay open.
+async fn write_input(
+    pipe: Option<ChildStdin>,
+    input: Option<Input>,
+) -> std::io::Result<Option<ChildStdin>> {
+    let (Some(mut pipe), Some(input)) = (pipe, input) else {
+        return Ok(None);
+    };
+    let (Input::Whole(text) | Input::Held(text)) = &input;
+    // ssh that couldn't connect has closed it, and says why itself.
+    let _ = pipe.write_all(text.as_bytes()).await;
+    let _ = pipe.flush().await;
+    Ok(matches!(input, Input::Held(_)).then_some(pipe))
 }
 
 async fn read_output(mut pipe: impl AsyncRead + Unpin, kept: &mut Captured) -> std::io::Result<()> {
@@ -559,11 +602,25 @@ mod tests {
 
     #[cfg(unix)]
     #[tokio::test]
+    async fn a_held_script_needs_no_end_of_input() {
+        let (mut out, mut err) = (Captured::default(), Captured::default());
+        let mut command = Command::new("sh");
+        command.args(["-c", "read line; echo got $line"]);
+        let input = Some(Input::Held(format!("{END}\n")));
+        let status = capture(&mut command, input, &mut out, &mut err).await;
+        assert!(status.unwrap().success());
+        assert_eq!(out.text(), format!("got {END}\n"));
+        // Through cmd, which takes 8191 characters.
+        assert!(windows_shell().len() < 4000);
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
     async fn a_script_reaches_standard_input_whole() {
         let (mut out, mut err) = (Captured::default(), Captured::default());
         let script = format!("# {}\necho \"it's $((1 + 1))\"\n", "x".repeat(200_000));
         let mut command = Command::new("sh");
-        let status = capture(&mut command, Some(script), &mut out, &mut err).await;
+        let status = capture(&mut command, Some(Input::Whole(script)), &mut out, &mut err).await;
         assert!(status.unwrap().success());
         assert_eq!((out.text(), err.text()), ("it's 2\n".into(), "".into()));
     }
