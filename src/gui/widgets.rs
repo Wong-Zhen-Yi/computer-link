@@ -17,14 +17,11 @@ pub enum Icon {
     Search,
     Refresh,
     Arrow,
+    Back,
     File,
     Folder,
     Upload,
     Close,
-    Gear,
-    ChevronDown,
-    ChevronUp,
-    Info,
     Down,
     Up,
     Home,
@@ -89,6 +86,10 @@ pub fn paint_icon(painter: &Painter, rect: Rect, icon: Icon, color: Color32) {
             path(&[(5.0, 12.0), (19.0, 12.0)]);
             path(&[(13.0, 6.0), (19.0, 12.0), (13.0, 18.0)]);
         }
+        Icon::Back => {
+            path(&[(19.0, 12.0), (5.0, 12.0)]);
+            path(&[(11.0, 6.0), (5.0, 12.0), (11.0, 18.0)]);
+        }
         Icon::File => path(&[
             (14.0, 3.0),
             (5.0, 3.0),
@@ -116,24 +117,6 @@ pub fn paint_icon(painter: &Painter, rect: Rect, icon: Icon, color: Color32) {
         Icon::Close => {
             path(&[(6.0, 6.0), (18.0, 18.0)]);
             path(&[(18.0, 6.0), (6.0, 18.0)]);
-        }
-        Icon::Gear => {
-            ring(12.0, 12.0, 3.0);
-            ring(12.0, 12.0, 7.0);
-            for step in 0..8 {
-                let (sin, cos) = (step as f32 * 45.0).to_radians().sin_cos();
-                path(&[
-                    (12.0 + 7.0 * cos, 12.0 + 7.0 * sin),
-                    (12.0 + 10.0 * cos, 12.0 + 10.0 * sin),
-                ]);
-            }
-        }
-        Icon::ChevronDown => path(&[(6.0, 9.0), (12.0, 15.0), (18.0, 9.0)]),
-        Icon::ChevronUp => path(&[(6.0, 15.0), (12.0, 9.0), (18.0, 15.0)]),
-        Icon::Info => {
-            ring(12.0, 12.0, 9.0);
-            path(&[(12.0, 11.0), (12.0, 16.5)]);
-            path(&[(12.0, 7.5), (12.0, 8.5)]);
         }
         Icon::Down => {
             path(&[(12.0, 4.0), (12.0, 19.0)]);

@@ -534,7 +534,7 @@ impl Gui {
             }
             Updates::Building { summary, .. } => {
                 busy(ui, &format!("Building {summary}…")).on_hover_text(
-                    "Build progress is under Activity. Computer Link restarts when the build is done.",
+                    "Build progress is in Settings, under Log. Computer Link restarts when the build is done.",
                 );
             }
             Updates::Installed(_) => {

@@ -1,47 +1,25 @@
-//! The launcher window: device sidebar (devices, outgoing sessions and this
-//! computer), the selected device's connection controls and screen (`screen`),
-//! and the activity bar.
+//! Rows, labels and controls the launcher's pages share: devices, sessions,
+//! transfers, this computer's hosting and the Tailscale chip.
 
-use std::net::SocketAddr;
 use std::sync::Arc;
 
 use eframe::egui::{
-    self, Align, Align2, Color32, CornerRadius, CursorIcon, Layout, Margin, Rect, RichText, Role,
-    Sense, Stroke, Ui, Vec2, WidgetInfo, pos2, vec2,
+    self, Align2, Color32, CornerRadius, CursorIcon, Margin, Rect, RichText, Role, Sense, Stroke,
+    Ui, Vec2, WidgetInfo, pos2, vec2,
 };
 
 use super::widgets::{self, Button, Icon, Kind};
-use super::{
-    AppState, Device, Gui, LOCAL_NETWORK_LABEL, LoadWatch, Session, backups, hardware, screen,
-    theme,
-};
-use crate::lan::Route;
+use super::{AppState, Device, Gui, LOCAL_NETWORK_LABEL, LoadWatch, Session, theme};
 use crate::load;
-use crate::profile::{FpsPreference, Profile};
 use crate::tailnet::{self, Node};
 use crate::{hosting, media};
 
-const RAIL_WIDTH: f32 = 292.0;
-/// Narrower than this, the sidebar folds into the main column.
-const SIDEBAR_FROM: f32 = 820.0;
-/// Minimum central width for the screen and the hardware column to sit side by side.
-const DASHBOARD_SPLIT_FROM: f32 = 660.0;
-/// The hardware column's narrowest width.
-const DASHBOARD_MIN_WIDTH: f32 = 300.0;
-/// Width the hardware column opens at when the window has room.
-const DASHBOARD_DEFAULT: f32 = 332.0;
-/// Room the hardware column always leaves for the screen beside it.
-const DASHBOARD_MIN_SCREEN: f32 = 360.0;
-const GAP: f32 = 14.0;
 const SESSION_ROW: f32 = 52.0;
 /// Extra height when a narrow session row puts its buttons under the name.
 const SESSION_BUTTONS: f32 = 36.0;
-/// Below this width a session row uses the column layout. The device column
-/// is 292 points, so its rows always do.
-const SESSION_COLUMN_FROM: f32 = 420.0;
 const TRANSFER_ROW: f32 = 66.0;
 /// The device filter's id, so the list's arrow keys know when it has focus.
-const FILTER: &str = "device_filter";
+pub(super) const FILTER: &str = "device_filter";
 /// Whether `hosting::startup_status` says Host at sign-in is on but its
 /// startup entry is missing, which turning the switch on fixes.
 #[cfg(any(target_os = "linux", windows, target_os = "macos"))]
@@ -53,26 +31,26 @@ fn unregistered(status: &str) -> bool {
         )
 }
 /// The session window's shortcuts, as keys and what they do.
-const KEYS: [(&str, &str); 5] = [
+pub(super) const KEYS: [(&str, &str); 5] = [
     ("Ctrl+Alt+G", "mouse"),
     ("Ctrl+Alt+F", "fullscreen"),
     ("Ctrl+Alt+M", "mute"),
     ("Ctrl+Alt+S", "stats"),
     ("Ctrl+Alt+Q", "disconnect"),
 ];
-const SHORTCUTS: &str = "In the session window: Ctrl+Alt+G captures or releases the mouse, \
+pub(super) const SHORTCUTS: &str = "In the session window: Ctrl+Alt+G captures or releases the mouse, \
                          Ctrl+Alt+F toggles fullscreen, Ctrl+Alt+M mutes, Ctrl+Alt+S toggles \
                          the stats HUD and Ctrl+Alt+Q disconnects";
 
-/// Primary connection-card action for a selected desktop host.
+/// The primary action for a selected desktop host.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-enum DesktopPrimary {
+pub(super) enum DesktopPrimary {
     Connect,
     Show,
     TakeOver,
 }
 
-fn desktop_primary(mine: bool, showable: bool, busy: bool) -> DesktopPrimary {
+pub(super) fn desktop_primary(mine: bool, showable: bool, busy: bool) -> DesktopPrimary {
     if mine && showable {
         DesktopPrimary::Show
     } else if busy && !mine {
@@ -83,17 +61,17 @@ fn desktop_primary(mine: bool, showable: bool, busy: bool) -> DesktopPrimary {
 }
 
 /// A snapshot of what Tailscale last reported, taken once per frame.
-struct Network {
-    me: Option<Node>,
-    error: Option<String>,
-    shields_up: bool,
-    devices: Arc<Vec<Device>>,
-    refreshing: bool,
-    probe_port: Option<u16>,
+pub(super) struct Network {
+    pub(super) me: Option<Node>,
+    pub(super) error: Option<String>,
+    pub(super) shields_up: bool,
+    pub(super) devices: Arc<Vec<Device>>,
+    pub(super) refreshing: bool,
+    pub(super) probe_port: Option<u16>,
 }
 
 /// How a device's hosting state is shown: label, colour and background.
-fn state_style(state: &AppState) -> (&'static str, Color32, Color32) {
+pub(super) fn state_style(state: &AppState) -> (&'static str, Color32, Color32) {
     match state {
         AppState::Ready => ("Hosting · ready", theme::GREEN, theme::GREEN_SOFT),
         AppState::Busy => ("In a session", theme::AMBER, theme::AMBER_SOFT),
@@ -104,7 +82,7 @@ fn state_style(state: &AppState) -> (&'static str, Color32, Color32) {
     }
 }
 
-fn os_name(os: &str) -> &str {
+pub(super) fn os_name(os: &str) -> &str {
     match os {
         "linux" => "Linux",
         "windows" => "Windows",
@@ -113,7 +91,7 @@ fn os_name(os: &str) -> &str {
     }
 }
 
-fn device_icon(os: &str) -> Icon {
+pub(super) fn device_icon(os: &str) -> Icon {
     if os.eq_ignore_ascii_case("macos") {
         Icon::Laptop
     } else {
@@ -121,15 +99,8 @@ fn device_icon(os: &str) -> Icon {
     }
 }
 
-/// Keep the load stream while this target can take a desktop or file
-/// connection. That includes Ready, Busy, and a manual address. An empty
-/// selection does not.
-fn watch_hardware(can_share: bool, target: &str) -> bool {
-    can_share && !target.is_empty()
-}
-
 /// Short commit (or "Older version") and colors for a hosting device's build.
-fn build_mark(device: &Device) -> Option<(String, Color32, String)> {
+pub(super) fn build_mark(device: &Device) -> Option<(String, Color32, String)> {
     use crate::update;
     if !matches!(device.app, AppState::Ready | AppState::Busy) {
         return None;
@@ -164,17 +135,17 @@ fn build_mark(device: &Device) -> Option<(String, Color32, String)> {
 }
 
 /// The commit a hosting device runs, in amber when it isn't this build's.
-fn build_label(ui: &mut Ui, device: &Device) {
+pub(super) fn build_label(ui: &mut Ui, device: &Device) {
     let Some((text, color, hover)) = build_mark(device) else {
         return;
     };
-    // Same short commit as the device list. A "Runs …" prefix truncated the
+    // Only the short commit. A "Runs …" prefix truncated the
     // hash away in the card subtitle next to the path.
     ui.add(egui::Label::new(RichText::new(text).color(color).monospace()).truncate())
         .on_hover_text(hover);
 }
 
-fn path_label(path: &tailnet::Path) -> (String, Color32) {
+pub(super) fn path_label(path: &tailnet::Path) -> (String, Color32) {
     match path {
         tailnet::Path::Direct(_) => ("Direct".into(), theme::FAINT),
         tailnet::Path::Relay(region) => (format!("Relay ({region})"), theme::AMBER),
@@ -182,23 +153,11 @@ fn path_label(path: &tailnet::Path) -> (String, Color32) {
     }
 }
 
-/// Formats structured stream metrics as `(value, unit)` pairs.
-fn stream_stats(stats: Option<super::StreamStats>) -> Vec<(String, &'static str)> {
-    let Some(stats) = stats else {
-        return Vec::new();
-    };
-    vec![
-        (format!("{:.0}", stats.fps), "fps"),
-        (format!("{:.1}", stats.mbit_per_sec), "Mbit/s"),
-        (format!("{:.1}", stats.rtt_ms), "ms RTT"),
-    ]
-}
-
 /// An error's outermost message without the causes `{:#}` appends, such as
 /// `update: could not check` for `update: could not check: could not check
 /// GitHub: fatal: …`. Other lines are kept whole, since a session's status
 /// can contain `: ` too. The full text stays in the activity log.
-fn headline(line: &str) -> &str {
+pub(super) fn headline(line: &str) -> &str {
     let (tag, rest) = match line.split_once(": ") {
         Some((tag, rest)) if !tag.contains(' ') => (tag.len() + 2, rest),
         _ => (0, line),
@@ -213,18 +172,8 @@ fn headline(line: &str) -> &str {
     }
 }
 
-/// A line of muted text inside a card.
-fn note(ui: &mut Ui, text: &str) {
-    egui::Frame::new()
-        .inner_margin(Margin::symmetric(14, 12))
-        .show(ui, |ui| {
-            ui.set_width(ui.available_width());
-            ui.add(egui::Label::new(RichText::new(text).color(theme::MUTED)).wrap());
-        });
-}
-
-/// Why the device list or the narrow Device menu is empty.
-fn no_devices_yet(net: &Network) -> &'static str {
+/// Why no computers are listed.
+pub(super) fn no_devices_yet(net: &Network) -> &'static str {
     if net.error.is_some() {
         "Devices appear here once Tailscale is connected."
     } else if net.refreshing {
@@ -235,359 +184,7 @@ fn no_devices_yet(net: &Network) -> &'static str {
 }
 
 impl Gui {
-    pub(super) fn show(&mut self, ui: &mut Ui, _frame: &eframe::Frame) {
-        let ctx = ui.ctx().clone();
-        let net = {
-            let t = self.tailnet.lock().unwrap();
-            Network {
-                me: t.me.clone(),
-                error: t.error.clone(),
-                shields_up: t.shields_up,
-                devices: t.devices.clone(),
-                refreshing: t.refreshing,
-                probe_port: t.port,
-            }
-        };
-
-        self.poll_folder_sync(&ctx);
-        self.poll_remote_hosting(&ctx);
-        self.poll_end_session(&ctx);
-        self.poll_activity(&ctx);
-        self.header(ui, &net);
-        self.terminal.poll_hidden(ui);
-        self.activity_bar(ui);
-        self.take_dropped_files(&ctx);
-
-        // Start on a device that can be connected to, once one is known.
-        if self.selection.device.is_empty() {
-            let checking = net.devices.iter().any(|d| d.app == AppState::Checking);
-            let first = net
-                .devices
-                .iter()
-                .find(|d| d.app == AppState::Ready)
-                .or_else(|| net.devices.first().filter(|_| !checking));
-            if let Some(first) = first {
-                self.select_device(first.node.short_name(), false);
-            }
-        }
-
-        #[cfg(target_os = "linux")]
-        let launcher_xid = {
-            use winit::raw_window_handle::{HasWindowHandle, RawWindowHandle};
-            _frame
-                .window_handle()
-                .ok()
-                .and_then(|handle| match handle.as_raw() {
-                    RawWindowHandle::Xlib(handle) => handle.window.try_into().ok(),
-                    RawWindowHandle::Xcb(handle) => Some(handle.window.get()),
-                    _ => None,
-                })
-        };
-        #[cfg(not(target_os = "linux"))]
-        let launcher_xid = None;
-
-        let me = net
-            .me
-            .as_ref()
-            .map(|m| m.short_name())
-            .unwrap_or("This computer");
-        let host_transfers = self.active_host_transfers();
-
-        let wide = ui.available_width() >= SIDEBAR_FROM;
-        if wide {
-            self.sidebar(ui, &net, launcher_xid);
-        }
-        egui::CentralPanel::default()
-            .frame(
-                egui::Frame::new()
-                    .fill(theme::BG)
-                    .inner_margin(Margin::symmetric(20, 16)),
-            )
-            .show(ui, |ui| {
-                if self.two_pane.is_some() {
-                    self.show_two_pane(ui, me);
-                    return;
-                }
-                let width = ui.available_width();
-                let target = self.selection.device.clone();
-                let manual = self.manual_target && !target.is_empty();
-                let device = net
-                    .devices
-                    .iter()
-                    .find(|d| !manual && d.node.short_name() == target);
-                let state = device.map(|d| d.state(self.remote_port, net.probe_port));
-                let can_share = manual
-                    || (net.probe_port == Some(self.remote_port)
-                        && matches!(state, Some(AppState::Ready | AppState::Busy)));
-                let watched = watch_hardware(can_share, &target);
-                let reading = self.follow_load(ui.ctx(), watched.then_some(target.as_str()));
-                // Ready/Busy/Checking should not claim "isn't hosting" while the
-                // first hardware reading is still in flight.
-                let expecting_hardware = !target.is_empty()
-                    && matches!(
-                        state,
-                        Some(AppState::Ready | AppState::Busy | AppState::Checking)
-                    );
-                // Only beside the sidebar: a folded window's full width would
-                // otherwise squeeze the screen between 660 and 820.
-                if wide && width >= DASHBOARD_SPLIT_FROM {
-                    let widest = width - DASHBOARD_MIN_SCREEN;
-                    egui::Panel::right("hardware_dashboard")
-                        .resizable(widest > DASHBOARD_MIN_WIDTH + 8.0)
-                        .default_size(DASHBOARD_DEFAULT.min(widest))
-                        .size_range(DASHBOARD_MIN_WIDTH..=widest)
-                        .frame(egui::Frame::new().outer_margin(Margin {
-                            left: GAP as i8,
-                            ..Margin::ZERO
-                        }))
-                        .show(ui, |ui| {
-                            let controls = self.activity_stop.controls(&target);
-                            if let Some(event) = hardware::show(
-                                ui,
-                                &target,
-                                reading.as_ref(),
-                                expecting_hardware,
-                                &controls,
-                            ) {
-                                self.on_activity(&ctx, &target, event);
-                            }
-                        });
-                }
-                if self.terminal.open {
-                    let target = (!self.manual_target)
-                        .then_some(self.selection.device.as_str())
-                        .and_then(|name| net.devices.iter().find(|d| d.node.short_name() == name))
-                        .map(|d| &d.node);
-                    self.terminal.show(ui, target);
-                    return;
-                }
-                egui::ScrollArea::vertical()
-                    .id_salt("workspace")
-                    .auto_shrink(false)
-                    .show(ui, |ui| {
-                        self.workspace(ui, &net, me, &host_transfers, wide, launcher_xid)
-                    });
-            });
-
-        if self.host_settings {
-            self.host_settings_window(&ctx);
-        }
-        self.setup_window(&ctx);
-        if self.tailscale.show(self.rt.handle(), &ctx) {
-            self.refresh(ctx.clone(), true);
-        }
-        #[cfg(any(target_os = "linux", windows))]
-        self.internet_sharing.show(&ctx);
-        self.power_window(&ctx);
-        self.phone_window(&ctx, net.me.as_ref());
-        if self.folder_sync.popup_open {
-            self.show_sync_dialog(&ctx, me);
-        }
-    }
-
-    fn header(&mut self, ui: &mut Ui, net: &Network) {
-        egui::Panel::top("header")
-            .exact_size(48.0)
-            .frame(
-                egui::Frame::new()
-                    .fill(theme::RAIL)
-                    .inner_margin(Margin::symmetric(16, 0)),
-            )
-            .show(ui, |ui| {
-                let width = ui.available_width();
-                let roomy = width >= 760.0;
-                ui.horizontal_centered(|ui| {
-                    widgets::tile(ui, Icon::Monitor, 26.0, theme::ACCENT, theme::ACCENT_INK);
-                    if width >= 620.0 {
-                        ui.label(RichText::new("Computer Link").font(theme::semibold(14.0)));
-                    }
-                    if roomy {
-                        ui.label(RichText::new(crate::update::version_label()).color(theme::FAINT))
-                            .on_hover_text(crate::update::commit().map_or_else(
-                                || {
-                                    "This build doesn't know which git commit it came from"
-                                        .to_owned()
-                                },
-                                |commit| format!("Built from commit {commit}"),
-                            ));
-                    }
-                    // Only the launcher can restart itself onto a new version.
-                    if self.launcher.is_some() {
-                        self.update_control(ui);
-                    }
-                    if self.two_pane.is_none()
-                        && let Some((label, tip)) = self.folder_sync.running_pill()
-                        && widgets::pill_button(ui, &label, theme::ACCENT, theme::ACCENT_SOFT)
-                            .on_hover_text(tip)
-                            .clicked()
-                    {
-                        self.folder_sync.popup_open = true;
-                    }
-                    ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                        self.app_menu(ui);
-                        // Narrower, the link chips' rates need the room.
-                        let refresh = if width >= 1000.0 {
-                            Button::new("Refresh").icon(Icon::Refresh).kind(Kind::Ghost)
-                        } else {
-                            Button::icon_only(Icon::Refresh, "Refresh")
-                        };
-                        if ui
-                            .add_enabled(!net.refreshing, refresh)
-                            .on_hover_text("Look for devices again")
-                            .on_disabled_hover_text("Looking for devices…")
-                            .clicked()
-                        {
-                            self.refresh(ui.ctx().clone(), true);
-                        }
-                        if net.refreshing {
-                            ui.add(egui::Spinner::new().size(14.0));
-                        }
-                        if tailscale_chip(ui, net, width) {
-                            self.tailscale.open(self.rt.handle(), ui.ctx());
-                        }
-                    });
-                });
-            });
-    }
-
-    /// Setup, restart and uninstall: what `cl config`, `cl restart` and
-    /// `cl uninstall` do in a terminal.
-    fn app_menu(&mut self, ui: &mut Ui) {
-        let idle = self.idle_for_restart();
-        let button = Button::icon_only(Icon::Gear, "Setup and app options").height(26.0);
-        let response = ui.add(button);
-        let mut setup = false;
-        let mut tailscale = false;
-        let mut restart = false;
-        egui::Popup::menu(&response).show(|ui| {
-            ui.set_min_width(220.0);
-            if ui
-                .button("Setup and diagnostics…")
-                .on_hover_text("Check what Computer Link needs here, and fix what is missing")
-                .clicked()
-            {
-                setup = true;
-            }
-            if ui
-                .button("Tailscale…")
-                .on_hover_text(
-                    "Connect, sign in, or change Tailscale settings via the Tailscale CLI",
-                )
-                .clicked()
-            {
-                tailscale = true;
-            }
-            #[cfg(any(target_os = "linux", windows))]
-            if self.launcher.is_some() && ui.button("Internet sharing…").clicked() {
-                self.internet_sharing.open(ui.ctx());
-            }
-            #[cfg(any(target_os = "linux", windows, target_os = "macos"))]
-            if ui
-                .button("Uninstall…")
-                .on_hover_text("Remove Computer Link from this account")
-                .clicked()
-            {
-                setup = true;
-                self.setup_uninstall();
-            }
-            // Only the launcher can restart itself.
-            if self.launcher.is_some() {
-                ui.separator();
-                if ui
-                    .add_enabled(idle, egui::Button::new("Restart Computer Link"))
-                    .on_disabled_hover_text(
-                        "Stop the open sessions and backups first. Restarting would end them",
-                    )
-                    .clicked()
-                {
-                    restart = true;
-                }
-            }
-        });
-        if setup {
-            self.open_setup(ui.ctx());
-        }
-        if tailscale {
-            self.tailscale.open(self.rt.handle(), ui.ctx());
-        }
-        if restart {
-            self.restart_app();
-        }
-    }
-
-    fn activity_bar(&mut self, ui: &mut Ui) {
-        egui::Panel::bottom("activity")
-            .frame(
-                egui::Frame::new()
-                    .fill(theme::RAIL)
-                    .inner_margin(Margin::symmetric(10, 3)),
-            )
-            .show(ui, |ui| {
-                if self.show_log {
-                    egui::ScrollArea::vertical()
-                        .id_salt("log")
-                        .max_height(160.0)
-                        .auto_shrink([false, true])
-                        .stick_to_bottom(true)
-                        .show(ui, |ui| {
-                            for line in self.log.lock().unwrap().iter() {
-                                ui.label(RichText::new(line).monospace().color(theme::MUTED));
-                            }
-                        });
-                    widgets::rule(ui);
-                }
-                let width = ui.available_width();
-                ui.allocate_ui_with_layout(
-                    vec2(width, 26.0),
-                    Layout::right_to_left(Align::Center),
-                    |ui| {
-                        // At the min window width the long label crowds the headline.
-                        let debug_label = if width < SIDEBAR_FROM {
-                            "Debug logs"
-                        } else {
-                            "Debug logs for new sessions"
-                        };
-                        ui.checkbox(
-                            &mut self.debug_logs,
-                            RichText::new(debug_label).small().color(theme::MUTED),
-                        )
-                        .on_hover_text("Write verbose logs for sessions started from this window");
-                        ui.with_layout(Layout::left_to_right(Align::Center), |ui| {
-                            let chevron = if self.show_log {
-                                Icon::ChevronDown
-                            } else {
-                                Icon::ChevronUp
-                            };
-                            let toggle = Button::new("Activity")
-                                .icon(chevron)
-                                .kind(Kind::Ghost)
-                                .height(24.0);
-                            if ui.add(toggle).clicked() {
-                                self.show_log = !self.show_log;
-                            }
-                            if let Some(notice) = self.notice.clone() {
-                                let dismiss =
-                                    Button::icon_only(Icon::Close, "Dismiss").height(24.0);
-                                if ui.add(dismiss).clicked() {
-                                    self.notice = None;
-                                }
-                                let text = RichText::new(headline(&notice)).color(theme::RED);
-                                ui.add(egui::Label::new(text).truncate())
-                                    .on_hover_text(notice);
-                            } else if let Some(last) = self.log.lock().unwrap().back() {
-                                let text = RichText::new(headline(last))
-                                    .font(theme::mono(11.5))
-                                    .color(theme::FAINT);
-                                ui.add(egui::Label::new(text).truncate())
-                                    .on_hover_text(last);
-                            }
-                        });
-                    },
-                );
-            });
-    }
-
-    fn take_dropped_files(&mut self, ctx: &egui::Context) {
+    pub(super) fn take_dropped_files(&mut self, ctx: &egui::Context) {
         let paths: Vec<std::path::PathBuf> = ctx
             .input(|i| i.raw.dropped_files.clone())
             .into_iter()
@@ -611,114 +208,7 @@ impl Gui {
         }
     }
 
-    fn sidebar(&mut self, ui: &mut Ui, net: &Network, launcher_xid: Option<u32>) {
-        egui::Panel::left("devices")
-            .exact_size(RAIL_WIDTH)
-            .resizable(false)
-            .frame(egui::Frame::new().fill(theme::RAIL))
-            .show(ui, |ui| {
-                egui::Panel::top("device_search")
-                    .show_separator_line(false)
-                    .frame(egui::Frame::new().inner_margin(Margin {
-                        left: 12,
-                        right: 12,
-                        top: 12,
-                        bottom: 2,
-                    }))
-                    .show(ui, |ui| self.search_field(ui, net));
-                // A short window scrolls this computer along with the devices.
-                let pinned = ui.available_height() >= 480.0;
-                if pinned {
-                    egui::Panel::bottom("local_host")
-                        .show_separator_line(false)
-                        .frame(egui::Frame::new().inner_margin(12.0))
-                        .show(ui, |ui| self.local_controls(ui));
-                }
-                egui::CentralPanel::default()
-                    .frame(egui::Frame::new().inner_margin(Margin::symmetric(8, 0)))
-                    .show(ui, |ui| self.sidebar_body(ui, net, pinned, launcher_xid));
-            });
-    }
-
-    /// Devices, then outgoing sessions in the gap above this computer.
-    ///
-    /// Sessions used to sit under the screen, which fills the workspace, so
-    /// they only appeared once that view was scrolled. The column already
-    /// has this gap when only a few computers are listed.
-    fn sidebar_body(
-        &mut self,
-        ui: &mut Ui,
-        net: &Network,
-        pinned: bool,
-        launcher_xid: Option<u32>,
-    ) {
-        let sessions = self.sessions.iter().any(|session| !session.is_transfer());
-        if !pinned || !sessions {
-            egui::ScrollArea::vertical()
-                .id_salt("device_list")
-                .auto_shrink(false)
-                .show(ui, |ui| {
-                    self.device_list(ui, net);
-                    if sessions {
-                        ui.add_space(8.0);
-                        self.sessions_card(ui, launcher_xid, true);
-                    }
-                    if !pinned {
-                        ui.add_space(12.0);
-                        self.local_controls(ui);
-                    }
-                });
-            return;
-        }
-
-        // Keep a few device rows on screen, and give the rest of the gap to
-        // the sessions. Each list scrolls on its own.
-        let available = ui.available_height();
-        let wanted = self.sidebar_sessions_height();
-        let min_list = 96.0;
-        let gap = 8.0;
-        let reserve = wanted.min((available - min_list - gap).max(72.0));
-        let list_max = (available - reserve - gap).max(min_list);
-        egui::ScrollArea::vertical()
-            .id_salt("device_list")
-            .auto_shrink([false, true])
-            .max_height(list_max)
-            .show(ui, |ui| self.device_list(ui, net));
-        ui.add_space(gap);
-        egui::ScrollArea::vertical()
-            .id_salt("sidebar_sessions")
-            .auto_shrink([false, true])
-            .max_height(ui.available_height().max(0.0))
-            .show(ui, |ui| self.sessions_card(ui, launcher_xid, true));
-    }
-
-    /// Height of the sessions card in the device column, so the device list
-    /// can leave that room instead of pushing the card below the fold.
-    fn sidebar_sessions_height(&self) -> f32 {
-        let mut height = 44.0;
-        let mut count = 0usize;
-        for session in &self.sessions {
-            if session.is_transfer() {
-                continue;
-            }
-            if count > 0 {
-                height += 1.0;
-            }
-            count += 1;
-            height += sidebar_row_height(session);
-        }
-        height
-    }
-
-    /// The address field and this computer's hosting controls.
-    fn local_controls(&mut self, ui: &mut Ui) {
-        ui.spacing_mut().item_spacing.y = 6.0;
-        self.manual_address(ui);
-        ui.add_space(4.0);
-        self.host_card(ui);
-    }
-
-    fn search_field(&mut self, ui: &mut Ui, net: &Network) {
+    pub(super) fn search_field(&mut self, ui: &mut Ui, net: &Network) {
         egui::Frame::new()
             .fill(theme::BG)
             .stroke(Stroke::new(1.0, theme::LINE_STRONG))
@@ -781,7 +271,11 @@ impl Gui {
 
     /// The devices the list shows, in its order: grouped by state, and
     /// matching `query` when it isn't empty.
-    fn listed<'a>(&self, net: &'a Network, query: &str) -> Vec<(&'static str, Vec<&'a Device>)> {
+    pub(super) fn listed<'a>(
+        &self,
+        net: &'a Network,
+        query: &str,
+    ) -> Vec<(&'static str, Vec<&'a Device>)> {
         let query = query.trim().to_lowercase();
         [
             ("READY", AppState::Ready),
@@ -816,385 +310,8 @@ impl Gui {
         .collect()
     }
 
-    /// Up and Down move the selection through the list while nothing else
-    /// is typed into. Enter in the filter selects the first match, or
-    /// connects to the selected device once it is selected and ready.
-    fn list_keys(&mut self, ui: &mut Ui, net: &Network, filter_enter: bool) {
-        let order: Vec<&Device> = self
-            .listed(net, &self.filter)
-            .into_iter()
-            .flat_map(|(_, rows)| rows)
-            .collect();
-        if order.is_empty() {
-            return;
-        }
-        let at = order
-            .iter()
-            .position(|d| !self.manual_target && d.node.short_name() == self.selection.device);
-        if filter_enter {
-            match at.map(|i| order[i]) {
-                Some(d) if *d.state(self.remote_port, net.probe_port) == AppState::Ready => {
-                    let name = d.node.short_name().to_owned();
-                    // This machine appears under READY; don't open a self-session.
-                    if self.is_local_topology_target(&name) {
-                        self.select_device(&name, false);
-                    } else {
-                        self.connect(ui.ctx(), name.clone(), name);
-                    }
-                }
-                Some(_) => {}
-                None => self.select_device(order[0].node.short_name(), false),
-            }
-            return;
-        }
-        let focus = ui.memory(|m| m.focused());
-        if focus.is_some() && focus != Some(egui::Id::unique(FILTER)) {
-            return;
-        }
-        // The arrows belong to an open dialog or dropdown, not the list behind it.
-        if ui.memory(|m| m.top_modal_layer().is_some()) || egui::Popup::is_any_open(ui.ctx()) {
-            return;
-        }
-        let (down, up) = ui.input(|i| {
-            (
-                i.key_pressed(egui::Key::ArrowDown),
-                i.key_pressed(egui::Key::ArrowUp),
-            )
-        });
-        let next = match (at, down, up) {
-            (None, true, _) | (None, _, true) => Some(0),
-            (Some(i), true, _) => Some((i + 1).min(order.len() - 1)),
-            (Some(i), _, true) => Some(i.saturating_sub(1)),
-            _ => None,
-        };
-        if let Some(next) = next
-            && Some(next) != at
-        {
-            self.select_device(order[next].node.short_name(), false);
-        }
-    }
-
-    /// The narrow window's device switcher: every listed device with its
-    /// state, in the sidebar's order.
-    fn device_menu(&mut self, ui: &mut Ui, net: &Network) {
-        let groups = self.listed(net, &self.filter);
-        let selected_device = (!self.manual_target)
-            .then_some(self.selection.device.as_str())
-            .filter(|name| !name.is_empty())
-            .and_then(|name| net.devices.iter().find(|d| d.node.short_name() == name));
-        let current = {
-            let mut job = egui::text::LayoutJob::default();
-            let strong = |color| egui::TextFormat::simple(theme::semibold(13.0), color);
-            let regular = |color| egui::TextFormat::simple(theme::regular(13.0), color);
-            if self.selection.device.is_empty() {
-                job.append("Select a device", 0.0, strong(theme::TEXT));
-            } else if let Some(device) = selected_device {
-                let name = device.node.short_name();
-                let (label, color, _) = state_style(device.state(self.remote_port, net.probe_port));
-                job.append(name, 0.0, strong(theme::TEXT));
-                job.append(&format!("  {label}"), 0.0, regular(color));
-            } else {
-                job.append(&self.selection.device, 0.0, strong(theme::TEXT));
-                if self.manual_target {
-                    job.append("  Manual address", 0.0, regular(theme::MUTED));
-                }
-            }
-            job
-        };
-        let mut chosen = None;
-        ui.horizontal(|ui| {
-            let device_label = ui.label(RichText::new("Device").color(theme::MUTED));
-            egui::ComboBox::from_id_salt("device_menu")
-                .selected_text(current)
-                .width((ui.available_width() - 8.0).min(360.0))
-                .show_ui(ui, |ui| {
-                    if groups.is_empty() {
-                        let text = if !self.filter.trim().is_empty() {
-                            "No matching devices."
-                        } else {
-                            no_devices_yet(net)
-                        };
-                        ui.label(RichText::new(text).color(theme::FAINT));
-                    }
-                    for (title, rows) in &groups {
-                        // Match the sidebar's state groups so a long menu stays scannable.
-                        ui.label(
-                            RichText::new(*title)
-                                .font(theme::semibold(11.0))
-                                .color(theme::FAINT),
-                        );
-                        for device in rows {
-                            let name = device.node.short_name();
-                            let (label, color, _) =
-                                state_style(device.state(self.remote_port, net.probe_port));
-                            let selected = !self.manual_target && self.selection.device == name;
-                            let mut job = egui::text::LayoutJob::default();
-                            let format =
-                                |color| egui::TextFormat::simple(theme::regular(13.0), color);
-                            job.append(name, 0.0, format(theme::TEXT));
-                            job.append(&format!("  {label}"), 0.0, format(color));
-                            if ui.selectable_label(selected, job).clicked() {
-                                chosen = Some(name.to_owned());
-                            }
-                        }
-                    }
-                })
-                .response
-                .labelled_by(device_label.id);
-        });
-        if let Some(name) = chosen {
-            self.select_device(&name, false);
-        }
-    }
-
-    fn device_list(&mut self, ui: &mut Ui, net: &Network) {
-        ui.spacing_mut().item_spacing.y = 2.0;
-        let query = self.filter.trim().to_lowercase();
-        let groups = self.listed(net, &self.filter);
-        let any = !groups.is_empty();
-        for (title, rows) in groups {
-            let (rect, _) = widgets::row(ui, 28.0, Sense::hover());
-            let font = theme::semibold(11.0);
-            ui.painter().text(
-                rect.left_bottom() + vec2(8.0, -4.0),
-                Align2::LEFT_BOTTOM,
-                title,
-                font.clone(),
-                theme::FAINT,
-            );
-            ui.painter().text(
-                rect.right_bottom() + vec2(-8.0, -4.0),
-                Align2::RIGHT_BOTTOM,
-                rows.len().to_string(),
-                font,
-                theme::FAINT,
-            );
-            for device in rows {
-                self.device_row(ui, device, net.probe_port);
-            }
-        }
-        if !any {
-            let text = if !query.is_empty() {
-                "No matching devices."
-            } else {
-                no_devices_yet(net)
-            };
-            note(ui, text);
-        }
-    }
-
-    fn device_row(&mut self, ui: &mut Ui, device: &Device, probe_port: Option<u16>) {
-        let node = &device.node;
-        let name = node.short_name();
-        let state = device.state(self.remote_port, probe_port);
-        let selected = !self.manual_target && self.selection.device == name;
-        let mine = self
-            .sessions
-            .iter_mut()
-            .any(|s| s.is_desktop() && s.device == name && s.proc.running());
-        let (label, color, _) = state_style(state);
-        let update_addr = if device.can_update
-            && node.online
-            && device.lan.is_none()
-            && matches!(state, AppState::Ready | AppState::Busy)
-        {
-            node.ipv4().map(|ip| SocketAddr::new(ip, self.remote_port))
-        } else {
-            None
-        };
-
-        let (rect, response) = widgets::row(ui, 42.0, Sense::click());
-        let update_size = 26.0;
-        let update_right = rect.right() - if mine { 44.0 } else { 24.0 };
-        let update_rect = Rect::from_center_size(
-            pos2(update_right - update_size / 2.0, rect.center().y),
-            Vec2::splat(update_size),
-        );
-        response.widget_info(|| {
-            WidgetInfo::selected(
-                Role::ListBoxOption,
-                true,
-                selected,
-                format!("{name}, {label}"),
-            )
-        });
-        let painter = ui.painter();
-        if selected || response.hovered() || response.has_focus() {
-            let fill = if selected {
-                theme::ACCENT_SOFT
-            } else {
-                theme::RAISED
-            };
-            painter.rect_filled(rect, CornerRadius::same(8), fill);
-        }
-        if response.has_focus() {
-            painter.rect_stroke(
-                rect,
-                CornerRadius::same(8),
-                Stroke::new(2.0, theme::ACCENT),
-                egui::StrokeKind::Inside,
-            );
-        }
-        if selected {
-            let bar = Rect::from_min_size(rect.left_top() + vec2(0.0, 9.0), vec2(3.0, 24.0));
-            painter.rect_filled(bar, CornerRadius::same(2), theme::ACCENT);
-        }
-        let offline = matches!(state, AppState::Offline);
-        let (fill, ink) = if selected {
-            (theme::LINE_STRONG, theme::ACCENT)
-        } else if offline {
-            (theme::RAIL, theme::FAINT)
-        } else {
-            (theme::RAISED, theme::MUTED)
-        };
-        let square = Rect::from_min_size(rect.left_top() + vec2(8.0, 7.0), Vec2::splat(28.0));
-        widgets::paint_tile(painter, square, device_icon(&node.os), fill, ink);
-
-        let x = square.right() + 9.0;
-        let text_right = if update_addr.is_some() {
-            update_rect.left() - 4.0
-        } else {
-            rect.right() - 44.0
-        };
-        let width = text_right - x;
-        widgets::text(
-            painter,
-            pos2(x, rect.center().y - 8.0),
-            Align2::LEFT_CENTER,
-            name,
-            theme::semibold(13.0),
-            if offline { theme::MUTED } else { theme::TEXT },
-            width,
-        );
-        let os = os_name(&node.os);
-        let detail_pos = pos2(x, rect.center().y + 9.0);
-        let build = build_mark(device);
-        let detail_end = if let Some(route) = device.lan {
-            let drawn = widgets::text(
-                painter,
-                detail_pos,
-                Align2::LEFT_CENTER,
-                format!("{os} · "),
-                theme::regular(11.5),
-                theme::FAINT,
-                width,
-            );
-            widgets::text(
-                painter,
-                drawn.right_center(),
-                Align2::LEFT_CENTER,
-                format!(
-                    "{} only",
-                    if route == "LAN" {
-                        LOCAL_NETWORK_LABEL
-                    } else {
-                        route
-                    }
-                ),
-                theme::regular(11.5),
-                theme::AMBER,
-                width - drawn.width(),
-            )
-        } else if node.online {
-            let drawn = widgets::text(
-                painter,
-                detail_pos,
-                Align2::LEFT_CENTER,
-                format!("{os} · "),
-                theme::regular(11.5),
-                theme::FAINT,
-                width,
-            );
-            let (path, color) = path_label(&node.path());
-            widgets::text(
-                painter,
-                drawn.right_center(),
-                Align2::LEFT_CENTER,
-                path,
-                theme::regular(11.5),
-                color,
-                width - drawn.width(),
-            )
-        } else {
-            let detail = match node.last_seen() {
-                Some(at) => format!("{os} · seen {}", backups::ago(at, backups::now())),
-                None => os.to_owned(),
-            };
-            widgets::text(
-                painter,
-                detail_pos,
-                Align2::LEFT_CENTER,
-                detail,
-                theme::regular(11.5),
-                theme::FAINT,
-                width,
-            )
-        };
-        if let Some((commit, color, _)) = &build {
-            let rest = (width - (detail_end.right() - x)).max(0.0);
-            let sep = widgets::text(
-                painter,
-                detail_end.right_center(),
-                Align2::LEFT_CENTER,
-                " · ",
-                theme::regular(11.5),
-                theme::FAINT,
-                rest,
-            );
-            widgets::text(
-                painter,
-                sep.right_center(),
-                Align2::LEFT_CENTER,
-                commit,
-                theme::regular(11.5),
-                *color,
-                (rest - sep.width()).max(0.0),
-            );
-        }
-        if mine {
-            let left = pos2(rect.right() - 40.0, rect.center().y);
-            widgets::paint_badge(painter, left, "You", theme::GREEN, theme::GREEN_SOFT);
-        } else if !offline {
-            painter.circle_filled(pos2(rect.right() - 14.0, rect.center().y), 4.0, color);
-        }
-
-        if let Some(addr) = update_addr {
-            if self.remote_updates.iter().any(|job| job.addr == addr) {
-                widgets::place(ui, update_rect, egui::Spinner::new().size(14.0))
-                    .on_hover_text(format!("Updating Computer Link on {name}…"));
-            } else {
-                let label = format!("Update Computer Link on {name}");
-                let button = Button::icon_only(Icon::Update, &label).height(update_size);
-                if widgets::place(ui, update_rect, button).clicked() {
-                    self.start_remote_update(addr, name, ui.ctx());
-                    return;
-                }
-            }
-        }
-
-        let response = response.on_hover_cursor(CursorIcon::PointingHand);
-        if response.clicked() && !selected {
-            self.select_device(name, false);
-        }
-        let address = node.ipv4().map(|ip| ip.to_string()).unwrap_or_default();
-        // Lead with the full name: the row truncates long MagicDNS names.
-        let mut hover = match state {
-            AppState::Refused(why) => format!("{name}\n{address}\n{why}"),
-            _ if device.lan.is_some() => format!(
-                "{name}\n{address}\n{label} over the local network. Tailscale can't reach it, \
-                 so this uses the pairing saved the last time both were on Tailscale"
-            ),
-            _ => format!("{name}\n{address}\n{label}"),
-        };
-        if let Some((_, _, build_hover)) = build {
-            hover.push('\n');
-            hover.push_str(&build_hover);
-        }
-        response.on_hover_text(hover);
-    }
-
     /// Selects a computer by name or IP, for one that is not in the list.
-    fn manual_address(&mut self, ui: &mut Ui) {
+    pub(super) fn manual_address(&mut self, ui: &mut Ui) {
         ui.horizontal(|ui| {
             let select = Button::new("Open");
             let width = ui.available_width() - select.width(ui) - ui.spacing().item_spacing.x;
@@ -1218,38 +335,13 @@ impl Gui {
         });
     }
 
-    fn host_card(&mut self, ui: &mut Ui) {
+    pub(super) fn host_card(&mut self, ui: &mut Ui) {
         #[cfg(any(target_os = "linux", windows, target_os = "macos"))]
         let hosting = self.host.active();
         #[cfg(any(target_os = "linux", windows, target_os = "macos"))]
         let changing = self.host_job.is_running();
-        let selected = self.this_computer_selected();
         widgets::surface().inner_margin(12.0).show(ui, |ui| {
             ui.set_width(ui.available_width());
-            ui.horizontal(|ui| {
-                // Hosting controls only — pick this PC from the READY list for Screen /
-                // Choose Monitor. Click still selects the local row for convenience.
-                let heading = RichText::new("THIS COMPUTER")
-                    .font(theme::semibold(11.0))
-                    .color(if selected {
-                        theme::ACCENT
-                    } else {
-                        theme::FAINT
-                    });
-                let select = ui
-                    .add(egui::Label::new(heading).sense(Sense::click()))
-                    .on_hover_cursor(CursorIcon::PointingHand)
-                    .on_hover_text("Select this computer in the device list");
-                if select.clicked() && !selected {
-                    self.select_local_device();
-                }
-                ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                    let settings = Button::icon_only(Icon::Gear, "Settings").height(24.0);
-                    if ui.add(settings).clicked() {
-                        self.host_settings = true;
-                    }
-                });
-            });
             let (text, detail, color) = match &self.host {
                 hosting::State::Stopped => ("Hosting stopped", "", theme::FAINT),
                 hosting::State::Starting => ("Starting host…", "", theme::AMBER),
@@ -1375,684 +467,12 @@ impl Gui {
             });
         });
     }
-
-    fn workspace(
-        &mut self,
-        ui: &mut Ui,
-        net: &Network,
-        me: &str,
-        host_transfers: &[crate::transfer::ActiveTransfer],
-        wide: bool,
-        launcher_xid: Option<u32>,
-    ) {
-        if !wide {
-            // Without the sidebar, filter + menu switch devices and the rest
-            // of the sidebar folds away.
-            self.search_field(ui, net);
-            ui.add_space(6.0);
-            self.device_menu(ui, net);
-            // Open by default so Start hosting and the address field aren't buried.
-            egui::CollapsingHeader::new("This computer")
-                .default_open(true)
-                .show(ui, |ui| {
-                    self.manual_address(ui);
-                    self.host_card(ui);
-                });
-            ui.add_space(GAP - ui.spacing().item_spacing.y);
-        }
-
-        let target = self.selection.device.clone();
-        let manual = self.manual_target && !target.is_empty();
-        let local = self.this_computer_selected();
-        let device = net
-            .devices
-            .iter()
-            .find(|d| !manual && d.node.short_name() == target);
-        let state = device.map(|d| d.state(self.remote_port, net.probe_port));
-        // Connecting to a busy host takes its desktop over from the viewer there.
-        let can_connect =
-            !local && (manual || matches!(state, Some(AppState::Ready | AppState::Busy)));
-        let can_share = !local
-            && (manual
-                || (net.probe_port == Some(self.remote_port)
-                    && matches!(state, Some(AppState::Ready | AppState::Busy))));
-
-        let desktop_sessions = self.sessions.iter().filter(|s| !s.is_transfer()).count();
-        let transfer_sessions = self.sessions.len() - desktop_sessions;
-        let active_transfers = transfer_sessions + host_transfers.len();
-
-        self.connection_card(
-            ui,
-            device,
-            state,
-            can_connect,
-            can_share,
-            active_transfers,
-            launcher_xid,
-            local,
-        );
-        ui.add_space(GAP - ui.spacing().item_spacing.y);
-
-        // The screen takes whatever the backups and active transfers lists leave.
-        // With the sidebar open, sessions live in that column. Folded, they
-        // sit below the screen and don't shrink it.
-        let transfers = if active_transfers == 0 {
-            0.0
-        } else {
-            43.0 + active_transfers.min(4) as f32 * (TRANSFER_ROW + 1.0) + 1.0 + GAP
-        };
-        let backups = match self.backups.list.len() {
-            0 => 0.0,
-            n => 43.0 + n.min(4) as f32 * (backups::ROW + 1.0) + GAP,
-        };
-        let choose_local =
-            local && self.screen_mode_for(&target) == screen::ScreenMode::ChooseMonitor;
-        // Without a picture to show, the card only needs room for why — except
-        // Choose Monitor on this computer, which needs the layout well.
-        let height = if can_share || choose_local {
-            (ui.available_height() - transfers - backups).max(240.0)
-        } else {
-            screen::compact_height()
-        };
-        let why = match state {
-            _ if target.is_empty() => "Select a device to see its screen".to_owned(),
-            _ if local => {
-                "Preview is for other computers. Open Choose Monitor to arrange this computer's displays."
-                    .to_owned()
-            }
-            Some(AppState::Offline) => format!("{target} is offline"),
-            Some(AppState::Checking) => format!("Checking whether {target} is hosting…"),
-            Some(AppState::Refused(why)) => why.clone(),
-            Some(AppState::NotHosting) => {
-                format!("{target} isn't hosting, so its screen can't be shown")
-            }
-            _ => format!("{target} isn't hosting on port {}", self.remote_port),
-        };
-        let busy = matches!(state, Some(AppState::Busy));
-        self.screen_card(ui, can_share, can_connect, busy, height, &why);
-        if !self.backups.list.is_empty() {
-            ui.add_space(GAP - ui.spacing().item_spacing.y);
-            self.backups_card(ui);
-        }
-        if active_transfers > 0 {
-            ui.add_space(GAP - ui.spacing().item_spacing.y);
-            self.transfers_card(ui, me, can_share, host_transfers, None);
-        }
-        if !wide && desktop_sessions > 0 {
-            ui.add_space(GAP - ui.spacing().item_spacing.y);
-            self.sessions_card(ui, launcher_xid, false);
-        }
-    }
-
-    #[allow(clippy::too_many_arguments)]
-    fn connection_card(
-        &mut self,
-        ui: &mut Ui,
-        device: Option<&Device>,
-        state: Option<&AppState>,
-        ready: bool,
-        can_share: bool,
-        active_transfers: usize,
-        launcher_xid: Option<u32>,
-        local: bool,
-    ) {
-        let target = self.selection.device.clone();
-        let manual = self.manual_target && !target.is_empty();
-        widgets::surface()
-            .inner_margin(Margin::symmetric(18, 14))
-            .show(ui, |ui| {
-                ui.set_width(ui.available_width());
-                device_summary(ui, &target, manual, device, state, local);
-                ui.add_space(4.0);
-                widgets::rule(ui);
-                ui.add_space(4.0);
-                ui.horizontal_wrapped(|ui| {
-                    ui.set_row_height(38.0);
-                    ui.spacing_mut().item_spacing = vec2(10.0, 8.0);
-                    let offline = matches!(state, Some(AppState::Offline));
-                    if offline && !manual && self.can_wake(&target, device) {
-                        // Waking is the only thing an offline computer can do.
-                        let wake_name = format!("Wake {target}");
-                        let wake = Button::new("Wake")
-                            .name(&wake_name)
-                            .kind(Kind::Primary)
-                            .height(38.0);
-                        if ui
-                            .add(wake)
-                            .on_hover_text("Send the Wake-on-LAN packet saved under Power…")
-                            .clicked()
-                        {
-                            self.wake_device(target.clone(), device);
-                        }
-                    } else {
-                        let busy = matches!(state, Some(AppState::Busy));
-                        // This launcher's own session there, or anyone's.
-                        let live = self.sessions.iter_mut().enumerate().find_map(|(i, s)| {
-                            (s.device == target && s.is_desktop() && s.proc.running()).then_some(i)
-                        });
-                        let mine = live.is_some();
-                        let showable = live.is_some_and(|i| {
-                            !self.sessions[i].proc.status().route.is_empty()
-                        });
-                        let primary = desktop_primary(mine, showable, busy);
-                        let why = match state {
-                            Some(AppState::Checking) => "Checking whether this device is hosting",
-                            Some(AppState::Offline) => {
-                                "This device is offline. Set up Wake-on-LAN under Power… to wake \
-                                 it from here"
-                            }
-                            Some(AppState::Refused(why)) => why.as_str(),
-                            Some(_) => "Start hosting on that device and check the remote port",
-                            None => "Select a device",
-                        };
-                        let show_name = format!("Show {target}'s session window");
-                        let take_over_name = format!("Take over desktop session on {target}");
-                        let connect_name = format!("Connect to {target}");
-                        let (label, access_name, hover, icon) = match primary {
-                            DesktopPrimary::Show => (
-                                "Show",
-                                show_name.as_str(),
-                                "Ask the system to show this session window",
-                                None,
-                            ),
-                            DesktopPrimary::TakeOver => (
-                                "Take over",
-                                take_over_name.as_str(),
-                                "Another computer is in a session on this desktop. Take over ends \
-                                 that session",
-                                Some(Icon::Arrow),
-                            ),
-                            DesktopPrimary::Connect => {
-                                ("Connect", connect_name.as_str(), SHORTCUTS, Some(Icon::Arrow))
-                            }
-                        };
-                        let mut primary_btn = Button::new(label)
-                            .name(access_name)
-                            .kind(Kind::Primary)
-                            .height(38.0);
-                        if let Some(icon) = icon {
-                            primary_btn = primary_btn.icon(icon);
-                        }
-                        if ui
-                            .add_enabled(ready, primary_btn)
-                            .on_hover_text(hover)
-                            .on_disabled_hover_text(why)
-                            .clicked()
-                        {
-                            match primary {
-                                DesktopPrimary::Show => {
-                                    if let Some(i) = live {
-                                        self.sessions[i].proc.show_window(launcher_xid);
-                                    }
-                                }
-                                DesktopPrimary::Connect | DesktopPrimary::TakeOver => {
-                                    self.connect(ui.ctx(), target.clone(), target.clone());
-                                }
-                            }
-                        }
-                        let ending = self
-                            .end_session_job
-                            .as_ref()
-                            .is_some_and(|(d, _)| d == &target);
-                        let label = if ending { "Disconnecting…" } else { "Disconnect" };
-                        let disconnect_name = format!("Disconnect desktop session on {target}");
-                        let disconnect = Button::new(label)
-                            .name(&disconnect_name)
-                            .kind(Kind::Danger)
-                            .height(38.0);
-                        if ui
-                            .add_enabled((busy || mine) && !ending, disconnect)
-                            .on_hover_text("End the session on this desktop, whichever computer is in it")
-                            .on_disabled_hover_text(if ending {
-                                "Disconnecting…"
-                            } else {
-                                "No computer is in a session on this desktop"
-                            })
-                            .clicked()
-                        {
-                            let remote_addr = device
-                                .map(|d| d.node.dns())
-                                .filter(|name| !name.is_empty())
-                                .unwrap_or(&target)
-                                .to_owned();
-                            self.end_session(ui.ctx(), target.clone(), remote_addr);
-                        }
-                        // Mute for this launcher's viewer. Show is the primary when live.
-                        if let Some(i) = live {
-                            let status = self.sessions[i].proc.status();
-                            if status.audio {
-                                let label = if status.muted { "Unmute" } else { "Mute" };
-                                if ui
-                                    .add(Button::new(label).height(38.0))
-                                    .on_hover_text("Ctrl+Alt+M in the session window")
-                                    .clicked()
-                                {
-                                    self.sessions[i].proc.command(if status.muted {
-                                        "unmute"
-                                    } else {
-                                        "mute"
-                                    });
-                                }
-                            }
-                        }
-                    }
-                    if (manual || device.is_some())
-                        && ui.add(Button::new("Power…").height(38.0)).clicked()
-                    {
-                        self.open_power_dialog(target.clone(), device);
-                    }
-                    let remote_hosting_state = match state {
-                        Some(AppState::Ready | AppState::Busy) => Some(true),
-                        Some(AppState::NotHosting) => Some(false),
-                        _ => None,
-                    };
-                    // Local hosting is controlled from the sidebar host card.
-                    if !local
-                        && let Some(is_hosting) = remote_hosting_state
-                    {
-                        let enable = !is_hosting;
-                        let changing_this = self
-                            .remote_host_job
-                            .as_ref()
-                            .is_some_and(|(d, _, _)| d == &target);
-                        let busy = self.remote_host_job.is_some();
-                        let label = match &self.remote_host_job {
-                            Some((d, true, _)) if d == &target => "Starting…",
-                            Some((d, false, _)) if d == &target => "Stopping…",
-                            _ if enable => "Start hosting",
-                            _ => "Stop hosting",
-                        };
-                        let hover = if enable {
-                            "Enable Computer Link hosting on this device"
-                        } else {
-                            "Disable Computer Link hosting on this device"
-                        };
-                        let button = Button::new(label).height(38.0);
-                        if ui
-                            .add_enabled(!busy, button)
-                            .on_hover_text(hover)
-                            .on_disabled_hover_text(if changing_this {
-                                "Updating hosting state…"
-                            } else {
-                                "Another hosting change is in progress"
-                            })
-                            .clicked()
-                        {
-                            let remote_addr = device
-                                .map(|d| d.node.dns())
-                                .filter(|name| !name.is_empty())
-                                .unwrap_or(&target)
-                                .to_owned();
-                            self.set_remote_hosting(ui.ctx(), target.clone(), remote_addr, enable);
-                        }
-                    }
-                    ui.add(widgets::switch(&mut self.view_only, "View only"))
-                        .on_hover_text("Watch without sending keyboard or mouse input");
-                    // Label + Work/Game (~200) or Connect-over trio (~410):
-                    // reserve the whole group so a mid-row leftover never clips
-                    // the segmented control at the min window width.
-                    keep_together(ui, 200.0);
-                    ui.label(RichText::new("Mode").color(theme::MUTED))
-                        .on_hover_text("Saved per device");
-                    let mut mode = self.profile_for(&target);
-                    let previous_mode = mode;
-                    widgets::segmented(
-                        ui,
-                        &mut mode,
-                        "Mode",
-                        &[
-                            (
-                                Profile::Work,
-                                "Work",
-                                "Sharp text and UI clarity, using available bandwidth for clean redraws",
-                            ),
-                            (
-                                Profile::Game,
-                                "Game",
-                                "Lowest input-to-photon latency, borderless fullscreen with captured relative mouse for 3D games, and game controller forwarding",
-                            ),
-                        ],
-                    );
-                    if mode != previous_mode {
-                        self.set_profile_for(&target, mode);
-                    }
-                    if mode == Profile::Game {
-                        ui.add(widgets::switch(&mut self.game_fullscreen, "Fullscreen"))
-                            .on_hover_text(
-                                "Start Game sessions in borderless fullscreen (Ctrl+Alt+F toggles anytime)",
-                            );
-                    }
-                    keep_together(ui, 220.0);
-                    ui.label(RichText::new("FPS").color(theme::MUTED))
-                        .on_hover_text(
-                            "Saved per device. Auto keeps today's Game/hardware behavior; \
-                             60 always asks for 60; 120 asks for 120 when the decoder can. \
-                             The host still clamps by path and mode.",
-                        );
-                    let mut fps = self.fps_for(&target);
-                    let previous_fps = fps;
-                    widgets::segmented(
-                        ui,
-                        &mut fps,
-                        "FPS",
-                        &[
-                            (
-                                FpsPreference::Auto,
-                                FpsPreference::Auto.label(),
-                                "Ask for 120 in Game with a hardware decoder; otherwise 60",
-                            ),
-                            (
-                                FpsPreference::Fps60,
-                                FpsPreference::Fps60.label(),
-                                "Always request 60 fps",
-                            ),
-                            (
-                                FpsPreference::Fps120,
-                                FpsPreference::Fps120.label(),
-                                "Request 120 fps when the decoder can; the host still clamps",
-                            ),
-                        ],
-                    );
-                    if fps != previous_fps {
-                        self.set_fps_for(&target, fps);
-                    }
-                    if let Some(effective) = self.live_desktop_fps(&target) {
-                        let clamped = fps == FpsPreference::Fps120 && effective + 0.5 < 120.0;
-                        let note = format!("Effective {effective:.0} fps");
-                        let response = ui.label(RichText::new(note).color(theme::MUTED));
-                        if clamped {
-                            response.on_hover_text(
-                                "The host clamped this below 120 by path, mode, or decoder",
-                            );
-                        }
-                    }
-                    self.picture_controls(ui);
-                    if let Some(device) = device.filter(|device| device.displays.screens.len() > 1)
-                    {
-                        self.monitor_picker(ui, &target, device);
-                    }
-                    keep_together(ui, 410.0);
-                    ui.label(RichText::new("Connect over").color(theme::MUTED))
-                        .on_hover_text("Shared with this device, which uses it to connect back");
-                    let route = self.route;
-                    widgets::segmented(
-                        ui,
-                        &mut self.route,
-                        "Connect over",
-                        &[
-                            (
-                                Route::Auto,
-                                "Auto",
-                                "Stream over your LAN when both computers share a subnet, \
-                                 otherwise over Tailscale",
-                            ),
-                            (
-                                Route::Lan,
-                                "LAN only",
-                                "Stream over your LAN. Fails instead of using Tailscale",
-                            ),
-                            (
-                                Route::Tailscale,
-                                "Tailscale only",
-                                "Always stream through Tailscale",
-                            ),
-                        ],
-                    );
-                    if self.route != route {
-                        self.choose_route(ui.ctx());
-                    }
-                    // Keep the pair on one wrap line so Terminal stays beside Files.
-                    keep_together(ui, 320.0);
-                    let file_label = if active_transfers > 0 {
-                        format!("File transfers ({active_transfers})")
-                    } else {
-                        "File transfers".to_owned()
-                    };
-                    let files_btn = Button::new(&file_label)
-                        .icon(Icon::Folder)
-                        .kind(Kind::Outline)
-                        .height(38.0);
-                    if ui
-                        .add_enabled(can_share && !target.is_empty(), files_btn)
-                        .on_hover_text(
-                            "Open the two-pane file browser to send, get, or sync folders 1-to-1",
-                        )
-                        .on_disabled_hover_text("Select an online hosting device first")
-                        .clicked()
-                    {
-                        self.open_two_pane(ui.ctx(), target.clone());
-                    }
-                    let open = self.terminal.open;
-                    let terminal_ready = device.is_some_and(super::terminal::can_open);
-                    let terminal = Button::new("Terminal")
-                        .icon(Icon::Terminal)
-                        .kind(if open { Kind::Normal } else { Kind::Outline })
-                        .height(38.0);
-                    let terminal_click = ui
-                        .add_enabled(terminal_ready, terminal)
-                        .on_hover_text("Open a shell on the selected computer")
-                        .on_disabled_hover_text("Select an online Tailscale device first");
-                    // Custom buttons allocate their own click sense; ignore clicks
-                    // while the control is disabled.
-                    if terminal_ready && terminal_click.clicked() {
-                        self.terminal.toggle(ui.ctx());
-                    }
-                });
-                // Rarely changed, so folded away. The heading says when
-                // something isn't the default.
-                let mut changed = Vec::new();
-                if self.remote_port != crate::proto::DEFAULT_PORT {
-                    changed.push(format!("port {}", self.remote_port));
-                }
-                let decoder = self.decoder.trim();
-                if !decoder.is_empty() {
-                    let name = media::codec_name(decoder).unwrap_or(decoder);
-                    changed.push(format!("{name} decoder"));
-                }
-                let heading = if changed.is_empty() {
-                    "Advanced".to_owned()
-                } else {
-                    format!("Advanced · {}", changed.join(", "))
-                };
-                let heading = RichText::new(heading).small().color(theme::MUTED);
-                egui::CollapsingHeader::new(heading)
-                    .id_salt("connection_advanced")
-                    .show(ui, |ui| {
-                        ui.horizontal_wrapped(|ui| {
-                            ui.spacing_mut().item_spacing.x = 10.0;
-                            port_setting(ui, "Remote port", &mut self.remote_port);
-                            let decoders =
-                                self.capabilities.as_ref().map_or(&[][..], |c| &c.decoders);
-                            keep_together(ui, 260.0);
-                            codec_setting(ui, "Decoder", &mut self.decoder, decoders);
-                        });
-                    });
-            });
-    }
-
-    /// Contrast and color for this computer's viewer. A change reaches a session
-    /// that is already open.
-    fn picture_controls(&mut self, ui: &mut Ui) {
-        let mut picture = self.picture;
-        keep_together(ui, 520.0);
-        ui.label(RichText::new("Picture").color(theme::MUTED))
-            .on_hover_text(
-                "Contrast and color on this computer. OpenGL applies this on the video sink \
-                 with no extra queue, and an open session updates immediately",
-            );
-        ui.add(widgets::switch(&mut picture.contrast, "Contrast"))
-            .on_hover_text("Raise contrast. Subtle is 1.025, Strong is 1.08");
-        ui.add(widgets::switch(&mut picture.color, "Color"))
-            .on_hover_text("Raise saturation. Subtle is 1.04, Strong is 1.12");
-        let adjustable = picture.contrast || picture.color;
-        let subtle = if adjustable {
-            "Small lift: contrast 1.025, color 1.04"
-        } else {
-            "Turn on Contrast or Color to use this"
-        };
-        let strong = if adjustable {
-            "Larger lift: contrast 1.08, color 1.12"
-        } else {
-            "Turn on Contrast or Color to use this"
-        };
-        ui.add_enabled_ui(adjustable, |ui| {
-            widgets::segmented(
-                ui,
-                &mut picture.strength,
-                "Picture strength",
-                &[
-                    (media::PictureStrength::Subtle, "Subtle", subtle),
-                    (media::PictureStrength::Strong, "Strong", strong),
-                ],
-            );
-        });
-        if picture != self.picture {
-            self.picture = picture;
-            self.push_picture();
-        }
-    }
-
-    /// Monitor menu for a host that reported more than one screen.
-    fn monitor_picker(&mut self, ui: &mut Ui, target: &str, device: &Device) {
-        let screens = &device.displays.screens;
-        let saved = self.monitor_for(target);
-        // Only clear when the host reported a non-empty list that no longer
-        // includes the saved name. An empty probe must not wipe the preference.
-        if !screens.is_empty()
-            && saved
-                .as_ref()
-                .is_some_and(|name| screens.iter().all(|screen| &screen.name != name))
-        {
-            self.set_monitor_for(target, None);
-        }
-        let saved = self.monitor_for(target);
-        let label = |screen: &crate::proto::HostDisplay| {
-            let name = crate::displays::friendly_name(screen);
-            if screen.primary {
-                format!("{name} {}x{}, primary", screen.width, screen.height)
-            } else {
-                format!("{name} {}x{}", screen.width, screen.height)
-            }
-        };
-        let caption = if let Some(name) = saved.as_deref()
-            && let Some(screen) = screens.iter().find(|screen| screen.name == name)
-        {
-            label(screen)
-        } else if device.displays.whole {
-            "All displays".to_string()
-        } else {
-            "Default".to_string()
-        };
-        keep_together(ui, 280.0);
-        ui.label(RichText::new("Monitor").color(theme::MUTED))
-            .on_hover_text(
-                "Which screen to capture. Also set by clicking a display under Choose Monitor.",
-            );
-        let mut chosen = saved.clone();
-        let response = egui::ComboBox::from_id_salt(("host-monitor", target))
-            .width(240.0)
-            .selected_text(caption)
-            .show_ui(ui, |ui| {
-                if device.displays.whole {
-                    ui.selectable_value(&mut chosen, None, "All displays");
-                }
-                for screen in screens {
-                    ui.selectable_value(&mut chosen, Some(screen.name.clone()), label(screen));
-                }
-            });
-        let hover = if device.displays.whole {
-            "All displays captures the whole desktop. A named monitor captures only that screen."
-        } else {
-            "Default is the monitor this computer already captures. Pick one to choose."
-        };
-        response.response.on_hover_text(hover);
-        if chosen != saved {
-            self.set_monitor_for(target, chosen);
-        }
-    }
-
-    fn sessions_card(&mut self, ui: &mut Ui, launcher_xid: Option<u32>, compact: bool) {
-        let mut dismiss = None;
-        widgets::card(ui, None, |ui| {
-            let count = self.sessions.iter().filter(|s| !s.is_transfer()).count();
-            let desktop = self
-                .sessions
-                .iter_mut()
-                .any(|s| s.is_desktop() && s.proc.running());
-            // Inline chips need a wide header. The device column keeps the
-            // info icon; a folded window wraps the chips under the heading.
-            let inline_shortcuts = desktop && !compact && ui.available_width() >= SIDEBAR_FROM;
-            widgets::card_header(
-                ui,
-                None,
-                "Sessions",
-                |_| {},
-                |ui| {
-                    if count > 0 {
-                        ui.label(RichText::new(count.to_string()).color(theme::FAINT));
-                    }
-                    if desktop {
-                        let small = |text: &str| RichText::new(text).small().color(theme::FAINT);
-                        ui.spacing_mut().item_spacing.x = 6.0;
-                        ui.add_space(8.0);
-                        let tip = format!(
-                            "{SHORTCUTS}.\nDrop files on a session window to send them to that host."
-                        );
-                        widgets::icon(ui, Icon::Info, 14.0, theme::FAINT);
-                        ui.label(small("Shortcuts")).on_hover_text(&tip);
-                        if inline_shortcuts {
-                            for (keys, action) in KEYS {
-                                ui.add_space(4.0);
-                                widgets::key(ui, keys);
-                                ui.label(small(action));
-                            }
-                        }
-                    }
-                },
-            );
-            if desktop && !inline_shortcuts && !compact {
-                let small = |text: &str| RichText::new(text).small().color(theme::FAINT);
-                egui::Frame::new()
-                    .inner_margin(Margin {
-                        left: 14,
-                        right: 14,
-                        top: 2,
-                        bottom: 8,
-                    })
-                    .show(ui, |ui| {
-                        ui.horizontal_wrapped(|ui| {
-                            ui.spacing_mut().item_spacing = vec2(8.0, 4.0);
-                            for (keys, action) in KEYS {
-                                widgets::key(ui, keys);
-                                ui.label(small(action));
-                            }
-                        });
-                    });
-            }
-            let mut row_index = 0usize;
-            for (i, session) in self.sessions.iter_mut().enumerate() {
-                if session.is_transfer() {
-                    continue;
-                }
-                if row_index > 0 {
-                    widgets::rule(ui);
-                }
-                row_index += 1;
-                if session_row(ui, session, launcher_xid) {
-                    dismiss = Some(i);
-                }
-            }
-        });
-        if let Some(i) = dismiss {
-            self.sessions.remove(i);
-        }
-    }
 }
 
 /// Whether Tailscale is connected and as whom. Clicking it opens the
 /// Tailscale configuration dialog. Narrower than 1000 points it leaves out
 /// the address, and narrower than 700 the "Tailscale" label.
-fn tailscale_chip(ui: &mut Ui, net: &Network, width: f32) -> bool {
+pub(super) fn tailscale_chip(ui: &mut Ui, net: &Network, width: f32) -> bool {
     let frame = egui::Frame::new()
         .stroke(Stroke::new(
             1.0,
@@ -2175,7 +595,7 @@ fn tailscale_chip(ui: &mut Ui, net: &Network, width: f32) -> bool {
 
 impl Gui {
     /// Live stream fps for this launcher's desktop session on `device`, if any.
-    fn live_desktop_fps(&mut self, device: &str) -> Option<f64> {
+    pub(super) fn live_desktop_fps(&mut self, device: &str) -> Option<f64> {
         self.sessions.iter_mut().find_map(|session| {
             (session.device == device && session.is_desktop() && session.proc.running())
                 .then(|| session.proc.status().stream_stats.map(|s| s.fps))
@@ -2185,7 +605,11 @@ impl Gui {
 
     /// Watches `device`'s load, or stops when `None`, and returns the latest
     /// reading. A new route or port reconnects.
-    fn follow_load(&mut self, ctx: &egui::Context, device: Option<&str>) -> Option<load::Reading> {
+    pub(super) fn follow_load(
+        &mut self,
+        ctx: &egui::Context,
+        device: Option<&str>,
+    ) -> Option<load::Reading> {
         let Some(device) = device else {
             self.load = None;
             return None;
@@ -2215,101 +639,6 @@ impl Gui {
     }
 }
 
-/// The selected device's name, system, address and hosting state.
-fn device_summary(
-    ui: &mut Ui,
-    target: &str,
-    manual: bool,
-    device: Option<&Device>,
-    state: Option<&AppState>,
-    local: bool,
-) {
-    let width = ui.available_width();
-    ui.allocate_ui_with_layout(
-        vec2(width, 46.0),
-        Layout::right_to_left(Align::Center),
-        |ui| {
-            if let Some(state) = state {
-                let (label, color, fill) = state_style(state);
-                let pill = widgets::pill(ui, label, color, fill);
-                if let AppState::Refused(why) = state {
-                    pill.on_hover_text(why);
-                }
-            } else if local {
-                // Fallback when Tailscale has not listed this machine yet.
-                widgets::pill(ui, "This computer", theme::ACCENT, theme::ACCENT_SOFT);
-            } else if manual {
-                widgets::pill(ui, "Manual address", theme::MUTED, theme::RAISED);
-            }
-            ui.with_layout(Layout::left_to_right(Align::Center), |ui| {
-                let symbol = device.map_or(Icon::Monitor, |d| device_icon(&d.node.os));
-                widgets::tile(ui, symbol, 46.0, theme::ACCENT_SOFT, theme::ACCENT);
-                ui.add_space(6.0);
-                ui.vertical(|ui| {
-                    ui.spacing_mut().item_spacing.y = 1.0;
-                    let title = if target.is_empty() {
-                        "Select a device"
-                    } else if local && device.is_none() {
-                        "This computer"
-                    } else {
-                        target
-                    };
-                    let title = RichText::new(title).font(theme::semibold(20.0));
-                    ui.add(egui::Label::new(title).truncate());
-                    ui.horizontal(|ui| {
-                        ui.spacing_mut().item_spacing.x = 14.0;
-                        let muted = |text: String| RichText::new(text).color(theme::MUTED);
-                        if let Some(d) = device {
-                            ui.label(muted(os_name(&d.node.os).to_owned()));
-                            if let Some(ip) = d.node.ipv4() {
-                                ui.label(muted(ip.to_string()).monospace());
-                            }
-                            if d.node.online {
-                                let (path, color) = path_label(&d.node.path());
-                                let color = if color == theme::AMBER {
-                                    color
-                                } else {
-                                    theme::MUTED
-                                };
-                                // Same short wording as the device list. The old
-                                // "Tailscale path: …" prefix truncated away the
-                                // Direct / Relay value in the card subtitle.
-                                let text = RichText::new(&path).color(color);
-                                let label = ui.add(egui::Label::new(text).truncate());
-                                let hover = match d.node.path() {
-                                    tailnet::Path::Relay(_) => {
-                                        "Traffic goes through a Tailscale relay, which adds delay. The path stays encrypted"
-                                    }
-                                    tailnet::Path::Direct(_) => {
-                                        "Direct Tailscale path (peer-to-peer)."
-                                    }
-                                    tailnet::Path::Unknown => {
-                                        "Tailscale has not reported a path to this computer yet."
-                                    }
-                                };
-                                label.on_hover_text(hover);
-                            }
-                            build_label(ui, d);
-                        } else if local {
-                            ui.label(muted(
-                                "Choose Monitor arranges this computer's displays.".to_owned(),
-                            ));
-                        } else if manual {
-                            ui.label(muted("Typed address".to_owned()));
-                        } else {
-                            // "List" is wrong in a narrow window, where devices are a menu.
-                            ui.label(muted(
-                                "Pick a computer, or type its Tailscale name or address."
-                                    .to_owned(),
-                            ));
-                        }
-                    });
-                });
-            });
-        },
-    );
-}
-
 fn route_badge(route: &str, relayed: bool) -> Option<(&str, Color32, Color32)> {
     match route {
         "" => None,
@@ -2328,28 +657,19 @@ fn session_action(running: bool, desktop: bool) -> (&'static str, Kind) {
     }
 }
 
-/// Row height in the device column. Show and Mute sit under the name; a
-/// single Dismiss or Stop stays on the name's row.
-fn sidebar_row_height(session: &Session) -> f32 {
-    let running = session.proc.child.is_some() && session.proc.exited.is_none();
-    let status = session.proc.status();
-    let desktop = running && session.is_desktop();
-    if desktop && (!status.route.is_empty() || status.audio) {
-        SESSION_ROW + SESSION_BUTTONS
-    } else {
-        SESSION_ROW
-    }
-}
-
 enum ColumnCommand {
     Show,
     Mute,
     Primary,
 }
 
-/// A session row for the device column. Show and Mute move under the name
+/// A session in the dock. Show and Mute move under the name
 /// when they would cover it.
-fn session_row_column(ui: &mut Ui, session: &mut Session, launcher_xid: Option<u32>) -> bool {
+pub(super) fn session_row_column(
+    ui: &mut Ui,
+    session: &mut Session,
+    launcher_xid: Option<u32>,
+) -> bool {
     let running = session.proc.running();
     let status = session.proc.status();
     let state = session.proc.display_state(running, &status);
@@ -2516,178 +836,6 @@ fn session_row_column(ui: &mut Ui, session: &mut Session, launcher_xid: Option<u
             .command(if status.muted { "unmute" } else { "mute" });
     }
     if primary {
-        if running {
-            session.proc.stop();
-        } else {
-            return true;
-        }
-    }
-    false
-}
-
-/// One outgoing session. Returns whether a finished one was dismissed.
-fn session_row(ui: &mut Ui, session: &mut Session, launcher_xid: Option<u32>) -> bool {
-    if ui.available_width() < SESSION_COLUMN_FROM {
-        return session_row_column(ui, session, launcher_xid);
-    }
-    let running = session.proc.running();
-    let status = session.proc.status();
-    let state = session.proc.display_state(running, &status);
-    let waiting = state.starts_with("Connecting") || state.starts_with("No shared");
-    let (rect, response) = widgets::row(ui, SESSION_ROW, Sense::hover());
-    let painter = ui.painter();
-    let middle = rect.center().y;
-    let dot = if !running {
-        theme::FAINT
-    } else if waiting {
-        theme::AMBER
-    } else {
-        theme::GREEN
-    };
-    painter.circle_filled(pos2(rect.left() + 18.0, middle), 4.0, dot);
-
-    let (action, kind) = session_action(running, session.is_desktop());
-    let button = Button::new(action).kind(kind);
-    let button_size = vec2(button.width(ui), 28.0);
-    let button_rect = Rect::from_min_size(
-        pos2(rect.right() - 14.0 - button_size.x, middle - 14.0),
-        button_size,
-    );
-
-    let name_x = rect.left() + 34.0;
-    let name_width = (rect.width() * 0.26).clamp(110.0, 260.0);
-    widgets::text(
-        painter,
-        pos2(name_x, middle - 9.0),
-        Align2::LEFT_CENTER,
-        session.device.clone(),
-        theme::semibold(13.0),
-        if running { theme::TEXT } else { theme::MUTED },
-        name_width,
-    );
-    let mode = if status.size.is_empty() {
-        session.mode.to_owned()
-    } else {
-        format!("{} · {}", session.mode, status.size)
-    };
-    widgets::text(
-        painter,
-        pos2(name_x, middle + 10.0),
-        Align2::LEFT_CENTER,
-        mode,
-        theme::regular(11.5),
-        theme::MUTED,
-        name_width,
-    );
-
-    let desktop = running && session.is_desktop();
-    let mut controls_left = button_rect.left();
-    let mut place_control = |label| {
-        let button = Button::new(label);
-        let size = vec2(button.width(ui), 28.0);
-        controls_left -= 8.0 + size.x;
-        let rect = Rect::from_min_size(pos2(controls_left, middle - 14.0), size);
-        (button, rect)
-    };
-    let mute = (desktop && status.audio)
-        .then(|| place_control(if status.muted { "Unmute" } else { "Mute" }));
-    let show = (desktop && !status.route.is_empty()).then(|| place_control("Show"));
-
-    // Stream numbers, from the right.
-    let mut right = controls_left - 20.0;
-    let stats = stream_stats(status.stream_stats);
-    if running && rect.width() >= 700.0 {
-        for (value, unit) in stats.iter().rev() {
-            let unit = widgets::text(
-                painter,
-                pos2(right, middle + 1.0),
-                Align2::RIGHT_CENTER,
-                *unit,
-                theme::regular(11.5),
-                theme::MUTED,
-                60.0,
-            );
-            let value = widgets::text(
-                painter,
-                pos2(unit.left() - 4.0, middle),
-                Align2::RIGHT_CENTER,
-                value,
-                theme::mono(12.5),
-                theme::TEXT,
-                60.0,
-            );
-            right = value.left() - 16.0;
-        }
-    }
-
-    let state_x = name_x + name_width + 14.0;
-    let badge = route_badge(&status.route, status.relayed);
-    let badge_width = if badge.is_some() { 104.0 } else { 0.0 };
-    let state_width = right - state_x - badge_width;
-    let second = !status.files.is_empty();
-    let state_y = if second { middle - 9.0 } else { middle };
-    let drawn = widgets::text(
-        painter,
-        pos2(state_x, state_y),
-        Align2::LEFT_CENTER,
-        state.clone(),
-        theme::regular(12.5),
-        if running { theme::TEXT } else { theme::MUTED },
-        state_width,
-    );
-    if let Some((label, color, fill)) = badge
-        && state_width > 40.0
-    {
-        let left = pos2(drawn.right() + 8.0, state_y);
-        widgets::paint_badge(painter, left, label, color, fill);
-    }
-    if second {
-        widgets::text(
-            painter,
-            pos2(state_x, middle + 10.0),
-            Align2::LEFT_CENTER,
-            status.files.clone(),
-            theme::regular(11.5),
-            theme::MUTED,
-            right - state_x,
-        );
-    }
-
-    // The full text, for anything cut off above.
-    let details = [state.as_str(), &status.stats, &status.files]
-        .into_iter()
-        .filter(|line| !line.is_empty())
-        .collect::<Vec<_>>()
-        .join("\n");
-    if !details.is_empty() {
-        response.on_hover_text(details);
-    }
-    if let Some((button, rect)) = show
-        && widgets::place(ui, rect, button)
-            .on_hover_text(format!(
-                "Ask the system to show {}'s session window",
-                session.device
-            ))
-            .clicked()
-    {
-        session.proc.show_window(launcher_xid);
-    }
-    if let Some((button, rect)) = mute
-        && widgets::place(ui, rect, button)
-            .on_hover_text("Ctrl+Alt+M in the session window")
-            .clicked()
-    {
-        session
-            .proc
-            .command(if status.muted { "unmute" } else { "mute" });
-    }
-    let response = widgets::place(ui, button_rect, button);
-    let response = if desktop {
-        response.on_hover_text("Ctrl+Alt+Q in the session window")
-    } else {
-        response
-    };
-    if response.clicked() {
         if running {
             session.proc.stop();
         } else {
@@ -3181,27 +1329,9 @@ pub(super) fn codec_setting(ui: &mut Ui, label: &str, value: &mut String, candid
         });
 }
 
-/// Starts a new line unless `width` still fits on this one, so a label stays
-/// beside its control.
-fn keep_together(ui: &mut Ui, width: f32) {
-    if ui.available_size_before_wrap().x < width {
-        ui.end_row();
-    } else {
-        ui.separator();
-    }
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
-    use std::time::Duration;
-
-    #[test]
-    fn hardware_watch_follows_can_share_including_a_busy_session() {
-        assert!(watch_hardware(true, "room-pc"));
-        assert!(!watch_hardware(false, "room-pc"));
-        assert!(!watch_hardware(true, ""));
-    }
 
     #[test]
     fn listed_includes_self_under_ready() {
@@ -3270,314 +1400,6 @@ mod tests {
     }
 
     #[test]
-    fn monitor_menu_names_the_saved_screen_when_the_host_has_several() {
-        let ctx = egui::Context::default();
-        theme::apply(&ctx);
-        let mut app = Gui::new(&eframe::CreationContext::_new_kittest(ctx.clone())).unwrap();
-        app.selection.device = "room-pc".into();
-        app.set_monitor_for("room-pc", Some("HDMI-0".into()));
-        let device = Device {
-            node: Node {
-                host_name: "room-pc".into(),
-                online: true,
-                ..Node::default()
-            },
-            app: AppState::Ready,
-            lan: None,
-            commit: None,
-            can_update: false,
-            displays: crate::proto::HostDisplays {
-                whole: true,
-                screens: vec![
-                    crate::proto::HostDisplay {
-                        index: 0,
-                        name: "DP-1".into(),
-                        x: 0,
-                        y: 0,
-                        width: 1920,
-                        height: 1080,
-                        primary: true,
-                    },
-                    crate::proto::HostDisplay {
-                        index: 1,
-                        name: "HDMI-0".into(),
-                        x: 1920,
-                        y: 0,
-                        width: 1920,
-                        height: 1080,
-                        primary: false,
-                    },
-                ],
-            },
-            choose_monitor: false,
-        };
-        let mut output = ctx.run_ui(
-            egui::RawInput {
-                screen_rect: Some(Rect::from_min_size(egui::Pos2::ZERO, vec2(980.0, 420.0))),
-                ..Default::default()
-            },
-            |ui| {
-                app.connection_card(
-                    ui,
-                    Some(&device),
-                    Some(&AppState::Ready),
-                    true,
-                    true,
-                    0,
-                    None,
-                    false,
-                );
-            },
-        );
-        let texts: Vec<_> = output
-            .shapes
-            .iter()
-            .filter_map(|shape| match &shape.shape {
-                egui::Shape::Text(text) => Some(text.galley.job.text.clone()),
-                _ => None,
-            })
-            .collect();
-        output.textures_delta.clear();
-        assert!(
-            texts.iter().any(|text| text == "Monitor"),
-            "the monitor menu should be labelled; got {texts:?}"
-        );
-        assert!(
-            texts.iter().any(|text| text.contains("HDMI-0")),
-            "the saved monitor should be the closed value; got {texts:?}"
-        );
-    }
-
-    #[test]
-    fn stream_stats_label_the_round_trip() {
-        let stats = stream_stats(Some(super::super::StreamStats {
-            fps: 60.0,
-            mbit_per_sec: 12.5,
-            rtt_ms: 240.0,
-        }));
-        assert_eq!(
-            stats,
-            vec![
-                ("60".into(), "fps"),
-                ("12.5".into(), "Mbit/s"),
-                ("240.0".into(), "ms RTT"),
-            ]
-        );
-    }
-
-    #[test]
-    fn activity_bar_shortens_debug_label_when_narrow() {
-        let ctx = egui::Context::default();
-        theme::apply(&ctx);
-        let mut app = Gui::new(&eframe::CreationContext::_new_kittest(ctx.clone())).unwrap();
-        let mut paint = |width: f32| {
-            let mut output = ctx.run_ui(
-                egui::RawInput {
-                    screen_rect: Some(Rect::from_min_size(egui::Pos2::ZERO, vec2(width, 80.0))),
-                    ..Default::default()
-                },
-                |ui| app.activity_bar(ui),
-            );
-            output.textures_delta.clear();
-            output
-                .shapes
-                .iter()
-                .filter_map(|shape| match &shape.shape {
-                    egui::Shape::Text(text) => Some(text.galley.job.text.clone()),
-                    _ => None,
-                })
-                .collect::<Vec<_>>()
-        };
-        let narrow = paint(560.0);
-        assert!(
-            narrow.iter().any(|t| t == "Debug logs"),
-            "narrow texts: {narrow:?}"
-        );
-        assert!(
-            !narrow.iter().any(|t| t == "Debug logs for new sessions"),
-            "narrow texts: {narrow:?}"
-        );
-        let wide = paint(900.0);
-        assert!(
-            wide.iter().any(|t| t == "Debug logs for new sessions"),
-            "wide texts: {wide:?}"
-        );
-    }
-
-    #[test]
-    fn narrow_workspace_opens_this_computer_section() {
-        let ctx = egui::Context::default();
-        ctx.enable_accesskit();
-        let mut app = Gui::new(&eframe::CreationContext::_new_kittest(ctx.clone())).unwrap();
-        let net = Network {
-            me: None,
-            error: None,
-            shields_up: false,
-            devices: Arc::default(),
-            refreshing: false,
-            probe_port: None,
-        };
-        let mut output = ctx.run_ui(
-            egui::RawInput {
-                screen_rect: Some(Rect::from_min_size(egui::Pos2::ZERO, vec2(560.0, 720.0))),
-                ..Default::default()
-            },
-            |ui| app.workspace(ui, &net, "This computer", &[], false, None),
-        );
-        let labels: Vec<_> = output
-            .platform_output
-            .accesskit_update
-            .unwrap()
-            .nodes
-            .into_iter()
-            .filter_map(|(_, node)| node.label().map(str::to_owned))
-            .collect();
-        assert!(
-            labels.iter().any(|label| label == "This computer"),
-            "missing This computer header among {labels:?}"
-        );
-        assert!(
-            labels.iter().any(|label| label == "Computer address"),
-            "address field should be visible when This computer starts open; got {labels:?}"
-        );
-        assert!(
-            labels.iter().any(|label| label == "Filter devices"),
-            "narrow layout should keep the filter (Ctrl+K); got {labels:?}"
-        );
-        let texts: Vec<_> = output
-            .shapes
-            .iter()
-            .filter_map(|shape| match &shape.shape {
-                egui::Shape::Text(text) => Some(text.galley.job.text.clone()),
-                _ => None,
-            })
-            .collect();
-        assert!(
-            texts.iter().any(|text| {
-                text.contains("Pick a computer, or type its Tailscale name or address.")
-            }),
-            "empty selection hint should work for the Device menu; got {texts:?}"
-        );
-        output.textures_delta.clear();
-    }
-
-    #[test]
-    fn device_summary_keeps_tailscale_path_readable() {
-        let ctx = egui::Context::default();
-        theme::apply(&ctx);
-        let device = Device {
-            node: Node {
-                host_name: "wongs-macbook-air".into(),
-                online: true,
-                cur_addr: "100.78.134.53:41641".into(),
-                tailscale_ips: vec!["100.78.134.53".parse().unwrap()],
-                os: "macOS".into(),
-                ..Node::default()
-            },
-            app: AppState::Ready,
-            lan: None,
-            // A commit label sits beside the path and used to crowd it out.
-            commit: Some("7e91f0d000000000000000000000000000000000".into()),
-            can_update: false,
-            displays: crate::proto::HostDisplays::default(),
-            choose_monitor: false,
-        };
-        let mut output = ctx.run_ui(
-            egui::RawInput {
-                // Middle-column width that truncated "Tailscale path: Direct".
-                screen_rect: Some(Rect::from_min_size(egui::Pos2::ZERO, vec2(420.0, 80.0))),
-                ..Default::default()
-            },
-            |ui| {
-                device_summary(
-                    ui,
-                    "wongs-macbook-air",
-                    false,
-                    Some(&device),
-                    Some(&AppState::Ready),
-                    false,
-                );
-            },
-        );
-        output.textures_delta.clear();
-        let texts: Vec<_> = output
-            .shapes
-            .iter()
-            .filter_map(|shape| match &shape.shape {
-                egui::Shape::Text(text) => Some(text.galley.job.text.clone()),
-                _ => None,
-            })
-            .collect();
-        assert!(
-            texts.iter().any(|text| text == "Direct"),
-            "path value should stay readable beside the commit; got {texts:?}"
-        );
-        assert!(
-            texts.iter().any(|text| text == "7e91f0d"),
-            "short commit should stay readable beside the path; got {texts:?}"
-        );
-        assert!(
-            !texts.iter().any(|text| {
-                text.contains("Tailscale pat")
-                    || text.starts_with("Tailscale path:")
-                    || text.starts_with("Runs ")
-            }),
-            "verbose prefixes should not crowd the subtitle; got {texts:?}"
-        );
-    }
-
-    #[test]
-    fn device_menu_closed_value_includes_hosting_state() {
-        let ctx = egui::Context::default();
-        theme::apply(&ctx);
-        let mut app = Gui::new(&eframe::CreationContext::_new_kittest(ctx.clone())).unwrap();
-        app.selection.device = "workshop".into();
-        let device = Device {
-            node: Node {
-                host_name: "workshop".into(),
-                online: true,
-                ..Node::default()
-            },
-            app: AppState::Ready,
-            lan: None,
-            commit: None,
-            can_update: false,
-            displays: crate::proto::HostDisplays::default(),
-            choose_monitor: false,
-        };
-        let net = Network {
-            me: None,
-            error: None,
-            shields_up: false,
-            devices: Arc::new(vec![device]),
-            refreshing: false,
-            probe_port: Some(app.remote_port),
-        };
-        let mut output = ctx.run_ui(
-            egui::RawInput {
-                screen_rect: Some(Rect::from_min_size(egui::Pos2::ZERO, vec2(560.0, 80.0))),
-                ..Default::default()
-            },
-            |ui| app.device_menu(ui, &net),
-        );
-        output.textures_delta.clear();
-        let texts: Vec<_> = output
-            .shapes
-            .iter()
-            .filter_map(|shape| match &shape.shape {
-                egui::Shape::Text(text) => Some(text.galley.job.text.clone()),
-                _ => None,
-            })
-            .collect();
-        assert!(
-            texts
-                .iter()
-                .any(|text| text.contains("workshop") && text.contains("Hosting · ready")),
-            "closed Device menu should show name and hosting state; texts: {texts:?}"
-        );
-    }
-
-    #[test]
     fn no_devices_yet_explains_tailscale_and_refresh() {
         let blank = || Network {
             me: None,
@@ -3624,10 +1446,7 @@ mod tests {
         let mut render = |events| {
             let mut output = ctx.run_ui(
                 egui::RawInput {
-                    screen_rect: Some(Rect::from_min_size(
-                        egui::Pos2::ZERO,
-                        vec2(RAIL_WIDTH, 120.0),
-                    )),
+                    screen_rect: Some(Rect::from_min_size(egui::Pos2::ZERO, vec2(292.0, 120.0))),
                     events,
                     ..Default::default()
                 },
@@ -3673,10 +1492,7 @@ mod tests {
         };
         let mut output = ctx.run_ui(
             egui::RawInput {
-                screen_rect: Some(Rect::from_min_size(
-                    egui::Pos2::ZERO,
-                    vec2(RAIL_WIDTH, 80.0),
-                )),
+                screen_rect: Some(Rect::from_min_size(egui::Pos2::ZERO, vec2(292.0, 80.0))),
                 ..Default::default()
             },
             |ui| app.search_field(ui, &net),
@@ -3717,98 +1533,6 @@ mod tests {
         assert!(
             inside(label),
             "shortcut text {label:?} sticks out of {field:?}"
-        );
-    }
-
-    #[test]
-    fn sidebar_update_targets_its_row_without_selecting_it() {
-        let ctx = egui::Context::default();
-        let mut app = Gui::new(&eframe::CreationContext::_new_kittest(ctx.clone())).unwrap();
-        app.selection.device = "selected".into();
-        let (endpoint, _) = app
-            .rt
-            .block_on(async { crate::net::test_server("127.0.0.1:0".parse().unwrap()).unwrap() });
-        let addr = endpoint.local_addr().unwrap();
-        app.remote_port = addr.port();
-        let server = app.rt.spawn(async move {
-            let conn = endpoint.accept().await.unwrap().await.unwrap();
-            let (mut send, mut recv) = conn.accept_bi().await.unwrap();
-            let hello = crate::proto::read_msg::<crate::proto::Hello>(&mut recv)
-                .await
-                .unwrap()
-                .unwrap();
-            assert!(matches!(hello.request, crate::proto::Request::Update));
-            let reply = crate::proto::Reply::Updated(Some("cafed00d".into()));
-            crate::proto::write_msg(&mut send, &reply).await.unwrap();
-            send.finish().unwrap();
-            let _ = send.stopped().await;
-        });
-        let device = Device {
-            node: Node {
-                host_name: "workshop".into(),
-                tailscale_ips: vec![addr.ip()],
-                online: true,
-                ..Node::default()
-            },
-            app: AppState::Ready,
-            lan: None,
-            commit: None,
-            can_update: true,
-            displays: crate::proto::HostDisplays::default(),
-            choose_monitor: false,
-        };
-
-        let mut button = egui::Pos2::ZERO;
-        for pressed in [None, Some(true), Some(false)] {
-            let events = pressed.map_or_else(Vec::new, |pressed| {
-                vec![
-                    egui::Event::PointerMoved(button),
-                    egui::Event::PointerButton {
-                        pos: button,
-                        button: egui::PointerButton::Primary,
-                        pressed,
-                        modifiers: Default::default(),
-                    },
-                ]
-            });
-            let mut output = ctx.run_ui(
-                egui::RawInput {
-                    screen_rect: Some(Rect::from_min_size(
-                        egui::Pos2::ZERO,
-                        vec2(RAIL_WIDTH, 120.0),
-                    )),
-                    events,
-                    ..Default::default()
-                },
-                |ui| {
-                    button = pos2(ui.max_rect().right() - 37.0, ui.cursor().top() + 21.0);
-                    app.device_row(ui, &device, Some(addr.port()));
-                },
-            );
-            output.textures_delta.clear();
-        }
-        assert_eq!(app.selection.device, "selected");
-        assert_eq!(app.remote_updates.len(), 1);
-        assert_eq!(app.remote_updates[0].addr, addr);
-
-        app.rt.block_on(async {
-            tokio::time::timeout(Duration::from_secs(5), server)
-                .await
-                .unwrap()
-                .unwrap();
-        });
-        // Wait for the request's task to pass the reply back to the launcher.
-        let deadline = std::time::Instant::now() + Duration::from_secs(1);
-        while !app.remote_updates.is_empty() && std::time::Instant::now() < deadline {
-            app.poll_remote_updates();
-            std::thread::yield_now();
-        }
-        assert!(
-            app.log
-                .lock()
-                .unwrap()
-                .iter()
-                .any(|line| line == "workshop: installed Computer Link cafed00")
         );
     }
 

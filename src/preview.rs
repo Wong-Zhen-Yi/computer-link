@@ -1,5 +1,5 @@
 //! A view-only picture of a host's screen, refreshed about once a second,
-//! which the launcher shows for the selected device.
+//! which the launcher shows for each computer that is hosting.
 //!
 //! The host captures one JPEG a second (`media::host_preview`) and sends it on
 //! the control stream of a `Preview` or `LanPreview` connection, or a length
@@ -25,8 +25,8 @@ use crate::peer;
 use crate::proto::{self, Reply, Request};
 
 /// The widest picture a viewer asks for. Wider screens are scaled down on
-/// the host, which keeps 4K screens to a few hundred KB a picture.
-const MAX_WIDTH: u32 = 2560;
+/// the host. The launcher shows several screens at once, none of them large.
+const MAX_WIDTH: u32 = 1280;
 /// How many previews a host serves at once.
 static SLOTS: Semaphore = Semaphore::const_new(4);
 static NEXT_PREVIEW: AtomicU64 = AtomicU64::new(1);
@@ -741,7 +741,7 @@ mod tests {
     #[test]
     fn preview_pipeline_scales_wide_screens() {
         let desc = media::host_preview(MAX_WIDTH);
-        assert!(desc.contains("width=[1,2560]"));
+        assert!(desc.contains("width=[1,1280]"));
         assert!(media::elements(&desc).contains(&"jpegenc".to_string()));
     }
 

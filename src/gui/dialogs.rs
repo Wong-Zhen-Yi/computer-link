@@ -1,4 +1,4 @@
-//! The host settings dialog.
+//! This computer's host settings.
 
 use eframe::egui::{self, RichText};
 
@@ -8,24 +8,8 @@ use super::{Gui, theme};
 use crate::media;
 
 impl Gui {
-    /// A dialog, so Escape or a click beside it closes it, and it stays
-    /// inside the window however small that is.
-    pub(super) fn host_settings_window(&mut self, ctx: &egui::Context) {
-        let (close, dismissed) = widgets::dialog(ctx, "host_settings", 440.0, |ui| {
-            let close = widgets::dialog_header(ui, "Host settings", true);
-            let height = (ctx.content_rect().height() - 160.0).max(160.0);
-            egui::ScrollArea::vertical()
-                .max_height(height)
-                .auto_shrink([false, true])
-                .show(ui, |ui| self.host_options(ui));
-            close
-        });
-        if close || dismissed {
-            self.host_settings = false;
-        }
-    }
-
-    fn host_options(&mut self, ui: &mut egui::Ui) {
+    /// The port, encoder, clipboard and received-files settings.
+    pub(super) fn host_options(&mut self, ui: &mut egui::Ui) {
         let hosting = self.is_hosting();
         #[cfg(any(target_os = "linux", windows, target_os = "macos"))]
         let changing = self.host_job.is_running();
