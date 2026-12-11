@@ -16,55 +16,39 @@
 </head>
 <body>
   <svg hidden>
-    <symbol id="i-back" viewBox="0 0 24 24"><path d="M15 5l-7 7 7 7"/></symbol>
-    <symbol id="i-next" viewBox="0 0 24 24"><path d="M9 6l6 6-6 6"/></symbol>
-    <symbol id="i-reload" viewBox="0 0 24 24"><path d="M19.5 12a7.5 7.5 0 1 1-2.2-5.3L19.5 9M19.5 4v5h-5"/></symbol>
     <symbol id="i-sleep" viewBox="0 0 24 24"><path d="M20 14.5A8.5 8.5 0 0 1 9.5 4 8.5 8.5 0 1 0 20 14.5z"/></symbol>
     <symbol id="i-restart" viewBox="0 0 24 24"><path d="M4.5 12a7.5 7.5 0 1 0 2.2-5.300L4.5 9M4.5 4v5h5"/></symbol>
     <symbol id="i-power" viewBox="0 0 24 24"><path d="M12 3v8M6.7 6.7a7.5 7.5 0 1 0 10.6 0"/></symbol>
     <symbol id="i-settings" viewBox="0 0 24 24"><path d="M4 7h9M19 7h1M4 17h1M11 17h9"/><circle cx="16" cy="7" r="2.5"/><circle cx="8" cy="17" r="2.5"/></symbol>
   </svg>
 
-  <div id="app" data-view="list">
-    <nav id="list" aria-label="Computers">
-      <header>
-        <h1>Computers</h1>
-        <button id="refresh" class="round" type="button" aria-label="Reload computers"><svg class="icon"><use href="#i-reload"/></svg></button>
-      </header>
-      <ul id="rows"></ul>
-      <p id="list-note" role="status">Looking for your computers…</p>
-    </nav>
-
-    <main id="detail">
-      <div id="computer" hidden>
-        <header>
-          <button id="back" class="round" type="button" aria-label="All computers"><svg class="icon"><use href="#i-back"/></svg></button>
-          <div>
-            <h1 id="name"></h1>
-            <p id="state" class="state"><i></i><span></span></p>
-          </div>
-        </header>
-
-        <div id="screens" class="screens" hidden></div>
-        <p id="hint" hidden></p>
-        <button id="connect" class="primary" type="button" hidden></button>
-
-        <dl id="readings" aria-label="Hardware" hidden></dl>
-
-        <ul class="group">
-          <li data-power><button id="sleep" type="button"><svg class="icon"><use href="#i-sleep"/></svg>Sleep</button></li>
-          <li data-power><button id="restart" type="button"><svg class="icon"><use href="#i-restart"/></svg>Restart</button></li>
-          <li data-power><button id="shutdown" class="danger" type="button"><svg class="icon"><use href="#i-power"/></svg>Shut down</button></li>
-        </ul>
-        <ul class="group" id="setup-group">
-          <li><button id="setup" type="button"><svg class="icon"><use href="#i-settings"/></svg>Wake and port settings<svg class="icon chevron"><use href="#i-next"/></svg></button></li>
-        </ul>
-        <p id="relay-note" hidden>This computer runs the panel. While it sleeps or is off, the panel doesn’t work.</p>
-      </div>
-    </main>
-
+  <div id="app">
+    <div id="tabs" role="tablist" aria-label="Computers"></div>
+    <main id="deck"></main>
+    <p id="list-note" role="status">Looking for your computers…</p>
     <p id="toast" role="status" aria-live="polite" hidden></p>
   </div>
+
+  <template id="card">
+    <section class="card" role="tabpanel">
+      <div class="view"><div class="screens"></div></div>
+      <div class="foot">
+        <div class="title">
+          <h1></h1>
+          <p class="state"><i></i><span></span></p>
+        </div>
+        <dl class="readings" aria-label="Hardware"></dl>
+        <p class="hint"></p>
+        <button class="primary connect" type="button"></button>
+        <div class="power">
+          <button type="button" data-action="sleep"><svg class="icon"><use href="#i-sleep"/></svg>Sleep</button>
+          <button type="button" data-action="restart"><svg class="icon"><use href="#i-restart"/></svg>Restart</button>
+          <button type="button" data-action="shutdown"><svg class="icon"><use href="#i-power"/></svg>Shut down</button>
+          <button type="button" data-action="settings"><svg class="icon"><use href="#i-settings"/></svg>Settings</button>
+        </div>
+      </div>
+    </section>
+  </template>
 
   <dialog id="confirm" aria-labelledby="confirm-title" aria-describedby="confirm-note">
     <h2 id="confirm-title"></h2>

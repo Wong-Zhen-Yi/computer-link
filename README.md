@@ -685,11 +685,12 @@ cl monitors identify room-pc
    The HTTP link uses the computer’s Tailscale IPv4 address, so MagicDNS and
    Tailscale DNS can be off. Tailscale’s WireGuard tunnel encrypts the traffic,
    and whois on the connection is the access check (same account, untagged device).
-4. Choose a computer. Its page shows whether it is online, hosting or in use,
-   its screens, and light hardware readings (CPU, GPU, memory, power) while
-   hosting. Use Wake, Sleep, Restart or Shut down as needed. **Wake and port
-   settings** holds the Wake-on-LAN MAC address and Computer Link port. On an
-   iPad the list of computers stays beside the one you chose.
+4. Each computer has its own page. Swipe sideways, or tap a name at the top, to
+   change computer. The page shows whether it is online, hosting or in use, a
+   picture of its screens, and light hardware readings (CPU, GPU, memory, power)
+   while hosting. Use Wake, Sleep, Restart or Shut down as needed. **Settings**
+   holds the Wake-on-LAN MAC address and Computer Link port. A desktop in use
+   shows its screens without pictures.
    Any phone on your Tailscale account can open the panel. It is
    reachable only from this computer's Tailscale address, not from the LAN or
    the public internet.
@@ -698,12 +699,12 @@ For Sleep, Restart and Shut down, set up the power service with `cl config` on e
 target. It runs independently of desktop hosting. **Stop hosting** and
 **Host at sign-in** control desktop hosting and file transfers. To run the
 power service in the foreground, use `cl power-agent`. If the target uses
-a custom Computer Link port, enter it under **Connection settings**. If upgrading from
+a custom Computer Link port, enter it under **Settings** on its page. If upgrading from
 a build that served the phone panel through the desktop host, restart that
 old host once to release the TCP port.
 
 For Wake, open the panel on a second Computer Link computer that stays awake on the target’s LAN.
-Enter the target’s wired adapter MAC address under **Connection settings**.
+Enter the target’s wired adapter MAC address under **Settings** on its page.
 That relay sends the Wake-on-LAN packet, including when the phone is away from
 home. The relay's panel goes offline when the relay sleeps, restarts or shuts down.
 Run `cl config` on the relay if its firewall blocks TCP access to the host port.
@@ -716,8 +717,9 @@ want. The desktop opens in the browser: no app, certificate or pairing.
 Connecting takes over from whoever is using that computer's desktop, as it does
 from another computer.
 
-An iPhone starts as a **trackpad** and an iPad with **direct touch**. The button
-in the toolbar switches between them.
+An iPhone starts with a **trackpad** under the picture and an iPad with **direct
+touch**. The trackpad button in the toolbar shows or hides the trackpad; while
+it's hidden, touch the picture itself.
 
 - **Trackpad:** drag one finger to move the pointer and tap to click. Tap, then
   touch again and drag, to drag something.
@@ -725,10 +727,10 @@ in the toolbar switches between them.
   drag something, or let go to right-click. An Apple Pencil draws.
 - In both, tap with two fingers to right-click, drag two fingers to scroll and
   pinch to zoom.
-- **More** has shortcuts for that computer, such as Copy or Task Manager.
-- **Keyboard** opens the on-screen keyboard with a row of extra keys. Tap
-  **Ctrl**, **Alt**, **Shift** or **Win** once for the next key, or twice to
-  hold it.
+- **Keyboard** opens the device's own keyboard, with a row of the keys it lacks
+  above it. Tap **Ctrl**, **Alt**, **Shift** or **Win** once for the next key,
+  or twice to hold it.
+- **⋯** has shortcuts for that computer, such as Copy or Task Manager.
 - Add the panel to the Home Screen to use it without the browser's bars.
 
 Game controllers, the clipboard and files aren't available there yet.

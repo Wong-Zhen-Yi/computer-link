@@ -17,8 +17,9 @@ html, body {
   height: 100%;
   display: flex;
   flex-direction: column;
-  padding: var(--top) var(--right) 0 var(--left);
+  padding-top: var(--top);
 }
+.round { flex: none; width: 44px; padding: 0; border-radius: 50%; display: grid; place-items: center; }
 
 /* ---------------------------------------------------------------- Picture */
 
@@ -52,39 +53,39 @@ html, body {
 }
 #state { max-width: 26rem; overflow-wrap: anywhere; }
 
-/* ----------------------------------------------------------- Bar and keys */
+/* -------------------------------------------------- Bar, trackpad, keyboard */
 
-#bar {
-  flex: none;
-  display: flex;
-  padding: 2px 4px max(4px, var(--bottom));
-  margin: 0 calc(-1 * var(--right)) 0 calc(-1 * var(--left));
-  background: var(--bar);
-}
-#bar button {
-  flex: 1;
-  display: flex;
-  flex-direction: column;
-  align-items: center;
-  justify-content: center;
-  gap: 1px;
-  min-width: 44px;
-  min-height: 52px;
-  padding: 0 2px;
-  background: none;
-  color: var(--muted);
-  font-size: 11px;
-}
-#bar button:active { background: var(--hover); color: var(--text); }
+#bar { flex: none; display: flex; align-items: center; gap: 6px; padding: 5px max(8px, var(--right)) 5px max(8px, var(--left)); background: var(--bar); }
+.bare #bar { padding-bottom: max(5px, var(--bottom)); }
+#bar .round { background: none; }
+#bar .round:active, #bar [aria-pressed="true"] { background: var(--selected); }
+#tabs { flex: 1; min-width: 0; display: flex; gap: 4px; overflow-x: auto; scrollbar-width: none; }
+#tabs::before, #tabs::after { content: ""; margin: auto; }
+#tabs button { flex: none; min-height: 40px; padding: 0 .7rem; background: none; color: var(--muted); font-size: .9rem; white-space: nowrap; }
+#tabs [aria-current] { background: var(--selected); color: var(--text); }
+#choose { display: none; }
 
-#keys { flex: none; display: flex; gap: 6px; padding: 6px max(6px, var(--right)) 6px max(6px, var(--left)); margin: 0 calc(-1 * var(--right)) 0 calc(-1 * var(--left)); background: var(--bar); }
-#keys button { flex: 0 0 auto; padding: 0 .75rem; font-size: 16px; touch-action: pan-x; }
-#keys > div { display: flex; gap: 6px; overflow-x: auto; scrollbar-width: none; }
+#pad { flex: none; margin: 4px 10px calc(var(--bottom) + 10px); border: 1px solid var(--line); border-radius: 22px; background: var(--raised); touch-action: none; }
+#pad[data-down] { background: #20242a; }
+#app:not(.pad) #pad { display: none; }
+
+/* Keys the device's own keyboard lacks, above it. */
+#keys { flex: none; display: flex; gap: 6px; padding: 0 max(6px, var(--right)) 6px max(6px, var(--left)); overflow-x: auto; scrollbar-width: none; background: var(--bar); }
+#keys button { flex: none; padding: 0 .75rem; font-size: 16px; touch-action: pan-x; }
+#done { display: none; }
 #keys [data-state="armed"], #keys [data-state="locked"] { background: var(--accent); color: var(--ink); }
 #keys [data-state="locked"] { box-shadow: inset 0 -4px #fff; }
-.typing #bar { display: none; }
+.typing #bar { padding-bottom: 5px; }
 /* An iPad with a keyboard attached has no on-screen one to sit on. */
 .typing:not(.covered) #keys { padding-bottom: max(6px, var(--bottom)); }
+
+/* An iPhone held upright: the picture on top, like a laptop's screen, and the
+   trackpad in the space below it. */
+@media (max-width: 699px) and (max-aspect-ratio: 1/1) {
+  #app.pad { background: var(--bar); }
+  .pad #stage { flex: 0 0 auto; height: min(100vw / var(--aspect, 1.78), 50%); background: #000; }
+  .pad #pad { flex: 1; min-height: 0; }
+}
 
 /* Kept on screen, or iOS scrolls the page to reach it. */
 #typing { position: absolute; top: 40%; left: 0; width: 1px; height: 1px; padding: 0; border: 0; opacity: 0; font-size: 16px; resize: none; pointer-events: none; }
@@ -92,9 +93,6 @@ html, body {
 /* ----------------------------------------------------------------- Sheets */
 
 dialog .screens { --max-height: 220px; margin-top: 1rem; }
-.switch { display: grid; grid-template-columns: 1fr 1fr; margin-top: 1rem; padding: 3px; border-radius: 14px; background: var(--bg); }
-.switch button { background: none; border-radius: 11px; color: var(--muted); }
-.switch [aria-pressed="true"] { background: var(--selected); color: var(--text); font-weight: 600; }
 #gestures { margin-top: .75rem; }
 #gestures div { display: flex; justify-content: space-between; gap: 1rem; padding: .5rem 0; }
 #gestures div + div { border-top: 1px solid var(--line); }
@@ -103,24 +101,26 @@ dialog .screens { --max-height: 220px; margin-top: 1rem; }
 #shortcuts { display: grid; grid-template-columns: 1fr 1fr; gap: 6px; margin-top: 1rem; }
 #shortcuts button { padding: 0 .5rem; }
 
-/* iPad: the words sit beside the icons. */
+dialog * + h2 { margin-top: 1.25rem; }
+
+/* iPad: the bar on top, the trackpad underneath. */
 @media (min-width: 700px) and (min-height: 501px) {
-  #bar { gap: 4px; padding: 6px 8px max(6px, var(--bottom)); }
-  #bar button { flex: none; flex-direction: row; gap: 8px; min-height: 44px; padding: 0 14px; font-size: 15px; }
-  #keyboard { margin-left: auto; }
-  dialog { inset: auto 0 calc(var(--bottom) + 72px); margin: 0 auto; }
+  #bar { order: -1; padding-bottom: 5px !important; }
+  #app { background: var(--bar); }
+  #stage { background: #000; }
+  #pad { height: 30vh; width: min(620px, 90%); align-self: center; margin-top: 8px; }
 }
 
-/* A phone on its side: the bar stands beside the picture, where a wide screen
-   leaves room, and takes the edge without the camera cut-out. */
+/* A phone on its side: the bar, the picture, then the trackpad. The keyboard
+   takes most of the height, so the bar makes way for it. */
 @media (min-aspect-ratio: 1/1) and (max-height: 500px) {
-  #app:not(.typing) { flex-direction: row; }
-  #app:not(.typing)[data-rail="right"] { padding-right: 0; }
-  #app:not(.typing)[data-rail="left"] { flex-direction: row-reverse; padding-left: 0; }
-  #bar { flex-direction: column; width: max(52px, var(--right)); margin: 0; padding: 14px 0; align-items: center; background: none; }
-  #bar button { flex: none; width: 48px; min-height: 48px; }
-  #bar span { display: none; }
-  #keyboard { margin-top: auto; }
-  dialog { inset: 8px calc(max(52px, var(--right)) + 8px) 8px auto; width: 22rem; max-height: none; margin: 0; height: fit-content; max-height: calc(100% - 16px); padding: 1rem; border-radius: 20px; }
-  body:has([data-rail="left"]) dialog { inset: 8px auto 8px calc(max(52px, var(--left)) + 8px); }
+  #app:not(.typing) { flex-direction: row; padding: 0 var(--right) 0 0; background: var(--bar); }
+  #app:not(.typing) #bar { order: -1; flex-direction: column; padding: 8px 4px max(8px, var(--bottom)) max(4px, var(--left)); }
+  #app:not(.typing) #mode { margin-top: auto; }
+  #app:not(.typing) #tabs { display: none; }
+  #app:not(.typing) #choose { display: grid; }
+  .pad #stage { background: #000; }
+  #pad { width: 140px; margin: 8px 8px max(8px, var(--bottom)); }
 }
+/* Typing with the keyboard up there leaves little height. */
+@media (max-height: 500px) and (orientation: landscape) { .typing #bar { display: none; } .typing #keys { padding-top: 6px; } #keys #done { display: block; } }

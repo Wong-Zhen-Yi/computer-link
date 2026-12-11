@@ -13,6 +13,7 @@ const overlay = byId("overlay");
 const state = byId("state");
 const again = byId("again");
 const typing = byId("typing");
+const pad = byId("pad");
 const keys = byId("keys");
 const stats = byId("stats");
 
@@ -158,6 +159,7 @@ async function loadMonitors() {
     // one. Asking for that by number misplaces the pointer on Windows hosts
     // that predate the MOUSEEVENTF_VIRTUALDESK fix.
     chosen = { screen, index: !screen || !whole && screen.primary ? null : screen.index };
+    showTabs();
     drawScreens(byId("screens"), screens, { current: screen?.index, label: "Show", pick });
     byId("whole").classList.toggle("primary", !screen);
   };
@@ -166,9 +168,18 @@ async function loadMonitors() {
     choose(screen);
     connect();
   };
+  // The same choice, one tap away, where there's room for it.
+  const showTabs = () => byId("tabs").replaceChildren(...[...screens, ...(whole ? [null] : [])].map(screen => {
+    const tab = document.createElement("button");
+    tab.type = "button";
+    tab.textContent = screen ? screenName(screen) : "All";
+    if (screen?.index === chosen.screen?.index) tab.setAttribute("aria-current", "true");
+    tab.addEventListener("click", () => { if (screen?.index !== chosen.screen?.index) pick(screen); });
+    return tab;
+  }));
   byId("whole").hidden = !whole;
   byId("whole").onclick = () => pick(null);
-  byId("choose").hidden = screens.length < 2;
+  byId("choose").hidden = screens.length < 2 && !whole;
   const asked = query.get("screen");
   if (screens.length) {
     choose(screens.find(screen => asked !== null && screen.index === Number(asked))
@@ -210,6 +221,7 @@ const view = { x: 0, y: 0, w: 0, h: 0 };
 const cursor = { x: 0.5, y: 0.5 };
 
 function layout() {
+  app.style.setProperty("--aspect", remote.width / remote.height);
   const width = stage.clientWidth;
   const height = stage.clientHeight;
   const scale = Math.min(width / remote.width, height / remote.height) * zoom;
@@ -262,9 +274,6 @@ function fitViewport() {
     app.style.height = area.height + "px";
     app.style.top = area.offsetTop + "px";
   }
-  // The bar goes beside the picture on a phone held sideways, away from the
-  // camera cut-out: on the left when the phone is turned to the right.
-  app.dataset.rail = window.orientation === -90 ? "left" : "right";
   window.scrollTo(0, 0);
   layout();
   followPointer();
@@ -388,15 +397,10 @@ try {
 } catch {
   // Choosing still works without browser storage.
 }
-setMode(mode in GESTURES ? mode : Math.min(window.screen.width, window.screen.height) >= 700 ? "touch" : "trackpad");
 
+// The trackpad shows while it's in use. Hiding it makes the picture take touches.
 function setMode(next) {
   mode = next;
-  const label = mode === "touch" ? "Touch" : "Trackpad";
-  byId("mode").querySelector("span").textContent = label;
-  byId("mode").querySelector("use").setAttribute("href", "#i-" + mode);
-  byId("mode").setAttribute("aria-label", "Touch control: " + label);
-  for (const choice of document.querySelectorAll("[data-mode]")) choice.setAttribute("aria-pressed", choice.dataset.mode === mode);
   byId("gestures").replaceChildren(...GESTURES[mode].map(([gesture, does]) => {
     const row = document.createElement("div");
     const term = document.createElement("dt");
@@ -406,17 +410,27 @@ function setMode(next) {
     row.append(term, meaning);
     return row;
   }));
+  showPad();
 }
-for (const choice of document.querySelectorAll("[data-mode]")) {
-  choice.addEventListener("click", () => {
-    setMode(choice.dataset.mode);
-    try {
-      localStorage.setItem("ord-touch-mode", mode);
-    } catch {
-      // See above.
-    }
-  });
+
+/** The trackpad makes way for the keyboard. */
+function showPad() {
+  const pad = mode === "trackpad" && !app.classList.contains("typing");
+  app.classList.toggle("pad", pad);
+  app.classList.toggle("bare", !pad);
+  byId("mode").setAttribute("aria-pressed", pad);
 }
+byId("mode").addEventListener("click", () => {
+  // With the keyboard up, this brings the trackpad back.
+  const next = app.classList.contains("typing") || mode === "touch" ? "trackpad" : "touch";
+  typing.blur();
+  setMode(next);
+  try {
+    localStorage.setItem("ord-touch-mode", mode);
+  } catch {
+    // See above.
+  }
+});
 let lastTap = { time: 0, x: 0, y: 0 };
 
 function point(touch) {
@@ -436,9 +450,17 @@ function spread() {
   return a && b ? Math.hypot(a.x - b.x, a.y - b.y) : 0;
 }
 
-stage.addEventListener("touchstart", event => {
+for (const surface of [stage, pad]) {
+  surface.addEventListener("touchstart", touchStarted, { passive: false });
+  surface.addEventListener("touchmove", touchMoved, { passive: false });
+  surface.addEventListener("touchend", touchEnded, { passive: false });
+  surface.addEventListener("touchcancel", touchEnded, { passive: false });
+}
+
+function touchStarted(event) {
   if (event.target.closest("button")) return;
   event.preventDefault();
+  pad.toggleAttribute("data-down", event.currentTarget === pad);
   // Sound and, in Low Power Mode, video may only start from a touch.
   if (audio.srcObject && audio.paused) audio.play().catch(() => {});
   if (video.srcObject && video.paused) video.play().catch(() => {});
@@ -459,24 +481,26 @@ stage.addEventListener("touchstart", event => {
     if (gesture?.kind !== "many") gesture = { kind: "many", count: 0, start: performance.now(), mode: null };
     gesture.count = Math.max(gesture.count, touches.size);
     const at = middle();
-    Object.assign(gesture, { origin: at, last: at, startSpread: spread(), lastSpread: spread(), scrollX: 0, scrollY: 0 });
+    Object.assign(gesture, { origin: at, last: at, startSpread: spread(), lastSpread: spread(), scrollX: 0, scrollY: 0, pad: event.currentTarget === pad });
   }
-}, { passive: false });
+}
 
-stage.addEventListener("touchmove", event => {
+function touchMoved(event) {
   event.preventDefault();
   for (const touch of event.changedTouches) {
     if (touches.has(touch.identifier)) touches.set(touch.identifier, point(touch));
   }
   if (gesture?.kind === "one") moveOne(point(event.changedTouches[0]), event.timeStamp);
   else if (gesture?.kind === "many" && touches.size >= 2) moveMany();
-}, { passive: false });
+}
 
 function touchEnded(event) {
   if (event.target.closest("button")) return;
   event.preventDefault();
   for (const touch of event.changedTouches) touches.delete(touch.identifier);
-  if (touches.size || !gesture) return;
+  if (touches.size) return;
+  pad.removeAttribute("data-down");
+  if (!gesture) return;
   const done = gesture;
   gesture = null;
   stopHold();
@@ -495,8 +519,6 @@ function touchEnded(event) {
     click(done.count >= 3 ? "Middle" : "Right");
   }
 }
-stage.addEventListener("touchend", touchEnded, { passive: false });
-stage.addEventListener("touchcancel", touchEnded, { passive: false });
 
 function moveOne(p, time) {
   const g = gesture;
@@ -528,7 +550,9 @@ function moveMany() {
   const dx = at.x - g.last.x;
   const dy = at.y - g.last.y;
   if (g.mode === "pinch" && g.lastSpread > 0) {
-    zoomAt(wide / g.lastSpread, at.x, at.y);
+    // Pinching on the trackpad zooms in on the pointer.
+    if (g.pad) zoomAt(wide / g.lastSpread, view.x + cursor.x * view.w, view.y + cursor.y * view.h);
+    else zoomAt(wide / g.lastSpread, at.x, at.y);
     pan(dx, dy);
   } else if (g.mode === "scroll") {
     scroll(g, dx, dy);
@@ -716,19 +740,22 @@ function resetTyping() {
 }
 
 byId("keyboard").addEventListener("click", () => {
+  if (document.activeElement === typing) return typing.blur();
   resetTyping();
   typing.focus({ preventScroll: true });
 });
 byId("done").addEventListener("click", () => typing.blur());
 // Without this, touching a button closes the on-screen keyboard.
-keys.addEventListener("mousedown", event => event.preventDefault());
-typing.addEventListener("focus", () => {
-  keys.hidden = false;
-  app.classList.add("typing");
-});
+for (const buttons of [keys, byId("bar")]) buttons.addEventListener("mousedown", event => event.preventDefault());
+function showTyping(on) {
+  keys.hidden = !on;
+  app.classList.toggle("typing", on);
+  byId("keyboard").setAttribute("aria-pressed", on);
+  showPad();
+}
+typing.addEventListener("focus", () => showTyping(true));
 typing.addEventListener("blur", () => {
-  keys.hidden = true;
-  app.classList.remove("typing");
+  showTyping(false);
   modifiers.clear();
   showModifiers();
 });
@@ -745,7 +772,7 @@ document.addEventListener("keydown", event => {
   const extra = [];
   if (event.ctrlKey) extra.push("ControlLeft");
   if (event.altKey) extra.push("AltLeft");
-  if (event.metaKey) extra.push("MetaLeft");
+  if (event.metaKey) extra.push(M);
   const combo = extra.length > 0;
   if (event.shiftKey) extra.push("ShiftLeft");
   if (NAMED.test(event.key)) {
@@ -793,7 +820,7 @@ for (const key of keys.querySelectorAll("[data-key]")) {
 
 // ------------------------------------------------------------------- Sheets
 
-for (const [opener, id] of [["choose", "screens-sheet"], ["mode", "mode-sheet"], ["more", "more-sheet"]]) {
+for (const [opener, id] of [["choose", "screens-sheet"], ["more", "more-sheet"]]) {
   const sheet = byId(id);
   byId(opener).addEventListener("click", () => {
     sheet.showModal();
@@ -810,7 +837,8 @@ for (const [opener, id] of [["choose", "screens-sheet"], ["mode", "mode-sheet"],
 const C = "ControlLeft";
 const A = "AltLeft";
 const S = "ShiftLeft";
-const M = "MetaLeft";
+// winit's name for what browsers call MetaLeft.
+const M = "SuperLeft";
 const COMMON = mod => [
   ["Copy", "KeyC", mod], ["Paste", "KeyV", mod], ["Cut", "KeyX", mod], ["Undo", "KeyZ", mod],
 ];
@@ -887,5 +915,6 @@ byId("info").addEventListener("click", () => {
 });
 setInterval(showStats, 1000);
 
+setMode(mode in GESTURES ? mode : Math.min(window.screen.width, window.screen.height) >= 700 ? "touch" : "trackpad");
 fitViewport();
 connect();

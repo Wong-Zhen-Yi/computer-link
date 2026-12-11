@@ -728,6 +728,21 @@ mod tests {
     use super::*;
 
     #[test]
+    fn every_key_on_the_page_is_one_the_host_knows() {
+        let page = include_str!("../../web/power/desktop.html");
+        let codes: Vec<_> = ["data-key=\"", "data-mod=\""]
+            .iter()
+            .flat_map(|name| page.split(name).skip(1))
+            .filter_map(|rest| rest.split('"').next())
+            .collect();
+        assert!(codes.len() > 10, "{codes:?}");
+        for code in codes {
+            let json = format!(r#"{{"t":"key","code":"{code}","down":true}}"#);
+            assert!(serde_json::from_str::<PageInput>(&json).is_ok(), "{code}");
+        }
+    }
+
+    #[test]
     fn candidates_take_the_phones_address_and_leave_the_offer() {
         let phone: IpAddr = "100.64.0.9".parse().unwrap();
         let sdp = "v=0\r\n\

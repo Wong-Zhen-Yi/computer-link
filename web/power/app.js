@@ -2,14 +2,14 @@
 
 const byId = id => document.getElementById(id);
 const app = byId("app");
-const connect = byId("connect");
+const deck = byId("deck");
 const confirm = byId("confirm");
 const settingsDialog = byId("settings");
 const toast = byId("toast");
-const wide = matchMedia("(min-width: 700px)");
 
 const READING_EVERY = 2000;
 const LIST_EVERY = 15000;
+const PICTURE_EVERY = 20000;
 
 let computers = [];
 /** Address to the last reading of that computer. */
@@ -59,16 +59,6 @@ function say(message, error = false) {
 }
 toast.addEventListener("click", () => say(""));
 
-function icon(id) {
-  const svg = document.createElementNS("http://www.w3.org/2000/svg", "svg");
-  svg.setAttribute("class", "icon");
-  svg.setAttribute("aria-hidden", "true");
-  const use = document.createElementNS("http://www.w3.org/2000/svg", "use");
-  use.setAttribute("href", "#" + id);
-  svg.append(use);
-  return svg;
-}
-
 // --------------------------------------------------------------- Computers
 
 const find = address => computers.find(computer => computer.address === address) ?? null;
@@ -98,38 +88,45 @@ function showState(element, computer) {
   setText(element.querySelector("span"), text);
 }
 
-let rowsDrawn = "";
-function showList() {
-  const rows = byId("rows");
+let cardsDrawn = "";
+/** Adds a tab and a page for each computer. */
+function drawCards() {
   const key = JSON.stringify(computers.map(c => [c.address, c.name]));
-  if (key !== rowsDrawn) {
-    rowsDrawn = key;
-    rows.replaceChildren(...computers.map(computer => {
-      const item = document.createElement("li");
-      const row = document.createElement("button");
-      row.type = "button";
-      row.className = "row";
-      row.dataset.address = computer.address;
-      const words = document.createElement("span");
-      const name = document.createElement("b");
-      name.textContent = computer.name;
-      const state = document.createElement("span");
-      state.className = "state";
-      state.append(document.createElement("i"), document.createElement("span"));
-      words.append(name, state);
-      row.append(words, icon("i-next"));
-      row.addEventListener("click", () => open(computer.address));
-      item.append(row);
-      return item;
-    }));
-  }
-  for (const row of rows.querySelectorAll(".row")) {
-    const computer = find(row.dataset.address);
-    showState(row.querySelector(".state"), computer);
-    row.toggleAttribute("data-off", stateOf(computer)[0] === "offline");
-    if (row.dataset.address === selected) row.setAttribute("aria-current", "true");
-    else row.removeAttribute("aria-current");
-  }
+  if (key === cardsDrawn) return;
+  cardsDrawn = key;
+  byId("tabs").replaceChildren(...computers.map(({ address, name }) => {
+    const tab = document.createElement("button");
+    tab.type = "button";
+    tab.role = "tab";
+    tab.dataset.address = address;
+    tab.append(document.createElement("i"), name);
+    tab.addEventListener("click", () => select(address, "smooth"));
+    return tab;
+  }));
+  deck.replaceChildren(...computers.map(({ address, name }) => {
+    const card = byId("card").content.firstElementChild.cloneNode(true);
+    card.dataset.address = address;
+    card.setAttribute("aria-label", name);
+    card.querySelector("h1").textContent = name;
+    // A tap on the edge of the next computer goes to it.
+    card.addEventListener("click", event => {
+      if (address === selected) return;
+      event.stopPropagation();
+      select(address, "smooth");
+    }, true);
+    card.querySelector(".connect").addEventListener("click", () => {
+      if (readings.get(address)?.reachable) connectTo();
+      else void send(find(address), "wake");
+    });
+    for (const button of card.querySelectorAll("[data-action]")) {
+      const { action } = button.dataset;
+      button.addEventListener("click", () => {
+        if (action === "settings") editSettings(find(address));
+        else ask(action, button.textContent);
+      });
+    }
+    return card;
+  }));
 }
 
 function formatBytes(bytes) {
@@ -142,7 +139,7 @@ function formatBytes(bytes) {
   return bytes.toFixed(bytes >= 10 || unit === 0 ? 0 : 1) + " " + units[unit];
 }
 
-/** Label, value, smaller note and how full a bar is, for each reading. */
+/** Label, value, smaller note, how full a bar is and what it covers. */
 function hardwareOf({ load, hardware } = {}) {
   const rows = [];
   for (const [label, part] of [["CPU", "cpu"], ["GPU", "gpu"]]) {
@@ -155,18 +152,18 @@ function hardwareOf({ load, hardware } = {}) {
   const { memory_used: used, memory_total: total, power_watts: watts, power_note: note } = hardware ?? {};
   if (total) {
     rows.push(used == null ? ["Memory", formatBytes(total), "", null]
-      : ["Memory", formatBytes(used), "of " + formatBytes(total), used / total * 100]);
+      : ["Memory", Math.round(used / total * 100) + "%", "of " + formatBytes(total), used / total * 100]);
   }
-  if (watts != null) rows.push(["Power", Math.round(watts) + " W", note ?? "", null]);
+  if (watts != null) rows.push(["Power", Math.round(watts) + " W", "", null, note]);
   return rows;
 }
 
-function showHardware(reading) {
-  const list = byId("readings");
+function showHardware(list, reading) {
   const rows = reading?.reachable ? hardwareOf(reading) : [];
   list.hidden = !rows.length;
-  list.replaceChildren(...rows.map(([label, value, note, percent]) => {
+  list.replaceChildren(...rows.map(([label, value, note, percent, about]) => {
     const box = document.createElement("div");
+    if (about) box.title = about;
     const term = document.createElement("dt");
     term.textContent = label;
     const amount = document.createElement("dd");
@@ -174,6 +171,8 @@ function showHardware(reading) {
     if (note) {
       const small = document.createElement("small");
       small.textContent = note;
+      // On a phone there's only room for a temperature.
+      small.classList.toggle("long", !note.endsWith("°C"));
       amount.append(small);
     }
     if (percent != null) {
@@ -189,89 +188,142 @@ function showHardware(reading) {
   }));
 }
 
-let screensDrawn = "";
-function showComputer() {
-  const computer = find(selected);
-  byId("computer").hidden = !computer;
-  if (!computer) return;
-  const reading = readings.get(selected);
+/** Address to what its card's screens were last drawn from. */
+const screensDrawn = new WeakMap();
+
+function showCard(card) {
+  const { address } = card.dataset;
+  const computer = find(address);
+  const reading = readings.get(address);
   const [state] = stateOf(computer);
-  setText(byId("name"), computer.name);
-  showState(byId("state"), computer);
+  const part = selector => card.querySelector(selector);
+  card.toggleAttribute("data-on", address === selected);
+  showState(part(".state"), computer);
 
   const screens = reading?.reachable ? reading.displays?.screens ?? [] : [];
-  const box = byId("screens");
-  box.hidden = !screens.length;
-  const key = JSON.stringify([selected, screens]);
-  if (key !== screensDrawn) {
-    screensDrawn = key;
-    if (screens.length) drawScreens(box, screens, { label: "Connect to", pick: screen => connectTo(screen) });
+  const key = JSON.stringify(screens);
+  if (key !== screensDrawn.get(card)) {
+    screensDrawn.set(card, key);
+    const box = part(".screens");
+    if (screens.length) drawScreens(box, screens, { label: "Connect to", pick: connectTo });
+    else box.replaceChildren();
+    box.classList.toggle("off", !screens.length);
   }
 
   // A sleeping computer can look online for a while, so waking it stays
   // available until it answers.
   const asleep = (state === "offline" || state === "idle") && !computer.relay;
-  const hints = {
-    offline: computer.relay ? "" : "It’s off, asleep or not connected to Tailscale.",
+  const hint = computer.relay && state === "offline" ? "" : {
+    offline: "It’s off, asleep or not connected to Tailscale.",
     idle: "It’s online, but Computer Link isn’t hosting there. Start hosting on that computer, or wake it if it’s asleep.",
     busy: "Someone is using this desktop. Connecting takes it over.",
-    ready: screens.length > 1 ? "Tap a screen to connect to it." : "",
-  };
-  setText(byId("hint"), hints[state] ?? "");
-  byId("hint").hidden = !hints[state];
+  }[state] ?? "";
+  setText(part(".hint"), hint);
+  part(".hint").hidden = !hint;
 
+  const connect = part(".connect");
   connect.hidden = !reading?.reachable && !asleep;
   setText(connect, asleep ? "Wake" : state === "busy" ? "Take over" : "Connect");
   connect.disabled = busy;
-  for (const item of document.querySelectorAll("[data-power]")) {
-    item.hidden = state === "offline";
-    item.firstElementChild.disabled = busy;
+  for (const button of card.querySelectorAll("[data-action]")) {
+    button.hidden = button.dataset.action === "settings" ? computer.relay : state === "offline";
+    button.disabled = busy;
   }
-  byId("setup-group").hidden = computer.relay;
-  byId("relay-note").hidden = !computer.relay;
-  showHardware(reading);
+  showHardware(part(".readings"), reading);
 }
 
 function show() {
-  app.dataset.view = selected ? "detail" : "list";
-  showList();
-  showComputer();
+  drawCards();
+  for (const tab of byId("tabs").children) {
+    tab.setAttribute("aria-selected", tab.dataset.address === selected);
+    tab.dataset.state = stateOf(find(tab.dataset.address))[0];
+  }
+  for (const card of deck.children) showCard(card);
 }
 
 // ------------------------------------------------- Choosing (in the address)
 
-function open(address) {
-  if (selected === address) return;
-  const url = "/power/#" + address;
-  if (wide.matches) history.replaceState(null, "", url);
-  else history.pushState(null, "", url);
-  route();
+/** Brings the chosen computer's page and name to the middle. */
+function centre(behavior = "instant") {
+  for (const [box, sideways] of [[deck, behavior], [byId("tabs"), "smooth"]]) {
+    const item = [...box.children].find(child => child.dataset.address === selected);
+    if (item) box.scrollTo({ left: item.offsetLeft - box.offsetLeft + (item.offsetWidth - box.clientWidth) / 2, behavior: sideways });
+  }
+}
+
+/** `scroll`: how to move to its page, or nothing when it is there already. */
+function select(address, scroll) {
+  const changed = address !== selected;
+  selected = address;
+  if (changed) {
+    history.replaceState(null, "", "/power/#" + address);
+    settings.selected = address;
+    saveSettings();
+    void readSelected();
+    void loadPictures();
+  }
+  show();
+  centre(scroll ?? "instant");
 }
 
 function route() {
-  const before = selected;
-  selected = find(location.hash.slice(1))?.address ?? null;
-  if (!selected && wide.matches && computers.length) {
-    selected = find(settings.selected)?.address ?? (computers.find(c => c.online) ?? computers[0]).address;
-  }
-  if (selected && selected !== settings.selected) {
-    settings.selected = selected;
-    saveSettings();
-  }
-  if (selected !== before) {
-    byId("detail").scrollTop = 0;
-    readSelected();
-  }
-  show();
+  if (!computers.length) return;
+  const wanted = find(location.hash.slice(1)) ?? find(selected) ?? find(settings.selected)
+    ?? computers.find(c => c.online) ?? computers[0];
+  select(wanted.address);
 }
-
-byId("back").addEventListener("click", () => {
-  history.replaceState(null, "", "/power/");
-  route();
-});
-window.addEventListener("popstate", route);
 window.addEventListener("hashchange", route);
-wide.addEventListener("change", route);
+
+let settled = 0;
+deck.addEventListener("scroll", () => {
+  clearTimeout(settled);
+  settled = setTimeout(() => {
+    const middle = deck.scrollLeft + deck.clientWidth / 2;
+    const off = card => Math.abs(card.offsetLeft - deck.offsetLeft + card.offsetWidth / 2 - middle);
+    const nearest = [...deck.children].sort((a, b) => off(a) - off(b))[0];
+    if (nearest && nearest.dataset.address !== selected) select(nearest.dataset.address, "smooth");
+  }, 90);
+}, { passive: true });
+// Turning the device changes the width of every page.
+new ResizeObserver(() => centre()).observe(deck);
+
+// ---------------------------------------------------------------- Pictures
+
+let pictureTimer = 0;
+let pictureRound = 0;
+/** Puts a picture of each of the chosen computer's screens on its page. */
+async function loadPictures() {
+  clearTimeout(pictureTimer);
+  const mine = ++pictureRound;
+  const address = selected;
+  const computer = find(address);
+  const reading = readings.get(address);
+  if (document.hidden || !computer) return;
+  // A desktop in use isn't shown.
+  if (reading?.reachable && !reading.busy) {
+    const screens = reading.displays?.screens ?? [];
+    for (const [i, screen] of screens.entries()) {
+      const query = new URLSearchParams({ address, port: portOf(computer), at: Date.now() });
+      if (screens.length > 1) query.set("screen", screen.index);
+      const image = new Image();
+      image.alt = "";
+      image.src = "/power/picture?" + query;
+      try {
+        await image.decode();
+      } catch {
+        if (mine !== pictureRound) return;
+        continue;
+      }
+      if (mine !== pictureRound) return;
+      const card = [...deck.children].find(card => card.dataset.address === address);
+      const button = card?.querySelectorAll(".screen")[i];
+      if (!button) continue;
+      button.querySelector("img")?.remove();
+      button.append(image);
+    }
+  }
+  if (mine === pictureRound) pictureTimer = setTimeout(loadPictures, PICTURE_EVERY);
+}
 
 // ---------------------------------------------------------------- Readings
 
@@ -289,7 +341,9 @@ async function read(computer) {
       result.load = last?.load;
       result.hardware ??= last?.hardware;
     }
+    const ready = result.reachable && !readings.get(address)?.reachable;
     readings.set(address, result);
+    if (ready && address === selected) void loadPictures();
   } catch (error) {
     readings.set(address, { error: error.status ? error.message : "Can’t reach the panel" });
   } finally {
@@ -320,13 +374,18 @@ async function loadComputers() {
   try {
     const found = await (await fetchPanel("devices")).json();
     if (mine !== loading) return;
-    found.sort((a, b) => b.online - a.online);
+    // Those online come first, but keep their places once shown.
+    const place = ({ address }) => computers.findIndex(c => c.address === address) >>> 0;
+    found.sort((a, b) => place(a) - place(b) || b.online - a.online);
     const first = !computers.length;
+    const before = cardsDrawn;
     computers = found;
     for (const computer of computers) if (!computer.online) readings.delete(computer.address);
     note.hidden = computers.length > 1;
     note.textContent = "To see other computers here, install Computer Link on them and sign in to the same Tailscale account.";
-    route();
+    if (!first && find(selected)) show();
+    else route();
+    if (before !== cardsDrawn) centre();
     if (first) say("");
     // The selected one is read more often by `readSelected`.
     for (const computer of computers) {
@@ -342,14 +401,11 @@ async function loadComputers() {
   listTimer = setTimeout(loadComputers, LIST_EVERY);
 }
 
-byId("refresh").addEventListener("click", () => {
-  say("");
-  void loadComputers();
-});
 document.addEventListener("visibilitychange", () => {
   if (document.hidden) return;
   void loadComputers();
   void readSelected();
+  void loadPictures();
 });
 
 // ----------------------------------------------------------------- Actions
@@ -442,16 +498,5 @@ for (const dialog of [confirm, settingsDialog]) {
     if (event.target === dialog && !inside) dialog.close();
   });
 }
-
-connect.addEventListener("click", () => {
-  const computer = find(selected);
-  if (!computer) return;
-  if (readings.get(selected)?.reachable) connectTo();
-  else void send(computer, "wake");
-});
-byId("sleep").addEventListener("click", () => ask("sleep", "Sleep"));
-byId("restart").addEventListener("click", () => ask("restart", "Restart"));
-byId("shutdown").addEventListener("click", () => ask("shutdown", "Shut down"));
-byId("setup").addEventListener("click", () => editSettings(find(selected)));
 
 void loadComputers();
