@@ -569,6 +569,34 @@ Terminal.
 
 `cl config --check` shows the encoders and decoders found on this computer.
 
+### Jobs
+
+A job is a command that keeps running on another computer after this one
+disconnects or turns off:
+
+```sh
+cl job start room-pc -- cargo build --release   # prints the job's ID
+cl job status room-pc-04ccdb97                  # running, or finished with its exit code
+cl job logs room-pc-04ccdb97 --tail 20
+cl job stop room-pc-04ccdb97
+cl job list
+```
+
+`--cwd` picks the folder to run in (the home folder otherwise). The command can
+leave results in the folder named by the `CL_JOB_OUT` environment variable, or
+in one you choose with `--output`. Options go before the computer's name.
+
+On Windows the command is Windows PowerShell; elsewhere it is the account's own
+shell. Jobs use the same SSH setup as `cl run`, and the other computer doesn't
+need to be hosting. On Windows a job has no desktop, so it can't show windows.
+`cl job stop` ends the processes the job started. A job is `lost` when its
+computer restarted or something else ended it before it could finish.
+
+This computer keeps a record of each job, with its command, in `jobs` in
+Computer Link's data directory, readable only by you. The output and results
+stay on the other computer, in `jobs` in its own data directory, until you
+delete them.
+
 ### Power controls
 
 Select a computer and open **Power…** in the launcher. **Sleep**, **Restart**
@@ -1052,6 +1080,9 @@ start the Tailscale VPN, even after you turned it off.
 
 ## Coding agents
 
+[docs/agent-environments.md](docs/agent-environments.md) describes how an agent
+uses your computers as environments.
+
 `cl mcp` is a [Model Context Protocol](https://modelcontextprotocol.io) server
 on stdin and stdout. Claude Code and Codex both run it, so an agent can work
 with your devices for you:
@@ -1064,6 +1095,7 @@ with your devices for you:
 | `get_files` | Downloads files or folders from a device, as `cl get` does, with optional `to` and `via` |
 | `sync_folder` | Syncs a folder to or from a device once, as `cl sync` does, with `direction` (`push` or `pull`), `delete`, `dry_run`, `exclude` and `via` |
 | `run_command` | Runs a non-interactive shell command over SSH on one of your Tailscale computers and returns the exit code, stdout, and stderr. On Windows, GUI-looking launches are started on the interactive desktop |
+| `start_job`, `job_status`, `job_logs`, `stop_job`, `list_jobs` | Work that takes longer than a tool call, as `cl job` does. `job_logs` returns the last 200 lines unless given `tail` |
 | `launch_app` | Starts a GUI program on a device (prefers Computer Link hosting; SSH fallback). Prefer this over `run_command` for apps with windows |
 | `start_session` | Opens a desktop session window on this computer, as `cl connect` does, and waits until it connects. You control the session. The agent can't see the remote screen |
 | `open_launcher` | Opens the Computer Link window, or brings it to the front |

@@ -341,3 +341,175 @@ fn restart_reopens_the_launcher_and_a_second_launch_reuses_it() {
         "the new launcher ignored the restart request"
     );
 }
+
+/// A `cl` whose one other computer, `pc`, is a folder here: a stand-in
+/// `tailscale` lists it, and a stand-in `ssh` runs commands in `<home>/pc`.
+/// Only debug builds take the stand-in `tailscale`.
+#[cfg(debug_assertions)]
+struct FakeTailnet(tempfile::TempDir);
+
+#[cfg(debug_assertions)]
+impl FakeTailnet {
+    fn new() -> Self {
+        let home = tempfile::tempdir().unwrap();
+        fs::set_permissions(home.path(), fs::Permissions::from_mode(0o700)).unwrap();
+        fs::create_dir(home.path().join("bin")).unwrap();
+        fs::create_dir(home.path().join("pc")).unwrap();
+        let fake = Self(home);
+        fake.program(
+            "tailscale",
+            r#"echo '{"BackendState":"Running","Self":{"UserID":7,"TailscaleIPs":["100.64.0.1"]},
+            "Peer":{"a":{"ID":"n1","UserID":7,"HostName":"pc","DNSName":"pc.x.ts.net.","OS":"linux","Online":false,"TailscaleIPs":["100.64.0.2"]}}}'"#,
+        );
+        fake.program(
+            "ssh",
+            r#"for last; do :; done
+            cd "$HOME/pc" && HOME=$HOME/pc XDG_DATA_HOME= SHELL=/bin/sh exec sh -c "$last""#,
+        );
+        fake
+    }
+
+    fn program(&self, name: &str, script: &str) {
+        let path = self.0.path().join("bin").join(name);
+        fs::write(&path, format!("#!/bin/sh\n{script}\n")).unwrap();
+        fs::set_permissions(&path, fs::Permissions::from_mode(0o755)).unwrap();
+    }
+
+    fn command(&self, args: &[&str]) -> Command {
+        let mut command = cli(self.0.path(), BIN);
+        let path = std::env::var("PATH").unwrap();
+        command
+            .env("PATH", format!("{}/bin:{path}", self.0.path().display()))
+            .env(
+                "COMPUTER_LINK_TEST_TAILSCALE",
+                self.0.path().join("bin/tailscale"),
+            )
+            .stdin(Stdio::null())
+            .args(args);
+        command
+    }
+
+    fn run(&self, args: &[&str]) -> Output {
+        self.command(args).output().unwrap()
+    }
+
+    /// Standard output of a command that must work.
+    fn out(&self, args: &[&str]) -> String {
+        let output = self.run(args);
+        assert!(output.status.success(), "{args:?}: {output:?}");
+        String::from_utf8(output.stdout).unwrap()
+    }
+
+    fn json(&self, args: &[&str]) -> serde_json::Value {
+        serde_json::from_str(&self.out(args)).unwrap()
+    }
+}
+
+#[cfg(debug_assertions)]
+#[test]
+fn devices_list_capabilities_and_leave_unknown_ones_null() {
+    let net = FakeTailnet::new();
+    let data = net.0.path().join("data/computer-link");
+    fs::create_dir_all(&data).unwrap();
+    fs::write(
+        data.join("app.ron"),
+        r#"{"wake_settings":"{\"n1\":{\"mac\":\"00:11:22:33:44:55\",\"relay\":\"\",\"port\":1}}"}"#,
+    )
+    .unwrap();
+    let list = net.json(&["devices", "--json"]);
+    let device = &list["devices"][0];
+    assert_eq!(device["name"], "pc");
+    assert_eq!(device["computer_link"], "offline");
+    let can = &device["capabilities"];
+    assert_eq!(can["os"], "linux");
+    assert_eq!(can["online"], false);
+    assert_eq!(can["hosting"], false);
+    assert_eq!(can["can_wake"], true);
+    assert!(can["cores"].is_null() && can["nvenc"].is_null());
+}
+
+#[cfg(debug_assertions)]
+#[test]
+fn jobs_outlive_the_command_that_starts_them() {
+    let net = FakeTailnet::new();
+    let id = net.out(&[
+        "job",
+        "start",
+        "pc",
+        "--",
+        "echo begun;",
+        "sleep 2;",
+        "exit 3",
+    ]);
+    let id = id.trim();
+    assert_eq!(
+        net.json(&["job", "status", id, "--json"])["state"],
+        "running"
+    );
+    assert!(wait_until(|| {
+        net.json(&["job", "status", id, "--json"])["state"] == "finished"
+    }));
+    assert_eq!(net.out(&["job", "logs", id, "--tail", "5"]), "begun\n");
+
+    // Its end is remembered, so the other computer isn't asked again.
+    net.program("ssh", "exit 255");
+    let job = net.json(&["job", "status", id, "--json"]);
+    assert_eq!(job["exit_code"], 3);
+    assert!(job["ended_at"].as_i64() > job["started_at"].as_i64());
+    assert_eq!(net.json(&["job", "list", "--json"])[0]["id"], id);
+
+    let record = net
+        .0
+        .path()
+        .join(format!("data/computer-link/jobs/{id}.json"));
+    let mode = |path: &Path| fs::metadata(path).unwrap().permissions().mode() & 0o777;
+    assert_eq!(mode(&record), 0o600, "commands can hold secrets");
+    assert_eq!(mode(record.parent().unwrap()), 0o700);
+}
+
+#[cfg(debug_assertions)]
+#[test]
+fn a_connection_that_hangs_is_tried_again() {
+    let net = FakeTailnet::new();
+    let id = net.out(&["job", "start", "pc", "--", "sleep 60"]);
+    let id = id.trim();
+    net.program(
+        "ssh",
+        r#"[ -e "$HOME/hung" ] || { touch "$HOME/hung"; exec sleep 60; }
+        cd "$HOME/pc" && HOME=$HOME/pc XDG_DATA_HOME= SHELL=/bin/sh exec sh"#,
+    );
+    assert_eq!(
+        net.json(&["job", "status", id, "--json"])["state"],
+        "running"
+    );
+    net.out(&["job", "stop", id]);
+}
+
+#[cfg(debug_assertions)]
+#[test]
+fn a_job_whose_start_got_no_answer_can_still_be_found() {
+    let net = FakeTailnet::new();
+    // Refused by the script, so there is nothing to find.
+    let refused = net.run(&["job", "start", "--cwd", "nowhere", "pc", "--", "true"]);
+    assert!(!refused.status.success());
+    assert!(String::from_utf8_lossy(&refused.stderr).contains("there is no folder"));
+    assert_eq!(net.json(&["job", "list", "--json"]), serde_json::json!([]));
+
+    // The connection drops once the job is running.
+    net.program(
+        "ssh",
+        r#"cd "$HOME/pc" && HOME=$HOME/pc XDG_DATA_HOME= SHELL=/bin/sh sh >/dev/null; exit 255"#,
+    );
+    let dropped = net.run(&["job", "start", "pc", "--", "sleep 60"]);
+    assert!(!dropped.status.success());
+    assert!(String::from_utf8_lossy(&dropped.stderr).contains("may or may not have started"));
+    let job = net.json(&["job", "list", "--json"])[0].clone();
+    assert_eq!(job["state"], "starting");
+
+    net.program(
+        "ssh",
+        r#"cd "$HOME/pc" && HOME=$HOME/pc XDG_DATA_HOME= SHELL=/bin/sh exec sh"#,
+    );
+    let stopped = net.out(&["job", "stop", job["id"].as_str().unwrap()]);
+    assert!(stopped.contains("stopped"), "{stopped}");
+}

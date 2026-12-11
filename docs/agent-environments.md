@@ -97,3 +97,39 @@ and appends them to its probe reply as an optional extension
 computers ignore it. GPUs and NVENC are looked up once per host process.
 `can_wake` comes from this computer's launcher settings, so it is also known
 for a computer that is off. On macOS `nvenc` is always false.
+
+## Running long work
+
+`cl job start <device> -- <command>` (MCP `start_job`) returns a job ID at once.
+`status`, `logs` and `stop` (`job_status`, `job_logs`, `stop_job`) take that ID,
+and `list` (`list_jobs`) shows the jobs this computer started.
+
+| State | Meaning |
+| --- | --- |
+| `starting` | Asked for, but the answer was lost. `status` finds out |
+| `running` | |
+| `finished` | Ended by itself, with `exit_code` and `ended_at` |
+| `stopped` | Ended by `stop` |
+| `lost` | Gone without recording an end: the device restarted, or something killed it |
+
+On the device, a job's files are in `jobs/<id>` in Computer Link's data folder:
+
+| | Folder |
+| --- | --- |
+| Linux | `${XDG_DATA_HOME:-~/.local/share}/computer-link/jobs` |
+| macOS | `~/Library/Application Support/computer-link/jobs` |
+| Windows | `%APPDATA%\computer-link\data\jobs` |
+
+They are the command, `output.log`, `exit` and the `out` folder. The command
+gets `CL_JOB_ID` and `CL_JOB_OUT`. Nothing deletes them.
+
+Limits:
+
+- A job ID works only on the computer that started the job.
+- On Windows a job runs in session 0, without a desktop, in Windows PowerShell
+  whatever shell SSH uses.
+- `stop` on Windows can miss a process whose parent has already ended. On Linux
+  and macOS it misses one that moved itself to another process group.
+- A Linux system whose `logind.conf` sets `KillUserProcesses=yes` (not the
+  default on Debian and Ubuntu) ends jobs when the connection closes.
+- Jobs don't keep their computer awake.

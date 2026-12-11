@@ -80,6 +80,7 @@ partly tested. The Windows host and client are experimental and untested.
 | `src/gui/task.rs` | Shared `BgTask<T>` one-shot background task runner (`spawn`, `spawn_blocking`, `spawn_thread`, `poll_state`) with automatic egui repaint wakeups |
 | `src/gui/backups.rs` | Scheduled backups in the launcher: the saved list (`backups.json`), when each is due, running them with `sync::once`, and the Backups card |
 | `src/transfer.rs` | Sending files to a host's received-files folder or a folder the sender picks, over the LAN or Tailscale (`cl send`, drops on the session window or launcher), resuming interrupted large files, and listing a host's folders |
+| `src/jobs.rs`, `src/jobs/`, `src/mcp/jobs.rs` | `cl job` and the MCP job tools: detached commands on another computer, run by the scripts `posix.sh` and `windows.ps1` sent over SSH |
 | `src/mcp/log.rs` | `mcp-commands.jsonl`, the log of everything agents send to `cl mcp`, and `cl mcp log`, which prints it |
 | `src/mcp.rs`, `src/mcp/launch.rs`, `src/agents.rs` | `cl mcp`, the MCP server for coding agents (JSON-RPC over stdio: devices, file sending, `launch_app`, sessions, launcher), and registering it with Claude Code and Codex from `cl config` |
 
@@ -1492,6 +1493,20 @@ for passwords and host keys only when there is a terminal. Nonzero SSH exits ret
 exit code and captured output as a tool error. The deadline closes the local
 SSH process and returns the output so far. Remote process lifetime after disconnect is controlled by the
 host and command.
+
+`cl job` and the MCP job tools (`jobs.rs`) send a script over the same SSH
+connection, on the remote shell's standard input so that no shell in between
+has to quote it. On Linux and macOS the script starts the command with `nohup`
+in a process group of its own (`setsid`, or job control on macOS). OpenSSH for
+Windows ends every process of a connection when it closes, including ones from
+`Start-Process`, so there the script has Windows' management service
+(`Win32_Process.Create`) start a hidden `powershell -NoProfile`. A runner
+process wraps the command and records its exit code and end time. Stopping
+signals the process group, or runs `taskkill /T`. A process ID alone isn't
+trusted after a restart: on Windows the process's start time must match too,
+elsewhere the job's ID must be in the runner's arguments. The record in
+`jobs/<id>.json` is saved before the script is sent, so a start whose answer
+was lost can still be asked about.
 
 `cl config` registers the server (`agents.rs`). For Claude Code it uses `claude
 mcp add --scope user`, because Claude Code keeps rewriting `~/.claude.json`

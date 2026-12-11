@@ -20,6 +20,7 @@ mod gui;
 mod hardware;
 mod host;
 mod hosting;
+mod jobs;
 mod lan;
 mod launcher;
 mod load;
@@ -322,6 +323,11 @@ enum Command {
         #[arg(required = true, trailing_var_arg = true, allow_hyphen_values = true)]
         command: Vec<String>,
     },
+    /// Run long work on another computer, and come back for its result.
+    Job {
+        #[command(subcommand)]
+        command: jobs::Command,
+    },
     /// Check everything Computer Link needs on this computer and set up what is missing.
     Config {
         /// Only report. Change nothing.
@@ -617,6 +623,7 @@ fn run(cli: Cli) -> Result<()> {
             ))?;
             std::process::exit(code)
         }
+        Command::Job { command } => tokio::runtime::Runtime::new()?.block_on(command.run()),
     }
 }
 

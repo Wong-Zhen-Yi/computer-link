@@ -7,6 +7,7 @@
 //! The desktop and file tools use Computer Link's authenticated connections. Remote
 //! commands use SSH to the selected device's Tailscale IP.
 
+mod jobs;
 mod launch;
 mod log;
 pub mod ssh;
@@ -51,7 +52,8 @@ send_files copies local files or folders to a device. get_files downloads files 
 folders from a device to this computer. sync_folder mirrors a folder to or from \
 a device, copying only what changed. run_command runs a shell command over \
 SSH on one of the user's devices and returns its exit status and output. On Windows it wraps \
-GUI launches so they appear on the interactive desktop. launch_app starts a GUI program on a \
+GUI launches so they appear on the interactive desktop. start_job runs a command that may take \
+longer than a tool call; job_status, job_logs and stop_job follow it. launch_app starts a GUI program on a \
 device, preferring Computer Link hosting and falling back to SSH. start_session opens a \
 remote desktop window on this computer that the user watches and controls; the agent cannot see \
 or control the remote screen itself. open_launcher opens the Computer Link app window.";
@@ -554,7 +556,9 @@ fn tools() -> Value {
             "annotations": { "readOnlyHint": true, "openWorldHint": false },
         },
     ]);
-    for tool in tools.as_array_mut().into_iter().flatten() {
+    let list = tools.as_array_mut().expect("the tools are a list");
+    list.extend(jobs::tools());
+    for tool in list {
         tool["inputSchema"]["additionalProperties"] = false.into();
     }
     tools
@@ -579,6 +583,11 @@ async fn call(params: &Value) -> Result<Value, (i64, String)> {
         "start_session" => with(args, start_session).await,
         "open_launcher" => parse(args).and_then(|NoArgs {}| open_launcher()),
         "list_monitors" => with(args, list_monitors).await,
+        "start_job" => with(args, jobs::start).await,
+        "job_status" => with(args, jobs::status).await,
+        "job_logs" => with(args, jobs::logs).await,
+        "stop_job" => with(args, jobs::stop).await,
+        "list_jobs" => with(args, jobs::list).await,
         _ => return Err((INVALID_PARAMS, format!("unknown tool `{name}`"))),
     };
     let (text, failed) = match outcome {
@@ -1139,6 +1148,11 @@ mod tests {
                 "start_session",
                 "open_launcher",
                 "list_monitors",
+                "start_job",
+                "job_status",
+                "job_logs",
+                "stop_job",
+                "list_jobs",
             ]
         );
         for tool in tools.as_array().unwrap() {

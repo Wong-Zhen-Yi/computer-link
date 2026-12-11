@@ -1,4 +1,5 @@
 //! MCP `run_command` and `cl run`: a command on another computer, over SSH.
+//! `jobs` uses the same connection for its scripts.
 
 use std::collections::VecDeque;
 use std::io::IsTerminal;
@@ -9,8 +10,8 @@ use std::time::Duration;
 use anyhow::{Context, Result, ensure};
 use serde::Deserialize;
 use serde_json::json;
-use tokio::io::{AsyncRead, AsyncReadExt};
-use tokio::process::Command;
+use tokio::io::{AsyncRead, AsyncReadExt, AsyncWriteExt};
+use tokio::process::{ChildStdin, Command};
 
 use super::Reply;
 use crate::{settings, tailnet};
@@ -43,19 +44,24 @@ pub(super) async fn run(args: Args) -> Result<Reply> {
         (1..=MAX_TIMEOUT).contains(&timeout),
         "timeout_seconds must be between 1 and {MAX_TIMEOUT}"
     );
-    let remote = Remote::prepare(&args.device, args.command, args.user, args.port).await?;
-    let mut ssh = remote.ssh(BATCH);
+    ensure!(!args.command.trim().is_empty(), "supply a command to run");
+    let remote = Remote::find(&args.device, args.user, args.port).await?;
+    let mut ssh = remote.ssh(BATCH, &remote.shell_command(args.command));
     #[cfg(windows)]
     ssh.creation_flags(crate::CREATE_NO_WINDOW);
 
     let mut stdout = Captured::default();
     let mut stderr = Captured::default();
     let limit = Duration::from_secs(timeout);
-    let status =
-        match tokio::time::timeout(limit, capture(&mut ssh, &mut stdout, &mut stderr)).await {
-            Ok(status) => Some(status?),
-            Err(_) => None,
-        };
+    let status = match tokio::time::timeout(
+        limit,
+        capture(&mut ssh, None, &mut stdout, &mut stderr),
+    )
+    .await
+    {
+        Ok(status) => Some(status?),
+        Err(_) => None,
+    };
     let stderr_text = stderr.text();
     let mut answer = json!({
         "exit_code": status.and_then(|s| s.code()),
@@ -90,16 +96,10 @@ pub async fn run_in_terminal(
     user: Option<String>,
     port: Option<u16>,
 ) -> Result<i32> {
-    let remote = Remote::prepare(device, command, user, port).await?;
-    // Someone at a terminal can answer a password or host key prompt. An agent
-    // or a script can't.
-    let options: &[&str] = if std::io::stderr().is_terminal() {
-        &["-oStrictHostKeyChecking=ask"]
-    } else {
-        BATCH
-    };
+    ensure!(!command.trim().is_empty(), "supply a command to run");
+    let remote = Remote::find(device, user, port).await?;
     let status = remote
-        .ssh(options)
+        .ssh(terminal_options(), &remote.shell_command(command))
         .env("SSH_ASKPASS_REQUIRE", "never")
         .status()
         .await
@@ -115,23 +115,38 @@ pub async fn run_in_terminal(
     Ok(status.code().unwrap_or(255))
 }
 
-/// A command ready to run on one of the user's computers.
-struct Remote {
-    name: String,
+/// Someone at a terminal can answer a password or host key prompt. An agent
+/// or a script can't.
+fn terminal_options() -> &'static [&'static str] {
+    if std::io::stderr().is_terminal() {
+        &["-oStrictHostKeyChecking=ask"]
+    } else {
+        BATCH
+    }
+}
+
+/// How a script run by [`Remote::run_script`] ended.
+pub struct ScriptOutput {
+    pub status: ExitStatus,
+    /// False when the login certainly failed, so nothing ran.
+    pub reached: bool,
+    /// Empty when the output went to this program's own.
+    pub stdout: String,
+    pub truncated: bool,
+    pub stderr: String,
+}
+
+/// One of the user's computers, and how to sign in to it.
+pub struct Remote {
+    pub name: String,
+    pub os: String,
     ip: IpAddr,
-    user: Option<String>,
+    pub user: Option<String>,
     port: Option<u16>,
-    command: String,
 }
 
 impl Remote {
-    async fn prepare(
-        device: &str,
-        command: String,
-        user: Option<String>,
-        port: Option<u16>,
-    ) -> Result<Self> {
-        ensure!(!command.trim().is_empty(), "supply a command to run");
+    pub async fn find(device: &str, user: Option<String>, port: Option<u16>) -> Result<Self> {
         let port = port.map(super::check_port).transpose()?;
         if let Some(user) = &user {
             check_user(user)?;
@@ -146,23 +161,84 @@ impl Remote {
         if let Some(user) = &user {
             check_user(user)?;
         }
-        let command = if node.os.eq_ignore_ascii_case("windows")
-            && super::launch::windows_command_looks_like_gui(&command)
-        {
-            super::launch::windows_interactive_command(&command)
-        } else {
-            command
-        };
         Ok(Self {
             name,
+            os: node.os.clone(),
             ip,
             user,
             port,
-            command,
         })
     }
 
-    fn ssh(&self, options: &[&str]) -> Command {
+    pub fn is_windows(&self) -> bool {
+        self.os.eq_ignore_ascii_case("windows")
+    }
+
+    /// `command`, started on the desktop if it looks like a Windows GUI launch.
+    fn shell_command(&self, command: String) -> String {
+        if self.is_windows() && super::launch::windows_command_looks_like_gui(&command) {
+            super::launch::windows_interactive_command(&command)
+        } else {
+            command
+        }
+    }
+
+    /// Runs `script` there: for PowerShell on Windows, for `sh` elsewhere. It
+    /// goes to the shell's standard input, so no shell on the way has to
+    /// quote it. `attended` allows prompts in a terminal, and `show` sends
+    /// its output to this program's own instead of keeping it.
+    pub async fn run_script(
+        &self,
+        script: String,
+        timeout: Option<Duration>,
+        attended: bool,
+        show: bool,
+    ) -> Result<ScriptOutput> {
+        let shell = if self.is_windows() {
+            "powershell -NoProfile -NonInteractive -Command \"iex ([Console]::In.ReadToEnd())\""
+        } else {
+            "sh"
+        };
+        let options = if attended { terminal_options() } else { BATCH };
+        let mut ssh = self.ssh(options, shell);
+        ssh.env("SSH_ASKPASS_REQUIRE", "never");
+        #[cfg(windows)]
+        if !attended {
+            ssh.creation_flags(crate::CREATE_NO_WINDOW);
+        }
+        let (mut stdout, mut stderr) = (Captured::default(), Captured::default());
+        let running = async {
+            if show {
+                run_shown(&mut ssh, script).await
+            } else {
+                capture(&mut ssh, Some(script), &mut stdout, &mut stderr).await
+            }
+        };
+        let status = match timeout {
+            Some(limit) => tokio::time::timeout(limit, running)
+                .await
+                .with_context(|| {
+                    format!("{} did not answer in {} s", self.name, limit.as_secs())
+                })??,
+            None => running.await?,
+        };
+        let mut stderr = stderr.text();
+        let hint = self.hint(status, &stderr);
+        let reached = hint.is_none()
+            && !(status.code() == Some(255) && stderr.contains("ssh: connect to host"));
+        if let Some(hint) = hint {
+            stderr = hint;
+        }
+        Ok(ScriptOutput {
+            status,
+            reached,
+            stdout: stdout.text(),
+            truncated: stdout.truncated(),
+            stderr,
+        })
+    }
+
+    fn ssh(&self, options: &[&str], command: &str) -> Command {
         let mut ssh = Command::new("ssh");
         ssh.args([
             "-T",
@@ -191,7 +267,7 @@ impl Remote {
             ssh.arg("-p").arg(port.to_string());
         }
         // Pass the command as a single argument. SSH hands it to the remote shell.
-        ssh.arg("--").arg(self.ip.to_string()).arg(&self.command);
+        ssh.arg("--").arg(self.ip.to_string()).arg(command);
         ssh
     }
 
@@ -300,11 +376,15 @@ impl Captured {
 /// `stdout` and `stderr`.
 async fn capture(
     command: &mut Command,
+    input: Option<String>,
     stdout: &mut Captured,
     stderr: &mut Captured,
 ) -> Result<ExitStatus> {
     let mut child = command
-        .stdin(Stdio::null())
+        .stdin(match input {
+            Some(_) => Stdio::piped(),
+            None => Stdio::null(),
+        })
         .stdout(Stdio::piped())
         .stderr(Stdio::piped())
         .kill_on_drop(true)
@@ -312,13 +392,38 @@ async fn capture(
         .context("could not start the OpenSSH client (ssh)")?;
     let out = child.stdout.take().expect("stdout is piped");
     let err = child.stderr.take().expect("stderr is piped");
-    let (status, (), ()) = tokio::try_join!(
+    let stdin = child.stdin.take();
+    // Waiting closes standard input otherwise, so it comes after it's taken.
+    let (status, (), (), ()) = tokio::try_join!(
         child.wait(),
+        write_input(stdin, input),
         read_output(out, stdout),
         read_output(err, stderr)
     )
     .context("could not collect SSH command output")?;
     Ok(status)
+}
+
+/// Like [`capture`], with the output going to this program's own.
+async fn run_shown(command: &mut Command, input: String) -> Result<ExitStatus> {
+    let mut child = command
+        .stdin(Stdio::piped())
+        .kill_on_drop(true)
+        .spawn()
+        .context("could not start the OpenSSH client (ssh)")?;
+    let stdin = child.stdin.take();
+    let (status, ()) = tokio::try_join!(child.wait(), write_input(stdin, Some(input)))
+        .context("could not collect SSH command output")?;
+    Ok(status)
+}
+
+async fn write_input(pipe: Option<ChildStdin>, input: Option<String>) -> std::io::Result<()> {
+    if let (Some(mut pipe), Some(input)) = (pipe, input) {
+        // ssh that couldn't connect has closed it, and says why itself.
+        let _ = pipe.write_all(input.as_bytes()).await;
+        let _ = pipe.shutdown().await;
+    }
+    Ok(())
 }
 
 async fn read_output(mut pipe: impl AsyncRead + Unpin, kept: &mut Captured) -> std::io::Result<()> {
@@ -378,13 +483,24 @@ mod tests {
 
     #[cfg(unix)]
     #[tokio::test]
+    async fn a_script_reaches_standard_input_whole() {
+        let (mut out, mut err) = (Captured::default(), Captured::default());
+        let script = format!("# {}\necho \"it's $((1 + 1))\"\n", "x".repeat(200_000));
+        let mut command = Command::new("sh");
+        let status = capture(&mut command, Some(script), &mut out, &mut err).await;
+        assert!(status.unwrap().success());
+        assert_eq!((out.text(), err.text()), ("it's 2\n".into(), "".into()));
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
     async fn a_timeout_keeps_the_output_so_far() {
         let (mut out, mut err) = (Captured::default(), Captured::default());
         let mut command = Command::new("sh");
         command.args(["-c", "echo begun; echo odd >&2; exec sleep 30"]);
         let timed = tokio::time::timeout(
             Duration::from_secs(2),
-            capture(&mut command, &mut out, &mut err),
+            capture(&mut command, None, &mut out, &mut err),
         );
         assert!(timed.await.is_err());
         assert_eq!((out.text(), err.text()), ("begun\n".into(), "odd\n".into()));
@@ -412,10 +528,10 @@ mod tests {
         use std::os::unix::process::ExitStatusExt;
         let remote = Remote {
             name: "pc".into(),
+            os: "linux".into(),
             ip: "100.64.0.2".parse().unwrap(),
             user: Some("sam".into()),
             port: None,
-            command: "ls".into(),
         };
         let ended = |code: i32| ExitStatus::from_raw(code << 8);
         let denied = "sam@100.64.0.2: Permission denied (publickey).";
