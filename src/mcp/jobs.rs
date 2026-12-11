@@ -7,6 +7,7 @@ use serde::Deserialize;
 use serde_json::{Value, json};
 
 use super::Reply;
+use super::policy::Policy;
 use crate::jobs;
 
 const DEFAULT_LINES: u32 = 200;
@@ -20,6 +21,8 @@ pub(super) struct StartArgs {
     output: Option<String>,
     user: Option<String>,
     port: Option<u16>,
+    #[serde(default)]
+    confirm: bool,
 }
 
 #[derive(Deserialize)]
@@ -40,6 +43,13 @@ pub(super) struct LogsArgs {
 pub(super) struct ListArgs {}
 
 pub(super) async fn start(args: StartArgs) -> Result<Reply> {
+    let policy = Policy::of(&args.device).await?;
+    let policy = policy.as_ref();
+    Policy::named_folder(policy, args.cwd.as_deref(), "cwd")?;
+    if let Some(output) = &args.output {
+        Policy::folder(policy, &joined(args.cwd.as_deref().unwrap_or("~"), output))?;
+    }
+    Policy::confirm_command(policy, &args.command, args.confirm)?;
     let start = jobs::Start {
         device: args.device,
         command: args.command,
@@ -49,6 +59,17 @@ pub(super) async fn start(args: StartArgs) -> Result<Reply> {
         port: args.port,
     };
     answer(&start.run(false).await?)
+}
+
+/// `output` as the job sees it: a relative path starts at `cwd`.
+fn joined(cwd: &str, output: &str) -> String {
+    let drive = output.as_bytes().get(1) == Some(&b':');
+    let whole = output == "~" || output.starts_with(['/', '\\']) || output.starts_with("~/");
+    if whole || drive || output.starts_with("~\\") {
+        output.to_owned()
+    } else {
+        format!("{cwd}/{output}")
+    }
 }
 
 pub(super) async fn status(args: IdArgs) -> Result<Reply> {
@@ -96,6 +117,15 @@ pub(super) async fn pull(args: PullArgs) -> Result<Reply> {
         "delete removes files on this computer. Call again with dry_run to see which, ask the \
          user, and then set confirm"
     );
+    let job = jobs::load(&args.id)?;
+    // The job's own folder is Computer Link's, so it's always allowed.
+    if let (Some(folder), Some(output)) = (&job.folder, &job.output)
+        && *output != format!("{folder}/out")
+        && *output != format!("{folder}\\out")
+    {
+        let policy = Policy::of(&job.device).await?;
+        Policy::folder(policy.as_ref(), output)?;
+    }
     let pull = jobs::Pull {
         id: args.id,
         to: args.to,
@@ -154,6 +184,7 @@ pub(super) fn tools() -> Vec<Value> {
                         "type": "integer", "minimum": 1, "maximum": 65535,
                         "description": "Optional SSH port.",
                     },
+                    "confirm": super::confirm_schema(),
                 },
                 "required": ["device", "command"],
             },
@@ -255,4 +286,17 @@ pub(super) fn tools() -> Vec<Value> {
             "annotations": reads,
         }),
     ]
+}
+
+#[cfg(test)]
+mod tests {
+    use super::joined;
+
+    #[test]
+    fn relative_output_starts_at_the_working_folder() {
+        assert_eq!(joined("~/work", "out"), "~/work/out");
+        for whole in ["~", "~/out", r"~\out", "/out", r"C:\out", r"\\pc\share"] {
+            assert_eq!(joined("~/work", whole), whole);
+        }
+    }
 }

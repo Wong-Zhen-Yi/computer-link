@@ -518,3 +518,100 @@ fn a_job_whose_start_got_no_answer_can_still_be_found() {
     let stopped = net.out(&["job", "stop", job["id"].as_str().unwrap()]);
     assert!(stopped.contains("stopped"), "{stopped}");
 }
+
+#[cfg(debug_assertions)]
+#[test]
+fn agents_keep_to_the_users_policy() {
+    use std::io::Write;
+    let net = FakeTailnet::new();
+    let call = |name: &str, arguments: serde_json::Value| -> (bool, String) {
+        let mut child = net
+            .command(&["mcp"])
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::null())
+            .spawn()
+            .unwrap();
+        let mut stdin = child.stdin.take().unwrap();
+        let request = serde_json::json!({
+            "jsonrpc": "2.0", "id": 1, "method": "tools/call",
+            "params": { "name": name, "arguments": arguments },
+        });
+        writeln!(stdin, "{request}").unwrap();
+        // Closing standard input would end the server before it answers.
+        let mut line = String::new();
+        BufReader::new(child.stdout.take().unwrap())
+            .read_line(&mut line)
+            .unwrap();
+        drop(stdin);
+        child.wait().unwrap();
+        let reply: serde_json::Value = serde_json::from_str(&line).unwrap();
+        (
+            reply["result"]["isError"] == false,
+            reply["result"]["content"][0]["text"]
+                .as_str()
+                .unwrap()
+                .to_owned(),
+        )
+    };
+    let run = serde_json::json!({ "device": "pc", "command": "echo reboot" });
+    let job = |cwd: &str| serde_json::json!({ "device": "pc", "command": "true", "cwd": cwd });
+    fs::create_dir_all(net.0.path().join("pc/work/a")).unwrap();
+
+    // Without a policy, anything goes.
+    assert!(call("run_command", run.clone()).0);
+    assert!(call("start_job", job("~")).0);
+
+    let data = net.0.path().join("data/computer-link");
+    let policy = |text: &str| fs::write(data.join("agent-policy.json"), text).unwrap();
+    policy(r#"{"devices":{"pc":{"confirm":["restart","delete"]}}}"#);
+    let (ran, why) = call("run_command", run.clone());
+    assert!(!ran && why.contains("confirmation"), "{why}");
+    let mut agreed = run.clone();
+    agreed["confirm"] = true.into();
+    assert!(call("run_command", agreed).0);
+    // The other names of the same computer are no way around it.
+    let mut by_ip = run.clone();
+    by_ip["device"] = "100.64.0.2".into();
+    assert!(!call("run_command", by_ip).0);
+    let mut sync = serde_json::json!({
+        "device": "pc", "local": net.0.path(), "remote": "~/work", "delete": true,
+    });
+    assert!(call("sync_folder", sync.clone()).1.contains("confirmation"));
+    sync["dry_run"] = true.into();
+    assert!(!call("sync_folder", sync).1.contains("confirmation"));
+
+    policy(r#"{"devices":{"*":{"folders":["~/work"]}}}"#);
+    assert!(call("start_job", job("work/a")).0);
+    assert!(call("start_job", job("~")).1.contains("~/work"));
+    assert!(call("run_command", run.clone()).1.contains("start_job"));
+    for (tool, arguments) in [
+        (
+            "get_files",
+            serde_json::json!({ "device": "pc", "paths": [".ssh/id"] }),
+        ),
+        (
+            "send_files",
+            serde_json::json!({ "device": "pc", "paths": [BIN] }),
+        ),
+        (
+            "sync_folder",
+            serde_json::json!({ "device": "pc", "local": "/tmp", "remote": "~" }),
+        ),
+        (
+            "launch_app",
+            serde_json::json!({ "device": "pc", "program": "xcalc" }),
+        ),
+    ] {
+        let (ran, why) = call(tool, arguments);
+        assert!(!ran && why.contains("policy"), "{tool}: {why}");
+    }
+
+    // A policy with a mistake stops everything instead of nothing.
+    policy(r#"{"devices":{"pc":{"folder":["~/work"]}}}"#);
+    assert!(
+        call("start_job", job("~/work"))
+            .1
+            .contains("agent-policy.json")
+    );
+}

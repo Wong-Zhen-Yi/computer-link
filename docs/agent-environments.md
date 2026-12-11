@@ -142,3 +142,26 @@ over the file connection, so the device must be hosting. It is one-way. With
 `--delete`, the command line lists the files that would go and asks (or takes
 `--yes`), and the MCP tool needs `dry_run` or `confirm`. A missing output folder
 is an error, never an empty one.
+
+## Limits for agents
+
+`agent-policy.json` in the data folder of the computer the agent runs on limits
+the MCP tools, per device. The [README](../README.md#limiting-agents) has the
+format.
+
+| Tool | With `folders` | With `confirm` |
+| --- | --- | --- |
+| `start_job` | `cwd` is required; it and `output` must be inside one | Commands that look like a power action |
+| `pull_job` | An output folder other than the job's own must be inside one | `delete` always needs `dry_run` or `confirm`, policy or not |
+| `sync_folder` | `remote` is required and must be inside one | `delete`, except with `dry_run` |
+| `send_files` | `to` is required and must be inside one | |
+| `get_files` | Every path must be inside one | |
+| `run_command`, `launch_app` | Refused | Commands that look like a power action |
+
+`list_devices`, `list_monitors`, `start_session`, `open_launcher`, `job_status`,
+`job_logs`, `stop_job` and `list_jobs` aren't limited.
+
+It catches mistakes and doesn't contain a hostile agent. What a job does once
+running isn't checked, `confirm` is the agent's word, and an agent with a
+terminal can use `cl` or `ssh` directly. The trust model between computers is
+unchanged.

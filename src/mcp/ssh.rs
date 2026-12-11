@@ -14,6 +14,7 @@ use tokio::io::{AsyncRead, AsyncReadExt, AsyncWriteExt};
 use tokio::process::{ChildStdin, Command};
 
 use super::Reply;
+use super::policy::Policy;
 use crate::{settings, tailnet};
 
 pub(super) const DEFAULT_TIMEOUT: u64 = 20;
@@ -36,6 +37,17 @@ pub(super) struct Args {
     pub(super) user: Option<String>,
     pub(super) port: Option<u16>,
     pub(super) timeout_seconds: Option<u64>,
+    #[serde(default)]
+    pub(super) confirm: bool,
+}
+
+/// MCP `run_command`.
+pub(super) async fn run_command(args: Args) -> Result<Reply> {
+    let policy = Policy::of(&args.device).await?;
+    let policy = policy.as_ref();
+    Policy::anywhere(policy, "use start_job with `cwd`")?;
+    Policy::confirm_command(policy, &args.command, args.confirm)?;
+    run(args).await
 }
 
 pub(super) async fn run(args: Args) -> Result<Reply> {

@@ -10,6 +10,7 @@
 mod jobs;
 mod launch;
 mod log;
+mod policy;
 pub mod ssh;
 
 use std::collections::HashMap;
@@ -24,6 +25,8 @@ use anyhow::{Context, Result, bail, ensure};
 use serde::Deserialize;
 use serde_json::{Value, json};
 use tokio::sync::oneshot;
+
+use policy::{Action, Policy};
 
 use crate::lan::Route;
 use crate::{client, launcher, monitors, proto, sync, transfer};
@@ -264,7 +267,8 @@ fn via_schema() -> Value {
 fn confirm_schema() -> Value {
     json!({
         "type": "boolean",
-        "description": "Set only after the user has agreed to this exact action.",
+        "description": "The user has agreed to this exact action. Set it only when a call was \
+            refused for lack of it, after asking them.",
     })
 }
 
@@ -415,6 +419,7 @@ fn tools() -> Value {
                         "description": "File and folder names to leave out on both sides; \
                             `*` and `?` are wildcards, e.g. `node_modules` or `*.tmp`.",
                     },
+                    "confirm": confirm_schema(),
                     "via": via_schema(),
                     "port": port_schema(),
                 },
@@ -446,6 +451,7 @@ fn tools() -> Value {
                               "description": "Optional SSH port. Defaults to the SSH client's configured port (normally 22)." },
                     "timeout_seconds": { "type": "integer", "minimum": 1, "maximum": ssh::MAX_TIMEOUT,
                                          "default": ssh::DEFAULT_TIMEOUT },
+                    "confirm": confirm_schema(),
                 },
                 "required": ["device", "command"],
             },
@@ -488,6 +494,7 @@ fn tools() -> Value {
                         "maximum": ssh::MAX_TIMEOUT,
                         "description": "SSH fallback timeout. Defaults to 60 seconds.",
                     },
+                    "confirm": confirm_schema(),
                 },
                 "required": ["device", "program"],
             },
@@ -586,7 +593,7 @@ async fn call(params: &Value) -> Result<Value, (i64, String)> {
         "send_files" => with(args, send_files).await,
         "get_files" => with(args, get_files).await,
         "sync_folder" => with(args, sync_folder).await,
-        "run_command" => with(args, ssh::run).await,
+        "run_command" => with(args, ssh::run_command).await,
         "launch_app" => with(args, launch::run).await,
         "start_session" => with(args, start_session).await,
         "open_launcher" => parse(args).and_then(|NoArgs {}| open_launcher()),
@@ -718,6 +725,8 @@ async fn send_files(args: SendArgs) -> Result<Reply> {
             bail!("{} is neither a file nor a folder", path.display());
         }
     }
+    let policy = Policy::of(&args.device).await?;
+    Policy::named_folder(policy.as_ref(), args.to.as_deref(), "to")?;
     let route = route(args.via.as_deref())?;
     let port = check_port(args.port)?;
     let mut lines = Vec::new();
@@ -826,6 +835,10 @@ async fn get_files(args: GetArgs) -> Result<Reply> {
         },
         None => transfer::folder()?,
     };
+    let policy = Policy::of(&args.device).await?;
+    for path in &args.paths {
+        Policy::folder(policy.as_ref(), path)?;
+    }
     let route = route(args.via.as_deref())?;
     let report = sync::get_items(
         &args.device,
@@ -877,6 +890,8 @@ struct SyncArgs {
     dry_run: bool,
     #[serde(default)]
     exclude: Vec<String>,
+    #[serde(default)]
+    confirm: bool,
     via: Option<String>,
     #[serde(default = "default_port")]
     port: u16,
@@ -890,6 +905,11 @@ async fn sync_folder(args: SyncArgs) -> Result<Reply> {
         Ok(cwd) if args.local.is_relative() => cwd.join(&args.local),
         _ => args.local.clone(),
     };
+    let policy = Policy::of(&args.device).await?;
+    Policy::named_folder(policy.as_ref(), args.remote.as_deref(), "remote")?;
+    if args.delete && !args.dry_run {
+        Policy::confirm(policy.as_ref(), Action::Delete, args.confirm)?;
+    }
     let job = sync::Job {
         delete: args.delete,
         dry_run: args.dry_run,

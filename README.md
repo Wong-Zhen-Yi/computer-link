@@ -1162,6 +1162,42 @@ so a misspelled `dry_run` can't make a sync change files. If a host doesn't
 answer a `launch_app` request, the app may have started, so the tool says so
 instead of launching it again over SSH.
 
+### Limiting agents
+
+To limit what agents may do on your computers, put `agent-policy.json` in
+Computer Link's data directory (`~/.local/share/computer-link` on Linux,
+`~/Library/Application Support/computer-link` on macOS,
+`%APPDATA%\computer-link\data` on Windows) on the computer the agent runs on:
+
+```json
+{
+  "devices": {
+    "room-pc": {
+      "folders": ["~/work", "D:\\builds"],
+      "confirm": ["delete", "restart", "shutdown", "sleep"]
+    },
+    "*": { "confirm": ["delete"] }
+  }
+}
+```
+
+`"*"` is for computers without an entry of their own. Both settings are
+optional, and without the file nothing is limited.
+
+- `folders`: agents may send, get and sync files, and start jobs, only in these
+  folders on that computer. `~` is its home folder. A path written another way
+  (`/home/sam/work` for `~/work`) doesn't match, and neither does one with `..`.
+  `run_command` and `launch_app`, which can't say where they work, are refused.
+- `confirm`: the agent has to ask you before a sync that deletes files, or a
+  command that looks like it restarts, shuts down or sleeps the computer. The
+  tool refuses until the agent calls it again with `confirm`.
+
+This guards against mistakes, not a hostile agent. A job can leave the folder
+it starts in, the agent itself says whether you agreed, a power command can be
+written so it isn't recognised, and terminal commands such as `cl run` and
+`cl power` aren't covered. If the file has a mistake, the tools that act on
+other computers refuse to run until you fix it.
+
 ## Share internet over Ethernet
 
 On Linux with NetworkManager, or on Windows, open the launcher's gear menu,

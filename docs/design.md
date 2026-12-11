@@ -81,6 +81,7 @@ partly tested. The Windows host and client are experimental and untested.
 | `src/gui/backups.rs` | Scheduled backups in the launcher: the saved list (`backups.json`), when each is due, running them with `sync::once`, and the Backups card |
 | `src/transfer.rs` | Sending files to a host's received-files folder or a folder the sender picks, over the LAN or Tailscale (`cl send`, drops on the session window or launcher), resuming interrupted large files, and listing a host's folders |
 | `src/jobs.rs`, `src/jobs/`, `src/mcp/jobs.rs` | `cl job` and the MCP job tools: detached commands on another computer, run by the scripts `posix.sh` and `windows.ps1` sent over SSH |
+| `src/mcp/policy.rs` | `agent-policy.json`: the folders agents may use on each computer, and what needs confirming |
 | `src/mcp/log.rs` | `mcp-commands.jsonl`, the log of everything agents send to `cl mcp`, and `cl mcp log`, which prints it |
 | `src/mcp.rs`, `src/mcp/launch.rs`, `src/agents.rs` | `cl mcp`, the MCP server for coding agents (JSON-RPC over stdio: devices, file sending, `launch_app`, sessions, launcher), and registering it with Claude Code and Codex from `cl config` |
 
@@ -1510,6 +1511,14 @@ was lost can still be asked about. `cl job pull` is `sync::once` from the job's
 output folder. It names that folder whole rather than as a `subfolder`, because
 the host lists a missing `subfolder` as empty, and `--delete` would then empty
 the local copy.
+
+`mcp/policy.rs` reads `agent-policy.json` for every tool that acts on a
+computer. It first finds the computer among the user's own, so an IP address or
+MagicDNS name gets the same entry as the short name. Anything it can't read or
+place is an error, so a broken policy never becomes no policy. Folders are
+compared by name only: links aren't resolved, since they are on the other
+computer. There is no MCP power tool, so the power actions apply to
+commands that look like one. The command line isn't covered.
 
 `cl config` registers the server (`agents.rs`). For Claude Code it uses `claude
 mcp add --scope user`, because Claude Code keeps rewriting `~/.claude.json`
