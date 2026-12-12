@@ -333,7 +333,9 @@ fn accepts_peer(ip: IpAddr) -> bool {
 }
 
 async fn connection(stream: TcpStream, ip: IpAddr, site: Arc<Site>) -> Result<()> {
-    let peer = tailnet::authorize(ip, site.owner).await?;
+    let peer = tailnet::authorize(ip, site.owner)
+        .await
+        .inspect_err(|e| log::warn!("refused the phone panel to {ip}: {e:#}"))?;
     let service = service_fn(|request| async {
         Ok::<_, Infallible>(site.respond(request, &peer.device, ip).await)
     });
@@ -506,7 +508,10 @@ impl Site {
                 };
                 match self.desktop(offer, peer, ip).await {
                     Ok(answer) => response(StatusCode::OK, "application/sdp", answer),
-                    Err(e) => message(StatusCode::BAD_REQUEST, &format!("{e:#}")),
+                    Err(e) => {
+                        log::warn!("{peer} could not open a desktop from a browser: {e:#}");
+                        message(StatusCode::BAD_REQUEST, &format!("{e:#}"))
+                    }
                 }
             }
             (&Method::GET, "/power/devices") => match self.devices().await {

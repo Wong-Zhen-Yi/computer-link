@@ -788,9 +788,30 @@ fn stopped_this_login(dir: &Path) -> bool {
 }
 
 fn host_log() -> Result<File> {
+    log_file("host.log")
+}
+
+/// Sends this process's log (stderr) to `power-agent.log`. The background
+/// power service starts from XDG autostart with its output thrown away, so
+/// without this a phone that fails to connect leaves nothing to read.
+pub fn log_power_agent() {
+    use std::os::fd::AsRawFd;
+
+    match log_file("power-agent.log") {
+        // SAFETY: dup2 onto stderr has no preconditions; the file stays open
+        // as stderr after `log` is dropped.
+        Ok(log) => unsafe {
+            libc::dup2(log.as_raw_fd(), libc::STDERR_FILENO);
+        },
+        Err(e) => log::warn!("could not open the power service log: {e:#}"),
+    }
+}
+
+/// Opens a log in the data folder, starting a new one past 1 MiB.
+fn log_file(name: &str) -> Result<File> {
     use std::os::unix::fs::OpenOptionsExt;
 
-    let path = data_dir()?.join("host.log");
+    let path = data_dir()?.join(name);
     if fs::metadata(&path).is_ok_and(|meta| meta.len() > 1024 * 1024) {
         fs::rename(&path, path.with_extension("log.1"))?;
     }

@@ -87,6 +87,7 @@ pub struct Offer {
 pub async fn start(offer: Offer, local: IpAddr, phone: IpAddr) -> Result<String> {
     let slot = Slot::take()?;
     let (sdp, candidates) = take_candidates(&offer.sdp, phone);
+    log::info!("browser at {phone} offered UDP candidates {candidates:?}");
     ensure!(
         !candidates.is_empty(),
         "The browser didn't offer a connection. Reload the page and try again."

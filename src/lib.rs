@@ -611,7 +611,11 @@ fn run(cli: Cli) -> Result<()> {
             if background {
                 hosting::detach_console();
             }
-            #[cfg(not(windows))]
+            #[cfg(target_os = "linux")]
+            if background {
+                hosting::log_power_agent();
+            }
+            #[cfg(not(any(windows, target_os = "linux")))]
             let _ = background;
             host_runtime()?.block_on(phone::run(port))
         }
