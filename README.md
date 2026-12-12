@@ -207,8 +207,14 @@ When `origin/main` is ahead, the same command builds and installs, then the new 
    folder, `target/update/build`. It fetches only over authenticated
    transports (HTTPS or SSH, never `http://` or `git://`) and builds with
    `--locked`, so the dependency versions are the ones the commit pins.
-   It builds with Cargo profile `release-update` (incremental, no debug info) into `target/update/build/release-update`. The first build into that folder compiles dependencies from scratch and takes several minutes. A later commit recompiles what changed. A manual `cargo build --release` is unchanged and still includes line numbers. The
-   cargo output shows in the terminal. If only the link step fails, which a stale incremental cache can cause, it deletes Computer Link's own build files there and builds once more. A build
+   The `release-update` Cargo profile builds into `target/update/build/release-update`
+   with incremental compilation and no debug info. The first build there
+   compiles dependencies from scratch and takes several minutes. Later builds
+   reuse compiled artifacts. A manual `cargo build --release` still includes
+   line numbers. Cargo output shows in the terminal. When an update is retried for the
+   same commit, Cargo can reuse the build if its files are still current.
+   If linking fails or the built program cannot confirm its commit, the
+   updater clears Computer Link's own build files and tries once more. A build
    that fails isn't retried on each launch. Run `cl update` to retry it.
 3. It replaces the program you ran, and on Linux the per-user copy that
    `~/.local/bin/cl` and background hosting use. On Windows the old `computer-link.exe`
@@ -285,8 +291,9 @@ To update another computer, click the arrow-into-tray icon beside its status
 dot in the device list. The host must be reachable over Tailscale and running
 a version that supports remote updates. Update older hosts locally once to
 enable the button. The target builds from its own Git checkout and reports the
-result in **Activity**. The host allows up to 30 minutes for Cargo and one
-minute for per-user setup. The launcher stops waiting after 32 minutes.
+result in **Activity**. The host shares a 30-minute budget between waiting
+for another update, fetching, and building, including any build retry.
+Per-user setup gets one more minute. The launcher stops waiting after 32 minutes.
 Setup runs `cl config --keep-host` without prompts. Run `cl config` locally
 if the host log reports a setup warning or system changes are needed.
 A background host switches to the installed version as soon as the new
@@ -295,7 +302,8 @@ use the new version.
 
 Computer Link also updates other devices on your tailnet automatically once a
 new commit is pushed to the remote default branch. The background host watches
-the source checkout's remote branch and periodically fetches upstream; when a
+the source checkout's remote branch and periodically fetches upstream. It uses
+that same fetch for its own automatic update. When a
 new commit appears (or a device comes online running an older commit), it sends
 a remote update request over Tailscale to each capable host running a different
 commit, and updates itself without waiting for a session to end. When background hosting is off, the open
