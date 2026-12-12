@@ -1049,6 +1049,11 @@ fn open_launcher() -> Result<Reply> {
 /// Cargo's builds of the library and its tests (`computer_link`, or
 /// `computer_link-<hash>` under `deps`) count too: an agent pointed at one
 /// while testing would otherwise keep it, as a server `cl config` leaves alone.
+/// The agents using `cl mcp` on this computer and their newest calls.
+pub fn activity() -> proto::AgentActivity {
+    log::activity()
+}
+
 pub fn is_program(path: &Path) -> bool {
     let path = path.to_string_lossy();
     let name = path.rsplit(['/', '\\']).next().unwrap_or_default();

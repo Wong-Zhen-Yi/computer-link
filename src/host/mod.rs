@@ -882,6 +882,11 @@ async fn handle(
             };
             return reply(&mut send, response).await;
         }
+        (Some(peer), Request::AgentActivity) => {
+            log::debug!("{} asked for agent activity", peer.device);
+            let activity = tokio::task::spawn_blocking(crate::mcp::activity).await?;
+            return reply(&mut send, Reply::AgentActivity(activity)).await;
+        }
         (None, Request::LanStopProcess { ticket, pid, name }) => {
             let Some(device) = shared.redeem(ip, ticket) else {
                 return reply(

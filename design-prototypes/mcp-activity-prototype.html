@@ -1,0 +1,430 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Computer Link · Agent (MCP) connections prototype</title>
+<!-- Throwaway prototype. Shows coding agents connected through `cl mcp` and what they ask
+     Computer Link to do. Data mirrors agents.rs (registration status) and
+     mcp-commands.jsonl (request/result lines). Switch layouts with the buttons at the top
+     or ?variant=A|B|C. Open this file directly in a browser. -->
+<style>
+  :root {
+    color-scheme: dark;
+    --bg: #0f1113; --rail: #141619; --panel: #181b1f; --raised: #1d2025; --hover: #252a31;
+    --line: #262a30; --line-strong: #404752; --control: #606976;
+    --ink: #e7e9ec; --muted: #a4abb4; --faint: #8a929c;
+    --accent: #7aa7ff; --accent-ink: #0d1626; --accent-soft: #1e2736; --selected: #22324d;
+    --green: #5fd394; --green-soft: #1d312a; --amber: #f2b84b; --amber-soft: #332b1d;
+    --red: #ff7a72; --red-soft: #362021;
+    font: 13px/1.45 "Inter", "Segoe UI", system-ui, sans-serif;
+    color: var(--ink);
+  }
+  * { box-sizing: border-box; }
+  body { margin: 0; background: #08090a; }
+  button { font: inherit; color: inherit; cursor: pointer; border: 1px solid var(--control); background: var(--raised); border-radius: 6px; padding: 4px 10px; }
+  button:hover { background: var(--hover); }
+  button:focus-visible, [tabindex]:focus-visible { outline: 2px solid var(--accent); outline-offset: 1px; }
+  button.ghost { border-color: transparent; background: transparent; color: var(--muted); }
+  button.ghost:hover { background: var(--hover); color: var(--ink); }
+  button.link { border: 0; background: none; color: var(--accent); padding: 2px 4px; }
+  button.primary { background: var(--accent); color: var(--accent-ink); border-color: var(--accent); font-weight: 600; }
+  h1, h2, h3, p { margin: 0; }
+  .mono { font-family: "JetBrains Mono", ui-monospace, monospace; font-size: 12px; }
+  .muted { color: var(--muted); } .faint { color: var(--faint); }
+  [hidden] { display: none !important; }
+
+  /* prototype switcher */
+  .switcher { display: flex; gap: 8px; align-items: center; padding: 10px 16px; color: var(--muted); font-size: 12px; flex-wrap: wrap; }
+  .switcher button[aria-pressed="true"] { background: var(--selected); border-color: var(--accent); color: var(--ink); }
+  .switcher .note { margin-left: auto; }
+
+  /* launcher shell */
+  .app { width: 1280px; height: 800px; margin: 0 auto 24px; background: var(--bg); border: 1px solid var(--line-strong); border-radius: 10px; overflow: hidden; display: grid; grid-template-rows: 44px 1fr 30px; position: relative; }
+  .titlebar { display: flex; align-items: center; gap: 10px; padding: 0 14px; border-bottom: 1px solid var(--line); }
+  .logo { width: 22px; height: 22px; border-radius: 6px; background: var(--accent); }
+  .titlebar .spacer { flex: 1; }
+  .pill { display: inline-flex; align-items: center; gap: 6px; border: 1px solid var(--line-strong); border-radius: 999px; padding: 2px 10px; font-size: 12px; }
+  .dot { width: 7px; height: 7px; border-radius: 50%; background: var(--faint); display: inline-block; flex: none; }
+  .dot.green { background: var(--green); } .dot.amber { background: var(--amber); } .dot.red { background: var(--red); }
+  .dot.pulse { animation: pulse 1.2s ease-in-out infinite; }
+  @keyframes pulse { 50% { opacity: .35; } }
+  @media (prefers-reduced-motion: reduce) { .dot.pulse, .spinner { animation: none !important; } }
+
+  .agents-pill { cursor: pointer; background: transparent; }
+  .agents-pill:hover { background: var(--hover); }
+  .agents-pill .count { color: var(--green); font-weight: 600; }
+
+  .body { display: grid; grid-template-columns: 280px 1fr; min-height: 0; }
+  .rail { background: var(--rail); border-right: 1px solid var(--line); display: flex; flex-direction: column; padding: 10px; gap: 4px; min-height: 0; }
+  .filter { border: 1px solid var(--line-strong); border-radius: 6px; padding: 6px 10px; color: var(--faint); margin-bottom: 6px; }
+  .group { font-size: 11px; color: var(--faint); letter-spacing: .04em; text-transform: uppercase; padding: 8px 6px 2px; display: flex; justify-content: space-between; }
+  .device { display: flex; align-items: center; gap: 10px; padding: 6px 8px; border-radius: 6px; }
+  .device.sel { background: var(--selected); }
+  .device .ic { width: 26px; height: 20px; border: 1.5px solid var(--muted); border-radius: 3px; flex: none; }
+  .device b { font-weight: 600; display: block; }
+  .device small { color: var(--muted); font-size: 11.5px; }
+  .device .dot { margin-left: auto; }
+  .agent-badge { margin-left: auto; font-size: 11px; color: var(--accent); background: var(--accent-soft); border-radius: 4px; padding: 0 6px; display: inline-flex; align-items: center; gap: 4px; }
+  .rail .grow { flex: 1; }
+  .card { background: var(--panel); border: 1px solid var(--line); border-radius: 10px; padding: 10px 12px; }
+  .card h3 { font-size: 11px; color: var(--faint); letter-spacing: .04em; text-transform: uppercase; font-weight: 600; margin-bottom: 6px; display: flex; justify-content: space-between; align-items: center; }
+
+  .main { padding: 14px; overflow: auto; display: flex; flex-direction: column; gap: 14px; min-height: 0; }
+  .panel { background: var(--panel); border: 1px solid var(--line); border-radius: 10px; }
+  .panel-head { display: flex; align-items: center; gap: 10px; padding: 10px 14px; border-bottom: 1px solid var(--line); }
+  .panel-head h2 { font-size: 13.5px; font-weight: 600; }
+  .panel-head .spacer { flex: 1; }
+  .hero { padding: 16px 18px; display: flex; gap: 14px; align-items: center; }
+  .hero .ic { width: 40px; height: 32px; border: 2px solid var(--accent); border-radius: 6px; }
+  .hero h1 { font-size: 20px; font-weight: 600; }
+  .hero .spacer { flex: 1; }
+  .ghostblock { height: 190px; display: grid; place-items: center; color: var(--faint); font-size: 12px; }
+
+  /* connections */
+  .conn { display: grid; grid-template-columns: 22px 1fr auto; gap: 4px 10px; align-items: center; padding: 9px 14px; border-bottom: 1px solid var(--line); }
+  .conn:last-child { border-bottom: 0; }
+  .conn .glyph { width: 22px; height: 22px; border-radius: 6px; display: grid; place-items: center; font-size: 11px; font-weight: 700; color: var(--accent-ink); }
+  .glyph.claude { background: #d97757; } .glyph.codex { background: #c9ced6; }
+  .conn b { font-weight: 600; }
+  .conn .meta { grid-column: 2; color: var(--muted); font-size: 12px; }
+  .conn .actions { grid-row: 1 / span 2; grid-column: 3; display: flex; gap: 6px; }
+  .tag { font-size: 11px; border-radius: 4px; padding: 0 6px; line-height: 18px; display: inline-block; white-space: nowrap; }
+  .tag.ok { color: var(--green); background: var(--green-soft); }
+  .tag.warn { color: var(--amber); background: var(--amber-soft); }
+  .tag.bad { color: var(--red); background: var(--red-soft); }
+  .tag.off { color: var(--muted); background: var(--raised); }
+  .tag.live { color: var(--accent); background: var(--accent-soft); }
+  .subhead { font-size: 11px; color: var(--faint); letter-spacing: .04em; text-transform: uppercase; padding: 10px 14px 4px; display: flex; justify-content: space-between; }
+  .live-row { display: flex; align-items: center; gap: 8px; padding: 5px 14px; font-size: 12.5px; }
+  .live-row .mono { color: var(--faint); }
+  .live-row .doing { margin-left: auto; color: var(--accent); }
+
+  /* activity */
+  .toolbar { display: flex; gap: 6px; align-items: center; padding: 8px 14px; border-bottom: 1px solid var(--line); background: var(--raised); flex-wrap: wrap; }
+  .seg { display: inline-flex; border: 1px solid var(--control); border-radius: 6px; overflow: hidden; }
+  .seg button { border: 0; border-radius: 0; background: transparent; padding: 3px 10px; color: var(--muted); }
+  .seg button[aria-pressed="true"] { background: var(--selected); color: var(--ink); }
+  .toolbar .spacer { flex: 1; }
+  .feed { overflow: auto; }
+  .row { display: grid; grid-template-columns: 62px 18px 128px 1fr 90px 64px; gap: 10px; align-items: center; padding: 6px 14px; border-bottom: 1px solid var(--line); cursor: pointer; }
+  .row:hover { background: var(--hover); }
+  .row[aria-expanded="true"] { background: var(--raised); }
+  .row .time { color: var(--faint); font-variant-numeric: tabular-nums; font-size: 12px; }
+  .row .tool { font-weight: 600; white-space: nowrap; }
+  .row .args { color: var(--muted); white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+  .row .who { color: var(--faint); font-size: 12px; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+  .row .dur { text-align: right; color: var(--faint); font-variant-numeric: tabular-nums; font-size: 12px; }
+  .status-ic { width: 14px; height: 14px; display: grid; place-items: center; font-size: 12px; font-weight: 700; }
+  .status-ic.ok { color: var(--green); } .status-ic.bad { color: var(--red); }
+  .spinner { width: 12px; height: 12px; border: 2px solid var(--accent-soft); border-top-color: var(--accent); border-radius: 50%; animation: spin .9s linear infinite; }
+  @keyframes spin { to { transform: rotate(360deg); } }
+  .row.fresh { animation: flash 1.6s ease-out; }
+  @keyframes flash { from { background: var(--accent-soft); } }
+  .detail { padding: 8px 14px 12px 104px; border-bottom: 1px solid var(--line); background: var(--raised); display: grid; grid-template-columns: 110px 1fr; gap: 4px 12px; font-size: 12px; }
+  .detail dt { color: var(--faint); } .detail dd { margin: 0; }
+  .detail pre { margin: 0; white-space: pre-wrap; word-break: break-word; background: var(--bg); border: 1px solid var(--line); border-radius: 6px; padding: 6px 8px; }
+  .detail .err { color: var(--red); }
+  .detail .acts { grid-column: 2; display: flex; gap: 6px; margin-top: 4px; }
+  .empty { padding: 24px; text-align: center; color: var(--faint); }
+  .footnote { padding: 8px 14px; color: var(--faint); font-size: 11.5px; border-top: 1px solid var(--line); }
+
+  /* status bar */
+  .statusbar { display: flex; align-items: center; gap: 12px; padding: 0 14px; border-top: 1px solid var(--line); font-size: 12px; color: var(--muted); }
+  .statusbar .tab { border: 0; background: none; padding: 2px 6px; color: var(--muted); }
+  .statusbar .tab[aria-pressed="true"] { color: var(--ink); background: var(--hover); }
+  .statusbar .last { color: var(--faint); overflow: hidden; white-space: nowrap; text-overflow: ellipsis; }
+
+  /* variant B: drawer */
+  .drawer { position: absolute; left: 0; right: 0; bottom: 30px; height: 360px; background: var(--panel); border-top: 1px solid var(--line-strong); display: grid; grid-template-columns: 320px 1fr; box-shadow: 0 -12px 30px rgba(0,0,0,.4); }
+  .drawer > section { min-height: 0; display: flex; flex-direction: column; }
+  .drawer > section + section { border-left: 1px solid var(--line); }
+  .drawer .feed { flex: 1; }
+
+  /* variant C: dialog */
+  .scrim { position: absolute; inset: 0; background: rgba(0,0,0,.58); display: grid; place-items: center; }
+  .dialog { width: 860px; max-height: 640px; background: var(--panel); border: 1px solid var(--line-strong); border-radius: 12px; display: flex; flex-direction: column; overflow: hidden; }
+  .dialog .feed { flex: 1; min-height: 0; }
+  .tabs { display: flex; gap: 2px; padding: 0 10px; border-bottom: 1px solid var(--line); }
+  .tabs button { border: 0; border-radius: 0; background: none; padding: 9px 12px; color: var(--muted); border-bottom: 2px solid transparent; }
+  .tabs button[aria-selected="true"] { color: var(--ink); border-bottom-color: var(--accent); }
+</style>
+</head>
+<body>
+<div class="switcher" role="toolbar" aria-label="Prototype variant">
+  <span>Layout:</span>
+  <button data-v="A">A · Panel in main column</button>
+  <button data-v="B">B · Bottom drawer (Activity → Agents)</button>
+  <button data-v="C">C · Title-bar pill → dialog</button>
+  <button id="sim">Pause live feed</button>
+  <span class="note">Click a row for details. Data is simulated.</span>
+</div>
+
+<div class="app" id="app">
+  <header class="titlebar">
+    <span class="logo"></span><b>Computer Link</b><span class="faint">0.9.4</span>
+    <span class="spacer"></span>
+    <button class="pill agents-pill" id="agentsPill" title="Coding agents using Computer Link">
+      <span class="dot green pulse" id="pillDot"></span>Agents <span class="count" id="pillCount">2 live</span>
+    </button>
+    <span class="pill"><span class="dot green"></span>Tailscale <b>box-pc</b> <span class="mono muted">100.101.5.7</span></span>
+  </header>
+
+  <div class="body">
+    <aside class="rail">
+      <div class="filter">Filter devices <span style="float:right" class="mono">Ctrl K</span></div>
+      <div class="group"><span>Ready</span><span>3</span></div>
+      <div class="device sel"><span class="ic"></span><div><b>room-pc</b><small>Windows · Direct</small></div>
+        <span class="agent-badge" title="An agent ran a command here in the last minute"><span class="dot green pulse" style="width:6px;height:6px"></span>agent</span></div>
+      <div class="device"><span class="ic"></span><div><b>rbn</b><small>Linux · Direct</small></div><span class="dot green"></span></div>
+      <div class="device"><span class="ic"></span><div><b>macbook</b><small>macOS · LAN</small></div><span class="dot green"></span></div>
+      <div class="group"><span>Offline</span><span>1</span></div>
+      <div class="device"><span class="ic"></span><div><b>spare-laptop</b><small>Linux</small></div></div>
+      <div class="grow"></div>
+      <div class="card" id="railCard">
+        <h3>This computer <span>⚙</span></h3>
+        <p class="muted">Hosting in the background.</p>
+      </div>
+    </aside>
+
+    <main class="main" id="main">
+      <section class="panel hero">
+        <span class="ic"></span>
+        <div><h1>room-pc</h1><span class="muted">Windows · <span class="mono">100.64.12.8</span> · Tailscale path: Direct</span></div>
+        <span class="spacer"></span>
+        <span class="tag ok">Hosting · ready</span>
+        <button class="primary">Connect</button>
+      </section>
+      <section class="panel ghostblock" id="filesGhost">Files / Send files panels (unchanged)</section>
+      <!-- Variant A puts the agents panel here -->
+      <section class="panel" id="slotA"></section>
+    </main>
+  </div>
+
+  <footer class="statusbar">
+    <button class="tab" id="tabActivity" aria-pressed="false">⌃ Activity</button>
+    <button class="tab" id="tabAgents" aria-pressed="false">⌃ Agents <span class="count" id="tabCount" style="color:var(--green)">2</span></button>
+    <span class="last" id="lastLine"></span>
+    <span style="margin-left:auto">☐ Debug logs for new sessions</span>
+  </footer>
+
+  <div class="drawer" id="drawer" hidden></div>
+  <div class="scrim" id="scrim" hidden></div>
+</div>
+
+<template id="connectionsTpl">
+  <div class="conn">
+    <span class="glyph claude">C</span>
+    <div><b>Claude Code</b> <span class="tag ok">Registered</span></div>
+    <div class="meta"><span class="mono">~/.claude.json</span> · runs <span class="mono">cl mcp</span></div>
+    <div class="actions"><button class="ghost" title="Remove Computer Link from Claude Code">Remove</button></div>
+  </div>
+  <div class="conn">
+    <span class="glyph codex">X</span>
+    <div><b>Codex</b> <span class="tag warn">Outdated</span></div>
+    <div class="meta">Points at <span class="mono">~/Downloads/computer-link</span>, not the installed program</div>
+    <div class="actions"><button class="primary">Fix</button></div>
+  </div>
+  <div class="subhead"><span>Connected now</span><span id="liveCount">2</span></div>
+  <div id="liveList"></div>
+</template>
+
+<script>
+const now = Date.now();
+const sessions = [
+  { client: "claude-code 2.3.1", pid: 48211, since: now - 41 * 60e3, agent: "claude" },
+  { client: "codex-mcp-client 0.88", pid: 50190, since: now - 6 * 60e3, agent: "codex" },
+];
+// Mirrors mcp-commands.jsonl after pairing request/result lines by `call`.
+let calls = [
+  { t: now - 8e3, client: "claude-code 2.3.1", tool: "run_command", args: { device: "room-pc", command: "cargo test --lib display_topology" }, state: "pending" },
+  { t: now - 52e3, client: "claude-code 2.3.1", tool: "send_files", args: { device: "room-pc", paths: ["target/release/computer-link.exe"], dest: "C:/cl-bench" }, state: "ok", ms: 4210 },
+  { t: now - 75e3, client: "codex-mcp-client 0.88", tool: "list_devices", args: {}, state: "ok", ms: 312 },
+  { t: now - 3.1 * 60e3, client: "claude-code 2.3.1", tool: "run_command", args: { device: "rbn", command: "systemctl --user status computer-link" }, state: "bad", ms: 1180, exit: 3, error: "unit is inactive" },
+  { t: now - 4 * 60e3, client: "codex-mcp-client 0.88", tool: "get_files", args: { device: "macbook", paths: ["~/Library/Logs/computer-link.log"] }, state: "ok", ms: 980 },
+  { t: now - 9 * 60e3, client: "claude-code 2.3.1", tool: "start_session", args: { device: "room-pc", monitor: 1 }, state: "ok", ms: 2650 },
+  { t: now - 12 * 60e3, client: "claude-code 2.3.1", tool: "list_monitors", args: { device: "room-pc" }, state: "ok", ms: 440 },
+  { t: now - 26 * 60e3, client: "claude-code 2.3.1", tool: "sync_folder", args: { device: "room-pc", local: "~/proj/assets", remote: "D:/assets", direction: "push" }, state: "bad", ms: 15022, error: "room-pc did not answer within 15 s" },
+  { t: now - 38 * 60e3, client: "claude-code 2.3.1", tool: "launch_app", args: { device: "room-pc", program: "notepad.exe" }, state: "ok", ms: 1330 },
+];
+calls.forEach((c, i) => c.id = i);
+let nextId = calls.length;
+let filter = "all";
+let open = new Set();
+let variant = new URLSearchParams(location.search).get("variant") || "A";
+let running = true;
+let shown = true; // drawer (B) or dialog (C) open
+
+const $ = (s, r = document) => r.querySelector(s);
+const ago = t => { const s = Math.round((Date.now() - t) / 1e3); return s < 60 ? `${s}s` : s < 3600 ? `${Math.floor(s / 60)}m` : `${Math.floor(s / 3600)}h`; };
+const clock = t => new Date(t).toLocaleTimeString([], { hour: "2-digit", minute: "2-digit", second: "2-digit", hour12: false });
+const dur = ms => ms == null ? "" : ms < 1000 ? `${ms} ms` : `${(ms / 1000).toFixed(1)} s`;
+const agentName = c => c.startsWith("claude") ? "Claude Code" : c.startsWith("codex") ? "Codex" : c;
+function summary(c) {
+  const a = c.args;
+  const where = a.device ? `${a.device} · ` : "";
+  if (a.command) return where + a.command;
+  if (a.paths) return where + a.paths.join(", ") + (a.dest ? ` → ${a.dest}` : "");
+  if (a.local) return `${where}${a.local} ${a.direction === "push" ? "→" : "←"} ${a.remote}`;
+  if (a.program) return where + a.program;
+  if (a.monitor != null) return `${where}monitor ${a.monitor}`;
+  return a.device || "all devices";
+}
+function statusIcon(c) {
+  if (c.state === "pending") return `<span class="spinner" aria-label="Running"></span>`;
+  if (c.state === "ok") return `<span class="status-ic ok" aria-label="Done">✓</span>`;
+  return `<span class="status-ic bad" aria-label="Failed">✕</span>`;
+}
+
+function connectionsHTML() {
+  const frag = $("#connectionsTpl").content.cloneNode(true);
+  const wrap = document.createElement("div");
+  wrap.append(frag);
+  $("#liveCount", wrap).textContent = sessions.length;
+  $("#liveList", wrap).innerHTML = sessions.map(s => {
+    const busy = calls.find(c => c.state === "pending" && c.client === s.client);
+    return `<div class="live-row"><span class="dot green"></span><b>${agentName(s.client)}</b>
+      <span class="mono">pid ${s.pid} · ${ago(s.since)}</span>
+      <span class="doing">${busy ? `${busy.tool} on ${busy.args.device || "…"}` : `<span class="faint">idle</span>`}</span></div>`;
+  }).join("") || `<div class="empty">No agent is using Computer Link right now.</div>`;
+  return wrap.innerHTML;
+}
+
+function feedHTML() {
+  const list = calls.filter(c => filter === "all" || (filter === "failed" ? c.state === "bad" : c.state === "pending"));
+  if (!list.length) return `<div class="empty">Nothing ${filter === "failed" ? "has failed" : "is running"}.</div>`;
+  return list.map(c => {
+    const isOpen = open.has(c.id);
+    const row = `<div class="row ${c.fresh ? "fresh" : ""}" data-id="${c.id}" tabindex="0" role="button" aria-expanded="${isOpen}">
+      <span class="time" title="${new Date(c.t).toISOString()}">${clock(c.t)}</span>
+      ${statusIcon(c)}
+      <span class="tool">${c.tool}</span>
+      <span class="args" title="${summary(c)}">${summary(c)}</span>
+      <span class="who">${agentName(c.client)}</span>
+      <span class="dur">${c.state === "pending" ? ago(c.t) : dur(c.ms)}</span></div>`;
+    if (!isOpen) return row;
+    return row + `<dl class="detail">
+      <dt>Agent</dt><dd>${c.client}</dd>
+      <dt>Status</dt><dd>${c.state === "pending" ? "Running for " + ago(c.t) : c.state === "ok" ? "Done in " + dur(c.ms) : `<span class="err">Failed${c.exit != null ? ` · exit ${c.exit}` : ""}${c.error ? ` · ${c.error}` : ""}</span>`}</dd>
+      <dt>Arguments</dt><dd><pre class="mono">${JSON.stringify(c.args, null, 2)}</pre></dd>
+      <dt></dt><dd class="faint">Output isn't kept, only whether the call worked.</dd>
+      <div class="acts"><button>Copy arguments</button>${c.args.device ? `<button class="ghost">Open ${c.args.device}</button>` : ""}</div>
+    </dl>`;
+  }).join("");
+}
+
+function toolbarHTML() {
+  const failed = calls.filter(c => c.state === "bad").length;
+  const pending = calls.filter(c => c.state === "pending").length;
+  return `<div class="toolbar">
+    <div class="seg" role="group" aria-label="Show">
+      <button data-f="all" aria-pressed="${filter === "all"}">All</button>
+      <button data-f="running" aria-pressed="${filter === "running"}">Running ${pending}</button>
+      <button data-f="failed" aria-pressed="${filter === "failed"}">Failed ${failed}</button>
+    </div>
+    <span class="spacer"></span>
+    <button class="ghost" title="mcp-commands.jsonl in the data folder">Open log file</button>
+  </div>`;
+}
+
+function render() {
+  const feedScroll = $(".feed")?.scrollTop || 0;
+  const focused = document.activeElement?.closest?.(".row")?.dataset.id;
+  renderInner();
+  const feed = $(".feed"); if (feed) feed.scrollTop = feedScroll;
+  if (focused) document.querySelector(`.row[data-id="${focused}"]`)?.focus({ preventScroll: true });
+}
+
+function renderInner() {
+  const pending = calls.filter(c => c.state === "pending").length;
+  $("#pillCount").textContent = `${sessions.length} live`;
+  $("#pillDot").className = "dot green" + (pending ? " pulse" : "");
+  $("#tabCount").textContent = pending ? `${pending} running` : sessions.length;
+  const last = calls[0];
+  $("#lastLine").textContent = last ? `${agentName(last.client)}: ${last.tool} ${summary(last)}` : "";
+  $("#tabAgents").setAttribute("aria-pressed", variant === "B" && shown);
+  $("#agentsPill").hidden = variant !== "C";
+  $("#tabAgents").hidden = variant !== "B";
+  $("#filesGhost").style.height = variant === "A" ? "120px" : "";
+
+  const slot = $("#slotA"), drawer = $("#drawer"), scrim = $("#scrim");
+  slot.hidden = variant !== "A"; drawer.hidden = variant !== "B" || !shown; scrim.hidden = variant !== "C" || !shown;
+
+  // Rail card: compact summary in every variant
+  $("#railCard").innerHTML = `<h3>This computer <span>⚙</span></h3>
+    <p class="muted" style="margin-bottom:8px">Hosting in the background.</p>
+    <div style="display:flex;align-items:center;gap:8px;border-top:1px solid var(--line);padding-top:8px">
+      <span class="dot green ${pending ? "pulse" : ""}"></span>
+      <span>Agents: <b>${sessions.length} connected</b></span>
+      <button class="link" style="margin-left:auto" data-open>View</button>
+    </div>`;
+
+  if (variant === "A") {
+    slot.innerHTML = `<div class="panel-head"><h2>Coding agents</h2>
+      <span class="tag live">${sessions.length} connected</span><span class="spacer"></span>
+      <span class="faint" style="font-size:12px">What Claude Code and Codex ask Computer Link to do, through <span class="mono">cl mcp</span></span></div>
+      <div style="display:grid;grid-template-columns:340px 1fr;min-height:330px">
+        <div style="border-right:1px solid var(--line)">${connectionsHTML()}</div>
+        <div style="display:flex;flex-direction:column;min-width:0">${toolbarHTML()}<div class="feed" style="max-height:300px">${feedHTML()}</div></div>
+      </div>`;
+  } else if (variant === "B") {
+    drawer.innerHTML = `<section><div class="panel-head"><h2>Connections</h2></div>${connectionsHTML()}</section>
+      <section><div class="panel-head"><h2>Agent activity</h2><span class="spacer"></span><button class="ghost" data-close>✕</button></div>${toolbarHTML()}<div class="feed">${feedHTML()}</div></section>`;
+  } else {
+    scrim.innerHTML = `<div class="dialog" role="dialog" aria-modal="true" aria-labelledby="dlgTitle">
+      <div class="panel-head"><h2 id="dlgTitle">Coding agents</h2><span class="tag live">${sessions.length} connected</span><span class="spacer"></span><button class="ghost" data-close>✕</button></div>
+      ${connectionsHTML()}
+      <div class="subhead" style="border-top:1px solid var(--line);padding-top:12px"><span>Activity</span><span>last 24 h</span></div>
+      ${toolbarHTML()}<div class="feed">${feedHTML()}</div>
+      <div class="footnote">Kept in <span class="mono">mcp-commands.jsonl</span>. Arguments are logged; command output is not.</div></div>`;
+  }
+  calls.forEach(c => delete c.fresh);
+  document.querySelectorAll(".switcher [data-v]").forEach(b => b.setAttribute("aria-pressed", b.dataset.v === variant));
+}
+
+document.addEventListener("click", e => {
+  const v = e.target.closest("[data-v]"); if (v) { variant = v.dataset.v; shown = true; history.replaceState(null, "", `?variant=${variant}`); return render(); }
+  const f = e.target.closest("[data-f]"); if (f) { filter = f.dataset.f; return render(); }
+  const row = e.target.closest(".row"); if (row) { const id = +row.dataset.id; open.has(id) ? open.delete(id) : open.add(id); return render(); }
+  if (e.target.closest("[data-close]")) { shown = false; return render(); }
+  if (e.target.closest("#agentsPill")) { shown = true; return render(); }
+  if (e.target.closest("[data-open]")) { shown = true; if (variant === "A") $("#slotA").scrollIntoView({ behavior: "smooth" }); return render(); }
+  if (e.target.closest("#tabAgents")) { shown = !shown; return render(); }
+  if (e.target.id === "sim") { running = !running; e.target.textContent = running ? "Pause live feed" : "Resume live feed"; }
+});
+document.addEventListener("keydown", e => {
+  if ((e.key === "Enter" || e.key === " ") && e.target.classList.contains("row")) { e.preventDefault(); e.target.click(); }
+  if (e.key === "Escape" && variant !== "A") { shown = false; render(); }
+});
+
+// Simulated live traffic
+const script = [
+  { tool: "list_devices", args: {}, ms: 280 },
+  { tool: "run_command", args: { device: "room-pc", command: "cl --version" }, ms: 900 },
+  { tool: "get_files", args: { device: "room-pc", paths: ["C:/cl-bench/test.log"] }, ms: 1700 },
+  { tool: "run_command", args: { device: "rbn", command: "journalctl --user -u computer-link -n 50" }, ms: 1400, fail: "exit 1" },
+];
+let step = 0;
+setInterval(() => {
+  if (!running) return;
+  const p = calls.find(c => c.state === "pending");
+  if (p) { p.state = "ok"; p.ms = Date.now() - p.t; }
+  else {
+    const s = script[step++ % script.length];
+    const client = step % 3 ? sessions[0].client : sessions[1].client;
+    calls.unshift({ id: nextId++, t: Date.now(), client, tool: s.tool, args: s.args, state: "pending", fresh: true, _fail: s.fail });
+    calls = calls.slice(0, 40);
+  }
+  render();
+}, 3500);
+// A pending call that should fail flips to bad
+setInterval(() => {
+  if (!running) return;
+  const p = calls.find(c => c.state === "pending" && c._fail);
+  if (p && Date.now() - p.t > 1500) { p.state = "bad"; p.ms = Date.now() - p.t; p.exit = 1; p.error = "No journal files were found."; render(); }
+}, 500);
+setInterval(() => running && render(), 1000);
+render();
+</script>
+</body>
+</html>

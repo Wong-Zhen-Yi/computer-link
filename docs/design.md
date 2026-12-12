@@ -38,7 +38,7 @@ partly tested. The Windows host and client are experimental and untested.
 | `src/gui.rs` | Launcher state: device probing, host control, outgoing session processes and settings changes |
 | `src/client/stats_border.rs`, `src/client/stats_hud.rs` | Displays live streaming statistics in the Linux viewer's right video border when pillarbox space exists, plus a cross-platform `Ctrl+Alt+S` toggleable input-transparent stats HUD (reusing `fullscreen_bar::OverlaySurface` on Linux X11, Windows Win32, and macOS AppKit) |
 | `src/gui/terminal.rs` | The Terminal pane and its interactive OpenSSH process |
-| `src/gui/` | Launcher window: layout, the device list and its keyboard navigation, outgoing sessions in the sidebar gap under that list, the narrow window's filter + Device menu (grouped like the sidebar, closed value shows hosting state, **This computer** hosting controls under an open heading) and the activity bar's error headlines (`view.rs`), the Screen card with **Preview** | **Choose Monitor** (`screen.rs`, `choose_monitor.rs`; Preview is the live JPEG, Choose Monitor shows the host's display layout—click a panel or chip to set capture, same store as the connection-row Monitor combo—plus on/off, resolution, Hz, presets, Identify, Keep/Undo chrome, and pauses the preview; this machine is listed under **READY** with peers and runs topology commands locally via `displays::report` when selected), the Transfer activity card (`transfers.rs`), two-pane file browser (`files/`), Host settings modal (`dialogs.rs`), Check for updates (`updates.rs`; **Update to** the new commit, quiet automatic up-to-date checks), colours and fonts (`theme.rs`, which the Chrome extension's `popup.css` copies), painted controls and icons, and the dialog frame and title row every dialog shares (`widgets.rs`); connection-card primary is **Connect** / **Show** / **Take over** |
+| `src/gui/` | Launcher window: layout, the device list and its keyboard navigation, outgoing sessions in the sidebar gap under that list, the narrow window's filter + Device menu (grouped like the sidebar, closed value shows hosting state, **This computer** hosting controls under an open heading) and the activity bar's error headlines (`view.rs`), the Screen card with **Preview** | **Choose Monitor** | **Agents** (`screen.rs`, `choose_monitor.rs`, `agents.rs`; Preview is the live JPEG, Choose Monitor shows the host's display layout—click a panel or chip to set capture, same store as the connection-row Monitor combo—plus on/off, resolution, Hz, presets, Identify, Keep/Undo chrome, and pauses the preview; this machine is listed under **READY** with peers and runs topology commands locally via `displays::report` when selected), the Transfer activity card (`transfers.rs`), two-pane file browser (`files/`), Host settings modal (`dialogs.rs`), Check for updates (`updates.rs`; **Update to** the new commit, quiet automatic up-to-date checks), colours and fonts (`theme.rs`, which the Chrome extension's `popup.css` copies), painted controls and icons, and the dialog frame and title row every dialog shares (`widgets.rs`); connection-card primary is **Connect** / **Show** / **Take over** |
 | `src/display_topology/` | Choose Monitor topology (Monitor Chooser port): state/commands on Windows, Linux, and macOS; preset store + Monitor Chooser XML import (Windows); countdown helper; `cl monitors status|refresh|identify|keep|revert`; `Request::Displays` / `Reply::DisplayState`; probe `choose_monitor` capability. `engine.rs` holds the Keep/Undo, preset and wake rules once; its `Desktop` trait is the seam, with adapters in `windows/` (CCD), `linux.rs` (RandR), `read_only.rs` (macOS) and an in-memory one in its tests. Windows and Linux apply selection, modes, drag-to-arrange (`DisplayCommand::Arrange`, modes/Hz unchanged), remembered layout (saved on Keep; `order.rs` holds preset places, kept in the preset file and not sent to viewers, and the Linux store, which `background-host --login` puts back at a new sign-in), and 5s/15s Keep/Undo (`mutable=true`; the host's timer thread is parked unless a countdown or wake restore is running, and the launcher counts down on its own clock and polls `Status` every 5 s); Windows also has Identify overlays and wake restore, and turns a display on without its remembered place if Windows refuses the two together. macOS stays read-only (`mutable=false`) with Identify/Open display settings |
 | `src/randr.rs` | Linux: the one reader of the X server's outputs (monitors, modes, EDIDs), used by capture and Choose Monitor, and the one place that runs `xrandr` |
 | `src/budget.rs` | What a laptop on battery or with a slow screen does less of: automatic updates wait for mains power, background builds use half the cores, and Auto FPS asks for 60 |
@@ -76,10 +76,11 @@ partly tested. The Windows host and client are experimental and untested.
 | `src/sync/` | Folder mirroring, 1-to-1 folder sync, and single-item get/send (`cl sync`, `cl get`, MCP `sync_folder`, launcher two-pane browser): `scan.rs` (local scan and diff plan), `server.rs` (host `SyncOp` RPC), `peer.rs` (QUIC `Peer`/`Remote` plus `SyncPeer` seam), `engine.rs` (`pass`, `verify_push`, `once`, `run`), and `audit.rs` (hash cache, baseline, mirror, merge) |
 | `src/gui/setup.rs` | The Setup dialog (gear menu): runs `cl config --check`, `cl config --yes --keep-host` and `cl uninstall --yes` as child processes and shows their output by item, and the `askpass` window `sudo` asks through (`SUDO_ASKPASS` points at a temporary script that runs `computer-link askpass`; the child runs in its own session so `sudo` has no terminal) |
 | `src/gui/files/` | Split file browser (`mod.rs` core state and `TwoPaneBrowser`, `sync_panel.rs` self-contained `FolderSyncState` and 1-to-1 sync dialog, `view.rs` pane/row/queue rendering) |
+| `src/gui/agents.rs` | The Screen card's **Agents** view: coding agents running `cl mcp` on the selected computer, whether Claude Code and Codex are registered (this computer only), and the tool calls that come from or go to it. See [Agent activity](#agent-activity) |
 | `src/gui/task.rs` | Shared `BgTask<T>` one-shot background task runner (`spawn`, `spawn_blocking`, `spawn_thread`, `poll_state`) with automatic egui repaint wakeups |
 | `src/gui/backups.rs` | Scheduled backups in the launcher: the saved list (`backups.json`), when each is due, running them with `sync::once`, and the Backups card |
 | `src/transfer.rs` | Sending files to a host's received-files folder or a folder the sender picks, over the LAN or Tailscale (`cl send`, drops on the session window or launcher), resuming interrupted large files, and listing a host's folders |
-| `src/mcp/log.rs` | `mcp-commands.jsonl`, the log of everything agents send to `cl mcp`, and `cl mcp log`, which prints it |
+| `src/mcp/log.rs` | `mcp-commands.jsonl`, the log of everything agents send to `cl mcp`, `cl mcp log`, which prints it, and `activity`, which turns its tail into `proto::AgentActivity` for the launcher's Agents view |
 | `src/mcp.rs`, `src/mcp/launch.rs`, `src/agents.rs` | `cl mcp`, the MCP server for coding agents (JSON-RPC over stdio: devices, file sending, `launch_app`, sessions, launcher), and registering it with Claude Code and Codex from `cl config` |
 
 ## Stack
@@ -1124,6 +1125,38 @@ tool, which prefers this request when the device is hosting and falls back
 to SSH (`open` / `nohup`, or an interactive scheduled task on Windows).
 Windows `run_command` also wraps commands that look like GUI launches in
 that interactive trampoline so SSH session-0 starts still reach the desktop.
+
+### Agent activity
+
+Each computer logs only what its own agents send to `cl mcp`
+(`mcp-commands.jsonl`), so a call an agent on one computer makes to another
+is in the caller's log, not the target's. The launcher's **Agents** view
+puts the picture back together: while it is open it reads this computer's
+log and sends `Request::AgentActivity` to every hosting peer about every 4 s.
+The host answers `Reply::AgentActivity` from `mcp::activity`, which reads the
+last 1 MiB of its log and returns:
+
+- `sessions`: `cl mcp` processes still running, found from each request
+  line's `pid` and `client` and checked with `activity::is_computer_link`
+  (the pid must still belong to a program named `computer-link`, `cl` or
+  `ord`). Reading every request line, not only `initialize`, keeps a
+  long session listed after its `initialize` scrolls out of the tail.
+- `calls`: the newest 60 tool calls, each with the agent, the tool, its
+  `device` argument and an `AgentOutcome` (`Running` while its process lives
+  and no result is logged, `Done`, `Failed` with the exit code and error, or
+  `NoAnswer`). Arguments keep JSON form with strings cut to 160 bytes and
+  lists to 8 items, then the whole is cut to 600 bytes, so the reply fits in
+  one `MAX_MESSAGE`.
+
+For the selected computer the launcher lists calls made by agents there
+(outgoing, or "here" when they act on it) and calls from any other computer's
+log whose `device` matches one of its Tailscale names or addresses
+(incoming). The request is Tailscale-only: the log holds whole command
+lines, so it goes only to the same user's devices. Older hosts close the
+connection on the unknown variant, which the view reports as needing an
+update. Their calls to other computers still show up from the other side
+when those computers' logs are read. `run_command` goes over SSH and never
+reaches the target's host, so the caller's log is the only record of it.
 
 ## Old names
 

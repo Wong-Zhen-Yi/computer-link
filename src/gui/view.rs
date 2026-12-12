@@ -1445,11 +1445,12 @@ impl Gui {
             0 => 0.0,
             n => 43.0 + n.min(4) as f32 * (backups::ROW + 1.0) + GAP,
         };
-        let choose_local =
-            local && self.screen_mode_for(&target) == screen::ScreenMode::ChooseMonitor;
+        let mode = self.screen_mode_for(&target);
+        let choose_local = local && mode == screen::ScreenMode::ChooseMonitor;
         // Without a picture to show, the card only needs room for why — except
-        // Choose Monitor on this computer, which needs the layout well.
-        let height = if can_share || choose_local {
+        // Choose Monitor on this computer, which needs the layout well, and
+        // Agents, which lists calls whether or not the computer is hosting.
+        let height = if can_share || choose_local || mode == screen::ScreenMode::Agents {
             (ui.available_height() - transfers - backups).max(240.0)
         } else {
             screen::compact_height()

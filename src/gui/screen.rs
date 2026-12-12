@@ -41,6 +41,9 @@ pub(super) enum ScreenMode {
     #[default]
     Preview,
     ChooseMonitor,
+    /// Coding agents using Computer Link on the selected computer, and the
+    /// calls that involve it.
+    Agents,
 }
 
 /// The preview of one host's screen and the picture shown from it.
@@ -117,9 +120,10 @@ impl Gui {
         let mut mode = self.screen_mode_for(&target);
         let mut local = self.is_local_topology_target(&target) && !target.is_empty();
         let mut choose = mode == ScreenMode::ChooseMonitor;
+        let mut agents = mode == ScreenMode::Agents;
         let shown = available && !target.is_empty() && !local;
-        // Pause the JPEG preview while Choose Monitor owns the well.
-        if choose {
+        // Pause the JPEG preview while Choose Monitor or Agents owns the well.
+        if choose || agents {
             self.follow_preview(&ctx, None);
         } else {
             self.follow_preview(&ctx, shown.then_some(target.as_str()));
@@ -148,7 +152,10 @@ impl Gui {
                 Some(Icon::Monitor),
                 "Screen",
                 |ui| {
-                    if !choose && let (Some((status, _)), Some(p)) = (&status, &self.preview) {
+                    if !choose
+                        && !agents
+                        && let (Some((status, _)), Some(p)) = (&status, &self.preview)
+                    {
                         status_label(ui, status, p.screen);
                     }
                 },
@@ -177,16 +184,21 @@ impl Gui {
                             "Choose Monitor",
                             "Pick capture, and arrange displays on this computer or a Windows/Linux host",
                         ),
+                        (
+                            ScreenMode::Agents,
+                            "Agents",
+                            "Coding agents using Computer Link here, and what they asked for",
+                        ),
                     ],
                 );
             });
             ui.add_space(4.0);
-            // Empty selection can't persist screen mode; Choose Monitor means this PC.
-            if mode == ScreenMode::ChooseMonitor && target.is_empty() {
+            // Empty selection can't persist screen mode; Choose Monitor and
+            // Agents mean this PC.
+            if mode != ScreenMode::Preview && target.is_empty() {
                 self.select_local_device();
                 target = self.selection.device.clone();
-                self.set_screen_mode_for(&target, ScreenMode::ChooseMonitor);
-                mode = ScreenMode::ChooseMonitor;
+                self.set_screen_mode_for(&target, mode);
                 // Workspace sizes the card from selection; repaint at full height.
                 ui.ctx().request_repaint();
             } else if mode != self.screen_mode_for(&target) {
@@ -194,6 +206,14 @@ impl Gui {
             }
             local = self.is_local_topology_target(&target) && !target.is_empty();
             choose = mode == ScreenMode::ChooseMonitor;
+            agents = mode == ScreenMode::Agents;
+            if agents {
+                let picture = ui.available_height().max(120.0);
+                let (rect, _) =
+                    ui.allocate_exact_size(vec2(ui.available_width(), picture), Sense::hover());
+                self.agents_well(ui, rect, &target, local);
+                return;
+            }
             let (displays, os, topology_capable) = self.screen_host_info(&target, local);
 
             let least = if available || (local && choose) {
@@ -517,7 +537,7 @@ mod tests {
     }
 
     #[test]
-    fn screen_card_offers_preview_and_choose_monitor() {
+    fn screen_card_offers_preview_choose_monitor_and_agents() {
         let ctx = egui::Context::default();
         theme::apply(&ctx);
         let mut app = Gui::new(&eframe::CreationContext::_new_kittest(ctx.clone())).unwrap();
@@ -547,6 +567,10 @@ mod tests {
         assert!(
             texts.iter().any(|text| text == "Choose Monitor"),
             "Choose Monitor toggle missing; got {texts:?}"
+        );
+        assert!(
+            texts.iter().any(|text| text == "Agents"),
+            "Agents toggle missing; got {texts:?}"
         );
     }
 
