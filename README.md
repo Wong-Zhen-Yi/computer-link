@@ -156,7 +156,9 @@ Sign in to Tailscale with the same user on every device. `cl uninstall` stops
 the installed host and removes the executable, startup entry and Chrome
 companion, and Computer Link's MCP server from Claude Code and Codex. It keeps your
 preferences. The background host log is in
-`${XDG_DATA_HOME:-$HOME/.local/share}/computer-link/host.log`.
+`${XDG_DATA_HOME:-$HOME/.local/share}/computer-link/host.log`, and the phone
+power service's log, which records why a phone couldn't open a desktop, is
+`power-agent.log` next to it.
 
 **Windows** — Double-click [**Setup Computer Link.cmd**](Setup%20Computer%20Link.cmd).
 If `computer-link.exe` is next to it, setup uses that copy. Otherwise it builds
