@@ -1,0 +1,427 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<title>Computer Link mobile prototypes</title>
+<!-- Mockups for docs/superpowers/plans/2026-12-12-mobile-ui.md. Each
+     .frame is rendered to design-prototypes/mobile/proposed/<id>.png.
+     Colours and controls come from web/power/base.css. -->
+<link rel="stylesheet" href="../../web/power/base.css">
+<style>
+  body { margin: 0; padding: 24px; background: #2b2f36; display: flex; flex-wrap: wrap; gap: 24px; align-items: flex-start; font: 17px/1.35 system-ui, sans-serif; }
+  .frame { position: relative; overflow: hidden; background: var(--bg); display: flex; flex-direction: column; color: var(--text); }
+  .phone { width: 390px; height: 844px; }
+  .phone-land { width: 844px; height: 390px; }
+  .ipad { width: 1194px; height: 834px; }
+  .status { flex: none; height: 47px; display: flex; justify-content: space-between; align-items: center; padding: 0 28px; font-weight: 600; font-size: 15px; }
+  .home { position: absolute; bottom: 8px; left: 50%; translate: -50% 0; width: 134px; height: 5px; border-radius: 3px; background: #fff8; }
+  .desk { background: #000 url(desktop.svg) center / contain no-repeat; }
+  button { white-space: nowrap; }
+  .muted { color: var(--muted); }
+  .small { font-size: .85rem; }
+  .row { display: flex; align-items: center; gap: .6rem; }
+  .grow { flex: 1; min-width: 0; }
+  .round { flex: none; width: 44px; min-height: 44px; padding: 0; border-radius: 50%; display: grid; place-items: center; background: none; }
+  .bar { flex: none; display: flex; align-items: center; gap: 6px; padding: 5px 8px; background: var(--rail); }
+  .bar .tabs { flex: 1; display: flex; justify-content: center; gap: 4px; }
+  .bar .tabs button { min-height: 40px; padding: 0 .7rem; background: none; color: var(--muted); font-size: .9rem; }
+  .bar .tabs .on { background: var(--selected); color: var(--text); }
+  .sheet { position: absolute; left: 0; right: 0; bottom: 0; background: var(--panel); border-radius: 20px 20px 0 0; padding: 10px 16px 30px; display: flex; flex-direction: column; gap: .9rem; box-shadow: 0 -10px 40px #000a; }
+  .sheet::before { content: ""; align-self: center; width: 38px; height: 5px; border-radius: 3px; background: var(--edge); }
+  .scrim { position: absolute; inset: 0; background: #0009; }
+  h2 { font-size: 1.2rem; }
+  h3 { margin: 0; font-size: .8rem; font-weight: 600; letter-spacing: .04em; text-transform: uppercase; color: var(--muted); }
+  .seg { display: grid; grid-auto-flow: column; grid-auto-columns: 1fr; padding: 3px; gap: 3px; background: var(--bg); border-radius: 12px; }
+  .seg button { min-height: 38px; background: none; color: var(--muted); font-size: .95rem; border-radius: 9px; }
+  .seg .on { background: var(--raised); color: var(--text); font-weight: 600; }
+  .list { display: flex; flex-direction: column; background: var(--raised); border-radius: 14px; }
+  .list > div { display: flex; align-items: center; gap: .7rem; min-height: 50px; padding: .45rem .9rem; }
+  .list > div + div { border-top: 1px solid var(--line); }
+  .switch { flex: none; width: 51px; height: 31px; border-radius: 16px; background: var(--hover); position: relative; }
+  .switch::after { content: ""; position: absolute; top: 2px; left: 2px; width: 27px; height: 27px; border-radius: 50%; background: #fff; }
+  .switch.on { background: var(--green); }
+  .switch.on::after { left: 22px; }
+  .chev::after { content: "›"; color: var(--muted); font-size: 1.4rem; }
+  .pill { padding: .1rem .5rem; border-radius: 8px; background: var(--hover); font-size: .75rem; color: var(--muted); }
+  .pill.green { background: #1d3a2b; color: var(--green); }
+  .pill.amber { background: #3d3220; color: var(--amber); }
+  .pill.red { background: #3e2224; color: var(--red); }
+  .field { min-height: 44px; display: flex; align-items: center; padding: 0 .85rem; border: 1px solid var(--edge); border-radius: 12px; background: var(--bg); color: var(--muted); }
+  .bar4 { height: 4px; border-radius: 2px; background: var(--hover); overflow: hidden; margin-top: .35rem; }
+  .bar4 i { display: block; height: 100%; background: var(--accent); }
+  .bar4 i.hot { background: var(--amber); }
+  .icon { width: 22px; height: 22px; }
+  .tools { display: grid; grid-template-columns: repeat(5, 1fr); }
+  .tools button { min-height: 58px; display: flex; flex-direction: column; align-items: center; justify-content: center; gap: 2px; padding: 0; background: none; color: var(--muted); font-size: .72rem; }
+  .callout { position: absolute; padding: .35rem .6rem; border-radius: 8px; background: #f2b84b; color: #1b1406; font: 600 12px/1.3 system-ui; box-shadow: 0 4px 14px #0008; max-width: 210px; }
+  .mono { font: 13px/1.45 ui-monospace, "DejaVu Sans Mono", monospace; }
+  .screens2 { display: flex; gap: 8px; align-items: flex-end; justify-content: center; }
+  .scr { border: 1.5px solid var(--edge); border-radius: 8px; padding: 3px; }
+  .scr div { width: 100%; height: 100%; border-radius: 6px; background: url(desktop.svg) center / cover; }
+  .dot { width: 8px; height: 8px; border-radius: 50%; background: var(--green); flex: none; }
+  .dot.off { background: none; border: 1.5px solid var(--edge); }
+  .dot.amber { background: var(--amber); }
+  .toast { position: absolute; left: 50%; translate: -50% 0; padding: .65rem 1rem; border-radius: 14px; background: var(--hover); box-shadow: 0 6px 24px #000a; font-size: .9rem; white-space: nowrap; }
+</style>
+</head>
+<body>
+<svg hidden>
+  <symbol id="i-close" viewBox="0 0 24 24"><path d="M6 6l12 12M18 6L6 18"/></symbol>
+  <symbol id="i-more" viewBox="0 0 24 24"><path d="M5.5 12h.01M12 12h.01M18.5 12h.01" stroke-width="3"/></symbol>
+  <symbol id="i-keyboard" viewBox="0 0 24 24"><rect x="2.5" y="6" width="19" height="12" rx="2"/><path d="M6.5 10h.01M10 10h.01M14 10h.01M17.5 10h.01M8.5 14h7"/></symbol>
+  <symbol id="i-clip" viewBox="0 0 24 24"><rect x="6" y="4.5" width="12" height="16" rx="2"/><path d="M9.5 4.5V3h5v1.5"/><path d="M9 10h6M9 14h4"/></symbol>
+  <symbol id="i-files" viewBox="0 0 24 24"><path d="M3.5 7.5a2 2 0 0 1 2-2h4l2 2h7a2 2 0 0 1 2 2v8a2 2 0 0 1-2 2h-13a2 2 0 0 1-2-2z"/></symbol>
+  <symbol id="i-pulse" viewBox="0 0 24 24"><path d="M3 12h4l2.5-6 5 12 2.5-6h4"/></symbol>
+  <symbol id="i-term" viewBox="0 0 24 24"><rect x="3" y="4.5" width="18" height="15" rx="2"/><path d="M7 10l3 2.5L7 15M12.5 15h4"/></symbol>
+  <symbol id="i-agent" viewBox="0 0 24 24"><rect x="5" y="8" width="14" height="11" rx="3"/><path d="M12 8V5M9.5 13h.01M14.5 13h.01" stroke-width="2.2"/></symbol>
+  <symbol id="i-sleep" viewBox="0 0 24 24"><path d="M20 14.5A8.5 8.5 0 0 1 9.5 4 8.5 8.5 0 1 0 20 14.5z"/></symbol>
+  <symbol id="i-restart" viewBox="0 0 24 24"><path d="M4.5 12a7.5 7.5 0 1 0 2.2-5.300L4.5 9M4.5 4v5h5"/></symbol>
+  <symbol id="i-power" viewBox="0 0 24 24"><path d="M12 3v8M6.7 6.7a7.5 7.5 0 1 0 10.6 0"/></symbol>
+  <symbol id="i-settings" viewBox="0 0 24 24"><path d="M4 7h9M19 7h1M4 17h1M11 17h9"/><circle cx="16" cy="7" r="2.5"/><circle cx="8" cy="17" r="2.5"/></symbol>
+  <symbol id="i-down" viewBox="0 0 24 24"><path d="M12 4v11M7 10.5l5 5 5-5M5 19.5h14"/></symbol>
+  <symbol id="i-up" viewBox="0 0 24 24"><path d="M12 15.5V4.5M7 9l5-5 5 5M5 19.5h14"/></symbol>
+  <symbol id="i-search" viewBox="0 0 24 24"><circle cx="11" cy="11" r="6.5"/><path d="M16 16l4.5 4.5"/></symbol>
+  <symbol id="i-pad" viewBox="0 0 24 24"><path d="M7 8.5h10a4.5 4.5 0 0 1 4.3 5.800l-1 3.300a2 2 0 0 1-3.400.7L14.500 16h-5l-2.400 2.300a2 2 0 0 1-3.400-.7l-1-3.300A4.500 4.500 0 0 1 7 8.500z"/><path d="M8 11v3M6.5 12.5h3"/></symbol>
+  <symbol id="i-screen" viewBox="0 0 24 24"><rect x="3" y="4.5" width="18" height="12" rx="2"/><path d="M9 20.5h6"/></symbol>
+</svg>
+
+<!-- ============================================================ 1. Desktop, immersive -->
+<section class="frame phone" id="p01-desktop-iphone-immersive">
+  <div class="status"><span>3:29</span><span>77</span></div>
+  <div class="grow desk" style="background-position: center 30%"></div>
+  <div class="bar" style="padding-bottom: 30px">
+    <button class="round"><svg class="icon"><use href="#i-close"/></svg></button>
+    <div class="tabs"><button class="on">HDMI-0</button><button>DP-1</button><button>All</button></div>
+    <button class="round"><svg class="icon"><use href="#i-clip"/></svg></button>
+    <button class="round"><svg class="icon"><use href="#i-more"/></svg></button>
+    <button class="round"><svg class="icon"><use href="#i-keyboard"/></svg></button>
+  </div>
+  <div class="home"></div>
+  <span class="callout" style="top: 120px; left: 24px">No trackpad: the whole picture is the trackpad (shipped in this branch)</span>
+  <span class="callout" style="bottom: 96px; right: 16px">Clipboard gets its own button; ⋯ becomes the Session sheet</span>
+</section>
+
+<section class="frame phone-land" id="p02-desktop-iphone-landscape-immersive">
+  <div class="grow desk" style="background-size: contain"></div>
+  <div style="position: absolute; top: 10px; right: 14px; display: flex; gap: 6px; padding: 4px; border-radius: 24px; background: #141619cc; backdrop-filter: blur(8px)">
+    <button class="round"><svg class="icon"><use href="#i-more"/></svg></button>
+    <button class="round"><svg class="icon"><use href="#i-keyboard"/></svg></button>
+  </div>
+  <span class="callout" style="bottom: 18px; left: 18px">Phone on its side: no side rail. A small floating pill fades after 3 s and comes back on a tap at the top edge</span>
+</section>
+
+<!-- ============================================================ 3. Session sheet -->
+<section class="frame phone" id="p03-desktop-session-sheet">
+  <div class="status"><span>3:29</span><span>77</span></div>
+  <div class="grow desk" style="background-position: center 20%"></div>
+  <div class="scrim"></div>
+  <div class="sheet">
+    <div class="row"><h2 class="grow">Room-PC</h2><span class="pill green">60 fps · 18 Mbit/s · 9 ms</span></div>
+    <h3>Frame rate</h3>
+    <div class="seg"><button class="on">Auto</button><button>60</button><button>120</button></div>
+    <div class="list">
+      <div><span class="grow">View only</span><span class="switch"></span></div>
+      <div><span class="grow">Sound</span><span class="switch on"></span></div>
+      <div><span class="grow">Connection stats on the picture</span><span class="switch"></span></div>
+      <div><span class="grow">Controller</span><span class="muted small">Xbox Wireless</span></div>
+    </div>
+    <div class="list">
+      <div class="chev"><span class="grow">Shortcuts</span><span class="muted small">Copy, Task Manager…</span></div>
+      <div class="chev"><span class="grow">Send files to Room-PC</span></div>
+      <div class="chev"><span class="grow">Gestures</span></div>
+    </div>
+    <button class="danger" style="min-height: 50px">Disconnect</button>
+  </div>
+</section>
+
+<!-- ============================================================ 4. Clipboard -->
+<section class="frame phone" id="p04-desktop-clipboard">
+  <div class="status"><span>3:29</span><span>77</span></div>
+  <div class="grow desk" style="background-position: center 20%"></div>
+  <div class="scrim"></div>
+  <div class="sheet">
+    <h2>Clipboard</h2>
+    <h3>Copied on Room-PC · 12 s ago</h3>
+    <div class="list"><div class="mono" style="align-items: flex-start; padding: .8rem .9rem">cargo test --release lan::tests -- --nocapture</div></div>
+    <button class="primary">Copy to this phone</button>
+    <h3>Send to Room-PC</h3>
+    <div class="field" style="min-height: 92px; align-items: flex-start; padding-top: .7rem">Paste or type text here…</div>
+    <div class="row"><button class="grow">Put on its clipboard</button><button class="grow">Type it</button></div>
+    <p class="muted small">Plain http pages can’t read the phone’s clipboard by themselves, so pasting goes through this box.</p>
+  </div>
+</section>
+
+<!-- ============================================================ 5. Files -->
+<section class="frame phone" id="p05-files">
+  <div class="status"><span>3:29</span><span>77</span></div>
+  <div style="padding: 6px 16px 0" class="row"><button class="round"><svg class="icon"><use href="#i-close"/></svg></button><h2 class="grow" style="text-align: center">Files on Room-PC</h2><span style="width: 44px"></span></div>
+  <div style="padding: 12px 16px; display: flex; flex-direction: column; gap: .9rem; flex: 1">
+    <div class="seg"><button class="on">Send</button><button>Get</button></div>
+    <button class="primary" style="min-height: 54px"><span class="row" style="justify-content: center"><svg class="icon"><use href="#i-up"/></svg>Choose photos or files</span></button>
+    <div class="row small"><span class="muted">Saved to</span><span class="grow">Downloads\Computer Link</span><span style="color: var(--accent)">Change</span></div>
+    <h3>Sending</h3>
+    <div class="list">
+      <div><div class="grow"><div class="row"><span class="grow">IMG_0059.png</span><span class="muted small">2.1 MB</span></div><div class="bar4"><i style="width: 100%; background: var(--green)"></i></div></div></div>
+      <div><div class="grow"><div class="row"><span class="grow">trip-video.mov</span><span class="muted small">412 of 980 MB</span></div><div class="bar4"><i style="width: 42%"></i></div></div><button class="round"><svg class="icon"><use href="#i-close"/></svg></button></div>
+    </div>
+    <h3>Received from your computers</h3>
+    <div class="list">
+      <div><svg class="icon"><use href="#i-files"/></svg><span class="grow">report.pdf<br><span class="muted small">from MacBook · yesterday</span></span><svg class="icon" style="color: var(--accent)"><use href="#i-down"/></svg></div>
+      <div><svg class="icon"><use href="#i-files"/></svg><span class="grow">photos.zip<br><span class="muted small">from rbn · 3 Dec</span></span><svg class="icon" style="color: var(--accent)"><use href="#i-down"/></svg></div>
+    </div>
+  </div>
+  <div class="home"></div>
+</section>
+
+<section class="frame phone" id="p06-files-get">
+  <div class="status"><span>3:29</span><span>77</span></div>
+  <div style="padding: 6px 16px 0" class="row"><button class="round"><svg class="icon"><use href="#i-close"/></svg></button><h2 class="grow" style="text-align: center">Files on Room-PC</h2><span style="width: 44px"></span></div>
+  <div style="padding: 12px 16px; display: flex; flex-direction: column; gap: .9rem; flex: 1">
+    <div class="seg"><button>Send</button><button class="on">Get</button></div>
+    <div class="row small muted"><span>sam</span>›<span>Documents</span>›<span style="color: var(--text)">Work</span></div>
+    <div class="list">
+      <div><svg class="icon"><use href="#i-files"/></svg><span class="grow">Invoices</span><span class="chev"></span></div>
+      <div><svg class="icon"><use href="#i-files"/></svg><span class="grow">Slides</span><span class="chev"></span></div>
+      <div><span style="width: 22px"></span><span class="grow">budget-2026.xlsx<br><span class="muted small">84 KB · 10 Dec</span></span><svg class="icon" style="color: var(--accent)"><use href="#i-down"/></svg></div>
+      <div><span style="width: 22px"></span><span class="grow">contract-final.pdf<br><span class="muted small">1.2 MB · 8 Dec</span></span><svg class="icon" style="color: var(--accent)"><use href="#i-down"/></svg></div>
+      <div><span style="width: 22px"></span><span class="grow">notes.md<br><span class="muted small">6 KB · today</span></span><svg class="icon" style="color: var(--accent)"><use href="#i-down"/></svg></div>
+    </div>
+    <p class="muted small">Downloads go to the phone’s Files app. A folder downloads as a .zip.</p>
+  </div>
+  <div class="home"></div>
+</section>
+
+<!-- ============================================================ 7. Panel with tools -->
+<section class="frame phone" id="p07-panel-tools">
+  <div class="status"><span>3:29</span><span>77</span></div>
+  <div class="row" style="justify-content: center; gap: 0; padding: 0 8px">
+    <button style="background: none; font-weight: 600; padding: 0 .55rem" class="row"><span class="dot"></span>Room-PC</button>
+    <button style="background: none; font-weight: 600; color: var(--muted); padding: 0 .55rem" class="row"><span class="dot off"></span>MacBook</button>
+    <button style="background: none; font-weight: 600; color: var(--muted); padding: 0 .55rem" class="row"><span class="dot off"></span>rbn</button>
+    <button class="round"><svg class="icon"><use href="#i-search"/></svg></button>
+  </div>
+  <div style="padding: 8px 16px 0; display: flex; flex-direction: column; gap: 1rem; flex: 1">
+    <div class="screens2" style="height: 170px; padding-top: 24px"><div class="scr" style="width: 140px; height: 79px"><div></div></div><div class="scr" style="width: 186px; height: 105px"><div></div></div></div>
+    <div><h1 style="font-size: 2rem">Room-PC</h1><p class="row muted"><span class="dot"></span>Ready · direct path</p></div>
+    <dl style="display: grid; grid-template-columns: repeat(4, 1fr); gap: .75rem">
+      <div><dt class="muted small">CPU</dt><dd><b>23%</b> <small class="muted">51 °C</small><div class="bar4"><i style="width: 23%"></i></div></dd></div>
+      <div><dt class="muted small">GPU</dt><dd><b>64%</b> <small class="muted">67 °C</small><div class="bar4"><i style="width: 64%"></i></div></dd></div>
+      <div><dt class="muted small">Memory</dt><dd><b>62%</b><div class="bar4"><i style="width: 62%"></i></div></dd></div>
+      <div><dt class="muted small">Power</dt><dd><b>212 W</b></dd></div>
+    </dl>
+    <button class="primary" style="min-height: 58px; border-radius: 18px; font-size: 1.15rem">Connect</button>
+    <div class="tools">
+      <button><svg class="icon"><use href="#i-files"/></svg>Files</button>
+      <button><svg class="icon"><use href="#i-clip"/></svg>Clipboard</button>
+      <button><svg class="icon"><use href="#i-pulse"/></svg>Activity</button>
+      <button><svg class="icon"><use href="#i-term"/></svg>Terminal</button>
+      <button><svg class="icon"><use href="#i-agent"/></svg>Agents</button>
+    </div>
+    <div class="tools" style="grid-template-columns: repeat(4, 1fr); margin-top: -.6rem; border-top: 1px solid var(--line)">
+      <button><svg class="icon"><use href="#i-sleep"/></svg>Sleep</button>
+      <button><svg class="icon"><use href="#i-restart"/></svg>Restart</button>
+      <button><svg class="icon"><use href="#i-power"/></svg>Shut down</button>
+      <button><svg class="icon"><use href="#i-settings"/></svg>Settings</button>
+    </div>
+  </div>
+  <div class="home"></div>
+  <span class="callout" style="top: 96px; right: 12px">Search every computer</span>
+  <span class="callout" style="top: 700px; right: 12px">Row above Sleep is new: what the launcher can do, one tap away</span>
+</section>
+
+<!-- ============================================================ 8. Computers list -->
+<section class="frame phone" id="p08-computers-search">
+  <div class="status"><span>3:29</span><span>77</span></div>
+  <div style="padding: 6px 16px; display: flex; flex-direction: column; gap: .9rem; flex: 1">
+    <div class="row"><div class="field grow row"><svg class="icon"><use href="#i-search"/></svg><span>Search computers</span></div><button style="background: none; color: var(--accent)">Done</button></div>
+    <h3>Hosting</h3>
+    <div class="list">
+      <div><span class="dot"></span><span class="grow">Room-PC<br><span class="muted small">100.86.235.83 · Windows</span></span><span class="pill green">Ready</span></div>
+      <div><span class="dot amber"></span><span class="grow">Studio<br><span class="muted small">100.70.4.12 · Linux · relayed</span></span><span class="pill amber">In use</span></div>
+    </div>
+    <h3>Online, not hosting</h3>
+    <div class="list"><div><span class="dot off"></span><span class="grow">MacBook<br><span class="muted small">100.71.2.40 · macOS</span></span><span class="pill">Wake</span></div></div>
+    <h3>Offline</h3>
+    <div class="list">
+      <div><span class="dot off"></span><span class="grow">rbn<br><span class="muted small">Last seen 2 h ago</span></span><span class="pill">Wake</span></div>
+      <div><span class="dot off"></span><span class="grow">old-laptop<br><span class="muted small">Last seen 14 Nov</span></span></div>
+    </div>
+    <h3>Not listed?</h3>
+    <div class="row"><div class="field grow">Tailscale name or IP</div><button>Open</button></div>
+  </div>
+  <div class="home"></div>
+</section>
+
+<!-- ============================================================ 9. Activity -->
+<section class="frame phone" id="p09-activity">
+  <div class="status"><span>3:29</span><span>77</span></div>
+  <div style="padding: 6px 16px 0" class="row"><button class="round"><svg class="icon"><use href="#i-close"/></svg></button><h2 class="grow" style="text-align: center">Room-PC activity</h2><span style="width: 44px"></span></div>
+  <div style="padding: 10px 16px; display: flex; flex-direction: column; gap: .8rem; flex: 1">
+    <div style="display: grid; grid-template-columns: 1fr 1fr; gap: .6rem">
+      <div class="list"><div style="display: block; padding: .7rem .9rem"><span class="muted small">CPU · 4.6 GHz</span><br><b>23%</b> <span class="muted small">51 °C · load 1.8</span><div class="bar4"><i style="width: 23%"></i></div></div></div>
+      <div class="list"><div style="display: block; padding: .7rem .9rem"><span class="muted small">RTX 4080</span><br><b>64%</b> <span class="muted small">67 °C · 210 W</span><div class="bar4"><i style="width: 64%"></i></div><span class="muted small">VRAM 9.1 of 16 GB</span></div></div>
+      <div class="list"><div style="display: block; padding: .7rem .9rem"><span class="muted small">Memory</span><br><b>21.4 GB</b> <span class="muted small">of 32 GB</span><div class="bar4"><i style="width: 62%"></i></div></div></div>
+      <div class="list"><div style="display: block; padding: .7rem .9rem"><span class="muted small">Power (estimate)</span><br><b>212 W</b> <span class="muted small">$0.03/h</span></div></div>
+    </div>
+    <div class="list">
+      <div><span class="grow">C:\<br><span class="muted small">NVMe · 41 °C</span></span><span style="width: 110px"><span class="small">712 of 1 TB</span><span class="bar4" style="display: block"><i class="" style="width: 71%"></i></span></span></div>
+      <div><span class="grow">D:\</span><span style="width: 110px"><span class="small">3.6 of 4 TB</span><span class="bar4" style="display: block"><i class="hot" style="width: 91%"></i></span></span></div>
+      <div><span class="grow">Ethernet</span><span class="small muted">↓ 42 Mbit/s ↑ 19 Mbit/s</span></div>
+    </div>
+    <h3>Using the most</h3>
+    <div class="list">
+      <div><span class="grow">chrome.exe<br><span class="muted small">2.8 GB · 9% CPU</span></span><button style="min-height: 34px; color: var(--red)">Stop</button></div>
+      <div><span class="grow">Cyberpunk2077.exe<br><span class="muted small">7.1 GB · 31% CPU</span></span><button style="min-height: 34px; color: var(--red)">Stop</button></div>
+      <div><span class="grow">Code.exe<br><span class="muted small">1.1 GB · 3% CPU</span></span><button style="min-height: 34px; color: var(--red)">Stop</button></div>
+    </div>
+  </div>
+  <div class="home"></div>
+</section>
+
+<!-- ============================================================ 10. Terminal -->
+<section class="frame phone" id="p10-terminal">
+  <div class="status"><span>3:29</span><span>77</span></div>
+  <div style="padding: 6px 16px 6px" class="row"><button class="round"><svg class="icon"><use href="#i-close"/></svg></button><h2 class="grow" style="text-align: center">Terminal · Room-PC</h2><span class="pill green">sam</span></div>
+  <pre class="mono grow" style="margin: 0; padding: 10px 14px; background: #0a0c0e; color: #d6dbe1; white-space: pre-wrap; overflow: hidden">Microsoft Windows [Version 10.0.26100]
+sam@ROOM-PC C:\Users\sam&gt; nvidia-smi --query-gpu=name,temperature.gpu --format=csv
+name, temperature.gpu
+NVIDIA GeForce RTX 4080, 67
+sam@ROOM-PC C:\Users\sam&gt; cl devices
+room-pc     100.86.235.83  hosting
+macbook     100.71.2.40    online
+rbn         100.90.11.7    offline (2 h)
+sam@ROOM-PC C:\Users\sam&gt; <span style="background: #d6dbe1; color: #0a0c0e"> </span></pre>
+  <div class="bar" style="gap: 6px; padding: 6px 8px; overflow: hidden">
+    <button style="min-height: 38px">Esc</button><button style="min-height: 38px">Tab</button><button style="min-height: 38px">Ctrl</button><button style="min-height: 38px">↑</button><button style="min-height: 38px">↓</button><button style="min-height: 38px">←</button><button style="min-height: 38px">→</button>
+  </div>
+  <div style="height: 260px; background: #2c2f34; display: grid; place-items: center; color: #8a9099" class="small">phone keyboard</div>
+</section>
+
+<!-- ============================================================ 11. Agents -->
+<section class="frame phone" id="p11-agents">
+  <div class="status"><span>3:29</span><span>77</span></div>
+  <div style="padding: 6px 16px 0" class="row"><button class="round"><svg class="icon"><use href="#i-close"/></svg></button><h2 class="grow" style="text-align: center">Agents on Room-PC</h2><span style="width: 44px"></span></div>
+  <div style="padding: 10px 16px; display: flex; flex-direction: column; gap: .8rem; flex: 1">
+    <h3>Working now</h3>
+    <div class="list">
+      <div><span class="dot amber"></span><span class="grow">Claude Code<br><span class="muted small">send_files → rbn · 41 s</span></span></div>
+    </div>
+    <div class="seg"><button class="on">Outgoing</button><button>Incoming</button></div>
+    <div class="list">
+      <div><span class="muted small mono" style="width: 44px">15:28</span><span class="grow">run_command<br><span class="muted small mono">rbn · "hostname"</span></span><span class="pill green">ok</span></div>
+      <div><span class="muted small mono" style="width: 44px">15:21</span><span class="grow">get_files<br><span class="muted small mono">macbook · ~/Desktop/a.pdf</span></span><span class="pill green">ok</span></div>
+      <div><span class="muted small mono" style="width: 44px">15:02</span><span class="grow">launch_app<br><span class="muted small mono">room-pc · notepad.exe</span></span><span class="pill red">failed</span></div>
+      <div><span class="muted small mono" style="width: 44px">14:47</span><span class="grow">list_devices<br><span class="muted small mono">Codex</span></span><span class="pill green">ok</span></div>
+    </div>
+    <div class="list">
+      <div><span class="grow">Claude Code set up</span><span class="pill green">Yes</span></div>
+      <div><span class="grow">Codex set up</span><span class="pill amber">Run cl config</span></div>
+    </div>
+  </div>
+  <div class="home"></div>
+</section>
+
+<!-- ============================================================ 12. Hosting settings -->
+<section class="frame phone" id="p12-settings-hosting">
+  <div class="status"><span>3:29</span><span>77</span></div>
+  <div class="scrim" style="background: #0006"></div>
+  <div class="sheet" style="top: 90px">
+    <h2>Room-PC settings</h2>
+    <h3>Hosting</h3>
+    <div class="list">
+      <div><span class="grow">Hosting<br><span class="muted small">Desktop sessions and file transfers</span></span><span class="switch on"></span></div>
+      <div><span class="grow">Host at sign-in</span><span class="switch on"></span></div>
+      <div><span class="grow">Sync clipboard across devices</span><span class="switch on"></span></div>
+      <div class="chev"><span class="grow">Encoder</span><span class="muted small">NVENC H.264</span></div>
+    </div>
+    <h3>Waking</h3>
+    <div class="list">
+      <div><span class="grow">MAC address</span><span class="muted mono small">00:11:22:33:44:55</span></div>
+      <div><span class="grow">Computer Link port</span><span class="muted mono small">47820</span></div>
+    </div>
+    <h3>Computer Link</h3>
+    <div class="list">
+      <div><span class="grow">Version<br><span class="muted small">e699a1a · up to date</span></span><span class="pill green">Latest</span></div>
+      <div><span class="grow" style="color: var(--accent)">Restart Computer Link</span></div>
+    </div>
+    <button class="primary">Done</button>
+  </div>
+</section>
+
+<!-- ============================================================ 13. Controller -->
+<section class="frame phone-land" id="p13-desktop-controller">
+  <div class="grow desk"></div>
+  <div class="toast" style="top: 14px"><span class="row"><svg class="icon"><use href="#i-pad"/></svg>Xbox Wireless Controller · playing on Room-PC</span></div>
+  <span class="callout" style="bottom: 18px; left: 18px">A paired controller is sent as a gamepad, as from the desktop viewer</span>
+</section>
+
+<!-- ============================================================ 14. iPad panel -->
+<section class="frame ipad" id="p14-panel-ipad-dashboard">
+  <div class="status" style="height: 30px"><span>3:29 PM Sat 12 Dec</span><span>77%</span></div>
+  <div class="row" style="justify-content: center; gap: 0; padding: 4px 0">
+    <button style="background: none; font-weight: 600; padding: 0 .55rem" class="row"><span class="dot"></span>Room-PC</button>
+    <button style="background: none; font-weight: 600; color: var(--muted); padding: 0 .55rem" class="row"><span class="dot off"></span>MacBook</button>
+    <button style="background: none; font-weight: 600; color: var(--muted); padding: 0 .55rem" class="row"><span class="dot off"></span>rbn</button>
+    <button class="round"><svg class="icon"><use href="#i-search"/></svg></button>
+  </div>
+  <div style="display: grid; grid-template-columns: 1fr 380px; gap: 28px; padding: 14px 32px; flex: 1; min-height: 0">
+    <div style="display: flex; flex-direction: column; gap: 1.1rem">
+      <div class="screens2" style="height: 330px"><div class="scr" style="width: 300px; height: 169px"><div></div></div><div class="scr" style="width: 400px; height: 225px"><div></div></div></div>
+      <div class="row"><div class="grow"><h1 style="font-size: 2rem">Room-PC</h1><p class="row muted"><span class="dot"></span>Ready · direct path · Windows</p></div>
+        <button class="primary" style="min-height: 58px; width: 300px; border-radius: 18px; font-size: 1.15rem">Connect</button></div>
+      <div class="tools" style="grid-template-columns: repeat(9, 1fr); border-top: 1px solid var(--line); padding-top: .4rem">
+        <button><svg class="icon"><use href="#i-files"/></svg>Files</button>
+        <button><svg class="icon"><use href="#i-clip"/></svg>Clipboard</button>
+        <button><svg class="icon"><use href="#i-term"/></svg>Terminal</button>
+        <button><svg class="icon"><use href="#i-agent"/></svg>Agents</button>
+        <button><svg class="icon"><use href="#i-screen"/></svg>Monitors</button>
+        <button><svg class="icon"><use href="#i-sleep"/></svg>Sleep</button>
+        <button><svg class="icon"><use href="#i-restart"/></svg>Restart</button>
+        <button><svg class="icon"><use href="#i-power"/></svg>Shut down</button>
+        <button><svg class="icon"><use href="#i-settings"/></svg>Settings</button>
+      </div>
+    </div>
+    <div style="display: flex; flex-direction: column; gap: .7rem; background: var(--panel); border-radius: 18px; padding: 16px; overflow: hidden">
+      <h3>Hardware</h3>
+      <div style="display: grid; grid-template-columns: 1fr 1fr; gap: .8rem">
+        <div><span class="muted small">CPU · 4.6 GHz</span><br><b>23%</b> <span class="muted small">51 °C</span><div class="bar4"><i style="width: 23%"></i></div></div>
+        <div><span class="muted small">RTX 4080</span><br><b>64%</b> <span class="muted small">67 °C</span><div class="bar4"><i style="width: 64%"></i></div></div>
+        <div><span class="muted small">Memory</span><br><b>21.4</b> <span class="muted small">of 32 GB</span><div class="bar4"><i style="width: 62%"></i></div></div>
+        <div><span class="muted small">Power (estimate)</span><br><b>212 W</b> <span class="muted small">$0.03/h</span></div>
+        <div><span class="muted small">C:\ NVMe</span><br><b>71%</b> <span class="muted small">41 °C</span><div class="bar4"><i style="width: 71%"></i></div></div>
+        <div><span class="muted small">Ethernet</span><br><b>↓42</b> <span class="muted small">↑19 Mbit/s</span></div>
+      </div>
+      <h3 style="margin-top: .5rem">Activity</h3>
+      <div class="list">
+        <div><span class="grow">Cyberpunk2077.exe<br><span class="muted small">7.1 GB · 31% CPU</span></span><button style="min-height: 34px; color: var(--red)">Stop</button></div>
+        <div><span class="grow">chrome.exe<br><span class="muted small">2.8 GB · 9% CPU</span></span><button style="min-height: 34px; color: var(--red)">Stop</button></div>
+        <div><span class="grow">Code.exe<br><span class="muted small">1.1 GB · 3% CPU</span></span><button style="min-height: 34px; color: var(--red)">Stop</button></div>
+        <div><span class="grow">Discord.exe<br><span class="muted small">640 MB · 1% CPU</span></span><button style="min-height: 34px; color: var(--red)">Stop</button></div>
+      </div>
+    </div>
+  </div>
+</section>
+
+<!-- ============================================================ 15. iPad desktop -->
+<section class="frame ipad" id="p15-desktop-ipad-no-trackpad">
+  <div class="bar">
+    <button class="round"><svg class="icon"><use href="#i-close"/></svg></button>
+    <div class="tabs"><button class="on">HDMI-0</button><button>DP-1</button><button>All</button></div>
+    <button class="round"><svg class="icon"><use href="#i-files"/></svg></button>
+    <button class="round"><svg class="icon"><use href="#i-clip"/></svg></button>
+    <button class="round"><svg class="icon"><use href="#i-more"/></svg></button>
+    <button class="round"><svg class="icon"><use href="#i-keyboard"/></svg></button>
+  </div>
+  <div class="grow desk"></div>
+  <div style="position: absolute; top: 60px; right: 70px; width: 360px; background: var(--panel); border-radius: 18px; padding: 16px; display: flex; flex-direction: column; gap: .8rem; box-shadow: 0 10px 40px #000c">
+    <h2>Clipboard</h2>
+    <h3>Copied on Room-PC · 12 s ago</h3>
+    <div class="list"><div class="mono">https://github.com/…/pull/80</div></div>
+    <button class="primary">Copy to this iPad</button>
+    <div class="field" style="min-height: 70px; align-items: flex-start; padding-top: .6rem">Paste or type text here…</div>
+    <div class="row"><button class="grow">Put on its clipboard</button><button class="grow">Type it</button></div>
+  </div>
+  <span class="callout" style="bottom: 24px; left: 24px">iPad: the picture fills everything under the bar. Sheets become popovers from their buttons</span>
+</section>
+</body>
+</html>

@@ -709,9 +709,9 @@ use that.
   500 ms it skips to a keyframe.
 - **Input.** JSON on the data channel becomes `Input` messages. The page moves
   its own pointer, drawn from the host's shapes, and sends absolute positions.
-- **Touch.** An iPhone starts with a trackpad and an iPad with direct touch; the
-  choice is kept in local storage. The trackpad is under the picture, or beside
-  it on a phone held sideways. The picture takes the same gestures.
+- **Touch.** The whole picture is a trackpad on every device, so no space goes
+  to a separate pad: drag moves the pointer and taps click where it is. An
+  Apple Pencil presses where it lands instead.
 - **Keyboard.** The device's own, over a hidden field whose edits are sent as
   text. A row above it has the keys it lacks. Key codes are `winit`'s names, so
   the Windows key is `SuperLeft`.
