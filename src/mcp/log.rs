@@ -11,7 +11,6 @@ use std::collections::HashMap;
 use std::fs::{self, OpenOptions};
 use std::io::Write;
 use std::path::{Path, PathBuf};
-use std::sync::Mutex;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
@@ -37,8 +36,7 @@ const ACTIVITY_ARGUMENTS: usize = 600;
 const ACTIVITY_STRING: usize = 160;
 const ACTIVITY_ITEMS: usize = 8;
 
-/// The agent's name and version, from its `initialize` request.
-static CLIENT: Mutex<Option<String>> = Mutex::new(None);
+const CLIENT_INFO_META: &str = "io.modelcontextprotocol/clientInfo";
 
 /// A logged request that has not been answered yet.
 pub(super) struct Pending {
@@ -48,16 +46,19 @@ pub(super) struct Pending {
 
 /// Logs a message from the agent. Responses, which ask for nothing, are not
 /// logged. A log that can't be written never stops the request.
-pub(super) fn request(message: &Value) -> Option<Pending> {
+pub(super) fn request(message: &Value, legacy_client: &mut Option<String>) -> Option<Pending> {
     let method = message.get("method")?.as_str()?;
     let params = message.get("params").unwrap_or(&Value::Null);
-    let mut client = CLIENT.lock().unwrap_or_else(|e| e.into_inner());
-    if method == "initialize"
-        && let Some(name) = params["clientInfo"]["name"].as_str()
+    let meta = &params["_meta"];
+    let client = if method == "server/discover" || meta.get(super::PROTOCOL_VERSION_META).is_some()
     {
-        let version = params["clientInfo"]["version"].as_str().unwrap_or_default();
-        *client = Some(format!("{name} {version}").trim().to_owned());
-    }
+        client_name(&meta[CLIENT_INFO_META])
+    } else {
+        if method == "initialize" {
+            *legacy_client = client_name(&params["clientInfo"]);
+        }
+        legacy_client.clone()
+    };
     static NEXT: AtomicU64 = AtomicU64::new(1);
     let now = now();
     let pending = Pending {
@@ -71,10 +72,15 @@ pub(super) fn request(message: &Value) -> Option<Pending> {
         started: Instant::now(),
     };
     let record = request_record(&pending.call, now, client.as_deref(), message);
-    drop(client);
     write(&record);
     // A notification is not answered, so its line is the whole story.
     message.get("id").is_some().then_some(pending)
+}
+
+fn client_name(info: &Value) -> Option<String> {
+    let name = info["name"].as_str()?;
+    let version = info["version"].as_str().unwrap_or_default();
+    Some(format!("{name} {version}").trim().to_owned())
 }
 
 /// Logs a line that was not JSON.

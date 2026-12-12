@@ -55,6 +55,7 @@ fn mcp_answers_over_stdio() {
         .unwrap();
     let mut stdin = child.stdin.take().unwrap();
     for message in [
+        r#"{"jsonrpc":"2.0","id":"probe","method":"server/discover","params":{"_meta":{"io.modelcontextprotocol/protocolVersion":"2026-07-28","io.modelcontextprotocol/clientInfo":{"name":"probe-client","version":"1"},"io.modelcontextprotocol/clientCapabilities":{}}}}"#,
         r#"{"jsonrpc":"2.0","id":1,"method":"initialize","params":{"protocolVersion":"2025-06-18","capabilities":{},"clientInfo":{"name":"test","version":"1"}}}"#,
         r#"{"jsonrpc":"2.0","method":"notifications/initialized"}"#,
         r#"{"jsonrpc":"2.0","id":2,"method":"tools/list"}"#,
@@ -77,6 +78,9 @@ fn mcp_answers_over_stdio() {
         .lines()
         .map(|line| serde_json::from_str(line).expect("stdout must hold only JSON-RPC"))
         .collect();
+    let probe = lines.iter().find(|line| line["id"] == "probe").unwrap();
+    assert_eq!(probe["result"]["resultType"], "complete", "{probe}");
+    assert_eq!(probe["result"]["supportedVersions"][0], "2026-07-28");
     // The call runs on its own thread, so its answer can come at any point.
     lines.retain(|line| line["id"] == 1 || line["id"] == 2);
     assert_eq!(lines.len(), 2, "{lines:?}");
@@ -114,7 +118,8 @@ fn mcp_answers_over_stdio() {
         "{calls}"
     );
     let all = show(&["--all"]);
-    assert_eq!(all.lines().count(), 5, "{all}");
+    assert_eq!(all.lines().count(), 6, "{all}");
+    assert!(all.contains("probe-client 1  server/discover  ok"), "{all}");
     let json: serde_json::Value = serde_json::from_str(&show(&["--json"])).unwrap();
     assert_eq!(json["result"]["ok"], false);
 }

@@ -1503,19 +1503,24 @@ runs it again.
 
 ## Coding agents (MCP)
 
-`cl mcp` serves MCP over stdio: one JSON-RPC message per line, with logs on
-stderr only. It answers `initialize` with the client's protocol version when it
-knows it (2024-11-05 to 2025-11-25) and its newest otherwise, and it offers only
-tools. Claude Code and Codex speak the same transport, so one server works for
-both. Each `tools/call` runs on its own thread, so a long transfer doesn't hold
-up `ping` or `tools/list`. `notifications/cancelled` drops that call's future,
-which closes its connection or ends its SSH process, and sends no reply. Tool failures come back as `isError` results for the
-agent to read. Only unknown tools and methods are JSON-RPC errors.
+`cl mcp` serves MCP over stdio with one JSON-RPC message per line and diagnostic
+logs on stderr. `server/discover` advertises the server's identity, tool
+capability, and supported protocol versions. Clients using `2026-07-28` put
+their protocol version in each request's `_meta` and get a `complete` result
+with server identity metadata. Discovery and tool-list results also include
+the required cache fields with a zero lifetime. Requests with an unsupported
+version in `_meta` receive `-32022` and the supported versions. Clients using
+`2024-11-05` through `2025-11-25` negotiate with `initialize`, which returns the
+requested version when supported and `2025-11-25` otherwise. Each `tools/call`
+runs on its own thread, so a long transfer doesn't hold up `ping` or `tools/list`.
+`notifications/cancelled` drops that call's future and sends no reply. Tool
+execution failures come back as `isError` results for the agent to read.
 
 `mcp/log.rs` appends every request and notification to `mcp-commands.jsonl`
 before acting on it, and its outcome before answering, so a call that hangs or
 outlives its agent still leaves a line. The two lines share a `call` ID.
-Arguments are kept (up to 16 KiB). Output isn't, only the exit code or error.
+The agent name comes from per-request metadata or the legacy `initialize`
+request. The log keeps arguments (up to 16 KiB), exit codes, and errors.
 Each agent session is its own process, so appends and rotation hold a lock
 file. A log that can't be written is a warning on stderr and never fails the
 request. `cl mcp log` pairs the lines up and prints them.
