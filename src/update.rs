@@ -38,6 +38,7 @@ const DEFAULT_BRANCH: &str = "main";
 /// What the default branch was called before. Clones from then still say so.
 const OLD_BRANCH: &str = "master";
 const FETCH_TIMEOUT: Duration = Duration::from_secs(20);
+/// Shared by lock waiting, fetching, and Cargo attempts for a remote request.
 const REMOTE_BUILD_TIMEOUT: Duration = Duration::from_secs(30 * 60);
 /// How long setup may take after an update, when no terminal shows it.
 const SETUP_TIMEOUT: Duration = Duration::from_secs(60);
@@ -83,9 +84,10 @@ impl State {
     }
 
     fn write(&self, dir: &Path) {
-        let written = serde_json::to_vec(self)
-            .map_err(anyhow::Error::from)
-            .and_then(|bytes| Ok(fs::write(dir.join(STATE), bytes)?));
+        let written = crate::settings::atomic_write(&dir.join(STATE), |file| {
+            serde_json::to_writer(file, self)?;
+            Ok(())
+        });
         if let Err(e) = written {
             log::warn!("could not save the update state: {e:#}");
         }
@@ -313,7 +315,7 @@ impl Source {
         plan(
             self.ours,
             upstream,
-            self.git.is_ancestor(self.ours, upstream),
+            self.ours != upstream && self.git.is_ancestor(self.ours, upstream),
             failed,
             mode,
         )
@@ -327,7 +329,7 @@ impl Source {
         dir: &Path,
         commit: &str,
         output: &Output,
-        timeout: Option<Duration>,
+        deadline: Option<Instant>,
         force_rebuild: bool,
     ) -> Result<PathBuf> {
         let mut state = State::read(dir);
@@ -336,7 +338,7 @@ impl Source {
             &self.repo,
             commit,
             output,
-            timeout,
+            deadline,
             force_rebuild,
         ) {
             Ok(built) => built,
@@ -358,14 +360,14 @@ impl Source {
         dir: &Path,
         commit: &str,
         output: &Output,
-        timeout: Option<Duration>,
+        deadline: Option<Instant>,
     ) -> Result<PathBuf> {
         let targets = targets()?;
         #[cfg(windows)]
         for target in &targets {
             remove_old_copies(target);
         }
-        let built = self.build(dir, commit, output, timeout, false)?;
+        let built = self.build(dir, commit, output, deadline, false)?;
         install_all(&built, &targets)?;
         targets
             .into_iter()
@@ -752,6 +754,10 @@ pub fn install_from_launcher(
     let source = Source::locate()?;
     let dir = crate::settings::data_dir()?;
     let _lock = require_lock(&dir)?;
+    ensure!(
+        source.local_upstream()? == commit,
+        "upstream changed since the last check. Check for updates again"
+    );
     let output = Output::Lines(Arc::new(progress));
     let exe = source.build_and_install(&dir, commit, &output, None)?;
     log::info!("installed {} from the launcher", short(commit));
@@ -768,6 +774,7 @@ pub(crate) struct HostUpdate {
 
 /// Checks and installs from the host's configured upstream under one lock.
 pub(crate) fn install_for_host(program: &Program) -> Result<HostUpdate> {
+    let deadline = Instant::now() + REMOTE_BUILD_TIMEOUT;
     let dir = crate::settings::data_dir()?;
     // Wait out a concurrent local update (launcher or background auto-install)
     // so peer Request::Update does not immediately refuse and get abandoned.
@@ -796,7 +803,7 @@ pub(crate) fn install_for_host(program: &Program) -> Result<HostUpdate> {
             log::debug!("remote update: {line}");
         }
     }));
-    let exe = source.build_and_install(&dir, &upstream, &output, Some(REMOTE_BUILD_TIMEOUT))?;
+    let exe = source.build_and_install(&dir, &upstream, &output, Some(deadline))?;
     log::info!("installed {} by remote request", short(&upstream));
     reconfigure(&exe, &output);
     result.commit = Some(upstream);
@@ -815,7 +822,9 @@ pub(crate) fn install_for_host_auto(program: &Program) -> Result<Option<String>>
         return Ok(None);
     }
     let source = Source::locate()?;
-    let (_, upstream) = source.fetch()?;
+    // Propagation already fetches periodically. Read the latest tracking ref
+    // under the install lock so a concurrent check can move it forward.
+    let upstream = source.local_upstream()?;
     let failed = State::read(&dir).failed;
     if source.plan(&upstream, failed.as_deref(), Mode::Launch) != Plan::Build {
         return Ok(None);
@@ -827,7 +836,8 @@ pub(crate) fn install_for_host_auto(program: &Program) -> Result<Option<String>>
             log::debug!("background update: {line}");
         }
     }));
-    let exe = source.build_and_install(&dir, &upstream, &output, Some(REMOTE_BUILD_TIMEOUT))?;
+    let deadline = Instant::now() + REMOTE_BUILD_TIMEOUT;
+    let exe = source.build_and_install(&dir, &upstream, &output, Some(deadline))?;
     log::info!(
         "installed {} automatically in the background",
         short(&upstream)
@@ -1056,9 +1066,10 @@ impl Git {
     /// there.
     fn fetch_default(&self) -> Result<String> {
         let branch = self.default_branch();
+        let deadline = Instant::now() + FETCH_TIMEOUT;
         if branch == OLD_BRANCH {
             let tracking = format!("{REMOTE}/{DEFAULT_BRANCH}");
-            match self.fetch(DEFAULT_BRANCH).and(self.rev_parse(&tracking)) {
+            match self.fetch(DEFAULT_BRANCH, deadline) {
                 Ok(_) => {
                     self.git(&[
                         "symbolic-ref",
@@ -1071,13 +1082,16 @@ impl Git {
                 Err(e) => log::debug!("no {tracking} yet: {e:#}"),
             }
         }
-        self.fetch(&branch)?;
+        self.fetch(&branch, deadline)?;
         Ok(branch)
     }
 
-    fn fetch(&self, branch: &str) -> Result<()> {
-        let mut child = self
-            .command(&self.repo)
+    fn fetch(&self, branch: &str, deadline: Instant) -> Result<()> {
+        let mut command = self.command(&self.repo);
+        // Name the tracking ref explicitly so a single-branch clone or a
+        // custom fetch refspec can't leave it missing or pointing at old code.
+        let refspec = format!("+refs/heads/{branch}:refs/remotes/{REMOTE}/{branch}");
+        command
             // Updates are built and run without asking, so never fetch them
             // over a transport that doesn't authenticate the server.
             .args([
@@ -1090,37 +1104,22 @@ impl Git {
                 "fetch",
                 "--quiet",
                 "--no-tags",
+                "--no-write-fetch-head",
+                "--refmap=",
                 REMOTE,
-                branch,
-            ])
-            .stdout(Stdio::null())
-            .stderr(Stdio::piped())
-            .spawn()
-            .context("could not run git")?;
-        let mut stderr = child.stderr.take().context("missing git output")?;
-        let reader = std::thread::spawn(move || {
-            let mut text = String::new();
-            let _ = stderr.read_to_string(&mut text);
-            text
-        });
-        let deadline = Instant::now() + FETCH_TIMEOUT;
-        let status = loop {
-            if let Some(status) = child.try_wait()? {
-                break status;
-            }
-            if Instant::now() >= deadline {
-                let _ = child.kill();
-                let _ = child.wait();
-                bail!(
-                    "GitHub did not answer within {} s. Skipped",
-                    FETCH_TIMEOUT.as_secs()
-                );
-            }
-            std::thread::sleep(Duration::from_millis(50));
-        };
+                &refspec,
+            ]);
+        let remaining = deadline.saturating_duration_since(Instant::now());
+        ensure!(!remaining.is_zero(), "GitHub check timed out");
+        let (status, _, mut stderr) =
+            capture_timed(&mut command, remaining).context("could not check GitHub")?;
         if !status.success() {
-            let err = reader.join().unwrap_or_default();
-            bail!("could not check GitHub: {}", last_line(&err));
+            let mut err = Vec::new();
+            stderr.read_to_end(&mut err)?;
+            bail!(
+                "could not check GitHub: {}",
+                last_line(&String::from_utf8_lossy(&err))
+            );
         }
         Ok(())
     }
@@ -1171,7 +1170,7 @@ fn build(
     repo: &Path,
     commit: &str,
     output: &Output,
-    timeout: Option<Duration>,
+    deadline: Option<Instant>,
     force_rebuild: bool,
 ) -> Result<PathBuf> {
     let root = repo.join("target").join("update");
@@ -1182,31 +1181,33 @@ fn build(
         wipe_program_artifacts(&target);
     }
     let began = Instant::now();
-    let exe = match run_cargo_build(&src, &target, commit, output, timeout) {
-        // A stale incremental cache can leave objects that reference symbols
-        // no longer emitted, so only the link step fails. Wipe this package's
-        // artifacts, cache included, and build once more.
-        Err(error) if is_link_failure(&error) => {
+    let mut exe = None;
+    for attempt in 0..2 {
+        if attempt == 1 {
+            let message = "Retrying with a clean Computer Link build cache.";
+            match output {
+                Output::Terminal => eprintln!("{message}"),
+                Output::Lines(progress) => progress(message.to_owned()),
+            }
             wipe_program_artifacts(&target);
-            run_cargo_build(&src, &target, commit, output, timeout)?
         }
-        result => result?,
-    };
-    // Cargo can reuse a build-script unit compiled against the main checkout
-    // when both share this target dir, leaving the binary labeled with the
-    // wrong commit. Wipe that package's artifacts and build once more.
-    if !binary_reports_commit(&exe, commit) {
-        wipe_program_artifacts(&target);
-        let exe = run_cargo_build(&src, &target, commit, output, timeout)?;
-        ensure!(
-            binary_reports_commit(&exe, commit),
-            "{} built, but the program still reports a different commit. Delete {} and run `cl update` again",
-            short(commit),
-            target.display()
-        );
-        println!("       Built in {} s.", began.elapsed().as_secs());
-        return Ok(exe);
+        match run_cargo_build(&src, &target, commit, output, deadline) {
+            Ok(path) if binary_reports_commit(&path, commit) => {
+                exe = Some(path);
+                break;
+            }
+            // Stale incremental objects can fail to link. Stale build-script
+            // artifacts can leave a binary labeled with the wrong commit.
+            Ok(_) => {}
+            Err(error) if attempt == 0 && is_link_failure(&error) => {}
+            Err(error) => return Err(error),
+        }
     }
+    let exe = exe.with_context(|| format!(
+        "{} built, but the program did not report the expected commit. Delete {} and run `cl update` again",
+        short(commit),
+        target.display()
+    ))?;
     println!("       Built in {} s.", began.elapsed().as_secs());
     Ok(exe)
 }
@@ -1236,12 +1237,15 @@ fn wipe_program_artifacts(target: &Path) {
     let exe_name = format!("{}{}", crate::PROGRAM, std::env::consts::EXE_SUFFIX);
     let _ = fs::remove_file(release.join(&exe_name));
     let _ = fs::remove_file(release.join(format!("{}.pdb", crate::PROGRAM)));
+    // Newer Cargo versions group build units and fingerprints by package
+    // before the unit hash.
+    let _ = fs::remove_dir_all(release.join("build").join(crate::PROGRAM));
     for dir in ["build", ".fingerprint", "deps", "incremental"] {
         let Ok(entries) = fs::read_dir(release.join(dir)) else {
             continue;
         };
         for entry in entries.flatten() {
-            if !is_program_artifact(&entry.file_name().to_string_lossy()) {
+            if !is_program_artifact(&entry.file_name().to_string_lossy(), dir == "incremental") {
                 continue;
             }
             let path = entry.path();
@@ -1258,15 +1262,22 @@ fn wipe_program_artifacts(target: &Path) {
 /// package and not to a dependency whose name merely starts the same way.
 /// Cargo names build-script units and fingerprints `computer-link-<hash>`, and
 /// compiled units and incremental caches `computer_link-<hash>`, sometimes
-/// with a `lib` prefix and an extension.
-fn is_program_artifact(name: &str) -> bool {
+/// with a `lib` prefix and an extension. Rustc's incremental hashes use more
+/// than hex digits.
+fn is_program_artifact(name: &str, incremental: bool) -> bool {
     let crate_name = crate::PROGRAM.replace('-', "_");
     let name = name.strip_prefix("lib").unwrap_or(name);
     [crate::PROGRAM, crate_name.as_str()].iter().any(|prefix| {
         name.strip_prefix(prefix)
             .and_then(|rest| rest.strip_prefix('-'))
             .map(|rest| rest.split('.').next().unwrap_or(rest))
-            .is_some_and(|hash| !hash.is_empty() && hash.chars().all(|c| c.is_ascii_hexdigit()))
+            .is_some_and(|hash| {
+                if incremental {
+                    !hash.is_empty() && hash.bytes().all(|b| b.is_ascii_alphanumeric())
+                } else {
+                    hash.len() == 16 && hash.bytes().all(|b| b.is_ascii_hexdigit())
+                }
+            })
     })
 }
 
@@ -1281,7 +1292,7 @@ fn run_cargo_build(
     target: &Path,
     commit: &str,
     output: &Output,
-    timeout: Option<Duration>,
+    deadline: Option<Instant>,
 ) -> Result<PathBuf> {
     let cargo = cargo().context("cargo is not installed. Install Rust from https://rustup.rs")?;
     let mut command = Command::new(cargo);
@@ -1295,12 +1306,17 @@ fn run_cargo_build(
     }
     command
         .args(cargo_build_args())
+        // Stderr is captured for recovery even when the caller has a terminal.
+        .arg("--color=never")
         .current_dir(src)
         .env("CARGO_TARGET_DIR", target)
+        .env("CARGO_BUILD_BUILD_DIR", target)
         .stdin(Stdio::null());
     #[cfg(target_os = "macos")]
     augment_macos_build_path(&mut command);
-    let (status, exe, first_error) = if let Some(timeout) = timeout {
+    let (status, exe, first_error) = if let Some(deadline) = deadline {
+        let timeout = deadline.saturating_duration_since(Instant::now());
+        ensure!(!timeout.is_zero(), "update build time limit reached");
         let (status, stdout, stderr) =
             capture_timed(&mut command, timeout).context("waiting for cargo")?;
         (
@@ -1311,10 +1327,7 @@ fn run_cargo_build(
     } else {
         let mut child = command
             .stdout(Stdio::piped())
-            .stderr(match output {
-                Output::Terminal => Stdio::inherit(),
-                Output::Lines(_) => Stdio::piped(),
-            })
+            .stderr(Stdio::piped())
             .spawn()
             .context("could not start cargo")?;
         let stdout = child.stdout.take().context("missing cargo output")?;
@@ -1342,19 +1355,24 @@ fn run_cargo_build(
 
 /// Whether `exe --version` names `commit` (full or short form).
 fn binary_reports_commit(exe: &Path, commit: &str) -> bool {
-    let Ok(output) = Command::new(exe).arg("--version").output() else {
+    let mut command = Command::new(exe);
+    command.arg("--version").stdin(Stdio::null());
+    hide_console(&mut command);
+    let Ok((status, mut stdout, _)) = capture_timed(&mut command, Duration::from_secs(5)) else {
         return false;
     };
-    if !output.status.success() {
-        return false;
-    }
-    version_mentions_commit(&String::from_utf8_lossy(&output.stdout), commit)
+    let mut version = String::new();
+    status.success()
+        && stdout.read_to_string(&mut version).is_ok()
+        && version_mentions_commit(&version, commit)
 }
 
 fn version_mentions_commit(version: &str, commit: &str) -> bool {
-    let version = version.trim();
-    let short = short(commit);
-    version.contains(commit) || version.contains(short)
+    version
+        .trim_end()
+        .strip_suffix(')')
+        .and_then(|version| version.rsplit_once(" ("))
+        .is_some_and(|(_, reported)| reported == commit || reported == short(commit))
 }
 
 fn cargo_artifact(stdout: impl BufRead) -> io::Result<Option<PathBuf>> {
@@ -1369,12 +1387,18 @@ fn cargo_artifact(stdout: impl BufRead) -> io::Result<Option<PathBuf>> {
 
 fn cargo_errors(stderr: impl BufRead, output: &Output) -> Option<String> {
     let mut first_error = None;
-    for text in stderr.lines().map_while(Result::ok) {
-        if first_error.is_none() && text.starts_with("error") {
-            first_error = Some(text.clone());
+    for bytes in stderr.split(b'\n').map_while(Result::ok) {
+        let text = String::from_utf8_lossy(bytes.strip_suffix(b"\r").unwrap_or(&bytes));
+        if text.starts_with("error: linking with `")
+            || (first_error.is_none() && text.starts_with("error"))
+        {
+            first_error = Some(text.to_string());
         }
-        if let Output::Lines(progress) = output {
-            progress(text);
+        match output {
+            Output::Terminal => {
+                let _ = writeln!(io::stderr(), "{text}");
+            }
+            Output::Lines(progress) => progress(text.into_owned()),
         }
     }
     first_error
@@ -1452,6 +1476,10 @@ fn wait_for_process(child: &mut Child, timeout: Duration) -> Result<ExitStatus> 
         }) {
             Ok(job) => job,
             Err(e) => {
+                // Short-lived commands can exit before Windows assigns the job.
+                if let Some(status) = child.try_wait()? {
+                    return Ok(status);
+                }
                 let _ = child.kill();
                 let _ = child.wait();
                 return Err(e);
@@ -1568,7 +1596,11 @@ fn checkout(git: &Git, src: &Path, commit: &str) -> Result<()> {
 
 /// Stamp the worktree commit for `build.rs` (`cargo:rerun-if-changed`).
 fn mark_update_commit(src: &Path, commit: &str) -> Result<()> {
-    crate::settings::atomic_write(&src.join(".computer-link-commit"), |file| {
+    let path = src.join(".computer-link-commit");
+    if fs::read(&path).is_ok_and(|bytes| bytes == commit.as_bytes()) {
+        return Ok(());
+    }
+    crate::settings::atomic_write(&path, |file| {
         file.write_all(commit.as_bytes())?;
         Ok(())
     })
@@ -1717,18 +1749,105 @@ mod tests {
     }
 
     #[test]
+    fn cargo_output_keeps_the_link_error_and_reports_progress() {
+        let lines = Arc::new(std::sync::Mutex::new(Vec::new()));
+        let log = lines.clone();
+        let output = Output::Lines(Arc::new(move |line| log.lock().unwrap().push(line)));
+        let stderr =
+            "Compiling computer-link\nerror: earlier diagnostic\nerror: linking with `cc` failed\n";
+        assert_eq!(
+            cargo_errors(stderr.as_bytes(), &output).as_deref(),
+            Some("error: linking with `cc` failed")
+        );
+        assert_eq!(lines.lock().unwrap().len(), 3);
+    }
+
+    #[test]
+    fn an_unchanged_commit_stamp_keeps_its_timestamp() -> Result<()> {
+        let dir = tempfile::tempdir()?;
+        let path = dir.path().join(".computer-link-commit");
+        mark_update_commit(dir.path(), "first")?;
+        File::options()
+            .write(true)
+            .open(&path)?
+            .set_modified(SystemTime::UNIX_EPOCH + Duration::from_secs(1_000_000_000))?;
+        let modified = fs::metadata(&path)?.modified()?;
+
+        mark_update_commit(dir.path(), "first")?;
+        assert_eq!(fs::metadata(&path)?.modified()?, modified);
+        mark_update_commit(dir.path(), "second")?;
+        assert_eq!(fs::read(&path)?, b"second");
+        assert_ne!(fs::metadata(&path)?.modified()?, modified);
+        Ok(())
+    }
+
+    #[test]
+    fn fetch_migrates_a_clone_that_only_tracks_master_without_touching_fetch_head() -> Result<()> {
+        let dir = tempfile::tempdir()?;
+        let remote = dir.path().join("remote");
+        let clone = dir.path().join("clone");
+        fs::create_dir(&remote)?;
+        fs::create_dir(&clone)?;
+        let remote = Git::find(&remote)?;
+        let clone = Git::find(&clone)?;
+        remote.git(&["init", "--initial-branch=master"])?;
+        remote.git(&[
+            "-c",
+            "user.name=Update test",
+            "-c",
+            "user.email=update@example.invalid",
+            "-c",
+            "commit.gpgSign=false",
+            "commit",
+            "--allow-empty",
+            "-m",
+            "initial commit",
+        ])?;
+        remote.git(&["branch", "main"])?;
+        clone.git(&["init"])?;
+        clone.run(
+            &clone.repo,
+            &[
+                "remote".as_ref(),
+                "add".as_ref(),
+                "-t".as_ref(),
+                "master".as_ref(),
+                REMOTE.as_ref(),
+                remote.repo.as_os_str(),
+            ],
+        )?;
+        clone.git(&[
+            "symbolic-ref",
+            "refs/remotes/origin/HEAD",
+            "refs/remotes/origin/master",
+        ])?;
+        let fetch_head = clone.repo.join(".git").join("FETCH_HEAD");
+        fs::write(&fetch_head, b"earlier fetch")?;
+
+        assert_eq!(clone.fetch_default()?, "main");
+        assert_eq!(clone.default_branch(), "main");
+        assert_eq!(clone.rev_parse("origin/main")?, remote.rev_parse("main")?);
+        assert_eq!(fs::read(fetch_head)?, b"earlier fetch");
+        Ok(())
+    }
+
+    #[test]
     fn wiping_removes_this_packages_cache_and_keeps_dependencies() {
         let dir = tempfile::tempdir().unwrap();
         let release = dir.path().join(UPDATE_PROFILE);
         let ours = [
-            "build/computer-link-1a2b3c4d",
-            ".fingerprint/computer-link-1a2b3c4d",
-            "incremental/computer_link-0f1e2d3c",
+            "build/computer-link/1a2b3c4d/fingerprint",
+            "build/computer-link/5e6f7a8b/out",
+            "build/computer-link-1a2b3c4d5e6f7081",
+            ".fingerprint/computer-link-1a2b3c4d5e6f7081",
+            "incremental/computer_link-2ncbjc8kxiwog",
             "deps/libcomputer_link-597c7989a7f078b7.rlib",
             "deps/computer_link-597c7989a7f078b7.exe",
         ];
         let theirs = [
-            "build/computer-link-linked-apps-1a2b3c4d",
+            "build/computer-link-linked-apps/1a2b3c4d/out",
+            "build/computer-link-bad/1a2b3c4d/out",
+            "build/computer-link-linked-apps-1a2b3c4d5e6f7081",
             "incremental/serde_json-0f1e2d3c",
             "deps/libserde_json-597c7989a7f078b7.rlib",
         ];
@@ -1979,6 +2098,10 @@ mod tests {
         ));
         assert!(!version_mentions_commit(
             "computer-link 0.1.0 (7e91f0d)",
+            "274eecc641775ce8439a99d0d543eb963f1500fb"
+        ));
+        assert!(!version_mentions_commit(
+            "computer-link 0.1.0 (274eecc0e46d1ecd)",
             "274eecc641775ce8439a99d0d543eb963f1500fb"
         ));
     }

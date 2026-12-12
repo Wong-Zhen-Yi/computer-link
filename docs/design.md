@@ -958,24 +958,31 @@ still refuses builds that are ahead of upstream. The plain `cl` steps:
    finds that commit fresh and installs it, so `cl` still ends up on the new
    version. After ten minutes, a plain `cl` opens the installed version; `cl
    update` errors so scripts don't treat a stuck lock as success.
-2. `git fetch origin main` (a clone from before the branch was renamed moves from
-   `master` to it by itself) in `COMPUTER_LINK_REPO`, with `GIT_TERMINAL_PROMPT=0`,
+2. Fetch the configured upstream branch into its remote-tracking ref in
+   `COMPUTER_LINK_REPO`. An explicit refspec also works for a clone that only
+   tracks `master` when it migrates to `main`. It preserves the user's
+   `FETCH_HEAD` and runs with `GIT_TERMINAL_PROMPT=0`,
    the `http`, `git` and `ext` transports disallowed (the result is built and run
-   without asking, so the server must be authenticated), and a 20 s limit. Build only when the running commit is an ancestor of
-   `origin/main`. A build with unpushed or unknown commits is left alone.
+   without asking, so the server must be authenticated), and one 20 s limit
+   shared by the branch migration and fallback. Build only when the running
+   commit is an ancestor of `origin/main`. A build with unpushed or unknown
+   commits is left alone.
    `update.json` remembers a commit that failed to build, and a plain `cl`
    doesn't retry it.
 3. Build the commit with `cargo build --profile release-update --locked` in a detached worktree,
-   `target/update/src`, with `CARGO_TARGET_DIR=target/update/build`, and read the binary's path from
-   cargo's JSON messages. After checkout it writes `.computer-link-commit` so
-   `build.rs` reruns for that commit, then checks `computer-link --version`
+   `target/update/src`. Set `CARGO_TARGET_DIR` and `CARGO_BUILD_BUILD_DIR` to
+   `target/update/build` and read the binary's path from
+   cargo's JSON messages. After checkout it updates `.computer-link-commit`
+   when its contents change so `build.rs` reruns for the new commit. It then
+   checks that `computer-link --version` finishes within five seconds and
    names it; a mismatch (cargo reusing a build-script unit from the main
    checkout in the shared target dir) deletes that package's build artifacts
    and builds once more. A build that fails at the link step (`linking with`),
    the symptom of a stale incremental cache, gets the same wipe, which also
-   removes the package's `deps`, `.fingerprint` and `incremental` entries,
-   and one more build. The user's checkout gets only the fetch: its
-   branch, index and uncommitted files aren't touched, which keeps
+   removes the package's build, fingerprint and incremental artifacts across
+   Cargo's cache layouts,
+   and one more build. Both recovery cases share one retry. The user's
+   checkout gets only the fetch. Its branch, index and uncommitted files aren't touched, which keeps
    work-in-progress out of the installed program. The separate target
    directory is also never locked by a running Computer Link, which matters on
    Windows. A worktree already at the commit is left as it is, so an
@@ -1004,7 +1011,7 @@ The launcher's **Check for updates** (`gui/updates.rs`) runs the same steps
 on background threads, in two calls. `update::check` takes the lock, fetches
 and compares, and ignores `update.json` because the user asked. When a newer
 commit is offered, the header button reads **Update to** that summary. A click
-builds now. Automatic scheduled checks
+builds if the offer still matches the tracked upstream commit. Automatic scheduled checks
 do not write Activity lines when the build is already current. When a newer
 commit is offered, `update::install_from_launcher` builds it, sends each line
 of cargo's stderr to the Activity log, and installs it without the
@@ -1093,7 +1100,8 @@ install, per-user setup and the reply. Remote installs wait for
 serializes instead of refusing immediately. It sends the installed commit,
 already-current status, or a failure for the launcher's Activity log. An
 optional flag on the already-current reply distinguishes an update waiting
-for the host to restart. Cargo has a 30-minute limit and non-interactive
+for the host to restart. Lock waiting, fetching and Cargo attempts share
+a 30-minute budget, and non-interactive
 `cl config --keep-host` has a one-minute limit. Setup warnings go to the
 host log. The viewer allows up to 32 minutes for the update exchange, and
 the launcher defers its own automatic restart while waiting for the result.
@@ -1109,7 +1117,9 @@ so peers build in parallel). Whenever the upstream commit changes or a peer
 comes online that has not been checked for that commit, it probes online owned
 Tailscale hosts and sends `Request::Update` to each capable peer running a
 different commit (`update::PeerUpdateTracker`), and updates itself in the
-background (`update::install_for_host_auto`) during a session. The log line is
+background (`update::install_for_host_auto`) during a session. The local
+install reads the tracking ref under the update lock and reuses the fetch
+from propagation. The log line is
 `the host will restart`. A failed peer update (lock still busy, unreachable host, refused
 install) applies the probe backoff and is tried again; only a successful
 `Installed` / `Current` / `RestartPending` marks that peer done for the
