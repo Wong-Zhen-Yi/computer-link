@@ -650,16 +650,13 @@ want. The desktop opens in the browser: no app, certificate or pairing.
 Connecting takes over from whoever is using that computer's desktop, as it does
 from another computer.
 
-An iPhone starts with a **trackpad** under the picture and an iPad with **direct
-touch**. The trackpad button in the toolbar shows or hides the trackpad; while
-it's hidden, touch the picture itself.
+The picture fills the screen, and the whole picture works as a trackpad:
 
-- **Trackpad:** drag one finger to move the pointer and tap to click. Tap, then
-  touch again and drag, to drag something.
-- **Direct touch:** tap to click there and swipe to scroll. Hold, then drag, to
-  drag something, or let go to right-click. An Apple Pencil draws.
-- In both, tap with two fingers to right-click, drag two fingers to scroll and
-  pinch to zoom.
+- Drag one finger to move the pointer and tap to click. Tap, then touch again
+  and drag, to drag something.
+- Tap with two fingers to right-click, or three to middle-click. Drag two
+  fingers to scroll and pinch to zoom.
+- An Apple Pencil clicks and drags where it touches, so you can draw.
 - **Keyboard** opens the device's own keyboard, with a row of the keys it lacks
   above it. Tap **Ctrl**, **Alt**, **Shift** or **Win** once for the next key,
   or twice to hold it.

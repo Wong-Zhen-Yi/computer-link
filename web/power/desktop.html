@@ -16,7 +16,6 @@
   <svg hidden>
     <symbol id="i-close" viewBox="0 0 24 24"><path d="M6 6l12 12M18 6L6 18"/></symbol>
     <symbol id="i-screen" viewBox="0 0 24 24"><rect x="3" y="4.5" width="18" height="12" rx="2"/><path d="M9 20.5h6"/></symbol>
-    <symbol id="i-trackpad" viewBox="0 0 24 24"><rect x="3" y="4.5" width="18" height="15" rx="3"/><path d="M3 15h18M12 15v4.500"/></symbol>
     <symbol id="i-more" viewBox="0 0 24 24"><path d="M5.5 12h.01M12 12h.01M18.5 12h.01" stroke-width="3"/></symbol>
     <symbol id="i-keyboard" viewBox="0 0 24 24"><rect x="2.5" y="6" width="19" height="12" rx="2"/><path d="M6.5 10h.01M10 10h.01M14 10h.01M17.5 10h.01M8.5 14h7"/></symbol>
   </svg>
@@ -25,7 +24,6 @@
     <div id="stage">
       <video id="video" muted autoplay playsinline disablepictureinpicture></video>
       <canvas id="pointer" width="1" height="1" hidden></canvas>
-      <span id="ring" hidden></span>
       <audio id="audio"></audio>
       <p id="stats" hidden></p>
       <button id="fit" type="button" hidden>Whole screen</button>
@@ -40,7 +38,6 @@
       <div id="tabs"></div>
       <button id="choose" class="round" type="button" aria-label="Choose a screen" hidden><svg class="icon"><use href="#i-screen"/></svg></button>
       <button id="more" class="round" type="button" aria-label="Shortcuts and help"><svg class="icon"><use href="#i-more"/></svg></button>
-      <button id="mode" class="round" type="button" aria-label="Trackpad"><svg class="icon"><use href="#i-trackpad"/></svg></button>
       <button id="keyboard" class="round" type="button" aria-label="Keyboard" aria-pressed="false"><svg class="icon"><use href="#i-keyboard"/></svg></button>
     </nav>
 
@@ -65,7 +62,6 @@
       <button type="button" data-key="F11">F11</button>
     </div>
 
-    <div id="pad" role="img" aria-label="Trackpad"></div>
     <textarea id="typing" autocomplete="off" autocorrect="off" autocapitalize="off" spellcheck="false" tabindex="-1" aria-label="Type on the computer"></textarea>
   </div>
 

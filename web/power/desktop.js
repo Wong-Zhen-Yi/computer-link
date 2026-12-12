@@ -13,7 +13,6 @@ const overlay = byId("overlay");
 const state = byId("state");
 const again = byId("again");
 const typing = byId("typing");
-const pad = byId("pad");
 const keys = byId("keys");
 const stats = byId("stats");
 
@@ -371,6 +370,8 @@ function click(b) {
 
 // ----------------------------------------------------------------- Trackpad
 
+// The whole picture is a trackpad, so nothing takes room from it. An Apple
+// Pencil presses where it lands instead, to draw.
 const TAP_MS = 260;
 const TAP_SLOP = 10;
 const SCROLL_STEP = 28;
@@ -378,64 +379,25 @@ const SCROLL_STEP = 28;
 const touches = new Map();
 let gesture = null;
 
-// An iPad starts with direct touch; a phone's screen is too small for it.
-const GESTURES = {
-  trackpad: [
-    ["Drag", "Move the pointer"],
-    ["Tap", "Click"],
-    ["Tap, then drag", "Drag something"],
-    ["Two-finger tap", "Right-click"],
-    ["Two-finger drag", "Scroll"],
-    ["Pinch", "Zoom"],
-  ],
-  touch: [
-    ["Tap", "Click there"],
-    ["Swipe", "Scroll"],
-    ["Hold, then drag", "Drag something"],
-    ["Hold, then let go", "Right-click"],
-    ["Pinch", "Zoom"],
-  ],
-};
-let mode = null;
-try {
-  mode = localStorage.getItem("ord-touch-mode");
-} catch {
-  // Choosing still works without browser storage.
-}
-
-// The trackpad shows while it's in use. Hiding it makes the picture take touches.
-function setMode(next) {
-  mode = next;
-  byId("gestures").replaceChildren(...GESTURES[mode].map(([gesture, does]) => {
-    const row = document.createElement("div");
-    const term = document.createElement("dt");
-    term.textContent = gesture;
-    const meaning = document.createElement("dd");
-    meaning.textContent = does;
-    row.append(term, meaning);
-    return row;
-  }));
-  showPad();
-}
-
-/** The trackpad makes way for the keyboard. */
-function showPad() {
-  const pad = mode === "trackpad" && !app.classList.contains("typing");
-  app.classList.toggle("pad", pad);
-  app.classList.toggle("bare", !pad);
-  byId("mode").setAttribute("aria-pressed", pad);
-}
-byId("mode").addEventListener("click", () => {
-  // With the keyboard up, this brings the trackpad back.
-  const next = app.classList.contains("typing") || mode === "touch" ? "trackpad" : "touch";
-  typing.blur();
-  setMode(next);
-  try {
-    localStorage.setItem("ord-touch-mode", mode);
-  } catch {
-    // See above.
-  }
-});
+const GESTURES = [
+  ["Drag", "Move the pointer"],
+  ["Tap", "Click"],
+  ["Tap, then drag", "Drag something"],
+  ["Two-finger tap", "Right-click"],
+  ["Three-finger tap", "Middle-click"],
+  ["Two-finger drag", "Scroll"],
+  ["Pinch", "Zoom"],
+  ["Apple Pencil", "Click and drag where it touches"],
+];
+byId("gestures").replaceChildren(...GESTURES.map(([gesture, does]) => {
+  const row = document.createElement("div");
+  const term = document.createElement("dt");
+  term.textContent = gesture;
+  const meaning = document.createElement("dd");
+  meaning.textContent = does;
+  row.append(term, meaning);
+  return row;
+}));
 let lastTap = { time: 0, x: 0, y: 0 };
 
 function point(touch) {
@@ -455,17 +417,14 @@ function spread() {
   return a && b ? Math.hypot(a.x - b.x, a.y - b.y) : 0;
 }
 
-for (const surface of [stage, pad]) {
-  surface.addEventListener("touchstart", touchStarted, { passive: false });
-  surface.addEventListener("touchmove", touchMoved, { passive: false });
-  surface.addEventListener("touchend", touchEnded, { passive: false });
-  surface.addEventListener("touchcancel", touchEnded, { passive: false });
-}
+stage.addEventListener("touchstart", touchStarted, { passive: false });
+stage.addEventListener("touchmove", touchMoved, { passive: false });
+stage.addEventListener("touchend", touchEnded, { passive: false });
+stage.addEventListener("touchcancel", touchEnded, { passive: false });
 
 function touchStarted(event) {
   if (event.target.closest("button")) return;
   event.preventDefault();
-  pad.toggleAttribute("data-down", event.currentTarget === pad);
   // Sound and, in Low Power Mode, video may only start from a touch.
   if (audio.srcObject && audio.paused) audio.play().catch(() => {});
   if (video.srcObject && video.paused) video.play().catch(() => {});
@@ -474,7 +433,7 @@ function touchStarted(event) {
     const p = point(event.changedTouches[0]);
     const now = performance.now();
     gesture = { kind: "one", start: now, origin: p, last: p, lastTime: event.timeStamp, moved: false, dragging: false };
-    if (mode === "touch") startDirect(event.changedTouches[0].touchType === "stylus");
+    if (event.changedTouches[0].touchType === "stylus") startPencil();
     // Tap, then touch again and hold, to drag.
     else if (now - lastTap.time < 300 && Math.hypot(p.x - lastTap.x, p.y - lastTap.y) < 48) {
       gesture.dragging = true;
@@ -482,11 +441,10 @@ function touchStarted(event) {
     }
   } else if (touches.size >= 2) {
     if (gesture?.dragging) button("Left", false);
-    stopHold();
     if (gesture?.kind !== "many") gesture = { kind: "many", count: 0, start: performance.now(), mode: null };
     gesture.count = Math.max(gesture.count, touches.size);
     const at = middle();
-    Object.assign(gesture, { origin: at, last: at, startSpread: spread(), lastSpread: spread(), scrollX: 0, scrollY: 0, pad: event.currentTarget === pad });
+    Object.assign(gesture, { origin: at, last: at, startSpread: spread(), lastSpread: spread(), scrollX: 0, scrollY: 0 });
   }
 }
 
@@ -504,30 +462,30 @@ function touchEnded(event) {
   event.preventDefault();
   for (const touch of event.changedTouches) touches.delete(touch.identifier);
   if (touches.size) return;
-  pad.removeAttribute("data-down");
   if (!gesture) return;
   const done = gesture;
   gesture = null;
-  stopHold();
   const took = performance.now() - done.start;
   const cancelled = event.type === "touchcancel";
   if (done.kind === "one") {
     if (done.dragging) button("Left", false);
     else if (cancelled) return;
-    else if (done.direct) endDirect(done);
+    else if (done.pencil) return;
     else if (!done.moved && took < TAP_MS) {
       click("Left");
       lastTap = { time: performance.now(), x: done.origin.x, y: done.origin.y };
     }
   } else if (!cancelled && !done.mode && took < 350) {
-    if (mode === "touch") pointAt(done.origin);
     click(done.count >= 3 ? "Middle" : "Right");
   }
 }
 
 function moveOne(p, time) {
   const g = gesture;
-  if (g.direct) return moveDirect(p);
+  if (g.pencil) {
+    if (g.dragging) pointAt(p);
+    return;
+  }
   const dx = p.x - g.last.x;
   const dy = p.y - g.last.y;
   const speed = Math.hypot(dx, dy) / Math.max(1, time - g.lastTime);
@@ -547,17 +505,12 @@ function moveMany() {
   const wide = spread();
   if (!g.mode) {
     if (g.count === 2 && Math.abs(wide - g.startSpread) > 24) g.mode = "pinch";
-    else if (Math.hypot(at.x - g.origin.x, at.y - g.origin.y) > TAP_SLOP) {
-      g.mode = "scroll";
-      if (mode === "touch") pointAt(g.origin);
-    }
+    else if (Math.hypot(at.x - g.origin.x, at.y - g.origin.y) > TAP_SLOP) g.mode = "scroll";
   }
   const dx = at.x - g.last.x;
   const dy = at.y - g.last.y;
   if (g.mode === "pinch" && g.lastSpread > 0) {
-    // Pinching on the trackpad zooms in on the pointer.
-    if (g.pad) zoomAt(wide / g.lastSpread, view.x + cursor.x * view.w, view.y + cursor.y * view.h);
-    else zoomAt(wide / g.lastSpread, at.x, at.y);
+    zoomAt(wide / g.lastSpread, at.x, at.y);
     pan(dx, dy);
   } else if (g.mode === "scroll") {
     scroll(g, dx, dy);
@@ -579,13 +532,7 @@ function scroll(g, dx, dy) {
   g.scrollY -= ny * SCROLL_STEP;
 }
 
-// ------------------------------------------------------------- Direct touch
-
-// Tap to click there, swipe to scroll, hold to right-click or drag. An Apple
-// Pencil presses as soon as it lands, to draw.
-const HOLD_MS = 450;
-const ring = byId("ring");
-let holdTimer = 0;
+// ------------------------------------------------------------------ Pencil
 
 function pointAt(p) {
   moveTo((p.x - view.x) / view.w, (p.y - view.y) / view.h);
@@ -595,60 +542,13 @@ function onPicture(p) {
   return p.x >= view.x && p.x <= view.x + view.w && p.y >= view.y && p.y <= view.y + view.h;
 }
 
-function startDirect(pencil) {
+function startPencil() {
   const g = gesture;
-  Object.assign(g, { direct: true, held: false, scrollX: 0, scrollY: 0, on: onPicture(g.origin) });
-  if (!g.on) return;
-  if (pencil) {
-    g.dragging = true;
-    pointAt(g.origin);
-    button("Left", true);
-    return;
-  }
-  holdTimer = setTimeout(() => {
-    g.held = true;
-    pointAt(g.origin);
-    ring.style.transform = `translate(${g.origin.x}px, ${g.origin.y}px)`;
-    ring.hidden = false;
-  }, HOLD_MS);
-}
-
-function stopHold() {
-  clearTimeout(holdTimer);
-  ring.hidden = true;
-}
-
-function moveDirect(p) {
-  const g = gesture;
-  const dx = p.x - g.last.x;
-  const dy = p.y - g.last.y;
-  g.last = p;
-  if (!g.on) return;
-  if (g.dragging) return pointAt(p);
-  if (!g.moved) {
-    if (Math.hypot(p.x - g.origin.x, p.y - g.origin.y) <= TAP_SLOP) return;
-    g.moved = true;
-    stopHold();
-    pointAt(g.origin);
-    if (g.held) {
-      g.dragging = true;
-      button("Left", true);
-      return pointAt(p);
-    }
-  }
-  scroll(g, dx, dy);
-}
-
-function endDirect(g) {
-  if (!g.on || g.moved) return;
-  if (g.held) return click("Right");
-  // The second tap of a double-click lands exactly where the first did.
-  const now = performance.now();
-  const twice = now - lastTap.time < 400 && Math.hypot(g.origin.x - lastTap.x, g.origin.y - lastTap.y) < 30;
-  const at = twice ? lastTap : g.origin;
-  pointAt(at);
-  click("Left");
-  lastTap = twice ? { time: 0, x: 0, y: 0 } : { time: now, x: at.x, y: at.y };
+  g.pencil = true;
+  if (!onPicture(g.origin)) return;
+  g.dragging = true;
+  pointAt(g.origin);
+  button("Left", true);
 }
 
 // A mouse or trackpad attached to an iPad points where it is.
@@ -756,7 +656,6 @@ function showTyping(on) {
   keys.hidden = !on;
   app.classList.toggle("typing", on);
   byId("keyboard").setAttribute("aria-pressed", on);
-  showPad();
 }
 typing.addEventListener("focus", () => showTyping(true));
 typing.addEventListener("blur", () => {
@@ -940,6 +839,5 @@ byId("info").addEventListener("click", () => {
 });
 setInterval(showStats, 1000);
 
-setMode(mode in GESTURES ? mode : Math.min(window.screen.width, window.screen.height) >= 700 ? "touch" : "trackpad");
 fitViewport();
 connect();
