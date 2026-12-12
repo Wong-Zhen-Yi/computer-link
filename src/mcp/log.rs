@@ -18,6 +18,7 @@ use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 use anyhow::{Context, Result};
 use serde_json::{Value, json};
 
+use crate::proto::{AgentActivity, AgentCall, AgentOutcome, AgentSession};
 use crate::tailscale_log::{one_line, utc};
 
 const FILE: &str = "mcp-commands.jsonl";
@@ -25,6 +26,16 @@ const FILE: &str = "mcp-commands.jsonl";
 const MAX_BYTES: u64 = 5 * 1024 * 1024;
 /// Parameters longer than this, as JSON, are cut.
 const MAX_PARAMS: usize = 16 * 1024;
+/// How much of the end of the log [`activity`] reads.
+const ACTIVITY_TAIL: usize = 1024 * 1024;
+/// How many calls [`activity`] reports. With [`ACTIVITY_ARGUMENTS`], this
+/// keeps the reply well inside one protocol message.
+const ACTIVITY_CALLS: usize = 60;
+/// Arguments longer than this, as JSON, are cut in [`activity`].
+const ACTIVITY_ARGUMENTS: usize = 600;
+/// Strings in the arguments are cut to this, and lists to [`ACTIVITY_ITEMS`].
+const ACTIVITY_STRING: usize = 160;
+const ACTIVITY_ITEMS: usize = 8;
 
 /// The agent's name and version, from its `initialize` request.
 static CLIENT: Mutex<Option<String>> = Mutex::new(None);
@@ -203,16 +214,7 @@ fn append(path: &Path, record: &Value) -> Result<()> {
 /// `cl mcp log`: prints the newest `count` commands, oldest first.
 pub(super) fn show(count: usize, all: bool, as_json: bool) -> Result<()> {
     let path = path()?;
-    let mut text = String::new();
-    for file in [path.with_extension("1.jsonl"), path.clone()] {
-        match fs::read(&file) {
-            Ok(bytes) => text.push_str(&String::from_utf8_lossy(&bytes)),
-            Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
-            Err(e) => {
-                return Err(e).with_context(|| format!("could not read {}", file.display()));
-            }
-        }
-    }
+    let text = read(&path)?;
     let commands = commands(&text, all);
     if commands.is_empty() {
         eprintln!("No MCP commands logged yet in {}", path.display());
@@ -233,6 +235,139 @@ pub(super) fn show(count: usize, all: bool, as_json: bool) -> Result<()> {
         }
     }
     Ok(())
+}
+
+/// The whole log, the older file first.
+fn read(path: &Path) -> Result<String> {
+    let mut text = String::new();
+    for file in [path.with_extension("1.jsonl"), path.to_owned()] {
+        match fs::read(&file) {
+            Ok(bytes) => text.push_str(&String::from_utf8_lossy(&bytes)),
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+            Err(e) => {
+                return Err(e).with_context(|| format!("could not read {}", file.display()));
+            }
+        }
+    }
+    Ok(text)
+}
+
+/// The agents running `cl mcp` on this computer and their newest calls, for
+/// the launcher's Agents screen here and on other computers.
+pub(super) fn activity() -> AgentActivity {
+    let text = match path().and_then(|path| read(&path)) {
+        Ok(text) => text,
+        Err(e) => {
+            ::log::warn!("could not read the MCP log: {e:#}");
+            return AgentActivity::default();
+        }
+    };
+    // Only the end is needed, and the launcher asks every few seconds.
+    let start = text.len().saturating_sub(ACTIVITY_TAIL);
+    let start = text[start..]
+        .find('\n')
+        .map_or(text.len(), |n| start + n + 1);
+    activity_from(&text[start..], &crate::activity::is_computer_link)
+}
+
+/// See [`activity`]. `alive` says whether a `cl mcp` process is still running.
+fn activity_from(text: &str, alive: &dyn Fn(u32) -> bool) -> AgentActivity {
+    let mut running = HashMap::new();
+    let mut alive = |pid: u32| *running.entry(pid).or_insert_with(|| alive(pid));
+    // Every request line names its process, so a long session whose
+    // `initialize` has scrolled out of the tail is still found.
+    let mut sessions: HashMap<u32, AgentSession> = HashMap::new();
+    for record in text
+        .lines()
+        .filter_map(|line| serde_json::from_str::<Value>(line).ok())
+        .filter(|record| record["event"] == "request")
+    {
+        let (Some(pid), Some(at)) = (record["pid"].as_u64(), record["t_ms"].as_u64()) else {
+            continue;
+        };
+        let session = sessions.entry(pid as u32).or_insert_with(|| AgentSession {
+            client: String::new(),
+            pid: pid as u32,
+            started_ms: at,
+        });
+        if record["method"] == "initialize" {
+            // A pid used again by a later agent starts over.
+            session.started_ms = at;
+        }
+        if let Some(client) = record["client"].as_str() {
+            session.client = clean(client);
+        }
+    }
+    let mut sessions: Vec<_> = sessions
+        .into_values()
+        .filter(|session| alive(session.pid))
+        .collect();
+    sessions.sort_by_key(|session| std::cmp::Reverse(session.started_ms));
+
+    let commands = commands(text, false);
+    let calls = commands
+        .iter()
+        .rev()
+        .take(ACTIVITY_CALLS)
+        .map(|(request, result)| {
+            let ms = |result: &Value| result["ms"].as_u64().unwrap_or_default();
+            let outcome = match result {
+                Some(result) if result["ok"] == true => AgentOutcome::Done { ms: ms(result) },
+                Some(result) => AgentOutcome::Failed {
+                    ms: ms(result),
+                    exit_code: result["exit_code"].as_i64(),
+                    error: clean(result["error"].as_str().unwrap_or_default()),
+                },
+                None if request["pid"].as_u64().is_some_and(|pid| alive(pid as u32)) => {
+                    AgentOutcome::Running
+                }
+                None => AgentOutcome::NoAnswer,
+            };
+            let arguments = &request["arguments"];
+            AgentCall {
+                at_ms: request["t_ms"].as_u64().unwrap_or_default(),
+                client: clean(request["client"].as_str().unwrap_or_default()),
+                tool: clean(request["tool"].as_str().unwrap_or("?")),
+                device: clean(arguments["device"].as_str().unwrap_or_default()),
+                arguments: match arguments {
+                    Value::Null => String::new(),
+                    // Already cut by `capped`, so no longer JSON.
+                    Value::String(text) => cut(&clean(text), ACTIVITY_ARGUMENTS),
+                    other => cut(&shorten(other).to_string(), ACTIVITY_ARGUMENTS),
+                },
+                outcome,
+            }
+        })
+        .collect();
+    AgentActivity { sessions, calls }
+}
+
+/// `text` with control characters, which agents may send, made visible.
+fn clean(text: &str) -> String {
+    text.replace(char::is_control, "\u{fffd}")
+}
+
+/// The start of `text` when it is longer than `most` bytes.
+fn cut(text: &str, most: usize) -> String {
+    if text.len() <= most {
+        return text.to_owned();
+    }
+    format!("{}…", &text[..text.floor_char_boundary(most)])
+}
+
+/// `value` with long strings and lists cut, so it stays JSON the launcher
+/// can read when it is short enough.
+fn shorten(value: &Value) -> Value {
+    match value {
+        Value::String(text) => cut(&clean(text), ACTIVITY_STRING).into(),
+        Value::Array(items) => items.iter().take(ACTIVITY_ITEMS).map(shorten).collect(),
+        Value::Object(fields) => fields
+            .iter()
+            .map(|(name, value)| (clean(name), shorten(value)))
+            .collect::<serde_json::Map<_, _>>()
+            .into(),
+        other => other.clone(),
+    }
 }
 
 /// The requests in a log, oldest first, each with its result if it has one.
@@ -375,6 +510,99 @@ mod tests {
         assert_eq!(fs::read_to_string(&path).unwrap(), "{\"n\":2}\n");
         let old = fs::metadata(path.with_extension("1.jsonl")).unwrap();
         assert_eq!(old.len(), MAX_BYTES);
+    }
+
+    #[test]
+    fn activity_lists_live_agents_and_newest_calls_first() {
+        let at = |ms: u64| Duration::from_millis(ms);
+        let init = json!({ "id": 0, "method": "initialize",
+            "params": { "clientInfo": { "name": "codex", "version": "1" } } });
+        let mut lines = vec![
+            request_record("a", at(1), Some("codex 1"), &init),
+            request_record(
+                "b",
+                at(2),
+                Some("codex 1"),
+                &call(
+                    "run_command",
+                    json!({ "device": "room-pc", "command": "ls" }),
+                ),
+            ),
+            result_record("b", at(3), &tool_reply("{\"exit_code\": 2}", true)),
+            request_record(
+                "c",
+                at(4),
+                Some("codex 1"),
+                &call(
+                    "send_files",
+                    json!({ "device": "rbn", "paths": ["x".repeat(900)] }),
+                ),
+            ),
+            request_record(
+                "d",
+                at(5),
+                Some("codex 1"),
+                &call("list_devices", json!({})),
+            ),
+            result_record("d", at(6), &tool_reply("[]", false)),
+        ];
+        // A call from a process that has since ended.
+        let mut gone = request_record(
+            "e",
+            at(7),
+            Some("claude 2"),
+            &call("list_devices", json!({})),
+        );
+        gone["pid"] = 1.into();
+        lines.push(gone);
+        let text = lines
+            .iter()
+            .map(Value::to_string)
+            .collect::<Vec<_>>()
+            .join("\n");
+        let me = std::process::id();
+        let activity = activity_from(&text, &|pid| pid == me);
+
+        assert_eq!(activity.sessions.len(), 1);
+        assert_eq!(activity.sessions[0].client, "codex 1");
+        assert_eq!(activity.sessions[0].started_ms, 1);
+        let tools: Vec<_> = activity.calls.iter().map(|c| c.tool.as_str()).collect();
+        assert_eq!(
+            tools,
+            ["list_devices", "list_devices", "send_files", "run_command"]
+        );
+        assert_eq!(activity.calls[0].outcome, AgentOutcome::NoAnswer);
+        assert!(matches!(
+            activity.calls[1].outcome,
+            AgentOutcome::Done { .. }
+        ));
+        assert_eq!(activity.calls[2].outcome, AgentOutcome::Running);
+        assert_eq!(activity.calls[2].device, "rbn");
+        assert!(activity.calls[2].arguments.len() <= ACTIVITY_ARGUMENTS + 3);
+        let shortened: Value = serde_json::from_str(&activity.calls[2].arguments).unwrap();
+        assert!(shortened["paths"][0].as_str().unwrap().ends_with('…'));
+        assert!(matches!(
+            activity.calls[3].outcome,
+            AgentOutcome::Failed {
+                exit_code: Some(2),
+                ..
+            }
+        ));
+        assert_eq!(activity.calls[3].device, "room-pc");
+
+        let mut longest = activity.calls[2].clone();
+        longest.arguments = "é".repeat(ACTIVITY_ARGUMENTS / 2 + 2);
+        longest.outcome = AgentOutcome::Failed {
+            ms: 1,
+            exit_code: Some(1),
+            error: "x".repeat(303),
+        };
+        let most = AgentActivity {
+            sessions: activity.sessions.clone(),
+            calls: vec![longest; ACTIVITY_CALLS],
+        };
+        let bytes = postcard::to_stdvec(&crate::proto::Reply::AgentActivity(most)).unwrap();
+        assert!(bytes.len() < crate::proto::MAX_MESSAGE, "{}", bytes.len());
     }
 
     #[test]

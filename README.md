@@ -1094,6 +1094,22 @@ On Linux and macOS only your account can read the file. Command output isn't
 logged. Terminal commands an agent runs itself, such as `cl send`, don't go
 through `cl mcp` and aren't in the log.
 
+The launcher shows the same log in the Screen card's **Agents** view (after
+**Preview** and **Choose Monitor**). For the selected computer it lists:
+
+- the agents using `cl mcp` there right now, and the tool each one is
+  running;
+- on this computer, whether Claude Code and Codex are set up to use
+  Computer Link (`cl config` fixes them);
+- every call from or to that computer: **Outgoing** calls its own agents
+  made, and **Incoming** calls agents on your other computers made to it.
+  Click a call to see its arguments and how it ended.
+
+Incoming calls come from the other computers' logs, so the launcher asks
+each hosting computer for its log every few seconds while the view is open.
+A computer that is offline, not hosting, or running an older Computer Link
+can't be asked, and its agents' calls are missing until it can.
+
 `run_command` requires OpenSSH on the agent's computer and a working SSH
 login on the destination. Set up and verify that login using the destination's
 Tailscale IP before using the tool. The SSH host key must already be trusted,

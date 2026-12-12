@@ -209,6 +209,10 @@ pub enum Request {
     RetiredVirtualDisplay(Retired),
     /// Arrange Windows display topology (Choose Monitor). Accepted only over Tailscale.
     Displays(crate::display_topology::DisplayCommand),
+    /// Asks for the coding agents connected through the host's `cl mcp` and
+    /// the newest calls they made. Answered with `Reply::AgentActivity`.
+    /// Accepted only over Tailscale.
+    AgentActivity,
 }
 
 #[derive(Debug, Serialize, Deserialize)]
@@ -254,6 +258,60 @@ pub enum Reply {
     RetiredVirtualDisplay(Retired),
     /// Answers `Request::Displays` with the host's Choose Monitor topology state.
     DisplayState(crate::display_topology::DisplayState),
+    /// Answers `Request::AgentActivity`.
+    AgentActivity(AgentActivity),
+}
+
+/// The coding agents using `cl mcp` on one computer and what they asked it
+/// to do, read from that computer's `mcp-commands.jsonl`.
+#[derive(Debug, Default, Clone, PartialEq, Serialize, Deserialize)]
+pub struct AgentActivity {
+    /// Agent processes still running, newest first.
+    pub sessions: Vec<AgentSession>,
+    /// The newest tool calls, newest first.
+    pub calls: Vec<AgentCall>,
+}
+
+/// One running `cl mcp` process and the agent that started it.
+#[derive(Debug, Default, Clone, PartialEq, Serialize, Deserialize)]
+pub struct AgentSession {
+    /// The agent's name and version from its `initialize`, such as `codex 0.88`.
+    pub client: String,
+    pub pid: u32,
+    /// Unix milliseconds on the agent's computer.
+    pub started_ms: u64,
+}
+
+/// One tool call an agent made.
+#[derive(Debug, Default, Clone, PartialEq, Serialize, Deserialize)]
+pub struct AgentCall {
+    /// Unix milliseconds on the agent's computer.
+    pub at_ms: u64,
+    pub client: String,
+    pub tool: String,
+    /// The `device` argument: the computer the call acts on. Empty for tools
+    /// such as `list_devices` that name none.
+    pub device: String,
+    /// The arguments as JSON, cut short when long.
+    pub arguments: String,
+    pub outcome: AgentOutcome,
+}
+
+#[derive(Debug, Default, Clone, PartialEq, Serialize, Deserialize)]
+pub enum AgentOutcome {
+    /// No answer yet and the agent's `cl mcp` is still running.
+    #[default]
+    Running,
+    Done {
+        ms: u64,
+    },
+    Failed {
+        ms: u64,
+        exit_code: Option<i64>,
+        error: String,
+    },
+    /// The `cl mcp` process ended without answering.
+    NoAnswer,
 }
 
 #[derive(Debug, Clone, Copy, Serialize, Deserialize)]
@@ -2098,6 +2156,14 @@ mod tests {
         ))
         .unwrap();
         assert_eq!(displays[0], 30);
+        assert_eq!(
+            postcard::to_stdvec(&Request::AgentActivity).unwrap(),
+            vec![31]
+        );
+        assert_eq!(
+            postcard::to_stdvec(&Reply::AgentActivity(AgentActivity::default())).unwrap()[0],
+            22
+        );
         assert_eq!(
             postcard::to_stdvec(&Reply::DisplayState(
                 crate::display_topology::DisplayState::default()

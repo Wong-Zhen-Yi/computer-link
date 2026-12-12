@@ -11,6 +11,7 @@ use std::time::{Duration, Instant};
 use anyhow::{Context, Result};
 use eframe::egui;
 
+mod agents;
 mod backups;
 mod choose_monitor;
 mod dialogs;
@@ -1006,6 +1007,8 @@ struct Gui {
     display_topology: Option<crate::display_topology::DisplayState>,
     display_topology_for: String,
     display_topology_job: task::BgTask<anyhow::Result<crate::display_topology::DisplayState>>,
+    /// The Screen card's Agents view.
+    agents: agents::AgentsView,
     display_topology_error: Option<String>,
     /// Last Mode command submitted; suppresses combo re-fire until the job finishes.
     display_mode_inflight: Option<(String, u32, u32, u32, bool)>,
@@ -1153,6 +1156,7 @@ impl Gui {
             display_topology: None,
             display_topology_for: String::new(),
             display_topology_job: task::BgTask::default(),
+            agents: agents::AgentsView::default(),
             display_topology_error: None,
             display_mode_inflight: None,
             display_topology_at: None,

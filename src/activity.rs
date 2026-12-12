@@ -235,6 +235,16 @@ fn elapsed_denom(dt: Option<Duration>) -> Option<u64> {
     }
 }
 
+/// Whether `pid` is a running Computer Link program, under any of the names
+/// it is installed as.
+pub(crate) fn is_computer_link(pid: u32) -> bool {
+    process_name(pid).is_some_and(|name| {
+        let name = name.to_ascii_lowercase();
+        let stem = name.strip_suffix(".exe").unwrap_or(&name);
+        matches!(stem, "cl" | "ord") || crate::mcp::is_program(std::path::Path::new(stem))
+    })
+}
+
 fn process_name(pid: u32) -> Option<String> {
     #[cfg(target_os = "linux")]
     {
