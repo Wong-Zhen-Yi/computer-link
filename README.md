@@ -1056,8 +1056,9 @@ start the Tailscale VPN, even after you turned it off.
 ## Coding agents
 
 `cl mcp` is a [Model Context Protocol](https://modelcontextprotocol.io) server
-on stdin and stdout. Claude Code and Codex both run it, so an agent can work
-with your devices for you:
+on stdin and stdout. It supports the `2026-07-28` discovery protocol and
+the `initialize` handshake used by older clients. Claude Code and Codex can
+use it to work with your devices.
 
 | Tool | What it does |
 | --- | --- |

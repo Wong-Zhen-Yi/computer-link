@@ -30,14 +30,18 @@ use crate::{client, launcher, monitors, proto, sync, transfer};
 /// The name agents list the server under.
 pub const NAME: &str = "computer-link";
 
-/// Protocol revisions this server speaks, newest first. A client that asks
-/// for one of them gets it back; any other client gets the newest.
-const PROTOCOL_VERSIONS: &[&str] = &["2025-11-25", "2025-06-18", "2025-03-26", "2024-11-05"];
+const STATELESS_VERSION: &str = "2026-07-28";
+/// Revisions that use `initialize`, newest first.
+const LEGACY_VERSIONS: &[&str] = &["2025-11-25", "2025-06-18", "2025-03-26", "2024-11-05"];
+const PROTOCOL_VERSION_META: &str = "io.modelcontextprotocol/protocolVersion";
+const CLIENT_CAPABILITIES_META: &str = "io.modelcontextprotocol/clientCapabilities";
+const SERVER_INFO_META: &str = "io.modelcontextprotocol/serverInfo";
 
 const PARSE_ERROR: i64 = -32700;
 const INVALID_REQUEST: i64 = -32600;
 const METHOD_NOT_FOUND: i64 = -32601;
 const INVALID_PARAMS: i64 = -32602;
+const UNSUPPORTED_PROTOCOL_VERSION: i64 = -32022;
 
 /// How long `start_session` waits for the session to connect. The client
 /// gives up on the host after 15 s, and LAN pairing comes first.
@@ -92,6 +96,7 @@ fn run() -> Result<()> {
             .build()?,
     );
     let running = Running::default();
+    let mut legacy_client = None;
     ::log::debug!("MCP server ready on stdin and stdout");
     for line in std::io::stdin().lock().lines() {
         let line = line.context("could not read from the MCP client")?;
@@ -109,7 +114,7 @@ fn run() -> Result<()> {
                 continue;
             }
         };
-        let pending = log::request(&message);
+        let pending = log::request(&message, &mut legacy_client);
         let method = message.get("method").and_then(Value::as_str);
         if method == Some("notifications/cancelled") {
             let id = message["params"]["requestId"].to_string();
@@ -193,16 +198,61 @@ async fn handle(message: Value) -> Option<Value> {
     // Notifications (`notifications/initialized`, `notifications/cancelled`)
     // need no answer.
     let id = message.get("id")?.clone();
-    let params = message.get("params").cloned().unwrap_or(Value::Null);
+    let params = &message["params"];
+    let meta = &params["_meta"];
+    let stateless = match meta.get(PROTOCOL_VERSION_META).map(Value::as_str) {
+        Some(Some(STATELESS_VERSION)) if meta[CLIENT_CAPABILITIES_META].is_object() => true,
+        Some(Some(STATELESS_VERSION)) => {
+            return Some(failure(
+                id,
+                INVALID_PARAMS,
+                "clientCapabilities must be an object",
+            ));
+        }
+        Some(Some(version)) if !LEGACY_VERSIONS.contains(&version) => {
+            let mut reply = failure(
+                id,
+                UNSUPPORTED_PROTOCOL_VERSION,
+                "Unsupported protocol version",
+            );
+            reply["error"]["data"] =
+                json!({ "supported": supported_versions(), "requested": version });
+            return Some(reply);
+        }
+        Some(None) => {
+            return Some(failure(
+                id,
+                INVALID_PARAMS,
+                "protocolVersion must be a string",
+            ));
+        }
+        _ => method == "server/discover",
+    };
     let result = match method {
-        "initialize" => Ok(initialize(&params)),
+        "server/discover" => Ok(json!({
+            "supportedVersions": supported_versions(),
+            "capabilities": capabilities(),
+            "instructions": INSTRUCTIONS,
+        })),
+        "initialize" if !stateless => Ok(initialize(params)),
         "ping" => Ok(json!({})),
         "tools/list" => Ok(json!({ "tools": tools() })),
-        "tools/call" => call(&params).await,
+        "tools/call" => call(params).await,
         _ => Err((METHOD_NOT_FOUND, format!("unknown method `{method}`"))),
     };
     Some(match result {
-        Ok(result) => json!({ "jsonrpc": "2.0", "id": id, "result": result }),
+        Ok(mut result) => {
+            if stateless {
+                result["resultType"] = "complete".into();
+                result["_meta"][SERVER_INFO_META] = server_info();
+                if matches!(method, "server/discover" | "tools/list") {
+                    // These responses carry cache metadata even when caching is disabled.
+                    result["ttlMs"] = 0.into();
+                    result["cacheScope"] = "private".into();
+                }
+            }
+            json!({ "jsonrpc": "2.0", "id": id, "result": result })
+        }
         Err((code, why)) => failure(id, code, why),
     })
 }
@@ -217,19 +267,33 @@ fn failure(id: Value, code: i64, message: impl Into<String>) -> Value {
 
 fn initialize(params: &Value) -> Value {
     let asked = params.get("protocolVersion").and_then(Value::as_str);
-    let version = PROTOCOL_VERSIONS
+    let version = LEGACY_VERSIONS
         .iter()
         .find(|v| Some(**v) == asked)
-        .unwrap_or(&PROTOCOL_VERSIONS[0]);
+        .unwrap_or(&LEGACY_VERSIONS[0]);
     json!({
         "protocolVersion": version,
-        "capabilities": { "tools": { "listChanged": false } },
-        "serverInfo": {
-            "name": NAME,
-            "title": "Computer Link",
-            "version": env!("COMPUTER_LINK_VERSION"),
-        },
+        "capabilities": capabilities(),
+        "serverInfo": server_info(),
         "instructions": INSTRUCTIONS,
+    })
+}
+
+fn supported_versions() -> Vec<&'static str> {
+    std::iter::once(STATELESS_VERSION)
+        .chain(LEGACY_VERSIONS.iter().copied())
+        .collect()
+}
+
+fn capabilities() -> Value {
+    json!({ "tools": { "listChanged": false } })
+}
+
+fn server_info() -> Value {
+    json!({
+        "name": NAME,
+        "title": "Computer Link",
+        "version": env!("COMPUTER_LINK_VERSION"),
     })
 }
 
@@ -1089,7 +1153,8 @@ mod tests {
         for (asked, expected) in [
             ("2025-06-18", "2025-06-18"),
             ("2024-11-05", "2024-11-05"),
-            ("2099-01-01", PROTOCOL_VERSIONS[0]),
+            (STATELESS_VERSION, "2025-11-25"),
+            ("2099-01-01", LEGACY_VERSIONS[0]),
         ] {
             let reply = handle(
                 request(json!(1), "initialize", json!({ "protocolVersion": asked })),
@@ -1100,7 +1165,78 @@ mod tests {
             assert_eq!(reply["result"]["protocolVersion"], expected);
             assert_eq!(reply["result"]["serverInfo"]["name"], NAME);
             assert!(reply["result"]["capabilities"]["tools"].is_object());
+            assert!(reply["result"].get("resultType").is_none());
         }
+    }
+
+    #[test]
+    fn discovery_advertises_modern_mcp_before_initialize() {
+        let reply = handle(
+            request(
+                json!("discover-1"),
+                "server/discover",
+                json!({ "_meta": {
+                    "io.modelcontextprotocol/protocolVersion": "2026-07-28",
+                    "io.modelcontextprotocol/clientInfo": { "name": "test", "version": "1" },
+                    "io.modelcontextprotocol/clientCapabilities": {},
+                } }),
+            ),
+            &rt(),
+        )
+        .unwrap();
+        assert_eq!(reply["id"], "discover-1");
+        let result = &reply["result"];
+        assert_eq!(result["resultType"], "complete", "{reply}");
+        assert_eq!(result["ttlMs"], 0);
+        assert_eq!(result["cacheScope"], "private");
+        assert_eq!(result["supportedVersions"][0], "2026-07-28");
+        assert!(result["capabilities"]["tools"].is_object());
+        assert_eq!(
+            result["_meta"]["io.modelcontextprotocol/serverInfo"]["name"],
+            NAME
+        );
+    }
+
+    #[test]
+    fn stateless_tools_use_the_version_on_each_request() {
+        let rt = rt();
+        let meta =
+            json!({ PROTOCOL_VERSION_META: STATELESS_VERSION, CLIENT_CAPABILITIES_META: {} });
+        let list = handle(
+            request(json!(1), "tools/list", json!({ "_meta": meta })),
+            &rt,
+        )
+        .unwrap();
+        assert_eq!(list["result"]["resultType"], "complete");
+        assert_eq!(list["result"]["ttlMs"], 0);
+        assert_eq!(list["result"]["cacheScope"], "private");
+        assert_eq!(list["result"]["tools"], tools());
+
+        let call = handle(
+            request(
+                json!(2),
+                "tools/call",
+                json!({ "_meta": meta, "name": "send_files", "arguments": {} }),
+            ),
+            &rt,
+        )
+        .unwrap();
+        assert_eq!(call["result"]["resultType"], "complete");
+        assert_eq!(call["result"]["isError"], true);
+
+        let unsupported = handle(
+            request(
+                json!(3),
+                "tools/list",
+                json!({ "_meta": { PROTOCOL_VERSION_META: "2099-01-01", CLIENT_CAPABILITIES_META: {} } }),
+            ),
+            &rt,
+        )
+        .unwrap();
+        let error = &unsupported["error"];
+        assert_eq!(error["code"], UNSUPPORTED_PROTOCOL_VERSION);
+        assert_eq!(error["data"]["requested"], "2099-01-01");
+        assert_eq!(error["data"]["supported"], json!(supported_versions()));
     }
 
     #[test]
