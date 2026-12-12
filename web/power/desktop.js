@@ -28,119 +28,268 @@ const clamp = (n, low, high) => Math.min(high, Math.max(low, n));
 
 // -------------------------------------------------------------- Connection
 
-let pc = null;
-let channel = null;
-let attempt = 0;
-let live = false;
-let retryWhenVisible = false;
+const RETRY_DELAYS = [1000, 2000, 4000, 8000, 15_000];
+const START_WITHIN = 45_000;
+const DISCONNECTED_FOR = 6_000;
+const STALLED_FOR = 10_000;
+const REPAIR_WITHIN = 5_000;
+const MAX_BUFFERED_INPUT = 64 * 1024;
 
-function show(text, canRetry = false) {
+let session = null;
+let live = false;
+let pendingRetry = false;
+let retryTimer;
+let retries = 0;
+let pageSuspended = false;
+
+function show(text, action) {
   state.textContent = text;
-  again.hidden = !canRetry;
+  again.hidden = !action;
+  if (action) again.textContent = action;
   overlay.hidden = false;
 }
 
 function send(message) {
-  if (live && channel?.readyState === "open") channel.send(JSON.stringify(message));
+  if (live && !document.hidden) sendControl(message);
+}
+
+function sendControl(message) {
+  const input = session?.channel;
+  if (input?.readyState !== "open") return;
+  try {
+    if (input.bufferedAmount >= MAX_BUFFERED_INPUT) throw new Error("Input is backed up.");
+    input.send(JSON.stringify(message));
+  } catch {
+    failSession("The connection to " + name + " was lost.", true);
+  }
 }
 
 function hangUp() {
+  const current = session;
+  session = null;
   live = false;
-  channel = null;
-  pc?.close();
-  pc = null;
+  if (!current) return;
+  resetInput();
+  current.controller.abort();
+  if (current.frameCallback !== null) video.cancelVideoFrameCallback?.(current.frameCallback);
+  current.pc?.close();
+  video.srcObject = audio.srcObject = null;
+  shapes.clear();
+  shape = null;
+  pointer.hidden = true;
+  before = soundBefore = null;
+  stats.textContent = "";
 }
 
-/** `retry`: connect again by itself when the page is next shown. */
-function end(why, retry) {
-  attempt++;
+function failSession(why, retry = false) {
   hangUp();
-  retryWhenVisible = retry;
-  show(why, true);
+  pendingRetry = retry && retries < RETRY_DELAYS.length;
+  show(pendingRetry ? "Reconnecting to " + name + "…" : why, "Reconnect");
+  scheduleRetry();
 }
 
-function gathered(connection) {
-  if (connection.iceGatheringState === "complete") return Promise.resolve();
+function scheduleRetry() {
+  if (!pendingRetry || retryTimer !== undefined || document.hidden || pageSuspended || !navigator.onLine) return;
+  retryTimer = setTimeout(() => {
+    retryTimer = undefined;
+    if (!document.hidden && !pageSuspended && navigator.onLine) void connect(true);
+  }, RETRY_DELAYS[retries]);
+}
+
+function gathered(connection, signal) {
+  if (connection.iceGatheringState === "complete" || signal.aborted) return Promise.resolve();
   return new Promise(resolve => {
-    setTimeout(resolve, 1500);
-    connection.addEventListener("icegatheringstatechange", () => {
-      if (connection.iceGatheringState === "complete") resolve();
-    });
+    const done = () => {
+      clearTimeout(timer);
+      connection.removeEventListener("icegatheringstatechange", check);
+      signal.removeEventListener("abort", done);
+      resolve();
+    };
+    const check = () => { if (connection.iceGatheringState === "complete") done(); };
+    const timer = setTimeout(done, 1500);
+    connection.addEventListener("icegatheringstatechange", check);
+    signal.addEventListener("abort", done, { once: true });
   });
 }
 
-async function connect() {
-  const mine = ++attempt;
+async function connect(retrying = false) {
+  clearTimeout(retryTimer);
+  retryTimer = undefined;
+  pendingRetry = false;
+  retries = retrying ? retries + 1 : 0;
   hangUp();
-  retryWhenVisible = false;
-  show("Connecting to " + name + "…");
+  if (document.hidden || pageSuspended) {
+    pendingRetry = true;
+    return;
+  }
+  if (!window.RTCPeerConnection) {
+    show("This browser has WebRTC turned off.");
+    return;
+  }
+  show((retrying ? "Reconnecting to " : "Connecting to ") + name + "…");
+  const current = session = {
+    controller: new AbortController(),
+    startedAt: performance.now(),
+    frameCallback: null,
+    videoTime: 0,
+  };
+  const { signal } = current.controller;
   try {
-    if (!window.RTCPeerConnection) throw new Error("This browser has WebRTC turned off.");
-    await loadMonitors();
-    if (mine !== attempt) return;
+    await loadMonitors(signal, retrying);
+    if (signal.aborted) return;
 
-    const connection = pc = new RTCPeerConnection();
-    const input = channel = connection.createDataChannel("input");
+    const connection = current.pc = new RTCPeerConnection();
+    const input = current.channel = connection.createDataChannel("input");
     input.binaryType = "arraybuffer";
-    input.onmessage = event => { if (mine === attempt) received(event.data); };
-    input.onclose = () => { if (mine === attempt) end("Disconnected from " + name + ".", true); };
-    connection.onconnectionstatechange = () => {
-      if (mine === attempt && connection.connectionState === "failed") {
-        end("The connection to " + name + " was lost.", true);
-      }
+    input.onmessage = event => { if (session === current) received(current, event.data); };
+    const disconnected = () => {
+      if (session === current) failSession("Disconnected from " + name + ".", true);
+    };
+    input.onclose = disconnected;
+    input.onerror = disconnected;
+    connection.onconnectionstatechange = connection.oniceconnectionstatechange = () => {
+      if (session === current) checkTransport(current, performance.now());
     };
     connection.ontrack = ({ track, receiver }) => {
-      // Show frames as they come rather than smoothing them out, but hold
-      // sound long enough that a late packet isn't heard. Browsers without
-      // these ignore them.
+      if (signal.aborted) return;
+      // Hold sound long enough to cover uneven packet arrivals.
       const hold = track.kind === "video" ? 0 : SOUND_BUFFER_MS;
       receiver.jitterBufferTarget = hold;
       receiver.playoutDelayHint = hold / 1000;
       const element = track.kind === "video" ? video : audio;
       element.srcObject = new MediaStream([track]);
-      element.play().catch(() => {});
+      if (element === video) {
+        watchPicture(current);
+        if (!document.hidden) playVideo(current);
+      } else if (!document.hidden) audio.play().catch(() => {});
     };
     connection.addTransceiver("video", { direction: "recvonly" });
     connection.addTransceiver("audio", { direction: "recvonly" });
     const offer = await connection.createOffer();
+    if (signal.aborted) return;
     offer.sdp = offer.sdp.replace(/useinbandfec=1/g, "useinbandfec=1;stereo=1");
     await connection.setLocalDescription(offer);
-    await gathered(connection);
-    if (mine !== attempt) return;
+    await gathered(connection, signal);
+    if (signal.aborted) return;
 
-    const response = await fetch("/power/desktop/offer", {
-      method: "POST",
-      headers: { "Content-Type": "application/json" },
-      body: JSON.stringify({
+    const answer = await panelRequest("desktop/offer", response => response.text(), {
+      signal,
+      body: {
         ...target,
-        monitor: chosen && chosen.index !== null ? chosen.index : null,
+        monitor: chosen.index,
         sdp: connection.localDescription.sdp,
-      }),
-      mode: "same-origin",
-      credentials: "omit",
+      },
     });
-    const answer = await response.text();
-    if (!response.ok) throw new Error(answer);
-    if (mine !== attempt) return;
-    await connection.setRemoteDescription({ type: "answer", sdp: answer });
+    if (!signal.aborted) await connection.setRemoteDescription({ type: "answer", sdp: answer });
   } catch (error) {
-    if (mine === attempt) end(error.message || "Could not connect.", false);
+    if (signal.aborted) return;
+    const retry = error.retry ?? (error.status >= 500 || error.status === 408 || error.status === 429 ||
+      error.name === "AbortError" || error instanceof TypeError);
+    failSession(error.name === "AbortError" ? "The panel took too long to answer."
+      : error.message || "Could not connect.", retry);
   }
 }
 
-function received(data) {
+function checkTransport(current, now) {
+  const states = [current.pc?.connectionState, current.pc?.iceConnectionState];
+  if (states.includes("failed") || states.includes("closed")) {
+    failSession("The connection to " + name + " was lost.", true);
+    return false;
+  }
+  if (states.includes("disconnected")) {
+    current.disconnectedAt ??= now;
+    if (now - current.disconnectedAt >= DISCONNECTED_FOR) {
+      failSession("The connection to " + name + " stopped answering.", true);
+      return false;
+    }
+  } else current.disconnectedAt = null;
+  return true;
+}
+
+function received(current, data) {
   if (typeof data !== "string") return showPointer(new DataView(data));
   const message = JSON.parse(data);
   if (message.t === "ready") {
-    live = true;
+    current.ready = true;
+    current.lastFrame ??= performance.now();
     remote = { width: message.width, height: message.height };
     layout();
-    // Bring the pointer to this screen; it may be on another.
-    moveTo(cursor.x, cursor.y);
-    show("Waiting for the picture…");
+    if (current.playBlocked) show("Tap to start the picture.", "Play video");
+    else if (current.painted) pictureArrived(current);
+    else show("Waiting for the picture…");
   } else if (message.t === "ended") {
     const why = message.why.charAt(0).toUpperCase() + message.why.slice(1);
-    end(why, false);
+    failSession(why, message.retry === true);
+  }
+}
+
+function playVideo(current) {
+  if (!video.srcObject) return;
+  video.play().then(() => {
+    if (session !== current || !current.playBlocked) return;
+    current.playBlocked = false;
+    current.lastFrame = performance.now();
+    if (current.ready && !live) show("Waiting for the picture…");
+  }).catch(error => {
+    if (session !== current || error.name !== "NotAllowedError" || document.hidden) return;
+    current.playBlocked = true;
+    live = false;
+    if (current.ready) show("Tap to start the picture.", "Play video");
+  });
+}
+
+function pictureArrived(current) {
+  const now = performance.now();
+  current.lastFrame = now;
+  current.painted = true;
+  current.repairAt = null;
+  current.playBlocked = false;
+  if (!current.ready || document.hidden || live) return;
+  live = true;
+  current.healthySince = now;
+  overlay.hidden = true;
+  layout();
+  moveTo(cursor.x, cursor.y);
+}
+
+// Sample one presented frame each second. A connected peer or advancing audio
+// alone can leave a stale desktop visible.
+function watchPicture(current) {
+  if (!video.srcObject || document.hidden) return;
+  if (video.requestVideoFrameCallback) {
+    if (current.frameCallback !== null) return;
+    current.frameCallback = video.requestVideoFrameCallback(() => {
+      current.frameCallback = null;
+      if (session === current && !document.hidden) pictureArrived(current);
+    });
+  } else if (video.videoWidth && video.currentTime > current.videoTime) {
+    current.videoTime = video.currentTime;
+    pictureArrived(current);
+  }
+}
+
+function checkSession() {
+  const current = session;
+  if (!current || document.hidden || pageSuspended) return;
+  const now = performance.now();
+  if (!checkTransport(current, now)) return;
+  if (!current.ready && now - current.startedAt >= START_WITHIN) {
+    failSession("The desktop took too long to start.", true);
+    return;
+  }
+  watchPicture(current);
+  if (!current.ready || current.playBlocked) return;
+  if (retries && live && now - current.healthySince >= 15_000) retries = 0;
+  if (current.repairAt != null && now - current.repairAt >= REPAIR_WITHIN) {
+    failSession("The picture stopped updating.", true);
+  } else if (current.repairAt == null && now - current.lastFrame >= STALLED_FOR) {
+    live = false;
+    current.repairAt = now;
+    show("Recovering the picture…");
+    releaseInput();
+    if (session !== current) return;
+    playVideo(current);
+    sendControl({ t: "keyframe" });
   }
 }
 
@@ -148,13 +297,16 @@ function received(data) {
 // default. `screen` is the one it shows, unless it shows them all.
 let chosen = null;
 
-async function loadMonitors() {
+async function loadMonitors(signal, retrying) {
   if (chosen) return;
   const params = new URLSearchParams(target);
-  const response = await fetch("/power/status?" + params);
-  if (!response.ok) throw new Error(await response.text());
-  const reading = await response.json();
-  if (!reading.reachable) throw new Error(name + " isn't hosting. Check that it is awake and Computer Link is running.");
+  const reading = await panelRequest("status?" + params, response => response.json(), { signal });
+  if (signal.aborted) return;
+  if (!reading.reachable) {
+    const error = new Error(name + " isn't hosting. Check that it is awake and Computer Link is running.");
+    error.retry = retrying || reading.reason === "timeout";
+    throw error;
+  }
   setSystem(reading.os);
   const screens = reading.displays?.screens ?? [];
   const whole = reading.displays?.whole;
@@ -170,7 +322,7 @@ async function loadMonitors() {
   const pick = screen => {
     byId("screens-sheet").close();
     choose(screen);
-    connect();
+    void connect();
   };
   // The same choice, one tap away, where there's room for it.
   const showTabs = () => byId("tabs").replaceChildren(...[...screens, ...(whole ? [null] : [])].map(screen => {
@@ -191,31 +343,65 @@ async function loadMonitors() {
   } else chosen = { screen: null, index: null };
 }
 
-function shown() {
-  if (!live) return;
-  overlay.hidden = true;
-  layout();
-}
-video.addEventListener("playing", shown);
 video.addEventListener("resize", () => {
   if (video.videoWidth) remote = { width: video.videoWidth, height: video.videoHeight };
   layout();
-  shown();
 });
 
-again.addEventListener("click", connect);
+again.addEventListener("click", () => {
+  if (session?.playBlocked) {
+    playVideo(session);
+    if (audio.srcObject) audio.play().catch(() => {});
+  } else void connect();
+});
 byId("leave").addEventListener("click", () => {
-  attempt++;
+  releaseInput();
   hangUp();
+  pendingRetry = false;
+  clearTimeout(retryTimer);
+  retryTimer = undefined;
   location.href = "/power/#" + target.address;
 });
+
+function resume() {
+  if (document.hidden || pageSuspended) return;
+  if (session) {
+    // Give Safari time to present a new frame after restoring the page.
+    session.lastFrame = performance.now();
+    session.repairAt = null;
+    playVideo(session);
+    if (audio.srcObject) audio.play().catch(() => {});
+    checkSession();
+  } else scheduleRetry();
+}
+
 document.addEventListener("visibilitychange", () => {
-  if (document.hidden) send({ t: "release" });
-  else if (retryWhenVisible) connect();
+  if (document.hidden) {
+    live = false;
+    releaseInput();
+    clearTimeout(retryTimer);
+    retryTimer = undefined;
+  } else resume();
 });
-window.addEventListener("pagehide", hangUp);
-// Coming back from the page cache after `pagehide`.
-window.addEventListener("pageshow", event => { if (event.persisted) connect(); });
+window.addEventListener("online", () => {
+  if (!session) scheduleRetry();
+});
+window.addEventListener("pagehide", () => {
+  pageSuspended = true;
+  if (session) {
+    pendingRetry = true;
+    retries = 0;
+  }
+  clearTimeout(retryTimer);
+  retryTimer = undefined;
+  releaseInput();
+  hangUp();
+});
+window.addEventListener("pageshow", event => {
+  if (!event.persisted) return;
+  pageSuspended = false;
+  resume();
+});
 
 // ------------------------------------------------------------- View and zoom
 
@@ -295,13 +481,18 @@ for (const type of ["gesturestart", "dblclick", "contextmenu"]) {
 // The computer sends its pointer's shape and leaves it out of the picture, so
 // it moves here at once. One that can't keeps it in the picture instead.
 const shapes = new Map();
+const MAX_POINTER_SHAPES = 128;
 let shape = null;
+let defaultShape;
 
 function showPointer(data) {
+  if (data.byteLength < 9) return;
   const id = data.getBigUint64(1, true);
   if (data.getUint8(0) === 0) {
+    if (data.byteLength < 17) return;
     const width = data.getUint16(9, true);
     const height = data.getUint16(11, true);
+    if (!width || !height || data.byteLength !== 17 + width * height * 4) return;
     const pixels = new Uint8ClampedArray(data.buffer, 17);
     shapes.set(id, {
       hotX: data.getUint16(13, true),
@@ -309,7 +500,12 @@ function showPointer(data) {
       image: new ImageData(pixels, width, height),
     });
   }
-  shape = shapes.get(id) ?? arrow();
+  shape = shapes.get(id);
+  if (shape) {
+    shapes.delete(id);
+    shapes.set(id, shape);
+    if (shapes.size > MAX_POINTER_SHAPES) shapes.delete(shapes.keys().next().value);
+  } else shape = defaultShape ??= arrow();
   pointer.width = shape.image.width;
   pointer.height = shape.image.height;
   pointer.getContext("2d").putImageData(shape.image, 0, 0);
@@ -398,7 +594,7 @@ byId("gestures").replaceChildren(...GESTURES.map(([gesture, does]) => {
   row.append(term, meaning);
   return row;
 }));
-let lastTap = { time: 0, x: 0, y: 0 };
+let lastTap = null;
 
 function point(touch) {
   const box = stage.getBoundingClientRect();
@@ -427,7 +623,8 @@ function touchStarted(event) {
   event.preventDefault();
   // Sound and, in Low Power Mode, video may only start from a touch.
   if (audio.srcObject && audio.paused) audio.play().catch(() => {});
-  if (video.srcObject && video.paused) video.play().catch(() => {});
+  if (session && video.paused) playVideo(session);
+  if (!live) return;
   for (const touch of event.changedTouches) touches.set(touch.identifier, point(touch));
   if (touches.size === 1 && !gesture) {
     const p = point(event.changedTouches[0]);
@@ -435,7 +632,7 @@ function touchStarted(event) {
     gesture = { kind: "one", start: now, origin: p, last: p, lastTime: event.timeStamp, moved: false, dragging: false };
     if (event.changedTouches[0].touchType === "stylus") startPencil();
     // Tap, then touch again and hold, to drag.
-    else if (now - lastTap.time < 300 && Math.hypot(p.x - lastTap.x, p.y - lastTap.y) < 48) {
+    else if (lastTap && now - lastTap.time < 300 && Math.hypot(p.x - lastTap.x, p.y - lastTap.y) < 48) {
       gesture.dragging = true;
       button("Left", true);
     }
@@ -560,16 +757,22 @@ stage.addEventListener("pointermove", event => {
 });
 stage.addEventListener("pointerdown", event => {
   if (event.pointerType !== "mouse" || event.target.closest("button")) return;
-  stage.setPointerCapture(event.pointerId);
   if (audio.srcObject && audio.paused) audio.play().catch(() => {});
+  if (session && video.paused) playVideo(session);
+  if (!live) return;
+  stage.setPointerCapture(event.pointerId);
   if (MOUSE[event.button]) button(MOUSE[event.button], true);
 });
 stage.addEventListener("pointerup", event => {
   if (event.pointerType === "mouse" && !event.target.closest("button") && MOUSE[event.button]) button(MOUSE[event.button], false);
 });
+stage.addEventListener("pointercancel", event => {
+  if (event.pointerType === "mouse") releaseInput();
+});
 const wheel = { x: 0, y: 0 };
 stage.addEventListener("wheel", event => {
   event.preventDefault();
+  if (!live) return;
   const unit = event.deltaMode === 1 ? 33 : 1;
   wheel.x += event.deltaX * unit;
   wheel.y += event.deltaY * unit;
@@ -585,6 +788,23 @@ stage.addEventListener("wheel", event => {
 // Tap a modifier for the next key or click; tap it again to keep it held.
 const modifiers = new Map();
 const pressed = [];
+
+function resetInput() {
+  touches.clear();
+  gesture = lastTap = null;
+  moveQueued = false;
+  wheel.x = wheel.y = 0;
+  pressed.length = 0;
+  modifiers.clear();
+  showModifiers();
+  composing = false;
+  resetTyping();
+}
+
+function releaseInput() {
+  resetInput();
+  sendControl({ t: "release" });
+}
 
 function modifiersDown() {
   for (const code of modifiers.keys()) {
@@ -788,11 +1008,22 @@ function setSystem(os) {
 let before = null;
 let soundBefore = null;
 async function showStats() {
-  if (stats.hidden || !pc) return;
+  const current = session;
+  if (stats.hidden || !current?.pc || current.readingStats) return;
+  current.readingStats = true;
+  let reports;
+  try {
+    reports = await current.pc.getStats();
+  } catch {
+    return;
+  } finally {
+    current.readingStats = false;
+  }
+  if (current !== session || stats.hidden || document.hidden) return;
   let pair = null;
   let picture = null;
   let sound = null;
-  for (const report of (await pc.getStats()).values()) {
+  for (const report of reports.values()) {
     if (report.type === "candidate-pair" && report.nominated && report.state === "succeeded") pair = report;
     if (report.type === "inbound-rtp" && report.kind === "video") picture = report;
     if (report.type === "inbound-rtp" && report.kind === "audio") sound = report;
@@ -837,7 +1068,10 @@ byId("info").addEventListener("click", () => {
   byId("info").textContent = stats.hidden ? "Show connection stats" : "Hide connection stats";
   byId("more-sheet").close();
 });
-setInterval(showStats, 1000);
+setInterval(() => {
+  checkSession();
+  if (!document.hidden) void showStats();
+}, 1000);
 
 fitViewport();
-connect();
+void connect();

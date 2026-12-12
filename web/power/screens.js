@@ -16,6 +16,7 @@ function drawScreens(box, screens, { current = null, label = "Open", pick }) {
     const button = document.createElement("button");
     button.type = "button";
     button.className = "screen";
+    button.dataset.screen = screen.index;
     button.style.left = (screen.x - left) / width * 100 + "%";
     button.style.top = (screen.y - top) / height * 100 + "%";
     button.style.width = screen.width / width * 100 + "%";

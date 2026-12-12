@@ -476,6 +476,11 @@ impl Site {
                 "text/javascript; charset=utf-8",
                 include_str!("../web/power/screens.js"),
             ),
+            (&Method::GET, "/power/request.js") => response(
+                StatusCode::OK,
+                "text/javascript; charset=utf-8",
+                include_str!("../web/power/request.js"),
+            ),
             (&Method::GET, "/power/base.css") => response(
                 StatusCode::OK,
                 "text/css; charset=utf-8",
@@ -510,7 +515,12 @@ impl Site {
                     Ok(answer) => response(StatusCode::OK, "application/sdp", answer),
                     Err(e) => {
                         log::warn!("{peer} could not open a desktop from a browser: {e:#}");
-                        message(StatusCode::BAD_REQUEST, &format!("{e:#}"))
+                        let status = if e.is::<desktop::Busy>() {
+                            StatusCode::SERVICE_UNAVAILABLE
+                        } else {
+                            StatusCode::BAD_REQUEST
+                        };
+                        message(status, &format!("{e:#}"))
                     }
                 }
             }
@@ -889,9 +899,10 @@ fn response(
         .header(header::REFERRER_POLICY, "same-origin")
         .header(header::X_CONTENT_TYPE_OPTIONS, "nosniff")
         .header(header::X_FRAME_OPTIONS, "DENY")
+        // Screen previews use object URLs for bytes fetched from this panel.
         .header(
             header::CONTENT_SECURITY_POLICY,
-            "default-src 'none'; script-src 'self'; style-src 'self'; connect-src 'self'; img-src 'self'; base-uri 'none'; frame-ancestors 'none'; form-action 'none'",
+            "default-src 'none'; script-src 'self'; style-src 'self'; connect-src 'self'; img-src 'self' blob:; base-uri 'none'; frame-ancestors 'none'; form-action 'none'",
         )
         .header(
             "permissions-policy",
