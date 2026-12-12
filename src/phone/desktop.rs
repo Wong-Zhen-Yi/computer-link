@@ -35,6 +35,7 @@ use crate::{client, framelink};
 const MAX_SESSIONS: usize = 4;
 /// The browser must finish connecting within this.
 const CONNECT_WITHIN: Duration = Duration::from_secs(20);
+const JOIN_WITHIN: Duration = Duration::from_secs(25);
 const FEEDBACK_EVERY: Duration = Duration::from_millis(50);
 /// Assumed until the browser's reports say otherwise.
 const START_KBPS: u64 = 10_000;
@@ -56,6 +57,17 @@ pub fn in_use() -> bool {
 
 struct Slot;
 
+#[derive(Debug)]
+pub(super) struct Busy;
+
+impl std::fmt::Display for Busy {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("Too many desktops are open on this panel.")
+    }
+}
+
+impl std::error::Error for Busy {}
+
 impl Slot {
     fn take() -> Result<Self> {
         SESSIONS
@@ -63,7 +75,7 @@ impl Slot {
                 (n < MAX_SESSIONS).then_some(n + 1)
             })
             .map(|_| Self)
-            .map_err(|_| anyhow::anyhow!("Too many desktops are open on this panel."))
+            .map_err(|_| Busy.into())
     }
 }
 
@@ -166,6 +178,7 @@ enum PageInput {
     Key { code: KeyCode, down: bool },
     Text { text: String },
     Release,
+    Keyframe,
 }
 
 impl PageInput {
@@ -184,6 +197,7 @@ impl PageInput {
             Self::Text { text } if text.len() > 4096 => return None,
             Self::Text { text } => Input::Text { text },
             Self::Release => Input::ReleaseAll,
+            Self::Keyframe => return None,
         })
     }
 }
@@ -329,7 +343,12 @@ struct Bridge {
     skipping: bool,
     want_keyframe: bool,
     asked_keyframe: Option<Instant>,
-    ended: Option<String>,
+    ended: Option<End>,
+}
+
+struct End {
+    why: String,
+    retry: bool,
 }
 
 enum Wake {
@@ -340,7 +359,8 @@ enum Wake {
     Audio(bytes::Bytes),
     Pointer(Vec<u8>),
     Feedback,
-    Over(String),
+    HostEnded,
+    ConnectExpired,
 }
 
 impl Bridge {
@@ -376,16 +396,22 @@ impl Bridge {
         if let Some(joining) = self.joining.take() {
             joining.abort();
         }
-        let why = match &result {
-            Ok(why) => why.clone(),
-            Err(e) => format!("{e:#}"),
+        let end = match &result {
+            Ok(end) => end,
+            Err(error) => &End {
+                why: format!("{error:#}"),
+                retry: error.is::<tokio::time::error::Elapsed>()
+                    || error
+                        .downcast_ref::<quinn::ConnectionError>()
+                        .is_some_and(|e| closed(e).retry),
+            },
         };
         // Release the host before telling the page, so it can connect again.
         self.host = None;
-        self.tell(&serde_json::json!({ "t": "ended", "why": why }));
+        self.tell(&serde_json::json!({ "t": "ended", "why": end.why, "retry": end.retry }));
         let until = Instant::now() + Duration::from_millis(500);
         while Instant::now() < until && self.rtc.is_alive() {
-            let Ok(deadline) = self.flush().await else {
+            let Ok(deadline) = self.flush(false).await else {
                 break;
             };
             let mut buf = [0; 2000];
@@ -404,21 +430,24 @@ impl Bridge {
                 break;
             }
         }
-        result
+        result.map(|end| end.why)
     }
 
-    async fn serve(&mut self) -> Result<String> {
+    async fn serve(&mut self) -> Result<End> {
         let give_up = tokio::time::Instant::now() + CONNECT_WITHIN;
         let mut feedback = tokio::time::interval(FEEDBACK_EVERY);
         feedback.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
         let mut buf = vec![0; 2000];
         loop {
-            let deadline = self.flush().await?;
-            if let Some(why) = self.ended.take() {
-                return Ok(why);
+            let deadline = self.flush(true).await?;
+            if let Some(end) = self.ended.take() {
+                return Ok(end);
             }
             if !self.rtc.is_alive() {
-                return Ok("the browser disconnected".into());
+                return Ok(End {
+                    why: "the browser disconnected".into(),
+                    retry: true,
+                });
             }
             let wake = {
                 let Self {
@@ -444,11 +473,11 @@ impl Bridge {
                     tokio::select! {
                         frame = host.frames.next() => match frame {
                             Ok(frame) => Wake::Frame(frame),
-                            Err(e) => Wake::Over(format!("{e:#}")),
+                            Err(_) => Wake::HostEnded,
                         },
                         audio = host.conn.read_datagram() => match audio {
                             Ok(audio) => Wake::Audio(audio),
-                            Err(e) => Wake::Over(closed(&e)),
+                            Err(_) => Wake::HostEnded,
                         },
                         Some(shape) = host.pointer.recv() => Wake::Pointer(shape),
                     }
@@ -465,7 +494,7 @@ impl Bridge {
                     wake = from_host => wake,
                     _ = feedback.tick() => Wake::Feedback,
                     _ = tokio::time::sleep_until(give_up), if channel.is_none() => {
-                        Wake::Over("the browser could not connect".into())
+                        Wake::ConnectExpired
                     }
                 }
             };
@@ -490,14 +519,14 @@ impl Bridge {
                     self.host = Some(host);
                 }
                 Wake::Frame(Some((id, frame, waited))) => self.frame(id, frame, waited)?,
-                Wake::Frame(None) => return Ok(self.over()),
+                Wake::Frame(None) | Wake::HostEnded => return Ok(self.over()),
                 Wake::Audio(packet) => self.audio(&packet),
                 Wake::Pointer(shape) => self.send(true, &shape),
                 Wake::Feedback => self.feedback(),
-                Wake::Over(why) => {
-                    return Ok(match &self.host {
-                        Some(_) => self.over(),
-                        None => why,
+                Wake::ConnectExpired => {
+                    return Ok(End {
+                        why: "the browser could not connect".into(),
+                        retry: true,
                     });
                 }
             }
@@ -505,15 +534,18 @@ impl Bridge {
     }
 
     /// Why the host's connection ended.
-    fn over(&self) -> String {
+    fn over(&self) -> End {
         match self.host.as_ref().and_then(|h| h.conn.close_reason()) {
             Some(e) => closed(&e),
-            None => "the computer stopped sending its screen".into(),
+            None => End {
+                why: "the computer stopped sending its screen".into(),
+                retry: true,
+            },
         }
     }
 
-    /// Sends whatever is due and handles events. Returns when to look again.
-    async fn flush(&mut self) -> Result<Instant> {
+    /// Sends whatever is due. During shutdown events cannot open a new host session.
+    async fn flush(&mut self, handle_events: bool) -> Result<Instant> {
         loop {
             match self.rtc.poll_output()? {
                 Output::Timeout(at) => return Ok(at),
@@ -527,7 +559,8 @@ impl Bridge {
                         log::trace!("browser packet not sent: {e}");
                     }
                 }
-                Output::Event(event) => self.event(event),
+                Output::Event(event) if handle_events => self.event(event),
+                Output::Event(_) => {}
             }
         }
     }
@@ -566,14 +599,26 @@ impl Bridge {
             // failed try never interrupts someone else's session.
             Event::ChannelOpen(id, _) if self.channel.is_none() => {
                 self.channel = Some(id);
-                self.joining = Some(tokio::spawn(join(self.target, self.monitor)));
+                let target = self.target;
+                let monitor = self.monitor;
+                self.joining = Some(tokio::spawn(async move {
+                    tokio::time::timeout(JOIN_WITHIN, join(target, monitor)).await?
+                }));
             }
-            Event::ChannelData(data) => self.page_input(&data.data),
+            Event::ChannelData(data) if !data.binary && self.channel == Some(data.id) => {
+                self.page_input(&data.data);
+            }
             Event::ChannelClose(id) if self.channel == Some(id) => {
-                self.ended = Some("closed in the browser".into());
+                self.ended = Some(End {
+                    why: "closed in the browser".into(),
+                    retry: false,
+                });
             }
             Event::IceConnectionStateChange(IceConnectionState::Disconnected) => {
-                self.ended = Some("the browser stopped answering".into());
+                self.ended = Some(End {
+                    why: "the browser stopped answering".into(),
+                    retry: true,
+                });
             }
             Event::KeyframeRequest(_) => self.want_keyframe = true,
             Event::EgressBitrateEstimate(BweKind::Twcc { estimate, .. }) => {
@@ -587,6 +632,7 @@ impl Bridge {
     fn page_input(&mut self, data: &[u8]) {
         let Some(host) = &self.host else { return };
         match serde_json::from_slice::<PageInput>(data) {
+            Ok(PageInput::Keyframe) => self.want_keyframe = true,
             Ok(input) => {
                 if let Some(input) = input.into_input() {
                     let _ = host.input.send(input);
@@ -632,7 +678,10 @@ impl Bridge {
             .max_by_key(|p| p.spec().format.packetization_mode)
             .map(|p| p.pt())
         else {
-            self.ended = Some("this browser can't play H.264".into());
+            self.ended = Some(End {
+                why: "this browser can't play H.264".into(),
+                retry: false,
+            });
             return Ok(());
         };
         let zero = MediaTime::from_millis(0);
@@ -677,6 +726,7 @@ impl Bridge {
         }
         let Some(host) = &mut self.host else { return };
         let asking = self.want_keyframe
+            && (!self.skipping || queued <= RESUME_BELOW)
             && self
                 .asked_keyframe
                 .is_none_or(|at| now.duration_since(at) >= KEYFRAME_EVERY);
@@ -715,12 +765,27 @@ impl Bridge {
     }
 }
 
-fn closed(e: &quinn::ConnectionError) -> String {
+fn closed(e: &quinn::ConnectionError) -> End {
     match e {
-        quinn::ConnectionError::ApplicationClosed(close) if !close.reason.is_empty() => {
-            String::from_utf8_lossy(&close.reason).into_owned()
+        quinn::ConnectionError::ApplicationClosed(close) if !close.reason.is_empty() => End {
+            why: String::from_utf8_lossy(&close.reason).into_owned(),
+            retry: close.error_code == 0u32.into() && close.reason.as_ref() == b"host stopped",
+        },
+        quinn::ConnectionError::ApplicationClosed(close)
+            if close.error_code == proto::TAKEN_OVER.into() =>
+        {
+            End {
+                why: "another viewer took over this desktop".into(),
+                retry: false,
+            }
         }
-        _ => format!("the connection to the computer ended ({e})"),
+        _ => End {
+            why: format!("the connection to the computer ended ({e})"),
+            retry: matches!(
+                e,
+                quinn::ConnectionError::TimedOut | quinn::ConnectionError::Reset
+            ),
+        },
     }
 }
 
@@ -784,6 +849,35 @@ mod tests {
         );
         assert_eq!(read(r#"{"t":"release"}"#), Some(Input::ReleaseAll));
         assert_eq!(read(r#"{"t":"nonsense"}"#), None);
+    }
+
+    #[test]
+    fn a_page_keyframe_request_is_handled_by_the_bridge() {
+        let request = serde_json::from_str::<PageInput>(r#"{"t":"keyframe"}"#).unwrap();
+        assert!(matches!(request, PageInput::Keyframe));
+        assert_eq!(request.into_input(), None);
+    }
+
+    #[test]
+    fn host_restart_and_network_errors_retry_but_takeover_stops() {
+        let application_close = |code: u32, reason: &'static [u8]| {
+            quinn::ConnectionError::ApplicationClosed(quinn::ApplicationClose {
+                error_code: code.into(),
+                reason: bytes::Bytes::from_static(reason),
+            })
+        };
+        assert!(closed(&application_close(0, b"host stopped")).retry);
+        assert!(closed(&quinn::ConnectionError::TimedOut).retry);
+        assert!(closed(&quinn::ConnectionError::Reset).retry);
+
+        let takeover = closed(&application_close(
+            proto::TAKEN_OVER,
+            b"another computer took over this desktop",
+        ));
+        assert!(!takeover.retry);
+        assert_eq!(takeover.why, "another computer took over this desktop");
+        assert!(!closed(&application_close(proto::TAKEN_OVER, b"")).retry);
+        assert!(!closed(&application_close(0, b"session stopped")).retry);
     }
 
     #[test]

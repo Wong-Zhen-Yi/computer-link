@@ -674,7 +674,9 @@ row's Tailscale `online` flag. For the selected computer,
 (5 s budget) and, when Probe succeeds, take one `Load` reading (`HostLoad` +
 `HostHardware`, no Activity list) and include `HostDisplays`. The browser polls that endpoint
 two seconds after each answer while the tab is visible, and reads the list
-and the other online computers every 15 seconds.
+and the other online computers every 15 seconds. Requests time out after
+20 seconds, including response bodies. Hiding the page cancels its polling
+and previews. Showing it again starts a fresh round.
 Sleep, shutdown and restart run locally for the relay or use the target's power
 agent over HTTP. The native endpoint requires a non-safelisted identifying
 header, accepts no browser Origin, and uses the same-owner Tailscale check
@@ -707,6 +709,18 @@ use that.
   works out how much sent video that leaves waiting and reports it to the
   host's pacer as queueing delay, so the pacer adapts as for any viewer. Past
   500 ms it skips to a keyframe.
+- **Recovery.** The page checks ICE, the data channel and presented video
+  frames. After 10 seconds without a frame it tries playback again and asks
+  the bridge for a keyframe, using the same rate-limited path as WebRTC's own
+  keyframe requests. If the picture stays frozen for another 5 seconds, or
+  the transport fails, the page opens a new peer connection. It allows up to
+  five automatic retries with increasing delays and gives a brief ICE
+  interruption time to recover. Retries wait until the page is visible and
+  the browser reports that it is online. The bridge marks host restarts and
+  transport timeouts as retryable. A reported takeover ends automatic recovery.
+- **Backgrounding.** The page releases held inputs when hidden. When it
+  returns, it resumes playback and waits for a fresh picture before accepting
+  new input. Navigating away cancels signalling and closes its peer connection.
 - **Input.** JSON on the data channel becomes `Input` messages. The page moves
   its own pointer, drawn from the host's shapes, and sends absolute positions.
 - **Touch.** The whole picture is a trackpad on every device, so no space goes

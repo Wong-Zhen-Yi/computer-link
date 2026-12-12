@@ -658,6 +658,13 @@ want. The desktop opens in the browser: no app, certificate or pairing.
 Connecting takes over from whoever is using that computer's desktop, as it does
 from another computer.
 
+If the picture freezes, the browser asks the host for a fresh frame. If the
+picture stays frozen or the connection drops, it makes a few reconnect attempts
+while the page is visible. Use **Reconnect** to try again after those attempts
+run out. If another viewer takes over, the desktop shows who ended the session
+when the host provides a name. Use **Play video** if the browser requires a tap
+before it can show the picture.
+
 The picture fills the screen, and the whole picture works as a trackpad:
 
 - Drag one finger to move the pointer and tap to click. Tap, then touch again

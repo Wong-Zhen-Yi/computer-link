@@ -31,24 +31,6 @@ function saveSettings() {
   }
 }
 
-async function fetchPanel(path, body) {
-  const post = body !== undefined;
-  const response = await fetch("/power/" + path, {
-    method: post ? "POST" : "GET",
-    headers: post ? { "Content-Type": "application/json" } : {},
-    body: post ? JSON.stringify(body) : undefined,
-    mode: "same-origin",
-    credentials: "omit",
-    redirect: "error",
-  });
-  if (!response.ok) {
-    const error = new Error(await response.text());
-    error.status = response.status;
-    throw error;
-  }
-  return response;
-}
-
 let toastTimer = 0;
 function say(message, error = false) {
   clearTimeout(toastTimer);
@@ -289,98 +271,123 @@ new ResizeObserver(() => centre()).observe(deck);
 
 // ---------------------------------------------------------------- Pictures
 
-let pictureTimer = 0;
-let pictureRound = 0;
+let pictureTimer;
+let pictures;
 /** Puts a picture of each of the chosen computer's screens on its page. */
 async function loadPictures() {
   clearTimeout(pictureTimer);
-  const mine = ++pictureRound;
-  const address = selected;
-  const computer = find(address);
+  pictures?.abort();
+  const computer = find(selected);
+  if (!polling || !computer) return;
+  const { address } = computer;
   const reading = readings.get(address);
-  if (document.hidden || !computer) return;
-  // A desktop in use isn't shown.
+  const { signal } = pictures = new AbortController();
   if (reading?.reachable && !reading.busy) {
     const screens = reading.displays?.screens ?? [];
-    for (const [i, screen] of screens.entries()) {
-      const query = new URLSearchParams({ address, port: portOf(computer), at: Date.now() });
+    for (const screen of screens) {
+      const query = new URLSearchParams({ address, port: portOf(computer) });
       if (screens.length > 1) query.set("screen", screen.index);
-      const image = new Image();
-      image.alt = "";
-      image.src = "/power/picture?" + query;
+      let url;
       try {
+        const blob = await panelRequest("picture?" + query, response => response.blob(), { signal });
+        if (signal.aborted) return;
+        url = URL.createObjectURL(blob);
+        const image = new Image();
+        image.alt = "";
+        image.src = url;
         await image.decode();
+        if (signal.aborted) return;
+        if (readings.get(address)?.busy) break;
+        const card = [...deck.children].find(card => card.dataset.address === address);
+        const button = card?.querySelector(`.screen[data-screen="${screen.index}"]`);
+        if (!button) continue;
+        button.querySelector("img")?.remove();
+        button.append(image);
       } catch {
-        if (mine !== pictureRound) return;
-        continue;
+        if (signal.aborted) return;
+      } finally {
+        if (url) URL.revokeObjectURL(url);
       }
-      if (mine !== pictureRound) return;
-      const card = [...deck.children].find(card => card.dataset.address === address);
-      const button = card?.querySelectorAll(".screen")[i];
-      if (!button) continue;
-      button.querySelector("img")?.remove();
-      button.append(image);
     }
   }
-  if (mine === pictureRound) pictureTimer = setTimeout(loadPictures, PICTURE_EVERY);
+  if (!signal.aborted) pictureTimer = setTimeout(loadPictures, PICTURE_EVERY);
 }
 
 // ---------------------------------------------------------------- Readings
 
-const reading = new Set();
-async function read(computer) {
+const reading = new Map();
+function read(computer, signal) {
   const { address } = computer;
-  if (reading.has(address)) return;
-  reading.add(address);
-  try {
-    const port = portOf(computer);
-    const result = await (await fetchPanel(`status?address=${encodeURIComponent(address)}&port=${port}`)).json();
-    // Keep the last hardware readings when one is missed.
-    if (result.reachable && !result.load) {
+  const port = portOf(computer);
+  const previous = reading.get(address);
+  if (previous?.port === port && previous.signal === signal) return previous.task;
+  const request = { port, signal };
+  reading.set(address, request);
+  const current = () => {
+    const latest = find(address);
+    return !signal.aborted && reading.get(address) === request && latest && portOf(latest) === port
+      && (!computer.online || latest.online);
+  };
+  request.task = (async () => {
+    try {
+      const query = new URLSearchParams({ address, port });
+      const result = await panelRequest("status?" + query, response => response.json(), { signal });
+      if (!current()) return;
+      // Keep the last hardware readings when one is missed.
+      if (result.reachable && !result.load) {
+        const last = readings.get(address);
+        result.load = last?.load;
+        result.hardware ??= last?.hardware;
+      }
       const last = readings.get(address);
-      result.load = last?.load;
-      result.hardware ??= last?.hardware;
+      const ready = result.reachable && !result.busy && (!last?.reachable || last.busy);
+      readings.set(address, result);
+      if (ready && address === selected) void loadPictures();
+    } catch (error) {
+      if (!current()) return;
+      readings.set(address, { error: error.status ? error.message : "Can’t reach the panel" });
+    } finally {
+      if (reading.get(address) === request) reading.delete(address);
     }
-    const ready = result.reachable && !readings.get(address)?.reachable;
-    readings.set(address, result);
-    if (ready && address === selected) void loadPictures();
-  } catch (error) {
-    readings.set(address, { error: error.status ? error.message : "Can’t reach the panel" });
-  } finally {
-    reading.delete(address);
-  }
-  show();
+    show();
+  })();
+  return request.task;
 }
 
-let selectedTimer = 0;
+let selectedTimer;
+let selectedRound = 0;
 async function readSelected() {
   clearTimeout(selectedTimer);
+  if (!polling) return;
+  const mine = ++selectedRound;
+  const { signal } = polling;
   const computer = find(selected);
-  if (!computer || document.hidden) return;
-  const { address } = computer;
-  await read(computer);
-  if (selected !== address) return;
-  clearTimeout(selectedTimer);
-  selectedTimer = setTimeout(readSelected, READING_EVERY);
+  if (computer) await read(computer, signal);
+  if (!signal.aborted && mine === selectedRound) selectedTimer = setTimeout(readSelected, READING_EVERY);
 }
 
-let listTimer = 0;
-let loading = 0;
+let listTimer;
+let listSignal;
+let polling;
+
 async function loadComputers() {
   clearTimeout(listTimer);
-  if (document.hidden) return;
-  const mine = ++loading;
+  if (!polling || listSignal === polling.signal) return;
+  const { signal } = polling;
+  listSignal = signal;
   const note = byId("list-note");
   try {
-    const found = await (await fetchPanel("devices")).json();
-    if (mine !== loading) return;
+    const found = await panelRequest("devices", response => response.json(), { signal });
+    if (signal.aborted) return;
     // Those online come first, but keep their places once shown.
     const place = ({ address }) => computers.findIndex(c => c.address === address) >>> 0;
     found.sort((a, b) => place(a) - place(b) || b.online - a.online);
     const first = !computers.length;
     const before = cardsDrawn;
     computers = found;
-    for (const computer of computers) if (!computer.online) readings.delete(computer.address);
+    for (const address of readings.keys()) {
+      if (!find(address)?.online) readings.delete(address);
+    }
     note.hidden = computers.length > 1;
     note.textContent = "To see other computers here, install Computer Link on them and sign in to the same Tailscale account.";
     if (!first && find(selected)) show();
@@ -389,24 +396,45 @@ async function loadComputers() {
     if (first) say("");
     // The selected one is read more often by `readSelected`.
     for (const computer of computers) {
-      if (computer.online && computer.address !== selected) void read(computer);
+      if (computer.online && computer.address !== selected) void read(computer, signal);
     }
   } catch (error) {
-    if (mine !== loading) return;
+    if (signal.aborted) return;
     const why = error.status ? error.message : "Can’t reach the panel. Check that Tailscale is on.";
     note.hidden = computers.length > 0;
     note.textContent = why;
     if (computers.length) say(why, true);
   }
+  listSignal = undefined;
   listTimer = setTimeout(loadComputers, LIST_EVERY);
 }
 
-document.addEventListener("visibilitychange", () => {
-  if (document.hidden) return;
-  void loadComputers();
-  void readSelected();
-  void loadPictures();
-});
+function syncPolling() {
+  if (document.hidden || !navigator.onLine) {
+    stopPolling();
+  } else if (!polling) {
+    polling = new AbortController();
+    void loadComputers();
+    void readSelected();
+    void loadPictures();
+  }
+}
+
+function stopPolling() {
+  polling?.abort();
+  polling = undefined;
+  listSignal = undefined;
+  pictures?.abort();
+  clearTimeout(listTimer);
+  clearTimeout(selectedTimer);
+  clearTimeout(pictureTimer);
+}
+
+document.addEventListener("visibilitychange", syncPolling);
+window.addEventListener("online", syncPolling);
+window.addEventListener("offline", syncPolling);
+window.addEventListener("pagehide", stopPolling);
+window.addEventListener("pageshow", syncPolling);
 
 // ----------------------------------------------------------------- Actions
 
@@ -429,8 +457,10 @@ async function send(computer, action) {
   say("Sending…");
   try {
     const port = action === "wake" ? computer.port : portOf(computer);
-    const response = await fetchPanel("request", { action, address: computer.address, port, mac });
-    say(await response.text());
+    const reply = await panelRequest("request", response => response.text(), {
+      body: { action, address: computer.address, port, mac },
+    });
+    say(reply);
   } catch (error) {
     say(error.status ? error.message
       : "The connection dropped. The request may have taken effect. Check the computer before trying again.", true);
@@ -499,4 +529,4 @@ for (const dialog of [confirm, settingsDialog]) {
   });
 }
 
-void loadComputers();
+syncPolling();
