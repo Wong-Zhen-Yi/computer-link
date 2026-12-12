@@ -1,0 +1,86 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1, maximum-scale=1, user-scalable=no, viewport-fit=cover">
+  <meta name="theme-color" content="#000000">
+  <meta name="apple-mobile-web-app-capable" content="yes">
+  <meta name="apple-mobile-web-app-status-bar-style" content="black-translucent">
+  <title>Computer Link Desktop</title>
+  <link rel="stylesheet" href="/power/base.css">
+  <link rel="stylesheet" href="/power/desktop.css">
+  <script src="/power/screens.js" defer></script>
+  <script src="/power/desktop.js" defer></script>
+</head>
+<body>
+  <svg hidden>
+    <symbol id="i-close" viewBox="0 0 24 24"><path d="M6 6l12 12M18 6L6 18"/></symbol>
+    <symbol id="i-screen" viewBox="0 0 24 24"><rect x="3" y="4.5" width="18" height="12" rx="2"/><path d="M9 20.5h6"/></symbol>
+    <symbol id="i-trackpad" viewBox="0 0 24 24"><rect x="3" y="4.5" width="18" height="15" rx="3"/><path d="M3 15h18M12 15v4.500"/></symbol>
+    <symbol id="i-more" viewBox="0 0 24 24"><path d="M5.5 12h.01M12 12h.01M18.5 12h.01" stroke-width="3"/></symbol>
+    <symbol id="i-keyboard" viewBox="0 0 24 24"><rect x="2.5" y="6" width="19" height="12" rx="2"/><path d="M6.5 10h.01M10 10h.01M14 10h.01M17.5 10h.01M8.5 14h7"/></symbol>
+  </svg>
+
+  <div id="app">
+    <div id="stage">
+      <video id="video" muted autoplay playsinline disablepictureinpicture></video>
+      <canvas id="pointer" width="1" height="1" hidden></canvas>
+      <span id="ring" hidden></span>
+      <audio id="audio"></audio>
+      <p id="stats" hidden></p>
+      <button id="fit" type="button" hidden>Whole screen</button>
+      <div id="overlay">
+        <p id="state" role="status">Connecting…</p>
+        <button id="again" class="primary" type="button" hidden>Reconnect</button>
+      </div>
+    </div>
+
+    <nav id="bar" aria-label="Session">
+      <button id="leave" class="round" type="button" aria-label="Close desktop"><svg class="icon"><use href="#i-close"/></svg></button>
+      <div id="tabs"></div>
+      <button id="choose" class="round" type="button" aria-label="Choose a screen" hidden><svg class="icon"><use href="#i-screen"/></svg></button>
+      <button id="more" class="round" type="button" aria-label="Shortcuts and help"><svg class="icon"><use href="#i-more"/></svg></button>
+      <button id="mode" class="round" type="button" aria-label="Trackpad"><svg class="icon"><use href="#i-trackpad"/></svg></button>
+      <button id="keyboard" class="round" type="button" aria-label="Keyboard" aria-pressed="false"><svg class="icon"><use href="#i-keyboard"/></svg></button>
+    </nav>
+
+    <div id="keys" role="toolbar" aria-label="Extra keys" hidden>
+      <button id="done" class="primary" type="button">Done</button>
+      <button type="button" data-key="Escape">Esc</button>
+      <button type="button" data-key="Tab">Tab</button>
+      <button type="button" data-mod="ControlLeft">Ctrl</button>
+      <button type="button" data-mod="AltLeft">Alt</button>
+      <button type="button" data-mod="ShiftLeft">Shift</button>
+      <button type="button" data-mod="SuperLeft">Win</button>
+      <button type="button" data-key="ArrowLeft" aria-label="Left">←</button>
+      <button type="button" data-key="ArrowUp" aria-label="Up">↑</button>
+      <button type="button" data-key="ArrowDown" aria-label="Down">↓</button>
+      <button type="button" data-key="ArrowRight" aria-label="Right">→</button>
+      <button type="button" data-key="Delete">Del</button>
+      <button type="button" data-key="Home">Home</button>
+      <button type="button" data-key="End">End</button>
+      <button type="button" data-key="PageUp">PgUp</button>
+      <button type="button" data-key="PageDown">PgDn</button>
+      <button type="button" data-key="F5">F5</button>
+      <button type="button" data-key="F11">F11</button>
+    </div>
+
+    <div id="pad" role="img" aria-label="Trackpad"></div>
+    <textarea id="typing" autocomplete="off" autocorrect="off" autocapitalize="off" spellcheck="false" tabindex="-1" aria-label="Type on the computer"></textarea>
+  </div>
+
+  <dialog id="screens-sheet" aria-labelledby="screens-title">
+    <h2 id="screens-title">Screens</h2>
+    <div id="screens" class="screens"></div>
+    <div class="choices"><button id="whole" type="button" hidden>All screens</button></div>
+  </dialog>
+
+  <dialog id="more-sheet" aria-labelledby="more-title">
+    <h2 id="more-title">Shortcuts</h2>
+    <div id="shortcuts"></div>
+    <h2>Touch</h2>
+    <dl id="gestures"></dl>
+    <div class="choices"><button id="info" type="button">Show connection stats</button></div>
+  </dialog>
+</body>
+</html>

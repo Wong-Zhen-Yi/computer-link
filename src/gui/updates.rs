@@ -27,7 +27,7 @@ use anyhow::Result;
 use eframe::egui::{self, RichText, Ui};
 
 use super::task::{BgTask, PollState};
-use super::widgets::{Button, Icon, Kind};
+use super::widgets::{self, Button, Icon, Kind};
 use super::{AppState, Gui, push_log, theme};
 use crate::client::UpdateOutcome;
 use crate::update::{self, Check};
@@ -210,6 +210,7 @@ impl Gui {
         // A newer commit found earlier builds as soon as it is known.
         if let Updates::Checked(Check::Available { commit, summary }, _) = &self.updates
             && !update::failed_before(commit)
+            && crate::budget::Machine::here().updates_wait().is_none()
         {
             let (commit, summary) = (commit.clone(), summary.clone());
             self.build_update(ctx, commit, summary);
@@ -468,7 +469,7 @@ impl Gui {
             ui.add(egui::Label::new(RichText::new(text).color(theme::FAINT)).truncate())
         };
         let busy = |ui: &mut Ui, text: &str| {
-            ui.add(egui::Spinner::new().size(14.0));
+            ui.add(widgets::Spinner::default());
             status(ui, text)
         };
         match &self.updates {
@@ -514,6 +515,11 @@ impl Gui {
                     "An earlier build of this commit failed. Click to try again, which can take \
                      several minutes."
                         .to_owned()
+                } else if let Some(why) = crate::budget::Machine::here().updates_wait() {
+                    format!(
+                        "This waits until the computer is plugged in, because {why}. Click to \
+                         build it now, which can take several minutes."
+                    )
                 } else {
                     "Computer Link builds this by itself. Click to build it now, which can take \
                      several minutes. It restarts when the install finishes, and an open session \

@@ -8,21 +8,23 @@
 //! commands use SSH to the selected device's Tailscale IP.
 
 mod launch;
-mod ssh;
+mod log;
+pub mod ssh;
 
+use std::collections::HashMap;
 use std::fs::{self, File};
 use std::io::{BufRead, Write};
 use std::path::{Path, PathBuf};
-use std::process::{Command, Stdio};
+use std::process::{Child, Command, ExitStatus, Stdio};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
 use anyhow::{Context, Result, bail, ensure};
 use serde::Deserialize;
 use serde_json::{Value, json};
+use tokio::sync::oneshot;
 
 use crate::lan::Route;
-use crate::virtual_display::{self, VirtualDisplayCommand};
 use crate::{client, launcher, monitors, proto, sync, transfer};
 
 /// The name agents list the server under.
@@ -43,9 +45,8 @@ const SESSION_WAIT: Duration = Duration::from_secs(25);
 
 const INSTRUCTIONS: &str = "Computer Link connects this computer to the user's own \
 devices on their Tailscale tailnet. Call list_devices first to find device names and which ones \
-are hosting. list_monitors lists a device's connected monitors (and virtual-display status when \
-supported); use screen indexes with start_session's monitor argument. virtual_display manages \
-GPU-backed dummy monitors on a hosting device (status, install, set_count, add, remove, set_gpu). \
+are hosting. list_monitors lists a device's connected monitors; use screen indexes with \
+start_session's monitor argument. \
 send_files copies local files or folders to a device. get_files downloads files or \
 folders from a device to this computer. sync_folder mirrors a folder to or from \
 a device, copying only what changed. run_command runs a shell command over \
@@ -56,8 +57,33 @@ remote desktop window on this computer that the user watches and controls; the a
 or control the remote screen itself. open_launcher opens the Computer Link app window.";
 
 type Out = Arc<Mutex<std::io::Stdout>>;
+/// How to cancel each tool call still running, by its request ID as JSON.
+type Running = Arc<Mutex<HashMap<String, oneshot::Sender<()>>>>;
 
-pub fn run() -> Result<()> {
+#[derive(clap::Subcommand)]
+pub enum Subcommand {
+    /// Show what coding agents have asked Computer Link to do on this computer.
+    Log {
+        /// How many of the newest commands to show.
+        #[arg(long, short = 'n', default_value_t = 50)]
+        lines: usize,
+        /// Include messages that run no tool, such as initialize and tools/list.
+        #[arg(long)]
+        all: bool,
+        /// Print each command as a line of JSON.
+        #[arg(long)]
+        json: bool,
+    },
+}
+
+pub fn main(command: Option<Subcommand>) -> Result<()> {
+    match command {
+        None => run(),
+        Some(Subcommand::Log { lines, all, json }) => log::show(lines, all, json),
+    }
+}
+
+fn run() -> Result<()> {
     let out: Out = Arc::new(Mutex::new(std::io::stdout()));
     let runtime = Arc::new(
         tokio::runtime::Builder::new_multi_thread()
@@ -65,7 +91,8 @@ pub fn run() -> Result<()> {
             .enable_all()
             .build()?,
     );
-    log::debug!("MCP server ready on stdin and stdout");
+    let running = Running::default();
+    ::log::debug!("MCP server ready on stdin and stdout");
     for line in std::io::stdin().lock().lines() {
         let line = line.context("could not read from the MCP client")?;
         if line.trim().is_empty() {
@@ -74,6 +101,7 @@ pub fn run() -> Result<()> {
         let message = match serde_json::from_str::<Value>(&line) {
             Ok(message) => message,
             Err(e) => {
+                log::invalid(&e.to_string());
                 send(
                     &out,
                     &failure(Value::Null, PARSE_ERROR, format!("invalid JSON: {e}")),
@@ -81,37 +109,79 @@ pub fn run() -> Result<()> {
                 continue;
             }
         };
-        if message.get("method").and_then(Value::as_str) == Some("tools/call") {
+        let pending = log::request(&message);
+        let method = message.get("method").and_then(Value::as_str);
+        if method == Some("notifications/cancelled") {
+            let id = message["params"]["requestId"].to_string();
+            if let Some(cancel) = lock(&running).remove(&id) {
+                let _ = cancel.send(());
+            }
+        } else if method == Some("tools/call") {
             // A call can take minutes (sending a large file), so it runs on
             // its own thread and other requests are answered meanwhile.
-            let (out, runtime) = (out.clone(), runtime.clone());
+            let (out, runtime, running) = (out.clone(), runtime.clone(), running.clone());
+            // Registered here, so a cancellation on the next line finds it.
+            let id = message["id"].to_string();
+            let (cancel, cancelled) = oneshot::channel();
+            lock(&running).insert(id.clone(), cancel);
             std::thread::spawn(move || {
-                if let Some(reply) = handle(message, &runtime) {
-                    send(&out, &reply);
-                }
+                runtime.block_on(answer(message, pending, cancelled, &out));
+                lock(&running).remove(&id);
             });
-        } else if let Some(reply) = handle(message, &runtime) {
-            send(&out, &reply);
+        } else {
+            let (_cancel, cancelled) = oneshot::channel();
+            runtime.block_on(answer(message, pending, cancelled, &out));
         }
     }
     // The client closed stdin, which is how MCP clients shut a server down.
-    log::debug!("MCP client disconnected");
+    ::log::debug!("MCP client disconnected");
     Ok(())
 }
 
+fn lock<T>(mutex: &Mutex<T>) -> std::sync::MutexGuard<'_, T> {
+    mutex.lock().unwrap_or_else(|e| e.into_inner())
+}
+
+/// Handles one message, logs how it went and sends any reply. Cancelling
+/// drops the work, which closes its connection or SSH process, and sends no
+/// reply, as MCP asks.
+async fn answer(
+    message: Value,
+    pending: Option<log::Pending>,
+    cancelled: oneshot::Receiver<()>,
+    out: &Out,
+) {
+    let reply = tokio::select! {
+        reply = handle(message) => reply,
+        // Only a sent cancellation counts, not a dropped sender.
+        Ok(()) = cancelled => {
+            if let Some(pending) = pending {
+                pending.cancelled();
+            }
+            return;
+        }
+    };
+    if let Some(reply) = reply {
+        if let Some(pending) = pending {
+            pending.answered(&reply);
+        }
+        send(out, &reply);
+    }
+}
+
 fn send(out: &Out, message: &Value) {
-    let mut out = out.lock().unwrap_or_else(|e| e.into_inner());
+    let mut out = lock(out);
     let written = serde_json::to_writer(&mut *out, message)
         .map_err(std::io::Error::from)
         .and_then(|()| out.write_all(b"\n"))
         .and_then(|()| out.flush());
     if let Err(e) = written {
-        log::warn!("could not answer the MCP client: {e}");
+        ::log::warn!("could not answer the MCP client: {e}");
     }
 }
 
 /// Answers one message, or returns `None` for notifications and responses.
-fn handle(message: Value, runtime: &tokio::runtime::Runtime) -> Option<Value> {
+async fn handle(message: Value) -> Option<Value> {
     let Some(method) = message.get("method").and_then(Value::as_str) else {
         // A response or a batch. This server sends no requests, and MCP
         // dropped batches in 2025-06-18.
@@ -128,7 +198,7 @@ fn handle(message: Value, runtime: &tokio::runtime::Runtime) -> Option<Value> {
         "initialize" => Ok(initialize(&params)),
         "ping" => Ok(json!({})),
         "tools/list" => Ok(json!({ "tools": tools() })),
-        "tools/call" => call(&params, runtime),
+        "tools/call" => call(&params).await,
         _ => Err((METHOD_NOT_FOUND, format!("unknown method `{method}`"))),
     };
     Some(match result {
@@ -197,7 +267,7 @@ fn route(via: Option<&str>) -> Result<Route> {
 }
 
 fn tools() -> Value {
-    json!([
+    let mut tools = json!([
         {
             "name": "list_devices",
             "title": "List devices",
@@ -350,14 +420,15 @@ fn tools() -> Value {
             "description": "Run a non-interactive shell command on one of your Tailscale devices \
                 over SSH. Requires a trusted SSH host key and working non-interactive SSH login. \
                 Returns the exit code, stdout, stderr, and output truncation flags. Use the \
-                remote account's shell syntax. On Windows, commands that look like GUI app \
+                remote account's shell syntax. Long output keeps its start and end, and a command \
+                that times out returns what it printed so far. On Windows, commands that look like GUI app \
                 launches are started on the interactive desktop.",
             "inputSchema": {
                 "type": "object",
                 "properties": {
                     "device": device_schema(),
                     "command": { "type": "string", "minLength": 1 },
-                    "user": { "type": "string", "description": "Optional SSH login. Defaults to the SSH client's configured user." },
+                    "user": { "type": "string", "description": "Optional SSH login: the account's name on that device. Defaults to the one saved for it in Computer Link's Terminal, or else the SSH client's configured user." },
                     "port": { "type": "integer", "minimum": 1, "maximum": 65535,
                               "description": "Optional SSH port. Defaults to the SSH client's configured port (normally 22)." },
                     "timeout_seconds": { "type": "integer", "minimum": 1, "maximum": ssh::MAX_TIMEOUT,
@@ -464,8 +535,7 @@ fn tools() -> Value {
             "name": "list_monitors",
             "title": "List monitors",
             "description": "List connected monitors on this computer or a hosting Tailscale device, \
-                including geometry, primary flag, and GPU virtual-display status when the host \
-                supports it. Use screen index values with start_session's monitor argument. Omit \
+                including geometry and primary flag. Use screen index values with start_session's monitor argument. Omit \
                 device to list this computer.",
             "inputSchema": {
                 "type": "object",
@@ -480,49 +550,14 @@ fn tools() -> Value {
             },
             "annotations": { "readOnlyHint": true, "openWorldHint": false },
         },
-        {
-            "name": "virtual_display",
-            "title": "Manage virtual displays",
-            "description": "Manage GPU-backed virtual (dummy) monitors on this computer or a hosting \
-                device: status, install (Windows driver), set_count (0–4), add, remove, or set_gpu. \
-                Same actions as `cl monitors virtual`. Omit device for this computer.",
-            "inputSchema": {
-                "type": "object",
-                "properties": {
-                    "action": {
-                        "type": "string",
-                        "enum": ["status", "install", "set_count", "add", "remove", "set_gpu"],
-                        "description": "Virtual display action to run.",
-                    },
-                    "device": {
-                        "type": "string",
-                        "description": "Device name from list_devices. Omit for this computer.",
-                    },
-                    "count": {
-                        "type": "integer",
-                        "minimum": 0,
-                        "maximum": virtual_display::MAX as i64,
-                        "description": "Required for set_count: how many virtual displays (0–4).",
-                    },
-                    "name": {
-                        "type": "string",
-                        "description": "Required for set_gpu: DXGI / adapter name on Windows.",
-                    },
-                    "port": port_schema(),
-                },
-                "required": ["action"],
-            },
-            "annotations": {
-                "readOnlyHint": false,
-                "destructiveHint": false,
-                "idempotentHint": false,
-                "openWorldHint": false,
-            },
-        },
-    ])
+    ]);
+    for tool in tools.as_array_mut().into_iter().flatten() {
+        tool["inputSchema"]["additionalProperties"] = false.into();
+    }
+    tools
 }
 
-fn call(params: &Value, runtime: &tokio::runtime::Runtime) -> Result<Value, (i64, String)> {
+async fn call(params: &Value) -> Result<Value, (i64, String)> {
     let name = params
         .get("name")
         .and_then(Value::as_str)
@@ -532,16 +567,15 @@ fn call(params: &Value, runtime: &tokio::runtime::Runtime) -> Result<Value, (i64
         Some(args) => args.clone(),
     };
     let outcome = match name {
-        "list_devices" => parse(args).and_then(|a: PortArgs| runtime.block_on(list_devices(a))),
-        "send_files" => parse(args).and_then(|a| runtime.block_on(send_files(a))),
-        "get_files" => parse(args).and_then(|a| runtime.block_on(get_files(a))),
-        "sync_folder" => parse(args).and_then(|a| runtime.block_on(sync_folder(a))),
-        "run_command" => parse(args).and_then(|a| runtime.block_on(ssh::run(a))),
-        "launch_app" => parse(args).and_then(|a| runtime.block_on(launch::run(a))),
-        "start_session" => parse(args).and_then(start_session),
-        "open_launcher" => open_launcher(),
-        "list_monitors" => parse(args).and_then(|a| runtime.block_on(list_monitors(a))),
-        "virtual_display" => parse(args).and_then(|a| runtime.block_on(virtual_display_tool(a))),
+        "list_devices" => with(args, list_devices).await,
+        "send_files" => with(args, send_files).await,
+        "get_files" => with(args, get_files).await,
+        "sync_folder" => with(args, sync_folder).await,
+        "run_command" => with(args, ssh::run).await,
+        "launch_app" => with(args, launch::run).await,
+        "start_session" => with(args, start_session).await,
+        "open_launcher" => parse(args).and_then(|NoArgs {}| open_launcher()),
+        "list_monitors" => with(args, list_monitors).await,
         _ => return Err((INVALID_PARAMS, format!("unknown tool `{name}`"))),
     };
     let (text, failed) = match outcome {
@@ -569,6 +603,16 @@ impl Reply {
     }
 }
 
+/// Parses a tool's arguments and runs it.
+async fn with<T: serde::de::DeserializeOwned>(
+    args: Value,
+    tool: impl AsyncFnOnce(T) -> Result<Reply>,
+) -> Result<Reply> {
+    tool(parse(args)?).await
+}
+
+/// Arguments no tool knows are refused: ignoring a misspelled `dry_run` would
+/// really change files.
 fn parse<T: serde::de::DeserializeOwned>(args: Value) -> Result<T> {
     serde_json::from_value(args).context("invalid arguments")
 }
@@ -582,7 +626,13 @@ fn check_port(port: u16) -> Result<u16> {
     Ok(port)
 }
 
+/// The arguments of a tool that takes none.
 #[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct NoArgs {}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
 struct PortArgs {
     #[serde(default = "default_port")]
     port: u16,
@@ -593,28 +643,12 @@ async fn list_devices(args: PortArgs) -> Result<Reply> {
     if devices.is_empty() {
         return Reply::ok("No other devices of yours are on the tailnet.");
     }
-    let list: Vec<Value> = devices
-        .into_iter()
-        .map(|d| {
-            json!({
-                "name": d.name,
-                "os": d.os,
-                "address": d.address.map(|ip| ip.to_string()),
-                "online": d.online,
-                "path": d.path,
-                "computer_link": d.app.unwrap_or_else(|| "offline".into()),
-                "commit": d.commit,
-            })
-        })
-        .collect();
-    let text = serde_json::to_string_pretty(&json!({
-        "this_computer_commit": crate::update::commit(),
-        "devices": list,
-    }))?;
+    let text = serde_json::to_string_pretty(&client::devices_json(devices))?;
     Reply::ok(text)
 }
 
 #[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
 struct ListMonitorsArgs {
     device: Option<String>,
     #[serde(default = "default_port")]
@@ -628,56 +662,7 @@ async fn list_monitors(args: ListMonitorsArgs) -> Result<Reply> {
 }
 
 #[derive(Deserialize)]
-struct VirtualDisplayArgs {
-    action: String,
-    device: Option<String>,
-    count: Option<u8>,
-    name: Option<String>,
-    #[serde(default = "default_port")]
-    port: u16,
-}
-
-async fn virtual_display_tool(args: VirtualDisplayArgs) -> Result<Reply> {
-    let port = check_port(args.port)?;
-    let device = args.device.as_deref();
-    let state = match args.action.as_str() {
-        "status" => virtual_display::request(device, port, VirtualDisplayCommand::Status).await?,
-        "install" => virtual_display::request(device, port, VirtualDisplayCommand::Install).await?,
-        "set_count" => {
-            let count = args.count.context("set_count requires count (0–4)")?;
-            virtual_display::request(device, port, VirtualDisplayCommand::SetCount { count })
-                .await?
-        }
-        "add" => virtual_display::add_one(device, port).await?,
-        "remove" => virtual_display::remove_one(device, port).await?,
-        "set_gpu" => {
-            let name = args
-                .name
-                .filter(|n| !n.is_empty())
-                .context("set_gpu requires name (DXGI / adapter name)")?;
-            virtual_display::request(device, port, VirtualDisplayCommand::SetGpu { name }).await?
-        }
-        other => bail!(
-            "action must be status, install, set_count, add, remove or set_gpu, not `{other}`"
-        ),
-    };
-    Reply::ok(serde_json::to_string_pretty(&json!({
-        "supported": state.supported,
-        "installed": state.installed,
-        "count": state.count,
-        "max": state.max,
-        "gpu": state.gpu,
-        "displays": state.displays.iter().map(|d| json!({
-            "index": d.index,
-            "width": d.width,
-            "height": d.height,
-            "hz": d.hz,
-        })).collect::<Vec<_>>(),
-        "message": state.message,
-    }))?)
-}
-
-#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
 struct SendArgs {
     device: String,
     paths: Vec<PathBuf>,
@@ -798,6 +783,7 @@ async fn send_files(args: SendArgs) -> Result<Reply> {
 }
 
 #[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
 struct GetArgs {
     device: String,
     paths: Vec<String>,
@@ -858,6 +844,7 @@ enum Direction {
 }
 
 #[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
 struct SyncArgs {
     device: String,
     local: PathBuf,
@@ -916,6 +903,7 @@ async fn sync_folder(args: SyncArgs) -> Result<Reply> {
 }
 
 #[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
 struct SessionArgs {
     device: String,
     #[serde(default)]
@@ -929,7 +917,7 @@ struct SessionArgs {
 
 /// Runs `cl connect` as a detached process, as the launcher's Connect does,
 /// and waits for it to connect.
-fn start_session(args: SessionArgs) -> Result<Reply> {
+async fn start_session(args: SessionArgs) -> Result<Reply> {
     crate::gui::check_display()?;
     let route = route(args.via.as_deref())?;
     let port = check_port(args.port)?;
@@ -959,7 +947,9 @@ fn start_session(args: SessionArgs) -> Result<Reply> {
         command.arg(format!("--monitor={monitor}"));
     }
     launcher::detach(&mut command);
-    let mut child = command.spawn().context("could not start the session")?;
+    let mut session = Starting(Some(
+        command.spawn().context("could not start the session")?,
+    ));
 
     let deadline = Instant::now() + SESSION_WAIT;
     let outcome = loop {
@@ -982,7 +972,7 @@ fn start_session(args: SessionArgs) -> Result<Reply> {
                  {fps} fps, {audio_label}. The user controls it; it stays open until they close it."
             ));
         }
-        if let Some(status) = child.try_wait()? {
+        if let Some(status) = session.try_wait()? {
             break match last_problem(&text) {
                 Some(why) => Err(anyhow::anyhow!("the session did not start: {why}")),
                 None => Err(anyhow::anyhow!(
@@ -998,11 +988,37 @@ fn start_session(args: SessionArgs) -> Result<Reply> {
                 log_path.display()
             ));
         }
-        std::thread::sleep(Duration::from_millis(200));
+        tokio::time::sleep(Duration::from_millis(200)).await;
     };
-    // Reaps the session process when it ends, so it leaves no zombie.
-    std::thread::spawn(move || child.wait());
+    session.leave();
     outcome
+}
+
+/// A session process being started. Dropping it, when the agent cancels, ends
+/// the process.
+struct Starting(Option<Child>);
+
+impl Starting {
+    fn try_wait(&mut self) -> std::io::Result<Option<ExitStatus>> {
+        self.0.as_mut().map_or(Ok(None), Child::try_wait)
+    }
+
+    /// Lets the process run on its own.
+    fn leave(mut self) {
+        if let Some(mut child) = self.0.take() {
+            // Reaps the process when it ends, so it leaves no zombie.
+            std::thread::spawn(move || child.wait());
+        }
+    }
+}
+
+impl Drop for Starting {
+    fn drop(&mut self) {
+        if let Some(child) = &mut self.0 {
+            let _ = child.kill();
+            let _ = child.wait();
+        }
+    }
 }
 
 /// Why a failed session ended: its last error, or else its last warning.
@@ -1030,8 +1046,18 @@ fn open_launcher() -> Result<Reply> {
 
 /// Whether `path` is Computer Link, for telling its agent registration
 /// apart from another server with the same name.
+/// Cargo's builds of the library and its tests (`computer_link`, or
+/// `computer_link-<hash>` under `deps`) count too: an agent pointed at one
+/// while testing would otherwise keep it, as a server `cl config` leaves alone.
 pub fn is_program(path: &Path) -> bool {
-    path.file_stem().is_some_and(|stem| stem == crate::PROGRAM)
+    let path = path.to_string_lossy();
+    let name = path.rsplit(['/', '\\']).next().unwrap_or_default();
+    let stem = name.strip_suffix(".exe").unwrap_or(name);
+    let crate_name = crate::PROGRAM.replace('-', "_");
+    stem == crate::PROGRAM
+        || stem
+            .strip_prefix(crate_name.as_str())
+            .is_some_and(|rest| rest.is_empty() || rest.starts_with('-'))
 }
 
 #[cfg(test)]
@@ -1043,6 +1069,10 @@ mod tests {
             .enable_all()
             .build()
             .unwrap()
+    }
+
+    fn handle(message: Value, rt: &tokio::runtime::Runtime) -> Option<Value> {
+        rt.block_on(super::handle(message))
     }
 
     fn request(id: Value, method: &str, params: Value) -> Value {
@@ -1116,11 +1146,11 @@ mod tests {
                 "start_session",
                 "open_launcher",
                 "list_monitors",
-                "virtual_display",
             ]
         );
         for tool in tools.as_array().unwrap() {
             assert_eq!(tool["inputSchema"]["type"], "object", "{}", tool["name"]);
+            assert_eq!(tool["inputSchema"]["additionalProperties"], false);
             assert!(tool["description"].as_str().unwrap().len() > 20);
         }
     }
@@ -1139,6 +1169,29 @@ mod tests {
         assert_eq!(reply["result"]["isError"], true);
         let text = reply["result"]["content"][0]["text"].as_str().unwrap();
         assert!(text.contains("invalid arguments"), "{text}");
+    }
+
+    #[test]
+    fn misspelled_arguments_are_refused() {
+        for tool in tools().as_array().unwrap() {
+            // The arguments each tool needs, so only the misspelled one is wrong.
+            let mut arguments = json!({ "dryRun": true });
+            for name in tool["inputSchema"]["required"]
+                .as_array()
+                .into_iter()
+                .flatten()
+            {
+                let name = name.as_str().unwrap();
+                arguments[name] = match tool["inputSchema"]["properties"][name]["type"].as_str() {
+                    Some("array") => json!(["x"]),
+                    _ => json!("x"),
+                };
+            }
+            let params = json!({ "name": tool["name"], "arguments": arguments });
+            let reply = handle(request(json!(1), "tools/call", params), &rt()).unwrap();
+            let text = reply["result"]["content"][0]["text"].as_str().unwrap();
+            assert!(text.contains("unknown field `dryRun`"), "{text}");
+        }
     }
 
     #[test]
@@ -1219,6 +1272,13 @@ mod tests {
             "/home/u/.local/share/computer-link/bin/computer-link"
         )));
         assert!(is_program(Path::new("computer-link.exe")));
+        // Cargo names the library's own builds and test programs after the
+        // crate, so a registration made from one is still Computer Link's.
+        assert!(is_program(Path::new(
+            r"C:\Users\u\target\release\deps\computer_link.exe"
+        )));
+        assert!(is_program(Path::new("deps/computer_link-22174c9226740879")));
+        assert!(!is_program(Path::new("computer_linker.exe")));
         assert!(!is_program(Path::new("ord.exe")));
         assert!(!is_program(Path::new("/usr/bin/node")));
     }

@@ -6,6 +6,7 @@
 //! of 0 when the screen hasn't changed. Previews don't take the desktop
 //! session slot, so they keep working while someone is connected.
 
+use std::collections::BTreeMap;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
@@ -36,6 +37,13 @@ const STALL: Duration = Duration::from_secs(10);
 /// A preview nobody has looked at for this long closes its connection.
 const IDLE: Duration = Duration::from_secs(5);
 
+/// After a capture fails, the host refuses without trying again for this
+/// long, and for twice as long after each failure, up to [`REST_MOST`]. A
+/// locked or sleeping screen gives no picture, and a launcher left open on
+/// another computer asks for one until it does.
+const REST_FIRST: Duration = Duration::from_secs(15);
+const REST_MOST: Duration = Duration::from_secs(60);
+
 /// How often a paused preview sends an "unchanged" keepalive while a desktop
 /// session owns the screen, well below the viewer's `STALL` timeout.
 const PAUSED_KEEPALIVE: Duration = Duration::from_secs(2);
@@ -59,6 +67,11 @@ pub async fn serve(
         return refuse(&mut send, "too many screen previews are open".into()).await;
     };
     let max_width = max_width.clamp(320, 3840);
+    let resting = RESTS.lock().unwrap().refusal(monitor, Instant::now());
+    if let Some(why) = resting.filter(|_| !*paused.borrow()) {
+        log::debug!("refused a screen preview without trying: {why}");
+        return say_no(&mut send, why).await;
+    }
     let (frames, mut latest) = watch::channel(Bytes::new());
     let mut active: Option<(Pipe, mpsc::UnboundedReceiver<String>)> = None;
 
@@ -74,9 +87,7 @@ pub async fn serve(
         .await?;
         let started_pipe = match started {
             Ok(pipe) => pipe,
-            Err(e) => {
-                return refuse(&mut send, format!("could not capture the screen: {e:#}")).await;
-            }
+            Err(e) => return cannot_capture(&mut send, monitor, &e).await,
         };
         let first_picture = async {
             tokio::select! {
@@ -90,13 +101,18 @@ pub async fn serve(
                 return Ok(());
             }
             result = tokio::time::timeout(FIRST_WITHIN, first_picture) => {
-                result.unwrap_or_else(|_| Err(anyhow!("no picture within {FIRST_WITHIN:?}")))
+                result.unwrap_or_else(|_| {
+                    Err(anyhow!(
+                        "no picture within {FIRST_WITHIN:?}. It may be off or locked"
+                    ))
+                })
             }
         };
         if let Err(e) = first {
             stop(started_pipe).await;
-            return refuse(&mut send, format!("could not capture the screen: {e:#}")).await;
+            return cannot_capture(&mut send, monitor, &e).await;
         }
+        RESTS.lock().unwrap().worked(monitor);
         active = Some((started_pipe, failed));
     }
 
@@ -247,8 +263,61 @@ async fn stop(pipe: Pipe) {
     let _ = tokio::task::spawn_blocking(move || drop(pipe)).await;
 }
 
+/// Captures that failed, by monitor, and when to try each again.
+static RESTS: Mutex<Rests> = Mutex::new(Rests(BTreeMap::new()));
+
+struct Rests(BTreeMap<Option<u32>, Rest>);
+
+struct Rest {
+    until: Instant,
+    length: Duration,
+    why: String,
+}
+
+impl Rests {
+    /// Why a capture of `monitor` would fail, while it isn't worth a try.
+    fn refusal(&self, monitor: Option<u32>, now: Instant) -> Option<String> {
+        let rest = self.0.get(&monitor)?;
+        (now < rest.until).then(|| rest.why.clone())
+    }
+
+    fn failed(&mut self, monitor: Option<u32>, why: String, now: Instant) {
+        let length = self
+            .0
+            .get(&monitor)
+            .map_or(REST_FIRST, |rest| (rest.length * 2).min(REST_MOST));
+        let rest = Rest {
+            until: now + length,
+            length,
+            why,
+        };
+        self.0.insert(monitor, rest);
+    }
+
+    fn worked(&mut self, monitor: Option<u32>) {
+        self.0.remove(&monitor);
+    }
+}
+
+async fn cannot_capture(
+    send: &mut quinn::SendStream,
+    monitor: Option<u32>,
+    error: &anyhow::Error,
+) -> Result<()> {
+    let why = format!("could not capture the screen: {error:#}");
+    RESTS
+        .lock()
+        .unwrap()
+        .failed(monitor, why.clone(), Instant::now());
+    refuse(send, why).await
+}
+
 async fn refuse(send: &mut quinn::SendStream, why: String) -> Result<()> {
     log::warn!("refused a screen preview: {why}");
+    say_no(send, why).await
+}
+
+async fn say_no(send: &mut quinn::SendStream, why: String) -> Result<()> {
     tokio::time::timeout(Duration::from_secs(2), async {
         proto::write_msg(send, &Reply::Refused(why)).await?;
         send.finish()?;
@@ -390,9 +459,31 @@ async fn run(
             _ = tokio::time::sleep(wait) => {}
             _ = &mut stop => return,
         }
-        wait = (wait * 2).min(Duration::from_secs(15));
+        // A host that answers and refuses is there; it just can't. Losing
+        // touch with one is worth hurrying over.
+        let most = if e.is::<Refused>() {
+            REST_MOST
+        } else {
+            LOST_MOST
+        };
+        wait = (wait * 2).min(most);
     }
 }
+
+/// The longest wait before reconnecting to a host that stopped answering.
+const LOST_MOST: Duration = Duration::from_secs(15);
+
+/// The host's reason for not showing its screen.
+#[derive(Debug)]
+struct Refused(String);
+
+impl std::fmt::Display for Refused {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(&self.0)
+    }
+}
+
+impl std::error::Error for Refused {}
 
 /// Closes the QUIC connection even when the watch future is cancelled.
 struct PreviewConnection(peer::PeerConn);
@@ -436,6 +527,37 @@ async fn write_preview_hello(
     }
 }
 
+/// One JPEG of a host's screen, over Tailscale. Fails when the host can't show
+/// it, as while somebody is using its desktop.
+pub async fn still(address: std::net::SocketAddr, monitor: Option<u32>) -> Result<Vec<u8>> {
+    let endpoint = crate::net::client()?;
+    let conn = crate::client::open(&endpoint, address).await?;
+    let picture = tokio::time::timeout(Duration::from_secs(12), async {
+        let (mut send, mut recv) = conn.open_bi().await?;
+        let request = Request::Preview { max_width: 1280 };
+        write_preview_hello(&mut send, request, monitor).await?;
+        match proto::read_msg(&mut recv).await? {
+            Some(Reply::Preview) => {}
+            Some(Reply::Refused(why)) => bail!(Refused(why)),
+            _ => bail!("this host can't show its screen yet; update Computer Link on it"),
+        }
+        let mut len = [0u8; 4];
+        recv.read_exact(&mut len).await?;
+        let len = u32::from_le_bytes(len) as usize;
+        ensure!(len > 0, "its desktop is in use");
+        ensure!(
+            len <= proto::MAX_FRAME,
+            "the host sent a picture of {len} bytes"
+        );
+        let mut jpeg = vec![0; len];
+        recv.read_exact(&mut jpeg).await?;
+        Ok(jpeg)
+    })
+    .await;
+    conn.close(0u32.into(), b"preview closed");
+    picture.context("the host did not send a picture")?
+}
+
 /// One preview connection. Returns `Ok` when the launcher stopped showing it.
 async fn watch(
     device: &str,
@@ -466,7 +588,7 @@ async fn watch(
         .context(OLD_HOST)?;
     match reply {
         Some(Reply::Preview) => {}
-        Some(Reply::Refused(why)) => bail!("{why}"),
+        Some(Reply::Refused(why)) => bail!(Refused(why)),
         _ => bail!(OLD_HOST),
     }
     shared.lock().unwrap().status = Status::Live(opened.via);
@@ -621,6 +743,30 @@ mod tests {
             tokio::time::timeout(Duration::from_secs(5), host).await???;
             Ok(())
         })
+    }
+
+    #[test]
+    fn a_capture_that_fails_rests_longer_each_time_until_it_works() {
+        let mut rests = Rests(BTreeMap::new());
+        let mut now = Instant::now();
+        let secs = Duration::from_secs;
+        assert_eq!(rests.refusal(None, now), None);
+        let mut lengths = Vec::new();
+        for _ in 0..4 {
+            rests.failed(None, "locked".into(), now);
+            assert_eq!(rests.refusal(None, now).as_deref(), Some("locked"));
+            assert_eq!(rests.refusal(Some(1), now), None, "another monitor");
+            let mut waited = 0;
+            while rests.refusal(None, now).is_some() {
+                now += secs(1);
+                waited += 1;
+            }
+            lengths.push(waited);
+        }
+        assert_eq!(lengths, [15, 30, 60, 60]);
+        rests.worked(None);
+        rests.failed(None, "locked".into(), now);
+        assert_eq!(rests.refusal(None, now + secs(16)), None, "starts over");
     }
 
     #[test]

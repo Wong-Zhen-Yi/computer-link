@@ -51,7 +51,7 @@ Afterwards open a new Terminal and run `cl`.
   controlled as above whenever you are signed in. macOS has no background
   host: it hosts only while you run **Start hosting** or `cl host`. A build
   from a git clone also updates itself: the launcher fetches the GitHub
-  `master` branch, builds new commits and installs them by itself (see
+  `main` branch, builds new commits and installs them by itself (see
   [Updates](#updates)).
 
 ## Set up
@@ -195,12 +195,12 @@ Checking for updates. To skip that, run `cl --skip-checks` or set COMPUTER_LINK_
 [ ok ] Update             up to date (8ec327c)
 ```
 
-When `origin/master` is ahead, the same command builds and installs, then the new process prints `updated from …` and runs setup (`Setting up Computer Link on this computer.`). A launch that is already current stops after the `up to date` line and opens the launcher.
+When `origin/main` is ahead, the same command builds and installs, then the new process prints `updated from …` and runs setup (`Setting up Computer Link on this computer.`). A launch that is already current stops after the `up to date` line and opens the launcher.
 
-1. It fetches `master` from GitHub in the clone Computer Link was built from. Your
+1. It fetches `main` from GitHub in the clone Computer Link was built from. Your
    clone gets nothing but the fetch. Its branch, files and uncommitted changes
    stay as they are.
-2. When `origin/master` has commits that the running build doesn't, it builds
+2. When `origin/main` has commits that the running build doesn't, it builds
    that commit in a separate worktree, `target/update/src`, with its own build
    folder, `target/update/build`. It fetches only over authenticated
    transports (HTTPS or SSH, never `http://` or `git://`) and builds with
@@ -221,7 +221,7 @@ When `origin/master` is ahead, the same command builds and installs, then the ne
 The launcher and the background host each notice when a new program is
 installed over theirs, by an update or by `cl config`, and restart on it
 as soon as that file is in place. An open viewer reconnects while the host
-process swaps. A build with commits that aren't on `origin/master` is left
+process swaps. A build with commits that aren't on `origin/main` is left
 alone.
 
 The launcher keeps itself current without a click, because it's usually
@@ -229,11 +229,15 @@ opened without a terminal (sign-in, the tray, the Chrome extension), where
 `cl`'s check doesn't run:
 
 - It fetches GitHub when it opens, every 10 minutes after, and within a few
-  seconds of the clone's copy of `origin/master` moving, as a `git push` or
+  seconds of the clone's copy of `origin/main` moving, as a `git push` or
   `git pull` in that clone does.
 - A newer commit builds by itself as soon as it is known, at low priority so
   it doesn't take the CPU from a game. Cargo's progress shows under
   **Activity**. Then it installs, runs `cl config`, and restarts.
+- A laptop on battery waits until it is plugged in, and asks your other
+  computers not to update it until then. Clicking **Update to** or running
+  `cl update` on it builds anyway. A laptop's background builds use half its
+  cores.
 - A commit that failed to build is built again only when you click, or once
   GitHub has a newer one.
 - The restart does not wait for a session to end or for a full-screen
@@ -243,7 +247,7 @@ opened without a terminal (sign-in, the tray, the Chrome extension), where
 
 **Check for updates** (the arrow-into-tray icon next to the version) checks
 straight away. When
-`origin/master` has new commits, the button becomes **Update to** the new
+`origin/main` has new commits, the button becomes **Update to** the new
 commit. A click builds now. The automatic path builds without a click.
 **Restart to update** shows if that restart could not start on its own.
 Automatic scheduled checks stay out of **Activity** when this build
@@ -405,9 +409,13 @@ window acts on it.
   and **Close** returns to the computers. The launcher remembers whether the
   terminal was open. It starts SSH when an online Tailscale computer is
   selected and no shell is running. SSH uses the local OpenSSH configuration
-  for the displayed Tailscale IP, including the username. The remote computer
-  needs an SSH server and a host key that OpenSSH already trusts. Desktop
-  hosting is optional. An open shell stays on the computer named in the
+  for the displayed Tailscale IP. If your account has another name on that
+  computer, type it in **User name** (shown while no shell is running) and press
+  Enter; the launcher remembers it. The first connection asks you to trust the computer's host key (type
+  `yes`), and a key that changed later is refused. The remote computer needs
+  an SSH server: on Windows, add the optional feature **OpenSSH Server** and
+  start its service; on macOS, turn on **Remote Login**. Desktop hosting is
+  optional. An open shell stays on the computer named in the
   terminal while you close it or select another device. Use **Disconnect** to
   end the shell, **Clear** to remove the output after it exits, or
   **Reconnect** (or Enter in the finished terminal) to try again. In a narrow
@@ -421,9 +429,14 @@ window acts on it.
   selected computer. A temperature turns amber when it runs hot (85 °C for the
   CPU, 83 °C for the GPU). Linux hosts report CPU usage and temperature (Intel
   `coretemp`, AMD `k10temp`, or a board thermal zone), and AMD GPUs through
-  `amdgpu`. macOS and Windows hosts report CPU usage (Mach `host_processor_info`
-  on macOS, `GetSystemTimes` on Windows) without CPU temperature. NVIDIA GPUs
-  are read through `nvidia-smi` on Linux and Windows.
+  `amdgpu`. macOS hosts report CPU and GPU usage and temperature,
+  the CPU clock, the internal disk's temperature, fans, and the whole computer's
+  power as its battery system measures it. Windows hosts report CPU usage and
+  clock, the ACPI thermal zone as the CPU temperature, drive temperatures, every
+  GPU's usage and memory, and power from the battery or the CPU's energy meter.
+  Some hardware doesn't offer all of these: Windows can't read fans, and Intel
+  graphics there has no temperature. None of it needs administrator rights.
+  NVIDIA GPUs are read through `nvidia-smi` on Linux and Windows.
 - **Take over and Disconnect.** One computer at a time uses a host's desktop.
   While another computer is in a session there, the primary button becomes
   **Take over**: connecting ends that session, and its window closes saying
@@ -438,14 +451,15 @@ window acts on it.
   fills that card. **Preview** is a view-only picture while the device is
   hosting, refreshed once a second. The host sends a sharp JPEG, at most 2560
   pixels wide, and only when the screen changed, so a still screen costs almost
-  nothing. It follows **Connect over** and works while someone else is using
+  nothing. When the host can't capture its screen, as when it is locked or off,
+  it stops trying for up to a minute at a time. It follows **Connect over** and works while someone else is using
   that desktop. Double-click it to connect. The picture stops while the
   launcher is minimized, and while **Choose Monitor** is selected. **Choose
   Monitor** shows that computer's display layout in the same space: **click a
   display** to choose which screen Connect and Preview capture (same as the
   **Monitor** menu in the connection controls), or **drag** a display on a
   Windows or Linux host to rearrange the desktop without changing resolution or
-  refresh. This machine appears in the device list under **READY** (when
+  refresh. An outline shows where it will land, and Esc cancels the drag. This machine appears in the device list under **READY** (when
   hosting) like any other computer—select it, then **Choose Monitor**, to
   arrange its displays locally (also works when Tailscale cannot probe peers;
   opening **Choose Monitor** with nothing selected picks this PC). It also
@@ -459,18 +473,13 @@ window acts on it.
   Choose Monitor also applies enable/disable, drag-to-arrange positions, resolution,
   refresh rate, and presets with the same 15s Keep/Undo and 5s preset countdowns as
   Monitor Chooser. Windows adds tray presets, Ctrl+Shift+M, Identify overlays, and
-  wake restore. macOS hosts stay read-only for those apply actions and show a short
-  note. It can also add
-  **virtual displays** (GPU-backed dummy monitors) so you can game without an HDMI/DP dummy
-  plug—each computer stays at most **four monitors total** (physical + virtual). Each one is a
-  card under **Arrange on host**, with the same on/off, resolution, and refresh controls as a
-  real monitor. **Add virtual display** and **Install driver** sit under that list, and Remove
-  is on the last virtual card. Windows uses
-  Computer Link’s IddCx driver; Linux prepares managed EDID/connector files; macOS shows
-  unsupported. On Windows the host auto-extends the desktop after Add so the new screen is
-  active without opening Display settings.
-  Virtual displays also show in the layout above those cards. You can select one for capture
-  once the host reports it; until then the card says it is waiting. An older host shows a note asking you to update it.
+  wake restore. The order you keep is saved: a display turned off and on again
+  returns to its place, and each preset keeps its own order. A preset saved by an
+  older version has none until you save it again. On Linux, the order is also put
+  back when you sign in, which needs **Host at sign-in** and replaces an order
+  set in the desktop's own display settings. macOS hosts stay read-only for those apply actions and show a short
+  note. A Windows probe lists the same active monitors Choose Monitor arranges.
+  To use a computer with no monitor, plug in an HDMI or DisplayPort dummy plug.
   Without a picture to show, the card shrinks to a note saying why, such as the
   device being offline or not hosting. If the preview itself fails, that note
   wraps the reason and says it is trying again.
@@ -532,6 +541,20 @@ cl connect room-pc --monitor 1
 to capture the whole desktop on Linux, or the host's default monitor on
 Windows and macOS.
 
+`cl devices --json` prints the list as JSON, for scripts. To run one command on
+another computer over SSH:
+
+```sh
+cl run room-pc hostname
+cl run --user sam room-pc "dir /b"
+```
+
+Options go before the computer's name; everything after it is the command, in
+that computer's shell syntax. `cl run` ends with the command's exit code.
+Without `--user` it signs in with the user name saved in the launcher's
+Terminal, or else your SSH configuration. It needs the same SSH setup as the
+Terminal.
+
 `cl config --check` shows the encoders and decoders found on this computer.
 
 ### Power controls
@@ -572,8 +595,7 @@ cl power shutdown room-pc
 
 List connected monitors on this computer or a hosting device (indexes match
 `cl connect --monitor` / MCP `start_session`'s `monitor` argument). Arrange
-Choose Monitor topology with `status` / `refresh` / `identify` / `keep` /
-`revert`, and manage GPU-backed virtual displays with `cl monitors virtual`:
+Choose Monitor topology with `status` / `refresh` / `identify` / `keep` / `revert`:
 
 ```sh
 cl monitors list
@@ -582,10 +604,6 @@ cl monitors list room-pc --json
 cl monitors status room-pc
 cl monitors refresh room-pc
 cl monitors identify room-pc
-cl monitors virtual status room-pc
-cl monitors virtual add room-pc
-cl monitors virtual remove room-pc
-cl monitors virtual set-count 2 room-pc
 ```
 
 ### Phone power controls
@@ -598,14 +616,13 @@ cl monitors virtual set-count 2 room-pc
    The HTTP link uses the computer’s Tailscale IPv4 address, so MagicDNS and
    Tailscale DNS can be off. Tailscale’s WireGuard tunnel encrypts the traffic,
    and whois on the connection is the access check (same account, untagged device).
-4. Choose a computer on the **Power** tab. The panel shows whether that computer
-   is online, whether Computer Link is hosting, whether a desktop session is
-   busy, and light hardware readings (CPU, GPU, memory, power) while hosting.
-   Use Wake, Sleep, Restart or Shut down as needed. The **Monitors** tab shows
-   the host’s display layout and can add or remove GPU-backed virtual displays
-   when the host supports them. **Settings** holds the Wake-on-LAN MAC address
-   and Computer Link port. The UI stays on one fixed page per tab with no
-   scrolling. Any phone on your Tailscale account can open the panel. It is
+4. Each computer has its own page. Swipe sideways, or tap a name at the top, to
+   change computer. The page shows whether it is online, hosting or in use, a
+   picture of its screens, and light hardware readings (CPU, GPU, memory, power)
+   while hosting. Use Wake, Sleep, Restart or Shut down as needed. **Settings**
+   holds the Wake-on-LAN MAC address and Computer Link port. A desktop in use
+   shows its screens without pictures.
+   Any phone on your Tailscale account can open the panel. It is
    reachable only from this computer's Tailscale address, not from the LAN or
    the public internet.
 
@@ -613,15 +630,41 @@ For Sleep, Restart and Shut down, set up the power service with `cl config` on e
 target. It runs independently of desktop hosting. **Stop hosting** and
 **Host at sign-in** control desktop hosting and file transfers. To run the
 power service in the foreground, use `cl power-agent`. If the target uses
-a custom Computer Link port, enter it under **Connection settings**. If upgrading from
+a custom Computer Link port, enter it under **Settings** on its page. If upgrading from
 a build that served the phone panel through the desktop host, restart that
 old host once to release the TCP port.
 
 For Wake, open the panel on a second Computer Link computer that stays awake on the target’s LAN.
-Enter the target’s wired adapter MAC address under **Connection settings**.
+Enter the target’s wired adapter MAC address under **Settings** on its page.
 That relay sends the Wake-on-LAN packet, including when the phone is away from
 home. The relay's panel goes offline when the relay sleeps, restarts or shuts down.
 Run `cl config` on the relay if its firewall blocks TCP access to the host port.
+
+
+### Desktop on a phone or tablet
+
+Choose a computer in the phone panel and tap **Connect**, or tap the screen you
+want. The desktop opens in the browser: no app, certificate or pairing.
+Connecting takes over from whoever is using that computer's desktop, as it does
+from another computer.
+
+An iPhone starts with a **trackpad** under the picture and an iPad with **direct
+touch**. The trackpad button in the toolbar shows or hides the trackpad; while
+it's hidden, touch the picture itself.
+
+- **Trackpad:** drag one finger to move the pointer and tap to click. Tap, then
+  touch again and drag, to drag something.
+- **Direct touch:** tap to click there and swipe to scroll. Hold, then drag, to
+  drag something, or let go to right-click. An Apple Pencil draws.
+- In both, tap with two fingers to right-click, drag two fingers to scroll and
+  pinch to zoom.
+- **Keyboard** opens the device's own keyboard, with a row of the keys it lacks
+  above it. Tap **Ctrl**, **Alt**, **Shift** or **Win** once for the next key,
+  or twice to hold it.
+- **⋯** has shortcuts for that computer, such as Copy or Task Manager.
+- Add the panel to the Home Screen to use it without the browser's bars.
+
+Game controllers, the clipboard and files aren't available there yet.
 
 ### Clipboard sync
 
@@ -835,7 +878,8 @@ pressing Ctrl+Alt+Q ends the session, including during reconnection.
 use a hardware codec. In the launcher, the Mode switch (`Work` or `Game`) is
 saved per device. The FPS control (`Auto`, `60`, or `120`, also
 `--fps auto|60|120`) is saved per device too: Auto keeps the Game/hardware
-behavior above, 60 always asks for 60, and 120 asks for 120 when the viewer
+behavior above, but asks for 60 when this computer is on battery or its
+fastest screen is below 90 Hz. 60 always asks for 60, and 120 asks for 120 when the viewer
 has a hardware decoder. The host still clamps by path and mode.
 
 - **Work** focuses on crisp text and UI clarity and uses more of the link's
@@ -1012,7 +1056,6 @@ with your devices for you:
 | --- | --- |
 | `list_devices` | Lists your devices, as `cl devices` does |
 | `list_monitors` | Lists connected monitors on this computer or a hosting device, as `cl monitors list` does (optional `device`, `port`) |
-| `virtual_display` | Manages GPU virtual displays (`status`, `install`, `set_count`, `add`, `remove`, `set_gpu`), as `cl monitors virtual` does |
 | `send_files` | Sends files or folders to a device, as `cl send` does, with optional `to`, `verify` and `via` |
 | `get_files` | Downloads files or folders from a device, as `cl get` does, with optional `to` and `via` |
 | `sync_folder` | Syncs a folder to or from a device once, as `cl sync` does, with `direction` (`push` or `pull`), `delete`, `dry_run`, `exclude` and `via` |
@@ -1039,6 +1082,18 @@ pairing), the same as the terminal commands, so hosts still accept only your
 own devices. A session started by an agent logs to
 `agent-session-<device>.log` in Computer Link's data directory.
 
+Everything an agent sends to `cl mcp` is logged on the agent's computer. Run
+`cl mcp log` to see the newest 50 tool calls: the UTC time, the agent, the tool
+and its arguments, and whether it worked. `-n 200` shows more, `--all` adds
+messages that run no tool, such as `tools/list`, and `--json` prints JSON. A
+call with `no answer` is still running, or its agent quit first. The log is
+`mcp-commands.jsonl` in Computer Link's data directory. At 5 MiB it moves to
+`mcp-commands.1.jsonl` and a new one starts. It keeps arguments, including whole
+`run_command` command lines, so a password typed into a command ends up in it.
+On Linux and macOS only your account can read the file. Command output isn't
+logged. Terminal commands an agent runs itself, such as `cl send`, don't go
+through `cl mcp` and aren't in the log.
+
 `run_command` requires OpenSSH on the agent's computer and a working SSH
 login on the destination. Set up and verify that login using the destination's
 Tailscale IP before using the tool. The SSH host key must already be trusted,
@@ -1050,11 +1105,19 @@ For example, `{"device":"room-pc","program":"C:\\\\Windows\\\\System32\\\\notepa
 starts Notepad on room-pc.
 
 For example, `{"device":"room-pc","command":"hostname","user":"sam"}` runs
-`hostname` as `sam`. Omit `user` and `port` to use your SSH configuration for
-the Tailscale IP. `timeout_seconds` defaults to 20 and accepts 1–120. The tool
-returns up to 32 KiB each of stdout and stderr, with flags indicating when
-either was truncated. On timeout the tool closes its SSH connection. The remote
+`hostname` as `sam`. Without `user`, the tool uses the user name saved
+for that computer in the launcher's Terminal, or else your SSH configuration for
+the Tailscale IP. `timeout_seconds` defaults to 20 and accepts 1–570. The tool
+returns up to 32 KiB each of stdout and stderr: the first 8 KiB and the last
+24 KiB, with flags indicating when anything between was left out. On timeout
+the tool returns the output so far and closes its SSH connection. The remote
 command may still be running.
+
+Cancelling a tool call in the agent stops its transfer, sync or SSH connection,
+but a remote command may keep running. Tools refuse arguments they don't know,
+so a misspelled `dry_run` can't make a sync change files. If a host doesn't
+answer a `launch_app` request, the app may have started, so the tool says so
+instead of launching it again over SSH.
 
 ## Share internet over Ethernet
 
@@ -1292,6 +1355,13 @@ is not implemented on macOS yet.
 cargo test
 ```
 
+To measure what building costs, the way updates build it, run
+`scripts/bench-build.sh [FROM] [TO]` (Git Bash on Windows). It builds FROM with
+the `release-update` profile in a private checkout under `target/bench`, moves
+that checkout to TO and builds again, which is what an update from FROM to TO
+pays, and prints the times, the program's size and the release test times as
+one JSON line. FROM and TO default to `HEAD~1` and `HEAD`.
+
 To check that the Linux viewer draws statistics in the video borders and
 passes mouse input through, run:
 
@@ -1304,6 +1374,23 @@ pointer only when asked, run:
 
 ```sh
 cargo test --lib screen::xvfb -- --ignored --test-threads=1
+```
+
+To check Choose Monitor on a real X server without touching your own screen, start one nobody is looking at, with Xorg's `dummy`
+driver and `VideoRam 256000`, then run the test with its own data folder:
+
+```sh
+/usr/lib/xorg/Xorg :97 -config dummy.conf -noreset -novtswitch -sharevts &
+DISPLAY=:97 XDG_DATA_HOME=$(mktemp -d) COMPUTER_LINK_SPARE_X=1 \
+  cargo test --lib on_a_spare_x_server -- --ignored
+```
+
+To check that Windows accepts every set of the connected displays Choose
+Monitor could turn on, run this on a Windows computer with more than one
+display, whether or not they are on. It asks Windows without changing anything:
+
+```sh
+cargo test --lib windows_accepts_every_set_of_displays -- --ignored --nocapture
 ```
 
 To exercise desktop sessions end to end, start hosting on a second computer

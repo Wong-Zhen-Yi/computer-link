@@ -5,6 +5,7 @@
 //! for an untagged device owned by the same user. There is no separate browser
 //! enrollment step.
 
+mod desktop;
 mod status;
 
 use std::convert::Infallible;
@@ -31,8 +32,7 @@ use tokio::task::JoinSet;
 use tokio::time::timeout;
 
 use crate::proto::{self, DEFAULT_PORT, Power, Reply};
-use crate::virtual_display::{VirtualDisplayCommand, VirtualDisplayState};
-use crate::{client, hosting, net, peer, power, settings, tailnet, virtual_display};
+use crate::{client, hosting, net, peer, power, settings, tailnet};
 use status::{ComputerStatus, StatusReason};
 
 const AGENT_PATH: &str = "/power/agent";
@@ -105,7 +105,7 @@ async fn run_until_replaced(port: Option<u16>) -> Result<Option<crate::update::P
         match &program {
             Some(program) => loop {
                 tokio::time::sleep(hosting::LOOK_EVERY).await;
-                if program.replaced() && !crate::update::in_progress() {
+                if program.replaced() && !crate::update::in_progress() && !desktop::in_use() {
                     return;
                 }
             },
@@ -335,7 +335,7 @@ fn accepts_peer(ip: IpAddr) -> bool {
 async fn connection(stream: TcpStream, ip: IpAddr, site: Arc<Site>) -> Result<()> {
     let peer = tailnet::authorize(ip, site.owner).await?;
     let service = service_fn(|request| async {
-        Ok::<_, Infallible>(site.respond(request, &peer.device).await)
+        Ok::<_, Infallible>(site.respond(request, &peer.device, ip).await)
     });
     timeout(
         Duration::from_secs(60),
@@ -381,7 +381,7 @@ impl Site {
         }
     }
 
-    async fn respond(&self, request: Request<Incoming>, peer: &str) -> PhoneResponse {
+    async fn respond(&self, request: Request<Incoming>, peer: &str, ip: IpAddr) -> PhoneResponse {
         let headers = request.headers();
         if headers
             .get(header::HOST)
@@ -469,6 +469,46 @@ impl Site {
                 "text/css; charset=utf-8",
                 include_str!("../web/power/app.css"),
             ),
+            (&Method::GET, "/power/screens.js") => response(
+                StatusCode::OK,
+                "text/javascript; charset=utf-8",
+                include_str!("../web/power/screens.js"),
+            ),
+            (&Method::GET, "/power/base.css") => response(
+                StatusCode::OK,
+                "text/css; charset=utf-8",
+                include_str!("../web/power/base.css"),
+            ),
+            (&Method::GET, "/power/icon.png") => response(
+                StatusCode::OK,
+                "image/png",
+                include_bytes!("../chrome-extension/icons/128.png").as_slice(),
+            ),
+            (&Method::GET, "/power/desktop") => response(
+                StatusCode::OK,
+                "text/html; charset=utf-8",
+                include_str!("../web/power/desktop.html"),
+            ),
+            (&Method::GET, "/power/desktop.js") => response(
+                StatusCode::OK,
+                "text/javascript; charset=utf-8",
+                include_str!("../web/power/desktop.js"),
+            ),
+            (&Method::GET, "/power/desktop.css") => response(
+                StatusCode::OK,
+                "text/css; charset=utf-8",
+                include_str!("../web/power/desktop.css"),
+            ),
+            (&Method::POST, "/power/desktop/offer") => {
+                let offer = match json_within::<desktop::Offer>(request, 32 * 1024).await {
+                    Ok(offer) => offer,
+                    Err(e) => return message(StatusCode::BAD_REQUEST, &e.to_string()),
+                };
+                match self.desktop(offer, peer, ip).await {
+                    Ok(answer) => response(StatusCode::OK, "application/sdp", answer),
+                    Err(e) => message(StatusCode::BAD_REQUEST, &format!("{e:#}")),
+                }
+            }
             (&Method::GET, "/power/devices") => match self.devices().await {
                 Ok(devices) => response(
                     StatusCode::OK,
@@ -491,6 +531,20 @@ impl Site {
                     Err(e) => message(StatusCode::BAD_REQUEST, &format!("{e:#}")),
                 }
             }
+            (&Method::GET, "/power/picture") => {
+                let query = request.uri().query();
+                let (address, port) = match status::parse_status_query(query) {
+                    Ok(target) => target,
+                    Err(e) => return message(StatusCode::BAD_REQUEST, &e.to_string()),
+                };
+                match self
+                    .picture(address, port.get(), status::parse_screen(query))
+                    .await
+                {
+                    Ok(jpeg) => response(StatusCode::OK, "image/jpeg", jpeg),
+                    Err(e) => message(StatusCode::NOT_FOUND, &format!("{e:#}")),
+                }
+            }
             (&Method::POST, "/power/request") => {
                 let command = match json::<PowerRequest>(request).await {
                     Ok(command) => command,
@@ -498,21 +552,6 @@ impl Site {
                 };
                 match self.run_power(command, peer).await {
                     Ok(message_text) => message(StatusCode::OK, message_text),
-                    Err(e) => message(StatusCode::BAD_REQUEST, &format!("{e:#}")),
-                }
-            }
-            (&Method::POST, "/power/virtual-display") => {
-                let command = match json::<VirtualDisplayRequest>(request).await {
-                    Ok(command) => command,
-                    Err(e) => return message(StatusCode::BAD_REQUEST, &e.to_string()),
-                };
-                match self.run_virtual_display(command, peer).await {
-                    Ok(state) => response(
-                        StatusCode::OK,
-                        "application/json",
-                        serde_json::to_vec(&state)
-                            .expect("virtual display fields are serializable"),
-                    ),
                     Err(e) => message(StatusCode::BAD_REQUEST, &format!("{e:#}")),
                 }
             }
@@ -593,46 +632,33 @@ impl Site {
             load,
             hardware.as_ref(),
             probed.displays,
-            probed.virtual_display,
         ))
     }
 
-    async fn run_virtual_display(
-        &self,
-        request: VirtualDisplayRequest,
-        peer: &str,
-    ) -> Result<VirtualDisplayState> {
+    /// A picture of one of a computer's screens.
+    async fn picture(&self, address: Ipv4Addr, port: u16, screen: Option<u32>) -> Result<Vec<u8>> {
         let device = self
             .devices()
             .await?
             .into_iter()
-            .find(|d| d.address == IpAddr::V4(request.address))
+            .find(|d| d.address == IpAddr::V4(address))
             .context("Choose a computer on your Tailscale account.")?;
-        ensure!(device.online, "{} is offline on Tailscale.", device.name);
-        let command = request.command.into_proto()?;
+        ensure!(device.online, "That computer is offline.");
+        crate::preview::still(SocketAddr::new(device.address, port), screen).await
+    }
+
+    async fn desktop(&self, offer: desktop::Offer, peer: &str, phone: IpAddr) -> Result<String> {
+        let device = self
+            .devices()
+            .await?
+            .into_iter()
+            .find(|d| d.address == IpAddr::V4(offer.address))
+            .context("Choose a computer on your Tailscale account.")?;
         log::info!(
-            "{peer} requested virtual display {command:?} for {} from the phone panel",
+            "{peer} opened the desktop of {} from a browser",
             device.name
         );
-        if device.relay {
-            return virtual_display::execute(command);
-        }
-        let address = SocketAddr::new(device.address, request.port.get());
-        match peer::call_tailscale(
-            address,
-            proto::Request::VirtualDisplay(command),
-            Duration::from_secs(60),
-            b"phone virtual display done",
-        )
-        .await?
-        {
-            Some(Reply::VirtualDisplayState(state)) => Ok(state),
-            Some(Reply::Refused(reason)) => anyhow::bail!("{reason}"),
-            _ => anyhow::bail!(
-                "No virtual-display reply from {}. Update Computer Link on that computer if it is old.",
-                device.name
-            ),
-        }
+        desktop::start(offer, self.address.ip(), phone).await
     }
 
     async fn run_power(&self, request: PowerRequest, peer: &str) -> Result<&'static str> {
@@ -717,39 +743,6 @@ struct PowerRequest {
     port: NonZeroU16,
     action: PhoneAction,
     mac: Option<String>,
-}
-
-#[derive(Deserialize)]
-struct VirtualDisplayRequest {
-    address: Ipv4Addr,
-    port: NonZeroU16,
-    #[serde(flatten)]
-    command: PhoneVirtualCommand,
-}
-
-#[derive(Debug, Deserialize)]
-#[serde(tag = "action", rename_all = "snake_case")]
-enum PhoneVirtualCommand {
-    Status,
-    Install,
-    SetCount { count: u8 },
-}
-
-impl PhoneVirtualCommand {
-    fn into_proto(self) -> Result<VirtualDisplayCommand> {
-        Ok(match self {
-            Self::Status => VirtualDisplayCommand::Status,
-            Self::Install => VirtualDisplayCommand::Install,
-            Self::SetCount { count } => {
-                ensure!(
-                    count <= virtual_display::MAX,
-                    "at most {} virtual displays are allowed",
-                    virtual_display::MAX
-                );
-                VirtualDisplayCommand::SetCount { count }
-            }
-        })
-    }
 }
 
 #[derive(Deserialize, Serialize)]
@@ -857,9 +850,16 @@ fn valid_post(headers: &header::HeaderMap, origin: &str) -> bool {
 }
 
 async fn json<T: serde::de::DeserializeOwned>(request: Request<Incoming>) -> Result<T> {
+    json_within(request, 2048).await
+}
+
+async fn json_within<T: serde::de::DeserializeOwned>(
+    request: Request<Incoming>,
+    limit: usize,
+) -> Result<T> {
     let body = timeout(
         IO_TIMEOUT,
-        Limited::new(request.into_body(), 2048).collect(),
+        Limited::new(request.into_body(), limit).collect(),
     )
     .await
     .context("Request body timed out.")?
@@ -886,7 +886,7 @@ fn response(
         .header(header::X_FRAME_OPTIONS, "DENY")
         .header(
             header::CONTENT_SECURITY_POLICY,
-            "default-src 'none'; script-src 'self'; style-src 'self'; connect-src 'self'; base-uri 'none'; frame-ancestors 'none'; form-action 'none'",
+            "default-src 'none'; script-src 'self'; style-src 'self'; connect-src 'self'; img-src 'self'; base-uri 'none'; frame-ancestors 'none'; form-action 'none'",
         )
         .header(
             "permissions-policy",

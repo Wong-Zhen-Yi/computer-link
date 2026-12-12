@@ -49,6 +49,21 @@ impl Screen {
     }
 }
 
+/// The refresh rate of the fastest monitor, where this computer can say.
+pub fn fastest_hz() -> Option<u32> {
+    #[cfg(target_os = "linux")]
+    let rates = crate::randr::read(false)
+        .unwrap_or_default()
+        .into_iter()
+        .filter_map(|output| output.area)
+        .map(|area| area.mode.hz);
+    #[cfg(windows)]
+    let rates = crate::display_topology::active_rates().into_iter();
+    #[cfg(not(any(windows, target_os = "linux")))]
+    let rates = std::iter::empty::<f64>();
+    rates.map(|hz| hz.round() as u32).filter(|hz| *hz > 0).max()
+}
+
 /// A short label for launcher menus. Windows device paths like `\\.\DISPLAY2`
 /// become `Display 2`.
 pub fn friendly_name(screen: &HostDisplay) -> String {
@@ -186,57 +201,26 @@ pub fn list() -> Vec<Screen> {
 
 #[cfg(target_os = "linux")]
 fn list_connected() -> anyhow::Result<Vec<Screen>> {
-    use anyhow::Context;
-    use x11rb::connection::Connection;
-    use x11rb::protocol::randr::ConnectionExt as _;
-
-    let (conn, screen_num) = x11rb::connect(None).context("cannot open the X display")?;
-    let root = conn.setup().roots[screen_num].root;
-    let resources = conn
-        .randr_get_screen_resources_current(root)
-        .context("XRandR is unavailable")?
-        .reply()
-        .context("XRandR did not answer")?;
-    let primary = conn
-        .randr_get_output_primary(root)
-        .ok()
-        .and_then(|cookie| cookie.reply().ok())
-        .map(|reply| reply.output)
-        .unwrap_or(0);
-    let mut screens = Vec::new();
-    for output in resources.outputs {
-        let info = conn
-            .randr_get_output_info(output, resources.config_timestamp)?
-            .reply()?;
-        if info.connection != x11rb::protocol::randr::Connection::CONNECTED || info.crtc == 0 {
-            continue;
-        }
-        let crtc = conn
-            .randr_get_crtc_info(info.crtc, resources.config_timestamp)?
-            .reply()?;
-        if crtc.width == 0 || crtc.height == 0 {
-            continue;
-        }
-        let name = String::from_utf8_lossy(&info.name)
-            .trim_matches('\0')
-            .trim()
-            .to_string();
-        let index = screens.len() as u32;
-        screens.push(Screen {
-            index,
+    // Every output that is on the desktop. One can be on without the server
+    // calling it connected.
+    Ok(crate::randr::read(false)?
+        .into_iter()
+        .filter_map(|output| Some((output.area?, output.name, output.primary)))
+        .enumerate()
+        .map(|(index, (area, name, primary))| Screen {
+            index: index as u32,
             name: if name.is_empty() {
                 format!("Monitor {}", index + 1)
             } else {
                 name
             },
-            x: i32::from(crtc.x),
-            y: i32::from(crtc.y),
-            width: u32::from(crtc.width),
-            height: u32::from(crtc.height),
-            primary: output == primary,
-        });
-    }
-    Ok(screens)
+            x: area.x,
+            y: area.y,
+            width: area.width,
+            height: area.height,
+            primary,
+        })
+        .collect())
 }
 
 #[cfg(windows)]
@@ -298,7 +282,12 @@ fn list_connected() -> anyhow::Result<Vec<Screen>> {
             &found as *const Mutex<Vec<Screen>> as isize,
         );
     }
-    Ok(found.into_inner().unwrap_or_else(|e| e.into_inner()))
+    let screens = found.into_inner().unwrap_or_else(|e| e.into_inner());
+    if !screens.is_empty() {
+        return Ok(screens);
+    }
+    log::debug!("EnumDisplayMonitors returned no monitors; reading active CCD paths");
+    Ok(crate::display_topology::active_capture_screens())
 }
 
 /// The virtual screen `MOUSEEVENTF_ABSOLUTE` is normalized across.

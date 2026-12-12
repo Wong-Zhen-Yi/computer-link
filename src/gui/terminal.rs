@@ -7,6 +7,7 @@
 //! hidden it keeps draining output at exactly the last visible grid size, so
 //! closing and opening it never reflows the remote screen.
 
+use std::collections::HashMap;
 use std::net::IpAddr;
 
 use eframe::egui::{self, Key, KeyboardShortcut, Margin, Modifiers, RichText, Ui};
@@ -33,6 +34,9 @@ pub(super) struct Pane {
     pub(super) open: bool,
     /// Font zoom, changed with Ctrl+= / Ctrl+- / Ctrl+0.
     pub(super) zoom: f32,
+    /// The account to sign in as on each computer, by name. One without an
+    /// entry leaves it to OpenSSH's configuration.
+    pub(super) users: HashMap<String, String>,
     selected_ip: Option<IpAddr>,
     error: Option<String>,
     session: Option<Session>,
@@ -43,6 +47,7 @@ impl Default for Pane {
         Self {
             open: false,
             zoom: 1.0,
+            users: HashMap::new(),
             selected_ip: None,
             error: None,
             session: None,
@@ -83,13 +88,51 @@ impl Grid {
 }
 
 impl Pane {
-    pub(super) fn new(open: bool, zoom: Option<f32>) -> Self {
+    pub(super) fn new(open: bool, zoom: Option<f32>, users: HashMap<String, String>) -> Self {
         Self {
             open,
+            users,
             zoom: zoom
                 .filter(|z| z.is_finite())
                 .map_or(1.0, |z| z.clamp(*ZOOM_RANGE.start(), *ZOOM_RANGE.end())),
             ..Self::default()
+        }
+    }
+
+    fn user(&self, name: &str) -> Option<&str> {
+        self.users
+            .get(name)
+            .map(|user| user.trim())
+            .filter(|user| !user.is_empty())
+    }
+
+    /// Edits the account to sign in as. Enter connects with it.
+    fn user_field(&mut self, ui: &mut Ui, name: &str, ip: IpAddr) {
+        let mut user = self.users.get(name).cloned().unwrap_or_default();
+        let edit = ui
+            .add(
+                egui::TextEdit::singleline(&mut user)
+                    .id_salt(("terminal_user", ip))
+                    .hint_text("User name")
+                    .margin(Margin::symmetric(8, 4))
+                    .desired_width(100.0),
+            )
+            .on_hover_text(format!(
+                "The account to sign in to on {name}. Leave it empty to use your SSH \
+                 configuration. Press Enter to connect."
+            ));
+        if edit.changed() {
+            if user.trim().is_empty() {
+                self.users.remove(name);
+            } else {
+                self.users.insert(name.to_owned(), user);
+            }
+        }
+        if edit.lost_focus() && ui.input(|i| i.key_pressed(Key::Enter)) {
+            self.connect(ui.ctx(), name, ip);
+            if let Some(session) = &mut self.session {
+                session.want_focus = true;
+            }
         }
     }
 
@@ -197,6 +240,10 @@ impl Pane {
                             }
                         }
                     }
+                    // Not over a running shell, which connecting would end.
+                    if !running && let Some((name, ip)) = &again {
+                        self.user_field(ui, name, *ip);
+                    }
                 },
                 |_| {},
             );
@@ -229,7 +276,7 @@ impl Pane {
         self.error = None;
         // Keep focus in the terminal across a reconnect.
         let focused = self.has_focus(ctx);
-        self.session = match Session::start(ctx, name, ip, self.zoom) {
+        self.session = match Session::start(ctx, name, ip, self.user(name), self.zoom) {
             Ok(session) => Some(session),
             Err(error) => {
                 log::warn!("could not start SSH to {name} ({ip}): {error:#}");
@@ -269,7 +316,13 @@ impl Pane {
 }
 
 impl Session {
-    fn start(ctx: &egui::Context, name: &str, ip: IpAddr, zoom: f32) -> anyhow::Result<Self> {
+    fn start(
+        ctx: &egui::Context,
+        name: &str,
+        ip: IpAddr,
+        user: Option<&str>,
+        zoom: f32,
+    ) -> anyhow::Result<Self> {
         let ctx = ctx.clone();
         let config = TerminalConfig {
             font_size: FONT_SIZE,
@@ -279,7 +332,7 @@ impl Session {
             ..TerminalConfig::default()
         };
         let pty = PtyBackend::spawn_with_repaint(
-            ssh_config(ip),
+            ssh_config(ip, user),
             Box::new(move || {
                 ctx.request_repaint();
             }),
@@ -362,8 +415,16 @@ impl Session {
                 } else {
                     "Ctrl+= and Ctrl+- change the font size, Ctrl+0 resets it."
                 };
+                // ssh's own code for failing before the shell ran.
+                let failed = matches!(self.terminal.input_mut().try_wait(), Ok(Some(255)));
+                let help = if failed {
+                    "\nIf SSH could not connect, check that the computer runs an SSH \
+                     server. If it refused the sign-in, set its user name above."
+                } else {
+                    ""
+                };
                 let mut hover = format!(
-                    "{label}\nThe remote shell gets this terminal's size, \
+                    "{label}{help}\nThe remote shell gets this terminal's size, \
                      so full-screen programs fit it exactly.\n\
                      {zoom_hint}"
                 );
@@ -419,7 +480,7 @@ fn terminal_ip(node: &Node) -> Option<IpAddr> {
         .find(|&ip| is_tailnet_ip(ip))
 }
 
-fn ssh_config(ip: IpAddr) -> PtyConfig {
+fn ssh_config(ip: IpAddr, user: Option<&str>) -> PtyConfig {
     let ip = ip.to_string();
     let mut args: Vec<_> = [
         "-tt",
@@ -427,7 +488,10 @@ fn ssh_config(ip: IpAddr) -> PtyConfig {
         "-x",
         "-e",
         "none",
-        "-oStrictHostKeyChecking=yes",
+        // Asks in the terminal before trusting a computer ssh hasn't met, and
+        // refuses one whose key changed. Set here so that the user's own
+        // configuration can't turn the check off.
+        "-oStrictHostKeyChecking=ask",
         "-oConnectTimeout=10",
         // Notice a computer that went away instead of freezing the terminal
         // until TCP gives up, which can take many minutes.
@@ -445,6 +509,9 @@ fn ssh_config(ip: IpAddr) -> PtyConfig {
     .map(str::to_owned)
     .into();
     args.push(format!("-oHostName={ip}"));
+    if let Some(user) = user {
+        args.extend(["-l".to_owned(), user.to_owned()]);
+    }
     args.extend(["--".to_owned(), ip]);
     PtyConfig {
         shell: Some("ssh".into()),
@@ -477,7 +544,6 @@ mod tests {
             commit: None,
             can_update: false,
             displays: crate::proto::HostDisplays::default(),
-            virtual_display: false,
             choose_monitor: false,
         };
         assert!(can_open(&online));
@@ -507,15 +573,44 @@ mod tests {
     }
 
     #[test]
-    fn ssh_keeps_the_connection_checked_and_the_host_pinned() {
-        let config = ssh_config("100.64.0.1".parse().unwrap());
+    fn ssh_keeps_the_connection_checked() {
+        let config = ssh_config("100.64.0.1".parse().unwrap(), None);
         assert!(config.args.iter().any(|a| a == "-oServerAliveInterval=15"));
-        assert!(
-            config
-                .args
-                .iter()
-                .any(|a| a == "-oStrictHostKeyChecking=yes")
-        );
         assert_eq!(config.args.last().map(String::as_str), Some("100.64.0.1"));
+        // Without a chosen account, OpenSSH's own configuration decides.
+        assert!(!config.args.iter().any(|a| a == "-l"));
+    }
+
+    #[test]
+    fn a_first_connection_can_accept_the_host_key() {
+        // `yes` refused every computer ssh hadn't met, with no way to accept
+        // it from here. `ask` still refuses a key that changed.
+        let config = ssh_config("100.64.0.1".parse().unwrap(), None);
+        let checking: Vec<_> = config
+            .args
+            .iter()
+            .filter(|a| a.contains("StrictHostKeyChecking"))
+            .collect();
+        assert_eq!(checking, ["-oStrictHostKeyChecking=ask"]);
+    }
+
+    #[test]
+    fn ssh_signs_in_as_the_chosen_account() {
+        let config = ssh_config("100.64.0.1".parse().unwrap(), Some("wong remote box"));
+        let at = config.args.iter().position(|a| a == "-l").unwrap();
+        assert_eq!(config.args[at + 1], "wong remote box");
+        assert_eq!(config.args[at + 2], "--");
+    }
+
+    #[test]
+    fn accounts_are_kept_for_each_computer() {
+        let saved = HashMap::from([
+            ("room-pc".to_owned(), " wong remote box ".to_owned()),
+            ("rbn".to_owned(), "  ".to_owned()),
+        ]);
+        let pane = Pane::new(false, None, saved);
+        assert_eq!(pane.user("room-pc"), Some("wong remote box"));
+        assert_eq!(pane.user("rbn"), None);
+        assert_eq!(pane.user("other"), None);
     }
 }

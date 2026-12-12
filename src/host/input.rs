@@ -248,18 +248,27 @@ impl Injector {
         capture: Option<crate::displays::Area>,
     ) -> Result<(), ()> {
         use windows_sys::Win32::UI::Input::KeyboardAndMouse::{
-            MOUSEEVENTF_ABSOLUTE, MOUSEEVENTF_MOVE,
+            MOUSEEVENTF_ABSOLUTE, MOUSEEVENTF_MOVE, MOUSEEVENTF_VIRTUALDESK,
         };
-        let (dx, dy) = match capture {
+        // Without VIRTUALDESK, Windows spreads the coordinates over the
+        // primary monitor alone.
+        let (dx, dy, span) = match capture {
             Some(area) => {
-                crate::displays::windows_absolute(x, y, area, crate::displays::virtual_desktop())
+                let (dx, dy) = crate::displays::windows_absolute(
+                    x,
+                    y,
+                    area,
+                    crate::displays::virtual_desktop(),
+                );
+                (dx, dy, MOUSEEVENTF_VIRTUALDESK)
             }
             None => (
                 (x.clamp(0.0, 1.0) * 65535.0).round() as i32,
                 (y.clamp(0.0, 1.0) * 65535.0).round() as i32,
+                0,
             ),
         };
-        self.push_mouse(dx, dy, 0, MOUSEEVENTF_MOVE | MOUSEEVENTF_ABSOLUTE);
+        self.push_mouse(dx, dy, 0, MOUSEEVENTF_MOVE | MOUSEEVENTF_ABSOLUTE | span);
         Ok(())
     }
 

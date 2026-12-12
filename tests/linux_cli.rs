@@ -58,17 +58,27 @@ fn mcp_answers_over_stdio() {
         r#"{"jsonrpc":"2.0","id":1,"method":"initialize","params":{"protocolVersion":"2025-06-18","capabilities":{},"clientInfo":{"name":"test","version":"1"}}}"#,
         r#"{"jsonrpc":"2.0","method":"notifications/initialized"}"#,
         r#"{"jsonrpc":"2.0","id":2,"method":"tools/list"}"#,
+        // Fails before connecting to anything.
+        r#"{"jsonrpc":"2.0","id":3,"method":"tools/call","params":{"name":"nope","arguments":{"device":"pc"}}}"#,
+        "not json",
     ] {
         writeln!(stdin, "{message}").unwrap();
     }
+    // Closing stdin ends the server, so first wait for the call's result.
+    let log = home.path().join("data/computer-link/mcp-commands.jsonl");
+    assert!(wait_until(|| {
+        std::fs::read_to_string(&log).is_ok_and(|text| text.contains("unknown tool"))
+    }));
     drop(stdin);
     let output = child.wait_with_output().unwrap();
     assert!(output.status.success());
-    let lines: Vec<serde_json::Value> = String::from_utf8(output.stdout)
+    let mut lines: Vec<serde_json::Value> = String::from_utf8(output.stdout)
         .unwrap()
         .lines()
         .map(|line| serde_json::from_str(line).expect("stdout must hold only JSON-RPC"))
         .collect();
+    // The call runs on its own thread, so its answer can come at any point.
+    lines.retain(|line| line["id"] == 1 || line["id"] == 2);
     assert_eq!(lines.len(), 2, "{lines:?}");
     assert_eq!(lines[0]["result"]["protocolVersion"], "2025-06-18");
     assert_eq!(lines[1]["id"], 2);
@@ -86,14 +96,27 @@ fn mcp_answers_over_stdio() {
         .find(|tool| tool["name"] == "list_monitors")
         .unwrap();
     assert_eq!(monitors["inputSchema"]["type"], "object");
-    let virtual_display = tools
-        .iter()
-        .find(|tool| tool["name"] == "virtual_display")
-        .unwrap();
-    assert_eq!(
-        virtual_display["inputSchema"]["required"],
-        serde_json::json!(["action"])
+
+    // Everything the agent sent is in the log.
+    let show = |args: &[&str]| {
+        let output = cli(home.path(), BIN)
+            .args(["mcp", "log"])
+            .args(args)
+            .output()
+            .unwrap();
+        assert!(output.status.success());
+        String::from_utf8(output.stdout).unwrap()
+    };
+    let calls = show(&[]);
+    assert_eq!(calls.lines().count(), 1, "{calls}");
+    assert!(
+        calls.contains(r#"test 1  nope  {"device":"pc"}  FAILED"#),
+        "{calls}"
     );
+    let all = show(&["--all"]);
+    assert_eq!(all.lines().count(), 5, "{all}");
+    let json: serde_json::Value = serde_json::from_str(&show(&["--json"])).unwrap();
+    assert_eq!(json["result"]["ok"], false);
 }
 
 #[test]

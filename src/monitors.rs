@@ -2,8 +2,7 @@
 //! topology commands (`status` / `refresh` / `identify` / `keep` / `revert`).
 //!
 //! Local listing uses [`crate::displays::report`]. Remote listing probes the
-//! host over Tailscale (same path as the launcher). Virtual-display status is
-//! included when the host supports it. Topology apply stays in
+//! host over Tailscale (same path as the launcher). Topology apply stays in
 //! [`crate::display_topology`].
 
 use anyhow::{Context, Result};
@@ -11,16 +10,14 @@ use serde_json::{Value, json};
 
 use crate::display_topology;
 use crate::proto::{HostDisplay, HostDisplays};
-use crate::virtual_display::{self, VirtualDisplayCommand, VirtualDisplayState};
 use crate::{client, displays, net, proto};
 
-/// One listing of physical (and reported) monitors plus optional virtual state.
+/// One listing of a computer's monitors.
 #[derive(Debug, Clone)]
 pub struct Snapshot {
     /// Target label for agents: device name, or "this computer".
     pub target: String,
     pub displays: HostDisplays,
-    pub virtual_display: Option<VirtualDisplayState>,
     pub os: String,
     pub busy: bool,
 }
@@ -28,17 +25,13 @@ pub struct Snapshot {
 impl Snapshot {
     pub fn to_json(&self) -> Value {
         let screens: Vec<Value> = self.displays.screens.iter().map(screen_json).collect();
-        let mut body = json!({
+        json!({
             "target": self.target,
             "os": self.os,
             "busy": self.busy,
             "whole": self.displays.whole,
             "screens": screens,
-        });
-        if let Some(state) = &self.virtual_display {
-            body["virtual_display"] = virtual_json(state);
-        }
-        body
+        })
     }
 
     pub fn print_text(&self) {
@@ -60,29 +53,6 @@ impl Snapshot {
         if self.displays.whole {
             println!("whole=true (Linux X virtual screen can capture all)");
         }
-        if let Some(state) = &self.virtual_display {
-            println!(
-                "virtual: supported={} installed={} count={}/{} gpu={}",
-                state.supported,
-                state.installed,
-                state.count,
-                state.max,
-                if state.gpu.is_empty() {
-                    "(default)"
-                } else {
-                    state.gpu.as_str()
-                }
-            );
-            for display in &state.displays {
-                println!(
-                    "  virtual[{}] {}x{}@{}Hz",
-                    display.index, display.width, display.height, display.hz
-                );
-            }
-            if !state.message.is_empty() {
-                println!("{}", state.message);
-            }
-        }
     }
 }
 
@@ -96,23 +66,6 @@ fn screen_json(screen: &HostDisplay) -> Value {
         "width": screen.width,
         "height": screen.height,
         "primary": screen.primary,
-    })
-}
-
-fn virtual_json(state: &VirtualDisplayState) -> Value {
-    json!({
-        "supported": state.supported,
-        "installed": state.installed,
-        "count": state.count,
-        "max": state.max,
-        "gpu": state.gpu,
-        "displays": state.displays.iter().map(|d| json!({
-            "index": d.index,
-            "width": d.width,
-            "height": d.height,
-            "hz": d.hz,
-        })).collect::<Vec<_>>(),
-        "message": state.message,
     })
 }
 
@@ -139,23 +92,9 @@ pub async fn snapshot(device: Option<&str>, port: u16) -> Result<Snapshot> {
 
 async fn local_snapshot() -> Result<Snapshot> {
     let displays = displays::report();
-    let virtual_display =
-        match virtual_display::request(None, proto::DEFAULT_PORT, VirtualDisplayCommand::Status)
-            .await
-        {
-            Ok(state) if state.supported || state.count > 0 || !state.message.is_empty() => {
-                Some(state)
-            }
-            Ok(_) => None,
-            Err(e) => {
-                log::debug!("local virtual display status: {e:#}");
-                None
-            }
-        };
     Ok(Snapshot {
         target: "this computer".into(),
         displays,
-        virtual_display,
         os: std::env::consts::OS.into(),
         busy: false,
     })
@@ -175,22 +114,9 @@ async fn remote_snapshot(device: &str, port: u16) -> Result<Snapshot> {
         })?;
     endpoint.close(0u32.into(), b"monitors list done");
 
-    let virtual_display = if probed.virtual_display {
-        match virtual_display::request(Some(device), port, VirtualDisplayCommand::Status).await {
-            Ok(state) => Some(state),
-            Err(e) => {
-                log::debug!("virtual display status for {target}: {e:#}");
-                None
-            }
-        }
-    } else {
-        None
-    };
-
     Ok(Snapshot {
         target,
         displays: probed.displays,
-        virtual_display,
         os: probed.info.os,
         busy: probed.info.busy,
     })
@@ -238,11 +164,6 @@ pub enum Command {
         #[arg(long, default_value_t = proto::DEFAULT_PORT, value_parser = clap::value_parser!(u16).range(1..))]
         port: u16,
     },
-    /// GPU-backed virtual displays for headless gaming (up to four).
-    Virtual {
-        #[command(subcommand)]
-        command: virtual_display::Command,
-    },
 }
 
 impl Command {
@@ -280,7 +201,6 @@ impl Command {
                     .run()
                     .await
             }
-            Self::Virtual { command } => command.run().await,
         }
     }
 }
@@ -305,22 +225,5 @@ mod tests {
         assert_eq!(value["friendly_name"], "Display 2");
         assert_eq!(value["index"], 1);
         assert_eq!(value["width"], 2560);
-    }
-
-    #[test]
-    fn snapshot_json_omits_virtual_when_absent() {
-        let snap = Snapshot {
-            target: "room-pc".into(),
-            displays: HostDisplays {
-                screens: vec![],
-                whole: false,
-            },
-            virtual_display: None,
-            os: "windows".into(),
-            busy: false,
-        };
-        let value = snap.to_json();
-        assert_eq!(value["target"], "room-pc");
-        assert!(value.get("virtual_display").is_none());
     }
 }

@@ -174,7 +174,7 @@ fn readings(ui: &mut Ui, target: &str, snap: &Snapshot) {
     section_gap(ui);
     let mem_pct = ratio_pct(snap.memory_used, snap.memory_total);
     headline(ui, "Memory", &pct(mem_pct), theme::MUTED).on_hover_text(format!(
-        "Memory in use on {target}. On Linux this excludes cache that can be freed"
+        "Memory in use on {target}. This excludes cache that can be freed"
     ));
     figures(ui, &pair(snap.memory_used, snap.memory_total), "");
     bar(ui, ratio(snap.memory_used, snap.memory_total));
@@ -422,6 +422,8 @@ fn gpu_block(ui: &mut Ui, target: &str, gpu: &Gpu) {
             hardware::format_bytes(used),
             hardware::format_bytes(total)
         ),
+        // A Mac's GPU shares the computer's memory, so it has no total.
+        (Some(used), None) => hardware::format_bytes(used),
         _ => String::new(),
     };
     figures(ui, &pct(gpu.percent), &memory);

@@ -6,11 +6,17 @@
 //! available on the first. Whatever this computer doesn't expose is left unset.
 //!
 //! CPU usage comes from `/proc/stat` on Linux, `GetSystemTimes` on Windows and
-//! `host_statistics` on macOS. GPU readings come from `nvidia-smi`, and on
-//! Linux also from `amdgpu`. Disk temperatures come from the kernel's hardware
-//! monitors. Power prefers battery discharge (near whole-PC while unplugged),
+//! `host_statistics` on macOS. GPU readings come from `nvidia-smi`, and also
+//! from `amdgpu` on Linux, the graphics kernel on Windows and the I/O registry
+//! on macOS. `windows_sensors` and `macos_sensors` hold the rest of what those
+//! systems expose without administrator rights. Power prefers battery discharge (near whole-PC while unplugged),
 //! otherwise a best-guess wall estimate from the platform or CPU/memory/GPU
 //! sensors plus a fixed allowance for the rest of the machine and PSU loss.
+
+#[cfg(target_os = "macos")]
+mod macos_sensors;
+#[cfg(windows)]
+mod windows_sensors;
 
 use std::path::PathBuf;
 use std::process::{Command, Stdio};
@@ -30,6 +36,8 @@ const MAX_WATTS: f64 = 2_000.0;
 const UNMETERED_WATTS: f64 = 20.0;
 /// Typical consumer PSU efficiency used to turn component watts into wall draw.
 const PSU_EFFICIENCY: f64 = 0.88;
+/// A laptop's screen, drives and board, in place of [`UNMETERED_WATTS`].
+const PORTABLE_UNMETERED_WATTS: f64 = 8.0;
 /// Rough US residential average, used only for the dashboard's $/h guess.
 pub(crate) const DEFAULT_KWH_PRICE_USD: f64 = 0.15;
 /// How long a desktop session reuses the last GPU list and Activity list.
@@ -305,8 +313,14 @@ pub(crate) struct Sampler {
     /// Cleared when `nvidia-smi` can't run, so it isn't tried again.
     nvidia: bool,
     at: Option<Instant>,
+    #[cfg(target_os = "linux")]
     cpu_sensor: Option<PathBuf>,
+    #[cfg(windows)]
+    sensors: Option<windows_sensors::Sensors>,
+    #[cfg(target_os = "macos")]
+    sensors: Option<macos_sensors::Sensors>,
     activity: crate::activity::Tracker,
+    /// What `nvidia-smi` last reported.
     gpus_cache: Vec<Gpu>,
     gpus_at: Option<Instant>,
     processes_cache: Vec<HostProcess>,
@@ -330,7 +344,10 @@ impl Sampler {
             rapl: Vec::new(),
             nvidia: false,
             at: None,
+            #[cfg(target_os = "linux")]
             cpu_sensor: None,
+            #[cfg(any(windows, target_os = "macos"))]
+            sensors: None,
             activity: crate::activity::Tracker::default(),
             gpus_cache: Vec::new(),
             gpus_at: None,
@@ -378,36 +395,80 @@ impl Sampler {
             self.rapl = rapl_now;
             rates
         };
-        let package = package.or_else(hwmon_package_watts);
+        let sensors = self.read_sensors();
+        let package = package
+            .or(sensors.package_watts)
+            .or_else(hwmon_package_watts);
+        let dram = dram.or(sensors.dram_watts);
+        let psys = psys.or(sensors.psys_watts);
 
-        let gpus = self.gpu_rows(stretch);
+        let gpus = merge_gpus(sensors.gpus, self.nvidia_rows(stretch));
         let gpu_watts = sum_watts(gpus.iter().filter_map(|gpu| gpu.watts));
-        let power = combine_power(battery_watts(), psys, package, dram, gpu_watts);
+        let power = combine_power(
+            sensors.whole_watts,
+            psys,
+            package,
+            dram,
+            gpu_watts,
+            sensors.portable,
+        );
         let (memory_total, memory_used, swap_total, swap_used) = memory();
 
         Snapshot {
             cpu_percent,
-            cpu_celsius: cpu_celsius(&mut self.cpu_sensor),
-            cpu_ghz: cpu_ghz(),
+            cpu_celsius: sensors.cpu_celsius,
+            cpu_ghz: sensors.cpu_ghz,
             load_1: load_1(),
             memory_used,
             memory_total,
             swap_used,
             swap_total,
             gpus,
-            drives: drives(),
+            drives: with_internal_celsius(drives(), sensors.internal_disk_celsius),
             net_down,
             net_up,
             power_watts: power.watts,
             power_note: power.note,
             power_detail: power.detail,
-            fans: fans(),
+            fans: sensors.fans,
             uptime_secs: uptime(),
             processes: self.process_rows(stretch, memory_total),
         }
     }
 
-    fn gpu_rows(&mut self, stretch: bool) -> Vec<Gpu> {
+    fn read_sensors(&mut self) -> Sensors {
+        #[cfg(target_os = "linux")]
+        {
+            Sensors {
+                cpu_celsius: linux::cpu_celsius(&mut self.cpu_sensor),
+                cpu_ghz: linux::cpu_ghz(),
+                whole_watts: linux::battery_watts(),
+                fans: linux::fans(),
+                gpus: linux::amd_gpus(),
+                ..Sensors::default()
+            }
+        }
+        #[cfg(windows)]
+        {
+            if self.sensors.is_none() {
+                self.sensors = windows_sensors::Sensors::open();
+            }
+            let sensors = self.sensors.as_mut();
+            sensors.map(|sensors| sensors.read()).unwrap_or_default()
+        }
+        #[cfg(target_os = "macos")]
+        {
+            self.sensors
+                .get_or_insert_with(macos_sensors::Sensors::open)
+                .read()
+        }
+        #[cfg(not(any(target_os = "linux", target_os = "macos", windows)))]
+        {
+            Sensors::default()
+        }
+    }
+
+    fn nvidia_rows(&mut self, stretch: bool) -> Vec<Gpu> {
         if stretch
             && self
                 .gpus_at
@@ -415,7 +476,7 @@ impl Sampler {
         {
             return self.gpus_cache.clone();
         }
-        let gpus = gpus(&mut self.nvidia);
+        let gpus = nvidia_gpus(&mut self.nvidia);
         self.gpus_cache.clone_from(&gpus);
         self.gpus_at = Some(Instant::now());
         gpus
@@ -436,6 +497,46 @@ impl Sampler {
     }
 }
 
+/// What each system's own sensors reported. Linux reads RAPL and drive
+/// temperatures elsewhere.
+#[derive(Default)]
+#[cfg_attr(not(any(windows, target_os = "macos")), allow(dead_code))]
+struct Sensors {
+    cpu_celsius: Option<u8>,
+    cpu_ghz: Option<f32>,
+    /// Draw of the whole computer, where the battery system measures it.
+    whole_watts: Option<f64>,
+    package_watts: Option<f64>,
+    dram_watts: Option<f64>,
+    psys_watts: Option<f64>,
+    /// The computer runs on a battery, so it has no desktop board or PSU.
+    portable: bool,
+    internal_disk_celsius: Option<u8>,
+    gpus: Vec<Gpu>,
+    fans: Vec<Fan>,
+}
+
+/// `nvidia-smi` knows more about an NVIDIA GPU than the system does, so its
+/// rows replace the system's.
+fn merge_gpus(mut system: Vec<Gpu>, nvidia: Vec<Gpu>) -> Vec<Gpu> {
+    if !nvidia.is_empty() {
+        system.retain(|gpu| !gpu.name.to_ascii_lowercase().contains("nvidia"));
+    }
+    system.extend(nvidia);
+    system
+}
+
+/// Fills in a Mac's internal disk temperature.
+fn with_internal_celsius(mut drives: Vec<Drive>, celsius: Option<u8>) -> Vec<Drive> {
+    for drive in &mut drives {
+        if celsius.is_some() && (drive.mount == "/" || drive.mount.starts_with("/System/Volumes/"))
+        {
+            drive.celsius = celsius;
+        }
+    }
+    drives
+}
+
 struct Power {
     watts: Option<f64>,
     note: String,
@@ -448,19 +549,18 @@ struct Power {
 /// Discrete GPU watts are added on top of a platform reading — RAPL `psys`
 /// usually stops at the board and misses a plug-in GPU.
 fn combine_power(
-    battery: Option<f64>,
+    whole: Option<f64>,
     psys: Option<f64>,
     package: Option<f64>,
     dram: Option<f64>,
     gpu: Option<f64>,
+    portable: bool,
 ) -> Power {
-    if let Some(watts) = battery.filter(|w| *w > 0.0 && *w < MAX_WATTS) {
+    if let Some(watts) = whole.filter(|w| *w > 0.0 && *w < MAX_WATTS) {
         return Power {
             watts: Some(watts),
             note: "Whole PC".into(),
-            detail: "Power leaving the battery — close to what the whole computer draws while \
-                     it is not charging."
-                .into(),
+            detail: "What the whole computer draws, measured by its battery system.".into(),
         };
     }
 
@@ -491,7 +591,12 @@ fn combine_power(
         };
     }
 
-    let wall = (measured + UNMETERED_WATTS) / PSU_EFFICIENCY;
+    let (unmetered, rest) = if portable {
+        (PORTABLE_UNMETERED_WATTS, "the screen, drives and board")
+    } else {
+        (UNMETERED_WATTS, "drives, fans and the board")
+    };
+    let wall = (measured + unmetered) / PSU_EFFICIENCY;
     if !(0.0..MAX_WATTS).contains(&wall) {
         return Power {
             watts: None,
@@ -503,11 +608,11 @@ fn combine_power(
         watts: Some(wall),
         note: "Whole PC · estimate".into(),
         detail: format!(
-            "Best-guess wall draw from {} ({}) plus ~{:.0} W for drives, fans and the board, \
-             assuming a {:.0}% efficient PSU. Not a meter reading.",
+            "Best-guess wall draw from {} ({}) plus ~{:.0} W for {rest}, \
+             assuming a {:.0}% efficient power supply. Not a meter reading.",
             parts.join(" + "),
             format_watts(measured),
-            UNMETERED_WATTS,
+            unmetered,
             PSU_EFFICIENCY * 100.0
         ),
     }
@@ -666,14 +771,6 @@ fn energy_watts(prev: u64, now: u64, range: u64, secs: f64) -> Option<f64> {
     (watts < MAX_WATTS).then_some(watts)
 }
 
-fn gpus(nvidia: &mut bool) -> Vec<Gpu> {
-    let mut found = Vec::new();
-    #[cfg(target_os = "linux")]
-    found.extend(linux::amd_gpus());
-    found.extend(nvidia_gpus(nvidia));
-    found
-}
-
 fn nvidia_gpus(enabled: &mut bool) -> Vec<Gpu> {
     if !*enabled {
         return Vec::new();
@@ -784,6 +881,151 @@ fn metric(text: &str) -> Option<f64> {
         return None;
     }
     text.parse().ok()
+}
+
+/// A believable temperature. Sensors that aren't wired up read 0 or less.
+#[cfg(any(windows, target_os = "macos", test))]
+fn celsius(degrees: f64) -> Option<u8> {
+    (1.0..125.0)
+        .contains(&degrees)
+        .then(|| degrees.round() as u8)
+}
+
+/// Windows thermal zones report tenths of a kelvin.
+#[cfg(any(windows, test))]
+fn deci_kelvin(value: f64) -> Option<u8> {
+    celsius(value / 10.0 - 273.15)
+}
+
+/// The adapter in a GPU counter's name, such as
+/// `pid_4_luid_0x00000000_0x0000d1a2_phys_0_eng_0_engtype_3d`.
+#[cfg(any(windows, test))]
+fn luid_in(name: &str) -> Option<u64> {
+    let mut parts = name.split_once("luid_0x")?.1.split('_');
+    let high = u64::from_str_radix(parts.next()?, 16).ok()?;
+    let low = u64::from_str_radix(parts.next()?.strip_prefix("0x")?, 16).ok()?;
+    Some((high << 32) | low)
+}
+
+#[cfg(any(windows, test))]
+#[derive(Default)]
+struct Energy {
+    package: Option<f64>,
+    dram: Option<f64>,
+    psys: Option<f64>,
+}
+
+/// Watts from the `Energy Meter` counters, which are in milliwatts. The
+/// package meter already includes the per-core ones.
+#[cfg(any(windows, test))]
+fn windows_energy(meters: &[(String, f64)]) -> Energy {
+    let sum = |suffix: &str| {
+        let wanted = meters.iter().filter(|(name, _)| name.ends_with(suffix));
+        // A meter reads exactly zero until its first interval ends.
+        sum_watts(wanted.map(|(_, mw)| mw / 1000.0).filter(|w| *w > 0.0))
+    };
+    Energy {
+        package: sum("_pkg"),
+        dram: sum("_dram"),
+        psys: sum("_psys"),
+    }
+}
+
+/// `"key"=value` or `"key" = value` in `ioreg` output.
+#[cfg(any(target_os = "macos", test))]
+fn ioreg_value<'a>(text: &'a str, key: &str) -> Option<&'a str> {
+    let rest = text.split_once(&format!("\"{key}\""))?.1.trim_start();
+    let rest = rest.strip_prefix('=')?.trim_start();
+    Some(match rest.strip_prefix('"') {
+        Some(quoted) => quoted.split('"').next()?,
+        None => rest.split([',', '}', '\n']).next()?.trim(),
+    })
+}
+
+/// The GPUs in `ioreg -rc IOAccelerator`. Apple silicon GPUs share the
+/// computer's memory, so there is no total.
+#[cfg(any(target_os = "macos", test))]
+fn parse_mac_gpu(text: &str) -> Vec<Gpu> {
+    text.split("+-o ")
+        .skip(1)
+        .filter_map(|entry| {
+            let stats = entry
+                .lines()
+                .find(|l| l.contains("\"PerformanceStatistics\""))?;
+            let number = |key| ioreg_value(stats, key)?.parse::<u64>().ok();
+            let name = ioreg_value(entry, "model").unwrap_or("GPU");
+            let name = name.trim_start_matches(['<', '"']).trim_end_matches('>');
+            Some(Gpu {
+                name: name.to_owned(),
+                percent: number("Device Utilization %").map(|n| percent(n as f64)),
+                celsius: None,
+                memory_used: number("In use system memory"),
+                memory_total: None,
+                watts: None,
+            })
+        })
+        .collect()
+}
+
+/// Whole-computer watts from `ioreg -rn AppleSmartBattery`.
+#[cfg(any(target_os = "macos", test))]
+fn parse_mac_power(text: &str) -> Option<f64> {
+    // Negative numbers are printed as unsigned 64-bit.
+    let number = |key| Some(ioreg_value(text, key)?.parse::<u64>().ok()? as i64);
+    let load = number("SystemLoad").map(|mw| mw as f64 / 1000.0);
+    load.filter(|w| *w > 0.0 && *w < MAX_WATTS).or_else(|| {
+        let discharge = -(number("Amperage")? as f64) * number("Voltage")? as f64 / 1e6;
+        (discharge > 0.0 && discharge < MAX_WATTS).then_some(discharge)
+    })
+}
+
+/// A CPU cluster's clock steps in GHz, from the `pmgr` device tree entry. Each
+/// is a little-endian frequency followed by a voltage.
+#[cfg(any(target_os = "macos", test))]
+fn clock_table(text: &str, key: &str) -> Vec<f64> {
+    let Some(hex) = ioreg_value(text, key) else {
+        return Vec::new();
+    };
+    let hex = hex.trim_start_matches('<').trim_end_matches('>').as_bytes();
+    let steps: Vec<f64> = hex
+        .as_chunks::<16>()
+        .0
+        .iter()
+        .filter_map(|step| {
+            let step = std::str::from_utf8(&step[..8]).ok()?;
+            Some(f64::from(u32::from_str_radix(step, 16).ok()?.swap_bytes()))
+        })
+        .filter(|hz| *hz > 0.0)
+        .collect();
+    // Macs before the M4 count in Hz, and later ones in kHz.
+    let unit = if steps.iter().all(|step| *step < 1e8) {
+        1e6
+    } else {
+        1e9
+    };
+    steps.into_iter().map(|step| step / unit).collect()
+}
+
+/// A core's clock steps, and the time it spent in each named state.
+#[cfg(any(target_os = "macos", test))]
+type CoreStates<'a> = (&'a [f64], Vec<(String, i64)>);
+
+/// The average busy clock of cores, given each one's clock steps and the time
+/// it spent in each state. The busy states follow the idle ones in step order.
+#[cfg(any(target_os = "macos", test))]
+fn residency_ghz(cores: &[CoreStates]) -> Option<f32> {
+    let (mut time, mut sum) = (0.0, 0.0);
+    for (steps, states) in cores {
+        let busy = states
+            .iter()
+            .filter(|(name, _)| !matches!(name.as_str(), "IDLE" | "DOWN" | "OFF"));
+        for (step, (_, ticks)) in steps.iter().zip(busy) {
+            let ticks = (*ticks).max(0) as f64;
+            time += ticks;
+            sum += ticks * step;
+        }
+    }
+    (time > 0.0).then_some((sum / time) as f32)
 }
 
 /// `nvidia-smi` reports memory in MiB.
@@ -1172,35 +1414,16 @@ fn cpu_times() -> Option<CpuTimes> {
     None
 }
 
-fn cpu_celsius(cached: &mut Option<PathBuf>) -> Option<u8> {
-    #[cfg(target_os = "linux")]
-    {
-        linux::cpu_celsius(cached)
-    }
-    #[cfg(not(target_os = "linux"))]
-    {
-        let _ = cached;
-        None
-    }
-}
-
-fn cpu_ghz() -> Option<f32> {
-    #[cfg(target_os = "linux")]
-    {
-        linux::cpu_ghz()
-    }
-    #[cfg(not(target_os = "linux"))]
-    {
-        None
-    }
-}
-
 fn load_1() -> Option<f32> {
     #[cfg(target_os = "linux")]
     {
         linux::load_1()
     }
-    #[cfg(not(target_os = "linux"))]
+    #[cfg(target_os = "macos")]
+    {
+        macos::load_1()
+    }
+    #[cfg(not(any(target_os = "linux", target_os = "macos")))]
     {
         None
     }
@@ -1284,28 +1507,6 @@ fn hwmon_package_watts() -> Option<f64> {
     #[cfg(not(target_os = "linux"))]
     {
         None
-    }
-}
-
-fn battery_watts() -> Option<f64> {
-    #[cfg(target_os = "linux")]
-    {
-        linux::battery_watts()
-    }
-    #[cfg(not(target_os = "linux"))]
-    {
-        None
-    }
-}
-
-fn fans() -> Vec<Fan> {
-    #[cfg(target_os = "linux")]
-    {
-        linux::fans()
-    }
-    #[cfg(not(target_os = "linux"))]
-    {
-        Vec::new()
     }
 }
 
@@ -1837,7 +2038,10 @@ mod windows {
                 disk: format!("{letter}:"),
                 used: total.saturating_sub(free.min(total)),
                 total,
-                celsius: None,
+                // Removable drives rarely answer, and asking can be slow.
+                celsius: (kind == 3)
+                    .then(|| super::windows_sensors::drive_celsius(letter))
+                    .flatten(),
             });
         }
         finish_drives(&mut drives);
@@ -1901,11 +2105,41 @@ mod macos {
         let Some(total) = sysctl_u64(c"hw.memsize").filter(|total| *total > 0) else {
             return (None, None, None, None);
         };
-        let (Some(page), Some(free_pages)) = (page_size(), vm_free_pages()) else {
-            return (Some(total), None, None, None);
+        let used = used_pages()
+            .zip(page_size())
+            .map(|(pages, page)| pages.saturating_mul(page).min(total));
+        let swap = swap();
+        (
+            Some(total),
+            used,
+            swap.map(|(total, _)| total),
+            swap.map(|(_, used)| used),
+        )
+    }
+
+    /// Total and used bytes.
+    fn swap() -> Option<(u64, u64)> {
+        // xsw_usage: total, available, used, then page size and encryption.
+        let mut usage = [0u64; 4];
+        let mut len = std::mem::size_of_val(&usage);
+        // SAFETY: `usage` is writable and `len` is its size.
+        let rc = unsafe {
+            libc::sysctlbyname(
+                c"vm.swapusage".as_ptr(),
+                usage.as_mut_ptr().cast(),
+                &mut len,
+                std::ptr::null_mut(),
+                0,
+            )
         };
-        let free = free_pages.saturating_mul(page).min(total);
-        (Some(total), Some(total.saturating_sub(free)), None, None)
+        (rc == 0 && len >= 24).then_some((usage[0], usage[2]))
+    }
+
+    pub(super) fn load_1() -> Option<f32> {
+        let mut load = [0f64; 1];
+        // SAFETY: `load` has room for the one average asked for.
+        let count = unsafe { libc::getloadavg(load.as_mut_ptr(), 1) };
+        (count == 1).then_some(load[0] as f32)
     }
 
     fn sysctl_u64(name: &std::ffi::CStr) -> Option<u64> {
@@ -1927,23 +2161,27 @@ mod macos {
     fn page_size() -> Option<u64> {
         unsafe extern "C" {
             fn mach_host_self() -> u32;
-            fn host_page_size(host: u32, size: *mut u32) -> i32;
+            fn host_page_size(host: u32, size: *mut usize) -> i32;
         }
-        let mut size = 0u32;
+        let mut size = 0usize;
         // SAFETY: `size` is writable.
         let rc = unsafe { host_page_size(mach_host_self(), &mut size) };
-        (rc == 0 && size > 0).then_some(u64::from(size))
+        (rc == 0 && size > 0).then_some(size as u64)
     }
 
-    fn vm_free_pages() -> Option<u64> {
+    /// Pages in use, the way Activity Monitor counts them: app memory, wired
+    /// memory and compressed memory, but not cached files.
+    fn used_pages() -> Option<u64> {
         const HOST_VM_INFO64: i32 = 4;
         unsafe extern "C" {
             fn mach_host_self() -> u32;
             fn host_statistics64(host: u32, flavor: i32, info: *mut u32, count: *mut u32) -> i32;
         }
-        let mut counts = [0u32; 4];
+        // vm_statistics64. The kernel refuses a buffer too short for its first
+        // revision, so leave room to spare.
+        let mut counts = [0u32; 64];
         let mut count = counts.len() as u32;
-        // SAFETY: `counts` has `count` elements. Only the leading free-page field is read.
+        // SAFETY: `counts` has `count` elements. It fills what it has.
         let rc = unsafe {
             host_statistics64(
                 mach_host_self(),
@@ -1952,7 +2190,12 @@ mod macos {
                 &mut count,
             )
         };
-        (rc == 0 && count >= 1).then_some(u64::from(counts[0]))
+        if rc != 0 || count < 36 {
+            return None;
+        }
+        let pages = |index: usize| u64::from(counts[index]);
+        let (wired, purgeable, compressed, internal) = (pages(3), pages(22), pages(32), pages(35));
+        Some(internal.saturating_sub(purgeable) + wired + compressed)
     }
 
     pub(super) fn uptime() -> Option<u64> {
@@ -2059,9 +2302,8 @@ mod tests {
             ..Sampler::default()
         };
         let snap = sampler.sample_paced(true);
-        assert_eq!(snap.gpus.len(), 1);
-        assert_eq!(snap.gpus[0].name, "cached");
-        assert_eq!(snap.gpus[0].percent, Some(7));
+        let cached = snap.gpus.iter().find(|gpu| gpu.name == "cached");
+        assert_eq!(cached.unwrap().percent, Some(7));
         assert_eq!(snap.processes.len(), 1);
         assert_eq!(snap.processes[0].name, "cached-proc");
 
@@ -2157,28 +2399,106 @@ NVIDIA GeForce RTX 3060, 12, 59.50, 888, 12288, 51.19
 
     #[test]
     fn power_prefers_battery_then_estimates_wall_draw() {
-        let battery = combine_power(Some(30.0), Some(40.0), Some(10.0), None, Some(20.0));
+        let battery = combine_power(Some(30.0), Some(40.0), Some(10.0), None, Some(20.0), false);
         assert_eq!(battery.note, "Whole PC");
         assert!((battery.watts.unwrap() - 30.0).abs() < 0.01);
 
         // Platform 40 W + GPU 20 W + 20 W unmetered, at 88% PSU → 90.9 W.
-        let platform = combine_power(None, Some(40.0), Some(10.0), None, Some(20.0));
+        let platform = combine_power(None, Some(40.0), Some(10.0), None, Some(20.0), false);
         assert_eq!(platform.note, "Whole PC · estimate");
         assert!((platform.watts.unwrap() - 90.909).abs() < 0.1);
         assert!(platform.detail.contains("platform + GPU"));
 
         // CPU 10 + memory 2 + GPU 20 + 20 unmetered / 0.88 → 59.1 W.
-        let parts = combine_power(None, None, Some(10.0), Some(2.0), Some(20.0));
+        let parts = combine_power(None, None, Some(10.0), Some(2.0), Some(20.0), false);
         assert_eq!(parts.note, "Whole PC · estimate");
         assert!((parts.watts.unwrap() - 59.091).abs() < 0.1);
         assert!(parts.detail.contains("CPU package + memory + GPU"));
 
-        let gpu = combine_power(None, None, None, None, Some(51.0));
+        let gpu = combine_power(None, None, None, None, Some(51.0), false);
         assert_eq!(gpu.note, "Whole PC · estimate");
         assert!((gpu.watts.unwrap() - 80.682).abs() < 0.1);
 
-        let none = combine_power(None, None, None, None, None);
+        let none = combine_power(None, None, None, None, None, false);
         assert!(none.watts.is_none());
+    }
+
+    #[test]
+    fn a_laptop_estimate_allows_less_for_unmetered_parts() {
+        // Package 10 W + 8 W unmetered, at 88% → 20.5 W.
+        let power = combine_power(None, None, Some(10.0), None, None, true);
+        assert!((power.watts.unwrap() - 20.455).abs() < 0.1);
+        assert!(power.detail.contains("screen"));
+    }
+
+    #[test]
+    fn system_rows_give_way_to_nvidia_smi() {
+        let gpu = |name: &str| Gpu {
+            name: name.into(),
+            percent: None,
+            celsius: None,
+            memory_used: None,
+            memory_total: None,
+            watts: None,
+        };
+        let system = || vec![gpu("Intel(R) UHD Graphics"), gpu("NVIDIA RTX 4060")];
+        let merged = merge_gpus(system(), vec![gpu("NVIDIA GeForce RTX 4060")]);
+        let names: Vec<_> = merged.iter().map(|gpu| gpu.name.as_str()).collect();
+        assert_eq!(names, ["Intel(R) UHD Graphics", "NVIDIA GeForce RTX 4060"]);
+        assert_eq!(merge_gpus(system(), Vec::new()).len(), 2);
+    }
+
+    #[test]
+    fn windows_counters_parse() {
+        let name = "pid_4_luid_0x00000001_0x0000d1a2_phys_0_eng_0_engtype_3d";
+        assert_eq!(luid_in(name), Some(0x1_0000_d1a2));
+        assert_eq!(luid_in("_total"), None);
+        assert_eq!(deci_kelvin(3131.5), Some(40));
+        assert_eq!(deci_kelvin(0.0), None);
+        let energy = windows_energy(&[
+            ("rapl_package0_core0_core".into(), 7_000.0),
+            ("rapl_package0_pkg".into(), 15_000.0),
+            ("rapl_package0_dram".into(), 0.0),
+            ("_total".into(), 0.0),
+        ]);
+        assert_eq!(energy.package, Some(15.0));
+        assert_eq!(energy.dram, None);
+        assert_eq!(energy.psys, None);
+    }
+
+    #[test]
+    fn mac_registry_entries_parse() {
+        let gpus = parse_mac_gpu(
+            "+-o AGXAcceleratorG14G  <class AGXAcceleratorG14G>\n      \
+             \"PerformanceStatistics\" = {\"In use system memory (driver)\"=0,\
+             \"Device Utilization %\"=20,\"In use system memory\"=583073792}\n      \
+             \"model\" = \"Apple M2\"\n",
+        );
+        assert_eq!(gpus.len(), 1);
+        assert_eq!(gpus[0].name, "Apple M2");
+        assert_eq!(gpus[0].percent, Some(20));
+        assert_eq!(gpus[0].memory_used, Some(583_073_792));
+
+        let battery = "\"Voltage\" = 12000\n\"Amperage\" = 18446744073709551116\n";
+        assert!((parse_mac_power(battery).unwrap() - 6.0).abs() < 0.01);
+        let telemetry =
+            "\"PowerTelemetryData\" = {\"AccumulatedSystemLoad\"=9,\"SystemLoad\"=5054}\n";
+        assert!((parse_mac_power(telemetry).unwrap() - 5.054).abs() < 0.001);
+
+        // 600 MHz and 1.2 GHz, in Hz.
+        let pmgr = "\"voltage-states1-sram\" = <0046c32316030000008c864716030000>\n";
+        let steps = clock_table(pmgr, "voltage-states1-sram");
+        assert_eq!(steps, [0.6, 1.2]);
+        let state = |name: &str, ticks| (name.to_owned(), ticks);
+        let states = vec![
+            state("DOWN", 5),
+            state("IDLE", 90),
+            state("V0P1", 10),
+            state("V1P0", 30),
+        ];
+        let ghz = residency_ghz(&[(&steps, states)]).unwrap();
+        assert!((ghz - 1.05).abs() < 0.001);
+        assert_eq!(residency_ghz(&[]), None);
     }
 
     #[test]

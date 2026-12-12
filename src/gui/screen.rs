@@ -14,10 +14,13 @@ use crate::display_topology;
 use crate::displays;
 use crate::lan::Route;
 use crate::preview::{self, Status};
-use crate::virtual_display;
 
 /// Without news from the host for this long, the picture is marked as old.
 const STALE: Duration = Duration::from_secs(4);
+
+/// How long this computer's own layout is reused between paints. Reading it
+/// opens an X connection, and hovering the card paints at the display's rate.
+const LOCAL_DISPLAYS_FOR: Duration = Duration::from_secs(2);
 
 fn local_os_name() -> String {
     if cfg!(windows) {
@@ -191,8 +194,7 @@ impl Gui {
             }
             local = self.is_local_topology_target(&target) && !target.is_empty();
             choose = mode == ScreenMode::ChooseMonitor;
-            let (displays, os, virtual_capable, topology_capable) =
-                self.screen_host_info(&target, local);
+            let (displays, os, topology_capable) = self.screen_host_info(&target, local);
 
             let least = if available || (local && choose) {
                 120.0
@@ -203,14 +205,7 @@ impl Gui {
             if choose {
                 let (rect, _) =
                     ui.allocate_exact_size(vec2(ui.available_width(), picture), Sense::hover());
-                self.choose_monitor_well(
-                    ui,
-                    rect,
-                    &target,
-                    &displays,
-                    &os,
-                    (virtual_capable, topology_capable),
-                );
+                self.choose_monitor_well(ui, rect, &target, &displays, &os, topology_capable);
                 return;
             }
             let sense = if shown && can_connect {
@@ -258,11 +253,23 @@ impl Gui {
         });
     }
 
+    /// This computer's monitors, read at most once per [`LOCAL_DISPLAYS_FOR`].
+    fn local_displays(&mut self) -> crate::proto::HostDisplays {
+        if let Some((at, displays)) = &self.local_displays
+            && at.elapsed() < LOCAL_DISPLAYS_FOR
+        {
+            return displays.clone();
+        }
+        let displays = displays::report();
+        self.local_displays = Some((std::time::Instant::now(), displays.clone()));
+        displays
+    }
+
     fn screen_host_info(
-        &self,
+        &mut self,
         target: &str,
         local: bool,
-    ) -> (crate::proto::HostDisplays, String, bool, bool) {
+    ) -> (crate::proto::HostDisplays, String, bool) {
         if local {
             let os = {
                 let tailnet = self.tailnet.lock().unwrap();
@@ -273,12 +280,7 @@ impl Gui {
                     .filter(|os| !os.is_empty())
                     .unwrap_or_else(local_os_name)
             };
-            return (
-                displays::report(),
-                os,
-                virtual_display::supported(),
-                display_topology::supported(),
-            );
+            return (self.local_displays(), os, display_topology::supported());
         }
         let tailnet = self.tailnet.lock().unwrap();
         let device = tailnet
@@ -292,11 +294,6 @@ impl Gui {
             device
                 .map(|device| device.node.os.clone())
                 .unwrap_or_default(),
-            device.is_some_and(|device| {
-                device.virtual_display
-                    || device.node.os.eq_ignore_ascii_case("windows")
-                    || device.node.os.eq_ignore_ascii_case("linux")
-            }),
             device.is_some_and(|device| device.choose_monitor),
         )
     }
@@ -571,7 +568,6 @@ mod tests {
                 commit: None,
                 can_update: false,
                 displays: crate::proto::HostDisplays::default(),
-                virtual_display: false,
                 choose_monitor: true,
             }]
             .into();

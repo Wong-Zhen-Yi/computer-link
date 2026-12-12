@@ -31,9 +31,6 @@ pub(crate) struct ComputerStatus {
     pub hardware: Option<HostHardwareView>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub displays: Option<HostDisplays>,
-    /// Host reported GPU-backed virtual-display support on Probe.
-    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
-    pub virtual_display: bool,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub reason: Option<StatusReason>,
 }
@@ -72,7 +69,6 @@ pub(crate) fn status_offline() -> ComputerStatus {
         load: None,
         hardware: None,
         displays: None,
-        virtual_display: false,
         reason: Some(StatusReason::Offline),
     }
 }
@@ -87,7 +83,6 @@ pub(crate) fn status_unreachable(online: bool, reason: StatusReason) -> Computer
         load: None,
         hardware: None,
         displays: None,
-        virtual_display: false,
         reason: Some(reason),
     }
 }
@@ -99,7 +94,6 @@ pub(crate) fn status_reachable(
     load: Option<HostLoad>,
     hardware: Option<&HostHardware>,
     displays: HostDisplays,
-    virtual_display: bool,
 ) -> ComputerStatus {
     ComputerStatus {
         online: true,
@@ -110,7 +104,6 @@ pub(crate) fn status_reachable(
         load,
         hardware: hardware.map(HostHardwareView::from_host),
         displays: Some(displays),
-        virtual_display,
         reason: None,
     }
 }
@@ -137,6 +130,13 @@ pub(crate) fn parse_status_query(query: Option<&str>) -> Result<(Ipv4Addr, NonZe
     Ok((address, port))
 }
 
+/// The screen asked for, if any: its index in `HostDisplays`.
+pub(crate) fn parse_screen(query: Option<&str>) -> Option<u32> {
+    query?
+        .split('&')
+        .find_map(|pair| pair.strip_prefix("screen=")?.parse().ok())
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -150,7 +150,6 @@ mod tests {
         assert_eq!(json["reason"], "offline");
         assert!(json.get("load").is_none());
         assert!(json.get("displays").is_none());
-        assert!(json.get("virtual_display").is_none());
     }
 
     #[test]
@@ -182,15 +181,21 @@ mod tests {
             }),
             Some(&hardware),
             displays,
-            true,
         );
         let json = serde_json::to_value(status).unwrap();
         assert_eq!(json["busy"], true);
         assert_eq!(json["load"]["cpu_percent"], 10);
         assert_eq!(json["hardware"]["power_note"], "note");
         assert_eq!(json["displays"]["screens"][0]["name"], "HDMI-0");
-        assert_eq!(json["virtual_display"], true);
         assert!(json.get("reason").is_none());
+    }
+
+    #[test]
+    fn parse_screen_reads_an_optional_index() {
+        assert_eq!(parse_screen(Some("address=100.64.0.1&screen=2")), Some(2));
+        assert_eq!(parse_screen(Some("address=100.64.0.1")), None);
+        assert_eq!(parse_screen(Some("screen=x")), None);
+        assert_eq!(parse_screen(None), None);
     }
 
     #[test]

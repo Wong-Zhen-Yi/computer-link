@@ -1,4 +1,4 @@
-//! Choose Monitor well: host display layout, topology controls, and virtual GPU displays.
+//! Choose Monitor well: host display layout and topology controls.
 
 use eframe::egui::{
     self, Color32, ComboBox, CornerRadius, Rect, RichText, Sense, Stroke, StrokeKind, Ui, Vec2,
@@ -8,19 +8,14 @@ use eframe::egui::{
 use super::task::PollState;
 use super::widgets::{self, Button, Kind};
 use super::{Gui, theme};
-#[cfg(test)]
-use crate::display_topology::TopologyPreset;
 use crate::display_topology::{
     self, DisplayCommand, DisplayModeInfo, DisplayPosition, DisplayState, TopologyMonitor,
 };
 use crate::proto::HostDisplays;
-use crate::virtual_display::{
-    self, VirtualDisplayCommand, VirtualDisplayInfo, VirtualDisplayState,
-};
 
 impl Gui {
     /// Paints Choose Monitor into the Screen card well.
-    /// `capabilities` is `(virtual_display, choose_monitor)` from the device probe.
+    /// `topology_capable` is the device probe's `choose_monitor`.
     pub(super) fn choose_monitor_well(
         &mut self,
         ui: &mut Ui,
@@ -28,9 +23,8 @@ impl Gui {
         target: &str,
         displays: &HostDisplays,
         os: &str,
-        capabilities: (bool, bool),
+        topology_capable: bool,
     ) {
-        self.poll_virtual_display(ui.ctx());
         self.poll_display_topology(ui.ctx());
         if !target.is_empty() {
             self.poll_pending_countdown(ui.ctx(), target);
@@ -67,7 +61,7 @@ impl Gui {
         if let Some(pending) = sticky {
             let mut sticky_ui = ui.new_child(
                 egui::UiBuilder::new()
-                    .max_rect(sticky_rect)
+                    .max_rect(sticky_rect.shrink2(vec2(12.0, 0.0)))
                     .layout(egui::Layout::top_down(egui::Align::Min)),
             );
             sticky_ui.set_clip_rect(sticky_rect);
@@ -82,7 +76,7 @@ impl Gui {
 
         let mut child = ui.new_child(
             egui::UiBuilder::new()
-                .max_rect(scroll_rect)
+                .max_rect(scroll_rect.shrink2(vec2(12.0, 0.0)))
                 .layout(egui::Layout::top_down(egui::Align::Min)),
         );
         child.set_clip_rect(scroll_rect);
@@ -98,7 +92,9 @@ impl Gui {
                 mouse_wheel: true,
             })
             .show(&mut child, |ui| {
-                self.choose_monitor_body(ui, target, displays, os, capabilities);
+                ui.add_space(10.0);
+                self.choose_monitor_body(ui, target, displays, os, topology_capable);
+                ui.add_space(10.0);
             });
     }
 
@@ -108,12 +104,13 @@ impl Gui {
         target: &str,
         pending: &crate::display_topology::PendingChange,
     ) {
-        let busy = self.display_topology_job.is_running();
+        let busy = self.topology_command_running();
+        let seconds = self.pending_seconds(pending);
         ui.horizontal(|ui| {
             let title = if pending.delayed {
-                format!("Switching preset in {}s", pending.seconds)
+                format!("Switching preset in {seconds}s")
             } else {
-                format!("Keep this change? {}s", pending.seconds)
+                format!("Keep this change? {seconds}s")
             };
             ui.label(RichText::new(title).color(theme::AMBER));
             ui.add_enabled_ui(!busy, |ui| {
@@ -152,19 +149,15 @@ impl Gui {
         target: &str,
         displays: &HostDisplays,
         os: &str,
-        capabilities: (bool, bool),
+        topology_capable: bool,
     ) {
-        let (virtual_capable, topology_capable) = capabilities;
         let local = self.is_local_topology_target(target);
         let can_topology = topology_capable || (local && display_topology::supported());
         if can_topology && self.display_topology_for != target {
             self.refresh_display_topology(ui.ctx(), target.to_owned());
         }
-        if virtual_capable && self.virtual_display_for != target {
-            self.refresh_virtual_display(ui.ctx(), target.to_owned());
-        }
 
-        // Never paint another device's topology/virtual state onto this target.
+        // Never paint another device's topology onto this target.
         let topology = if can_topology
             && self.display_topology_for == target
             && let Some(state) = &self.display_topology
@@ -173,23 +166,12 @@ impl Gui {
         } else {
             synthesize_topology(displays, os)
         };
-        let virtual_state = if virtual_capable
-            && self.virtual_display_for == target
-            && let Some(state) = &self.virtual_display
-        {
-            state.clone()
-        } else {
-            VirtualDisplayState::default()
-        };
-        self.note_virtual_physical_baseline(target, displays, &virtual_state);
-        let baseline = self.virtual_physical_baseline.get(target).copied();
-        let monitors = compose_monitors(displays, &virtual_state, &topology, baseline);
-        let topology_ready = can_topology && self.display_topology_for == target;
+        let monitors = compose_monitors(displays, &topology);
+        let topology_ready =
+            can_topology && self.display_topology_for == target && self.display_topology.is_some();
         let mutable = topology.mutable && topology_ready;
         let pending_change = topology_ready && topology.pending.is_some();
-        let topology_busy = self.display_topology_job.is_running()
-            || (can_topology && self.display_topology_for != target)
-            || (can_topology && self.display_topology.is_none());
+        let topology_busy = self.topology_busy(target, can_topology);
         let editable = mutable && !topology_busy && !pending_change;
         if !editable {
             self.layout_drag = None;
@@ -235,7 +217,7 @@ impl Gui {
                 {
                     format!(
                         "Capturing {} — click to switch capture, drag to rearrange.",
-                        monitor.short_label()
+                        monitor.label
                     )
                 } else if displays.whole {
                     "Capturing all displays — click to choose capture, drag to rearrange.".into()
@@ -249,7 +231,7 @@ impl Gui {
             {
                 format!(
                     "Capturing {} — click another display to switch.",
-                    monitor.short_label()
+                    monitor.label
                 )
             } else if displays.whole {
                 "Capturing all displays — click one to capture only that screen.".into()
@@ -324,7 +306,7 @@ impl Gui {
                             .on_hover_text(if enabled {
                                 "Capture only this screen when you Connect"
                             } else {
-                                "Waiting for the host to report this virtual display"
+                                "This screen is not in the host's capture list yet"
                             })
                             .clicked()
                         {
@@ -414,123 +396,28 @@ impl Gui {
                 }
             });
             if topology_busy {
-                ui.add(egui::Spinner::new().size(14.0));
+                ui.add(widgets::Spinner::default());
             }
         });
 
         if !topology.message.is_empty() {
-            ui.label(RichText::new(&topology.message).small().color(theme::MUTED));
+            let color = if topology.preset_failed() {
+                theme::AMBER
+            } else {
+                theme::MUTED
+            };
+            ui.label(RichText::new(&topology.message).small().color(color));
         }
 
-        let cards = arrange_cards(&monitors, &topology.monitors);
-        let active_count = cards
-            .iter()
-            .filter(|card| match card {
-                ArrangeCard::Physical(monitor) => monitor.active,
-                ArrangeCard::Virtual { topology, .. } => {
-                    topology.as_ref().is_none_or(|monitor| monitor.active)
-                }
-            })
-            .count();
-        for (i, card) in cards.iter().enumerate() {
-            match card {
-                ArrangeCard::Physical(monitor) => {
-                    self.display_card(ui, target, monitor, i, (editable, mutable), active_count);
-                }
-                ArrangeCard::Virtual {
-                    layout,
-                    topology,
-                    index,
-                    can_remove,
-                } => {
-                    self.virtual_card(
-                        ui,
-                        target,
-                        &VirtualCardRef {
-                            layout,
-                            topology: topology.as_ref(),
-                            index: *index,
-                            can_remove: *can_remove,
-                            state: &virtual_state,
-                        },
-                        (editable, mutable),
-                        active_count,
-                    );
-                }
-            }
-        }
-
-        let virtual_busy = self.virtual_display_job.is_running();
-        if virtual_capable {
-            ui.horizontal(|ui| {
-                ui.add_enabled_ui(!virtual_busy && virtual_state.count < virtual_state.max, |ui| {
-                    if ui
-                        .add(
-                            Button::new("Add virtual display")
-                                .kind(Kind::Outline)
-                                .height(28.0),
-                        )
-                        .on_hover_text(format!(
-                            "Add one virtual display (at most {} total monitors on this computer)",
-                            virtual_display::TOTAL_MAX
-                        ))
-                        .clicked()
-                    {
-                        self.virtual_display_command(
-                            ui.ctx(),
-                            target.to_owned(),
-                            VirtualDisplayCommand::SetCount {
-                                count: virtual_state
-                                    .count
-                                    .saturating_add(1)
-                                    .min(virtual_state.max),
-                            },
-                        );
-                    }
-                });
-                if !virtual_state.installed {
-                    ui.add_enabled_ui(!virtual_busy, |ui| {
-                        if ui
-                            .add(
-                                Button::new("Install driver")
-                                    .kind(Kind::Outline)
-                                    .height(28.0),
-                            )
-                            .on_hover_text(
-                                "Install Computer Link's virtual display driver (Windows may ask for administrator permission)",
-                            )
-                            .clicked()
-                        {
-                            self.virtual_display_command(
-                                ui.ctx(),
-                                target.to_owned(),
-                                VirtualDisplayCommand::Install,
-                            );
-                        }
-                    });
-                }
-                if virtual_busy {
-                    ui.add(egui::Spinner::new().size(14.0));
-                }
-            });
+        // Until the host's topology arrives, the panels stand in for it.
+        let cards: Vec<TopologyMonitor> = if topology.monitors.is_empty() {
+            monitors.iter().map(LayoutMonitor::as_topology).collect()
         } else {
-            ui.label(
-                RichText::new(
-                    "This host's Computer Link build does not support virtual displays yet. Update it, or use a Windows/Linux host.",
-                )
-                .small()
-                .color(theme::AMBER),
-            );
-        }
-        if let Some(err) = &self.virtual_display_error {
-            ui.label(RichText::new(err).small().color(theme::AMBER));
-        }
-        if virtual_capable && !virtual_state.message.is_empty() {
-            ui.label(
-                RichText::new(&virtual_state.message)
-                    .small()
-                    .color(theme::MUTED),
-            );
+            topology.monitors.clone()
+        };
+        let active_count = cards.iter().filter(|monitor| monitor.active).count();
+        for (i, monitor) in cards.iter().enumerate() {
+            self.display_card(ui, target, monitor, i, (editable, mutable), active_count);
         }
 
         ui.add_space(6.0);
@@ -584,7 +471,7 @@ impl Gui {
                         "Cycle to the next preset that can run (Ctrl+Shift+M on the host)",
                     )
                     .clicked()
-                    && let Some(next) = next_preset(&topology)
+                    && let Some(next) = topology.next_preset().map(str::to_owned)
                 {
                     self.display_topology_command(
                         ui.ctx(),
@@ -812,262 +699,96 @@ impl Gui {
             });
     }
 
-    fn virtual_card(
-        &mut self,
-        ui: &mut Ui,
-        target: &str,
-        card: &VirtualCardRef<'_>,
-        access: (bool, bool),
-        active_count: usize,
-    ) {
-        let VirtualCardRef {
-            layout,
-            topology,
-            index,
-            can_remove,
-            state,
-        } = *card;
-        let (editable, mutable) = access;
-        let busy = self.virtual_display_job.is_running();
-        let saved = state.displays.iter().find(|display| display.index == index);
-        let (width, height, hz) =
-            if let Some(monitor) = topology.filter(|monitor| monitor.active && monitor.width > 0) {
-                (
-                    monitor.width,
-                    monitor.height,
-                    if monitor.hz > 0 {
-                        monitor.hz
-                    } else {
-                        saved.map(|display| display.hz).unwrap_or(60)
-                    },
-                )
-            } else {
-                (
-                    layout.width,
-                    layout.height,
-                    saved.map(|display| display.hz).unwrap_or(60),
-                )
-            };
-        let native_width = topology
-            .map(|monitor| monitor.native_width)
-            .unwrap_or(layout.width);
-        let native_height = topology
-            .map(|monitor| monitor.native_height)
-            .unwrap_or(layout.height);
-        let modes = virtual_modes_for(width, height, hz, topology);
-        egui::Frame::new()
-            .fill(theme::PANEL)
-            .stroke(Stroke::new(1.0, theme::LINE))
-            .corner_radius(CornerRadius::same(6))
-            .inner_margin(egui::Margin::symmetric(10, 10))
-            .show(ui, |ui| {
-                ui.horizontal(|ui| {
-                    let number = topology
-                        .map(|monitor| monitor.number)
-                        .filter(|number| *number > 0)
-                        .or((layout.layout_number > 0).then_some(layout.layout_number))
-                        .unwrap_or((index as u32).saturating_add(1));
-                    ui.label(
-                        RichText::new(format!("{number}"))
-                            .font(theme::semibold(16.0))
-                            .color(theme::ACCENT),
-                    );
-                    ui.vertical(|ui| {
-                        ui.label(
-                            RichText::new(layout.short_label())
-                                .font(theme::semibold(12.5))
-                                .color(theme::TEXT),
-                        );
-                        let mut meta = String::from("Virtual");
-                        if let Some(monitor) = topology {
-                            if !monitor.connection.is_empty() {
-                                meta.push_str(" · ");
-                                meta.push_str(&monitor.connection);
-                            }
-                            if monitor.primary {
-                                meta.push_str(" · Primary");
-                            }
-                        } else {
-                            meta.push_str(" · Waiting for the host");
-                        }
-                        ui.label(RichText::new(meta).small().color(theme::MUTED));
-                    });
-                    if let Some(monitor) = topology {
-                        ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                            let last_on = monitor.active && active_count <= 1;
-                            let mut on = monitor.active;
-                            let switch_label = if on { "On" } else { "Off" };
-                            let locked_reason = if !mutable {
-                                "Arranging displays needs a Windows or Linux host"
-                            } else if last_on {
-                                "At least one display must stay on"
-                            } else {
-                                "Wait for the current change to finish"
-                            };
-                            ui.add_enabled_ui(editable && !last_on, |ui| {
-                                let response = ui
-                                    .add(widgets::switch(&mut on, switch_label))
-                                    .on_disabled_hover_text(locked_reason);
-                                if response.changed() {
-                                    let mut paths: Vec<String> = self
-                                        .display_topology
-                                        .as_ref()
-                                        .map(|s| {
-                                            s.monitors
-                                                .iter()
-                                                .filter(|m| {
-                                                    if m.path == monitor.path {
-                                                        on
-                                                    } else {
-                                                        m.active
-                                                    }
-                                                })
-                                                .map(|m| m.path.clone())
-                                                .collect()
-                                        })
-                                        .unwrap_or_default();
-                                    if paths.is_empty() && on {
-                                        paths.push(monitor.path.clone());
-                                    }
-                                    self.display_topology_command(
-                                        ui.ctx(),
-                                        target.to_owned(),
-                                        DisplayCommand::Selection { paths },
-                                    );
-                                }
-                            });
-                        });
-                    }
-                });
-
-                if topology.is_none() {
-                    ui.label(
-                        RichText::new("Waiting for the host to report this virtual display.")
-                            .small()
-                            .color(theme::MUTED),
-                    );
-                } else if topology.is_some_and(|monitor| !monitor.active) {
-                    ui.label(
-                        RichText::new(if mutable {
-                            "Standby · enable this screen to change its settings."
-                        } else {
-                            "Standby"
-                        })
-                        .small()
-                        .color(theme::MUTED),
-                    );
-                    if native_width > 0 {
-                        ui.label(
-                            RichText::new(format!("Native {native_width} × {native_height}"))
-                                .small()
-                                .color(theme::MUTED),
-                        );
-                    }
-                    self.virtual_remove_button(ui, target, can_remove, busy, state);
-                    return;
-                }
-
-                if let Some(mode) = paint_mode_combos(
-                    ui,
-                    ("virtual", target, index),
-                    ModeFields {
-                        width,
-                        height,
-                        hz,
-                        native_width,
-                        native_height,
-                    },
-                    &modes,
-                    !busy,
-                ) {
-                    self.virtual_display_command(
-                        ui.ctx(),
-                        target.to_owned(),
-                        VirtualDisplayCommand::SetMode {
-                            index,
-                            width: mode.width,
-                            height: mode.height,
-                            hz: mode.hz,
-                        },
-                    );
-                }
-                self.virtual_remove_button(ui, target, can_remove, busy, state);
-            });
-    }
-
-    fn virtual_remove_button(
-        &mut self,
-        ui: &mut Ui,
-        target: &str,
-        can_remove: bool,
-        busy: bool,
-        state: &VirtualDisplayState,
-    ) {
-        if !can_remove {
-            return;
-        }
-        ui.add_enabled_ui(!busy && state.count > 0, |ui| {
-            if ui
-                .add(Button::new("Remove").kind(Kind::Outline).height(28.0))
-                .on_hover_text("Remove this virtual display")
-                .clicked()
-            {
-                self.virtual_display_command(
-                    ui.ctx(),
-                    target.to_owned(),
-                    VirtualDisplayCommand::SetCount {
-                        count: state.count.saturating_sub(1),
-                    },
-                );
-            }
-        });
-    }
-
     fn poll_display_topology(&mut self, ctx: &egui::Context) {
         match self.display_topology_job.poll_state() {
             PollState::Ready(Ok(state)) => {
+                let now = std::time::Instant::now();
+                self.display_topology_polling = false;
+                let before = self.display_topology.replace(state);
                 self.display_mode_inflight = None;
-                self.display_topology = Some(state);
                 self.display_topology_error = None;
+                self.display_topology_at = Some(now);
+                self.display_topology_checked = Some(now);
+                let after = self.display_topology.as_ref();
+                let moved = before
+                    .as_ref()
+                    .zip(after)
+                    .is_some_and(|(before, after)| layout_changed(before, after));
+                if moved {
+                    // Connect sends a screen's position in the probed list, so
+                    // an old list would capture the wrong screen.
+                    self.local_displays = None;
+                    self.refresh(ctx.clone(), true);
+                }
                 ctx.request_repaint();
             }
-            PollState::Ready(Err(e)) => {
-                self.display_mode_inflight = None;
-                self.display_topology_error = Some(format!("{e:#}"));
-                ctx.request_repaint();
-            }
-            PollState::Pending | PollState::Closed => {}
+            PollState::Ready(Err(e)) => self.display_topology_failed(ctx, format!("{e:#}")),
+            PollState::Closed => self.display_topology_failed(
+                ctx,
+                "The display request stopped before it finished. Refresh to try again.".into(),
+            ),
+            PollState::Pending => {}
         }
+    }
+
+    fn display_topology_failed(&mut self, ctx: &egui::Context, error: String) {
+        self.display_mode_inflight = None;
+        self.display_topology_polling = false;
+        self.display_topology_checked = Some(std::time::Instant::now());
+        self.display_topology_error = Some(error);
+        ctx.request_repaint();
+    }
+
+    /// A topology request the person made is running. A countdown poll is not
+    /// one, and must never take Keep and Undo away.
+    fn topology_command_running(&self) -> bool {
+        self.display_topology_job.is_running() && !self.display_topology_polling
+    }
+
+    /// Whether the topology controls wait for an answer. A failed first read
+    /// doesn't count: Refresh has to stay usable, or one timeout leaves the
+    /// card spinning until another device is selected.
+    fn topology_busy(&self, target: &str, can_topology: bool) -> bool {
+        self.topology_command_running()
+            || (can_topology
+                && (self.display_topology_for != target
+                    || (self.display_topology.is_none() && self.display_topology_error.is_none())))
+    }
+
+    /// Seconds left on the shown countdown, by this computer's clock.
+    fn pending_seconds(&self, pending: &crate::display_topology::PendingChange) -> u32 {
+        seconds_left(
+            pending.seconds,
+            self.display_topology_at
+                .map_or(std::time::Duration::ZERO, |at| at.elapsed()),
+        )
     }
 
     /// Keep the Keep/Undo countdown label live while the host timer runs.
     fn poll_pending_countdown(&mut self, ctx: &egui::Context, target: &str) {
         if self.display_topology_job.is_running() {
-            ctx.request_repaint_after(std::time::Duration::from_millis(200));
+            ctx.request_repaint_after(COUNTDOWN_REPAINT);
             return;
         }
         if self.display_topology_for != target {
-            self.display_topology_status_at = None;
             return;
         }
-        let pending = self
+        let Some(pending) = self
             .display_topology
             .as_ref()
-            .and_then(|state| state.pending.as_ref());
-        let Some(pending) = pending else {
-            self.display_topology_status_at = None;
+            .and_then(|state| state.pending.as_ref())
+        else {
             return;
         };
-        let _ = pending;
-        let now = std::time::Instant::now();
-        let due = self
-            .display_topology_status_at
-            .is_none_or(|at| now.duration_since(at) >= std::time::Duration::from_millis(400));
-        if due {
-            self.display_topology_status_at = Some(now);
+        let wait = countdown_poll_after(self.pending_seconds(pending));
+        if self
+            .display_topology_checked
+            .is_none_or(|at| at.elapsed() >= wait)
+        {
             self.display_topology_command(ctx, target.to_owned(), DisplayCommand::Status);
+            self.display_topology_polling = true;
         }
-        ctx.request_repaint_after(std::time::Duration::from_millis(200));
+        ctx.request_repaint_after(COUNTDOWN_REPAINT);
     }
 
     fn request_display_mode(&mut self, ctx: &egui::Context, target: &str, mode: DisplayCommand) {
@@ -1124,16 +845,19 @@ impl Gui {
         if self.display_topology_for != target {
             self.display_topology = None;
             self.display_mode_inflight = None;
-            self.display_topology_status_at = None;
+            self.display_topology_at = None;
+            self.display_topology_checked = None;
             self.identify_until = None;
         }
         self.display_topology_for = target.clone();
         self.display_topology_error = None;
+        self.display_topology_polling = false;
         let port = self.remote_port;
         let local = self.is_local_topology_target(&target);
         self.display_topology_job = super::task::BgTask::spawn(self.rt.handle(), ctx, async move {
             if local {
-                return display_topology::execute(command);
+                return tokio::task::spawn_blocking(move || display_topology::execute(command))
+                    .await?;
             }
             let (addr, _) = crate::client::resolve(&target, port).await?;
             match crate::peer::call_tailscale(
@@ -1152,101 +876,36 @@ impl Gui {
             }
         });
     }
+}
 
-    fn poll_virtual_display(&mut self, ctx: &egui::Context) {
-        match self.virtual_display_job.poll_state() {
-            PollState::Ready(Ok(state)) => {
-                let refresh_displays = self.virtual_display_needs_probe;
-                self.virtual_display_needs_probe = false;
-                self.virtual_display = Some(state);
-                self.virtual_display_error = None;
-                if refresh_displays {
-                    self.refresh(ctx.clone(), true);
-                }
-                ctx.request_repaint();
-            }
-            PollState::Ready(Err(e)) => {
-                self.virtual_display_needs_probe = false;
-                self.virtual_display_error = Some(format!("{e:#}"));
-                ctx.request_repaint();
-            }
-            PollState::Pending | PollState::Closed => {}
-        }
-    }
+/// How often the countdown label is redrawn.
+const COUNTDOWN_REPAINT: std::time::Duration = std::time::Duration::from_millis(250);
 
-    fn refresh_virtual_display(&mut self, ctx: &egui::Context, target: String) {
-        self.virtual_display_command(ctx, target, VirtualDisplayCommand::Status);
-    }
+/// Seconds left on a countdown the host reported `age` ago.
+fn seconds_left(reported: u32, age: std::time::Duration) -> u32 {
+    reported.saturating_sub(u32::try_from(age.as_secs()).unwrap_or(u32::MAX))
+}
 
-    /// Remember how many probed screens are physical for this device.
-    fn note_virtual_physical_baseline(
-        &mut self,
-        target: &str,
-        displays: &HostDisplays,
-        virtual_state: &VirtualDisplayState,
-    ) {
-        let screens = displays.screens.len();
-        if virtual_state.count == 0 {
-            self.virtual_physical_baseline
-                .insert(target.to_owned(), screens);
-            return;
-        }
-        if self.virtual_physical_baseline.contains_key(target) {
-            return;
-        }
-        // Cold start with virtuals already active: only infer a baseline when
-        // the host says those virtuals are actually in the probe.
-        if virtuals_likely_in_probe(virtual_state, screens) {
-            let base = screens.saturating_sub(virtual_state.count as usize);
-            self.virtual_physical_baseline
-                .insert(target.to_owned(), base);
-        }
-    }
+/// How long after the last answer to ask the host about its countdown again.
+/// The label runs on this computer's clock, so a poll only has to notice a
+/// Keep or Undo made elsewhere, and then the end. Each one is a new connection.
+fn countdown_poll_after(seconds_left: u32) -> std::time::Duration {
+    std::time::Duration::from_secs(if seconds_left == 0 { 1 } else { 5 })
+}
 
-    fn virtual_display_command(
-        &mut self,
-        ctx: &egui::Context,
-        target: String,
-        command: VirtualDisplayCommand,
-    ) {
-        if self.virtual_display_for != target {
-            self.virtual_display = None;
-        }
-        self.virtual_display_for = target.clone();
-        self.virtual_display_error = None;
-        self.virtual_display_needs_probe = !matches!(command, VirtualDisplayCommand::Status);
-        let port = self.remote_port;
-        let me = {
-            let tailnet = self.tailnet.lock().unwrap();
-            tailnet
-                .me
-                .as_ref()
-                .map(|node| node.short_name().to_ascii_lowercase())
-        };
-        let local = me.as_deref() == Some(target.to_ascii_lowercase().as_str())
-            || target.eq_ignore_ascii_case(super::THIS_COMPUTER)
-            || target.is_empty();
-        self.virtual_display_job = super::task::BgTask::spawn(self.rt.handle(), ctx, async move {
-            if local {
-                return virtual_display::execute(command);
-            }
-            let (addr, _) = crate::client::resolve(&target, port).await?;
-            match crate::peer::call_tailscale(
-                addr,
-                crate::proto::Request::VirtualDisplay(command),
-                std::time::Duration::from_secs(60),
-                b"virtual display done",
-            )
-            .await?
-            {
-                Some(crate::proto::Reply::VirtualDisplayState(state)) => Ok(state),
-                Some(crate::proto::Reply::Refused(reason)) => anyhow::bail!("{reason}"),
-                _ => anyhow::bail!(
-                    "No virtual-display reply. Update Computer Link on {target} if it is old."
-                ),
-            }
-        });
-    }
+/// Whether screens were turned on or off, moved or resized between two reads.
+fn layout_changed(before: &DisplayState, after: &DisplayState) -> bool {
+    let layout = |state: &DisplayState| -> Vec<_> {
+        let mut screens: Vec<_> = state
+            .monitors
+            .iter()
+            .filter(|m| m.active)
+            .map(|m| (m.path.clone(), m.x, m.y, m.width, m.height))
+            .collect();
+        screens.sort();
+        screens
+    };
+    layout(before) != layout(after)
 }
 
 /// Short top-of-well note only when capability is missing or unknown.
@@ -1305,89 +964,6 @@ fn synthesize_topology(displays: &HostDisplays, os: &str) -> DisplayState {
         pending: None,
         message: String::new(),
     }
-}
-
-fn next_preset(state: &DisplayState) -> Option<String> {
-    if state.presets.len() < 2 {
-        return None;
-    }
-    let connected: std::collections::HashSet<_> = state
-        .monitors
-        .iter()
-        .map(|m| m.path.to_ascii_lowercase())
-        .collect();
-    let current = state
-        .presets
-        .iter()
-        .position(|p| p.name.eq_ignore_ascii_case(&state.active_preset))
-        .unwrap_or(usize::MAX);
-    for step in 1..=state.presets.len() {
-        let index = current
-            .wrapping_add(step)
-            .checked_rem(state.presets.len())
-            .unwrap_or(0);
-        let preset = &state.presets[index];
-        if preset
-            .paths
-            .iter()
-            .all(|path| connected.contains(&path.to_ascii_lowercase()))
-        {
-            return Some(preset.name.clone());
-        }
-    }
-    None
-}
-
-/// Modes the Windows virtual-display driver advertises before the OS lists any.
-const VIRTUAL_DRIVER_MODES: &[(u32, u32, u32)] = &[
-    (1920, 1080, 60),
-    (1920, 1080, 120),
-    (1920, 1080, 144),
-    (2560, 1440, 60),
-    (2560, 1440, 120),
-    (2560, 1440, 144),
-    (3840, 2160, 60),
-    (1600, 900, 60),
-    (1024, 768, 60),
-];
-
-fn virtual_modes_for(
-    current_width: u32,
-    current_height: u32,
-    current_hz: u32,
-    topology: Option<&TopologyMonitor>,
-) -> Vec<DisplayModeInfo> {
-    let mut modes: Vec<DisplayModeInfo> =
-        if let Some(monitor) = topology.filter(|m| !m.modes.is_empty()) {
-            monitor.modes.clone()
-        } else {
-            VIRTUAL_DRIVER_MODES
-                .iter()
-                .map(|(width, height, hz)| DisplayModeInfo {
-                    width: *width,
-                    height: *height,
-                    hz: *hz,
-                    interlaced: false,
-                })
-                .collect()
-        };
-    if current_width > 0
-        && current_height > 0
-        && !modes.iter().any(|mode| {
-            mode.width == current_width
-                && mode.height == current_height
-                && mode.hz == current_hz
-                && !mode.interlaced
-        })
-    {
-        modes.push(DisplayModeInfo {
-            width: current_width,
-            height: current_height,
-            hz: current_hz,
-            interlaced: false,
-        });
-    }
-    modes
 }
 
 fn unique_resolutions(
@@ -1449,15 +1025,6 @@ struct ModeFields {
     hz: u32,
     native_width: u32,
     native_height: u32,
-}
-
-#[derive(Clone, Copy)]
-struct VirtualCardRef<'a> {
-    layout: &'a LayoutMonitor,
-    topology: Option<&'a TopologyMonitor>,
-    index: u8,
-    can_remove: bool,
-    state: &'a VirtualDisplayState,
 }
 
 fn paint_mode_combos<H: std::hash::Hash + Copy + std::fmt::Debug>(
@@ -1609,9 +1176,44 @@ pub(super) struct LayoutDrag {
     /// Pointer offset from the panel origin, in desktop pixels.
     pub grab_dx: f32,
     pub grab_dy: f32,
+    /// The view when the drag started. Refitting it to the moving panel would
+    /// slide the desktop under a still pointer, which moves the panel again.
+    view: LayoutView,
 }
 
-/// One panel in the Choose Monitor layout: a host-reported screen and/or a virtual display.
+/// How desktop pixels map onto the layout canvas.
+#[derive(Debug, Clone, Copy, PartialEq)]
+struct LayoutView {
+    /// Where desktop (0, 0) sits, from the canvas's top-left corner.
+    origin: Vec2,
+    scale: f32,
+}
+
+impl LayoutView {
+    /// Fits `bounds` in the middle of a canvas of `size`, `pad` from its edges.
+    fn fit(size: Vec2, bounds: Bounds, pad: f32) -> Option<Self> {
+        let inner = size - Vec2::splat(pad * 2.0);
+        let scale = (inner.x / bounds.width()).min(inner.y / bounds.height());
+        if scale <= 0.0 {
+            return None;
+        }
+        let middle = (bounds.min + bounds.max) / 2.0;
+        Some(Self {
+            origin: size / 2.0 - middle * scale,
+            scale,
+        })
+    }
+
+    fn to_screen(self, canvas: Rect, x: f32, y: f32) -> egui::Pos2 {
+        canvas.min + self.origin + vec2(x, y) * self.scale
+    }
+
+    fn to_desktop(self, canvas: Rect, at: egui::Pos2) -> Vec2 {
+        (at - canvas.min - self.origin) / self.scale
+    }
+}
+
+/// One panel in the Choose Monitor layout: a screen the host reported.
 #[derive(Debug, Clone, PartialEq, Eq)]
 struct LayoutMonitor {
     /// Stable topology path when the host reported one (needed to rearrange).
@@ -1624,45 +1226,41 @@ struct LayoutMonitor {
     width: u32,
     height: u32,
     primary: bool,
-    is_virtual: bool,
-    /// Ordinal among virtual displays (`1..=count`), when virtual.
-    virtual_number: Option<u8>,
     layout_number: u32,
 }
 
 impl LayoutMonitor {
-    fn short_label(&self) -> String {
-        if self.is_virtual
-            && let Some(n) = self.virtual_number
-        {
-            return format!("Virtual {n}");
+    /// A card for this panel, on a host whose topology isn't known.
+    fn as_topology(&self) -> TopologyMonitor {
+        TopologyMonitor {
+            path: self.path.clone().unwrap_or_else(|| self.label.clone()),
+            capture_name: self.capture_name.clone().unwrap_or_default(),
+            label: self.label.clone(),
+            connection: String::new(),
+            number: self.layout_number,
+            active: true,
+            primary: self.primary,
+            x: self.x,
+            y: self.y,
+            width: self.width,
+            height: self.height,
+            hz: 0,
+            native_width: self.width,
+            native_height: self.height,
+            modes: Vec::new(),
         }
-        self.label.clone()
     }
 
     fn chip_label(&self) -> String {
         let primary = if self.primary { ", primary" } else { "" };
-        let kind = if self.is_virtual { " · virtual" } else { "" };
-        format!(
-            "{} {}×{}{kind}{primary}",
-            self.short_label(),
-            self.width,
-            self.height
-        )
+        format!("{} {}×{}{primary}", self.label, self.width, self.height)
     }
 
     fn layout_caption(&self, identify: bool) -> String {
         if identify && self.layout_number > 0 {
             return format!("{}", self.layout_number);
         }
-        if self.is_virtual {
-            let n = self.virtual_number.unwrap_or(1);
-            if self.capture_name.is_some() {
-                format!("Virtual {n}\n{}", self.label)
-            } else {
-                format!("Virtual {n}\npending")
-            }
-        } else if self.primary {
+        if self.primary {
             format!("{} · primary", self.label)
         } else {
             self.label.clone()
@@ -1670,307 +1268,74 @@ impl LayoutMonitor {
     }
 }
 
-/// Whether virtual-display status indicates the host probe already lists them.
-fn virtuals_likely_in_probe(state: &VirtualDisplayState, screen_count: usize) -> bool {
-    if !state.installed || state.count == 0 || screen_count <= state.count as usize {
-        return false;
-    }
-    let msg = state.message.to_ascii_lowercase();
-    if msg.contains("not installed")
-        || msg.contains("has not extended")
-        || msg.contains("not active")
-        || msg.contains("requested virtual displays are not active")
-    {
-        return false;
-    }
-    msg.contains("desktop is extended")
-        || msg.contains("active with")
-        || (msg.contains("forced:") && !msg.contains("forced: none"))
-}
-
-/// How many trailing probed screens to treat as virtual.
+/// The panels to draw: the host's active displays.
 ///
-/// Without a physical baseline, never relabel: a 3-monitor host with one
-/// pending virtual used to hit `screens > virtual_count` and mark the third
-/// physical screen as virtual instead of drawing a fourth pending panel.
-fn virtual_claim_count(
-    screen_count: usize,
-    virtual_count: usize,
-    physical_baseline: Option<usize>,
-) -> usize {
-    if virtual_count == 0 || screen_count == 0 {
-        return 0;
-    }
-    let Some(base) = physical_baseline else {
-        return 0;
-    };
-    screen_count.saturating_sub(base).min(virtual_count)
-}
-
-/// One Arrange on host card. Virtual rows keep their layout identity so the
-/// card can call `SetMode` by index even before the OS reports the display.
-enum ArrangeCard {
-    Physical(TopologyMonitor),
-    Virtual {
-        layout: LayoutMonitor,
-        topology: Option<TopologyMonitor>,
-        /// `VirtualDisplayCommand::SetMode` index (`virtual_number - 1`).
-        index: u8,
-        /// Only the highest virtual index can be removed (`SetCount` drops the tail).
-        can_remove: bool,
-    },
-}
-
-fn arrange_cards(layout: &[LayoutMonitor], topology: &[TopologyMonitor]) -> Vec<ArrangeCard> {
-    let mut cards = Vec::new();
-    if topology.is_empty() {
-        for panel in layout {
-            cards.push(card_from_layout(panel, None));
-        }
-    } else {
-        let mut used = vec![false; layout.len()];
-        for monitor in topology {
-            if let Some((i, panel)) = layout.iter().enumerate().find(|(i, panel)| {
-                !used[*i] && panel.is_virtual && layout_matches_topology(panel, monitor)
-            }) {
-                used[i] = true;
-                cards.push(card_from_layout(panel, Some(monitor.clone())));
-            } else {
-                cards.push(ArrangeCard::Physical(monitor.clone()));
-            }
-        }
-        for (i, panel) in layout.iter().enumerate() {
-            if panel.is_virtual && !used[i] {
-                cards.push(card_from_layout(panel, None));
-            }
-        }
-    }
-    mark_last_virtual_removable(&mut cards);
-    cards
-}
-
-fn card_from_layout(panel: &LayoutMonitor, topology: Option<TopologyMonitor>) -> ArrangeCard {
-    if panel.is_virtual {
-        let index = panel.virtual_number.unwrap_or(1).saturating_sub(1);
-        ArrangeCard::Virtual {
-            layout: panel.clone(),
-            topology,
-            index,
-            can_remove: false,
-        }
-    } else if let Some(monitor) = topology {
-        ArrangeCard::Physical(monitor)
-    } else {
-        ArrangeCard::Physical(TopologyMonitor {
-            path: panel.path.clone().unwrap_or_else(|| panel.label.clone()),
-            capture_name: panel.capture_name.clone().unwrap_or_default(),
-            label: panel.short_label(),
-            connection: String::new(),
-            number: panel.layout_number,
-            active: true,
-            primary: panel.primary,
-            x: panel.x,
-            y: panel.y,
-            width: panel.width,
-            height: panel.height,
-            hz: 0,
-            native_width: panel.width,
-            native_height: panel.height,
-            modes: Vec::new(),
-        })
-    }
-}
-
-fn layout_matches_topology(panel: &LayoutMonitor, monitor: &TopologyMonitor) -> bool {
-    panel
-        .path
-        .as_deref()
-        .is_some_and(|path| names_match(path, &monitor.path))
-        || panel
-            .capture_name
-            .as_deref()
-            .is_some_and(|name| names_match(name, &monitor.capture_name))
-        || (monitor.active
-            && panel.x == monitor.x
-            && panel.y == monitor.y
-            && panel.width == monitor.width
-            && panel.height == monitor.height)
-}
-
-fn mark_last_virtual_removable(cards: &mut [ArrangeCard]) {
-    let last = cards
-        .iter()
-        .rev()
-        .position(|card| matches!(card, ArrangeCard::Virtual { .. }));
-    let Some(from_end) = last else {
-        return;
-    };
-    let index = cards.len() - 1 - from_end;
-    if let ArrangeCard::Virtual { can_remove, .. } = &mut cards[index] {
-        *can_remove = true;
-    }
-}
-
-/// Builds layout panels from probed screens plus active virtual displays.
-///
-/// When the host CCD topology lists active paths, those panels are the source of
-/// truth for positions and rearrange identity (same model as Windows Settings).
-fn compose_monitors(
-    displays: &HostDisplays,
-    virtual_state: &VirtualDisplayState,
-    topology: &DisplayState,
-    physical_baseline: Option<usize>,
-) -> Vec<LayoutMonitor> {
-    let modes = virtual_modes(virtual_state);
-    let virtual_count = modes.len();
-    let screens = &displays.screens;
-
-    let topology_active: Vec<&TopologyMonitor> = topology
+/// The topology says where displays are, when there is one. Before it
+/// arrives, and on hosts without one, the probed list of screens does.
+fn compose_monitors(displays: &HostDisplays, topology: &DisplayState) -> Vec<LayoutMonitor> {
+    let active: Vec<&TopologyMonitor> = topology
         .monitors
         .iter()
         .filter(|m| m.active && !m.path.is_empty() && m.width > 0 && m.height > 0)
         .collect();
-    if !topology_active.is_empty() {
-        return compose_from_topology(displays, &topology_active, &modes, physical_baseline);
+    let mut monitors = Vec::new();
+    if active.is_empty() {
+        for (i, screen) in displays.screens.iter().enumerate() {
+            let known = match_topology_monitor(topology, screen);
+            monitors.push(LayoutMonitor {
+                path: known
+                    .map(|m| m.path.clone())
+                    .filter(|path| !path.is_empty()),
+                capture_name: Some(screen.name.clone()),
+                label: crate::displays::friendly_name(screen),
+                x: screen.x,
+                y: screen.y,
+                width: screen.width,
+                height: screen.height,
+                primary: screen.primary,
+                layout_number: known.map_or((i as u32).saturating_add(1), |m| m.number),
+            });
+        }
     }
-
-    let claimable = virtual_claim_count(screens.len(), virtual_count, physical_baseline);
-    let split = screens.len().saturating_sub(claimable);
-
-    let mut monitors = Vec::with_capacity(screens.len() + virtual_count);
-    let mut matched_virtual = 0usize;
-    for (i, screen) in screens.iter().enumerate() {
-        let is_virtual = i >= split && claimable > 0;
-        let virtual_number = if is_virtual {
-            matched_virtual += 1;
-            Some(matched_virtual as u8)
-        } else {
-            None
+    let mut unused: Vec<_> = displays.screens.iter().collect();
+    for monitor in active {
+        // Match an unused probed screen by name, then by place and size.
+        let same_place = |screen: &crate::proto::HostDisplay| {
+            (monitor.x, monitor.y, monitor.width, monitor.height)
+                == (screen.x, screen.y, screen.width, screen.height)
         };
-        let topology_match = match_topology_monitor(topology, screen);
-        let number = topology_match
-            .map(|m| m.number)
-            .unwrap_or((i as u32).saturating_add(1));
-        let path = topology_match
-            .map(|m| m.path.clone())
-            .filter(|p| !p.is_empty());
-        monitors.push(LayoutMonitor {
-            path,
-            capture_name: Some(screen.name.clone()),
-            label: crate::displays::friendly_name(screen),
-            x: screen.x,
-            y: screen.y,
-            width: screen.width,
-            height: screen.height,
-            primary: screen.primary,
-            is_virtual,
-            virtual_number,
-            layout_number: number,
-        });
-    }
-
-    append_pending_virtuals(&mut monitors, &modes, matched_virtual);
-    monitors
-}
-
-fn compose_from_topology(
-    displays: &HostDisplays,
-    topology_active: &[&TopologyMonitor],
-    modes: &[VirtualDisplayInfo],
-    physical_baseline: Option<usize>,
-) -> Vec<LayoutMonitor> {
-    let screens = &displays.screens;
-    let claimable = virtual_claim_count(screens.len(), modes.len(), physical_baseline);
-    let split = screens.len().saturating_sub(claimable);
-    let mut used_screens = vec![false; screens.len()];
-    let mut monitors = Vec::with_capacity(topology_active.len() + modes.len());
-    let mut matched_virtual = 0usize;
-
-    for topo in topology_active {
-        // Match unused probe screens by GDI name, then by desktop geometry.
-        let screen_i = screens.iter().enumerate().position(|(i, screen)| {
-            if used_screens[i] {
-                return false;
-            }
-            names_match(&topo.capture_name, &screen.name)
-                || (topo.x == screen.x
-                    && topo.y == screen.y
-                    && topo.width == screen.width
-                    && topo.height == screen.height)
-        });
-        let (capture_name, label, is_virtual, virtual_number) = if let Some(i) = screen_i {
-            used_screens[i] = true;
-            let is_virtual = i >= split && claimable > 0;
-            let virtual_number = if is_virtual {
-                matched_virtual += 1;
-                Some(matched_virtual as u8)
-            } else {
-                None
-            };
-            (
-                Some(screens[i].name.clone()),
-                crate::displays::friendly_name(&screens[i]),
-                is_virtual,
-                virtual_number,
-            )
-        } else {
-            let label = if topo.label.is_empty() {
-                format!("Display {}", topo.number)
-            } else {
-                topo.label.clone()
-            };
-            (None, label, false, None)
+        let screen = unused
+            .iter()
+            .position(|screen| names_match(&monitor.capture_name, &screen.name))
+            .or_else(|| unused.iter().position(|screen| same_place(screen)))
+            .map(|at| unused.remove(at));
+        let (capture_name, label) = match screen {
+            Some(screen) => (
+                Some(screen.name.clone()),
+                crate::displays::friendly_name(screen),
+            ),
+            None => (
+                (!monitor.capture_name.is_empty()).then(|| monitor.capture_name.clone()),
+                if monitor.label.is_empty() {
+                    format!("Display {}", monitor.number)
+                } else {
+                    monitor.label.clone()
+                },
+            ),
         };
-        // CCD geometry is the rearrange source of truth (Windows Settings model).
         monitors.push(LayoutMonitor {
-            path: Some(topo.path.clone()),
+            path: Some(monitor.path.clone()),
             capture_name,
             label,
-            x: topo.x,
-            y: topo.y,
-            width: topo.width,
-            height: topo.height,
-            primary: topo.primary,
-            is_virtual,
-            virtual_number,
-            layout_number: topo.number,
+            x: monitor.x,
+            y: monitor.y,
+            width: monitor.width,
+            height: monitor.height,
+            primary: monitor.primary,
+            layout_number: monitor.number,
         });
     }
-
-    append_pending_virtuals(&mut monitors, modes, matched_virtual);
     monitors
-}
-
-fn append_pending_virtuals(
-    monitors: &mut Vec<LayoutMonitor>,
-    modes: &[VirtualDisplayInfo],
-    matched_virtual: usize,
-) {
-    let mut next_x = monitors
-        .iter()
-        .map(|m| m.x + m.width as i32)
-        .max()
-        .unwrap_or(0);
-    if !monitors.is_empty() {
-        next_x += 80;
-    }
-    for mode in modes.iter().skip(matched_virtual) {
-        let number = mode.index.saturating_add(1);
-        monitors.push(LayoutMonitor {
-            path: None,
-            capture_name: None,
-            label: format!("Virtual {number}"),
-            x: next_x,
-            y: 0,
-            width: mode.width.max(1),
-            height: mode.height.max(1),
-            primary: false,
-            is_virtual: true,
-            virtual_number: Some(number),
-            layout_number: number as u32,
-        });
-        next_x += mode.width.max(1) as i32 + 80;
-    }
 }
 
 fn names_match(a: &str, b: &str) -> bool {
@@ -1996,20 +1361,6 @@ fn match_topology_monitor<'a>(
         })
 }
 
-fn virtual_modes(virtual_state: &VirtualDisplayState) -> Vec<VirtualDisplayInfo> {
-    if !virtual_state.displays.is_empty() {
-        return virtual_state.displays.clone();
-    }
-    (0..virtual_state.count)
-        .map(|index| VirtualDisplayInfo {
-            index,
-            width: 1920,
-            height: 1080,
-            hz: 60,
-        })
-        .collect()
-}
-
 struct LayoutInteract<'a> {
     monitors: &'a [LayoutMonitor],
     originals: &'a [LayoutMonitor],
@@ -2017,6 +1368,52 @@ struct LayoutInteract<'a> {
     identify: bool,
     arrange_enabled: bool,
     drag: &'a mut Option<LayoutDrag>,
+}
+
+/// Every screen's position once `drag` is dropped where it is now.
+fn dropped_positions(originals: &[LayoutMonitor], drag: &LayoutDrag) -> Vec<DisplayPosition> {
+    let panels: Vec<_> = originals
+        .iter()
+        .filter_map(|m| {
+            let path = m.path.clone()?;
+            let (x, y) = if path.eq_ignore_ascii_case(&drag.path) {
+                (drag.live_x, drag.live_y)
+            } else {
+                (m.x, m.y)
+            };
+            Some((path, x, y, m.width as i32, m.height as i32, m.primary))
+        })
+        .collect();
+    display_topology::snap_moved_monitor(&panels, &drag.path, drag.live_x, drag.live_y)
+}
+
+/// The rectangle `drag` would snap to, in the coordinates `originals` use.
+/// `None` when nothing else is there to snap to.
+fn landing(originals: &[LayoutMonitor], drag: &LayoutDrag) -> Option<(i32, i32, u32, u32)> {
+    let positions = dropped_positions(originals, drag);
+    let place = |path: &str| {
+        positions
+            .iter()
+            .find(|p| p.path.eq_ignore_ascii_case(path))
+            .map(|p| (p.x, p.y))
+    };
+    let moved = |m: &&LayoutMonitor| {
+        m.path
+            .as_deref()
+            .is_some_and(|path| path.eq_ignore_ascii_case(&drag.path))
+    };
+    let panel = originals.iter().find(moved)?;
+    // Dropping puts the primary screen at the origin; a screen that stayed put
+    // tells how far that shifts everything.
+    let still = originals.iter().find(|m| m.path.is_some() && !moved(m))?;
+    let (still_x, still_y) = place(still.path.as_deref()?)?;
+    let (x, y) = place(&drag.path)?;
+    Some((
+        x + still.x - still_x,
+        y + still.y - still_y,
+        panel.width,
+        panel.height,
+    ))
 }
 
 /// Draws the host layout; click selects capture, drag rearranges when enabled.
@@ -2032,44 +1429,27 @@ fn interactive_layout(ui: &mut Ui, rect: Rect, interact: LayoutInteract<'_>) -> 
     let painter = ui.painter_at(rect);
     painter.rect_filled(rect, CornerRadius::same(4), theme::PANEL);
 
-    // While dragging, keep the canvas large enough for the free position so the
-    // panel does not clamp against a shrinking union-bounds scale.
-    let bounds_monitors: Vec<LayoutMonitor> = if let Some(active) = drag.as_ref() {
-        originals
-            .iter()
-            .cloned()
-            .map(|mut m| {
-                if m.path
-                    .as_deref()
-                    .is_some_and(|p| p.eq_ignore_ascii_case(&active.path))
-                {
-                    m.x = active.live_x;
-                    m.y = active.live_y;
-                }
-                m
-            })
-            .collect()
+    let view = if let Some(active) = drag.as_ref() {
+        active.view
     } else {
-        monitors.to_vec()
+        // Room around the desktop to drag a screen past its edges.
+        let pad = if arrange_enabled { 28.0 } else { 10.0 };
+        let Some(view) =
+            union_bounds(monitors).and_then(|bounds| LayoutView::fit(rect.size(), bounds, pad))
+        else {
+            return LayoutAction::None;
+        };
+        view
     };
-    let Some(bounds) = union_bounds(&bounds_monitors) else {
-        return LayoutAction::None;
-    };
-    let pad = 10.0;
-    let inner = rect.shrink(pad);
-    let scale = (inner.width() / bounds.width())
-        .min(inner.height() / bounds.height())
-        .max(0.0);
-    if scale <= 0.0 {
+
+    let pointer = ui
+        .input(|i| i.pointer.interact_pos())
+        .map(|at| rect.clamp(at));
+    if drag.is_some() && ui.input(|i| i.key_pressed(egui::Key::Escape)) {
+        *drag = None;
+        ui.ctx().request_repaint();
         return LayoutAction::None;
     }
-    let drawn = vec2(bounds.width() * scale, bounds.height() * scale);
-    let origin = pos2(
-        inner.center().x - drawn.x / 2.0 - bounds.min.x * scale,
-        inner.center().y - drawn.y / 2.0 - bounds.min.y * scale,
-    );
-
-    let pointer = ui.input(|i| i.pointer.interact_pos());
     let pointer_down = ui.input(|i| i.pointer.any_down());
     let mut action = LayoutAction::None;
 
@@ -2078,37 +1458,18 @@ fn interactive_layout(ui: &mut Ui, rect: Rect, interact: LayoutInteract<'_>) -> 
     if let Some(active) = drag.as_mut() {
         if pointer_down {
             if let Some(pos) = pointer {
-                let desktop_x = (pos.x - origin.x) / scale;
-                let desktop_y = (pos.y - origin.y) / scale;
+                let at = view.to_desktop(rect, pos);
                 // Free-drag while held; snap to an adjoining edge only on drop.
-                active.live_x = (desktop_x - active.grab_dx).round() as i32;
-                active.live_y = (desktop_y - active.grab_dy).round() as i32;
+                active.live_x = (at.x - active.grab_dx).round() as i32;
+                active.live_y = (at.y - active.grab_dy).round() as i32;
                 ui.ctx().set_cursor_icon(egui::CursorIcon::Grabbing);
-                ui.ctx().request_repaint();
             }
         } else {
             let finished = drag.take().expect("drag was Some");
             let traveled = (finished.live_x - finished.start_x).abs() > 8
                 || (finished.live_y - finished.start_y).abs() > 8;
             if traveled {
-                let panels: Vec<_> = originals
-                    .iter()
-                    .filter_map(|m| {
-                        let path = m.path.clone()?;
-                        let (x, y) = if path.eq_ignore_ascii_case(&finished.path) {
-                            (finished.live_x, finished.live_y)
-                        } else {
-                            (m.x, m.y)
-                        };
-                        Some((path, x, y, m.width as i32, m.height as i32, m.primary))
-                    })
-                    .collect();
-                let positions = display_topology::snap_moved_monitor(
-                    &panels,
-                    &finished.path,
-                    finished.live_x,
-                    finished.live_y,
-                );
+                let positions = dropped_positions(originals, &finished);
                 if !positions.is_empty() {
                     action = LayoutAction::Arrange(positions);
                 }
@@ -2123,13 +1484,31 @@ fn interactive_layout(ui: &mut Ui, rect: Rect, interact: LayoutInteract<'_>) -> 
         }
     }
 
+    // Where the screen will land, since it snaps to a neighbor on release.
+    if let Some(active) = drag.as_ref()
+        && let Some((x, y, width, height)) = landing(originals, active)
+    {
+        let at = Rect::from_min_size(
+            view.to_screen(rect, x as f32, y as f32),
+            vec2(width as f32, height as f32) * view.scale,
+        );
+        painter.rect_filled(
+            at,
+            CornerRadius::same(3),
+            theme::ACCENT.gamma_multiply(0.12),
+        );
+        painter.rect_stroke(
+            at,
+            CornerRadius::same(3),
+            Stroke::new(1.0, theme::ACCENT.gamma_multiply(0.7)),
+            StrokeKind::Inside,
+        );
+    }
+
     for (i, monitor) in monitors.iter().enumerate() {
         let at = Rect::from_min_size(
-            pos2(
-                origin.x + monitor.x as f32 * scale,
-                origin.y + monitor.y as f32 * scale,
-            ),
-            vec2(monitor.width as f32 * scale, monitor.height as f32 * scale),
+            view.to_screen(rect, monitor.x as f32, monitor.y as f32),
+            vec2(monitor.width as f32, monitor.height as f32) * view.scale,
         );
         let selectable = monitor.capture_name.is_some();
         let can_drag = arrange_enabled && monitor.path.is_some();
@@ -2151,13 +1530,9 @@ fn interactive_layout(ui: &mut Ui, rect: Rect, interact: LayoutInteract<'_>) -> 
         } else if can_drag {
             "Drag to rearrange this display on the host"
         } else if selectable {
-            if monitor.is_virtual {
-                "Capture this virtual display when you Connect"
-            } else {
-                "Capture this screen when you Connect"
-            }
+            "Capture this screen when you Connect"
         } else {
-            "Waiting for the host to report this virtual display"
+            "This screen is not in the host's capture list yet"
         };
         let response = ui
             .interact(
@@ -2187,8 +1562,6 @@ fn interactive_layout(ui: &mut Ui, rect: Rect, interact: LayoutInteract<'_>) -> 
             theme::ACCENT.gamma_multiply(0.35)
         } else if is_selected {
             theme::ACCENT.gamma_multiply(0.25)
-        } else if monitor.is_virtual {
-            theme::ACCENT.gamma_multiply(0.12)
         } else if response.hovered() || dragging_this {
             theme::PANEL
         } else {
@@ -2197,8 +1570,6 @@ fn interactive_layout(ui: &mut Ui, rect: Rect, interact: LayoutInteract<'_>) -> 
         painter.rect_filled(at, CornerRadius::same(3), fill);
         let stroke_color = if identify || is_selected || monitor.primary || dragging_this {
             theme::ACCENT
-        } else if monitor.is_virtual {
-            theme::ACCENT.gamma_multiply(0.7)
         } else {
             theme::LINE
         };
@@ -2215,14 +1586,6 @@ fn interactive_layout(ui: &mut Ui, rect: Rect, interact: LayoutInteract<'_>) -> 
             ),
             StrokeKind::Inside,
         );
-        if monitor.is_virtual && !is_selected && !identify {
-            painter.rect_stroke(
-                at.shrink(3.0),
-                CornerRadius::same(2),
-                Stroke::new(1.0, theme::ACCENT.gamma_multiply(0.45)),
-                StrokeKind::Inside,
-            );
-        }
         let font = if identify {
             theme::semibold(22.0)
         } else {
@@ -2256,9 +1619,8 @@ fn interactive_layout(ui: &mut Ui, rect: Rect, interact: LayoutInteract<'_>) -> 
                 .unwrap_or((monitor.x, monitor.y));
             let (grab_dx, grab_dy) = pointer
                 .map(|pos| {
-                    let desktop_x = (pos.x - origin.x) / scale;
-                    let desktop_y = (pos.y - origin.y) / scale;
-                    (desktop_x - start_x as f32, desktop_y - start_y as f32)
+                    let at = view.to_desktop(rect, pos);
+                    (at.x - start_x as f32, at.y - start_y as f32)
                 })
                 .unwrap_or((monitor.width as f32 / 2.0, monitor.height as f32 / 2.0));
             *drag = Some(LayoutDrag {
@@ -2269,6 +1631,7 @@ fn interactive_layout(ui: &mut Ui, rect: Rect, interact: LayoutInteract<'_>) -> 
                 start_y,
                 grab_dx,
                 grab_dy,
+                view,
             });
             ui.ctx().request_repaint();
         } else if selectable
@@ -2348,7 +1711,6 @@ fn paint_centered(
 mod tests {
     use super::*;
     use crate::proto::HostDisplay;
-    use crate::virtual_display::MAX;
 
     fn host(name: &str, index: u32, x: i32, primary: bool) -> HostDisplay {
         HostDisplay {
@@ -2371,7 +1733,6 @@ mod tests {
         capture: Option<&str>,
         label: &str,
         x: i32,
-        virtual_number: Option<u8>,
     ) -> LayoutMonitor {
         LayoutMonitor {
             path: path.map(str::to_owned),
@@ -2381,10 +1742,8 @@ mod tests {
             y: 0,
             width: 1920,
             height: 1080,
-            primary: virtual_number.is_none() && x == 0,
-            is_virtual: virtual_number.is_some(),
-            virtual_number,
-            layout_number: virtual_number.map(|n| n as u32).unwrap_or(1),
+            primary: x == 0,
+            layout_number: 1,
         }
     }
 
@@ -2406,116 +1765,6 @@ mod tests {
             native_height: 1080,
             modes: Vec::new(),
         }
-    }
-
-    #[test]
-    fn arrange_cards_puts_virtuals_in_the_monitor_list() {
-        let layout = vec![
-            layout_panel(Some(r"\\?\A"), Some(r"\\.\DISPLAY1"), "Left", 0, None),
-            layout_panel(
-                Some(r"\\?\V"),
-                Some(r"\\.\DISPLAY2"),
-                "Virtual 1",
-                1920,
-                Some(1),
-            ),
-            layout_panel(None, None, "Virtual 2", 3840, Some(2)),
-        ];
-        let topology = vec![
-            topo(r"\\?\A", r"\\.\DISPLAY1", "Left", 0, true),
-            topo(r"\\?\OFF", r"\\.\DISPLAY9", "Shelf", 0, false),
-            topo(r"\\?\V", r"\\.\DISPLAY2", "DELL", 1920, true),
-        ];
-        let cards = arrange_cards(&layout, &topology);
-        assert_eq!(cards.len(), 4);
-        assert!(matches!(&cards[0], ArrangeCard::Physical(m) if m.path == r"\\?\A"));
-        assert!(matches!(&cards[1], ArrangeCard::Physical(m) if m.path == r"\\?\OFF" && !m.active));
-        match &cards[2] {
-            ArrangeCard::Virtual {
-                index,
-                can_remove,
-                topology,
-                ..
-            } => {
-                assert_eq!(*index, 0);
-                assert!(!*can_remove);
-                assert_eq!(topology.as_ref().map(|m| m.path.as_str()), Some(r"\\?\V"));
-            }
-            ArrangeCard::Physical(_) => panic!("extended virtual must be a virtual card"),
-        }
-        match &cards[3] {
-            ArrangeCard::Virtual {
-                index,
-                can_remove,
-                topology,
-                layout,
-            } => {
-                assert_eq!(*index, 1);
-                assert!(*can_remove);
-                assert!(topology.is_none());
-                assert!(layout.capture_name.is_none());
-            }
-            ArrangeCard::Physical(_) => panic!("pending virtual must be a virtual card"),
-        }
-    }
-
-    #[test]
-    fn arrange_cards_without_topology_keeps_layout_order() {
-        let layout = vec![
-            layout_panel(None, Some(r"\\.\DISPLAY1"), "Left", 0, None),
-            layout_panel(None, None, "Virtual 1", 1920, Some(1)),
-        ];
-        let cards = arrange_cards(&layout, &[]);
-        assert!(matches!(&cards[0], ArrangeCard::Physical(m) if m.label == "Left" && m.active));
-        assert!(matches!(
-            &cards[1],
-            ArrangeCard::Virtual {
-                index: 0,
-                can_remove: true,
-                topology: None,
-                ..
-            }
-        ));
-    }
-
-    #[test]
-    fn virtual_modes_use_driver_table_until_the_os_reports_some() {
-        let modes = virtual_modes_for(1920, 1080, 60, None);
-        assert!(
-            modes
-                .iter()
-                .any(|m| m.width == 2560 && m.height == 1440 && m.hz == 144)
-        );
-        assert!(
-            modes
-                .iter()
-                .any(|m| m.width == 1024 && m.height == 768 && m.hz == 60)
-        );
-    }
-
-    #[test]
-    fn virtual_modes_keep_a_custom_current_mode() {
-        let modes = virtual_modes_for(1280, 720, 75, None);
-        assert!(
-            modes
-                .iter()
-                .any(|m| m.width == 1280 && m.height == 720 && m.hz == 75)
-        );
-    }
-
-    #[test]
-    fn virtual_modes_prefer_topology_modes() {
-        let mut monitor = topo(r"\\?\V", r"\\.\DISPLAY2", "Virtual", 1920, true);
-        monitor.modes = vec![DisplayModeInfo {
-            width: 1920,
-            height: 1080,
-            hz: 240,
-            interlaced: false,
-        }];
-        let modes = virtual_modes_for(1920, 1080, 60, Some(&monitor));
-        assert!(modes.iter().any(|m| m.hz == 240));
-        assert!(modes.iter().all(|m| m.hz != 144));
-        assert!(modes.iter().any(|m| m.hz == 60 && m.width == 1920));
     }
 
     #[test]
@@ -2571,12 +1820,7 @@ mod tests {
             pending: None,
             message: String::new(),
         };
-        let monitors = compose_monitors(
-            &displays,
-            &VirtualDisplayState::default(),
-            &topology,
-            Some(2),
-        );
+        let monitors = compose_monitors(&displays, &topology);
         assert_eq!(monitors.len(), 2);
         assert!(monitors.iter().all(|m| m.path.is_some()));
         assert_eq!(monitors[0].path.as_deref(), Some(r"\\?\DISPLAY#1"));
@@ -2595,8 +1839,6 @@ mod tests {
                 width: 1920,
                 height: 1080,
                 primary: true,
-                is_virtual: false,
-                virtual_number: None,
                 layout_number: 1,
             },
             LayoutMonitor {
@@ -2608,8 +1850,6 @@ mod tests {
                 width: 2560,
                 height: 1440,
                 primary: false,
-                is_virtual: false,
-                virtual_number: None,
                 layout_number: 2,
             },
         ];
@@ -2635,49 +1875,6 @@ mod tests {
     }
 
     #[test]
-    fn next_preset_skips_disconnected() {
-        let state = DisplayState {
-            supported: true,
-            mutable: true,
-            monitors: vec![TopologyMonitor {
-                path: r"\\?\A".into(),
-                capture_name: String::new(),
-                label: "A".into(),
-                connection: String::new(),
-                number: 1,
-                active: true,
-                primary: true,
-                x: 0,
-                y: 0,
-                width: 1920,
-                height: 1080,
-                hz: 60,
-                native_width: 1920,
-                native_height: 1080,
-                modes: Vec::new(),
-            }],
-            presets: vec![
-                TopologyPreset {
-                    name: "A only".into(),
-                    paths: vec![r"\\?\A".into()],
-                },
-                TopologyPreset {
-                    name: "Needs B".into(),
-                    paths: vec![r"\\?\A".into(), r"\\?\B".into()],
-                },
-                TopologyPreset {
-                    name: "Also A".into(),
-                    paths: vec![r"\\?\A".into()],
-                },
-            ],
-            active_preset: "A only".into(),
-            pending: None,
-            message: String::new(),
-        };
-        assert_eq!(next_preset(&state).as_deref(), Some("Also A"));
-    }
-
-    #[test]
     fn layout_chip_label_uses_friendly_windows_names() {
         let monitor = LayoutMonitor {
             path: Some(r"\\?\DISPLAY3".into()),
@@ -2688,228 +1885,284 @@ mod tests {
             width: 2560,
             height: 1440,
             primary: true,
-            is_virtual: false,
-            virtual_number: None,
             layout_number: 3,
         };
         assert_eq!(monitor.chip_label(), "Display 3 2560×1440, primary");
     }
 
     #[test]
-    fn compose_marks_trailing_probed_screens_as_virtual_with_baseline() {
-        let displays = HostDisplays {
-            whole: false,
-            screens: vec![
-                host(r"\\.\DISPLAY1", 0, 0, true),
-                host(r"\\.\DISPLAY2", 1, 1920, false),
-                host(r"\\.\DISPLAY3", 2, 3840, false),
-            ],
-        };
-        let virtual_state = VirtualDisplayState {
+    fn compose_from_topology_keeps_gdi_name_when_probe_lists_nothing() {
+        let topology = DisplayState {
             supported: true,
-            installed: true,
-            count: 1,
-            max: MAX,
-            gpu: String::new(),
-            displays: vec![VirtualDisplayInfo {
-                index: 0,
-                width: 1920,
-                height: 1080,
-                hz: 60,
-            }],
-            message: "Computer Link Virtual Display active with 1 virtual display(s); Windows desktop is extended.".into(),
+            mutable: true,
+            monitors: vec![topo(r"\\?\DISPLAY#1", r"\\.\DISPLAY1", "Left", 0, true)],
+            ..DisplayState::default()
         };
-        // Two physical monitors before Add; third screen is the new virtual.
-        let monitors = compose_monitors(&displays, &virtual_state, &empty_topology(), Some(2));
-        assert_eq!(monitors.len(), 3);
-        assert!(!monitors[0].is_virtual);
-        assert!(!monitors[1].is_virtual);
-        assert!(monitors[2].is_virtual);
-        assert_eq!(monitors[2].virtual_number, Some(1));
-        assert_eq!(monitors[2].capture_name.as_deref(), Some(r"\\.\DISPLAY3"));
-        assert!(monitors[2].chip_label().contains("virtual"));
-    }
-
-    #[test]
-    fn compose_keeps_three_physical_and_draws_pending_virtual() {
-        let displays = HostDisplays {
-            whole: false,
-            screens: vec![
-                host(r"\\.\DISPLAY1", 0, 0, true),
-                host(r"\\.\DISPLAY2", 1, 1920, false),
-                host(r"\\.\DISPLAY3", 2, 3840, false),
-            ],
-        };
-        let virtual_state = VirtualDisplayState {
-            supported: true,
-            installed: true,
-            count: 1,
-            max: MAX,
-            gpu: String::new(),
-            displays: vec![VirtualDisplayInfo {
-                index: 0,
-                width: 1920,
-                height: 1080,
-                hz: 60,
-            }],
-            message: String::new(),
-        };
-        // Baseline 3: Add has not produced a fourth screen yet.
-        let monitors = compose_monitors(&displays, &virtual_state, &empty_topology(), Some(3));
-        assert_eq!(monitors.len(), 4);
-        assert!(monitors.iter().take(3).all(|m| !m.is_virtual));
-        assert!(monitors[3].is_virtual);
-        assert!(monitors[3].capture_name.is_none());
-        assert_eq!(monitors[3].short_label(), "Virtual 1");
-    }
-
-    #[test]
-    fn compose_without_baseline_does_not_relabel_physical_screens() {
-        let displays = HostDisplays {
-            whole: false,
-            screens: vec![
-                host(r"\\.\DISPLAY1", 0, 0, true),
-                host(r"\\.\DISPLAY2", 1, 1920, false),
-                host(r"\\.\DISPLAY3", 2, 3840, false),
-            ],
-        };
-        let virtual_state = VirtualDisplayState {
-            supported: true,
-            installed: false,
-            count: 1,
-            max: MAX,
-            gpu: String::new(),
-            displays: vec![VirtualDisplayInfo {
-                index: 0,
-                width: 1920,
-                height: 1080,
-                hz: 60,
-            }],
-            message: "Computer Link Virtual Display is not installed.".into(),
-        };
-        let monitors = compose_monitors(&displays, &virtual_state, &empty_topology(), None);
-        assert_eq!(monitors.len(), 4);
-        assert!(monitors.iter().take(3).all(|m| !m.is_virtual));
-        assert!(monitors[3].is_virtual);
-        assert!(monitors[3].capture_name.is_none());
-    }
-
-    #[test]
-    fn compose_draws_pending_virtual_panels_when_host_lists_none_yet() {
-        let displays = HostDisplays {
-            whole: false,
-            screens: vec![host("HDMI-0", 0, 0, true)],
-        };
-        let virtual_state = VirtualDisplayState {
-            supported: true,
-            installed: true,
-            count: 2,
-            max: MAX,
-            gpu: String::new(),
-            displays: vec![
-                VirtualDisplayInfo {
-                    index: 0,
-                    width: 2560,
-                    height: 1440,
-                    hz: 120,
-                },
-                VirtualDisplayInfo {
-                    index: 1,
-                    width: 1920,
-                    height: 1080,
-                    hz: 60,
-                },
-            ],
-            message: String::new(),
-        };
-        let monitors = compose_monitors(&displays, &virtual_state, &empty_topology(), Some(1));
-        assert_eq!(monitors.len(), 3);
-        assert!(!monitors[0].is_virtual);
-        assert_eq!(monitors[0].capture_name.as_deref(), Some("HDMI-0"));
-        assert!(monitors[1].is_virtual);
-        assert!(monitors[1].capture_name.is_none());
-        assert_eq!(monitors[1].width, 2560);
-        assert!(monitors[2].is_virtual);
-        assert!(monitors[2].capture_name.is_none());
-        assert_eq!(monitors[2].width, 1920);
-        assert!(monitors[1].x > monitors[0].x);
-    }
-
-    #[test]
-    fn compose_keeps_surplus_physical_screens_when_virtuals_exist() {
-        let displays = HostDisplays {
-            whole: false,
-            screens: vec![
-                host("HDMI-0", 0, 0, true),
-                host("DP-1", 1, 1920, false),
-                host(r"\\.\DISPLAY3", 2, 3840, false),
-            ],
-        };
-        let virtual_state = VirtualDisplayState {
-            supported: true,
-            installed: true,
-            count: 1,
-            max: MAX,
-            gpu: String::new(),
-            displays: vec![VirtualDisplayInfo {
-                index: 0,
-                width: 1920,
-                height: 1080,
-                hz: 60,
-            }],
-            message: "Computer Link Virtual Display active with 1 virtual display(s); Windows desktop is extended.".into(),
-        };
-        let monitors = compose_monitors(&displays, &virtual_state, &empty_topology(), Some(2));
-        assert_eq!(monitors.iter().filter(|m| m.is_virtual).count(), 1);
-        assert!(!monitors[0].is_virtual);
-        assert!(!monitors[1].is_virtual);
-        assert!(monitors[2].is_virtual);
-    }
-
-    #[test]
-    fn compose_shows_only_pending_virtuals_when_host_has_no_screens() {
-        let displays = HostDisplays::default();
-        let virtual_state = VirtualDisplayState {
-            supported: true,
-            installed: true,
-            count: 1,
-            max: MAX,
-            gpu: String::new(),
-            displays: vec![VirtualDisplayInfo {
-                index: 0,
-                width: 1920,
-                height: 1080,
-                hz: 60,
-            }],
-            message: String::new(),
-        };
-        let monitors = compose_monitors(&displays, &virtual_state, &empty_topology(), Some(0));
+        let monitors = compose_monitors(&HostDisplays::default(), &topology);
         assert_eq!(monitors.len(), 1);
-        assert!(monitors[0].is_virtual);
-        assert!(monitors[0].capture_name.is_none());
-        assert_eq!(monitors[0].short_label(), "Virtual 1");
+        assert_eq!(monitors[0].capture_name.as_deref(), Some(r"\\.\DISPLAY1"));
+    }
+
+    /// One frame of the layout canvas, with `events` from the pointer.
+    fn drag_frame(
+        ctx: &egui::Context,
+        monitors: &[LayoutMonitor],
+        drag: &mut Option<LayoutDrag>,
+        events: Vec<egui::Event>,
+    ) -> LayoutAction {
+        let mut action = LayoutAction::None;
+        let _ = ctx.run_ui(
+            egui::RawInput {
+                screen_rect: Some(CANVAS),
+                events,
+                ..Default::default()
+            },
+            |ui| {
+                let mut shown = monitors.to_vec();
+                if let Some(drag) = drag.as_ref() {
+                    for monitor in &mut shown {
+                        if monitor.path.as_deref() == Some(drag.path.as_str()) {
+                            (monitor.x, monitor.y) = (drag.live_x, drag.live_y);
+                        }
+                    }
+                }
+                action = interactive_layout(
+                    ui,
+                    CANVAS,
+                    LayoutInteract {
+                        monitors: &shown,
+                        originals: monitors,
+                        selected: None,
+                        identify: false,
+                        arrange_enabled: true,
+                        drag,
+                    },
+                );
+            },
+        );
+        action
+    }
+
+    const WELL: Rect = Rect {
+        min: pos2(0.0, 0.0),
+        max: pos2(900.0, 700.0),
+    };
+
+    const CANVAS: Rect = Rect {
+        min: pos2(0.0, 0.0),
+        max: pos2(900.0, 220.0),
+    };
+
+    fn two_screens() -> Vec<LayoutMonitor> {
+        vec![
+            layout_panel(Some("DP-1"), Some("DP-1"), "DP-1", 0),
+            layout_panel(Some("DP-2"), Some("DP-2"), "DP-2", 1920),
+        ]
     }
 
     #[test]
-    fn virtuals_likely_in_probe_requires_success_signal() {
-        let mut state = VirtualDisplayState {
-            supported: true,
-            installed: true,
-            count: 1,
-            max: MAX,
-            gpu: String::new(),
-            displays: vec![VirtualDisplayInfo {
-                index: 0,
-                width: 1920,
-                height: 1080,
-                hz: 60,
-            }],
-            message: "Computer Link Virtual Display active with 1 virtual display(s); Windows desktop is extended.".into(),
+    fn a_held_drag_follows_the_pointer_and_stays_put() {
+        let ctx = egui::Context::default();
+        theme::apply(&ctx);
+        let monitors = two_screens();
+        let mut drag = None;
+        let view = LayoutView::fit(CANVAS.size(), union_bounds(&monitors).unwrap(), 28.0).unwrap();
+        let grab = view.to_screen(CANVAS, 1920.0 + 960.0, 540.0);
+        let down = grab + vec2(0.0, 60.0);
+        let button = |pos, pressed| egui::Event::PointerButton {
+            pos,
+            button: egui::PointerButton::Primary,
+            pressed,
+            modifiers: egui::Modifiers::default(),
         };
-        assert!(virtuals_likely_in_probe(&state, 4));
-        assert!(!virtuals_likely_in_probe(&state, 1));
-        state.message = "Computer Link Virtual Display is not installed.".into();
-        state.installed = false;
-        assert!(!virtuals_likely_in_probe(&state, 4));
+        drag_frame(
+            &ctx,
+            &monitors,
+            &mut drag,
+            vec![egui::Event::PointerMoved(grab)],
+        );
+        drag_frame(&ctx, &monitors, &mut drag, vec![button(grab, true)]);
+        drag_frame(
+            &ctx,
+            &monitors,
+            &mut drag,
+            vec![egui::Event::PointerMoved(grab + vec2(0.0, 20.0))],
+        );
+        drag_frame(
+            &ctx,
+            &monitors,
+            &mut drag,
+            vec![egui::Event::PointerMoved(down)],
+        );
+        let first = drag.clone().expect("dragging");
+        for _ in 0..30 {
+            drag_frame(&ctx, &monitors, &mut drag, Vec::new());
+        }
+        let held = drag.clone().expect("still dragging");
+        assert_eq!(
+            (held.live_x, held.live_y),
+            (first.live_x, first.live_y),
+            "a still pointer must not move the screen"
+        );
+        assert_eq!(held.view, first.view);
+
+        let action = drag_frame(&ctx, &monitors, &mut drag, vec![button(down, false)]);
+        let LayoutAction::Arrange(positions) = action else {
+            panic!("dropping a moved screen should rearrange");
+        };
+        let moved = positions.iter().find(|p| p.path == "DP-2").unwrap();
+        assert_eq!(moved.x, 1920, "a vertical drag stays in its column");
+        assert!(moved.y > 0);
+    }
+
+    #[test]
+    fn escape_cancels_a_drag() {
+        let ctx = egui::Context::default();
+        theme::apply(&ctx);
+        let monitors = two_screens();
+        let view = LayoutView::fit(CANVAS.size(), union_bounds(&monitors).unwrap(), 28.0).unwrap();
+        let mut drag = Some(LayoutDrag {
+            path: "DP-2".into(),
+            live_x: 1920,
+            live_y: 400,
+            start_x: 1920,
+            start_y: 0,
+            grab_dx: 0.0,
+            grab_dy: 0.0,
+            view,
+        });
+        let escape = egui::Event::Key {
+            key: egui::Key::Escape,
+            physical_key: None,
+            pressed: true,
+            repeat: false,
+            modifiers: egui::Modifiers::default(),
+        };
+        let action = drag_frame(&ctx, &monitors, &mut drag, vec![escape]);
+        assert!(drag.is_none());
+        assert!(matches!(action, LayoutAction::None));
+    }
+
+    #[test]
+    fn landing_matches_the_drop_when_the_primary_moves() {
+        // The primary goes to the right of its neighbor, and the drop then
+        // renumbers the desktop around it. The outline stays where it was shown.
+        let monitors = two_screens();
+        let view = LayoutView::fit(CANVAS.size(), union_bounds(&monitors).unwrap(), 28.0).unwrap();
+        let drag = LayoutDrag {
+            path: "DP-1".into(),
+            live_x: 3900,
+            live_y: 0,
+            start_x: 0,
+            start_y: 0,
+            grab_dx: 0.0,
+            grab_dy: 0.0,
+            view,
+        };
+        assert_eq!(landing(&monitors, &drag), Some((3840, 0, 1920, 1080)));
+        assert_eq!(landing(&monitors[..1], &drag), None);
+    }
+
+    #[test]
+    fn countdown_runs_here_and_polls_rarely() {
+        let secs = std::time::Duration::from_secs;
+        assert_eq!(seconds_left(15, secs(0)), 15);
+        assert_eq!(seconds_left(15, secs(6)), 9);
+        assert_eq!(seconds_left(15, secs(40)), 0);
+        assert_eq!(countdown_poll_after(9), secs(5));
+        assert_eq!(countdown_poll_after(0), secs(1));
+    }
+
+    #[test]
+    fn layout_changes_ignore_order_and_screens_that_are_off() {
+        let state = |monitors: Vec<TopologyMonitor>| DisplayState {
+            monitors,
+            ..empty_topology()
+        };
+        let a = topo("A", "A", "A", 0, true);
+        let b = topo("B", "B", "B", 1920, true);
+        let off = topo("C", "C", "C", 0, false);
+        let before = state(vec![a.clone(), b.clone()]);
+        assert!(!layout_changed(
+            &before,
+            &state(vec![b.clone(), a.clone(), off])
+        ));
+        assert!(layout_changed(&before, &state(vec![a.clone()])));
+        let mut moved = b;
+        moved.x = -1920;
+        assert!(layout_changed(&before, &state(vec![a, moved])));
+    }
+
+    fn painted(app: &mut Gui, ctx: &egui::Context) -> Vec<String> {
+        let output = ctx.run_ui(
+            egui::RawInput {
+                screen_rect: Some(WELL),
+                ..Default::default()
+            },
+            |ui| {
+                app.choose_monitor_well(
+                    ui,
+                    WELL,
+                    "room-pc",
+                    &HostDisplays::default(),
+                    "windows",
+                    true,
+                );
+            },
+        );
+        output
+            .shapes
+            .iter()
+            .filter_map(|shape| match &shape.shape {
+                egui::Shape::Text(text) => Some(text.galley.job.text.clone()),
+                _ => None,
+            })
+            .collect()
+    }
+
+    #[test]
+    fn a_failed_read_leaves_refresh_usable_and_does_not_claim_the_wrong_os() {
+        let ctx = egui::Context::default();
+        theme::apply(&ctx);
+        let mut app = Gui::new(&eframe::CreationContext::_new_kittest(ctx.clone())).unwrap();
+        app.display_topology_for = "room-pc".into();
+        app.display_topology_error = Some("connection lost: timed out".into());
+        assert!(
+            !app.topology_busy("room-pc", true),
+            "Refresh must be usable"
+        );
+        let texts = painted(&mut app, &ctx);
+        assert!(
+            texts.iter().any(|text| text.contains("timed out")),
+            "the reason should show; got {texts:?}"
+        );
+        assert!(
+            !texts
+                .iter()
+                .any(|text| text.contains("Windows or Linux host")),
+            "a timeout says nothing about the OS; got {texts:?}"
+        );
+
+        app.display_topology_error = None;
+        assert!(app.topology_busy("room-pc", true), "still reading");
+    }
+
+    #[test]
+    fn a_countdown_poll_never_counts_as_a_command() {
+        let ctx = egui::Context::default();
+        theme::apply(&ctx);
+        let mut app = Gui::new(&eframe::CreationContext::_new_kittest(ctx.clone())).unwrap();
+        let (_tx, rx) = tokio::sync::oneshot::channel::<()>();
+        app.display_topology_job =
+            super::super::task::BgTask::spawn(app.rt.handle(), &ctx, async move {
+                let _ = rx.await;
+                anyhow::bail!("never")
+            });
+        assert!(app.topology_command_running());
+        app.display_topology_polling = true;
+        assert!(
+            !app.topology_command_running(),
+            "Keep and Undo stay clickable"
+        );
     }
 }

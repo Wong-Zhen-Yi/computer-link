@@ -991,7 +991,7 @@ pub(super) fn show_pane(
                     ui.add_space(10.0);
                     ui.horizontal(|ui| {
                         ui.add_space(12.0);
-                        ui.spinner();
+                        ui.add(widgets::Spinner::default());
                         ui.label(RichText::new("Reading folder…").color(theme::MUTED));
                     });
                     return;

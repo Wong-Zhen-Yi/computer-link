@@ -107,12 +107,27 @@ pub fn run(opts: Options) -> Result<()> {
     }
 
     let profile = opts.profile.client_request();
+    let mut max_fps = media::viewer_fps(decoder, profile, opts.fps);
+    if opts.fps == FpsPreference::Auto
+        && max_fps > profile.fps()
+        && let Some(why) = crate::budget::Machine::here().with_screen().sixty_fps()
+    {
+        max_fps = profile.fps();
+        log::info!("asking for {max_fps} fps, because {why}");
+    }
     let viewer = proto::Viewer {
-        max_fps: media::viewer_fps(decoder, profile, opts.fps),
+        max_fps,
         cursor: !opts.view_only,
     };
-    let (conn, session, control, via, (features, _, media_features, gamepad_features)) =
-        rt.block_on(connect(&target, profile, viewer, opts.route, opts.monitor))?;
+    let (conn, session, control, via, (features, _, media_features, gamepad_features)) = rt
+        .block_on(connect(
+            &target,
+            profile,
+            viewer,
+            opts.route,
+            opts.monitor,
+            false,
+        ))?;
     announce(&session, via, decoder);
     log::info!(
         "Ctrl+Alt+G captures or releases the mouse, Ctrl+Alt+F toggles fullscreen, Ctrl+Alt+M mutes, \
@@ -239,8 +254,8 @@ fn announce(session: &Session, via: &str, decoder: &str) {
     });
 }
 
-type Control = (quinn::SendStream, quinn::RecvStream);
-type Connected = (
+pub(crate) type Control = (quinn::SendStream, quinn::RecvStream);
+pub(crate) type Connected = (
     quinn::Connection,
     Session,
     Control,
@@ -291,6 +306,7 @@ async fn reconnect(opts: Options, viewer: proto::Viewer) -> Result<Connected> {
                     viewer,
                     opts.route,
                     opts.monitor,
+                    false,
                 )
                 .await
             };
@@ -429,12 +445,15 @@ pub(crate) async fn open(
     }
 }
 
-async fn connect(
+/// `gentle_start` asks the host to start at a Wi-Fi bitrate whatever this
+/// computer's own link is, for a viewer behind it on a slower one.
+pub(crate) async fn connect(
     target: &Located,
     profile: Profile,
     viewer: proto::Viewer,
     route: Route,
     monitor: Option<u32>,
+    gentle_start: bool,
 ) -> Result<Connected> {
     let opened = crate::peer::open_target_route(target, route, Traffic::Desktop).await?;
     let request = match opened.ticket {
@@ -444,9 +463,8 @@ async fn connect(
     let conn = opened.conn;
     let via = opened.via;
     let link = proto::LinkHint {
-        wireless: crate::traffic::hop_is_wireless(
-            opened.endpoint.local_addr().ok().map(|a| a.ip()),
-        ),
+        wireless: gentle_start
+            || crate::traffic::hop_is_wireless(opened.endpoint.local_addr().ok().map(|a| a.ip())),
     };
     let (mut send, mut recv) = conn.open_bi().await?;
     proto::write_session_hello(
@@ -860,8 +878,6 @@ pub struct Probed {
     pub can_update: bool,
     /// Monitors the host reported. Empty from a host that doesn't list them.
     pub displays: proto::HostDisplays,
-    /// Host can manage GPU-backed virtual displays.
-    pub virtual_display: bool,
     /// Host can arrange display topology (Choose Monitor).
     pub choose_monitor: bool,
     /// The interface label for a probe that used a saved LAN pairing.
@@ -932,7 +948,6 @@ async fn ask_probe(
             route_note,
             can_update,
             displays,
-            virtual_display,
             choose_monitor,
         }) => {
             if let Some(peer) = peer {
@@ -943,7 +958,6 @@ async fn ask_probe(
                 commit: build.commit,
                 can_update,
                 displays,
-                virtual_display,
                 choose_monitor,
                 lan_label: None,
             })
@@ -1002,14 +1016,25 @@ async fn request_update_within(addr: SocketAddr, wait: Duration) -> Result<Updat
     }
 }
 
+/// Why a program was not confirmed to have started on a host.
+pub(crate) enum LaunchError {
+    /// The host didn't start it.
+    NotStarted(anyhow::Error),
+    /// The host was asked, but its answer didn't arrive. Asking again could
+    /// start the program twice.
+    Unknown(anyhow::Error),
+}
+
 /// Asks a hosting peer to start a program on its interactive desktop.
 pub(crate) async fn request_launch(
     addr: SocketAddr,
     program: String,
     args: Vec<String>,
-) -> Result<()> {
-    let endpoint = net::client()?;
-    let conn = open(&endpoint, addr).await?;
+) -> Result<(), LaunchError> {
+    let endpoint = net::client().map_err(LaunchError::NotStarted)?;
+    let conn = open(&endpoint, addr)
+        .await
+        .map_err(LaunchError::NotStarted)?;
     let reply = tokio::time::timeout(Duration::from_secs(15), async {
         let (mut send, mut recv) = conn.open_bi().await?;
         proto::write_msg(
@@ -1025,14 +1050,19 @@ pub(crate) async fn request_launch(
     })
     .await;
     conn.close(0u32.into(), b"launch request done");
-    match reply {
-        Ok(Ok(Some(Reply::Launched))) => Ok(()),
-        Ok(Ok(Some(Reply::Refused(reason)))) => bail!("{reason}"),
-        Ok(Ok(Some(_))) => bail!("the host sent an unexpected launch reply"),
-        Ok(Ok(None)) => bail!("the host closed the launch stream before reporting a result"),
-        Ok(Err(e)) => Err(e.context("the launch connection failed before the host replied")),
-        Err(_) => bail!("the launch request timed out after 15 s"),
-    }
+    let unknown = match reply {
+        Ok(Ok(Some(Reply::Launched))) => return Ok(()),
+        Ok(Ok(Some(Reply::Refused(reason)))) => {
+            return Err(LaunchError::NotStarted(anyhow::anyhow!("{reason}")));
+        }
+        Ok(Ok(Some(_))) => anyhow::anyhow!("the host sent an unexpected launch reply"),
+        Ok(Ok(None)) => {
+            anyhow::anyhow!("the host closed the launch stream before reporting a result")
+        }
+        Ok(Err(e)) => e.context("the launch connection failed before the host replied"),
+        Err(_) => anyhow::anyhow!("the launch request timed out after 15 s"),
+    };
+    Err(LaunchError::Unknown(unknown))
 }
 
 /// A device on the tailnet that could run Computer Link, as `cl devices` lists it.
@@ -1047,6 +1077,28 @@ pub struct Device {
     pub app: Option<String>,
     /// The git commit its host runs, when it is hosting and reports one.
     pub commit: Option<String>,
+}
+
+/// `devices` as JSON, for `cl devices --json` and the MCP `list_devices` tool.
+pub fn devices_json(devices: Vec<Device>) -> serde_json::Value {
+    let list: Vec<_> = devices
+        .into_iter()
+        .map(|d| {
+            serde_json::json!({
+                "name": d.name,
+                "os": d.os,
+                "address": d.address.map(|ip| ip.to_string()),
+                "online": d.online,
+                "path": d.path,
+                "computer_link": d.app.unwrap_or_else(|| "offline".into()),
+                "commit": d.commit,
+            })
+        })
+        .collect();
+    serde_json::json!({
+        "this_computer_commit": crate::update::commit(),
+        "devices": list,
+    })
 }
 
 /// Lists this account's devices, online ones first, and asks each online
@@ -3055,7 +3107,7 @@ pub(crate) fn merge_motion(queued: impl IntoIterator<Item = Input>) -> Vec<Input
     out
 }
 
-async fn send_input(conn: quinn::Connection, mut rx: mpsc::UnboundedReceiver<Input>) {
+pub(crate) async fn send_input(conn: quinn::Connection, mut rx: mpsc::UnboundedReceiver<Input>) {
     let result = async {
         let mut send = conn.open_uni().await?;
         // Input goes ahead of anything else this viewer sends, such as files

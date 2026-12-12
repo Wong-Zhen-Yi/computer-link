@@ -49,6 +49,7 @@ winit = { version = "0.30.13", features = ["serde"] }
 if-addrs = { version = "0.15", features = ["link-local"] }
 toml_edit = "0.25.21"
 zeroize = { version = "1.8.2", features = ["derive"] }
+str0m = { version = "0.26.0", default-features = false, features = ["rust-crypto"] }
 
 [target.'cfg(unix)'.dependencies]
 libc = "0.2.191"
@@ -74,7 +75,7 @@ vigem-rust = { version = "0.2.1", default-features = false, features = ["x360"] 
 windows-registry = "0.6.1"
 png = "0.18.1"
 tray-icon = { version = "0.27.0", default-features = false }
-windows-sys = { version = "0.61.2", features = ["Win32_Foundation", "Win32_Security", "Win32_Security_Authorization", "Win32_Storage_FileSystem", "Win32_System_Console", "Win32_System_JobObjects", "Win32_System_Power", "Win32_System_ProcessStatus", "Win32_System_SystemInformation", "Win32_System_Threading", "Win32_Devices_Display", "Win32_Graphics_Gdi", "Win32_NetworkManagement_IpHelper", "Win32_NetworkManagement_Ndis", "Win32_UI_Input_KeyboardAndMouse", "Win32_UI_Shell", "Win32_UI_WindowsAndMessaging"] }
+windows-sys = { version = "0.61.2", features = ["Win32_Foundation", "Win32_Security", "Win32_Security_Authorization", "Win32_Storage_FileSystem", "Win32_System_Console", "Win32_System_IO", "Win32_System_Ioctl", "Win32_System_JobObjects", "Win32_System_Performance", "Win32_System_Power", "Win32_System_ProcessStatus", "Win32_System_SystemInformation", "Win32_System_Threading", "Win32_Devices_Display", "Win32_Graphics_Gdi", "Win32_NetworkManagement_IpHelper", "Win32_NetworkManagement_Ndis", "Win32_UI_Input_KeyboardAndMouse", "Win32_UI_Shell", "Win32_UI_WindowsAndMessaging"] }
 
 [profile.release]
 debug = 1
