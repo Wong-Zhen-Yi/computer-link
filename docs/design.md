@@ -971,7 +971,10 @@ still refuses builds that are ahead of upstream. The plain `cl` steps:
    `build.rs` reruns for that commit, then checks `computer-link --version`
    names it; a mismatch (cargo reusing a build-script unit from the main
    checkout in the shared target dir) deletes that package's build artifacts
-   and builds once more. The user's checkout gets only the fetch: its
+   and builds once more. A build that fails at the link step (`linking with`),
+   the symptom of a stale incremental cache, gets the same wipe, which also
+   removes the package's `deps`, `.fingerprint` and `incremental` entries,
+   and one more build. The user's checkout gets only the fetch: its
    branch, index and uncommitted files aren't touched, which keeps
    work-in-progress out of the installed program. The separate target
    directory is also never locked by a running Computer Link, which matters on

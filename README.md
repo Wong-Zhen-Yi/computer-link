@@ -208,7 +208,7 @@ When `origin/main` is ahead, the same command builds and installs, then the new 
    transports (HTTPS or SSH, never `http://` or `git://`) and builds with
    `--locked`, so the dependency versions are the ones the commit pins.
    It builds with Cargo profile `release-update` (incremental, no debug info) into `target/update/build/release-update`. The first build into that folder compiles dependencies from scratch and takes several minutes. A later commit recompiles what changed. A manual `cargo build --release` is unchanged and still includes line numbers. The
-   cargo output shows in the terminal. A build
+   cargo output shows in the terminal. If only the link step fails, which a stale incremental cache can cause, it deletes Computer Link's own build files there and builds once more. A build
    that fails isn't retried on each launch. Run `cl update` to retry it.
 3. It replaces the program you ran, and on Linux the per-user copy that
    `~/.local/bin/cl` and background hosting use. On Windows the old `computer-link.exe`

@@ -1182,7 +1182,16 @@ fn build(
         wipe_program_artifacts(&target);
     }
     let began = Instant::now();
-    let exe = run_cargo_build(&src, &target, commit, output, timeout)?;
+    let exe = match run_cargo_build(&src, &target, commit, output, timeout) {
+        // A stale incremental cache can leave objects that reference symbols
+        // no longer emitted, so only the link step fails. Wipe this package's
+        // artifacts, cache included, and build once more.
+        Err(error) if is_link_failure(&error) => {
+            wipe_program_artifacts(&target);
+            run_cargo_build(&src, &target, commit, output, timeout)?
+        }
+        result => result?,
+    };
     // Cargo can reuse a build-script unit compiled against the main checkout
     // when both share this target dir, leaving the binary labeled with the
     // wrong commit. Wipe that package's artifacts and build once more.
@@ -1219,24 +1228,52 @@ fn cargo_build_args() -> [&'static str; 7] {
     ]
 }
 
-/// Removes this package's release binary and build-script units so the next
-/// `cargo build` cannot reuse a stale or mislabeled artifact.
+/// Removes this package's release binary, build-script units, compiled units
+/// and incremental cache so the next `cargo build` cannot reuse a stale or
+/// mislabeled artifact. Dependencies are kept.
 fn wipe_program_artifacts(target: &Path) {
     let release = target.join(UPDATE_PROFILE);
     let exe_name = format!("{}{}", crate::PROGRAM, std::env::consts::EXE_SUFFIX);
     let _ = fs::remove_file(release.join(&exe_name));
     let _ = fs::remove_file(release.join(format!("{}.pdb", crate::PROGRAM)));
-    if let Ok(entries) = fs::read_dir(release.join("build")) {
+    for dir in ["build", ".fingerprint", "deps", "incremental"] {
+        let Ok(entries) = fs::read_dir(release.join(dir)) else {
+            continue;
+        };
         for entry in entries.flatten() {
-            if entry
-                .file_name()
-                .to_string_lossy()
-                .starts_with(crate::PROGRAM)
-            {
-                let _ = fs::remove_dir_all(entry.path());
+            if !is_program_artifact(&entry.file_name().to_string_lossy()) {
+                continue;
+            }
+            let path = entry.path();
+            if path.is_dir() {
+                let _ = fs::remove_dir_all(path);
+            } else {
+                let _ = fs::remove_file(path);
             }
         }
     }
+}
+
+/// Whether `name`, an entry in one of cargo's profile folders, belongs to this
+/// package and not to a dependency whose name merely starts the same way.
+/// Cargo names build-script units and fingerprints `computer-link-<hash>`, and
+/// compiled units and incremental caches `computer_link-<hash>`, sometimes
+/// with a `lib` prefix and an extension.
+fn is_program_artifact(name: &str) -> bool {
+    let crate_name = crate::PROGRAM.replace('-', "_");
+    let name = name.strip_prefix("lib").unwrap_or(name);
+    [crate::PROGRAM, crate_name.as_str()].iter().any(|prefix| {
+        name.strip_prefix(prefix)
+            .and_then(|rest| rest.strip_prefix('-'))
+            .map(|rest| rest.split('.').next().unwrap_or(rest))
+            .is_some_and(|hash| !hash.is_empty() && hash.chars().all(|c| c.is_ascii_hexdigit()))
+    })
+}
+
+/// Whether a failed build stopped at the link step (`link.exe` on Windows,
+/// `cc` elsewhere), the symptom of a stale incremental cache.
+fn is_link_failure(error: &anyhow::Error) -> bool {
+    format!("{error:#}").contains("linking with `")
 }
 
 fn run_cargo_build(
@@ -1668,6 +1705,50 @@ fn host_note() {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_link_error_counts_as_a_link_failure_and_a_compile_error_does_not() {
+        let link = anyhow::anyhow!(
+            "f9b8329 failed to build: error: linking with `link.exe` failed: exit code: 1120"
+        );
+        let compile = anyhow::anyhow!("f9b8329 failed to build: error[E0425]: cannot find value");
+        assert!(is_link_failure(&link));
+        assert!(!is_link_failure(&compile));
+    }
+
+    #[test]
+    fn wiping_removes_this_packages_cache_and_keeps_dependencies() {
+        let dir = tempfile::tempdir().unwrap();
+        let release = dir.path().join(UPDATE_PROFILE);
+        let ours = [
+            "build/computer-link-1a2b3c4d",
+            ".fingerprint/computer-link-1a2b3c4d",
+            "incremental/computer_link-0f1e2d3c",
+            "deps/libcomputer_link-597c7989a7f078b7.rlib",
+            "deps/computer_link-597c7989a7f078b7.exe",
+        ];
+        let theirs = [
+            "build/computer-link-linked-apps-1a2b3c4d",
+            "incremental/serde_json-0f1e2d3c",
+            "deps/libserde_json-597c7989a7f078b7.rlib",
+        ];
+        for path in ours.iter().chain(&theirs) {
+            let path = release.join(path);
+            if path.extension().is_some() {
+                fs::create_dir_all(path.parent().unwrap()).unwrap();
+                fs::write(&path, b"").unwrap();
+            } else {
+                fs::create_dir_all(path).unwrap();
+            }
+        }
+        wipe_program_artifacts(dir.path());
+        for path in ours {
+            assert!(!release.join(path).exists(), "{path} should be wiped");
+        }
+        for path in theirs {
+            assert!(release.join(path).exists(), "{path} should be kept");
+        }
+    }
 
     /// Setup starts the phone power service, which keeps running. On Windows
     /// it used to inherit setup's output pipe, so the update never finished.
