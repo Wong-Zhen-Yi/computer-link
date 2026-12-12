@@ -1,6 +1,6 @@
-# CLAUDE.md
+@AGENTS.md
 
-This file provides guidance to Claude Code (claude.ai/code) when working with code in this repository.
+Other Claude notes
 
 Computer Link (formerly Open Remote Desktop, ORD) provides remote desktop and file transfer between your own computers. A single binary, `computer-link` (installed as the terminal command `cl`; `PROGRAM` and `COMMAND` in `src/lib.rs`), is the host, client, launcher GUI, setup tool and Chrome native-messaging companion. Linux X11 is the primary target. The Windows and macOS paths are experimental and only partly tested. `docs/design.md` is the design doc, and `docs/always-on-hosting.md` is the spec for background hosting.
 
