@@ -332,7 +332,7 @@ impl Clock {
 }
 
 /// A connection to the System Management Controller.
-struct Smc(u32);
+pub(crate) struct Smc(u32);
 
 /// The SMC driver's 80-byte request and reply.
 #[repr(C)]
@@ -355,7 +355,7 @@ const _: () = assert!(std::mem::offset_of!(SmcData, command) == 42);
 const _: () = assert!(std::mem::size_of::<SmcData>() == 80);
 
 impl Smc {
-    fn open() -> Option<Self> {
+    pub(crate) fn open() -> Option<Self> {
         // SAFETY: the name is null-terminated; IOServiceGetMatchingService
         // consumes the dictionary, and the service is released once.
         unsafe {
@@ -407,10 +407,182 @@ impl Smc {
         match &info.kind.to_be_bytes() {
             b"flt " => Some(f64::from(f32::from_le_bytes([b[0], b[1], b[2], b[3]]))),
             b"ui8 " => Some(f64::from(b[0])),
+            b"ui16" => Some(f64::from(u16::from_be_bytes([b[0], b[1]]))),
             b"sp78" => Some(f64::from(i16::from_be_bytes([b[0], b[1]])) / 256.0),
             b"fpe2" => Some(f64::from(u16::from_be_bytes([b[0], b[1]])) / 4.0),
             _ => None,
         }
+    }
+
+    fn write_value(&self, key: &str, value: f64) -> anyhow::Result<()> {
+        const WRITE_VALUE: u8 = 6;
+        const READ_INFO: u8 = 9;
+        let key_u32 = u32::from_be_bytes(
+            key.as_bytes()
+                .try_into()
+                .map_err(|_| anyhow::anyhow!("invalid SMC key {key}"))?,
+        );
+        let info = self
+            .call(&SmcData {
+                key: key_u32,
+                command: READ_INFO,
+                ..SmcData::default()
+            })
+            .ok_or_else(|| anyhow::anyhow!("SMC key {key} is not available on this Mac"))?;
+        let mut bytes = [0u8; 32];
+        match &info.kind.to_be_bytes() {
+            b"flt " => {
+                let raw = (value as f32).to_le_bytes();
+                bytes[..4].copy_from_slice(&raw);
+            }
+            b"fpe2" => {
+                let raw = ((value * 4.0).round().clamp(0.0, 65_535.0) as u16).to_be_bytes();
+                bytes[..2].copy_from_slice(&raw);
+            }
+            b"ui8 " => {
+                bytes[0] = value.round().clamp(0.0, 255.0) as u8;
+            }
+            b"ui16" => {
+                let raw = (value.round().clamp(0.0, 65_535.0) as u16).to_be_bytes();
+                bytes[..2].copy_from_slice(&raw);
+            }
+            kind => {
+                anyhow::bail!(
+                    "unsupported SMC data type '{}' for {key}",
+                    String::from_utf8_lossy(kind)
+                );
+            }
+        }
+        let mut output = SmcData::default();
+        let mut size = std::mem::size_of::<SmcData>();
+        let input = SmcData {
+            key: key_u32,
+            size: info.size,
+            command: WRITE_VALUE,
+            bytes,
+            ..SmcData::default()
+        };
+        // SAFETY: both structs are `size` bytes and live through the call.
+        let rc = unsafe {
+            IOConnectCallStructMethod(
+                self.0,
+                2,
+                (&raw const input).cast(),
+                size,
+                (&raw mut output).cast(),
+                &mut size,
+            )
+        };
+        if rc != 0 || output.result != 0 {
+            anyhow::bail!(
+                "macOS requires administrator privileges to change fan speeds (SMC write to {key} refused)."
+            );
+        }
+        Ok(())
+    }
+
+    pub(crate) fn fan_controls(&self) -> Vec<crate::proto::HostFanControl> {
+        let count = self.value("FNum").unwrap_or(0.0).clamp(0.0, 8.0) as u8;
+        let force_mask = self.value("FS! ").map(|v| v as u16);
+        (0..count)
+            .filter_map(|index| {
+                let actual = self.value(&format!("F{index}Ac"))?;
+                if !(0.0..20_000.0).contains(&actual) {
+                    return None;
+                }
+                let min_rpm = self
+                    .value(&format!("F{index}Mn"))
+                    .filter(|v| (0.0..20_000.0).contains(v))
+                    .map(|v| v.round() as u32);
+                let max_rpm = self
+                    .value(&format!("F{index}Mx"))
+                    .filter(|v| (0.0..20_000.0).contains(v))
+                    .map(|v| v.round() as u32);
+                let target_rpm = self
+                    .value(&format!("F{index}Tg"))
+                    .filter(|v| (0.0..20_000.0).contains(v))
+                    .map(|v| v.round() as u32);
+                let manual = self
+                    .value(&format!("F{index}Md"))
+                    .map(|v| v >= 0.5)
+                    .or_else(|| force_mask.map(|mask| (mask & (1u16 << index)) != 0))
+                    .unwrap_or(false);
+                let to_pct = |rpm: u32| -> Option<u8> {
+                    let (min, max) = (min_rpm?, max_rpm?);
+                    if max <= min {
+                        return None;
+                    }
+                    let ratio = (rpm.saturating_sub(min) as f64) / ((max - min) as f64);
+                    Some((ratio * 100.0).round().clamp(0.0, 100.0) as u8)
+                };
+                let rpm = actual.round() as u32;
+                let percent = to_pct(rpm);
+                let target_percent = manual.then(|| target_rpm.and_then(to_pct)).flatten();
+                let mode = if !manual {
+                    crate::proto::FanMode::Auto
+                } else if target_percent.is_some_and(|p| p >= 99) {
+                    crate::proto::FanMode::Full
+                } else {
+                    crate::proto::FanMode::Manual
+                };
+                Some(crate::proto::HostFanControl {
+                    id: format!("smc:{index}"),
+                    label: format!("Fan {}", index + 1),
+                    rpm: Some(rpm),
+                    percent,
+                    target_percent,
+                    min_rpm,
+                    max_rpm,
+                    mode,
+                    controllable: true,
+                })
+            })
+            .collect()
+    }
+
+    pub(crate) fn set_fan(&self, index: u8, target: crate::proto::FanTarget) -> anyhow::Result<()> {
+        let count = self.value("FNum").unwrap_or(0.0).clamp(0.0, 8.0) as u8;
+        if index >= count {
+            anyhow::bail!("Fan {} was not found on this Mac.", index + 1);
+        }
+        let mode_key = format!("F{index}Md");
+        let set_manual = |manual: bool| -> anyhow::Result<()> {
+            if self.value(&mode_key).is_some() {
+                return self.write_value(&mode_key, if manual { 1.0 } else { 0.0 });
+            }
+            if let Some(mask) = self.value("FS! ") {
+                let mut bits = mask as u16;
+                if manual {
+                    bits |= 1u16 << index;
+                } else {
+                    bits &= !(1u16 << index);
+                }
+                return self.write_value("FS! ", f64::from(bits));
+            }
+            anyhow::bail!("This Mac does not expose a manual fan mode SMC key.")
+        };
+        match target {
+            crate::proto::FanTarget::Auto => {
+                set_manual(false)?;
+            }
+            crate::proto::FanTarget::Percent(pct) => {
+                let pct = pct.min(100);
+                let min = self.value(&format!("F{index}Mn")).unwrap_or(1000.0);
+                let max = self
+                    .value(&format!("F{index}Mx"))
+                    .unwrap_or(6000.0)
+                    .max(min);
+                let rpm = min + (max - min) * (f64::from(pct) / 100.0);
+                set_manual(true)?;
+                self.write_value(&format!("F{index}Tg"), rpm)?;
+            }
+            crate::proto::FanTarget::Full => {
+                let max = self.value(&format!("F{index}Mx")).unwrap_or(6000.0);
+                set_manual(true)?;
+                self.write_value(&format!("F{index}Tg"), max)?;
+            }
+        }
+        Ok(())
     }
 
     fn hottest(&self, keys: &[&str]) -> Option<u8> {

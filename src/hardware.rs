@@ -14,9 +14,9 @@
 //! sensors plus a fixed allowance for the rest of the machine and PSU loss.
 
 #[cfg(target_os = "macos")]
-mod macos_sensors;
+pub(crate) mod macos_sensors;
 #[cfg(windows)]
-mod windows_sensors;
+pub(crate) mod windows_sensors;
 
 use std::path::PathBuf;
 use std::process::{Command, Stdio};
@@ -25,7 +25,8 @@ use std::thread;
 use std::time::{Duration, Instant};
 
 use crate::proto::{
-    HostActivity, HostDrive, HostFan, HostGpu, HostHardware, HostLoad, HostProcess,
+    HostActivity, HostDrive, HostFan, HostFanControl, HostFans, HostGpu, HostHardware, HostLoad,
+    HostProcess,
 };
 
 /// Smaller filesystems than this are not listed, apart from the system volume.
@@ -79,6 +80,8 @@ pub struct Snapshot {
     /// What the power figure includes, for the tooltip.
     pub power_detail: String,
     pub fans: Vec<Fan>,
+    /// Detailed fan telemetry and control state.
+    pub fan_controls: Vec<HostFanControl>,
     pub uptime_secs: Option<u64>,
     /// Processes using CPU or memory. Empty when this computer can't list them.
     pub processes: Vec<HostProcess>,
@@ -110,8 +113,8 @@ pub struct Fan {
 }
 
 impl Snapshot {
-    /// The load stream body, its hardware extension, and the activity extension.
-    pub fn to_host(&self) -> (HostLoad, HostHardware, HostActivity) {
+    /// The load stream body, its hardware extension, activity extension, and fan controls extension.
+    pub fn to_host(&self) -> (HostLoad, HostHardware, HostActivity, HostFans) {
         let mut gpu_percent = None;
         let mut gpu_celsius = None;
         for gpu in &self.gpus {
@@ -173,12 +176,20 @@ impl Snapshot {
             HostActivity {
                 processes: self.processes.clone(),
             },
+            HostFans {
+                fans: self.fan_controls.clone(),
+            },
         )
     }
 
     /// Rebuilds a sample from the load stream, filling a GPU row from
     /// `HostLoad` when an older host omitted the extension's GPU list.
-    pub fn from_host(load: HostLoad, hardware: HostHardware, activity: HostActivity) -> Self {
+    pub fn from_host(
+        load: HostLoad,
+        hardware: HostHardware,
+        activity: HostActivity,
+        fans: HostFans,
+    ) -> Self {
         let mut gpus: Vec<Gpu> = hardware
             .gpus
             .into_iter()
@@ -235,6 +246,7 @@ impl Snapshot {
                     rpm: fan.rpm,
                 })
                 .collect(),
+            fan_controls: fans.fans,
             uptime_secs: hardware.uptime_secs,
             processes: activity.processes,
         }
@@ -431,6 +443,7 @@ impl Sampler {
             power_note: power.note,
             power_detail: power.detail,
             fans: sensors.fans,
+            fan_controls: crate::fans::list(),
             uptime_secs: uptime(),
             processes: self.process_rows(stretch, memory_total),
         }
@@ -490,9 +503,12 @@ impl Sampler {
         {
             return self.processes_cache.clone();
         }
+        let had_baseline = self.activity.has_baseline();
         let processes = self.activity.sample(memory_total);
-        self.processes_cache.clone_from(&processes);
-        self.processes_at = Some(Instant::now());
+        if had_baseline {
+            self.processes_cache.clone_from(&processes);
+            self.processes_at = Some(Instant::now());
+        }
         processes
     }
 }

@@ -25,7 +25,7 @@ use windows_sys::Win32::System::Power::{
     CallNtPowerInformation, SYSTEM_BATTERY_STATE, SystemBatteryState,
 };
 
-use super::{Gpu, MAX_WATTS, celsius, deci_kelvin, luid_in, percent, windows_energy};
+use super::{Fan, Gpu, MAX_WATTS, celsius, deci_kelvin, luid_in, percent, windows_energy};
 
 /// An open performance query. Rate counters fill in from the second sample.
 pub(super) struct Sensors {
@@ -89,6 +89,11 @@ impl Sensors {
         };
         let energy = windows_energy(&values(self.energy));
         let battery = battery();
+        let (gpus, fans) = gpus(
+            values(self.gpu_engine),
+            values(self.gpu_dedicated),
+            values(self.gpu_shared),
+        );
         super::Sensors {
             cpu_ghz: ghz,
             whole_watts: battery.watts,
@@ -100,11 +105,8 @@ impl Sensors {
             package_watts: energy.package,
             dram_watts: energy.dram,
             psys_watts: energy.psys,
-            gpus: gpus(
-                values(self.gpu_engine),
-                values(self.gpu_dedicated),
-                values(self.gpu_shared),
-            ),
+            gpus,
+            fans,
             ..super::Sensors::default()
         }
     }
@@ -119,7 +121,7 @@ impl Drop for Sensors {
 
 type Values = Vec<(String, f64)>;
 
-fn gpus(engine: Values, dedicated: Values, shared: Values) -> Vec<Gpu> {
+fn gpus(engine: Values, dedicated: Values, shared: Values) -> (Vec<Gpu>, Vec<Fan>) {
     let mut engines: HashMap<(u64, String), f64> = HashMap::new();
     for (name, value) in engine {
         if let Some(luid) = luid_in(&name) {
@@ -139,29 +141,43 @@ fn gpus(engine: Values, dedicated: Values, shared: Values) -> Vec<Gpu> {
     };
     let dedicated = by_luid(dedicated);
     let shared = by_luid(shared);
+    let mut out_gpus = Vec::new();
+    let mut out_fans = Vec::new();
+    for adapter in kernel::adapters() {
+        if let Some(rpm) = adapter.fan_rpm {
+            out_fans.push(Fan {
+                label: format!("{} Fan", adapter.name),
+                rpm,
+            });
+        }
+        // An integrated GPU has only a small carve-out of its own.
+        let (used, total) = if adapter.dedicated >= 1 << 30 {
+            (&dedicated, adapter.dedicated)
+        } else {
+            (&shared, adapter.shared)
+        };
+        out_gpus.push(Gpu {
+            percent: engines
+                .iter()
+                .filter(|((luid, _), _)| *luid == adapter.luid)
+                .map(|(_, value)| *value)
+                .reduce(f64::max)
+                .map(percent),
+            celsius: adapter.celsius,
+            memory_used: used.get(&adapter.luid).map(|bytes| *bytes as u64),
+            memory_total: Some(total).filter(|total| *total > 0),
+            watts: None,
+            name: adapter.name,
+        });
+    }
+    (out_gpus, out_fans)
+}
+
+/// GPU fans reported through D3DKMT `PERF_DATA` (read-only tach).
+pub(crate) fn gpu_fan_rpms() -> Vec<(String, u32)> {
     kernel::adapters()
         .into_iter()
-        .map(|adapter| {
-            // An integrated GPU has only a small carve-out of its own.
-            let (used, total) = if adapter.dedicated >= 1 << 30 {
-                (&dedicated, adapter.dedicated)
-            } else {
-                (&shared, adapter.shared)
-            };
-            Gpu {
-                percent: engines
-                    .iter()
-                    .filter(|((luid, _), _)| *luid == adapter.luid)
-                    .map(|(_, value)| *value)
-                    .reduce(f64::max)
-                    .map(percent),
-                celsius: adapter.celsius,
-                memory_used: used.get(&adapter.luid).map(|bytes| *bytes as u64),
-                memory_total: Some(total).filter(|total| *total > 0),
-                watts: None,
-                name: adapter.name,
-            }
-        })
+        .filter_map(|adapter| Some((adapter.name, adapter.fan_rpm?)))
         .collect()
 }
 
@@ -370,6 +386,7 @@ mod kernel {
         pub luid: u64,
         pub name: String,
         pub celsius: Option<u8>,
+        pub fan_rpm: Option<u32>,
         pub dedicated: u64,
         pub shared: u64,
     }
@@ -426,6 +443,7 @@ mod kernel {
             luid: (u64::from(info.luid_high as u32) << 32) | u64::from(info.luid_low),
             name,
             celsius: super::super::celsius(f64::from(perf.temperature) / 10.0),
+            fan_rpm: (1..=20_000).contains(&perf.fan_rpm).then_some(perf.fan_rpm),
             dedicated: segments.dedicated_video,
             shared: segments.shared_system,
         })

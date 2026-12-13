@@ -769,12 +769,84 @@
     if (h.power_note || d?.power_detail) {
       netPower.append(el("div", { class: "row-sub" }, d?.power_detail || h.power_note));
     }
-    if (d?.fans?.length) {
+    if (!d?.fan_controls?.length && d?.fans?.length) {
       netPower.append(el("div", { class: "row-sub", style: "margin-top:.3rem" },
         "Fans: " + d.fans.map(f => `${f.label} ${f.rpm} RPM`).join(" · ")
       ));
     }
     sections.push(netPower);
+
+    // Fans
+    const fanControls = d?.fan_controls || [];
+    if (fanControls.length) {
+      const anyCtrl = fanControls.some(f => f.controllable);
+      const sendFan = async (id, mode, percent) => {
+        try {
+          const body = { address: hwComp.address, port: P().portOf(hwComp), mode };
+          if (id != null) body.id = id;
+          if (percent != null) body.percent = percent;
+          const msg = await panelRequest("fan", r => r.text(), { body });
+          P().say(msg);
+          void pollHardware();
+        } catch (err) {
+          P().say(err.message || "Could not change fan speed.", true);
+        }
+      };
+      const fanHeader = el("div", { class: "hw-row" }, el("h3", { style: "margin:0" }, "Fans"));
+      if (anyCtrl) {
+        fanHeader.append(el("div", { class: "row-actions" },
+          el("button", { type: "button", class: "sm-btn", on: { click: () => void sendFan(null, "auto", null) } }, "All Auto"),
+          el("button", { type: "button", class: "sm-btn", on: { click: () => void sendFan(null, "full", null) } }, "All Max")
+        ));
+      }
+      const fanCard = el("div", { class: "hw-card" }, fanHeader);
+      const fanList = el("div", { class: "list" });
+      for (const fan of fanControls) {
+        const parts = [];
+        if (fan.rpm != null) parts.push(`${fan.rpm} RPM`);
+        if (fan.percent != null) parts.push(`${fan.percent}%`);
+        if (fan.controllable && fan.mode) parts.push(fan.mode === "Full" ? "Max" : fan.mode);
+        const sub = parts.length ? parts.join(" · ") : "–";
+        const item = el("div", { class: "row", style: "flex-direction:column;align-items:stretch;gap:.35rem" },
+          el("div", { class: "hw-row" },
+            el("span", { class: "row-title" }, fan.label),
+            el("span", { class: "row-sub mono" }, sub)
+          )
+        );
+        if (fan.controllable) {
+          const curPct = fan.target_percent ?? fan.percent ?? (fan.mode === "Full" ? 100 : 50);
+          const pctLabel = el("span", { class: "row-sub mono", style: "min-width:2.6rem;text-align:right" }, `${curPct}%`);
+          const slider = el("input", {
+            type: "range",
+            min: "0",
+            max: "100",
+            value: String(curPct),
+            style: "flex:1",
+            on: {
+              input: e => { pctLabel.textContent = `${e.target.value}%`; },
+              change: e => { void sendFan(fan.id, "percent", Number(e.target.value)); },
+            },
+          });
+          item.append(el("div", { style: "display:flex;align-items:center;gap:.45rem" },
+            el("button", {
+              type: "button",
+              class: fan.mode === "Auto" ? "sm-btn primary" : "sm-btn",
+              on: { click: () => void sendFan(fan.id, "auto", null) },
+            }, "Auto"),
+            slider,
+            pctLabel,
+            el("button", {
+              type: "button",
+              class: fan.mode === "Full" ? "sm-btn primary" : "sm-btn",
+              on: { click: () => void sendFan(fan.id, "full", null) },
+            }, "Max")
+          ));
+        }
+        fanList.append(item);
+      }
+      fanCard.append(fanList);
+      sections.push(fanCard);
+    }
 
     // Activity / Processes
     const procCard = el("div", { class: "hw-card" }, el("h3", {}, "Activity (Top Processes)"));
@@ -815,7 +887,7 @@
         list.append(el("div", { class: "row" },
           el("div", { class: "row-main" },
             el("div", { class: "row-title" }, proc.name),
-            el("div", { class: "row-sub mono" }, `${proc.cpu_percent}% CPU · ${P().formatBytes(proc.memory)} · pid ${proc.pid}`)
+            el("div", { class: "row-sub mono" }, `${proc.cpu_percent != null ? `${proc.cpu_percent}% CPU` : "– CPU"} · ${P().formatBytes(proc.memory)} · pid ${proc.pid}`)
           ),
           actions
         ));

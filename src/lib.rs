@@ -13,6 +13,7 @@ mod cursor;
 mod display_topology;
 mod displays;
 mod events;
+mod fans;
 mod framelink;
 mod gamepad;
 mod gui;
