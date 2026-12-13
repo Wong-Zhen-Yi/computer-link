@@ -86,6 +86,8 @@ pub(super) enum HardwareEvent {
 
 /// Room kept under the readings so Activity stays on screen and its list can scroll.
 const ACTIVITY_RESERVE: f32 = 96.0;
+/// Room kept under Activity when Case Fans are shown below it.
+const CASE_FANS_RESERVE: f32 = 108.0;
 
 const CPU_HOT: u8 = 85;
 const GPU_HOT: u8 = 83;
@@ -176,12 +178,22 @@ fn body(
     activity: &ActivityControls,
     fans: &mut FanControls<'_>,
 ) -> Option<HardwareEvent> {
-    // Always leave a strip for Activity so a near-full readings column cannot
-    // crush the process list into a clipped half-row; the scroll area still
-    // shrinks when the readings are shorter than the cap, and wheel-scrolls
-    // with a bottom fade when they overflow.
+    let groups = partition_fans(snap);
+    let has_inline_fans = !groups.cpu.is_empty() || groups.gpus.iter().any(|g| !g.is_empty());
+    let has_case_fans =
+        !groups.case.is_empty() || (snap.fan_controls.is_empty() && !snap.fans.is_empty());
+
+    // Always leave a strip for Activity (and Case Fans below it, when present)
+    // so a near-full readings column cannot crush them into a clipped half-row;
+    // the scroll area still shrinks when the readings are shorter than the cap,
+    // and wheel-scrolls with a bottom fade when they overflow.
     let available = ui.available_height();
-    let reserve = ACTIVITY_RESERVE.min(available);
+    let lower_reserve = if has_case_fans {
+        ACTIVITY_RESERVE + CASE_FANS_RESERVE
+    } else {
+        ACTIVITY_RESERVE
+    };
+    let reserve = lower_reserve.min(available);
     let cap = (available - reserve).max(0.0);
     let mut fan_event = None;
     let output = egui::ScrollArea::vertical()
@@ -191,7 +203,7 @@ fn body(
         .scroll_bar_visibility(egui::scroll_area::ScrollBarVisibility::AlwaysHidden)
         .show(ui, |ui| {
             ui.set_width(ui.available_width());
-            fan_event = readings(ui, target, snap, fans);
+            fan_event = readings(ui, target, snap, &groups, fans);
         });
     let more_below = output.content_size.y > output.inner_rect.height() + 1.0
         && output.state.clamped_offset().y + output.inner_rect.height()
@@ -216,24 +228,27 @@ fn body(
             );
         }
     }
-    let activity_event =
-        activity_section(ui, target, &snap.processes, activity).map(HardwareEvent::Activity);
-    fan_event.or(activity_event)
+    let case_reserve = if has_case_fans {
+        CASE_FANS_RESERVE.min((ui.available_height() * 0.45).max(0.0))
+    } else {
+        0.0
+    };
+    let activity_event = activity_section(ui, target, &snap.processes, activity, case_reserve)
+        .map(HardwareEvent::Activity);
+    let case_fan_event = fans_section(ui, target, snap, &groups.case, has_inline_fans, fans);
+    fan_event.or(case_fan_event).or(activity_event)
 }
 
 fn readings(
     ui: &mut Ui,
     target: &str,
     snap: &Snapshot,
+    groups: &FanGroups<'_>,
     fans: &mut FanControls<'_>,
 ) -> Option<HardwareEvent> {
     let mut event = None;
-    let groups = partition_fans(snap);
-    let has_inline_fans = !groups.cpu.is_empty() || groups.gpus.iter().any(|g| !g.is_empty());
 
-    if let Some(error) = fans.error
-        && groups.case.is_empty()
-    {
+    if let Some(error) = fans.error {
         ui.add(egui::Label::new(RichText::new(error).small().color(theme::RED)).wrap());
         ui.add_space(4.0);
     }
@@ -348,9 +363,6 @@ fn readings(
         None => {}
     }
 
-    if let Some(ev) = fans_section(ui, target, snap, &groups.case, has_inline_fans, fans) {
-        event = Some(ev);
-    }
     event
 }
 
@@ -485,7 +497,9 @@ fn headline_with_inline_fans(
             }
 
             if any_controllable {
-                let readout = if all_auto {
+                let has_draft = controls.drafts.contains_key(draft_key);
+                let show_auto = all_auto && !has_draft;
+                let readout = if show_auto {
                     if let Some(rpm) = fans.iter().find_map(|f| f.rpm) {
                         format!("{rpm}")
                     } else if let Some(pct) = fans.iter().find_map(|f| f.percent) {
@@ -496,7 +510,7 @@ fn headline_with_inline_fans(
                 } else {
                     format!("{value}%")
                 };
-                let readout_color = if all_auto {
+                let readout_color = if show_auto {
                     theme::MUTED
                 } else if value >= 100 {
                     theme::AMBER
@@ -629,22 +643,28 @@ fn fans_section(
             });
         }
     });
-    if let Some(error) = controls.error {
-        ui.add(egui::Label::new(RichText::new(error).small().color(theme::RED)).wrap());
-    }
-    if show_controls {
-        for fan in case_fans {
-            ui.add_space(4.0);
-            if let Some(ev) = fan_control_row(ui, target, fan, controls) {
-                event = Some(ev);
+    let remaining = ui.available_height().max(0.0);
+    egui::ScrollArea::vertical()
+        .id_salt("hardware_case_fans")
+        .auto_shrink([false, true])
+        .max_height(remaining)
+        .scroll_bar_visibility(egui::scroll_area::ScrollBarVisibility::AlwaysHidden)
+        .show(ui, |ui| {
+            ui.set_width(ui.available_width());
+            if show_controls {
+                for fan in case_fans {
+                    ui.add_space(4.0);
+                    if let Some(ev) = fan_control_row(ui, target, fan, controls) {
+                        event = Some(ev);
+                    }
+                }
+            } else {
+                for fan in &snap.fans {
+                    ui.add_space(2.0);
+                    headline(ui, &fan.label, &format!("{} rpm", fan.rpm), theme::MUTED);
+                }
             }
-        }
-    } else {
-        for fan in &snap.fans {
-            ui.add_space(2.0);
-            headline(ui, &fan.label, &format!("{} rpm", fan.rpm), theme::MUTED);
-        }
-    }
+        });
     event
 }
 
@@ -774,6 +794,7 @@ fn activity_section(
     target: &str,
     processes: &[HostProcess],
     controls: &ActivityControls,
+    reserve_below: f32,
 ) -> Option<ActivityEvent> {
     section_gap(ui);
     ui.label(RichText::new("Activity").font(theme::semibold(13.0)))
@@ -791,7 +812,7 @@ fn activity_section(
         );
         return None;
     }
-    let remaining = ui.available_height().max(0.0);
+    let remaining = (ui.available_height() - reserve_below).max(0.0);
     egui::ScrollArea::vertical()
         .id_salt("hardware_activity")
         .auto_shrink([false, true])
@@ -1838,8 +1859,23 @@ mod tests {
             "GPU fan control should sit inline on GPU header row: gpu_y={gpu_y} gpu_pct_y={gpu_pct_y}"
         );
 
-        // Case fans appear in the Case Fans section with All Auto / All Max.
-        assert!(texts.contains(&"Case Fans"), "got {texts:?}");
+        // Case fans appear below Activity in the Case Fans section with All Auto / All Max.
+        let activity_y = positioned
+            .iter()
+            .find(|(_, t)| t == "Activity")
+            .expect("Activity heading")
+            .0
+            .y;
+        let case_fans_y = positioned
+            .iter()
+            .find(|(_, t)| t == "Case Fans")
+            .expect("Case Fans heading")
+            .0
+            .y;
+        assert!(
+            case_fans_y > activity_y,
+            "Case Fans should sit below Activity: activity_y={activity_y} case_fans_y={case_fans_y}"
+        );
         assert!(texts.contains(&"All Auto"), "got {texts:?}");
         assert!(texts.contains(&"All Max"), "got {texts:?}");
         assert!(texts.contains(&"Case Fan 1"), "got {texts:?}");

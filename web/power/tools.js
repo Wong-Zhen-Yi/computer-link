@@ -776,6 +776,54 @@
     }
     sections.push(netPower);
 
+    // Activity / Processes
+    const procCard = el("div", { class: "hw-card" }, el("h3", {}, "Activity (Top Processes)"));
+    const procs = d?.processes || [];
+    if (!procs.length) {
+      procCard.append(el("p", { class: "empty-note" }, "Nothing is using much right now."));
+    } else {
+      const list = el("div", { class: "list" });
+      for (const proc of procs) {
+        const actions = el("div", { class: "row-actions" });
+        if (!proc.own) {
+          actions.append(el("button", {
+            type: "button",
+            class: "sm-btn danger",
+            on: {
+              click: () => {
+                P().askConfirm(
+                  `Stop ${proc.name}?`,
+                  `Asks ${proc.name} (pid ${proc.pid}) to exit on ${hwComp.name}. Unsaved work in it is lost.`,
+                  "Stop",
+                  true,
+                  async () => {
+                    try {
+                      const msg = await panelRequest("process/stop", r => r.text(), {
+                        body: { address: hwComp.address, port: P().portOf(hwComp), pid: proc.pid, name: proc.name },
+                      });
+                      P().say(msg);
+                      void pollHardware();
+                    } catch (err) {
+                      P().say(err.message || "Could not stop process.", true);
+                    }
+                  }
+                );
+              },
+            },
+          }, "Stop"));
+        }
+        list.append(el("div", { class: "row" },
+          el("div", { class: "row-main" },
+            el("div", { class: "row-title" }, proc.name),
+            el("div", { class: "row-sub mono" }, `${proc.cpu_percent != null ? `${proc.cpu_percent}% CPU` : "– CPU"} · ${P().formatBytes(proc.memory)} · pid ${proc.pid}`)
+          ),
+          actions
+        ));
+      }
+      procCard.append(list);
+    }
+    sections.push(procCard);
+
     // Fans
     const fanControls = d?.fan_controls || [];
     if (fanControls.length) {
@@ -847,54 +895,6 @@
       fanCard.append(fanList);
       sections.push(fanCard);
     }
-
-    // Activity / Processes
-    const procCard = el("div", { class: "hw-card" }, el("h3", {}, "Activity (Top Processes)"));
-    const procs = d?.processes || [];
-    if (!procs.length) {
-      procCard.append(el("p", { class: "empty-note" }, "Nothing is using much right now."));
-    } else {
-      const list = el("div", { class: "list" });
-      for (const proc of procs) {
-        const actions = el("div", { class: "row-actions" });
-        if (!proc.own) {
-          actions.append(el("button", {
-            type: "button",
-            class: "sm-btn danger",
-            on: {
-              click: () => {
-                P().askConfirm(
-                  `Stop ${proc.name}?`,
-                  `Asks ${proc.name} (pid ${proc.pid}) to exit on ${hwComp.name}. Unsaved work in it is lost.`,
-                  "Stop",
-                  true,
-                  async () => {
-                    try {
-                      const msg = await panelRequest("process/stop", r => r.text(), {
-                        body: { address: hwComp.address, port: P().portOf(hwComp), pid: proc.pid, name: proc.name },
-                      });
-                      P().say(msg);
-                      void pollHardware();
-                    } catch (err) {
-                      P().say(err.message || "Could not stop process.", true);
-                    }
-                  }
-                );
-              },
-            },
-          }, "Stop"));
-        }
-        list.append(el("div", { class: "row" },
-          el("div", { class: "row-main" },
-            el("div", { class: "row-title" }, proc.name),
-            el("div", { class: "row-sub mono" }, `${proc.cpu_percent != null ? `${proc.cpu_percent}% CPU` : "– CPU"} · ${P().formatBytes(proc.memory)} · pid ${proc.pid}`)
-          ),
-          actions
-        ));
-      }
-      procCard.append(list);
-    }
-    sections.push(procCard);
 
     byId("hw-sections").replaceChildren(...sections);
   }

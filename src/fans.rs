@@ -7,8 +7,10 @@
 //!   ([`superio`]) over `/dev/port` when no kernel hwmon driver is loaded, and
 //!   controls NVIDIA GPU fans via `libnvidia-ml.so.1` (falling back to
 //!   `nvidia-settings` on X11 when NVML denies permission).
-//! - **Windows**: discovers and controls NVIDIA GPU fans via `nvml.dll`, reads
-//!   other GPU fan RPMs via Windows `D3DKMT`, and reads built-in ACPI
+//! - **Windows**: discovers and controls NVIDIA GPU fans via `nvml.dll`,
+//!   discovers and controls ASUS motherboard CPU/case fans via built-in ACPI
+//!   WMI (`root\WMI` `ASUSHW` talking to the onboard Nuvoton Super I/O chip),
+//!   reads other GPU fan RPMs via Windows `D3DKMT`, and reads built-in ACPI
 //!   `Win32_Fan` sensors from `root\cimv2`.
 //! - **macOS**: discovers and controls Apple SMC fans (`F{i}Ac`, `F{i}Mn`,
 //!   `F{i}Mx`, `F{i}Tg`, `F{i}Md` / `FS! `, `F{i}ID`).
@@ -132,13 +134,13 @@ pub(crate) async fn request(
     }
 }
 
-#[cfg_attr(not(any(target_os = "linux", test)), allow(dead_code))]
+#[cfg_attr(not(any(target_os = "linux", windows, test)), allow(dead_code))]
 fn pwm_to_percent(pwm: u64) -> u8 {
     let clamped = pwm.min(255) as f64;
     ((clamped * 100.0) / 255.0).round().clamp(0.0, 100.0) as u8
 }
 
-#[cfg_attr(not(any(target_os = "linux", test)), allow(dead_code))]
+#[cfg_attr(not(any(target_os = "linux", windows, test)), allow(dead_code))]
 fn percent_to_pwm(percent: u8) -> u8 {
     let clamped = f64::from(percent.min(100));
     ((clamped * 255.0) / 100.0).round().clamp(0.0, 255.0) as u8
@@ -614,12 +616,24 @@ mod linux {
                 let pwm_path = dir.join(format!("pwm{ch}"));
                 let fan_path = dir.join(format!("fan{ch}_input"));
                 let has_pwm = pwm_path.is_file();
+                let driver_writable = has_pwm && pwm_driver_writable(&pwm_path);
+                let pwm_val = has_pwm.then(|| read_u64(&pwm_path)).flatten();
                 let rpm_raw = read_u64(&fan_path);
                 if !has_pwm && rpm_raw.is_none() {
                     continue;
                 }
                 let rpm = rpm_raw.filter(|&v| v <= 20_000).map(|v| v as u32);
-                if !has_pwm && rpm.unwrap_or(0) == 0 {
+                if !driver_writable && rpm.unwrap_or(0) == 0 {
+                    continue;
+                }
+                // Motherboard Super I/O chips expose 6-8 PWM headers even when
+                // most are empty: if PWM is non-zero yet tach reads 0 RPM, no
+                // fan is connected to that header. (Keep real zero-RPM fans
+                // where pwm is 0.)
+                if is_motherboard_superio(&chip_name)
+                    && rpm == Some(0)
+                    && pwm_val.is_some_and(|p| p > 0)
+                {
                     continue;
                 }
                 let label = read_text(&dir.join(format!("fan{ch}_label")))
@@ -627,8 +641,7 @@ mod linux {
                     .unwrap_or_else(|| {
                         default_hwmon_label(&chip_name, ch, has_explicit_cpu, &mut unnamed_case)
                     });
-                if has_pwm {
-                    let pwm_val = read_u64(&pwm_path);
+                if driver_writable {
                     let percent = pwm_val.map(pwm_to_percent);
                     let enable = read_u64(&dir.join(format!("pwm{ch}_enable")));
                     let mode = match enable {
@@ -663,7 +676,7 @@ mod linux {
                         id: format!("hwmon:{chip_name}:{instance}:fan{ch}"),
                         label,
                         rpm,
-                        percent: None,
+                        percent: pwm_val.map(pwm_to_percent),
                         target_percent: None,
                         min_rpm: None,
                         max_rpm: None,
@@ -791,16 +804,30 @@ mod linux {
         Ok(())
     }
 
+    fn pwm_driver_writable(path: &Path) -> bool {
+        use std::os::unix::fs::PermissionsExt;
+        fs::metadata(path)
+            .map(|meta| (meta.permissions().mode() & 0o222) != 0)
+            .unwrap_or(false)
+    }
+
     fn write_sysfs(path: &Path, value: &str) -> std::io::Result<()> {
         fs::write(path, value)
     }
 
     fn format_sysfs_error(path: &Path, err: std::io::Error) -> anyhow::Error {
         if err.kind() == ErrorKind::PermissionDenied {
-            anyhow::anyhow!(
-                "Permission denied writing {}. Grant write access via udev rules or run the host with elevated permissions.",
-                path.display()
-            )
+            if !pwm_driver_writable(path) {
+                anyhow::anyhow!(
+                    "{} is read-only in the current kernel hwmon driver. Run `cl config` to check driver setup (e.g. nct6687d for MSI NCT6687D boards).",
+                    path.display()
+                )
+            } else {
+                anyhow::anyhow!(
+                    "Permission denied writing {}. Run `cl config` to install the hwmon udev rule for non-root fan control.",
+                    path.display()
+                )
+            }
         } else {
             anyhow::anyhow!("Failed writing {}: {err}", path.display())
         }
@@ -885,10 +912,81 @@ mod linux {
     }
 }
 
-/// Pure parser for Windows built-in ACPI `Win32_Fan` output (no third-party apps).
+/// Pure parsers for Windows built-in ACPI `Win32_Fan` and ASUS WMI `ASUSHW`
+/// output (no third-party apps or drivers).
 #[cfg(any(windows, test))]
 mod win_parse {
-    use super::{FanMode, HostFanControl};
+    use super::{FanMode, HostFanControl, pwm_to_percent};
+
+    /// Standard Nuvoton NCT67xx fan channel layout exposed via ASUS `ASUSHW`
+    /// banked HWM calls (`asio_hw_fun21`/`asio_hw_fun22`): `(bank, label)`.
+    pub(super) const ASUSHW_NCT67_CHANNELS: [(u8, &str); 6] = [
+        (1, "Case Fan 1"),
+        (2, "CPU Fan"),
+        (3, "Case Fan 2"),
+        (8, "Case Fan 3"),
+        (9, "Case Fan 4"),
+        (10, "Case Fan 5"),
+    ];
+
+    /// Parses `<idx>\t<rpm>\t<mode_reg>\t<pwm>` lines from ASUS WMI `ASUSHW`
+    /// and returns both the fan list and observed non-manual auto mode nibbles
+    /// (`(channel_index, auto_nibble)`) so restoring Auto keeps the board's
+    /// original Q-Fan mode.
+    pub(super) fn parse_asushw_fan_lines(output: &str) -> (Vec<HostFanControl>, Vec<(usize, u8)>) {
+        let mut out = Vec::new();
+        let mut auto_modes = Vec::new();
+        for line in output.lines() {
+            let parts: Vec<&str> = line.split('\t').collect();
+            if parts.len() < 4 {
+                continue;
+            }
+            let Ok(idx) = parts[0].trim().parse::<usize>() else {
+                continue;
+            };
+            let Some(&(_, label)) = ASUSHW_NCT67_CHANNELS.get(idx) else {
+                continue;
+            };
+            let Ok(rpm) = parts[1].trim().parse::<u32>() else {
+                continue;
+            };
+            if rpm == 0 || rpm > 20_000 {
+                continue;
+            }
+            let Ok(mode_reg) = parts[2].trim().parse::<u8>() else {
+                continue;
+            };
+            let Ok(pwm_raw) = parts[3].trim().parse::<u8>() else {
+                continue;
+            };
+            let percent = Some(pwm_to_percent(u64::from(pwm_raw)));
+            let mode_nibble = (mode_reg >> 4) & 0x07;
+            if mode_nibble != 0 {
+                auto_modes.push((idx, mode_nibble));
+            }
+            let mode = if mode_nibble == 0 {
+                if percent.is_some_and(|p| p >= 100) {
+                    FanMode::Full
+                } else {
+                    FanMode::Manual
+                }
+            } else {
+                FanMode::Auto
+            };
+            out.push(HostFanControl {
+                id: format!("asushw:{idx}"),
+                label: label.to_owned(),
+                rpm: Some(rpm),
+                percent,
+                target_percent: (mode != FanMode::Auto).then_some(percent).flatten(),
+                min_rpm: None,
+                max_rpm: None,
+                mode,
+                controllable: true,
+            });
+        }
+        (out, auto_modes)
+    }
 
     /// Parses `<id>\t<label>\t<rpm>` lines from Windows `Win32_Fan`.
     pub(super) fn parse_acpi_fan_lines(output: &str) -> Vec<HostFanControl> {
@@ -937,28 +1035,46 @@ mod win_parse {
 
 #[cfg(windows)]
 mod windows {
+    use std::collections::HashMap;
     use std::os::windows::process::CommandExt;
     use std::process::Command;
     use std::sync::{Mutex, OnceLock};
     use std::time::{Duration, Instant};
 
-    use anyhow::{Result, bail};
+    use anyhow::{Context, Result, bail};
 
-    use super::{FanMode, FanTarget, HostFanControl, nvml, win_parse};
+    use super::{FanMode, FanTarget, HostFanControl, nvml, percent_to_pwm, win_parse};
 
     const CREATE_NO_WINDOW: u32 = 0x0800_0000;
 
-    struct AcpiCache {
+    struct FanCache {
         fetched_at: Instant,
         fans: Vec<HostFanControl>,
+    }
+
+    fn asushw_cache() -> &'static Mutex<Option<FanCache>> {
+        static CACHE: OnceLock<Mutex<Option<FanCache>>> = OnceLock::new();
+        CACHE.get_or_init(|| Mutex::new(None))
+    }
+
+    fn asushw_auto_modes() -> &'static Mutex<HashMap<usize, u8>> {
+        static MODES: OnceLock<Mutex<HashMap<usize, u8>>> = OnceLock::new();
+        MODES.get_or_init(|| Mutex::new(HashMap::new()))
     }
 
     pub(super) fn list() -> Vec<HostFanControl> {
         let mut out = nvml::list();
         let has_nvml = !out.is_empty();
 
+        // Built-in ASUS ACPI WMI motherboard CPU/case fans (no third-party drivers; cached).
+        let asus_fans = list_asushw_fans();
+        let has_board_fans = !asus_fans.is_empty();
+        out.extend(asus_fans);
+
         // Native Windows ACPI Win32_Fan (no third-party apps; cached).
-        out.extend(list_acpi_fans());
+        if !has_board_fans {
+            out.extend(list_acpi_fans());
+        }
 
         // Non-NVIDIA GPU fan RPMs from Windows D3DKMT.
         for (index, (adapter_name, rpm)) in crate::hardware::windows_sensors::gpu_fan_rpms()
@@ -984,6 +1100,16 @@ mod windows {
     }
 
     pub(super) fn set_one(id: &str, target: FanTarget) -> Result<()> {
+        if let Some(rest) = id.strip_prefix("asushw:") {
+            let channel: usize = rest
+                .parse()
+                .with_context(|| format!("invalid ASUS WMI fan channel: {id}"))?;
+            set_asushw_fan(channel, target)?;
+            if let Ok(mut guard) = asushw_cache().lock() {
+                *guard = None;
+            }
+            return Ok(());
+        }
         if id.starts_with("nvml:") {
             let (gpu, fan) = nvml::parse_id(id)?;
             return match nvml::set(gpu, fan, target) {
@@ -997,8 +1123,145 @@ mod windows {
         bail!("This fan is read-only ({id}).");
     }
 
+    fn list_asushw_fans() -> Vec<HostFanControl> {
+        let cache = asushw_cache();
+        if let Ok(guard) = cache.lock()
+            && let Some(entry) = guard.as_ref()
+        {
+            let ttl = if entry.fans.is_empty() {
+                Duration::from_secs(60)
+            } else {
+                Duration::from_secs(4)
+            };
+            if entry.fetched_at.elapsed() < ttl {
+                return entry.fans.clone();
+            }
+        }
+        const SCRIPT: &str = r#"$ErrorActionPreference='SilentlyContinue';
+$hw = Get-CimInstance -Namespace root/WMI -ClassName ASUSHW;
+if (-not $hw) { exit 0 }
+$hi = (Invoke-CimMethod -InputObject $hw -MethodName asio_hw_fun19 -Arguments @{LDN=[byte]0x0B; Index=[byte]0x20}).Data;
+$lo = (Invoke-CimMethod -InputObject $hw -MethodName asio_hw_fun19 -Arguments @{LDN=[byte]0x0B; Index=[byte]0x21}).Data;
+$cid = (([int]$hi -shl 8) -bor [int]$lo) -band 0xFFF0;
+if ($cid -notin @(0xB470,0xC330,0xC560,0xC800,0xC910,0xD120,0xD350,0xD420,0xD450,0xD800)) { exit 0 }
+$banks = @(1,2,3,8,9,10);
+for ($i = 0; $i -lt $banks.Length; $i++) {
+  $rhi = (Invoke-CimMethod -InputObject $hw -MethodName asio_hw_fun21 -Arguments @{Bank=[byte]4; Index=[byte](0xC0 + $i*2)}).Data;
+  $rlo = (Invoke-CimMethod -InputObject $hw -MethodName asio_hw_fun21 -Arguments @{Bank=[byte]4; Index=[byte](0xC1 + $i*2)}).Data;
+  $rpm = ([int]$rhi -shl 8) -bor [int]$rlo;
+  if ($rpm -le 0 -or $rpm -ge 65535 -or $rpm -gt 20000) { continue }
+  $b = [byte]$banks[$i];
+  $m = (Invoke-CimMethod -InputObject $hw -MethodName asio_hw_fun21 -Arguments @{Bank=$b; Index=[byte]0x02}).Data;
+  $p = (Invoke-CimMethod -InputObject $hw -MethodName asio_hw_fun21 -Arguments @{Bank=$b; Index=[byte]0x09}).Data;
+  "$i`t$rpm`t$m`t$p"
+}"#;
+        let (fans, auto_modes) = Command::new("powershell.exe")
+            .args([
+                "-NoProfile",
+                "-NonInteractive",
+                "-WindowStyle",
+                "Hidden",
+                "-Command",
+                SCRIPT,
+            ])
+            .creation_flags(CREATE_NO_WINDOW)
+            .output()
+            .ok()
+            .filter(|o| o.status.success())
+            .map(|o| win_parse::parse_asushw_fan_lines(&String::from_utf8_lossy(&o.stdout)))
+            .unwrap_or_default();
+        if !auto_modes.is_empty()
+            && let Ok(mut modes) = asushw_auto_modes().lock()
+        {
+            for (idx, nibble) in auto_modes {
+                modes.insert(idx, nibble);
+            }
+        }
+        if let Ok(mut guard) = cache.lock() {
+            *guard = Some(FanCache {
+                fetched_at: Instant::now(),
+                fans: fans.clone(),
+            });
+        }
+        fans
+    }
+
+    fn set_asushw_fan(channel: usize, target: FanTarget) -> Result<()> {
+        let &(bank, _) = win_parse::ASUSHW_NCT67_CHANNELS
+            .get(channel)
+            .ok_or_else(|| anyhow::anyhow!("Invalid ASUS WMI fan channel {channel}"))?;
+        let auto_nibble = asushw_auto_modes()
+            .lock()
+            .ok()
+            .and_then(|m| m.get(&channel).copied())
+            .filter(|&n| n != 0 && n <= 7)
+            .unwrap_or(4);
+        let script = match target {
+            FanTarget::Auto => format!(
+                "$ErrorActionPreference='Stop'; \
+                 $hw = Get-CimInstance -Namespace root/WMI -ClassName ASUSHW; \
+                 if (-not $hw) {{ throw 'ASUSHW WMI interface not available.' }}; \
+                 $cur = [int](Invoke-CimMethod -InputObject $hw -MethodName asio_hw_fun21 -Arguments @{{Bank=[byte]{bank}; Index=[byte]0x02}}).Data; \
+                 $next = [byte](($cur -band 0x8F) -bor ({auto_nibble} -shl 4)); \
+                 Invoke-CimMethod -InputObject $hw -MethodName asio_hw_fun22 -Arguments @{{Bank=[byte]{bank}; Index=[byte]0x02; Data=$next}} | Out-Null"
+            ),
+            FanTarget::Percent(pct) => {
+                let pwm = percent_to_pwm(pct);
+                format!(
+                    "$ErrorActionPreference='Stop'; \
+                     $hw = Get-CimInstance -Namespace root/WMI -ClassName ASUSHW; \
+                     if (-not $hw) {{ throw 'ASUSHW WMI interface not available.' }}; \
+                     $cur = [int](Invoke-CimMethod -InputObject $hw -MethodName asio_hw_fun21 -Arguments @{{Bank=[byte]{bank}; Index=[byte]0x02}}).Data; \
+                     $next = [byte]($cur -band 0x8F); \
+                     Invoke-CimMethod -InputObject $hw -MethodName asio_hw_fun22 -Arguments @{{Bank=[byte]{bank}; Index=[byte]0x02; Data=$next}} | Out-Null; \
+                     Invoke-CimMethod -InputObject $hw -MethodName asio_hw_fun22 -Arguments @{{Bank=[byte]{bank}; Index=[byte]0x09; Data=[byte]{pwm}}} | Out-Null"
+                )
+            }
+            FanTarget::Full => format!(
+                "$ErrorActionPreference='Stop'; \
+                 $hw = Get-CimInstance -Namespace root/WMI -ClassName ASUSHW; \
+                 if (-not $hw) {{ throw 'ASUSHW WMI interface not available.' }}; \
+                 $cur = [int](Invoke-CimMethod -InputObject $hw -MethodName asio_hw_fun21 -Arguments @{{Bank=[byte]{bank}; Index=[byte]0x02}}).Data; \
+                 $next = [byte]($cur -band 0x8F); \
+                 Invoke-CimMethod -InputObject $hw -MethodName asio_hw_fun22 -Arguments @{{Bank=[byte]{bank}; Index=[byte]0x02; Data=$next}} | Out-Null; \
+                 Invoke-CimMethod -InputObject $hw -MethodName asio_hw_fun22 -Arguments @{{Bank=[byte]{bank}; Index=[byte]0x09; Data=[byte]255}} | Out-Null"
+            ),
+        };
+        let output = Command::new("powershell.exe")
+            .args([
+                "-NoProfile",
+                "-NonInteractive",
+                "-WindowStyle",
+                "Hidden",
+                "-Command",
+                &script,
+            ])
+            .creation_flags(CREATE_NO_WINDOW)
+            .output()
+            .context("could not run powershell.exe for ASUS WMI fan control")?;
+        if !output.status.success() {
+            let stderr = String::from_utf8_lossy(&output.stderr).trim().to_owned();
+            if stderr.to_ascii_lowercase().contains("access denied")
+                || stderr.to_ascii_lowercase().contains("denied")
+            {
+                bail!(
+                    "Permission denied accessing ASUS WMI fan controls. Run Computer Link as administrator to control CPU and case fans on Windows."
+                );
+            }
+            bail!(
+                "{}",
+                if stderr.is_empty() {
+                    format!("ASUS WMI fan control failed ({}).", output.status)
+                } else {
+                    stderr
+                }
+            );
+        }
+        Ok(())
+    }
+
     fn list_acpi_fans() -> Vec<HostFanControl> {
-        static CACHE: OnceLock<Mutex<Option<AcpiCache>>> = OnceLock::new();
+        static CACHE: OnceLock<Mutex<Option<FanCache>>> = OnceLock::new();
         let cache = CACHE.get_or_init(|| Mutex::new(None));
         if let Ok(guard) = cache.lock()
             && let Some(entry) = guard.as_ref()
@@ -1029,7 +1292,7 @@ mod windows {
             .map(|o| win_parse::parse_acpi_fan_lines(&String::from_utf8_lossy(&o.stdout)))
             .unwrap_or_default();
         if let Ok(mut guard) = cache.lock() {
-            *guard = Some(AcpiCache {
+            *guard = Some(FanCache {
                 fetched_at: Instant::now(),
                 fans: fans.clone(),
             });
@@ -1177,6 +1440,51 @@ mod tests {
         assert!(fans[1].controllable);
     }
 
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn linux_hwmon_marks_readonly_pwm_uncontrollable_and_filters_unconnected_headers() {
+        use std::os::unix::fs::PermissionsExt;
+
+        let tmp = tempfile::tempdir().unwrap();
+        let hw0 = tmp.path().join("hwmon0");
+        std::fs::create_dir_all(&hw0).unwrap();
+        std::fs::write(hw0.join("name"), "nct6687\n").unwrap();
+
+        // Connected CPU fan with 0444 read-only pwm (in-tree nct6683 on MSI boards).
+        std::fs::write(hw0.join("fan1_input"), "2500\n").unwrap();
+        std::fs::write(hw0.join("pwm1"), "255\n").unwrap();
+        std::fs::set_permissions(hw0.join("pwm1"), std::fs::Permissions::from_mode(0o444)).unwrap();
+
+        // Unconnected header (0 RPM with non-zero pwm).
+        std::fs::write(hw0.join("fan2_input"), "0\n").unwrap();
+        std::fs::write(hw0.join("pwm2"), "255\n").unwrap();
+        std::fs::set_permissions(hw0.join("pwm2"), std::fs::Permissions::from_mode(0o444)).unwrap();
+
+        // Connected case fan with 0444 read-only pwm.
+        std::fs::write(hw0.join("fan3_input"), "1350\n").unwrap();
+        std::fs::write(hw0.join("pwm3"), "153\n").unwrap();
+        std::fs::set_permissions(hw0.join("pwm3"), std::fs::Permissions::from_mode(0o444)).unwrap();
+
+        // Unconnected header with writable pwm (0 RPM while pwm = 255).
+        std::fs::write(hw0.join("fan4_input"), "0\n").unwrap();
+        std::fs::write(hw0.join("pwm4"), "255\n").unwrap();
+
+        let fans = linux::list_hwmon(tmp.path());
+        assert_eq!(
+            fans.len(),
+            2,
+            "unconnected headers should be filtered: {fans:?}"
+        );
+        assert_eq!(fans[0].label, "CPU Fan");
+        assert_eq!(fans[0].rpm, Some(2500));
+        assert_eq!(fans[0].percent, Some(100));
+        assert!(!fans[0].controllable);
+        assert_eq!(fans[1].label, "Case Fan 1");
+        assert_eq!(fans[1].rpm, Some(1350));
+        assert_eq!(fans[1].percent, Some(60));
+        assert!(!fans[1].controllable);
+    }
+
     #[test]
     fn windows_acpi_fan_parser_reads_native_win32_fans() {
         let lines = "FAN0\tCPU Fan\t1310\nFAN1\tChassis Fan\t820\nFAN2\tStopped\t0\n";
@@ -1188,5 +1496,32 @@ mod tests {
         assert_eq!(fans[1].id, "acpi:FAN1");
         assert_eq!(fans[1].label, "Chassis Fan");
         assert_eq!(fans[1].rpm, Some(820));
+    }
+
+    #[test]
+    fn windows_asushw_parser_reads_cpu_and_case_fans_and_modes() {
+        // Channel 0 = Case Fan 1 (Auto mode 4 -> 0x40, 66% PWM = 168)
+        // Channel 1 = CPU Fan (Manual mode 0 -> 0x00, 78% PWM = 200)
+        // Channel 2 = empty header (0 RPM -> skipped)
+        let lines = "0\t1025\t64\t168\n1\t1223\t0\t200\n2\t0\t64\t168\n";
+        let (fans, auto_modes) = win_parse::parse_asushw_fan_lines(lines);
+        assert_eq!(fans.len(), 2);
+        assert_eq!(fans[0].id, "asushw:0");
+        assert_eq!(fans[0].label, "Case Fan 1");
+        assert_eq!(fans[0].rpm, Some(1025));
+        assert_eq!(fans[0].percent, Some(66));
+        assert_eq!(fans[0].mode, FanMode::Auto);
+        assert_eq!(fans[0].target_percent, None);
+        assert!(fans[0].controllable);
+
+        assert_eq!(fans[1].id, "asushw:1");
+        assert_eq!(fans[1].label, "CPU Fan");
+        assert_eq!(fans[1].rpm, Some(1223));
+        assert_eq!(fans[1].percent, Some(78));
+        assert_eq!(fans[1].mode, FanMode::Manual);
+        assert_eq!(fans[1].target_percent, Some(78));
+        assert!(fans[1].controllable);
+
+        assert_eq!(auto_modes, vec![(0, 4)]);
     }
 }

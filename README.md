@@ -447,13 +447,15 @@ window acts on it.
   Some hardware doesn't offer all of these: Intel graphics on Windows has no
   temperature, and motherboard CPU/case fans require no third-party monitoring
   apps — Linux uses its built-in `hwmon` driver (`cl config` can load the
-  board's Super I/O module and install the udev rule) with a built-in Super I/O
+  board's Super I/O module, install the udev rule, or install `nct6687d` when
+  the in-tree `nct6683` driver exposes read-only PWM) with a built-in Super I/O
   fallback over `/dev/port`, macOS reads and controls Apple SMC directly, and
-  Windows reads NVIDIA GPU fans (`nvml.dll`), other GPU fans (`D3DKMT`), and
-  ACPI `Win32_Fan` directly (desktop motherboard Super I/O ports on Windows x64
-  are blocked from user mode without a signed kernel driver). CPU and GPU fan
-  sliders appear inline on their rows in the **Hardware** column, and case fans
-  appear in **Case Fans**. None of the readings need administrator rights.
+  Windows reads NVIDIA GPU fans (`nvml.dll`), ASUS motherboard CPU/case fans
+  via built-in ACPI WMI (`ASUSHW`, when run as administrator), other GPU fans
+  (`D3DKMT`), and ACPI `Win32_Fan` directly. CPU and GPU fan sliders appear
+  inline on their rows in the **Hardware** column, and case fans appear in
+  **Case Fans** below **Activity**. None of the standard readings need
+  administrator rights.
   NVIDIA GPUs are read through `nvidia-smi` on Linux and Windows.
 - **Take over and Disconnect.** One computer at a time uses a host's desktop.
   While another computer is in a session there, the primary button becomes
