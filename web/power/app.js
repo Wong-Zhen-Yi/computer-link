@@ -3,19 +3,25 @@
 const byId = id => document.getElementById(id);
 const app = byId("app");
 const deck = byId("deck");
-const confirm = byId("confirm");
+const confirmDialog = byId("confirm");
 const settingsDialog = byId("settings");
 const toast = byId("toast");
 
 const READING_EVERY = 2000;
 const LIST_EVERY = 15000;
-const PICTURE_EVERY = 20000;
+const LIVE_PREVIEW_EVERY = 2000;
+const IDLE_PREVIEW_EVERY = 20000;
 
 let computers = [];
+const manualComputers = new Map();
 /** Address to the last reading of that computer. */
 const readings = new Map();
+let activeSessions = [];
 let selected = null;
 let busy = false;
+let livePreview = true;
+const powerWatch = new Map();
+const activityLog = [];
 
 let settings = {};
 try {
@@ -23,6 +29,8 @@ try {
 } catch {
   // Settings are optional when browser storage is unavailable.
 }
+if (typeof settings.livePreview === "boolean") livePreview = settings.livePreview;
+
 function saveSettings() {
   try {
     localStorage.setItem("ord-power-settings", JSON.stringify(settings));
@@ -31,13 +39,25 @@ function saveSettings() {
   }
 }
 
+function logEvent(text, error = false) {
+  if (!text) return;
+  const now = new Date();
+  const time = now.toTimeString().slice(0, 8);
+  activityLog.unshift({ time, text, error });
+  if (activityLog.length > 200) activityLog.length = 200;
+  window.dispatchEvent(new CustomEvent("panel-log"));
+}
+
 let toastTimer = 0;
 function say(message, error = false) {
   clearTimeout(toastTimer);
   toast.textContent = message;
   toast.dataset.error = error;
   toast.hidden = !message;
-  if (message) toastTimer = setTimeout(() => { toast.hidden = true; }, error ? 12000 : 5000);
+  if (message) {
+    logEvent(message, error);
+    toastTimer = setTimeout(() => { toast.hidden = true; }, error ? 12000 : 5000);
+  }
 }
 toast.addEventListener("click", () => say(""));
 
@@ -59,9 +79,8 @@ function stateOf(computer) {
   return reading.busy ? ["busy", "In use"] : ["ready", "Ready"];
 }
 
-/** Sets only what changed, so a tap is never lost to a redraw. */
 function setText(element, text) {
-  if (element.textContent !== text) element.textContent = text;
+  if (element && element.textContent !== text) element.textContent = text;
 }
 
 function showState(element, computer) {
@@ -71,7 +90,6 @@ function showState(element, computer) {
 }
 
 let cardsDrawn = "";
-/** Adds a tab and a page for each computer. */
 function drawCards() {
   const key = JSON.stringify(computers.map(c => [c.address, c.name]));
   if (key === cardsDrawn) return;
@@ -90,16 +108,58 @@ function drawCards() {
     card.dataset.address = address;
     card.setAttribute("aria-label", name);
     card.querySelector("h1").textContent = name;
-    // A tap on the edge of the next computer goes to it.
     card.addEventListener("click", event => {
       if (address === selected) return;
       event.stopPropagation();
       select(address, "smooth");
     }, true);
+    card.querySelector(".preview-pill").addEventListener("click", () => {
+      livePreview = !livePreview;
+      settings.livePreview = livePreview;
+      saveSettings();
+      show();
+      void loadPictures();
+    });
     card.querySelector(".connect").addEventListener("click", () => {
       if (readings.get(address)?.reachable) connectTo();
       else void send(find(address), "wake");
     });
+    card.querySelector(".disconnect-btn").addEventListener("click", () => {
+      const computer = find(address);
+      if (!computer) return;
+      askConfirm(
+        `Disconnect session on ${computer.name}?`,
+        "Ends whoever is currently viewing this desktop.",
+        "Disconnect",
+        true,
+        () => endHostSession(computer)
+      );
+    });
+    card.querySelector(".hosting-btn").addEventListener("click", () => {
+      const computer = find(address);
+      const reading = readings.get(address);
+      if (!computer) return;
+      const enable = !reading?.reachable;
+      if (enable) {
+        void setRemoteHosting(computer, true);
+      } else {
+        askConfirm(
+          `Stop hosting on ${computer.name}?`,
+          "Open desktops and file transfers on that computer will end.",
+          "Stop hosting",
+          true,
+          () => setRemoteHosting(computer, false)
+        );
+      }
+    });
+    card.querySelector(".sessions-btn").addEventListener("click", () => {
+      window.PanelTools?.open("sessions");
+    });
+    for (const btn of card.querySelectorAll("[data-tool]")) {
+      btn.addEventListener("click", () => {
+        window.PanelTools?.open(btn.dataset.tool, find(address));
+      });
+    }
     for (const button of card.querySelectorAll("[data-action]")) {
       const { action } = button.dataset;
       button.addEventListener("click", () => {
@@ -121,7 +181,6 @@ function formatBytes(bytes) {
   return bytes.toFixed(bytes >= 10 || unit === 0 ? 0 : 1) + " " + units[unit];
 }
 
-/** Label, value, smaller note, how full a bar is and what it covers. */
 function hardwareOf({ load, hardware } = {}) {
   const rows = [];
   for (const [label, part] of [["CPU", "cpu"], ["GPU", "gpu"]]) {
@@ -153,7 +212,6 @@ function showHardware(list, reading) {
     if (note) {
       const small = document.createElement("small");
       small.textContent = note;
-      // On a phone there's only room for a temperature.
       small.classList.toggle("long", !note.endsWith("°C"));
       amount.append(small);
     }
@@ -170,17 +228,47 @@ function showHardware(list, reading) {
   }));
 }
 
-/** Address to what its card's screens were last drawn from. */
 const screensDrawn = new WeakMap();
 
 function showCard(card) {
   const { address } = card.dataset;
   const computer = find(address);
+  if (!computer) return;
   const reading = readings.get(address);
   const [state] = stateOf(computer);
   const part = selector => card.querySelector(selector);
   card.toggleAttribute("data-on", address === selected);
   showState(part(".state"), computer);
+
+  // Path badge (Direct vs Relay)
+  const pathBadge = part(".path-badge");
+  if (computer.online && !computer.relay) {
+    pathBadge.hidden = false;
+    if (computer.relayed) {
+      setText(pathBadge, computer.relay_region ? `Relay (${computer.relay_region})` : "Relay");
+      pathBadge.className = "badge path-badge warn";
+    } else {
+      setText(pathBadge, "Direct");
+      pathBadge.className = "badge path-badge";
+    }
+  } else {
+    pathBadge.hidden = true;
+  }
+
+  // Commit / build badge
+  const commitBadge = part(".commit-badge");
+  if (reading?.reachable && reading.commit) {
+    const short = reading.commit.slice(0, 7);
+    const differs = reading.our_commit && reading.our_commit !== reading.commit;
+    commitBadge.hidden = false;
+    setText(commitBadge, short);
+    commitBadge.className = "badge commit-badge mono" + (differs ? " warn" : "");
+    commitBadge.title = differs
+      ? `Runs ${short}; this relay runs ${reading.our_commit.slice(0, 7)}`
+      : `Same build (${short})`;
+  } else {
+    commitBadge.hidden = true;
+  }
 
   const screens = reading?.reachable ? reading.displays?.screens ?? [] : [];
   const key = JSON.stringify(screens);
@@ -192,14 +280,19 @@ function showCard(card) {
     box.classList.toggle("off", !screens.length);
   }
 
-  // A sleeping computer can look online for a while, so waking it stays
-  // available until it answers.
+  const pill = part(".preview-pill");
+  pill.hidden = !(reading?.reachable && !reading.busy && screens.length);
+  pill.dataset.live = String(livePreview);
+  setText(pill, livePreview ? "Live preview · 2s" : "Live preview · Off");
+
   const asleep = (state === "offline" || state === "idle") && !computer.relay;
-  const hint = computer.relay && state === "offline" ? "" : {
+  const watch = powerWatch.get(address);
+  let hint = computer.relay && state === "offline" ? "" : {
     offline: "It’s off, asleep or not connected to Tailscale.",
-    idle: "It’s online, but Computer Link isn’t hosting there. Start hosting on that computer, or wake it if it’s asleep.",
+    idle: "It’s online, but Computer Link isn’t hosting there. Start hosting, or wake it if it’s asleep.",
     busy: "Someone is using this desktop. Connecting takes it over.",
   }[state] ?? "";
+  if (watch) hint = watch.note;
   setText(part(".hint"), hint);
   part(".hint").hidden = !hint;
 
@@ -207,6 +300,34 @@ function showCard(card) {
   connect.hidden = !reading?.reachable && !asleep;
   setText(connect, asleep ? "Wake" : state === "busy" ? "Take over" : "Connect");
   connect.disabled = busy;
+
+  const disc = part(".disconnect-btn");
+  disc.hidden = state !== "busy";
+  disc.disabled = busy;
+
+  const hostBtn = part(".hosting-btn");
+  if (state === "ready" || state === "busy" || state === "idle") {
+    hostBtn.hidden = false;
+    setText(hostBtn, state === "idle" ? "Start hosting" : "Stop hosting");
+    hostBtn.disabled = busy;
+  } else {
+    hostBtn.hidden = true;
+  }
+
+  const sessBtn = part(".sessions-btn");
+  if (activeSessions.length > 0) {
+    sessBtn.hidden = false;
+    setText(sessBtn, `Browser sessions (${activeSessions.length})`);
+  } else {
+    sessBtn.hidden = true;
+  }
+
+  for (const btn of card.querySelectorAll("[data-tool]")) {
+    const tool = btn.dataset.tool;
+    if (tool === "terminal") btn.disabled = !computer.online;
+    else btn.disabled = !reading?.reachable;
+  }
+
   for (const button of card.querySelectorAll("[data-action]")) {
     button.hidden = button.dataset.action === "settings" ? computer.relay : state === "offline";
     button.disabled = busy;
@@ -218,14 +339,14 @@ function show() {
   drawCards();
   for (const tab of byId("tabs").children) {
     tab.setAttribute("aria-selected", tab.dataset.address === selected);
-    tab.dataset.state = stateOf(find(tab.dataset.address))[0];
+    const comp = find(tab.dataset.address);
+    if (comp) tab.dataset.state = stateOf(comp)[0];
   }
   for (const card of deck.children) showCard(card);
 }
 
 // ------------------------------------------------- Choosing (in the address)
 
-/** Brings the chosen computer's page and name to the middle. */
 function centre(behavior = "instant") {
   for (const [box, sideways] of [[deck, behavior], [byId("tabs"), "smooth"]]) {
     const item = [...box.children].find(child => child.dataset.address === selected);
@@ -233,7 +354,6 @@ function centre(behavior = "instant") {
   }
 }
 
-/** `scroll`: how to move to its page, or nothing when it is there already. */
 function select(address, scroll) {
   const changed = address !== selected;
   selected = address;
@@ -246,6 +366,14 @@ function select(address, scroll) {
   }
   show();
   centre(scroll ?? "instant");
+}
+
+function addManualComputer(device) {
+  manualComputers.set(device.address, device);
+  if (!find(device.address)) {
+    computers = [...computers, device];
+  }
+  select(device.address, "smooth");
 }
 
 function route() {
@@ -266,14 +394,12 @@ deck.addEventListener("scroll", () => {
     if (nearest && nearest.dataset.address !== selected) select(nearest.dataset.address, "smooth");
   }, 90);
 }, { passive: true });
-// Turning the device changes the width of every page.
 new ResizeObserver(() => centre()).observe(deck);
 
 // ---------------------------------------------------------------- Pictures
 
 let pictureTimer;
 let pictures;
-/** Puts a picture of each of the chosen computer's screens on its page. */
 async function loadPictures() {
   clearTimeout(pictureTimer);
   pictures?.abort();
@@ -310,10 +436,28 @@ async function loadPictures() {
       }
     }
   }
-  if (!signal.aborted) pictureTimer = setTimeout(loadPictures, PICTURE_EVERY);
+  if (!signal.aborted) {
+    pictureTimer = setTimeout(loadPictures, livePreview ? LIVE_PREVIEW_EVERY : IDLE_PREVIEW_EVERY);
+  }
 }
 
 // ---------------------------------------------------------------- Readings
+
+function checkPowerWatch(address, computer, result) {
+  const watch = powerWatch.get(address);
+  if (!watch) return;
+  if (Date.now() > watch.until) {
+    powerWatch.delete(address);
+    return;
+  }
+  if (watch.expect === "online" && result.reachable) {
+    powerWatch.delete(address);
+    say(`${computer.name} is awake and ready.`);
+  } else if (watch.expect === "offline" && (!result.online || !result.reachable)) {
+    powerWatch.delete(address);
+    say(`${computer.name} went offline.`);
+  }
+}
 
 const reading = new Map();
 function read(computer, signal) {
@@ -333,7 +477,6 @@ function read(computer, signal) {
       const query = new URLSearchParams({ address, port });
       const result = await panelRequest("status?" + query, response => response.json(), { signal });
       if (!current()) return;
-      // Keep the last hardware readings when one is missed.
       if (result.reachable && !result.load) {
         const last = readings.get(address);
         result.load = last?.load;
@@ -342,6 +485,7 @@ function read(computer, signal) {
       const last = readings.get(address);
       const ready = result.reachable && !result.busy && (!last?.reachable || last.busy);
       readings.set(address, result);
+      checkPowerWatch(address, computer, result);
       if (ready && address === selected) void loadPictures();
     } catch (error) {
       if (!current()) return;
@@ -370,16 +514,28 @@ let listTimer;
 let listSignal;
 let polling;
 
-async function loadComputers() {
+async function loadSessions(signal) {
+  try {
+    activeSessions = await panelRequest("sessions", r => r.json(), { signal });
+  } catch {
+    // Non-fatal
+  }
+}
+
+async function loadComputers(forceRefresh = false) {
   clearTimeout(listTimer);
-  if (!polling || listSignal === polling.signal) return;
+  if (!polling || (!forceRefresh && listSignal === polling.signal)) return;
   const { signal } = polling;
   listSignal = signal;
   const note = byId("list-note");
   try {
-    const found = await panelRequest("devices", response => response.json(), { signal });
+    const path = forceRefresh ? "devices?refresh=1" : "devices";
+    const found = await panelRequest(path, response => response.json(), { signal });
     if (signal.aborted) return;
-    // Those online come first, but keep their places once shown.
+    await loadSessions(signal);
+    for (const [addr, dev] of manualComputers) {
+      if (!found.some(c => c.address === addr)) found.push(dev);
+    }
     const place = ({ address }) => computers.findIndex(c => c.address === address) >>> 0;
     found.sort((a, b) => place(a) - place(b) || b.online - a.online);
     const first = !computers.length;
@@ -394,9 +550,12 @@ async function loadComputers() {
     else route();
     if (before !== cardsDrawn) centre();
     if (first) say("");
-    // The selected one is read more often by `readSelected`.
     for (const computer of computers) {
       if (computer.online && computer.address !== selected) void read(computer, signal);
+    }
+    if (forceRefresh) {
+      logEvent("Refreshed computer list.");
+      void readSelected();
     }
   } catch (error) {
     if (signal.aborted) return;
@@ -406,7 +565,7 @@ async function loadComputers() {
     if (computers.length) say(why, true);
   }
   listSignal = undefined;
-  listTimer = setTimeout(loadComputers, LIST_EVERY);
+  listTimer = setTimeout(() => loadComputers(false), LIST_EVERY);
 }
 
 function syncPolling() {
@@ -449,7 +608,7 @@ function connectTo(screen) {
 const MAC = /^[\da-f]{2}([:-])(?:[\da-f]{2}\1){4}[\da-f]{2}$/i;
 
 async function send(computer, action) {
-  if (busy) return;
+  if (busy || !computer) return;
   const mac = settings[computer.address]?.mac ?? "";
   if (action === "wake" && !MAC.test(mac)) return editSettings(computer, true);
   busy = true;
@@ -460,7 +619,13 @@ async function send(computer, action) {
     const reply = await panelRequest("request", response => response.text(), {
       body: { action, address: computer.address, port, mac },
     });
+    const expect = action === "wake" ? "online" : "offline";
+    const note = action === "wake"
+      ? "Wake packet sent — watching for this computer to come online…"
+      : `Sent ${action} — watching for this computer to go offline…`;
+    powerWatch.set(computer.address, { expect, note, until: Date.now() + 90_000 });
     say(reply);
+    void loadComputers(true);
   } catch (error) {
     say(error.status ? error.message
       : "The connection dropped. The request may have taken effect. Check the computer before trying again.", true);
@@ -470,23 +635,67 @@ async function send(computer, action) {
   }
 }
 
+async function setRemoteHosting(computer, enable) {
+  if (busy || !computer) return;
+  busy = true;
+  show();
+  say(enable ? `Starting hosting on ${computer.name}…` : `Stopping hosting on ${computer.name}…`);
+  try {
+    const reply = await panelRequest("hosting", r => r.text(), {
+      body: { address: computer.address, port: portOf(computer), enable },
+    });
+    say(reply);
+    void readSelected();
+  } catch (error) {
+    say(error.message || "Could not change hosting state.", true);
+  } finally {
+    busy = false;
+    show();
+  }
+}
+
+async function endHostSession(computer) {
+  if (busy || !computer) return;
+  busy = true;
+  show();
+  say(`Disconnecting session on ${computer.name}…`);
+  try {
+    const reply = await panelRequest("session/end", r => r.text(), {
+      body: { address: computer.address, port: portOf(computer) },
+    });
+    say(reply);
+    void readSelected();
+  } catch (error) {
+    say(error.message || "Could not end session.", true);
+  } finally {
+    busy = false;
+    show();
+  }
+}
+
 let confirmed = null;
+function askConfirm(title, note, label, danger, onConfirm) {
+  if (busy) return;
+  byId("confirm-title").textContent = title;
+  byId("confirm-note").textContent = note;
+  const button = byId("confirm-action");
+  button.textContent = label;
+  button.className = danger ? "danger" : "primary";
+  confirmed = onConfirm;
+  confirmDialog.showModal();
+}
+
 function ask(action, label) {
   const computer = find(selected);
   if (busy || !computer) return;
-  byId("confirm-title").textContent = `${label} ${computer.name}?`;
-  byId("confirm-note").textContent = computer.relay
+  const note = computer.relay
     ? "Save your work first. The panel won’t work until this computer is back."
     : "Save your work first. Open desktops and file transfers will end.";
-  const button = byId("confirm-action");
-  button.textContent = label;
-  button.className = action === "sleep" ? "primary" : "danger";
-  confirmed = () => send(computer, action);
-  confirm.showModal();
+  askConfirm(`${label} ${computer.name}?`, note, label, action !== "sleep", () => send(computer, action));
 }
 byId("confirm-action").addEventListener("click", () => {
-  confirm.close();
-  void confirmed();
+  confirmDialog.close();
+  void confirmed?.();
 });
 
 let editing = null;
@@ -519,14 +728,31 @@ byId("settings-form").addEventListener("submit", event => {
   else void readSelected();
 });
 
-for (const dialog of [confirm, settingsDialog]) {
-  dialog.querySelector("[data-close]").addEventListener("click", () => dialog.close());
-  // A tap outside lands on the dialog's backdrop.
-  dialog.addEventListener("click", event => {
-    const box = dialog.getBoundingClientRect();
-    const inside = event.clientX >= box.left && event.clientX <= box.right && event.clientY >= box.top && event.clientY <= box.bottom;
-    if (event.target === dialog && !inside) dialog.close();
-  });
-}
+byId("refresh-btn").addEventListener("click", () => void loadComputers(true));
+byId("find-btn").addEventListener("click", () => window.PanelTools?.open("find"));
+byId("log-btn").addEventListener("click", () => window.PanelTools?.open("log"));
+
+// Expose clean API for tools.js
+window.Panel = {
+  getComputers: () => computers,
+  getReadings: () => readings,
+  getSelected: () => find(selected),
+  getSessions: () => activeSessions,
+  getLog: () => activityLog,
+  clearLog: () => { activityLog.length = 0; window.dispatchEvent(new CustomEvent("panel-log")); },
+  portOf,
+  stateOf,
+  formatBytes,
+  say,
+  logEvent,
+  askConfirm,
+  select,
+  addManualComputer,
+  wake: computer => send(computer, "wake"),
+  refreshSessions: async () => {
+    await loadSessions();
+    show();
+  },
+};
 
 syncPolling();

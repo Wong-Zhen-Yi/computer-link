@@ -5,14 +5,15 @@
 //! Input comes back on a data channel. WebRTC works on a plain `http://` page
 //! when it only receives, so none of this needs a certificate.
 
+use std::collections::HashMap;
 use std::net::{IpAddr, Ipv4Addr, SocketAddr};
 use std::num::NonZeroU16;
-use std::sync::Arc;
-use std::sync::atomic::{AtomicUsize, Ordering};
-use std::time::{Duration, Instant};
+use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
+use std::sync::{Arc, Mutex, OnceLock};
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use anyhow::{Context, Result, ensure};
-use serde::Deserialize;
+use serde::{Deserialize, Serialize};
 use str0m::bwe::{Bitrate, BweKind};
 use str0m::change::SdpOffer;
 use str0m::channel::ChannelId;
@@ -22,13 +23,13 @@ use str0m::net::{Protocol, Receive};
 use str0m::rtp::Extension;
 use str0m::{Candidate, Event, IceConnectionState, Input as RtcInput, Output, Rtc, RtcConfig};
 use tokio::net::UdpSocket;
-use tokio::sync::mpsc;
+use tokio::sync::{mpsc, oneshot};
 use winit::keyboard::KeyCode;
 
 use crate::lan::Route;
 use crate::pacer::{Arrival, Feedback, Receiver};
 use crate::profile::Profile;
-use crate::proto::{self, Input, MouseButton, VideoFrame};
+use crate::proto::{self, GamepadState, Input, MouseButton, VideoFrame};
 use crate::{client, framelink};
 
 /// Desktops open at once through this computer.
@@ -49,6 +50,58 @@ const KEYFRAME_EVERY: Duration = Duration::from_millis(300);
 const MAX_POINTER: usize = 48 * 1024;
 
 static SESSIONS: AtomicUsize = AtomicUsize::new(0);
+static NEXT_SESSION_ID: AtomicU64 = AtomicU64::new(1);
+
+#[derive(Debug, Clone, Serialize)]
+pub(crate) struct ActiveSessionInfo {
+    pub id: String,
+    pub address: Ipv4Addr,
+    pub port: u16,
+    pub name: String,
+    pub profile: String,
+    pub view_only: bool,
+    pub started_unix: u64,
+}
+
+struct ActiveEntry {
+    info: ActiveSessionInfo,
+    stop: Option<oneshot::Sender<()>>,
+}
+
+fn registry() -> &'static Mutex<HashMap<String, ActiveEntry>> {
+    static REGISTRY: OnceLock<Mutex<HashMap<String, ActiveEntry>>> = OnceLock::new();
+    REGISTRY.get_or_init(|| Mutex::new(HashMap::new()))
+}
+
+pub(crate) fn list_sessions() -> Vec<ActiveSessionInfo> {
+    let mut list: Vec<_> = registry()
+        .lock()
+        .unwrap()
+        .values()
+        .map(|e| e.info.clone())
+        .collect();
+    list.sort_by_key(|s| s.started_unix);
+    list
+}
+
+pub(crate) fn close_session(id: &str) -> bool {
+    let entry = registry().lock().unwrap().remove(id);
+    if let Some(mut entry) = entry {
+        if let Some(tx) = entry.stop.take() {
+            let _ = tx.send(());
+        }
+        true
+    } else {
+        false
+    }
+}
+
+struct SessionGuard(String);
+impl Drop for SessionGuard {
+    fn drop(&mut self) {
+        registry().lock().unwrap().remove(&self.0);
+    }
+}
 
 /// Whether a browser is showing a desktop through this service.
 pub fn in_use() -> bool {
@@ -91,13 +144,58 @@ pub struct Offer {
     pub address: Ipv4Addr,
     port: NonZeroU16,
     monitor: Option<u32>,
+    #[serde(default)]
+    profile: Option<String>,
+    #[serde(default)]
+    fps: Option<String>,
+    #[serde(default)]
+    view_only: bool,
+    #[serde(default)]
+    name: Option<String>,
     sdp: String,
+}
+
+#[derive(Clone, Copy)]
+struct SessionPrefs {
+    profile: Profile,
+    max_fps: u32,
+    view_only: bool,
+}
+
+impl SessionPrefs {
+    fn from_offer(offer: &Offer) -> Self {
+        let profile = match offer.profile.as_deref() {
+            Some("game") => Profile::Game,
+            _ => Profile::Work,
+        };
+        let max_fps = match offer.fps.as_deref() {
+            Some("120") => 120,
+            Some("60") => 60,
+            _ => match profile {
+                Profile::Game => 120,
+                Profile::Work | Profile::Video => 60,
+            },
+        };
+        Self {
+            profile,
+            max_fps,
+            view_only: offer.view_only,
+        }
+    }
 }
 
 /// Answers the browser's offer and serves the desktop in the background.
 /// `local` is this computer's Tailscale address and `phone` the browser's.
 pub async fn start(offer: Offer, local: IpAddr, phone: IpAddr) -> Result<String> {
     let slot = Slot::take()?;
+    let prefs = SessionPrefs::from_offer(&offer);
+    let display_name = offer
+        .name
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(str::to_owned)
+        .unwrap_or_else(|| offer.address.to_string());
     let (sdp, candidates) = take_candidates(&offer.sdp, phone);
     log::info!("browser at {phone} offered UDP candidates {candidates:?}");
     ensure!(
@@ -131,9 +229,34 @@ pub async fn start(offer: Offer, local: IpAddr, phone: IpAddr) -> Result<String>
     rtc.bwe()
         .set_bitrate(Bitrate::kbps(0), Bitrate::kbps(WANT_KBPS));
     let target = SocketAddr::new(offer.address.into(), offer.port.get());
+    let session_id = format!("d{}", NEXT_SESSION_ID.fetch_add(1, Ordering::Relaxed));
+    let (stop_tx, stop_rx) = oneshot::channel();
+    let started_unix = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map(|d| d.as_secs())
+        .unwrap_or(0);
+    registry().lock().unwrap().insert(
+        session_id.clone(),
+        ActiveEntry {
+            info: ActiveSessionInfo {
+                id: session_id.clone(),
+                address: offer.address,
+                port: offer.port.get(),
+                name: display_name,
+                profile: match prefs.profile {
+                    Profile::Game => "game".into(),
+                    Profile::Work | Profile::Video => "work".into(),
+                },
+                view_only: prefs.view_only,
+                started_unix,
+            },
+            stop: Some(stop_tx),
+        },
+    );
     tokio::spawn(async move {
         let _slot = slot;
-        let bridge = Bridge::new(rtc, socket, local, target, offer.monitor);
+        let _guard = SessionGuard(session_id);
+        let bridge = Bridge::new(rtc, socket, local, target, offer.monitor, prefs, stop_rx);
         match bridge.run().await {
             Ok(why) => log::info!("browser desktop on {target} ended: {why}"),
             Err(e) => log::warn!("browser desktop on {target} failed: {e:#}"),
@@ -172,11 +295,41 @@ fn take_candidates(sdp: &str, phone: IpAddr) -> (String, Vec<SocketAddr>) {
 #[derive(Debug, Deserialize)]
 #[serde(tag = "t", rename_all = "lowercase")]
 enum PageInput {
-    Move { x: f32, y: f32 },
-    Button { b: MouseButton, down: bool },
-    Scroll { dx: i32, dy: i32 },
-    Key { code: KeyCode, down: bool },
-    Text { text: String },
+    Move {
+        x: f32,
+        y: f32,
+    },
+    Button {
+        b: MouseButton,
+        down: bool,
+    },
+    Scroll {
+        dx: i32,
+        dy: i32,
+    },
+    Key {
+        code: KeyCode,
+        down: bool,
+    },
+    Text {
+        text: String,
+    },
+    Clipboard {
+        text: String,
+    },
+    Pad {
+        id: u8,
+        buttons: u16,
+        lx: i16,
+        ly: i16,
+        rx: i16,
+        ry: i16,
+        lt: u8,
+        rt: u8,
+    },
+    PadOff {
+        id: u8,
+    },
     Release,
     Keyframe,
 }
@@ -197,7 +350,9 @@ impl PageInput {
             Self::Text { text } if text.len() > 4096 => return None,
             Self::Text { text } => Input::Text { text },
             Self::Release => Input::ReleaseAll,
-            Self::Keyframe => return None,
+            Self::Keyframe | Self::Clipboard { .. } | Self::Pad { .. } | Self::PadOff { .. } => {
+                return None;
+            }
         })
     }
 }
@@ -245,10 +400,13 @@ impl Backlog {
 /// The session with the host.
 struct Host {
     conn: quinn::Connection,
-    _control: client::Control,
     frames: framelink::Frames,
     pointer: mpsc::UnboundedReceiver<Vec<u8>>,
     input: mpsc::UnboundedSender<Input>,
+    clipboard_in: mpsc::UnboundedReceiver<String>,
+    clipboard_out: Option<mpsc::UnboundedSender<String>>,
+    gamepad_supported: bool,
+    connected_pads: u8,
     receiver: Receiver,
     started: Instant,
 }
@@ -259,14 +417,18 @@ impl Drop for Host {
     }
 }
 
-async fn join(target: SocketAddr, monitor: Option<u32>) -> Result<(Box<Host>, proto::Session)> {
-    let profile = Profile::Work;
+async fn join(
+    target: SocketAddr,
+    monitor: Option<u32>,
+    prefs: SessionPrefs,
+) -> Result<(Box<Host>, proto::Session)> {
+    let profile = prefs.profile;
     let located = client::locate(&target.ip().to_string(), target.port()).await?;
     let viewer = proto::Viewer {
-        max_fps: 60,
+        max_fps: prefs.max_fps,
         cursor: true,
     };
-    let (conn, session, control, _, (_, _, media, _)) =
+    let (conn, session, control, _, (_, _, media, gamepad)) =
         client::connect(&located, profile, viewer, Route::Tailscale, monitor, true).await?;
     let (frames, shapes, _) =
         framelink::accept(conn.clone(), media.timings, profile.reorder_policy(), None);
@@ -281,13 +443,60 @@ async fn join(target: SocketAddr, monitor: Option<u32>) -> Result<(Box<Host>, pr
     });
     let (input, inputs) = mpsc::unbounded_channel();
     tokio::spawn(client::send_input(conn.clone(), inputs));
+
+    let (clip_in_tx, clipboard_in) = mpsc::unbounded_channel();
+    let (clip_out_tx, mut clip_out_rx) = mpsc::unbounded_channel::<String>();
+    let clipboard_out = if prefs.view_only {
+        drop(control);
+        None
+    } else {
+        let (mut send, mut recv) = control;
+        tokio::spawn(async move {
+            let Ok(Some(proto::HostControl::ClipboardAvailable)) =
+                proto::read_msg::<proto::HostControl>(&mut recv).await
+            else {
+                return;
+            };
+            if proto::write_msg(&mut send, &proto::ClientControl::EnableClipboard)
+                .await
+                .is_err()
+            {
+                return;
+            }
+            let reader = async {
+                while let Ok(Some(text)) = proto::read_msg::<String>(&mut recv).await {
+                    if text.len() <= crate::clipboard::MAX_TEXT && clip_in_tx.send(text).is_err() {
+                        break;
+                    }
+                }
+            };
+            let writer = async {
+                while let Some(text) = clip_out_rx.recv().await {
+                    if text.len() <= crate::clipboard::MAX_TEXT
+                        && proto::write_msg(&mut send, &text).await.is_err()
+                    {
+                        break;
+                    }
+                }
+            };
+            tokio::select! {
+                _ = reader => {}
+                _ = writer => {}
+            }
+        });
+        Some(clip_out_tx)
+    };
+
     Ok((
         Box::new(Host {
             conn,
-            _control: control,
             frames,
             pointer,
             input,
+            clipboard_in,
+            clipboard_out,
+            gamepad_supported: gamepad.supported && !prefs.view_only,
+            connected_pads: 0,
             receiver: Receiver::new(profile),
             started: Instant::now(),
         }),
@@ -333,6 +542,8 @@ struct Bridge {
     local: SocketAddr,
     target: SocketAddr,
     monitor: Option<u32>,
+    prefs: SessionPrefs,
+    stop: Option<oneshot::Receiver<()>>,
     video: Option<Mid>,
     audio: Option<Mid>,
     channel: Option<ChannelId>,
@@ -358,9 +569,11 @@ enum Wake {
     Frame(Option<(u64, VideoFrame, Duration)>),
     Audio(bytes::Bytes),
     Pointer(Vec<u8>),
+    Clipboard(String),
     Feedback,
     HostEnded,
     ConnectExpired,
+    StopRequested,
 }
 
 impl Bridge {
@@ -370,6 +583,8 @@ impl Bridge {
         local: SocketAddr,
         target: SocketAddr,
         monitor: Option<u32>,
+        prefs: SessionPrefs,
+        stop: oneshot::Receiver<()>,
     ) -> Self {
         Self {
             rtc,
@@ -377,6 +592,8 @@ impl Bridge {
             local,
             target,
             monitor,
+            prefs,
+            stop: Some(stop),
             video: None,
             audio: None,
             channel: None,
@@ -455,8 +672,17 @@ impl Bridge {
                     joining,
                     host,
                     channel,
+                    stop,
                     ..
                 } = self;
+                let stopped = async {
+                    match stop {
+                        Some(rx) => {
+                            let _ = rx.await;
+                        }
+                        None => std::future::pending().await,
+                    }
+                };
                 let joined = async {
                     match joining {
                         Some(task) => match task.await {
@@ -480,6 +706,7 @@ impl Bridge {
                             Err(_) => Wake::HostEnded,
                         },
                         Some(shape) = host.pointer.recv() => Wake::Pointer(shape),
+                        Some(text) = host.clipboard_in.recv() => Wake::Clipboard(text),
                     }
                 };
                 tokio::select! {
@@ -493,6 +720,7 @@ impl Bridge {
                     result = joined => Wake::Joined(result),
                     wake = from_host => wake,
                     _ = feedback.tick() => Wake::Feedback,
+                    _ = stopped => Wake::StopRequested,
                     _ = tokio::time::sleep_until(give_up), if channel.is_none() => {
                         Wake::ConnectExpired
                     }
@@ -515,6 +743,14 @@ impl Bridge {
                         "width": session.width,
                         "height": session.height,
                         "name": session.host.name,
+                        "gamepad": host.gamepad_supported,
+                        "clipboard": host.clipboard_out.is_some(),
+                        "view_only": self.prefs.view_only,
+                        "profile": match self.prefs.profile {
+                            Profile::Game => "game",
+                            Profile::Work | Profile::Video => "work",
+                        },
+                        "max_fps": self.prefs.max_fps,
                     }));
                     self.host = Some(host);
                 }
@@ -522,7 +758,17 @@ impl Bridge {
                 Wake::Frame(None) | Wake::HostEnded => return Ok(self.over()),
                 Wake::Audio(packet) => self.audio(&packet),
                 Wake::Pointer(shape) => self.send(true, &shape),
+                Wake::Clipboard(text) => {
+                    self.tell(&serde_json::json!({ "t": "clipboard", "text": text }));
+                }
                 Wake::Feedback => self.feedback(),
+                Wake::StopRequested => {
+                    self.stop = None;
+                    return Ok(End {
+                        why: "Session ended from the panel.".into(),
+                        retry: false,
+                    });
+                }
                 Wake::ConnectExpired => {
                     return Ok(End {
                         why: "the browser could not connect".into(),
@@ -601,8 +847,9 @@ impl Bridge {
                 self.channel = Some(id);
                 let target = self.target;
                 let monitor = self.monitor;
+                let prefs = self.prefs;
                 self.joining = Some(tokio::spawn(async move {
-                    tokio::time::timeout(JOIN_WITHIN, join(target, monitor)).await?
+                    tokio::time::timeout(JOIN_WITHIN, join(target, monitor, prefs)).await?
                 }));
             }
             Event::ChannelData(data) if !data.binary && self.channel == Some(data.id) => {
@@ -630,10 +877,62 @@ impl Bridge {
     }
 
     fn page_input(&mut self, data: &[u8]) {
-        let Some(host) = &self.host else { return };
+        let Some(host) = &mut self.host else { return };
         match serde_json::from_slice::<PageInput>(data) {
             Ok(PageInput::Keyframe) => self.want_keyframe = true,
+            Ok(PageInput::Clipboard { text }) => {
+                if !self.prefs.view_only
+                    && text.len() <= crate::clipboard::MAX_TEXT
+                    && let Some(tx) = &host.clipboard_out
+                {
+                    let _ = tx.send(text);
+                }
+            }
+            Ok(PageInput::Pad {
+                id,
+                buttons,
+                lx,
+                ly,
+                rx,
+                ry,
+                lt,
+                rt,
+            }) => {
+                if !host.gamepad_supported || id >= 4 {
+                    return;
+                }
+                let bit = 1u8 << id;
+                if host.connected_pads & bit == 0 {
+                    host.connected_pads |= bit;
+                    let _ = host.input.send(Input::GamepadConnect { id });
+                }
+                let _ = host.input.send(Input::GamepadState {
+                    id,
+                    state: GamepadState {
+                        buttons,
+                        left_x: lx,
+                        left_y: ly,
+                        right_x: rx,
+                        right_y: ry,
+                        left_trigger: lt,
+                        right_trigger: rt,
+                    },
+                });
+            }
+            Ok(PageInput::PadOff { id }) => {
+                if !host.gamepad_supported || id >= 4 {
+                    return;
+                }
+                let bit = 1u8 << id;
+                if host.connected_pads & bit != 0 {
+                    host.connected_pads &= !bit;
+                    let _ = host.input.send(Input::GamepadDisconnect { id });
+                }
+            }
             Ok(input) => {
+                if self.prefs.view_only {
+                    return;
+                }
                 if let Some(input) = input.into_input() {
                     let _ = host.input.send(input);
                 }

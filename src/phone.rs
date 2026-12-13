@@ -5,8 +5,12 @@
 //! for an untagged device owned by the same user. There is no separate browser
 //! enrollment step.
 
+mod agents;
 mod desktop;
+mod displays;
+mod files;
 mod status;
+mod terminal;
 
 use std::convert::Infallible;
 use std::net::{IpAddr, Ipv4Addr, SocketAddr};
@@ -342,7 +346,7 @@ async fn connection(stream: TcpStream, ip: IpAddr, site: Arc<Site>) -> Result<()
         Ok::<_, Infallible>(site.respond(request, &peer.device, ip).await)
     });
     timeout(
-        Duration::from_secs(60),
+        Duration::from_secs(300),
         http1::Builder::new()
             .timer(TokioTimer::new())
             .header_read_timeout(IO_TIMEOUT)
@@ -374,6 +378,7 @@ struct Site {
     origin: String,
     authorized: tailnet::Authorized,
     devices_cache: tokio::sync::Mutex<Option<(std::time::Instant, Vec<Device>)>>,
+    terminals: terminal::TerminalManager,
 }
 
 impl Site {
@@ -388,6 +393,7 @@ impl Site {
             authority,
             authorized: tailnet::Authorized::default(),
             devices_cache: tokio::sync::Mutex::new(None),
+            terminals: terminal::TerminalManager::default(),
         }
     }
 
@@ -457,11 +463,19 @@ impl Site {
                 Err(e) => message(StatusCode::BAD_REQUEST, &format!("{e:#}")),
             };
         }
-        if method == Method::POST && !valid_post(headers, &self.origin) {
-            return message(
-                StatusCode::FORBIDDEN,
-                "Open the Computer Link power panel to send this request.",
-            );
+        let is_upload = request.uri().path() == "/power/files/upload";
+        if method == Method::POST {
+            let ok = if is_upload {
+                valid_upload_post(headers, &self.origin)
+            } else {
+                valid_post(headers, &self.origin)
+            };
+            if !ok {
+                return message(
+                    StatusCode::FORBIDDEN,
+                    "Open the Computer Link power panel to send this request.",
+                );
+            }
         }
         match (method, request.uri().path()) {
             (&Method::GET, HOME) => response(
@@ -473,6 +487,11 @@ impl Site {
                 StatusCode::OK,
                 "text/javascript; charset=utf-8",
                 include_str!("../web/power/app.js"),
+            ),
+            (&Method::GET, "/power/tools.js") => response(
+                StatusCode::OK,
+                "text/javascript; charset=utf-8",
+                include_str!("../web/power/tools.js"),
             ),
             (&Method::GET, "/power/app.css") => response(
                 StatusCode::OK,
@@ -532,25 +551,35 @@ impl Site {
                     }
                 }
             }
-            (&Method::GET, "/power/devices") => match self.devices().await {
-                Ok(devices) => response(
-                    StatusCode::OK,
-                    "application/json",
-                    serde_json::to_vec(&devices).expect("device fields are serializable"),
-                ),
-                Err(e) => message(StatusCode::SERVICE_UNAVAILABLE, &format!("{e:#}")),
-            },
+            (&Method::GET, "/power/devices") => {
+                let force = status::parse_query_param(request.uri().query(), "refresh")
+                    .is_some_and(|v| v == "1" || v == "true");
+                match self.devices_fresh(force).await {
+                    Ok(devices) => json_response(&devices),
+                    Err(e) => message(StatusCode::SERVICE_UNAVAILABLE, &format!("{e:#}")),
+                }
+            }
+            (&Method::GET, "/power/resolve") => {
+                let Some(target) = status::parse_query_param(request.uri().query(), "target")
+                    .map(|s| s.trim().to_owned())
+                    .filter(|s| !s.is_empty())
+                else {
+                    return message(StatusCode::BAD_REQUEST, "Enter a Tailscale name or IP.");
+                };
+                match self.resolve_manual(&target).await {
+                    Ok(device) => json_response(&device),
+                    Err(e) => message(StatusCode::BAD_REQUEST, &format!("{e:#}")),
+                }
+            }
             (&Method::GET, "/power/status") => {
-                let (address, port) = match status::parse_status_query(request.uri().query()) {
+                let query = request.uri().query();
+                let (address, port) = match status::parse_status_query(query) {
                     Ok(target) => target,
                     Err(e) => return message(StatusCode::BAD_REQUEST, &e.to_string()),
                 };
-                match self.computer_status(address, port.get()).await {
-                    Ok(status) => response(
-                        StatusCode::OK,
-                        "application/json",
-                        serde_json::to_vec(&status).expect("status fields are serializable"),
-                    ),
+                let detail = status::parse_detail(query);
+                match self.computer_status(address, port.get(), detail).await {
+                    Ok(status) => json_response(&status),
                     Err(e) => message(StatusCode::BAD_REQUEST, &format!("{e:#}")),
                 }
             }
@@ -578,13 +607,285 @@ impl Site {
                     Err(e) => message(StatusCode::BAD_REQUEST, &format!("{e:#}")),
                 }
             }
+            (&Method::POST, "/power/hosting") => {
+                let req = match json::<RemoteHostingRequest>(request).await {
+                    Ok(req) => req,
+                    Err(e) => return message(StatusCode::BAD_REQUEST, &e.to_string()),
+                };
+                match self.run_hosting(req, peer).await {
+                    Ok(msg) => message(StatusCode::OK, &msg),
+                    Err(e) => message(StatusCode::BAD_REQUEST, &format!("{e:#}")),
+                }
+            }
+            (&Method::POST, "/power/session/end") => {
+                let req = match json::<TargetPortRequest>(request).await {
+                    Ok(req) => req,
+                    Err(e) => return message(StatusCode::BAD_REQUEST, &e.to_string()),
+                };
+                match self.end_host_session(req, peer).await {
+                    Ok(msg) => message(StatusCode::OK, &msg),
+                    Err(e) => message(StatusCode::BAD_REQUEST, &format!("{e:#}")),
+                }
+            }
+            (&Method::POST, "/power/process/stop") => {
+                let req = match json::<StopProcessRequest>(request).await {
+                    Ok(req) => req,
+                    Err(e) => return message(StatusCode::BAD_REQUEST, &e.to_string()),
+                };
+                match self.stop_process(req, peer).await {
+                    Ok(msg) => message(StatusCode::OK, &msg),
+                    Err(e) => message(StatusCode::BAD_REQUEST, &format!("{e:#}")),
+                }
+            }
+            (&Method::POST, "/power/clipboard") => {
+                let req = match json_within::<ClipboardRequest>(request, 1024 * 1024).await {
+                    Ok(req) => req,
+                    Err(e) => return message(StatusCode::BAD_REQUEST, &e.to_string()),
+                };
+                match self.push_clipboard(req, peer).await {
+                    Ok(()) => message(StatusCode::OK, "Copied to computer."),
+                    Err(e) => message(StatusCode::BAD_REQUEST, &format!("{e:#}")),
+                }
+            }
+            (&Method::GET, "/power/sessions") => json_response(&desktop::list_sessions()),
+            (&Method::POST, "/power/sessions/close") => {
+                let req = match json::<SessionCloseRequest>(request).await {
+                    Ok(req) => req,
+                    Err(e) => return message(StatusCode::BAD_REQUEST, &e.to_string()),
+                };
+                if desktop::close_session(&req.id) {
+                    message(StatusCode::OK, "Session closed.")
+                } else {
+                    message(StatusCode::NOT_FOUND, "Session already ended.")
+                }
+            }
+            (&Method::GET, "/power/files/list") => {
+                let query = request.uri().query();
+                let (address, port) = match status::parse_status_query(query) {
+                    Ok(target) => target,
+                    Err(e) => return message(StatusCode::BAD_REQUEST, &e.to_string()),
+                };
+                if let Err(e) = self.ensure_tailnet_target(address).await {
+                    return message(StatusCode::BAD_REQUEST, &format!("{e:#}"));
+                }
+                let path = status::parse_query_param(query, "path").filter(|s| !s.is_empty());
+                match files::list_remote(address, port.get(), path).await {
+                    Ok(list) => json_response(&list),
+                    Err(e) => message(StatusCode::BAD_REQUEST, &format!("{e:#}")),
+                }
+            }
+            (&Method::POST, "/power/files/upload") => {
+                let query = request.uri().query();
+                let (address, port) = match status::parse_status_query(query) {
+                    Ok(target) => target,
+                    Err(e) => return message(StatusCode::BAD_REQUEST, &e.to_string()),
+                };
+                if let Err(e) = self.ensure_tailnet_target(address).await {
+                    return message(StatusCode::BAD_REQUEST, &format!("{e:#}"));
+                }
+                let Some(name) = status::parse_query_param(query, "name").filter(|s| !s.is_empty())
+                else {
+                    return message(StatusCode::BAD_REQUEST, "Missing file name.");
+                };
+                let folder = status::parse_query_param(query, "folder").filter(|s| !s.is_empty());
+                let body = match timeout(
+                    Duration::from_secs(240),
+                    Limited::new(request.into_body(), files::MAX_UPLOAD_BYTES).collect(),
+                )
+                .await
+                {
+                    Ok(Ok(collected)) => collected.to_bytes(),
+                    Ok(Err(_)) => {
+                        return message(
+                            StatusCode::PAYLOAD_TOO_LARGE,
+                            "File is too large to upload through the panel.",
+                        );
+                    }
+                    Err(_) => return message(StatusCode::REQUEST_TIMEOUT, "Upload timed out."),
+                };
+                log::info!(
+                    "{peer} uploading {name} ({} bytes) to {address}",
+                    body.len()
+                );
+                match files::upload_remote(address, port.get(), folder, &name, &body).await {
+                    Ok(summary) => message(StatusCode::OK, &summary),
+                    Err(e) => message(StatusCode::BAD_REQUEST, &format!("{e:#}")),
+                }
+            }
+            (&Method::GET, "/power/files/download") => {
+                let query = request.uri().query();
+                let (address, port) = match status::parse_status_query(query) {
+                    Ok(target) => target,
+                    Err(e) => return message(StatusCode::BAD_REQUEST, &e.to_string()),
+                };
+                if let Err(e) = self.ensure_tailnet_target(address).await {
+                    return message(StatusCode::BAD_REQUEST, &format!("{e:#}"));
+                }
+                let Some(path) = status::parse_query_param(query, "path").filter(|s| !s.is_empty())
+                else {
+                    return message(StatusCode::BAD_REQUEST, "Missing file path.");
+                };
+                match files::download_remote(address, port.get(), &path).await {
+                    Ok((name, bytes)) => download_response(&name, bytes),
+                    Err(e) => message(StatusCode::BAD_REQUEST, &format!("{e:#}")),
+                }
+            }
+            (&Method::GET, "/power/files/received") => match files::list_received() {
+                Ok(list) => json_response(&list),
+                Err(e) => message(StatusCode::BAD_REQUEST, &format!("{e:#}")),
+            },
+            (&Method::GET, "/power/files/received/get") => {
+                let Some(name) = status::parse_query_param(request.uri().query(), "name")
+                    .filter(|s| !s.is_empty())
+                else {
+                    return message(StatusCode::BAD_REQUEST, "Missing file name.");
+                };
+                match files::read_received(&name) {
+                    Ok((safe, bytes)) => download_response(&safe, bytes),
+                    Err(e) => message(StatusCode::NOT_FOUND, &format!("{e:#}")),
+                }
+            }
+            (&Method::POST, "/power/sync") => {
+                let req = match json_within::<files::SyncRequest>(request, 8192).await {
+                    Ok(req) => req,
+                    Err(e) => return message(StatusCode::BAD_REQUEST, &e.to_string()),
+                };
+                if let Err(e) = self.ensure_tailnet_target(req.address).await {
+                    return message(StatusCode::BAD_REQUEST, &format!("{e:#}"));
+                }
+                log::info!("{peer} started folder sync with {}", req.address);
+                match files::run_folder_sync(req).await {
+                    Ok(result) => json_response(&result),
+                    Err(e) => message(StatusCode::BAD_REQUEST, &format!("{e:#}")),
+                }
+            }
+            (&Method::GET, "/power/backups") => match files::list_backups() {
+                Ok(list) => json_response(&list),
+                Err(e) => message(StatusCode::BAD_REQUEST, &format!("{e:#}")),
+            },
+            (&Method::POST, "/power/backups/run") => {
+                let req = match json::<files::BackupRunRequest>(request).await {
+                    Ok(req) => req,
+                    Err(e) => return message(StatusCode::BAD_REQUEST, &e.to_string()),
+                };
+                log::info!("{peer} started scheduled backup #{}", req.id);
+                match files::run_backup(req).await {
+                    Ok(result) => json_response(&result),
+                    Err(e) => message(StatusCode::BAD_REQUEST, &format!("{e:#}")),
+                }
+            }
+            (&Method::POST, "/power/terminal/open") => {
+                let req = match json::<terminal::OpenRequest>(request).await {
+                    Ok(req) => req,
+                    Err(e) => return message(StatusCode::BAD_REQUEST, &e.to_string()),
+                };
+                if let Err(e) = self.ensure_tailnet_target(req.address).await {
+                    return message(StatusCode::BAD_REQUEST, &format!("{e:#}"));
+                }
+                log::info!("{peer} opened SSH terminal to {}", req.address);
+                match self.terminals.open(req) {
+                    Ok(reply) => json_response(&reply),
+                    Err(e) => message(StatusCode::BAD_REQUEST, &format!("{e:#}")),
+                }
+            }
+            (&Method::GET, "/power/terminal/poll") => {
+                let Some(id) = status::parse_query_param(request.uri().query(), "id")
+                    .filter(|s| !s.is_empty())
+                else {
+                    return message(StatusCode::BAD_REQUEST, "Missing terminal id.");
+                };
+                match self.terminals.poll(&id) {
+                    Ok(reply) => json_response(&reply),
+                    Err(e) => message(StatusCode::NOT_FOUND, &format!("{e:#}")),
+                }
+            }
+            (&Method::POST, "/power/terminal/input") => {
+                let req = match json_within::<terminal::InputRequest>(request, 32 * 1024).await {
+                    Ok(req) => req,
+                    Err(e) => return message(StatusCode::BAD_REQUEST, &e.to_string()),
+                };
+                match self.terminals.input(req) {
+                    Ok(()) => message(StatusCode::OK, "ok"),
+                    Err(e) => message(StatusCode::NOT_FOUND, &format!("{e:#}")),
+                }
+            }
+            (&Method::POST, "/power/terminal/resize") => {
+                let req = match json::<terminal::ResizeRequest>(request).await {
+                    Ok(req) => req,
+                    Err(e) => return message(StatusCode::BAD_REQUEST, &e.to_string()),
+                };
+                match self.terminals.resize(req) {
+                    Ok(()) => message(StatusCode::OK, "ok"),
+                    Err(e) => message(StatusCode::NOT_FOUND, &format!("{e:#}")),
+                }
+            }
+            (&Method::POST, "/power/terminal/close") => {
+                let req = match json::<terminal::CloseRequest>(request).await {
+                    Ok(req) => req,
+                    Err(e) => return message(StatusCode::BAD_REQUEST, &e.to_string()),
+                };
+                self.terminals.close(&req.id);
+                message(StatusCode::OK, "ok")
+            }
+            (&Method::GET, "/power/displays") => {
+                let (address, port) = match status::parse_status_query(request.uri().query()) {
+                    Ok(target) => target,
+                    Err(e) => return message(StatusCode::BAD_REQUEST, &e.to_string()),
+                };
+                if let Err(e) = self.ensure_tailnet_target(address).await {
+                    return message(StatusCode::BAD_REQUEST, &format!("{e:#}"));
+                }
+                match displays::query(
+                    address,
+                    port.get(),
+                    crate::display_topology::DisplayCommand::State,
+                )
+                .await
+                {
+                    Ok(state) => json_response(&state),
+                    Err(e) => message(StatusCode::BAD_REQUEST, &format!("{e:#}")),
+                }
+            }
+            (&Method::POST, "/power/displays") => {
+                let req = match json_within::<displays::DisplaysPost>(request, 16 * 1024).await {
+                    Ok(req) => req,
+                    Err(e) => return message(StatusCode::BAD_REQUEST, &e.to_string()),
+                };
+                if let Err(e) = self.ensure_tailnet_target(req.address).await {
+                    return message(StatusCode::BAD_REQUEST, &format!("{e:#}"));
+                }
+                log::info!("{peer} changed display topology on {}", req.address);
+                match displays::query(req.address, req.port.get(), req.command).await {
+                    Ok(state) => json_response(&state),
+                    Err(e) => message(StatusCode::BAD_REQUEST, &format!("{e:#}")),
+                }
+            }
+            (&Method::GET, "/power/agents") => {
+                let (address, port) = match status::parse_status_query(request.uri().query()) {
+                    Ok(target) => target,
+                    Err(e) => return message(StatusCode::BAD_REQUEST, &e.to_string()),
+                };
+                let device = match self.device_or_manual(address).await {
+                    Ok(d) => d,
+                    Err(e) => return message(StatusCode::BAD_REQUEST, &format!("{e:#}")),
+                };
+                match agents::fetch(address, port.get(), &device.name, device.relay).await {
+                    Ok(view) => json_response(&view),
+                    Err(e) => message(StatusCode::BAD_REQUEST, &format!("{e:#}")),
+                }
+            }
             _ => message(StatusCode::NOT_FOUND, "Page not found."),
         }
     }
 
     async fn devices(&self) -> Result<Vec<Device>> {
+        self.devices_fresh(false).await
+    }
+
+    async fn devices_fresh(&self, force: bool) -> Result<Vec<Device>> {
         let mut cache = self.devices_cache.lock().await;
-        if let Some((at, devices)) = cache.as_ref()
+        if !force
+            && let Some((at, devices)) = cache.as_ref()
             && at.elapsed() < Self::DEVICES_TTL
         {
             return Ok(devices.clone());
@@ -602,9 +903,18 @@ impl Site {
             .filter_map(|node| {
                 let ip = node.ipv4().filter(|ip| tailnet::is_tailnet_ip(*ip))?;
                 let relay = ip == self.address.ip();
+                let (relayed, relay_region) = match node.path() {
+                    tailnet::Path::Relay(region) => (true, region),
+                    _ => (false, String::new()),
+                };
                 Some(Device {
                     address: ip,
                     name: node.short_name().to_owned(),
+                    dns: node.dns().to_owned(),
+                    os: node.os.clone(),
+                    last_seen: node.last_seen(),
+                    relayed,
+                    relay_region,
                     relay,
                     online: node.online,
                     port: if relay {
@@ -628,9 +938,64 @@ impl Site {
             .context("Choose a computer on your Tailscale account.")
     }
 
+    async fn device_or_manual(&self, address: Ipv4Addr) -> Result<Device> {
+        if let Ok(found) = self.device(address).await {
+            return Ok(found);
+        }
+        let ip = IpAddr::V4(address);
+        ensure!(
+            tailnet::is_tailnet_ip(ip),
+            "Choose a computer on your Tailscale account."
+        );
+        Ok(Device {
+            address: ip,
+            name: address.to_string(),
+            dns: String::new(),
+            os: String::new(),
+            last_seen: None,
+            relayed: false,
+            relay_region: String::new(),
+            relay: ip == self.address.ip(),
+            online: true,
+            port: DEFAULT_PORT,
+        })
+    }
+
+    async fn ensure_tailnet_target(&self, address: Ipv4Addr) -> Result<()> {
+        ensure!(
+            tailnet::is_tailnet_ip(IpAddr::V4(address)),
+            "Choose a Tailscale address."
+        );
+        Ok(())
+    }
+
+    async fn resolve_manual(&self, target: &str) -> Result<Device> {
+        if let Ok(ip) = target.parse::<Ipv4Addr>() {
+            return self.device_or_manual(ip).await;
+        }
+        let needle = target.trim().to_ascii_lowercase();
+        if let Some(found) = self.devices_fresh(true).await?.into_iter().find(|d| {
+            d.name.eq_ignore_ascii_case(&needle)
+                || d.dns.eq_ignore_ascii_case(&needle)
+                || d.address.to_string() == needle
+        }) {
+            return Ok(found);
+        }
+        let (addr, _) = client::resolve(target, DEFAULT_PORT).await?;
+        let IpAddr::V4(v4) = addr.ip() else {
+            anyhow::bail!("Enter a Tailscale IPv4 address or device name.");
+        };
+        self.device_or_manual(v4).await
+    }
+
     /// Probe + one Load reading for the selected phone-panel computer.
-    async fn computer_status(&self, address: Ipv4Addr, port: u16) -> Result<ComputerStatus> {
-        let device = self.device(address).await?;
+    async fn computer_status(
+        &self,
+        address: Ipv4Addr,
+        port: u16,
+        want_detail: bool,
+    ) -> Result<ComputerStatus> {
+        let device = self.device_or_manual(address).await?;
         if !device.online {
             return Ok(status::status_offline());
         }
@@ -646,42 +1011,186 @@ impl Site {
                     return Ok(status::status_unreachable(true, StatusReason::Timeout));
                 }
             };
-        let (load, hardware) =
+        let (load, hardware, activity) =
             match timeout(Duration::from_secs(5), one_load(&endpoint, addr)).await {
-                Ok(Ok(reading)) => (Some(reading.0), Some(reading.1)),
+                Ok(Ok(reading)) => (Some(reading.0), Some(reading.1), Some(reading.2)),
                 Ok(Err(e)) => {
                     log::debug!("phone status load for {}: {e:#}", device.name);
-                    (None, None)
+                    (None, None, None)
                 }
                 Err(_) => {
                     log::debug!("phone status load for {} timed out", device.name);
-                    (None, None)
+                    (None, None, None)
                 }
             };
+        let detail = if want_detail {
+            match (load, hardware.as_ref(), activity) {
+                (Some(l), Some(h), Some(a)) => {
+                    Some(status::HardwareDetail::from_host(l, h.clone(), a))
+                }
+                _ => None,
+            }
+        } else {
+            None
+        };
         Ok(status::status_reachable(
             probed.info.busy,
             probed.info.os,
             probed.commit,
+            probed.choose_monitor,
             load,
             hardware.as_ref(),
+            detail,
             probed.displays,
         ))
     }
 
     /// A picture of one of a computer's screens.
     async fn picture(&self, address: Ipv4Addr, port: u16, screen: Option<u32>) -> Result<Vec<u8>> {
-        let device = self.device(address).await?;
+        let device = self.device_or_manual(address).await?;
         ensure!(device.online, "That computer is offline.");
         crate::preview::still(SocketAddr::new(device.address, port), screen).await
     }
 
     async fn desktop(&self, offer: desktop::Offer, peer: &str, phone: IpAddr) -> Result<String> {
-        let device = self.device(offer.address).await?;
+        let device = self.device_or_manual(offer.address).await?;
         log::info!(
             "{peer} opened the desktop of {} from a browser",
             device.name
         );
         desktop::start(offer, self.address.ip(), phone).await
+    }
+
+    async fn run_hosting(&self, req: RemoteHostingRequest, peer: &str) -> Result<String> {
+        let device = self.device_or_manual(req.address).await?;
+        log::info!(
+            "{peer} requested {} hosting on {} from the phone panel",
+            if req.enable { "starting" } else { "stopping" },
+            device.name
+        );
+        if device.relay {
+            #[cfg(any(target_os = "linux", windows, target_os = "macos"))]
+            {
+                if req.enable {
+                    hosting::start_and_wait_ready().await?;
+                    return Ok("Hosting started.".into());
+                } else {
+                    hosting::stop().await?;
+                    return Ok("Hosting stopped.".into());
+                }
+            }
+            #[cfg(not(any(target_os = "linux", windows, target_os = "macos")))]
+            anyhow::bail!("Remote hosting control is not supported on this OS.");
+        }
+        let addr = SocketAddr::new(device.address, req.port.get());
+        if req.enable {
+            match request_hosting_agent(addr, true).await? {
+                AgentReply::Accepted => Ok(format!("Started hosting on {}.", device.name)),
+                AgentReply::Unsupported => anyhow::bail!(
+                    "{} runs an older power service that does not support starting hosting remotely.",
+                    device.name
+                ),
+                AgentReply::Unreachable => anyhow::bail!(
+                    "Could not reach the power service on {}. Check that it is online and running Computer Link.",
+                    device.name
+                ),
+            }
+        } else {
+            // Try the background agent first, then fall back to QUIC StopHosting.
+            if matches!(
+                request_hosting_agent(addr, false).await,
+                Ok(AgentReply::Accepted)
+            ) {
+                return Ok(format!("Stopped hosting on {}.", device.name));
+            }
+            match peer::call_tailscale(
+                addr,
+                proto::Request::StopHosting,
+                Duration::from_secs(8),
+                b"phone stop hosting",
+            )
+            .await?
+            {
+                Some(Reply::HostingAccepted) => Ok(format!("Stopped hosting on {}.", device.name)),
+                Some(Reply::Refused(why)) => anyhow::bail!("{why}"),
+                _ => anyhow::bail!("Could not stop hosting on {}.", device.name),
+            }
+        }
+    }
+
+    async fn end_host_session(&self, req: TargetPortRequest, peer: &str) -> Result<String> {
+        let device = self.device_or_manual(req.address).await?;
+        log::info!(
+            "{peer} requested ending active session on {} from the phone panel",
+            device.name
+        );
+        let addr = SocketAddr::new(device.address, req.port.get());
+        match peer::call_tailscale(
+            addr,
+            proto::Request::EndSession,
+            Duration::from_secs(8),
+            b"phone end session",
+        )
+        .await?
+        {
+            Some(Reply::SessionEnded(true)) => Ok(format!("Ended the session on {}.", device.name)),
+            Some(Reply::SessionEnded(false)) => {
+                Ok(format!("No active session on {}.", device.name))
+            }
+            Some(Reply::Refused(why)) => anyhow::bail!("{why}"),
+            _ => anyhow::bail!("{} did not answer the disconnect request.", device.name),
+        }
+    }
+
+    async fn stop_process(&self, req: StopProcessRequest, peer: &str) -> Result<String> {
+        let device = self.device_or_manual(req.address).await?;
+        ensure!(!req.name.trim().is_empty(), "Missing process name.");
+        log::info!(
+            "{peer} requested stopping {} (pid {}) on {}",
+            req.name,
+            req.pid,
+            device.name
+        );
+        let addr = SocketAddr::new(device.address, req.port.get());
+        match peer::call_tailscale(
+            addr,
+            proto::Request::StopProcess {
+                pid: req.pid,
+                name: req.name.clone(),
+            },
+            Duration::from_secs(8),
+            b"phone stop process",
+        )
+        .await?
+        {
+            Some(Reply::ProcessStopped) => {
+                Ok(format!("Asked {} to stop on {}.", req.name, device.name))
+            }
+            Some(Reply::Refused(why)) => anyhow::bail!("{why}"),
+            _ => anyhow::bail!("{} did not answer the stop request.", device.name),
+        }
+    }
+
+    async fn push_clipboard(&self, req: ClipboardRequest, peer: &str) -> Result<()> {
+        let device = self.device_or_manual(req.address).await?;
+        ensure!(
+            req.text.len() <= crate::clipboard::MAX_TEXT,
+            "Clipboard text is too large."
+        );
+        log::info!("{peer} pushed clipboard text to {}", device.name);
+        let addr = SocketAddr::new(device.address, req.port.get());
+        match peer::call_tailscale(
+            addr,
+            proto::Request::Clipboard { text: req.text },
+            Duration::from_secs(8),
+            b"phone clipboard",
+        )
+        .await?
+        {
+            Some(Reply::Clipboard) => Ok(()),
+            Some(Reply::Refused(why)) => anyhow::bail!("{why}"),
+            _ => anyhow::bail!("{} did not accept the clipboard update.", device.name),
+        }
     }
 
     async fn run_power(&self, request: PowerRequest, peer: &str) -> Result<&'static str> {
@@ -724,6 +1233,16 @@ impl Site {
 struct Device {
     address: IpAddr,
     name: String,
+    #[serde(skip_serializing_if = "str::is_empty")]
+    dns: String,
+    #[serde(skip_serializing_if = "str::is_empty")]
+    os: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    last_seen: Option<i64>,
+    #[serde(skip_serializing_if = "std::ops::Not::not")]
+    relayed: bool,
+    #[serde(skip_serializing_if = "str::is_empty")]
+    relay_region: String,
     relay: bool,
     online: bool,
     port: u16,
@@ -732,7 +1251,7 @@ struct Device {
 async fn one_load(
     endpoint: &quinn::Endpoint,
     addr: SocketAddr,
-) -> Result<(proto::HostLoad, proto::HostHardware)> {
+) -> Result<(proto::HostLoad, proto::HostHardware, proto::HostActivity)> {
     let conn = client::open(endpoint, addr).await?;
     let (_send, mut recv) = peer::open_control_stream(&conn, proto::Request::Load).await?;
     let reply = timeout(Duration::from_secs(5), proto::read_msg::<Reply>(&mut recv))
@@ -744,7 +1263,7 @@ async fn one_load(
         Some(Reply::Refused(why)) => anyhow::bail!("{why}"),
         _ => anyhow::bail!("unexpected load reply"),
     }
-    let Some((load, hardware, _activity)) =
+    let Some((load, hardware, activity)) =
         timeout(Duration::from_secs(5), proto::read_load(&mut recv))
             .await
             .context("the host stopped sending load")??
@@ -752,7 +1271,7 @@ async fn one_load(
         anyhow::bail!("the host stopped sending load");
     };
     conn.close(0u32.into(), b"phone status load done");
-    Ok((load, hardware))
+    Ok((load, hardware, activity))
 }
 
 #[derive(Deserialize)]
@@ -766,6 +1285,39 @@ struct PowerRequest {
 #[derive(Deserialize, Serialize)]
 struct HostingRequest {
     enable: bool,
+}
+
+#[derive(Deserialize)]
+struct RemoteHostingRequest {
+    address: Ipv4Addr,
+    port: NonZeroU16,
+    enable: bool,
+}
+
+#[derive(Deserialize)]
+struct TargetPortRequest {
+    address: Ipv4Addr,
+    port: NonZeroU16,
+}
+
+#[derive(Deserialize)]
+struct StopProcessRequest {
+    address: Ipv4Addr,
+    port: NonZeroU16,
+    pid: u32,
+    name: String,
+}
+
+#[derive(Deserialize)]
+struct ClipboardRequest {
+    address: Ipv4Addr,
+    port: NonZeroU16,
+    text: String,
+}
+
+#[derive(Deserialize)]
+struct SessionCloseRequest {
+    id: String,
 }
 
 #[derive(Deserialize)]
@@ -865,6 +1417,28 @@ fn valid_post(headers: &header::HeaderMap, origin: &str) -> bool {
         && headers
             .get(header::CONTENT_TYPE)
             .is_some_and(|value| *value == "application/json")
+}
+
+fn valid_upload_post(headers: &header::HeaderMap, origin: &str) -> bool {
+    headers
+        .get(header::ORIGIN)
+        .is_some_and(|value| *value == origin)
+}
+
+fn json_response<T: Serialize>(value: &T) -> PhoneResponse {
+    response(
+        StatusCode::OK,
+        "application/json",
+        serde_json::to_vec(value).expect("response JSON is serializable"),
+    )
+}
+
+fn download_response(name: &str, bytes: Vec<u8>) -> PhoneResponse {
+    let mut resp = response(StatusCode::OK, "application/octet-stream", bytes);
+    if let Ok(val) = header::HeaderValue::from_str(&files::content_disposition(name)) {
+        resp.headers_mut().insert(header::CONTENT_DISPOSITION, val);
+    }
+    resp
 }
 
 async fn json<T: serde::de::DeserializeOwned>(request: Request<Incoming>) -> Result<T> {

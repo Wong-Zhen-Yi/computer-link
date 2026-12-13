@@ -27,6 +27,7 @@ html, body {
 #video { position: absolute; top: 0; left: 0; object-fit: fill; pointer-events: none; }
 #pointer { position: absolute; top: 0; left: 0; transform-origin: 0 0; pointer-events: none; }
 #stats { position: absolute; top: 0; left: 0; padding: .3rem .5rem; background: #000b; font: 12px ui-monospace, monospace; pointer-events: none; }
+#desk-toast { position: absolute; bottom: 12px; left: 50%; translate: -50% 0; padding: .45rem .85rem; border-radius: 999px; background: #1d2025e6; font-size: .88rem; pointer-events: none; max-width: calc(100% - 2rem); text-align: center; }
 #fit { position: absolute; top: 8px; left: 50%; translate: -50% 0; background: #1d2025e6; font-size: .9rem; border-radius: 22px; }
 #overlay {
   position: absolute;
@@ -52,6 +53,8 @@ html, body {
 #tabs button { flex: none; min-height: 40px; padding: 0 .7rem; background: none; color: var(--muted); font-size: .9rem; white-space: nowrap; }
 #tabs [aria-current] { background: var(--selected); color: var(--text); }
 #choose { display: none; }
+.ipad-only { display: none; }
+button[aria-pressed="true"].sm-btn { background: var(--selected); color: var(--text); }
 
 /* Keys the device's own keyboard lacks, above it. */
 #keys { flex: none; display: flex; gap: 6px; padding: 0 max(6px, var(--right)) 6px max(6px, var(--left)); overflow-x: auto; scrollbar-width: none; background: var(--bar); }
@@ -83,6 +86,7 @@ dialog * + h2 { margin-top: 1.25rem; }
 @media (min-width: 700px) and (min-height: 501px) {
   #bar { order: -1; padding-bottom: 5px !important; }
   #app { background: var(--bar); }
+  .ipad-only { display: grid; }
 }
 
 /* A phone on its side: the bar down the side, then the picture. The keyboard

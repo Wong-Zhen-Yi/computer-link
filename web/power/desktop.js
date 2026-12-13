@@ -21,6 +21,42 @@ const target = { address: query.get("address"), port: Number(query.get("port")) 
 const name = query.get("name") || "the computer";
 document.title = name;
 
+const PREF_KEY = "ord-desktop-prefs:" + (target.address || "");
+let prefs = { profile: "work", fps: "auto", viewOnly: false, muted: false, contrast: false, color: false, strength: "subtle" };
+try {
+  prefs = { ...prefs, ...(JSON.parse(localStorage.getItem(PREF_KEY)) || {}) };
+} catch {}
+function savePrefs() {
+  try { localStorage.setItem(PREF_KEY, JSON.stringify(prefs)); } catch {}
+}
+
+let toastTimer = 0;
+function deskToast(msg) {
+  const el = byId("desk-toast");
+  clearTimeout(toastTimer);
+  el.textContent = msg;
+  el.hidden = !msg;
+  if (msg) toastTimer = setTimeout(() => { el.hidden = true; }, 3500);
+}
+
+function applyPictureFilter() {
+  const parts = [];
+  if (prefs.contrast) parts.push(prefs.strength === "strong" ? "contrast(1.08)" : "contrast(1.025)");
+  if (prefs.color) parts.push(prefs.strength === "strong" ? "saturate(1.12)" : "saturate(1.04)");
+  video.style.filter = parts.join(" ");
+}
+
+function applyMute() {
+  audio.muted = !!prefs.muted;
+  const btn = byId("opt-sound");
+  if (btn) {
+    btn.textContent = prefs.muted ? "Muted" : "On";
+    btn.setAttribute("aria-pressed", String(!prefs.muted));
+  }
+  const barBtn = byId("bar-mute");
+  if (barBtn) barBtn.setAttribute("aria-pressed", String(!!prefs.muted));
+}
+
 // Covers the uneven gaps between a computer's sound packets.
 const SOUND_BUFFER_MS = 60;
 
@@ -176,7 +212,11 @@ async function connect(retrying = false) {
       signal,
       body: {
         ...target,
+        name,
         monitor: chosen.index,
+        profile: prefs.profile,
+        fps: prefs.fps,
+        view_only: prefs.viewOnly,
         sdp: connection.localDescription.sdp,
       },
     });
@@ -206,17 +246,23 @@ function checkTransport(current, now) {
   return true;
 }
 
+let hostGamepadSupported = false;
+
 function received(current, data) {
   if (typeof data !== "string") return showPointer(new DataView(data));
   const message = JSON.parse(data);
   if (message.t === "ready") {
     current.ready = true;
     current.lastFrame ??= performance.now();
+    hostGamepadSupported = !!message.gamepad;
     remote = { width: message.width, height: message.height };
     layout();
     if (current.playBlocked) show("Tap to start the picture.", "Play video");
     else if (current.painted) pictureArrived(current);
     else show("Waiting for the picture…");
+  } else if (message.t === "clipboard") {
+    byId("clip-remote").value = message.text || "";
+    deskToast("Copied on " + name);
   } else if (message.t === "ended") {
     const why = message.why.charAt(0).toUpperCase() + message.why.slice(1);
     failSession(why, message.retry === true);
@@ -418,9 +464,7 @@ function layout() {
   view.w = remote.width * scale;
   view.h = remote.height * scale;
   view.x = view.w <= width ? (width - view.w) / 2 : clamp(view.x, width - view.w, 0);
-  // Upright, a phone has room to spare: leave it under the picture, for the thumb.
-  const above = height > width && height < 800 ? 0.25 : 0.5;
-  view.y = view.h <= height ? (height - view.h) * above : clamp(view.y, height - view.h, 0);
+  view.y = view.h <= height ? (height - view.h) / 2 : clamp(view.y, height - view.h, 0);
   video.style.width = view.w + "px";
   video.style.height = view.h + "px";
   video.style.transform = `translate(${view.x}px, ${view.y}px)`;
@@ -944,19 +988,259 @@ for (const key of keys.querySelectorAll("[data-key]")) {
 
 // ------------------------------------------------------------------- Sheets
 
-for (const [opener, id] of [["choose", "screens-sheet"], ["more", "more-sheet"]]) {
+for (const dialog of document.querySelectorAll("dialog")) {
+  for (const btn of dialog.querySelectorAll("[data-close]")) {
+    btn.addEventListener("click", () => dialog.close());
+  }
+  if (!("closedBy" in HTMLDialogElement.prototype)) {
+    const outside = e => {
+      const r = dialog.getBoundingClientRect();
+      return e.clientX < r.left || e.clientX > r.right || e.clientY < r.top || e.clientY > r.bottom;
+    };
+    let downOutside = false;
+    dialog.addEventListener("pointerdown", e => { downOutside = outside(e); });
+    dialog.addEventListener("pointerup", e => { if (downOutside && outside(e)) dialog.close(); });
+  }
+}
+
+for (const [opener, id] of [
+  ["choose", "screens-sheet"],
+  ["more", "more-sheet"],
+  ["bar-clip", "clip-sheet"],
+  ["bar-files", "desk-files-sheet"],
+]) {
   const sheet = byId(id);
-  byId(opener).addEventListener("click", () => {
+  byId(opener)?.addEventListener("click", () => {
     sheet.showModal();
-    // Safari marks the first button as focused otherwise.
     document.activeElement?.blur();
   });
-  sheet.addEventListener("click", event => {
-    const box = sheet.getBoundingClientRect();
-    const inside = event.clientX >= box.left && event.clientX <= box.right && event.clientY >= box.top && event.clientY <= box.bottom;
-    if (event.target === sheet && !inside) sheet.close();
+}
+
+// Session options wiring
+function syncSessionUi() {
+  for (const btn of byId("opt-profile").querySelectorAll("button")) {
+    btn.setAttribute("aria-pressed", String(btn.dataset.val === prefs.profile));
+  }
+  for (const btn of byId("opt-fps").querySelectorAll("button")) {
+    btn.setAttribute("aria-pressed", String(btn.dataset.val === prefs.fps));
+  }
+  const vo = byId("opt-viewonly");
+  vo.textContent = prefs.viewOnly ? "On" : "Off";
+  vo.setAttribute("aria-pressed", String(prefs.viewOnly));
+  byId("opt-contrast").setAttribute("aria-pressed", String(prefs.contrast));
+  byId("opt-color").setAttribute("aria-pressed", String(prefs.color));
+  byId("opt-strength").textContent = prefs.strength === "strong" ? "Strong" : "Subtle";
+  applyPictureFilter();
+  applyMute();
+}
+
+for (const btn of byId("opt-profile").querySelectorAll("button")) {
+  btn.addEventListener("click", () => {
+    if (prefs.profile === btn.dataset.val) return;
+    prefs.profile = btn.dataset.val;
+    savePrefs();
+    syncSessionUi();
+    byId("more-sheet").close();
+    void connect();
   });
 }
+for (const btn of byId("opt-fps").querySelectorAll("button")) {
+  btn.addEventListener("click", () => {
+    if (prefs.fps === btn.dataset.val) return;
+    prefs.fps = btn.dataset.val;
+    savePrefs();
+    syncSessionUi();
+    byId("more-sheet").close();
+    void connect();
+  });
+}
+byId("opt-viewonly").addEventListener("click", () => {
+  prefs.viewOnly = !prefs.viewOnly;
+  savePrefs();
+  syncSessionUi();
+  byId("more-sheet").close();
+  void connect();
+});
+for (const id of ["opt-sound", "bar-mute"]) {
+  byId(id)?.addEventListener("click", () => {
+    prefs.muted = !prefs.muted;
+    savePrefs();
+    applyMute();
+  });
+}
+byId("opt-contrast").addEventListener("click", () => {
+  prefs.contrast = !prefs.contrast;
+  savePrefs();
+  syncSessionUi();
+});
+byId("opt-color").addEventListener("click", () => {
+  prefs.color = !prefs.color;
+  savePrefs();
+  syncSessionUi();
+});
+byId("opt-strength").addEventListener("click", () => {
+  prefs.strength = prefs.strength === "strong" ? "subtle" : "strong";
+  savePrefs();
+  syncSessionUi();
+});
+byId("open-clip").addEventListener("click", () => {
+  byId("more-sheet").close();
+  byId("clip-sheet").showModal();
+});
+byId("open-desk-files").addEventListener("click", () => {
+  byId("more-sheet").close();
+  byId("desk-files-sheet").showModal();
+});
+byId("disconnect-now").addEventListener("click", () => {
+  byId("more-sheet").close();
+  byId("leave").click();
+});
+
+// Clipboard sheet
+byId("clip-copy-local").addEventListener("click", () => {
+  const area = byId("clip-remote");
+  if (!area.value) return;
+  area.focus();
+  area.select();
+  try {
+    document.execCommand("copy");
+    deskToast("Copied to this device.");
+  } catch {
+    deskToast("Select the text above to copy.");
+  }
+});
+byId("clip-put").addEventListener("click", () => {
+  const text = byId("clip-local").value;
+  if (!text) return;
+  sendControl({ t: "clipboard", text });
+  byId("clip-sheet").close();
+  deskToast("Sent to " + name + "’s clipboard.");
+});
+byId("clip-type").addEventListener("click", () => {
+  const text = byId("clip-local").value;
+  if (!text) return;
+  byId("clip-sheet").close();
+  typeText(text);
+});
+
+// In-session file upload
+let deskUploadXhr = null;
+byId("desk-upload-go").addEventListener("click", async () => {
+  const input = byId("desk-upload-input");
+  const files = [...(input.files || [])];
+  const status = byId("desk-upload-status");
+  const prog = byId("desk-upload-prog");
+  const cancelBtn = byId("desk-upload-cancel");
+  if (!files.length) { status.textContent = "Choose at least one file first."; return; }
+  prog.hidden = false;
+  cancelBtn.hidden = false;
+  byId("desk-upload-go").disabled = true;
+  let sent = 0;
+  try {
+    for (const file of files) {
+      status.textContent = `Sending ${file.name} (${sent + 1}/${files.length})…`;
+      prog.value = 0;
+      const q = new URLSearchParams({ address: target.address, port: target.port, name: file.name });
+      await new Promise((resolve, reject) => {
+        const xhr = deskUploadXhr = new XMLHttpRequest();
+        xhr.open("POST", "/power/files/upload?" + q);
+        xhr.setRequestHeader("Content-Type", "application/octet-stream");
+        xhr.upload.onprogress = ev => {
+          if (ev.lengthComputable) prog.value = Math.round((ev.loaded / ev.total) * 100);
+        };
+        xhr.onload = () => xhr.status >= 200 && xhr.status < 300 ? resolve() : reject(new Error(xhr.responseText || "Upload failed"));
+        xhr.onerror = () => reject(new Error("Connection lost during upload."));
+        xhr.onabort = () => reject(new Error("Upload cancelled."));
+        xhr.send(file);
+      });
+      sent++;
+    }
+    status.textContent = `Sent ${sent} file${sent === 1 ? "" : "s"}.`;
+    input.value = "";
+    deskToast(status.textContent);
+  } catch (err) {
+    status.textContent = err.message || "Upload failed.";
+  } finally {
+    deskUploadXhr = null;
+    prog.hidden = true;
+    cancelBtn.hidden = true;
+    byId("desk-upload-go").disabled = false;
+  }
+});
+byId("desk-upload-cancel").addEventListener("click", () => deskUploadXhr?.abort());
+
+// Gamepad API polling (works when browser exposes navigator.getGamepads)
+const activePads = new Map();
+function pollGamepads() {
+  if (typeof navigator.getGamepads !== "function") {
+    byId("opt-pad-status").textContent = "Unavailable over HTTP";
+    return;
+  }
+  const pads = navigator.getGamepads() || [];
+  let count = 0;
+  for (let i = 0; i < Math.min(4, pads.length); i++) {
+    const pad = pads[i];
+    if (!pad || !pad.connected) {
+      if (activePads.has(i)) {
+        activePads.delete(i);
+        if (live && hostGamepadSupported) send({ t: "padoff", id: i });
+      }
+      continue;
+    }
+    count++;
+    if (!activePads.has(i)) {
+      activePads.set(i, "");
+      deskToast("Controller connected");
+    }
+    if (!live || !hostGamepadSupported || prefs.viewOnly) continue;
+    const b = pad.buttons || [];
+    const pressed = idx => (b[idx]?.pressed ? 1 : 0);
+    // Map Standard Gamepad indices to Xbox 360 bitmask (proto::gamepad_buttons)
+    const buttons =
+      (pressed(12) ? 0x0001 : 0) | // DPAD_UP
+      (pressed(13) ? 0x0002 : 0) | // DPAD_DOWN
+      (pressed(14) ? 0x0004 : 0) | // DPAD_LEFT
+      (pressed(15) ? 0x0008 : 0) | // DPAD_RIGHT
+      (pressed(9)  ? 0x0010 : 0) | // START
+      (pressed(8)  ? 0x0020 : 0) | // BACK
+      (pressed(10) ? 0x0040 : 0) | // LEFT_THUMB
+      (pressed(11) ? 0x0080 : 0) | // RIGHT_THUMB
+      (pressed(4)  ? 0x0100 : 0) | // LEFT_SHOULDER
+      (pressed(5)  ? 0x0200 : 0) | // RIGHT_SHOULDER
+      (pressed(16) ? 0x0400 : 0) | // GUIDE
+      (pressed(0)  ? 0x1000 : 0) | // A
+      (pressed(1)  ? 0x2000 : 0) | // B
+      (pressed(2)  ? 0x4000 : 0) | // X
+      (pressed(3)  ? 0x8000 : 0);  // Y
+    const axis = v => Math.round(clamp(v || 0, -1, 1) * 32767);
+    const trig = idx => Math.round(clamp(b[idx]?.value || 0, 0, 1) * 255);
+    const payload = {
+      t: "pad",
+      id: i,
+      buttons,
+      lx: axis(pad.axes?.[0]),
+      ly: axis(-(pad.axes?.[1] || 0)),
+      rx: axis(pad.axes?.[2]),
+      ry: axis(-(pad.axes?.[3] || 0)),
+      lt: trig(6),
+      rt: trig(7),
+    };
+    const sig = `${buttons},${payload.lx},${payload.ly},${payload.rx},${payload.ry},${payload.lt},${payload.rt}`;
+    if (activePads.get(i) !== sig) {
+      activePads.set(i, sig);
+      send(payload);
+    }
+  }
+  byId("opt-pad-status").textContent = count > 0
+    ? (hostGamepadSupported ? `${count} active` : `${count} detected (host unsupported)`)
+    : "None detected";
+}
+function padLoop() {
+  if (!document.hidden) pollGamepads();
+  requestAnimationFrame(padLoop);
+}
+requestAnimationFrame(padLoop);
+syncSessionUi();
 
 const C = "ControlLeft";
 const A = "AltLeft";
