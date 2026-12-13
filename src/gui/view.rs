@@ -360,10 +360,10 @@ impl Gui {
                                         self.on_activity(&ctx, &target, ev);
                                     }
                                     hardware::HardwareEvent::Fan {
-                                        id,
+                                        ids,
                                         target: fan_target,
                                     } => {
-                                        self.on_fan_control(&ctx, &target, id, fan_target);
+                                        self.on_fan_control(&ctx, &target, ids, fan_target);
                                     }
                                 }
                             }

@@ -1,13 +1,20 @@
-//! Fan telemetry and speed control across Linux, Windows, and macOS.
+//! Fan telemetry and speed control across Linux, Windows, and macOS —
+//! built-in, with no third-party monitoring apps required.
 //!
-//! - **Linux**: discovers motherboard/chassis/CPU/AMD-GPU fans via
-//!   `/sys/class/hwmon/hwmon*` (`pwm{N}`, `pwm{N}_enable`, `fan{N}_input`,
-//!   `fan{N}_label`) and NVIDIA GPU fans via `libnvidia-ml.so.1` (falling back
-//!   to `nvidia-settings` when NVML denies permission on an X11 desktop).
-//! - **Windows**: discovers and controls NVIDIA GPU fans via `nvml.dll` and
-//!   includes read-only GPU fan RPMs from D3DKMT for other adapters.
+//! - **Linux**: discovers and controls motherboard CPU/case and AMD-GPU fans
+//!   via `/sys/class/hwmon/hwmon*` (`pwm{N}`, `pwm{N}_enable`, `fan{N}_input`,
+//!   `fan{N}_label`), falls back to our own direct Super I/O reader
+//!   ([`superio`]) over `/dev/port` when no kernel hwmon driver is loaded, and
+//!   controls NVIDIA GPU fans via `libnvidia-ml.so.1` (falling back to
+//!   `nvidia-settings` on X11 when NVML denies permission).
+//! - **Windows**: discovers and controls NVIDIA GPU fans via `nvml.dll`, reads
+//!   other GPU fan RPMs via Windows `D3DKMT`, and reads built-in ACPI
+//!   `Win32_Fan` sensors from `root\cimv2`.
 //! - **macOS**: discovers and controls Apple SMC fans (`F{i}Ac`, `F{i}Mn`,
-//!   `F{i}Mx`, `F{i}Tg`, `F{i}Md` / `FS! `).
+//!   `F{i}Mx`, `F{i}Tg`, `F{i}Md` / `FS! `, `F{i}ID`).
+
+#[cfg_attr(not(any(target_os = "linux", test)), allow(dead_code))]
+pub(crate) mod superio;
 
 use std::time::Duration;
 
@@ -506,6 +513,16 @@ mod linux {
 
     pub(super) fn list() -> Vec<HostFanControl> {
         let mut out = list_hwmon(Path::new(HWMON_ROOT));
+        let has_board_hwmon = out.iter().any(|fan| {
+            fan.id.starts_with("hwmon:")
+                && !fan.id.starts_with("hwmon:amdgpu:")
+                && !fan.id.starts_with("hwmon:nouveau:")
+                && !fan.id.starts_with("hwmon:i915:")
+                && !fan.id.starts_with("hwmon:xe:")
+        });
+        if !has_board_hwmon && let Some(mut port) = super::superio::DevPort::open() {
+            out.extend(super::superio::list_fans(&mut port));
+        }
         out.extend(nvml::list());
         out
     }
@@ -513,6 +530,14 @@ mod linux {
     pub(super) fn set_one(id: &str, target: FanTarget) -> Result<()> {
         if id.starts_with("hwmon:") {
             return set_hwmon(Path::new(HWMON_ROOT), id, target);
+        }
+        if id.starts_with("sio:") {
+            let mut port = super::superio::DevPort::open().ok_or_else(|| {
+                anyhow::anyhow!(
+                    "Permission denied opening /dev/port. Run `cl config` to enable your motherboard's Linux hwmon driver for non-root fan control."
+                )
+            })?;
+            return super::superio::set_fan(&mut port, id, target);
         }
         if id.starts_with("nvml:") {
             let (gpu, fan) = nvml::parse_id(id)?;
@@ -574,8 +599,18 @@ mod linux {
 
     pub(super) fn list_hwmon(root: &Path) -> Vec<HostFanControl> {
         let mut out = Vec::new();
-        for (chip_name, instance, dir) in hwmon_dirs(root) {
-            for ch in 1..=16u32 {
+        for (chip_name, instance, raw_dir) in hwmon_dirs(root) {
+            let dir = resolve_hwmon_attr_dir(&raw_dir);
+            let channels = hwmon_channels(&dir);
+            if channels.is_empty() {
+                continue;
+            }
+            let has_explicit_cpu = channels.iter().any(|&ch| {
+                read_text(&dir.join(format!("fan{ch}_label")))
+                    .is_some_and(|s| s.to_ascii_lowercase().contains("cpu"))
+            });
+            let mut unnamed_case = 0u32;
+            for ch in channels {
                 let pwm_path = dir.join(format!("pwm{ch}"));
                 let fan_path = dir.join(format!("fan{ch}_input"));
                 let has_pwm = pwm_path.is_file();
@@ -589,7 +624,9 @@ mod linux {
                 }
                 let label = read_text(&dir.join(format!("fan{ch}_label")))
                     .filter(|s| !s.is_empty())
-                    .unwrap_or_else(|| default_hwmon_label(&chip_name, ch));
+                    .unwrap_or_else(|| {
+                        default_hwmon_label(&chip_name, ch, has_explicit_cpu, &mut unnamed_case)
+                    });
                 if has_pwm {
                     let pwm_val = read_u64(&pwm_path);
                     let percent = pwm_val.map(pwm_to_percent);
@@ -639,6 +676,47 @@ mod linux {
         out
     }
 
+    fn resolve_hwmon_attr_dir(dir: &Path) -> PathBuf {
+        if !hwmon_channels(dir).is_empty() {
+            return dir.to_path_buf();
+        }
+        let dev = dir.join("device");
+        if !hwmon_channels(&dev).is_empty() {
+            return dev;
+        }
+        dir.to_path_buf()
+    }
+
+    fn hwmon_channels(dir: &Path) -> Vec<u32> {
+        let Ok(entries) = fs::read_dir(dir) else {
+            return Vec::new();
+        };
+        let mut channels = Vec::new();
+        for entry in entries.flatten() {
+            let name = entry.file_name();
+            let Some(name) = name.to_str() else {
+                continue;
+            };
+            let parsed = name
+                .strip_prefix("pwm")
+                .filter(|rest| !rest.is_empty() && rest.bytes().all(|b| b.is_ascii_digit()))
+                .and_then(|rest| rest.parse::<u32>().ok())
+                .or_else(|| {
+                    name.strip_prefix("fan")?
+                        .strip_suffix("_input")?
+                        .parse::<u32>()
+                        .ok()
+                });
+            if let Some(ch) = parsed
+                && !channels.contains(&ch)
+            {
+                channels.push(ch);
+            }
+        }
+        channels.sort_unstable();
+        channels
+    }
+
     pub(super) fn set_hwmon(root: &Path, id: &str, target: FanTarget) -> Result<()> {
         let rest = id
             .strip_prefix("hwmon:")
@@ -661,11 +739,12 @@ mod linux {
             .parse()
             .context("invalid pwm channel")?;
 
-        let dir = hwmon_dirs(root)
+        let raw_dir = hwmon_dirs(root)
             .into_iter()
             .find(|(name, inst, _)| name == chip && *inst == instance)
             .map(|(_, _, dir)| dir)
             .ok_or_else(|| anyhow::anyhow!("Fan {id} is no longer present."))?;
+        let dir = resolve_hwmon_attr_dir(&raw_dir);
 
         let pwm_path = dir.join(format!("pwm{ch}"));
         let enable_path = dir.join(format!("pwm{ch}_enable"));
@@ -759,11 +838,40 @@ mod linux {
             .collect()
     }
 
-    fn default_hwmon_label(chip: &str, ch: u32) -> String {
+    fn is_motherboard_superio(chip: &str) -> bool {
+        let lower = chip.to_ascii_lowercase();
+        lower.starts_with("nct6")
+            || lower.starts_with("it86")
+            || lower.starts_with("it87")
+            || lower.starts_with("f718")
+            || lower.starts_with("w836")
+            || lower.starts_with("asus-ec")
+            || lower.starts_with("gigabyte")
+            || lower.starts_with("msi-ec")
+            || lower.starts_with("corsair")
+            || lower.starts_with("nzxt")
+            || lower.starts_with("aquacomputer")
+    }
+
+    fn default_hwmon_label(
+        chip: &str,
+        ch: u32,
+        has_explicit_cpu: bool,
+        unnamed_case: &mut u32,
+    ) -> String {
         match chip {
             "amdgpu" => format!("AMD GPU Fan {ch}"),
+            "nouveau" | "i915" | "xe" => format!("GPU Fan {ch}"),
             "thinkpad" => format!("ThinkPad Fan {ch}"),
             "applesmc" => format!("Mac Fan {ch}"),
+            _ if is_motherboard_superio(chip) => {
+                if ch == 1 && !has_explicit_cpu {
+                    "CPU Fan".to_owned()
+                } else {
+                    *unnamed_case += 1;
+                    format!("Case Fan {}", *unnamed_case)
+                }
+            }
             _ => format!("Fan {ch}"),
         }
     }
@@ -777,15 +885,82 @@ mod linux {
     }
 }
 
+/// Pure parser for Windows built-in ACPI `Win32_Fan` output (no third-party apps).
+#[cfg(any(windows, test))]
+mod win_parse {
+    use super::{FanMode, HostFanControl};
+
+    /// Parses `<id>\t<label>\t<rpm>` lines from Windows `Win32_Fan`.
+    pub(super) fn parse_acpi_fan_lines(output: &str) -> Vec<HostFanControl> {
+        let mut out = Vec::new();
+        for line in output.lines() {
+            let parts: Vec<&str> = line.split('\t').collect();
+            if parts.len() < 3 {
+                continue;
+            }
+            let raw_id = parts[0].trim();
+            let raw_label = parts[1].trim();
+            let Some(rpm) = parts[2]
+                .trim()
+                .parse::<f64>()
+                .ok()
+                .filter(|v| v.is_finite() && *v > 0.0 && *v <= 20_000.0)
+                .map(|v| v.round() as u32)
+            else {
+                continue;
+            };
+            let label = if raw_label.is_empty() {
+                format!("Fan {}", out.len() + 1)
+            } else {
+                raw_label.to_owned()
+            };
+            let id = if raw_id.is_empty() {
+                format!("acpi:{}", out.len())
+            } else {
+                format!("acpi:{raw_id}")
+            };
+            out.push(HostFanControl {
+                id,
+                label,
+                rpm: Some(rpm),
+                percent: None,
+                target_percent: None,
+                min_rpm: None,
+                max_rpm: None,
+                mode: FanMode::Auto,
+                controllable: false,
+            });
+        }
+        out
+    }
+}
+
 #[cfg(windows)]
 mod windows {
+    use std::os::windows::process::CommandExt;
+    use std::process::Command;
+    use std::sync::{Mutex, OnceLock};
+    use std::time::{Duration, Instant};
+
     use anyhow::{Result, bail};
 
-    use super::{FanMode, FanTarget, HostFanControl, nvml};
+    use super::{FanMode, FanTarget, HostFanControl, nvml, win_parse};
+
+    const CREATE_NO_WINDOW: u32 = 0x0800_0000;
+
+    struct AcpiCache {
+        fetched_at: Instant,
+        fans: Vec<HostFanControl>,
+    }
 
     pub(super) fn list() -> Vec<HostFanControl> {
         let mut out = nvml::list();
         let has_nvml = !out.is_empty();
+
+        // Native Windows ACPI Win32_Fan (no third-party apps; cached).
+        out.extend(list_acpi_fans());
+
+        // Non-NVIDIA GPU fan RPMs from Windows D3DKMT.
         for (index, (adapter_name, rpm)) in crate::hardware::windows_sensors::gpu_fan_rpms()
             .into_iter()
             .enumerate()
@@ -820,6 +995,46 @@ mod windows {
             };
         }
         bail!("This fan is read-only ({id}).");
+    }
+
+    fn list_acpi_fans() -> Vec<HostFanControl> {
+        static CACHE: OnceLock<Mutex<Option<AcpiCache>>> = OnceLock::new();
+        let cache = CACHE.get_or_init(|| Mutex::new(None));
+        if let Ok(guard) = cache.lock()
+            && let Some(entry) = guard.as_ref()
+        {
+            let ttl = if entry.fans.is_empty() {
+                Duration::from_secs(60)
+            } else {
+                Duration::from_secs(5)
+            };
+            if entry.fetched_at.elapsed() < ttl {
+                return entry.fans.clone();
+            }
+        }
+        const SCRIPT: &str = r#"$ErrorActionPreference='SilentlyContinue'; foreach ($f in (Get-CimInstance -ClassName Win32_Fan)) { if ($f.DesiredSpeed -gt 0) { "$($f.DeviceID)`t$($f.Name)`t$($f.DesiredSpeed)" } }"#;
+        let fans = Command::new("powershell.exe")
+            .args([
+                "-NoProfile",
+                "-NonInteractive",
+                "-WindowStyle",
+                "Hidden",
+                "-Command",
+                SCRIPT,
+            ])
+            .creation_flags(CREATE_NO_WINDOW)
+            .output()
+            .ok()
+            .filter(|o| o.status.success())
+            .map(|o| win_parse::parse_acpi_fan_lines(&String::from_utf8_lossy(&o.stdout)))
+            .unwrap_or_default();
+        if let Ok(mut guard) = cache.lock() {
+            *guard = Some(AcpiCache {
+                fetched_at: Instant::now(),
+                fans: fans.clone(),
+            });
+        }
+        fans
     }
 }
 
@@ -937,5 +1152,41 @@ mod tests {
 
         // Read-only fan refuses writes.
         assert!(linux::set_hwmon(tmp.path(), "hwmon:nct6775:0:fan2", FanTarget::Full).is_err());
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn linux_hwmon_labels_unnamed_superio_cpu_and_case_fans_and_device_subdir() {
+        let tmp = tempfile::tempdir().unwrap();
+        let hw0 = tmp.path().join("hwmon0");
+        let dev = hw0.join("device");
+        std::fs::create_dir_all(&dev).unwrap();
+        std::fs::write(hw0.join("name"), "nct6683\n").unwrap();
+        std::fs::write(dev.join("fan1_input"), "1180\n").unwrap();
+        std::fs::write(dev.join("pwm1"), "102\n").unwrap();
+        std::fs::write(dev.join("pwm1_enable"), "2\n").unwrap();
+        std::fs::write(dev.join("fan2_input"), "850\n").unwrap();
+        std::fs::write(dev.join("pwm2"), "76\n").unwrap();
+        std::fs::write(dev.join("pwm2_enable"), "2\n").unwrap();
+
+        let fans = linux::list_hwmon(tmp.path());
+        assert_eq!(fans.len(), 2);
+        assert_eq!(fans[0].label, "CPU Fan");
+        assert_eq!(fans[1].label, "Case Fan 1");
+        assert!(fans[0].controllable);
+        assert!(fans[1].controllable);
+    }
+
+    #[test]
+    fn windows_acpi_fan_parser_reads_native_win32_fans() {
+        let lines = "FAN0\tCPU Fan\t1310\nFAN1\tChassis Fan\t820\nFAN2\tStopped\t0\n";
+        let fans = win_parse::parse_acpi_fan_lines(lines);
+        assert_eq!(fans.len(), 2);
+        assert_eq!(fans[0].id, "acpi:FAN0");
+        assert_eq!(fans[0].label, "CPU Fan");
+        assert_eq!(fans[0].rpm, Some(1310));
+        assert_eq!(fans[1].id, "acpi:FAN1");
+        assert_eq!(fans[1].label, "Chassis Fan");
+        assert_eq!(fans[1].rpm, Some(820));
     }
 }

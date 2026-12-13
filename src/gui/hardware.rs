@@ -78,7 +78,8 @@ impl FanControlState {
 pub(super) enum HardwareEvent {
     Activity(ActivityEvent),
     Fan {
-        id: Option<String>,
+        /// Empty means all controllable fans; 1+ sets those specific fan IDs.
+        ids: Vec<String>,
         target: FanTarget,
     },
 }
@@ -226,14 +227,35 @@ fn readings(
     snap: &Snapshot,
     fans: &mut FanControls<'_>,
 ) -> Option<HardwareEvent> {
+    let mut event = None;
+    let groups = partition_fans(snap);
+    let has_inline_fans = !groups.cpu.is_empty() || groups.gpus.iter().any(|g| !g.is_empty());
+
+    if let Some(error) = fans.error
+        && groups.case.is_empty()
+    {
+        ui.add(egui::Label::new(RichText::new(error).small().color(theme::RED)).wrap());
+        ui.add_space(4.0);
+    }
+
     let cpu_right = temp_text(snap.cpu_celsius);
     let cpu_color = snap
         .cpu_celsius
         .map(|c| heat_color(c, CPU_HOT))
         .unwrap_or(theme::FAINT);
-    headline(ui, "CPU", &cpu_right, cpu_color).on_hover_text(format!(
-        "Usage across all cores and the package temperature on {target}"
-    ));
+    if let Some(ev) = headline_with_inline_fans(
+        ui,
+        "CPU",
+        &format!("Usage across all cores and the package temperature on {target}"),
+        &cpu_right,
+        cpu_color,
+        "inline:cpu",
+        &groups.cpu,
+        target,
+        fans,
+    ) {
+        event = Some(ev);
+    }
     figures(ui, &pct(snap.cpu_percent), &clock_or_empty(snap));
     bar(ui, snap.cpu_percent.map(|p| f32::from(p) / 100.0));
     let detail = cpu_detail(snap);
@@ -241,9 +263,12 @@ fn readings(
         ui.label(RichText::new(detail).small().color(theme::MUTED));
     }
 
-    for gpu in &snap.gpus {
+    for (idx, gpu) in snap.gpus.iter().enumerate() {
         section_gap(ui);
-        gpu_block(ui, target, gpu);
+        let gpu_fans = groups.gpus.get(idx).map(Vec::as_slice).unwrap_or(&[]);
+        if let Some(ev) = gpu_block(ui, target, idx, gpu, gpu_fans, fans) {
+            event = Some(ev);
+        }
     }
 
     section_gap(ui);
@@ -323,24 +348,250 @@ fn readings(
         None => {}
     }
 
-    fans_section(ui, target, snap, fans)
+    if let Some(ev) = fans_section(ui, target, snap, &groups.case, has_inline_fans, fans) {
+        event = Some(ev);
+    }
+    event
+}
+
+struct FanGroups<'a> {
+    cpu: Vec<&'a HostFanControl>,
+    gpus: Vec<Vec<&'a HostFanControl>>,
+    case: Vec<&'a HostFanControl>,
+}
+
+fn short_gpu_display(name: &str) -> &str {
+    name.strip_prefix("NVIDIA GeForce ")
+        .or_else(|| name.strip_prefix("NVIDIA "))
+        .or_else(|| name.strip_prefix("AMD Radeon "))
+        .unwrap_or(name)
+}
+
+fn partition_fans(snap: &Snapshot) -> FanGroups<'_> {
+    let mut cpu = Vec::new();
+    let mut gpus: Vec<Vec<&HostFanControl>> = vec![Vec::new(); snap.gpus.len()];
+    let mut case = Vec::new();
+
+    for fan in &snap.fan_controls {
+        // 1. Direct GPU id match (NVML / D3DKMT / AMD hwmon) or label match.
+        if let Some(rest) = fan.id.strip_prefix("nvml:")
+            && let Some((gpu_str, _)) = rest.split_once(':')
+            && let Ok(gpu_idx) = gpu_str.parse::<usize>()
+        {
+            if let Some(slot) = gpus.get_mut(gpu_idx) {
+                slot.push(fan);
+                continue;
+            }
+            if let Some(first) = gpus.first_mut() {
+                first.push(fan);
+                continue;
+            }
+        }
+        let lower = fan.label.to_ascii_lowercase();
+        let matched_gpu = snap.gpus.iter().position(|gpu| {
+            let short = short_gpu_display(&gpu.name).to_ascii_lowercase();
+            (!short.is_empty() && lower.contains(&short))
+                || (snap.gpus.len() == 1
+                    && (lower.contains("gpu")
+                        || lower.contains("vga")
+                        || fan.id.starts_with("d3dkmt:")
+                        || fan.id.contains("amdgpu")))
+        });
+        if let Some(gpu_idx) = matched_gpu {
+            gpus[gpu_idx].push(fan);
+            continue;
+        }
+
+        // 2. CPU / cooler / AIO pump fans (plus Apple SMC system fans on Macs).
+        if lower.contains("cpu")
+            || lower.contains("aio")
+            || lower.contains("pump")
+            || lower.contains("cooler")
+            || (fan.id.starts_with("smc:") && !lower.contains("exhaust"))
+        {
+            cpu.push(fan);
+            continue;
+        }
+
+        // 3. Case / chassis / system / other fans.
+        case.push(fan);
+    }
+
+    FanGroups { cpu, gpus, case }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn headline_with_inline_fans(
+    ui: &mut Ui,
+    title: &str,
+    title_tip: &str,
+    right: &str,
+    right_color: Color32,
+    draft_key: &str,
+    fans: &[&HostFanControl],
+    target: &str,
+    controls: &mut FanControls<'_>,
+) -> Option<HardwareEvent> {
+    if fans.is_empty() {
+        headline(ui, title, right, right_color).on_hover_text(title_tip);
+        return None;
+    }
+
+    let mut event = None;
+    let controllable_ids: Vec<String> = fans
+        .iter()
+        .filter(|f| f.controllable)
+        .map(|f| f.id.clone())
+        .collect();
+    let any_controllable = !controllable_ids.is_empty();
+    let all_auto = fans
+        .iter()
+        .filter(|f| f.controllable)
+        .all(|f| f.mode == FanMode::Auto);
+    let any_full = fans
+        .iter()
+        .filter(|f| f.controllable)
+        .any(|f| f.mode == FanMode::Full);
+
+    let server_pct = fans
+        .iter()
+        .filter(|f| f.controllable)
+        .find_map(|f| f.target_percent.or(f.percent))
+        .unwrap_or(if any_full { 100 } else { 50 });
+    let mut value = controls
+        .drafts
+        .get(draft_key)
+        .copied()
+        .unwrap_or(server_pct);
+
+    let tip = {
+        let mut lines = vec![format!("Fans on {target}:")];
+        for fan in fans {
+            lines.push(format!("• {} — {}", fan.label, fan_readout(fan)));
+        }
+        lines.join("\n")
+    };
+
+    ui.horizontal(|ui| {
+        ui.set_width(ui.available_width());
+        ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+            ui.spacing_mut().item_spacing.x = 6.0;
+            if !right.is_empty() {
+                ui.label(
+                    RichText::new(right)
+                        .font(theme::mono(12.0))
+                        .color(right_color),
+                );
+            }
+
+            if any_controllable {
+                let readout = if all_auto {
+                    if let Some(rpm) = fans.iter().find_map(|f| f.rpm) {
+                        format!("{rpm}")
+                    } else if let Some(pct) = fans.iter().find_map(|f| f.percent) {
+                        format!("{pct}%")
+                    } else {
+                        "Auto".to_owned()
+                    }
+                } else {
+                    format!("{value}%")
+                };
+                let readout_color = if all_auto {
+                    theme::MUTED
+                } else if value >= 100 {
+                    theme::AMBER
+                } else {
+                    theme::ACCENT
+                };
+                ui.label(
+                    RichText::new(readout)
+                        .font(theme::mono(11.0))
+                        .color(readout_color),
+                )
+                .on_hover_text(&tip);
+
+                ui.scope(|ui| {
+                    ui.spacing_mut().slider_width = 62.0;
+                    let response = ui
+                        .add_enabled(
+                            !controls.busy,
+                            egui::Slider::new(&mut value, 0..=100)
+                                .show_value(false)
+                                .clamping(egui::SliderClamping::Always),
+                        )
+                        .on_hover_text(&tip);
+                    if response.dragged() {
+                        controls.drafts.insert(draft_key.to_owned(), value);
+                    }
+                    if response.drag_stopped() || (response.changed() && !response.dragged()) {
+                        controls.drafts.insert(draft_key.to_owned(), value);
+                        event = Some(HardwareEvent::Fan {
+                            ids: controllable_ids.clone(),
+                            target: if value >= 100 {
+                                FanTarget::Full
+                            } else {
+                                FanTarget::Percent(value)
+                            },
+                        });
+                    }
+                });
+
+                let auto_kind = if all_auto { Kind::Outline } else { Kind::Ghost };
+                if ui
+                    .add_enabled(
+                        !controls.busy,
+                        Button::new("Auto").kind(auto_kind).height(20.0),
+                    )
+                    .on_hover_text(format!("Return to automatic fan control\n{tip}"))
+                    .clicked()
+                {
+                    controls.drafts.remove(draft_key);
+                    event = Some(HardwareEvent::Fan {
+                        ids: controllable_ids.clone(),
+                        target: FanTarget::Auto,
+                    });
+                }
+            } else if let Some(rpm) = fans.iter().find_map(|f| f.rpm) {
+                ui.label(
+                    RichText::new(format!("{rpm} rpm"))
+                        .font(theme::mono(11.0))
+                        .color(theme::MUTED),
+                )
+                .on_hover_text(&tip);
+            }
+
+            ui.with_layout(Layout::left_to_right(Align::Center), |ui| {
+                ui.add(
+                    egui::Label::new(RichText::new(title).font(theme::semibold(13.0))).truncate(),
+                )
+                .on_hover_text(title_tip);
+            });
+        });
+    });
+
+    event
 }
 
 fn fans_section(
     ui: &mut Ui,
     target: &str,
     snap: &Snapshot,
+    case_fans: &[&HostFanControl],
+    has_inline_fans: bool,
     controls: &mut FanControls<'_>,
 ) -> Option<HardwareEvent> {
-    if snap.fan_controls.is_empty() && snap.fans.is_empty() {
+    let show_controls = !case_fans.is_empty();
+    let show_legacy = snap.fan_controls.is_empty() && !snap.fans.is_empty();
+    if !show_controls && !show_legacy {
         return None;
     }
     let mut event = None;
     section_gap(ui);
     let any_controllable = snap.fan_controls.iter().any(|fan| fan.controllable);
+    let heading = if has_inline_fans { "Case Fans" } else { "Fans" };
     ui.horizontal(|ui| {
         ui.set_width(ui.available_width());
-        ui.label(RichText::new("Fans").font(theme::semibold(13.0)))
+        ui.label(RichText::new(heading).font(theme::semibold(13.0)))
             .on_hover_text(format!("Detected fans and speed controls on {target}"));
         if any_controllable {
             ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
@@ -355,7 +606,7 @@ fn fans_section(
                 {
                     controls.drafts.clear();
                     event = Some(HardwareEvent::Fan {
-                        id: None,
+                        ids: Vec::new(),
                         target: FanTarget::Full,
                     });
                 }
@@ -371,7 +622,7 @@ fn fans_section(
                 {
                     controls.drafts.clear();
                     event = Some(HardwareEvent::Fan {
-                        id: None,
+                        ids: Vec::new(),
                         target: FanTarget::Auto,
                     });
                 }
@@ -381,8 +632,8 @@ fn fans_section(
     if let Some(error) = controls.error {
         ui.add(egui::Label::new(RichText::new(error).small().color(theme::RED)).wrap());
     }
-    if !snap.fan_controls.is_empty() {
-        for fan in &snap.fan_controls {
+    if show_controls {
+        for fan in case_fans {
             ui.add_space(4.0);
             if let Some(ev) = fan_control_row(ui, target, fan, controls) {
                 event = Some(ev);
@@ -446,7 +697,7 @@ fn fan_control_row(
         {
             controls.drafts.remove(&fan.id);
             event = Some(HardwareEvent::Fan {
-                id: Some(fan.id.clone()),
+                ids: vec![fan.id.clone()],
                 target: FanTarget::Auto,
             });
         }
@@ -471,7 +722,7 @@ fn fan_control_row(
             if response.drag_stopped() || (response.changed() && !response.dragged()) {
                 controls.drafts.insert(fan.id.clone(), value);
                 event = Some(HardwareEvent::Fan {
-                    id: Some(fan.id.clone()),
+                    ids: vec![fan.id.clone()],
                     target: FanTarget::Percent(value),
                 });
             }
@@ -487,7 +738,7 @@ fn fan_control_row(
         {
             controls.drafts.remove(&fan.id);
             event = Some(HardwareEvent::Fan {
-                id: Some(fan.id.clone()),
+                ids: vec![fan.id.clone()],
                 target: FanTarget::Full,
             });
         }
@@ -678,15 +929,39 @@ fn confirm_stop(
     event
 }
 
-fn gpu_block(ui: &mut Ui, target: &str, gpu: &Gpu) {
+fn gpu_block(
+    ui: &mut Ui,
+    target: &str,
+    gpu_index: usize,
+    gpu: &Gpu,
+    gpu_fans: &[&HostFanControl],
+    controls: &mut FanControls<'_>,
+) -> Option<HardwareEvent> {
     let right = temp_text(gpu.celsius);
     let color = gpu
         .celsius
         .map(|c| heat_color(c, GPU_HOT))
         .unwrap_or(theme::FAINT);
-    headline(ui, &gpu.name, &right, color).on_hover_text(format!(
-        "GPU utilization, temperature and memory on {target}"
-    ));
+    let title = if gpu_fans.is_empty() {
+        gpu.name.as_str()
+    } else {
+        short_gpu_display(&gpu.name)
+    };
+    let tip = format!(
+        "{}\nGPU utilization, temperature and memory on {target}",
+        gpu.name
+    );
+    let event = headline_with_inline_fans(
+        ui,
+        title,
+        &tip,
+        &right,
+        color,
+        &format!("inline:gpu:{gpu_index}"),
+        gpu_fans,
+        target,
+        controls,
+    );
     let memory = match (gpu.memory_used, gpu.memory_total) {
         (Some(used), Some(total)) => format!(
             "{} / {}",
@@ -706,6 +981,7 @@ fn gpu_block(ui: &mut Ui, target: &str, gpu: &Gpu) {
                 .color(theme::MUTED),
         );
     }
+    event
 }
 
 /// The full mount, which the row truncates, plus the disk name when there is one.
@@ -1432,17 +1708,50 @@ mod tests {
         let ctx = egui::Context::default();
         super::super::theme::apply(&ctx);
         let snap = hardware::Snapshot {
-            fan_controls: vec![HostFanControl {
-                id: "hwmon:nct6775:0:pwm1".into(),
-                label: "CPU Fan".into(),
-                rpm: Some(1450),
-                percent: Some(55),
-                target_percent: Some(55),
-                min_rpm: None,
-                max_rpm: None,
-                mode: FanMode::Manual,
-                controllable: true,
+            cpu_celsius: Some(58),
+            gpus: vec![Gpu {
+                name: "NVIDIA GeForce RTX 3060".into(),
+                percent: Some(0),
+                celsius: Some(53),
+                memory_used: Some(661 << 20),
+                memory_total: Some(12 << 30),
+                watts: Some(13.3),
             }],
+            fan_controls: vec![
+                HostFanControl {
+                    id: "hwmon:nct6775:0:pwm1".into(),
+                    label: "CPU Fan".into(),
+                    rpm: Some(1450),
+                    percent: Some(55),
+                    target_percent: Some(55),
+                    min_rpm: None,
+                    max_rpm: None,
+                    mode: FanMode::Manual,
+                    controllable: true,
+                },
+                HostFanControl {
+                    id: "nvml:0:0".into(),
+                    label: "RTX 3060 Fan 1".into(),
+                    rpm: None,
+                    percent: Some(40),
+                    target_percent: None,
+                    min_rpm: None,
+                    max_rpm: None,
+                    mode: FanMode::Auto,
+                    controllable: true,
+                },
+                HostFanControl {
+                    id: "hwmon:nct6775:0:pwm2".into(),
+                    label: "Case Fan 1".into(),
+                    rpm: Some(850),
+                    percent: Some(35),
+                    target_percent: None,
+                    min_rpm: None,
+                    max_rpm: None,
+                    mode: FanMode::Auto,
+                    controllable: true,
+                },
+            ],
             ..hardware::Snapshot::default()
         };
         let (load, hardware, activity, fans) = snap.to_host();
@@ -1483,21 +1792,57 @@ mod tests {
             },
         );
         output.textures_delta.clear();
-        let texts: Vec<String> = output
+        let positioned: Vec<(egui::Pos2, String)> = output
             .shapes
             .iter()
             .filter_map(|shape| match &shape.shape {
-                egui::Shape::Text(text) => Some(text.galley.job.text.clone()),
+                egui::Shape::Text(text) => Some((text.pos, text.galley.job.text.clone())),
                 _ => None,
             })
             .collect();
-        assert!(texts.iter().any(|t| t == "Fans"), "got {texts:?}");
-        assert!(texts.iter().any(|t| t == "All Auto"), "got {texts:?}");
-        assert!(texts.iter().any(|t| t == "All Max"), "got {texts:?}");
-        assert!(texts.iter().any(|t| t == "CPU Fan"), "got {texts:?}");
+        let texts: Vec<&str> = positioned.iter().map(|(_, t)| t.as_str()).collect();
+
+        // CPU inline slider sits on the same row as "CPU" and "58°C".
+        let cpu_y = positioned
+            .iter()
+            .find(|(_, t)| t == "CPU")
+            .expect("CPU heading")
+            .0
+            .y;
+        let cpu_pct_y = positioned
+            .iter()
+            .find(|(_, t)| t == "55%")
+            .expect("CPU inline fan readout")
+            .0
+            .y;
         assert!(
-            texts.iter().any(|t| t == "1450 rpm · 55% · Manual"),
-            "got {texts:?}"
+            (cpu_y - cpu_pct_y).abs() < 12.0,
+            "CPU fan control should sit inline on CPU header row: cpu_y={cpu_y} cpu_pct_y={cpu_pct_y}"
         );
+
+        // GPU inline slider sits on the same row as "RTX 3060" and "53°C".
+        let gpu_y = positioned
+            .iter()
+            .find(|(_, t)| t == "RTX 3060")
+            .expect("shortened GPU heading")
+            .0
+            .y;
+        let gpu_pct_y = positioned
+            .iter()
+            .find(|(_, t)| t == "40%")
+            .expect("GPU inline fan readout")
+            .0
+            .y;
+        assert!(
+            (gpu_y - gpu_pct_y).abs() < 12.0,
+            "GPU fan control should sit inline on GPU header row: gpu_y={gpu_y} gpu_pct_y={gpu_pct_y}"
+        );
+
+        // Case fans appear in the Case Fans section with All Auto / All Max.
+        assert!(texts.contains(&"Case Fans"), "got {texts:?}");
+        assert!(texts.contains(&"All Auto"), "got {texts:?}");
+        assert!(texts.contains(&"All Max"), "got {texts:?}");
+        assert!(texts.contains(&"Case Fan 1"), "got {texts:?}");
+        assert!(texts.contains(&"850 rpm · 35% · Auto"), "got {texts:?}");
     }
 }

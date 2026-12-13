@@ -444,8 +444,16 @@ window acts on it.
   power as its battery system measures it. Windows hosts report CPU usage and
   clock, the ACPI thermal zone as the CPU temperature, drive temperatures, every
   GPU's usage and memory, and power from the battery or the CPU's energy meter.
-  Some hardware doesn't offer all of these: Windows can't read fans, and Intel
-  graphics there has no temperature. None of it needs administrator rights.
+  Some hardware doesn't offer all of these: Intel graphics on Windows has no
+  temperature, and motherboard CPU/case fans require no third-party monitoring
+  apps — Linux uses its built-in `hwmon` driver (`cl config` can load the
+  board's Super I/O module and install the udev rule) with a built-in Super I/O
+  fallback over `/dev/port`, macOS reads and controls Apple SMC directly, and
+  Windows reads NVIDIA GPU fans (`nvml.dll`), other GPU fans (`D3DKMT`), and
+  ACPI `Win32_Fan` directly (desktop motherboard Super I/O ports on Windows x64
+  are blocked from user mode without a signed kernel driver). CPU and GPU fan
+  sliders appear inline on their rows in the **Hardware** column, and case fans
+  appear in **Case Fans**. None of the readings need administrator rights.
   NVIDIA GPUs are read through `nvidia-smi` on Linux and Windows.
 - **Take over and Disconnect.** One computer at a time uses a host's desktop.
   While another computer is in a session there, the primary button becomes
