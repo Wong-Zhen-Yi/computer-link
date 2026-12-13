@@ -324,7 +324,7 @@ fn via_schema() -> Value {
 
 fn route(via: Option<&str>) -> Result<Route> {
     match via {
-        None => Ok(Route::Tailscale),
+        None => Ok(Route::Auto),
         Some(via) => Route::from_arg(via)
             .with_context(|| format!("via must be tailscale, auto or lan, not `{via}`")),
     }

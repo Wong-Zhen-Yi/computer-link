@@ -140,21 +140,30 @@ after capture.
   `Hello` arrives: 5 s for a Tailscale source, 3 s for a LAN source.
 - The `LanPair` reply carries a `LanAccess` extension with a long-lived LAN
   key for the viewer's device (older viewers ignore it). The viewer saves the
-  key with the host's addresses and certificate (`lan::saved`). When Tailscale
-  can't reach the host (Tailscale isn't running, doesn't list the host, says
-  it is offline, or pairing fails), the viewer pins the saved certificate and
-  presents the key in the `ticket` field of `LanSession`, `LanFiles` or
-  `LanSync`. The host accepts either a live ticket or a key it issued, and
-  answers `LanProbe { key }` so the launcher and `cl devices` can see such a
-  host. The host keeps its certificate and key hashes in `lan-host.json`, so
-  saved pairings survive restarts. Keys are filed under the device's stable
-  Tailscale node ID (`StableID` from `whois`, `ID` in `tailscale status`).
-  Pairing again replaces a device's older keys (four are kept, for programs
-  pairing at once), and a different Tailscale user on the host clears them.
-  While Tailscale is up, `follow_tailscale` calls `HostKeys::revoke_departed`
-  once a minute, which drops the keys of devices that are no longer the host
-  user's own untagged devices. Keys saved before node IDs were recorded are
-  matched by device name.
+  key with the host's addresses, certificate and an `enabled` toggle (`lan::saved`,
+  defaulting to `true`). `Route::Auto` is the default, preferring local
+  Wi-Fi/Ethernet on a shared subnet over Tailscale. When a saved pairing exists,
+  `open_lan_paths` tries it directly first without touching Tailscale and
+  re-pairs over Tailscale only if the saved address does not answer (for
+  example, after a DHCP IP change). Connections that succeed over Tailscale
+  also opportunistically save or refresh the LAN pairing in the background
+  (preserving a user's disabled toggle), and the launcher's **Local Wi-Fi
+  without Tailscale** switch lets the user enable (pairing immediately over
+  Tailscale) or disable saved local pairings per host. When Tailscale can't
+  reach the host (Tailscale isn't running, doesn't list the host, or says it is
+  offline), even `Route::Tailscale` falls back to an enabled saved pairing: the
+  viewer pins the saved certificate and presents the key in the `ticket` field
+  of `LanSession`, `LanFiles`, `LanSync`, `LanPreview`, or `LanLoad`. The host
+  accepts either a live ticket or a key it issued, and answers `LanProbe { key }`
+  so the launcher and `cl devices` can see such a host. The host keeps its
+  certificate and key hashes in `lan-host.json`, so saved pairings survive
+  restarts. Keys are filed under the device's stable Tailscale node ID
+  (`StableID` from `whois`, `ID` in `tailscale status`). Pairing again replaces
+  a device's older keys (four are kept, for programs pairing at once), and a
+  different Tailscale user on the host clears them. While Tailscale is up,
+  `follow_tailscale` calls `HostKeys::revoke_departed` once a minute, which
+  drops the keys of devices that are no longer the host user's own untagged
+  devices. Keys saved before node IDs were recorded are matched by device name.
 - The route (`auto`, `lan`, `tailscale`) is chosen per pair of computers and
   shared between them (`routes`). Each computer keeps its choice for every
   other computer in `routes.json`, keyed by the peer's lower-cased short name,

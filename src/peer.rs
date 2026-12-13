@@ -6,9 +6,11 @@
 //! desktop sessions, file transfers, folder sync, screen previews, host load
 //! watchers, power controls, and remote hosting controls.
 
+use std::collections::HashMap;
 use std::future::Future;
 use std::net::SocketAddr;
-use std::time::Duration;
+use std::sync::{Mutex, OnceLock};
+use std::time::{Duration, Instant};
 
 use anyhow::Result;
 
@@ -16,6 +18,53 @@ use crate::client::{self, Located, OpenedLan};
 use crate::lan::Route;
 use crate::net::{self, Traffic};
 use crate::proto::{self, Hello, LanTicket, Reply, Request};
+
+/// Minimum interval between opportunistic background `LanPair` refreshes for
+/// the same host inside one process, so periodic preview/load reconnects do
+/// not repeatedly rewrite `lan-host.json`.
+const AUTO_PAIR_COOLDOWN: Duration = Duration::from_secs(300);
+
+fn should_auto_pair(key: &str) -> bool {
+    static LAST_PAIRED: OnceLock<Mutex<HashMap<String, Instant>>> = OnceLock::new();
+    let map = LAST_PAIRED.get_or_init(|| Mutex::new(HashMap::new()));
+    let mut guard = map.lock().unwrap();
+    let now = Instant::now();
+    if guard
+        .get(key)
+        .is_some_and(|at| now.duration_since(*at) < AUTO_PAIR_COOLDOWN)
+    {
+        return false;
+    }
+    guard.insert(key.to_owned(), now);
+    true
+}
+
+/// Opportunistically saves/refreshes a host's LAN pairing in the background
+/// once a Tailscale connection succeeds, so the computers can later connect
+/// locally on the same Wi-Fi without Tailscale.
+fn spawn_auto_pair(endpoint: quinn::Endpoint, target: &Located) {
+    let Some(addr) = target.tailnet else {
+        return;
+    };
+    let key = target
+        .node
+        .as_ref()
+        .map(|n| n.short_name().to_ascii_lowercase())
+        .unwrap_or_else(|| addr.to_string());
+    if !should_auto_pair(&key) {
+        return;
+    }
+    let node = target.node.clone();
+    tokio::spawn(async move {
+        if let Err(e) = client::pair_and_save_lan(&endpoint, addr, node.as_ref(), true).await {
+            log::debug!("background LAN pairing with {addr} skipped: {e:#}");
+        }
+    });
+}
+
+fn tailnet_reachable(target: &Located) -> bool {
+    target.tailnet.is_some() && target.node.as_ref().is_none_or(|n| n.online)
+}
 
 /// An opened peer connection along a chosen `Route`.
 pub(crate) struct PeerConn {
@@ -58,9 +107,13 @@ pub(crate) async fn open_target_route(
 ) -> Result<PeerConn> {
     let tailnet = net::client_for(traffic)?;
     let has_tailnet = target.tailnet.is_some();
-    select_route_with(
+    let tailnet_up = tailnet_reachable(target);
+    let has_saved_lan = target.saved.is_some();
+    let opened = select_route_with(
         route,
         has_tailnet,
+        tailnet_up,
+        has_saved_lan,
         || async {
             let (endpoint, conn, ticket) = client::open_lan(&tailnet, target, traffic).await?;
             let via = crate::traffic::bound_link_label(&endpoint);
@@ -81,7 +134,11 @@ pub(crate) async fn open_target_route(
             })
         },
     )
-    .await
+    .await?;
+    if opened.ticket.is_none() {
+        spawn_auto_pair(tailnet, target);
+    }
+    Ok(opened)
 }
 
 /// Dials `target` at its Tailscale address.
@@ -118,9 +175,13 @@ pub(crate) async fn open_routes_multi(
     let target = client::locate(device, port).await?;
     let tailnet = net::client_for(traffic)?;
     let has_tailnet = target.tailnet.is_some();
-    select_route_with(
+    let tailnet_up = tailnet_reachable(&target);
+    let has_saved_lan = target.saved.is_some();
+    let opened = select_route_with(
         route,
         has_tailnet,
+        tailnet_up,
+        has_saved_lan,
         || async {
             let paths: Vec<OpenedLan> = client::open_lan_multi(&tailnet, &target, traffic).await?;
             let locals: Vec<std::net::Ipv4Addr> = paths.iter().map(|p| p.local_ip).collect();
@@ -145,7 +206,11 @@ pub(crate) async fn open_routes_multi(
             }])
         },
     )
-    .await
+    .await?;
+    if opened.first().is_some_and(|p| p.ticket.is_none()) {
+        spawn_auto_pair(tailnet, &target);
+    }
+    Ok(opened)
 }
 
 /// Opens a bidirectional control stream on `conn` and sends a plain `Hello`.
@@ -189,6 +254,8 @@ pub(crate) async fn call_tailscale(
 async fn select_route_with<T, LanFn, LanFut, TailFn, TailFut>(
     route: Route,
     has_tailnet: bool,
+    tailnet_reachable: bool,
+    has_saved_lan: bool,
     dial_lan: LanFn,
     dial_tailnet: TailFn,
 ) -> Result<T>
@@ -199,6 +266,11 @@ where
     TailFut: Future<Output = Result<T>>,
 {
     match route {
+        Route::Tailscale if !tailnet_reachable && has_saved_lan => match dial_lan().await {
+            Ok(connected) => Ok(connected),
+            Err(_) if has_tailnet => dial_tailnet().await,
+            Err(e) => Err(e),
+        },
         Route::Tailscale => dial_tailnet().await,
         Route::Lan => dial_lan().await,
         Route::Auto => match dial_lan().await {
@@ -244,6 +316,8 @@ mod tests {
         let got = select_route_with(
             Route::Tailscale,
             true,
+            true,
+            true,
             || async {
                 lan_calls.fetch_add(1, Ordering::Relaxed);
                 Ok("lan")
@@ -257,10 +331,32 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn tailscale_route_uses_saved_lan_when_tailscale_is_unavailable() {
+        let tail_calls = AtomicUsize::new(0);
+        let got = select_route_with(
+            Route::Tailscale,
+            false,
+            false,
+            true,
+            || async { Ok("Wi-Fi") },
+            || async {
+                tail_calls.fetch_add(1, Ordering::Relaxed);
+                Ok("Tailscale")
+            },
+        )
+        .await
+        .unwrap();
+        assert_eq!(got, "Wi-Fi");
+        assert_eq!(tail_calls.load(Ordering::Relaxed), 0);
+    }
+
+    #[tokio::test]
     async fn lan_route_fails_without_falling_back_to_tailscale() {
         let tail_calls = AtomicUsize::new(0);
         let err = select_route_with::<&str, _, _, _, _>(
             Route::Lan,
+            true,
+            true,
             true,
             || async { bail!("no shared subnet") },
             || async {
@@ -280,6 +376,8 @@ mod tests {
         let got = select_route_with(
             Route::Auto,
             true,
+            true,
+            true,
             || async { Ok("Ethernet") },
             || async {
                 tail_calls.fetch_add(1, Ordering::Relaxed);
@@ -293,6 +391,8 @@ mod tests {
 
         let fallback = select_route_with(
             Route::Auto,
+            true,
+            true,
             true,
             || async { bail!("lan timeout") },
             || async { Ok("Tailscale") },
@@ -308,6 +408,8 @@ mod tests {
         let err = select_route_with::<&str, _, _, _, _>(
             Route::Auto,
             false,
+            false,
+            true,
             || async { bail!("saved LAN host unreachable") },
             || async {
                 tail_calls.fetch_add(1, Ordering::Relaxed);

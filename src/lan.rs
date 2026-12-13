@@ -50,12 +50,12 @@ pub fn check_certificate(cert: &[u8]) -> Result<()> {
 )]
 #[serde(rename_all = "lowercase")]
 pub enum Route {
-    /// Stream over the LAN when both devices share one, otherwise over Tailscale.
+    /// Stream over the LAN when both devices share one, otherwise over Tailscale (default).
+    #[default]
     Auto,
     /// Stream over the LAN only.
     Lan,
-    /// Stream directly over Tailscale (default).
-    #[default]
+    /// Stream directly over Tailscale.
     Tailscale,
 }
 
@@ -295,8 +295,8 @@ mod tests {
     }
 
     #[test]
-    fn route_defaults_to_tailscale_while_preserving_wire_discriminants() {
-        assert_eq!(Route::default(), Route::Tailscale);
+    fn route_defaults_to_auto_while_preserving_wire_discriminants() {
+        assert_eq!(Route::default(), Route::Auto);
         assert_eq!(postcard::to_allocvec(&Route::Auto).unwrap(), [0]);
         assert_eq!(postcard::to_allocvec(&Route::Lan).unwrap(), [1]);
         assert_eq!(postcard::to_allocvec(&Route::Tailscale).unwrap(), [2]);

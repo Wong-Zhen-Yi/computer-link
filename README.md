@@ -1248,16 +1248,22 @@ documentation](https://learn.microsoft.com/en-us/windows/client-management/mdm/p
 
 ### Without Tailscale
 
-Each time a viewer pairs over Tailscale, it saves the host's LAN addresses,
-certificate and LAN key (`lan-hosts.json` in Computer Link's data folder,
-`~/.local/share/computer-link` on Linux). If Tailscale later can't reach the
-host (one of the computers lost its internet connection, or Tailscale isn't
-running), the viewer connects over the LAN with that saved pairing instead.
-This works for desktop sessions, `cl send` and folder sync, with **Auto** or
-**LAN only**. The launcher still lists such a host and marks it **Wi-Fi only**,
-**Ethernet only**, or **Local network only** according to the viewer's
-interface. `cl devices` shows the host too. Browsing the host's folders, power
-controls and the phone panel still need Tailscale.
+Once two computers connect over Tailscale (or when you turn on **Local Wi-Fi
+without Tailscale** in the launcher while the host is online on Tailscale), the
+viewer saves the host's LAN addresses, certificate and LAN key (`lan-hosts.json`
+in Computer Link's data folder, `~/.local/share/computer-link` on Linux). By
+default (**Auto**), connections prefer the direct local Wi-Fi or Ethernet path
+on the same subnet over Tailscale, using the saved pairing directly without
+touching Tailscale and re-pairing over Tailscale only if the host's LAN address
+changes. If Tailscale later can't reach the host (one of the computers lost its
+internet connection, or Tailscale isn't running), the viewer connects over the
+LAN with that saved pairing instead. Turn **Local Wi-Fi without Tailscale** off
+in the launcher for a computer to require Tailscale for it again.
+This works for desktop sessions, `cl send` and folder sync. The launcher still
+lists such a host and marks it **Wi-Fi only**, **Ethernet only**, or **Local
+network only** according to the viewer's interface. `cl devices` shows the host
+too. Browsing the host's folders, power controls and the phone panel still need
+Tailscale.
 
 The host keeps listening on the LAN while Tailscale is down, and a LAN session
 carries on when Tailscale drops. Pair each viewer once over Tailscale first: a
