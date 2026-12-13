@@ -889,6 +889,25 @@ async fn handle(
             let activity = tokio::task::spawn_blocking(crate::mcp::activity).await?;
             return reply(&mut send, Reply::AgentActivity(activity)).await;
         }
+        (Some(peer), Request::SetFan { id, target }) => {
+            log::info!("{} asked to set fan {:?} to {:?}", peer.device, id, target);
+            return set_fan(&mut send, id, target).await;
+        }
+        (None, Request::LanSetFan { ticket, id, target }) => {
+            let Some(device) = shared.redeem(ip, ticket) else {
+                return reply(
+                    &mut send,
+                    Reply::Refused("LAN pairing expired or is invalid".into()),
+                )
+                .await;
+            };
+            log::info!(
+                "{device} asked to set fan {:?} to {:?} over the LAN",
+                id,
+                target
+            );
+            return set_fan(&mut send, id, target).await;
+        }
         (None, Request::LanStopProcess { ticket, pid, name }) => {
             let Some(device) = shared.redeem(ip, ticket) else {
                 return reply(
@@ -1321,6 +1340,26 @@ async fn stop_activity(send: &mut quinn::SendStream, pid: u32, name: &str) -> Re
         Ok(()) => Reply::ProcessStopped,
         Err(e) => {
             log::warn!("stop process {pid} ({name}) failed: {e:#}");
+            Reply::Refused(format!("{e:#}"))
+        }
+    };
+    reply(send, response).await
+}
+
+async fn set_fan(
+    send: &mut quinn::SendStream,
+    id: Option<String>,
+    target: crate::proto::FanTarget,
+) -> Result<()> {
+    let result = tokio::task::spawn_blocking(move || crate::fans::set(id.as_deref(), target)).await;
+    let response = match result {
+        Ok(Ok(fans)) => Reply::FanSet(fans),
+        Ok(Err(e)) => {
+            log::warn!("fan control failed: {e:#}");
+            Reply::Refused(format!("{e:#}"))
+        }
+        Err(e) => {
+            log::warn!("fan control task failed: {e:#}");
             Reply::Refused(format!("{e:#}"))
         }
     };

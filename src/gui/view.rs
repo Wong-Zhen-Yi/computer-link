@@ -257,6 +257,7 @@ impl Gui {
         self.poll_end_session(&ctx);
         self.poll_lan_pair(&ctx);
         self.poll_activity(&ctx);
+        self.poll_fan_control(&ctx);
         self.header(ui, &net);
         self.terminal.poll_hidden(ui);
         self.activity_bar(ui);
@@ -346,14 +347,26 @@ impl Gui {
                         }))
                         .show(ui, |ui| {
                             let controls = self.activity_stop.controls(&target);
+                            let mut fan_controls = self.fan_control.controls(&target);
                             if let Some(event) = hardware::show(
                                 ui,
                                 &target,
                                 reading.as_ref(),
                                 expecting_hardware,
                                 &controls,
+                                &mut fan_controls,
                             ) {
-                                self.on_activity(&ctx, &target, event);
+                                match event {
+                                    hardware::HardwareEvent::Activity(ev) => {
+                                        self.on_activity(&ctx, &target, ev);
+                                    }
+                                    hardware::HardwareEvent::Fan {
+                                        id,
+                                        target: fan_target,
+                                    } => {
+                                        self.on_fan_control(&ctx, &target, id, fan_target);
+                                    }
+                                }
                             }
                         });
                 }

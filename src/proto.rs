@@ -213,6 +213,18 @@ pub enum Request {
     /// the newest calls they made. Answered with `Reply::AgentActivity`.
     /// Accepted only over Tailscale.
     AgentActivity,
+    /// Sets one fan's speed or mode on the host, or all controllable fans when
+    /// `id` is `None`. Answered with `Reply::FanSet`.
+    SetFan {
+        id: Option<String>,
+        target: FanTarget,
+    },
+    /// Like `SetFan`, on a direct LAN connection with a saved LAN key.
+    LanSetFan {
+        ticket: LanTicket,
+        id: Option<String>,
+        target: FanTarget,
+    },
 }
 
 #[derive(Debug, Serialize, Deserialize)]
@@ -260,6 +272,8 @@ pub enum Reply {
     DisplayState(crate::display_topology::DisplayState),
     /// Answers `Request::AgentActivity`.
     AgentActivity(AgentActivity),
+    /// Answers `Request::SetFan` or `Request::LanSetFan` with refreshed fan states.
+    FanSet(HostFans),
 }
 
 /// The coding agents using `cl mcp` on one computer and what they asked it
@@ -542,6 +556,55 @@ pub struct HostDrive {
 pub struct HostFan {
     pub label: String,
     pub rpm: u32,
+}
+
+/// The third extension after each `HostLoad`, following `HostActivity`:
+/// detailed fan telemetry and control state. Older viewers ignore it. Older
+/// hosts omit it.
+#[derive(Debug, Default, Clone, PartialEq, Serialize, Deserialize)]
+pub struct HostFans {
+    pub fans: Vec<HostFanControl>,
+}
+
+/// One fan in [`HostFans`], with optional speed-control metadata.
+#[derive(Debug, Default, Clone, PartialEq, Serialize, Deserialize)]
+pub struct HostFanControl {
+    /// Stable host-local identifier, e.g. `hwmon:nct6775:0:pwm1`, `nvml:0:0`, `smc:0`.
+    pub id: String,
+    pub label: String,
+    /// Current speed in RPM, when reported.
+    pub rpm: Option<u32>,
+    /// Current duty cycle or speed percentage (`0..=100`), when known.
+    pub percent: Option<u8>,
+    /// Target speed percentage (`0..=100`) when set manually, when known.
+    pub target_percent: Option<u8>,
+    /// Minimum controllable RPM, when known (e.g. macOS SMC).
+    pub min_rpm: Option<u32>,
+    /// Maximum controllable RPM, when known (e.g. macOS SMC).
+    pub max_rpm: Option<u32>,
+    pub mode: FanMode,
+    /// Whether the host can change this fan's speed or mode.
+    pub controllable: bool,
+}
+
+/// Current control mode of one fan.
+#[derive(Debug, Default, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub enum FanMode {
+    #[default]
+    Auto,
+    Manual,
+    Full,
+}
+
+/// Desired state sent by `Request::SetFan` / `Request::LanSetFan`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub enum FanTarget {
+    /// Return to automatic firmware/driver fan curve.
+    Auto,
+    /// Set manual speed percentage (`0..=100`).
+    Percent(u8),
+    /// Set full speed (`100%`).
+    Full,
 }
 
 /// A placeholder for a removed message. It reads any payload an older peer
@@ -1125,17 +1188,20 @@ pub async fn write_msg_with<T: Serialize, E: Serialize>(
     finish_and_write_frame(send, &mut buf).await
 }
 
-/// Writes one load reading: `HostLoad`, then `HostHardware`, then `HostActivity`.
+/// Writes one load reading: `HostLoad`, then `HostHardware`, then `HostActivity`,
+/// then `HostFans`.
 pub async fn write_load(
     send: &mut quinn::SendStream,
     load: &HostLoad,
     hardware: &HostHardware,
     activity: &HostActivity,
+    fans: &HostFans,
 ) -> Result<()> {
     let mut buf = vec![0u8; 4];
     buf = postcard::to_extend(load, buf)?;
     buf = postcard::to_extend(hardware, buf)?;
     buf = postcard::to_extend(activity, buf)?;
+    buf = postcard::to_extend(fans, buf)?;
     finish_and_write_frame(send, &mut buf).await
 }
 
@@ -1149,21 +1215,22 @@ async fn finish_and_write_frame(send: &mut quinn::SendStream, buf: &mut [u8]) ->
     Ok(())
 }
 
-/// Reads one load reading. A missing extension, from an older host, is empty.
+/// Reads one load reading. Missing extensions, from older hosts, are empty.
 pub async fn read_load(
     recv: &mut quinn::RecvStream,
-) -> Result<Option<(HostLoad, HostHardware, HostActivity)>> {
+) -> Result<Option<(HostLoad, HostHardware, HostActivity, HostFans)>> {
     let Some(body) = read_frame(recv).await? else {
         return Ok(None);
     };
     Ok(Some(split_load(&body)?))
 }
 
-fn split_load(body: &[u8]) -> Result<(HostLoad, HostHardware, HostActivity)> {
+fn split_load(body: &[u8]) -> Result<(HostLoad, HostHardware, HostActivity, HostFans)> {
     let (load, rest) = postcard::take_from_bytes(body).context("malformed message")?;
     let (hardware, rest) = take_extension(rest);
-    let (activity, _) = take_extension(rest);
-    Ok((load, hardware, activity))
+    let (activity, rest) = take_extension(rest);
+    let (fans, _) = take_extension(rest);
+    Ok((load, hardware, activity, fans))
 }
 
 /// Reads one message. Returns `None` when the peer closed the stream cleanly.
@@ -2119,10 +2186,32 @@ mod tests {
         body.extend(postcard::to_stdvec(&hardware).unwrap());
         body.extend(postcard::to_stdvec(&activity).unwrap());
 
-        let (decoded, hw, got) = split_load(&body).unwrap();
+        let (decoded, hw, got, fans) = split_load(&body).unwrap();
         assert_eq!(decoded, load);
         assert_eq!(hw.memory_total, Some(8 << 30));
         assert_eq!(got, activity);
+        assert!(fans.fans.is_empty());
+
+        let fan_ext = HostFans {
+            fans: vec![HostFanControl {
+                id: "hwmon:nct6775:0:pwm1".into(),
+                label: "CPU Fan".into(),
+                rpm: Some(1200),
+                percent: Some(50),
+                target_percent: Some(50),
+                min_rpm: None,
+                max_rpm: None,
+                mode: FanMode::Manual,
+                controllable: true,
+            }],
+        };
+        let mut with_fans = body.clone();
+        with_fans.extend(postcard::to_stdvec(&fan_ext).unwrap());
+        let (decoded2, hw2, got2, got_fans) = split_load(&with_fans).unwrap();
+        assert_eq!(decoded2, load);
+        assert_eq!(hw2.memory_total, Some(8 << 30));
+        assert_eq!(got2, activity);
+        assert_eq!(got_fans, fan_ext);
 
         let (decoded, hw): (HostLoad, HostHardware) = split_ext(&body).unwrap();
         assert_eq!(decoded.cpu_percent, Some(40));
@@ -2130,8 +2219,9 @@ mod tests {
 
         let mut plain = postcard::to_stdvec(&load).unwrap();
         plain.extend(postcard::to_stdvec(&hardware).unwrap());
-        let (_, _, missing) = split_load(&plain).unwrap();
+        let (_, _, missing, missing_fans) = split_load(&plain).unwrap();
         assert!(missing.processes.is_empty());
+        assert!(missing_fans.fans.is_empty());
 
         assert_eq!(
             postcard::to_stdvec(&Request::StopHosting).unwrap(),

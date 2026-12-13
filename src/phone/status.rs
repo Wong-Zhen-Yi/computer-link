@@ -7,7 +7,9 @@ use anyhow::{Result, anyhow};
 use serde::Serialize;
 
 use crate::hardware;
-use crate::proto::{HostActivity, HostDisplays, HostHardware, HostLoad, HostProcess};
+use crate::proto::{
+    HostActivity, HostDisplays, HostFanControl, HostFans, HostHardware, HostLoad, HostProcess,
+};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
 #[serde(rename_all = "snake_case")]
@@ -124,12 +126,18 @@ pub(crate) struct HardwareDetail {
     #[serde(skip_serializing_if = "Option::is_none")]
     pub power_cost_hour: Option<String>,
     pub fans: Vec<FanView>,
+    pub fan_controls: Vec<HostFanControl>,
     pub processes: Vec<HostProcess>,
 }
 
 impl HardwareDetail {
-    pub fn from_host(load: HostLoad, hardware: HostHardware, activity: HostActivity) -> Self {
-        let snap = hardware::Snapshot::from_host(load, hardware, activity);
+    pub fn from_host(
+        load: HostLoad,
+        hardware: HostHardware,
+        activity: HostActivity,
+        fans: HostFans,
+    ) -> Self {
+        let snap = hardware::Snapshot::from_host(load, hardware, activity, fans);
         Self {
             uptime_secs: snap.uptime_secs,
             uptime_label: snap.uptime_secs.map(hardware::format_uptime),
@@ -172,6 +180,7 @@ impl HardwareDetail {
                     rpm: f.rpm,
                 })
                 .collect(),
+            fan_controls: snap.fan_controls,
             processes: snap.processes,
         }
     }

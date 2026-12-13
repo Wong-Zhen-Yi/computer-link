@@ -1,12 +1,14 @@
 //! The right-hand hardware dashboard for the selected computer.
 
+use std::collections::HashMap;
+
 use eframe::egui::{self, Align, Color32, CornerRadius, Layout, Margin, RichText, Sense, Ui, vec2};
 
 use super::theme;
 use super::widgets::{self, Button, Icon, Kind};
 use crate::hardware::{self, Drive, Fan, Gpu, Snapshot};
 use crate::load;
-use crate::proto::HostProcess;
+use crate::proto::{FanMode, FanTarget, HostFanControl, HostFans, HostProcess};
 use crate::traffic;
 
 /// What the Activity list is waiting on.
@@ -42,6 +44,45 @@ pub(super) enum ActivityEvent {
     Cancel,
 }
 
+/// Pending fan control request and slider drafts for the selected computer.
+#[derive(Default)]
+pub(super) struct FanControlState {
+    pub(super) device: String,
+    pub(super) job: super::task::BgTask<anyhow::Result<HostFans>>,
+    pub(super) error: Option<String>,
+    /// In-flight slider values keyed by fan id so dragging doesn't fight incoming samples.
+    pub(super) drafts: HashMap<String, u8>,
+}
+
+/// Mutable view of fan controls for the computer currently on screen.
+pub(super) struct FanControls<'a> {
+    pub busy: bool,
+    pub error: Option<&'a str>,
+    pub drafts: &'a mut HashMap<String, u8>,
+}
+
+impl FanControlState {
+    pub(super) fn controls(&mut self, device: &str) -> FanControls<'_> {
+        if self.device != device {
+            self.drafts.clear();
+        }
+        let same = self.device == device;
+        FanControls {
+            busy: same && self.job.is_running(),
+            error: if same { self.error.as_deref() } else { None },
+            drafts: &mut self.drafts,
+        }
+    }
+}
+
+pub(super) enum HardwareEvent {
+    Activity(ActivityEvent),
+    Fan {
+        id: Option<String>,
+        target: FanTarget,
+    },
+}
+
 /// Room kept under the readings so Activity stays on screen and its list can scroll.
 const ACTIVITY_RESERVE: f32 = 96.0;
 
@@ -57,12 +98,14 @@ pub(super) fn show(
     // yet", not "isn't hosting".
     expecting: bool,
     activity: &ActivityControls,
-) -> Option<ActivityEvent> {
+    fans: &mut FanControls<'_>,
+) -> Option<HardwareEvent> {
     let snap = reading.map(|reading| {
         hardware::Snapshot::from_host(
             reading.load,
             reading.hardware.clone(),
             reading.activity.clone(),
+            reading.fans.clone(),
         )
     });
     let height = ui.available_height();
@@ -99,7 +142,7 @@ pub(super) fn show(
                 ui.set_width(ui.available_width());
                 ui.spacing_mut().item_spacing.y = 3.0;
                 match snap.as_ref() {
-                    Some(snap) => body(ui, target, snap, activity),
+                    Some(snap) => body(ui, target, snap, activity, fans),
                     None if target.is_empty() => {
                         note(ui, "Select a computer to see its hardware.");
                         None
@@ -130,7 +173,8 @@ fn body(
     target: &str,
     snap: &Snapshot,
     activity: &ActivityControls,
-) -> Option<ActivityEvent> {
+    fans: &mut FanControls<'_>,
+) -> Option<HardwareEvent> {
     // Always leave a strip for Activity so a near-full readings column cannot
     // crush the process list into a clipped half-row; the scroll area still
     // shrinks when the readings are shorter than the cap, and wheel-scrolls
@@ -138,6 +182,7 @@ fn body(
     let available = ui.available_height();
     let reserve = ACTIVITY_RESERVE.min(available);
     let cap = (available - reserve).max(0.0);
+    let mut fan_event = None;
     let output = egui::ScrollArea::vertical()
         .id_salt("hardware_readings")
         .auto_shrink([false, true])
@@ -145,7 +190,7 @@ fn body(
         .scroll_bar_visibility(egui::scroll_area::ScrollBarVisibility::AlwaysHidden)
         .show(ui, |ui| {
             ui.set_width(ui.available_width());
-            readings(ui, target, snap);
+            fan_event = readings(ui, target, snap, fans);
         });
     let more_below = output.content_size.y > output.inner_rect.height() + 1.0
         && output.state.clamped_offset().y + output.inner_rect.height()
@@ -170,10 +215,17 @@ fn body(
             );
         }
     }
-    activity_section(ui, target, &snap.processes, activity)
+    let activity_event =
+        activity_section(ui, target, &snap.processes, activity).map(HardwareEvent::Activity);
+    fan_event.or(activity_event)
 }
 
-fn readings(ui: &mut Ui, target: &str, snap: &Snapshot) {
+fn readings(
+    ui: &mut Ui,
+    target: &str,
+    snap: &Snapshot,
+    fans: &mut FanControls<'_>,
+) -> Option<HardwareEvent> {
     let cpu_right = temp_text(snap.cpu_celsius);
     let cpu_color = snap
         .cpu_celsius
@@ -269,6 +321,200 @@ fn readings(ui: &mut Ui, target: &str, snap: &Snapshot) {
             ui.label(RichText::new(&snap.power_note).small().color(theme::MUTED));
         }
         None => {}
+    }
+
+    fans_section(ui, target, snap, fans)
+}
+
+fn fans_section(
+    ui: &mut Ui,
+    target: &str,
+    snap: &Snapshot,
+    controls: &mut FanControls<'_>,
+) -> Option<HardwareEvent> {
+    if snap.fan_controls.is_empty() && snap.fans.is_empty() {
+        return None;
+    }
+    let mut event = None;
+    section_gap(ui);
+    let any_controllable = snap.fan_controls.iter().any(|fan| fan.controllable);
+    ui.horizontal(|ui| {
+        ui.set_width(ui.available_width());
+        ui.label(RichText::new("Fans").font(theme::semibold(13.0)))
+            .on_hover_text(format!("Detected fans and speed controls on {target}"));
+        if any_controllable {
+            ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                ui.spacing_mut().item_spacing.x = 6.0;
+                if ui
+                    .add_enabled(
+                        !controls.busy,
+                        Button::new("All Max").kind(Kind::Ghost).height(20.0),
+                    )
+                    .on_hover_text(format!("Set every controllable fan on {target} to 100%"))
+                    .clicked()
+                {
+                    controls.drafts.clear();
+                    event = Some(HardwareEvent::Fan {
+                        id: None,
+                        target: FanTarget::Full,
+                    });
+                }
+                if ui
+                    .add_enabled(
+                        !controls.busy,
+                        Button::new("All Auto").kind(Kind::Ghost).height(20.0),
+                    )
+                    .on_hover_text(format!(
+                        "Return every controllable fan on {target} to automatic control"
+                    ))
+                    .clicked()
+                {
+                    controls.drafts.clear();
+                    event = Some(HardwareEvent::Fan {
+                        id: None,
+                        target: FanTarget::Auto,
+                    });
+                }
+            });
+        }
+    });
+    if let Some(error) = controls.error {
+        ui.add(egui::Label::new(RichText::new(error).small().color(theme::RED)).wrap());
+    }
+    if !snap.fan_controls.is_empty() {
+        for fan in &snap.fan_controls {
+            ui.add_space(4.0);
+            if let Some(ev) = fan_control_row(ui, target, fan, controls) {
+                event = Some(ev);
+            }
+        }
+    } else {
+        for fan in &snap.fans {
+            ui.add_space(2.0);
+            headline(ui, &fan.label, &format!("{} rpm", fan.rpm), theme::MUTED);
+        }
+    }
+    event
+}
+
+fn fan_control_row(
+    ui: &mut Ui,
+    target: &str,
+    fan: &HostFanControl,
+    controls: &mut FanControls<'_>,
+) -> Option<HardwareEvent> {
+    let mut event = None;
+    let readout = fan_readout(fan);
+    let mode_color = match fan.mode {
+        FanMode::Auto => theme::MUTED,
+        FanMode::Manual => theme::ACCENT,
+        FanMode::Full => theme::AMBER,
+    };
+    let mut tip = format!("{} on {target}", fan.label);
+    if let (Some(min), Some(max)) = (fan.min_rpm, fan.max_rpm) {
+        tip.push_str(&format!("\nRange: {min}–{max} rpm"));
+    }
+    headline(ui, &fan.label, &readout, mode_color).on_hover_text(tip);
+    if !fan.controllable {
+        return None;
+    }
+
+    let server_pct = fan
+        .target_percent
+        .or(fan.percent)
+        .unwrap_or(match fan.mode {
+            FanMode::Full => 100,
+            _ => 50,
+        });
+    let mut value = controls.drafts.get(&fan.id).copied().unwrap_or(server_pct);
+
+    ui.horizontal(|ui| {
+        ui.set_width(ui.available_width());
+        ui.spacing_mut().item_spacing.x = 6.0;
+        let auto_kind = if fan.mode == FanMode::Auto {
+            Kind::Outline
+        } else {
+            Kind::Ghost
+        };
+        if ui
+            .add_enabled(
+                !controls.busy,
+                Button::new("Auto").kind(auto_kind).height(22.0),
+            )
+            .on_hover_text(format!("Return {} to automatic control", fan.label))
+            .clicked()
+        {
+            controls.drafts.remove(&fan.id);
+            event = Some(HardwareEvent::Fan {
+                id: Some(fan.id.clone()),
+                target: FanTarget::Auto,
+            });
+        }
+
+        let max_kind = if fan.mode == FanMode::Full {
+            Kind::Outline
+        } else {
+            Kind::Ghost
+        };
+        let slider_w = (ui.available_width() - 52.0).max(60.0);
+        ui.scope(|ui| {
+            ui.spacing_mut().slider_width = slider_w;
+            let response = ui.add_enabled(
+                !controls.busy,
+                egui::Slider::new(&mut value, 0..=100)
+                    .show_value(false)
+                    .clamping(egui::SliderClamping::Always),
+            );
+            if response.dragged() {
+                controls.drafts.insert(fan.id.clone(), value);
+            }
+            if response.drag_stopped() || (response.changed() && !response.dragged()) {
+                controls.drafts.insert(fan.id.clone(), value);
+                event = Some(HardwareEvent::Fan {
+                    id: Some(fan.id.clone()),
+                    target: FanTarget::Percent(value),
+                });
+            }
+        });
+
+        if ui
+            .add_enabled(
+                !controls.busy,
+                Button::new("Max").kind(max_kind).height(22.0),
+            )
+            .on_hover_text(format!("Set {} to 100%", fan.label))
+            .clicked()
+        {
+            controls.drafts.remove(&fan.id);
+            event = Some(HardwareEvent::Fan {
+                id: Some(fan.id.clone()),
+                target: FanTarget::Full,
+            });
+        }
+    });
+    event
+}
+
+fn fan_readout(fan: &HostFanControl) -> String {
+    let mut parts = Vec::new();
+    if let Some(rpm) = fan.rpm {
+        parts.push(format!("{rpm} rpm"));
+    }
+    if let Some(pct) = fan.percent {
+        parts.push(format!("{pct}%"));
+    }
+    if fan.controllable {
+        let mode = match fan.mode {
+            FanMode::Auto => "Auto",
+            FanMode::Manual => "Manual",
+            FanMode::Full => "Max",
+        };
+        parts.push(mode.to_owned());
+    }
+    if parts.is_empty() {
+        "–".to_owned()
+    } else {
+        parts.join(" · ")
     }
 }
 
@@ -523,7 +769,9 @@ fn cpu_detail(snap: &Snapshot) -> String {
     if let Some(load) = snap.load_1 {
         parts.push(format!("load {load:.2}"));
     }
-    if let Some(fans) = fan_line(&snap.fans) {
+    if snap.fan_controls.is_empty()
+        && let Some(fans) = fan_line(&snap.fans)
+    {
         parts.push(fans);
     }
     parts.join(" · ")
@@ -702,11 +950,12 @@ mod tests {
                 .collect(),
             ..hardware::Snapshot::default()
         };
-        let (load, hardware, activity) = snap.to_host();
+        let (load, hardware, activity, fans) = snap.to_host();
         let reading = crate::load::Reading {
             load,
             hardware,
             activity,
+            fans,
         };
         let controls = ActivityControls {
             confirm: None,
@@ -714,6 +963,12 @@ mod tests {
             error: None,
         };
         let texts_at = |height: f32| {
+            let mut drafts = HashMap::new();
+            let mut fan_controls = FanControls {
+                busy: false,
+                error: None,
+                drafts: &mut drafts,
+            };
             let mut output = ctx.run_ui(
                 egui::RawInput {
                     screen_rect: Some(egui::Rect::from_min_size(
@@ -723,7 +978,14 @@ mod tests {
                     ..Default::default()
                 },
                 |ui| {
-                    show(ui, "room-pc", Some(&reading), true, &controls);
+                    show(
+                        ui,
+                        "room-pc",
+                        Some(&reading),
+                        true,
+                        &controls,
+                        &mut fan_controls,
+                    );
                 },
             );
             output.textures_delta.clear();
@@ -787,6 +1049,12 @@ mod tests {
             error: None,
         };
         let texts = |expecting: bool| {
+            let mut drafts = HashMap::new();
+            let mut fan_controls = FanControls {
+                busy: false,
+                error: None,
+                drafts: &mut drafts,
+            };
             let mut output = ctx.run_ui(
                 egui::RawInput {
                     screen_rect: Some(egui::Rect::from_min_size(
@@ -796,7 +1064,7 @@ mod tests {
                     ..Default::default()
                 },
                 |ui| {
-                    show(ui, "room-pc", None, expecting, &controls);
+                    show(ui, "room-pc", None, expecting, &controls, &mut fan_controls);
                 },
             );
             output.textures_delta.clear();
@@ -858,16 +1126,23 @@ mod tests {
             ],
             ..hardware::Snapshot::default()
         };
-        let (load, hardware, activity) = snap.to_host();
+        let (load, hardware, activity, fans) = snap.to_host();
         let reading = crate::load::Reading {
             load,
             hardware,
             activity,
+            fans,
         };
         let controls = ActivityControls {
             confirm: None,
             busy: false,
             error: None,
+        };
+        let mut drafts = HashMap::new();
+        let mut fan_controls = FanControls {
+            busy: false,
+            error: None,
+            drafts: &mut drafts,
         };
         let mut output = ctx.run_ui(
             egui::RawInput {
@@ -878,7 +1153,14 @@ mod tests {
                 ..Default::default()
             },
             |ui| {
-                show(ui, "room-pc", Some(&reading), true, &controls);
+                show(
+                    ui,
+                    "room-pc",
+                    Some(&reading),
+                    true,
+                    &controls,
+                    &mut fan_controls,
+                );
             },
         );
         output.textures_delta.clear();
@@ -925,16 +1207,23 @@ mod tests {
             ],
             ..hardware::Snapshot::default()
         };
-        let (load, hardware, activity) = snap.to_host();
+        let (load, hardware, activity, fans) = snap.to_host();
         let reading = crate::load::Reading {
             load,
             hardware,
             activity,
+            fans,
         };
         let controls = ActivityControls {
             confirm: None,
             busy: false,
             error: None,
+        };
+        let mut drafts = HashMap::new();
+        let mut fan_controls = FanControls {
+            busy: false,
+            error: None,
+            drafts: &mut drafts,
         };
         let mut output = ctx.run_ui(
             egui::RawInput {
@@ -945,7 +1234,14 @@ mod tests {
                 ..Default::default()
             },
             |ui| {
-                show(ui, "room-pc", Some(&reading), true, &controls);
+                show(
+                    ui,
+                    "room-pc",
+                    Some(&reading),
+                    true,
+                    &controls,
+                    &mut fan_controls,
+                );
             },
         );
         output.textures_delta.clear();
@@ -981,16 +1277,23 @@ mod tests {
             }],
             ..hardware::Snapshot::default()
         };
-        let (load, hardware, activity) = snap.to_host();
+        let (load, hardware, activity, fans) = snap.to_host();
         let reading = crate::load::Reading {
             load,
             hardware,
             activity,
+            fans,
         };
         let controls = ActivityControls {
             confirm: None,
             busy: false,
             error: None,
+        };
+        let mut drafts = HashMap::new();
+        let mut fan_controls = FanControls {
+            busy: false,
+            error: None,
+            drafts: &mut drafts,
         };
         let mut output = ctx.run_ui(
             egui::RawInput {
@@ -1001,7 +1304,14 @@ mod tests {
                 ..Default::default()
             },
             |ui| {
-                show(ui, "room-pc", Some(&reading), true, &controls);
+                show(
+                    ui,
+                    "room-pc",
+                    Some(&reading),
+                    true,
+                    &controls,
+                    &mut fan_controls,
+                );
             },
         );
         output.textures_delta.clear();
@@ -1046,16 +1356,23 @@ mod tests {
             }],
             ..hardware::Snapshot::default()
         };
-        let (load, hardware, activity) = snap.to_host();
+        let (load, hardware, activity, fans) = snap.to_host();
         let reading = crate::load::Reading {
             load,
             hardware,
             activity,
+            fans,
         };
         let controls = ActivityControls {
             confirm: Some((42, long.into())),
             busy: false,
             error: None,
+        };
+        let mut drafts = HashMap::new();
+        let mut fan_controls = FanControls {
+            busy: false,
+            error: None,
+            drafts: &mut drafts,
         };
         let mut output = ctx.run_ui(
             egui::RawInput {
@@ -1066,7 +1383,14 @@ mod tests {
                 ..Default::default()
             },
             |ui| {
-                show(ui, "room-pc", Some(&reading), true, &controls);
+                show(
+                    ui,
+                    "room-pc",
+                    Some(&reading),
+                    true,
+                    &controls,
+                    &mut fan_controls,
+                );
             },
         );
         output.textures_delta.clear();
@@ -1100,6 +1424,80 @@ mod tests {
         assert_eq!(
             drive_tip(&drive(r"C:\Users\me\Documents", "Samsung SSD")),
             "C:\\Users\\me\\Documents\nSamsung SSD"
+        );
+    }
+
+    #[test]
+    fn fans_section_shows_controllable_fans_and_global_actions() {
+        let ctx = egui::Context::default();
+        super::super::theme::apply(&ctx);
+        let snap = hardware::Snapshot {
+            fan_controls: vec![HostFanControl {
+                id: "hwmon:nct6775:0:pwm1".into(),
+                label: "CPU Fan".into(),
+                rpm: Some(1450),
+                percent: Some(55),
+                target_percent: Some(55),
+                min_rpm: None,
+                max_rpm: None,
+                mode: FanMode::Manual,
+                controllable: true,
+            }],
+            ..hardware::Snapshot::default()
+        };
+        let (load, hardware, activity, fans) = snap.to_host();
+        let reading = crate::load::Reading {
+            load,
+            hardware,
+            activity,
+            fans,
+        };
+        let controls = ActivityControls {
+            confirm: None,
+            busy: false,
+            error: None,
+        };
+        let mut drafts = HashMap::new();
+        let mut fan_controls = FanControls {
+            busy: false,
+            error: None,
+            drafts: &mut drafts,
+        };
+        let mut output = ctx.run_ui(
+            egui::RawInput {
+                screen_rect: Some(egui::Rect::from_min_size(
+                    egui::Pos2::ZERO,
+                    vec2(332.0, 900.0),
+                )),
+                ..Default::default()
+            },
+            |ui| {
+                show(
+                    ui,
+                    "room-pc",
+                    Some(&reading),
+                    true,
+                    &controls,
+                    &mut fan_controls,
+                );
+            },
+        );
+        output.textures_delta.clear();
+        let texts: Vec<String> = output
+            .shapes
+            .iter()
+            .filter_map(|shape| match &shape.shape {
+                egui::Shape::Text(text) => Some(text.galley.job.text.clone()),
+                _ => None,
+            })
+            .collect();
+        assert!(texts.iter().any(|t| t == "Fans"), "got {texts:?}");
+        assert!(texts.iter().any(|t| t == "All Auto"), "got {texts:?}");
+        assert!(texts.iter().any(|t| t == "All Max"), "got {texts:?}");
+        assert!(texts.iter().any(|t| t == "CPU Fan"), "got {texts:?}");
+        assert!(
+            texts.iter().any(|t| t == "1450 rpm · 55% · Manual"),
+            "got {texts:?}"
         );
     }
 }

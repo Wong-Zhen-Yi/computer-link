@@ -637,6 +637,16 @@ impl Site {
                     Err(e) => message(StatusCode::BAD_REQUEST, &format!("{e:#}")),
                 }
             }
+            (&Method::POST, "/power/fan") => {
+                let req = match json::<SetFanRequest>(request).await {
+                    Ok(req) => req,
+                    Err(e) => return message(StatusCode::BAD_REQUEST, &e.to_string()),
+                };
+                match self.set_fan(req, peer).await {
+                    Ok(msg) => message(StatusCode::OK, &msg),
+                    Err(e) => message(StatusCode::BAD_REQUEST, &format!("{e:#}")),
+                }
+            }
             (&Method::POST, "/power/clipboard") => {
                 let req = match json_within::<ClipboardRequest>(request, 1024 * 1024).await {
                     Ok(req) => req,
@@ -1011,22 +1021,27 @@ impl Site {
                     return Ok(status::status_unreachable(true, StatusReason::Timeout));
                 }
             };
-        let (load, hardware, activity) =
+        let (load, hardware, activity, fans) =
             match timeout(Duration::from_secs(5), one_load(&endpoint, addr)).await {
-                Ok(Ok(reading)) => (Some(reading.0), Some(reading.1), Some(reading.2)),
+                Ok(Ok(reading)) => (
+                    Some(reading.0),
+                    Some(reading.1),
+                    Some(reading.2),
+                    Some(reading.3),
+                ),
                 Ok(Err(e)) => {
                     log::debug!("phone status load for {}: {e:#}", device.name);
-                    (None, None, None)
+                    (None, None, None, None)
                 }
                 Err(_) => {
                     log::debug!("phone status load for {} timed out", device.name);
-                    (None, None, None)
+                    (None, None, None, None)
                 }
             };
         let detail = if want_detail {
-            match (load, hardware.as_ref(), activity) {
-                (Some(l), Some(h), Some(a)) => {
-                    Some(status::HardwareDetail::from_host(l, h.clone(), a))
+            match (load, hardware.as_ref(), activity, fans) {
+                (Some(l), Some(h), Some(a), Some(f)) => {
+                    Some(status::HardwareDetail::from_host(l, h.clone(), a, f))
                 }
                 _ => None,
             }
@@ -1171,6 +1186,38 @@ impl Site {
         }
     }
 
+    async fn set_fan(&self, req: SetFanRequest, peer: &str) -> Result<String> {
+        let device = self.device_or_manual(req.address).await?;
+        let target = match req.mode.as_str() {
+            "auto" => proto::FanTarget::Auto,
+            "full" | "max" => proto::FanTarget::Full,
+            "percent" | "manual" => {
+                let pct = req.percent.context("Missing fan speed percentage.")?;
+                proto::FanTarget::Percent(pct.min(100))
+            }
+            other => anyhow::bail!("Unknown fan mode '{other}'."),
+        };
+        log::info!(
+            "{peer} requested setting fan {:?} to {:?} on {}",
+            req.id,
+            target,
+            device.name
+        );
+        let addr = SocketAddr::new(device.address, req.port.get());
+        match peer::call_tailscale(
+            addr,
+            proto::Request::SetFan { id: req.id, target },
+            Duration::from_secs(8),
+            b"phone fan control",
+        )
+        .await?
+        {
+            Some(Reply::FanSet(_)) => Ok(format!("Updated fan speed on {}.", device.name)),
+            Some(Reply::Refused(why)) => anyhow::bail!("{why}"),
+            _ => anyhow::bail!("{} did not answer the fan control request.", device.name),
+        }
+    }
+
     async fn push_clipboard(&self, req: ClipboardRequest, peer: &str) -> Result<()> {
         let device = self.device_or_manual(req.address).await?;
         ensure!(
@@ -1251,7 +1298,12 @@ struct Device {
 async fn one_load(
     endpoint: &quinn::Endpoint,
     addr: SocketAddr,
-) -> Result<(proto::HostLoad, proto::HostHardware, proto::HostActivity)> {
+) -> Result<(
+    proto::HostLoad,
+    proto::HostHardware,
+    proto::HostActivity,
+    proto::HostFans,
+)> {
     let conn = client::open(endpoint, addr).await?;
     let (_send, mut recv) = peer::open_control_stream(&conn, proto::Request::Load).await?;
     let reply = timeout(Duration::from_secs(5), proto::read_msg::<Reply>(&mut recv))
@@ -1263,7 +1315,7 @@ async fn one_load(
         Some(Reply::Refused(why)) => anyhow::bail!("{why}"),
         _ => anyhow::bail!("unexpected load reply"),
     }
-    let Some((load, hardware, activity)) =
+    let Some((load, hardware, activity, fans)) =
         timeout(Duration::from_secs(5), proto::read_load(&mut recv))
             .await
             .context("the host stopped sending load")??
@@ -1271,7 +1323,7 @@ async fn one_load(
         anyhow::bail!("the host stopped sending load");
     };
     conn.close(0u32.into(), b"phone status load done");
-    Ok((load, hardware, activity))
+    Ok((load, hardware, activity, fans))
 }
 
 #[derive(Deserialize)]
@@ -1306,6 +1358,15 @@ struct StopProcessRequest {
     port: NonZeroU16,
     pid: u32,
     name: String,
+}
+
+#[derive(Deserialize)]
+struct SetFanRequest {
+    address: Ipv4Addr,
+    port: NonZeroU16,
+    id: Option<String>,
+    mode: String,
+    percent: Option<u8>,
 }
 
 #[derive(Deserialize)]

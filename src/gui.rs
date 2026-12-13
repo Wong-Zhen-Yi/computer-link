@@ -993,6 +993,7 @@ struct Gui {
     lan_pair_job: Option<(String, Route, task::BgTask<Result<bool>>)>,
     /// Stop a process from the hardware Activity list.
     activity_stop: hardware::ActivityStop,
+    fan_control: hardware::FanControlState,
     phone_panel: Option<phone::Panel>,
     /// The open native file dialog and what it is for.
     picking: Option<(Pick, task::BgTask<Vec<PathBuf>>)>,
@@ -1149,6 +1150,7 @@ impl Gui {
             end_session_job: None,
             lan_pair_job: None,
             activity_stop: hardware::ActivityStop::default(),
+            fan_control: hardware::FanControlState::default(),
             phone_panel: None,
             picking: None,
             setup: setup::Setup::default(),
@@ -1788,6 +1790,57 @@ impl Gui {
                 });
             }
         }
+    }
+
+    pub(super) fn poll_fan_control(&mut self, _ctx: &egui::Context) {
+        let result = match self.fan_control.job.poll_state() {
+            task::PollState::Pending => return,
+            task::PollState::Ready(result) => result,
+            task::PollState::Closed => Err(anyhow::anyhow!(
+                "the fan control request ended unexpectedly"
+            )),
+        };
+        let device = self.fan_control.device.clone();
+        self.fan_control.drafts.clear();
+        match result {
+            Ok(_) => {
+                self.fan_control.error = None;
+                push_log(&self.log, format!("{device}: updated fan speed"));
+            }
+            Err(e) => {
+                let text = format!("{e:#}");
+                self.fan_control.error = Some(text.clone());
+                push_log(
+                    &self.log,
+                    format!("{device}: could not change fan speed: {text}"),
+                );
+            }
+        }
+    }
+
+    pub(super) fn on_fan_control(
+        &mut self,
+        ctx: &egui::Context,
+        device: &str,
+        id: Option<String>,
+        target: crate::proto::FanTarget,
+    ) {
+        if self.fan_control.device != device {
+            self.fan_control = hardware::FanControlState {
+                device: device.to_owned(),
+                ..hardware::FanControlState::default()
+            };
+        }
+        if self.fan_control.job.is_running() {
+            return;
+        }
+        let device = device.to_owned();
+        let port = self.remote_port;
+        let route = self.route_to(&device);
+        self.fan_control.error = None;
+        self.fan_control.job = task::BgTask::spawn(self.rt.handle(), ctx, async move {
+            crate::fans::request(&device, port, route, id, target).await
+        });
     }
 
     fn connect_args(&self, target: String) -> (Profile, Vec<String>) {

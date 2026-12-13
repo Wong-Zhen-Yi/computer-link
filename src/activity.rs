@@ -29,6 +29,11 @@ pub(crate) struct Tracker {
 }
 
 impl Tracker {
+    /// Whether a previous sample exists to compute CPU deltas against.
+    pub(crate) fn has_baseline(&self) -> bool {
+        self.at.is_some()
+    }
+
     pub(crate) fn sample(&mut self, memory_total: Option<u64>) -> Vec<HostProcess> {
         let now = Instant::now();
         let rows = processes();
@@ -66,7 +71,8 @@ impl Tracker {
     fn prev_share(&self, pid: u32, cpu: u64, denom: Option<u64>) -> Option<u8> {
         let then = self.cpu.get(&pid)?;
         let denom = denom?;
-        Some(share(cpu.saturating_sub(*then), denom))
+        let delta = cpu.checked_sub(*then)?;
+        Some(share(delta, denom))
     }
 }
 
@@ -118,7 +124,23 @@ fn share(delta: u64, denom: u64) -> u8 {
     if denom == 0 {
         return 0;
     }
-    (delta.saturating_mul(100) / denom).min(100) as u8
+    let pct = (delta as f64) * 100.0 / (denom as f64);
+    if !pct.is_finite() {
+        return 0;
+    }
+    pct.round().clamp(0.0, 100.0) as u8
+}
+
+/// Converts Mach absolute time ticks to nanoseconds using the host's timebase
+/// ratio (`numer / denom`). On Intel Macs this is 1/1; on Apple Silicon it is
+/// 125/3 (24 MHz), where raw ticks are ~41.67x smaller than nanoseconds.
+#[cfg_attr(not(any(target_os = "macos", test)), allow(dead_code))]
+fn mach_ticks_to_nanos(ticks: u64, numer: u32, denom: u32) -> u64 {
+    if denom == 0 {
+        return ticks;
+    }
+    let nanos = (u128::from(ticks) * u128::from(numer)) / u128::from(denom);
+    u64::try_from(nanos).unwrap_or(u64::MAX)
 }
 
 fn clip(name: &str) -> String {
@@ -394,9 +416,8 @@ mod windows {
         EnumProcesses, GetProcessMemoryInfo, PROCESS_MEMORY_COUNTERS,
     };
     use windows_sys::Win32::System::Threading::{
-        GetProcessTimes, GetSystemTimes, OpenProcess, PROCESS_QUERY_INFORMATION,
-        PROCESS_QUERY_LIMITED_INFORMATION, PROCESS_TERMINATE, PROCESS_VM_READ,
-        QueryFullProcessImageNameW, TerminateProcess,
+        GetProcessTimes, GetSystemTimes, OpenProcess, PROCESS_QUERY_LIMITED_INFORMATION,
+        PROCESS_TERMINATE, QueryFullProcessImageNameW, TerminateProcess,
     };
 
     use super::clip;
@@ -420,9 +441,10 @@ mod windows {
         if pid <= 1 {
             return None;
         }
-        let access =
-            PROCESS_QUERY_LIMITED_INFORMATION | PROCESS_QUERY_INFORMATION | PROCESS_VM_READ;
-        let handle = open(pid, access)?;
+        // PROCESS_QUERY_LIMITED_INFORMATION is enough for QueryFullProcessImageNameW,
+        // GetProcessTimes, and GetProcessMemoryInfo (Vista+), and avoids
+        // ERROR_ACCESS_DENIED on elevated or system processes.
+        let handle = open(pid, PROCESS_QUERY_LIMITED_INFORMATION)?;
         let name = image_name(handle.0)?;
         let cpu = cpu_ticks(handle.0)?;
         let memory = working_set(handle.0).unwrap_or(0);
@@ -582,7 +604,15 @@ mod macos {
         priority: i32,
     }
 
+    #[repr(C)]
+    #[derive(Clone, Copy, Default)]
+    struct MachTimebaseInfo {
+        numer: u32,
+        denom: u32,
+    }
+
     unsafe extern "C" {
+        fn mach_timebase_info(info: *mut MachTimebaseInfo) -> i32;
         fn proc_listpids(
             kind: u32,
             typeinfo: u32,
@@ -597,6 +627,20 @@ mod macos {
             buffersize: i32,
         ) -> i32;
         fn proc_name(pid: i32, buffer: *mut u8, buffersize: u32) -> i32;
+    }
+
+    fn timebase() -> (u32, u32) {
+        static TB: OnceLock<(u32, u32)> = OnceLock::new();
+        *TB.get_or_init(|| {
+            let mut info = MachTimebaseInfo::default();
+            // SAFETY: `info` is writable and lives through the call.
+            let rc = unsafe { mach_timebase_info(&mut info) };
+            if rc == 0 && info.numer > 0 && info.denom > 0 {
+                (info.numer, info.denom)
+            } else {
+                (1, 1)
+            }
+        })
     }
 
     pub(super) fn ncpu() -> u64 {
@@ -625,10 +669,12 @@ mod macos {
             return None;
         }
         let name = process_name(pid)?;
+        let (numer, denom) = timebase();
+        let raw_ticks = info.total_user.saturating_add(info.total_system);
         Some(super::Abs {
             pid,
             name,
-            cpu: info.total_user.saturating_add(info.total_system),
+            cpu: super::mach_ticks_to_nanos(raw_ticks, numer, denom),
             memory: info.resident_size,
         })
     }
@@ -719,11 +765,27 @@ mod tests {
     }
 
     #[test]
-    fn share_clamps_at_the_whole_machine() {
+    fn share_clamps_and_rounds_at_the_whole_machine() {
         assert_eq!(share(0, 100), 0);
         assert_eq!(share(50, 100), 50);
         assert_eq!(share(500, 100), 100);
         assert_eq!(share(1, 0), 0);
+        // 0.6% rounds to 1% instead of truncating to 0%.
+        assert_eq!(share(6, 1000), 1);
+        assert_eq!(share(4, 1000), 0);
+    }
+
+    #[test]
+    fn mach_ticks_to_nanos_scales_apple_silicon_timebase() {
+        // Intel Mac: 1/1 timebase.
+        assert_eq!(mach_ticks_to_nanos(1_000_000_000, 1, 1), 1_000_000_000);
+        // Apple Silicon: 24 MHz clock -> 125/3 ns per tick.
+        // 24_000_000 ticks = exactly 1 second = 1_000_000_000 ns.
+        assert_eq!(mach_ticks_to_nanos(24_000_000, 125, 3), 1_000_000_000);
+        // 10 cores * 2 seconds at 100% = 480_000_000 ticks -> 20s CPU time -> 100%.
+        let cpu_ns = mach_ticks_to_nanos(480_000_000, 125, 3);
+        let denom_ns = 2_000_000_000u64 * 10;
+        assert_eq!(share(cpu_ns, denom_ns), 100);
     }
 
     #[test]
