@@ -2,9 +2,12 @@
 //! and the request that asks the host to stop one of them.
 //!
 //! CPU share needs two samples, like the machine's own CPU figure, so the first
-//! sample only has memory. A process is listed when it uses at least 1% of the
-//! computer or a noticeable amount of memory. Stop checks the name again, so a
-//! pid that has already been reused is left alone.
+//! sample only has memory. CPU shares use Windows Task Manager's convention:
+//! process CPU delta divided by total logical-CPU capacity across the interval,
+//! rounded to tenths of a percent (`0.1%` resolution, `0.0%`–`100.0%`). A
+//! process is listed when it uses at least `0.1%` of the computer or a
+//! noticeable amount of memory. Stop checks the name again, so a pid that has
+//! already been reused is left alone.
 
 use std::collections::HashMap;
 use std::time::{Duration, Instant};
@@ -16,8 +19,9 @@ use crate::net::Traffic;
 use crate::proto::{self, HostProcess, Reply, Request};
 
 const LIMIT: usize = 8;
-/// Below this CPU share, a process is listed only for its memory.
-const MIN_CPU: u8 = 1;
+/// Below this CPU share (in tenths of a percent, so `1` = `0.1%`), a process
+/// is listed only for its memory.
+const MIN_CPU_TENTHS: u16 = 1;
 const NAME_LIMIT: usize = 48;
 
 /// Remembers the previous CPU counters. One lives in the host's hardware sampler.
@@ -34,7 +38,10 @@ impl Tracker {
         self.at.is_some()
     }
 
-    pub(crate) fn sample(&mut self, memory_total: Option<u64>) -> Vec<HostProcess> {
+    pub(crate) fn sample(
+        &mut self,
+        memory_total: Option<u64>,
+    ) -> (Vec<HostProcess>, Vec<Option<u16>>) {
         let now = Instant::now();
         let rows = processes();
         let machine = machine_cpu();
@@ -54,12 +61,12 @@ impl Tracker {
         let mut next = HashMap::with_capacity(rows.len());
         let mut ranked = Vec::new();
         for row in rows {
-            let cpu_percent = self.prev_share(row.pid, row.cpu, denom);
+            let cpu_tenths = self.prev_share_tenths(row.pid, row.cpu, denom);
             next.insert(row.pid, row.cpu);
             ranked.push(Candidate {
                 pid: row.pid,
                 name: row.name,
-                cpu_percent,
+                cpu_tenths,
                 memory: row.memory,
                 own: row.pid == own,
             });
@@ -68,45 +75,53 @@ impl Tracker {
         rank(ranked, memory_total)
     }
 
-    fn prev_share(&self, pid: u32, cpu: u64, denom: Option<u64>) -> Option<u8> {
+    fn prev_share_tenths(&self, pid: u32, cpu: u64, denom: Option<u64>) -> Option<u16> {
         let then = self.cpu.get(&pid)?;
         let denom = denom?;
         let delta = cpu.checked_sub(*then)?;
-        Some(share(delta, denom))
+        Some(share_tenths(delta, denom))
     }
 }
 
 struct Candidate {
     pid: u32,
     name: String,
-    cpu_percent: Option<u8>,
+    cpu_tenths: Option<u16>,
     memory: u64,
     own: bool,
 }
 
 /// Keeps the processes most worth showing, busiest CPU first.
-fn rank(mut rows: Vec<Candidate>, memory_total: Option<u64>) -> Vec<HostProcess> {
+fn rank(
+    mut rows: Vec<Candidate>,
+    memory_total: Option<u64>,
+) -> (Vec<HostProcess>, Vec<Option<u16>>) {
     let floor = memory_floor(memory_total);
     rows.retain(|row| {
-        !row.name.is_empty() && (row.cpu_percent.unwrap_or(0) >= MIN_CPU || row.memory >= floor)
+        !row.name.is_empty()
+            && (row.cpu_tenths.unwrap_or(0) >= MIN_CPU_TENTHS || row.memory >= floor)
     });
     rows.sort_by(|a, b| {
-        b.cpu_percent
+        b.cpu_tenths
             .unwrap_or(0)
-            .cmp(&a.cpu_percent.unwrap_or(0))
+            .cmp(&a.cpu_tenths.unwrap_or(0))
             .then(b.memory.cmp(&a.memory))
             .then(a.pid.cmp(&b.pid))
     });
     rows.truncate(LIMIT);
-    rows.into_iter()
-        .map(|row| HostProcess {
+    let mut processes = Vec::with_capacity(rows.len());
+    let mut cpu_tenths = Vec::with_capacity(rows.len());
+    for row in rows {
+        cpu_tenths.push(row.cpu_tenths);
+        processes.push(HostProcess {
             pid: row.pid,
             name: row.name,
-            cpu_percent: row.cpu_percent,
+            cpu_percent: row.cpu_tenths.map(tenths_to_percent),
             memory: row.memory,
             own: row.own,
-        })
-        .collect()
+        });
+    }
+    (processes, cpu_tenths)
 }
 
 /// 2% of RAM, kept between 8 and 32 MiB so a huge machine still lists ordinary
@@ -120,15 +135,33 @@ fn memory_floor(total: Option<u64>) -> u64 {
     }
 }
 
-fn share(delta: u64, denom: u64) -> u8 {
+/// CPU share in tenths of a percent (`0..=1000` for `0.0%..=100.0%`), matching
+/// Windows Task Manager's Processes tab (`0.1%` resolution).
+fn share_tenths(delta: u64, denom: u64) -> u16 {
     if denom == 0 {
         return 0;
     }
-    let pct = (delta as f64) * 100.0 / (denom as f64);
-    if !pct.is_finite() {
+    let tenths = (delta as f64) * 1000.0 / (denom as f64);
+    if !tenths.is_finite() {
         return 0;
     }
-    pct.round().clamp(0.0, 100.0) as u8
+    tenths.round().clamp(0.0, 1000.0) as u16
+}
+
+fn tenths_to_percent(tenths: u16) -> u8 {
+    ((tenths.min(1000) + 5) / 10) as u8
+}
+
+/// Formats a tenths-of-a-percent CPU value as `"14.2%"`, `"0.3%"`, `"0.0%"`,
+/// or `"–"` when no baseline exists yet.
+pub(crate) fn format_cpu_tenths(tenths: Option<u16>) -> String {
+    match tenths {
+        Some(t) => {
+            let clamped = t.min(1000);
+            format!("{}.{}%", clamped / 10, clamped % 10)
+        }
+        None => "–".to_owned(),
+    }
 }
 
 /// Converts Mach absolute time ticks to nanoseconds using the host's timebase
@@ -583,6 +616,7 @@ mod macos {
 
     #[repr(C)]
     #[derive(Clone, Copy, Default)]
+    #[allow(dead_code)]
     struct TaskInfo {
         virtual_size: u64,
         resident_size: u64,
@@ -743,15 +777,21 @@ mod tests {
     fn rank_keeps_busy_processes_and_drops_idle_ones() {
         let rows = vec![
             candidate(1, "idle", Some(0), 1 << 20),
-            candidate(2, "hot", Some(40), 2 << 20),
+            candidate(2, "hot", Some(400), 2 << 20),
             candidate(3, "fat", None, 40 << 20),
-            candidate(4, "warm", Some(5), 1 << 20),
-            candidate(5, "", Some(90), 80 << 20),
+            candidate(4, "warm", Some(50), 1 << 20),
+            candidate(5, "", Some(900), 80 << 20),
+            candidate(6, "light", Some(3), 1 << 20),
         ];
-        let listed = rank(rows, Some(8 << 30));
+        let (listed, tenths) = rank(rows, Some(8 << 30));
         assert_eq!(
             listed.iter().map(|row| row.pid).collect::<Vec<_>>(),
-            vec![2, 4, 3]
+            vec![2, 4, 6, 3]
+        );
+        assert_eq!(tenths, vec![Some(400), Some(50), Some(3), None]);
+        assert_eq!(
+            listed.iter().map(|row| row.cpu_percent).collect::<Vec<_>>(),
+            vec![Some(40), Some(5), Some(0), None]
         );
         assert!(listed.iter().all(|row| !row.own));
     }
@@ -759,20 +799,30 @@ mod tests {
     #[test]
     fn rank_stops_at_eight() {
         let rows = (0..20)
-            .map(|n| candidate(n, "work", Some(10), 64 << 20))
+            .map(|n| candidate(n, "work", Some(100), 64 << 20))
             .collect();
-        assert_eq!(rank(rows, None).len(), 8);
+        let (listed, tenths) = rank(rows, None);
+        assert_eq!(listed.len(), 8);
+        assert_eq!(tenths.len(), 8);
     }
 
     #[test]
-    fn share_clamps_and_rounds_at_the_whole_machine() {
-        assert_eq!(share(0, 100), 0);
-        assert_eq!(share(50, 100), 50);
-        assert_eq!(share(500, 100), 100);
-        assert_eq!(share(1, 0), 0);
-        // 0.6% rounds to 1% instead of truncating to 0%.
-        assert_eq!(share(6, 1000), 1);
-        assert_eq!(share(4, 1000), 0);
+    fn share_tenths_clamps_and_rounds_at_the_whole_machine() {
+        assert_eq!(share_tenths(0, 100), 0);
+        assert_eq!(share_tenths(50, 100), 500);
+        assert_eq!(share_tenths(500, 100), 1000);
+        assert_eq!(share_tenths(1, 0), 0);
+        // 0.06% rounds to 0.1% (1 tenth) instead of 0%.
+        assert_eq!(share_tenths(6, 10_000), 1);
+        assert_eq!(share_tenths(4, 10_000), 0);
+        // 0.34% -> 3 tenths (0.3%), 0.36% -> 4 tenths (0.4%).
+        assert_eq!(share_tenths(34, 10_000), 3);
+        assert_eq!(share_tenths(36, 10_000), 4);
+        assert_eq!(format_cpu_tenths(Some(0)), "0.0%");
+        assert_eq!(format_cpu_tenths(Some(3)), "0.3%");
+        assert_eq!(format_cpu_tenths(Some(142)), "14.2%");
+        assert_eq!(format_cpu_tenths(Some(1000)), "100.0%");
+        assert_eq!(format_cpu_tenths(None), "–");
     }
 
     #[test]
@@ -782,10 +832,10 @@ mod tests {
         // Apple Silicon: 24 MHz clock -> 125/3 ns per tick.
         // 24_000_000 ticks = exactly 1 second = 1_000_000_000 ns.
         assert_eq!(mach_ticks_to_nanos(24_000_000, 125, 3), 1_000_000_000);
-        // 10 cores * 2 seconds at 100% = 480_000_000 ticks -> 20s CPU time -> 100%.
+        // 10 cores * 2 seconds at 100% = 480_000_000 ticks -> 20s CPU time -> 100.0%.
         let cpu_ns = mach_ticks_to_nanos(480_000_000, 125, 3);
         let denom_ns = 2_000_000_000u64 * 10;
-        assert_eq!(share(cpu_ns, denom_ns), 100);
+        assert_eq!(share_tenths(cpu_ns, denom_ns), 1000);
     }
 
     #[test]
@@ -855,16 +905,17 @@ mod tests {
         let mut tracker = Tracker::default();
         let _ = tracker.sample(Some(8 << 30));
         std::thread::sleep(Duration::from_millis(250));
-        let listed = tracker.sample(Some(8 << 30));
+        let (listed, tenths) = tracker.sample(Some(8 << 30));
         assert!(listed.len() <= LIMIT);
+        assert_eq!(listed.len(), tenths.len());
         assert!(listed.iter().all(|row| !row.name.is_empty() && row.pid > 1));
     }
 
-    fn candidate(pid: u32, name: &str, cpu: Option<u8>, memory: u64) -> Candidate {
+    fn candidate(pid: u32, name: &str, cpu_tenths: Option<u16>, memory: u64) -> Candidate {
         Candidate {
             pid,
             name: name.to_owned(),
-            cpu_percent: cpu,
+            cpu_tenths,
             memory,
             own: false,
         }

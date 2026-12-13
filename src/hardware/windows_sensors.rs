@@ -329,6 +329,7 @@ mod kernel {
 
     #[repr(C)]
     #[derive(Clone, Copy, Default)]
+    #[allow(dead_code)]
     struct AdapterInfo {
         handle: u32,
         luid_low: u32,
@@ -344,6 +345,7 @@ mod kernel {
     }
 
     #[repr(C)]
+    #[allow(dead_code)]
     struct QueryInfo {
         handle: u32,
         kind: i32,
@@ -353,6 +355,7 @@ mod kernel {
 
     #[repr(C)]
     #[derive(Default)]
+    #[allow(dead_code)]
     struct SegmentSize {
         dedicated_video: u64,
         dedicated_system: u64,
@@ -361,6 +364,7 @@ mod kernel {
 
     #[repr(C)]
     #[derive(Default)]
+    #[allow(dead_code)]
     struct PerfData {
         physical_index: u32,
         memory_frequency: u64,

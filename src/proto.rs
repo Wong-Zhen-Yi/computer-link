@@ -558,6 +558,14 @@ pub struct HostFan {
     pub rpm: u32,
 }
 
+/// The fourth extension after each `HostLoad`, following `HostFans`:
+/// tenths-of-a-percent CPU shares (`0..=1000` for `0.0%..=100.0%`) aligned
+/// with [`HostActivity::processes`]. Older viewers ignore it. Older hosts omit it.
+#[derive(Debug, Default, Clone, PartialEq, Serialize, Deserialize)]
+pub struct HostActivityPrecision {
+    pub cpu_tenths: Vec<Option<u16>>,
+}
+
 /// The third extension after each `HostLoad`, following `HostActivity`:
 /// detailed fan telemetry and control state. Older viewers ignore it. Older
 /// hosts omit it.
@@ -1189,19 +1197,21 @@ pub async fn write_msg_with<T: Serialize, E: Serialize>(
 }
 
 /// Writes one load reading: `HostLoad`, then `HostHardware`, then `HostActivity`,
-/// then `HostFans`.
+/// then `HostFans`, then `HostActivityPrecision`.
 pub async fn write_load(
     send: &mut quinn::SendStream,
     load: &HostLoad,
     hardware: &HostHardware,
     activity: &HostActivity,
     fans: &HostFans,
+    activity_precision: &HostActivityPrecision,
 ) -> Result<()> {
     let mut buf = vec![0u8; 4];
     buf = postcard::to_extend(load, buf)?;
     buf = postcard::to_extend(hardware, buf)?;
     buf = postcard::to_extend(activity, buf)?;
     buf = postcard::to_extend(fans, buf)?;
+    buf = postcard::to_extend(activity_precision, buf)?;
     finish_and_write_frame(send, &mut buf).await
 }
 
@@ -1218,19 +1228,36 @@ async fn finish_and_write_frame(send: &mut quinn::SendStream, buf: &mut [u8]) ->
 /// Reads one load reading. Missing extensions, from older hosts, are empty.
 pub async fn read_load(
     recv: &mut quinn::RecvStream,
-) -> Result<Option<(HostLoad, HostHardware, HostActivity, HostFans)>> {
+) -> Result<
+    Option<(
+        HostLoad,
+        HostHardware,
+        HostActivity,
+        HostFans,
+        HostActivityPrecision,
+    )>,
+> {
     let Some(body) = read_frame(recv).await? else {
         return Ok(None);
     };
     Ok(Some(split_load(&body)?))
 }
 
-fn split_load(body: &[u8]) -> Result<(HostLoad, HostHardware, HostActivity, HostFans)> {
+fn split_load(
+    body: &[u8],
+) -> Result<(
+    HostLoad,
+    HostHardware,
+    HostActivity,
+    HostFans,
+    HostActivityPrecision,
+)> {
     let (load, rest) = postcard::take_from_bytes(body).context("malformed message")?;
     let (hardware, rest) = take_extension(rest);
     let (activity, rest) = take_extension(rest);
-    let (fans, _) = take_extension(rest);
-    Ok((load, hardware, activity, fans))
+    let (fans, rest) = take_extension(rest);
+    let (activity_precision, _) = take_extension(rest);
+    Ok((load, hardware, activity, fans, activity_precision))
 }
 
 /// Reads one message. Returns `None` when the peer closed the stream cleanly.
@@ -2186,11 +2213,12 @@ mod tests {
         body.extend(postcard::to_stdvec(&hardware).unwrap());
         body.extend(postcard::to_stdvec(&activity).unwrap());
 
-        let (decoded, hw, got, fans) = split_load(&body).unwrap();
+        let (decoded, hw, got, fans, precision) = split_load(&body).unwrap();
         assert_eq!(decoded, load);
         assert_eq!(hw.memory_total, Some(8 << 30));
         assert_eq!(got, activity);
         assert!(fans.fans.is_empty());
+        assert!(precision.cpu_tenths.is_empty());
 
         let fan_ext = HostFans {
             fans: vec![HostFanControl {
@@ -2207,11 +2235,20 @@ mod tests {
         };
         let mut with_fans = body.clone();
         with_fans.extend(postcard::to_stdvec(&fan_ext).unwrap());
-        let (decoded2, hw2, got2, got_fans) = split_load(&with_fans).unwrap();
+        let (decoded2, hw2, got2, got_fans, got_precision) = split_load(&with_fans).unwrap();
         assert_eq!(decoded2, load);
         assert_eq!(hw2.memory_total, Some(8 << 30));
         assert_eq!(got2, activity);
         assert_eq!(got_fans, fan_ext);
+        assert!(got_precision.cpu_tenths.is_empty());
+
+        let precision_ext = HostActivityPrecision {
+            cpu_tenths: vec![Some(804)],
+        };
+        let mut with_precision = with_fans.clone();
+        with_precision.extend(postcard::to_stdvec(&precision_ext).unwrap());
+        let (_, _, _, _, decoded_precision) = split_load(&with_precision).unwrap();
+        assert_eq!(decoded_precision, precision_ext);
 
         let (decoded, hw): (HostLoad, HostHardware) = split_ext(&body).unwrap();
         assert_eq!(decoded.cpu_percent, Some(40));
@@ -2219,9 +2256,10 @@ mod tests {
 
         let mut plain = postcard::to_stdvec(&load).unwrap();
         plain.extend(postcard::to_stdvec(&hardware).unwrap());
-        let (_, _, missing, missing_fans) = split_load(&plain).unwrap();
+        let (_, _, missing, missing_fans, missing_precision) = split_load(&plain).unwrap();
         assert!(missing.processes.is_empty());
         assert!(missing_fans.fans.is_empty());
+        assert!(missing_precision.cpu_tenths.is_empty());
 
         assert_eq!(
             postcard::to_stdvec(&Request::StopHosting).unwrap(),

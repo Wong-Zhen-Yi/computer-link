@@ -25,8 +25,8 @@ use std::thread;
 use std::time::{Duration, Instant};
 
 use crate::proto::{
-    HostActivity, HostDrive, HostFan, HostFanControl, HostFans, HostGpu, HostHardware, HostLoad,
-    HostProcess,
+    HostActivity, HostActivityPrecision, HostDrive, HostFan, HostFanControl, HostFans, HostGpu,
+    HostHardware, HostLoad, HostProcess,
 };
 
 /// Smaller filesystems than this are not listed, apart from the system volume.
@@ -85,6 +85,9 @@ pub struct Snapshot {
     pub uptime_secs: Option<u64>,
     /// Processes using CPU or memory. Empty when this computer can't list them.
     pub processes: Vec<HostProcess>,
+    /// Tenths-of-a-percent CPU shares (`0..=1000` for `0.0%..=100.0%`) aligned
+    /// with `processes`. Empty when received from an older host.
+    pub process_cpu_tenths: Vec<Option<u16>>,
 }
 
 #[derive(Clone, Debug)]
@@ -113,8 +116,32 @@ pub struct Fan {
 }
 
 impl Snapshot {
-    /// The load stream body, its hardware extension, activity extension, and fan controls extension.
-    pub fn to_host(&self) -> (HostLoad, HostHardware, HostActivity, HostFans) {
+    /// Returns the tenths-of-a-percent CPU reading for `processes[index]`,
+    /// falling back to `cpu_percent * 10` when the host predates precision.
+    pub(crate) fn process_cpu_tenths(&self, index: usize) -> Option<u16> {
+        self.process_cpu_tenths
+            .get(index)
+            .copied()
+            .flatten()
+            .or_else(|| {
+                self.processes
+                    .get(index)
+                    .and_then(|p| p.cpu_percent)
+                    .map(|p| u16::from(p) * 10)
+            })
+    }
+
+    /// The load stream body, its hardware extension, activity extension, fan
+    /// controls extension, and activity precision extension.
+    pub fn to_host(
+        &self,
+    ) -> (
+        HostLoad,
+        HostHardware,
+        HostActivity,
+        HostFans,
+        HostActivityPrecision,
+    ) {
         let mut gpu_percent = None;
         let mut gpu_celsius = None;
         for gpu in &self.gpus {
@@ -179,6 +206,9 @@ impl Snapshot {
             HostFans {
                 fans: self.fan_controls.clone(),
             },
+            HostActivityPrecision {
+                cpu_tenths: self.process_cpu_tenths.clone(),
+            },
         )
     }
 
@@ -189,6 +219,7 @@ impl Snapshot {
         hardware: HostHardware,
         activity: HostActivity,
         fans: HostFans,
+        activity_precision: HostActivityPrecision,
     ) -> Self {
         let mut gpus: Vec<Gpu> = hardware
             .gpus
@@ -249,6 +280,7 @@ impl Snapshot {
             fan_controls: fans.fans,
             uptime_secs: hardware.uptime_secs,
             processes: activity.processes,
+            process_cpu_tenths: activity_precision.cpu_tenths,
         }
     }
 }
@@ -336,6 +368,7 @@ pub(crate) struct Sampler {
     gpus_cache: Vec<Gpu>,
     gpus_at: Option<Instant>,
     processes_cache: Vec<HostProcess>,
+    process_cpu_tenths_cache: Vec<Option<u16>>,
     processes_at: Option<Instant>,
 }
 
@@ -364,6 +397,7 @@ impl Sampler {
             gpus_cache: Vec::new(),
             gpus_at: None,
             processes_cache: Vec::new(),
+            process_cpu_tenths_cache: Vec::new(),
             processes_at: None,
         }
     }
@@ -426,6 +460,7 @@ impl Sampler {
         );
         let (memory_total, memory_used, swap_total, swap_used) = memory();
 
+        let (processes, process_cpu_tenths) = self.process_rows(stretch, memory_total);
         Snapshot {
             cpu_percent,
             cpu_celsius: sensors.cpu_celsius,
@@ -445,7 +480,8 @@ impl Sampler {
             fans: sensors.fans,
             fan_controls: crate::fans::list(),
             uptime_secs: uptime(),
-            processes: self.process_rows(stretch, memory_total),
+            processes,
+            process_cpu_tenths,
         }
     }
 
@@ -495,21 +531,29 @@ impl Sampler {
         gpus
     }
 
-    fn process_rows(&mut self, stretch: bool, memory_total: Option<u64>) -> Vec<HostProcess> {
+    fn process_rows(
+        &mut self,
+        stretch: bool,
+        memory_total: Option<u64>,
+    ) -> (Vec<HostProcess>, Vec<Option<u16>>) {
         if stretch
             && self
                 .processes_at
                 .is_some_and(|then| then.elapsed() < EXPENSIVE_EVERY)
         {
-            return self.processes_cache.clone();
+            return (
+                self.processes_cache.clone(),
+                self.process_cpu_tenths_cache.clone(),
+            );
         }
         let had_baseline = self.activity.has_baseline();
-        let processes = self.activity.sample(memory_total);
+        let (processes, cpu_tenths) = self.activity.sample(memory_total);
         if had_baseline {
             self.processes_cache.clone_from(&processes);
+            self.process_cpu_tenths_cache.clone_from(&cpu_tenths);
             self.processes_at = Some(Instant::now());
         }
-        processes
+        (processes, cpu_tenths)
     }
 }
 

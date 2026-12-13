@@ -2,7 +2,10 @@
 
 use std::collections::HashMap;
 
-use eframe::egui::{self, Align, Color32, CornerRadius, Layout, Margin, RichText, Sense, Ui, vec2};
+use eframe::egui::{
+    self, Align, Color32, CornerRadius, Layout, Margin, RichText, Sense, Stroke, Ui, UiBuilder,
+    pos2, vec2,
+};
 
 use super::theme;
 use super::widgets::{self, Button, Icon, Kind};
@@ -85,7 +88,7 @@ pub(super) enum HardwareEvent {
 }
 
 /// Room kept under the readings so Activity stays on screen and its list can scroll.
-const ACTIVITY_RESERVE: f32 = 96.0;
+const ACTIVITY_RESERVE: f32 = 108.0;
 /// Room kept under Activity when Case Fans are shown below it.
 const CASE_FANS_RESERVE: f32 = 108.0;
 
@@ -109,6 +112,7 @@ pub(super) fn show(
             reading.hardware.clone(),
             reading.activity.clone(),
             reading.fans.clone(),
+            reading.activity_precision.clone(),
         )
     });
     let height = ui.available_height();
@@ -179,7 +183,11 @@ fn body(
     fans: &mut FanControls<'_>,
 ) -> Option<HardwareEvent> {
     let groups = partition_fans(snap);
-    let has_inline_fans = !groups.cpu.is_empty() || groups.gpus.iter().any(|g| !g.is_empty());
+    let has_inline_fans = groups.cpu.iter().any(|f| has_detected_rpm(f))
+        || groups
+            .gpus
+            .iter()
+            .any(|g| g.iter().any(|f| has_detected_rpm(f)));
     let has_case_fans =
         !groups.case.is_empty() || (snap.fan_controls.is_empty() && !snap.fans.is_empty());
 
@@ -233,8 +241,8 @@ fn body(
     } else {
         0.0
     };
-    let activity_event = activity_section(ui, target, &snap.processes, activity, case_reserve)
-        .map(HardwareEvent::Activity);
+    let activity_event =
+        activity_section(ui, target, snap, activity, case_reserve).map(HardwareEvent::Activity);
     let case_fan_event = fans_section(ui, target, snap, &groups.case, has_inline_fans, fans);
     fan_event.or(case_fan_event).or(activity_event)
 }
@@ -432,6 +440,10 @@ fn partition_fans(snap: &Snapshot) -> FanGroups<'_> {
     FanGroups { cpu, gpus, case }
 }
 
+fn has_detected_rpm(fan: &HostFanControl) -> bool {
+    fan.rpm.is_some_and(|rpm| rpm > 0)
+}
+
 #[allow(clippy::too_many_arguments)]
 fn headline_with_inline_fans(
     ui: &mut Ui,
@@ -444,28 +456,33 @@ fn headline_with_inline_fans(
     target: &str,
     controls: &mut FanControls<'_>,
 ) -> Option<HardwareEvent> {
-    if fans.is_empty() {
+    let detected: Vec<&HostFanControl> = fans
+        .iter()
+        .copied()
+        .filter(|f| has_detected_rpm(f))
+        .collect();
+    if detected.is_empty() {
         headline(ui, title, right, right_color).on_hover_text(title_tip);
         return None;
     }
 
     let mut event = None;
-    let controllable_ids: Vec<String> = fans
+    let controllable_ids: Vec<String> = detected
         .iter()
         .filter(|f| f.controllable)
         .map(|f| f.id.clone())
         .collect();
     let any_controllable = !controllable_ids.is_empty();
-    let all_auto = fans
+    let all_auto = detected
         .iter()
         .filter(|f| f.controllable)
         .all(|f| f.mode == FanMode::Auto);
-    let any_full = fans
+    let any_full = detected
         .iter()
         .filter(|f| f.controllable)
         .any(|f| f.mode == FanMode::Full);
 
-    let server_pct = fans
+    let server_pct = detected
         .iter()
         .filter(|f| f.controllable)
         .find_map(|f| f.target_percent.or(f.percent))
@@ -478,7 +495,7 @@ fn headline_with_inline_fans(
 
     let tip = {
         let mut lines = vec![format!("Fans on {target}:")];
-        for fan in fans {
+        for fan in &detected {
             lines.push(format!("• {} — {}", fan.label, fan_readout(fan)));
         }
         lines.join("\n")
@@ -500,9 +517,9 @@ fn headline_with_inline_fans(
                 let has_draft = controls.drafts.contains_key(draft_key);
                 let show_auto = all_auto && !has_draft;
                 let readout = if show_auto {
-                    if let Some(rpm) = fans.iter().find_map(|f| f.rpm) {
+                    if let Some(rpm) = detected.iter().find_map(|f| f.rpm) {
                         format!("{rpm}")
-                    } else if let Some(pct) = fans.iter().find_map(|f| f.percent) {
+                    } else if let Some(pct) = detected.iter().find_map(|f| f.percent) {
                         format!("{pct}%")
                     } else {
                         "Auto".to_owned()
@@ -565,7 +582,7 @@ fn headline_with_inline_fans(
                         target: FanTarget::Auto,
                     });
                 }
-            } else if let Some(rpm) = fans.iter().find_map(|f| f.rpm) {
+            } else if let Some(rpm) = detected.iter().find_map(|f| f.rpm) {
                 ui.label(
                     RichText::new(format!("{rpm} rpm"))
                         .font(theme::mono(11.0))
@@ -601,7 +618,10 @@ fn fans_section(
     }
     let mut event = None;
     section_gap(ui);
-    let any_controllable = snap.fan_controls.iter().any(|fan| fan.controllable);
+    let any_controllable = snap
+        .fan_controls
+        .iter()
+        .any(|fan| fan.controllable && has_detected_rpm(fan));
     let heading = if has_inline_fans { "Case Fans" } else { "Fans" };
     ui.horizontal(|ui| {
         ui.set_width(ui.available_width());
@@ -686,7 +706,7 @@ fn fan_control_row(
         tip.push_str(&format!("\nRange: {min}–{max} rpm"));
     }
     headline(ui, &fan.label, &readout, mode_color).on_hover_text(tip);
-    if !fan.controllable {
+    if !fan.controllable || !has_detected_rpm(fan) {
         return None;
     }
 
@@ -789,13 +809,52 @@ fn fan_readout(fan: &HostFanControl) -> String {
     }
 }
 
+struct ActivityColumns {
+    total_w: f32,
+    name_w: f32,
+    cpu_w: f32,
+    mem_w: f32,
+    pad: f32,
+}
+
+impl ActivityColumns {
+    fn measure(ui: &Ui, total_w: f32) -> Self {
+        let pad = 6.0;
+        let stop_w = 46.0;
+        let mem_w = widgets::text_width(ui, "999.9 GB", theme::regular(11.5))
+            .ceil()
+            .max(widgets::text_width(ui, "Memory", theme::semibold(10.5)).ceil())
+            + pad * 2.0;
+        let cpu_w = widgets::text_width(ui, "100.0%", theme::mono(11.5))
+            .ceil()
+            .max(widgets::text_width(ui, "CPU", theme::semibold(10.5)).ceil())
+            + pad * 2.0;
+        let name_w = (total_w - cpu_w - mem_w - stop_w).max(40.0);
+        Self {
+            total_w,
+            name_w,
+            cpu_w,
+            mem_w,
+            pad,
+        }
+    }
+
+    fn dividers(&self, left: f32) -> (f32, f32, f32) {
+        let x1 = left + self.name_w;
+        let x2 = x1 + self.cpu_w;
+        let x3 = x2 + self.mem_w;
+        (x1, x2, x3)
+    }
+}
+
 fn activity_section(
     ui: &mut Ui,
     target: &str,
-    processes: &[HostProcess],
+    snap: &Snapshot,
     controls: &ActivityControls,
     reserve_below: f32,
 ) -> Option<ActivityEvent> {
+    let processes = &snap.processes;
     section_gap(ui);
     ui.label(RichText::new("Activity").font(theme::semibold(13.0)))
         .on_hover_text(format!(
@@ -812,54 +871,224 @@ fn activity_section(
         );
         return None;
     }
+
     let remaining = (ui.available_height() - reserve_below).max(0.0);
-    egui::ScrollArea::vertical()
-        .id_salt("hardware_activity")
-        .auto_shrink([false, true])
-        .max_height(remaining)
-        // Same as the readings strip: wheel-scroll only, so the bar does not
-        // sit on top of Stop.
-        .scroll_bar_visibility(egui::scroll_area::ScrollBarVisibility::AlwaysHidden)
+    let header_h = 20.0;
+    let body_max_h = (remaining - header_h - 2.0).max(0.0);
+
+    egui::Frame::new()
+        .fill(theme::PANEL)
+        .stroke(Stroke::new(1.0, theme::LINE))
+        .corner_radius(CornerRadius::same(4))
+        .inner_margin(Margin::ZERO)
         .show(ui, |ui| {
-            ui.set_width(ui.available_width());
-            let mem_w = widgets::text_width(ui, "999.9 GB", theme::regular(11.5)).ceil();
-            let cpu_w = widgets::text_width(ui, "100% CPU", theme::mono(12.0)).ceil();
-            let mut event = None;
-            for process in processes {
-                ui.add_space(4.0);
-                if let Some(clicked) = activity_row(ui, target, process, controls, mem_w, cpu_w) {
-                    event = Some(clicked);
-                }
-            }
-            event
+            ui.spacing_mut().item_spacing.y = 0.0;
+            let table_w = ui.available_width();
+            let cols = ActivityColumns::measure(ui, table_w);
+
+            activity_header(ui, &cols, header_h);
+
+            egui::ScrollArea::vertical()
+                .id_salt("hardware_activity")
+                .auto_shrink([false, true])
+                .max_height(body_max_h)
+                // Same as the readings strip: wheel-scroll only, so the bar does not
+                // sit on top of Stop.
+                .scroll_bar_visibility(egui::scroll_area::ScrollBarVisibility::AlwaysHidden)
+                .show(ui, |ui| {
+                    ui.set_width(table_w);
+                    ui.spacing_mut().item_spacing.y = 0.0;
+                    let mut event = None;
+                    let last = processes.len().saturating_sub(1);
+                    for (idx, process) in processes.iter().enumerate() {
+                        let cpu_tenths = snap.process_cpu_tenths(idx);
+                        if let Some(clicked) = activity_row(
+                            ui,
+                            target,
+                            process,
+                            cpu_tenths,
+                            controls,
+                            &cols,
+                            idx,
+                            idx < last,
+                        ) {
+                            event = Some(clicked);
+                        }
+                    }
+                    event
+                })
+                .inner
         })
         .inner
 }
 
+fn activity_header(ui: &mut Ui, cols: &ActivityColumns, height: f32) {
+    let (rect, _) = ui.allocate_exact_size(vec2(cols.total_w, height), Sense::hover());
+    let painter = ui.painter();
+    painter.rect_filled(
+        rect,
+        CornerRadius {
+            nw: 3,
+            ne: 3,
+            sw: 0,
+            se: 0,
+        },
+        theme::RAISED,
+    );
+    let (x1, x2, x3) = cols.dividers(rect.left());
+    let grid = Stroke::new(1.0, theme::LINE);
+    for x in [x1, x2, x3] {
+        painter.line_segment([pos2(x, rect.top()), pos2(x, rect.bottom())], grid);
+    }
+    painter.line_segment(
+        [
+            pos2(rect.left(), rect.bottom()),
+            pos2(rect.right(), rect.bottom()),
+        ],
+        Stroke::new(1.0, theme::LINE_STRONG),
+    );
+
+    let font = theme::semibold(10.5);
+    let paint_left = |text: &str, left: f32| {
+        let g = painter.layout_no_wrap(text.to_owned(), font.clone(), theme::MUTED);
+        let p = pos2(left, rect.center().y - g.size().y / 2.0);
+        painter.galley(p, g, theme::MUTED);
+    };
+    let paint_right = |text: &str, right: f32| {
+        let g = painter.layout_no_wrap(text.to_owned(), font.clone(), theme::MUTED);
+        let p = pos2(right - g.size().x, rect.center().y - g.size().y / 2.0);
+        painter.galley(p, g, theme::MUTED);
+    };
+    paint_left("Process", rect.left() + cols.pad);
+    paint_right("CPU", x2 - cols.pad);
+    paint_right("Memory", x3 - cols.pad);
+}
+
+#[allow(clippy::too_many_arguments)]
 fn activity_row(
     ui: &mut Ui,
     target: &str,
     process: &HostProcess,
+    cpu_tenths: Option<u16>,
     controls: &ActivityControls,
-    mem_w: f32,
-    cpu_w: f32,
+    cols: &ActivityColumns,
+    row_index: usize,
+    draw_bottom_line: bool,
 ) -> Option<ActivityEvent> {
+    let row_h = 24.0;
     if controls
         .confirm
         .as_ref()
         .is_some_and(|(pid, _)| *pid == process.pid)
     {
-        return confirm_stop(ui, target, process, controls.busy);
+        return confirm_stop(
+            ui,
+            target,
+            process,
+            controls.busy,
+            cols,
+            row_h,
+            draw_bottom_line,
+        );
     }
+
     let mut event = None;
-    // Same shape as the transfer queue row: metrics from the right, then a
-    // nested left-to-right name that only gets the leftover and can truncate.
-    ui.horizontal(|ui| {
-        ui.set_width(ui.available_width());
-        ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-            ui.spacing_mut().item_spacing.x = 8.0;
-            if !process.own {
-                let stop = Button::new("Stop").kind(Kind::Ghost).height(22.0);
+    let (rect, _) = ui.allocate_exact_size(vec2(cols.total_w, row_h), Sense::hover());
+    let (x1, x2, x3) = cols.dividers(rect.left());
+    let grid = Stroke::new(1.0, theme::LINE);
+
+    if row_index % 2 == 1 {
+        ui.painter()
+            .rect_filled(rect, 0.0, Color32::from_rgba_unmultiplied(255, 255, 255, 5));
+    }
+
+    // Spreadsheet cell dividers: vertical column lines + horizontal row line.
+    let painter = ui.painter();
+    for x in [x1, x2, x3] {
+        painter.line_segment([pos2(x, rect.top()), pos2(x, rect.bottom())], grid);
+    }
+    if draw_bottom_line {
+        painter.line_segment(
+            [
+                pos2(rect.left(), rect.bottom()),
+                pos2(rect.right(), rect.bottom()),
+            ],
+            grid,
+        );
+    }
+
+    // 1. Process name cell (left-aligned, truncated within its column).
+    let name_cell = egui::Rect::from_min_max(
+        pos2(rect.left() + cols.pad, rect.top()),
+        pos2((x1 - cols.pad).max(rect.left() + cols.pad), rect.bottom()),
+    );
+    ui.scope_builder(
+        UiBuilder::new()
+            .max_rect(name_cell)
+            .layout(Layout::left_to_right(Align::Center)),
+        |ui| {
+            ui.set_clip_rect(name_cell.intersect(ui.clip_rect()));
+            ui.add(egui::Label::new(RichText::new(&process.name)).truncate())
+                .on_hover_text(format!("{} · pid {}", process.name, process.pid));
+        },
+    );
+
+    // 2. CPU cell (right-aligned, tenths of a percent like Windows Task Manager).
+    let cpu_cell = egui::Rect::from_min_max(pos2(x1, rect.top()), pos2(x2, rect.bottom()));
+    ui.interact(
+        cpu_cell,
+        ui.scope_id().with(("activity_cpu", process.pid)),
+        Sense::hover(),
+    )
+    .on_hover_text(format!(
+        "Share of the whole computer's CPU used by {} on {target}",
+        process.name
+    ));
+    let cpu_text = activity_cpu(cpu_tenths);
+    let cpu_color = if cpu_tenths.is_some_and(|t| t > 0) {
+        theme::TEXT
+    } else {
+        theme::MUTED
+    };
+    let cpu_galley = ui
+        .painter()
+        .layout_no_wrap(cpu_text, theme::mono(11.5), cpu_color);
+    let cpu_pos = pos2(
+        x2 - cols.pad - cpu_galley.size().x,
+        cpu_cell.center().y - cpu_galley.size().y / 2.0,
+    );
+    ui.painter().galley(cpu_pos, cpu_galley, cpu_color);
+
+    // 3. Memory cell (right-aligned).
+    let mem_cell = egui::Rect::from_min_max(pos2(x2, rect.top()), pos2(x3, rect.bottom()));
+    ui.interact(
+        mem_cell,
+        ui.scope_id().with(("activity_mem", process.pid)),
+        Sense::hover(),
+    )
+    .on_hover_text(format!("Memory in use by {} on {target}", process.name));
+    let mem_text = hardware::format_bytes(process.memory);
+    let mem_galley = ui
+        .painter()
+        .layout_no_wrap(mem_text, theme::regular(11.5), theme::MUTED);
+    let mem_pos = pos2(
+        x3 - cols.pad - mem_galley.size().x,
+        mem_cell.center().y - mem_galley.size().y / 2.0,
+    );
+    ui.painter().galley(mem_pos, mem_galley, theme::MUTED);
+
+    // 4. Stop button cell.
+    if !process.own {
+        let stop_cell = egui::Rect::from_min_max(
+            pos2(x3 + 2.0, rect.top() + 2.0),
+            pos2((rect.right() - 2.0).max(x3 + 2.0), rect.bottom() - 2.0),
+        );
+        ui.scope_builder(
+            UiBuilder::new()
+                .max_rect(stop_cell)
+                .layout(Layout::centered_and_justified(egui::Direction::LeftToRight)),
+            |ui| {
+                let stop = Button::new("Stop").kind(Kind::Ghost).height(20.0);
                 if ui
                     .add_enabled(!controls.busy, stop)
                     .on_hover_text(format!("Stop {} on {target}", process.name))
@@ -870,41 +1099,10 @@ fn activity_row(
                         name: process.name.clone(),
                     });
                 }
-            }
-            // Fixed slots so "136 MB" / "5.9 GB" and "9% CPU" / "100% CPU"
-            // keep shared columns instead of shoving Stop sideways on every row.
-            let mem = hardware::format_bytes(process.memory);
-            let (mem_rect, mem_response) =
-                ui.allocate_exact_size(vec2(mem_w, 18.0), Sense::hover());
-            mem_response.on_hover_text(format!("Memory in use by {} on {target}", process.name));
-            let mem_galley = ui
-                .painter()
-                .layout_no_wrap(mem, theme::regular(11.5), theme::MUTED);
-            let mem_pos = egui::pos2(
-                mem_rect.right() - mem_galley.size().x,
-                mem_rect.center().y - mem_galley.size().y / 2.0,
-            );
-            ui.painter().galley(mem_pos, mem_galley, theme::MUTED);
-            let cpu = activity_cpu(process.cpu_percent);
-            let (cpu_rect, response) = ui.allocate_exact_size(vec2(cpu_w, 18.0), Sense::hover());
-            response.on_hover_text(format!(
-                "Share of the whole computer's CPU used by {} on {target}",
-                process.name
-            ));
-            let galley = ui
-                .painter()
-                .layout_no_wrap(cpu, theme::mono(12.0), theme::TEXT);
-            let pos = egui::pos2(
-                cpu_rect.right() - galley.size().x,
-                cpu_rect.center().y - galley.size().y / 2.0,
-            );
-            ui.painter().galley(pos, galley, theme::TEXT);
-            ui.with_layout(Layout::left_to_right(Align::Center), |ui| {
-                ui.add(egui::Label::new(RichText::new(&process.name)).truncate())
-                    .on_hover_text(format!("{} · pid {}", process.name, process.pid));
-            });
-        });
-    });
+            },
+        );
+    }
+
     event
 }
 
@@ -913,6 +1111,9 @@ fn confirm_stop(
     target: &str,
     process: &HostProcess,
     busy: bool,
+    cols: &ActivityColumns,
+    row_h: f32,
+    draw_bottom_line: bool,
 ) -> Option<ActivityEvent> {
     let mut event = None;
     let label = if busy {
@@ -920,13 +1121,27 @@ fn confirm_stop(
     } else {
         format!("Stop {}?", process.name)
     };
-    ui.horizontal(|ui| {
-        ui.set_width(ui.available_width());
-        ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+    let (rect, _) = ui.allocate_exact_size(vec2(cols.total_w, row_h + 4.0), Sense::hover());
+    ui.painter().rect_filled(rect, 0.0, theme::RAISED);
+    if draw_bottom_line {
+        ui.painter().line_segment(
+            [
+                pos2(rect.left(), rect.bottom()),
+                pos2(rect.right(), rect.bottom()),
+            ],
+            Stroke::new(1.0, theme::LINE),
+        );
+    }
+    let inner = rect.shrink2(vec2(cols.pad, 2.0));
+    ui.scope_builder(
+        UiBuilder::new()
+            .max_rect(inner)
+            .layout(Layout::right_to_left(Align::Center)),
+        |ui| {
             if !busy {
                 ui.spacing_mut().item_spacing.x = 6.0;
                 if ui
-                    .add(Button::new("Stop").kind(Kind::Danger).height(22.0))
+                    .add(Button::new("Stop").kind(Kind::Danger).height(20.0))
                     .on_hover_text(format!(
                         "Asks {} to exit on {target}. Unsaved work in it is lost.",
                         process.name
@@ -936,7 +1151,7 @@ fn confirm_stop(
                     event = Some(ActivityEvent::Stop);
                 }
                 if ui
-                    .add(Button::new("Cancel").kind(Kind::Ghost).height(22.0))
+                    .add(Button::new("Cancel").kind(Kind::Ghost).height(20.0))
                     .clicked()
                 {
                     event = Some(ActivityEvent::Cancel);
@@ -945,8 +1160,8 @@ fn confirm_stop(
             ui.with_layout(Layout::left_to_right(Align::Center), |ui| {
                 ui.add(egui::Label::new(RichText::new(label).small()).truncate());
             });
-        });
-    });
+        },
+    );
     event
 }
 
@@ -963,10 +1178,11 @@ fn gpu_block(
         .celsius
         .map(|c| heat_color(c, GPU_HOT))
         .unwrap_or(theme::FAINT);
-    let title = if gpu_fans.is_empty() {
-        gpu.name.as_str()
-    } else {
+    let has_visible_fan = gpu_fans.iter().any(|f| has_detected_rpm(f));
+    let title = if has_visible_fan {
         short_gpu_display(&gpu.name)
+    } else {
+        gpu.name.as_str()
     };
     let tip = format!(
         "{}\nGPU utilization, temperature and memory on {target}",
@@ -1173,10 +1389,9 @@ fn pct(value: Option<u8>) -> String {
     value.map_or_else(|| "–".to_owned(), |p| format!("{p}%"))
 }
 
-/// Process CPU share in the Activity list. The bare `%` looked like an unlabeled
-/// figure next to the memory size, so the unit stays in the text.
-fn activity_cpu(value: Option<u8>) -> String {
-    value.map_or_else(|| "– CPU".to_owned(), |p| format!("{p}% CPU"))
+/// Process CPU share in the Activity spreadsheet's CPU column (`0.1%` precision).
+fn activity_cpu(tenths: Option<u16>) -> String {
+    crate::activity::format_cpu_tenths(tenths)
 }
 
 fn pair(used: Option<u64>, total: Option<u64>) -> String {
@@ -1247,12 +1462,13 @@ mod tests {
                 .collect(),
             ..hardware::Snapshot::default()
         };
-        let (load, hardware, activity, fans) = snap.to_host();
+        let (load, hardware, activity, fans, activity_precision) = snap.to_host();
         let reading = crate::load::Reading {
             load,
             hardware,
             activity,
             fans,
+            activity_precision,
         };
         let controls = ActivityControls {
             confirm: None,
@@ -1319,8 +1535,13 @@ mod tests {
         let cpu = at(&short, "CPU").expect("CPU missing");
         assert!(cpu.y < activity.y, "CPU should stay above Activity");
         assert!(
-            short.iter().any(|(_, text)| text == "3% CPU"),
-            "Activity rows should label the CPU share: {short:?}"
+            short.iter().any(|(_, text)| text == "3.0%"),
+            "Activity rows should show tenths-of-a-percent CPU share: {short:?}"
+        );
+        assert!(
+            short.iter().any(|(_, text)| text == "Process")
+                && short.iter().any(|(_, text)| text == "Memory"),
+            "Activity spreadsheet should render column headers: {short:?}"
         );
 
         // Near-full readings used to leave a sliver that clipped the second
@@ -1394,10 +1615,11 @@ mod tests {
     }
 
     #[test]
-    fn activity_cpu_keeps_the_unit_in_the_text() {
-        assert_eq!(activity_cpu(Some(0)), "0% CPU");
-        assert_eq!(activity_cpu(Some(12)), "12% CPU");
-        assert_eq!(activity_cpu(None), "– CPU");
+    fn activity_cpu_formats_tenths_like_task_manager() {
+        assert_eq!(activity_cpu(Some(0)), "0.0%");
+        assert_eq!(activity_cpu(Some(3)), "0.3%");
+        assert_eq!(activity_cpu(Some(124)), "12.4%");
+        assert_eq!(activity_cpu(None), "–");
     }
 
     #[test]
@@ -1423,12 +1645,13 @@ mod tests {
             ],
             ..hardware::Snapshot::default()
         };
-        let (load, hardware, activity, fans) = snap.to_host();
+        let (load, hardware, activity, fans, activity_precision) = snap.to_host();
         let reading = crate::load::Reading {
             load,
             hardware,
             activity,
             fans,
+            activity_precision,
         };
         let controls = ActivityControls {
             confirm: None,
@@ -1504,12 +1727,13 @@ mod tests {
             ],
             ..hardware::Snapshot::default()
         };
-        let (load, hardware, activity, fans) = snap.to_host();
+        let (load, hardware, activity, fans, activity_precision) = snap.to_host();
         let reading = crate::load::Reading {
             load,
             hardware,
             activity,
             fans,
+            activity_precision,
         };
         let controls = ActivityControls {
             confirm: None,
@@ -1546,7 +1770,9 @@ mod tests {
             .shapes
             .iter()
             .filter_map(|shape| match &shape.shape {
-                egui::Shape::Text(text) if text.galley.job.text.ends_with("% CPU") => {
+                egui::Shape::Text(text)
+                    if text.galley.job.text == "66.0%" || text.galley.job.text == "1.0%" =>
+                {
                     Some(text.pos.x + text.galley.size().x)
                 }
                 _ => None,
@@ -1556,6 +1782,16 @@ mod tests {
         assert!(
             (cpus[0] - cpus[1]).abs() <= 1.0,
             "CPU column right edges should match: {cpus:?}"
+        );
+        // Spreadsheet grid lines should be painted as line segments.
+        let line_segments = output
+            .shapes
+            .iter()
+            .filter(|shape| matches!(&shape.shape, egui::Shape::LineSegment { .. }))
+            .count();
+        assert!(
+            line_segments >= 6,
+            "expected spreadsheet grid line segments, got {line_segments}"
         );
     }
 
@@ -1574,12 +1810,13 @@ mod tests {
             }],
             ..hardware::Snapshot::default()
         };
-        let (load, hardware, activity, fans) = snap.to_host();
+        let (load, hardware, activity, fans, activity_precision) = snap.to_host();
         let reading = crate::load::Reading {
             load,
             hardware,
             activity,
             fans,
+            activity_precision,
         };
         let controls = ActivityControls {
             confirm: None,
@@ -1624,7 +1861,7 @@ mod tests {
             .collect();
         let cpu = texts
             .iter()
-            .find(|(_, _, text)| text == "1% CPU")
+            .find(|(_, _, text)| text == "1.0%")
             .expect("CPU share missing");
         let name = texts
             .iter()
@@ -1653,12 +1890,13 @@ mod tests {
             }],
             ..hardware::Snapshot::default()
         };
-        let (load, hardware, activity, fans) = snap.to_host();
+        let (load, hardware, activity, fans, activity_precision) = snap.to_host();
         let reading = crate::load::Reading {
             load,
             hardware,
             activity,
             fans,
+            activity_precision,
         };
         let controls = ActivityControls {
             confirm: Some((42, long.into())),
@@ -1753,7 +1991,7 @@ mod tests {
                 HostFanControl {
                     id: "nvml:0:0".into(),
                     label: "RTX 3060 Fan 1".into(),
-                    rpm: None,
+                    rpm: Some(1200),
                     percent: Some(40),
                     target_percent: None,
                     min_rpm: None,
@@ -1775,12 +2013,13 @@ mod tests {
             ],
             ..hardware::Snapshot::default()
         };
-        let (load, hardware, activity, fans) = snap.to_host();
+        let (load, hardware, activity, fans, activity_precision) = snap.to_host();
         let reading = crate::load::Reading {
             load,
             hardware,
             activity,
             fans,
+            activity_precision,
         };
         let controls = ActivityControls {
             confirm: None,
@@ -1848,15 +2087,15 @@ mod tests {
             .expect("shortened GPU heading")
             .0
             .y;
-        let gpu_pct_y = positioned
+        let gpu_rpm_y = positioned
             .iter()
-            .find(|(_, t)| t == "40%")
+            .find(|(_, t)| t == "1200")
             .expect("GPU inline fan readout")
             .0
             .y;
         assert!(
-            (gpu_y - gpu_pct_y).abs() < 12.0,
-            "GPU fan control should sit inline on GPU header row: gpu_y={gpu_y} gpu_pct_y={gpu_pct_y}"
+            (gpu_y - gpu_rpm_y).abs() < 12.0,
+            "GPU fan control should sit inline on GPU header row: gpu_y={gpu_y} gpu_rpm_y={gpu_rpm_y}"
         );
 
         // Case fans appear below Activity in the Case Fans section with All Auto / All Max.
@@ -1880,5 +2119,115 @@ mod tests {
         assert!(texts.contains(&"All Max"), "got {texts:?}");
         assert!(texts.contains(&"Case Fan 1"), "got {texts:?}");
         assert!(texts.contains(&"850 rpm · 35% · Auto"), "got {texts:?}");
+    }
+
+    #[test]
+    fn fan_sliders_stay_hidden_when_no_rpm_is_detected() {
+        let ctx = egui::Context::default();
+        super::super::theme::apply(&ctx);
+        let snap = hardware::Snapshot {
+            cpu_celsius: Some(45),
+            gpus: vec![Gpu {
+                name: "NVIDIA GeForce RTX 3060".into(),
+                percent: Some(0),
+                celsius: Some(40),
+                memory_used: Some(512 << 20),
+                memory_total: Some(12 << 30),
+                watts: Some(12.0),
+            }],
+            fan_controls: vec![
+                HostFanControl {
+                    id: "hwmon:nct6775:0:pwm1".into(),
+                    label: "CPU Fan".into(),
+                    rpm: Some(0),
+                    percent: Some(30),
+                    target_percent: None,
+                    min_rpm: None,
+                    max_rpm: None,
+                    mode: FanMode::Auto,
+                    controllable: true,
+                },
+                HostFanControl {
+                    id: "nvml:0:0".into(),
+                    label: "RTX 3060 Fan 1".into(),
+                    rpm: None,
+                    percent: Some(0),
+                    target_percent: None,
+                    min_rpm: None,
+                    max_rpm: None,
+                    mode: FanMode::Auto,
+                    controllable: true,
+                },
+                HostFanControl {
+                    id: "hwmon:nct6775:0:pwm2".into(),
+                    label: "Case Fan 1".into(),
+                    rpm: None,
+                    percent: Some(40),
+                    target_percent: None,
+                    min_rpm: None,
+                    max_rpm: None,
+                    mode: FanMode::Auto,
+                    controllable: true,
+                },
+            ],
+            ..hardware::Snapshot::default()
+        };
+        let (load, hardware, activity, fans, activity_precision) = snap.to_host();
+        let reading = crate::load::Reading {
+            load,
+            hardware,
+            activity,
+            fans,
+            activity_precision,
+        };
+        let controls = ActivityControls {
+            confirm: None,
+            busy: false,
+            error: None,
+        };
+        let mut drafts = HashMap::new();
+        let mut fan_controls = FanControls {
+            busy: false,
+            error: None,
+            drafts: &mut drafts,
+        };
+        let mut output = ctx.run_ui(
+            egui::RawInput {
+                screen_rect: Some(egui::Rect::from_min_size(
+                    egui::Pos2::ZERO,
+                    vec2(332.0, 900.0),
+                )),
+                ..Default::default()
+            },
+            |ui| {
+                show(
+                    ui,
+                    "room-pc",
+                    Some(&reading),
+                    true,
+                    &controls,
+                    &mut fan_controls,
+                );
+            },
+        );
+        output.textures_delta.clear();
+        let texts: Vec<String> = output
+            .shapes
+            .iter()
+            .filter_map(|shape| match &shape.shape {
+                egui::Shape::Text(text) => Some(text.galley.job.text.clone()),
+                _ => None,
+            })
+            .collect();
+        assert!(
+            !texts
+                .iter()
+                .any(|t| t == "Auto" || t == "Max" || t == "All Auto" || t == "All Max"),
+            "no fan controls should appear without detected RPM: {texts:?}"
+        );
+        assert!(
+            texts.iter().any(|t| t == "NVIDIA GeForce RTX 3060"),
+            "GPU title should stay full when no inline fan is shown: {texts:?}"
+        );
     }
 }

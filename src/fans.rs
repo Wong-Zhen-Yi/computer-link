@@ -24,7 +24,9 @@ use anyhow::{Context, Result, bail};
 
 use crate::lan::Route;
 use crate::net::Traffic;
-use crate::proto::{self, FanMode, FanTarget, HostFanControl, HostFans, Reply, Request};
+#[cfg(any(target_os = "linux", windows, test))]
+use crate::proto::FanMode;
+use crate::proto::{self, FanTarget, HostFanControl, HostFans, Reply, Request};
 
 /// Lists every fan detected on this computer, with control metadata.
 pub(crate) fn list() -> Vec<HostFanControl> {
@@ -168,8 +170,19 @@ mod nvml {
     type DeviceByIndexFn = unsafe extern "C" fn(c_uint, *mut NvmlDevice) -> c_int;
     type DeviceNameFn = unsafe extern "C" fn(NvmlDevice, *mut c_char, c_uint) -> c_int;
     type NumFansFn = unsafe extern "C" fn(NvmlDevice, *mut c_uint) -> c_int;
+    #[repr(C)]
+    struct NvmlFanSpeedInfo {
+        version: c_uint,
+        fan: c_uint,
+        speed: c_uint,
+    }
+
+    const NVML_FAN_SPEED_INFO_V1: c_uint =
+        (std::mem::size_of::<NvmlFanSpeedInfo>() as c_uint) | (1 << 24);
+
     type GetFanSpeedV2Fn = unsafe extern "C" fn(NvmlDevice, c_uint, *mut c_uint) -> c_int;
     type GetFanSpeedFn = unsafe extern "C" fn(NvmlDevice, *mut c_uint) -> c_int;
+    type GetFanSpeedRpmFn = unsafe extern "C" fn(NvmlDevice, *mut NvmlFanSpeedInfo) -> c_int;
     type GetTargetFanSpeedFn = unsafe extern "C" fn(NvmlDevice, c_uint, *mut c_uint) -> c_int;
     type GetFanPolicyV2Fn = unsafe extern "C" fn(NvmlDevice, c_uint, *mut c_uint) -> c_int;
     type SetFanSpeedV2Fn = unsafe extern "C" fn(NvmlDevice, c_uint, c_uint) -> c_int;
@@ -189,6 +202,7 @@ mod nvml {
         num_fans: Option<NumFansFn>,
         get_fan_speed_v2: Option<GetFanSpeedV2Fn>,
         get_fan_speed: Option<GetFanSpeedFn>,
+        get_fan_speed_rpm: Option<GetFanSpeedRpmFn>,
         get_target_fan_speed: Option<GetTargetFanSpeedFn>,
         get_fan_policy_v2: Option<GetFanPolicyV2Fn>,
         set_fan_speed_v2: Option<SetFanSpeedV2Fn>,
@@ -234,6 +248,7 @@ mod nvml {
                     num_fans: load_sym(handle, c"nvmlDeviceGetNumFans"),
                     get_fan_speed_v2: load_sym(handle, c"nvmlDeviceGetFanSpeed_v2"),
                     get_fan_speed: load_sym(handle, c"nvmlDeviceGetFanSpeed"),
+                    get_fan_speed_rpm: load_sym(handle, c"nvmlDeviceGetFanSpeedRPM"),
                     get_target_fan_speed: load_sym(handle, c"nvmlDeviceGetTargetFanSpeed"),
                     get_fan_policy_v2: load_sym(handle, c"nvmlDeviceGetFanControlPolicy_v2"),
                     set_fan_speed_v2: load_sym(handle, c"nvmlDeviceSetFanSpeed_v2"),
@@ -326,6 +341,22 @@ mod nvml {
                     continue;
                 }
                 let percent = Some(speed.min(100) as u8);
+                let rpm = lib.get_fan_speed_rpm.and_then(|f| {
+                    let mut info = NvmlFanSpeedInfo {
+                        version: NVML_FAN_SPEED_INFO_V1,
+                        fan,
+                        speed: 0,
+                    };
+                    // SAFETY: `info` matches `nvmlFanSpeedInfo_t` v1 layout.
+                    if unsafe { f(dev, &mut info) } == NVML_SUCCESS
+                        && info.speed > 0
+                        && info.speed <= 20_000
+                    {
+                        Some(info.speed)
+                    } else {
+                        None
+                    }
+                });
                 let mut target = 0u32;
                 let target_percent = lib.get_target_fan_speed.and_then(|f| {
                     // SAFETY: `target` is a valid out-pointer.
@@ -354,7 +385,7 @@ mod nvml {
                 out.push(HostFanControl {
                     id: format!("nvml:{gpu}:{fan}"),
                     label,
-                    rpm: None,
+                    rpm,
                     percent,
                     target_percent: is_manual.then_some(target_percent.or(percent)).flatten(),
                     min_rpm: None,
