@@ -58,6 +58,10 @@ impl Sharing {
         });
     }
 
+    pub(super) fn is_open(&self) -> bool {
+        self.open
+    }
+
     pub(super) fn show(&mut self, ctx: &egui::Context) {
         match self.job.poll_state() {
             PollState::Ready(Refresh { change, ports }) => {

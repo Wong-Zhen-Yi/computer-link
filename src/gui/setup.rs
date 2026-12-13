@@ -48,6 +48,12 @@ pub(super) struct Setup {
     chrome_dir: String,
 }
 
+impl Setup {
+    pub(super) fn is_open(&self) -> bool {
+        self.run.is_some()
+    }
+}
+
 /// A line of `cl config` output.
 #[derive(Debug, PartialEq)]
 enum Line<'a> {

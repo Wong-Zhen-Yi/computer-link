@@ -14,7 +14,6 @@ use eframe::egui;
 mod agents;
 mod backups;
 mod choose_monitor;
-mod dialogs;
 mod files;
 mod hardware;
 #[cfg(any(target_os = "linux", windows))]
@@ -22,6 +21,7 @@ mod internet_sharing;
 mod phone;
 mod power;
 mod screen;
+mod settings_page;
 mod setup;
 mod tailscale;
 mod task;
@@ -950,7 +950,8 @@ struct Gui {
     last_refresh: Option<Instant>,
     manual_target: bool,
     filter: String,
-    host_settings: bool,
+    settings_open: bool,
+    settings_section: settings_page::SettingsSection,
     selection: Selection,
     view_only: bool,
     /// Whether Game mode sessions start in borderless fullscreen.
@@ -1094,7 +1095,8 @@ impl Gui {
             last_refresh: None,
             manual_target: false,
             filter: String::new(),
-            host_settings: false,
+            settings_open: false,
+            settings_section: settings_page::SettingsSection::default(),
             selection: Selection::default(),
             view_only: stored("view_only").as_deref() == Some("true"),
             game_fullscreen: stored("game_fullscreen").as_deref() != Some("false"),
