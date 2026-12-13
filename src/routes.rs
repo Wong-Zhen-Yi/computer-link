@@ -30,6 +30,17 @@ pub struct Choice {
     pub changed_ms: u64,
 }
 
+impl Choice {
+    /// Wire-compatible choice for `proto::RouteNote` so older peers never fail
+    /// to decode extensions following `RouteNote`.
+    pub fn for_wire(self) -> Self {
+        Self {
+            route: self.route.for_wire(),
+            changed_ms: self.changed_ms,
+        }
+    }
+}
+
 #[derive(Default, Serialize, Deserialize)]
 struct Choices {
     #[serde(default)]
@@ -185,6 +196,14 @@ mod tests {
     fn routes_are_stored_by_name() -> Result<()> {
         let json = serde_json::to_string(&at(Route::Tailscale, 1))?;
         assert_eq!(json, r#"{"route":"tailscale","changed_ms":1}"#);
+        let local_wifi = serde_json::to_string(&at(Route::LocalWifi, 2))?;
+        assert_eq!(local_wifi, r#"{"route":"local-wifi","changed_ms":2}"#);
+        assert_eq!(at(Route::LocalWifi, 2).for_wire(), at(Route::Lan, 2));
+        // A wire-downgraded tie keeps this computer's LocalWifi choice.
+        assert_eq!(
+            newer(Some(at(Route::LocalWifi, 2)), Some(at(Route::Lan, 2))),
+            Some(at(Route::LocalWifi, 2))
+        );
         Ok(())
     }
 }

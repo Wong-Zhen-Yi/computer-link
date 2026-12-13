@@ -503,6 +503,15 @@ pub fn switch<'a>(on: &'a mut bool, label: &'a str) -> impl egui::Widget + 'a {
     }
 }
 
+/// One option in [`segmented_options`].
+pub struct Segment<'a, T> {
+    pub value: T,
+    pub label: &'a str,
+    pub hint: &'a str,
+    pub enabled: bool,
+    pub disabled_hint: &'a str,
+}
+
 /// A row of mutually exclusive choices: `(value, label, tooltip)`.
 /// `group` prefixes each option's accessible name (for example `Mode: Work`).
 pub fn segmented<T: PartialEq + Copy>(
@@ -511,10 +520,30 @@ pub fn segmented<T: PartialEq + Copy>(
     group: &str,
     options: &[(T, &str, &str)],
 ) {
+    let items: Vec<Segment<'_, T>> = options
+        .iter()
+        .map(|&(option, label, hint)| Segment {
+            value: option,
+            label,
+            hint,
+            enabled: true,
+            disabled_hint: hint,
+        })
+        .collect();
+    segmented_options(ui, value, group, &items);
+}
+
+/// A row of mutually exclusive choices where individual options may be disabled.
+pub fn segmented_options<T: PartialEq + Copy>(
+    ui: &mut Ui,
+    value: &mut T,
+    group: &str,
+    options: &[Segment<'_, T>],
+) {
     let font = theme::regular(12.5);
     let widths: Vec<f32> = options
         .iter()
-        .map(|(_, label, _)| text_width(ui, label, font.clone()).ceil() + 22.0)
+        .map(|option| text_width(ui, option.label, font.clone()).ceil() + 22.0)
         .collect();
     let size = vec2(widths.iter().sum::<f32>() + 4.0, 30.0);
     let (outer, outer_response) = ui.allocate_exact_size(size, Sense::hover());
@@ -529,19 +558,24 @@ pub fn segmented<T: PartialEq + Copy>(
         StrokeKind::Inside,
     );
     let mut x = outer.left() + 2.0;
-    for (i, (&(option, label, hint), width)) in options.iter().zip(widths).enumerate() {
+    for (i, (option, width)) in options.iter().zip(widths).enumerate() {
         let rect = Rect::from_min_size(pos2(x, outer.top() + 2.0), vec2(width, 26.0));
         x += width;
-        let response = ui.interact(rect, group_id.with(i), Sense::click());
-        let enabled = ui.is_enabled();
-        if enabled && response.clicked() {
-            *value = option;
-        }
-        let selected = *value == option;
-        let access_name = if group.is_empty() {
-            label.to_owned()
+        let enabled = ui.is_enabled() && option.enabled;
+        let sense = if enabled {
+            Sense::click()
         } else {
-            format!("{group}: {label}")
+            Sense::hover()
+        };
+        let response = ui.interact(rect, group_id.with(i), sense);
+        if enabled && response.clicked() {
+            *value = option.value;
+        }
+        let selected = *value == option.value;
+        let access_name = if group.is_empty() {
+            option.label.to_owned()
+        } else {
+            format!("{group}: {}", option.label)
         };
         response.widget_info(|| {
             WidgetInfo::selected(Role::RadioButton, enabled, selected, access_name.clone())
@@ -578,7 +612,7 @@ pub fn segmented<T: PartialEq + Copy>(
         ui.painter().text(
             rect.center(),
             Align2::CENTER_CENTER,
-            label,
+            option.label,
             font.clone(),
             if !enabled {
                 theme::FAINT
@@ -588,9 +622,14 @@ pub fn segmented<T: PartialEq + Copy>(
                 theme::MUTED
             },
         );
-        let response = response.on_hover_text(hint).on_disabled_hover_text(hint);
         if enabled {
-            response.on_hover_cursor(CursorIcon::PointingHand);
+            response
+                .on_hover_text(option.hint)
+                .on_hover_cursor(CursorIcon::PointingHand);
+        } else {
+            response
+                .on_hover_text(option.disabled_hint)
+                .on_disabled_hover_text(option.disabled_hint);
         }
     }
 }

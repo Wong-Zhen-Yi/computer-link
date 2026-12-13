@@ -147,9 +147,10 @@ after capture.
   re-pairs over Tailscale only if the saved address does not answer (for
   example, after a DHCP IP change). Connections that succeed over Tailscale
   also opportunistically save or refresh the LAN pairing in the background
-  (preserving a user's disabled toggle), and the launcher's **Local Wi-Fi
-  without Tailscale** switch lets the user enable (pairing immediately over
-  Tailscale) or disable saved local pairings per host. When Tailscale can't
+  (preserving a user's disabled toggle), and choosing **Local Wi-Fi (no
+  Tailscale)** under **Connect over** pairs immediately over Tailscale and
+  enables the saved local pairing, while choosing **Tailscale only** disables
+  it so Tailscale is required again. When Tailscale can't
   reach the host (Tailscale isn't running, doesn't list the host, or says it is
   offline), even `Route::Tailscale` falls back to an enabled saved pairing: the
   viewer pins the saved certificate and presents the key in the `ticket` field
@@ -164,8 +165,10 @@ after capture.
   `follow_tailscale` calls `HostKeys::revoke_departed` once a minute, which
   drops the keys of devices that are no longer the host user's own untagged
   devices. Keys saved before node IDs were recorded are matched by device name.
-- The route (`auto`, `lan`, `tailscale`) is chosen per pair of computers and
-  shared between them (`routes`). Each computer keeps its choice for every
+- The route (`auto`, `lan`, `local-wifi`, `tailscale`) is chosen per pair of
+  computers and shared between them (`routes`), mapping `local-wifi` to `lan`
+  in `RouteNote` on the wire so older peers decode following probe extensions.
+  Each computer keeps its choice for every
   other computer in `routes.json`, keyed by the peer's lower-cased short name,
   with the time it was made. The launcher's device probe (`Probe` or
   `LanProbe`) appends `Viewer` and then `RouteNote` with its choice for that

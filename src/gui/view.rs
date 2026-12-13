@@ -1785,80 +1785,80 @@ impl Gui {
                     {
                         self.monitor_picker(ui, &target, device);
                     }
-                    keep_together(ui, 410.0);
+                    let show_local_wifi = !local && !manual && !target.is_empty();
+                    keep_together(ui, if show_local_wifi { 540.0 } else { 410.0 });
                     ui.label(RichText::new("Connect over").color(theme::MUTED))
                         .on_hover_text("Shared with this device, which uses it to connect back");
                     let route = self.route;
-                    widgets::segmented(
-                        ui,
-                        &mut self.route,
-                        "Connect over",
-                        &[
-                            (
-                                Route::Auto,
-                                "Auto",
-                                "Prefer local Wi-Fi/Ethernet when on the same network, \
-                                 otherwise use Tailscale",
-                            ),
-                            (
-                                Route::Lan,
-                                "LAN only",
-                                "Connect only over local Wi-Fi/Ethernet. Fails instead of using \
-                                 Tailscale",
-                            ),
-                            (
-                                Route::Tailscale,
-                                "Tailscale only",
-                                "Use Tailscale (falls back to saved local Wi-Fi if Tailscale is \
-                                 unavailable)",
-                            ),
-                        ],
-                    );
-                    if self.route != route {
-                        self.choose_route(ui.ctx());
-                    }
-                    if !local && !manual && !target.is_empty() {
-                        keep_together(ui, 230.0);
-                        let tailscale_ready = device.is_some_and(|d| {
-                            d.node.online
-                                && matches!(state, Some(AppState::Ready | AppState::Busy))
-                                && d.lan.is_none()
+                    let tailscale_ready = device.is_some_and(|d| {
+                        d.node.online
+                            && matches!(state, Some(AppState::Ready | AppState::Busy))
+                            && d.lan.is_none()
+                    });
+                    let busy = self.lan_pair_job.is_some();
+                    let can_select_local_wifi =
+                        show_local_wifi && !busy && (lan_pairing.is_some() || tailscale_ready);
+                    let local_wifi_hint = if lan_pairing == Some(true) {
+                        "Paired over Tailscale. Connect directly on the same Wi-Fi without \
+                         Tailscale."
+                    } else {
+                        "Save a local Wi-Fi pairing over Tailscale so this computer can connect \
+                         on the same Wi-Fi without Tailscale."
+                    };
+                    let local_wifi_disabled_hint = if busy {
+                        "Updating local Wi-Fi pairing…"
+                    } else {
+                        "Connect via Tailscale first to enable local Wi-Fi without Tailscale"
+                    };
+                    let mut route_options = vec![
+                        widgets::Segment {
+                            value: Route::Auto,
+                            label: "Auto",
+                            hint: "Prefer local Wi-Fi/Ethernet when on the same network, \
+                                   otherwise use Tailscale",
+                            enabled: true,
+                            disabled_hint: "",
+                        },
+                        widgets::Segment {
+                            value: Route::Lan,
+                            label: "LAN only",
+                            hint: "Connect only over local Wi-Fi/Ethernet. Fails instead of using \
+                                   Tailscale",
+                            enabled: true,
+                            disabled_hint: "",
+                        },
+                    ];
+                    if show_local_wifi {
+                        route_options.push(widgets::Segment {
+                            value: Route::LocalWifi,
+                            label: "Local Wi-Fi (no Tailscale)",
+                            hint: local_wifi_hint,
+                            enabled: can_select_local_wifi,
+                            disabled_hint: local_wifi_disabled_hint,
                         });
-                        let updating_this = self
-                            .lan_pair_job
-                            .as_ref()
-                            .is_some_and(|(d, _)| d.eq_ignore_ascii_case(&target));
-                        let busy = self.lan_pair_job.is_some();
-                        let can_toggle = !busy && (lan_pairing.is_some() || tailscale_ready);
-                        let mut local_wifi = lan_pairing == Some(true);
-                        let previous = local_wifi;
-                        let label = if updating_this {
-                            "Updating local Wi-Fi…"
-                        } else {
-                            "Local Wi-Fi without Tailscale"
-                        };
-                        let hover = if local_wifi {
-                            "Paired over Tailscale. This computer can connect directly on the \
-                             same Wi-Fi without Tailscale. Turn off to require Tailscale."
-                        } else {
-                            "Save a local Wi-Fi pairing over Tailscale so this computer can \
-                             connect on the same Wi-Fi without Tailscale"
-                        };
-                        let disabled_hover = if busy {
-                            "Updating local Wi-Fi pairing…"
-                        } else {
-                            "Connect via Tailscale first to enable local Wi-Fi without Tailscale"
-                        };
-                        ui.add_enabled(can_toggle, widgets::switch(&mut local_wifi, label))
-                            .on_hover_text(hover)
-                            .on_disabled_hover_text(disabled_hover);
-                        if local_wifi != previous {
+                    }
+                    route_options.push(widgets::Segment {
+                        value: Route::Tailscale,
+                        label: "Tailscale only",
+                        hint: "Use Tailscale only and require Tailscale to connect",
+                        enabled: true,
+                        disabled_hint: "",
+                    });
+                    widgets::segmented_options(ui, &mut self.route, "Connect over", &route_options);
+                    if self.route != route {
+                        if self.route == Route::LocalWifi {
                             self.set_local_wifi(
                                 ui.ctx(),
                                 target.clone(),
                                 device.map(|d| d.node.clone()),
-                                local_wifi,
+                                true,
+                                route,
                             );
+                        } else {
+                            self.choose_route(ui.ctx());
+                            if self.route == Route::Tailscale && lan_pairing == Some(true) {
+                                self.set_local_wifi(ui.ctx(), target.clone(), None, false, route);
+                            }
                         }
                     }
                     // Keep the pair on one wrap line so Terminal stays beside Files.
@@ -3411,8 +3411,8 @@ mod tests {
         assert!(
             texts
                 .iter()
-                .any(|text| text == "Local Wi-Fi without Tailscale"),
-            "the local Wi-Fi switch should be shown; got {texts:?}"
+                .any(|text| text == "Local Wi-Fi (no Tailscale)"),
+            "the local Wi-Fi option should be shown in Connect over; got {texts:?}"
         );
     }
 

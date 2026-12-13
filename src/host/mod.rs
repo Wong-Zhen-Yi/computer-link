@@ -768,7 +768,9 @@ async fn handle(
     let (profile, device) = match (peer, hello.request) {
         (Some(peer), Request::Probe) => {
             let choice = crate::routes::exchange(peer.device, extensions.route_note.choice).await;
-            let note = proto::RouteNote { choice };
+            let note = proto::RouteNote {
+                choice: choice.map(crate::routes::Choice::for_wire),
+            };
             let _ = tokio::time::timeout(Duration::from_secs(2), async {
                 reply_probe(
                     &mut send,
@@ -1087,7 +1089,9 @@ async fn handle(
                 Some(device) => {
                     let choice =
                         crate::routes::exchange(device, extensions.route_note.choice).await;
-                    let note = proto::RouteNote { choice };
+                    let note = proto::RouteNote {
+                        choice: choice.map(crate::routes::Choice::for_wire),
+                    };
                     let _ = tokio::time::timeout(Duration::from_secs(2), async {
                         reply_probe(&mut send, shared.info(), note, None).await?;
                         send.finish()?;

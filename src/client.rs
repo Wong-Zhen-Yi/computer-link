@@ -977,7 +977,9 @@ async fn ask_probe(
                 .await
                 .ok()
                 .flatten();
-            Some(proto::RouteNote { choice })
+            Some(proto::RouteNote {
+                choice: choice.map(crate::routes::Choice::for_wire),
+            })
         }
         None => None,
     };
