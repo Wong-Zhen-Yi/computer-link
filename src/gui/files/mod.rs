@@ -27,6 +27,7 @@ pub(super) const PANE_GAP: f32 = 10.0;
 pub(super) const STACK_BELOW: f32 = 560.0;
 pub(super) const ACTIVITY_ROW_HEIGHT: f32 = 111.0;
 pub(super) const SPEED_PRESETS_MBPS: &[f64] = &[5.0, 10.0, 25.0, 50.0, 100.0];
+pub(super) const DRAG_THRESHOLD_PX: f32 = 4.0;
 
 #[derive(Clone)]
 pub(super) struct PaneEntry {
@@ -86,7 +87,7 @@ impl Navigation {
     }
 }
 
-#[derive(Clone, Copy, Default, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub(super) enum ActivePane {
     #[default]
     Local,
@@ -322,13 +323,40 @@ impl FolderComparison {
     }
 }
 
+/// An in-flight drag of one or more items from one pane toward the other.
+#[derive(Clone, Debug, PartialEq)]
+pub(super) struct PaneDrag {
+    pub(super) source: ActivePane,
+    pub(super) source_dir: String,
+    pub(super) items: Vec<String>,
+    /// True when `items` came from the pane's current multi-selection so we
+    /// clear that selection after a successful drop.
+    pub(super) from_selection: bool,
+    pub(super) origin: egui::Pos2,
+    /// Becomes true once the pointer moves past `DRAG_THRESHOLD_PX` from `origin`.
+    pub(super) active: bool,
+}
+
+/// Describes whether a pane can currently accept a drag-and-drop operation.
+#[derive(Clone, Copy)]
+pub(super) struct DropTargetState<'a> {
+    pub(super) pointer_pos: Option<egui::Pos2>,
+    pub(super) banner: &'a str,
+    /// Highlight the pane even when `pointer_pos` is outside it (used when OS
+    /// files are hovered anywhere over the window).
+    pub(super) highlight_anywhere: bool,
+}
+
 /// Actions returned from a single pane.
 #[derive(Default)]
 pub(super) struct PaneAction {
-    nav: Option<Navigation>,
-    transfer_selected: bool,
-    interacted: bool,
-    hovered: bool,
+    pub(super) nav: Option<Navigation>,
+    pub(super) transfer_selected: bool,
+    pub(super) interacted: bool,
+    pub(super) hovered: bool,
+    pub(super) drag_started: Option<(Vec<String>, bool, egui::Pos2)>,
+    pub(super) drop_hovered: bool,
+    pub(super) drop_subfolder: Option<String>,
 }
 
 /// State for the split two-pane file browser.
@@ -338,6 +366,10 @@ pub(in crate::gui) struct TwoPaneBrowser {
     remote: PaneState,
     active_pane: ActivePane,
     last_hovered_pane: Option<ActivePane>,
+    drag: Option<PaneDrag>,
+    /// Last remote subfolder hovered while external OS files were dragged over
+    /// the window, preserved in case the final drop event has no pointer pos.
+    last_os_drop_subfolder: Option<String>,
     remote_pending: Option<(Navigation, BgTask<DirResult>)>,
     /// Silent background refresh of the remote folder (updates newly mounted
     /// drives and files without showing the loading spinner).
@@ -368,6 +400,8 @@ impl TwoPaneBrowser {
             remote: PaneState::default(),
             active_pane: ActivePane::Local,
             last_hovered_pane: None,
+            drag: None,
+            last_os_drop_subfolder: None,
             remote_pending: None,
             remote_bg_refresh: None,
             last_local_drive_poll: Some(now),
@@ -381,10 +415,6 @@ impl TwoPaneBrowser {
     fn load_local(&mut self, nav: Navigation) {
         self.local
             .apply_listing(crate::transfer::list_dir(nav.path.as_deref()), nav);
-    }
-
-    pub(in crate::gui) fn remote_path(&self) -> Option<&str> {
-        self.remote.current_path()
     }
 
     fn load_remote(
@@ -1021,6 +1051,7 @@ mod tests {
                         false,
                         None,
                         420.0,
+                        None,
                     );
                 },
             );
@@ -1159,6 +1190,7 @@ mod tests {
                     false,
                     None,
                     340.0,
+                    None,
                 );
             },
         );
@@ -1249,6 +1281,7 @@ mod tests {
                                     false,
                                     None,
                                     pane_h,
+                                    None,
                                 );
                             },
                         );
@@ -1278,6 +1311,7 @@ mod tests {
                                     false,
                                     None,
                                     pane_h,
+                                    None,
                                 );
                             },
                         );
@@ -1499,6 +1533,7 @@ mod tests {
                     true,
                     None,
                     380.0,
+                    None,
                 );
             },
         );
@@ -1886,6 +1921,7 @@ mod tests {
                         false,
                         None,
                         380.0,
+                        None,
                     );
                 },
             );
@@ -1923,5 +1959,393 @@ mod tests {
         let action = run(&mut pane, enter_event);
         assert!(action.nav.is_none());
         assert!(pane.selected.contains("intro.mp4"));
+    }
+
+    fn make_drag_test_app() -> (egui::Context, Gui) {
+        let ctx = egui::Context::default();
+        let mut app = Gui::new(&eframe::CreationContext::_new_kittest(ctx.clone())).unwrap();
+        theme::apply(&ctx);
+        let mut browser = TwoPaneBrowser::new("room-pc".into());
+        browser.local.list = Some(FolderList {
+            path: "/home/wong/Videos".into(),
+            parent: Some("/home/wong".into()),
+            folders: vec!["thumbs".into()],
+            places: vec!["/home/wong".into()],
+        });
+        browser.local.files = vec![
+            RemoteFile {
+                name: "intro.mp4".into(),
+                bytes: 1_000,
+            },
+            RemoteFile {
+                name: "notes.txt".into(),
+                bytes: 200,
+            },
+        ];
+        browser.remote.list = Some(FolderList {
+            path: r"D:\Photos".into(),
+            parent: Some(r"D:\".into()),
+            folders: vec!["2026".into()],
+            places: vec![r"D:\".into()],
+        });
+        browser.remote.files = vec![
+            RemoteFile {
+                name: "sunset.jpg".into(),
+                bytes: 500,
+            },
+            RemoteFile {
+                name: "beach.jpg".into(),
+                bytes: 800,
+            },
+        ];
+        app.two_pane = Some(browser);
+        (ctx, app)
+    }
+
+    fn run_two_pane_frame(
+        ctx: &egui::Context,
+        app: &mut Gui,
+        mut input: egui::RawInput,
+    ) -> Vec<egui::epaint::ClippedShape> {
+        let viewport = Rect::from_min_size(egui::Pos2::ZERO, vec2(960.0, 520.0));
+        input.screen_rect = Some(viewport);
+        let mut output = ctx.run_ui(input, |ui| {
+            egui::CentralPanel::default().show(ui, |ui| {
+                app.show_two_pane(ui, "This computer");
+            });
+        });
+        output.textures_delta.clear();
+        output.shapes
+    }
+
+    fn find_text_center(shapes: &[egui::epaint::ClippedShape], needle: &str) -> egui::Pos2 {
+        shapes
+            .iter()
+            .find_map(|s| match &s.shape {
+                egui::Shape::Text(t) if t.galley.job.text == needle => {
+                    Some(t.pos + t.galley.size() * 0.5)
+                }
+                _ => None,
+            })
+            .unwrap_or_else(|| panic!("could not find text {needle:?}"))
+    }
+
+    #[test]
+    fn drag_local_file_to_remote_subfolder_starts_send_transfer() {
+        let (ctx, mut app) = make_drag_test_app();
+        let shapes = run_two_pane_frame(&ctx, &mut app, egui::RawInput::default());
+        let src = find_text_center(&shapes, "intro.mp4");
+        let dst_folder = find_text_center(&shapes, "2026/");
+
+        // Press primary button on intro.mp4.
+        let _ = run_two_pane_frame(
+            &ctx,
+            &mut app,
+            egui::RawInput {
+                events: vec![
+                    egui::Event::PointerMoved(src),
+                    egui::Event::PointerButton {
+                        pos: src,
+                        button: egui::PointerButton::Primary,
+                        pressed: true,
+                        modifiers: egui::Modifiers::NONE,
+                    },
+                ],
+                ..Default::default()
+            },
+        );
+        // Drag past threshold over the remote subfolder 2026/.
+        let _ = run_two_pane_frame(
+            &ctx,
+            &mut app,
+            egui::RawInput {
+                events: vec![egui::Event::PointerMoved(dst_folder)],
+                ..Default::default()
+            },
+        );
+        // Hovering over 2026/ on the active drag frame shows the destination badge.
+        let shapes = run_two_pane_frame(
+            &ctx,
+            &mut app,
+            egui::RawInput {
+                events: vec![egui::Event::PointerMoved(dst_folder)],
+                ..Default::default()
+            },
+        );
+        let drag = app
+            .two_pane
+            .as_ref()
+            .and_then(|b| b.drag.as_ref())
+            .expect("drag should be active");
+        assert!(drag.active);
+        assert_eq!(drag.items, vec!["intro.mp4"]);
+        let texts: Vec<String> = shapes
+            .iter()
+            .filter_map(|s| match &s.shape {
+                egui::Shape::Text(t) => Some(t.galley.job.text.clone()),
+                _ => None,
+            })
+            .collect();
+        assert!(
+            texts.iter().any(|t| t == "Send to room-pc · 2026"),
+            "drag badge should show destination subfolder: {texts:?}"
+        );
+
+        // Release over 2026/ to trigger send.
+        let _ = run_two_pane_frame(
+            &ctx,
+            &mut app,
+            egui::RawInput {
+                events: vec![
+                    egui::Event::PointerMoved(dst_folder),
+                    egui::Event::PointerButton {
+                        pos: dst_folder,
+                        button: egui::PointerButton::Primary,
+                        pressed: false,
+                        modifiers: egui::Modifiers::NONE,
+                    },
+                ],
+                ..Default::default()
+            },
+        );
+        assert!(app.two_pane.as_ref().unwrap().drag.is_none());
+        assert_eq!(app.sessions.len(), 1);
+        let status = app.sessions[0].proc.status();
+        let transfer = status.transfer.as_ref().expect("transfer status");
+        assert!(!transfer.pull);
+        assert_eq!(transfer.items, vec!["intro.mp4"]);
+        assert_eq!(transfer.destination, r"D:\Photos\2026");
+        for s in &mut app.sessions {
+            s.proc.stop();
+        }
+    }
+
+    #[test]
+    fn drag_selected_remote_files_to_local_pane_starts_get_and_clears_selection() {
+        let (ctx, mut app) = make_drag_test_app();
+        {
+            let remote = &mut app.two_pane.as_mut().unwrap().remote;
+            remote.selected.insert("sunset.jpg".into());
+            remote.selected.insert("beach.jpg".into());
+        }
+        let shapes = run_two_pane_frame(&ctx, &mut app, egui::RawInput::default());
+        let src = find_text_center(&shapes, "sunset.jpg");
+        let dst = find_text_center(&shapes, "notes.txt");
+
+        let _ = run_two_pane_frame(
+            &ctx,
+            &mut app,
+            egui::RawInput {
+                events: vec![
+                    egui::Event::PointerMoved(src),
+                    egui::Event::PointerButton {
+                        pos: src,
+                        button: egui::PointerButton::Primary,
+                        pressed: true,
+                        modifiers: egui::Modifiers::NONE,
+                    },
+                ],
+                ..Default::default()
+            },
+        );
+        let _ = run_two_pane_frame(
+            &ctx,
+            &mut app,
+            egui::RawInput {
+                events: vec![egui::Event::PointerMoved(dst)],
+                ..Default::default()
+            },
+        );
+        let _ = run_two_pane_frame(
+            &ctx,
+            &mut app,
+            egui::RawInput {
+                events: vec![
+                    egui::Event::PointerMoved(dst),
+                    egui::Event::PointerButton {
+                        pos: dst,
+                        button: egui::PointerButton::Primary,
+                        pressed: false,
+                        modifiers: egui::Modifiers::NONE,
+                    },
+                ],
+                ..Default::default()
+            },
+        );
+        assert!(app.two_pane.as_ref().unwrap().remote.selected.is_empty());
+        assert_eq!(app.sessions.len(), 1);
+        let status = app.sessions[0].proc.status();
+        let transfer = status.transfer.as_ref().expect("transfer status");
+        assert!(transfer.pull);
+        assert_eq!(transfer.items, vec!["beach.jpg", "sunset.jpg"]);
+        assert_eq!(transfer.destination, "/home/wong/Videos");
+        for s in &mut app.sessions {
+            s.proc.stop();
+        }
+    }
+
+    #[test]
+    fn escape_cancels_active_file_drag_without_closing_browser() {
+        let (ctx, mut app) = make_drag_test_app();
+        let shapes = run_two_pane_frame(&ctx, &mut app, egui::RawInput::default());
+        let src = find_text_center(&shapes, "intro.mp4");
+        let mid = src + vec2(40.0, 0.0);
+
+        let _ = run_two_pane_frame(
+            &ctx,
+            &mut app,
+            egui::RawInput {
+                events: vec![
+                    egui::Event::PointerMoved(src),
+                    egui::Event::PointerButton {
+                        pos: src,
+                        button: egui::PointerButton::Primary,
+                        pressed: true,
+                        modifiers: egui::Modifiers::NONE,
+                    },
+                ],
+                ..Default::default()
+            },
+        );
+        let _ = run_two_pane_frame(
+            &ctx,
+            &mut app,
+            egui::RawInput {
+                events: vec![egui::Event::PointerMoved(mid)],
+                ..Default::default()
+            },
+        );
+        assert!(app.two_pane.as_ref().unwrap().drag.is_some());
+
+        let _ = run_two_pane_frame(
+            &ctx,
+            &mut app,
+            egui::RawInput {
+                events: vec![egui::Event::Key {
+                    key: egui::Key::Escape,
+                    physical_key: None,
+                    pressed: true,
+                    repeat: false,
+                    modifiers: egui::Modifiers::NONE,
+                }],
+                ..Default::default()
+            },
+        );
+        assert!(app.two_pane.is_some());
+        assert!(app.two_pane.as_ref().unwrap().drag.is_none());
+        assert!(app.sessions.is_empty());
+    }
+
+    #[test]
+    fn os_file_hover_and_drop_on_remote_subfolder_targets_subfolder() {
+        let (ctx, mut app) = make_drag_test_app();
+        let shapes = run_two_pane_frame(&ctx, &mut app, egui::RawInput::default());
+        let dst_folder = find_text_center(&shapes, "2026/");
+
+        // Hover an external OS file over the remote subfolder 2026/.
+        let _ = run_two_pane_frame(
+            &ctx,
+            &mut app,
+            egui::RawInput {
+                events: vec![egui::Event::PointerMoved(dst_folder)],
+                hovered_files: vec![egui::HoveredFile {
+                    path: Some(std::path::PathBuf::from("/tmp/sample.txt")),
+                    mime: String::new(),
+                }],
+                ..Default::default()
+            },
+        );
+        assert_eq!(
+            app.two_pane
+                .as_ref()
+                .unwrap()
+                .last_os_drop_subfolder
+                .as_deref(),
+            Some("2026")
+        );
+
+        #[derive(Debug)]
+        struct TestDroppedFile(std::path::PathBuf);
+        impl egui::DroppedFile for TestDroppedFile {
+            fn path(&self) -> &std::path::Path {
+                &self.0
+            }
+
+            fn bytes(&self) -> Result<Vec<u8>, String> {
+                Ok(Vec::new())
+            }
+        }
+
+        // Drop the file (even without a pointer move event on the drop frame).
+        let _ = run_two_pane_frame(
+            &ctx,
+            &mut app,
+            egui::RawInput {
+                dropped_files: vec![std::sync::Arc::new(TestDroppedFile(
+                    std::path::PathBuf::from("/tmp/sample.txt"),
+                ))],
+                ..Default::default()
+            },
+        );
+        assert_eq!(app.sessions.len(), 1);
+        let status = app.sessions[0].proc.status();
+        let transfer = status.transfer.as_ref().expect("transfer status");
+        assert!(!transfer.pull);
+        assert_eq!(transfer.items, vec!["sample.txt"]);
+        assert_eq!(transfer.destination, r"D:\Photos\2026");
+        for s in &mut app.sessions {
+            s.proc.stop();
+        }
+    }
+
+    #[test]
+    fn drag_released_on_same_pane_does_not_start_transfer() {
+        let (ctx, mut app) = make_drag_test_app();
+        let shapes = run_two_pane_frame(&ctx, &mut app, egui::RawInput::default());
+        let src = find_text_center(&shapes, "intro.mp4");
+        let same_pane = find_text_center(&shapes, "notes.txt");
+
+        let _ = run_two_pane_frame(
+            &ctx,
+            &mut app,
+            egui::RawInput {
+                events: vec![
+                    egui::Event::PointerMoved(src),
+                    egui::Event::PointerButton {
+                        pos: src,
+                        button: egui::PointerButton::Primary,
+                        pressed: true,
+                        modifiers: egui::Modifiers::NONE,
+                    },
+                ],
+                ..Default::default()
+            },
+        );
+        let _ = run_two_pane_frame(
+            &ctx,
+            &mut app,
+            egui::RawInput {
+                events: vec![egui::Event::PointerMoved(same_pane)],
+                ..Default::default()
+            },
+        );
+        let _ = run_two_pane_frame(
+            &ctx,
+            &mut app,
+            egui::RawInput {
+                events: vec![
+                    egui::Event::PointerMoved(same_pane),
+                    egui::Event::PointerButton {
+                        pos: same_pane,
+                        button: egui::PointerButton::Primary,
+                        pressed: false,
+                        modifiers: egui::Modifiers::NONE,
+                    },
+                ],
+                ..Default::default()
+            },
+        );
+        assert!(app.two_pane.as_ref().unwrap().drag.is_none());
+        assert!(app.sessions.is_empty());
     }
 }

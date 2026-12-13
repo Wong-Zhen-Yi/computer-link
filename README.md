@@ -500,10 +500,12 @@ window acts on it.
   badge in the pane header), and clickable path. Double-click a folder to open
   it, or use the checkboxes to select several files and folders. Sort by
   clicking a column header or using **Sort** when some columns are hidden. The
-  panes stack in narrow windows. **Send** and **Get** copy into the folder open
-  on the other pane, shown beneath the selection, skipping already-identical
-  files and replacing differing copies in place (`--replace`) so both folders
-  converge to a 100% match. Click **Sync** in the header to merge both folders
+  panes stack in narrow windows. **Send** and **Get** (or dragging files and
+  folders directly from one pane onto the other pane or onto a subfolder, or
+  dropping files from your OS file manager onto the window) copy into the target
+  folder, skipping already-identical files and replacing differing copies in
+  place (`--replace`) so both folders converge to a 100% match. Press Esc to
+  cancel an in-flight drag. Click **Sync** in the header to merge both folders
   right away (keeping all files from both sides, matching by relative path and
   byte size in a single pass with no hashing or post-sync verify pass). Numbered
   files like `IMG (1).jpg` count as ordinary files, and Computer Link remembers

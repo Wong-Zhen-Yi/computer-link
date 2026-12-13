@@ -85,8 +85,9 @@ impl Gui {
                         .show(ui, |ui| {
                             let hint = if reachable {
                                 format!(
-                                    "No active transfers. Browse {me} and {target} side by side \
-                                     to send, get, or sync folders."
+                                    "No active transfers. Drop files here to send to {target}, \
+                                     or browse {me} and {target} side by side to drag, send, \
+                                     get, or sync folders."
                                 )
                             } else {
                                 "No active transfers. Select an online hosting device to browse \
