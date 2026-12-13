@@ -10,10 +10,11 @@ use eframe::egui::{
 
 use super::sync_panel::format_audit_pill;
 use super::{
-    ACTIVITY_ROW_HEIGHT, Column, CrossPaneMatch, FILE_ROW_HEIGHT, Navigation, PANE_GAP, PaneAction,
-    PaneEntry, PaneState, RemoteOverlay, SPEED_PRESETS_MBPS, STACK_BELOW, active_drive_path,
-    collect_remote_overlays, compare_panes_with_maps, drive_chip, drive_label, find_overlay,
-    is_drive_place, join_remote, place_name, split_breadcrumbs,
+    ACTIVITY_ROW_HEIGHT, ActivePane, Column, CrossPaneMatch, FILE_ROW_HEIGHT, Navigation, PANE_GAP,
+    PaneAction, PaneEntry, PaneState, RemoteOverlay, SPEED_PRESETS_MBPS, STACK_BELOW,
+    active_drive_path, collect_remote_overlays, compare_panes_with_maps, contains_ignore_case,
+    drive_chip, drive_label, find_overlay, is_drive_place, join_remote, looks_like_path,
+    place_name, split_breadcrumbs,
 };
 use crate::gui::widgets::{self, Button, Icon, Kind};
 use crate::gui::{Gui, TransferStatus, format_speed_limit_arg, open_in_file_manager, theme};
@@ -26,14 +27,74 @@ impl Gui {
                 .two_pane
                 .as_ref()
                 .is_some_and(|b| b.local.editing_path || b.remote.editing_path);
+            let filtering = self
+                .two_pane
+                .as_ref()
+                .is_some_and(|b| !b.local.filter.is_empty() || !b.remote.filter.is_empty());
             if editing {
                 if let Some(b) = &mut self.two_pane {
                     b.local.editing_path = false;
+                    b.local.focus_path_edit = false;
                     b.remote.editing_path = false;
+                    b.remote.focus_path_edit = false;
+                }
+            } else if filtering {
+                if let Some(b) = &mut self.two_pane {
+                    b.local.filter.clear();
+                    b.local.last_clicked = None;
+                    b.remote.filter.clear();
+                    b.remote.last_clicked = None;
                 }
             } else {
                 self.two_pane = None;
                 return;
+            }
+        }
+
+        // Ctrl/Cmd+F or typing a filename directly focuses and feeds the active pane's search box
+        // so the user never has to click an Edit button before typing.
+        if !self.folder_sync.popup_open
+            && !ui.ctx().egui_wants_keyboard_input()
+            && let Some(browser) = &mut self.two_pane
+        {
+            let target_side = browser.last_hovered_pane.unwrap_or(browser.active_pane);
+            let focus_shortcut =
+                ui.input_mut(|i| i.consume_key(egui::Modifiers::COMMAND, egui::Key::F));
+            if focus_shortcut {
+                browser.active_pane = target_side;
+                let pane = match target_side {
+                    ActivePane::Local => &mut browser.local,
+                    ActivePane::Remote => &mut browser.remote,
+                };
+                if pane.list.is_some() {
+                    pane.focus_filter = true;
+                }
+            } else {
+                let typed: String = ui.input(|i| {
+                    if i.modifiers.ctrl || i.modifiers.command || i.modifiers.alt {
+                        return String::new();
+                    }
+                    i.events
+                        .iter()
+                        .filter_map(|ev| match ev {
+                            egui::Event::Text(text) => Some(text.as_str()),
+                            _ => None,
+                        })
+                        .filter(|text| !text.chars().all(|c| c.is_control()))
+                        .collect()
+                });
+                if !typed.trim().is_empty() {
+                    browser.active_pane = target_side;
+                    let pane = match target_side {
+                        ActivePane::Local => &mut browser.local,
+                        ActivePane::Remote => &mut browser.remote,
+                    };
+                    if pane.list.is_some() {
+                        pane.filter.push_str(&typed);
+                        pane.last_clicked = None;
+                        pane.focus_filter = true;
+                    }
+                }
             }
         }
 
@@ -452,6 +513,18 @@ impl Gui {
                 send_selected = local_action.transfer_selected;
                 remote_nav = remote_action.nav;
                 get_selected = remote_action.transfer_selected;
+                if local_action.interacted {
+                    browser.active_pane = ActivePane::Local;
+                } else if remote_action.interacted {
+                    browser.active_pane = ActivePane::Remote;
+                }
+                browser.last_hovered_pane = if local_action.hovered {
+                    Some(ActivePane::Local)
+                } else if remote_action.hovered {
+                    Some(ActivePane::Remote)
+                } else {
+                    None
+                };
             };
             let mut render = |ui: &mut Ui| {
                 if stacked {
@@ -736,7 +809,8 @@ pub(super) fn show_pane(
 
         widgets::rule(ui);
 
-        // Path breadcrumb bar (click to edit path directly, or click any segment).
+        // Path breadcrumb bar (click any parent segment to jump there, or click the
+        // current folder / empty space to type a folder path directly).
         egui::Frame::new()
             .inner_margin(Margin::symmetric(12, 6))
             .show(ui, |ui| {
@@ -757,16 +831,33 @@ pub(super) fn show_pane(
                             nav = Some(Navigation::default());
                         }
                         let go_btn = Button::new("Go").height(24.0);
-                        let w = ui.available_width() - go_btn.width(ui) - 6.0;
+                        let cancel_btn = pane
+                            .list
+                            .is_some()
+                            .then(|| Button::icon_only(Icon::Close, "Cancel").height(24.0));
+                        let cancel_w = cancel_btn
+                            .as_ref()
+                            .map_or(0.0, |b| b.width(ui) + ui.spacing().item_spacing.x);
+                        let w = ui.available_width() - go_btn.width(ui) - cancel_w - 6.0;
+                        let path_id = egui::Id::unique((id, "path_edit"));
                         let edit = ui
                             .add(
                                 egui::TextEdit::singleline(&mut pane.typed)
+                                    .id(path_id)
                                     .hint_text("Folder path")
                                     .font(theme::mono(12.0))
                                     .desired_width(w.max(60.0))
                                     .margin(Margin::symmetric(6, 3)),
                             )
                             .accessible_name("Folder path");
+                        if pane.focus_path_edit {
+                            edit.request_focus();
+                            set_text_cursor_end(ui.ctx(), path_id, &pane.typed);
+                            pane.focus_path_edit = false;
+                        }
+                        if edit.has_focus() || edit.clicked() {
+                            action.interacted = true;
+                        }
                         let enter =
                             edit.lost_focus() && ui.input(|i| i.key_pressed(egui::Key::Enter));
                         if ui.add_enabled(!loading, go_btn).clicked() || !loading && enter {
@@ -774,61 +865,83 @@ pub(super) fn show_pane(
                             let trimmed = pane.typed.trim().to_owned();
                             nav = Some(Navigation::to((!trimmed.is_empty()).then_some(trimmed)));
                         }
+                        if let Some(cancel) = cancel_btn
+                            && ui.add(cancel).clicked()
+                        {
+                            pane.editing_path = false;
+                        }
                     });
                 } else if let Some(path) = pane.current_path().map(str::to_owned) {
                     ui.horizontal(|ui| {
                         ui.set_width(ui.available_width());
                         ui.spacing_mut().item_spacing.x = 2.0;
-                        ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                            let edit = ui
-                                .add(Button::new("Edit").kind(Kind::Ghost).height(24.0))
-                                .on_hover_text("Type a folder path");
-                            if edit.clicked() {
+                        let crumbs = split_breadcrumbs(&path);
+                        let total = crumbs.len();
+                        let start = total.saturating_sub(4);
+                        if start > 0 {
+                            ui.label(
+                                RichText::new("… /")
+                                    .font(theme::mono(12.0))
+                                    .color(theme::FAINT),
+                            );
+                        }
+                        for (idx, (label, target_path)) in
+                            crumbs.into_iter().enumerate().skip(start)
+                        {
+                            if idx > start {
+                                ui.label(
+                                    RichText::new("/")
+                                        .font(theme::mono(12.0))
+                                        .color(theme::FAINT),
+                                );
+                            }
+                            let is_last = idx + 1 == total;
+                            let color = if is_last { theme::TEXT } else { theme::MUTED };
+                            let tip = if is_last {
+                                format!("{target_path}\nClick to type a folder path")
+                            } else {
+                                target_path.clone()
+                            };
+                            let resp = ui
+                                .add(
+                                    egui::Label::new(
+                                        RichText::new(label).font(theme::mono(12.0)).color(color),
+                                    )
+                                    .truncate()
+                                    .sense(Sense::click()),
+                                )
+                                .on_hover_cursor(if is_last {
+                                    CursorIcon::Text
+                                } else {
+                                    CursorIcon::PointingHand
+                                })
+                                .on_hover_text(tip);
+                            if resp.clicked() {
+                                action.interacted = true;
+                                if is_last {
+                                    pane.typed = path.clone();
+                                    pane.editing_path = true;
+                                    pane.focus_path_edit = true;
+                                } else {
+                                    nav = Some(Navigation::to(Some(target_path)));
+                                }
+                            }
+                        }
+                        let rest_w = ui.available_width();
+                        if rest_w > 4.0 {
+                            let (_, rest) =
+                                ui.allocate_exact_size(vec2(rest_w, 22.0), Sense::click());
+                            if rest
+                                .on_hover_cursor(CursorIcon::Text)
+                                .on_hover_text("Click to type a folder path")
+                                .clicked()
+                            {
+                                action.interacted = true;
                                 pane.typed = path.clone();
                                 pane.editing_path = true;
+                                pane.focus_path_edit = true;
                             }
-                            ui.with_layout(Layout::left_to_right(Align::Center), |ui| {
-                                ui.spacing_mut().item_spacing.x = 2.0;
-                                let crumbs = split_breadcrumbs(&path);
-                                let total = crumbs.len();
-                                let start = total.saturating_sub(4);
-                                if start > 0 {
-                                    ui.label(
-                                        RichText::new("… /")
-                                            .font(theme::mono(12.0))
-                                            .color(theme::FAINT),
-                                    );
-                                }
-                                for (idx, (label, target_path)) in
-                                    crumbs.into_iter().enumerate().skip(start)
-                                {
-                                    if idx > start {
-                                        ui.label(
-                                            RichText::new("/")
-                                                .font(theme::mono(12.0))
-                                                .color(theme::FAINT),
-                                        );
-                                    }
-                                    let is_last = idx + 1 == total;
-                                    let color = if is_last { theme::TEXT } else { theme::MUTED };
-                                    let resp = ui
-                                        .add(
-                                            egui::Label::new(
-                                                RichText::new(label)
-                                                    .font(theme::mono(12.0))
-                                                    .color(color),
-                                            )
-                                            .truncate()
-                                            .sense(Sense::click()),
-                                        )
-                                        .on_hover_cursor(CursorIcon::PointingHand)
-                                        .on_hover_text(&target_path);
-                                    if resp.clicked() && !is_last {
-                                        nav = Some(Navigation::to(Some(target_path)));
-                                    }
-                                }
-                            });
-                        });
+                        }
                     });
                 }
             });
@@ -906,6 +1019,78 @@ pub(super) fn show_pane(
             widgets::rule(ui);
         }
 
+        // Inline file search bar (always ready for typing, no Edit button required).
+        let mut search_enter = false;
+        if pane.list.is_some() {
+            egui::Frame::new()
+                .inner_margin(Margin::symmetric(10, 4))
+                .show(ui, |ui| {
+                    egui::Frame::new()
+                        .fill(theme::BG)
+                        .stroke(Stroke::new(1.0, theme::LINE_STRONG))
+                        .corner_radius(6.0)
+                        .inner_margin(Margin::symmetric(8, 3))
+                        .show(ui, |ui| {
+                            ui.horizontal(|ui| {
+                                ui.spacing_mut().interact_size.y = 18.0;
+                                ui.set_height(20.0);
+                                widgets::icon(ui, Icon::Search, 14.0, theme::FAINT);
+                                let clear =
+                                    Button::icon_only(Icon::Close, "Clear search").height(20.0);
+                                let trailing = if pane.filter.is_empty() {
+                                    0.0
+                                } else {
+                                    clear.width(ui) + ui.spacing().item_spacing.x
+                                };
+                                let width = (ui.available_width() - trailing).max(40.0);
+                                let search_id = egui::Id::unique((id, "file_search"));
+                                let search = ui
+                                    .add(
+                                        egui::TextEdit::singleline(&mut pane.filter)
+                                            .id(search_id)
+                                            .hint_text("Search files")
+                                            .frame(egui::Frame::NONE)
+                                            .margin(Margin::ZERO)
+                                            .min_size(vec2(0.0, 18.0))
+                                            .align(Align2::LEFT_CENTER)
+                                            .desired_width(width),
+                                    )
+                                    .accessible_name("Search files");
+                                if pane.focus_filter {
+                                    search.request_focus();
+                                    set_text_cursor_end(ui.ctx(), search_id, &pane.filter);
+                                    pane.focus_filter = false;
+                                }
+                                if search.changed() {
+                                    pane.last_clicked = None;
+                                    action.interacted = true;
+                                }
+                                if search.has_focus() || search.clicked() {
+                                    action.interacted = true;
+                                }
+                                if !pane.filter.is_empty() && ui.add(clear).clicked() {
+                                    pane.filter.clear();
+                                    pane.last_clicked = None;
+                                    search.request_focus();
+                                    action.interacted = true;
+                                }
+                                if search.lost_focus()
+                                    && ui.input(|i| i.key_pressed(egui::Key::Escape))
+                                {
+                                    pane.filter.clear();
+                                    pane.last_clicked = None;
+                                }
+                                if search.lost_focus()
+                                    && ui.input(|i| i.key_pressed(egui::Key::Enter))
+                                {
+                                    search_enter = true;
+                                }
+                            });
+                        });
+                });
+            widgets::rule(ui);
+        }
+
         let show_type = ui.available_width() >= 340.0;
         let show_date = ui.available_width() >= 455.0;
         ui.horizontal(|ui| {
@@ -967,17 +1152,47 @@ pub(super) fn show_pane(
 
         // Scrollable file & folder list.
         let list_height = (ui.available_height() - 61.0).max(66.0);
-        let entries = pane.entries();
+        let filter_query = pane.filter.trim().to_owned();
+        let total_entries = pane.entry_count();
+        let entries = pane.filtered_entries();
         let entry_names: Vec<String> = entries.iter().map(|e| e.name.clone()).collect();
         let mut clicked_row: Option<(usize, bool, bool)> = None;
         let mut open_dir: Option<String> = None;
+
+        if search_enter && !filter_query.is_empty() && !loading {
+            if looks_like_path(&filter_query) {
+                nav = Some(Navigation::to(Some(filter_query.clone())));
+            } else if let Some(exact_dir) = entries
+                .iter()
+                .find(|e| e.is_dir && e.name.eq_ignore_ascii_case(&filter_query))
+            {
+                open_dir = Some(exact_dir.name.clone());
+            } else if entries.len() == 1 {
+                if entries[0].is_dir {
+                    open_dir = Some(entries[0].name.clone());
+                } else {
+                    pane.selected.clear();
+                    pane.selected.insert(entries[0].name.clone());
+                    pane.last_clicked = Some(0);
+                }
+            }
+        }
+
+        let ghost_overlays: Vec<&(String, RemoteOverlay)> = overlays
+            .iter()
+            .filter(|(name, _)| {
+                let clean = name.trim_end_matches('/');
+                contains_ignore_case(clean, &filter_query)
+                    && !entries.iter().any(|e| e.name == clean)
+            })
+            .collect();
 
         let scroll = egui::ScrollArea::vertical()
             .id_salt(id)
             .min_scrolled_height(list_height)
             .max_height(list_height)
             .auto_shrink([false, false]);
-        if loading || (entries.is_empty() && overlays.is_empty()) {
+        if loading || (entries.is_empty() && ghost_overlays.is_empty()) {
             scroll.show(ui, |ui| {
                 ui.spacing_mut().item_spacing.y = 0.0;
                 if loading {
@@ -986,6 +1201,23 @@ pub(super) fn show_pane(
                         ui.add_space(12.0);
                         ui.add(widgets::Spinner::default());
                         ui.label(RichText::new("Reading folder…").color(theme::MUTED));
+                    });
+                } else if !filter_query.is_empty() {
+                    ui.add_space(10.0);
+                    ui.horizontal_wrapped(|ui| {
+                        ui.add_space(12.0);
+                        ui.label(
+                            RichText::new(format!("No items match \"{filter_query}\"."))
+                                .color(theme::MUTED),
+                        );
+                        if ui
+                            .add(Button::new("Clear search").kind(Kind::Ghost).height(24.0))
+                            .clicked()
+                        {
+                            pane.filter.clear();
+                            pane.last_clicked = None;
+                            pane.focus_filter = true;
+                        }
                     });
                 } else {
                     ui.add_space(10.0);
@@ -1004,13 +1236,6 @@ pub(super) fn show_pane(
                 }
             });
         } else {
-            let ghost_overlays: Vec<&(String, RemoteOverlay)> = overlays
-                .iter()
-                .filter(|(name, _)| {
-                    let clean = name.trim_end_matches('/');
-                    !entries.iter().any(|e| e.name == clean)
-                })
-                .collect();
             let total_rows = entries.len() + ghost_overlays.len();
             scroll.show_rows(ui, FILE_ROW_HEIGHT, total_rows, |ui, row_range| {
                 ui.spacing_mut().item_spacing.y = 0.0;
@@ -1141,11 +1366,13 @@ pub(super) fn show_pane(
                             base
                         }
                     } else {
-                        let total = entries.len();
-                        let count_text = if total == 1 {
+                        let shown = entries.len();
+                        let count_text = if !filter_query.is_empty() {
+                            format!("{shown} of {total_entries} items")
+                        } else if shown == 1 {
                             "1 item".to_owned()
                         } else {
-                            format!("{total} items")
+                            format!("{shown} items")
                         };
                         if let Some(free) = free_space {
                             format!("{count_text} · {} free", crate::transfer::size(free))
@@ -1227,10 +1454,29 @@ pub(super) fn show_pane(
                     .on_hover_text(target);
                 });
         }
+        let pane_rect = ui.max_rect();
+        if ui.rect_contains_pointer(pane_rect) {
+            action.hovered = true;
+            if ui.input(|i| i.pointer.any_pressed()) {
+                action.interacted = true;
+            }
+        }
+        if clicked_row.is_some() || nav.is_some() {
+            action.interacted = true;
+        }
     });
 
     action.nav = nav;
     action
+}
+
+fn set_text_cursor_end(ctx: &egui::Context, id: egui::Id, text: &str) {
+    let mut state = egui::text_edit::TextEditState::load(ctx, id).unwrap_or_default();
+    let end = egui::text::CCursor::new(text.chars().count());
+    state
+        .cursor
+        .set_char_range(Some(egui::text::CCursorRange::one(end)));
+    state.store(ctx, id);
 }
 
 #[allow(clippy::too_many_arguments)]

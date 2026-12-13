@@ -86,6 +86,13 @@ impl Navigation {
     }
 }
 
+#[derive(Clone, Copy, Default, PartialEq, Eq)]
+pub(super) enum ActivePane {
+    #[default]
+    Local,
+    Remote,
+}
+
 #[derive(Default)]
 pub(super) struct PaneState {
     list: Option<FolderList>,
@@ -95,7 +102,10 @@ pub(super) struct PaneState {
     last_clicked: Option<usize>,
     error: Option<String>,
     editing_path: bool,
+    focus_path_edit: bool,
     typed: String,
+    filter: String,
+    focus_filter: bool,
     history: Vec<String>,
     history_position: usize,
     sort: Column,
@@ -114,6 +124,36 @@ fn cmp_ignore_case(a: &str, b: &str) -> std::cmp::Ordering {
     } else {
         a.to_lowercase().cmp(&b.to_lowercase())
     }
+}
+
+pub(super) fn contains_ignore_case(haystack: &str, needle: &str) -> bool {
+    if needle.is_empty() {
+        return true;
+    }
+    if haystack.is_ascii() && needle.is_ascii() {
+        let h = haystack.as_bytes();
+        let n = needle.as_bytes();
+        if n.len() > h.len() {
+            return false;
+        }
+        h.windows(n.len()).any(|w| w.eq_ignore_ascii_case(n))
+    } else {
+        haystack.to_lowercase().contains(&needle.to_lowercase())
+    }
+}
+
+pub(super) fn looks_like_path(input: &str) -> bool {
+    let trimmed = input.trim();
+    if trimmed.is_empty() {
+        return false;
+    }
+    let bytes = trimmed.as_bytes();
+    trimmed.starts_with('/')
+        || trimmed.starts_with('\\')
+        || trimmed.starts_with('~')
+        || trimmed.contains('/')
+        || trimmed.contains('\\')
+        || (bytes.len() >= 2 && bytes[0].is_ascii_alphabetic() && bytes[1] == b':')
 }
 
 impl PaneState {
@@ -156,6 +196,19 @@ impl PaneState {
         out
     }
 
+    fn entry_count(&self) -> usize {
+        self.list.as_ref().map_or(0, |l| l.folders.len()) + self.files.len()
+    }
+
+    fn filtered_entries(&self) -> Vec<PaneEntry> {
+        let query = self.filter.trim();
+        let mut out = self.entries();
+        if !query.is_empty() {
+            out.retain(|entry| contains_ignore_case(&entry.name, query));
+        }
+        out
+    }
+
     fn sort_by(&mut self, column: Column) {
         self.descending = self.sort == column && !self.descending;
         self.sort = column;
@@ -187,10 +240,12 @@ impl PaneState {
 
     fn apply_listing(&mut self, result: DirResult, nav: Navigation) {
         self.editing_path = false;
+        self.focus_path_edit = false;
         match result {
             Ok((list, files, dates)) => {
                 if self.current_path() != Some(&list.path) {
                     self.selected.clear();
+                    self.filter.clear();
                 } else {
                     self.selected.retain(|name| {
                         list.folders.contains(name)
@@ -272,6 +327,8 @@ impl FolderComparison {
 pub(super) struct PaneAction {
     nav: Option<Navigation>,
     transfer_selected: bool,
+    interacted: bool,
+    hovered: bool,
 }
 
 /// State for the split two-pane file browser.
@@ -279,6 +336,8 @@ pub(in crate::gui) struct TwoPaneBrowser {
     pub(in crate::gui) device: String,
     local: PaneState,
     remote: PaneState,
+    active_pane: ActivePane,
+    last_hovered_pane: Option<ActivePane>,
     remote_pending: Option<(Navigation, BgTask<DirResult>)>,
     /// Silent background refresh of the remote folder (updates newly mounted
     /// drives and files without showing the loading spinner).
@@ -307,6 +366,8 @@ impl TwoPaneBrowser {
             device,
             local: PaneState::default(),
             remote: PaneState::default(),
+            active_pane: ActivePane::Local,
+            last_hovered_pane: None,
             remote_pending: None,
             remote_bg_refresh: None,
             last_local_drive_poll: Some(now),
@@ -334,6 +395,7 @@ impl TwoPaneBrowser {
         nav: Navigation,
     ) {
         self.remote.editing_path = false;
+        self.remote.focus_path_edit = false;
         self.remote_bg_refresh = None;
         self.last_remote_drive_poll = Some(Instant::now());
         let path = nav.path.clone();
@@ -1591,5 +1653,275 @@ mod tests {
         assert!(cancel.load(Ordering::Relaxed));
         let (pill, _) = app.folder_sync.running_pill().unwrap();
         assert_eq!(pill, "Cancelling…");
+    }
+
+    #[test]
+    fn file_search_helpers_match_case_insensitively_and_detect_paths() {
+        assert!(contains_ignore_case("Intro_Final.MP4", "intro"));
+        assert!(contains_ignore_case("Intro_Final.MP4", "MP4"));
+        assert!(contains_ignore_case("Intro_Final.MP4", ""));
+        assert!(!contains_ignore_case("hi", "longer"));
+        assert!(contains_ignore_case("Café.txt", "café"));
+
+        assert!(looks_like_path("/home/wong/Downloads"));
+        assert!(looks_like_path("~/Documents"));
+        assert!(looks_like_path(r"D:\Photos"));
+        assert!(looks_like_path("C:"));
+        assert!(looks_like_path("sub/folder"));
+        assert!(!looks_like_path("report.pdf"));
+        assert!(!looks_like_path("   "));
+    }
+
+    #[test]
+    fn pane_filter_clears_on_folder_change_and_survives_same_folder_refresh() {
+        let mut pane = PaneState::default();
+        let make = |path: &str| {
+            Ok((
+                FolderList {
+                    path: path.into(),
+                    parent: Some("/home/wong".into()),
+                    folders: vec!["renders".into()],
+                    places: vec!["/home/wong".into()],
+                },
+                crate::proto::FolderFiles {
+                    files: vec![
+                        RemoteFile {
+                            name: "intro.mp4".into(),
+                            bytes: 100,
+                        },
+                        RemoteFile {
+                            name: "notes.txt".into(),
+                            bytes: 50,
+                        },
+                    ],
+                },
+                FolderDates::default(),
+            ))
+        };
+        pane.apply_listing(make("/home/wong/Videos"), Navigation::default());
+        pane.filter = "intro".into();
+        let filtered = pane.filtered_entries();
+        assert_eq!(filtered.len(), 1);
+        assert_eq!(filtered[0].name, "intro.mp4");
+
+        // Same-folder refresh keeps the active filter.
+        pane.apply_listing(
+            make("/home/wong/Videos"),
+            Navigation::to(Some("/home/wong/Videos".into())),
+        );
+        assert_eq!(pane.filter, "intro");
+
+        // Navigating to a different folder clears the filter.
+        pane.apply_listing(
+            make("/home/wong/Documents"),
+            Navigation::to(Some("/home/wong/Documents".into())),
+        );
+        assert!(pane.filter.is_empty());
+    }
+
+    #[test]
+    fn typing_directly_filters_files_without_clicking_edit_and_escape_clears_first() {
+        let ctx = egui::Context::default();
+        let mut app = Gui::new(&eframe::CreationContext::_new_kittest(ctx.clone())).unwrap();
+        theme::apply(&ctx);
+
+        let mut browser = TwoPaneBrowser::new("room-pc".into());
+        browser.local.list = Some(FolderList {
+            path: "/home/wong/Videos".into(),
+            parent: Some("/home/wong".into()),
+            folders: vec!["thumbs".into()],
+            places: vec!["/home/wong".into()],
+        });
+        browser.local.files = vec![
+            RemoteFile {
+                name: "intro.mp4".into(),
+                bytes: 1_000,
+            },
+            RemoteFile {
+                name: "notes.txt".into(),
+                bytes: 200,
+            },
+        ];
+        browser.remote.list = Some(FolderList {
+            path: r"D:\Photos".into(),
+            parent: Some(r"D:\".into()),
+            folders: vec![],
+            places: vec![r"D:\".into()],
+        });
+        browser.remote.files = vec![RemoteFile {
+            name: "sunset.jpg".into(),
+            bytes: 500,
+        }];
+        app.two_pane = Some(browser);
+
+        let viewport = Rect::from_min_size(egui::Pos2::ZERO, vec2(960.0, 520.0));
+        let run_frame = |app: &mut Gui, events: Vec<egui::Event>| {
+            let mut output = ctx.run_ui(
+                egui::RawInput {
+                    screen_rect: Some(viewport),
+                    events,
+                    ..Default::default()
+                },
+                |ui| {
+                    egui::CentralPanel::default().show(ui, |ui| {
+                        app.show_two_pane(ui, "This computer");
+                    });
+                },
+            );
+            output.textures_delta.clear();
+            output
+                .shapes
+                .iter()
+                .filter_map(|s| match &s.shape {
+                    egui::Shape::Text(t) => Some(t.galley.job.text.clone()),
+                    _ => None,
+                })
+                .collect::<Vec<_>>()
+        };
+
+        // Initial render has an inline Search files input and no Edit button.
+        let texts = run_frame(&mut app, vec![]);
+        assert!(
+            !texts.iter().any(|t| t == "Edit"),
+            "Edit button should not be required: {texts:?}"
+        );
+        assert!(
+            texts.iter().any(|t| t == "Search files"),
+            "missing inline search field: {texts:?}"
+        );
+
+        // Typing 'i' without focusing anything feeds the local pane's search box immediately.
+        let _ = run_frame(&mut app, vec![egui::Event::Text("i".into())]);
+        assert_eq!(app.two_pane.as_ref().unwrap().local.filter, "i");
+
+        // Next character appends in order because the search box now has focus with cursor at end.
+        let texts = run_frame(&mut app, vec![egui::Event::Text("n".into())]);
+        assert_eq!(app.two_pane.as_ref().unwrap().local.filter, "in");
+        assert!(texts.iter().any(|t| t == "intro.mp4"), "texts: {texts:?}");
+        assert!(
+            !texts.iter().any(|t| t == "notes.txt"),
+            "non-matching file should be hidden: {texts:?}"
+        );
+        assert!(
+            texts.iter().any(|t| t.contains("1 of 3 items")),
+            "footer should report filtered count: {texts:?}"
+        );
+
+        // First Escape clears the search without closing the file browser.
+        let _ = run_frame(
+            &mut app,
+            vec![egui::Event::Key {
+                key: egui::Key::Escape,
+                physical_key: None,
+                pressed: true,
+                repeat: false,
+                modifiers: egui::Modifiers::NONE,
+            }],
+        );
+        assert!(app.two_pane.is_some());
+        assert!(app.two_pane.as_ref().unwrap().local.filter.is_empty());
+
+        // Second Escape closes the file browser once no filter is active.
+        let _ = run_frame(
+            &mut app,
+            vec![egui::Event::Key {
+                key: egui::Key::Escape,
+                physical_key: None,
+                pressed: true,
+                repeat: false,
+                modifiers: egui::Modifiers::NONE,
+            }],
+        );
+        assert!(app.two_pane.is_none());
+    }
+
+    #[test]
+    fn search_enter_navigates_into_matching_folder_or_path_and_selects_unique_file() {
+        let ctx = egui::Context::default();
+        theme::apply(&ctx);
+        let mut pane = PaneState {
+            list: Some(FolderList {
+                path: "/home/wong/Videos".into(),
+                parent: Some("/home/wong".into()),
+                folders: vec!["thumbs".into()],
+                places: vec!["/home/wong".into()],
+            }),
+            files: vec![
+                RemoteFile {
+                    name: "intro.mp4".into(),
+                    bytes: 1_000,
+                },
+                RemoteFile {
+                    name: "notes.txt".into(),
+                    bytes: 200,
+                },
+            ],
+            filter: "thumbs".into(),
+            focus_filter: true,
+            ..Default::default()
+        };
+
+        let run = |pane: &mut PaneState, events: Vec<egui::Event>| {
+            let mut action = PaneAction::default();
+            let mut output = ctx.run_ui(
+                egui::RawInput {
+                    screen_rect: Some(Rect::from_min_size(egui::Pos2::ZERO, vec2(460.0, 420.0))),
+                    events,
+                    ..Default::default()
+                },
+                |ui| {
+                    action = show_pane(
+                        ui,
+                        "local_pane",
+                        "This computer",
+                        "local",
+                        pane,
+                        false,
+                        &[],
+                        &std::collections::HashMap::new(),
+                        false,
+                        "room-pc",
+                        "Send",
+                        None,
+                        false,
+                        None,
+                        380.0,
+                    );
+                },
+            );
+            output.textures_delta.clear();
+            action
+        };
+
+        // Frame 1 gives focus to the search box.
+        let _ = run(&mut pane, vec![]);
+        // Frame 2 presses Enter to open the matching folder.
+        let enter_event = vec![egui::Event::Key {
+            key: egui::Key::Enter,
+            physical_key: None,
+            pressed: true,
+            repeat: false,
+            modifiers: egui::Modifiers::NONE,
+        }];
+        let action = run(&mut pane, enter_event.clone());
+        assert_eq!(
+            action.nav.and_then(|n| n.path),
+            Some("/home/wong/Videos/thumbs".into())
+        );
+
+        // Typing a path and pressing Enter navigates to that path.
+        pane.filter = "/tmp/exports".into();
+        pane.focus_filter = true;
+        let _ = run(&mut pane, vec![]);
+        let action = run(&mut pane, enter_event.clone());
+        assert_eq!(action.nav.and_then(|n| n.path), Some("/tmp/exports".into()));
+
+        // Typing a unique file name and pressing Enter selects that file.
+        pane.filter = "intro".into();
+        pane.focus_filter = true;
+        let _ = run(&mut pane, vec![]);
+        let action = run(&mut pane, enter_event);
+        assert!(action.nav.is_none());
+        assert!(pane.selected.contains("intro.mp4"));
     }
 }
