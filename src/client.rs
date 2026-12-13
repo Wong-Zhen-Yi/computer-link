@@ -1823,6 +1823,7 @@ impl App {
 
     fn start_media_teardown(&mut self) {
         self.finish_media_teardown();
+        #[cfg_attr(not(target_os = "linux"), allow(unused_mut))]
         let Some(mut media) = self.media.take() else {
             return;
         };
@@ -2636,6 +2637,8 @@ impl ApplicationHandler<UserEvent> for App {
                 event_loop.exit();
             }
             WindowEvent::Resized(size) => {
+                #[cfg(not(target_os = "linux"))]
+                let _ = size;
                 if let Some(m) = &mut self.media {
                     #[cfg(target_os = "linux")]
                     if self.stats_hud.enabled() {

@@ -1379,34 +1379,56 @@ fn cpu_times() -> Option<CpuTimes> {
 
 #[cfg(target_os = "macos")]
 fn cpu_times() -> Option<CpuTimes> {
-    const HOST_CPU_LOAD_INFO: i32 = 3;
+    const PROCESSOR_CPU_LOAD_INFO: i32 = 2;
     const KERN_SUCCESS: i32 = 0;
     unsafe extern "C" {
+        static mach_task_self_: u32;
         fn mach_host_self() -> u32;
-        fn host_statistics(
-            host_priv: u32,
+        fn mach_port_deallocate(task: u32, name: u32) -> i32;
+        fn host_processor_info(
+            host: u32,
             flavor: i32,
-            host_info_out: *mut u32,
-            host_info_out_cnt: *mut u32,
+            out_processor_count: *mut u32,
+            out_processor_info: *mut *mut u32,
+            out_processor_info_cnt: *mut u32,
         ) -> i32;
+        fn vm_deallocate(target_task: u32, address: usize, size: usize) -> i32;
     }
-    let mut ticks = [0u32; 4];
-    let mut count = ticks.len() as u32;
-    // SAFETY: `ticks` has `count` elements, matching `HOST_CPU_LOAD_INFO`.
+    let mut ncpu = 0u32;
+    let mut info: *mut u32 = std::ptr::null_mut();
+    let mut count = 0u32;
+    // SAFETY: out-pointers are valid; `host` and any returned VM buffer are released below.
     let rc = unsafe {
-        host_statistics(
-            mach_host_self(),
-            HOST_CPU_LOAD_INFO,
-            ticks.as_mut_ptr(),
+        let host = mach_host_self();
+        let rc = host_processor_info(
+            host,
+            PROCESSOR_CPU_LOAD_INFO,
+            &mut ncpu,
+            &mut info,
             &mut count,
-        )
+        );
+        mach_port_deallocate(mach_task_self_, host);
+        rc
     };
-    if rc != KERN_SUCCESS || count < 4 {
+    if rc != KERN_SUCCESS || info.is_null() {
         return None;
     }
-    let busy = u64::from(ticks[0]) + u64::from(ticks[1]) + u64::from(ticks[3]);
-    let total = busy + u64::from(ticks[2]);
-    Some(CpuTimes { busy, total })
+    let (mut busy, mut idle) = (0u64, 0u64);
+    // SAFETY: `host_processor_info` returned `count` u32 elements in `info`.
+    unsafe {
+        let ticks = std::slice::from_raw_parts(info, count as usize);
+        for cpu in ticks.as_chunks::<4>().0.iter().take(ncpu as usize) {
+            busy += u64::from(cpu[0]) + u64::from(cpu[1]) + u64::from(cpu[3]);
+            idle += u64::from(cpu[2]);
+        }
+        vm_deallocate(
+            mach_task_self_,
+            info as usize,
+            (count as usize) * std::mem::size_of::<u32>(),
+        );
+    }
+    let total = busy + idle;
+    (total > 0).then_some(CpuTimes { busy, total })
 }
 
 #[cfg(not(any(target_os = "linux", target_os = "macos", windows)))]

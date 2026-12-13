@@ -476,6 +476,7 @@ impl StatsHud {
         self.enabled
     }
 
+    #[cfg(target_os = "linux")]
     pub(super) fn enabled(&self) -> bool {
         self.enabled
     }

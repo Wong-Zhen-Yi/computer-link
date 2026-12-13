@@ -1911,7 +1911,7 @@ mod tests {
         events: Vec<egui::Event>,
     ) -> LayoutAction {
         let mut action = LayoutAction::None;
-        let _ = ctx.run_ui(
+        let mut output = ctx.run_ui(
             egui::RawInput {
                 screen_rect: Some(CANVAS),
                 events,
@@ -1940,6 +1940,7 @@ mod tests {
                 );
             },
         );
+        output.textures_delta.clear();
         action
     }
 
@@ -2094,7 +2095,7 @@ mod tests {
     }
 
     fn painted(app: &mut Gui, ctx: &egui::Context) -> Vec<String> {
-        let output = ctx.run_ui(
+        let mut output = ctx.run_ui(
             egui::RawInput {
                 screen_rect: Some(WELL),
                 ..Default::default()
@@ -2110,6 +2111,7 @@ mod tests {
                 );
             },
         );
+        output.textures_delta.clear();
         output
             .shapes
             .iter()
