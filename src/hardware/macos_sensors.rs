@@ -337,6 +337,7 @@ pub(crate) struct Smc(u32);
 /// The SMC driver's 80-byte request and reply.
 #[repr(C)]
 #[derive(Clone, Copy, Default)]
+#[allow(dead_code)]
 struct SmcData {
     key: u32,
     version: [u8; 6],

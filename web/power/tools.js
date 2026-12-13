@@ -812,10 +812,13 @@
             },
           }, "Stop"));
         }
+        const cpuStr = proc.cpu_tenths != null
+          ? `${(proc.cpu_tenths / 10).toFixed(1)}% CPU`
+          : (proc.cpu_percent != null ? `${proc.cpu_percent.toFixed(1)}% CPU` : "– CPU");
         list.append(el("div", { class: "row" },
           el("div", { class: "row-main" },
             el("div", { class: "row-title" }, proc.name),
-            el("div", { class: "row-sub mono" }, `${proc.cpu_percent != null ? `${proc.cpu_percent}% CPU` : "– CPU"} · ${P().formatBytes(proc.memory)} · pid ${proc.pid}`)
+            el("div", { class: "row-sub mono" }, `${cpuStr} · ${P().formatBytes(proc.memory)} · pid ${proc.pid}`)
           ),
           actions
         ));
@@ -827,7 +830,8 @@
     // Fans
     const fanControls = d?.fan_controls || [];
     if (fanControls.length) {
-      const anyCtrl = fanControls.some(f => f.controllable);
+      const hasRpm = f => f.rpm != null && f.rpm > 0;
+      const anyCtrl = fanControls.some(f => f.controllable && hasRpm(f));
       const sendFan = async (id, mode, percent) => {
         try {
           const body = { address: hwComp.address, port: P().portOf(hwComp), mode };
@@ -861,7 +865,7 @@
             el("span", { class: "row-sub mono" }, sub)
           )
         );
-        if (fan.controllable) {
+        if (fan.controllable && hasRpm(fan)) {
           const curPct = fan.target_percent ?? fan.percent ?? (fan.mode === "Full" ? 100 : 50);
           const pctLabel = el("span", { class: "row-sub mono", style: "min-width:2.6rem;text-align:right" }, `${curPct}%`);
           const slider = el("input", {

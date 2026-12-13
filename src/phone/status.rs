@@ -8,7 +8,8 @@ use serde::Serialize;
 
 use crate::hardware;
 use crate::proto::{
-    HostActivity, HostDisplays, HostFanControl, HostFans, HostHardware, HostLoad, HostProcess,
+    HostActivity, HostActivityPrecision, HostDisplays, HostFanControl, HostFans, HostHardware,
+    HostLoad,
 };
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
@@ -100,6 +101,18 @@ pub(crate) struct FanView {
     pub rpm: u32,
 }
 
+#[derive(Debug, Clone, Serialize)]
+pub(crate) struct ProcessView {
+    pub pid: u32,
+    pub name: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub cpu_percent: Option<u8>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub cpu_tenths: Option<u16>,
+    pub memory: u64,
+    pub own: bool,
+}
+
 /// Full hardware dashboard + Activity processes for `?detail=1`.
 #[derive(Debug, Clone, Serialize)]
 pub(crate) struct HardwareDetail {
@@ -127,7 +140,7 @@ pub(crate) struct HardwareDetail {
     pub power_cost_hour: Option<String>,
     pub fans: Vec<FanView>,
     pub fan_controls: Vec<HostFanControl>,
-    pub processes: Vec<HostProcess>,
+    pub processes: Vec<ProcessView>,
 }
 
 impl HardwareDetail {
@@ -136,8 +149,23 @@ impl HardwareDetail {
         hardware: HostHardware,
         activity: HostActivity,
         fans: HostFans,
+        activity_precision: HostActivityPrecision,
     ) -> Self {
-        let snap = hardware::Snapshot::from_host(load, hardware, activity, fans);
+        let snap =
+            hardware::Snapshot::from_host(load, hardware, activity, fans, activity_precision);
+        let processes = snap
+            .processes
+            .iter()
+            .enumerate()
+            .map(|(i, p)| ProcessView {
+                pid: p.pid,
+                name: p.name.clone(),
+                cpu_percent: p.cpu_percent,
+                cpu_tenths: snap.process_cpu_tenths(i),
+                memory: p.memory,
+                own: p.own,
+            })
+            .collect();
         Self {
             uptime_secs: snap.uptime_secs,
             uptime_label: snap.uptime_secs.map(hardware::format_uptime),
@@ -181,7 +209,7 @@ impl HardwareDetail {
                 })
                 .collect(),
             fan_controls: snap.fan_controls,
-            processes: snap.processes,
+            processes,
         }
     }
 }

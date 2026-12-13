@@ -21,7 +21,9 @@ use crate::hardware;
 use crate::lan::Route;
 use crate::net::Traffic;
 use crate::peer;
-use crate::proto::{self, HostActivity, HostFans, HostHardware, HostLoad, Reply, Request};
+use crate::proto::{
+    self, HostActivity, HostActivityPrecision, HostFans, HostHardware, HostLoad, Reply, Request,
+};
 
 /// How often the host measures.
 const EVERY: Duration = Duration::from_secs(2);
@@ -43,6 +45,7 @@ pub struct Reading {
     pub hardware: HostHardware,
     pub activity: HostActivity,
     pub fans: HostFans,
+    pub activity_precision: HostActivityPrecision,
 }
 
 // Host
@@ -72,11 +75,19 @@ pub async fn serve(conn: quinn::Connection, mut send: quinn::SendStream) -> Resu
                 hardware,
                 activity,
                 fans,
+                activity_precision,
             }) = latest
             {
                 tokio::time::timeout(
                     STALL,
-                    proto::write_load(&mut send, &load, &hardware, &activity, &fans),
+                    proto::write_load(
+                        &mut send,
+                        &load,
+                        &hardware,
+                        &activity,
+                        &fans,
+                        &activity_precision,
+                    ),
                 )
                 .await
                 .context("the viewer stopped reading")??;
@@ -183,12 +194,13 @@ impl Meter {
     async fn read(&mut self) -> Reading {
         // File and `nvidia-smi` reads are brief; the feed waits two seconds
         // between samples anyway.
-        let (load, hardware, activity, fans) = self.sampler.sample().to_host();
+        let (load, hardware, activity, fans, activity_precision) = self.sampler.sample().to_host();
         Reading {
             load,
             hardware,
             activity,
             fans,
+            activity_precision,
         }
     }
 }
@@ -324,7 +336,7 @@ async fn watch(
         _ => bail!(OLD_HOST),
     }
     loop {
-        let Some((load, hardware, activity, fans)) =
+        let Some((load, hardware, activity, fans, activity_precision)) =
             tokio::time::timeout(STALL, proto::read_load(&mut recv))
                 .await
                 .context("the host stopped sending its load")??
@@ -339,6 +351,7 @@ async fn watch(
                     hardware,
                     activity,
                     fans,
+                    activity_precision,
                 },
                 Instant::now(),
             ));
@@ -491,6 +504,7 @@ mod tests {
             hardware,
             HostActivity::default(),
             HostFans::default(),
+            HostActivityPrecision::default(),
         );
         assert_eq!(snap.cpu_percent, Some(40));
         assert_eq!(snap.gpus.len(), 1);
