@@ -990,7 +990,7 @@ struct Gui {
     /// A Disconnect request sent to a host: the device and its answer.
     end_session_job: Option<(String, task::BgTask<Result<bool>>)>,
     /// Enabling or disabling a saved local Wi-Fi (no Tailscale) pairing.
-    lan_pair_job: Option<(String, task::BgTask<Result<bool>>)>,
+    lan_pair_job: Option<(String, Route, task::BgTask<Result<bool>>)>,
     /// Stop a process from the hardware Activity list.
     activity_stop: hardware::ActivityStop,
     phone_panel: Option<phone::Panel>,
@@ -1639,6 +1639,7 @@ impl Gui {
         device: String,
         node: Option<Node>,
         enable: bool,
+        previous_route: Route,
     ) {
         if self.lan_pair_job.is_some() {
             return;
@@ -1672,11 +1673,11 @@ impl Gui {
                 Ok(false)
             }
         });
-        self.lan_pair_job = Some((device, rx));
+        self.lan_pair_job = Some((device, previous_route, rx));
     }
 
     pub(super) fn poll_lan_pair(&mut self, ctx: &egui::Context) {
-        let Some((device, rx)) = &mut self.lan_pair_job else {
+        let Some((device, previous_route, rx)) = &mut self.lan_pair_job else {
             return;
         };
         let result = match rx.poll_state() {
@@ -1687,6 +1688,7 @@ impl Gui {
             )),
         };
         let device = device.clone();
+        let previous_route = *previous_route;
         self.lan_pair_job = None;
         match result {
             Ok(enabled) => {
@@ -1694,15 +1696,10 @@ impl Gui {
                     let mut t = self.tailnet.lock().unwrap();
                     Arc::make_mut(&mut t.lan_pairings).insert(device.to_ascii_lowercase(), enabled);
                 }
-                if enabled && self.route_to(&device) == Route::Tailscale {
-                    let _ = crate::routes::choose(&device, Route::Auto);
+                if enabled {
+                    let _ = crate::routes::choose(&device, Route::LocalWifi);
                     if self.selection.device.eq_ignore_ascii_case(&device) {
-                        self.route = Route::Auto;
-                    }
-                } else if !enabled && self.route_to(&device) == Route::Lan {
-                    let _ = crate::routes::choose(&device, Route::Tailscale);
-                    if self.selection.device.eq_ignore_ascii_case(&device) {
-                        self.route = Route::Tailscale;
+                        self.route = Route::LocalWifi;
                     }
                 }
                 let text = if enabled {
@@ -1715,6 +1712,11 @@ impl Gui {
                 self.refresh(ctx.clone(), true);
             }
             Err(e) => {
+                if self.selection.device.eq_ignore_ascii_case(&device)
+                    && self.route == Route::LocalWifi
+                {
+                    self.route = previous_route;
+                }
                 let text = format!("Could not update local Wi-Fi for {device}: {e:#}");
                 push_log(&self.log, text.clone());
                 self.notice = Some(text);

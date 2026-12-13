@@ -57,21 +57,38 @@ pub enum Route {
     Lan,
     /// Stream directly over Tailscale.
     Tailscale,
+    /// Connect directly over local Wi-Fi/Ethernet using a saved pairing without Tailscale.
+    #[value(name = "local-wifi", alias = "local")]
+    #[serde(rename = "local-wifi")]
+    LocalWifi,
 }
 
 impl Route {
-    pub const ALL: [Route; 3] = [Route::Auto, Route::Lan, Route::Tailscale];
+    pub const ALL: [Route; 4] = [Route::Auto, Route::Lan, Route::LocalWifi, Route::Tailscale];
 
     pub fn as_arg(self) -> &'static str {
         match self {
             Route::Auto => "auto",
             Route::Lan => "lan",
             Route::Tailscale => "tailscale",
+            Route::LocalWifi => "local-wifi",
         }
     }
 
     pub fn from_arg(value: &str) -> Option<Self> {
+        if value == "local" {
+            return Some(Route::LocalWifi);
+        }
         Self::ALL.into_iter().find(|r| r.as_arg() == value)
+    }
+
+    /// Wire-compatible route for `proto::RouteNote` so older peers never see a
+    /// discriminant past `Tailscale` (2).
+    pub fn for_wire(self) -> Self {
+        match self {
+            Route::LocalWifi => Route::Lan,
+            other => other,
+        }
     }
 }
 
@@ -300,6 +317,10 @@ mod tests {
         assert_eq!(postcard::to_allocvec(&Route::Auto).unwrap(), [0]);
         assert_eq!(postcard::to_allocvec(&Route::Lan).unwrap(), [1]);
         assert_eq!(postcard::to_allocvec(&Route::Tailscale).unwrap(), [2]);
+        assert_eq!(postcard::to_allocvec(&Route::LocalWifi).unwrap(), [3]);
+        assert_eq!(Route::LocalWifi.for_wire(), Route::Lan);
+        assert_eq!(Route::from_arg("local-wifi"), Some(Route::LocalWifi));
+        assert_eq!(Route::from_arg("local"), Some(Route::LocalWifi));
     }
 
     #[test]

@@ -272,7 +272,7 @@ where
             Err(e) => Err(e),
         },
         Route::Tailscale => dial_tailnet().await,
-        Route::Lan => dial_lan().await,
+        Route::Lan | Route::LocalWifi => dial_lan().await,
         Route::Auto => match dial_lan().await {
             Ok(connected) => Ok(connected),
             Err(e) if !has_tailnet => Err(e),
@@ -351,23 +351,25 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn lan_route_fails_without_falling_back_to_tailscale() {
-        let tail_calls = AtomicUsize::new(0);
-        let err = select_route_with::<&str, _, _, _, _>(
-            Route::Lan,
-            true,
-            true,
-            true,
-            || async { bail!("no shared subnet") },
-            || async {
-                tail_calls.fetch_add(1, Ordering::Relaxed);
-                Ok("tailscale")
-            },
-        )
-        .await
-        .unwrap_err();
-        assert!(err.to_string().contains("no shared subnet"));
-        assert_eq!(tail_calls.load(Ordering::Relaxed), 0);
+    async fn lan_and_local_wifi_routes_fail_without_falling_back_to_tailscale() {
+        for route in [Route::Lan, Route::LocalWifi] {
+            let tail_calls = AtomicUsize::new(0);
+            let err = select_route_with::<&str, _, _, _, _>(
+                route,
+                true,
+                true,
+                true,
+                || async { bail!("no shared subnet") },
+                || async {
+                    tail_calls.fetch_add(1, Ordering::Relaxed);
+                    Ok("tailscale")
+                },
+            )
+            .await
+            .unwrap_err();
+            assert!(err.to_string().contains("no shared subnet"));
+            assert_eq!(tail_calls.load(Ordering::Relaxed), 0);
+        }
     }
 
     #[tokio::test]

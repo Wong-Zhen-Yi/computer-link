@@ -125,6 +125,7 @@ impl Gui {
         let route_label = match self.route_to(&device) {
             crate::lan::Route::Auto => "Auto",
             crate::lan::Route::Lan => "LAN",
+            crate::lan::Route::LocalWifi => "Local Wi-Fi",
             crate::lan::Route::Tailscale => "Tailscale",
         };
 
