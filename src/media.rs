@@ -254,6 +254,21 @@ fn threaded_convert(suffix: &str) -> String {
 /// rate. [`FpsPreference::Fps60`] always asks for 60. [`FpsPreference::Fps120`]
 /// asks for 120 when the decoder is hardware (the host still clamps by path
 /// and mode via [`session_fps`]).
+pub fn is_software_decoder(decoder: &str) -> bool {
+    matches!(decoder, "avdec_h264" | "openh264dec")
+}
+
+pub fn is_software_sink(sink: &str) -> bool {
+    matches!(sink, "ximagesink")
+}
+
+/// A `(decoder, sink)` pair tried in order by the desktop viewer.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct PlaybackRoute {
+    pub decoder: String,
+    pub sink: String,
+}
+
 pub fn viewer_fps(
     decoder: &str,
     profile: Profile,
@@ -261,7 +276,7 @@ pub fn viewer_fps(
 ) -> u32 {
     use crate::profile::FpsPreference;
 
-    let software = matches!(decoder, "avdec_h264" | "openh264dec");
+    let software = is_software_decoder(decoder);
     let auto = if profile == Profile::Game && !software {
         LAN_GAME_FPS
     } else {
@@ -323,6 +338,110 @@ fn video_sink() -> &'static str {
     } else {
         "glimagesink"
     }
+}
+
+/// Video sinks ordered from GPU-accelerated to GPU-independent / fallback
+/// display paths so a viewer can stay alive when the local GPU is saturated.
+pub fn video_sink_candidates() -> Vec<&'static str> {
+    let list: &[&str] = if cfg!(target_os = "windows") {
+        &["d3d11videosink", "d3dvideosink", "glimagesink"]
+    } else if cfg!(target_os = "macos") {
+        &["glimagesink", "osxvideosink"]
+    } else {
+        &["glimagesink", "ximagesink"]
+    };
+    list.iter()
+        .copied()
+        .filter(|&sink| {
+            available(sink)
+                && match sink {
+                    "ximagesink" => available("videoconvert") && available("videoscale"),
+                    "d3dvideosink" | "osxvideosink" => available("videoconvert"),
+                    _ => true,
+                }
+        })
+        .collect()
+}
+
+/// Orders `(decoder, sink)` playback routes from fastest hardware decode + GPU
+/// display down to software decode + fallback display sink.
+pub fn build_playback_routes(
+    decoders: &[&str],
+    sinks: &[&str],
+    explicit_decoder: Option<&str>,
+) -> Vec<PlaybackRoute> {
+    let Some(&primary_sink) = sinks.first() else {
+        return Vec::new();
+    };
+    let fallback_sinks = &sinks[1..];
+    if let Some(decoder) = explicit_decoder {
+        return sinks
+            .iter()
+            .map(|&sink| PlaybackRoute {
+                decoder: decoder.to_owned(),
+                sink: sink.to_owned(),
+            })
+            .collect();
+    }
+    let mut routes = Vec::new();
+    let hw: Vec<&str> = decoders
+        .iter()
+        .copied()
+        .filter(|d| !is_software_decoder(d))
+        .collect();
+    let sw: Vec<&str> = decoders
+        .iter()
+        .copied()
+        .filter(|d| is_software_decoder(d))
+        .collect();
+
+    for decoder in hw {
+        routes.push(PlaybackRoute {
+            decoder: decoder.to_owned(),
+            sink: primary_sink.to_owned(),
+        });
+    }
+    if let Some(&first_sw) = sw.first() {
+        routes.push(PlaybackRoute {
+            decoder: first_sw.to_owned(),
+            sink: primary_sink.to_owned(),
+        });
+    }
+    for &sink in fallback_sinks {
+        for &decoder in &sw {
+            routes.push(PlaybackRoute {
+                decoder: decoder.to_owned(),
+                sink: sink.to_owned(),
+            });
+        }
+    }
+    for &decoder in sw.iter().skip(1) {
+        routes.push(PlaybackRoute {
+            decoder: decoder.to_owned(),
+            sink: primary_sink.to_owned(),
+        });
+    }
+    routes
+}
+
+pub fn playback_routes(explicit_decoder: Option<&str>) -> Result<Vec<PlaybackRoute>> {
+    if let Some(d) = explicit_decoder
+        && !available(d)
+    {
+        anyhow::bail!("GStreamer element `{d}` is not installed");
+    }
+    let decoders = decoder_candidates();
+    if explicit_decoder.is_none() && decoders.is_empty() {
+        anyhow::bail!("no H.264 decoder found; install GStreamer's plugins (see README)");
+    }
+    let sinks = video_sink_candidates();
+    if sinks.is_empty() {
+        anyhow::bail!(
+            "no GStreamer video sink found (expected {}); install GStreamer's plugins (see README)",
+            video_sink()
+        );
+    }
+    Ok(build_playback_routes(&decoders, &sinks, explicit_decoder))
 }
 
 fn audio_sink() -> &'static str {
@@ -967,6 +1086,11 @@ fn parse_switch(value: &str) -> Option<bool> {
 
 /// H.264 from an appsrc named `src` to a video sink named `sink`.
 pub fn client_video(decoder: &str, profile: Profile) -> String {
+    client_video_with_sink(decoder, video_sink(), profile)
+}
+
+/// H.264 from an appsrc named `src` to `sink` named `sink`.
+pub fn client_video_with_sink(decoder: &str, sink: &str, profile: Profile) -> String {
     let download = if decoder == "vulkanh264dec" {
         " ! vulkandownload"
     } else {
@@ -982,11 +1106,15 @@ pub fn client_video(decoder: &str, profile: Profile) -> String {
     } else {
         ""
     };
+    let adapt = match sink {
+        "ximagesink" => format!(" ! {} ! videoscale", threaded_convert("")),
+        "d3dvideosink" | "osxvideosink" => format!(" ! {}", threaded_convert("")),
+        _ => String::new(),
+    };
     format!(
         "appsrc name=src is-live=true format=time max-bytes=0 \
          caps=video/x-h264,stream-format=byte-stream,alignment=au \
-         ! h264parse ! {decoder} name=dec{download}{newest} ! {} name=sink",
-        video_sink()
+         ! h264parse ! {decoder} name=dec{download}{newest}{adapt} ! {sink} name=sink"
     )
 }
 
@@ -1770,5 +1898,63 @@ mod tests {
         assert!(codec_description("avdec_h264").unwrap().contains("60 fps"));
         assert!(codec_description("nvh264dec").unwrap().contains("120 fps"));
         assert_eq!(codec_description("not-a-codec"), None);
+    }
+
+    #[test]
+    fn playback_routes_fall_back_from_gpu_to_software_decode_and_display() {
+        let routes = build_playback_routes(
+            &["nvh264dec", "vulkanh264dec", "avdec_h264", "openh264dec"],
+            &["glimagesink", "ximagesink"],
+            None,
+        );
+        let pairs: Vec<(&str, &str)> = routes
+            .iter()
+            .map(|r| (r.decoder.as_str(), r.sink.as_str()))
+            .collect();
+        assert_eq!(
+            pairs,
+            vec![
+                ("nvh264dec", "glimagesink"),
+                ("vulkanh264dec", "glimagesink"),
+                ("avdec_h264", "glimagesink"),
+                ("avdec_h264", "ximagesink"),
+                ("openh264dec", "ximagesink"),
+                ("openh264dec", "glimagesink"),
+            ]
+        );
+
+        let explicit = build_playback_routes(
+            &["nvh264dec", "avdec_h264"],
+            &["glimagesink", "ximagesink"],
+            Some("avdec_h264"),
+        );
+        let explicit_pairs: Vec<(&str, &str)> = explicit
+            .iter()
+            .map(|r| (r.decoder.as_str(), r.sink.as_str()))
+            .collect();
+        assert_eq!(
+            explicit_pairs,
+            vec![("avdec_h264", "glimagesink"), ("avdec_h264", "ximagesink")]
+        );
+    }
+
+    #[test]
+    fn software_ximagesink_pipeline_converts_and_scales_after_leaky_queue() {
+        let desc = client_video_with_sink("avdec_h264", "ximagesink", Profile::Work);
+        let queue_pos = desc.find("leaky=downstream").expect("leaky queue");
+        let convert_pos = desc.find("videoconvert").expect("videoconvert");
+        let scale_pos = desc.find("videoscale").expect("videoscale");
+        let sink_pos = desc.find("ximagesink name=sink").expect("ximagesink");
+        assert!(queue_pos < convert_pos && convert_pos < scale_pos && scale_pos < sink_pos);
+        if init().is_ok()
+            && available("avdec_h264")
+            && available("ximagesink")
+            && available("videoconvert")
+            && available("videoscale")
+        {
+            let pipe = Pipe::parse(&desc).expect("software ximagesink pipeline should parse");
+            configure_client_video(&pipe, Profile::Work, 60, Picture::default())
+                .expect("software ximagesink pipeline should configure");
+        }
     }
 }

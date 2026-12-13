@@ -77,17 +77,12 @@ pub fn run(opts: Options) -> Result<()> {
         "a desktop connection needs a graphical session. Run `cl connect` from your desktop",
     )?;
     media::init()?;
-    let decoders: VecDeque<String> = match &opts.decoder {
-        Some(d) if media::available(d) => VecDeque::from([d.clone()]),
-        Some(d) => bail!("GStreamer element `{d}` is not installed"),
-        None => media::decoder_candidates()
-            .into_iter()
-            .map(String::from)
-            .collect(),
-    };
-    let decoder = decoders
+    let routes: VecDeque<media::PlaybackRoute> =
+        media::playback_routes(opts.decoder.as_deref())?.into();
+    let route = routes
         .front()
-        .context("no H.264 decoder found; install GStreamer's plugins (see README)")?;
+        .context("no H.264 playback route found; install GStreamer's plugins (see README)")?;
+    let decoder = route.decoder.as_str();
 
     let rt = tokio::runtime::Runtime::new()?;
     let target = rt.block_on(locate(&opts.device, opts.port))?;
@@ -128,7 +123,7 @@ pub fn run(opts: Options) -> Result<()> {
             opts.monitor,
             false,
         ))?;
-    announce(&session, via, decoder);
+    announce(&session, via, route);
     log::info!(
         "Ctrl+Alt+G captures or releases the mouse, Ctrl+Alt+F toggles fullscreen, Ctrl+Alt+M mutes, \
          Ctrl+Alt+S toggles the stats HUD, Ctrl+Alt+Q disconnects. \
@@ -157,10 +152,12 @@ pub fn run(opts: Options) -> Result<()> {
         features,
         media_features,
         gamepad_features,
-        decoders,
+        routes,
         proxy: event_loop.create_proxy(),
         window: None,
         media: None,
+        teardown: None,
+        playback_progress: None,
         input: None,
         gamepad: None,
         files: None,
@@ -222,19 +219,23 @@ pub(crate) fn video_fraction(
     }
 }
 
-/// Title suffix when this viewer is decoding in software, so a slow picture
-/// has an explanation in the window title.
-fn software_decode_note(decoder: &str) -> &'static str {
-    if matches!(decoder, "avdec_h264" | "openh264dec") {
-        " — software decode"
-    } else {
-        ""
+/// Title suffix when this viewer is decoding or displaying in software, so a
+/// slow picture has an explanation in the window title.
+fn software_playback_note(decoder: &str, sink: &str) -> &'static str {
+    match (
+        media::is_software_decoder(decoder),
+        media::is_software_sink(sink),
+    ) {
+        (true, true) => " — software decode & display",
+        (true, false) => " — software decode",
+        (false, true) => " — software display",
+        (false, false) => "",
     }
 }
 
-fn announce(session: &Session, via: &str, decoder: &str) {
+fn announce(session: &Session, via: &str, route: &media::PlaybackRoute) {
     log::info!(
-        "connected to {} ({}) over {via}: {}x{} at {} fps, {} profile, encoder {}, audio {}, decoder {decoder}",
+        "connected to {} ({}) over {via}: {}x{} at {} fps, {} profile, encoder {}, audio {}, decoder {}, sink {}",
         session.host.name,
         session.host.os,
         session.width,
@@ -243,6 +244,8 @@ fn announce(session: &Session, via: &str, decoder: &str) {
         session.profile,
         session.encoder,
         if session.audio { "on" } else { "off" },
+        route.decoder,
+        route.sink,
     );
     crate::events::emit(&crate::events::ChildEvent::SessionConnected {
         host: session.host.name.clone(),
@@ -1448,6 +1451,7 @@ type PlaybackWatch = Arc<Mutex<PlaybackProgress>>;
 struct PlaybackProgress {
     input_since: Option<Instant>,
     last_input: Option<Instant>,
+    produced_output: bool,
 }
 
 impl PlaybackProgress {
@@ -1464,6 +1468,50 @@ impl PlaybackProgress {
 
     fn output(&mut self) {
         self.input_since = None;
+        self.produced_output = true;
+    }
+
+    fn has_output(&self) -> bool {
+        self.produced_output
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+enum PlaybackRecovery {
+    /// Switched from `failed` to `routes[0]`.
+    Fallback { failed: media::PlaybackRoute },
+    /// Stay on the last route and retry because it had already produced
+    /// frames before hitting a transient error.
+    RetryCurrent,
+    /// No fallback left and the last route failed before producing a frame.
+    GiveUp,
+}
+
+/// Decides how to recover from a playback error or stall on `routes[0]`.
+fn advance_playback_route(
+    routes: &mut VecDeque<media::PlaybackRoute>,
+    had_output: bool,
+) -> PlaybackRecovery {
+    if routes.len() > 1 {
+        let failed = routes.pop_front().unwrap();
+        // If a hardware decoder was already working and then failed/stalled
+        // mid-session (e.g. GPU overloaded or out of VRAM), skip any other
+        // hardware decoders on the same GPU and jump straight to software.
+        if had_output
+            && !media::is_software_decoder(&failed.decoder)
+            && routes
+                .iter()
+                .any(|r| media::is_software_decoder(&r.decoder))
+        {
+            while routes.len() > 1 && !media::is_software_decoder(&routes[0].decoder) {
+                routes.pop_front();
+            }
+        }
+        PlaybackRecovery::Fallback { failed }
+    } else if had_output {
+        PlaybackRecovery::RetryCurrent
+    } else {
+        PlaybackRecovery::GiveUp
     }
 }
 
@@ -1679,10 +1727,16 @@ struct App {
     media_features: proto::MediaFeatures,
     /// Whether the host supports virtual game controllers and rumble.
     gamepad_features: GamepadFeatures,
-    decoders: VecDeque<String>,
+    routes: VecDeque<media::PlaybackRoute>,
     proxy: EventLoopProxy<UserEvent>,
     window: Option<Arc<Window>>,
     media: Option<ClientMedia>,
+    /// Background thread tearing down the previous pipeline during reconnect
+    /// so a stalled GPU driver cannot freeze the event loop.
+    teardown: Option<std::thread::JoinHandle<()>>,
+    /// Tracks whether the active video pipeline has produced frames and
+    /// whether it has stalled.
+    playback_progress: Option<PlaybackWatch>,
     input: Option<mpsc::UnboundedSender<Input>>,
     gamepad: Option<gamepad::ClientReader>,
     files: Option<mpsc::UnboundedSender<PathBuf>>,
@@ -1715,8 +1769,49 @@ struct App {
 }
 
 impl App {
+    fn route(&self) -> &media::PlaybackRoute {
+        &self.routes[0]
+    }
+
     fn decoder(&self) -> &str {
-        &self.decoders[0]
+        &self.routes[0].decoder
+    }
+
+    fn sink(&self) -> &str {
+        &self.routes[0].sink
+    }
+
+    fn start_media_teardown(&mut self) {
+        self.finish_media_teardown();
+        let Some(mut media) = self.media.take() else {
+            return;
+        };
+        #[cfg(target_os = "linux")]
+        {
+            // Close the X11 border subwindow on the UI thread; only the
+            // GStreamer pipelines need off-thread teardown.
+            media.stats_border = None;
+            media.stats_border_parts = None;
+        }
+        let ClientMedia {
+            _video,
+            _audio,
+            volume,
+            overlay,
+            ..
+        } = media;
+        self.teardown = Some(std::thread::spawn(move || {
+            drop(volume);
+            drop(overlay);
+            drop(_audio);
+            drop(_video);
+        }));
+    }
+
+    fn finish_media_teardown(&mut self) {
+        if let Some(handle) = self.teardown.take() {
+            let _ = handle.join();
+        }
     }
 
     fn fail(&mut self, event_loop: &ActiveEventLoop, e: anyhow::Error) {
@@ -1748,7 +1843,11 @@ impl App {
         let playout = Arc::new(Playout::new(profile, self.session.fps));
         let telemetry = ViewerTelemetry::new();
 
-        let mut video = Pipe::parse(&media::client_video(self.decoder(), profile))?;
+        let mut video = Pipe::parse(&media::client_video_with_sink(
+            self.decoder(),
+            self.sink(),
+            profile,
+        ))?;
         media::configure_client_video(&video, profile, self.session.fps, self.picture)?;
         playout.attach(&video);
         let sink = video.get("sink")?;
@@ -1760,8 +1859,16 @@ impl App {
             Ordering::Relaxed,
         );
         {
+            // Watch the decoder's output pad when available so a software
+            // `videoscale` before `ximagesink` does not replace the host's
+            // decoded resolution with the scaled window size.
+            let size_pad = video
+                .get("dec")
+                .ok()
+                .and_then(|dec| dec.static_pad("src"))
+                .unwrap_or_else(|| sink_pad.clone());
             let video_size = self.video_size.clone();
-            sink_pad.connect_notify(Some("caps"), move |pad, _| {
+            size_pad.connect_notify(Some("caps"), move |pad, _| {
                 if let Some(caps) = pad.current_caps()
                     && let Ok(info) = gstreamer_video::VideoInfo::from_caps(&caps)
                 {
@@ -1769,8 +1876,10 @@ impl App {
                 }
             });
         }
-        let progress = self.opts.decoder.is_none().then(PlaybackWatch::default);
-        if let Some(progress) = progress.clone() {
+        let progress = PlaybackWatch::default();
+        self.playback_progress = Some(progress.clone());
+        {
+            let progress = progress.clone();
             sink_pad.add_probe(
                 gst::PadProbeType::BUFFER | gst::PadProbeType::BUFFER_LIST,
                 move |_, _| {
@@ -1779,6 +1888,10 @@ impl App {
                 },
             );
         }
+        // Only treat an 8 s stall as fatal when another playback route exists;
+        // on the last fallback route, staying connected lets the stream resume
+        // once a transient CPU/GPU spike passes.
+        let stall_watch = (self.routes.len() > 1).then_some(progress);
         // Decode time: from handing a frame to the pipeline until its picture
         // reaches the sink.
         {
@@ -1875,7 +1988,7 @@ impl App {
                 timings,
                 pointer,
                 rumble_tx,
-                progress,
+                stall_watch,
                 profile,
             );
             let event = match received.await {
@@ -1928,24 +2041,47 @@ impl App {
     }
 
     fn playback_failed(&mut self, event_loop: &ActiveEventLoop, error: anyhow::Error) {
-        if self.decoders.len() == 1 {
-            return self.fail(
-                event_loop,
-                error.context(format!("decoder {} failed", self.decoder())),
-            );
+        let had_output = self
+            .playback_progress
+            .as_ref()
+            .is_some_and(|p| p.lock().unwrap().has_output());
+        match advance_playback_route(&mut self.routes, had_output) {
+            PlaybackRecovery::Fallback { failed } => {
+                log::warn!(
+                    "playback ({} -> {}) failed: {error:#}. Trying {} -> {}",
+                    failed.decoder,
+                    failed.sink,
+                    self.decoder(),
+                    self.sink(),
+                );
+                self.viewer.max_fps = media::viewer_fps(
+                    self.decoder(),
+                    self.opts.profile.client_request(),
+                    self.opts.fps,
+                );
+                self.conn.close(0u32.into(), b"retrying video playback");
+                self.begin_reconnect("video playback failed");
+            }
+            PlaybackRecovery::RetryCurrent => {
+                log::warn!(
+                    "playback ({} -> {}) interrupted: {error:#}. Retrying",
+                    self.decoder(),
+                    self.sink(),
+                );
+                self.conn.close(0u32.into(), b"retrying video playback");
+                self.begin_reconnect("video playback interrupted");
+            }
+            PlaybackRecovery::GiveUp => {
+                self.fail(
+                    event_loop,
+                    error.context(format!(
+                        "playback ({} -> {}) failed",
+                        self.decoder(),
+                        self.sink()
+                    )),
+                );
+            }
         }
-        let failed = self.decoders.pop_front().unwrap();
-        log::warn!(
-            "decoder {failed} failed: {error:#}. Trying {}",
-            self.decoder()
-        );
-        self.viewer.max_fps = media::viewer_fps(
-            self.decoder(),
-            self.opts.profile.client_request(),
-            self.opts.fps,
-        );
-        self.conn.close(0u32.into(), b"retrying video playback");
-        self.begin_reconnect("video playback failed");
     }
 
     fn begin_reconnect(&mut self, reason: &str) {
@@ -1959,7 +2095,8 @@ impl App {
         self.motion = (0.0, 0.0);
         self.pointer = RemotePointer::default();
         self.set_captured(false);
-        self.media = None;
+        self.playback_progress = None;
+        self.start_media_teardown();
         log::info!("{reason}, reconnecting…");
         crate::events::emit(&crate::events::ChildEvent::SessionReconnecting);
 
@@ -1982,7 +2119,10 @@ impl App {
         self.media_features = media_features;
         self.gamepad_features = gamepad_features;
         self.reconnecting = false;
-        announce(&self.session, via, self.decoder());
+        announce(&self.session, via, self.route());
+        // Ensure the previous video sink has released the window handle before
+        // the new sink binds to it.
+        self.finish_media_teardown();
         let Some(window) = self.window.clone() else {
             return self.fail(event_loop, anyhow!("the viewer window closed"));
         };
@@ -2191,7 +2331,7 @@ impl App {
             1 => " — sending 1 file".into(),
             n => format!(" — sending {n} files"),
         };
-        let decode = software_decode_note(self.decoder());
+        let decode = software_playback_note(self.decoder(), self.sink());
         format!(
             "{} ({}) — {}{view_only}{muted}{hint}{decode}{files}",
             s.host.name, s.host.os, s.profile
@@ -2648,6 +2788,7 @@ impl ApplicationHandler<UserEvent> for App {
         self.stats_hud.detach();
         // Stop playback before the window it draws into goes away.
         self.media = None;
+        self.finish_media_teardown();
         self.window = None;
     }
 }
@@ -2865,6 +3006,15 @@ async fn receive_video(
             }
             pacer::Arrival::SkipBacklog => {
                 telemetry.record_receiver_skip(true);
+                // Frames are still arriving while the decoder queue is full:
+                // keep the stall watchdog advancing so a wedged GPU decoder
+                // still triggers fallback to software.
+                if progress
+                    .as_ref()
+                    .is_some_and(|p| p.lock().unwrap().input(Instant::now()))
+                {
+                    return Err(PlaybackStalled.into());
+                }
                 continue;
             }
         }
@@ -3288,10 +3438,88 @@ mod tests {
 
     #[test]
     fn software_decoder_is_named_in_the_window_title() {
-        assert_eq!(software_decode_note("avdec_h264"), " — software decode");
-        assert_eq!(software_decode_note("openh264dec"), " — software decode");
-        assert_eq!(software_decode_note("nvh264dec"), "");
-        assert_eq!(software_decode_note("vah264dec"), "");
+        assert_eq!(
+            software_playback_note("avdec_h264", "glimagesink"),
+            " — software decode"
+        );
+        assert_eq!(
+            software_playback_note("openh264dec", "glimagesink"),
+            " — software decode"
+        );
+        assert_eq!(
+            software_playback_note("avdec_h264", "ximagesink"),
+            " — software decode & display"
+        );
+        assert_eq!(
+            software_playback_note("nvh264dec", "ximagesink"),
+            " — software display"
+        );
+        assert_eq!(software_playback_note("nvh264dec", "glimagesink"), "");
+        assert_eq!(software_playback_note("vah264dec", "glimagesink"), "");
+    }
+
+    #[test]
+    fn playback_route_recovery_handles_gpu_overload_and_transient_errors() {
+        let make_routes = || -> VecDeque<media::PlaybackRoute> {
+            media::build_playback_routes(
+                &["nvh264dec", "vulkanh264dec", "avdec_h264"],
+                &["glimagesink", "ximagesink"],
+                None,
+            )
+            .into()
+        };
+
+        // Startup failure before any frame: try the next hardware decoder.
+        let mut startup = make_routes();
+        assert_eq!(
+            advance_playback_route(&mut startup, false),
+            PlaybackRecovery::Fallback {
+                failed: media::PlaybackRoute {
+                    decoder: "nvh264dec".into(),
+                    sink: "glimagesink".into(),
+                }
+            }
+        );
+        assert_eq!(startup[0].decoder, "vulkanh264dec");
+
+        // Mid-session failure after frames were flowing (GPU overloaded):
+        // skip other GPU decoders and jump straight to software.
+        let mut overload = make_routes();
+        assert_eq!(
+            advance_playback_route(&mut overload, true),
+            PlaybackRecovery::Fallback {
+                failed: media::PlaybackRoute {
+                    decoder: "nvh264dec".into(),
+                    sink: "glimagesink".into(),
+                }
+            }
+        );
+        assert_eq!(overload[0].decoder, "avdec_h264");
+        assert_eq!(overload[0].sink, "glimagesink");
+
+        // If the GPU sink also fails, drop to software decode + software sink.
+        assert_eq!(
+            advance_playback_route(&mut overload, false),
+            PlaybackRecovery::Fallback {
+                failed: media::PlaybackRoute {
+                    decoder: "avdec_h264".into(),
+                    sink: "glimagesink".into(),
+                }
+            }
+        );
+        assert_eq!(overload[0].decoder, "avdec_h264");
+        assert_eq!(overload[0].sink, "ximagesink");
+
+        // On the final route, retry after a transient error if it had already
+        // produced frames, but give up if it fails before producing any frame.
+        assert_eq!(
+            advance_playback_route(&mut overload, true),
+            PlaybackRecovery::RetryCurrent
+        );
+        assert_eq!(
+            advance_playback_route(&mut overload, false),
+            PlaybackRecovery::GiveUp
+        );
     }
 
     #[test]

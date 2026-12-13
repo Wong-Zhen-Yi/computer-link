@@ -768,6 +768,11 @@ pub struct Receiver {
     neutral_delay: Duration,
     last: Option<u64>,
     waiting_keyframe: bool,
+    /// True while the decoder queue itself is at/above `backlog_limit`. While
+    /// saturated, we skip even keyframes and withhold keyframe requests until
+    /// the decoder drains, avoiding keyframe storms and unbounded `appsrc`
+    /// growth during GPU stalls.
+    stalled_backlog: bool,
     /// Set when `waiting_keyframe` just became true so the caller can send a
     /// feedback datagram immediately rather than waiting for the 50 ms tick.
     urgent_keyframe: bool,
@@ -784,6 +789,7 @@ impl Receiver {
             neutral_delay: profile.pacer_policy().low_delay,
             last: None,
             waiting_keyframe: false,
+            stalled_backlog: false,
             urgent_keyframe: false,
             floor: SlidingMin::default(),
             least: None,
@@ -809,17 +815,24 @@ impl Receiver {
 
         let follows = self.last.is_some_and(|last| id == last + 1);
         let behind = self.backlog_limit.is_some_and(|limit| backlog >= limit);
-        if !keyframe && (self.waiting_keyframe || !follows || behind) {
-            // Undecodable, or the decoder is behind: skip to a keyframe.
-            if !self.waiting_keyframe {
+        if behind {
+            // The decoder queue is already full: don't push even keyframes
+            // into `appsrc` and don't ask for new keyframes until it drains.
+            self.waiting_keyframe = true;
+            self.stalled_backlog = true;
+            self.urgent_keyframe = false;
+            return Arrival::SkipBacklog;
+        }
+        let drained = std::mem::take(&mut self.stalled_backlog);
+        if !keyframe && (self.waiting_keyframe || !follows) {
+            // Undecodable: skip to a keyframe. If we just drained from a
+            // decoder-backlog stall, request one immediately now that the
+            // decoder can actually consume it.
+            if !self.waiting_keyframe || drained {
                 self.urgent_keyframe = true;
             }
             self.waiting_keyframe = true;
-            return if behind {
-                Arrival::SkipBacklog
-            } else {
-                Arrival::SkipGap
-            };
+            return Arrival::SkipGap;
         }
         self.waiting_keyframe = false;
         self.urgent_keyframe = false;
@@ -851,7 +864,7 @@ impl Receiver {
         self.last_report = Some(now);
         Some(Feedback {
             queue_delay: self.least.take().unwrap_or(self.neutral_delay),
-            need_keyframe: self.waiting_keyframe,
+            need_keyframe: self.waiting_keyframe && !self.stalled_backlog,
         })
     }
 
@@ -863,18 +876,19 @@ impl Receiver {
         if !due {
             return None;
         }
+        let need_keyframe = self.waiting_keyframe && !self.stalled_backlog;
         let queue_delay = match self.least.take() {
             Some(delay) => delay,
             // No frame arrived since the last report (a stall). Never report
             // 0 ms, which would make the pacer raise the bitrate mid-stall.
             // If we need a keyframe, report the neutral deadband value.
-            None if self.waiting_keyframe => self.neutral_delay,
+            None if need_keyframe => self.neutral_delay,
             None => return None,
         };
         self.last_report = Some(now);
         Some(Feedback {
             queue_delay,
-            need_keyframe: self.waiting_keyframe,
+            need_keyframe,
         })
     }
 }
@@ -1352,6 +1366,37 @@ mod tests {
         let at = 16 * MS;
         assert!(!game.arrived(at, 1, false, at, DECODE_BACKLOG));
         assert!(video.arrived(at, 1, false, at, DECODE_BACKLOG + 4));
+    }
+
+    #[test]
+    fn saturated_decoder_backlog_skips_keyframes_and_defers_keyframe_requests_until_drained() {
+        let mut r = Receiver::new(Profile::Work);
+        assert_eq!(
+            r.arrive(Duration::ZERO, 0, true, Duration::ZERO, 0),
+            Arrival::Decode
+        );
+        // Decoder stalls with a full queue: skip both delta frames and keyframes,
+        // and do not spam keyframe requests while the queue is still saturated.
+        assert_eq!(
+            r.arrive(16 * MS, 1, false, 16 * MS, DECODE_BACKLOG),
+            Arrival::SkipBacklog
+        );
+        assert_eq!(r.take_urgent_feedback(16 * MS), None);
+        assert_eq!(
+            r.arrive(33 * MS, 2, true, 33 * MS, DECODE_BACKLOG),
+            Arrival::SkipBacklog
+        );
+        let periodic = r.feedback(60 * MS).expect("periodic feedback");
+        assert!(!periodic.need_keyframe);
+
+        // Once the queue drains, the next delta frame triggers an immediate
+        // keyframe request, and the following keyframe resumes decoding.
+        assert_eq!(r.arrive(80 * MS, 3, false, 80 * MS, 0), Arrival::SkipGap);
+        let urgent = r
+            .take_urgent_feedback(80 * MS)
+            .expect("urgent keyframe once drained");
+        assert!(urgent.need_keyframe);
+        assert_eq!(r.arrive(96 * MS, 4, true, 96 * MS, 0), Arrival::Decode);
     }
 
     #[test]
