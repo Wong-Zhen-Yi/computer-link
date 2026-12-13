@@ -43,7 +43,7 @@ socket2 = "0.6.5"
 ron = "0.12.3"
 tempfile = "3.27.0"
 time = { version = "0.3.55", features = ["parsing"] }
-tokio = { version = "1.54.1", features = ["full"] }
+tokio = { version = "1.54.1", features = ["fs", "io-util", "macros", "net", "process", "rt", "rt-multi-thread", "signal", "sync", "time"] }
 rfd = { version = "0.18.0", default-features = false, features = ["xdg-portal"] }
 winit = { version = "0.30.13", features = ["serde"] }
 if-addrs = { version = "0.15", features = ["link-local"] }
@@ -86,3 +86,4 @@ debug = 1
 inherits = "release"
 incremental = true
 debug = false
+strip = "symbols"

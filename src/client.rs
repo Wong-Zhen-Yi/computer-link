@@ -2894,7 +2894,8 @@ async fn receive_video(
 
 /// Frames waiting in `src` for the decoder. GStreamer before 1.20 can't say.
 fn queued_frames(src: &AppSrc) -> usize {
-    if src.find_property("current-level-buffers").is_none() {
+    static HAS_PROP: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    if !*HAS_PROP.get_or_init(|| src.find_property("current-level-buffers").is_some()) {
         return 0;
     }
     src.property::<u64>("current-level-buffers") as usize
@@ -2997,11 +2998,14 @@ fn trim_audio_burst<T>(burst: &[T], first_burst: bool, max_keep: Option<usize>) 
     }
 }
 
-/// Reads one datagram asynchronously, then drains any additional datagrams
-/// already queued in the connection's receive buffer without blocking.
-async fn read_audio_burst(conn: &quinn::Connection) -> Option<Vec<bytes::Bytes>> {
-    let first = conn.read_datagram().await.ok()?;
-    let mut burst = vec![first];
+/// Reads one datagram asynchronously into `burst`, then drains any additional
+/// datagrams already queued in the connection's receive buffer without blocking.
+async fn read_audio_burst(conn: &quinn::Connection, burst: &mut Vec<bytes::Bytes>) -> bool {
+    burst.clear();
+    let Ok(first) = conn.read_datagram().await else {
+        return false;
+    };
+    burst.push(first);
     while let Some(next) = std::future::poll_fn(|cx| {
         let fut = conn.read_datagram();
         tokio::pin!(fut);
@@ -3016,7 +3020,7 @@ async fn read_audio_burst(conn: &quinn::Connection) -> Option<Vec<bytes::Bytes>>
     {
         burst.push(next);
     }
-    Some(burst)
+    true
 }
 
 async fn receive_audio(
@@ -3034,7 +3038,8 @@ async fn receive_audio(
         Some((profile.playback_policy().audio_queue_ms / frame_ms) as usize)
     };
     let mut prev_ts: Option<u64> = None;
-    while let Some(burst) = read_audio_burst(&conn).await {
+    let mut burst = Vec::with_capacity(8);
+    while read_audio_burst(&conn, &mut burst).await {
         let (packets, dropped) = trim_audio_burst(&burst, prev_ts.is_none(), max_keep);
         if dropped {
             telemetry.record_audio_burst_trim((burst.len() - packets.len()) as u64);
@@ -3043,7 +3048,7 @@ async fn receive_audio(
             prev_ts = None;
         }
         for datagram in packets {
-            let Some((ts, opus)) = proto::decode_audio(datagram) else {
+            let Some((ts, _)) = proto::decode_audio(datagram) else {
                 continue;
             };
             if let Some(prev) = prev_ts {
@@ -3065,7 +3070,7 @@ async fn receive_audio(
                 }
             }
             prev_ts = Some(ts);
-            let mut buffer = gst::Buffer::from_slice(opus.to_vec());
+            let mut buffer = gst::Buffer::from_slice(datagram.slice(8..));
             {
                 let b = buffer.get_mut().unwrap();
                 b.set_pts(playout.stamp_audio(ts));
@@ -3078,31 +3083,38 @@ async fn receive_audio(
     }
 }
 
+/// Folds one input event into `out`, coalescing adjacent pointer motion, wheel
+/// notches, and analog-only controller updates without reordering clicks/keys.
+pub(crate) fn push_merged_motion(out: &mut Vec<Input>, msg: Input) {
+    match (out.last_mut(), msg) {
+        (Some(Input::MouseRel { dx, dy }), Input::MouseRel { dx: x, dy: y }) => {
+            *dx = dx.saturating_add(x);
+            *dy = dy.saturating_add(y);
+        }
+        (Some(Input::Scroll { dx, dy }), Input::Scroll { dx: x, dy: y }) => {
+            *dx = dx.saturating_add(x);
+            *dy = dy.saturating_add(y);
+        }
+        (Some(last @ Input::MouseAbs { .. }), msg @ Input::MouseAbs { .. }) => *last = msg,
+        (
+            Some(Input::GamepadState { id, state: prev }),
+            Input::GamepadState { id: next_id, state },
+        ) if *id == next_id && prev.buttons == state.buttons => {
+            *prev = state;
+        }
+        (_, msg) => out.push(msg),
+    }
+}
+
 /// Folds runs of pointer motion, wheel notches, and analog-only controller
 /// updates that piled up while the stream was busy, so a fast mouse, wheel,
 /// or stick can't build a backlog. Nothing moves across a click, key, text or
 /// button change, so their order and positions hold.
+#[cfg(test)]
 pub(crate) fn merge_motion(queued: impl IntoIterator<Item = Input>) -> Vec<Input> {
-    let mut out: Vec<Input> = Vec::new();
+    let mut out = Vec::new();
     for msg in queued {
-        match (out.last_mut(), msg) {
-            (Some(Input::MouseRel { dx, dy }), Input::MouseRel { dx: x, dy: y }) => {
-                *dx = dx.saturating_add(x);
-                *dy = dy.saturating_add(y);
-            }
-            (Some(Input::Scroll { dx, dy }), Input::Scroll { dx: x, dy: y }) => {
-                *dx = dx.saturating_add(x);
-                *dy = dy.saturating_add(y);
-            }
-            (Some(last @ Input::MouseAbs { .. }), msg @ Input::MouseAbs { .. }) => *last = msg,
-            (
-                Some(Input::GamepadState { id, state: prev }),
-                Input::GamepadState { id: next_id, state },
-            ) if *id == next_id && prev.buttons == state.buttons => {
-                *prev = state;
-            }
-            (_, msg) => out.push(msg),
-        }
+        push_merged_motion(&mut out, msg);
     }
     out
 }
@@ -3113,13 +3125,15 @@ pub(crate) async fn send_input(conn: quinn::Connection, mut rx: mpsc::UnboundedR
         // Input goes ahead of anything else this viewer sends, such as files
         // dropped on the window.
         let _ = send.set_priority(INPUT_PRIORITY);
+        let mut merged = Vec::with_capacity(16);
+        let mut wire_buf = Vec::with_capacity(256);
         while let Some(first) = rx.recv().await {
-            let mut queued = vec![first];
+            merged.clear();
+            push_merged_motion(&mut merged, first);
             while let Ok(msg) = rx.try_recv() {
-                queued.push(msg);
+                push_merged_motion(&mut merged, msg);
             }
-            let merged = merge_motion(queued);
-            proto::write_msgs(&mut send, &merged).await?;
+            proto::write_msgs_into(&mut send, &merged, &mut wire_buf).await?;
         }
         anyhow::Ok(())
     };

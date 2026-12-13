@@ -12,8 +12,8 @@ use super::sync_panel::format_audit_pill;
 use super::{
     ACTIVITY_ROW_HEIGHT, Column, CrossPaneMatch, FILE_ROW_HEIGHT, Navigation, PANE_GAP, PaneAction,
     PaneEntry, PaneState, RemoteOverlay, SPEED_PRESETS_MBPS, STACK_BELOW, active_drive_path,
-    collect_remote_overlays, compare_panes, drive_chip, drive_label, find_overlay, is_drive_place,
-    join_remote, pane_match_map, place_name, split_breadcrumbs,
+    collect_remote_overlays, compare_panes_with_maps, drive_chip, drive_label, find_overlay,
+    is_drive_place, join_remote, place_name, split_breadcrumbs,
 };
 use crate::gui::widgets::{self, Button, Icon, Kind};
 use crate::gui::{Gui, TransferStatus, format_speed_limit_arg, open_in_file_manager, theme};
@@ -153,23 +153,14 @@ impl Gui {
         let mut dismiss_session: Option<usize> = None;
         let mut open_local_folder: Option<PathBuf> = None;
 
-        // Compute cross-pane presence & folder match % when both folders are loaded.
-        let comparison = self.two_pane.as_ref().and_then(|b| {
-            if b.local.list.is_some() && b.remote.list.is_some() {
-                Some(compare_panes(&b.local, &b.remote))
-            } else {
-                None
-            }
-        });
-        let (local_matches, remote_matches) = self
+        // Compute cross-pane presence & folder match % in one pass when both folders are loaded.
+        let (comparison, local_matches, remote_matches) = self
             .two_pane
             .as_ref()
             .filter(|b| b.local.list.is_some() && b.remote.list.is_some())
             .map(|b| {
-                (
-                    pane_match_map(&b.local, &b.remote),
-                    pane_match_map(&b.remote, &b.local),
-                )
+                let (cmp, lm, rm) = compare_panes_with_maps(&b.local, &b.remote);
+                (Some(cmp), lm, rm)
             })
             .unwrap_or_default();
 
@@ -980,12 +971,13 @@ pub(super) fn show_pane(
         let mut clicked_row: Option<(usize, bool, bool)> = None;
         let mut open_dir: Option<String> = None;
 
-        egui::ScrollArea::vertical()
+        let scroll = egui::ScrollArea::vertical()
             .id_salt(id)
             .min_scrolled_height(list_height)
             .max_height(list_height)
-            .auto_shrink([false, false])
-            .show(ui, |ui| {
+            .auto_shrink([false, false]);
+        if loading || (entries.is_empty() && overlays.is_empty()) {
+            scroll.show(ui, |ui| {
                 ui.spacing_mut().item_spacing.y = 0.0;
                 if loading {
                     ui.add_space(10.0);
@@ -994,9 +986,7 @@ pub(super) fn show_pane(
                         ui.add(widgets::Spinner::default());
                         ui.label(RichText::new("Reading folder…").color(theme::MUTED));
                     });
-                    return;
-                }
-                if entries.is_empty() && overlays.is_empty() {
+                } else {
                     ui.add_space(10.0);
                     ui.horizontal(|ui| {
                         ui.add_space(12.0);
@@ -1010,41 +1000,48 @@ pub(super) fn show_pane(
                             .wrap(),
                         );
                     });
-                    return;
                 }
-
-                for (idx, entry) in entries.iter().enumerate() {
-                    let selected = pane.selected.contains(&entry.name);
-                    let overlay = find_overlay(overlays, &entry.name, entry.is_dir);
-                    let cross = matches.get(&entry.name).copied();
-                    let (resp, checkbox_clicked) = paint_file_row(
-                        ui,
-                        entry,
-                        selected,
-                        overlay.as_ref(),
-                        cross,
-                        has_comparison,
-                        other_device,
-                        (show_type, show_date),
-                    );
-                    if checkbox_clicked {
-                        clicked_row = Some((idx, true, false));
-                    } else if entry.is_dir
-                        && (resp.double_clicked()
-                            || resp.has_focus() && ui.input(|i| i.key_pressed(egui::Key::Enter)))
-                    {
-                        open_dir = Some(entry.name.clone());
-                    } else if resp.clicked() {
-                        let mods = ui.input(|i| i.modifiers);
-                        clicked_row = Some((idx, mods.command || mods.ctrl, mods.shift));
-                    }
-                }
-
-                // Show queued / active overlay items that aren't in the remote listing yet.
-                for (name, overlay) in overlays {
+            });
+        } else {
+            let ghost_overlays: Vec<&(String, RemoteOverlay)> = overlays
+                .iter()
+                .filter(|(name, _)| {
                     let clean = name.trim_end_matches('/');
-                    let already_listed = entries.iter().any(|e| e.name == clean);
-                    if !already_listed {
+                    !entries.iter().any(|e| e.name == clean)
+                })
+                .collect();
+            let total_rows = entries.len() + ghost_overlays.len();
+            scroll.show_rows(ui, FILE_ROW_HEIGHT, total_rows, |ui, row_range| {
+                ui.spacing_mut().item_spacing.y = 0.0;
+                for idx in row_range {
+                    if let Some(entry) = entries.get(idx) {
+                        let selected = pane.selected.contains(&entry.name);
+                        let overlay = find_overlay(overlays, &entry.name, entry.is_dir);
+                        let cross = matches.get(&entry.name).copied();
+                        let (resp, checkbox_clicked) = paint_file_row(
+                            ui,
+                            entry,
+                            selected,
+                            overlay.as_ref(),
+                            cross,
+                            has_comparison,
+                            other_device,
+                            (show_type, show_date),
+                        );
+                        if checkbox_clicked {
+                            clicked_row = Some((idx, true, false));
+                        } else if entry.is_dir
+                            && (resp.double_clicked()
+                                || resp.has_focus()
+                                    && ui.input(|i| i.key_pressed(egui::Key::Enter)))
+                        {
+                            open_dir = Some(entry.name.clone());
+                        } else if resp.clicked() {
+                            let mods = ui.input(|i| i.modifiers);
+                            clicked_row = Some((idx, mods.command || mods.ctrl, mods.shift));
+                        }
+                    } else if let Some((name, overlay)) = ghost_overlays.get(idx - entries.len()) {
+                        let clean = name.trim_end_matches('/');
                         let ghost = PaneEntry {
                             name: clean.to_owned(),
                             is_dir: name.ends_with('/'),
@@ -1064,6 +1061,7 @@ pub(super) fn show_pane(
                     }
                 }
             });
+        }
 
         if let Some((idx, toggle, range)) = clicked_row {
             let name = &entry_names[idx];

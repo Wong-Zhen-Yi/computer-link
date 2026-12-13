@@ -215,26 +215,52 @@ pub(super) fn excluded(name: &str, exclude: &[String]) -> bool {
 /// Matches `name` against `pattern`, where `*` stands for any run of
 /// characters and `?` for one.
 pub(super) fn glob(pattern: &str, name: &str) -> bool {
-    let (p, n): (Vec<char>, Vec<char>) = (pattern.chars().collect(), name.chars().collect());
+    if pattern.is_ascii() && name.is_ascii() {
+        let (p, n) = (pattern.as_bytes(), name.as_bytes());
+        let (mut pi, mut ni) = (0, 0);
+        let mut star: Option<(usize, usize)> = None;
+        while ni < n.len() {
+            if pi < p.len() && (p[pi] == b'?' || p[pi] == n[ni]) {
+                pi += 1;
+                ni += 1;
+            } else if pi < p.len() && p[pi] == b'*' {
+                star = Some((pi, ni));
+                pi += 1;
+            } else if let Some((sp, sn)) = star {
+                star = Some((sp, sn + 1));
+                pi = sp + 1;
+                ni = sn + 1;
+            } else {
+                return false;
+            }
+        }
+        return p[pi..].iter().all(|&c| c == b'*');
+    }
     let (mut pi, mut ni) = (0, 0);
     let mut star: Option<(usize, usize)> = None;
-    while ni < n.len() {
-        if pi < p.len() && (p[pi] == '?' || p[pi] == n[ni]) {
-            pi += 1;
-            ni += 1;
-        } else if pi < p.len() && p[pi] == '*' {
-            star = Some((pi, ni));
-            pi += 1;
-        } else if let Some((sp, sn)) = star {
-            // Let the last `*` take one more character.
-            star = Some((sp, sn + 1));
+    while ni < name.len() {
+        let nc = name[ni..].chars().next().unwrap();
+        if let Some(pc) = pattern[pi..].chars().next() {
+            if pc == '?' || pc == nc {
+                pi += pc.len_utf8();
+                ni += nc.len_utf8();
+                continue;
+            } else if pc == '*' {
+                star = Some((pi, ni));
+                pi += 1;
+                continue;
+            }
+        }
+        if let Some((sp, sn)) = star {
+            let next_sn = sn + name[sn..].chars().next().unwrap().len_utf8();
+            star = Some((sp, next_sn));
             pi = sp + 1;
-            ni = sn + 1;
+            ni = next_sn;
         } else {
             return false;
         }
     }
-    p[pi..].iter().all(|&c| c == '*')
+    pattern[pi..].bytes().all(|b| b == b'*')
 }
 
 pub(super) fn millis(time: SystemTime) -> i64 {

@@ -597,36 +597,36 @@ impl Shared {
     }
 
     /// The device a one-time LAN ticket or saved LAN key belongs to.
-    fn redeem(&self, ip: IpAddr, mut ticket: proto::LanTicket) -> Option<String> {
+    fn redeem(&self, ip: IpAddr, ticket: proto::LanTicket) -> Option<String> {
+        self.redeem_inner(ip, ticket, true)
+    }
+
+    /// The device a saved LAN key belongs to. Probes must not burn one-time
+    /// tickets, so this skips [`lan::Tickets`].
+    fn redeem_saved_key(&self, ip: IpAddr, key: proto::LanTicket) -> Option<String> {
+        self.redeem_inner(ip, key, false)
+    }
+
+    fn redeem_inner(
+        &self,
+        ip: IpAddr,
+        mut ticket: proto::LanTicket,
+        allow_ticket: bool,
+    ) -> Option<String> {
         use zeroize::Zeroize;
 
         if !self.redeem_limit.allow(ip) {
             ticket.zeroize();
             return None;
         }
-        let device = self
-            .tickets
-            .redeem(ticket)
-            .or_else(|| self.lan.device_for(&ticket));
+        let device = if allow_ticket {
+            self.tickets
+                .redeem(ticket)
+                .or_else(|| self.lan.device_for(&ticket))
+        } else {
+            self.lan.device_for(&ticket)
+        };
         ticket.zeroize();
-        match &device {
-            Some(_) => self.redeem_limit.succeeded(ip),
-            None => self.redeem_limit.failed(ip),
-        }
-        device
-    }
-
-    /// The device a saved LAN key belongs to. Probes must not burn one-time
-    /// tickets, so this skips [`lan::Tickets`].
-    fn redeem_saved_key(&self, ip: IpAddr, mut key: proto::LanTicket) -> Option<String> {
-        use zeroize::Zeroize;
-
-        if !self.redeem_limit.allow(ip) {
-            key.zeroize();
-            return None;
-        }
-        let device = self.lan.device_for(&key);
-        key.zeroize();
         match &device {
             Some(_) => self.redeem_limit.succeeded(ip),
             None => self.redeem_limit.failed(ip),
@@ -2217,12 +2217,12 @@ impl Desktop {
         } else {
             drop(relock);
         }
-        let (done_tx, done_rx) = std::sync::mpsc::channel();
+        let (done_tx, done_rx) = tokio::sync::oneshot::channel();
         std::thread::spawn(move || {
             let _ = injector.join();
             let _ = done_tx.send(());
         });
-        let _ = done_rx.recv_timeout(Duration::from_secs(1));
+        let _ = tokio::time::timeout(Duration::from_secs(1), done_rx).await;
         let _ = tokio::time::timeout(
             Duration::from_secs(2),
             tokio::task::spawn_blocking(move || {

@@ -156,27 +156,18 @@ pub(super) fn hud_rect(
     })
 }
 
-/// Renders the stats HUD panel into a straight RGBA buffer of `rect.width x rect.height`.
-pub(super) fn render_hud_rgba(rect: Rect, scale_factor: f64, lines: &[String]) -> Vec<u8> {
-    let w = rect.width as usize;
-    let h = rect.height as usize;
+/// Renders an anti-aliased rounded rectangle with border into a straight RGBA buffer.
+pub(super) fn render_rounded_rect_rgba(
+    w: usize,
+    h: usize,
+    radius: f32,
+    border_w: f32,
+    bg: [f32; 4],
+    border: [f32; 4],
+) -> Vec<u8> {
     let mut buf = vec![0u8; w * h * 4];
-    if w == 0 || h == 0 {
-        return buf;
-    }
-
-    let scale = if scale_factor.is_finite() && scale_factor > 0.0 {
-        scale_factor
-    } else {
-        1.0
-    };
-    let bg = [15.0f32, 20.0, 28.0, 218.0];
-    let border = [255.0f32, 255.0, 255.0, 56.0];
     let hw = w as f32 * 0.5;
     let hh = h as f32 * 0.5;
-    let radius = ((CORNER_RADIUS_LOGICAL * scale) as f32).min(hh - 0.5);
-    let border_w = (scale as f32).clamp(1.0, 2.0);
-
     for py in 0..h {
         let dy = (py as f32 + 0.5 - hh).abs() - (hh - radius - 0.5);
         for px in 0..w {
@@ -203,6 +194,50 @@ pub(super) fn render_hud_rgba(rect: Rect, scale_factor: f64, lines: &[String]) -
             buf[idx + 3] = color[3].round().clamp(0.0, 255.0) as u8;
         }
     }
+    buf
+}
+
+/// Renders the stats HUD panel into a straight RGBA buffer of `rect.width x rect.height`.
+pub(super) fn render_hud_rgba(rect: Rect, scale_factor: f64, lines: &[String]) -> Vec<u8> {
+    use std::cell::RefCell;
+
+    let w = rect.width as usize;
+    let h = rect.height as usize;
+    if w == 0 || h == 0 {
+        return Vec::new();
+    }
+
+    let scale = if scale_factor.is_finite() && scale_factor > 0.0 {
+        scale_factor
+    } else {
+        1.0
+    };
+    type HudBgCache = Option<((usize, usize, u64), Vec<u8>)>;
+    let key = (w, h, scale.to_bits());
+    thread_local! {
+        static BG_CACHE: RefCell<HudBgCache> = const { RefCell::new(None) };
+    }
+    let mut buf = BG_CACHE.with(|cache| {
+        let mut slot = cache.borrow_mut();
+        if let Some((cached_key, cached_buf)) = slot.as_ref()
+            && *cached_key == key
+        {
+            return cached_buf.clone();
+        }
+        let hh = h as f32 * 0.5;
+        let radius = ((CORNER_RADIUS_LOGICAL * scale) as f32).min(hh - 0.5);
+        let border_w = (scale as f32).clamp(1.0, 2.0);
+        let bg_buf = render_rounded_rect_rgba(
+            w,
+            h,
+            radius,
+            border_w,
+            [15.0, 20.0, 28.0, 218.0],
+            [255.0, 255.0, 255.0, 56.0],
+        );
+        *slot = Some((key, bg_buf.clone()));
+        bg_buf
+    });
 
     let glyph_scale = (scale * 1.5).round().max(1.0) as usize;
     let char_w = 6 * glyph_scale;

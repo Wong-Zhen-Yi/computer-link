@@ -159,15 +159,14 @@ pub fn server(listen: SocketAddr, identity: (Vec<u8>, Vec<u8>)) -> Result<quinn:
         .with_context(|| format!("could not listen on {listen}"))
 }
 
-/// An endpoint on `socket` whose traffic the launcher's meter counts.
 fn endpoint(
     socket: std::net::UdpSocket,
     server: Option<quinn::ServerConfig>,
 ) -> std::io::Result<quinn::Endpoint> {
-    quinn::Endpoint::new_with_abstract_socket(
+    quinn::Endpoint::new(
         quinn::EndpointConfig::default(),
         server,
-        crate::traffic::counted(socket)?,
+        socket,
         Arc::new(quinn::TokioRuntime),
     )
 }

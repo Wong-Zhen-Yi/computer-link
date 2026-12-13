@@ -453,9 +453,9 @@ fn parse_prefs(raw: &[u8]) -> Result<Prefs> {
 
 /// Reads Tailscale status and preferences regardless of whether it is running.
 pub async fn snapshot() -> Result<Snapshot> {
-    let raw = run_bounded(&["status", "--json", "--peers=false"]).await?;
-    let mut snap = parse_snapshot(&raw)?;
-    snap.prefs = prefs().await.ok();
+    let (raw, prefs) = tokio::join!(run_bounded(&["status", "--json", "--peers=false"]), prefs());
+    let mut snap = parse_snapshot(&raw?)?;
+    snap.prefs = prefs.ok();
     Ok(snap)
 }
 
@@ -512,19 +512,6 @@ pub fn extract_url(text: &str) -> Option<String> {
 
 pub async fn status() -> Result<Status> {
     parse_status(&run_bounded(&["status", "--json"]).await?)
-}
-
-/// Tailscale's connection state, such as `Running`, `NeedsLogin` or `Stopped`.
-pub async fn backend_state() -> Result<String> {
-    #[derive(Deserialize)]
-    struct State {
-        #[serde(rename = "BackendState")]
-        backend_state: String,
-    }
-    let raw = run_bounded(&["status", "--json", "--peers=false"]).await?;
-    let state: State =
-        serde_json::from_slice(&raw).context("unexpected `tailscale status` output")?;
-    Ok(state.backend_state)
 }
 
 pub async fn local_status() -> Result<Node> {

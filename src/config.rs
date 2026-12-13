@@ -516,41 +516,30 @@ async fn tailscale_state() -> Tailscale {
     if !installed {
         return Tailscale::Missing;
     }
-    match tailnet::backend_state().await {
+    match tailnet::snapshot().await {
         Err(e) => Tailscale::Stopped(format!("{e:#}")),
-        Ok(state) if state == "Running" => match tailnet::status().await {
-            Ok(status) => {
-                let detail = format!(
-                    "signed in as {} ({})",
-                    status.self_node.short_name(),
-                    status
-                        .self_node
-                        .ipv4()
-                        .map(|ip| ip.to_string())
-                        .unwrap_or_default()
-                );
-                let prefs = tailnet::prefs().await.ok();
-                if prefs.as_ref().is_some_and(|p| p.shields_up) {
-                    Tailscale::ShieldsUp {
-                        detail,
-                        operator: current_user_is_operator(prefs.as_ref()),
-                    }
-                } else {
-                    Tailscale::Ready(detail)
+        Ok(snap) if snap.backend_state == "Running" => {
+            let detail = format!(
+                "signed in as {} ({})",
+                snap.self_node.short_name(),
+                snap.self_node
+                    .ipv4()
+                    .map(|ip| ip.to_string())
+                    .unwrap_or_default()
+            );
+            if snap.prefs.as_ref().is_some_and(|p| p.shields_up) {
+                Tailscale::ShieldsUp {
+                    detail,
+                    operator: current_user_is_operator(snap.prefs.as_ref()),
                 }
-            }
-            Err(e) => Tailscale::SignedOut {
-                state: format!("{e:#}"),
-                operator: false,
-            },
-        },
-        Ok(state) => {
-            let prefs = tailnet::prefs().await.ok();
-            Tailscale::SignedOut {
-                state,
-                operator: current_user_is_operator(prefs.as_ref()),
+            } else {
+                Tailscale::Ready(detail)
             }
         }
+        Ok(snap) => Tailscale::SignedOut {
+            state: snap.backend_state,
+            operator: current_user_is_operator(snap.prefs.as_ref()),
+        },
     }
 }
 
@@ -692,7 +681,7 @@ mod linux {
 
     use super::{Fix, Mark, Setup, Tailscale, find_program};
     use crate::chrome::Registration;
-    use crate::hosting::{self, State};
+    use crate::hosting;
     use crate::settings::Settings;
 
     pub const HARDWARE_HINT: &str = "No hardware encoder found. NVIDIA needs the proprietary \
@@ -1578,112 +1567,30 @@ mod linux {
 
     /// Returns whether the installed copy was replaced.
     async fn install(setup: &mut Setup) -> Result<bool> {
-        const NAME: &str = "Install";
-        let exe = hosting::binary_path()?;
-        let needed = hosting::install_needed()?;
-        if needed.is_empty() {
-            setup.report(Mark::Ready, NAME, exe.display());
-            return Ok(false);
-        }
-        if !setup.may_change() {
-            setup.report(
-                Mark::Problem,
-                NAME,
-                format!("needs to {}", needed.join(", ")),
-            );
-            return Ok(false);
-        }
-        hosting::install().await?;
-        setup.report(Mark::Ready, NAME, exe.display());
-        Ok(needed.contains(&"update the installed copy"))
+        super::unix_install(setup).await
     }
 
     async fn host(setup: &mut Setup, settings: &Settings, updated: bool) {
-        const NAME: &str = "Background host";
-        let state = match hosting::status().await {
-            Ok(state) => state,
-            Err(e) => {
-                setup.report(Mark::Warning, NAME, format!("{e:#}"));
-                return;
-            }
+        let stopped_note = if !settings.autostart {
+            "off. Turn on Host at sign-in in the launcher to host this computer"
+        } else if hosting::graphical_session() {
+            "stopped for this login. Click Start hosting in the launcher"
+        } else {
+            "starts when you sign in to an X11 desktop"
         };
-        match &state {
-            State::Ready(address) => setup.report(Mark::Ready, NAME, format!("ready at {address}")),
-            State::Busy(who) => setup.report(Mark::Ready, NAME, format!("in a session with {who}")),
-            State::Starting => setup.report(Mark::Note, NAME, "starting"),
-            State::Waiting(why) => setup.report(Mark::Warning, NAME, format!("waiting: {why}")),
-            State::Blocked(why) => setup.report(Mark::Problem, NAME, why),
-            State::Stopped if !settings.autostart => setup.report(
-                Mark::Note,
-                NAME,
-                "off. Turn on Host at sign-in in the launcher to host this computer",
-            ),
-            State::Stopped if hosting::graphical_session() => setup.report(
-                Mark::Note,
-                NAME,
-                "stopped for this login. Click Start hosting in the launcher",
-            ),
-            State::Stopped => setup.report(
-                Mark::Note,
-                NAME,
-                "starts when you sign in to an X11 desktop",
-            ),
-        }
-        if !(updated && state.active()) {
-            return;
-        }
-        setup.say(
-            "It is still running the previous version of Computer Link, and restarts on the new one by \
-             itself once nobody is connected.",
-        );
-        if setup.keep_host || !setup.can_ask() {
-            return;
-        }
-        if setup.confirm(
-            "Restart it now? Incoming sessions will end.",
-            "restart the background host",
-        ) {
-            match async {
-                hosting::stop().await?;
-                hosting::start().await
-            }
-            .await
-            {
-                Ok(()) => setup.say("Restarted the background host."),
-                Err(e) => setup.say(format!("Could not restart the background host: {e:#}")),
-            }
-        }
+        super::unix_host(setup, updated, stopped_note).await;
     }
 
     fn chrome(setup: &mut Setup, registration: &Registration, exe: &Path) -> Result<()> {
-        const NAME: &str = "Chrome companion";
-        if !registration.chrome_found() {
-            setup.report(Mark::Note, NAME, "Chrome not found. Skipped");
-            return Ok(());
-        }
-        if registration.points_to(exe) {
-            setup.report(Mark::Ready, NAME, registration.location());
-            return Ok(());
-        }
-        if !setup.may_change() {
-            setup.report(Mark::Warning, NAME, "not registered with Chrome");
-            return Ok(());
-        }
-        registration.install(exe)?;
-        setup.report(Mark::Ready, NAME, registration.location());
-        super::chrome_steps(setup);
-        Ok(())
+        super::unix_chrome(setup, registration, exe)
     }
 
     pub async fn uninstall(chrome_user_data_dir: Option<PathBuf>) -> Result<()> {
-        hosting::uninstall().await?;
-        println!("Removed Computer Link's installed copy, terminal command and startup entry.");
-        let registration = Registration::new(chrome_user_data_dir)?;
-        registration.uninstall()?;
-        println!("Removed the Chrome companion. Remove the extension in chrome://extensions.");
-        super::unregister_agents();
-        println!("Your preferences and shared folders are kept.");
-        Ok(())
+        super::unix_uninstall(
+            chrome_user_data_dir,
+            "Removed Computer Link's installed copy, terminal command and startup entry.",
+        )
+        .await
     }
 
     #[cfg(test)]
@@ -2851,7 +2758,7 @@ mod macos {
 
     use super::{Fix, Mark, Setup, Tailscale, find_program};
     use crate::chrome::Registration;
-    use crate::hosting::{self, State};
+    use crate::hosting;
     use crate::profile::Profile;
     use crate::settings::Settings;
 
@@ -3034,108 +2941,138 @@ mod macos {
     }
 
     async fn install(setup: &mut Setup) -> Result<bool> {
-        const NAME: &str = "Install";
-        let exe = hosting::binary_path()?;
-        let needed = hosting::install_needed()?;
-        if needed.is_empty() {
-            setup.report(Mark::Ready, NAME, exe.display());
-            return Ok(false);
-        }
-        if !setup.may_change() {
-            setup.report(
-                Mark::Problem,
-                NAME,
-                format!("needs to {}", needed.join(", ")),
-            );
-            return Ok(false);
-        }
-        hosting::install().await?;
-        setup.report(Mark::Ready, NAME, exe.display());
-        Ok(needed.contains(&"update the installed copy"))
+        super::unix_install(setup).await
     }
 
     async fn host(setup: &mut Setup, settings: &Settings, updated: bool) {
-        const NAME: &str = "Background host";
-        let state = match hosting::status().await {
-            Ok(state) => state,
-            Err(e) => {
-                setup.report(Mark::Warning, NAME, format!("{e:#}"));
-                return;
-            }
+        let stopped_note = if !settings.autostart {
+            "off. Turn on Host at sign-in in the launcher to host this Mac"
+        } else {
+            "stopped for this login. Click Start hosting in the launcher"
         };
-        match &state {
-            State::Ready(address) => setup.report(Mark::Ready, NAME, format!("ready at {address}")),
-            State::Busy(who) => setup.report(Mark::Ready, NAME, format!("in a session with {who}")),
-            State::Starting => setup.report(Mark::Note, NAME, "starting"),
-            State::Waiting(why) => setup.report(Mark::Warning, NAME, format!("waiting: {why}")),
-            State::Blocked(why) => setup.report(Mark::Problem, NAME, why),
-            State::Stopped if !settings.autostart => setup.report(
-                Mark::Note,
-                NAME,
-                "off. Turn on Host at sign-in in the launcher to host this Mac",
-            ),
-            State::Stopped => setup.report(
-                Mark::Note,
-                NAME,
-                "stopped for this login. Click Start hosting in the launcher",
-            ),
-        }
-        if !(updated && state.active()) {
-            return;
-        }
-        setup.say(
-            "It is still running the previous version of Computer Link, and restarts on the new one by \
-             itself once nobody is connected.",
-        );
-        if setup.keep_host || !setup.can_ask() {
-            return;
-        }
-        if setup.confirm(
-            "Restart it now? Incoming sessions will end.",
-            "restart the background host",
-        ) {
-            match async {
-                hosting::stop().await?;
-                hosting::start().await
-            }
-            .await
-            {
-                Ok(()) => setup.say("Restarted the background host."),
-                Err(e) => setup.say(format!("Could not restart the background host: {e:#}")),
-            }
-        }
+        super::unix_host(setup, updated, stopped_note).await;
     }
 
     fn chrome(setup: &mut Setup, registration: &Registration, exe: &Path) -> Result<()> {
-        const NAME: &str = "Chrome companion";
-        if !registration.chrome_found() {
-            setup.report(Mark::Note, NAME, "Chrome not found. Skipped");
-            return Ok(());
-        }
-        if registration.points_to(exe) {
-            setup.report(Mark::Ready, NAME, registration.location());
-            return Ok(());
-        }
-        if !setup.may_change() {
-            setup.report(Mark::Warning, NAME, "not registered with Chrome");
-            return Ok(());
-        }
-        registration.install(exe)?;
-        setup.report(Mark::Ready, NAME, registration.location());
-        super::chrome_steps(setup);
-        Ok(())
+        super::unix_chrome(setup, registration, exe)
     }
 
     pub async fn uninstall(chrome_user_data_dir: Option<PathBuf>) -> Result<()> {
-        hosting::uninstall().await?;
-        println!("Removed Computer Link's installed copy, terminal command and LaunchAgents.");
-        let registration = Registration::new(chrome_user_data_dir)?;
-        registration.uninstall()?;
-        println!("Removed the Chrome companion. Remove the extension in chrome://extensions.");
-        super::unregister_agents();
-        println!("Your preferences and shared folders are kept.");
-        Ok(())
+        super::unix_uninstall(
+            chrome_user_data_dir,
+            "Removed Computer Link's installed copy, terminal command and LaunchAgents.",
+        )
+        .await
     }
+}
+
+#[cfg(any(target_os = "linux", target_os = "macos"))]
+async fn unix_install(setup: &mut Setup) -> Result<bool> {
+    const NAME: &str = "Install";
+    let exe = crate::hosting::binary_path()?;
+    let needed = crate::hosting::install_needed()?;
+    if needed.is_empty() {
+        setup.report(Mark::Ready, NAME, exe.display());
+        return Ok(false);
+    }
+    if !setup.may_change() {
+        setup.report(
+            Mark::Problem,
+            NAME,
+            format!("needs to {}", needed.join(", ")),
+        );
+        return Ok(false);
+    }
+    crate::hosting::install().await?;
+    setup.report(Mark::Ready, NAME, exe.display());
+    Ok(needed.contains(&"update the installed copy"))
+}
+
+#[cfg(any(target_os = "linux", target_os = "macos"))]
+async fn unix_host(setup: &mut Setup, updated: bool, stopped_note: &str) {
+    const NAME: &str = "Background host";
+    let state = match crate::hosting::status().await {
+        Ok(state) => state,
+        Err(e) => {
+            setup.report(Mark::Warning, NAME, format!("{e:#}"));
+            return;
+        }
+    };
+    match &state {
+        crate::hosting::State::Ready(address) => {
+            setup.report(Mark::Ready, NAME, format!("ready at {address}"))
+        }
+        crate::hosting::State::Busy(who) => {
+            setup.report(Mark::Ready, NAME, format!("in a session with {who}"))
+        }
+        crate::hosting::State::Starting => setup.report(Mark::Note, NAME, "starting"),
+        crate::hosting::State::Waiting(why) => {
+            setup.report(Mark::Warning, NAME, format!("waiting: {why}"))
+        }
+        crate::hosting::State::Blocked(why) => setup.report(Mark::Problem, NAME, why),
+        crate::hosting::State::Stopped => setup.report(Mark::Note, NAME, stopped_note),
+    }
+    if !(updated && state.active()) {
+        return;
+    }
+    setup.say(
+        "It is still running the previous version of Computer Link, and restarts on the new one by \
+         itself once nobody is connected.",
+    );
+    if setup.keep_host || !setup.can_ask() {
+        return;
+    }
+    if setup.confirm(
+        "Restart it now? Incoming sessions will end.",
+        "restart the background host",
+    ) {
+        match async {
+            crate::hosting::stop().await?;
+            crate::hosting::start().await
+        }
+        .await
+        {
+            Ok(()) => setup.say("Restarted the background host."),
+            Err(e) => setup.say(format!("Could not restart the background host: {e:#}")),
+        }
+    }
+}
+
+#[cfg(any(target_os = "linux", target_os = "macos"))]
+fn unix_chrome(
+    setup: &mut Setup,
+    registration: &crate::chrome::Registration,
+    exe: &std::path::Path,
+) -> Result<()> {
+    const NAME: &str = "Chrome companion";
+    if !registration.chrome_found() {
+        setup.report(Mark::Note, NAME, "Chrome not found. Skipped");
+        return Ok(());
+    }
+    if registration.points_to(exe) {
+        setup.report(Mark::Ready, NAME, registration.location());
+        return Ok(());
+    }
+    if !setup.may_change() {
+        setup.report(Mark::Warning, NAME, "not registered with Chrome");
+        return Ok(());
+    }
+    registration.install(exe)?;
+    setup.report(Mark::Ready, NAME, registration.location());
+    chrome_steps(setup);
+    Ok(())
+}
+
+#[cfg(any(target_os = "linux", target_os = "macos"))]
+async fn unix_uninstall(chrome_user_data_dir: Option<PathBuf>, removed_msg: &str) -> Result<()> {
+    crate::hosting::uninstall().await?;
+    println!("{removed_msg}");
+    let registration = crate::chrome::Registration::new(chrome_user_data_dir)?;
+    registration.uninstall()?;
+    println!("Removed the Chrome companion. Remove the extension in chrome://extensions.");
+    unregister_agents();
+    println!("Your preferences and shared folders are kept.");
+    Ok(())
 }
 
 /// Other Unix/// Other Unix systems: checks only, with hints.

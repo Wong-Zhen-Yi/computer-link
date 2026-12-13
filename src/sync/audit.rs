@@ -329,7 +329,10 @@ pub(super) fn save_folder_baseline_to(
         }
     }
     crate::settings::atomic_write(store_path, |file| {
-        serde_json::to_writer(file, &store)?;
+        use std::io::Write;
+        let mut writer = std::io::BufWriter::with_capacity(64 * 1024, file);
+        serde_json::to_writer(&mut writer, &store)?;
+        writer.flush()?;
         Ok(())
     })?;
     crate::settings::ensure_private_file(store_path)
@@ -1648,21 +1651,33 @@ async fn mirror_one_way(
     ))
 }
 
-async fn delete_tree_local(
-    local: &Path,
+fn collect_tree_paths(entries: &Listing, root_rel: &str) -> Vec<String> {
+    let prefix = format!("{root_rel}/");
+    let mut paths = Vec::new();
+    for (p, m) in entries.range(root_rel.to_owned()..) {
+        if p.as_str() == root_rel || p.starts_with(&prefix) {
+            paths.push(if m.dir { format!("{p}/") } else { p.clone() });
+        } else if p.as_str() > prefix.as_str() {
+            break;
+        }
+    }
+    paths
+}
+
+async fn delete_tree_with<F, Fut>(
     entries: &Listing,
     root_rel: &str,
-) -> (Vec<String>, Vec<String>) {
-    let prefix = format!("{root_rel}/");
-    let paths: Vec<String> = entries
-        .iter()
-        .filter(|(p, _)| p.as_str() == root_rel || p.starts_with(&prefix))
-        .map(|(p, m)| if m.dir { format!("{p}/") } else { p.clone() })
-        .collect();
+    mut delete_one: F,
+) -> (Vec<String>, Vec<String>)
+where
+    F: FnMut(String, bool) -> Fut,
+    Fut: std::future::Future<Output = Result<()>>,
+{
+    let paths = collect_tree_paths(entries, root_rel);
     let mut removed = Vec::new();
     let mut failed = Vec::new();
     for (rel, dir) in sort_delete_targets(&paths) {
-        match remove(local, rel, dir).await {
+        match delete_one(rel.to_owned(), dir).await {
             Ok(()) => removed.push(rel.to_owned()),
             Err(e) => failed.push(format!("could not delete {rel}: {e:#}")),
         }
@@ -1670,33 +1685,26 @@ async fn delete_tree_local(
     (removed, failed)
 }
 
+async fn delete_tree_local(
+    local: &Path,
+    entries: &Listing,
+    root_rel: &str,
+) -> (Vec<String>, Vec<String>) {
+    delete_tree_with(entries, root_rel, |rel, dir| async move {
+        remove(local, &rel, dir).await
+    })
+    .await
+}
+
 async fn delete_tree_remote(
     peer: &Peer,
     entries: &Listing,
     root_rel: &str,
 ) -> (Vec<String>, Vec<String>) {
-    let prefix = format!("{root_rel}/");
-    let paths: Vec<String> = entries
-        .iter()
-        .filter(|(p, _)| p.as_str() == root_rel || p.starts_with(&prefix))
-        .map(|(p, m)| if m.dir { format!("{p}/") } else { p.clone() })
-        .collect();
-    let targets = sort_delete_targets(&paths);
-    let mut removed = Vec::new();
-    let mut failed = Vec::new();
-    for (rel, dir) in targets {
-        match peer
-            .simple(SyncOp::Delete {
-                path: rel.to_string(),
-                dir,
-            })
-            .await
-        {
-            Ok(()) => removed.push(rel.to_owned()),
-            Err(e) => failed.push(format!("could not delete {rel}: {e:#}")),
-        }
-    }
-    (removed, failed)
+    delete_tree_with(entries, root_rel, |path, dir| async move {
+        peer.simple(SyncOp::Delete { path, dir }).await
+    })
+    .await
 }
 
 struct MergeHashTask {

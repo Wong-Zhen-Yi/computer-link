@@ -258,22 +258,60 @@ fn read(path: &Path) -> Result<String> {
     Ok(text)
 }
 
+/// Reads at most the last `max_bytes` across the rotated and current log files,
+/// seeking directly to the tail instead of reading the entire files into memory.
+fn read_tail(path: &Path, max_bytes: usize) -> Result<String> {
+    use std::io::{Read, Seek, SeekFrom};
+
+    fn tail_bytes(file: &Path, limit: usize) -> Result<Option<Vec<u8>>> {
+        let mut f = match fs::File::open(file) {
+            Ok(f) => f,
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(None),
+            Err(e) => {
+                return Err(e).with_context(|| format!("could not read {}", file.display()));
+            }
+        };
+        let len = f.metadata()?.len();
+        let take = (len as usize).min(limit);
+        let truncated = len > take as u64;
+        if truncated {
+            f.seek(SeekFrom::End(-(take as i64)))?;
+        }
+        let mut buf = Vec::with_capacity(take);
+        f.read_to_end(&mut buf)?;
+        if truncated {
+            if let Some(nl) = buf.iter().position(|&b| b == b'\n') {
+                buf.drain(..=nl);
+            } else {
+                buf.clear();
+            }
+        }
+        Ok(Some(buf))
+    }
+
+    let current = tail_bytes(path, max_bytes)?.unwrap_or_default();
+    if current.len() >= max_bytes {
+        return Ok(String::from_utf8_lossy(&current).into_owned());
+    }
+    let remaining = max_bytes - current.len();
+    let older = tail_bytes(&path.with_extension("1.jsonl"), remaining)?.unwrap_or_default();
+    let mut out = String::with_capacity(older.len() + current.len());
+    out.push_str(&String::from_utf8_lossy(&older));
+    out.push_str(&String::from_utf8_lossy(&current));
+    Ok(out)
+}
+
 /// The agents running `cl mcp` on this computer and their newest calls, for
 /// the launcher's Agents screen here and on other computers.
 pub(super) fn activity() -> AgentActivity {
-    let text = match path().and_then(|path| read(&path)) {
+    let text = match path().and_then(|path| read_tail(&path, ACTIVITY_TAIL)) {
         Ok(text) => text,
         Err(e) => {
             ::log::warn!("could not read the MCP log: {e:#}");
             return AgentActivity::default();
         }
     };
-    // Only the end is needed, and the launcher asks every few seconds.
-    let start = text.len().saturating_sub(ACTIVITY_TAIL);
-    let start = text[start..]
-        .find('\n')
-        .map_or(text.len(), |n| start + n + 1);
-    activity_from(&text[start..], &crate::activity::is_computer_link)
+    activity_from(&text, &crate::activity::is_computer_link)
 }
 
 /// See [`activity`]. `alive` says whether a `cl mcp` process is still running.
@@ -283,25 +321,38 @@ fn activity_from(text: &str, alive: &dyn Fn(u32) -> bool) -> AgentActivity {
     // Every request line names its process, so a long session whose
     // `initialize` has scrolled out of the tail is still found.
     let mut sessions: HashMap<u32, AgentSession> = HashMap::new();
+    let mut requests = Vec::new();
+    let mut results = HashMap::new();
     for record in text
         .lines()
         .filter_map(|line| serde_json::from_str::<Value>(line).ok())
-        .filter(|record| record["event"] == "request")
     {
-        let (Some(pid), Some(at)) = (record["pid"].as_u64(), record["t_ms"].as_u64()) else {
-            continue;
-        };
-        let session = sessions.entry(pid as u32).or_insert_with(|| AgentSession {
-            client: String::new(),
-            pid: pid as u32,
-            started_ms: at,
-        });
-        if record["method"] == "initialize" {
-            // A pid used again by a later agent starts over.
-            session.started_ms = at;
-        }
-        if let Some(client) = record["client"].as_str() {
-            session.client = clean(client);
+        match record["event"].as_str() {
+            Some("request") => {
+                if let (Some(pid), Some(at)) = (record["pid"].as_u64(), record["t_ms"].as_u64()) {
+                    let session = sessions.entry(pid as u32).or_insert_with(|| AgentSession {
+                        client: String::new(),
+                        pid: pid as u32,
+                        started_ms: at,
+                    });
+                    if record["method"] == "initialize" {
+                        // A pid used again by a later agent starts over.
+                        session.started_ms = at;
+                    }
+                    if let Some(client) = record["client"].as_str() {
+                        session.client = clean(client);
+                    }
+                }
+                if record["method"] == "tools/call" {
+                    requests.push(record);
+                }
+            }
+            Some("result") => {
+                if let Some(call) = record["call"].as_str() {
+                    results.insert(call.to_owned(), record);
+                }
+            }
+            _ => {}
         }
     }
     let mut sessions: Vec<_> = sessions
@@ -310,14 +361,16 @@ fn activity_from(text: &str, alive: &dyn Fn(u32) -> bool) -> AgentActivity {
         .collect();
     sessions.sort_by_key(|session| std::cmp::Reverse(session.started_ms));
 
-    let commands = commands(text, false);
-    let calls = commands
-        .iter()
+    let calls = requests
+        .into_iter()
         .rev()
         .take(ACTIVITY_CALLS)
-        .map(|(request, result)| {
+        .map(|request| {
+            let result = request["call"]
+                .as_str()
+                .and_then(|call| results.remove(call));
             let ms = |result: &Value| result["ms"].as_u64().unwrap_or_default();
-            let outcome = match result {
+            let outcome = match &result {
                 Some(result) if result["ok"] == true => AgentOutcome::Done { ms: ms(result) },
                 Some(result) => AgentOutcome::Failed {
                     ms: ms(result),

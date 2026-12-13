@@ -66,7 +66,6 @@ impl<T> BgTask<T> {
     }
 
     /// Cancels tracking of the current task (dropping the receiver).
-    #[allow(dead_code)]
     pub(super) fn clear(&mut self) {
         self.rx = None;
     }

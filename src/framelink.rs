@@ -104,7 +104,9 @@ impl Sender {
 
     /// Queues frame `id` on a new stream.
     pub fn send(&mut self, id: u64, frame: VideoFrame) {
-        self.cancels.retain(|_, cancel| !cancel.is_closed());
+        if self.cancels.len() > 64 {
+            self.cancels.retain(|_, cancel| !cancel.is_closed());
+        }
         let (cancel, cancelled) = oneshot::channel();
         self.cancels.insert(id, cancel);
         let _ = self.frames.send((id, frame, Instant::now(), cancelled));
@@ -120,7 +122,10 @@ impl Sender {
     /// The next frame the viewer acknowledged in full.
     pub async fn delivered(&mut self) -> u64 {
         match self.delivered.recv().await {
-            Some(id) => id,
+            Some(id) => {
+                self.cancels.remove(&id);
+                id
+            }
             None => std::future::pending().await,
         }
     }
@@ -568,8 +573,9 @@ pub fn send_feedback(conn: &quinn::Connection, feedback: Feedback) {
         queue_delay_us: feedback.queue_delay.as_micros().min(u32::MAX as u128) as u32,
         need_keyframe: feedback.need_keyframe,
     };
-    if let Ok(bytes) = postcard::to_stdvec(&wire) {
-        let _ = conn.send_datagram(bytes.into());
+    let mut buf = [0u8; 16];
+    if let Ok(bytes) = postcard::to_slice(&wire, &mut buf) {
+        let _ = conn.send_datagram(bytes::Bytes::copy_from_slice(bytes));
     }
 }
 

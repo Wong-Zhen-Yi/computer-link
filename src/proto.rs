@@ -1067,26 +1067,49 @@ pub fn decode_audio(b: &[u8]) -> Option<(u64, &[u8])> {
     Some((ts, &b[8..]))
 }
 
+fn append_frame<T: Serialize>(buf: &mut Vec<u8>, msg: &T) -> Result<()> {
+    let header_pos = buf.len();
+    buf.extend_from_slice(&[0u8; 4]);
+    let taken = std::mem::take(buf);
+    let written = postcard::to_extend(msg, taken)?;
+    *buf = written;
+    let body_len = buf.len() - header_pos - 4;
+    if body_len > MAX_MESSAGE {
+        bail!("message too large ({body_len} bytes)");
+    }
+    buf[header_pos..header_pos + 4].copy_from_slice(&(body_len as u32).to_le_bytes());
+    Ok(())
+}
+
 pub async fn write_msg<T: Serialize>(send: &mut quinn::SendStream, msg: &T) -> Result<()> {
-    write_frame(send, postcard::to_stdvec(msg)?).await
+    let mut buf = Vec::with_capacity(64);
+    append_frame(&mut buf, msg)?;
+    send.write_all(&buf).await?;
+    Ok(())
 }
 
 /// Writes several messages in one length-prefixed write, keeping the exact same
 /// wire framing as repeated `write_msg` calls without per-message stream writes.
+#[cfg_attr(not(test), allow(dead_code))]
 pub async fn write_msgs<T: Serialize>(send: &mut quinn::SendStream, msgs: &[T]) -> Result<()> {
+    let mut buf = Vec::with_capacity(msgs.len() * 16);
+    write_msgs_into(send, msgs, &mut buf).await
+}
+
+/// Same as [`write_msgs`], reusing `buf` across calls to avoid per-batch allocations.
+pub async fn write_msgs_into<T: Serialize>(
+    send: &mut quinn::SendStream,
+    msgs: &[T],
+    buf: &mut Vec<u8>,
+) -> Result<()> {
     if msgs.is_empty() {
         return Ok(());
     }
-    let mut buf = Vec::with_capacity(msgs.len() * 16);
+    buf.clear();
     for msg in msgs {
-        let body = postcard::to_stdvec(msg)?;
-        if body.len() > MAX_MESSAGE {
-            bail!("message too large ({} bytes)", body.len());
-        }
-        buf.extend_from_slice(&(body.len() as u32).to_le_bytes());
-        buf.extend_from_slice(&body);
+        append_frame(buf, msg)?;
     }
-    send.write_all(&buf).await?;
+    send.write_all(buf).await?;
     Ok(())
 }
 
@@ -1096,9 +1119,10 @@ pub async fn write_msg_with<T: Serialize, E: Serialize>(
     msg: &T,
     ext: &E,
 ) -> Result<()> {
-    let mut body = postcard::to_stdvec(msg)?;
-    body.extend(postcard::to_stdvec(ext)?);
-    write_frame(send, body).await
+    let mut buf = vec![0u8; 4];
+    buf = postcard::to_extend(msg, buf)?;
+    buf = postcard::to_extend(ext, buf)?;
+    finish_and_write_frame(send, &mut buf).await
 }
 
 /// Writes one load reading: `HostLoad`, then `HostHardware`, then `HostActivity`.
@@ -1108,10 +1132,21 @@ pub async fn write_load(
     hardware: &HostHardware,
     activity: &HostActivity,
 ) -> Result<()> {
-    let mut body = postcard::to_stdvec(load)?;
-    body.extend(postcard::to_stdvec(hardware)?);
-    body.extend(postcard::to_stdvec(activity)?);
-    write_frame(send, body).await
+    let mut buf = vec![0u8; 4];
+    buf = postcard::to_extend(load, buf)?;
+    buf = postcard::to_extend(hardware, buf)?;
+    buf = postcard::to_extend(activity, buf)?;
+    finish_and_write_frame(send, &mut buf).await
+}
+
+async fn finish_and_write_frame(send: &mut quinn::SendStream, buf: &mut [u8]) -> Result<()> {
+    let body_len = buf.len() - 4;
+    if body_len > MAX_MESSAGE {
+        bail!("message too large ({body_len} bytes)");
+    }
+    buf[..4].copy_from_slice(&(body_len as u32).to_le_bytes());
+    send.write_all(buf).await?;
+    Ok(())
 }
 
 /// Reads one load reading. A missing extension, from an older host, is empty.
@@ -1129,17 +1164,6 @@ fn split_load(body: &[u8]) -> Result<(HostLoad, HostHardware, HostActivity)> {
     let (hardware, rest) = take_extension(rest);
     let (activity, _) = take_extension(rest);
     Ok((load, hardware, activity))
-}
-
-async fn write_frame(send: &mut quinn::SendStream, body: Vec<u8>) -> Result<()> {
-    if body.len() > MAX_MESSAGE {
-        bail!("message too large ({} bytes)", body.len());
-    }
-    let mut buf = Vec::with_capacity(4 + body.len());
-    buf.extend_from_slice(&(body.len() as u32).to_le_bytes());
-    buf.extend_from_slice(&body);
-    send.write_all(&buf).await?;
-    Ok(())
 }
 
 /// Reads one message. Returns `None` when the peer closed the stream cleanly.
@@ -1335,13 +1359,15 @@ pub async fn write_folders_reply(
     dates: FolderDates,
 ) -> Result<()> {
     let reply = Reply::Folders(listing);
-    let mut body = postcard::to_stdvec(&reply)?;
-    body.extend(postcard::to_stdvec(&files)?);
-    let date_bytes = postcard::to_stdvec(&dates)?;
-    if body.len() + date_bytes.len() <= MAX_MESSAGE {
-        body.extend(date_bytes);
+    let mut buf = vec![0u8; 4];
+    buf = postcard::to_extend(&reply, buf)?;
+    buf = postcard::to_extend(&files, buf)?;
+    let without_dates = buf.len();
+    buf = postcard::to_extend(&dates, buf)?;
+    if buf.len() - 4 > MAX_MESSAGE {
+        buf.truncate(without_dates);
     }
-    write_frame(send, body).await
+    finish_and_write_frame(send, &mut buf).await
 }
 
 /// Reads `Reply::Folders` with its `FolderFiles` and optional `FolderDates` extensions.
