@@ -1043,16 +1043,18 @@ pub(super) fn inject(
     let mut buttons: HashSet<MouseButton> = HashSet::new();
     let mut gamepads = gamepad::HostGamepads::new(rumble);
 
+    let mut batch = Vec::with_capacity(16);
     while let Some(first) = rx.blocking_recv() {
         if cancelled.load(Ordering::Acquire) {
             break;
         }
-        let mut batch = vec![first];
+        batch.clear();
+        crate::client::push_merged_motion(&mut batch, first);
         while let Ok(more) = rx.try_recv() {
-            batch.push(more);
+            crate::client::push_merged_motion(&mut batch, more);
         }
         let current_screen = unpack_size(screen.load(Ordering::Relaxed));
-        for msg in crate::client::merge_motion(batch) {
+        for msg in batch.drain(..) {
             let result = match msg {
                 Input::MouseAbs { x, y } => injector.move_abs(x, y, current_screen, capture),
                 Input::MouseRel { dx, dy } => injector.move_rel(dx, dy),

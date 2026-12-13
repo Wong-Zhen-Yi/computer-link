@@ -102,9 +102,24 @@ pub(super) struct PaneState {
     descending: bool,
 }
 
+fn cmp_ignore_case(a: &str, b: &str) -> std::cmp::Ordering {
+    if a.is_ascii() && b.is_ascii() {
+        for (&ab, &bb) in a.as_bytes().iter().zip(b.as_bytes()) {
+            let ord = ab.to_ascii_lowercase().cmp(&bb.to_ascii_lowercase());
+            if ord != std::cmp::Ordering::Equal {
+                return ord;
+            }
+        }
+        a.len().cmp(&b.len())
+    } else {
+        a.to_lowercase().cmp(&b.to_lowercase())
+    }
+}
+
 impl PaneState {
     fn entries(&self) -> Vec<PaneEntry> {
-        let mut out = Vec::new();
+        let cap = self.list.as_ref().map_or(0, |l| l.folders.len()) + self.files.len();
+        let mut out = Vec::with_capacity(cap);
         if let Some(list) = &self.list {
             for (i, folder) in list.folders.iter().enumerate() {
                 out.push(PaneEntry {
@@ -126,11 +141,8 @@ impl PaneState {
         out.sort_by(|a, b| {
             b.is_dir.cmp(&a.is_dir).then_with(|| {
                 let order = match self.sort {
-                    Column::Name => a.name.to_lowercase().cmp(&b.name.to_lowercase()),
-                    Column::Type => a
-                        .file_type()
-                        .to_lowercase()
-                        .cmp(&b.file_type().to_lowercase()),
+                    Column::Name => cmp_ignore_case(&a.name, &b.name),
+                    Column::Type => cmp_ignore_case(a.file_type(), b.file_type()),
                     Column::Size => a.bytes.cmp(&b.bytes),
                     Column::Modified => a.modified.cmp(&b.modified),
                 };
@@ -759,9 +771,10 @@ fn pane_match_map(
     pane: &PaneState,
     other: &PaneState,
 ) -> std::collections::HashMap<String, CrossPaneMatch> {
-    use std::collections::HashMap;
-    let mut map = HashMap::new();
-    let other_dirs: BTreeSet<&str> = other
+    use std::collections::{HashMap, HashSet};
+    let cap = pane.list.as_ref().map_or(0, |l| l.folders.len()) + pane.files.len();
+    let mut map = HashMap::with_capacity(cap);
+    let other_dirs: HashSet<&str> = other
         .list
         .as_ref()
         .map(|l| l.folders.iter().map(String::as_str).collect())
@@ -791,38 +804,69 @@ fn pane_match_map(
     map
 }
 
-/// Compares the entries in `local` and `remote` folders to compute how many
-/// items match, differ in size, or exist only on one side, plus an overall
-/// match percentage (`0..=100`).
-fn compare_panes(local: &PaneState, remote: &PaneState) -> FolderComparison {
+/// Computes both per-pane match maps and the overall folder comparison in one pass,
+/// without sorting or cloning `PaneEntry` lists.
+pub(super) fn compare_panes_with_maps(
+    local: &PaneState,
+    remote: &PaneState,
+) -> (
+    FolderComparison,
+    std::collections::HashMap<String, CrossPaneMatch>,
+    std::collections::HashMap<String, CrossPaneMatch>,
+) {
     let local_map = pane_match_map(local, remote);
+    let remote_map = pane_match_map(remote, local);
     let mut matched = 0usize;
     let mut diff_size = 0usize;
     let mut only_local = 0usize;
-    for entry in local.entries() {
-        match local_map.get(&entry.name) {
+    let local_dirs = local
+        .list
+        .as_ref()
+        .map_or(&[][..], |l| l.folders.as_slice());
+    for name in local_dirs
+        .iter()
+        .map(String::as_str)
+        .chain(local.files.iter().map(|f| f.name.as_str()))
+    {
+        match local_map.get(name) {
             Some(CrossPaneMatch::SameSize | CrossPaneMatch::BothDirs) => matched += 1,
             Some(CrossPaneMatch::DifferentSize(_)) => diff_size += 1,
             None => only_local += 1,
         }
     }
-    let remote_map = pane_match_map(remote, local);
-    let only_remote = remote
-        .entries()
+    let remote_dirs = remote
+        .list
+        .as_ref()
+        .map_or(&[][..], |l| l.folders.as_slice());
+    let only_remote = remote_dirs
         .iter()
-        .filter(|e| !remote_map.contains_key(&e.name))
+        .map(String::as_str)
+        .chain(remote.files.iter().map(|f| f.name.as_str()))
+        .filter(|name| !remote_map.contains_key(*name))
         .count();
     let total = matched + diff_size + only_local + only_remote;
     let percent = (matched * 100)
         .checked_div(total)
         .map_or(100, |p| p.min(100) as u8);
-    FolderComparison {
-        matched,
-        diff_size,
-        only_local,
-        only_remote,
-        percent,
-    }
+    (
+        FolderComparison {
+            matched,
+            diff_size,
+            only_local,
+            only_remote,
+            percent,
+        },
+        local_map,
+        remote_map,
+    )
+}
+
+/// Compares the entries in `local` and `remote` folders to compute how many
+/// items match, differ in size, or exist only on one side, plus an overall
+/// match percentage (`0..=100`).
+#[cfg(test)]
+fn compare_panes(local: &PaneState, remote: &PaneState) -> FolderComparison {
+    compare_panes_with_maps(local, remote).0
 }
 
 #[cfg(test)]

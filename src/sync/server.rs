@@ -161,15 +161,26 @@ async fn write_listing_chunk(
     // Append per-entry identity stamps when they fit inside the frame limit;
     // older clients ignore the extension and we fall back to plain entries if a
     // single very long path would exceed MAX_MESSAGE with stamps attached.
-    let fits = postcard::to_stdvec(&msg)
-        .ok()
-        .zip(postcard::to_stdvec(&ext).ok())
-        .is_some_and(|(a, b)| a.len() + b.len() <= proto::MAX_MESSAGE);
-    if fits {
-        proto::write_msg_with(send, &msg, &ext).await
-    } else {
-        proto::write_msg(send, &msg).await
+    let mut frame = vec![0u8; 4];
+    frame = postcard::to_extend(&msg, frame)?;
+    let msg_end = frame.len();
+    if msg_end - 4 > proto::MAX_MESSAGE {
+        anyhow::bail!("message too large ({} bytes)", msg_end - 4);
     }
+    if let Ok(with_ext) = postcard::to_extend(&ext, frame) {
+        if with_ext.len() - 4 <= proto::MAX_MESSAGE {
+            frame = with_ext;
+        } else {
+            frame = with_ext;
+            frame.truncate(msg_end);
+        }
+    } else {
+        return proto::write_msg(send, &msg).await;
+    }
+    let body_len = (frame.len() - 4) as u32;
+    frame[..4].copy_from_slice(&body_len.to_le_bytes());
+    send.write_all(&frame).await?;
+    Ok(())
 }
 
 async fn serve_list(mut send: quinn::SendStream, root: &Path, exclude: Vec<String>) -> Result<()> {

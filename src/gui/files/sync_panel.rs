@@ -612,23 +612,64 @@ impl FolderSyncState {
 
             ui.add_space(4.0);
 
-            if let Some(task) = &self.apply_task {
-                let p = &task.progress;
-                let heading = if task.cancelling {
-                    "Cancelling after current file finishes…".to_owned()
-                } else {
-                    format_progress_pill(p)
-                };
-                ui.label(RichText::new(heading).font(theme::semibold(13.0)).color(
-                    if task.cancelling {
+            let mut paint_running_task =
+                |ui: &mut Ui,
+                 p: &crate::sync::FolderSyncProgress,
+                 cancelling: bool,
+                 cancelling_heading: &str,
+                 detail: &str,
+                 hide_tip: &str,
+                 cancel_text: &str,
+                 cancel_tip: Option<&str>| {
+                    let heading = if cancelling {
+                        cancelling_heading.to_owned()
+                    } else {
+                        format_progress_pill(p)
+                    };
+                    let color = if cancelling {
                         theme::AMBER
                     } else {
                         theme::ACCENT
-                    },
-                ));
-                if let Some(pct) = (p.done * 100).checked_div(p.total) {
-                    paint_progress_bar(ui, pct.min(100) as u8, theme::ACCENT);
-                }
+                    };
+                    ui.label(
+                        RichText::new(heading)
+                            .font(theme::semibold(13.0))
+                            .color(color),
+                    );
+                    if let Some(pct) = (p.done * 100).checked_div(p.total) {
+                        paint_progress_bar(ui, pct.min(100) as u8, theme::ACCENT);
+                    }
+                    ui.label(RichText::new(detail).small().color(theme::MUTED));
+                    ui.add_space(8.0);
+                    ui.horizontal(|ui| {
+                        if ui
+                            .add(Button::new("Hide").kind(Kind::Outline).height(28.0))
+                            .on_hover_text(hide_tip)
+                            .clicked()
+                        {
+                            hide_dialog = true;
+                        }
+                        ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                            let cancel_label = if cancelling {
+                                "Cancelling…"
+                            } else {
+                                cancel_text
+                            };
+                            let mut resp = ui.add_enabled(
+                                !cancelling,
+                                Button::new(cancel_label).kind(Kind::Danger).height(28.0),
+                            );
+                            if let Some(tip) = cancel_tip {
+                                resp = resp.on_hover_text(tip);
+                            }
+                            if resp.clicked() {
+                                request_cancel = true;
+                            }
+                        });
+                    });
+                };
+
+            if let Some(task) = &self.apply_task {
                 let detail = if task.cancelling {
                     "Half-copied files will resume on the next sync."
                 } else if task.compare_mode == crate::sync::FolderCompareMode::NamesAndSizes {
@@ -636,90 +677,30 @@ impl FolderSyncState {
                 } else {
                     "Updating files in the background. Click Hide to keep using the app."
                 };
-                ui.label(RichText::new(detail).small().color(theme::MUTED));
-                ui.add_space(8.0);
-                ui.horizontal(|ui| {
-                    if ui
-                        .add(Button::new("Hide").kind(Kind::Outline).height(28.0))
-                        .on_hover_text("Hide this popup while sync keeps running in the background")
-                        .clicked()
-                    {
-                        hide_dialog = true;
-                    }
-                    ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                        let cancel_label = if task.cancelling {
-                            "Cancelling…"
-                        } else {
-                            "Cancel sync"
-                        };
-                        if ui
-                            .add_enabled(
-                                !task.cancelling,
-                                Button::new(cancel_label).kind(Kind::Danger).height(28.0),
-                            )
-                            .on_hover_text("Stop after the file currently copying finishes")
-                            .clicked()
-                        {
-                            request_cancel = true;
-                        }
-                    });
-                });
+                paint_running_task(
+                    ui,
+                    &task.progress,
+                    task.cancelling,
+                    "Cancelling after current file finishes…",
+                    detail,
+                    "Hide this popup while sync keeps running in the background",
+                    "Cancel sync",
+                    Some("Stop after the file currently copying finishes"),
+                );
                 return header_close;
             }
 
             if let Some(task) = &self.audit_task {
-                let p = &task.progress;
-                let heading = if task.cancelling {
-                    "Cancelling verification…".to_owned()
-                } else {
-                    format_progress_pill(p)
-                };
-                ui.label(RichText::new(heading).font(theme::semibold(13.0)).color(
-                    if task.cancelling {
-                        theme::AMBER
-                    } else {
-                        theme::ACCENT
-                    },
-                ));
-                if let Some(pct) = (p.done * 100).checked_div(p.total) {
-                    paint_progress_bar(ui, pct.min(100) as u8, theme::ACCENT);
-                }
-                ui.label(
-                    RichText::new(
-                        "Hashing every same-sized file on both sides by SHA-256. \
-                         Click Hide to keep using the app.",
-                    )
-                    .small()
-                    .color(theme::MUTED),
+                paint_running_task(
+                    ui,
+                    &task.progress,
+                    task.cancelling,
+                    "Cancelling verification…",
+                    "Hashing every same-sized file on both sides by SHA-256. Click Hide to keep using the app.",
+                    "Hide this popup while verification keeps running in the background",
+                    "Cancel",
+                    None,
                 );
-                ui.add_space(8.0);
-                ui.horizontal(|ui| {
-                    if ui
-                        .add(Button::new("Hide").kind(Kind::Outline).height(28.0))
-                        .on_hover_text(
-                            "Hide this popup while verification keeps running in the background",
-                        )
-                        .clicked()
-                    {
-                        hide_dialog = true;
-                    }
-                    ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                        let cancel_label = if task.cancelling {
-                            "Cancelling…"
-                        } else {
-                            "Cancel"
-                        };
-                        if ui
-                            .add_enabled(
-                                !task.cancelling,
-                                Button::new(cancel_label).kind(Kind::Danger).height(28.0),
-                            )
-                            .clicked()
-                        {
-                            request_cancel = true;
-                        }
-                    });
-                });
                 return header_close;
             }
 

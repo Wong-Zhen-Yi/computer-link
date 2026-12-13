@@ -281,10 +281,12 @@ fn activity_section(
         .scroll_bar_visibility(egui::scroll_area::ScrollBarVisibility::AlwaysHidden)
         .show(ui, |ui| {
             ui.set_width(ui.available_width());
+            let mem_w = widgets::text_width(ui, "999.9 GB", theme::regular(11.5)).ceil();
+            let cpu_w = widgets::text_width(ui, "100% CPU", theme::mono(12.0)).ceil();
             let mut event = None;
             for process in processes {
                 ui.add_space(4.0);
-                if let Some(clicked) = activity_row(ui, target, process, controls) {
+                if let Some(clicked) = activity_row(ui, target, process, controls, mem_w, cpu_w) {
                     event = Some(clicked);
                 }
             }
@@ -298,6 +300,8 @@ fn activity_row(
     target: &str,
     process: &HostProcess,
     controls: &ActivityControls,
+    mem_w: f32,
+    cpu_w: f32,
 ) -> Option<ActivityEvent> {
     if controls
         .confirm
@@ -329,7 +333,6 @@ fn activity_row(
             // Fixed slots so "136 MB" / "5.9 GB" and "9% CPU" / "100% CPU"
             // keep shared columns instead of shoving Stop sideways on every row.
             let mem = hardware::format_bytes(process.memory);
-            let mem_w = widgets::text_width(ui, "999.9 GB", theme::regular(11.5)).ceil();
             let (mem_rect, mem_response) =
                 ui.allocate_exact_size(vec2(mem_w, 18.0), Sense::hover());
             mem_response.on_hover_text(format!("Memory in use by {} on {target}", process.name));
@@ -342,7 +345,6 @@ fn activity_row(
             );
             ui.painter().galley(mem_pos, mem_galley, theme::MUTED);
             let cpu = activity_cpu(process.cpu_percent);
-            let cpu_w = widgets::text_width(ui, "100% CPU", theme::mono(12.0)).ceil();
             let (cpu_rect, response) = ui.allocate_exact_size(vec2(cpu_w, 18.0), Sense::hover());
             response.on_hover_text(format!(
                 "Share of the whole computer's CPU used by {} on {target}",

@@ -333,7 +333,9 @@ fn accepts_peer(ip: IpAddr) -> bool {
 }
 
 async fn connection(stream: TcpStream, ip: IpAddr, site: Arc<Site>) -> Result<()> {
-    let peer = tailnet::authorize(ip, site.owner)
+    let peer = site
+        .authorized
+        .authorize(ip, site.owner)
         .await
         .inspect_err(|e| log::warn!("refused the phone panel to {ip}: {e:#}"))?;
     let service = service_fn(|request| async {
@@ -370,9 +372,13 @@ struct Site {
     owner: u64,
     authority: String,
     origin: String,
+    authorized: tailnet::Authorized,
+    devices_cache: tokio::sync::Mutex<Option<(std::time::Instant, Vec<Device>)>>,
 }
 
 impl Site {
+    const DEVICES_TTL: Duration = Duration::from_secs(5);
+
     fn new(address: SocketAddr, owner: u64) -> Self {
         let authority = authority(address);
         Self {
@@ -380,6 +386,8 @@ impl Site {
             owner,
             origin: format!("http://{authority}"),
             authority,
+            authorized: tailnet::Authorized::default(),
+            devices_cache: tokio::sync::Mutex::new(None),
         }
     }
 
@@ -575,6 +583,12 @@ impl Site {
     }
 
     async fn devices(&self) -> Result<Vec<Device>> {
+        let mut cache = self.devices_cache.lock().await;
+        if let Some((at, devices)) = cache.as_ref()
+            && at.elapsed() < Self::DEVICES_TTL
+        {
+            return Ok(devices.clone());
+        }
         let status = tailnet::status().await?;
         ensure!(
             status.self_node.user_id == self.owner
@@ -602,17 +616,21 @@ impl Site {
             })
             .collect();
         devices.sort_by(|a, b| (a.relay, &a.name, a.address).cmp(&(b.relay, &b.name, b.address)));
+        *cache = Some((std::time::Instant::now(), devices.clone()));
         Ok(devices)
+    }
+
+    async fn device(&self, address: Ipv4Addr) -> Result<Device> {
+        self.devices()
+            .await?
+            .into_iter()
+            .find(|d| d.address == IpAddr::V4(address))
+            .context("Choose a computer on your Tailscale account.")
     }
 
     /// Probe + one Load reading for the selected phone-panel computer.
     async fn computer_status(&self, address: Ipv4Addr, port: u16) -> Result<ComputerStatus> {
-        let device = self
-            .devices()
-            .await?
-            .into_iter()
-            .find(|d| d.address == IpAddr::V4(address))
-            .context("Choose a computer on your Tailscale account.")?;
+        let device = self.device(address).await?;
         if !device.online {
             return Ok(status::status_offline());
         }
@@ -652,23 +670,13 @@ impl Site {
 
     /// A picture of one of a computer's screens.
     async fn picture(&self, address: Ipv4Addr, port: u16, screen: Option<u32>) -> Result<Vec<u8>> {
-        let device = self
-            .devices()
-            .await?
-            .into_iter()
-            .find(|d| d.address == IpAddr::V4(address))
-            .context("Choose a computer on your Tailscale account.")?;
+        let device = self.device(address).await?;
         ensure!(device.online, "That computer is offline.");
         crate::preview::still(SocketAddr::new(device.address, port), screen).await
     }
 
     async fn desktop(&self, offer: desktop::Offer, peer: &str, phone: IpAddr) -> Result<String> {
-        let device = self
-            .devices()
-            .await?
-            .into_iter()
-            .find(|d| d.address == IpAddr::V4(offer.address))
-            .context("Choose a computer on your Tailscale account.")?;
+        let device = self.device(offer.address).await?;
         log::info!(
             "{peer} opened the desktop of {} from a browser",
             device.name
@@ -677,12 +685,7 @@ impl Site {
     }
 
     async fn run_power(&self, request: PowerRequest, peer: &str) -> Result<&'static str> {
-        let device = self
-            .devices()
-            .await?
-            .into_iter()
-            .find(|d| d.address == IpAddr::V4(request.address))
-            .context("Choose a computer on your Tailscale account.")?;
+        let device = self.device(request.address).await?;
         let action = match request.action {
             PhoneAction::Sleep => Power::Sleep,
             PhoneAction::Shutdown => Power::Shutdown,
@@ -717,7 +720,7 @@ impl Site {
     }
 }
 
-#[derive(Serialize)]
+#[derive(Clone, Serialize)]
 struct Device {
     address: IpAddr,
     name: String,

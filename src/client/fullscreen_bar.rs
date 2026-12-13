@@ -450,9 +450,8 @@ fn render_button_rgba(
 ) -> Vec<u8> {
     let w = width as usize;
     let h = height as usize;
-    let mut buf = vec![0u8; w * h * 4];
     if w == 0 || h == 0 {
-        return buf;
+        return Vec::new();
     }
 
     let bg: [f32; 4] = if pressed {
@@ -468,37 +467,10 @@ fn render_button_rgba(
         [255.0, 255.0, 255.0, 64.0]
     };
 
-    let hw = width as f32 * 0.5;
     let hh = height as f32 * 0.5;
     let radius = ((CORNER_RADIUS_LOGICAL * scale_factor) as f32).min(hh - 0.5);
     let border_w = (scale_factor as f32).clamp(1.0, 2.0);
-
-    for py in 0..h {
-        let dy = (py as f32 + 0.5 - hh).abs() - (hh - radius - 0.5);
-        for px in 0..w {
-            let dx = (px as f32 + 0.5 - hw).abs() - (hw - radius - 0.5);
-            let dist = (dx.max(0.0).hypot(dy.max(0.0))) + dx.max(dy).min(0.0) - radius;
-            let cov = (0.5 - dist).clamp(0.0, 1.0);
-            if cov <= 0.0 {
-                continue;
-            }
-            let border_cov = ((dist + border_w).clamp(0.0, 1.0)) * cov;
-            let mut color = bg;
-            color[3] *= cov;
-            if border_cov > 0.0 {
-                let ba = (border[3] / 255.0) * border_cov;
-                color[0] = color[0] * (1.0 - ba) + border[0] * ba;
-                color[1] = color[1] * (1.0 - ba) + border[1] * ba;
-                color[2] = color[2] * (1.0 - ba) + border[2] * ba;
-                color[3] = (color[3] + (255.0 - color[3]) * ba).min(255.0);
-            }
-            let idx = (py * w + px) * 4;
-            buf[idx] = color[0].round().clamp(0.0, 255.0) as u8;
-            buf[idx + 1] = color[1].round().clamp(0.0, 255.0) as u8;
-            buf[idx + 2] = color[2].round().clamp(0.0, 255.0) as u8;
-            buf[idx + 3] = color[3].round().clamp(0.0, 255.0) as u8;
-        }
-    }
+    let mut buf = super::stats_hud::render_rounded_rect_rgba(w, h, radius, border_w, bg, border);
 
     let glyph_scale = ((height as f64) / 28.0).round().max(1.0) as usize;
     let glyph_w = 5 * glyph_scale;

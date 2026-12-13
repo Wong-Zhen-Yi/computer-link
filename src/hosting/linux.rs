@@ -1,6 +1,6 @@
 //! Linux background host supervision, systemd/autostart registration, and Unix control socket.
 
-use std::fs::{self, File, OpenOptions, TryLockError};
+use std::fs::{self, File, OpenOptions};
 use std::io;
 use std::os::unix::fs::{DirBuilderExt, MetadataExt, PermissionsExt, symlink};
 use std::os::unix::process::CommandExt;
@@ -9,13 +9,10 @@ use std::process::{Command, Stdio};
 use std::time::Duration;
 
 use anyhow::{Context, Result, ensure};
-use tokio::io::{AsyncReadExt, AsyncWriteExt};
-use tokio::net::{UnixListener, UnixStream};
 use tokio::sync::{oneshot, watch};
 
-use super::control::{
-    self, ControlOp, MAX_STATE_BYTES, MAX_TRANSFERS_BYTES, OP_STATUS, OP_STOP, OP_TRANSFERS,
-};
+use super::control::OP_STOP;
+use super::unix::lock;
 use super::{State, shutdown_signal};
 use crate::settings::{Settings, atomic_write, data_dir};
 use crate::update::Program;
@@ -468,171 +465,25 @@ pub async fn set_autostart(enabled: bool) -> Result<()> {
     Ok(())
 }
 
-fn lock(dir: &Path, name: &str) -> Result<Option<File>> {
-    let file = OpenOptions::new()
-        .read(true)
-        .write(true)
-        .create(true)
-        .truncate(false)
-        .open(dir.join(name))?;
-    match file.try_lock() {
-        Ok(()) => Ok(Some(file)),
-        Err(TryLockError::WouldBlock) => Ok(None),
-        Err(TryLockError::Error(e)) => Err(e.into()),
-    }
-}
-
-pub struct Control {
-    _lock: File,
-    listener: UnixListener,
-    path: PathBuf,
-}
+pub use super::unix::Control;
 
 impl Control {
     pub fn bind(name: &str) -> Result<Option<Self>> {
-        let dir = runtime_dir()?;
-        let Some(lock) = lock(&dir, &format!("{name}.lock"))? else {
-            return Ok(None);
-        };
-        let path = dir.join(format!("{name}.sock"));
-        match fs::remove_file(&path) {
-            Ok(()) => {}
-            Err(e) if e.kind() == io::ErrorKind::NotFound => {}
-            Err(e) => return Err(e.into()),
-        }
-        let listener = UnixListener::bind(&path).context("could not open local host control")?;
-        Ok(Some(Self {
-            _lock: lock,
-            listener,
-            path,
-        }))
-    }
-
-    pub async fn serve(&self, state: watch::Receiver<State>, stop: oneshot::Sender<()>) {
-        while let Ok((mut peer, _)) = self.listener.accept().await {
-            if !peer.peer_cred().is_ok_and(|c| c.uid() == uid()) {
-                continue;
-            }
-            let request = tokio::time::timeout(Duration::from_millis(300), peer.read_u8()).await;
-            let Ok(Ok(byte)) = request else {
-                continue;
-            };
-            match ControlOp::from_byte(byte) {
-                Some(ControlOp::Stop) => {
-                    let _ = stop.send(());
-                    return;
-                }
-                Some(ControlOp::Status) => {
-                    let current = state.borrow().clone();
-                    if let Ok(data) = control::encode_state(&current) {
-                        let _ =
-                            tokio::time::timeout(Duration::from_millis(300), peer.write_all(&data))
-                                .await;
-                    }
-                }
-                Some(ControlOp::Transfers) => {
-                    if let Ok(data) =
-                        control::encode_transfers(&crate::transfer::active_transfers())
-                    {
-                        let _ =
-                            tokio::time::timeout(Duration::from_millis(300), peer.write_all(&data))
-                                .await;
-                    }
-                }
-                None => {}
-            }
-        }
-    }
-}
-
-impl Drop for Control {
-    fn drop(&mut self) {
-        let _ = fs::remove_file(&self.path);
+        Self::bind_in(&runtime_dir()?, name)
     }
 }
 
 async fn request(socket: &Path, op: u8) -> Result<Option<State>> {
-    tokio::time::timeout(HANDOFF, async {
-        let mut socket = match UnixStream::connect(socket).await {
-            Ok(s) => s,
-            Err(e)
-                if matches!(
-                    e.kind(),
-                    io::ErrorKind::NotFound | io::ErrorKind::ConnectionRefused
-                ) =>
-            {
-                return Ok(None);
-            }
-            Err(e) => return Err(e.into()),
-        };
-        ensure!(
-            socket.peer_cred()?.uid() == uid(),
-            "unexpected local control socket owner"
-        );
-        socket.write_u8(op).await?;
-        let mut data = Vec::new();
-        socket
-            .take(MAX_STATE_BYTES as u64)
-            .read_to_end(&mut data)
-            .await?;
-        if op == OP_STOP {
-            Ok(Some(State::Stopped))
-        } else {
-            Ok(Some(control::decode_state(&data)?))
-        }
-    })
-    .await
-    .context("local host control did not respond")?
+    super::unix::request(socket, op).await
 }
 
 pub async fn status() -> Result<State> {
-    let dir = runtime_dir()?;
-    if let Some(status) = request(&dir.join("host.sock"), OP_STATUS).await? {
-        return Ok(status);
-    }
-    if let Some(status) = request(&dir.join("supervisor.sock"), OP_STATUS).await? {
-        return Ok(status);
-    }
-    if lock(&dir, "supervisor.lock")?.is_none() || lock(&dir, "host.lock")?.is_none() {
-        return Ok(State::Starting);
-    }
-    Ok(State::Stopped)
+    super::unix::status_in(&runtime_dir()?).await
 }
 
 /// Active file transfers currently running on this computer's host.
 pub async fn transfers() -> Result<Vec<crate::transfer::ActiveTransfer>> {
-    let dir = runtime_dir()?;
-    request_transfers(&dir.join("host.sock")).await
-}
-
-async fn request_transfers(socket: &Path) -> Result<Vec<crate::transfer::ActiveTransfer>> {
-    tokio::time::timeout(HANDOFF, async {
-        let mut socket = match UnixStream::connect(socket).await {
-            Ok(s) => s,
-            Err(e)
-                if matches!(
-                    e.kind(),
-                    io::ErrorKind::NotFound | io::ErrorKind::ConnectionRefused
-                ) =>
-            {
-                return Ok(Vec::new());
-            }
-            Err(e) => return Err(e.into()),
-        };
-        ensure!(
-            socket.peer_cred()?.uid() == uid(),
-            "unexpected local control socket owner"
-        );
-        socket.write_u8(OP_TRANSFERS).await?;
-        let mut data = Vec::new();
-        socket
-            .take(MAX_TRANSFERS_BYTES as u64)
-            .read_to_end(&mut data)
-            .await?;
-        control::decode_transfers(&data)
-    })
-    .await
-    .context("local host control did not respond")?
+    super::unix::request_transfers(&runtime_dir()?.join("host.sock")).await
 }
 
 /// Called from inside `cl host --managed` when a remote peer sends
@@ -739,8 +590,22 @@ fn login_id() -> Option<std::ffi::OsString> {
 
 async fn login_ended() {
     if let Some(id) = std::env::var_os("XDG_SESSION_ID") {
+        let session_file = Path::new("/run/systemd/sessions").join(&id);
+        let mut use_file = session_file.is_file();
         loop {
             tokio::time::sleep(Duration::from_secs(10)).await;
+            if use_file {
+                match fs::read_to_string(&session_file) {
+                    Ok(text) => {
+                        if text.lines().any(|l| l == "STATE=closing") {
+                            return;
+                        }
+                        continue;
+                    }
+                    Err(e) if e.kind() == std::io::ErrorKind::NotFound => return,
+                    Err(_) => use_file = false,
+                }
+            }
             let query = tokio::process::Command::new("loginctl")
                 .arg("show-session")
                 .arg(&id)

@@ -2750,20 +2750,34 @@ where
     };
 
     let local_sha256 = hash_task.await??;
+    let res = await_upload_confirmation(
+        ctrl_recv,
+        copied,
+        local_sha256,
+        require_verify,
+        Duration::from_secs(120),
+    )
+    .await?;
+    *reached = (*reached).max(bytes);
+    Ok(res)
+}
 
+async fn await_upload_confirmation(
+    recv: &mut quinn::RecvStream,
+    copied: Result<()>,
+    local_sha256: [u8; 32],
+    require_verify: bool,
+    ok_wait: Duration,
+) -> Result<(Sent, [u8; 32])> {
     let wait = if copied.is_ok() {
-        Duration::from_secs(120)
+        ok_wait
     } else {
         Duration::from_secs(2)
     };
-    let reply = tokio::time::timeout(
-        wait,
-        proto::read_msg_with::<UploadReply, FileDigest>(ctrl_recv),
-    )
-    .await;
+    let reply =
+        tokio::time::timeout(wait, proto::read_msg_with::<UploadReply, FileDigest>(recv)).await;
     match (reply, copied) {
         (Ok(Ok(Some((UploadReply::Saved { name: saved }, digest)))), Ok(())) => {
-            *reached = (*reached).max(bytes);
             let verified = match digest.sha256 {
                 Some(remote_sha256) => {
                     ensure!(
@@ -2853,16 +2867,24 @@ pub(crate) async fn await_resume(recv: &mut quinn::RecvStream, bytes: u64) -> Re
 
 fn encode_chunk(source: &[u8], encoded: &mut Vec<u8>) -> u32 {
     use flate2::{Compress, Compression, FlushCompress, Status};
+    use std::cell::RefCell;
+
+    thread_local! {
+        static DEFLATE: RefCell<Compress> = RefCell::new(Compress::new(Compression::fast(), false));
+    }
 
     encoded.clear();
     if source.len() > size_of::<u32>() {
         encoded.reserve(source.len());
-        let mut deflate = Compress::new(Compression::fast(), false);
-        if matches!(
-            deflate.compress_vec(source, encoded, FlushCompress::Finish),
-            Ok(Status::StreamEnd)
-        ) && encoded.len() + size_of::<u32>() < source.len()
-        {
+        let ok = DEFLATE.with(|cell| {
+            let mut deflate = cell.borrow_mut();
+            deflate.reset();
+            matches!(
+                deflate.compress_vec(source, encoded, FlushCompress::Finish),
+                Ok(Status::StreamEnd)
+            )
+        });
+        if ok && encoded.len() + size_of::<u32>() < source.len() {
             return COMPRESSED_CHUNK | encoded.len() as u32;
         }
     }
@@ -2871,16 +2893,24 @@ fn encode_chunk(source: &[u8], encoded: &mut Vec<u8>) -> u32 {
 
 fn decode_chunk(encoded: &[u8], dest: &mut [u8]) -> Result<()> {
     use flate2::{Decompress, FlushDecompress, Status};
+    use std::cell::RefCell;
 
-    let mut inflate = Decompress::new(false);
-    let status = inflate.decompress(encoded, dest, FlushDecompress::Finish)?;
-    ensure!(
-        status == Status::StreamEnd
-            && inflate.total_in() == encoded.len() as u64
-            && inflate.total_out() == dest.len() as u64,
-        "invalid compressed file chunk"
-    );
-    Ok(())
+    thread_local! {
+        static INFLATE: RefCell<Decompress> = RefCell::new(Decompress::new(false));
+    }
+
+    INFLATE.with(|cell| {
+        let mut inflate = cell.borrow_mut();
+        inflate.reset(false);
+        let status = inflate.decompress(encoded, dest, FlushDecompress::Finish)?;
+        ensure!(
+            status == Status::StreamEnd
+                && inflate.total_in() == encoded.len() as u64
+                && inflate.total_out() == dest.len() as u64,
+            "invalid compressed file chunk"
+        );
+        Ok(())
+    })
 }
 
 async fn read_chunk(
@@ -3044,48 +3074,14 @@ pub(crate) async fn stream_file(
     let local_sha256: [u8; 32] = hasher.finish().as_ref().try_into().unwrap();
 
     // When the host refuses part-way, its reply says why.
-    let wait = if copied.is_ok() {
-        Duration::from_secs(60)
-    } else {
-        Duration::from_secs(2)
-    };
-    let reply =
-        tokio::time::timeout(wait, proto::read_msg_with::<UploadReply, FileDigest>(recv)).await;
-    match (reply, copied) {
-        (Ok(Ok(Some((UploadReply::Saved { name: saved }, digest)))), Ok(())) => {
-            let verified = match digest.sha256 {
-                Some(remote_sha256) => {
-                    ensure!(
-                        remote_sha256 == local_sha256,
-                        "verification failed for {saved}: destination file differs from original (SHA-256 mismatch)"
-                    );
-                    true
-                }
-                None => {
-                    ensure!(
-                        !require_verify,
-                        "the host does not support file verification; update Computer Link on the host"
-                    );
-                    false
-                }
-            };
-            Ok((
-                Sent {
-                    name: saved,
-                    verified,
-                    skipped: false,
-                },
-                local_sha256,
-            ))
-        }
-        (Ok(Ok(Some((UploadReply::Failed(why), _)))), _) => {
-            bail!("the host could not save it: {why}")
-        }
-        (_, Err(e)) => Err(e),
-        (Err(_), Ok(())) => bail!("the host did not confirm the file"),
-        (Ok(Err(e)), Ok(())) => Err(e.context("the host did not confirm the file")),
-        (Ok(Ok(_)), Ok(())) => bail!("the host closed the transfer without confirming it"),
-    }
+    await_upload_confirmation(
+        recv,
+        copied,
+        local_sha256,
+        require_verify,
+        Duration::from_secs(60),
+    )
+    .await
 }
 
 /// Logs "<verb> <name>: 40%, …" every `PROGRESS_EVERY`, until `done` reaches

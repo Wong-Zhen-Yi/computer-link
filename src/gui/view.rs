@@ -783,37 +783,42 @@ impl Gui {
     /// matching `query` when it isn't empty.
     fn listed<'a>(&self, net: &'a Network, query: &str) -> Vec<(&'static str, Vec<&'a Device>)> {
         let query = query.trim().to_lowercase();
-        [
-            ("READY", AppState::Ready),
-            ("IN A SESSION", AppState::Busy),
-            ("CHECKING", AppState::Checking),
-            ("NOT HOSTING", AppState::NotHosting),
-            ("REFUSED", AppState::Refused(String::new())),
-            ("OFFLINE", AppState::Offline),
-        ]
-        .into_iter()
-        .map(|(title, group)| {
-            let rows: Vec<_> = net
-                .devices
-                .iter()
-                .filter(|d| {
-                    let state = d.state(self.remote_port, net.probe_port);
-                    std::mem::discriminant(state) == std::mem::discriminant(&group)
-                        && (query.is_empty()
-                            || format!(
-                                "{} {} {:?}",
-                                d.node.dns(),
-                                d.node.short_name(),
-                                d.node.tailscale_ips
-                            )
-                            .to_lowercase()
-                            .contains(&query))
-                })
-                .collect();
-            (title, rows)
-        })
-        .filter(|(_, rows)| !rows.is_empty())
-        .collect()
+        const TITLES: [&str; 6] = [
+            "READY",
+            "IN A SESSION",
+            "CHECKING",
+            "NOT HOSTING",
+            "REFUSED",
+            "OFFLINE",
+        ];
+        let mut buckets: [Vec<&'a Device>; 6] = Default::default();
+        for d in net.devices.iter() {
+            if !query.is_empty() {
+                let matches = d.node.dns().to_lowercase().contains(&query)
+                    || d.node.short_name().to_lowercase().contains(&query)
+                    || d.node
+                        .tailscale_ips
+                        .iter()
+                        .any(|ip| ip.to_string().contains(&query));
+                if !matches {
+                    continue;
+                }
+            }
+            let idx = match d.state(self.remote_port, net.probe_port) {
+                AppState::Ready => 0,
+                AppState::Busy => 1,
+                AppState::Checking => 2,
+                AppState::NotHosting => 3,
+                AppState::Refused(_) => 4,
+                AppState::Offline => 5,
+            };
+            buckets[idx].push(d);
+        }
+        TITLES
+            .into_iter()
+            .zip(buckets)
+            .filter(|(_, rows)| !rows.is_empty())
+            .collect()
     }
 
     /// Up and Down move the selection through the list while nothing else
