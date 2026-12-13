@@ -152,35 +152,45 @@ impl Gui {
         let status = self.preview.as_ref().map(|p| p.viewer.status());
         let active_transfers =
             self.sessions.iter().filter(|s| s.is_transfer()).count() + host_transfers.len();
-        let transfers_label = if active_transfers > 0 {
-            format!("Transfers ({active_transfers})")
-        } else {
-            "Transfers".to_owned()
-        };
+        let active_count = (active_transfers > 0).then(|| active_transfers.to_string());
 
         widgets::card(ui, Some(height), |ui| {
             let inline_tabs = ui.available_width() >= 560.0;
             let tabs = [
-                (
-                    ScreenMode::Preview,
-                    "Preview",
-                    "Live picture of the selected computer",
-                ),
-                (
-                    ScreenMode::Transfers,
-                    transfers_label.as_str(),
-                    "Active file transfers and two-pane file browser",
-                ),
-                (
-                    ScreenMode::ChooseMonitor,
-                    "Choose Monitor",
-                    "Pick capture, and arrange displays on this computer or a Windows/Linux host",
-                ),
-                (
-                    ScreenMode::Agents,
-                    "Agents",
-                    "Coding agents using Computer Link here, and what they asked for",
-                ),
+                widgets::Segment {
+                    value: ScreenMode::Preview,
+                    label: "Preview",
+                    hint: "Live picture of the selected computer",
+                    enabled: true,
+                    disabled_hint: "",
+                    badge: None,
+                },
+                widgets::Segment {
+                    value: ScreenMode::Transfers,
+                    label: "Transfers",
+                    hint: "Active file transfers and two-pane file browser",
+                    enabled: true,
+                    disabled_hint: "",
+                    badge: active_count
+                        .as_deref()
+                        .map(|count| (count, theme::ACCENT, theme::ACCENT_SOFT)),
+                },
+                widgets::Segment {
+                    value: ScreenMode::ChooseMonitor,
+                    label: "Choose Monitor",
+                    hint: "Pick capture, and arrange displays on this computer or a Windows/Linux host",
+                    enabled: true,
+                    disabled_hint: "",
+                    badge: None,
+                },
+                widgets::Segment {
+                    value: ScreenMode::Agents,
+                    label: "Agents",
+                    hint: "Coding agents using Computer Link here, and what they asked for",
+                    enabled: true,
+                    disabled_hint: "",
+                    badge: None,
+                },
             ];
             widgets::card_header(
                 ui,
@@ -203,7 +213,7 @@ impl Gui {
                 |ui| {
                     if inline_tabs {
                         ui.add_space(6.0);
-                        widgets::segmented(ui, &mut mode, "Screen", &tabs);
+                        widgets::segmented_options(ui, &mut mode, "Screen", &tabs);
                     } else if !target.is_empty() {
                         let text = RichText::new(&target).small().color(theme::MUTED);
                         ui.add(egui::Label::new(text).truncate())
@@ -215,7 +225,7 @@ impl Gui {
                 ui.add_space(4.0);
                 ui.horizontal(|ui| {
                     ui.add_space(14.0);
-                    widgets::segmented(ui, &mut mode, "Screen", &tabs);
+                    widgets::segmented_options(ui, &mut mode, "Screen", &tabs);
                 });
                 ui.add_space(4.0);
             }
@@ -674,6 +684,69 @@ mod tests {
         assert!(
             texts.iter().any(|text| text == "Capture"),
             "Choose Monitor body should paint for this computer; got {texts:?}"
+        );
+    }
+
+    #[test]
+    fn transfers_tab_shows_active_count_and_transfer_rows() {
+        let ctx = egui::Context::default();
+        theme::apply(&ctx);
+        let mut app = Gui::new(&eframe::CreationContext::_new_kittest(ctx.clone())).unwrap();
+        app.selection.device = "room-pc".into();
+        app.set_screen_mode_for("room-pc", ScreenMode::Transfers);
+        let transfer = crate::transfer::ActiveTransfer {
+            id: 1,
+            direction: crate::transfer::Direction::Incoming,
+            peer: "room-pc".into(),
+            file: "archive.tar.zst".into(),
+            folder: "/tmp".into(),
+            done: 512 * 1024,
+            total: 1024 * 1024,
+            bytes_per_sec: 2_500_000,
+            eta_secs: Some(1),
+        };
+        let mut output = ctx.run_ui(
+            egui::RawInput {
+                screen_rect: Some(Rect::from_min_size(egui::Pos2::ZERO, vec2(980.0, 520.0))),
+                ..Default::default()
+            },
+            |ui| {
+                app.screen_card(
+                    ui,
+                    "me",
+                    true,
+                    true,
+                    false,
+                    std::slice::from_ref(&transfer),
+                    360.0,
+                    "offline",
+                );
+            },
+        );
+        output.textures_delta.clear();
+        let texts: Vec<_> = output
+            .shapes
+            .iter()
+            .filter_map(|shape| match &shape.shape {
+                egui::Shape::Text(text) => Some(text.galley.job.text.clone()),
+                _ => None,
+            })
+            .collect();
+        assert!(
+            texts.iter().any(|text| text == "Transfers"),
+            "Transfers tab missing; got {texts:?}"
+        );
+        assert!(
+            texts.iter().any(|text| text == "1"),
+            "Transfers tab should show active count badge; got {texts:?}"
+        );
+        assert!(
+            texts.iter().any(|text| text == "Browse and sync files"),
+            "Transfers well should show Browse and sync files button; got {texts:?}"
+        );
+        assert!(
+            texts.iter().any(|text| text.contains("archive.tar.zst")),
+            "Transfers well should render active transfer row; got {texts:?}"
         );
     }
 }

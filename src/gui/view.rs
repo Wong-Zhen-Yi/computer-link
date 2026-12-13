@@ -1427,8 +1427,6 @@ impl Gui {
                     && matches!(state, Some(AppState::Ready | AppState::Busy))));
 
         let desktop_sessions = self.sessions.iter().filter(|s| !s.is_transfer()).count();
-        let transfer_sessions = self.sessions.len() - desktop_sessions;
-        let active_transfers = transfer_sessions + host_transfers.len();
 
         let lan_pairing = net.lan_pairings.get(&target.to_ascii_lowercase()).copied();
 
@@ -1439,7 +1437,6 @@ impl Gui {
             lan_pairing,
             can_connect,
             can_share,
-            active_transfers,
             launcher_xid,
             local,
         );
@@ -1512,7 +1509,6 @@ impl Gui {
         lan_pairing: Option<bool>,
         ready: bool,
         can_share: bool,
-        active_transfers: usize,
         launcher_xid: Option<u32>,
         local: bool,
     ) {
@@ -1657,13 +1653,8 @@ impl Gui {
                         }
                     }
                     // Keep the pair on one wrap line so Terminal stays beside Files.
-                    keep_together(ui, 260.0);
-                    let file_label = if active_transfers > 0 {
-                        format!("File transfers ({active_transfers})")
-                    } else {
-                        "File transfers".to_owned()
-                    };
-                    let files_btn = Button::new(&file_label)
+                    keep_together(ui, 190.0);
+                    let files_btn = Button::new("Files")
                         .icon(Icon::Folder)
                         .kind(Kind::Outline)
                         .height(32.0);
@@ -1864,6 +1855,7 @@ impl Gui {
                                    otherwise use Tailscale",
                             enabled: true,
                             disabled_hint: "",
+                            badge: None,
                         },
                         widgets::Segment {
                             value: Route::Lan,
@@ -1872,6 +1864,7 @@ impl Gui {
                                    Tailscale",
                             enabled: true,
                             disabled_hint: "",
+                            badge: None,
                         },
                     ];
                     if show_local_wifi {
@@ -1881,6 +1874,7 @@ impl Gui {
                             hint: local_wifi_hint,
                             enabled: can_select_local_wifi,
                             disabled_hint: local_wifi_disabled_hint,
+                            badge: None,
                         });
                     }
                     route_options.push(widgets::Segment {
@@ -1889,6 +1883,7 @@ impl Gui {
                         hint: "Use Tailscale only and require Tailscale to connect",
                         enabled: true,
                         disabled_hint: "",
+                        badge: None,
                     });
                     widgets::segmented_options(ui, &mut self.route, "Connect over", &route_options);
                     if self.route != route {
@@ -3395,7 +3390,6 @@ mod tests {
                     None,
                     true,
                     true,
-                    0,
                     None,
                     false,
                 );

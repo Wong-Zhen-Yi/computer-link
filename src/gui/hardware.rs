@@ -131,22 +131,45 @@ fn body(
     snap: &Snapshot,
     activity: &ActivityControls,
 ) -> Option<ActivityEvent> {
-    // Readings do not scroll. Always leave a strip for Activity so a near-full
-    // readings column cannot crush the process list into a clipped half-row;
-    // the scroll area still shrinks when the readings are shorter than the cap.
+    // Always leave a strip for Activity so a near-full readings column cannot
+    // crush the process list into a clipped half-row; the scroll area still
+    // shrinks when the readings are shorter than the cap, and wheel-scrolls
+    // with a bottom fade when they overflow.
     let available = ui.available_height();
     let reserve = ACTIVITY_RESERVE.min(available);
     let cap = (available - reserve).max(0.0);
-    egui::ScrollArea::vertical()
+    let output = egui::ScrollArea::vertical()
         .id_salt("hardware_readings")
         .auto_shrink([false, true])
         .max_height(cap)
         .scroll_bar_visibility(egui::scroll_area::ScrollBarVisibility::AlwaysHidden)
-        .scroll_source(egui::scroll_area::ScrollSource::NONE)
         .show(ui, |ui| {
             ui.set_width(ui.available_width());
             readings(ui, target, snap);
         });
+    let more_below = output.content_size.y > output.inner_rect.height() + 1.0
+        && output.state.clamped_offset().y + output.inner_rect.height()
+            < output.content_size.y - 1.0;
+    if more_below {
+        let fade_h = 18.0_f32.min(output.inner_rect.height());
+        let steps = 4;
+        let step_h = fade_h / steps as f32;
+        let base = theme::PANEL;
+        let painter = ui.painter_at(output.inner_rect);
+        for i in 0..steps {
+            let alpha = ((i + 1) as f32 / steps as f32 * 220.0) as u8;
+            let top = output.inner_rect.bottom() - fade_h + i as f32 * step_h;
+            let strip = egui::Rect::from_min_max(
+                egui::pos2(output.inner_rect.left(), top),
+                egui::pos2(output.inner_rect.right(), top + step_h + 0.5),
+            );
+            painter.rect_filled(
+                strip,
+                0.0,
+                Color32::from_rgba_unmultiplied(base.r(), base.g(), base.b(), alpha),
+            );
+        }
+    }
     activity_section(ui, target, &snap.processes, activity)
 }
 
@@ -196,7 +219,7 @@ fn readings(ui: &mut Ui, target: &str, snap: &Snapshot) {
         ui.label(RichText::new("–").color(theme::FAINT));
     }
     for drive in &snap.drives {
-        ui.add_space(6.0);
+        ui.add_space(4.0);
         drive_block(ui, drive);
     }
 
@@ -582,7 +605,7 @@ fn bar(ui: &mut Ui, fraction: Option<f32>) {
 }
 
 fn section_gap(ui: &mut Ui) {
-    ui.add_space(12.0);
+    ui.add_space(8.0);
 }
 
 fn heat_color(celsius: u8, hot: u8) -> Color32 {

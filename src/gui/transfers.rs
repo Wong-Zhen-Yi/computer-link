@@ -68,6 +68,7 @@ impl Gui {
                                     .font(theme::mono(11.5))
                                     .color(theme::MUTED),
                             );
+                            widgets::icon(ui, Icon::Upload, 14.0, theme::MUTED);
                         });
                     }
                 });

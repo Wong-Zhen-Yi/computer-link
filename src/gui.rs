@@ -2824,14 +2824,12 @@ mod tests {
         assert!(find(&output, "Terminal", true).is_none());
         let hardware = find(&output, "Hardware", false).expect("hardware dashboard");
         let terminal = find(&output, "Terminal", false).expect("Terminal button");
-        // Prefer the connection-row button over the File transfers card title.
+        // Prefer the connection-row Files button above Screen.
         let transfers = output
             .shapes
             .iter()
             .filter_map(|shape| match &shape.shape {
-                egui::Shape::Text(t)
-                    if t.galley.job.text == "File transfers" && t.pos.y >= 48.0 =>
-                {
+                egui::Shape::Text(t) if t.galley.job.text == "Files" && t.pos.y >= 48.0 => {
                     Some(t.pos + t.galley.size() / 2.0)
                 }
                 _ => None,
@@ -2841,7 +2839,7 @@ mod tests {
                 let db = (b.y - terminal.y).abs() + (b.x - terminal.x).abs() * 0.25;
                 da.partial_cmp(&db).unwrap_or(std::cmp::Ordering::Equal)
             })
-            .expect("File transfers button");
+            .expect("Files button");
         let screen = find(&output, "Screen", false).expect("Screen card");
         assert!(
             hardware.x > 900.0,

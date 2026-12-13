@@ -510,6 +510,8 @@ pub struct Segment<'a, T> {
     pub hint: &'a str,
     pub enabled: bool,
     pub disabled_hint: &'a str,
+    /// Optional pill badge `(text, ink, fill)` drawn beside the label.
+    pub badge: Option<(&'a str, Color32, Color32)>,
 }
 
 /// A row of mutually exclusive choices: `(value, label, tooltip)`.
@@ -528,6 +530,7 @@ pub fn segmented<T: PartialEq + Copy>(
             hint,
             enabled: true,
             disabled_hint: hint,
+            badge: None,
         })
         .collect();
     segmented_options(ui, value, group, &items);
@@ -541,11 +544,22 @@ pub fn segmented_options<T: PartialEq + Copy>(
     options: &[Segment<'_, T>],
 ) {
     let font = theme::regular(12.5);
-    let widths: Vec<f32> = options
+    let badge_font = theme::mono(10.5);
+    let widths: Vec<(f32, f32)> = options
         .iter()
-        .map(|option| text_width(ui, option.label, font.clone()).ceil() + 22.0)
+        .map(|option| {
+            let label_w = text_width(ui, option.label, font.clone()).ceil();
+            let badge_w = option
+                .badge
+                .map(|(text, _, _)| {
+                    (text_width(ui, text, badge_font.clone()).ceil() + 10.0).max(16.0)
+                })
+                .unwrap_or(0.0);
+            let extra = if badge_w > 0.0 { badge_w + 6.0 } else { 0.0 };
+            (label_w + extra + 22.0, badge_w)
+        })
         .collect();
-    let size = vec2(widths.iter().sum::<f32>() + 4.0, 30.0);
+    let size = vec2(widths.iter().map(|(w, _)| *w).sum::<f32>() + 4.0, 30.0);
     let (outer, outer_response) = ui.allocate_exact_size(size, Sense::hover());
     // Key segments off this row's allocated id so two rows that share a
     // label (both have "Auto") do not trip egui's duplicate-id overlay.
@@ -558,7 +572,7 @@ pub fn segmented_options<T: PartialEq + Copy>(
         StrokeKind::Inside,
     );
     let mut x = outer.left() + 2.0;
-    for (i, (option, width)) in options.iter().zip(widths).enumerate() {
+    for (i, (option, (width, badge_w))) in options.iter().zip(widths).enumerate() {
         let rect = Rect::from_min_size(pos2(x, outer.top() + 2.0), vec2(width, 26.0));
         x += width;
         let enabled = ui.is_enabled() && option.enabled;
@@ -609,19 +623,46 @@ pub fn segmented_options<T: PartialEq + Copy>(
                 StrokeKind::Outside,
             );
         }
-        ui.painter().text(
-            rect.center(),
-            Align2::CENTER_CENTER,
-            option.label,
-            font.clone(),
-            if !enabled {
-                theme::FAINT
-            } else if selected {
-                theme::TEXT
-            } else {
-                theme::MUTED
-            },
-        );
+        let text_color = if !enabled {
+            theme::FAINT
+        } else if selected {
+            theme::TEXT
+        } else {
+            theme::MUTED
+        };
+        if let Some((badge_text, badge_fg, badge_bg)) = option.badge {
+            let label_w = text_width(ui, option.label, font.clone()).ceil();
+            let content_w = label_w + 6.0 + badge_w;
+            let start_x = rect.center().x - content_w / 2.0;
+            ui.painter().text(
+                pos2(start_x, rect.center().y),
+                Align2::LEFT_CENTER,
+                option.label,
+                font.clone(),
+                text_color,
+            );
+            let badge_rect = Rect::from_center_size(
+                pos2(start_x + label_w + 6.0 + badge_w / 2.0, rect.center().y),
+                vec2(badge_w, 16.0),
+            );
+            ui.painter()
+                .rect_filled(badge_rect, CornerRadius::same(8), badge_bg);
+            ui.painter().text(
+                badge_rect.center(),
+                Align2::CENTER_CENTER,
+                badge_text,
+                badge_font.clone(),
+                badge_fg,
+            );
+        } else {
+            ui.painter().text(
+                rect.center(),
+                Align2::CENTER_CENTER,
+                option.label,
+                font.clone(),
+                text_color,
+            );
+        }
         if enabled {
             response
                 .on_hover_text(option.hint)
