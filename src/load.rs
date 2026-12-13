@@ -247,6 +247,15 @@ impl Watcher {
             .filter(|(_, at)| at.elapsed() < STALE)
             .map(|(load, _)| load.clone())
     }
+
+    /// Applies a refreshed fan list from a `SetFan` reply so the UI reflects
+    /// the new speed immediately without waiting for the next load sample.
+    pub fn update_fans(&self, fans: HostFans) {
+        let mut shared = self.shared.lock().unwrap();
+        if let Some((reading, _)) = shared.load.as_mut() {
+            reading.fans = fans;
+        }
+    }
 }
 
 type Repaint = Box<dyn Fn() + Send + Sync>;

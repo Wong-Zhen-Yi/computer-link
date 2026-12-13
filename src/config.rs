@@ -217,7 +217,7 @@ pub async fn run(options: Options) -> Result<()> {
     #[cfg(target_os = "linux")]
     os::kernel(&mut setup);
     os::controllers(&mut setup);
-    #[cfg(target_os = "linux")]
+    #[cfg(any(target_os = "linux", windows))]
     os::fans(&mut setup);
     tailscale(&mut setup).await;
     lan(&mut setup);
@@ -877,74 +877,148 @@ mod linux {
         }
     }
 
+    enum BoardHwmonStatus {
+        NoneLoaded,
+        ReadOnlyDriver { count: usize, chip: String },
+        NeedsUdev { count: usize },
+        Ready { count: usize },
+    }
+
     pub fn fans(setup: &mut Setup) {
         const NAME: &str = "Motherboard fans";
-        let (board_fans, unwritable_pwm) = board_hwmon_status();
-        if board_fans > 0 && !unwritable_pwm {
-            setup.report(
-                Mark::Ready,
-                NAME,
-                format!("{board_fans} CPU/case fan sensor(s) ready"),
-            );
-            return;
-        }
-        if board_fans > 0 && unwritable_pwm {
-            setup.report(
-                Mark::Warning,
-                NAME,
-                format!(
-                    "{board_fans} fan(s) found, but PWM control needs write access via a udev rule"
-                ),
-            );
-            let fix = Fix::shell(
-                "Grant non-root write access to motherboard fan PWM controls?",
-                "sudo sh -c 'printf \"%s\\n\" \"SUBSYSTEM==\\\"hwmon\\\", RUN+=\\\"/bin/sh -c \\x27chmod a+rw /sys%p/pwm* /sys%p/device/pwm* 2>/dev/null || true\\x27\\\"\" > /etc/udev/rules.d/60-computer-link-hwmon.rules' && \
-                 sudo udevadm control --reload-rules && sudo udevadm trigger --subsystem-match=hwmon",
-            );
-            if setup.offer(&fix) {
-                let (count, still_unwritable) = board_hwmon_status();
-                if count > 0 && !still_unwritable {
+        match board_hwmon_status() {
+            BoardHwmonStatus::Ready { count } => {
+                setup.report(
+                    Mark::Ready,
+                    NAME,
+                    format!("{count} CPU/case fan sensor(s) ready"),
+                );
+            }
+            BoardHwmonStatus::NeedsUdev { count } => {
+                setup.report(
+                    Mark::Warning,
+                    NAME,
+                    format!(
+                        "{count} fan(s) found, but PWM control needs write access via a udev rule"
+                    ),
+                );
+                let fix = Fix::shell(
+                    "Grant non-root write access to motherboard fan PWM controls?",
+                    "sudo sh -c 'printf \"%s\\n\" \"SUBSYSTEM==\\\"hwmon\\\", RUN+=\\\"/bin/sh -c \\x27chmod a+rw /sys%p/pwm* /sys%p/device/pwm* 2>/dev/null || true\\x27\\\"\" > /etc/udev/rules.d/60-computer-link-hwmon.rules' && \
+                     sudo udevadm control --reload-rules && sudo udevadm trigger --subsystem-match=hwmon",
+                );
+                if setup.offer(&fix)
+                    && let BoardHwmonStatus::Ready { count } = board_hwmon_status()
+                {
                     setup.fixed(NAME, format!("{count} CPU/case fan sensor(s) ready"));
                 }
             }
-            return;
-        }
-
-        setup.report(
-            Mark::Warning,
-            NAME,
-            "no motherboard hwmon driver loaded (CPU and case fans not exposed yet)",
-        );
-        let fix = Fix::shell(
-            "Load the motherboard Super I/O hwmon driver and enable CPU/case fan control?",
-            "sudo sh -c '\
-                loaded=\"\"; \
-                for m in nct6775 it87 asus-ec-sensors gigabyte_wmi msi-ec f71882fg w83627ehf; do \
-                    if modprobe \"$m\" 2>/dev/null; then loaded=\"$m\"; break; fi; \
-                done; \
-                if [ -z \"$loaded\" ]; then \
-                    if modprobe nct6683 force=1 2>/dev/null; then \
-                        loaded=\"nct6683\"; \
-                        printf \"options nct6683 force=1\\n\" > /etc/modprobe.d/computer-link-hwmon.conf; \
-                    fi; \
-                fi; \
-                if [ -n \"$loaded\" ]; then \
-                    printf \"%s\\n\" \"$loaded\" > /etc/modules-load.d/computer-link-hwmon.conf; \
-                    printf \"%s\\n\" \"SUBSYSTEM==\\\"hwmon\\\", RUN+=\\\"/bin/sh -c \\x27chmod a+rw /sys%p/pwm* /sys%p/device/pwm* 2>/dev/null || true\\x27\\\"\" > /etc/udev/rules.d/60-computer-link-hwmon.rules; \
-                    udevadm control --reload-rules && udevadm trigger --subsystem-match=hwmon; \
-                else \
-                    echo \"No compatible Super I/O hwmon module loaded on this board.\" >&2; exit 1; \
-                fi'",
-        );
-        if setup.offer(&fix) {
-            let (count, still_unwritable) = board_hwmon_status();
-            if count > 0 && !still_unwritable {
-                setup.fixed(NAME, format!("{count} CPU/case fan sensor(s) ready"));
+            BoardHwmonStatus::ReadOnlyDriver { count, chip } => {
+                report_readonly_board_fans(setup, NAME, count, &chip);
+            }
+            BoardHwmonStatus::NoneLoaded => {
+                setup.report(
+                    Mark::Warning,
+                    NAME,
+                    "no motherboard hwmon driver loaded (CPU and case fans not exposed yet)",
+                );
+                let fix = Fix::shell(
+                    "Load the motherboard Super I/O hwmon driver and enable CPU/case fan control?",
+                    "sudo sh -c '\
+                        loaded=\"\"; \
+                        for m in nct6775 it87 asus-ec-sensors gigabyte_wmi msi-ec f71882fg w83627ehf; do \
+                            if modprobe \"$m\" 2>/dev/null; then loaded=\"$m\"; break; fi; \
+                        done; \
+                        if [ -z \"$loaded\" ]; then \
+                            if modprobe nct6683 force=1 2>/dev/null; then \
+                                loaded=\"nct6683\"; \
+                                printf \"options nct6683 force=1\\n\" > /etc/modprobe.d/computer-link-hwmon.conf; \
+                            fi; \
+                        fi; \
+                        if [ -n \"$loaded\" ]; then \
+                            printf \"%s\\n\" \"$loaded\" > /etc/modules-load.d/computer-link-hwmon.conf; \
+                            printf \"%s\\n\" \"SUBSYSTEM==\\\"hwmon\\\", RUN+=\\\"/bin/sh -c \\x27chmod a+rw /sys%p/pwm* /sys%p/device/pwm* 2>/dev/null || true\\x27\\\"\" > /etc/udev/rules.d/60-computer-link-hwmon.rules; \
+                            udevadm control --reload-rules && udevadm trigger --subsystem-match=hwmon; \
+                        else \
+                            echo \"No compatible Super I/O hwmon module loaded on this board.\" >&2; exit 1; \
+                        fi'",
+                );
+                if setup.offer(&fix) {
+                    match board_hwmon_status() {
+                        BoardHwmonStatus::Ready { count } => {
+                            setup.fixed(NAME, format!("{count} CPU/case fan sensor(s) ready"));
+                        }
+                        BoardHwmonStatus::ReadOnlyDriver { count, chip } => {
+                            report_readonly_board_fans(setup, NAME, count, &chip);
+                        }
+                        _ => {}
+                    }
+                }
             }
         }
     }
 
-    fn board_hwmon_status() -> (usize, bool) {
+    fn report_readonly_board_fans(setup: &mut Setup, name: &'static str, count: usize, chip: &str) {
+        let lower = chip.to_ascii_lowercase();
+        let secure_boot = secure_boot_enabled();
+        if lower.starts_with("nct668") {
+            let sb_note = if secure_boot {
+                " (Secure Boot is on: signing/enrolling a MOK key via DKMS or disabling Secure Boot is required to load the out-of-tree module)"
+            } else {
+                ""
+            };
+            setup.report(
+                Mark::Warning,
+                name,
+                format!(
+                    "{count} fan(s) readable via {chip}, but Linux's in-tree nct6683 driver exposes read-only PWM; install Fred78290/nct6687d for writable CPU/case fan control{sb_note}"
+                ),
+            );
+            let fix = Fix::shell(
+                "Build and install the nct6687d DKMS driver for writable CPU/case fan control?",
+                "sudo sh -c '\
+                    set -e; \
+                    if ! command -v dkms >/dev/null 2>&1 || ! command -v make >/dev/null 2>&1; then \
+                        apt-get update && apt-get install -y dkms build-essential linux-headers-$(uname -r) git; \
+                    fi; \
+                    tmp=$(mktemp -d); trap \"rm -rf $tmp\" EXIT; \
+                    git clone --depth=1 https://github.com/Fred78290/nct6687d.git \"$tmp/nct6687d\"; \
+                    cd \"$tmp/nct6687d\" && make dkms/install; \
+                    printf \"blacklist nct6683\\n\" > /etc/modprobe.d/computer-link-hwmon.conf; \
+                    printf \"nct6687\\n\" > /etc/modules-load.d/computer-link-hwmon.conf; \
+                    printf \"%s\\n\" \"SUBSYSTEM==\\\"hwmon\\\", RUN+=\\\"/bin/sh -c \\x27chmod a+rw /sys%p/pwm* /sys%p/device/pwm* 2>/dev/null || true\\x27\\\"\" > /etc/udev/rules.d/60-computer-link-hwmon.rules; \
+                    udevadm control --reload-rules; \
+                    rmmod nct6683 2>/dev/null || true; \
+                    if modprobe nct6687 2>/dev/null; then \
+                        udevadm trigger --subsystem-match=hwmon; \
+                    else \
+                        echo \"nct6687d installed via DKMS. If Secure Boot is enabled, reboot and complete the blue MOK enrollment prompt so nct6687 can load.\" >&2; \
+                    fi'",
+            );
+            if setup.offer(&fix)
+                && let BoardHwmonStatus::Ready { count } = board_hwmon_status()
+            {
+                setup.fixed(name, format!("{count} CPU/case fan sensor(s) ready"));
+            }
+        } else {
+            setup.report(
+                Mark::Warning,
+                name,
+                format!(
+                    "{count} fan(s) readable via {chip}, but the loaded hwmon driver exposes read-only PWM"
+                ),
+            );
+        }
+    }
+
+    fn secure_boot_enabled() -> bool {
+        super::output("mokutil", &["--sb-state"])
+            .is_some_and(|out| out.to_ascii_lowercase().contains("secureboot enabled"))
+    }
+
+    fn board_hwmon_status() -> BoardHwmonStatus {
+        use std::os::unix::fs::PermissionsExt;
+
         let fans = crate::fans::list();
         let board_fans: Vec<_> = fans
             .iter()
@@ -957,16 +1031,19 @@ mod linux {
             })
             .collect();
         if board_fans.is_empty() {
-            return (0, false);
+            return BoardHwmonStatus::NoneLoaded;
         }
-        let mut unwritable = false;
+        let mut any_driver_writable = false;
+        let mut any_user_unwritable = false;
+        let mut readonly_chip: Option<String> = None;
         if let Ok(entries) = fs::read_dir("/sys/class/hwmon") {
             for entry in entries.flatten() {
                 let dir = entry.path();
-                let name = fs::read_to_string(dir.join("name"))
+                let raw_name = fs::read_to_string(dir.join("name"))
                     .unwrap_or_default()
                     .trim()
-                    .to_ascii_lowercase();
+                    .to_owned();
+                let name = raw_name.to_ascii_lowercase();
                 if matches!(
                     name.as_str(),
                     "amdgpu" | "nouveau" | "i915" | "xe" | "k10temp" | "coretemp" | "nvme"
@@ -985,19 +1062,41 @@ mod linux {
                         let is_pwm = fname.strip_prefix("pwm").is_some_and(|rest| {
                             !rest.is_empty() && rest.bytes().all(|b| b.is_ascii_digit())
                         });
-                        if is_pwm
-                            && fs::OpenOptions::new()
-                                .write(true)
-                                .open(file.path())
-                                .is_err()
-                        {
-                            unwritable = true;
+                        if !is_pwm {
+                            continue;
+                        }
+                        let path = file.path();
+                        let driver_writable = fs::metadata(&path)
+                            .map(|meta| (meta.permissions().mode() & 0o222) != 0)
+                            .unwrap_or(false);
+                        if !driver_writable {
+                            if readonly_chip.is_none() && !raw_name.is_empty() {
+                                readonly_chip = Some(raw_name.clone());
+                            }
+                            continue;
+                        }
+                        any_driver_writable = true;
+                        if fs::OpenOptions::new().write(true).open(&path).is_err() {
+                            any_user_unwritable = true;
                         }
                     }
                 }
             }
         }
-        (board_fans.len(), unwritable)
+        if !any_driver_writable && let Some(chip) = readonly_chip {
+            return BoardHwmonStatus::ReadOnlyDriver {
+                count: board_fans.len(),
+                chip,
+            };
+        }
+        if any_user_unwritable {
+            return BoardHwmonStatus::NeedsUdev {
+                count: board_fans.len(),
+            };
+        }
+        BoardHwmonStatus::Ready {
+            count: board_fans.len(),
+        }
     }
 
     /// The rest of the setup, after the system checks.
@@ -2449,6 +2548,51 @@ mod windows {
         } else {
             setup.say(
                 "Install ViGEmBus from https://github.com/nefarius/ViGEmBus/releases to host controllers in Game mode.",
+            );
+        }
+    }
+
+    pub fn fans(setup: &mut Setup) {
+        const NAME: &str = "Motherboard fans";
+        let fans = crate::fans::list();
+        let board_fans: Vec<_> = fans
+            .iter()
+            .filter(|f| f.id.starts_with("asushw:") || f.id.starts_with("acpi:"))
+            .collect();
+        if !board_fans.is_empty() {
+            let controllable = board_fans.iter().filter(|f| f.controllable).count();
+            if controllable > 0 {
+                setup.report(
+                    Mark::Ready,
+                    NAME,
+                    format!("{controllable} CPU/case fan control(s) ready"),
+                );
+            } else {
+                setup.report(
+                    Mark::Note,
+                    NAME,
+                    format!("{} read-only ACPI fan sensor(s)", board_fans.len()),
+                );
+            }
+            return;
+        }
+        let has_asushw = super::output(
+            "powershell.exe",
+            &[
+                "-NoProfile",
+                "-NonInteractive",
+                "-WindowStyle",
+                "Hidden",
+                "-Command",
+                "if (Get-CimClass -Namespace root/WMI -ClassName ASUSHW -ErrorAction SilentlyContinue) { 'yes' }",
+            ],
+        )
+        .is_some_and(|out| out.trim() == "yes");
+        if has_asushw {
+            setup.report(
+                Mark::Warning,
+                NAME,
+                "ASUS motherboard WMI (ASUSHW) detected, but reading and controlling CPU/case fans requires running the host as administrator",
             );
         }
     }

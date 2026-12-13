@@ -116,7 +116,7 @@ fn probe_nuvoton<P: PortIo>(io: &mut P, addr: u16, data: u16) -> Option<Detected
     let chip_id = u16::from_be_bytes([id_hi, id_lo]);
 
     let matched = match chip_id {
-        0xD428 | 0xD429 => Some((ChipFamily::NuvotonNct67xx, "nct6798")),
+        0xD428..=0xD42B => Some((ChipFamily::NuvotonNct67xx, "nct6798")),
         _ => match chip_id & 0xFFF0 {
             0xB470 => Some((ChipFamily::NuvotonNct67xx, "nct6775")),
             0xC330 => Some((ChipFamily::NuvotonNct67xx, "nct6776")),

@@ -1828,7 +1828,12 @@ impl Gui {
         let device = self.fan_control.device.clone();
         self.fan_control.drafts.clear();
         match result {
-            Ok(_) => {
+            Ok(updated_fans) => {
+                if let Some(load) = &self.load
+                    && load.device == device
+                {
+                    load.watcher.update_fans(updated_fans);
+                }
                 self.fan_control.error = None;
                 push_log(&self.log, format!("{device}: updated fan speed"));
             }
