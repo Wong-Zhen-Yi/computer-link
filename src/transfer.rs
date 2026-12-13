@@ -3749,7 +3749,7 @@ mod tests {
     #[test]
     fn resolves_chosen_folders_under_home() -> Result<()> {
         let home = tempfile::tempdir()?;
-        let home_path = home.path().canonicalize()?;
+        let home_path = simplify(home.path().canonicalize()?);
         std::fs::create_dir_all(home.path().join("Documents/Work"))?;
         let docs = home_path.join("Documents");
         assert_eq!(resolve_in(home.path(), "~")?, home_path);

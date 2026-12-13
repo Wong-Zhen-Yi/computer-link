@@ -769,10 +769,17 @@ mod tests {
         let (host, viewer, _client) = connected().await;
         let (events_tx, events) = mpsc::channel(16);
         let telemetry = ViewerTelemetry::new();
+        // Use a grace period well above Windows' ~15.6 ms timer tick so the
+        // 2 ms delayed frame below reliably arrives within the reorder window.
+        let policy = ReorderPolicy {
+            min_grace: Duration::from_millis(200),
+            max_grace: Duration::from_millis(500),
+            ..Profile::Game.reorder_policy()
+        };
         let mut frames = Frames {
             conn: viewer,
             events,
-            buffer: ReorderBuffer::new(Profile::Game.reorder_policy()),
+            buffer: ReorderBuffer::new(policy),
             telemetry: Some(telemetry.clone()),
         };
         drop(host);
@@ -821,7 +828,7 @@ mod tests {
         let mut startup = Frames {
             conn: frames.conn,
             events: events2,
-            buffer: ReorderBuffer::new(Profile::Game.reorder_policy()),
+            buffer: ReorderBuffer::new(policy),
             telemetry: None,
         };
         events_tx2
