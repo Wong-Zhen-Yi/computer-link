@@ -627,9 +627,17 @@ cl monitors identify room-pc
    Tailscale DNS can be off. Tailscale’s WireGuard tunnel encrypts the traffic,
    and whois on the connection is the access check (same account, untagged device).
 4. Each computer has its own page. Swipe sideways, or tap a name at the top, to
-   change computer. The page shows whether it is online, hosting or in use, a
-   picture of its screens, and light hardware readings (CPU, GPU, memory, power)
-   while hosting. Use Wake, Sleep, Restart or Shut down as needed. **Settings**
+   change computer. Use the top bar buttons to **search/filter** computers (or
+   open a computer manually by Tailscale name/IP), **refresh** the list, or view
+   the **activity log**. Each card shows connection status, Tailscale path
+   (Direct or Relay), build commit badge, live screen previews (toggleable 2s
+   refresh), hardware summary, **Disconnect** (when in use), **Start/Stop hosting**,
+   and quick tools: **Files** (upload, browse/download, received files, 1-to-1
+   folder sync, and scheduled backups), **Terminal** (SSH shell), **Monitors**
+   (Choose Monitor display topology), **Activity** (full hardware dashboard +
+   stop remote processes), **Agents** (MCP activity), **Clipboard**, and active
+   **Browser sessions**. Use Wake, Sleep, Restart or Shut down as needed (the
+   panel watches for the computer to come online or go offline). **Settings**
    holds the Wake-on-LAN MAC address and Computer Link port. A desktop in use
    shows its screens without pictures.
    Any phone on your Tailscale account can open the panel. It is
@@ -675,10 +683,13 @@ The picture fills the screen, and the whole picture works as a trackpad:
 - **Keyboard** opens the device's own keyboard, with a row of the keys it lacks
   above it. Tap **Ctrl**, **Alt**, **Shift** or **Win** once for the next key,
   or twice to hold it.
-- **⋯** has shortcuts for that computer, such as Copy or Task Manager.
+- **⋯ (Session)** holds Mode (`Work` / `Game`), Frame rate (`Auto` / `60` / `120`),
+  **View only**, **Sound** mute, **Picture** controls (Contrast & Color, Subtle/Strong),
+  Controller status (via the browser Gamepad API when available), **Clipboard**
+  (receive copies from the computer, copy to device, send to computer clipboard,
+  or type text), **Send files**, Shortcuts, Touch gestures, Connection stats, and
+  **Disconnect**.
 - Add the panel to the Home Screen to use it without the browser's bars.
-
-Game controllers, the clipboard and files aren't available there yet.
 
 ### Clipboard sync
 

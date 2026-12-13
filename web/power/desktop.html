@@ -19,6 +19,9 @@
     <symbol id="i-screen" viewBox="0 0 24 24"><rect x="3" y="4.5" width="18" height="12" rx="2"/><path d="M9 20.5h6"/></symbol>
     <symbol id="i-more" viewBox="0 0 24 24"><path d="M5.5 12h.01M12 12h.01M18.5 12h.01" stroke-width="3"/></symbol>
     <symbol id="i-keyboard" viewBox="0 0 24 24"><rect x="2.5" y="6" width="19" height="12" rx="2"/><path d="M6.5 10h.01M10 10h.01M14 10h.01M17.5 10h.01M8.5 14h7"/></symbol>
+    <symbol id="i-clip" viewBox="0 0 24 24"><rect x="6" y="4" width="12" height="16" rx="2"/><path d="M9 4.5h6v2H9z"/></symbol>
+    <symbol id="i-folder" viewBox="0 0 24 24"><path d="M3 7a2 2 0 0 1 2-2h4l2 2h8a2 2 0 0 1 2 2v8a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2z"/></symbol>
+    <symbol id="i-sound" viewBox="0 0 24 24"><path d="M4 9.5h4l5-4v13l-5-4H4zM17 9a4.5 4.5 0 0 1 0 6"/></symbol>
   </svg>
 
   <div id="app">
@@ -27,6 +30,7 @@
       <canvas id="pointer" width="1" height="1" hidden></canvas>
       <audio id="audio"></audio>
       <p id="stats" hidden></p>
+      <p id="desk-toast" role="status" aria-live="polite" hidden></p>
       <button id="fit" type="button" hidden>Whole screen</button>
       <div id="overlay">
         <p id="state" role="status">Connecting…</p>
@@ -38,7 +42,10 @@
       <button id="leave" class="round" type="button" aria-label="Close desktop"><svg class="icon"><use href="#i-close"/></svg></button>
       <div id="tabs"></div>
       <button id="choose" class="round" type="button" aria-label="Choose a screen" hidden><svg class="icon"><use href="#i-screen"/></svg></button>
-      <button id="more" class="round" type="button" aria-label="Shortcuts and help"><svg class="icon"><use href="#i-more"/></svg></button>
+      <button id="bar-clip" class="round ipad-only" type="button" aria-label="Clipboard"><svg class="icon"><use href="#i-clip"/></svg></button>
+      <button id="bar-files" class="round ipad-only" type="button" aria-label="Send files"><svg class="icon"><use href="#i-folder"/></svg></button>
+      <button id="bar-mute" class="round ipad-only" type="button" aria-label="Mute sound" aria-pressed="false"><svg class="icon"><use href="#i-sound"/></svg></button>
+      <button id="more" class="round" type="button" aria-label="Session options"><svg class="icon"><use href="#i-more"/></svg></button>
       <button id="keyboard" class="round" type="button" aria-label="Keyboard" aria-pressed="false"><svg class="icon"><use href="#i-keyboard"/></svg></button>
     </nav>
 
@@ -66,18 +73,101 @@
     <textarea id="typing" autocomplete="off" autocorrect="off" autocapitalize="off" spellcheck="false" tabindex="-1" aria-label="Type on the computer"></textarea>
   </div>
 
-  <dialog id="screens-sheet" aria-labelledby="screens-title">
-    <h2 id="screens-title">Screens</h2>
+  <dialog id="screens-sheet" closedby="any" aria-labelledby="screens-title">
+    <div class="sheet-head">
+      <h2 id="screens-title">Screens</h2>
+      <button data-close class="close-btn" type="button">Close</button>
+    </div>
     <div id="screens" class="screens"></div>
     <div class="choices"><button id="whole" type="button" hidden>All screens</button></div>
   </dialog>
 
-  <dialog id="more-sheet" aria-labelledby="more-title">
-    <h2 id="more-title">Shortcuts</h2>
+  <dialog id="more-sheet" class="wide" closedby="any" aria-labelledby="more-title">
+    <div class="sheet-head">
+      <h2 id="more-title">Session</h2>
+      <button data-close class="close-btn" type="button">Close</button>
+    </div>
+
+    <div class="field-row">
+      <span class="field-label">Mode</span>
+      <div class="seg" id="opt-profile">
+        <button type="button" data-val="work" aria-pressed="true">Work</button>
+        <button type="button" data-val="game" aria-pressed="false">Game</button>
+      </div>
+    </div>
+    <div class="field-row">
+      <span class="field-label">Frame rate</span>
+      <div class="seg" id="opt-fps">
+        <button type="button" data-val="auto" aria-pressed="true">Auto</button>
+        <button type="button" data-val="60" aria-pressed="false">60</button>
+        <button type="button" data-val="120" aria-pressed="false">120</button>
+      </div>
+    </div>
+    <div class="field-row">
+      <span class="field-label">View only</span>
+      <button id="opt-viewonly" class="sm-btn" type="button" aria-pressed="false">Off</button>
+    </div>
+    <div class="field-row">
+      <span class="field-label">Sound</span>
+      <button id="opt-sound" class="sm-btn" type="button" aria-pressed="true">On</button>
+    </div>
+    <div class="field-row">
+      <span class="field-label">Picture</span>
+      <div class="row-actions">
+        <button id="opt-contrast" class="sm-btn" type="button" aria-pressed="false">Contrast</button>
+        <button id="opt-color" class="sm-btn" type="button" aria-pressed="false">Color</button>
+        <button id="opt-strength" class="sm-btn" type="button">Subtle</button>
+      </div>
+    </div>
+    <div class="field-row">
+      <span class="field-label">Controller</span>
+      <span id="opt-pad-status" class="muted" style="font-size:.88rem">None detected</span>
+    </div>
+
+    <div class="choices" style="margin-top:.85rem">
+      <button id="open-clip" type="button">Clipboard</button>
+      <button id="open-desk-files" type="button">Send files</button>
+      <button id="info" type="button">Show connection stats</button>
+    </div>
+
+    <h2>Shortcuts</h2>
     <div id="shortcuts"></div>
     <h2>Touch</h2>
     <dl id="gestures"></dl>
-    <div class="choices"><button id="info" type="button">Show connection stats</button></div>
+    <div class="choices">
+      <button id="disconnect-now" class="danger" type="button">Disconnect</button>
+    </div>
+  </dialog>
+
+  <dialog id="clip-sheet" closedby="any" aria-labelledby="clip-sheet-title">
+    <div class="sheet-head">
+      <h2 id="clip-sheet-title">Clipboard</h2>
+      <button data-close class="close-btn" type="button">Close</button>
+    </div>
+    <p class="field-note">Copied on the computer</p>
+    <textarea id="clip-remote" class="box" rows="3" readonly placeholder="Nothing received from the computer yet"></textarea>
+    <button id="clip-copy-local" class="sm-btn" type="button" style="margin-top:.4rem">Copy to this device</button>
+
+    <p class="field-note" style="margin-top:.9rem">Send to computer</p>
+    <textarea id="clip-local" class="box" rows="3" placeholder="Paste or type text here"></textarea>
+    <div class="choices">
+      <button id="clip-put" class="primary" type="button">Put on its clipboard</button>
+      <button id="clip-type" type="button">Type it</button>
+    </div>
+  </dialog>
+
+  <dialog id="desk-files-sheet" closedby="any" aria-labelledby="desk-files-title">
+    <div class="sheet-head">
+      <h2 id="desk-files-title">Send Files</h2>
+      <button data-close class="close-btn" type="button">Close</button>
+    </div>
+    <input id="desk-upload-input" type="file" multiple>
+    <progress id="desk-upload-prog" max="100" value="0" hidden style="width:100%;margin-top:.6rem"></progress>
+    <p id="desk-upload-status"></p>
+    <div class="choices">
+      <button id="desk-upload-go" class="primary" type="button">Send selected</button>
+      <button id="desk-upload-cancel" class="danger" type="button" hidden>Cancel</button>
+    </div>
   </dialog>
 </body>
 </html>

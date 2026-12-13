@@ -662,21 +662,38 @@ Each computer is a page of a sideways-scrolling deck, and the chosen one is in
 the address (`/power/#<address>`). On an iPad the neighbours show at the edges.
 A page draws the computer's screens to scale (`screens.js`, shared with the
 desktop page), and tapping one opens the desktop on it. Below are the hardware
-readings and power actions, and a sheet for the MAC address and port.
+readings, tool sheets (`tools.js`), hosting/session controls, and power actions,
+plus a sheet for the MAC address and port.
 `GET /power/picture?address=&port=&screen=` returns one JPEG of a screen: the
 relay opens a `Preview` of that host, takes the first picture and closes it. The
-page asks for the chosen computer's screens every 20 seconds, and not while its
-desktop is in use, when hosts pause previews.
+page refreshes previews every 2 seconds when live preview is on (20 seconds when
+off), and not while its desktop is in use, when hosts pause previews.
 The colours in `base.css` are the launcher's (`src/gui/theme.rs`). The panel
-lists same-owner computers from Tailscale, including offline ones, with each
-row's Tailscale `online` flag. For the selected computer,
-`GET /power/status?address=&port=` has the relay Probe that host over QUIC
-(5 s budget) and, when Probe succeeds, take one `Load` reading (`HostLoad` +
-`HostHardware`, no Activity list) and include `HostDisplays`. The browser polls that endpoint
-two seconds after each answer while the tab is visible, and reads the list
-and the other online computers every 15 seconds. Requests time out after
-20 seconds, including response bodies. Hiding the page cancels its polling
-and previews. Showing it again starts a fresh round.
+lists same-owner computers from Tailscale (`GET /power/devices`, with `os`,
+`last_seen`, `relayed`, `relay_region`, and `dns`; `?refresh=1` bypasses cache),
+and supports manual Tailscale name/IP resolution (`GET /power/resolve`). For the
+selected computer, `GET /power/status?address=&port=` probes that host over QUIC
+(5 s budget) and takes one `Load` reading (`HostLoad` + `HostHardware`, plus
+`HostActivity` and full `HardwareDetail` when `detail=1` is passed) along with
+`HostDisplays` and `topology_capable`.
+
+Additional same-origin Tailscale endpoints on the power service reuse existing
+host QUIC requests without adding new postcard variants:
+- **Files, sync & backups** (`src/phone/files.rs`): `GET /power/files/list`,
+  `POST /power/files/upload`, `GET /power/files/download`,
+  `GET /power/files/received`, `GET /power/files/received/get`,
+  `POST /power/sync`, `GET /power/backups`, `POST /power/backups/run`.
+- **Terminal** (`src/phone/terminal.rs`): `POST /power/terminal/open`,
+  `GET /power/terminal/poll`, `POST /power/terminal/input`,
+  `POST /power/terminal/resize`, `POST /power/terminal/close` (cross-platform
+  local SSH PTY via `egui_xterm::pty::PtyBackend`).
+- **Display topology** (`src/phone/displays.rs`): `GET /power/displays` and
+  `POST /power/displays` (`Request::Displays`).
+- **Coding agents** (`src/phone/agents.rs`): `GET /power/agents`
+  (`Request::AgentActivity` + local `mcp-commands.jsonl` and MCP setup status).
+- **Host/session/process/clipboard controls**: `POST /power/hosting`,
+  `POST /power/session/end`, `POST /power/process/stop`, `POST /power/clipboard`,
+  `GET /power/sessions`, `POST /power/sessions/close`.
 Sleep, shutdown and restart run locally for the relay or use the target's power
 agent over HTTP. The native endpoint requires a non-safelisted identifying
 header, accepts no browser Origin, and uses the same-owner Tailscale check
@@ -694,12 +711,17 @@ The page is plain `http://`, where browsers refuse WebCodecs, WebTransport and
 the async clipboard. They allow WebRTC that only receives, so video and sound
 use that.
 
-- **Bridge.** The page posts an SDP offer to `/power/desktop/offer`. The power
-  service answers it (`str0m`), and once the browser's data channel opens it
-  joins the host over Tailscale as an ordinary viewer with the Work profile.
-  Frames and Opus packets are passed on without decoding. The page asks its
-  browser to hold sound for 60 ms, and video not at all. The host needs no
-  code for this, and a try that fails never takes over a session.
+- **Bridge.** The page posts an SDP offer to `/power/desktop/offer` along with
+  optional `profile` (`work`/`game`), `fps` (`auto`/`60`/`120`), and `view_only`.
+  The power service answers it (`str0m`), and once the browser's data channel
+  opens it joins the host over Tailscale as an ordinary viewer with the chosen
+  profile and frame rate. Frames and Opus packets are passed on without
+  decoding, and host clipboard updates (`HostControl::ClipboardAvailable` +
+  `EnableClipboard`) and gamepad inputs (`Input::Gamepad*`) are bridged over the
+  data channel. Active browser sessions are tracked in memory for
+  `/power/sessions`. The page asks its browser to hold sound for 60 ms, and
+  video not at all. The host needs no code for this, and a try that fails never
+  takes over a session.
 - **Addresses.** Browsers hide their addresses behind `.local` names there.
   The bridge uses each candidate's port with the Tailscale address the request
   came from. It listens on a fresh UDP port on its own Tailscale address and
