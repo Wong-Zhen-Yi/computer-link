@@ -198,15 +198,18 @@ fn append(path: &Path, record: &Value) -> Result<()> {
     if let Some(dir) = path.parent() {
         fs::create_dir_all(dir)?;
     }
+    let mut lock_options = OpenOptions::new();
+    lock_options.read(true).write(true).create(true);
     let mut options = OpenOptions::new();
     options.create(true).append(true);
     #[cfg(unix)]
     {
         use std::os::unix::fs::OpenOptionsExt;
         // Commands can hold secrets.
+        lock_options.mode(0o600);
         options.mode(0o600);
     }
-    let lock = options.open(path.with_extension("lock"))?;
+    let lock = lock_options.open(path.with_extension("lock"))?;
     lock.lock()?;
     let mut line = serde_json::to_vec(record)?;
     line.push(b'\n');
