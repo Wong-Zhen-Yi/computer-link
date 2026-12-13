@@ -234,6 +234,9 @@ struct Tailnet {
     /// Shared with each frame's snapshot, so drawing doesn't copy the list.
     /// Changes go through `Arc::make_mut`.
     devices: Arc<Vec<Device>>,
+    /// Saved LAN pairings by lowercased short host name -> whether local
+    /// Wi-Fi without Tailscale is enabled.
+    lan_pairings: Arc<HashMap<String, bool>>,
     port: Option<u16>,
     refreshing: bool,
     pending_refresh: bool,
@@ -986,6 +989,8 @@ struct Gui {
     remote_host_job: Option<(String, bool, task::BgTask<Result<&'static str>>)>,
     /// A Disconnect request sent to a host: the device and its answer.
     end_session_job: Option<(String, task::BgTask<Result<bool>>)>,
+    /// Enabling or disabling a saved local Wi-Fi (no Tailscale) pairing.
+    lan_pair_job: Option<(String, task::BgTask<Result<bool>>)>,
     /// Stop a process from the hardware Activity list.
     activity_stop: hardware::ActivityStop,
     phone_panel: Option<phone::Panel>,
@@ -1142,6 +1147,7 @@ impl Gui {
             power_dialog: None,
             remote_host_job: None,
             end_session_job: None,
+            lan_pair_job: None,
             activity_stop: hardware::ActivityStop::default(),
             phone_panel: None,
             picking: None,
@@ -1249,9 +1255,15 @@ impl Gui {
                 Err(e) => (None, Vec::new(), Some(format!("{e:#}"))),
             };
             let shields_up = tailnet::prefs().await.ok().is_some_and(|p| p.shields_up);
-            let saved = tokio::task::spawn_blocking(saved::saved_hosts)
+            let all_saved = tokio::task::spawn_blocking(saved::all_saved_hosts)
                 .await
                 .unwrap_or_default();
+            let lan_pairings: HashMap<String, bool> = all_saved
+                .iter()
+                .map(|h| (h.name.to_ascii_lowercase(), h.enabled))
+                .collect();
+            let saved: Vec<saved::SavedHost> =
+                all_saved.into_iter().filter(|h| h.enabled).collect();
             for host in &saved {
                 if !devices.iter().any(|d| d.node.matches_name(&host.name)) {
                     devices.push(Device::from_node(host.node()));
@@ -1292,6 +1304,7 @@ impl Gui {
                 }
                 t.error = error;
                 t.shields_up = shields_up;
+                t.lan_pairings = Arc::new(lan_pairings);
                 t.devices = Arc::new(devices.clone());
             }
             ctx.request_repaint();
@@ -1614,6 +1627,95 @@ impl Gui {
             }
             Err(e) => {
                 let text = format!("Could not disconnect the session on {device}: {e:#}");
+                push_log(&self.log, text.clone());
+                self.notice = Some(text);
+            }
+        }
+    }
+
+    pub(super) fn set_local_wifi(
+        &mut self,
+        ctx: &egui::Context,
+        device: String,
+        node: Option<Node>,
+        enable: bool,
+    ) {
+        if self.lan_pair_job.is_some() {
+            return;
+        }
+        let port = self.remote_port;
+        let name = device.clone();
+        let rx = task::BgTask::spawn(self.rt.handle(), ctx, async move {
+            if enable {
+                if let Some(ip) = node.as_ref().filter(|n| n.online).and_then(Node::ipv4) {
+                    let endpoint = net::client()?;
+                    let addr = SocketAddr::new(ip, port);
+                    client::pair_and_save_lan(&endpoint, addr, node.as_ref(), false).await?;
+                    let _ =
+                        tokio::time::timeout(Duration::from_secs(1), endpoint.wait_idle()).await;
+                    Ok(true)
+                } else {
+                    let found =
+                        tokio::task::spawn_blocking(move || saved::set_enabled(&name, true))
+                            .await
+                            .context("updating local Wi-Fi setting panicked")??;
+                    anyhow::ensure!(
+                        found,
+                        "connect via Tailscale first to enable local Wi-Fi without Tailscale"
+                    );
+                    Ok(true)
+                }
+            } else {
+                tokio::task::spawn_blocking(move || saved::set_enabled(&name, false))
+                    .await
+                    .context("updating local Wi-Fi setting panicked")??;
+                Ok(false)
+            }
+        });
+        self.lan_pair_job = Some((device, rx));
+    }
+
+    pub(super) fn poll_lan_pair(&mut self, ctx: &egui::Context) {
+        let Some((device, rx)) = &mut self.lan_pair_job else {
+            return;
+        };
+        let result = match rx.poll_state() {
+            task::PollState::Pending => return,
+            task::PollState::Ready(result) => result,
+            task::PollState::Closed => Err(anyhow::anyhow!(
+                "local Wi-Fi pairing request ended unexpectedly"
+            )),
+        };
+        let device = device.clone();
+        self.lan_pair_job = None;
+        match result {
+            Ok(enabled) => {
+                {
+                    let mut t = self.tailnet.lock().unwrap();
+                    Arc::make_mut(&mut t.lan_pairings).insert(device.to_ascii_lowercase(), enabled);
+                }
+                if enabled && self.route_to(&device) == Route::Tailscale {
+                    let _ = crate::routes::choose(&device, Route::Auto);
+                    if self.selection.device.eq_ignore_ascii_case(&device) {
+                        self.route = Route::Auto;
+                    }
+                } else if !enabled && self.route_to(&device) == Route::Lan {
+                    let _ = crate::routes::choose(&device, Route::Tailscale);
+                    if self.selection.device.eq_ignore_ascii_case(&device) {
+                        self.route = Route::Tailscale;
+                    }
+                }
+                let text = if enabled {
+                    format!("Local Wi-Fi without Tailscale enabled for {device}.")
+                } else {
+                    format!("Local Wi-Fi without Tailscale disabled for {device}.")
+                };
+                push_log(&self.log, text.clone());
+                self.notice = Some(text);
+                self.refresh(ctx.clone(), true);
+            }
+            Err(e) => {
+                let text = format!("Could not update local Wi-Fi for {device}: {e:#}");
                 push_log(&self.log, text.clone());
                 self.notice = Some(text);
             }

@@ -273,6 +273,10 @@ impl HostKeys {
     }
 }
 
+fn default_true() -> bool {
+    true
+}
+
 /// What a viewer saved about a host it paired with.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct SavedHost {
@@ -290,6 +294,10 @@ pub struct SavedHost {
     pub certificate: Vec<u8>,
     #[serde(with = "hex_array")]
     pub key: LanTicket,
+    /// Whether this computer may connect locally on the same Wi-Fi/LAN without
+    /// Tailscale using this saved pairing.
+    #[serde(default = "default_true")]
+    pub enabled: bool,
 }
 
 impl SavedHost {
@@ -321,8 +329,17 @@ fn viewer_path() -> Result<PathBuf> {
     Ok(settings::data_dir()?.join(VIEWER_FILE))
 }
 
-/// The hosts this computer has saved LAN pairings for.
+/// The hosts this computer has enabled saved LAN pairings for.
 pub fn saved_hosts() -> Vec<SavedHost> {
+    all_saved_hosts()
+        .into_iter()
+        .filter(|h| h.enabled)
+        .collect()
+}
+
+/// Every host this computer has paired with over Tailscale, including any
+/// whose local-without-Tailscale option is currently turned off.
+pub fn all_saved_hosts() -> Vec<SavedHost> {
     viewer_path()
         .map(|p| {
             let _ = settings::ensure_private_file(&p);
@@ -331,15 +348,30 @@ pub fn saved_hosts() -> Vec<SavedHost> {
         .unwrap_or_default()
 }
 
-/// The saved pairing for a host name, MagicDNS name or Tailscale address.
+/// The enabled saved pairing for a host name, MagicDNS name or Tailscale address.
 pub fn find_host(query: &str) -> Option<SavedHost> {
     saved_hosts().into_iter().find(|h| h.matches(query))
 }
 
-/// Saves a pairing, replacing any older one for the same host.
-pub fn remember_host(host: SavedHost) -> Result<()> {
+/// Saves a pairing, replacing any older one for the same host and enabling
+/// local-without-Tailscale connections for it.
+pub fn remember_host(mut host: SavedHost) -> Result<()> {
     crate::lan::check_certificate(&host.certificate)?;
-    write_host(&viewer_path()?, host)
+    host.enabled = true;
+    write_host(&viewer_path()?, host, false)
+}
+
+/// Updates a pairing's addresses, certificate and key while preserving the
+/// user's `enabled` choice if this host was already saved.
+pub fn refresh_host(host: SavedHost) -> Result<()> {
+    crate::lan::check_certificate(&host.certificate)?;
+    write_host(&viewer_path()?, host, true)
+}
+
+/// Enables or disables local-without-Tailscale connections for a previously
+/// paired host. Returns `Ok(true)` if a saved entry was found.
+pub fn set_enabled(query: &str, enabled: bool) -> Result<bool> {
+    set_enabled_in(&viewer_path()?, query, enabled)
 }
 
 fn read_hosts(path: &Path) -> Vec<SavedHost> {
@@ -370,7 +402,7 @@ fn is_not_found(err: &anyhow::Error) -> bool {
     })
 }
 
-fn write_host(path: &Path, host: SavedHost) -> Result<()> {
+fn with_viewer_lock<T>(path: &Path, action: impl FnOnce() -> Result<T>) -> Result<T> {
     // Each viewer has its own process. Protect the whole read-modify-write
     // so two viewers pairing with different hosts keep both entries.
     let dir = path.parent().context("missing LAN pairing directory")?;
@@ -400,17 +432,52 @@ fn write_host(path: &Path, host: SavedHost) -> Result<()> {
             Err(TryLockError::Error(e)) => return Err(e.into()),
         }
     }
-    let mut hosts = read_hosts(path);
-    if hosts.contains(&host) {
-        return Ok(());
-    }
-    hosts.retain(|h| {
-        !h.name.eq_ignore_ascii_case(&host.name)
-            && !(host.tailscale.is_some() && h.tailscale == host.tailscale)
-    });
-    hosts.push(host);
-    hosts.sort_by_key(|h| h.name.to_ascii_lowercase());
-    save(path, &hosts)
+    action()
+}
+
+fn write_host(path: &Path, mut host: SavedHost, preserve_enabled: bool) -> Result<()> {
+    with_viewer_lock(path, || {
+        let mut hosts = read_hosts(path);
+        if preserve_enabled
+            && let Some(existing) = hosts.iter().find(|h| {
+                h.name.eq_ignore_ascii_case(&host.name)
+                    || (host.tailscale.is_some() && h.tailscale == host.tailscale)
+            })
+        {
+            host.enabled = existing.enabled;
+        }
+        if hosts.contains(&host) {
+            return Ok(());
+        }
+        hosts.retain(|h| {
+            !h.name.eq_ignore_ascii_case(&host.name)
+                && !(host.tailscale.is_some() && h.tailscale == host.tailscale)
+        });
+        hosts.push(host);
+        hosts.sort_by_key(|h| h.name.to_ascii_lowercase());
+        save(path, &hosts)
+    })
+}
+
+fn set_enabled_in(path: &Path, query: &str, enabled: bool) -> Result<bool> {
+    with_viewer_lock(path, || {
+        let mut hosts = read_hosts(path);
+        let mut found = false;
+        let mut changed = false;
+        for host in &mut hosts {
+            if host.matches(query) {
+                found = true;
+                if host.enabled != enabled {
+                    host.enabled = enabled;
+                    changed = true;
+                }
+            }
+        }
+        if changed {
+            save(path, &hosts)?;
+        }
+        Ok(found)
+    })
 }
 
 fn save(path: &Path, value: &impl Serialize) -> Result<()> {
@@ -623,9 +690,10 @@ mod tests {
             addresses: vec![address.parse().unwrap()],
             certificate: vec![1, 2, 3],
             key: LanTicket([key; 32]),
+            enabled: true,
         };
-        write_host(&path, host(1, "192.168.1.6"))?;
-        write_host(&path, host(2, "192.168.1.7"))?;
+        write_host(&path, host(1, "192.168.1.6"), false)?;
+        write_host(&path, host(2, "192.168.1.7"), false)?;
         let hosts = read_hosts(&path);
         assert_eq!(hosts, [host(2, "192.168.1.7")]);
         for query in ["studio", "studio.tail1234.ts.net.", "100.64.0.9"] {
@@ -653,9 +721,10 @@ mod tests {
             addresses: vec![Ipv4Addr::new(192, 168, 1, 2)],
             certificate: vec![1],
             key: LanTicket([1; 32]),
+            enabled: true,
         };
 
-        let err = write_host(&path, host.clone()).unwrap_err();
+        let err = write_host(&path, host.clone(), false).unwrap_err();
         assert!(
             err.to_string()
                 .contains("timed out waiting to save LAN pairings")
@@ -663,7 +732,7 @@ mod tests {
         assert!(!path.exists());
 
         lock.unlock()?;
-        write_host(&path, host.clone())?;
+        write_host(&path, host.clone(), false)?;
         assert_eq!(read_hosts(&path), [host]);
         Ok(())
     }
@@ -681,6 +750,7 @@ mod tests {
                 addresses: vec![Ipv4Addr::new(192, 168, 1, n)],
                 certificate: vec![n],
                 key: LanTicket([n; 32]),
+                enabled: true,
             })
             .collect();
         let ready = &std::sync::Barrier::new(hosts.len());
@@ -691,7 +761,7 @@ mod tests {
                 .map(|host| {
                     scope.spawn(move || {
                         ready.wait();
-                        write_host(path, host)
+                        write_host(path, host, false)
                     })
                 })
                 .collect();
@@ -702,5 +772,50 @@ mod tests {
         })?;
         assert_eq!(read_hosts(path), hosts);
         Ok(())
+    }
+
+    #[test]
+    fn saved_host_enabled_toggle_is_preserved_across_refreshes() -> Result<()> {
+        let dir = tempfile::tempdir()?;
+        let path = dir.path().join(VIEWER_FILE);
+        let make = |ip: &str, key: u8| SavedHost {
+            name: "studio".into(),
+            dns: "studio.tail1234.ts.net".into(),
+            os: "linux".into(),
+            tailscale: Some("100.64.0.9".parse().unwrap()),
+            addresses: vec![ip.parse().unwrap()],
+            certificate: vec![1, 2, 3],
+            key: LanTicket([key; 32]),
+            enabled: true,
+        };
+        write_host(&path, make("192.168.1.6", 1), true)?;
+        assert!(read_hosts(&path)[0].enabled);
+
+        assert!(set_enabled_in(&path, "studio", false)?);
+        assert!(!read_hosts(&path)[0].enabled);
+
+        // Background refresh updates the address/key without re-enabling.
+        write_host(&path, make("192.168.1.20", 2), true)?;
+        let hosts = read_hosts(&path);
+        assert_eq!(hosts[0].addresses, vec![Ipv4Addr::new(192, 168, 1, 20)]);
+        assert!(!hosts[0].enabled);
+
+        // Explicit remember (preserve_enabled = false) re-enables.
+        write_host(&path, make("192.168.1.21", 3), false)?;
+        assert!(read_hosts(&path)[0].enabled);
+        Ok(())
+    }
+
+    #[test]
+    fn older_saved_hosts_json_defaults_enabled_to_true() {
+        let json = r#"[{
+            "name": "studio",
+            "addresses": ["192.168.1.6"],
+            "certificate": "010203",
+            "key": "0101010101010101010101010101010101010101010101010101010101010101"
+        }]"#;
+        let parsed: Vec<SavedHost> = serde_json::from_str(json).unwrap();
+        assert_eq!(parsed.len(), 1);
+        assert!(parsed[0].enabled);
     }
 }

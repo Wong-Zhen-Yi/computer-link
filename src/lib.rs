@@ -156,9 +156,9 @@ enum Command {
         /// host's default monitor on Windows and macOS.
         #[arg(long)]
         monitor: Option<u32>,
-        /// How to reach the host: over Tailscale (the default), over a shared
-        /// LAN when possible (auto), or the LAN only. Devices always pair over Tailscale.
-        #[arg(long, value_enum, default_value_t = lan::Route::Tailscale)]
+        /// How to reach the host: over a shared LAN/Wi-Fi when possible,
+        /// otherwise Tailscale (auto, the default), LAN only, or Tailscale only.
+        #[arg(long, value_enum, default_value_t = lan::Route::Auto)]
         via: lan::Route,
     },
     /// Find the local performance log or configure central collection.
@@ -187,9 +187,9 @@ enum Command {
         /// instead of saving a numbered copy.
         #[arg(long)]
         replace: bool,
-        /// How to reach the host: over Tailscale (the default), over a shared
-        /// LAN when possible (auto), or the LAN only. Devices always pair over Tailscale.
-        #[arg(long, value_enum, default_value_t = lan::Route::Tailscale)]
+        /// How to reach the host: over a shared LAN/Wi-Fi when possible,
+        /// otherwise Tailscale (auto, the default), LAN only, or Tailscale only.
+        #[arg(long, value_enum, default_value_t = lan::Route::Auto)]
         via: lan::Route,
         /// Optional transfer speed limit in MB/s (unlimited when omitted or 0).
         #[arg(long, value_name = "MB/S")]
@@ -214,9 +214,9 @@ enum Command {
         /// instead of saving a numbered copy.
         #[arg(long)]
         replace: bool,
-        /// How to reach the host: over Tailscale (the default), over a shared
-        /// LAN when possible (auto), or the LAN only. Devices always pair over Tailscale.
-        #[arg(long, value_enum, default_value_t = lan::Route::Tailscale)]
+        /// How to reach the host: over a shared LAN/Wi-Fi when possible,
+        /// otherwise Tailscale (auto, the default), LAN only, or Tailscale only.
+        #[arg(long, value_enum, default_value_t = lan::Route::Auto)]
         via: lan::Route,
         /// Optional transfer speed limit in MB/s (unlimited when omitted or 0).
         #[arg(long, value_name = "MB/S")]
@@ -257,9 +257,9 @@ enum Command {
         /// `?` are wildcards. Repeat it for more names.
         #[arg(long, value_name = "NAME")]
         exclude: Vec<String>,
-        /// How to reach the host: over Tailscale (the default), over a shared
-        /// LAN when possible (auto), or the LAN only. Devices always pair over Tailscale.
-        #[arg(long, value_enum, default_value_t = lan::Route::Tailscale)]
+        /// How to reach the host: over a shared LAN/Wi-Fi when possible,
+        /// otherwise Tailscale (auto, the default), LAN only, or Tailscale only.
+        #[arg(long, value_enum, default_value_t = lan::Route::Auto)]
         via: lan::Route,
         /// UDP port the other computer hosts on.
         #[arg(long, default_value_t = proto::DEFAULT_PORT, value_parser = clap::value_parser!(u16).range(1..))]

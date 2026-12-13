@@ -590,24 +590,19 @@ async fn open_lan_paths(
     let paired = || async {
         let addr = target.tailnet()?;
         let (pair, access) = pair_lan(tailnet, addr).await?;
-        if let Some(key) = access.key {
-            let name = target.name(&access.name);
-            let saved = SavedHost {
-                dns: target
-                    .node
-                    .as_ref()
-                    .map(|n| n.dns().to_string())
-                    .unwrap_or_default(),
-                os: access.os,
-                tailscale: Some(addr.ip()),
-                addresses: pair.addresses.clone(),
-                certificate: pair.certificate.clone(),
-                key,
-                name,
-            };
-            if let Err(e) = saved::remember_host(saved) {
-                log::warn!("could not save the LAN pairing: {e:#}");
-            }
+        if let Some(saved) = build_saved_host(
+            target.name(&access.name),
+            target
+                .node
+                .as_ref()
+                .map(|n| n.dns().to_string())
+                .unwrap_or_default(),
+            addr.ip(),
+            &pair,
+            &access,
+        ) && let Err(e) = saved::remember_host(saved)
+        {
+            log::warn!("could not save the LAN pairing: {e:#}");
         }
         let allow_multi = multipath && access.key.is_some();
         let conns = connect_lan_paths(
@@ -638,13 +633,12 @@ async fn open_lan_paths(
         anyhow::Ok(out)
     };
 
-    // Asking Tailscale first keeps the addresses and key fresh, unless it
-    // already says the host is offline.
-    let offline = target.node.as_ref().is_some_and(|n| !n.online);
+    // Prefer the saved LAN pairing first so devices on the same Wi-Fi connect
+    // directly without touching Tailscale. If the saved pairing does not answer
+    // (for example, the host's DHCP address changed), re-pair over Tailscale.
     match &target.saved {
         None => paired().await,
-        Some(saved) if target.tailnet.is_none() || offline => match from_saved(saved.clone()).await
-        {
+        Some(saved) => match from_saved(saved.clone()).await {
             Ok(opened) => Ok(opened),
             Err(e) if target.tailnet.is_some() => {
                 log::info!("the saved LAN pairing did not answer ({e:#}); pairing over Tailscale");
@@ -652,14 +646,60 @@ async fn open_lan_paths(
             }
             Err(e) => Err(e),
         },
-        Some(saved) => match paired().await {
-            Ok(opened) => Ok(opened),
-            Err(e) => {
-                log::info!("{e:#}; using the saved LAN pairing");
-                from_saved(saved.clone()).await
-            }
-        },
     }
+}
+
+fn build_saved_host(
+    name: String,
+    dns: String,
+    tailscale: IpAddr,
+    pair: &proto::LanPair,
+    access: &proto::LanAccess,
+) -> Option<SavedHost> {
+    let key = access.key?;
+    Some(SavedHost {
+        name,
+        dns,
+        os: access.os.clone(),
+        tailscale: Some(tailscale),
+        addresses: pair.addresses.clone(),
+        certificate: pair.certificate.clone(),
+        key,
+        enabled: true,
+    })
+}
+
+/// Pairs with a host over Tailscale and persists its LAN addresses, pinned
+/// certificate, and long-lived key in `lan-hosts.json` so this computer can
+/// connect locally on the same Wi-Fi without Tailscale.
+///
+/// When `preserve_enabled` is true, an existing disabled entry keeps its
+/// `enabled = false` state while refreshing its addresses and key.
+pub(crate) async fn pair_and_save_lan(
+    endpoint: &quinn::Endpoint,
+    addr: SocketAddr,
+    node: Option<&tailnet::Node>,
+    preserve_enabled: bool,
+) -> Result<SavedHost> {
+    let (pair, access) = pair_lan(endpoint, addr).await?;
+    let name = node
+        .map(|n| n.short_name().to_string())
+        .filter(|n| !n.is_empty())
+        .unwrap_or_else(|| access.name.clone());
+    let dns = node.map(|n| n.dns().to_string()).unwrap_or_default();
+    let saved = build_saved_host(name, dns, addr.ip(), &pair, &access)
+        .context("the host did not issue a reusable LAN key; update Computer Link on the host")?;
+    let to_save = saved.clone();
+    tokio::task::spawn_blocking(move || {
+        if preserve_enabled {
+            saved::refresh_host(to_save)
+        } else {
+            saved::remember_host(to_save)
+        }
+    })
+    .await
+    .context("saving LAN pairing panicked")??;
+    Ok(saved)
 }
 
 /// Stream priority for keyboard and mouse input. Higher goes first.

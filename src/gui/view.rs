@@ -2,6 +2,7 @@
 //! computer), the selected device's connection controls and screen (`screen`),
 //! and the activity bar.
 
+use std::collections::HashMap;
 use std::net::SocketAddr;
 use std::sync::Arc;
 
@@ -88,6 +89,7 @@ struct Network {
     error: Option<String>,
     shields_up: bool,
     devices: Arc<Vec<Device>>,
+    lan_pairings: Arc<HashMap<String, bool>>,
     refreshing: bool,
     probe_port: Option<u16>,
 }
@@ -244,6 +246,7 @@ impl Gui {
                 error: t.error.clone(),
                 shields_up: t.shields_up,
                 devices: t.devices.clone(),
+                lan_pairings: t.lan_pairings.clone(),
                 refreshing: t.refreshing,
                 probe_port: t.port,
             }
@@ -252,6 +255,7 @@ impl Gui {
         self.poll_folder_sync(&ctx);
         self.poll_remote_hosting(&ctx);
         self.poll_end_session(&ctx);
+        self.poll_lan_pair(&ctx);
         self.poll_activity(&ctx);
         self.header(ui, &net);
         self.terminal.poll_hidden(ui);
@@ -1426,10 +1430,13 @@ impl Gui {
         let transfer_sessions = self.sessions.len() - desktop_sessions;
         let active_transfers = transfer_sessions + host_transfers.len();
 
+        let lan_pairing = net.lan_pairings.get(&target.to_ascii_lowercase()).copied();
+
         self.connection_card(
             ui,
             device,
             state,
+            lan_pairing,
             can_connect,
             can_share,
             active_transfers,
@@ -1496,6 +1503,7 @@ impl Gui {
         ui: &mut Ui,
         device: Option<&Device>,
         state: Option<&AppState>,
+        lan_pairing: Option<bool>,
         ready: bool,
         can_share: bool,
         active_transfers: usize,
@@ -1789,23 +1797,69 @@ impl Gui {
                             (
                                 Route::Auto,
                                 "Auto",
-                                "Stream over your LAN when both computers share a subnet, \
-                                 otherwise over Tailscale",
+                                "Prefer local Wi-Fi/Ethernet when on the same network, \
+                                 otherwise use Tailscale",
                             ),
                             (
                                 Route::Lan,
                                 "LAN only",
-                                "Stream over your LAN. Fails instead of using Tailscale",
+                                "Connect only over local Wi-Fi/Ethernet. Fails instead of using \
+                                 Tailscale",
                             ),
                             (
                                 Route::Tailscale,
                                 "Tailscale only",
-                                "Always stream through Tailscale",
+                                "Use Tailscale (falls back to saved local Wi-Fi if Tailscale is \
+                                 unavailable)",
                             ),
                         ],
                     );
                     if self.route != route {
                         self.choose_route(ui.ctx());
+                    }
+                    if !local && !manual && !target.is_empty() {
+                        keep_together(ui, 230.0);
+                        let tailscale_ready = device.is_some_and(|d| {
+                            d.node.online
+                                && matches!(state, Some(AppState::Ready | AppState::Busy))
+                                && d.lan.is_none()
+                        });
+                        let updating_this = self
+                            .lan_pair_job
+                            .as_ref()
+                            .is_some_and(|(d, _)| d.eq_ignore_ascii_case(&target));
+                        let busy = self.lan_pair_job.is_some();
+                        let can_toggle = !busy && (lan_pairing.is_some() || tailscale_ready);
+                        let mut local_wifi = lan_pairing == Some(true);
+                        let previous = local_wifi;
+                        let label = if updating_this {
+                            "Updating local Wi-Fi…"
+                        } else {
+                            "Local Wi-Fi without Tailscale"
+                        };
+                        let hover = if local_wifi {
+                            "Paired over Tailscale. This computer can connect directly on the \
+                             same Wi-Fi without Tailscale. Turn off to require Tailscale."
+                        } else {
+                            "Save a local Wi-Fi pairing over Tailscale so this computer can \
+                             connect on the same Wi-Fi without Tailscale"
+                        };
+                        let disabled_hover = if busy {
+                            "Updating local Wi-Fi pairing…"
+                        } else {
+                            "Connect via Tailscale first to enable local Wi-Fi without Tailscale"
+                        };
+                        ui.add_enabled(can_toggle, widgets::switch(&mut local_wifi, label))
+                            .on_hover_text(hover)
+                            .on_disabled_hover_text(disabled_hover);
+                        if local_wifi != previous {
+                            self.set_local_wifi(
+                                ui.ctx(),
+                                target.clone(),
+                                device.map(|d| d.node.clone()),
+                                local_wifi,
+                            );
+                        }
                     }
                     // Keep the pair on one wrap line so Terminal stays beside Files.
                     keep_together(ui, 320.0);
@@ -3252,6 +3306,7 @@ mod tests {
                 },
             ]
             .into(),
+            lan_pairings: Arc::default(),
             refreshing: false,
             probe_port: Some(app.remote_port),
         };
@@ -3327,6 +3382,7 @@ mod tests {
                     ui,
                     Some(&device),
                     Some(&AppState::Ready),
+                    None,
                     true,
                     true,
                     0,
@@ -3351,6 +3407,12 @@ mod tests {
         assert!(
             texts.iter().any(|text| text.contains("HDMI-0")),
             "the saved monitor should be the closed value; got {texts:?}"
+        );
+        assert!(
+            texts
+                .iter()
+                .any(|text| text == "Local Wi-Fi without Tailscale"),
+            "the local Wi-Fi switch should be shown; got {texts:?}"
         );
     }
 
@@ -3420,6 +3482,7 @@ mod tests {
             error: None,
             shields_up: false,
             devices: Arc::default(),
+            lan_pairings: Arc::default(),
             refreshing: false,
             probe_port: None,
         };
@@ -3556,6 +3619,7 @@ mod tests {
             error: None,
             shields_up: false,
             devices: Arc::new(vec![device]),
+            lan_pairings: Arc::default(),
             refreshing: false,
             probe_port: Some(app.remote_port),
         };
@@ -3590,6 +3654,7 @@ mod tests {
             error: None,
             shields_up: false,
             devices: Arc::default(),
+            lan_pairings: Arc::default(),
             refreshing: false,
             probe_port: None,
         };
@@ -3624,6 +3689,7 @@ mod tests {
             error: None,
             shields_up: false,
             devices: Arc::default(),
+            lan_pairings: Arc::default(),
             refreshing: false,
             probe_port: None,
         };
@@ -3674,6 +3740,7 @@ mod tests {
             error: None,
             shields_up: false,
             devices: Arc::default(),
+            lan_pairings: Arc::default(),
             refreshing: false,
             probe_port: None,
         };
