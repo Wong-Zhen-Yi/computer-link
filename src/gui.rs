@@ -1823,7 +1823,7 @@ impl Gui {
         &mut self,
         ctx: &egui::Context,
         device: &str,
-        id: Option<String>,
+        ids: Vec<String>,
         target: crate::proto::FanTarget,
     ) {
         if self.fan_control.device != device {
@@ -1840,7 +1840,25 @@ impl Gui {
         let route = self.route_to(&device);
         self.fan_control.error = None;
         self.fan_control.job = task::BgTask::spawn(self.rt.handle(), ctx, async move {
-            crate::fans::request(&device, port, route, id, target).await
+            if ids.is_empty() {
+                return crate::fans::request(&device, port, route, None, target).await;
+            }
+            let mut last = None;
+            let mut first_err = None;
+            for id in ids {
+                match crate::fans::request(&device, port, route, Some(id), target).await {
+                    Ok(fans) => last = Some(fans),
+                    Err(err) => {
+                        if first_err.is_none() {
+                            first_err = Some(err);
+                        }
+                    }
+                }
+            }
+            match last {
+                Some(fans) => Ok(fans),
+                None => Err(first_err.unwrap_or_else(|| anyhow::anyhow!("No fans updated"))),
+            }
         });
     }
 

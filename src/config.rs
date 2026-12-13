@@ -217,6 +217,8 @@ pub async fn run(options: Options) -> Result<()> {
     #[cfg(target_os = "linux")]
     os::kernel(&mut setup);
     os::controllers(&mut setup);
+    #[cfg(target_os = "linux")]
+    os::fans(&mut setup);
     tailscale(&mut setup).await;
     lan(&mut setup);
     #[cfg(any(target_os = "linux", target_os = "macos"))]
@@ -873,6 +875,129 @@ mod linux {
                 }
             }
         }
+    }
+
+    pub fn fans(setup: &mut Setup) {
+        const NAME: &str = "Motherboard fans";
+        let (board_fans, unwritable_pwm) = board_hwmon_status();
+        if board_fans > 0 && !unwritable_pwm {
+            setup.report(
+                Mark::Ready,
+                NAME,
+                format!("{board_fans} CPU/case fan sensor(s) ready"),
+            );
+            return;
+        }
+        if board_fans > 0 && unwritable_pwm {
+            setup.report(
+                Mark::Warning,
+                NAME,
+                format!(
+                    "{board_fans} fan(s) found, but PWM control needs write access via a udev rule"
+                ),
+            );
+            let fix = Fix::shell(
+                "Grant non-root write access to motherboard fan PWM controls?",
+                "sudo sh -c 'printf \"%s\\n\" \"SUBSYSTEM==\\\"hwmon\\\", RUN+=\\\"/bin/sh -c \\x27chmod a+rw /sys%p/pwm* /sys%p/device/pwm* 2>/dev/null || true\\x27\\\"\" > /etc/udev/rules.d/60-computer-link-hwmon.rules' && \
+                 sudo udevadm control --reload-rules && sudo udevadm trigger --subsystem-match=hwmon",
+            );
+            if setup.offer(&fix) {
+                let (count, still_unwritable) = board_hwmon_status();
+                if count > 0 && !still_unwritable {
+                    setup.fixed(NAME, format!("{count} CPU/case fan sensor(s) ready"));
+                }
+            }
+            return;
+        }
+
+        setup.report(
+            Mark::Warning,
+            NAME,
+            "no motherboard hwmon driver loaded (CPU and case fans not exposed yet)",
+        );
+        let fix = Fix::shell(
+            "Load the motherboard Super I/O hwmon driver and enable CPU/case fan control?",
+            "sudo sh -c '\
+                loaded=\"\"; \
+                for m in nct6775 it87 asus-ec-sensors gigabyte_wmi msi-ec f71882fg w83627ehf; do \
+                    if modprobe \"$m\" 2>/dev/null; then loaded=\"$m\"; break; fi; \
+                done; \
+                if [ -z \"$loaded\" ]; then \
+                    if modprobe nct6683 force=1 2>/dev/null; then \
+                        loaded=\"nct6683\"; \
+                        printf \"options nct6683 force=1\\n\" > /etc/modprobe.d/computer-link-hwmon.conf; \
+                    fi; \
+                fi; \
+                if [ -n \"$loaded\" ]; then \
+                    printf \"%s\\n\" \"$loaded\" > /etc/modules-load.d/computer-link-hwmon.conf; \
+                    printf \"%s\\n\" \"SUBSYSTEM==\\\"hwmon\\\", RUN+=\\\"/bin/sh -c \\x27chmod a+rw /sys%p/pwm* /sys%p/device/pwm* 2>/dev/null || true\\x27\\\"\" > /etc/udev/rules.d/60-computer-link-hwmon.rules; \
+                    udevadm control --reload-rules && udevadm trigger --subsystem-match=hwmon; \
+                else \
+                    echo \"No compatible Super I/O hwmon module loaded on this board.\" >&2; exit 1; \
+                fi'",
+        );
+        if setup.offer(&fix) {
+            let (count, still_unwritable) = board_hwmon_status();
+            if count > 0 && !still_unwritable {
+                setup.fixed(NAME, format!("{count} CPU/case fan sensor(s) ready"));
+            }
+        }
+    }
+
+    fn board_hwmon_status() -> (usize, bool) {
+        let fans = crate::fans::list();
+        let board_fans: Vec<_> = fans
+            .iter()
+            .filter(|f| {
+                f.id.starts_with("hwmon:")
+                    && !f.id.starts_with("hwmon:amdgpu:")
+                    && !f.id.starts_with("hwmon:nouveau:")
+                    && !f.id.starts_with("hwmon:i915:")
+                    && !f.id.starts_with("hwmon:xe:")
+            })
+            .collect();
+        if board_fans.is_empty() {
+            return (0, false);
+        }
+        let mut unwritable = false;
+        if let Ok(entries) = fs::read_dir("/sys/class/hwmon") {
+            for entry in entries.flatten() {
+                let dir = entry.path();
+                let name = fs::read_to_string(dir.join("name"))
+                    .unwrap_or_default()
+                    .trim()
+                    .to_ascii_lowercase();
+                if matches!(
+                    name.as_str(),
+                    "amdgpu" | "nouveau" | "i915" | "xe" | "k10temp" | "coretemp" | "nvme"
+                ) {
+                    continue;
+                }
+                for candidate in [dir.clone(), dir.join("device")] {
+                    let Ok(files) = fs::read_dir(&candidate) else {
+                        continue;
+                    };
+                    for file in files.flatten() {
+                        let fname = file.file_name();
+                        let Some(fname) = fname.to_str() else {
+                            continue;
+                        };
+                        let is_pwm = fname.strip_prefix("pwm").is_some_and(|rest| {
+                            !rest.is_empty() && rest.bytes().all(|b| b.is_ascii_digit())
+                        });
+                        if is_pwm
+                            && fs::OpenOptions::new()
+                                .write(true)
+                                .open(file.path())
+                                .is_err()
+                        {
+                            unwritable = true;
+                        }
+                    }
+                }
+            }
+        }
+        (board_fans.len(), unwritable)
     }
 
     /// The rest of the setup, after the system checks.

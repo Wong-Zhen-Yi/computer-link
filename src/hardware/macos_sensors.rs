@@ -481,8 +481,42 @@ impl Smc {
         Ok(())
     }
 
+    fn fan_label(&self, index: u8) -> String {
+        const READ_VALUE: u8 = 5;
+        const READ_INFO: u8 = 9;
+        let key_str = format!("F{index}ID");
+        if let Ok(raw) = <[u8; 4]>::try_from(key_str.as_bytes()) {
+            let key = u32::from_be_bytes(raw);
+            if let Some(info) = self.call(&SmcData {
+                key,
+                command: READ_INFO,
+                ..SmcData::default()
+            }) && info.size >= 16
+                && let Some(reply) = self.call(&SmcData {
+                    key,
+                    size: info.size,
+                    command: READ_VALUE,
+                    ..SmcData::default()
+                })
+            {
+                let label_bytes = &reply.bytes[4..16];
+                let end = label_bytes
+                    .iter()
+                    .position(|&b| b == 0)
+                    .unwrap_or(label_bytes.len());
+                let label = String::from_utf8_lossy(&label_bytes[..end])
+                    .trim()
+                    .to_owned();
+                if !label.is_empty() && label.bytes().all(|b| b.is_ascii_graphic() || b == b' ') {
+                    return label;
+                }
+            }
+        }
+        format!("Fan {}", index + 1)
+    }
+
     pub(crate) fn fan_controls(&self) -> Vec<crate::proto::HostFanControl> {
-        let count = self.value("FNum").unwrap_or(0.0).clamp(0.0, 8.0) as u8;
+        let count = self.value("FNum").unwrap_or(0.0).clamp(0.0, 16.0) as u8;
         let force_mask = self.value("FS! ").map(|v| v as u16);
         (0..count)
             .filter_map(|index| {
@@ -527,7 +561,7 @@ impl Smc {
                 };
                 Some(crate::proto::HostFanControl {
                     id: format!("smc:{index}"),
-                    label: format!("Fan {}", index + 1),
+                    label: self.fan_label(index),
                     rpm: Some(rpm),
                     percent,
                     target_percent,
