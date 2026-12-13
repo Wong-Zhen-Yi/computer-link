@@ -747,7 +747,9 @@ fn fan_control_row(
         } else {
             Kind::Ghost
         };
-        let slider_w = (ui.available_width() - 52.0).max(60.0);
+        let max_button = Button::new("Max").kind(max_kind).height(22.0);
+        let max_reserve = max_button.width(ui).ceil() + ui.spacing().item_spacing.x;
+        let slider_w = (ui.available_width() - max_reserve).max(40.0);
         ui.scope(|ui| {
             ui.spacing_mut().slider_width = slider_w;
             let response = ui.add_enabled(
@@ -769,10 +771,7 @@ fn fan_control_row(
         });
 
         if ui
-            .add_enabled(
-                !controls.busy,
-                Button::new("Max").kind(max_kind).height(22.0),
-            )
+            .add_enabled(!controls.busy, max_button)
             .on_hover_text(format!("Set {} to 100%", fan.label))
             .clicked()
         {
@@ -820,7 +819,12 @@ struct ActivityColumns {
 impl ActivityColumns {
     fn measure(ui: &Ui, total_w: f32) -> Self {
         let pad = 6.0;
-        let stop_w = 46.0;
+        let stop_w = Button::new("Stop")
+            .kind(Kind::Ghost)
+            .height(20.0)
+            .width(ui)
+            .ceil()
+            + 4.0;
         let mem_w = widgets::text_width(ui, "999.9 GB", theme::regular(11.5))
             .ceil()
             .max(widgets::text_width(ui, "Memory", theme::semibold(10.5)).ceil())
@@ -829,7 +833,7 @@ impl ActivityColumns {
             .ceil()
             .max(widgets::text_width(ui, "CPU", theme::semibold(10.5)).ceil())
             + pad * 2.0;
-        let name_w = (total_w - cpu_w - mem_w - stop_w).max(40.0);
+        let name_w = (total_w - cpu_w - mem_w - stop_w).max(0.0);
         Self {
             total_w,
             name_w,
@@ -1083,24 +1087,23 @@ fn activity_row(
             pos2(x3 + 2.0, rect.top() + 2.0),
             pos2((rect.right() - 2.0).max(x3 + 2.0), rect.bottom() - 2.0),
         );
-        ui.scope_builder(
+        let mut child = ui.new_child(
             UiBuilder::new()
                 .max_rect(stop_cell)
                 .layout(Layout::centered_and_justified(egui::Direction::LeftToRight)),
-            |ui| {
-                let stop = Button::new("Stop").kind(Kind::Ghost).height(20.0);
-                if ui
-                    .add_enabled(!controls.busy, stop)
-                    .on_hover_text(format!("Stop {} on {target}", process.name))
-                    .clicked()
-                {
-                    event = Some(ActivityEvent::Ask {
-                        pid: process.pid,
-                        name: process.name.clone(),
-                    });
-                }
-            },
         );
+        child.set_clip_rect(stop_cell.intersect(child.clip_rect()));
+        let stop = Button::new("Stop").kind(Kind::Ghost).height(20.0);
+        if child
+            .add_enabled(!controls.busy, stop)
+            .on_hover_text(format!("Stop {} on {target}", process.name))
+            .clicked()
+        {
+            event = Some(ActivityEvent::Ask {
+                pid: process.pid,
+                name: process.name.clone(),
+            });
+        }
     }
 
     event
@@ -2228,6 +2231,153 @@ mod tests {
         assert!(
             texts.iter().any(|t| t == "NVIDIA GeForce RTX 3060"),
             "GPU title should stay full when no inline fan is shown: {texts:?}"
+        );
+    }
+
+    #[test]
+    fn hardware_right_panel_width_stays_stable_across_frames() {
+        let ctx = egui::Context::default();
+        super::super::theme::apply(&ctx);
+        let snap = hardware::Snapshot {
+            cpu_percent: Some(8),
+            cpu_celsius: Some(66),
+            cpu_ghz: Some(2.37),
+            memory_used: Some(7 << 30),
+            memory_total: Some(16 << 30),
+            gpus: vec![Gpu {
+                name: "Intel(R) Arc(TM) Graphics".into(),
+                percent: Some(2),
+                celsius: None,
+                memory_used: Some(821 << 20),
+                memory_total: Some(8 << 30),
+                watts: None,
+            }],
+            drives: vec![Drive {
+                mount: "C:".into(),
+                disk: "C:".into(),
+                used: 344 << 30,
+                total: 476 << 30,
+                celsius: Some(34),
+            }],
+            net_down: Some(23_000.0),
+            net_up: Some(2_300_000.0),
+            power_watts: Some(23.9),
+            power_note: "Whole PC · estimate".into(),
+            processes: vec![
+                HostProcess {
+                    pid: 1,
+                    name: "Taskmgr".into(),
+                    cpu_percent: Some(0),
+                    memory: 101 << 20,
+                    own: false,
+                },
+                HostProcess {
+                    pid: 2,
+                    name: "computer-link".into(),
+                    cpu_percent: Some(0),
+                    memory: 119 << 20,
+                    own: true,
+                },
+            ],
+            fan_controls: vec![
+                HostFanControl {
+                    id: "hwmon:cpu".into(),
+                    label: "CPU Fan".into(),
+                    rpm: Some(1683),
+                    percent: Some(50),
+                    min_rpm: Some(500),
+                    max_rpm: Some(2500),
+                    controllable: false,
+                    mode: FanMode::Auto,
+                    target_percent: None,
+                },
+                HostFanControl {
+                    id: "nvml:0:0".into(),
+                    label: "GPU Fan".into(),
+                    rpm: Some(1282),
+                    percent: Some(40),
+                    min_rpm: Some(0),
+                    max_rpm: Some(3000),
+                    controllable: true,
+                    mode: FanMode::Auto,
+                    target_percent: None,
+                },
+                HostFanControl {
+                    id: "hwmon:case1".into(),
+                    label: "Case Fan 1".into(),
+                    rpm: Some(1368),
+                    percent: Some(60),
+                    min_rpm: Some(400),
+                    max_rpm: Some(2000),
+                    controllable: true,
+                    mode: FanMode::Manual,
+                    target_percent: Some(60),
+                },
+            ],
+            ..hardware::Snapshot::default()
+        };
+        let (load, hardware, activity, fans, activity_precision) = snap.to_host();
+        let reading = crate::load::Reading {
+            load,
+            hardware,
+            activity,
+            fans,
+            activity_precision,
+        };
+        let controls = ActivityControls {
+            confirm: None,
+            busy: false,
+            error: None,
+        };
+        let mut drafts = HashMap::new();
+        let mut widths = Vec::new();
+        for _ in 0..10 {
+            let mut fan_controls = FanControls {
+                busy: false,
+                error: None,
+                drafts: &mut drafts,
+            };
+            let mut panel_w = 0.0;
+            let mut output = ctx.run_ui(
+                egui::RawInput {
+                    screen_rect: Some(egui::Rect::from_min_size(
+                        egui::Pos2::ZERO,
+                        vec2(1400.0, 900.0),
+                    )),
+                    ..Default::default()
+                },
+                |ui| {
+                    egui::CentralPanel::default().show(ui, |ui| {
+                        let width = ui.available_width();
+                        let widest = width - 360.0;
+                        let resp = egui::Panel::right("hardware_dashboard")
+                            .resizable(widest > 264.0 + 8.0)
+                            .default_size(296.0_f32.min(widest))
+                            .size_range(264.0..=widest)
+                            .frame(egui::Frame::new().outer_margin(Margin {
+                                left: 10,
+                                ..Margin::ZERO
+                            }))
+                            .show(ui, |ui| {
+                                show(
+                                    ui,
+                                    "rbn",
+                                    Some(&reading),
+                                    true,
+                                    &controls,
+                                    &mut fan_controls,
+                                );
+                            });
+                        panel_w = resp.response.rect.width();
+                    });
+                },
+            );
+            output.textures_delta.clear();
+            widths.push(panel_w);
+        }
+        assert!(
+            (widths.last().unwrap() - widths[0]).abs() < 1.0,
+            "hardware right panel expanded across frames: {widths:?}"
         );
     }
 }
