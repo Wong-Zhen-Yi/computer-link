@@ -261,7 +261,6 @@ impl Gui {
         self.header(ui, &net);
         self.terminal.poll_hidden(ui);
         self.activity_bar(ui);
-        self.take_dropped_files(&ctx);
 
         // Start on a device that can be connected to, once one is known.
         if self.selection.device.is_empty() {
@@ -399,6 +398,12 @@ impl Gui {
         self.phone_window(&ctx, net.me.as_ref());
         if self.folder_sync.popup_open {
             self.show_sync_dialog(&ctx, me);
+        }
+        if self.two_pane.is_none() {
+            self.take_dropped_files(&ctx);
+            if self.two_pane.is_none() {
+                self.paint_os_drop_overlay(&ctx);
+            }
         }
     }
 
@@ -610,22 +615,72 @@ impl Gui {
             .into_iter()
             .map(|f| f.path().to_path_buf())
             .collect();
-        if paths.is_empty() {
+        if paths.is_empty() || self.selection.device.is_empty() {
             return;
         }
-        if let Some(browser) = &self.two_pane {
-            let target = browser.device.clone();
-            let dest = browser
-                .remote_path()
-                .map(str::to_owned)
-                .or_else(|| self.send_folders.get(&target).cloned());
-            self.send_paths_to_replace(ctx, target.clone(), target, paths, dest);
-        } else if !self.selection.device.is_empty() {
-            let target = self.selection.device.clone();
-            let dest = self.send_folders.get(&target).cloned();
-            self.open_two_pane(ctx, target.clone());
-            self.send_paths_to_replace(ctx, target.clone(), target, paths, dest);
+        let target = self.selection.device.clone();
+        let dest = self.send_folders.get(&target).cloned();
+        self.open_two_pane(ctx, target.clone());
+        self.send_paths_to_replace(ctx, target.clone(), target, paths, dest);
+    }
+
+    fn paint_os_drop_overlay(&self, ctx: &egui::Context) {
+        let hovered_count = ctx.input(|i| i.raw.hovered_files.len());
+        if hovered_count == 0 || self.selection.device.is_empty() {
+            return;
         }
+        let target = &self.selection.device;
+        let dest = self
+            .send_folders
+            .get(target)
+            .map(String::as_str)
+            .unwrap_or("received-files folder");
+        let title = if hovered_count == 1 {
+            format!("Drop file to send to {target}")
+        } else {
+            format!("Drop {hovered_count} files to send to {target}")
+        };
+        let subtitle = format!("Destination: {dest}");
+
+        let screen = ctx.content_rect();
+        let layer_id = egui::LayerId::new(
+            egui::Order::Foreground,
+            egui::Id::unique("os_file_drop_overlay"),
+        );
+        let painter = ctx.layer_painter(layer_id);
+        painter.rect_filled(screen, CornerRadius::ZERO, theme::SCRIM);
+
+        let card_w = 360.0_f32.min((screen.width() - 32.0).max(200.0));
+        let card_h = 112.0;
+        let card = Rect::from_center_size(screen.center(), vec2(card_w, card_h));
+        painter.rect(
+            card,
+            CornerRadius::same(12),
+            theme::PANEL,
+            Stroke::new(2.0, theme::ACCENT),
+            egui::StrokeKind::Inside,
+        );
+        let icon_rect =
+            Rect::from_center_size(pos2(card.center().x, card.top() + 30.0), Vec2::splat(24.0));
+        widgets::paint_icon(&painter, icon_rect, Icon::Upload, theme::ACCENT);
+        widgets::text(
+            &painter,
+            pos2(card.center().x, card.top() + 62.0),
+            Align2::CENTER_CENTER,
+            title,
+            theme::semibold(14.0),
+            theme::TEXT,
+            card_w - 28.0,
+        );
+        widgets::text(
+            &painter,
+            pos2(card.center().x, card.top() + 86.0),
+            Align2::CENTER_CENTER,
+            subtitle,
+            theme::regular(12.0),
+            theme::MUTED,
+            card_w - 28.0,
+        );
     }
 
     fn sidebar(&mut self, ui: &mut Ui, net: &Network, launcher_xid: Option<u32>) {

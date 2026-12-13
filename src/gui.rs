@@ -122,6 +122,7 @@ fn open_window(launch: Option<Launch>, signals: Option<launcher::Signals>) -> Re
             .with_app_id(APP_ID)
             .with_inner_size([1380.0, 850.0])
             .with_min_inner_size([560.0, 420.0])
+            .with_drag_and_drop(true)
             .with_active(quiet.is_none()),
         persist_window: launch.is_none(),
         ..Default::default()

@@ -10,11 +10,11 @@ use eframe::egui::{
 
 use super::sync_panel::format_audit_pill;
 use super::{
-    ACTIVITY_ROW_HEIGHT, ActivePane, Column, CrossPaneMatch, FILE_ROW_HEIGHT, Navigation, PANE_GAP,
-    PaneAction, PaneEntry, PaneState, RemoteOverlay, SPEED_PRESETS_MBPS, STACK_BELOW,
-    active_drive_path, collect_remote_overlays, compare_panes_with_maps, contains_ignore_case,
-    drive_chip, drive_label, find_overlay, is_drive_place, join_remote, looks_like_path,
-    place_name, split_breadcrumbs,
+    ACTIVITY_ROW_HEIGHT, ActivePane, Column, CrossPaneMatch, DRAG_THRESHOLD_PX, DropTargetState,
+    FILE_ROW_HEIGHT, Navigation, PANE_GAP, PaneAction, PaneDrag, PaneEntry, PaneState,
+    RemoteOverlay, SPEED_PRESETS_MBPS, STACK_BELOW, active_drive_path, collect_remote_overlays,
+    compare_panes_with_maps, contains_ignore_case, drive_chip, drive_label, find_overlay,
+    is_drive_place, join_remote, looks_like_path, place_name, split_breadcrumbs,
 };
 use crate::gui::widgets::{self, Button, Icon, Kind};
 use crate::gui::{Gui, TransferStatus, format_speed_limit_arg, open_in_file_manager, theme};
@@ -23,6 +23,7 @@ impl Gui {
     /// Renders the split file browser inside the central panel.
     pub(in crate::gui) fn show_two_pane(&mut self, ui: &mut Ui, me: &str) {
         if !self.folder_sync.popup_open && ui.input(|i| i.key_pressed(egui::Key::Escape)) {
+            let dragging = self.two_pane.as_ref().is_some_and(|b| b.drag.is_some());
             let editing = self
                 .two_pane
                 .as_ref()
@@ -31,7 +32,11 @@ impl Gui {
                 .two_pane
                 .as_ref()
                 .is_some_and(|b| !b.local.filter.is_empty() || !b.remote.filter.is_empty());
-            if editing {
+            if dragging {
+                if let Some(b) = &mut self.two_pane {
+                    b.drag = None;
+                }
+            } else if editing {
                 if let Some(b) = &mut self.two_pane {
                     b.local.editing_path = false;
                     b.local.focus_path_edit = false;
@@ -209,11 +214,33 @@ impl Gui {
         let mut remote_nav = None;
         let mut send_selected = false;
         let mut get_selected = false;
+        let mut drop_send: Option<(String, Vec<String>, String, bool)> = None;
+        let mut drop_get: Option<(String, Vec<String>, String, bool)> = None;
+        let mut os_drop_send: Option<(Vec<PathBuf>, Option<String>)> = None;
         let mut start_sync_mode: Option<crate::sync::FolderSyncMode> = None;
         let mut start_deep_verify = false;
         let mut open_sync_popup = false;
         let mut dismiss_session: Option<usize> = None;
         let mut open_local_folder: Option<PathBuf> = None;
+
+        let pointer_pos = ui.input(|i| i.pointer.interact_pos().or_else(|| i.pointer.latest_pos()));
+        let primary_down = ui.input(|i| i.pointer.primary_down());
+        let hovered_os_count = ui.input(|i| i.raw.hovered_files.len());
+        let dropped_os_paths: Vec<PathBuf> = ui.input(|i| {
+            i.raw
+                .dropped_files
+                .iter()
+                .map(|f| f.path().to_path_buf())
+                .collect()
+        });
+        if let Some(browser) = &mut self.two_pane
+            && let Some(drag) = &mut browser.drag
+            && !drag.active
+            && let Some(pos) = pointer_pos
+            && (pos - drag.origin).length() >= DRAG_THRESHOLD_PX
+        {
+            drag.active = true;
+        }
 
         // Compute cross-pane presence & folder match % in one pass when both folders are loaded.
         let (comparison, local_matches, remote_matches) = self
@@ -447,6 +474,46 @@ impl Gui {
                 .and_then(|p| crate::transfer::available_space(std::path::Path::new(p)));
             let stacked = total_width < STACK_BELOW;
             let pane_height = if stacked { 300.0 } else { panes_height };
+            let active_drag_source = browser.drag.as_ref().filter(|d| d.active).map(|d| d.source);
+            let local_drop_banner = format!("Drop to get into {me}");
+            let remote_drop_banner = if hovered_os_count > 0 {
+                if hovered_os_count == 1 {
+                    format!("Drop file to send to {device}")
+                } else {
+                    format!("Drop {hovered_os_count} files to send to {device}")
+                }
+            } else {
+                format!("Drop to send to {device}")
+            };
+            let local_drop_target = (active_drag_source == Some(ActivePane::Remote)
+                && local_dest.is_some())
+            .then_some(DropTargetState {
+                pointer_pos,
+                banner: &local_drop_banner,
+                highlight_anywhere: false,
+            });
+            let remote_drop_target = if active_drag_source == Some(ActivePane::Local)
+                && !remote_loading
+                && remote_dest.is_some()
+            {
+                Some(DropTargetState {
+                    pointer_pos,
+                    banner: &remote_drop_banner,
+                    highlight_anywhere: false,
+                })
+            } else if active_drag_source.is_none()
+                && (hovered_os_count > 0 || !dropped_os_paths.is_empty())
+            {
+                Some(DropTargetState {
+                    pointer_pos,
+                    banner: &remote_drop_banner,
+                    highlight_anywhere: hovered_os_count > 0,
+                })
+            } else {
+                None
+            };
+            let mut local_action = PaneAction::default();
+            let mut remote_action = PaneAction::default();
             let mut panes = |ui: &mut Ui| {
                 let width = ui.available_width();
                 let pane_width = if stacked {
@@ -454,7 +521,7 @@ impl Gui {
                 } else {
                     (width - PANE_GAP) / 2.0
                 };
-                let local_action = ui
+                local_action = ui
                     .allocate_ui_with_layout(
                         vec2(pane_width, pane_height),
                         Layout::top_down(Align::LEFT),
@@ -476,6 +543,7 @@ impl Gui {
                                 !remote_loading,
                                 local_free,
                                 pane_height,
+                                local_drop_target,
                             )
                         },
                     )
@@ -483,7 +551,7 @@ impl Gui {
                 if stacked {
                     ui.add_space(PANE_GAP);
                 }
-                let remote_action = ui
+                remote_action = ui
                     .allocate_ui_with_layout(
                         vec2(pane_width, pane_height),
                         Layout::top_down(Align::LEFT),
@@ -505,13 +573,14 @@ impl Gui {
                                 !remote_loading,
                                 None,
                                 pane_height,
+                                remote_drop_target,
                             )
                         },
                     )
                     .inner;
-                local_nav = local_action.nav;
+                local_nav = local_action.nav.take();
                 send_selected = local_action.transfer_selected;
-                remote_nav = remote_action.nav;
+                remote_nav = remote_action.nav.take();
                 get_selected = remote_action.transfer_selected;
                 if local_action.interacted {
                     browser.active_pane = ActivePane::Local;
@@ -540,9 +609,139 @@ impl Gui {
                 egui::ScrollArea::vertical()
                     .id_salt("split_file_panes")
                     .max_height(panes_view_height)
+                    .scroll_source(egui::scroll_area::ScrollSource {
+                        scroll_bar: true,
+                        drag: egui::scroll_area::DragScroll::Never,
+                        mouse_wheel: true,
+                    })
                     .show(ui, render);
             } else {
                 render(ui);
+            }
+
+            // Start an internal pane drag if the user began dragging a row.
+            if browser.drag.is_none() {
+                if let Some((items, from_selection, origin)) = local_action.drag_started
+                    && let Some(source_dir) = local_dest.clone()
+                {
+                    let active =
+                        pointer_pos.is_some_and(|pos| (pos - origin).length() >= DRAG_THRESHOLD_PX);
+                    browser.drag = Some(PaneDrag {
+                        source: ActivePane::Local,
+                        source_dir,
+                        items,
+                        from_selection,
+                        origin,
+                        active,
+                    });
+                } else if let Some((items, from_selection, origin)) = remote_action.drag_started
+                    && let Some(source_dir) = remote_dest.clone()
+                {
+                    let active =
+                        pointer_pos.is_some_and(|pos| (pos - origin).length() >= DRAG_THRESHOLD_PX);
+                    browser.drag = Some(PaneDrag {
+                        source: ActivePane::Remote,
+                        source_dir,
+                        items,
+                        from_selection,
+                        origin,
+                        active,
+                    });
+                }
+            }
+
+            // Update, paint, or finish an in-flight cross-pane drag.
+            if let Some(drag) = browser.drag.clone() {
+                let (over_target, target_dest, target_label) = match drag.source {
+                    ActivePane::Local => {
+                        let hovered =
+                            remote_action.drop_hovered && !remote_loading && remote_dest.is_some();
+                        let dest = remote_dest.as_deref().map(|dir| {
+                            if let Some(sub) = &remote_action.drop_subfolder {
+                                join_remote(dir, sub)
+                            } else {
+                                dir.to_owned()
+                            }
+                        });
+                        let label = dest
+                            .as_deref()
+                            .map(|d| format!("Send to {device} · {}", place_name(d)));
+                        (hovered, dest, label)
+                    }
+                    ActivePane::Remote => {
+                        let hovered = local_action.drop_hovered && local_dest.is_some();
+                        let dest = local_dest.as_deref().map(|dir| {
+                            if let Some(sub) = &local_action.drop_subfolder {
+                                PathBuf::from(dir).join(sub).display().to_string()
+                            } else {
+                                dir.to_owned()
+                            }
+                        });
+                        let label = dest
+                            .as_deref()
+                            .map(|d| format!("Get to {me} · {}", place_name(d)));
+                        (hovered, dest, label)
+                    }
+                };
+
+                if drag.active && primary_down {
+                    ui.ctx().set_cursor_icon(if over_target {
+                        CursorIcon::Copy
+                    } else {
+                        CursorIcon::Grabbing
+                    });
+                    if let Some(pos) = pointer_pos {
+                        paint_drag_badge(
+                            ui.ctx(),
+                            pos,
+                            &drag.items,
+                            over_target.then_some(target_label).flatten().as_deref(),
+                        );
+                    }
+                } else if !primary_down {
+                    let finished = browser.drag.take().expect("drag was Some");
+                    if finished.active
+                        && over_target
+                        && let Some(dest) = target_dest
+                    {
+                        match finished.source {
+                            ActivePane::Local => {
+                                drop_send = Some((
+                                    finished.source_dir,
+                                    finished.items,
+                                    dest,
+                                    finished.from_selection,
+                                ));
+                            }
+                            ActivePane::Remote => {
+                                drop_get = Some((
+                                    finished.source_dir,
+                                    finished.items,
+                                    dest,
+                                    finished.from_selection,
+                                ));
+                            }
+                        }
+                    }
+                }
+            }
+
+            // Track OS drag-and-drop subfolder hover and handle OS dropped files.
+            if hovered_os_count > 0 {
+                browser.last_os_drop_subfolder = remote_action.drop_subfolder.clone();
+            } else if dropped_os_paths.is_empty() {
+                browser.last_os_drop_subfolder = None;
+            }
+            if !dropped_os_paths.is_empty() {
+                let sub = remote_action
+                    .drop_subfolder
+                    .or_else(|| browser.last_os_drop_subfolder.take());
+                let dest = match (remote_dest, sub) {
+                    (Some(dir), Some(sub)) => Some(join_remote(&dir, &sub)),
+                    (Some(dir), None) => Some(dir),
+                    (None, _) => self.send_folders.get(&device).cloned(),
+                };
+                os_drop_send = Some((dropped_os_paths, dest));
             }
         }
 
@@ -583,7 +782,7 @@ impl Gui {
                     .show(ui, |ui| {
                         ui.label(
                             RichText::new(
-                                "Select items on either computer, then click Send or Get.",
+                                "Drag items between panes, drop files from your computer, or select items and click Send or Get.",
                             )
                             .small()
                             .color(theme::FAINT),
@@ -703,6 +902,36 @@ impl Gui {
                 browser.remote.last_clicked = None;
             }
         }
+        if let Some((source_dir, items, dest_dir, from_selection)) = drop_send {
+            let base = PathBuf::from(&source_dir);
+            let paths: Vec<PathBuf> = items.iter().map(|name| base.join(name)).collect();
+            let target = device.clone();
+            if self.send_paths_to_replace(ui.ctx(), target.clone(), target, paths, Some(dest_dir))
+                && from_selection
+                && let Some(browser) = &mut self.two_pane
+            {
+                browser.local.selected.clear();
+                browser.local.last_clicked = None;
+            }
+        }
+        if let Some((source_dir, items, dest_dir, from_selection)) = drop_get {
+            let remote_paths: Vec<String> = items
+                .iter()
+                .map(|name| join_remote(&source_dir, name))
+                .collect();
+            let target = device.clone();
+            if self.get_files_replace(ui.ctx(), target, remote_paths, Some(dest_dir))
+                && from_selection
+                && let Some(browser) = &mut self.two_pane
+            {
+                browser.remote.selected.clear();
+                browser.remote.last_clicked = None;
+            }
+        }
+        if let Some((paths, dest)) = os_drop_send {
+            let target = device.clone();
+            self.send_paths_to_replace(ui.ctx(), target.clone(), target, paths, dest);
+        }
         if let Some(i) = dismiss_session {
             self.sessions.remove(i);
         }
@@ -734,6 +963,7 @@ pub(super) fn show_pane(
     can_transfer: bool,
     free_space: Option<u64>,
     height: f32,
+    drop_target: Option<DropTargetState<'_>>,
 ) -> PaneAction {
     let mut action = PaneAction::default();
     let mut nav = None;
@@ -1191,103 +1421,140 @@ pub(super) fn show_pane(
             .id_salt(id)
             .min_scrolled_height(list_height)
             .max_height(list_height)
-            .auto_shrink([false, false]);
-        if loading || (entries.is_empty() && ghost_overlays.is_empty()) {
-            scroll.show(ui, |ui| {
-                ui.spacing_mut().item_spacing.y = 0.0;
-                if loading {
-                    ui.add_space(10.0);
-                    ui.horizontal(|ui| {
-                        ui.add_space(12.0);
-                        ui.add(widgets::Spinner::default());
-                        ui.label(RichText::new("Reading folder…").color(theme::MUTED));
-                    });
-                } else if !filter_query.is_empty() {
-                    ui.add_space(10.0);
-                    ui.horizontal_wrapped(|ui| {
-                        ui.add_space(12.0);
-                        ui.label(
-                            RichText::new(format!("No items match \"{filter_query}\"."))
-                                .color(theme::MUTED),
-                        );
-                        if ui
-                            .add(Button::new("Clear search").kind(Kind::Ghost).height(24.0))
-                            .clicked()
-                        {
-                            pane.filter.clear();
-                            pane.last_clicked = None;
-                            pane.focus_filter = true;
-                        }
-                    });
-                } else {
-                    ui.add_space(10.0);
-                    ui.horizontal(|ui| {
-                        ui.add_space(12.0);
-                        ui.add(
-                            egui::Label::new(
-                                RichText::new(
-                                    "This folder is empty. Drop files here or send them from the other side.",
-                                )
-                                .color(theme::MUTED),
-                            )
-                            .wrap(),
-                        );
-                    });
-                }
+            .auto_shrink([false, false])
+            .scroll_source(egui::scroll_area::ScrollSource {
+                scroll_bar: true,
+                drag: egui::scroll_area::DragScroll::Never,
+                mouse_wheel: true,
             });
+        let drop_pointer = drop_target.and_then(|dt| dt.pointer_pos);
+        let can_drag_rows = !loading && pane.current_path().is_some();
+        let list_rect = if loading || (entries.is_empty() && ghost_overlays.is_empty()) {
+            scroll
+                .show(ui, |ui| {
+                    ui.spacing_mut().item_spacing.y = 0.0;
+                    if loading {
+                        ui.add_space(10.0);
+                        ui.horizontal(|ui| {
+                            ui.add_space(12.0);
+                            ui.add(widgets::Spinner::default());
+                            ui.label(RichText::new("Reading folder…").color(theme::MUTED));
+                        });
+                    } else if !filter_query.is_empty() {
+                        ui.add_space(10.0);
+                        ui.horizontal_wrapped(|ui| {
+                            ui.add_space(12.0);
+                            ui.label(
+                                RichText::new(format!("No items match \"{filter_query}\"."))
+                                    .color(theme::MUTED),
+                            );
+                            if ui
+                                .add(Button::new("Clear search").kind(Kind::Ghost).height(24.0))
+                                .clicked()
+                            {
+                                pane.filter.clear();
+                                pane.last_clicked = None;
+                                pane.focus_filter = true;
+                            }
+                        });
+                    } else {
+                        ui.add_space(10.0);
+                        ui.horizontal(|ui| {
+                            ui.add_space(12.0);
+                            ui.add(
+                                egui::Label::new(
+                                    RichText::new(
+                                        "This folder is empty. Drop files here or send them from the other side.",
+                                    )
+                                    .color(theme::MUTED),
+                                )
+                                .wrap(),
+                            );
+                        });
+                    }
+                })
+                .inner_rect
         } else {
             let total_rows = entries.len() + ghost_overlays.len();
-            scroll.show_rows(ui, FILE_ROW_HEIGHT, total_rows, |ui, row_range| {
-                ui.spacing_mut().item_spacing.y = 0.0;
-                for idx in row_range {
-                    if let Some(entry) = entries.get(idx) {
-                        let selected = pane.selected.contains(&entry.name);
-                        let overlay = find_overlay(overlays, &entry.name, entry.is_dir);
-                        let cross = matches.get(&entry.name).copied();
-                        let (resp, checkbox_clicked) = paint_file_row(
-                            ui,
-                            entry,
-                            selected,
-                            overlay.as_ref(),
-                            cross,
-                            has_comparison,
-                            other_device,
-                            (show_type, show_date),
-                        );
-                        if checkbox_clicked {
-                            clicked_row = Some((idx, true, false));
-                        } else if entry.is_dir
-                            && (resp.double_clicked()
-                                || resp.has_focus()
-                                    && ui.input(|i| i.key_pressed(egui::Key::Enter)))
+            scroll
+                .show_rows(ui, FILE_ROW_HEIGHT, total_rows, |ui, row_range| {
+                    ui.spacing_mut().item_spacing.y = 0.0;
+                    for idx in row_range {
+                        if let Some(entry) = entries.get(idx) {
+                            let selected = pane.selected.contains(&entry.name);
+                            let overlay = find_overlay(overlays, &entry.name, entry.is_dir);
+                            let cross = matches.get(&entry.name).copied();
+                            let (resp, checkbox_clicked, drop_hit) = paint_file_row(
+                                ui,
+                                entry,
+                                selected,
+                                overlay.as_ref(),
+                                cross,
+                                has_comparison,
+                                other_device,
+                                (show_type, show_date),
+                                can_drag_rows,
+                                drop_pointer,
+                            );
+                            if drop_hit {
+                                action.drop_subfolder = Some(entry.name.clone());
+                            }
+                            if can_drag_rows && resp.drag_started_by(egui::PointerButton::Primary) {
+                                let (items, from_selection) = if pane.selected.contains(&entry.name)
+                                {
+                                    (pane.selected.iter().cloned().collect(), true)
+                                } else {
+                                    (vec![entry.name.clone()], false)
+                                };
+                                let origin = ui
+                                    .input(|i| {
+                                        i.pointer
+                                            .press_origin()
+                                            .or_else(|| i.pointer.interact_pos())
+                                    })
+                                    .unwrap_or_else(|| resp.rect.center());
+                                action.drag_started = Some((items, from_selection, origin));
+                                action.interacted = true;
+                            }
+                            if checkbox_clicked {
+                                clicked_row = Some((idx, true, false));
+                            } else if entry.is_dir
+                                && (resp.double_clicked()
+                                    || resp.has_focus()
+                                        && ui.input(|i| i.key_pressed(egui::Key::Enter)))
+                            {
+                                open_dir = Some(entry.name.clone());
+                            } else if resp.clicked() {
+                                let mods = ui.input(|i| i.modifiers);
+                                clicked_row = Some((idx, mods.command || mods.ctrl, mods.shift));
+                            }
+                        } else if let Some((name, overlay)) =
+                            ghost_overlays.get(idx - entries.len())
                         {
-                            open_dir = Some(entry.name.clone());
-                        } else if resp.clicked() {
-                            let mods = ui.input(|i| i.modifiers);
-                            clicked_row = Some((idx, mods.command || mods.ctrl, mods.shift));
+                            let clean = name.trim_end_matches('/');
+                            let ghost = PaneEntry {
+                                name: clean.to_owned(),
+                                is_dir: name.ends_with('/'),
+                                bytes: 0,
+                                modified: 0,
+                            };
+                            paint_file_row(
+                                ui,
+                                &ghost,
+                                false,
+                                Some(overlay),
+                                None,
+                                false,
+                                other_device,
+                                (show_type, show_date),
+                                false,
+                                None,
+                            );
                         }
-                    } else if let Some((name, overlay)) = ghost_overlays.get(idx - entries.len()) {
-                        let clean = name.trim_end_matches('/');
-                        let ghost = PaneEntry {
-                            name: clean.to_owned(),
-                            is_dir: name.ends_with('/'),
-                            bytes: 0,
-                            modified: 0,
-                        };
-                        paint_file_row(
-                            ui,
-                            &ghost,
-                            false,
-                            Some(overlay),
-                            None,
-                            false,
-                            other_device,
-                            (show_type, show_date),
-                        );
                     }
-                }
-            });
-        }
+                })
+                .inner_rect
+        };
 
         if let Some((idx, toggle, range)) = clicked_row {
             let name = &entry_names[idx];
@@ -1455,6 +1722,24 @@ pub(super) fn show_pane(
                 });
         }
         let pane_rect = ui.max_rect();
+        if let Some(dt) = drop_target {
+            let over_pane = dt.pointer_pos.is_some_and(|p| pane_rect.contains(p));
+            action.drop_hovered = over_pane;
+            if over_pane || dt.highlight_anywhere {
+                let banner = if let Some(sub) = &action.drop_subfolder {
+                    format!("{} · {sub}/", dt.banner)
+                } else {
+                    dt.banner.to_owned()
+                };
+                paint_drop_zone(
+                    ui,
+                    pane_rect,
+                    list_rect,
+                    &banner,
+                    action.drop_subfolder.is_some(),
+                );
+            }
+        }
         if ui.rect_contains_pointer(pane_rect) {
             action.hovered = true;
             if ui.input(|i| i.pointer.any_pressed()) {
@@ -1468,6 +1753,163 @@ pub(super) fn show_pane(
 
     action.nav = nav;
     action
+}
+
+fn paint_drop_zone(
+    ui: &Ui,
+    pane_rect: Rect,
+    list_rect: Rect,
+    banner: &str,
+    subfolder_highlighted: bool,
+) {
+    let painter = ui.painter();
+    if subfolder_highlighted {
+        painter.rect_stroke(
+            pane_rect,
+            CornerRadius::same(8),
+            Stroke::new(1.5, theme::ACCENT.gamma_multiply(0.7)),
+            StrokeKind::Inside,
+        );
+        return;
+    }
+    painter.rect_filled(
+        list_rect,
+        CornerRadius::ZERO,
+        theme::ACCENT.gamma_multiply(0.08),
+    );
+    painter.rect_stroke(
+        pane_rect,
+        CornerRadius::same(8),
+        Stroke::new(2.0, theme::ACCENT),
+        StrokeKind::Inside,
+    );
+
+    let font = theme::semibold(12.0);
+    let galley = painter.layout_no_wrap(banner.to_owned(), font, theme::TEXT);
+    let pad_x = 12.0;
+    let pad_y = 6.0;
+    let icon_size = 13.0;
+    let gap = 6.0;
+    let pill_w =
+        (pad_x * 2.0 + icon_size + gap + galley.size().x).min((list_rect.width() - 16.0).max(80.0));
+    let pill_h = (galley.size().y + pad_y * 2.0).max(26.0);
+    let pill_rect = Rect::from_center_size(
+        pos2(
+            list_rect.center().x,
+            (list_rect.bottom() - pill_h * 0.5 - 10.0).max(list_rect.center().y),
+        ),
+        vec2(pill_w, pill_h),
+    );
+    painter.rect(
+        pill_rect,
+        CornerRadius::same(13),
+        theme::PANEL,
+        Stroke::new(1.5, theme::ACCENT),
+        StrokeKind::Inside,
+    );
+    let icon_rect = Rect::from_min_size(
+        pos2(
+            pill_rect.left() + pad_x,
+            pill_rect.center().y - icon_size * 0.5,
+        ),
+        Vec2::splat(icon_size),
+    );
+    widgets::paint_icon(painter, icon_rect, Icon::Upload, theme::ACCENT);
+    let text_x = icon_rect.right() + gap;
+    let max_text_w = (pill_rect.right() - pad_x - text_x).max(24.0);
+    widgets::text(
+        painter,
+        pos2(text_x, pill_rect.center().y),
+        Align2::LEFT_CENTER,
+        banner.to_owned(),
+        theme::semibold(12.0),
+        theme::TEXT,
+        max_text_w,
+    );
+}
+
+fn paint_drag_badge(
+    ctx: &egui::Context,
+    pointer_pos: egui::Pos2,
+    items: &[String],
+    target_label: Option<&str>,
+) {
+    let label = match items {
+        [single] => single.clone(),
+        many => format!("{} items", many.len()),
+    };
+    let layer_id = egui::LayerId::new(egui::Order::Tooltip, egui::Id::unique("file_drag_preview"));
+    let painter = ctx.layer_painter(layer_id);
+
+    let title_galley = painter.layout_no_wrap(label, theme::semibold(12.5), theme::TEXT);
+    let sub_galley = target_label
+        .map(|t| painter.layout_no_wrap(t.to_owned(), theme::regular(11.5), theme::ACCENT));
+
+    let pad_x = 10.0;
+    let pad_y = 7.0;
+    let icon_size = 14.0;
+    let gap = 7.0;
+    let text_w = title_galley
+        .size()
+        .x
+        .max(sub_galley.as_ref().map_or(0.0, |g| g.size().x))
+        .min(260.0);
+    let badge_w = pad_x * 2.0 + icon_size + gap + text_w;
+    let badge_h = if let Some(sub) = &sub_galley {
+        pad_y * 2.0 + title_galley.size().y + 2.0 + sub.size().y
+    } else {
+        pad_y * 2.0 + title_galley.size().y.max(icon_size)
+    };
+
+    let screen = ctx.content_rect();
+    let mut origin = pointer_pos + vec2(14.0, 14.0);
+    if origin.x + badge_w > screen.right() - 8.0 {
+        origin.x = (pointer_pos.x - badge_w - 10.0).max(screen.left() + 8.0);
+    }
+    if origin.y + badge_h > screen.bottom() - 8.0 {
+        origin.y = (pointer_pos.y - badge_h - 10.0).max(screen.top() + 8.0);
+    }
+    let rect = Rect::from_min_size(origin, vec2(badge_w, badge_h));
+    let stroke = if target_label.is_some() {
+        Stroke::new(1.5, theme::ACCENT)
+    } else {
+        Stroke::new(1.0, theme::CONTROL_BORDER)
+    };
+    painter.rect(
+        rect,
+        CornerRadius::same(8),
+        theme::PANEL,
+        stroke,
+        StrokeKind::Inside,
+    );
+
+    let icon_rect = Rect::from_min_size(
+        pos2(rect.left() + pad_x, rect.top() + pad_y + 1.0),
+        Vec2::splat(icon_size),
+    );
+    widgets::paint_icon(
+        &painter,
+        icon_rect,
+        if items.len() == 1 {
+            Icon::File
+        } else {
+            Icon::Folder
+        },
+        if target_label.is_some() {
+            theme::ACCENT
+        } else {
+            theme::MUTED
+        },
+    );
+    let text_x = icon_rect.right() + gap;
+    painter.galley(pos2(text_x, rect.top() + pad_y), title_galley, theme::TEXT);
+    if let Some(sub) = sub_galley {
+        painter.galley(
+            pos2(text_x, rect.bottom() - pad_y - sub.size().y),
+            sub,
+            theme::ACCENT,
+        );
+    }
 }
 
 fn set_text_cursor_end(ctx: &egui::Context, id: egui::Id, text: &str) {
@@ -1489,14 +1931,24 @@ fn paint_file_row(
     has_comparison: bool,
     other_device: &str,
     columns: (bool, bool),
-) -> (egui::Response, bool) {
-    let (rect, response) = widgets::row(ui, FILE_ROW_HEIGHT, Sense::click());
+    can_drag: bool,
+    drop_pointer: Option<egui::Pos2>,
+) -> (egui::Response, bool, bool) {
+    let sense = if can_drag {
+        Sense::click_and_drag()
+    } else {
+        Sense::click()
+    };
+    let (rect, response) = widgets::row(ui, FILE_ROW_HEIGHT, sense);
     response.widget_info(|| {
         WidgetInfo::selected(Role::ListBoxOption, true, selected, entry.name.as_str())
     });
+    let drop_highlighted = entry.is_dir && drop_pointer.is_some_and(|p| rect.contains(p));
     let painter = ui.painter();
 
-    let bg = if selected {
+    let bg = if drop_highlighted {
+        Some(theme::ACCENT_SOFT)
+    } else if selected {
         Some(theme::SELECTED_FILL)
     } else if matches!(overlay, Some(RemoteOverlay::Verified)) {
         Some(theme::GREEN_SOFT)
@@ -1508,7 +1960,14 @@ fn paint_file_row(
     if let Some(fill) = bg {
         painter.rect_filled(rect, CornerRadius::ZERO, fill);
     }
-    if response.has_focus() {
+    if drop_highlighted {
+        painter.rect_stroke(
+            rect,
+            CornerRadius::ZERO,
+            Stroke::new(1.5, theme::ACCENT),
+            StrokeKind::Inside,
+        );
+    } else if response.has_focus() {
         painter.rect_stroke(
             rect,
             CornerRadius::ZERO,
@@ -1707,6 +2166,7 @@ fn paint_file_row(
             .on_hover_cursor(CursorIcon::PointingHand)
             .on_hover_text(tip),
         checkbox_clicked,
+        drop_highlighted,
     )
 }
 
