@@ -918,10 +918,14 @@ impl Session {
 }
 
 /// What a native file dialog is choosing.
-#[derive(Clone, Copy, PartialEq)]
+#[derive(Clone, PartialEq)]
 enum Pick {
     /// Where received files are saved on this computer.
     ReceivedFolder,
+    /// One or more files to send to the named host.
+    SendFiles(String),
+    /// A folder to send to the named host.
+    SendFolder(String),
 }
 
 /// The device the workspace shows.
@@ -2433,7 +2437,7 @@ impl eframe::App for Gui {
         self.poll_updates(&ctx);
         self.poll_remote_updates();
         self.follow_route();
-        self.take_picked();
+        self.take_picked(&ctx);
         // Child sessions and short-lived dialogs request faster wakes themselves;
         // keep a slower floor so an idle launcher does not paint at 1 Hz forever.
         ctx.request_repaint_after(self.idle_repaint_after());
@@ -2583,11 +2587,23 @@ impl Gui {
         if self.picking.is_some() {
             return;
         }
+        let what_dialog = what.clone();
         let picked = task::BgTask::spawn(self.rt.handle(), ctx, async move {
             let dialog = rfd::AsyncFileDialog::new();
-            let chosen: Vec<_> = match what {
+            let chosen: Vec<_> = match what_dialog {
                 Pick::ReceivedFolder => dialog
                     .set_title("Folder for received files")
+                    .pick_folder()
+                    .await
+                    .into_iter()
+                    .collect(),
+                Pick::SendFiles(target) => dialog
+                    .set_title(format!("Send files to {target}"))
+                    .pick_files()
+                    .await
+                    .unwrap_or_default(),
+                Pick::SendFolder(target) => dialog
+                    .set_title(format!("Send folder to {target}"))
                     .pick_folder()
                     .await
                     .into_iter()
@@ -2599,8 +2615,8 @@ impl Gui {
     }
 
     /// Takes what the file dialog chose, once it closes.
-    fn take_picked(&mut self) {
-        let Some((what, picked)) = &mut self.picking else {
+    fn take_picked(&mut self, ctx: &egui::Context) {
+        let Some((_, picked)) = &mut self.picking else {
             return;
         };
         let paths = match picked.poll_state() {
@@ -2608,12 +2624,19 @@ impl Gui {
             task::PollState::Ready(paths) => paths,
             task::PollState::Closed => Vec::new(),
         };
-        let what = *what;
-        self.picking = None;
+        let Some((what, _)) = self.picking.take() else {
+            return;
+        };
         match what {
             Pick::ReceivedFolder => {
                 if let Some(path) = paths.into_iter().next() {
                     self.set_received(Some(path));
+                }
+            }
+            Pick::SendFiles(target) | Pick::SendFolder(target) => {
+                if !paths.is_empty() {
+                    let dest = self.send_folders.get(&target).cloned();
+                    self.send_paths_to_replace(ctx, target.clone(), target, paths, dest);
                 }
             }
         }
