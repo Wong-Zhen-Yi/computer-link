@@ -147,5 +147,22 @@ fn fonts(ctx: &egui::Context) {
     fonts
         .families
         .insert(FontFamily::Name(SEMIBOLD.into()), heavy);
+    // macOS SFNS lacks some UI symbols like ⌘ (U+2318); append Apple Symbols as
+    // a fallback so shortcut badges render crisply instead of missing-glyph boxes.
+    if let Ok(symbols) = std::fs::read("/System/Library/Fonts/Apple Symbols.ttf") {
+        fonts.font_data.insert(
+            "apple-symbols".into(),
+            Arc::new(egui::FontData::from_owned(symbols)),
+        );
+        for family in [
+            FontFamily::Proportional,
+            FontFamily::Monospace,
+            FontFamily::Name(SEMIBOLD.into()),
+        ] {
+            if let Some(list) = fonts.families.get_mut(&family) {
+                list.push("apple-symbols".into());
+            }
+        }
+    }
     ctx.set_fonts(fonts);
 }

@@ -40,6 +40,8 @@ fn local_os_name() -> String {
 pub(super) enum ScreenMode {
     #[default]
     Preview,
+    /// Active file transfers and quick access to the two-pane file browser.
+    Transfers,
     ChooseMonitor,
     /// Coding agents using Computer Link on the selected computer, and the
     /// calls that involve it.
@@ -109,9 +111,11 @@ impl Gui {
     pub(super) fn screen_card(
         &mut self,
         ui: &mut Ui,
+        me: &str,
         available: bool,
         can_connect: bool,
         busy: bool,
+        host_transfers: &[crate::transfer::ActiveTransfer],
         height: f32,
         unavailable: &str,
     ) {
@@ -119,11 +123,12 @@ impl Gui {
         let ctx = ui.ctx().clone();
         let mut mode = self.screen_mode_for(&target);
         let mut local = self.is_local_topology_target(&target) && !target.is_empty();
+        let mut transfers = mode == ScreenMode::Transfers;
         let mut choose = mode == ScreenMode::ChooseMonitor;
         let mut agents = mode == ScreenMode::Agents;
         let shown = available && !target.is_empty() && !local;
-        // Pause the JPEG preview while Choose Monitor or Agents owns the well.
-        if choose || agents {
+        // Pause the JPEG preview while another tab owns the well.
+        if transfers || choose || agents {
             self.follow_preview(&ctx, None);
         } else {
             self.follow_preview(&ctx, shown.then_some(target.as_str()));
@@ -145,56 +150,76 @@ impl Gui {
             }
         }
         let status = self.preview.as_ref().map(|p| p.viewer.status());
+        let active_transfers =
+            self.sessions.iter().filter(|s| s.is_transfer()).count() + host_transfers.len();
+        let transfers_label = if active_transfers > 0 {
+            format!("Transfers ({active_transfers})")
+        } else {
+            "Transfers".to_owned()
+        };
 
         widgets::card(ui, Some(height), |ui| {
+            let inline_tabs = ui.available_width() >= 560.0;
+            let tabs = [
+                (
+                    ScreenMode::Preview,
+                    "Preview",
+                    "Live picture of the selected computer",
+                ),
+                (
+                    ScreenMode::Transfers,
+                    transfers_label.as_str(),
+                    "Active file transfers and two-pane file browser",
+                ),
+                (
+                    ScreenMode::ChooseMonitor,
+                    "Choose Monitor",
+                    "Pick capture, and arrange displays on this computer or a Windows/Linux host",
+                ),
+                (
+                    ScreenMode::Agents,
+                    "Agents",
+                    "Coding agents using Computer Link here, and what they asked for",
+                ),
+            ];
             widgets::card_header(
                 ui,
                 Some(Icon::Monitor),
                 "Screen",
                 |ui| {
-                    if !choose
+                    if !transfers
+                        && !choose
                         && !agents
                         && let (Some((status, _)), Some(p)) = (&status, &self.preview)
                     {
                         status_label(ui, status, p.screen);
                     }
+                    if inline_tabs && !target.is_empty() {
+                        let text = RichText::new(&target).small().color(theme::MUTED);
+                        ui.add(egui::Label::new(text).truncate())
+                            .on_hover_text(&target);
+                    }
                 },
                 |ui| {
-                    if !target.is_empty() {
+                    if inline_tabs {
+                        ui.add_space(6.0);
+                        widgets::segmented(ui, &mut mode, "Screen", &tabs);
+                    } else if !target.is_empty() {
                         let text = RichText::new(&target).small().color(theme::MUTED);
                         ui.add(egui::Label::new(text).truncate())
                             .on_hover_text(&target);
                     }
                 },
             );
-            ui.horizontal(|ui| {
-                ui.add_space(14.0);
-                widgets::segmented(
-                    ui,
-                    &mut mode,
-                    "Screen",
-                    &[
-                        (
-                            ScreenMode::Preview,
-                            "Preview",
-                            "Live picture of the selected computer",
-                        ),
-                        (
-                            ScreenMode::ChooseMonitor,
-                            "Choose Monitor",
-                            "Pick capture, and arrange displays on this computer or a Windows/Linux host",
-                        ),
-                        (
-                            ScreenMode::Agents,
-                            "Agents",
-                            "Coding agents using Computer Link here, and what they asked for",
-                        ),
-                    ],
-                );
-            });
-            ui.add_space(4.0);
-            // Empty selection can't persist screen mode; Choose Monitor and
-            // Agents mean this PC.
+            if !inline_tabs {
+                ui.add_space(4.0);
+                ui.horizontal(|ui| {
+                    ui.add_space(14.0);
+                    widgets::segmented(ui, &mut mode, "Screen", &tabs);
+                });
+                ui.add_space(4.0);
+            }
+            // Empty selection can't persist screen mode; non-Preview tabs mean this PC.
             if mode != ScreenMode::Preview && target.is_empty() {
                 self.select_local_device();
                 target = self.selection.device.clone();
@@ -205,8 +230,16 @@ impl Gui {
                 self.set_screen_mode_for(&target, mode);
             }
             local = self.is_local_topology_target(&target) && !target.is_empty();
+            transfers = mode == ScreenMode::Transfers;
             choose = mode == ScreenMode::ChooseMonitor;
             agents = mode == ScreenMode::Agents;
+            if transfers {
+                let picture = ui.available_height().max(120.0);
+                let (rect, _) =
+                    ui.allocate_exact_size(vec2(ui.available_width(), picture), Sense::hover());
+                self.transfers_well(ui, rect, me, available, host_transfers);
+                return;
+            }
             if agents {
                 let picture = ui.available_height().max(120.0);
                 let (rect, _) =
@@ -531,13 +564,17 @@ mod tests {
     fn screen_mode_defaults_to_preview() {
         assert_eq!(ScreenMode::default(), ScreenMode::Preview);
         assert_eq!(
+            serde_json::to_string(&ScreenMode::Transfers).unwrap(),
+            "\"transfers\""
+        );
+        assert_eq!(
             serde_json::to_string(&ScreenMode::ChooseMonitor).unwrap(),
             "\"choose-monitor\""
         );
     }
 
     #[test]
-    fn screen_card_offers_preview_choose_monitor_and_agents() {
+    fn screen_card_offers_preview_transfers_choose_monitor_and_agents() {
         let ctx = egui::Context::default();
         theme::apply(&ctx);
         let mut app = Gui::new(&eframe::CreationContext::_new_kittest(ctx.clone())).unwrap();
@@ -548,29 +585,33 @@ mod tests {
                 ..Default::default()
             },
             |ui| {
-                app.screen_card(ui, true, true, false, 360.0, "offline");
+                app.screen_card(ui, "me", true, true, false, &[], 360.0, "offline");
             },
         );
-        let texts: Vec<_> = output
+        let positioned: Vec<_> = output
             .shapes
             .iter()
             .filter_map(|shape| match &shape.shape {
-                egui::Shape::Text(text) => Some(text.galley.job.text.clone()),
+                egui::Shape::Text(text) => Some((text.pos.x, text.galley.job.text.clone())),
                 _ => None,
             })
             .collect();
         output.textures_delta.clear();
+        let pos_of = |label: &str| {
+            positioned
+                .iter()
+                .find(|(_, text)| text == label)
+                .map(|(x, _)| *x)
+                .unwrap_or_else(|| panic!("{label} toggle missing; got {positioned:?}"))
+        };
+        let preview_x = pos_of("Preview");
+        let transfers_x = pos_of("Transfers");
+        let choose_x = pos_of("Choose Monitor");
+        let agents_x = pos_of("Agents");
         assert!(
-            texts.iter().any(|text| text == "Preview"),
-            "Preview toggle missing; got {texts:?}"
-        );
-        assert!(
-            texts.iter().any(|text| text == "Choose Monitor"),
-            "Choose Monitor toggle missing; got {texts:?}"
-        );
-        assert!(
-            texts.iter().any(|text| text == "Agents"),
-            "Agents toggle missing; got {texts:?}"
+            preview_x < transfers_x && transfers_x < choose_x && choose_x < agents_x,
+            "expected Preview < Transfers < Choose Monitor < Agents, got \
+             preview={preview_x}, transfers={transfers_x}, choose={choose_x}, agents={agents_x}"
         );
     }
 
@@ -614,7 +655,7 @@ mod tests {
                 ..Default::default()
             },
             |ui| {
-                app.screen_card(ui, false, false, false, 360.0, "offline");
+                app.screen_card(ui, "me", false, false, false, &[], 360.0, "offline");
             },
         );
         output.textures_delta.clear();

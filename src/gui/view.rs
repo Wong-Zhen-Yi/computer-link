@@ -22,18 +22,18 @@ use crate::profile::{FpsPreference, Profile};
 use crate::tailnet::{self, Node};
 use crate::{hosting, media};
 
-const RAIL_WIDTH: f32 = 292.0;
+const RAIL_WIDTH: f32 = 256.0;
 /// Narrower than this, the sidebar folds into the main column.
 const SIDEBAR_FROM: f32 = 820.0;
 /// Minimum central width for the screen and the hardware column to sit side by side.
 const DASHBOARD_SPLIT_FROM: f32 = 660.0;
 /// The hardware column's narrowest width.
-const DASHBOARD_MIN_WIDTH: f32 = 300.0;
+const DASHBOARD_MIN_WIDTH: f32 = 264.0;
 /// Width the hardware column opens at when the window has room.
-const DASHBOARD_DEFAULT: f32 = 332.0;
+const DASHBOARD_DEFAULT: f32 = 296.0;
 /// Room the hardware column always leaves for the screen beside it.
 const DASHBOARD_MIN_SCREEN: f32 = 360.0;
-const GAP: f32 = 14.0;
+const GAP: f32 = 10.0;
 const SESSION_ROW: f32 = 52.0;
 /// Extra height when a narrow session row puts its buttons under the name.
 const SESSION_BUTTONS: f32 = 36.0;
@@ -305,7 +305,7 @@ impl Gui {
             .frame(
                 egui::Frame::new()
                     .fill(theme::BG)
-                    .inner_margin(Margin::symmetric(20, 16)),
+                    .inner_margin(Margin::symmetric(14, 12)),
             )
             .show(ui, |ui| {
                 if self.two_pane.is_some() {
@@ -1445,14 +1445,10 @@ impl Gui {
         );
         ui.add_space(GAP - ui.spacing().item_spacing.y);
 
-        // The screen takes whatever the backups and active transfers lists leave.
-        // With the sidebar open, sessions live in that column. Folded, they
-        // sit below the screen and don't shrink it.
-        let transfers = if active_transfers == 0 {
-            0.0
-        } else {
-            43.0 + active_transfers.min(4) as f32 * (TRANSFER_ROW + 1.0) + 1.0 + GAP
-        };
+        // The screen takes whatever the backups list leaves. File transfers live
+        // inside the Screen card's Transfers tab so active transfers never shrink
+        // the middle view. With the sidebar open, desktop sessions live in that
+        // column; folded, they sit below the screen and don't shrink it.
         let backups = match self.backups.list.len() {
             0 => 0.0,
             n => 43.0 + n.min(4) as f32 * (backups::ROW + 1.0) + GAP,
@@ -1460,10 +1456,15 @@ impl Gui {
         let mode = self.screen_mode_for(&target);
         let choose_local = local && mode == screen::ScreenMode::ChooseMonitor;
         // Without a picture to show, the card only needs room for why — except
-        // Choose Monitor on this computer, which needs the layout well, and
-        // Agents, which lists calls whether or not the computer is hosting.
-        let height = if can_share || choose_local || mode == screen::ScreenMode::Agents {
-            (ui.available_height() - transfers - backups).max(240.0)
+        // Choose Monitor on this computer, Transfers, and Agents, which need
+        // the full well whether or not the computer is hosting.
+        let height = if can_share
+            || choose_local
+            || matches!(
+                mode,
+                screen::ScreenMode::Transfers | screen::ScreenMode::Agents
+            ) {
+            (ui.available_height() - backups).max(240.0)
         } else {
             screen::compact_height()
         };
@@ -1482,14 +1483,19 @@ impl Gui {
             _ => format!("{target} isn't hosting on port {}", self.remote_port),
         };
         let busy = matches!(state, Some(AppState::Busy));
-        self.screen_card(ui, can_share, can_connect, busy, height, &why);
+        self.screen_card(
+            ui,
+            me,
+            can_share,
+            can_connect,
+            busy,
+            host_transfers,
+            height,
+            &why,
+        );
         if !self.backups.list.is_empty() {
             ui.add_space(GAP - ui.spacing().item_spacing.y);
             self.backups_card(ui);
-        }
-        if active_transfers > 0 {
-            ui.add_space(GAP - ui.spacing().item_spacing.y);
-            self.transfers_card(ui, me, can_share, host_transfers, None);
         }
         if !wide && desktop_sessions > 0 {
             ui.add_space(GAP - ui.spacing().item_spacing.y);
@@ -1513,7 +1519,7 @@ impl Gui {
         let target = self.selection.device.clone();
         let manual = self.manual_target && !target.is_empty();
         widgets::surface()
-            .inner_margin(Margin::symmetric(18, 14))
+            .inner_margin(Margin::symmetric(14, 10))
             .show(ui, |ui| {
                 ui.set_width(ui.available_width());
                 device_summary(ui, &target, manual, device, state, local);
@@ -1521,8 +1527,8 @@ impl Gui {
                 widgets::rule(ui);
                 ui.add_space(4.0);
                 ui.horizontal_wrapped(|ui| {
-                    ui.set_row_height(38.0);
-                    ui.spacing_mut().item_spacing = vec2(10.0, 8.0);
+                    ui.set_row_height(32.0);
+                    ui.spacing_mut().item_spacing = vec2(8.0, 6.0);
                     let offline = matches!(state, Some(AppState::Offline));
                     if offline && !manual && self.can_wake(&target, device) {
                         // Waking is the only thing an offline computer can do.
@@ -1530,7 +1536,7 @@ impl Gui {
                         let wake = Button::new("Wake")
                             .name(&wake_name)
                             .kind(Kind::Primary)
-                            .height(38.0);
+                            .height(32.0);
                         if ui
                             .add(wake)
                             .on_hover_text("Send the Wake-on-LAN packet saved under Power…")
@@ -1583,7 +1589,7 @@ impl Gui {
                         let mut primary_btn = Button::new(label)
                             .name(access_name)
                             .kind(Kind::Primary)
-                            .height(38.0);
+                            .height(32.0);
                         if let Some(icon) = icon {
                             primary_btn = primary_btn.icon(icon);
                         }
@@ -1613,7 +1619,7 @@ impl Gui {
                         let disconnect = Button::new(label)
                             .name(&disconnect_name)
                             .kind(Kind::Danger)
-                            .height(38.0);
+                            .height(32.0);
                         if ui
                             .add_enabled((busy || mine) && !ending, disconnect)
                             .on_hover_text("End the session on this desktop, whichever computer is in it")
@@ -1637,7 +1643,7 @@ impl Gui {
                             if status.audio {
                                 let label = if status.muted { "Unmute" } else { "Mute" };
                                 if ui
-                                    .add(Button::new(label).height(38.0))
+                                    .add(Button::new(label).height(32.0))
                                     .on_hover_text("Ctrl+Alt+M in the session window")
                                     .clicked()
                                 {
@@ -1650,8 +1656,44 @@ impl Gui {
                             }
                         }
                     }
+                    // Keep the pair on one wrap line so Terminal stays beside Files.
+                    keep_together(ui, 260.0);
+                    let file_label = if active_transfers > 0 {
+                        format!("File transfers ({active_transfers})")
+                    } else {
+                        "File transfers".to_owned()
+                    };
+                    let files_btn = Button::new(&file_label)
+                        .icon(Icon::Folder)
+                        .kind(Kind::Outline)
+                        .height(32.0);
+                    if ui
+                        .add_enabled(can_share && !target.is_empty(), files_btn)
+                        .on_hover_text(
+                            "Open the two-pane file browser to send, get, or sync folders 1-to-1",
+                        )
+                        .on_disabled_hover_text("Select an online hosting device first")
+                        .clicked()
+                    {
+                        self.open_two_pane(ui.ctx(), target.clone());
+                    }
+                    let open = self.terminal.open;
+                    let terminal_ready = device.is_some_and(super::terminal::can_open);
+                    let terminal = Button::new("Terminal")
+                        .icon(Icon::Terminal)
+                        .kind(if open { Kind::Normal } else { Kind::Outline })
+                        .height(32.0);
+                    let terminal_click = ui
+                        .add_enabled(terminal_ready, terminal)
+                        .on_hover_text("Open a shell on the selected computer")
+                        .on_disabled_hover_text("Select an online Tailscale device first");
+                    // Custom buttons allocate their own click sense; ignore clicks
+                    // while the control is disabled.
+                    if terminal_ready && terminal_click.clicked() {
+                        self.terminal.toggle(ui.ctx());
+                    }
                     if (manual || device.is_some())
-                        && ui.add(Button::new("Power…").height(38.0)).clicked()
+                        && ui.add(Button::new("Power…").height(32.0)).clicked()
                     {
                         self.open_power_dialog(target.clone(), device);
                     }
@@ -1681,7 +1723,7 @@ impl Gui {
                         } else {
                             "Disable Computer Link hosting on this device"
                         };
-                        let button = Button::new(label).height(38.0);
+                        let button = Button::new(label).height(32.0);
                         if ui
                             .add_enabled(!busy, button)
                             .on_hover_text(hover)
@@ -1700,12 +1742,16 @@ impl Gui {
                             self.set_remote_hosting(ui.ctx(), target.clone(), remote_addr, enable);
                         }
                     }
+                });
+                ui.add_space(4.0);
+                ui.horizontal_wrapped(|ui| {
+                    ui.set_row_height(26.0);
+                    ui.spacing_mut().item_spacing = vec2(8.0, 6.0);
                     ui.add(widgets::switch(&mut self.view_only, "View only"))
                         .on_hover_text("Watch without sending keyboard or mouse input");
-                    // Label + Work/Game (~200) or Connect-over trio (~410):
-                    // reserve the whole group so a mid-row leftover never clips
-                    // the segmented control at the min window width.
-                    keep_together(ui, 200.0);
+                    // Reserve each control group so a mid-row leftover never clips
+                    // a segmented control at narrow window widths.
+                    keep_together(ui, 155.0);
                     ui.label(RichText::new("Mode").color(theme::MUTED))
                         .on_hover_text("Saved per device");
                     let mut mode = self.profile_for(&target);
@@ -1736,7 +1782,7 @@ impl Gui {
                                 "Start Game sessions in borderless fullscreen (Ctrl+Alt+F toggles anytime)",
                             );
                     }
-                    keep_together(ui, 220.0);
+                    keep_together(ui, 175.0);
                     ui.label(RichText::new("FPS").color(theme::MUTED))
                         .on_hover_text(
                             "Saved per device. Auto keeps today's Game/hardware behavior; \
@@ -1780,13 +1826,13 @@ impl Gui {
                             );
                         }
                     }
-                    self.picture_controls(ui);
                     if let Some(device) = device.filter(|device| device.displays.screens.len() > 1)
                     {
                         self.monitor_picker(ui, &target, device);
                     }
+                    self.picture_controls(ui);
                     let show_local_wifi = !local && !manual && !target.is_empty();
-                    keep_together(ui, if show_local_wifi { 540.0 } else { 410.0 });
+                    keep_together(ui, if show_local_wifi { 460.0 } else { 310.0 });
                     ui.label(RichText::new("Connect over").color(theme::MUTED))
                         .on_hover_text("Shared with this device, which uses it to connect back");
                     let route = self.route;
@@ -1861,42 +1907,6 @@ impl Gui {
                             }
                         }
                     }
-                    // Keep the pair on one wrap line so Terminal stays beside Files.
-                    keep_together(ui, 320.0);
-                    let file_label = if active_transfers > 0 {
-                        format!("File transfers ({active_transfers})")
-                    } else {
-                        "File transfers".to_owned()
-                    };
-                    let files_btn = Button::new(&file_label)
-                        .icon(Icon::Folder)
-                        .kind(Kind::Outline)
-                        .height(38.0);
-                    if ui
-                        .add_enabled(can_share && !target.is_empty(), files_btn)
-                        .on_hover_text(
-                            "Open the two-pane file browser to send, get, or sync folders 1-to-1",
-                        )
-                        .on_disabled_hover_text("Select an online hosting device first")
-                        .clicked()
-                    {
-                        self.open_two_pane(ui.ctx(), target.clone());
-                    }
-                    let open = self.terminal.open;
-                    let terminal_ready = device.is_some_and(super::terminal::can_open);
-                    let terminal = Button::new("Terminal")
-                        .icon(Icon::Terminal)
-                        .kind(if open { Kind::Normal } else { Kind::Outline })
-                        .height(38.0);
-                    let terminal_click = ui
-                        .add_enabled(terminal_ready, terminal)
-                        .on_hover_text("Open a shell on the selected computer")
-                        .on_disabled_hover_text("Select an online Tailscale device first");
-                    // Custom buttons allocate their own click sense; ignore clicks
-                    // while the control is disabled.
-                    if terminal_ready && terminal_click.clicked() {
-                        self.terminal.toggle(ui.ctx());
-                    }
                 });
                 // Rarely changed, so folded away. The heading says when
                 // something isn't the default.
@@ -1934,7 +1944,7 @@ impl Gui {
     /// that is already open.
     fn picture_controls(&mut self, ui: &mut Ui) {
         let mut picture = self.picture;
-        keep_together(ui, 520.0);
+        keep_together(ui, 360.0);
         ui.label(RichText::new("Picture").color(theme::MUTED))
             .on_hover_text(
                 "Contrast and color on this computer. OpenGL applies this on the video sink \
@@ -2003,14 +2013,14 @@ impl Gui {
         } else {
             "Default".to_string()
         };
-        keep_together(ui, 280.0);
+        keep_together(ui, 230.0);
         ui.label(RichText::new("Monitor").color(theme::MUTED))
             .on_hover_text(
                 "Which screen to capture. Also set by clicking a display under Choose Monitor.",
             );
         let mut chosen = saved.clone();
         let response = egui::ComboBox::from_id_salt(("host-monitor", target))
-            .width(240.0)
+            .width(180.0)
             .selected_text(caption)
             .show_ui(ui, |ui| {
                 if device.displays.whole {
