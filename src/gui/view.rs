@@ -46,7 +46,7 @@ const FILTER: &str = "device_filter";
 /// Whether `hosting::startup_status` says Host at sign-in is on but its
 /// startup entry is missing, which turning the switch on fixes.
 #[cfg(any(target_os = "linux", windows, target_os = "macos"))]
-fn unregistered(status: &str) -> bool {
+pub(super) fn unregistered(status: &str) -> bool {
     cfg!(any(target_os = "linux", target_os = "macos", windows))
         && matches!(
             status,
@@ -84,14 +84,14 @@ fn desktop_primary(mine: bool, showable: bool, busy: bool) -> DesktopPrimary {
 }
 
 /// A snapshot of what Tailscale last reported, taken once per frame.
-struct Network {
-    me: Option<Node>,
-    error: Option<String>,
-    shields_up: bool,
-    devices: Arc<Vec<Device>>,
-    lan_pairings: Arc<HashMap<String, bool>>,
-    refreshing: bool,
-    probe_port: Option<u16>,
+pub(super) struct Network {
+    pub(super) me: Option<Node>,
+    pub(super) error: Option<String>,
+    pub(super) shields_up: bool,
+    pub(super) devices: Arc<Vec<Device>>,
+    pub(super) lan_pairings: Arc<HashMap<String, bool>>,
+    pub(super) refreshing: bool,
+    pub(super) probe_port: Option<u16>,
 }
 
 /// How a device's hosting state is shown: label, colour and background.
@@ -298,96 +298,107 @@ impl Gui {
         let host_transfers = self.active_host_transfers();
 
         let wide = ui.available_width() >= SIDEBAR_FROM;
-        if wide {
-            self.sidebar(ui, &net, launcher_xid);
-        }
-        egui::CentralPanel::default()
-            .frame(
-                egui::Frame::new()
-                    .fill(theme::BG)
-                    .inner_margin(Margin::symmetric(14, 12)),
-            )
-            .show(ui, |ui| {
-                if self.two_pane.is_some() {
-                    self.show_two_pane(ui, me);
-                    return;
-                }
-                let width = ui.available_width();
-                let target = self.selection.device.clone();
-                let manual = self.manual_target && !target.is_empty();
-                let device = net
-                    .devices
-                    .iter()
-                    .find(|d| !manual && d.node.short_name() == target);
-                let state = device.map(|d| d.state(self.remote_port, net.probe_port));
-                let can_share = manual
-                    || (net.probe_port == Some(self.remote_port)
-                        && matches!(state, Some(AppState::Ready | AppState::Busy)));
-                let watched = watch_hardware(can_share, &target);
-                let reading = self.follow_load(ui.ctx(), watched.then_some(target.as_str()));
-                // Ready/Busy/Checking should not claim "isn't hosting" while the
-                // first hardware reading is still in flight.
-                let expecting_hardware = !target.is_empty()
-                    && matches!(
-                        state,
-                        Some(AppState::Ready | AppState::Busy | AppState::Checking)
-                    );
-                // Only beside the sidebar: a folded window's full width would
-                // otherwise squeeze the screen between 660 and 820.
-                if wide && width >= DASHBOARD_SPLIT_FROM {
-                    let widest = width - DASHBOARD_MIN_SCREEN;
-                    egui::Panel::right("hardware_dashboard")
-                        .resizable(widest > DASHBOARD_MIN_WIDTH + 8.0)
-                        .default_size(DASHBOARD_DEFAULT.min(widest))
-                        .size_range(DASHBOARD_MIN_WIDTH..=widest)
-                        .frame(egui::Frame::new().outer_margin(Margin {
-                            left: GAP as i8,
-                            ..Margin::ZERO
-                        }))
-                        .show(ui, |ui| {
-                            let controls = self.activity_stop.controls(&target);
-                            let mut fan_controls = self.fan_control.controls(&target);
-                            if let Some(event) = hardware::show(
-                                ui,
-                                &target,
-                                reading.as_ref(),
-                                expecting_hardware,
-                                &controls,
-                                &mut fan_controls,
-                            ) {
-                                match event {
-                                    hardware::HardwareEvent::Activity(ev) => {
-                                        self.on_activity(&ctx, &target, ev);
-                                    }
-                                    hardware::HardwareEvent::Fan {
-                                        ids,
-                                        target: fan_target,
-                                    } => {
-                                        self.on_fan_control(&ctx, &target, ids, fan_target);
+        if self.settings_open {
+            egui::CentralPanel::default()
+                .frame(
+                    egui::Frame::new()
+                        .fill(theme::BG)
+                        .inner_margin(Margin::symmetric(18, 14)),
+                )
+                .show(ui, |ui| {
+                    self.show_settings_page(ui, &net);
+                });
+        } else {
+            if wide {
+                self.sidebar(ui, &net, launcher_xid);
+            }
+            egui::CentralPanel::default()
+                .frame(
+                    egui::Frame::new()
+                        .fill(theme::BG)
+                        .inner_margin(Margin::symmetric(14, 12)),
+                )
+                .show(ui, |ui| {
+                    if self.two_pane.is_some() {
+                        self.show_two_pane(ui, me);
+                        return;
+                    }
+                    let width = ui.available_width();
+                    let target = self.selection.device.clone();
+                    let manual = self.manual_target && !target.is_empty();
+                    let device = net
+                        .devices
+                        .iter()
+                        .find(|d| !manual && d.node.short_name() == target);
+                    let state = device.map(|d| d.state(self.remote_port, net.probe_port));
+                    let can_share = manual
+                        || (net.probe_port == Some(self.remote_port)
+                            && matches!(state, Some(AppState::Ready | AppState::Busy)));
+                    let watched = watch_hardware(can_share, &target);
+                    let reading = self.follow_load(ui.ctx(), watched.then_some(target.as_str()));
+                    // Ready/Busy/Checking should not claim "isn't hosting" while the
+                    // first hardware reading is still in flight.
+                    let expecting_hardware = !target.is_empty()
+                        && matches!(
+                            state,
+                            Some(AppState::Ready | AppState::Busy | AppState::Checking)
+                        );
+                    // Only beside the sidebar: a folded window's full width would
+                    // otherwise squeeze the screen between 660 and 820.
+                    if wide && width >= DASHBOARD_SPLIT_FROM {
+                        let widest = width - DASHBOARD_MIN_SCREEN;
+                        egui::Panel::right("hardware_dashboard")
+                            .resizable(widest > DASHBOARD_MIN_WIDTH + 8.0)
+                            .default_size(DASHBOARD_DEFAULT.min(widest))
+                            .size_range(DASHBOARD_MIN_WIDTH..=widest)
+                            .frame(egui::Frame::new().outer_margin(Margin {
+                                left: GAP as i8,
+                                ..Margin::ZERO
+                            }))
+                            .show(ui, |ui| {
+                                let controls = self.activity_stop.controls(&target);
+                                let mut fan_controls = self.fan_control.controls(&target);
+                                if let Some(event) = hardware::show(
+                                    ui,
+                                    &target,
+                                    reading.as_ref(),
+                                    expecting_hardware,
+                                    &controls,
+                                    &mut fan_controls,
+                                ) {
+                                    match event {
+                                        hardware::HardwareEvent::Activity(ev) => {
+                                            self.on_activity(&ctx, &target, ev);
+                                        }
+                                        hardware::HardwareEvent::Fan {
+                                            ids,
+                                            target: fan_target,
+                                        } => {
+                                            self.on_fan_control(&ctx, &target, ids, fan_target);
+                                        }
                                     }
                                 }
-                            }
+                            });
+                    }
+                    if self.terminal.open {
+                        let target = (!self.manual_target)
+                            .then_some(self.selection.device.as_str())
+                            .and_then(|name| {
+                                net.devices.iter().find(|d| d.node.short_name() == name)
+                            })
+                            .map(|d| &d.node);
+                        self.terminal.show(ui, target);
+                        return;
+                    }
+                    egui::ScrollArea::vertical()
+                        .id_salt("workspace")
+                        .auto_shrink(false)
+                        .show(ui, |ui| {
+                            self.workspace(ui, &net, me, &host_transfers, wide, launcher_xid)
                         });
-                }
-                if self.terminal.open {
-                    let target = (!self.manual_target)
-                        .then_some(self.selection.device.as_str())
-                        .and_then(|name| net.devices.iter().find(|d| d.node.short_name() == name))
-                        .map(|d| &d.node);
-                    self.terminal.show(ui, target);
-                    return;
-                }
-                egui::ScrollArea::vertical()
-                    .id_salt("workspace")
-                    .auto_shrink(false)
-                    .show(ui, |ui| {
-                        self.workspace(ui, &net, me, &host_transfers, wide, launcher_xid)
-                    });
-            });
-
-        if self.host_settings {
-            self.host_settings_window(&ctx);
+                });
         }
+
         self.setup_window(&ctx);
         if self.tailscale.show(self.rt.handle(), &ctx) {
             self.refresh(ctx.clone(), true);
@@ -399,7 +410,7 @@ impl Gui {
         if self.folder_sync.popup_open {
             self.show_sync_dialog(&ctx, me);
         }
-        if self.two_pane.is_none() {
+        if !self.settings_open && self.two_pane.is_none() {
             self.take_dropped_files(&ctx);
             if self.two_pane.is_none() {
                 self.paint_os_drop_overlay(&ctx);
@@ -407,7 +418,7 @@ impl Gui {
         }
     }
 
-    fn header(&mut self, ui: &mut Ui, net: &Network) {
+    pub(super) fn header(&mut self, ui: &mut Ui, net: &Network) {
         egui::Panel::top("header")
             .exact_size(48.0)
             .frame(
@@ -446,7 +457,26 @@ impl Gui {
                         self.folder_sync.popup_open = true;
                     }
                     ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                        self.app_menu(ui);
+                        let settings_kind = if self.settings_open {
+                            Kind::Primary
+                        } else {
+                            Kind::Normal
+                        };
+                        let settings = Button::new("Settings")
+                            .icon(Icon::Gear)
+                            .kind(settings_kind)
+                            .height(28.0);
+                        if ui
+                            .add(settings)
+                            .on_hover_text(if self.settings_open {
+                                "Close Settings (Esc)"
+                            } else {
+                                "Open Settings"
+                            })
+                            .clicked()
+                        {
+                            self.settings_open = !self.settings_open;
+                        }
                         // Narrower, the link chips' rates need the room.
                         let refresh = if width >= 1000.0 {
                             Button::new("Refresh").icon(Icon::Refresh).kind(Kind::Ghost)
@@ -470,71 +500,6 @@ impl Gui {
                     });
                 });
             });
-    }
-
-    /// Setup, restart and uninstall: what `cl config`, `cl restart` and
-    /// `cl uninstall` do in a terminal.
-    fn app_menu(&mut self, ui: &mut Ui) {
-        let idle = self.idle_for_restart();
-        let button = Button::icon_only(Icon::Gear, "Setup and app options").height(26.0);
-        let response = ui.add(button);
-        let mut setup = false;
-        let mut tailscale = false;
-        let mut restart = false;
-        egui::Popup::menu(&response).show(|ui| {
-            ui.set_min_width(220.0);
-            if ui
-                .button("Setup and diagnostics…")
-                .on_hover_text("Check what Computer Link needs here, and fix what is missing")
-                .clicked()
-            {
-                setup = true;
-            }
-            if ui
-                .button("Tailscale…")
-                .on_hover_text(
-                    "Connect, sign in, or change Tailscale settings via the Tailscale CLI",
-                )
-                .clicked()
-            {
-                tailscale = true;
-            }
-            #[cfg(any(target_os = "linux", windows))]
-            if self.launcher.is_some() && ui.button("Internet sharing…").clicked() {
-                self.internet_sharing.open(ui.ctx());
-            }
-            #[cfg(any(target_os = "linux", windows, target_os = "macos"))]
-            if ui
-                .button("Uninstall…")
-                .on_hover_text("Remove Computer Link from this account")
-                .clicked()
-            {
-                setup = true;
-                self.setup_uninstall();
-            }
-            // Only the launcher can restart itself.
-            if self.launcher.is_some() {
-                ui.separator();
-                if ui
-                    .add_enabled(idle, egui::Button::new("Restart Computer Link"))
-                    .on_disabled_hover_text(
-                        "Stop the open sessions and backups first. Restarting would end them",
-                    )
-                    .clicked()
-                {
-                    restart = true;
-                }
-            }
-        });
-        if setup {
-            self.open_setup(ui.ctx());
-        }
-        if tailscale {
-            self.tailscale.open(self.rt.handle(), ui.ctx());
-        }
-        if restart {
-            self.restart_app();
-        }
     }
 
     fn activity_bar(&mut self, ui: &mut Ui) {
@@ -1320,12 +1285,6 @@ impl Gui {
                 if select.clicked() && !selected {
                     self.select_local_device();
                 }
-                ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                    let settings = Button::icon_only(Icon::Gear, "Settings").height(24.0);
-                    if ui.add(settings).clicked() {
-                        self.host_settings = true;
-                    }
-                });
             });
             let (text, detail, color) = match &self.host {
                 hosting::State::Stopped => ("Hosting stopped", "", theme::FAINT),
@@ -2005,7 +1964,7 @@ impl Gui {
 
     /// Contrast and color for this computer's viewer. A change reaches a session
     /// that is already open.
-    fn picture_controls(&mut self, ui: &mut Ui) {
+    pub(super) fn picture_controls(&mut self, ui: &mut Ui) {
         let mut picture = self.picture;
         keep_together(ui, 360.0);
         ui.label(RichText::new("Picture").color(theme::MUTED))

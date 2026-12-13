@@ -20,8 +20,8 @@ use crate::tailnet::{Node, is_tailnet_ip};
 
 /// The terminal's font size before zooming, in points.
 const FONT_SIZE: f32 = 13.0;
-const ZOOM_RANGE: std::ops::RangeInclusive<f32> = 0.6..=2.0;
-const ZOOM_STEP: f32 = 0.1;
+pub(super) const ZOOM_RANGE: std::ops::RangeInclusive<f32> = 0.6..=2.0;
+pub(super) const ZOOM_STEP: f32 = 0.1;
 
 const ZOOM_IN: [KeyboardShortcut; 2] = [
     KeyboardShortcut::new(Modifiers::COMMAND, Key::Equals),

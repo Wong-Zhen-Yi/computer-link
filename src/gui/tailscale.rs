@@ -79,6 +79,10 @@ impl Dialog {
         self.run(rt, ctx, Action::Refresh);
     }
 
+    pub(super) fn is_open(&self) -> bool {
+        self.open
+    }
+
     fn run(&mut self, rt: &tokio::runtime::Handle, ctx: &egui::Context, action: Action) {
         if self.job.is_running() {
             return;
