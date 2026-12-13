@@ -254,6 +254,7 @@ mod tests {
         let size = crate::client::initial_window_size(
             PhysicalSize::new(1920, 1080),
             PhysicalSize::new(1920, 1080),
+            crate::client::MIN_WINDOW_SIZE.to_physical(1.0),
         );
         let video_width = size.height * 16 / 9;
         let video = VideoRectangle::new(

@@ -109,6 +109,23 @@ pub fn open_launcher(signals: launcher::Signals) -> Result<()> {
     open_window(None, Some(signals))
 }
 
+const DEFAULT_WINDOW_SIZE: [f32; 2] = [1380.0, 850.0];
+const MIN_WINDOW_SIZE: [f32; 2] = [560.0, 420.0];
+
+/// Ensure a persisted window size (for example one saved while minimized) never
+/// opens smaller than the minimum size.
+fn clamp_initial_viewport(mut vb: egui::ViewportBuilder) -> egui::ViewportBuilder {
+    let min = vb
+        .min_inner_size
+        .unwrap_or(egui::Vec2::from(MIN_WINDOW_SIZE));
+    let size = match vb.inner_size {
+        Some(s) if s.x.is_finite() && s.y.is_finite() => s.max(min),
+        _ => egui::Vec2::from(DEFAULT_WINDOW_SIZE).max(min),
+    };
+    vb = vb.with_inner_size(size).with_min_inner_size(min);
+    vb
+}
+
 fn open_window(launch: Option<Launch>, signals: Option<launcher::Signals>) -> Result<()> {
     // A launcher an update restarted opens without taking focus, perhaps
     // from a game, and stays minimized if the old one was.
@@ -120,11 +137,12 @@ fn open_window(launch: Option<Launch>, signals: Option<launcher::Signals>) -> Re
         viewport: egui::ViewportBuilder::default()
             .with_title("Computer Link")
             .with_app_id(APP_ID)
-            .with_inner_size([1380.0, 850.0])
-            .with_min_inner_size([560.0, 420.0])
+            .with_inner_size(DEFAULT_WINDOW_SIZE)
+            .with_min_inner_size(MIN_WINDOW_SIZE)
             .with_drag_and_drop(true)
             .with_active(quiet.is_none()),
         persist_window: launch.is_none(),
+        window_builder: Some(Box::new(clamp_initial_viewport)),
         ..Default::default()
     };
     eframe::run_native(
@@ -4142,5 +4160,40 @@ mod tests {
         app.select_device("macbook", false);
         assert!(app.two_pane.is_none());
         assert_eq!(app.selection.device, "macbook");
+    }
+
+    #[test]
+    fn clamp_initial_viewport_enforces_minimum_window_size() {
+        let tiny = clamp_initial_viewport(
+            egui::ViewportBuilder::default()
+                .with_inner_size([64.0, 64.0])
+                .with_min_inner_size(MIN_WINDOW_SIZE),
+        );
+        assert_eq!(tiny.inner_size, Some(egui::Vec2::from(MIN_WINDOW_SIZE)));
+        assert_eq!(tiny.min_inner_size, Some(egui::Vec2::from(MIN_WINDOW_SIZE)));
+
+        let partial = clamp_initial_viewport(
+            egui::ViewportBuilder::default()
+                .with_inner_size([300.0, 700.0])
+                .with_min_inner_size(MIN_WINDOW_SIZE),
+        );
+        assert_eq!(partial.inner_size, Some(egui::vec2(560.0, 700.0)));
+
+        let normal = clamp_initial_viewport(
+            egui::ViewportBuilder::default()
+                .with_inner_size([1200.0, 800.0])
+                .with_min_inner_size(MIN_WINDOW_SIZE),
+        );
+        assert_eq!(normal.inner_size, Some(egui::vec2(1200.0, 800.0)));
+
+        let missing = clamp_initial_viewport(egui::ViewportBuilder::default());
+        assert_eq!(
+            missing.inner_size,
+            Some(egui::Vec2::from(DEFAULT_WINDOW_SIZE))
+        );
+        assert_eq!(
+            missing.min_inner_size,
+            Some(egui::Vec2::from(MIN_WINDOW_SIZE))
+        );
     }
 }

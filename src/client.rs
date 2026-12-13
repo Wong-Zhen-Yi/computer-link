@@ -14,7 +14,7 @@ use gstreamer_app::AppSrc;
 use gstreamer_video::prelude::*;
 use tokio::sync::{mpsc, watch};
 use winit::application::ApplicationHandler;
-use winit::dpi::{PhysicalPosition, PhysicalSize};
+use winit::dpi::{LogicalSize, PhysicalPosition, PhysicalSize};
 use winit::event::{DeviceEvent, DeviceId, ElementState, MouseScrollDelta, WindowEvent};
 use winit::event_loop::{ActiveEventLoop, ControlFlow, EventLoop, EventLoopProxy};
 use winit::keyboard::{KeyCode, ModifiersState, PhysicalKey};
@@ -2483,8 +2483,15 @@ fn taken_over_reason(conn: &quinn::Connection) -> Option<String> {
     }
 }
 
-fn initial_window_size(video: PhysicalSize<u32>, monitor: PhysicalSize<u32>) -> PhysicalSize<u32> {
-    let max_width = monitor.width as f64 * 0.9;
+pub(crate) const MIN_WINDOW_SIZE: LogicalSize<u32> = LogicalSize::new(640, 360);
+
+fn initial_window_size(
+    video: PhysicalSize<u32>,
+    monitor: PhysicalSize<u32>,
+    min: PhysicalSize<u32>,
+) -> PhysicalSize<u32> {
+    let max_width = (monitor.width as f64 * 0.9).max(1.0);
+    let max_height = (monitor.height as f64 * 0.85).max(1.0);
     // The sink centers the video, so the right stats border needs an equal
     // amount of space on the left. Keep most of the width on small displays.
     let side_bars = if cfg!(target_os = "linux") {
@@ -2492,12 +2499,22 @@ fn initial_window_size(video: PhysicalSize<u32>, monitor: PhysicalSize<u32>) -> 
     } else {
         0.0
     };
-    let fit = ((max_width - side_bars) / video.width as f64)
-        .min(monitor.height as f64 * 0.85 / video.height as f64)
-        .min(1.0);
+    let video_w = video.width.max(1) as f64;
+    let video_h = video.height.max(1) as f64;
+    let max_fit = ((max_width - side_bars) / video_w).min(max_height / video_h);
+    let min_w = (min.width as f64).min(max_width);
+    let min_h = (min.height as f64).min(max_height);
+    let min_fit = ((min_w - side_bars).max(0.0) / video_w).max(min_h / video_h);
+    let fit = 1.0_f64.max(min_fit).min(max_fit);
     PhysicalSize::new(
-        (video.width as f64 * fit + side_bars) as u32,
-        ((video.height as f64 * fit) as u32).max(1),
+        ((video_w * fit + side_bars).round() as u32)
+            .max(min_w.round() as u32)
+            .min(max_width.round() as u32)
+            .max(1),
+        ((video_h * fit).round() as u32)
+            .max(min_h.round() as u32)
+            .min(max_height.round() as u32)
+            .max(1),
     )
 }
 
@@ -2507,17 +2524,27 @@ impl ApplicationHandler<UserEvent> for App {
             return;
         }
         let (w, h) = (self.session.width, self.session.height);
-        let mut size = PhysicalSize::new(w, h);
+        let mut min_logical = MIN_WINDOW_SIZE;
+        let mut size =
+            PhysicalSize::new(w.max(MIN_WINDOW_SIZE.width), h.max(MIN_WINDOW_SIZE.height));
         if let Some(monitor) = event_loop
             .primary_monitor()
             .or_else(|| event_loop.available_monitors().next())
         {
             let m = monitor.size();
-            size = initial_window_size(size, m);
+            let scale = monitor.scale_factor();
+            let min_physical = MIN_WINDOW_SIZE.to_physical::<u32>(scale);
+            size = initial_window_size(PhysicalSize::new(w, h), m, min_physical);
+            let m_logical = m.to_logical::<u32>(scale);
+            min_logical = LogicalSize::new(
+                MIN_WINDOW_SIZE.width.min(m_logical.width.max(1)),
+                MIN_WINDOW_SIZE.height.min(m_logical.height.max(1)),
+            );
         }
         let mut attrs = Window::default_attributes()
             .with_title(self.title())
-            .with_inner_size(size);
+            .with_inner_size(size)
+            .with_min_inner_size(min_logical);
         #[cfg(target_os = "macos")]
         if self.session.profile == Profile::Game {
             use winit::platform::macos::WindowAttributesExtMacOS;
@@ -4142,5 +4169,26 @@ mod tests {
         assert!(default_fullscreen(Profile::Game, false, false));
         assert!(default_fullscreen(Profile::Game, true, false));
         assert!(!default_fullscreen(Profile::Game, false, true));
+    }
+
+    #[test]
+    fn initial_window_size_enforces_minimum_and_respects_monitor_bounds() {
+        let monitor = PhysicalSize::new(1920, 1080);
+        let min = PhysicalSize::new(640, 360);
+
+        let small_video = initial_window_size(PhysicalSize::new(320, 180), monitor, min);
+        assert!(small_video.width >= min.width);
+        assert!(small_video.height >= min.height);
+
+        let full_hd = initial_window_size(PhysicalSize::new(1920, 1080), monitor, min);
+        assert!(full_hd.width <= (monitor.width as f64 * 0.9).round() as u32);
+        assert!(full_hd.height <= (monitor.height as f64 * 0.85).round() as u32);
+        assert!(full_hd.width >= min.width);
+        assert!(full_hd.height >= min.height);
+
+        let tiny_monitor = PhysicalSize::new(500, 300);
+        let capped = initial_window_size(PhysicalSize::new(320, 180), tiny_monitor, min);
+        assert!(capped.width <= (tiny_monitor.width as f64 * 0.9).round() as u32);
+        assert!(capped.height <= (tiny_monitor.height as f64 * 0.85).round() as u32);
     }
 }
