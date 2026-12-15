@@ -1125,7 +1125,10 @@ pub fn configure_client_video(
     }
     set(&sink, "force-aspect-ratio", "true");
     // Keyboard and mouse belong to our window, not the video sink.
+    // X11/GL sinks expose `handle-events`, while Windows D3D sinks expose
+    // `enable-navigation-events`.
     set(&sink, "handle-events", "false");
+    set(&sink, "enable-navigation-events", "false");
     set(&sink, "qos", "false");
     set(&sink, "enable-last-sample", "false");
     // The sink's own color balance. No extra element, so a Game frame does not
