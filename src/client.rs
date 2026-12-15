@@ -15,7 +15,7 @@ use gstreamer_video::prelude::*;
 use tokio::sync::{mpsc, watch};
 use winit::application::ApplicationHandler;
 use winit::dpi::{LogicalSize, PhysicalPosition, PhysicalSize};
-use winit::event::{DeviceEvent, DeviceId, ElementState, MouseScrollDelta, WindowEvent};
+use winit::event::{DeviceEvent, DeviceId, ElementState, Ime, MouseScrollDelta, WindowEvent};
 use winit::event_loop::{ActiveEventLoop, ControlFlow, EventLoop, EventLoopProxy};
 use winit::keyboard::{KeyCode, ModifiersState, PhysicalKey};
 use winit::raw_window_handle::{HasWindowHandle, RawWindowHandle};
@@ -114,8 +114,8 @@ pub fn run(opts: Options) -> Result<()> {
         max_fps,
         cursor: !opts.view_only,
     };
-    let (conn, session, control, via, (features, _, media_features, gamepad_features)) = rt
-        .block_on(connect(
+    let (conn, session, control, via, (features, input_features, media_features, gamepad_features)) =
+        rt.block_on(connect(
             &target,
             profile,
             viewer,
@@ -150,6 +150,7 @@ pub fn run(opts: Options) -> Result<()> {
         session,
         via,
         features,
+        input_features,
         media_features,
         gamepad_features,
         routes,
@@ -1765,6 +1766,8 @@ struct App {
     via: &'static str,
     /// What the host supports for files dropped on the window.
     features: FileFeatures,
+    /// What input extensions the host supports (e.g. `Input::Text`).
+    input_features: InputFeatures,
     /// Whether the host appends its stage times to video frames.
     media_features: proto::MediaFeatures,
     /// Whether the host supports virtual game controllers and rumble.
@@ -1956,6 +1959,10 @@ impl App {
         let overlay = sink
             .dynamic_cast::<gstreamer_video::VideoOverlay>()
             .map_err(|_| anyhow!("video sink cannot draw into a window"))?;
+        // Keep keyboard and mouse events on winit's window across all video
+        // sinks (including Windows d3d11videosink/d3dvideosink and macOS
+        // osxvideosink, which do not expose a `handle-events` property).
+        overlay.handle_events(false);
         // SAFETY: the window outlives the pipeline; both are dropped together
         // when the session ends, pipeline first.
         unsafe { overlay.set_window_handle(handle) };
@@ -1964,6 +1971,8 @@ impl App {
         video.start("video", move |e| {
             let _ = proxy.send_event(UserEvent::PlaybackFailed(id, e));
         })?;
+        overlay.handle_events(false);
+        ensure_windows_keyboard_focus(window);
 
         let audio: Option<Pipe> = if self.session.audio {
             match start_audio(profile, &playout) {
@@ -2153,12 +2162,18 @@ impl App {
     }
 
     fn resume_connection(&mut self, event_loop: &ActiveEventLoop, connected: Connected) {
-        let (conn, session, control, via, (features, _, media_features, gamepad_features)) =
-            connected;
+        let (
+            conn,
+            session,
+            control,
+            via,
+            (features, input_features, media_features, gamepad_features),
+        ) = connected;
         self.conn = conn;
         self.session = session;
         self.via = via;
         self.features = features;
+        self.input_features = input_features;
         self.media_features = media_features;
         self.gamepad_features = gamepad_features;
         self.reconnecting = false;
@@ -2676,6 +2691,7 @@ impl ApplicationHandler<UserEvent> for App {
                     m.overlay.expose();
                 }
                 if let Some(window) = self.window.clone() {
+                    ensure_windows_keyboard_focus(&window);
                     let fs = window.fullscreen().is_some();
                     if fs != self.fullscreen {
                         self.fullscreen = fs;
@@ -2693,6 +2709,7 @@ impl ApplicationHandler<UserEvent> for App {
                     m.overlay.expose();
                 }
                 if let Some(window) = self.window.clone() {
+                    ensure_windows_keyboard_focus(&window);
                     let fs = window.fullscreen().is_some();
                     if fs != self.fullscreen {
                         self.fullscreen = fs;
@@ -2710,6 +2727,9 @@ impl ApplicationHandler<UserEvent> for App {
                 self.stats_hud.raise();
             }
             WindowEvent::Focused(focused) => {
+                if focused && let Some(window) = self.window.as_ref() {
+                    ensure_windows_keyboard_focus(window);
+                }
                 self.clipboard_focus.send_replace(focused);
                 let grab_change = self.capture.set_focused(focused);
                 if !focused {
@@ -2736,19 +2756,37 @@ impl ApplicationHandler<UserEvent> for App {
                     }
                 }
             }
+            WindowEvent::Ime(Ime::Commit(text)) => {
+                if let Some(msg) = text_fallback_input(
+                    self.input_features,
+                    ModifiersState::empty(),
+                    Some(text.as_str()),
+                ) {
+                    self.send(msg);
+                }
+            }
             WindowEvent::KeyboardInput {
                 event,
                 is_synthetic: false,
                 ..
             } => {
-                let PhysicalKey::Code(code) = event.physical_key else {
-                    return;
-                };
                 let down = event.state == ElementState::Pressed;
                 if event.repeat {
                     // The host's own key repeat takes care of held keys.
                     return;
                 }
+                let PhysicalKey::Code(code) = event.physical_key else {
+                    if down
+                        && let Some(msg) = text_fallback_input(
+                            self.input_features,
+                            self.modifiers,
+                            event.text.as_deref(),
+                        )
+                    {
+                        self.send(msg);
+                    }
+                    return;
+                };
                 if down && self.shortcut(event_loop, code) {
                     return;
                 }
@@ -2792,6 +2830,9 @@ impl ApplicationHandler<UserEvent> for App {
                     return;
                 }
                 let down = state == ElementState::Pressed;
+                if down && let Some(window) = self.window.as_ref() {
+                    ensure_windows_keyboard_focus(window);
+                }
                 if down && self.capture.should_retry_grab(self.reconnecting) {
                     self.set_captured(true);
                 }
@@ -2888,6 +2929,7 @@ fn show_window(window: &Window, _source: Option<u32>) {
             }
             SetForegroundWindow(hwnd);
         }
+        ensure_windows_keyboard_focus(window);
         return;
     }
     #[cfg(target_os = "macos")]
@@ -2902,6 +2944,68 @@ fn show_window(window: &Window, _source: Option<u32>) {
     window.set_minimized(false);
     window.focus_window();
 }
+
+/// Converts IME commits or unmapped physical key presses into `Input::Text`
+/// when the host accepts text injection and no shortcut modifier is held.
+fn text_fallback_input(
+    features: InputFeatures,
+    modifiers: ModifiersState,
+    text: Option<&str>,
+) -> Option<Input> {
+    if !features.text || modifiers.control_key() || modifiers.alt_key() || modifiers.super_key() {
+        return None;
+    }
+    let text = text?;
+    if text.is_empty() || text.chars().all(char::is_control) {
+        return None;
+    }
+    Some(Input::Text {
+        text: text.to_owned(),
+    })
+}
+
+/// Keeps Win32 keyboard focus on winit's top-level window when GStreamer's
+/// `d3d11videosink`/`d3dvideosink`/`glimagesink` creates an internal `WS_CHILD`
+/// swapchain window inside it. Disabling child windows makes Win32 route all
+/// mouse and keyboard input straight to the parent winit HWND without
+/// affecting DXGI/OpenGL presentation or resizing.
+#[cfg(windows)]
+fn ensure_windows_keyboard_focus(window: &Window) {
+    use windows_sys::Win32::Foundation::{HWND, LPARAM};
+    use windows_sys::Win32::UI::Input::KeyboardAndMouse::{
+        EnableWindow, GetFocus, IsWindowEnabled, SetFocus,
+    };
+    use windows_sys::Win32::UI::WindowsAndMessaging::{EnumChildWindows, GetForegroundWindow};
+    use windows_sys::core::BOOL;
+
+    unsafe extern "system" fn disable_child(child: HWND, _lparam: LPARAM) -> BOOL {
+        // SAFETY: `child` is a live child HWND enumerated by Win32.
+        unsafe {
+            if IsWindowEnabled(child) != 0 {
+                EnableWindow(child, 0);
+            }
+        }
+        1
+    }
+
+    let Ok(handle) = window.window_handle() else {
+        return;
+    };
+    let RawWindowHandle::Win32(handle) = handle.as_raw() else {
+        return;
+    };
+    let hwnd = handle.hwnd.get() as HWND;
+    // SAFETY: `hwnd` belongs to this live winit window on the UI thread.
+    unsafe {
+        EnumChildWindows(hwnd, Some(disable_child), 0);
+        if GetForegroundWindow() == hwnd && GetFocus() != hwnd {
+            SetFocus(hwnd);
+        }
+    }
+}
+
+#[cfg(not(windows))]
+fn ensure_windows_keyboard_focus(_window: &Window) {}
 
 #[cfg(target_os = "linux")]
 fn x11_window_id(window: &Window) -> Result<u32> {
@@ -4190,5 +4294,50 @@ mod tests {
         let capped = initial_window_size(PhysicalSize::new(320, 180), tiny_monitor, min);
         assert!(capped.width <= (tiny_monitor.width as f64 * 0.9).round() as u32);
         assert!(capped.height <= (tiny_monitor.height as f64 * 0.85).round() as u32);
+    }
+
+    #[test]
+    fn text_fallback_input_sends_printable_text_when_host_supports_it() {
+        let supported = InputFeatures { text: true };
+        let unsupported = InputFeatures { text: false };
+
+        assert_eq!(
+            text_fallback_input(supported, ModifiersState::empty(), Some("hello")),
+            Some(Input::Text {
+                text: "hello".into()
+            })
+        );
+        assert_eq!(
+            text_fallback_input(supported, ModifiersState::SHIFT, Some("A")),
+            Some(Input::Text { text: "A".into() })
+        );
+        assert_eq!(
+            text_fallback_input(unsupported, ModifiersState::empty(), Some("hello")),
+            None
+        );
+        assert_eq!(
+            text_fallback_input(supported, ModifiersState::CONTROL, Some("c")),
+            None
+        );
+        assert_eq!(
+            text_fallback_input(supported, ModifiersState::ALT, Some("x")),
+            None
+        );
+        assert_eq!(
+            text_fallback_input(supported, ModifiersState::SUPER, Some("v")),
+            None
+        );
+        assert_eq!(
+            text_fallback_input(supported, ModifiersState::empty(), Some("")),
+            None
+        );
+        assert_eq!(
+            text_fallback_input(supported, ModifiersState::empty(), Some("\u{1b}")),
+            None
+        );
+        assert_eq!(
+            text_fallback_input(supported, ModifiersState::empty(), None),
+            None
+        );
     }
 }
