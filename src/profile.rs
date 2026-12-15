@@ -86,7 +86,7 @@ impl PathHint {
     }
 
     pub fn is_high_rtt_wan(self) -> bool {
-        !self.direct_lan && self.rtt >= Duration::from_millis(20)
+        !self.direct_lan && self.rtt >= Duration::from_millis(30)
     }
 
     /// Startup should not burst: a long round trip, or Wi-Fi on either side.
@@ -363,19 +363,9 @@ impl Profile {
         } else {
             wan_start.min(max_kbps)
         };
-        // One frame of VBV on every Game path except a short wired Tailscale
-        // hop: a keyframe cannot be larger than one picture, so it cannot
-        // take an extra frame-time to leave the NIC. Wi-Fi Work keeps two
-        // frames. A short Tailscale Game hop keeps two so a clean fiber path
-        // still has a little headroom.
-        let vbv_frames =
-            if self == Self::Game && (path.direct_lan || path.wireless || path.is_high_rtt_wan()) {
-                1
-            } else if path.wireless {
-                2
-            } else {
-                vbv_frames
-            };
+        // Keep at least two frames of VBV for Game and four for Work so
+        // keyframes and scene cuts aren't starved into a single frame's CBR
+        // budget (which causes visible blur and keyframe-to-delta pulsing).
         EncoderPolicy {
             profile: self,
             tier,
@@ -587,7 +577,7 @@ mod tests {
         assert_eq!(game_enc.max_kbps, 120_000);
         assert_eq!(work_enc.max_fps, 60);
         assert_eq!(game_enc.max_fps, 120);
-        assert_eq!(game_enc.vbv_frames, 1);
+        assert_eq!(game_enc.vbv_frames, 2);
         assert!(work_enc.vbv_frames > game_enc.vbv_frames);
         assert_eq!(Profile::Game.audio_frame_us(), 5_000);
         assert_eq!(Profile::Work.audio_frame_us(), 10_000);
@@ -676,14 +666,14 @@ mod tests {
                 "{profile}"
             );
         }
-        assert_eq!(Profile::Game.encoder_policy(wifi).vbv_frames, 1);
-        assert_eq!(Profile::Work.encoder_policy(wifi).vbv_frames, 2);
+        assert_eq!(Profile::Game.encoder_policy(wifi).vbv_frames, 2);
+        assert_eq!(Profile::Work.encoder_policy(wifi).vbv_frames, 4);
         // A long path that is also Wi-Fi stays on the gentle start, and Work
         // still allows a larger burst than Game.
         let far = PathHint::new(false, Duration::from_millis(80)).with_wireless(true);
         assert_eq!(Profile::Work.encoder_policy(far).initial_kbps, 12_000);
-        assert_eq!(Profile::Work.encoder_policy(far).vbv_frames, 2);
-        assert_eq!(Profile::Game.encoder_policy(far).vbv_frames, 1);
+        assert_eq!(Profile::Work.encoder_policy(far).vbv_frames, 4);
+        assert_eq!(Profile::Game.encoder_policy(far).vbv_frames, 2);
         // A short wired Tailscale path is unchanged.
         let near = PathHint::new(false, Duration::from_millis(10));
         assert_eq!(Profile::Game.encoder_policy(near).initial_kbps, 30_000);
@@ -716,12 +706,14 @@ mod tests {
     }
 
     #[test]
-    fn tailscale_game_at_28ms_uses_high_rtt_wan_single_frame_vbv_and_tight_window() {
-        let tailscale = PathHint::new(false, Duration::from_millis(28));
+    fn tailscale_game_at_30ms_uses_high_rtt_wan_gentle_start_and_two_frame_vbv() {
+        let regional = PathHint::new(false, Duration::from_millis(25));
+        assert!(!regional.is_high_rtt_wan());
+        let tailscale = PathHint::new(false, Duration::from_millis(35));
         assert!(tailscale.is_high_rtt_wan());
         let enc = Profile::Game.encoder_policy(tailscale);
         assert_eq!(enc.initial_kbps, 12_000);
-        assert_eq!(enc.vbv_frames, 1);
+        assert_eq!(enc.vbv_frames, 2);
         let window = Profile::Game.send_window_for(false, 10_000, Duration::from_millis(33));
         assert!(
             window < 256 * 1024,

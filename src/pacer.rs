@@ -38,7 +38,7 @@ const MIN_RATE_SAMPLES: usize = 6;
 const APP_LIMITED_RATIO: f64 = 0.65;
 /// How long a learned bottleneck ceiling stays sticky before probing freely
 /// again in case competing traffic cleared.
-const BOTTLENECK_TTL: Duration = Duration::from_secs(8);
+const BOTTLENECK_TTL: Duration = Duration::from_secs(20);
 /// Sliding window over which packet-loss rate is measured from QUIC path stats.
 const LOSS_WINDOW: Duration = Duration::from_secs(1);
 /// Minimum sent packets in `LOSS_WINDOW` before trusting the measured loss rate.
@@ -524,18 +524,19 @@ impl Pacer {
         self.last_queue_delay = Some(feedback.queue_delay);
 
         let (low_delay, high_delay) = self.delay_thresholds();
+        let app_limited = self.bw.is_app_limited(now, self.kbps);
         let sustained_loss = self
             .bw
             .loss_rate(now)
             .is_some_and(|rate| rate >= HIGH_LOSS_RATE)
-            && !self.bw.is_app_limited(now, self.kbps);
+            && !app_limited;
         if feedback.queue_delay > high_delay {
             self.high_delay_streak = self.high_delay_streak.saturating_add(1);
             let severe = feedback.queue_delay > high_delay.saturating_mul(2);
             let jittery = self.delay_jitter_us >= JITTER_DEBOUNCE_US
                 || self.rtt > self.config.policy.jitter_debounce_rtt;
             let immediate = severe || sustained_loss || !jittery;
-            if immediate || self.high_delay_streak >= 2 {
+            if (immediate || self.high_delay_streak >= 2) && (!app_limited || severe) {
                 self.high_delay_streak = 0;
                 self.cut(
                     now,
@@ -664,9 +665,9 @@ impl Pacer {
         let near_bottleneck = self.bottleneck.is_some_and(|(limit, _)| {
             self.kbps as f64 >= limit as f64 * p.target_utilization * 0.92
         });
-        // Latency-first modes calm probing progressively when congestion keeps
-        // landing on the same ceiling, avoiding periodic sawtooth spikes.
-        let spacing = if near_bottleneck && p.target_utilization < 0.90 {
+        // Calm probing progressively when congestion keeps landing on the same
+        // ceiling, avoiding periodic sawtooth pulsing in both Game and Work modes.
+        let spacing = if near_bottleneck {
             let mult = match self.bottleneck_hits {
                 0 | 1 => 2,
                 2 => 4,
@@ -674,8 +675,6 @@ impl Pacer {
                 _ => 12,
             };
             p.raise_every.saturating_mul(mult)
-        } else if near_bottleneck && self.bottleneck_hits >= 2 {
-            p.raise_every.saturating_mul(2)
         } else {
             p.raise_every
         };
@@ -690,7 +689,7 @@ impl Pacer {
             .is_some_and(|cap| (cap as f64) * p.target_utilization > self.kbps as f64 * 1.2);
         let fraction = if self.in_startup || !near_bottleneck || bbr_headroom {
             p.fast_raise_fraction
-        } else if self.bottleneck_hits >= 2 && p.target_utilization < 0.90 {
+        } else if self.bottleneck_hits >= 2 {
             p.cruise_raise_fraction * 0.5
         } else {
             p.cruise_raise_fraction
@@ -1747,5 +1746,55 @@ mod tests {
         assert!(sent(&p.encoded(16 * MS, frame(2, false))).is_empty());
         assert_eq!(sent(&p.encoded(32 * MS, frame(3, true))), [3]);
         assert_eq!(sent(&p.encoded(48 * MS, frame(4, false))), [4]);
+    }
+
+    #[test]
+    fn app_limited_desktop_ignores_moderate_delay_blips_without_cutting_bitrate() {
+        let mut p = Pacer::new(Config::new(Profile::Work, 35_000));
+        p.round_trip(4 * MS);
+        // Simulate a mostly static desktop (~2 Mbit/s at 60 fps = ~4 KB/frame,
+        // far below the 35 Mbit/s target).
+        for i in 0..12u32 {
+            let at = i * 16 * MS;
+            p.encoded(
+                at,
+                Encoded {
+                    seq: u64::from(i),
+                    keyframe: i == 0,
+                    bytes: 4_000,
+                },
+            );
+            p.delivered(at + 4 * MS, u64::from(i));
+        }
+        // Moderate queue_delay blips above high_delay (24 ms) but below 2x
+        // high_delay (48 ms) should not collapse target_kbps while app-limited.
+        for t in [200u32, 250, 300] {
+            let actions = p.feedback(
+                t * MS,
+                Feedback {
+                    queue_delay: 30 * MS,
+                    need_keyframe: false,
+                },
+            );
+            assert!(
+                !actions.iter().any(|a| matches!(a, Action::SetBitrate(_))),
+                "app-limited desktop cut bitrate on moderate blip at {t} ms: {actions:?}"
+            );
+        }
+        assert_eq!(p.target_kbps(), 35_000);
+    }
+
+    #[test]
+    fn work_mode_bottleneck_stabilizes_without_frequent_oscillation() {
+        let lan = PathHint::new(true, 4 * MS);
+        let mut sim =
+            Sim::with_profile(Profile::Work, 35.0, 2, Config::for_path(Profile::Work, lan));
+        sim.run(16_000);
+        let tail = &sim.bitrate[6_000..];
+        let cuts = tail.windows(2).filter(|w| w[1] < w[0]).count();
+        assert!(
+            cuts <= 4,
+            "Work mode oscillated at a steady bottleneck ({cuts} bitrate cuts in 10 s)"
+        );
     }
 }
