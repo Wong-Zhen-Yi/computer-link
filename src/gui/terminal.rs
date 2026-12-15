@@ -196,6 +196,7 @@ impl Pane {
 
         let height = ui.available_height();
         widgets::card(ui, Some(height), |ui| {
+            let inline_controls = ui.available_width() >= 480.0;
             widgets::card_header(
                 ui,
                 Some(Icon::Terminal),
@@ -208,45 +209,23 @@ impl Pane {
                     {
                         self.toggle(ui.ctx());
                     }
-                    if running {
-                        if ui
-                            .add(Button::new("Disconnect").kind(Kind::Danger).height(26.0))
-                            .on_hover_text("End this SSH session")
-                            .clicked()
-                        {
-                            self.session = None;
-                        }
-                    } else {
-                        if self.session.is_some()
-                            && ui
-                                .add(Button::new("Clear").kind(Kind::Ghost).height(26.0))
-                                .on_hover_text("Clear this finished SSH session")
-                                .clicked()
-                        {
-                            self.session = None;
-                        }
-                        if let Some((name, ip)) = &again {
-                            let label = if self.session.is_some() {
-                                "Reconnect"
-                            } else {
-                                "Connect SSH"
-                            };
-                            if ui
-                                .add(Button::new(label).height(26.0))
-                                .on_hover_text(format!("Open SSH to {name} ({ip})"))
-                                .clicked()
-                            {
-                                self.connect(ui.ctx(), name, *ip);
-                            }
-                        }
-                    }
-                    // Not over a running shell, which connecting would end.
-                    if !running && let Some((name, ip)) = &again {
-                        self.user_field(ui, name, *ip);
+                    if inline_controls {
+                        self.session_controls(ui, running, again.as_ref());
                     }
                 },
                 |_| {},
             );
+            if !inline_controls {
+                egui::Frame::new()
+                    .inner_margin(egui::Margin::symmetric(14, 6))
+                    .show(ui, |ui| {
+                        ui.horizontal_wrapped(|ui| {
+                            ui.spacing_mut().item_spacing = egui::vec2(6.0, 4.0);
+                            self.session_controls(ui, running, again.as_ref());
+                        });
+                    });
+                widgets::rule(ui);
+            }
             if !self.open {
                 return;
             }
@@ -290,28 +269,74 @@ impl Pane {
         ctx.request_repaint();
     }
 
-    fn status(&self, ui: &mut Ui, target: Option<(&str, IpAddr)>) {
-        egui::Frame::new().inner_margin(14.0).show(ui, |ui| {
-            if let Some(error) = &self.error {
-                ui.add(egui::Label::new(RichText::new(error).color(theme::RED)).wrap());
-            } else if target.is_some() {
-                ui.add(
-                    egui::Label::new(
-                        RichText::new("SSH disconnected. Click Connect SSH to reconnect.")
-                            .color(theme::MUTED),
-                    )
-                    .wrap(),
-                );
-            } else {
-                ui.add(
-                    egui::Label::new(
-                        RichText::new("Select an online Tailscale computer to open a terminal.")
-                            .color(theme::MUTED),
-                    )
-                    .wrap(),
-                );
+    fn session_controls(&mut self, ui: &mut Ui, running: bool, again: Option<&(String, IpAddr)>) {
+        if running {
+            if ui
+                .add(Button::new("Disconnect").kind(Kind::Danger).height(26.0))
+                .on_hover_text("End this SSH session")
+                .clicked()
+            {
+                self.session = None;
             }
-        });
+        } else {
+            if self.session.is_some()
+                && ui
+                    .add(Button::new("Clear").kind(Kind::Ghost).height(26.0))
+                    .on_hover_text("Clear this finished SSH session")
+                    .clicked()
+            {
+                self.session = None;
+            }
+            if let Some((name, ip)) = again {
+                let label = if self.session.is_some() {
+                    "Reconnect"
+                } else {
+                    "Connect SSH"
+                };
+                if ui
+                    .add(Button::new(label).height(26.0))
+                    .on_hover_text(format!("Open SSH to {name} ({ip})"))
+                    .clicked()
+                {
+                    self.connect(ui.ctx(), name, *ip);
+                }
+            }
+        }
+        // Not over a running shell, which connecting would end.
+        if !running && let Some((name, ip)) = again {
+            self.user_field(ui, name, *ip);
+        }
+    }
+
+    fn status(&self, ui: &mut Ui, target: Option<(&str, IpAddr)>) {
+        egui::ScrollArea::vertical()
+            .id_salt("terminal_status")
+            .auto_shrink([false, true])
+            .show(ui, |ui| {
+                egui::Frame::new().inner_margin(14.0).show(ui, |ui| {
+                    if let Some(error) = &self.error {
+                        ui.add(egui::Label::new(RichText::new(error).color(theme::RED)).wrap());
+                    } else if target.is_some() {
+                        ui.add(
+                            egui::Label::new(
+                                RichText::new("SSH disconnected. Click Connect SSH to reconnect.")
+                                    .color(theme::MUTED),
+                            )
+                            .wrap(),
+                        );
+                    } else {
+                        ui.add(
+                            egui::Label::new(
+                                RichText::new(
+                                    "Select an online Tailscale computer to open a terminal.",
+                                )
+                                .color(theme::MUTED),
+                            )
+                            .wrap(),
+                        );
+                    }
+                });
+            });
     }
 }
 

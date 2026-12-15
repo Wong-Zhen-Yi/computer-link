@@ -197,7 +197,7 @@ impl Gui {
                 .max_rect(inner)
                 .layout(egui::Layout::top_down(egui::Align::Min)),
         );
-        ui.set_clip_rect(inner);
+        ui.set_clip_rect(inner.intersect(ui.clip_rect()));
         let ui = &mut ui;
 
         self.agent_sessions(ui, &key, target, local);
@@ -219,7 +219,20 @@ impl Gui {
             format!("Outgoing {}", counts[2]),
             format!("Failed {}", counts[3]),
         ];
-        ui.horizontal(|ui| {
+        let filter_row_wide = ui.available_width() >= 450.0;
+        let show_updated = |ui: &mut Ui| {
+            if view.job.is_running() && view.heard.is_none() {
+                ui.add(Spinner::default());
+            } else if let Some(heard) = view.heard {
+                ui.label(
+                    RichText::new(format!("Updated {}", ago(heard.elapsed())))
+                        .small()
+                        .color(theme::FAINT),
+                );
+            }
+        };
+        ui.horizontal_wrapped(|ui| {
+            ui.spacing_mut().item_spacing = vec2(8.0, 4.0);
             widgets::segmented(
                 ui,
                 &mut view.filter,
@@ -243,17 +256,13 @@ impl Gui {
                     (Filter::Failed, &labels[3], "Calls that failed"),
                 ],
             );
-            ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                if view.job.is_running() && view.heard.is_none() {
-                    ui.add(Spinner::default());
-                } else if let Some(heard) = view.heard {
-                    ui.label(
-                        RichText::new(format!("Updated {}", ago(heard.elapsed())))
-                            .small()
-                            .color(theme::FAINT),
-                    );
-                }
-            });
+            if filter_row_wide {
+                ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                    show_updated(ui);
+                });
+            } else {
+                show_updated(ui);
+            }
         });
         ui.add_space(4.0);
         entries.retain(|entry| match view.filter {
@@ -272,7 +281,7 @@ impl Gui {
             .map(|(name, _)| name.as_str())
             .collect();
         let footer = if unreachable.is_empty() { 0.0 } else { 20.0 };
-        let list_height = (ui.available_height() - footer).max(ROW);
+        let list_height = (ui.available_height() - footer).max(0.0);
         egui::ScrollArea::vertical()
             .id_salt("agent-calls")
             .max_height(list_height)
@@ -543,6 +552,10 @@ fn call_row(ui: &mut Ui, entry: &Entry, now: u64, open: bool) -> bool {
     }
     let y = rect.center().y;
     let small = theme::regular(12.0);
+    let compact = rect.width() < 400.0;
+    let age_w = if compact { 44.0 } else { 58.0 };
+    let took_w = if compact { 52.0 } else { 70.0 };
+    let tool_w = 112.0_f32.min((rect.width() * 0.28).max(60.0));
     let mut x = rect.left() + 6.0;
 
     let age = Duration::from_millis(now.saturating_sub(call.at_ms));
@@ -553,9 +566,9 @@ fn call_row(ui: &mut Ui, entry: &Entry, now: u64, open: bool) -> bool {
         age_text(age),
         small.clone(),
         theme::FAINT,
-        58.0,
+        age_w,
     );
-    x += 62.0;
+    x += age_w + 4.0;
 
     let status = egui::pos2(x + 7.0, y);
     match &call.outcome {
@@ -593,17 +606,6 @@ fn call_row(ui: &mut Ui, entry: &Entry, now: u64, open: bool) -> bool {
     }
     x += 22.0;
 
-    widgets::text(
-        &painter,
-        egui::pos2(x, y),
-        Align2::LEFT_CENTER,
-        call.tool.as_str(),
-        theme::semibold(12.5),
-        theme::TEXT,
-        112.0,
-    );
-    x += 118.0;
-
     let right = rect.right() - 6.0;
     let took = match &call.outcome {
         AgentOutcome::Running => age_text(age),
@@ -617,35 +619,56 @@ fn call_row(ui: &mut Ui, entry: &Entry, now: u64, open: bool) -> bool {
         took,
         small.clone(),
         theme::FAINT,
-        70.0,
+        took_w,
     );
-    let agent_right = right - 76.0;
-    let (who, who_color) = match entry.direction {
-        Direction::Incoming => (format!("from {}", entry.from), theme::ACCENT),
-        _ => (agent_name(&call.client).to_owned(), theme::FAINT),
-    };
-    let who_width = 120.0_f32.min((agent_right - x - 80.0).max(0.0));
-    widgets::text(
-        &painter,
-        egui::pos2(agent_right, y),
-        Align2::RIGHT_CENTER,
-        who,
-        small.clone(),
-        who_color,
-        who_width,
-    );
-
-    let what = describe(entry);
-    let width = (agent_right - who_width - 10.0 - x).max(0.0);
+    let agent_right = (right - took_w - 6.0).max(x);
+    let clamped_tool_w = tool_w.min((agent_right - x).max(0.0));
     widgets::text(
         &painter,
         egui::pos2(x, y),
         Align2::LEFT_CENTER,
-        what.clone(),
-        theme::regular(12.5),
-        theme::MUTED,
-        width,
+        call.tool.as_str(),
+        theme::semibold(12.5),
+        theme::TEXT,
+        clamped_tool_w,
     );
+    x += clamped_tool_w + 6.0;
+
+    let (who, who_color) = match entry.direction {
+        Direction::Incoming => (format!("from {}", entry.from), theme::ACCENT),
+        _ => (agent_name(&call.client).to_owned(), theme::FAINT),
+    };
+    let who_width = 120.0_f32.min((agent_right - x - 60.0).max(0.0));
+    if who_width >= 28.0 {
+        widgets::text(
+            &painter,
+            egui::pos2(agent_right, y),
+            Align2::RIGHT_CENTER,
+            who,
+            small.clone(),
+            who_color,
+            who_width,
+        );
+    }
+
+    let what = describe(entry);
+    let who_reserve = if who_width >= 28.0 {
+        who_width + 10.0
+    } else {
+        0.0
+    };
+    let width = (agent_right - who_reserve - x).max(0.0);
+    if width >= 16.0 {
+        widgets::text(
+            &painter,
+            egui::pos2(x, y),
+            Align2::LEFT_CENTER,
+            what.clone(),
+            theme::regular(12.5),
+            theme::MUTED,
+            width,
+        );
+    }
 
     let response = response.on_hover_text(what);
     let activate = response.has_focus()
@@ -656,11 +679,12 @@ fn call_row(ui: &mut Ui, entry: &Entry, now: u64, open: bool) -> bool {
 /// The expanded part of a row.
 fn call_detail(ui: &mut Ui, entry: &Entry) {
     let call = entry.call;
+    let left_margin = if ui.available_width() < 420.0 { 12 } else { 90 };
     egui::Frame::new()
         .fill(theme::RAISED)
         .corner_radius(CornerRadius::same(4))
         .inner_margin(egui::Margin {
-            left: 90,
+            left: left_margin,
             right: 10,
             top: 4,
             bottom: 8,
@@ -670,10 +694,10 @@ fn call_detail(ui: &mut Ui, entry: &Entry) {
             let line = |ui: &mut Ui, label: &str, value: RichText| {
                 ui.horizontal_wrapped(|ui| {
                     ui.add_sized(
-                        vec2(80.0, 16.0),
+                        vec2(72.0, 16.0),
                         egui::Label::new(RichText::new(label).small().color(theme::FAINT)),
                     );
-                    ui.label(value);
+                    ui.add(egui::Label::new(value).wrap());
                 });
             };
             let agent = if call.client.is_empty() {

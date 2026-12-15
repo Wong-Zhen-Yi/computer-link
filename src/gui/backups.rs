@@ -498,15 +498,50 @@ fn backup_row(ui: &mut Ui, backup: &Backup, state: &State, now: i64) -> Option<A
     }
 
     let mut action = None;
+    let details_text = details.join("\n");
+    let stacked = ui.available_width() < 460.0;
     egui::Frame::new()
-        .inner_margin(Margin::symmetric(14, 0))
+        .inner_margin(Margin::symmetric(14, if stacked { 8 } else { 0 }))
         .show(ui, |ui| {
             let width = ui.available_width();
-            ui.allocate_ui_with_layout(
-                vec2(width, ROW),
-                Layout::right_to_left(Align::Center),
-                |ui| {
-                    ui.spacing_mut().item_spacing.x = 6.0;
+            let title = format!("{} to {}", backup.name(), backup.device);
+            let show_info = |ui: &mut Ui| {
+                ui.add_space(2.0);
+                if state.running {
+                    ui.add(widgets::Spinner::default().color(dot));
+                } else {
+                    widgets::dot(ui, dot);
+                }
+                ui.add_space(6.0);
+                ui.vertical(|ui| {
+                    if !stacked {
+                        ui.add_space(7.0);
+                    }
+                    ui.spacing_mut().item_spacing.y = 2.0;
+                    ui.add(
+                        egui::Label::new(RichText::new(&title).font(theme::semibold(13.0)))
+                            .truncate(),
+                    )
+                    .on_hover_text(&details_text);
+                    ui.add(
+                        egui::Label::new(
+                            RichText::new(&status)
+                                .font(theme::regular(11.5))
+                                .color(color),
+                        )
+                        .truncate(),
+                    )
+                    .on_hover_text(&details_text);
+                });
+            };
+            let mut show_controls = |ui: &mut Ui, reverse: bool| {
+                let mut every = backup.every;
+                let widest = Every::ALL
+                    .iter()
+                    .map(|e| widgets::text_width(ui, e.label(), theme::regular(13.0)))
+                    .fold(0.0, f32::max);
+                let combo_w = (widest + 36.0).min((width - 24.0).max(96.0));
+                let draw_remove = |ui: &mut Ui, action: &mut Option<Action>| {
                     let remove = Button::icon_only(Icon::Close, "Remove backup").height(26.0);
                     if ui
                         .add(remove)
@@ -515,66 +550,69 @@ fn backup_row(ui: &mut Ui, backup: &Backup, state: &State, now: i64) -> Option<A
                         )
                         .clicked()
                     {
-                        action = Some(Action::Remove);
+                        *action = Some(Action::Remove);
                     }
+                };
+                let draw_now = |ui: &mut Ui, action: &mut Option<Action>| {
                     let now_button = Button::new("Back up now").height(26.0);
                     if ui
                         .add_enabled(!state.running && !state.asked, now_button)
                         .on_disabled_hover_text("This backup is already running")
                         .clicked()
                     {
-                        action = Some(Action::Now);
+                        *action = Some(Action::Now);
                     }
-                    let mut every = backup.every;
-                    // Wide enough for the longest choice, so none is cut off.
-                    let widest = Every::ALL
-                        .iter()
-                        .map(|e| widgets::text_width(ui, e.label(), theme::regular(13.0)))
-                        .fold(0.0, f32::max);
+                };
+                let draw_combo = |ui: &mut Ui, every: &mut Every| {
                     egui::ComboBox::from_id_salt(("backup_every", backup.id))
-                        .width(widest + 36.0)
+                        .width(combo_w)
                         .selected_text(every.label())
                         .show_ui(ui, |ui| {
                             for choice in Every::ALL {
-                                ui.selectable_value(&mut every, choice, choice.label());
+                                ui.selectable_value(every, choice, choice.label());
                             }
                         })
                         .response
                         .accessible_name("Backup schedule");
-                    if every != backup.every {
-                        action = Some(Action::Every(every));
-                    }
-                    ui.add_space(8.0);
-                    ui.with_layout(Layout::left_to_right(Align::Center), |ui| {
-                        ui.add_space(2.0);
-                        if state.running {
-                            ui.add(widgets::Spinner::default().color(dot));
-                        } else {
-                            widgets::dot(ui, dot);
-                        }
-                        ui.add_space(6.0);
-                        ui.vertical(|ui| {
-                            ui.add_space(7.0);
-                            ui.spacing_mut().item_spacing.y = 2.0;
-                            let title = format!("{} to {}", backup.name(), backup.device);
-                            ui.add(
-                                egui::Label::new(RichText::new(title).font(theme::semibold(13.0)))
-                                    .truncate(),
-                            )
-                            .on_hover_text(details.join("\n"));
-                            ui.add(
-                                egui::Label::new(
-                                    RichText::new(status)
-                                        .font(theme::regular(11.5))
-                                        .color(color),
-                                )
-                                .truncate(),
-                            )
-                            .on_hover_text(details.join("\n"));
+                };
+                if reverse {
+                    draw_remove(ui, &mut action);
+                    draw_now(ui, &mut action);
+                    draw_combo(ui, &mut every);
+                } else {
+                    draw_combo(ui, &mut every);
+                    draw_now(ui, &mut action);
+                    draw_remove(ui, &mut action);
+                }
+                if every != backup.every {
+                    action = Some(Action::Every(every));
+                }
+            };
+            if stacked {
+                ui.set_width(width);
+                ui.horizontal(|ui| {
+                    ui.set_width(width);
+                    show_info(ui);
+                });
+                ui.add_space(6.0);
+                ui.horizontal_wrapped(|ui| {
+                    ui.spacing_mut().item_spacing = vec2(6.0, 4.0);
+                    show_controls(ui, false);
+                });
+            } else {
+                ui.allocate_ui_with_layout(
+                    vec2(width, ROW),
+                    Layout::right_to_left(Align::Center),
+                    |ui| {
+                        ui.spacing_mut().item_spacing.x = 6.0;
+                        show_controls(ui, true);
+                        ui.add_space(8.0);
+                        ui.with_layout(Layout::left_to_right(Align::Center), |ui| {
+                            show_info(ui);
                         });
-                    });
-                },
-            );
+                    },
+                );
+            }
         });
     action
 }

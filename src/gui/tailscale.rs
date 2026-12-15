@@ -366,10 +366,16 @@ impl Dialog {
                         .small()
                         .color(theme::MUTED),
                 );
-                ui.add(egui::Hyperlink::from_label_and_url(
-                    RichText::new(url).font(theme::mono(11.5)),
-                    url,
-                ));
+                ui.scope(|ui| {
+                    ui.set_max_width(ui.available_width());
+                    ui.add(
+                        egui::Hyperlink::from_label_and_url(
+                            RichText::new(url).font(theme::mono(11.5)),
+                            url,
+                        )
+                        .open_in_new_tab(true),
+                    );
+                });
             }
             if let Some(notice) = &self.notice {
                 ui.add_space(4.0);

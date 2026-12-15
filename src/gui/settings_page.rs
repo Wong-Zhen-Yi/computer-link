@@ -67,15 +67,7 @@ impl Gui {
 
         // Top page header bar.
         ui.horizontal(|ui| {
-            ui.vertical(|ui| {
-                ui.spacing_mut().item_spacing.y = 2.0;
-                ui.label(RichText::new("Settings").font(theme::semibold(18.0)));
-                ui.label(
-                    RichText::new("All Computer Link settings for this computer")
-                        .small()
-                        .color(theme::MUTED),
-                );
-            });
+            ui.set_width(ui.available_width());
             ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
                 if ui
                     .add(Button::new("Back").icon(Icon::Close).kind(Kind::Normal))
@@ -84,6 +76,20 @@ impl Gui {
                 {
                     self.settings_open = false;
                 }
+                ui.with_layout(Layout::left_to_right(Align::Center), |ui| {
+                    ui.vertical(|ui| {
+                        ui.spacing_mut().item_spacing.y = 2.0;
+                        ui.label(RichText::new("Settings").font(theme::semibold(18.0)));
+                        ui.add(
+                            egui::Label::new(
+                                RichText::new("All Computer Link settings for this computer")
+                                    .small()
+                                    .color(theme::MUTED),
+                            )
+                            .truncate(),
+                        );
+                    });
+                });
             });
         });
         ui.add_space(6.0);
@@ -102,33 +108,19 @@ impl Gui {
                     bottom: 4,
                 }))
                 .show(ui, |ui| {
-                    ui.spacing_mut().item_spacing.y = 4.0;
-                    for section in SettingsSection::ALL {
-                        let selected = self.settings_section == section;
-                        if nav_item(ui, section.label(), selected).clicked() {
-                            self.settings_section = section;
-                        }
-                    }
+                    egui::ScrollArea::vertical()
+                        .id_salt("settings_nav_scroll")
+                        .auto_shrink([false, true])
+                        .show(ui, |ui| {
+                            ui.spacing_mut().item_spacing.y = 4.0;
+                            for section in SettingsSection::ALL {
+                                let selected = self.settings_section == section;
+                                if nav_item(ui, section.label(), selected).clicked() {
+                                    self.settings_section = section;
+                                }
+                            }
+                        });
                 });
-        } else {
-            ui.horizontal_wrapped(|ui| {
-                ui.spacing_mut().item_spacing = vec2(6.0, 6.0);
-                for section in SettingsSection::ALL {
-                    let selected = self.settings_section == section;
-                    let kind = if selected {
-                        Kind::Primary
-                    } else {
-                        Kind::Normal
-                    };
-                    if ui
-                        .add(Button::new(section.label()).kind(kind).height(26.0))
-                        .clicked()
-                    {
-                        self.settings_section = section;
-                    }
-                }
-            });
-            ui.add_space(8.0);
         }
 
         egui::ScrollArea::vertical()
@@ -138,7 +130,28 @@ impl Gui {
                 let width = ui.available_width().min(CONTENT_MAX_WIDTH);
                 ui.vertical(|ui| {
                     ui.set_width(width);
+                    ui.set_max_width(width);
                     ui.spacing_mut().item_spacing.y = 12.0;
+
+                    if !wide {
+                        ui.horizontal_wrapped(|ui| {
+                            ui.spacing_mut().item_spacing = vec2(6.0, 6.0);
+                            for section in SettingsSection::ALL {
+                                let selected = self.settings_section == section;
+                                let kind = if selected {
+                                    Kind::Primary
+                                } else {
+                                    Kind::Normal
+                                };
+                                if ui
+                                    .add(Button::new(section.label()).kind(kind).height(26.0))
+                                    .clicked()
+                                {
+                                    self.settings_section = section;
+                                }
+                            }
+                        });
+                    }
 
                     let section = self.settings_section;
                     if section.shows(SettingsSection::Hosting) {

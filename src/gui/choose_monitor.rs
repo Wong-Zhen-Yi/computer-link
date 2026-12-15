@@ -51,7 +51,15 @@ impl Gui {
             .as_ref()
             .filter(|_| self.display_topology_for == target)
             .and_then(|state| state.pending.clone());
-        let sticky_h = if sticky.is_some() { 48.0 } else { 0.0 };
+        let sticky_h = if let Some(pending) = &sticky {
+            let mut h: f32 = if well.width() < 360.0 { 74.0 } else { 42.0 };
+            if !pending.detail.is_empty() {
+                h += 20.0;
+            }
+            h.min((well.height() * 0.45).max(42.0))
+        } else {
+            0.0
+        };
         let (sticky_rect, scroll_rect) = if sticky_h > 0.0 {
             let (top, bottom) = well.split_top_bottom_at_y(well.top() + sticky_h);
             (top, bottom)
@@ -64,7 +72,7 @@ impl Gui {
                     .max_rect(sticky_rect.shrink2(vec2(12.0, 0.0)))
                     .layout(egui::Layout::top_down(egui::Align::Min)),
             );
-            sticky_ui.set_clip_rect(sticky_rect);
+            sticky_ui.set_clip_rect(sticky_rect.intersect(sticky_ui.clip_rect()));
             sticky_ui.painter().rect_filled(sticky_rect, 0.0, theme::BG);
             sticky_ui.painter().hline(
                 sticky_rect.x_range(),
@@ -79,7 +87,7 @@ impl Gui {
                 .max_rect(scroll_rect.shrink2(vec2(12.0, 0.0)))
                 .layout(egui::Layout::top_down(egui::Align::Min)),
         );
-        child.set_clip_rect(scroll_rect);
+        child.set_clip_rect(scroll_rect.intersect(child.clip_rect()));
         child.spacing_mut().item_spacing = vec2(8.0, 8.0);
 
         // Wheel/scrollbar only — drag must rearrange monitors, not scroll the well.
@@ -106,7 +114,8 @@ impl Gui {
     ) {
         let busy = self.topology_command_running();
         let seconds = self.pending_seconds(pending);
-        ui.horizontal(|ui| {
+        ui.horizontal_wrapped(|ui| {
+            ui.spacing_mut().item_spacing = vec2(8.0, 4.0);
             let title = if pending.delayed {
                 format!("Switching preset in {seconds}s")
             } else {
@@ -139,7 +148,10 @@ impl Gui {
             });
         });
         if !pending.detail.is_empty() {
-            ui.label(RichText::new(&pending.detail).small().color(theme::MUTED));
+            ui.add(
+                egui::Label::new(RichText::new(&pending.detail).small().color(theme::MUTED))
+                    .truncate(),
+            );
         }
     }
 
@@ -343,7 +355,8 @@ impl Gui {
             );
         }
 
-        ui.horizontal(|ui| {
+        ui.horizontal_wrapped(|ui| {
+            ui.spacing_mut().item_spacing = vec2(8.0, 6.0);
             ui.add_enabled_ui(!topology_busy, |ui| {
                 if ui
                     .add(Button::new("Refresh").kind(Kind::Outline).height(28.0))
@@ -463,7 +476,8 @@ impl Gui {
             }
         }
 
-        ui.horizontal(|ui| {
+        ui.horizontal_wrapped(|ui| {
+            ui.spacing_mut().item_spacing = vec2(8.0, 6.0);
             ui.add_enabled_ui(editable && topology.presets.len() >= 2, |ui| {
                 if ui
                     .add(Button::new("Next preset").kind(Kind::Outline).height(28.0))
@@ -481,9 +495,10 @@ impl Gui {
                 }
             });
             if self.show_save_preset {
+                let input_w = 140.0_f32.min((ui.available_width() - 12.0).max(80.0));
                 ui.add(
                     egui::TextEdit::singleline(&mut self.save_preset_draft)
-                        .desired_width(140.0)
+                        .desired_width(input_w)
                         .hint_text("Preset name"),
                 );
                 let draft = self.save_preset_draft.trim().to_owned();
@@ -555,37 +570,11 @@ impl Gui {
             .corner_radius(CornerRadius::same(6))
             .inner_margin(egui::Margin::symmetric(10, 10))
             .show(ui, |ui| {
+                let card_w = ui.available_width();
+                ui.set_width(card_w);
+                ui.set_max_width(card_w);
                 ui.horizontal(|ui| {
-                    let number = if monitor.number > 0 {
-                        monitor.number
-                    } else {
-                        (index as u32).saturating_add(1)
-                    };
-                    ui.label(
-                        RichText::new(format!("{number}"))
-                            .font(theme::semibold(16.0))
-                            .color(theme::ACCENT),
-                    );
-                    ui.vertical(|ui| {
-                        ui.label(
-                            RichText::new(&monitor.label)
-                                .font(theme::semibold(12.5))
-                                .color(theme::TEXT),
-                        );
-                        let mut meta = String::new();
-                        if !monitor.connection.is_empty() {
-                            meta.push_str(&monitor.connection);
-                        }
-                        if monitor.primary {
-                            if !meta.is_empty() {
-                                meta.push_str(" · ");
-                            }
-                            meta.push_str("Primary");
-                        }
-                        if !meta.is_empty() {
-                            ui.label(RichText::new(meta).small().color(theme::MUTED));
-                        }
-                    });
+                    ui.set_width(ui.available_width());
                     ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                         let last_on = monitor.active && active_count <= 1;
                         let mut on = monitor.active;
@@ -624,6 +613,47 @@ impl Gui {
                                     DisplayCommand::Selection { paths },
                                 );
                             }
+                        });
+                        ui.with_layout(egui::Layout::left_to_right(egui::Align::Center), |ui| {
+                            let number = if monitor.number > 0 {
+                                monitor.number
+                            } else {
+                                (index as u32).saturating_add(1)
+                            };
+                            ui.label(
+                                RichText::new(format!("{number}"))
+                                    .font(theme::semibold(16.0))
+                                    .color(theme::ACCENT),
+                            );
+                            ui.vertical(|ui| {
+                                ui.add(
+                                    egui::Label::new(
+                                        RichText::new(&monitor.label)
+                                            .font(theme::semibold(12.5))
+                                            .color(theme::TEXT),
+                                    )
+                                    .truncate(),
+                                )
+                                .on_hover_text(&monitor.label);
+                                let mut meta = String::new();
+                                if !monitor.connection.is_empty() {
+                                    meta.push_str(&monitor.connection);
+                                }
+                                if monitor.primary {
+                                    if !meta.is_empty() {
+                                        meta.push_str(" · ");
+                                    }
+                                    meta.push_str("Primary");
+                                }
+                                if !meta.is_empty() {
+                                    ui.add(
+                                        egui::Label::new(
+                                            RichText::new(meta).small().color(theme::MUTED),
+                                        )
+                                        .truncate(),
+                                    );
+                                }
+                            });
                         });
                     });
                 });
@@ -1061,7 +1091,19 @@ fn paint_mode_combos<H: std::hash::Hash + Copy + std::fmt::Debug>(
     let resolutions = unique_resolutions(modes, &probe);
     let rates = rates_for(modes, width, height, &probe);
     let mut picked = None;
-    ui.horizontal(|ui| {
+    let stack = ui.available_width() < 300.0;
+    let res_w = if stack {
+        ui.available_width().min(180.0)
+    } else {
+        150.0_f32.min((ui.available_width() * 0.52).max(100.0))
+    };
+    let hz_w = if stack {
+        ui.available_width().min(140.0)
+    } else {
+        110.0_f32.min((ui.available_width() * 0.4).max(80.0))
+    };
+    let show_res = |ui: &mut Ui| -> Option<DisplayModeInfo> {
+        let mut res_picked = None;
         ui.vertical(|ui| {
             ui.label(RichText::new("Resolution").small().color(theme::MUTED));
             let mut picked_res: Option<(u32, u32)> = None;
@@ -1077,7 +1119,7 @@ fn paint_mode_combos<H: std::hash::Hash + Copy + std::fmt::Debug>(
                             ""
                         }
                     ))
-                    .width(150.0)
+                    .width(res_w)
                     .show_ui(ui, |ui| {
                         for mode in &resolutions {
                             let selected = mode.width == width && mode.height == height;
@@ -1098,7 +1140,7 @@ fn paint_mode_combos<H: std::hash::Hash + Copy + std::fmt::Debug>(
                     });
             });
             if let Some((picked_width, picked_height)) = picked_res {
-                picked = Some(
+                res_picked = Some(
                     rates_for(modes, picked_width, picked_height, &probe)
                         .into_iter()
                         .next()
@@ -1111,6 +1153,10 @@ fn paint_mode_combos<H: std::hash::Hash + Copy + std::fmt::Debug>(
                 );
             }
         });
+        res_picked
+    };
+    let show_hz = |ui: &mut Ui| -> Option<DisplayModeInfo> {
+        let mut hz_picked = None;
         ui.vertical(|ui| {
             ui.label(
                 RichText::new("Refresh rate · FPS limit")
@@ -1125,7 +1171,7 @@ fn paint_mode_combos<H: std::hash::Hash + Copy + std::fmt::Debug>(
                     } else {
                         "—".into()
                     })
-                    .width(110.0)
+                    .width(hz_w)
                     .show_ui(ui, |ui| {
                         for mode in &rates {
                             let current = rates
@@ -1146,7 +1192,7 @@ fn paint_mode_combos<H: std::hash::Hash + Copy + std::fmt::Debug>(
                     });
             });
             if let Some((picked_hz, interlaced)) = picked_hz {
-                picked = Some(DisplayModeInfo {
+                hz_picked = Some(DisplayModeInfo {
                     width,
                     height,
                     hz: picked_hz,
@@ -1154,7 +1200,25 @@ fn paint_mode_combos<H: std::hash::Hash + Copy + std::fmt::Debug>(
                 });
             }
         });
-    });
+        hz_picked
+    };
+    if stack {
+        if let Some(m) = show_res(ui) {
+            picked = Some(m);
+        }
+        if let Some(m) = show_hz(ui) {
+            picked = Some(m);
+        }
+    } else {
+        ui.horizontal(|ui| {
+            if let Some(m) = show_res(ui) {
+                picked = Some(m);
+            }
+            if let Some(m) = show_hz(ui) {
+                picked = Some(m);
+            }
+        });
+    }
     picked
 }
 
@@ -1601,7 +1665,9 @@ fn interactive_layout(ui: &mut Ui, rect: Rect, interact: LayoutInteract<'_>) -> 
             at.center().x - galley.size().x / 2.0,
             at.center().y - galley.size().y / 2.0,
         );
-        painter.galley(text_pos, galley, theme::TEXT);
+        painter
+            .with_clip_rect(at.shrink(2.0).intersect(painter.clip_rect()))
+            .galley(text_pos, galley, theme::TEXT);
 
         if can_drag
             && drag.is_none()

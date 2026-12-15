@@ -26,13 +26,13 @@ const RAIL_WIDTH: f32 = 256.0;
 /// Narrower than this, the sidebar folds into the main column.
 const SIDEBAR_FROM: f32 = 820.0;
 /// Minimum central width for the screen and the hardware column to sit side by side.
-const DASHBOARD_SPLIT_FROM: f32 = 660.0;
+const DASHBOARD_SPLIT_FROM: f32 = 700.0;
 /// The hardware column's narrowest width.
 const DASHBOARD_MIN_WIDTH: f32 = 264.0;
 /// Width the hardware column opens at when the window has room.
 const DASHBOARD_DEFAULT: f32 = 296.0;
 /// Room the hardware column always leaves for the screen beside it.
-const DASHBOARD_MIN_SCREEN: f32 = 360.0;
+const DASHBOARD_MIN_SCREEN: f32 = 420.0;
 const GAP: f32 = 10.0;
 const SESSION_ROW: f32 = 52.0;
 /// Extra height when a narrow session row puts its buttons under the name.
@@ -238,6 +238,24 @@ fn no_devices_yet(net: &Network) -> &'static str {
 
 impl Gui {
     pub(super) fn show(&mut self, ui: &mut Ui, _frame: &eframe::Frame) {
+        #[cfg(target_os = "linux")]
+        let launcher_xid = {
+            use winit::raw_window_handle::{HasWindowHandle, RawWindowHandle};
+            _frame
+                .window_handle()
+                .ok()
+                .and_then(|handle| match handle.as_raw() {
+                    RawWindowHandle::Xlib(handle) => handle.window.try_into().ok(),
+                    RawWindowHandle::Xcb(handle) => Some(handle.window.get()),
+                    _ => None,
+                })
+        };
+        #[cfg(not(target_os = "linux"))]
+        let launcher_xid = None;
+        self.show_with_xid(ui, launcher_xid);
+    }
+
+    fn show_with_xid(&mut self, ui: &mut Ui, launcher_xid: Option<u32>) {
         let ctx = ui.ctx().clone();
         let net = {
             let t = self.tailnet.lock().unwrap();
@@ -274,21 +292,6 @@ impl Gui {
                 self.select_device(first.node.short_name(), false);
             }
         }
-
-        #[cfg(target_os = "linux")]
-        let launcher_xid = {
-            use winit::raw_window_handle::{HasWindowHandle, RawWindowHandle};
-            _frame
-                .window_handle()
-                .ok()
-                .and_then(|handle| match handle.as_raw() {
-                    RawWindowHandle::Xlib(handle) => handle.window.try_into().ok(),
-                    RawWindowHandle::Xcb(handle) => Some(handle.window.get()),
-                    _ => None,
-                })
-        };
-        #[cfg(not(target_os = "linux"))]
-        let launcher_xid = None;
 
         let me = net
             .me
@@ -344,9 +347,11 @@ impl Gui {
                             Some(AppState::Ready | AppState::Busy | AppState::Checking)
                         );
                     // Only beside the sidebar: a folded window's full width would
-                    // otherwise squeeze the screen between 660 and 820.
+                    // otherwise squeeze the screen between 700 and 820.
                     if wide && width >= DASHBOARD_SPLIT_FROM {
-                        let widest = width - DASHBOARD_MIN_SCREEN;
+                        let widest = (width - DASHBOARD_MIN_SCREEN - GAP)
+                            .min(width * 0.45)
+                            .max(DASHBOARD_MIN_WIDTH);
                         egui::Panel::right("hardware_dashboard")
                             .resizable(widest > DASHBOARD_MIN_WIDTH + 8.0)
                             .default_size(DASHBOARD_DEFAULT.min(widest))
@@ -356,6 +361,7 @@ impl Gui {
                                 ..Margin::ZERO
                             }))
                             .show(ui, |ui| {
+                                ui.set_clip_rect(ui.max_rect().intersect(ui.clip_rect()));
                                 let controls = self.activity_stop.controls(&target);
                                 let mut fan_controls = self.fan_control.controls(&target);
                                 if let Some(event) = hardware::show(
@@ -380,6 +386,13 @@ impl Gui {
                                 }
                             });
                     }
+                    let workspace_rect = ui.available_rect_before_wrap();
+                    let mut workspace_ui = ui.new_child(
+                        egui::UiBuilder::new()
+                            .max_rect(workspace_rect)
+                            .layout(Layout::top_down(Align::Min)),
+                    );
+                    workspace_ui.set_clip_rect(workspace_rect.intersect(workspace_ui.clip_rect()));
                     if self.terminal.open {
                         let target = (!self.manual_target)
                             .then_some(self.selection.device.as_str())
@@ -387,13 +400,15 @@ impl Gui {
                                 net.devices.iter().find(|d| d.node.short_name() == name)
                             })
                             .map(|d| &d.node);
-                        self.terminal.show(ui, target);
+                        self.terminal.show(&mut workspace_ui, target);
                         return;
                     }
                     egui::ScrollArea::vertical()
                         .id_salt("workspace")
+                        .max_width(workspace_rect.width())
                         .auto_shrink(false)
-                        .show(ui, |ui| {
+                        .show(&mut workspace_ui, |ui| {
+                            ui.set_max_width(ui.available_width());
                             self.workspace(ui, &net, me, &host_transfers, wide, launcher_xid)
                         });
                 });
@@ -1490,7 +1505,7 @@ impl Gui {
             ) {
             (ui.available_height() - backups).max(240.0)
         } else {
-            screen::compact_height()
+            screen::compact_height(ui.available_width())
         };
         let why = match state {
             _ if target.is_empty() => "Select a device to see its screen".to_owned(),
@@ -1544,7 +1559,9 @@ impl Gui {
         widgets::surface()
             .inner_margin(Margin::symmetric(14, 10))
             .show(ui, |ui| {
-                ui.set_width(ui.available_width());
+                let inner_w = ui.available_width();
+                ui.set_width(inner_w);
+                ui.set_max_width(inner_w);
                 device_summary(ui, &target, manual, device, state, local);
                 ui.add_space(4.0);
                 widgets::rule(ui);
@@ -3276,9 +3293,12 @@ pub(super) fn codec_setting(ui: &mut Ui, label: &str, value: &mut String, candid
 /// Starts a new line unless `width` still fits on this one, so a label stays
 /// beside its control.
 fn keep_together(ui: &mut Ui, width: f32) {
+    let at_line_start = ui.cursor().min.x <= ui.max_rect().min.x + 1.0;
     if ui.available_size_before_wrap().x < width {
-        ui.end_row();
-    } else {
+        if !at_line_start {
+            ui.end_row();
+        }
+    } else if !at_line_start {
         ui.separator();
     }
 }
@@ -4018,5 +4038,168 @@ mod tests {
             desktop_primary(false, false, false),
             DesktopPrimary::Connect
         );
+    }
+
+    #[test]
+    fn all_screens_fit_all_form_factors_without_overlap_or_id_clashes() {
+        let form_factors: &[(&str, [f32; 2])] = &[
+            ("min_window", [560.0, 420.0]),
+            ("small_folded", [800.0, 600.0]),
+            ("narrow_sidebar", [900.0, 600.0]),
+            ("compact_laptop", [1024.0, 768.0]),
+            ("rbn_laptop_150pct", [1280.0, 720.0]),
+            ("laptop_1366", [1366.0, 768.0]),
+            ("desktop_1080p", [1920.0, 1080.0]),
+        ];
+
+        let me: Node = serde_json::from_value(serde_json::json!({
+            "HostName": "rbn",
+            "OS": "windows",
+            "Online": true,
+            "TailscaleIPs": ["100.126.31.26"]
+        }))
+        .unwrap();
+        let peer: Node = serde_json::from_value(serde_json::json!({
+            "HostName": "wong2014-ms-7d14",
+            "OS": "linux",
+            "Online": true,
+            "TailscaleIPs": ["100.86.235.83"]
+        }))
+        .unwrap();
+
+        for &(label, size) in form_factors {
+            let ctx = egui::Context::default();
+            theme::apply(&ctx);
+            let mut app = Gui::new(&eframe::CreationContext::_new_kittest(ctx.clone())).unwrap();
+            {
+                let mut t = app.tailnet.lock().unwrap();
+                t.me = Some(me.clone());
+                t.port = Some(app.remote_port);
+                t.devices = vec![
+                    Device {
+                        node: me.clone(),
+                        app: AppState::Ready,
+                        lan: None,
+                        commit: Some("10f91a2".into()),
+                        can_update: false,
+                        displays: crate::proto::HostDisplays::default(),
+                        choose_monitor: true,
+                    },
+                    Device {
+                        node: peer.clone(),
+                        app: AppState::Busy,
+                        lan: None,
+                        commit: Some("10f91a2".into()),
+                        can_update: true,
+                        displays: crate::proto::HostDisplays::default(),
+                        choose_monitor: true,
+                    },
+                ]
+                .into();
+            }
+            app.selection.device = "wong2014-ms-7d14".into();
+            let viewport = Rect::from_min_size(egui::Pos2::ZERO, Vec2::from(size));
+
+            let run_screen = |app: &mut Gui, screen_name: &str, frames: usize| {
+                let mut last_output = egui::FullOutput::default();
+                for _ in 0..frames {
+                    last_output = ctx.run_ui(
+                        egui::RawInput {
+                            screen_rect: Some(viewport),
+                            ..Default::default()
+                        },
+                        |ui| app.show_with_xid(ui, None),
+                    );
+                    last_output.textures_delta.clear();
+                }
+                for clipped in &last_output.shapes {
+                    if let egui::Shape::Text(text) = &clipped.shape {
+                        assert!(
+                            !text.galley.job.text.contains("Second use of widget ID"),
+                            "[{label} / {screen_name}] duplicate widget ID: {}",
+                            text.galley.job.text
+                        );
+                    }
+                    if clipped.clip_rect.is_positive() {
+                        assert!(
+                            clipped.clip_rect.right() <= viewport.right() + 2.0
+                                && clipped.clip_rect.bottom() <= viewport.bottom() + 2.0,
+                            "[{label} / {screen_name}] clipped rect {:?} overflowed viewport {:?}",
+                            clipped.clip_rect,
+                            viewport
+                        );
+                    }
+                }
+                last_output
+            };
+
+            // 1. Main workspace across all 4 Screen tabs.
+            for (tab_name, tab_mode) in [
+                ("preview", screen::ScreenMode::Preview),
+                ("transfers", screen::ScreenMode::Transfers),
+                ("choose_monitor", screen::ScreenMode::ChooseMonitor),
+                ("agents", screen::ScreenMode::Agents),
+            ] {
+                app.set_screen_mode_for("wong2014-ms-7d14", tab_mode);
+                let output = run_screen(&mut app, tab_name, 4);
+
+                // In split-dashboard form factors, verify workspace never paints over Hardware.
+                if size[0] >= SIDEBAR_FROM && (size[0] - RAIL_WIDTH - 28.0) >= DASHBOARD_SPLIT_FROM
+                {
+                    let hw_label_left = output.shapes.iter().find_map(|c| {
+                        if let egui::Shape::Text(t) = &c.shape
+                            && t.galley.job.text == "Hardware"
+                        {
+                            Some(t.pos.x)
+                        } else {
+                            None
+                        }
+                    });
+                    if let Some(hw_left) = hw_label_left {
+                        for clipped in &output.shapes {
+                            if let egui::Shape::Text(t) = &clipped.shape
+                                && matches!(
+                                    t.galley.job.text.as_str(),
+                                    "Connect over"
+                                        | "Local Wi-Fi (no Tailscale)"
+                                        | "Tailscale only"
+                                        | "Preview"
+                                        | "Transfers"
+                                        | "Choose Monitor"
+                                        | "Agents"
+                                )
+                            {
+                                let visible_right =
+                                    (t.pos.x + t.galley.size().x).min(clipped.clip_rect.right());
+                                assert!(
+                                    visible_right < hw_left - 4.0,
+                                    "[{label} / {tab_name}] workspace text '{}' (right={visible_right}) overlapped Hardware panel (left={hw_left})",
+                                    t.galley.job.text
+                                );
+                            }
+                        }
+                    }
+                }
+            }
+
+            // 2. Settings full-page view.
+            app.settings_open = true;
+            run_screen(&mut app, "settings", 3);
+            app.settings_open = false;
+
+            // 3. Terminal view.
+            app.terminal.open = true;
+            run_screen(&mut app, "terminal", 3);
+            app.terminal.open = false;
+
+            // 4. Floating dialogs (Power, Phone).
+            app.open_power_dialog("wong2014-ms-7d14".into(), None);
+            run_screen(&mut app, "power_modal", 3);
+            app.power_dialog = None;
+
+            app.phone_panel = Some(Default::default());
+            run_screen(&mut app, "phone_modal", 3);
+            app.phone_panel = None;
+        }
     }
 }

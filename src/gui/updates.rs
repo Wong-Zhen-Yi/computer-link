@@ -469,8 +469,11 @@ impl Gui {
             ui.add(egui::Label::new(RichText::new(text).color(theme::FAINT)).truncate())
         };
         let busy = |ui: &mut Ui, text: &str| {
-            ui.add(widgets::Spinner::default());
-            status(ui, text)
+            ui.horizontal(|ui| {
+                ui.add(widgets::Spinner::default());
+                status(ui, text)
+            })
+            .inner
         };
         match &self.updates {
             Updates::Idle => {
