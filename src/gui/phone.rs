@@ -164,10 +164,10 @@ impl Gui {
                     }
                 }
                 None => {
-                    ui.horizontal(|ui| {
+                    ui.horizontal_wrapped(|ui| {
                         ui.add(widgets::Spinner::default());
                         let text = "Waiting for the phone power service and Tailscale…";
-                        ui.label(RichText::new(text).color(theme::MUTED));
+                        ui.add(egui::Label::new(RichText::new(text).color(theme::MUTED)).wrap());
                     });
                 }
             }

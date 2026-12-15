@@ -24,7 +24,7 @@ type DirResult = Result<crate::transfer::DirectoryListing>;
 
 pub(super) const FILE_ROW_HEIGHT: f32 = 27.0;
 pub(super) const PANE_GAP: f32 = 10.0;
-pub(super) const STACK_BELOW: f32 = 560.0;
+pub(super) const STACK_BELOW: f32 = 740.0;
 pub(super) const ACTIVITY_ROW_HEIGHT: f32 = 111.0;
 pub(super) const SPEED_PRESETS_MBPS: &[f64] = &[5.0, 10.0, 25.0, 50.0, 100.0];
 pub(super) const DRAG_THRESHOLD_PX: f32 = 4.0;

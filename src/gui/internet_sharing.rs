@@ -118,7 +118,8 @@ impl Sharing {
                     ui.set_width(ui.available_width());
                     for port in &self.ports {
                         let mut enabled = port.shared;
-                        ui.horizontal(|ui| {
+                        ui.horizontal_wrapped(|ui| {
+                            ui.spacing_mut().item_spacing = egui::vec2(8.0, 4.0);
                             if ui
                                 .add_enabled(!busy, widgets::switch(&mut enabled, &port.name))
                                 .on_disabled_hover_text("Updating internet sharing…")

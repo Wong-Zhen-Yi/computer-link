@@ -201,7 +201,7 @@ fn body(
     } else {
         ACTIVITY_RESERVE
     };
-    let reserve = lower_reserve.min(available);
+    let reserve = lower_reserve.min((available * 0.55).max(0.0));
     let cap = (available - reserve).max(0.0);
     let mut fan_event = None;
     let output = egui::ScrollArea::vertical()
@@ -501,11 +501,16 @@ fn headline_with_inline_fans(
         lines.join("\n")
     };
 
+    let split_controls = any_controllable && ui.available_width() < 290.0;
+    if split_controls {
+        headline(ui, title, right, right_color).on_hover_text(title_tip);
+    }
+
     ui.horizontal(|ui| {
         ui.set_width(ui.available_width());
         ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
             ui.spacing_mut().item_spacing.x = 6.0;
-            if !right.is_empty() {
+            if !split_controls && !right.is_empty() {
                 ui.label(
                     RichText::new(right)
                         .font(theme::mono(12.0))
@@ -591,12 +596,20 @@ fn headline_with_inline_fans(
                 .on_hover_text(&tip);
             }
 
-            ui.with_layout(Layout::left_to_right(Align::Center), |ui| {
-                ui.add(
-                    egui::Label::new(RichText::new(title).font(theme::semibold(13.0))).truncate(),
-                )
-                .on_hover_text(title_tip);
-            });
+            if split_controls {
+                ui.with_layout(Layout::left_to_right(Align::Center), |ui| {
+                    ui.label(RichText::new("Fan").small().color(theme::MUTED))
+                        .on_hover_text(&tip);
+                });
+            } else {
+                ui.with_layout(Layout::left_to_right(Align::Center), |ui| {
+                    ui.add(
+                        egui::Label::new(RichText::new(title).font(theme::semibold(13.0)))
+                            .truncate(),
+                    )
+                    .on_hover_text(title_tip);
+                });
+            }
         });
     });
 
@@ -953,17 +966,20 @@ fn activity_header(ui: &mut Ui, cols: &ActivityColumns, height: f32) {
     );
 
     let font = theme::semibold(10.5);
-    let paint_left = |text: &str, left: f32| {
-        let g = painter.layout_no_wrap(text.to_owned(), font.clone(), theme::MUTED);
-        let p = pos2(left, rect.center().y - g.size().y / 2.0);
-        painter.galley(p, g, theme::MUTED);
-    };
     let paint_right = |text: &str, right: f32| {
         let g = painter.layout_no_wrap(text.to_owned(), font.clone(), theme::MUTED);
         let p = pos2(right - g.size().x, rect.center().y - g.size().y / 2.0);
         painter.galley(p, g, theme::MUTED);
     };
-    paint_left("Process", rect.left() + cols.pad);
+    widgets::text(
+        painter,
+        pos2(rect.left() + cols.pad, rect.center().y),
+        egui::Align2::LEFT_CENTER,
+        "Process",
+        font.clone(),
+        theme::MUTED,
+        (cols.name_w - cols.pad * 2.0).max(0.0),
+    );
     paint_right("CPU", x2 - cols.pad);
     paint_right("Memory", x3 - cols.pad);
 }
@@ -1258,8 +1274,8 @@ fn drive_block(ui: &mut Ui, drive: &Drive) {
 }
 
 fn network(ui: &mut Ui, snap: &Snapshot) {
-    ui.horizontal(|ui| {
-        ui.spacing_mut().item_spacing.x = 16.0;
+    ui.horizontal_wrapped(|ui| {
+        ui.spacing_mut().item_spacing = vec2(12.0, 4.0);
         rate(ui, Icon::Down, "Down", snap.net_down);
         rate(ui, Icon::Up, "Up", snap.net_up);
     });
@@ -1313,18 +1329,21 @@ fn fan_line(fans: &[Fan]) -> Option<String> {
 fn headline(ui: &mut Ui, title: &str, right: &str, right_color: Color32) -> egui::Response {
     ui.horizontal(|ui| {
         ui.set_width(ui.available_width());
-        let title = RichText::new(title).font(theme::semibold(13.0));
-        let response = ui.add(egui::Label::new(title).truncate());
-        if !right.is_empty() {
-            ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+        ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+            if !right.is_empty() {
                 ui.label(
                     RichText::new(right)
                         .font(theme::mono(12.0))
                         .color(right_color),
                 );
-            });
-        }
-        response
+            }
+            ui.with_layout(Layout::left_to_right(Align::Center), |ui| {
+                let title = RichText::new(title).font(theme::semibold(13.0));
+                ui.add(egui::Label::new(title).truncate())
+            })
+            .inner
+        })
+        .inner
     })
     .inner
 }
@@ -1332,20 +1351,25 @@ fn headline(ui: &mut Ui, title: &str, right: &str, right_color: Color32) -> egui
 fn figures(ui: &mut Ui, left: &str, right: &str) {
     ui.horizontal(|ui| {
         ui.set_width(ui.available_width());
-        ui.label(
-            RichText::new(left)
-                .font(theme::mono(12.5))
-                .color(theme::TEXT),
-        );
-        if !right.is_empty() {
-            ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+        ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+            if !right.is_empty() {
                 ui.label(
                     RichText::new(right)
                         .font(theme::mono(12.0))
                         .color(theme::MUTED),
                 );
+            }
+            ui.with_layout(Layout::left_to_right(Align::Center), |ui| {
+                ui.add(
+                    egui::Label::new(
+                        RichText::new(left)
+                            .font(theme::mono(12.5))
+                            .color(theme::TEXT),
+                    )
+                    .truncate(),
+                );
             });
-        }
+        });
     });
 }
 
@@ -2378,6 +2402,137 @@ mod tests {
         assert!(
             (widths.last().unwrap() - widths[0]).abs() < 1.0,
             "hardware right panel expanded across frames: {widths:?}"
+        );
+    }
+
+    #[test]
+    fn hardware_panel_stays_stable_with_long_gpu_drive_and_fan_names() {
+        let ctx = egui::Context::default();
+        theme::apply(&ctx);
+        let snap = hardware::Snapshot {
+            cpu_percent: Some(42),
+            cpu_celsius: Some(59),
+            cpu_ghz: Some(4.85),
+            memory_used: Some(12 << 30),
+            memory_total: Some(16 << 30),
+            uptime_secs: Some(5400),
+            net_down: Some(1024.0 * 1024.0 * 1024.0),
+            net_up: Some(512.0 * 1024.0 * 1024.0),
+            gpus: vec![hardware::Gpu {
+                name: "NVIDIA GeForce RTX 3060 Laptop GPU".into(),
+                percent: Some(68),
+                celsius: Some(64),
+                memory_used: Some(4 << 30),
+                memory_total: Some(12 << 30),
+                watts: Some(115.0),
+            }],
+            drives: vec![hardware::Drive {
+                mount: "/mnt/sata-ssd/media-and-backups-volume".into(),
+                disk: "nvme0n1p2".into(),
+                used: 820 << 30,
+                total: 915 << 30,
+                celsius: Some(41),
+            }],
+            processes: vec![HostProcess {
+                pid: 4242,
+                name: "very-long-application-process-name.exe".into(),
+                cpu_percent: Some(18),
+                memory: 2450 << 20,
+                own: false,
+            }],
+            fan_controls: vec![
+                HostFanControl {
+                    id: "nvml:0:0".into(),
+                    label: "NVIDIA GeForce RTX 3060 Fan 1".into(),
+                    rpm: Some(1820),
+                    percent: Some(55),
+                    min_rpm: Some(0),
+                    max_rpm: Some(3000),
+                    controllable: true,
+                    mode: FanMode::Auto,
+                    target_percent: None,
+                },
+                HostFanControl {
+                    id: "hwmon:case1".into(),
+                    label: "Front Intake Radiator Fan Controller #1".into(),
+                    rpm: Some(1150),
+                    percent: Some(65),
+                    min_rpm: Some(400),
+                    max_rpm: Some(2000),
+                    controllable: true,
+                    mode: FanMode::Manual,
+                    target_percent: Some(65),
+                },
+            ],
+            ..hardware::Snapshot::default()
+        };
+        let (load, hardware, activity, fans, activity_precision) = snap.to_host();
+        let reading = load::Reading {
+            load,
+            hardware,
+            activity,
+            fans,
+            activity_precision,
+        };
+        let controls = ActivityControls {
+            confirm: None,
+            busy: false,
+            error: None,
+        };
+        let mut drafts = HashMap::new();
+        let mut widths = Vec::new();
+        for _ in 0..10 {
+            let mut fan_controls = FanControls {
+                busy: false,
+                error: None,
+                drafts: &mut drafts,
+            };
+            let mut panel_w = 0.0;
+            let mut output = ctx.run_ui(
+                egui::RawInput {
+                    screen_rect: Some(egui::Rect::from_min_size(
+                        egui::Pos2::ZERO,
+                        vec2(1280.0, 720.0),
+                    )),
+                    ..Default::default()
+                },
+                |ui| {
+                    egui::CentralPanel::default().show(ui, |ui| {
+                        let width = ui.available_width();
+                        let widest = (width - 420.0 - 10.0).min(width * 0.45).max(264.0);
+                        let resp = egui::Panel::right("hardware_dashboard")
+                            .resizable(widest > 264.0 + 8.0)
+                            .default_size(296.0_f32.min(widest))
+                            .size_range(264.0..=widest)
+                            .frame(egui::Frame::new().outer_margin(Margin {
+                                left: 10,
+                                ..Margin::ZERO
+                            }))
+                            .show(ui, |ui| {
+                                show(
+                                    ui,
+                                    "wong2014-ms-7d14",
+                                    Some(&reading),
+                                    true,
+                                    &controls,
+                                    &mut fan_controls,
+                                );
+                            });
+                        panel_w = resp.response.rect.width();
+                    });
+                },
+            );
+            output.textures_delta.clear();
+            widths.push(panel_w);
+        }
+        assert!(
+            (widths.last().unwrap() - widths[0]).abs() < 1.0,
+            "hardware panel expanded with long names: {widths:?}"
+        );
+        assert!(
+            *widths.last().unwrap() <= 310.0,
+            "hardware panel should stay near default 296px, got {:?}",
+            widths.last()
         );
     }
 }

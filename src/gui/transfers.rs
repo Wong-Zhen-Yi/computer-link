@@ -46,7 +46,7 @@ impl Gui {
                 .max_rect(well)
                 .layout(Layout::top_down(Align::Min)),
         );
-        child.set_clip_rect(well);
+        child.set_clip_rect(well.intersect(child.clip_rect()));
         let ui = &mut child;
 
         let active =
@@ -107,13 +107,14 @@ impl Gui {
                         &mut self.speed_limit_input,
                     );
                     if active > 0 {
-                        ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                        ui.horizontal(|ui| {
+                            ui.spacing_mut().item_spacing.x = 4.0;
+                            widgets::icon(ui, Icon::Upload, 14.0, theme::MUTED);
                             ui.label(
                                 RichText::new(format!("{active} active"))
                                     .font(theme::mono(11.5))
                                     .color(theme::MUTED),
                             );
-                            widgets::icon(ui, Icon::Upload, 14.0, theme::MUTED);
                         });
                     }
                 });
@@ -375,7 +376,7 @@ fn drop_zone_card(
                         .min(ui.available_width());
                 ui.allocate_ui_with_layout(
                     vec2(row_w, 28.0),
-                    Layout::left_to_right(Align::Center),
+                    Layout::left_to_right(Align::Center).with_main_wrap(true),
                     |ui| {
                         ui.spacing_mut().item_spacing = vec2(8.0, 6.0);
                         if ui

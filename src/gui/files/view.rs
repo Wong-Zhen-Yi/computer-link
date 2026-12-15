@@ -255,9 +255,10 @@ impl Gui {
 
         // Top bar: Back + title + status pill + one-click Sync + More… on the left, connection summary on the right.
         let total_width = ui.available_width();
-        ui.horizontal(|ui| {
+        let wide_toolbar = total_width >= 960.0;
+        ui.horizontal_wrapped(|ui| {
             ui.set_width(total_width);
-            ui.spacing_mut().item_spacing.x = 8.0;
+            ui.spacing_mut().item_spacing = vec2(8.0, 6.0);
             if ui
                 .add(Button::new("← Back").kind(Kind::Ghost).height(28.0))
                 .on_hover_text("Return to device view (Esc)")
@@ -432,37 +433,58 @@ impl Gui {
                     }
                 });
             }
-            ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                ui.spacing_mut().item_spacing.x = 8.0;
+            let (route_fg, route_bg) = if route_label == "LAN" {
+                (theme::GREEN, theme::GREEN_SOFT)
+            } else {
+                (theme::MUTED, theme::RAISED)
+            };
+            if wide_toolbar {
+                ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                    ui.spacing_mut().item_spacing.x = 8.0;
+                    if ui
+                        .add(Button::icon_only(Icon::Close, "Close file browser").height(26.0))
+                        .clicked()
+                    {
+                        close_browser = true;
+                    }
+                    widgets::pill(ui, route_label, route_fg, route_bg);
+                    ui.add(
+                        egui::Label::new(
+                            RichText::new(format!("{me}  ←→  {device}"))
+                                .font(theme::regular(12.5))
+                                .color(theme::MUTED),
+                        )
+                        .truncate(),
+                    );
+                });
+            } else {
+                widgets::pill(ui, route_label, route_fg, route_bg);
+                ui.add(
+                    egui::Label::new(
+                        RichText::new(format!("{me}  ←→  {device}"))
+                            .font(theme::regular(12.5))
+                            .color(theme::MUTED),
+                    )
+                    .truncate(),
+                );
                 if ui
                     .add(Button::icon_only(Icon::Close, "Close file browser").height(26.0))
                     .clicked()
                 {
                     close_browser = true;
                 }
-                let (route_fg, route_bg) = if route_label == "LAN" {
-                    (theme::GREEN, theme::GREEN_SOFT)
-                } else {
-                    (theme::MUTED, theme::RAISED)
-                };
-                widgets::pill(ui, route_label, route_fg, route_bg);
-                ui.label(
-                    RichText::new(format!("{me}  ←→  {device}"))
-                        .font(theme::regular(12.5))
-                        .color(theme::MUTED),
-                );
-            });
+            }
         });
         ui.add_space(10.0);
 
         // Reserve space at the bottom for the Queue card.
         let transfer_count = self.sessions.iter().filter(|s| s.is_transfer()).count();
         let queue_height = if transfer_count == 0 {
-            82.0
+            96.0
         } else {
             46.0 + transfer_count.min(2) as f32 * ACTIVITY_ROW_HEIGHT
         };
-        let queue_height = queue_height.min((ui.available_height() * 0.45).max(82.0));
+        let queue_height = queue_height.min((ui.available_height() * 0.45).max(96.0));
         let panes_view_height = (ui.available_height() - queue_height - 12.0).max(80.0);
         let panes_height = panes_view_height.max(285.0);
         if let Some(browser) = &mut self.two_pane {
@@ -987,18 +1009,6 @@ pub(super) fn show_pane(
             .show(ui, |ui| {
                 ui.horizontal(|ui| {
                     ui.set_width(ui.available_width());
-                    ui.spacing_mut().item_spacing.x = 6.0;
-                    ui.label(
-                        RichText::new(title)
-                            .font(theme::semibold(13.0))
-                            .color(theme::TEXT),
-                    );
-                    ui.label(RichText::new(subtitle).small().color(theme::MUTED));
-                    if let Some((ref label, ref full_path)) = active_drive_label {
-                        widgets::pill(ui, label, theme::ACCENT, theme::ACCENT_SOFT)
-                            .on_hover_text(format!("Current drive: {full_path}"));
-                    }
-
                     ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
                         ui.spacing_mut().item_spacing.x = 2.0;
                         let refresh =
@@ -1033,6 +1043,33 @@ pub(super) fn show_pane(
                         {
                             nav = Some(Navigation::to(parent));
                         }
+                        ui.add_space(4.0);
+                        ui.with_layout(Layout::left_to_right(Align::Center), |ui| {
+                            ui.set_clip_rect(ui.max_rect().intersect(ui.clip_rect()));
+                            ui.spacing_mut().item_spacing.x = 6.0;
+                            ui.add(
+                                egui::Label::new(
+                                    RichText::new(title)
+                                        .font(theme::semibold(13.0))
+                                        .color(theme::TEXT),
+                                )
+                                .truncate(),
+                            );
+                            if ui.available_width() > 60.0 {
+                                ui.add(
+                                    egui::Label::new(
+                                        RichText::new(subtitle).small().color(theme::MUTED),
+                                    )
+                                    .truncate(),
+                                );
+                            }
+                            if let Some((ref label, ref full_path)) = active_drive_label
+                                && ui.available_width() > 54.0
+                            {
+                                widgets::pill(ui, label, theme::ACCENT, theme::ACCENT_SOFT)
+                                    .on_hover_text(format!("Current drive: {full_path}"));
+                            }
+                        });
                     });
                 });
             });
@@ -1647,12 +1684,6 @@ pub(super) fn show_pane(
                             count_text
                         }
                     };
-                    ui.add(
-                        egui::Label::new(RichText::new(&footer).small().color(theme::MUTED))
-                            .truncate(),
-                    )
-                    .on_hover_text(&footer);
-
                     ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
                         let transfer_ready = can_transfer && sel_count > 0 && destination.is_some();
                         let transfer_kind = if sel_count > 0 {
@@ -1701,6 +1732,15 @@ pub(super) fn show_pane(
                                 }
                             }
                         }
+                        ui.with_layout(Layout::left_to_right(Align::Center), |ui| {
+                            ui.add(
+                                egui::Label::new(
+                                    RichText::new(&footer).small().color(theme::MUTED),
+                                )
+                                .truncate(),
+                            )
+                            .on_hover_text(&footer);
+                        });
                     });
                 });
             });
@@ -2109,7 +2149,8 @@ fn paint_file_row(
             .map(|t| widgets::text_width(ui, t, theme::semibold(11.0)) + 10.0)
             .unwrap_or(0.0)
     };
-    let max_name_w = (name_limit - name_left - tag_w - 8.0).max(24.0);
+    let avail_name_area = (name_limit - name_left).max(0.0);
+    let max_name_w = (avail_name_area - tag_w - 8.0).max(avail_name_area.min(24.0));
     let name_color = if dimmed { theme::MUTED } else { theme::TEXT };
     let name_rect = widgets::text(
         painter,
@@ -2120,13 +2161,16 @@ fn paint_file_row(
         name_color,
         max_name_w,
     );
-    if draw_check {
+    let tag_avail = (name_limit - (name_rect.right() + 6.0)).max(0.0);
+    if draw_check && tag_avail >= 14.0 {
         let check_rect = Rect::from_center_size(
             pos2(name_rect.right() + 10.0, rect.center().y),
             Vec2::splat(12.0),
         );
         widgets::paint_icon(painter, check_rect, Icon::Check, theme::GREEN);
-    } else if let Some(tag) = tag_text {
+    } else if let Some(tag) = tag_text
+        && tag_avail >= 24.0
+    {
         widgets::text(
             painter,
             pos2(name_rect.right() + 6.0, rect.center().y),
@@ -2134,7 +2178,7 @@ fn paint_file_row(
             tag,
             theme::semibold(11.0),
             tag_color,
-            tag_w,
+            tag_w.min(tag_avail),
         );
     }
 

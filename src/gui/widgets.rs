@@ -537,6 +537,7 @@ pub fn segmented<T: PartialEq + Copy>(
 }
 
 /// A row of mutually exclusive choices where individual options may be disabled.
+/// Wraps into multiple rows when the options are wider than `ui.available_width()`.
 pub fn segmented_options<T: PartialEq + Copy>(
     ui: &mut Ui,
     value: &mut T,
@@ -545,6 +546,8 @@ pub fn segmented_options<T: PartialEq + Copy>(
 ) {
     let font = theme::regular(12.5);
     let badge_font = theme::mono(10.5);
+    let avail = ui.available_width().max(64.0);
+    let max_inner = (avail - 4.0).max(60.0);
     let widths: Vec<(f32, f32)> = options
         .iter()
         .map(|option| {
@@ -556,11 +559,35 @@ pub fn segmented_options<T: PartialEq + Copy>(
                 })
                 .unwrap_or(0.0);
             let extra = if badge_w > 0.0 { badge_w + 6.0 } else { 0.0 };
-            (label_w + extra + 22.0, badge_w)
+            ((label_w + extra + 22.0).min(max_inner), badge_w)
         })
         .collect();
-    let size = vec2(widths.iter().map(|(w, _)| *w).sum::<f32>() + 4.0, 30.0);
-    let (outer, outer_response) = ui.allocate_exact_size(size, Sense::hover());
+
+    // Pack segments into rows so the control never exceeds available_width().
+    let mut rows: Vec<Vec<usize>> = Vec::new();
+    let mut row_widths: Vec<f32> = Vec::new();
+    for (i, &(w, _)) in widths.iter().enumerate() {
+        let fits_current = row_widths
+            .last()
+            .is_some_and(|&current| current + w <= max_inner + 0.5);
+        if fits_current {
+            rows.last_mut().unwrap().push(i);
+            *row_widths.last_mut().unwrap() += w;
+        } else {
+            rows.push(vec![i]);
+            row_widths.push(w);
+        }
+    }
+
+    let row_h = 26.0;
+    let row_gap = 2.0;
+    let outer_w = row_widths.iter().copied().fold(0.0_f32, f32::max) + 4.0;
+    let outer_h = if rows.is_empty() {
+        30.0
+    } else {
+        rows.len() as f32 * row_h + rows.len().saturating_sub(1) as f32 * row_gap + 4.0
+    };
+    let (outer, outer_response) = ui.allocate_exact_size(vec2(outer_w, outer_h), Sense::hover());
     // Key segments off this row's allocated id so two rows that share a
     // label (both have "Auto") do not trip egui's duplicate-id overlay.
     let group_id = outer_response.id;
@@ -571,106 +598,118 @@ pub fn segmented_options<T: PartialEq + Copy>(
         Stroke::new(1.0, theme::CONTROL_BORDER),
         StrokeKind::Inside,
     );
-    let mut x = outer.left() + 2.0;
-    for (i, (option, (width, badge_w))) in options.iter().zip(widths).enumerate() {
-        let rect = Rect::from_min_size(pos2(x, outer.top() + 2.0), vec2(width, 26.0));
-        x += width;
-        let enabled = ui.is_enabled() && option.enabled;
-        let sense = if enabled {
-            Sense::click()
-        } else {
-            Sense::hover()
-        };
-        let response = ui.interact(rect, group_id.with(i), sense);
-        if enabled && response.clicked() {
-            *value = option.value;
-        }
-        let selected = *value == option.value;
-        let access_name = if group.is_empty() {
-            option.label.to_owned()
-        } else {
-            format!("{group}: {}", option.label)
-        };
-        response.widget_info(|| {
-            WidgetInfo::selected(Role::RadioButton, enabled, selected, access_name.clone())
-        });
-        if selected || (enabled && (response.hovered() || response.has_focus())) {
-            let fill = if !enabled {
-                theme::BG
+    for (row_idx, row) in rows.iter().enumerate() {
+        let mut x = outer.left() + 2.0;
+        let y = outer.top() + 2.0 + row_idx as f32 * (row_h + row_gap);
+        for &i in row {
+            let option = &options[i];
+            let (width, badge_w) = widths[i];
+            let rect = Rect::from_min_size(pos2(x, y), vec2(width, row_h));
+            x += width;
+            let enabled = ui.is_enabled() && option.enabled;
+            let sense = if enabled {
+                Sense::click()
+            } else {
+                Sense::hover()
+            };
+            let response = ui.interact(rect, group_id.with(i), sense);
+            if enabled && response.clicked() {
+                *value = option.value;
+            }
+            let selected = *value == option.value;
+            let access_name = if group.is_empty() {
+                option.label.to_owned()
+            } else {
+                format!("{group}: {}", option.label)
+            };
+            response.widget_info(|| {
+                WidgetInfo::selected(Role::RadioButton, enabled, selected, access_name.clone())
+            });
+            if selected || (enabled && (response.hovered() || response.has_focus())) {
+                let fill = if !enabled {
+                    theme::BG
+                } else if selected {
+                    theme::HOVER
+                } else {
+                    theme::RAISED
+                };
+                let line = if selected {
+                    theme::CONTROL_BORDER
+                } else {
+                    theme::LINE_STRONG
+                };
+                ui.painter().rect(
+                    rect,
+                    CornerRadius::same(6),
+                    fill,
+                    Stroke::new(1.0, line),
+                    StrokeKind::Inside,
+                );
+            }
+            if enabled && response.has_focus() {
+                ui.painter().rect_stroke(
+                    rect.expand(1.0),
+                    CornerRadius::same(7),
+                    Stroke::new(2.0, theme::ACCENT),
+                    StrokeKind::Outside,
+                );
+            }
+            let text_color = if !enabled {
+                theme::FAINT
             } else if selected {
-                theme::HOVER
+                theme::TEXT
             } else {
-                theme::RAISED
+                theme::MUTED
             };
-            let line = if selected {
-                theme::CONTROL_BORDER
+            if let Some((badge_text, badge_fg, badge_bg)) = option.badge {
+                let max_label_w = (rect.width() - badge_w - 20.0).max(0.0);
+                let label_w = text_width(ui, option.label, font.clone())
+                    .ceil()
+                    .min(max_label_w);
+                let content_w = label_w + 6.0 + badge_w;
+                let start_x = rect.center().x - content_w / 2.0;
+                text(
+                    ui.painter(),
+                    pos2(start_x, rect.center().y),
+                    Align2::LEFT_CENTER,
+                    option.label,
+                    font.clone(),
+                    text_color,
+                    max_label_w,
+                );
+                let badge_rect = Rect::from_center_size(
+                    pos2(start_x + label_w + 6.0 + badge_w / 2.0, rect.center().y),
+                    vec2(badge_w, 16.0),
+                );
+                ui.painter()
+                    .rect_filled(badge_rect, CornerRadius::same(8), badge_bg);
+                ui.painter().text(
+                    badge_rect.center(),
+                    Align2::CENTER_CENTER,
+                    badge_text,
+                    badge_font.clone(),
+                    badge_fg,
+                );
             } else {
-                theme::LINE_STRONG
-            };
-            ui.painter().rect(
-                rect,
-                CornerRadius::same(6),
-                fill,
-                Stroke::new(1.0, line),
-                StrokeKind::Inside,
-            );
-        }
-        if enabled && response.has_focus() {
-            ui.painter().rect_stroke(
-                rect.expand(1.0),
-                CornerRadius::same(7),
-                Stroke::new(2.0, theme::ACCENT),
-                StrokeKind::Outside,
-            );
-        }
-        let text_color = if !enabled {
-            theme::FAINT
-        } else if selected {
-            theme::TEXT
-        } else {
-            theme::MUTED
-        };
-        if let Some((badge_text, badge_fg, badge_bg)) = option.badge {
-            let label_w = text_width(ui, option.label, font.clone()).ceil();
-            let content_w = label_w + 6.0 + badge_w;
-            let start_x = rect.center().x - content_w / 2.0;
-            ui.painter().text(
-                pos2(start_x, rect.center().y),
-                Align2::LEFT_CENTER,
-                option.label,
-                font.clone(),
-                text_color,
-            );
-            let badge_rect = Rect::from_center_size(
-                pos2(start_x + label_w + 6.0 + badge_w / 2.0, rect.center().y),
-                vec2(badge_w, 16.0),
-            );
-            ui.painter()
-                .rect_filled(badge_rect, CornerRadius::same(8), badge_bg);
-            ui.painter().text(
-                badge_rect.center(),
-                Align2::CENTER_CENTER,
-                badge_text,
-                badge_font.clone(),
-                badge_fg,
-            );
-        } else {
-            ui.painter().text(
-                rect.center(),
-                Align2::CENTER_CENTER,
-                option.label,
-                font.clone(),
-                text_color,
-            );
-        }
-        if enabled {
-            response
-                .on_hover_text(option.hint)
-                .on_hover_cursor(CursorIcon::PointingHand);
-        } else {
-            response
-                .on_hover_text(option.disabled_hint)
-                .on_disabled_hover_text(option.disabled_hint);
+                text(
+                    ui.painter(),
+                    rect.center(),
+                    Align2::CENTER_CENTER,
+                    option.label,
+                    font.clone(),
+                    text_color,
+                    (rect.width() - 12.0).max(0.0),
+                );
+            }
+            if enabled {
+                response
+                    .on_hover_text(option.hint)
+                    .on_hover_cursor(CursorIcon::PointingHand);
+            } else {
+                response
+                    .on_hover_text(option.disabled_hint)
+                    .on_disabled_hover_text(option.disabled_hint);
+            }
         }
     }
 }
@@ -808,12 +847,24 @@ pub fn dialog<R>(
     width: f32,
     add: impl FnOnce(&mut Ui) -> R,
 ) -> (R, bool) {
+    let screen = ctx.content_rect();
+    let max_w = (screen.width() - 72.0).max(240.0).min(width);
+    let max_h = (screen.height() - 64.0).max(180.0);
     let response = egui::Modal::new(egui::Id::unique(id))
         .frame(dialog_frame())
         .show(ctx, |ui| {
-            ui.set_width((ctx.content_rect().width() - 72.0).clamp(280.0, width));
+            ui.set_width(max_w);
+            ui.set_max_width(max_w);
             ui.spacing_mut().item_spacing.y = 6.0;
-            add(ui)
+            egui::ScrollArea::vertical()
+                .id_salt((id, "dialog_scroll"))
+                .max_height(max_h)
+                .auto_shrink([false, true])
+                .show(ui, |ui| {
+                    ui.set_width(ui.available_width());
+                    add(ui)
+                })
+                .inner
         });
     let close = response.should_close();
     (response.inner, close)
@@ -869,18 +920,25 @@ pub fn card_header(
     egui::Frame::new()
         .inner_margin(egui::Margin::symmetric(14, 6))
         .show(ui, |ui| {
-            ui.horizontal(|ui| {
-                ui.set_height(28.0);
-                ui.set_width(ui.available_width());
-                if let Some(symbol) = symbol {
-                    icon(ui, symbol, 16.0, theme::MUTED);
-                }
-                ui.label(egui::RichText::new(title).font(theme::semibold(13.0)));
-                ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                    trailing(ui);
-                    ui.with_layout(egui::Layout::left_to_right(egui::Align::Center), leading);
-                });
-            });
+            let width = ui.available_width();
+            ui.allocate_ui_with_layout(
+                vec2(width, 28.0),
+                egui::Layout::left_to_right(egui::Align::Center),
+                |ui| {
+                    ui.set_clip_rect(ui.max_rect().intersect(ui.clip_rect()));
+                    if let Some(symbol) = symbol {
+                        icon(ui, symbol, 16.0, theme::MUTED);
+                    }
+                    ui.label(egui::RichText::new(title).font(theme::semibold(13.0)));
+                    ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                        trailing(ui);
+                        ui.with_layout(egui::Layout::left_to_right(egui::Align::Center), |ui| {
+                            ui.set_clip_rect(ui.max_rect().intersect(ui.clip_rect()));
+                            leading(ui);
+                        });
+                    });
+                },
+            );
         });
     rule(ui);
 }
@@ -975,5 +1033,94 @@ mod tests {
             texts.iter().filter(|text| text.as_str() == "Auto").count(),
             2
         );
+    }
+
+    #[test]
+    fn segmented_options_wraps_to_stay_within_available_width() {
+        #[derive(Clone, Copy, PartialEq)]
+        enum RouteChoice {
+            Auto,
+            Lan,
+            LocalWifi,
+            Tailscale,
+        }
+        let ctx = egui::Context::default();
+        theme::apply(&ctx);
+        let mut route = RouteChoice::Tailscale;
+        let mut used_rect = Rect::NOTHING;
+        let container_w = 300.0;
+        let mut output = ctx.run_ui(
+            egui::RawInput {
+                screen_rect: Some(Rect::from_min_size(
+                    pos2(0.0, 0.0),
+                    vec2(container_w, 200.0),
+                )),
+                ..Default::default()
+            },
+            |ui| {
+                ui.set_width(container_w);
+                ui.set_max_width(container_w);
+                segmented(
+                    ui,
+                    &mut route,
+                    "Connect over",
+                    &[
+                        (RouteChoice::Auto, "Auto", "auto"),
+                        (RouteChoice::Lan, "LAN only", "lan"),
+                        (
+                            RouteChoice::LocalWifi,
+                            "Local Wi-Fi (no Tailscale)",
+                            "local wifi",
+                        ),
+                        (RouteChoice::Tailscale, "Tailscale only", "tailscale"),
+                    ],
+                );
+                used_rect = ui.min_rect();
+            },
+        );
+        output.textures_delta.clear();
+        assert!(
+            used_rect.width() <= container_w + 1.0,
+            "segmented control overflowed {container_w}px container: {used_rect:?}"
+        );
+        assert!(
+            used_rect.height() > 40.0,
+            "segmented control should wrap onto multiple rows when narrow: {used_rect:?}"
+        );
+    }
+
+    #[test]
+    fn dialog_clamps_height_to_short_viewport() {
+        let ctx = egui::Context::default();
+        theme::apply(&ctx);
+        let viewport = Rect::from_min_size(pos2(0.0, 0.0), vec2(560.0, 420.0));
+        let mut output = egui::FullOutput::default();
+        for _ in 0..3 {
+            output = ctx.run_ui(
+                egui::RawInput {
+                    screen_rect: Some(viewport),
+                    ..Default::default()
+                },
+                |ui| {
+                    dialog(ui.ctx(), "tall_test_dialog", 460.0, |ui| {
+                        dialog_header(ui, "Tall Dialog", true);
+                        for i in 0..40 {
+                            ui.label(format!("Setting row {i} with extra details"));
+                        }
+                    });
+                },
+            );
+            output.textures_delta.clear();
+        }
+        for clipped in &output.shapes {
+            if clipped.clip_rect.is_positive() {
+                assert!(
+                    clipped.clip_rect.bottom() <= viewport.bottom() + 2.0
+                        && clipped.clip_rect.top() >= viewport.top() - 2.0,
+                    "dialog clip rect overflowed 560x420 viewport: {:?}",
+                    clipped.clip_rect
+                );
+            }
+        }
     }
 }

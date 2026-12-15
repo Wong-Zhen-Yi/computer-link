@@ -60,10 +60,19 @@ pub(super) struct Preview {
     screen: [u32; 2],
 }
 
+/// Minimum Screen card width to keep the 4 mode tabs inline in the header beside
+/// the status indicator without colliding.
+const INLINE_TABS_FROM: f32 = 740.0;
+
 /// The Screen card's height when it only shows why there is no picture.
-pub(super) fn compact_height() -> f32 {
-    // Header and message.
-    41.0 + 96.0 + 2.0
+pub(super) fn compact_height(card_width: f32) -> f32 {
+    // Header, optional second-row tab bar, and message.
+    let tabs_row = if card_width < INLINE_TABS_FROM {
+        38.0
+    } else {
+        0.0
+    };
+    41.0 + tabs_row + 96.0 + 2.0
 }
 
 impl Gui {
@@ -155,7 +164,7 @@ impl Gui {
         let active_count = (active_transfers > 0).then(|| active_transfers.to_string());
 
         widgets::card(ui, Some(height), |ui| {
-            let inline_tabs = ui.available_width() >= 560.0;
+            let inline_tabs = ui.available_width() >= INLINE_TABS_FROM;
             let tabs = [
                 widgets::Segment {
                     value: ScreenMode::Preview,
@@ -222,12 +231,11 @@ impl Gui {
                 },
             );
             if !inline_tabs {
-                ui.add_space(4.0);
-                ui.horizontal(|ui| {
-                    ui.add_space(14.0);
-                    widgets::segmented_options(ui, &mut mode, "Screen", &tabs);
-                });
-                ui.add_space(4.0);
+                egui::Frame::new()
+                    .inner_margin(egui::Margin::symmetric(14, 4))
+                    .show(ui, |ui| {
+                        widgets::segmented_options(ui, &mut mode, "Screen", &tabs);
+                    });
             }
             // Empty selection can't persist screen mode; non-Preview tabs mean this PC.
             if mode != ScreenMode::Preview && target.is_empty() {
@@ -505,11 +513,16 @@ fn status_label(ui: &mut Ui, status: &Status, screen: [u32; 2]) {
             } else {
                 format!(" · {}×{}", screen[0], screen[1])
             };
-            ui.label(
-                RichText::new(format!("{route}{size} · 1 fps"))
-                    .font(theme::mono(11.5))
-                    .color(theme::MUTED),
-            );
+            let label_text = format!("{route}{size} · 1 fps");
+            ui.add(
+                egui::Label::new(
+                    RichText::new(&label_text)
+                        .font(theme::mono(11.5))
+                        .color(theme::MUTED),
+                )
+                .truncate(),
+            )
+            .on_hover_text(label_text);
             widgets::dot(ui, theme::GREEN);
         }
         Status::Connecting => {
@@ -524,6 +537,7 @@ fn status_label(ui: &mut Ui, status: &Status, screen: [u32; 2]) {
 
 /// A short note in the picture's bottom-left corner.
 fn badge(painter: &egui::Painter, picture: Rect, text: &str, color: Color32) {
+    let painter = painter.with_clip_rect(picture.intersect(painter.clip_rect()));
     let galley = painter.layout(
         text.to_owned(),
         theme::mono(11.5),
@@ -531,7 +545,10 @@ fn badge(painter: &egui::Painter, picture: Rect, text: &str, color: Color32) {
         (picture.width() - 40.0).max(60.0),
     );
     let pad = vec2(8.0, 4.0);
-    let at = picture.left_bottom() + vec2(10.0, -10.0 - galley.size().y - pad.y * 2.0);
+    let at = egui::pos2(
+        picture.left() + 10.0,
+        (picture.bottom() - 10.0 - galley.size().y - pad.y * 2.0).max(picture.top() + 6.0),
+    );
     let back = Rect::from_min_size(at, galley.size() + pad * 2.0);
     painter.rect_filled(
         back,
