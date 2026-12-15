@@ -18,6 +18,7 @@ enum TransferAction {
     SendFolder,
     OpenReceived(PathBuf),
     PickReceived,
+    StartLocalHosting,
 }
 
 impl Gui {
@@ -52,6 +53,15 @@ impl Gui {
         let active =
             self.sessions.iter().filter(|s| s.is_transfer()).count() + host_transfers.len();
 
+        let disabled_reason = if local {
+            "Select another computer to send files".to_owned()
+        } else if !target.is_empty() {
+            format!("Start hosting on {target} to send or browse files")
+        } else {
+            "Select an online hosting device first".to_owned()
+        };
+        let hosting_local = self.host.active();
+
         egui::Frame::new()
             .inner_margin(Margin::symmetric(12, 8))
             .show(ui, |ui| {
@@ -68,7 +78,7 @@ impl Gui {
                         .on_hover_text(
                             "Open the two-pane file browser to send, get, or sync folders",
                         )
-                        .on_disabled_hover_text("Select an online hosting device first")
+                        .on_disabled_hover_text(&disabled_reason)
                         .clicked()
                     {
                         action = Some(TransferAction::OpenTwoPane);
@@ -82,7 +92,7 @@ impl Gui {
                                 .height(26.0),
                         )
                         .on_hover_text(format!("Choose files to send to {target}"))
-                        .on_disabled_hover_text("Select an online hosting device first")
+                        .on_disabled_hover_text(&disabled_reason)
                         .clicked()
                     {
                         action = Some(TransferAction::SendFiles);
@@ -96,7 +106,7 @@ impl Gui {
                                 .height(26.0),
                         )
                         .on_hover_text(format!("Choose a folder to send to {target}"))
-                        .on_disabled_hover_text("Select an online hosting device first")
+                        .on_disabled_hover_text(&disabled_reason)
                         .clicked()
                     {
                         action = Some(TransferAction::SendFolder);
@@ -169,6 +179,7 @@ impl Gui {
                                 me,
                                 &target,
                                 reachable,
+                                hosting_local,
                                 picking,
                                 send_dest.as_deref(),
                                 route_name,
@@ -208,6 +219,7 @@ impl Gui {
                                 me,
                                 &target,
                                 reachable,
+                                hosting_local,
                                 picking,
                                 send_dest.as_deref(),
                                 route_name,
@@ -230,6 +242,10 @@ impl Gui {
                 }
             }
             Some(TransferAction::PickReceived) => self.pick(ui.ctx(), Pick::ReceivedFolder),
+            Some(TransferAction::StartLocalHosting) => {
+                #[cfg(any(target_os = "linux", windows, target_os = "macos"))]
+                self.host_action(ui.ctx(), crate::hosting::start());
+            }
             None => {}
         }
         if let Some(i) = dismiss_session {
@@ -305,6 +321,8 @@ fn drop_zone_card(
                     format!("Drop files or folders here to send to {target}")
                 } else if local {
                     "Select another computer to send files".to_owned()
+                } else if !target.is_empty() {
+                    format!("{target} isn't hosting")
                 } else {
                     "Select an online hosting device to transfer files".to_owned()
                 };
@@ -331,6 +349,11 @@ fn drop_zone_card(
                 } else if local {
                     "Other devices can still send files to this computer while hosting is on."
                         .to_owned()
+                } else if !target.is_empty() {
+                    format!(
+                        "Start hosting on {target} first, then drop files here or open the \
+                         two-pane file browser."
+                    )
                 } else {
                     "Once a hosting device is online and selected, drop files here or open the \
                      two-pane file browser."
@@ -352,61 +375,56 @@ fn drop_zone_card(
                     },
                 );
 
-                ui.add_space(14.0);
+                if reachable {
+                    ui.add_space(14.0);
 
-                // Centered row of quick-start buttons.
-                let send_files = Button::new("Send files…")
-                    .icon(Icon::Upload)
-                    .kind(if reachable {
-                        Kind::Primary
-                    } else {
-                        Kind::Normal
-                    })
-                    .height(28.0);
-                let send_folder = Button::new("Send folder…")
-                    .icon(Icon::Folder)
-                    .kind(Kind::Normal)
-                    .height(28.0);
-                let browse = Button::new("Browse side by side")
-                    .icon(Icon::Folder)
-                    .kind(Kind::Outline)
-                    .height(28.0);
-                let row_w =
-                    (send_files.width(ui) + send_folder.width(ui) + browse.width(ui) + 16.0)
-                        .min(ui.available_width());
-                ui.allocate_ui_with_layout(
-                    vec2(row_w, 28.0),
-                    Layout::left_to_right(Align::Center).with_main_wrap(true),
-                    |ui| {
-                        ui.spacing_mut().item_spacing = vec2(8.0, 6.0);
-                        if ui
-                            .add_enabled(reachable && !picking, send_files)
-                            .on_hover_text(format!("Choose files to send to {target}"))
-                            .on_disabled_hover_text("Select an online hosting device first")
-                            .clicked()
-                        {
-                            action = Some(TransferAction::SendFiles);
-                        }
-                        if ui
-                            .add_enabled(reachable && !picking, send_folder)
-                            .on_hover_text(format!("Choose a folder to send to {target}"))
-                            .on_disabled_hover_text("Select an online hosting device first")
-                            .clicked()
-                        {
-                            action = Some(TransferAction::SendFolder);
-                        }
-                        if ui
-                            .add_enabled(reachable, browse)
-                            .on_hover_text(
-                                "Open the two-pane file browser to send, get, or sync folders",
-                            )
-                            .on_disabled_hover_text("Select an online hosting device first")
-                            .clicked()
-                        {
-                            action = Some(TransferAction::OpenTwoPane);
-                        }
-                    },
-                );
+                    // Centered row of quick-start buttons when a hosting device is ready.
+                    let send_files = Button::new("Send files…")
+                        .icon(Icon::Upload)
+                        .kind(Kind::Primary)
+                        .height(28.0);
+                    let send_folder = Button::new("Send folder…")
+                        .icon(Icon::Folder)
+                        .kind(Kind::Normal)
+                        .height(28.0);
+                    let browse = Button::new("Browse side by side")
+                        .icon(Icon::Folder)
+                        .kind(Kind::Outline)
+                        .height(28.0);
+                    let row_w =
+                        (send_files.width(ui) + send_folder.width(ui) + browse.width(ui) + 16.0)
+                            .min(ui.available_width());
+                    ui.allocate_ui_with_layout(
+                        vec2(row_w, 28.0),
+                        Layout::left_to_right(Align::Center).with_main_wrap(true),
+                        |ui| {
+                            ui.spacing_mut().item_spacing = vec2(8.0, 6.0);
+                            if ui
+                                .add_enabled(!picking, send_files)
+                                .on_hover_text(format!("Choose files to send to {target}"))
+                                .clicked()
+                            {
+                                action = Some(TransferAction::SendFiles);
+                            }
+                            if ui
+                                .add_enabled(!picking, send_folder)
+                                .on_hover_text(format!("Choose a folder to send to {target}"))
+                                .clicked()
+                            {
+                                action = Some(TransferAction::SendFolder);
+                            }
+                            if ui
+                                .add(browse)
+                                .on_hover_text(
+                                    "Open the two-pane file browser to send, get, or sync folders",
+                                )
+                                .clicked()
+                            {
+                                action = Some(TransferAction::OpenTwoPane);
+                            }
+                        },
+                    );
+                }
             });
         })
         .response;
@@ -427,6 +445,7 @@ fn destination_cards(
     me: &str,
     target: &str,
     reachable: bool,
+    hosting_local: bool,
     picking: bool,
     send_dest: Option<&str>,
     route_name: &str,
@@ -449,7 +468,9 @@ fn destination_cards(
                 }
             });
             ui.allocate_ui_with_layout(vec2(col_w, 0.0), Layout::top_down(Align::Min), |ui| {
-                if let Some(a) = received_folder_card(ui, col_w, me, picking, received_dir) {
+                if let Some(a) =
+                    received_folder_card(ui, col_w, me, hosting_local, picking, received_dir)
+                {
                     action = Some(a);
                 }
             });
@@ -461,7 +482,7 @@ fn destination_cards(
             action = Some(a);
         }
         ui.add_space(10.0);
-        if let Some(a) = received_folder_card(ui, avail, me, picking, received_dir) {
+        if let Some(a) = received_folder_card(ui, avail, me, hosting_local, picking, received_dir) {
             action = Some(a);
         }
     }
@@ -557,6 +578,7 @@ fn received_folder_card(
     ui: &mut Ui,
     width: f32,
     me: &str,
+    hosting_local: bool,
     picking: bool,
     received_dir: Option<&PathBuf>,
 ) -> Option<TransferAction> {
@@ -566,13 +588,25 @@ fn received_folder_card(
     } else {
         format!("Received on {me}")
     };
-    let path_display = received_dir
+    let full_path = received_dir
         .map(|p| p.display().to_string())
         .unwrap_or_else(|| "Downloads folder".to_owned());
+    let path_display = received_dir
+        .map(|p| compact_path(p))
+        .unwrap_or_else(|| full_path.clone());
 
     info_card_frame(ui, width, |ui| {
         ui.horizontal(|ui| {
-            widgets::icon(ui, Icon::Folder, 14.0, theme::GREEN);
+            widgets::icon(
+                ui,
+                Icon::Folder,
+                14.0,
+                if hosting_local {
+                    theme::GREEN
+                } else {
+                    theme::MUTED
+                },
+            );
             ui.add(
                 egui::Label::new(
                     RichText::new(&title)
@@ -592,19 +626,29 @@ fn received_folder_card(
             )
             .truncate(),
         )
-        .on_hover_text(&path_display);
+        .on_hover_text(&full_path);
         ui.add_space(2.0);
-        ui.add(
-            egui::Label::new(
-                RichText::new("Incoming files sent to this computer are saved here")
-                    .small()
-                    .color(theme::MUTED),
-            )
-            .truncate(),
-        );
+        let subtitle = if hosting_local {
+            "Incoming files sent to this computer are saved here"
+        } else {
+            "Start hosting on this computer to receive files"
+        };
+        ui.add(egui::Label::new(RichText::new(subtitle).small().color(theme::MUTED)).truncate());
         ui.add_space(8.0);
-        ui.horizontal(|ui| {
-            ui.spacing_mut().item_spacing.x = 6.0;
+        ui.horizontal_wrapped(|ui| {
+            ui.spacing_mut().item_spacing = vec2(6.0, 6.0);
+            if !hosting_local
+                && ui
+                    .add(
+                        Button::new("Start hosting")
+                            .kind(Kind::Primary)
+                            .height(26.0),
+                    )
+                    .on_hover_text("Start Computer Link hosting on this computer to receive files")
+                    .clicked()
+            {
+                action = Some(TransferAction::StartLocalHosting);
+            }
             if ui
                 .add_enabled(
                     received_dir.is_some(),
@@ -633,6 +677,33 @@ fn received_folder_card(
     });
 
     action
+}
+
+/// Shortens a filesystem path with `~` and a middle ellipsis so the folder
+/// name stays visible in narrow cards.
+fn compact_path(path: &std::path::Path) -> String {
+    let home = std::env::var_os("HOME")
+        .or_else(|| std::env::var_os("USERPROFILE"))
+        .map(PathBuf::from);
+    let raw = if let Some(home) = home
+        && let Ok(rel) = path.strip_prefix(&home)
+    {
+        if rel.as_os_str().is_empty() {
+            "~".to_owned()
+        } else {
+            format!("~/{}", rel.display())
+        }
+    } else {
+        path.display().to_string()
+    };
+    const MAX_CHARS: usize = 34;
+    let chars: Vec<char> = raw.chars().collect();
+    if chars.len() <= MAX_CHARS {
+        return raw;
+    }
+    let head: String = chars[..12].iter().collect();
+    let tail: String = chars[chars.len() - 20..].iter().collect();
+    format!("{head}…{tail}")
 }
 
 fn info_card_frame(ui: &mut Ui, width: f32, content: impl FnOnce(&mut Ui)) {
@@ -794,9 +865,10 @@ mod tests {
     fn offline_transfers_tab_still_shows_guidance_and_received_folder() {
         let texts = render_transfers_texts("rbn", false, &[]);
         for expected in [
-            "Select an online hosting device to transfer files",
+            "rbn isn't hosting",
             "Send destination",
             "Received on room-pc",
+            "Start hosting",
             "Open folder",
         ] {
             assert!(

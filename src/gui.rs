@@ -86,26 +86,35 @@ pub fn run(launch: Launch) -> Result<()> {
 /// Opens the launcher. The caller holds the launcher lock.
 pub fn open_launcher(signals: launcher::Signals) -> Result<()> {
     #[cfg(any(target_os = "linux", windows, target_os = "macos"))]
-    std::thread::spawn(|| {
-        let exe = {
-            #[cfg(any(target_os = "linux", target_os = "macos"))]
-            {
-                hosting::binary_path()
-                    .ok()
-                    .filter(|p| p.is_file())
-                    .or_else(|| std::env::current_exe().ok())
-            }
-            #[cfg(not(any(target_os = "linux", target_os = "macos")))]
-            {
-                std::env::current_exe().ok()
-            }
-        };
-        if let Some(exe) = exe
-            && let Err(e) = crate::phone::start(&exe)
-        {
-            log::debug!("could not start background power service: {e:#}");
+    {
+        let configured = crate::settings::data_dir()
+            .ok()
+            .is_some_and(|d| d.join("host.json").is_file());
+        #[cfg(any(target_os = "linux", target_os = "macos"))]
+        let configured = configured || hosting::binary_path().ok().is_some_and(|p| p.is_file());
+        if configured {
+            std::thread::spawn(|| {
+                let exe = {
+                    #[cfg(any(target_os = "linux", target_os = "macos"))]
+                    {
+                        hosting::binary_path()
+                            .ok()
+                            .filter(|p| p.is_file())
+                            .or_else(|| std::env::current_exe().ok())
+                    }
+                    #[cfg(not(any(target_os = "linux", target_os = "macos")))]
+                    {
+                        std::env::current_exe().ok()
+                    }
+                };
+                if let Some(exe) = exe
+                    && let Err(e) = crate::phone::start(&exe)
+                {
+                    log::debug!("could not start background power service: {e:#}");
+                }
+            });
         }
-    });
+    }
     open_window(None, Some(signals))
 }
 

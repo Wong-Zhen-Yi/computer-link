@@ -866,7 +866,8 @@ pub fn dialog<R>(
                 })
                 .inner
         });
-    let close = response.should_close();
+    let escape = ctx.input_mut(|i| i.consume_key(egui::Modifiers::NONE, egui::Key::Escape));
+    let close = response.should_close() || escape;
     (response.inner, close)
 }
 

@@ -524,10 +524,16 @@ fn parse_status(raw: &[u8]) -> Result<Status> {
         serde_json::from_slice(raw).context("unexpected `tailscale status` output")?;
     status.self_node.is_self = true;
     if status.backend_state != "Running" {
-        bail!(
-            "Tailscale is not connected (state: {})",
-            status.backend_state
-        );
+        match status.backend_state.as_str() {
+            "NeedsLogin" => bail!("You're not signed in to Tailscale"),
+            "NeedsMachineAuth" => {
+                bail!("This computer needs approval in your Tailscale admin console")
+            }
+            "Stopped" => bail!("Tailscale is disconnected"),
+            "Starting" => bail!("Tailscale is starting…"),
+            "NoState" => bail!("Tailscale isn't running"),
+            other => bail!("Tailscale is not connected ({other})"),
+        }
     }
     Ok(status)
 }

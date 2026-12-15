@@ -238,10 +238,12 @@ impl Gui {
                         }
                     });
                     if super::view::unregistered(&self.registration) {
-                        let text =
-                            RichText::new("Not registered yet. Turn this on to register it.")
-                                .small()
-                                .color(theme::MUTED);
+                        let text = RichText::new(
+                            "Not registered with your OS sign-in items yet. Turn this on to \
+                             register.",
+                        )
+                        .small()
+                        .color(theme::MUTED);
                         ui.add(egui::Label::new(text).wrap());
                     } else if !matches!(self.registration.as_str(), "" | "Off" | "Enabled") {
                         let text = RichText::new(&self.registration)
@@ -249,6 +251,65 @@ impl Gui {
                             .color(theme::MUTED);
                         ui.add(egui::Label::new(text).wrap());
                     }
+                    let power_running = hosting::power_agent_running().unwrap_or(false);
+                    ui.horizontal_wrapped(|ui| {
+                        widgets::dot(
+                            ui,
+                            if power_running {
+                                theme::GREEN
+                            } else {
+                                theme::FAINT
+                            },
+                        );
+                        ui.label(
+                            RichText::new(if power_running {
+                                "Phone power service running"
+                            } else {
+                                "Phone power service stopped"
+                            })
+                            .small()
+                            .color(theme::MUTED),
+                        );
+                        if power_running {
+                            if ui
+                                .add(Button::new("Stop").kind(Kind::Ghost).height(24.0))
+                                .on_hover_text(
+                                    "Stop the background phone power and remote-hosting helper",
+                                )
+                                .clicked()
+                                && let Err(e) = hosting::stop_power_agent_blocking()
+                            {
+                                self.notice =
+                                    Some(format!("Could not stop the phone power service: {e:#}"));
+                            }
+                        } else if ui
+                            .add(Button::new("Start").kind(Kind::Ghost).height(24.0))
+                            .on_hover_text(
+                                "Start the background phone power and remote-hosting helper",
+                            )
+                            .clicked()
+                        {
+                            let exe = {
+                                #[cfg(any(target_os = "linux", target_os = "macos"))]
+                                {
+                                    hosting::binary_path()
+                                        .ok()
+                                        .filter(|p| p.is_file())
+                                        .or_else(|| std::env::current_exe().ok())
+                                }
+                                #[cfg(not(any(target_os = "linux", target_os = "macos")))]
+                                {
+                                    std::env::current_exe().ok()
+                                }
+                            };
+                            if let Some(exe) = exe
+                                && let Err(e) = crate::phone::start(&exe)
+                            {
+                                self.notice =
+                                    Some(format!("Could not start the phone power service: {e:#}"));
+                            }
+                        }
+                    });
                     ui.add_space(4.0);
                 }
 

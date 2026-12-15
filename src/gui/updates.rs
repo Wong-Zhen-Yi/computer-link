@@ -266,14 +266,11 @@ impl Gui {
                 ),
             );
         }
-        let first = self.update_watch.checked.replace(Instant::now()).is_none();
-        // A build that can't update itself never will, so say why once.
+        let _first = self.update_watch.checked.replace(Instant::now()).is_none();
+        // A build that can't update itself never will, so log why without
+        // flashing a developer-facing error banner on first launch.
         if let Some(why) = update::unavailable() {
             push_log(&self.log, format!("update: {why}"));
-            if first {
-                self.notice
-                    .get_or_insert(format!("Computer Link can't update itself: {why}"));
-            }
             return;
         }
         // Routine scheduled checks stay quiet until they find something to do.
@@ -429,7 +426,7 @@ impl Gui {
             }
             _ => {}
         }
-        if matches!(self.updates, Updates::Installed(_)) {
+        if matches!(self.updates, Updates::Installed(_)) && self.open_sessions() == 0 {
             self.restart_for_update(ctx);
         }
     }

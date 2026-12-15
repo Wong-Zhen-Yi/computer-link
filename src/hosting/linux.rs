@@ -187,9 +187,7 @@ pub fn startup_status(settings: &Settings) -> Result<&'static str> {
     }
     match fs::read_to_string(register_path()?) {
         Ok(entry) if blocked_by_desktop(&entry) => Ok("Disabled in desktop startup settings"),
-        Ok(_) if std::env::var("XDG_SESSION_TYPE").as_deref() == Ok("wayland") => {
-            Ok("Requires a Linux X11 desktop session")
-        }
+        Ok(_) if is_wayland_session() => Ok("Requires a Linux X11 desktop session"),
         Ok(_) if binary_path()?.is_file() => Ok("Enabled"),
         Ok(_) => Ok("Installed executable is missing"),
         Err(e) if e.kind() == io::ErrorKind::NotFound => Ok("Run cl config to register startup"),
@@ -289,14 +287,18 @@ fn remove_registration() -> Result<()> {
     }
 }
 
+/// Whether this process is running in a Wayland desktop session.
+pub fn is_wayland_session() -> bool {
+    match std::env::var("XDG_SESSION_TYPE").as_deref() {
+        Ok("wayland") => true,
+        Ok("x11") => false,
+        _ => std::env::var_os("WAYLAND_DISPLAY").is_some(),
+    }
+}
+
 /// Whether this process runs in an X11 desktop that can host.
 pub fn graphical_session() -> bool {
-    std::env::var_os("DISPLAY").is_some()
-        && match std::env::var("XDG_SESSION_TYPE").as_deref() {
-            Ok("x11") => true,
-            Ok("wayland") => false,
-            _ => std::env::var_os("WAYLAND_DISPLAY").is_none(),
-        }
+    std::env::var_os("DISPLAY").is_some() && !is_wayland_session()
 }
 
 /// What `install` would change: an outdated copy, the terminal command
