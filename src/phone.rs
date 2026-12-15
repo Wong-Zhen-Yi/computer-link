@@ -792,8 +792,8 @@ impl Site {
                 if let Err(e) = self.ensure_tailnet_target(req.address).await {
                     return message(StatusCode::BAD_REQUEST, &format!("{e:#}"));
                 }
-                log::info!("{peer} opened SSH terminal to {}", req.address);
-                match self.terminals.open(req) {
+                log::info!("{peer} opened terminal to {}", req.address);
+                match self.terminals.open(req).await {
                     Ok(reply) => json_response(&reply),
                     Err(e) => message(StatusCode::BAD_REQUEST, &format!("{e:#}")),
                 }

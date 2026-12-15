@@ -399,13 +399,61 @@ impl Gui {
                     );
                     workspace_ui.set_clip_rect(workspace_rect.intersect(workspace_ui.clip_rect()));
                     if self.terminal.open {
-                        let target = (!self.manual_target)
-                            .then_some(self.selection.device.as_str())
-                            .and_then(|name| {
-                                net.devices.iter().find(|d| d.node.short_name() == name)
+                        let target = if self.this_computer_selected() {
+                            let name = if me.is_empty() {
+                                "This computer".to_owned()
+                            } else {
+                                me.to_owned()
+                            };
+                            Some(super::terminal::Target {
+                                name,
+                                kind: super::terminal::TargetKind::Local,
                             })
-                            .map(|d| &d.node);
-                        self.terminal.show(&mut workspace_ui, target);
+                        } else if self.manual_target && !self.selection.device.is_empty() {
+                            let name = self.selection.device.clone();
+                            let ssh_ip = name.parse::<std::net::IpAddr>().ok();
+                            Some(super::terminal::Target {
+                                name: name.clone(),
+                                kind: super::terminal::TargetKind::Remote {
+                                    device: name,
+                                    port: self.remote_port,
+                                    route: self.route,
+                                    ssh_ip,
+                                },
+                            })
+                        } else {
+                            net.devices
+                                .iter()
+                                .find(|d| d.node.short_name() == self.selection.device)
+                                .and_then(|d| {
+                                    if d.node.is_self {
+                                        Some(super::terminal::Target {
+                                            name: d.node.short_name().to_owned(),
+                                            kind: super::terminal::TargetKind::Local,
+                                        })
+                                    } else if super::terminal::can_open(d) {
+                                        let name = d.node.short_name().to_owned();
+                                        let ssh_ip = d
+                                            .node
+                                            .online
+                                            .then(|| super::terminal::terminal_ip(&d.node))
+                                            .flatten();
+                                        Some(super::terminal::Target {
+                                            name: name.clone(),
+                                            kind: super::terminal::TargetKind::Remote {
+                                                device: name,
+                                                port: self.remote_port,
+                                                route: self.route,
+                                                ssh_ip,
+                                            },
+                                        })
+                                    } else {
+                                        None
+                                    }
+                                })
+                        };
+                        self.terminal
+                            .show(&mut workspace_ui, self.rt.handle(), target);
                         return;
                     }
                     egui::ScrollArea::vertical()
@@ -1907,7 +1955,8 @@ impl Gui {
                         self.open_two_pane(ui.ctx(), target.clone());
                     }
                     let open = self.terminal.open;
-                    let terminal_ready = device.is_some_and(super::terminal::can_open);
+                    let terminal_ready =
+                        local || manual || device.is_some_and(super::terminal::can_open);
                     let terminal = Button::new("Terminal")
                         .icon(Icon::Terminal)
                         .kind(if open { Kind::Normal } else { Kind::Outline })
@@ -1915,7 +1964,7 @@ impl Gui {
                     let terminal_click = ui
                         .add_enabled(terminal_ready, terminal)
                         .on_hover_text("Open a shell on the selected computer")
-                        .on_disabled_hover_text("Select an online Tailscale device first");
+                        .on_disabled_hover_text("Select an online or hosting computer first");
                     // Custom buttons allocate their own click sense; ignore clicks
                     // while the control is disabled.
                     if terminal_ready && terminal_click.clicked() {

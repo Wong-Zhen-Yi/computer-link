@@ -1,21 +1,27 @@
-//! The launcher's interactive OpenSSH terminal.
+//! The launcher's interactive terminal.
 //!
-//! The terminal runs `ssh` in a local PTY. Whenever the visible grid changes,
-//! egui_xterm resizes that PTY, and ssh passes the new size to the remote
-//! shell as a window-change request, so both ends agree on columns and rows.
-//! The grid is only ever resized from the visible layout: while the pane is
-//! hidden it keeps draining output at exactly the last visible grid size, so
-//! closing and opening it never reflows the remote screen.
+//! - For the local computer, opens the OS's default shell directly in a local PTY.
+//! - For a remote computer, connects to Computer Link's built-in host PTY over
+//!   QUIC (Tailscale or saved LAN route) — no SSH server, password, or host key
+//!   prompt required. If the peer is not hosting or runs an older version without
+//!   built-in terminal support, automatically falls back to OpenSSH (`ssh`).
+//!
+//! Whenever the visible grid changes, egui_xterm resizes the terminal, and the
+//! backend forwards the new size to the shell so both ends agree on columns and
+//! rows. While the pane is hidden it keeps draining output at the last visible
+//! grid size, so closing and opening it never reflows the screen.
 
 use std::collections::HashMap;
 use std::net::IpAddr;
 
 use eframe::egui::{self, Key, KeyboardShortcut, Margin, Modifiers, RichText, Ui};
 use egui_xterm::pty::{PtyBackend, PtyConfig};
-use egui_xterm::{TerminalConfig, TerminalRuntime, TerminalSize};
+use egui_xterm::{TerminalConfig, TerminalInput, TerminalIoError, TerminalRuntime, TerminalSize};
 
 use super::theme;
 use super::widgets::{self, Button, Icon, Kind};
+use crate::lan::Route;
+use crate::remote_terminal::{self, RemoteTerminal, Transport};
 use crate::tailnet::{Node, is_tailnet_ip};
 
 /// The terminal's font size before zooming, in points.
@@ -30,14 +36,128 @@ const ZOOM_IN: [KeyboardShortcut; 2] = [
 const ZOOM_OUT: KeyboardShortcut = KeyboardShortcut::new(Modifiers::COMMAND, Key::Minus);
 const ZOOM_RESET: KeyboardShortcut = KeyboardShortcut::new(Modifiers::COMMAND, Key::Num0);
 
+/// What the terminal pane should connect to.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(super) struct Target {
+    pub(super) name: String,
+    pub(super) kind: TargetKind,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(super) enum TargetKind {
+    Local,
+    Remote {
+        device: String,
+        port: u16,
+        route: Route,
+        ssh_ip: Option<IpAddr>,
+    },
+}
+
+impl Target {
+    fn key(&self) -> String {
+        match &self.kind {
+            TargetKind::Local => format!("local:{}", self.name),
+            TargetKind::Remote { device, port, .. } => format!("remote:{device}:{port}"),
+        }
+    }
+
+    fn ssh_ip(&self) -> Option<IpAddr> {
+        match &self.kind {
+            TargetKind::Local => None,
+            TargetKind::Remote { ssh_ip, .. } => *ssh_ip,
+        }
+    }
+
+    fn display_addr(&self) -> Option<String> {
+        match &self.kind {
+            TargetKind::Local => None,
+            TargetKind::Remote { device, ssh_ip, .. } => ssh_ip
+                .map(|ip| ip.to_string())
+                .or_else(|| (device != &self.name).then(|| device.clone())),
+        }
+    }
+}
+
+enum Backend {
+    Local(Box<PtyBackend>),
+    Remote(RemoteTerminal),
+}
+
+impl Backend {
+    fn try_wait(&mut self) -> Result<Option<u32>, TerminalIoError> {
+        match self {
+            Self::Local(pty) => pty.try_wait(),
+            Self::Remote(remote) => remote.try_wait(),
+        }
+    }
+
+    fn running(&mut self) -> bool {
+        matches!(self.try_wait(), Ok(None))
+    }
+
+    fn transport_label(&self) -> String {
+        match self {
+            Self::Local(_) => "Local shell".to_owned(),
+            Self::Remote(remote) => match remote.transport() {
+                Transport::Connecting => "Connecting…".to_owned(),
+                Transport::Host(via) => format!("Terminal ({via})"),
+                Transport::Ssh => "SSH".to_owned(),
+                Transport::Failed => "Disconnected".to_owned(),
+            },
+        }
+    }
+
+    fn is_ssh(&self) -> bool {
+        matches!(self, Self::Remote(r) if r.transport() == Transport::Ssh)
+    }
+
+    fn failure(&self) -> Option<String> {
+        match self {
+            Self::Local(_) => None,
+            Self::Remote(r) => r.failure(),
+        }
+    }
+}
+
+impl TerminalInput for Backend {
+    fn poll_read(&mut self, buf: &mut [u8]) -> Result<usize, TerminalIoError> {
+        match self {
+            Self::Local(pty) => pty.poll_read(buf),
+            Self::Remote(remote) => remote.poll_read(buf),
+        }
+    }
+
+    fn write_bytes(&mut self, bytes: &[u8]) -> Result<(), TerminalIoError> {
+        match self {
+            Self::Local(pty) => pty.write_bytes(bytes),
+            Self::Remote(remote) => remote.write_bytes(bytes),
+        }
+    }
+
+    fn resize(&mut self, size: TerminalSize) -> Result<(), TerminalIoError> {
+        match self {
+            Self::Local(pty) => pty.resize(size),
+            Self::Remote(remote) => remote.resize(size),
+        }
+    }
+
+    fn is_closed(&self) -> bool {
+        match self {
+            Self::Local(pty) => pty.is_closed(),
+            Self::Remote(remote) => remote.is_closed(),
+        }
+    }
+}
+
 pub(super) struct Pane {
     pub(super) open: bool,
     /// Font zoom, changed with Ctrl+= / Ctrl+- / Ctrl+0.
     pub(super) zoom: f32,
-    /// The account to sign in as on each computer, by name. One without an
-    /// entry leaves it to OpenSSH's configuration.
+    /// The account to sign in as on each computer when using SSH fallback, by
+    /// name. One without an entry leaves it to OpenSSH's configuration.
     pub(super) users: HashMap<String, String>,
-    selected_ip: Option<IpAddr>,
+    selected_key: Option<String>,
     error: Option<String>,
     session: Option<Session>,
 }
@@ -48,7 +168,7 @@ impl Default for Pane {
             open: false,
             zoom: 1.0,
             users: HashMap::new(),
-            selected_ip: None,
+            selected_key: None,
             error: None,
             session: None,
         }
@@ -57,15 +177,14 @@ impl Default for Pane {
 
 struct Session {
     // Keep the destination visible even if the launcher selects another device.
-    name: String,
-    ip: IpAddr,
-    terminal: TerminalRuntime<PtyBackend>,
+    target: Target,
+    terminal: TerminalRuntime<Backend>,
     focus: Option<egui::Id>,
     /// Focus the terminal when it is next shown, after a reconnect.
     want_focus: bool,
     /// The grid as last shown, which the hidden terminal keeps.
     grid: Option<Grid>,
-    /// The latest PTY error, shown until the terminal works again.
+    /// The latest PTY/transport error, shown until the terminal works again.
     error: Option<String>,
 }
 
@@ -106,20 +225,21 @@ impl Pane {
             .filter(|user| !user.is_empty())
     }
 
-    /// Edits the account to sign in as. Enter connects with it.
-    fn user_field(&mut self, ui: &mut Ui, name: &str, ip: IpAddr) {
+    /// Edits the SSH fallback account name. Enter connects with it.
+    fn user_field(&mut self, ui: &mut Ui, rt: &tokio::runtime::Handle, target: &Target) {
+        let name = target.name.as_str();
         let mut user = self.users.get(name).cloned().unwrap_or_default();
         let edit = ui
             .add(
                 egui::TextEdit::singleline(&mut user)
-                    .id_salt(("terminal_user", ip))
-                    .hint_text("User name")
+                    .id_salt(("terminal_user", target.key()))
+                    .hint_text("SSH user")
                     .margin(Margin::symmetric(8, 4))
                     .desired_width(100.0),
             )
             .on_hover_text(format!(
-                "The account to sign in to on {name}. Leave it empty to use your SSH \
-                 configuration. Press Enter to connect."
+                "Optional account name for SSH fallback on {name} (not needed when {name} is \
+                 hosting Computer Link). Press Enter to connect."
             ));
         if edit.changed() {
             if user.trim().is_empty() {
@@ -129,7 +249,7 @@ impl Pane {
             }
         }
         if edit.lost_focus() && ui.input(|i| i.key_pressed(Key::Enter)) {
-            self.connect(ui.ctx(), name, ip);
+            self.connect(ui.ctx(), rt, target.clone());
             if let Some(session) = &mut self.session {
                 session.want_focus = true;
             }
@@ -175,24 +295,28 @@ impl Pane {
             .is_some_and(|id| ctx.memory(|m| m.has_focus(id)))
     }
 
-    pub(super) fn show(&mut self, ui: &mut Ui, node: Option<&Node>) {
-        let target = node
-            .filter(|node| node.online)
-            .and_then(|node| terminal_ip(node).map(|ip| (node.short_name(), ip)));
+    pub(super) fn show(
+        &mut self,
+        ui: &mut Ui,
+        rt: &tokio::runtime::Handle,
+        target: Option<Target>,
+    ) {
         let mut running = self.running();
-        if let Some((name, ip)) = target
-            && self.selected_ip.replace(ip) != Some(ip)
-            && !running
-        {
-            self.connect(ui.ctx(), name, ip);
-            running = self.running();
+        if let Some(target_ref) = target.as_ref() {
+            let key = target_ref.key();
+            if self.selected_key.replace(key).as_deref() != Some(target_ref.key().as_str())
+                && !running
+            {
+                self.connect(ui.ctx(), rt, target_ref.clone());
+                running = self.running();
+            }
         }
         // Reconnect to the same computer, even after the selection moved on.
         let again = self
             .session
             .as_ref()
-            .map(|s| (s.name.clone(), s.ip))
-            .or_else(|| target.map(|(name, ip)| (name.to_owned(), ip)));
+            .map(|s| s.target.clone())
+            .or_else(|| target.clone());
 
         let height = ui.available_height();
         widgets::card(ui, Some(height), |ui| {
@@ -210,7 +334,7 @@ impl Pane {
                         self.toggle(ui.ctx());
                     }
                     if inline_controls {
-                        self.session_controls(ui, running, again.as_ref());
+                        self.session_controls(ui, rt, running, again.as_ref());
                     }
                 },
                 |_| {},
@@ -221,7 +345,7 @@ impl Pane {
                     .show(ui, |ui| {
                         ui.horizontal_wrapped(|ui| {
                             ui.spacing_mut().item_spacing = egui::vec2(6.0, 4.0);
-                            self.session_controls(ui, running, again.as_ref());
+                            self.session_controls(ui, rt, running, again.as_ref());
                         });
                     });
                 widgets::rule(ui);
@@ -230,20 +354,20 @@ impl Pane {
                 return;
             }
             let Some(session) = &mut self.session else {
-                self.status(ui, target);
+                self.status(ui, target.as_ref());
                 return;
             };
             // Enter in a finished session starts it again, as terminals that
             // keep their window after the shell exits usually offer. Checked
-            // first, so the key never reaches the finished ssh.
+            // first, so the key never reaches the finished shell.
             if !running
-                && let Some((name, ip)) = &again
+                && let Some(again_target) = &again
                 && session
                     .focus
                     .is_some_and(|id| ui.ctx().memory(|m| m.has_focus(id)))
                 && ui.input_mut(|i| i.consume_key(Modifiers::NONE, Key::Enter))
             {
-                self.connect(ui.ctx(), name, *ip);
+                self.connect(ui.ctx(), rt, again_target.clone());
             }
             if let Some(session) = &mut self.session {
                 session.show(ui, &mut self.zoom);
@@ -251,15 +375,19 @@ impl Pane {
         });
     }
 
-    fn connect(&mut self, ctx: &egui::Context, name: &str, ip: IpAddr) {
+    fn connect(&mut self, ctx: &egui::Context, rt: &tokio::runtime::Handle, target: Target) {
         self.error = None;
         // Keep focus in the terminal across a reconnect.
         let focused = self.has_focus(ctx);
-        self.session = match Session::start(ctx, name, ip, self.user(name), self.zoom) {
+        let user = self.user(&target.name).map(str::to_owned);
+        self.session = match Session::start(ctx, rt, target.clone(), user.as_deref(), self.zoom) {
             Ok(session) => Some(session),
             Err(error) => {
-                log::warn!("could not start SSH to {name} ({ip}): {error:#}");
-                self.error = Some(format!("Could not start SSH to {name}. {error:#}"));
+                log::warn!("could not start terminal for {}: {error:#}", target.name);
+                self.error = Some(format!(
+                    "Could not start terminal for {}. {error:#}",
+                    target.name
+                ));
                 None
             }
         };
@@ -269,11 +397,17 @@ impl Pane {
         ctx.request_repaint();
     }
 
-    fn session_controls(&mut self, ui: &mut Ui, running: bool, again: Option<&(String, IpAddr)>) {
+    fn session_controls(
+        &mut self,
+        ui: &mut Ui,
+        rt: &tokio::runtime::Handle,
+        running: bool,
+        again: Option<&Target>,
+    ) {
         if running {
             if ui
                 .add(Button::new("Disconnect").kind(Kind::Danger).height(26.0))
-                .on_hover_text("End this SSH session")
+                .on_hover_text("End this terminal session")
                 .clicked()
             {
                 self.session = None;
@@ -282,33 +416,36 @@ impl Pane {
             if self.session.is_some()
                 && ui
                     .add(Button::new("Clear").kind(Kind::Ghost).height(26.0))
-                    .on_hover_text("Clear this finished SSH session")
+                    .on_hover_text("Clear this finished terminal session")
                     .clicked()
             {
                 self.session = None;
             }
-            if let Some((name, ip)) = again {
+            if let Some(again_target) = again {
                 let label = if self.session.is_some() {
                     "Reconnect"
                 } else {
-                    "Connect SSH"
+                    "Connect"
                 };
                 if ui
                     .add(Button::new(label).height(26.0))
-                    .on_hover_text(format!("Open SSH to {name} ({ip})"))
+                    .on_hover_text(format!("Open a terminal on {}", again_target.name))
                     .clicked()
                 {
-                    self.connect(ui.ctx(), name, *ip);
+                    self.connect(ui.ctx(), rt, again_target.clone());
                 }
             }
         }
-        // Not over a running shell, which connecting would end.
-        if !running && let Some((name, ip)) = again {
-            self.user_field(ui, name, *ip);
+        // Optional SSH fallback user name, only for remote targets with an SSH IP.
+        if !running
+            && let Some(again_target) = again
+            && again_target.ssh_ip().is_some()
+        {
+            self.user_field(ui, rt, again_target);
         }
     }
 
-    fn status(&self, ui: &mut Ui, target: Option<(&str, IpAddr)>) {
+    fn status(&self, ui: &mut Ui, target: Option<&Target>) {
         egui::ScrollArea::vertical()
             .id_salt("terminal_status")
             .auto_shrink([false, true])
@@ -319,18 +456,18 @@ impl Pane {
                     } else if target.is_some() {
                         ui.add(
                             egui::Label::new(
-                                RichText::new("SSH disconnected. Click Connect SSH to reconnect.")
-                                    .color(theme::MUTED),
+                                RichText::new(
+                                    "Terminal disconnected. Click Connect to start a shell.",
+                                )
+                                .color(theme::MUTED),
                             )
                             .wrap(),
                         );
                     } else {
                         ui.add(
                             egui::Label::new(
-                                RichText::new(
-                                    "Select an online Tailscale computer to open a terminal.",
-                                )
-                                .color(theme::MUTED),
+                                RichText::new("Select a computer to open a terminal.")
+                                    .color(theme::MUTED),
                             )
                             .wrap(),
                         );
@@ -343,12 +480,12 @@ impl Pane {
 impl Session {
     fn start(
         ctx: &egui::Context,
-        name: &str,
-        ip: IpAddr,
+        rt: &tokio::runtime::Handle,
+        target: Target,
         user: Option<&str>,
         zoom: f32,
     ) -> anyhow::Result<Self> {
-        let ctx = ctx.clone();
+        let ctx_repaint = ctx.clone();
         let config = TerminalConfig {
             font_size: FONT_SIZE,
             zoom_factor: zoom,
@@ -356,16 +493,37 @@ impl Session {
             osc52_write_enabled: false,
             ..TerminalConfig::default()
         };
-        let pty = PtyBackend::spawn_with_repaint(
-            ssh_config(ip, user),
-            Box::new(move || {
-                ctx.request_repaint();
-            }),
-        )?;
+        let initial_size = TerminalSize::new(80, 24);
+        let backend = match &target.kind {
+            TargetKind::Local => {
+                let pty = PtyBackend::spawn_with_repaint(
+                    remote_terminal::local_shell_config(initial_size.cols, initial_size.rows),
+                    Box::new(move || ctx_repaint.request_repaint()),
+                )?;
+                Backend::Local(Box::new(pty))
+            }
+            TargetKind::Remote {
+                device,
+                port,
+                route,
+                ssh_ip,
+            } => {
+                let ssh_fallback = ssh_ip.map(|ip| ssh_config(ip, user));
+                let remote = RemoteTerminal::connect(
+                    rt,
+                    device.clone(),
+                    *port,
+                    *route,
+                    initial_size,
+                    ssh_fallback,
+                    move || ctx_repaint.request_repaint(),
+                );
+                Backend::Remote(remote)
+            }
+        };
         Ok(Self {
-            name: name.to_owned(),
-            ip,
-            terminal: TerminalRuntime::with_config(pty, config),
+            target,
+            terminal: TerminalRuntime::with_config(backend, config),
             focus: None,
             want_focus: false,
             grid: None,
@@ -373,20 +531,26 @@ impl Session {
         })
     }
 
-    /// Whether ssh is still running. A process that can't be checked counts
-    /// as gone, so the pane offers to reconnect instead of hanging on it.
+    /// Whether the shell or connection is still active.
     fn running(&mut self) -> bool {
-        matches!(self.terminal.input_mut().try_wait(), Ok(None))
+        self.terminal.input_mut().running()
     }
 
     fn note_io_error(&mut self) {
-        // Once ssh has exited, writes fail as expected; its exit code says why.
+        if let Some(failure) = self.terminal.input().failure() {
+            if self.error.as_ref() != Some(&failure) {
+                log::warn!("terminal to {}: {failure}", self.target.name);
+            }
+            self.error = Some(failure);
+            return;
+        }
+        // Once the shell has exited, writes fail as expected; its exit code says why.
         if let Some(error) = self.terminal.take_io_error()
             && self.running()
         {
             let error = error.to_string();
             if self.error.as_ref() != Some(&error) {
-                log::warn!("SSH terminal to {} ({}): {error}", self.name, self.ip);
+                log::warn!("terminal to {}: {error}", self.target.name);
             }
             self.error = Some(error);
         }
@@ -420,12 +584,18 @@ impl Session {
         egui::Frame::new()
             .inner_margin(Margin::symmetric(14, 7))
             .show(ui, |ui| {
-                let status = match self.terminal.input_mut().try_wait() {
-                    Ok(Some(code)) => format!("SSH exited ({code}) · Enter to reconnect"),
-                    Ok(None) => "SSH".to_owned(),
+                let transport = self.terminal.input().transport_label();
+                let is_ssh = self.terminal.input().is_ssh();
+                let wait = self.terminal.input_mut().try_wait();
+                let status = match &wait {
+                    Ok(Some(code)) => format!("{transport} exited ({code}) · Enter to reconnect"),
+                    Ok(None) => transport,
                     Err(error) => error.to_string(),
                 };
-                let mut label = format!("{status} · {} · {}", self.name, self.ip);
+                let mut label = format!("{status} · {}", self.target.name);
+                if let Some(addr) = self.target.display_addr() {
+                    label.push_str(&format!(" · {addr}"));
+                }
                 if let Some(grid) = self.grid {
                     label.push_str(&format!(" · {}×{}", grid.cols, grid.rows));
                 }
@@ -441,15 +611,16 @@ impl Session {
                     "Ctrl+= and Ctrl+- change the font size, Ctrl+0 resets it."
                 };
                 // ssh's own code for failing before the shell ran.
-                let failed = matches!(self.terminal.input_mut().try_wait(), Ok(Some(255)));
-                let help = if failed {
-                    "\nIf SSH could not connect, check that the computer runs an SSH \
-                     server. If it refused the sign-in, set its user name above."
+                let failed_ssh = is_ssh && matches!(wait, Ok(Some(255)));
+                let help = if failed_ssh {
+                    "\nComputer Link hosting wasn't reachable, so Terminal fell back to SSH. \
+                     Start Computer Link hosting on that computer (or enable its SSH server and \
+                     set the SSH user name above)."
                 } else {
                     ""
                 };
                 let mut hover = format!(
-                    "{label}{help}\nThe remote shell gets this terminal's size, \
+                    "{label}{help}\nThe shell gets this terminal's size, \
                      so full-screen programs fit it exactly.\n\
                      {zoom_hint}"
                 );
@@ -493,12 +664,16 @@ impl Session {
     }
 }
 
-/// Whether the launcher can open SSH to this Tailscale node.
+/// Whether the launcher can open a terminal to this device (local shell,
+/// built-in Computer Link host PTY over Tailscale/LAN, or SSH fallback).
 pub(super) fn can_open(device: &super::Device) -> bool {
-    device.node.online && terminal_ip(&device.node).is_some()
+    device.node.is_self
+        || (device.node.online && terminal_ip(&device.node).is_some())
+        || matches!(device.app, super::AppState::Ready | super::AppState::Busy)
+        || device.lan.is_some()
 }
 
-fn terminal_ip(node: &Node) -> Option<IpAddr> {
+pub(super) fn terminal_ip(node: &Node) -> Option<IpAddr> {
     node.ipv4()
         .into_iter()
         .chain(node.tailscale_ips.iter().copied())
@@ -555,7 +730,7 @@ mod tests {
     use super::*;
 
     #[test]
-    fn can_open_requires_online_tailnet_address() {
+    fn can_open_allows_online_hosting_lan_and_self_devices() {
         let online = Device {
             node: serde_json::from_value(serde_json::json!({
                 "HostName": "room-pc",
@@ -572,12 +747,28 @@ mod tests {
             choose_monitor: false,
         };
         assert!(can_open(&online));
+
+        // Reachable over LAN/host even if Tailscale reports offline.
+        let mut lan_hosting = online.clone();
+        lan_hosting.node.online = false;
+        assert!(can_open(&lan_hosting));
+
+        // Offline and not hosting -> cannot open.
         let mut offline = online.clone();
         offline.node.online = false;
+        offline.app = AppState::Offline;
         assert!(!can_open(&offline));
-        let mut no_ip = online;
+
+        // No tailnet IP and not hosting -> cannot open.
+        let mut no_ip = online.clone();
         no_ip.node.tailscale_ips.clear();
+        no_ip.app = AppState::NotHosting;
         assert!(!can_open(&no_ip));
+
+        // Local computer is always openable.
+        let mut local = offline;
+        local.node.is_self = true;
+        assert!(can_open(&local));
     }
 
     #[test]

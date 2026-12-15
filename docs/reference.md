@@ -361,28 +361,25 @@ window acts on it.
   left edge to resize it. A window too narrow to keep 360 points for the
   screen, or one where the device sidebar has folded away, leaves the column
   out.
-- **Terminal.** **Terminal**, next to **File transfers**, opens an SSH shell
-  for the selected computer across the workspace. It stays disabled until an
-  online Tailscale computer is selected. The hardware column stays where it is,
-  and **Close** returns to the computers. The launcher remembers whether the
-  terminal was open. It starts SSH when an online Tailscale computer is
-  selected and no shell is running. SSH uses the local OpenSSH configuration
-  for the displayed Tailscale IP. If your account has another name on that
-  computer, type it in **User name** (shown while no shell is running) and press
-  Enter; the launcher remembers it. The first connection asks you to trust the computer's host key (type
-  `yes`), and a key that changed later is refused. The remote computer needs
-  an SSH server: on Windows, add the optional feature **OpenSSH Server** and
-  start its service; on macOS, turn on **Remote Login**. Desktop hosting is
-  optional. An open shell stays on the computer named in the
-  terminal while you close it or select another device. Use **Disconnect** to
-  end the shell, **Clear** to remove the output after it exits, or
-  **Reconnect** (or Enter in the finished terminal) to try again. In a narrow
-  window, the terminal fills the workspace. Ctrl+= and Ctrl+- change the
-  terminal's font size and Ctrl+0 resets it. The remote shell always gets the
-  terminal's current size (shown as columns×rows above the output), so
+- **Terminal.** **Terminal**, next to **Files**, opens an interactive shell for
+  the selected computer across the workspace. It works for this computer (local
+  shell), manual addresses, and any online, hosting, or LAN-paired computer. The
+  hardware column stays where it is, and **Close** returns to the computers. The
+  launcher remembers whether the terminal was open. For remote computers running
+  Computer Link host, Terminal connects directly over Computer Link's
+  authenticated connection (Tailscale or saved LAN route) — no SSH server,
+  password, or host-key prompt is needed on Windows, Linux, or macOS. If the
+  remote computer is not hosting Computer Link (or runs an older version),
+  Terminal automatically falls back to OpenSSH (`ssh`), using the local OpenSSH
+  configuration and optional **SSH user** field saved per computer. An open
+  shell stays on the computer named in the terminal while you close it or select
+  another device. Use **Disconnect** to end the shell, **Clear** to remove the
+  output after it exits, or **Reconnect** (or Enter in the finished terminal) to
+  try again. In a narrow window, the terminal fills the workspace. Ctrl+= and
+  Ctrl+- change the terminal's font size and Ctrl+0 resets it. The shell always
+  gets the terminal's current size (shown as columns×rows above the output), so
   full-screen programs fit the window exactly, and closing the terminal doesn't
-  resize it. SSH checks the connection every 15 s and ends after 45 s without
-  an answer instead of freezing.
+  resize it.
 - **CPU and GPU.** Those readings live in the **Hardware** column for the
   selected computer. A temperature turns amber when it runs hot (85 °C for the
   CPU, 83 °C for the GPU). Linux hosts report CPU usage and temperature (Intel

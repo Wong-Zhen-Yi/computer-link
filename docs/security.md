@@ -10,7 +10,7 @@ When Computer Link is hosting, it authenticates incoming Tailscale peers via `ta
 - Only **untagged** devices signed in as the **exact same Tailscale user** as the host are accepted.
 - Tagged devices and other users on a shared tailnet are refused.
 - An authorized same-user device has **full user-level control** of the host:
-  - Interactive desktop control (screen, audio, keyboard, mouse, gamepads)
+  - Interactive desktop control (screen, audio, keyboard, mouse, gamepads) and interactive terminal shells
   - File transfer and 1-to-1 folder sync (read/write/delete anywhere the host OS user can write)
   - Remote power actions (sleep, restart, shut down) and Wake-on-LAN relay
   - Remote updates (`cl update`)
@@ -21,7 +21,7 @@ When Computer Link is hosting, it authenticates incoming Tailscale peers via `ta
 ### 2. Saved LAN Keys (Direct Local Network)
 When two of your devices connect over Tailscale, they can pair a local LAN key so future sessions stream directly over Wi-Fi/Ethernet and keep working if the internet goes down.
 
-- A saved LAN key permits: desktop sessions, screen preview, hardware/load meters, and sending/syncing files.
+- A saved LAN key permits: desktop sessions, interactive terminal shells, screen preview, hardware/load meters, and sending/syncing files.
 - A saved LAN key does **not** permit: sleep/restart/shutdown, remote updates, browsing arbitrary folders, or creating new pairings (those require Tailscale).
 - **Revoking LAN keys:** remove the pairing in the launcher's connection settings or delete `lan-peers.json` / `lan-key.json` in your Computer Link data directory (see [docs/uninstall-and-support.md](uninstall-and-support.md)).
 

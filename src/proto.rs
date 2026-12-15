@@ -225,6 +225,20 @@ pub enum Request {
         id: Option<String>,
         target: FanTarget,
     },
+    /// Opens an interactive shell PTY on the host over this control stream.
+    /// Answered with `Reply::Terminal`, after which client and host exchange
+    /// framed `TerminalClientMsg` / `TerminalHostMsg` messages on the stream.
+    /// Accepted only over Tailscale.
+    Terminal {
+        cols: u16,
+        rows: u16,
+    },
+    /// Like `Terminal`, on a direct LAN connection with a saved LAN key.
+    LanTerminal {
+        ticket: LanTicket,
+        cols: u16,
+        rows: u16,
+    },
 }
 
 #[derive(Debug, Serialize, Deserialize)]
@@ -274,6 +288,25 @@ pub enum Reply {
     AgentActivity(AgentActivity),
     /// Answers `Request::SetFan` or `Request::LanSetFan` with refreshed fan states.
     FanSet(HostFans),
+    /// Accepts a `Terminal` or `LanTerminal` request: framed terminal messages
+    /// follow on the same bidirectional control stream.
+    Terminal,
+}
+
+/// Client-to-host messages sent on a `Terminal` / `LanTerminal` stream after
+/// `Reply::Terminal`.
+#[derive(Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub enum TerminalClientMsg {
+    Input(Vec<u8>),
+    Resize { cols: u16, rows: u16 },
+}
+
+/// Host-to-client messages sent on a `Terminal` / `LanTerminal` stream after
+/// `Reply::Terminal`.
+#[derive(Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub enum TerminalHostMsg {
+    Output(Vec<u8>),
+    Exited(Option<u32>),
 }
 
 /// The coding agents using `cl mcp` on one computer and what they asked it
