@@ -1059,6 +1059,7 @@ pub(super) fn inject(
                 Input::MouseAbs { x, y } => injector.move_abs(x, y, current_screen, capture),
                 Input::MouseRel { dx, dy } => injector.move_rel(dx, dy),
                 Input::Button { button, down } => {
+                    log::debug!("inject button {button:?} down={down}");
                     if down {
                         buttons.insert(button)
                     } else {
@@ -1074,16 +1075,22 @@ pub(super) fn inject(
                         } else {
                             keys.remove(&raw)
                         };
-                        injector.key(raw, down)
+                        let res = injector.key(raw, down);
+                        log::debug!("inject key {code:?} raw={raw} down={down} ok={}", res.is_ok());
+                        res
                     }
                     None => {
-                        log::debug!("no native mapping for an input key");
+                        log::debug!("no native mapping for input key {code:?}");
                         Ok(())
                     }
                 },
                 // Handled by the session, which owns the capture element.
                 Input::DrawPointer { .. } => Ok(()),
-                Input::Text { text } => injector.text(&text),
+                Input::Text { text } => {
+                    let res = injector.text(&text);
+                    log::debug!("inject text len={} ok={}", text.len(), res.is_ok());
+                    res
+                }
                 Input::GamepadConnect { id } => {
                     gamepads.connect(id);
                     Ok(())
@@ -1097,6 +1104,7 @@ pub(super) fn inject(
                     Ok(())
                 }
                 Input::ReleaseAll => {
+                    log::debug!("inject release_all (keys={} buttons={})", keys.len(), buttons.len());
                     release(&mut injector, &mut keys, &mut buttons);
                     gamepads.release_all();
                     Ok(())
