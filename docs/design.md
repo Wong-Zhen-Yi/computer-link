@@ -345,21 +345,20 @@ after capture.
       deltas are filtered to avoid hardware-encoder churn.
     - When the screen is mostly static and encoded bytes sit below 65% of the
       target bitrate, the pacer treats the stream as app-limited and holds the
-      bitrate steady instead of inflating it blindly on empty frames.
+      bitrate steady instead of inflating it blindly on empty frames or cutting
+      it on moderate single-interval delay blips.
     - On clear paths, fast-start and transport headroom (`cwnd / (2 * min_rtt)`)
       climb quickly toward the mode's ceiling (80 Mbit/s `Game` or 100 Mbit/s
       `Work` on LAN, 60 or 80 Mbit/s over Tailscale) and never drop below
       1 Mbit/s. Wi-Fi on either computer, and non-LAN connections with
-      handshake RTT >= 20 ms, start at 12 Mbit/s. A cable on the LAN keeps the
+      handshake RTT >= 30 ms, start at 12 Mbit/s. A cable on the LAN keeps the
       higher start (50 Mbit/s `Work`, 45 Mbit/s `Game`). The wired-LAN Game
       ceiling is 120 Mbit/s; Wi-Fi Game stays at 80 and other Game paths at 60.
       The viewer sends `LinkHint` on its session `Hello` (older
       viewers send none); the host also checks its own interface, including
       the internet uplink when the socket is a Tailscale address.
-    - Initial encoder setup sets the mode's VBV / CPB burst limit (1 frame for
-      `Game` on a wired LAN, on Wi-Fi, or on a high-RTT path, 2 frames for
-      `Game` on a short Tailscale path and for `Work` on Wi-Fi, 4 frames for
-      `Work` on a cable), sized to the capture rate,
+    - Initial encoder setup sets the mode's VBV / CPB burst limit (2 frames for
+      `Game`, 4 frames for `Work`), sized to the capture rate,
       while runtime `media::bitrate_props`
       updates only `bitrate` so hardware encoders such as NVENC reconfigure in
       place without tearing down the session. Keyframe requests and runtime

@@ -686,9 +686,9 @@ pub fn encoder_tuning(factory: &str, settings: EncoderSettings) -> EncoderTuning
             (
                 "preset",
                 match tier {
-                    // P1 is NVENC's fastest preset. Game has to finish a frame
-                    // inside 8 ms at 120 fps; P3 often cannot.
-                    EncoderTier::UltraLowLatency => "p1",
+                    // P3 balances low encode latency with much sharper detail
+                    // than P1 under CBR.
+                    EncoderTier::UltraLowLatency => "p3",
                     EncoderTier::SharpText => "p5",
                     EncoderTier::Smooth => "p4",
                 },
@@ -701,15 +701,8 @@ pub fn encoder_tuning(factory: &str, settings: EncoderSettings) -> EncoderTuning
                 },
             ),
             ("rc-mode", "cbr"),
-            // Spatial AQ costs encoder time and fights a one-frame CBR budget.
-            // Work keeps it for text edges.
-            (
-                "spatial-aq",
-                match tier {
-                    EncoderTier::UltraLowLatency => "false",
-                    EncoderTier::SharpText | EncoderTier::Smooth => "true",
-                },
-            ),
+            // Spatial AQ preserves sharp detail and text edges across all modes.
+            ("spatial-aq", "true"),
             ("gop-size", "-1"),
             ("bframes", "0"),
             ("rc-lookahead", "0"),
@@ -800,16 +793,12 @@ pub fn encoder_tuning(factory: &str, settings: EncoderSettings) -> EncoderTuning
         ]),
         _ => Vec::new(),
     };
-    // Four slices let a software decoder use slice threads (which do not hold
-    // frames back) on a GPU-encoded stream. OpenH264 and x264 slice counts
-    // follow this machine so a 2-core host is not oversubscribed.
-    if matches!(factory, "nvh264enc" | "nvd3d11h264enc" | "nvautogpuh264enc") {
-        props.push(("num-slices", "4".to_string()));
-        if tier == EncoderTier::UltraLowLatency {
-            // Two-pass NVENC encodes the frame twice. CBR already disables it
-            // on current drivers; set it so an older driver cannot turn it back on.
-            props.push(("multi-pass", "disabled".to_string()));
-        }
+    if matches!(factory, "nvh264enc" | "nvd3d11h264enc" | "nvautogpuh264enc")
+        && tier == EncoderTier::UltraLowLatency
+    {
+        // Two-pass NVENC encodes the frame twice. CBR already disables it
+        // on current drivers; set it so an older driver cannot turn it back on.
+        props.push(("multi-pass", "disabled".to_string()));
     }
     if factory == "openh264enc" {
         props.push(("num-slices", software_threads().to_string()));
@@ -1772,7 +1761,7 @@ mod element_tests {
     }
 
     #[test]
-    fn nvenc_uses_spatial_aq_and_high_rtt_game_caps_vbv_bursts() {
+    fn nvenc_uses_spatial_aq_and_keeps_full_vbv_headroom() {
         use std::time::Duration;
 
         let wan = super::EncoderSettings::new(Profile::Game, false)
@@ -1780,16 +1769,15 @@ mod element_tests {
         assert_eq!(wan.initial_bitrate_kbps(), 12_000);
         assert_eq!(wan.bitrate_kbps(), 60_000);
         let tuning = super::encoder_tuning("nvh264enc", wan);
-        assert_eq!(prop(&tuning, "preset"), Some("p1"));
+        assert_eq!(prop(&tuning, "preset"), Some("p3"));
         assert_eq!(prop(&tuning, "tune"), Some("ultra-low-latency"));
-        assert_eq!(prop(&tuning, "spatial-aq"), Some("false"));
+        assert_eq!(prop(&tuning, "spatial-aq"), Some("true"));
         assert_eq!(prop(&tuning, "multi-pass"), Some("disabled"));
         assert_eq!(prop(&tuning, "bitrate"), Some("12000"));
-        // High-RTT WAN Game uses a 1-frame VBV (1000 kbit = 125 KB) to cut
-        // keyframe/scene-cut serialization spikes in half while still allowing
-        // clean fiber WAN paths to climb to the full 60 Mbit/s ceiling.
-        assert_eq!(prop(&tuning, "vbv-buffer-size"), Some("1000"));
-        assert_eq!(prop(&tuning, "num-slices"), Some("4"));
+        // Game keeps a 2-frame VBV (2000 kbit at 60 Mbit/s, 60 fps) so
+        // keyframes and scene cuts aren't starved into a single frame.
+        assert_eq!(prop(&tuning, "vbv-buffer-size"), Some("2000"));
+        assert_eq!(prop(&tuning, "num-slices"), None);
 
         let x264 = super::encoder_tuning("x264enc", wan);
         assert_eq!(prop(&x264, "sliced-threads"), Some("true"));
@@ -1819,7 +1807,7 @@ mod element_tests {
     }
 
     #[test]
-    fn wifi_uses_the_gentle_start_and_a_shorter_keyframe_budget() {
+    fn wifi_uses_the_gentle_start_and_keeps_mode_vbv_headroom() {
         use std::time::Duration;
 
         use crate::profile::PathHint;
@@ -1828,26 +1816,26 @@ mod element_tests {
         let work = super::EncoderSettings::from_policy(Profile::Work.encoder_policy(wifi));
         let work_tuning = super::encoder_tuning("nvh264enc", work);
         assert_eq!(prop(&work_tuning, "bitrate"), Some("12000"));
-        // 100 Mbit/s ceiling, 2 frames, 60 fps.
-        assert_eq!(prop(&work_tuning, "vbv-buffer-size"), Some("3333"));
+        // 100 Mbit/s ceiling, 4 frames, 60 fps.
+        assert_eq!(prop(&work_tuning, "vbv-buffer-size"), Some("6666"));
         let x264 = super::encoder_tuning("x264enc", work);
-        assert_eq!(prop(&x264, "vbv-buf-capacity"), Some("33"));
+        assert_eq!(prop(&x264, "vbv-buf-capacity"), Some("66"));
 
         let game = super::EncoderSettings::from_policy(Profile::Game.encoder_policy(wifi));
         let game_tuning = super::encoder_tuning("nvh264enc", game);
         assert_eq!(prop(&game_tuning, "bitrate"), Some("12000"));
-        // 80 Mbit/s ceiling, 1 frame, 60 fps.
-        assert_eq!(prop(&game_tuning, "vbv-buffer-size"), Some("1333"));
+        // 80 Mbit/s ceiling, 2 frames, 60 fps.
+        assert_eq!(prop(&game_tuning, "vbv-buffer-size"), Some("2666"));
         assert_eq!(game.bitrate_kbps(), 80_000);
 
-        // Wired LAN Game is one frame at the 120 fps capture rate and the
-        // 120 Mbit/s ceiling: 120000 / 120 = 1000 kbit.
+        // Wired LAN Game keeps two frames at the 120 fps capture rate and the
+        // 120 Mbit/s ceiling: 120000 * 2 / 120 = 2000 kbit.
         let cable = PathHint::new(true, Duration::from_millis(1));
         let lan = super::EncoderSettings::from_policy(Profile::Game.encoder_policy(cable))
             .with_capture_fps(120);
         let lan_tuning = super::encoder_tuning("nvh264enc", lan);
-        assert_eq!(prop(&lan_tuning, "vbv-buffer-size"), Some("1000"));
-        assert_eq!(prop(&lan_tuning, "preset"), Some("p1"));
+        assert_eq!(prop(&lan_tuning, "vbv-buffer-size"), Some("2000"));
+        assert_eq!(prop(&lan_tuning, "preset"), Some("p3"));
     }
 }
 
