@@ -17,6 +17,8 @@ pub const CONTROL_BORDER: Color32 = Color32::from_rgb(96, 105, 118);
 pub const TEXT: Color32 = Color32::from_rgb(231, 233, 236);
 pub const MUTED: Color32 = Color32::from_rgb(164, 171, 180);
 pub const FAINT: Color32 = Color32::from_rgb(138, 146, 156);
+/// Dimmer placeholder text for empty inputs so hints never look pre-filled.
+pub const PLACEHOLDER: Color32 = Color32::from_rgb(104, 112, 124);
 /// Used only for things that can be clicked. Status has its own colours.
 pub const ACCENT: Color32 = Color32::from_rgb(122, 167, 255);
 pub const ACCENT_HOVER: Color32 = Color32::from_rgb(148, 186, 255);

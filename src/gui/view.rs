@@ -280,14 +280,19 @@ impl Gui {
         self.terminal.poll_hidden(ui);
         self.activity_bar(ui);
 
-        // Start on a device that can be connected to, once one is known.
+        // Start on another computer that can be connected to, once one is known.
         if self.selection.device.is_empty() {
             let checking = net.devices.iter().any(|d| d.app == AppState::Checking);
             let first = net
                 .devices
                 .iter()
-                .find(|d| d.app == AppState::Ready)
-                .or_else(|| net.devices.first().filter(|_| !checking));
+                .find(|d| !d.node.is_self && d.app == AppState::Ready)
+                .or_else(|| {
+                    net.devices
+                        .iter()
+                        .find(|d| !d.node.is_self)
+                        .filter(|_| !checking)
+                });
             if let Some(first) = first {
                 self.select_device(first.node.short_name(), false);
             }
@@ -509,6 +514,21 @@ impl Gui {
                         if net.refreshing {
                             ui.add(widgets::Spinner::default());
                         }
+                        if let Some(err) = &net.error {
+                            let label =
+                                if err.contains("not signed in") || err.contains("NeedsLogin") {
+                                    "Sign in"
+                                } else {
+                                    "Connect Tailscale"
+                                };
+                            if ui
+                                .add(Button::new(label).kind(Kind::Primary).height(26.0))
+                                .on_hover_text("Open Tailscale sign-in and connection controls")
+                                .clicked()
+                            {
+                                self.tailscale.open(self.rt.handle(), ui.ctx());
+                            }
+                        }
                         if tailscale_chip(ui, net, width) {
                             self.tailscale.open(self.rt.handle(), ui.ctx());
                         }
@@ -573,9 +593,23 @@ impl Gui {
                                 if ui.add(dismiss).clicked() {
                                     self.notice = None;
                                 }
+                                if ui
+                                    .add(Button::new("Copy").kind(Kind::Ghost).height(24.0))
+                                    .on_hover_text("Copy the full message")
+                                    .clicked()
+                                {
+                                    ui.ctx().copy_text(notice.clone());
+                                }
                                 let text = RichText::new(headline(&notice)).color(theme::RED);
-                                ui.add(egui::Label::new(text).truncate())
-                                    .on_hover_text(notice);
+                                if ui
+                                    .add(egui::Label::new(text).truncate().sense(Sense::click()))
+                                    .on_hover_text(format!(
+                                        "{notice}\n\nClick to toggle Activity log"
+                                    ))
+                                    .clicked()
+                                {
+                                    self.show_log = !self.show_log;
+                                }
                             } else if let Some(last) = self.log.lock().unwrap().back() {
                                 let text = RichText::new(headline(last))
                                     .font(theme::mono(11.5))
@@ -1114,11 +1148,16 @@ impl Gui {
             rect.right() - 44.0
         };
         let width = text_right - x;
+        let display_name = if node.is_self {
+            format!("{name} · This computer")
+        } else {
+            name.to_owned()
+        };
         widgets::text(
             painter,
             pos2(x, rect.center().y - 8.0),
             Align2::LEFT_CENTER,
-            name,
+            &display_name,
             theme::semibold(13.0),
             if offline { theme::MUTED } else { theme::TEXT },
             width,
@@ -1387,9 +1426,11 @@ impl Gui {
                 });
                 if unregistered(&self.registration) {
                     // The switch registers it, as `cl config` would.
-                    let text = RichText::new("Not registered yet. Turn this on to register it.")
-                        .small()
-                        .color(theme::MUTED);
+                    let text = RichText::new(
+                        "Not registered with your OS sign-in items yet. Turn this on to register.",
+                    )
+                    .small()
+                    .color(theme::MUTED);
                     ui.add(egui::Label::new(text).wrap());
                 } else if !matches!(self.registration.as_str(), "" | "Off" | "Enabled") {
                     let text = RichText::new(&self.registration)
@@ -1398,6 +1439,22 @@ impl Gui {
                     ui.add(egui::Label::new(text).wrap());
                 }
             }
+            #[cfg(target_os = "linux")]
+            let wayland_blocked = !hosting && hosting::is_wayland_session();
+            #[cfg(not(target_os = "linux"))]
+            let wayland_blocked = false;
+
+            if wayland_blocked {
+                let msg = RichText::new(
+                    "Wayland session detected — hosting requires a Linux X11 session. You can \
+                     still connect to other computers from here; to host, sign out and choose an \
+                     X11/Xorg session at login.",
+                )
+                .small()
+                .color(theme::AMBER);
+                ui.add(egui::Label::new(msg).wrap());
+            }
+
             ui.add_space(2.0);
             ui.horizontal_wrapped(|ui| {
                 #[cfg(any(target_os = "linux", windows, target_os = "macos"))]
@@ -1407,7 +1464,15 @@ impl Gui {
                     } else {
                         "Start hosting"
                     };
-                    if ui.add_enabled(!changing, Button::new(action)).clicked() {
+                    if ui
+                        .add_enabled(!changing && !wayland_blocked, Button::new(action))
+                        .on_disabled_hover_text(if wayland_blocked {
+                            "Hosting on Linux requires an X11 desktop session (Wayland is active)"
+                        } else {
+                            "Updating hosting state…"
+                        })
+                        .clicked()
+                    {
                         if hosting {
                             self.host_action(ui.ctx(), hosting::stop());
                         } else {
@@ -1454,6 +1519,14 @@ impl Gui {
 
         let target = self.selection.device.clone();
         let manual = self.manual_target && !target.is_empty();
+        let has_other_devices = net.devices.iter().any(|d| !d.node.is_self);
+        if target.is_empty()
+            && !manual
+            && (net.error.is_some() || (!net.refreshing && !has_other_devices))
+        {
+            self.onboarding_card(ui, net);
+            return;
+        }
         let local = self.this_computer_selected();
         let device = net
             .devices
@@ -1540,6 +1613,117 @@ impl Gui {
             ui.add_space(GAP - ui.spacing().item_spacing.y);
             self.sessions_card(ui, launcher_xid, false);
         }
+    }
+
+    fn onboarding_card(&mut self, ui: &mut Ui, net: &Network) {
+        let signed_in = net.error.is_none();
+        widgets::surface()
+            .inner_margin(Margin::symmetric(20, 18))
+            .show(ui, |ui| {
+                ui.set_width(ui.available_width());
+                ui.label(
+                    RichText::new(if signed_in {
+                        "Connect your other computer"
+                    } else {
+                        "Welcome to Computer Link"
+                    })
+                    .font(theme::semibold(17.0))
+                    .color(theme::TEXT),
+                );
+                ui.add_space(4.0);
+                let intro = if let Some(err) = &net.error {
+                    format!(
+                        "{err}. Sign in to Tailscale on this computer and on your other computer \
+                         with the same account so they can find each other."
+                    )
+                } else {
+                    "No other computers are signed in to your Tailscale account yet. Follow these \
+                     steps to make your first connection:"
+                        .to_owned()
+                };
+                ui.add(egui::Label::new(RichText::new(intro).color(theme::MUTED)).wrap());
+
+                ui.add_space(12.0);
+                let steps: [(&str, &str, bool); 4] = [
+                    (
+                        "1. Sign in to Tailscale on this computer",
+                        if signed_in {
+                            "Signed in and connected."
+                        } else {
+                            "Click Sign in below to open the Tailscale login page."
+                        },
+                        signed_in,
+                    ),
+                    (
+                        "2. Install Computer Link on your other computer",
+                        "Sign in to the same Tailscale account there.",
+                        false,
+                    ),
+                    (
+                        "3. Click Start hosting on the computer you want to control",
+                        "Hosting lets your other same-account devices view the screen and transfer files.",
+                        false,
+                    ),
+                    (
+                        "4. Select it in the sidebar and click Connect",
+                        "You can also enter a LAN or Tailscale address manually in the sidebar.",
+                        false,
+                    ),
+                ];
+                for (title, detail, done) in steps {
+                    ui.horizontal_top(|ui| {
+                        widgets::dot(ui, if done { theme::GREEN } else { theme::ACCENT });
+                        ui.vertical(|ui| {
+                            ui.spacing_mut().item_spacing.y = 2.0;
+                            ui.label(
+                                RichText::new(title)
+                                    .font(theme::semibold(13.0))
+                                    .color(theme::TEXT),
+                            );
+                            ui.add(
+                                egui::Label::new(RichText::new(detail).small().color(theme::MUTED))
+                                    .wrap(),
+                            );
+                        });
+                    });
+                    ui.add_space(6.0);
+                }
+
+                ui.add_space(6.0);
+                ui.horizontal_wrapped(|ui| {
+                    ui.spacing_mut().item_spacing = vec2(8.0, 6.0);
+                    if !signed_in {
+                        let label = if net
+                            .error
+                            .as_deref()
+                            .is_some_and(|e| e.contains("not signed in") || e.contains("NeedsLogin"))
+                        {
+                            "Sign in to Tailscale"
+                        } else {
+                            "Open Tailscale controls"
+                        };
+                        if ui
+                            .add(Button::new(label).kind(Kind::Primary).height(32.0))
+                            .clicked()
+                        {
+                            self.tailscale.open(self.rt.handle(), ui.ctx());
+                        }
+                    }
+                    if ui
+                        .add(Button::new("Refresh devices").icon(Icon::Refresh).height(32.0))
+                        .clicked()
+                    {
+                        self.refresh(ui.ctx().clone(), true);
+                    }
+                    if ui
+                        .add(Button::new("Run setup").kind(Kind::Outline).height(32.0))
+                        .on_hover_text("Check dependencies, Tailscale, firewall, and hosting setup")
+                        .clicked()
+                    {
+                        self.open_setup(ui.ctx());
+                    }
+                });
+            });
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -1698,6 +1882,16 @@ impl Gui {
                     }
                     // Keep the pair on one wrap line so Terminal stays beside Files.
                     keep_together(ui, 190.0);
+                    let files_disabled_reason = match state {
+                        _ if local => "Select another computer to browse or send files",
+                        Some(AppState::Checking) => "Checking whether this device is hosting…",
+                        Some(AppState::Offline) => "This device is offline",
+                        Some(AppState::NotHosting) => {
+                            "Start hosting on this device to browse or send files"
+                        }
+                        Some(AppState::Refused(why)) => why.as_str(),
+                        _ => "Select an online hosting device first",
+                    };
                     let files_btn = Button::new("Files")
                         .icon(Icon::Folder)
                         .kind(Kind::Outline)
@@ -1707,7 +1901,7 @@ impl Gui {
                         .on_hover_text(
                             "Open the two-pane file browser to send, get, or sync folders 1-to-1",
                         )
-                        .on_disabled_hover_text("Select an online hosting device first")
+                        .on_disabled_hover_text(files_disabled_reason)
                         .clicked()
                     {
                         self.open_two_pane(ui.ctx(), target.clone());
@@ -1748,17 +1942,20 @@ impl Gui {
                             .is_some_and(|(d, _, _)| d == &target);
                         let busy = self.remote_host_job.is_some();
                         let label = match &self.remote_host_job {
-                            Some((d, true, _)) if d == &target => "Starting…",
-                            Some((d, false, _)) if d == &target => "Stopping…",
-                            _ if enable => "Start hosting",
-                            _ => "Stop hosting",
+                            Some((d, true, _)) if d == &target => format!("Starting {target}…"),
+                            Some((d, false, _)) if d == &target => format!("Stopping {target}…"),
+                            _ if enable => format!("Start hosting on {target}"),
+                            _ => format!("Stop hosting on {target}"),
                         };
                         let hover = if enable {
-                            "Enable Computer Link hosting on this device"
+                            format!(
+                                "Ask Computer Link's background power service on {target} to start \
+                                 hosting"
+                            )
                         } else {
-                            "Disable Computer Link hosting on this device"
+                            format!("Disable Computer Link hosting on {target}")
                         };
-                        let button = Button::new(label).height(32.0);
+                        let button = Button::new(&label).height(32.0);
                         if ui
                             .add_enabled(!busy, button)
                             .on_hover_text(hover)
@@ -1778,6 +1975,30 @@ impl Gui {
                         }
                     }
                 });
+                if !local {
+                    let hint = match state {
+                        Some(AppState::NotHosting) => Some(format!(
+                            "{target} isn't hosting — start hosting on {target} first to connect \
+                             or transfer files."
+                        )),
+                        Some(AppState::Checking) => Some(format!(
+                            "Checking whether {target} is hosting… Click Refresh if this takes \
+                             more than a few seconds."
+                        )),
+                        Some(AppState::Offline) => Some(format!(
+                            "{target} is offline. Use Power… to configure Wake-on-LAN."
+                        )),
+                        Some(AppState::Refused(why)) => Some(why.clone()),
+                        _ => None,
+                    };
+                    if let Some(hint) = hint {
+                        ui.add_space(4.0);
+                        ui.add(
+                            egui::Label::new(RichText::new(hint).small().color(theme::MUTED))
+                                .wrap(),
+                        );
+                    }
+                }
                 ui.add_space(4.0);
                 ui.horizontal_wrapped(|ui| {
                     ui.set_row_height(26.0);
@@ -3572,13 +3793,13 @@ mod tests {
                 _ => None,
             })
             .collect();
-        assert!(
-            texts.iter().any(|text| {
-                text.contains("Pick a computer, or type its Tailscale name or address.")
-            }),
-            "empty selection hint should work for the Device menu; got {texts:?}"
-        );
         output.textures_delta.clear();
+        assert!(
+            texts
+                .iter()
+                .any(|text| text.contains("Connect your other computer")),
+            "empty narrow workspace should show the onboarding guide; got {texts:?}"
+        );
     }
 
     #[test]

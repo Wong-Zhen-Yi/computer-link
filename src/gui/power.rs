@@ -165,20 +165,26 @@ impl Gui {
 
         // What the device list says now. A typed address has no entry, so
         // its state is unknown and nothing is watched.
-        let (online, others) = {
+        let (online, hosting, others) = {
             let t = self.tailnet.lock().unwrap();
-            let online = t
+            let found = t
                 .devices
                 .iter()
-                .find(|d| d.node.short_name() == dialog.name)
-                .map(|d| d.node.online && d.lan.is_none());
+                .find(|d| d.node.short_name() == dialog.name);
+            let online = found.map(|d| d.node.online && d.lan.is_none());
+            let hosting = found.map(|d| {
+                matches!(
+                    d.state(self.remote_port, t.port),
+                    super::AppState::Ready | super::AppState::Busy
+                )
+            });
             let others: Vec<String> = t
                 .devices
                 .iter()
                 .filter(|d| d.node.online && d.node.short_name() != dialog.name)
                 .map(|d| d.node.short_name().to_owned())
                 .collect();
-            (online, others)
+            (online, hosting, others)
         };
         self.follow_watch(ctx, &mut dialog, online);
 
@@ -220,11 +226,19 @@ impl Gui {
             }
 
             ui.add_space(6.0);
-            let can_send_power = online != Some(false);
+            let can_send_power = !matches!(
+                (online, hosting),
+                (Some(false), _) | (Some(true), Some(false))
+            );
             let disabled_reason = if busy {
-                "Waiting for the current power request to finish"
+                "Waiting for the current power request to finish".to_owned()
+            } else if online == Some(false) {
+                format!("{} is offline", dialog.name)
             } else {
-                "This computer is offline"
+                format!(
+                    "{} isn't hosting right now. Start Computer Link hosting on {} first.",
+                    dialog.name, dialog.name
+                )
             };
             ui.add_enabled_ui(!busy && can_send_power, |ui| {
                 ui.horizontal_wrapped(|ui| {
@@ -232,7 +246,7 @@ impl Gui {
                         let label = format!("{}…", verb(action));
                         if ui
                             .add(Button::new(&label))
-                            .on_disabled_hover_text(disabled_reason)
+                            .on_disabled_hover_text(&disabled_reason)
                             .clicked()
                         {
                             dialog.confirm = Some(action);
@@ -248,8 +262,17 @@ impl Gui {
                     "Needs Computer Link hosting or its phone power service running there, on \
                      Linux or Windows.",
                 );
-            } else {
+            } else if online == Some(false) {
                 help(ui, format!("{} is offline. Wake it below.", dialog.name));
+            } else {
+                help(
+                    ui,
+                    format!(
+                        "{} isn't hosting right now. Start Computer Link hosting on {} to use \
+                         Sleep, Restart, or Shut down.",
+                        dialog.name, dialog.name
+                    ),
+                );
             }
 
             section(ui, "WAKE-ON-LAN");
@@ -259,7 +282,9 @@ impl Gui {
                 let edit = ui
                     .add(
                         egui::TextEdit::singleline(&mut dialog.wake.mac)
-                            .hint_text("00:11:22:33:44:55")
+                            .hint_text(
+                                RichText::new("e.g. 00:11:22:33:44:55").color(theme::PLACEHOLDER),
+                            )
                             .font(theme::mono(12.5))
                             .margin(Margin::symmetric(8, 6))
                             .desired_width(f32::INFINITY),
@@ -336,9 +361,21 @@ impl Gui {
                 ui.add_space(2.0);
                 let send = Button::new("Wake").kind(Kind::Primary);
                 let clicked = ui
-                    .add_enabled(mac.is_ok(), send)
-                    .on_disabled_hover_text("Enter the MAC address first")
-                    .clicked();
+                    .horizontal_wrapped(|ui| {
+                        let clicked = ui
+                            .add_enabled(mac.is_ok(), send)
+                            .on_disabled_hover_text("Enter a valid MAC address first")
+                            .clicked();
+                        if mac.is_err() && dialog.wake.mac.trim().is_empty() {
+                            ui.label(
+                                RichText::new("Enter a valid MAC address to enable Wake")
+                                    .small()
+                                    .color(theme::MUTED),
+                            );
+                        }
+                        clicked
+                    })
+                    .inner;
                 if (clicked || enter || std::mem::take(&mut wake))
                     && let Ok(mac) = mac
                 {

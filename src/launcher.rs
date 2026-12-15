@@ -130,7 +130,9 @@ pub fn open(ready: Option<PathBuf>) -> Result<()> {
     }
     match signals {
         Some(signals) => {
-            crate::terminal::ensure_in_background();
+            if is_already_configured(&dir) {
+                crate::terminal::ensure_in_background();
+            }
             crate::gui::open_launcher(signals)
         }
         None => {
@@ -138,6 +140,22 @@ pub fn open(ready: Option<PathBuf>) -> Result<()> {
             Ok(())
         }
     }
+}
+
+/// Whether this user has already run setup or saved Computer Link settings,
+/// so background helpers don't silently install files on a first GUI launch.
+fn is_already_configured(data_dir: &Path) -> bool {
+    if data_dir.join("host.json").is_file() {
+        return true;
+    }
+    #[cfg(any(target_os = "linux", target_os = "macos"))]
+    if crate::hosting::binary_path()
+        .ok()
+        .is_some_and(|p| p.is_file())
+    {
+        return true;
+    }
+    false
 }
 
 /// Whether this process was started from a terminal, which the launcher

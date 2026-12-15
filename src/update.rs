@@ -130,7 +130,7 @@ pub fn commit() -> Option<&'static str> {
 pub fn version_label() -> String {
     match COMMIT {
         Some(commit) => format!("{} ({})", env!("CARGO_PKG_VERSION"), short(commit)),
-        None => format!("{} (unknown commit)", env!("CARGO_PKG_VERSION")),
+        None => format!("{} (local build)", env!("CARGO_PKG_VERSION")),
     }
 }
 

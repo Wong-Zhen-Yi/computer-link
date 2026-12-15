@@ -32,11 +32,11 @@ impl Default for Settings {
         Self {
             port: DEFAULT_PORT,
             encoder: String::new(),
-            autostart: true,
+            autostart: false,
             received: None,
             performance_master: false,
             performance_destination: None,
-            clipboard_sync: true,
+            clipboard_sync: false,
         }
     }
 }
@@ -262,9 +262,10 @@ mod tests {
     use super::*;
 
     #[test]
-    fn older_settings_default_clipboard_sync_to_enabled() {
+    fn fresh_settings_default_autostart_and_clipboard_sync_to_off() {
         let parsed: Settings = serde_json::from_str(r#"{"port":9090}"#).unwrap();
-        assert!(parsed.clipboard_sync);
+        assert!(!parsed.autostart);
+        assert!(!parsed.clipboard_sync);
     }
 
     #[test]
