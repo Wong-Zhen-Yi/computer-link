@@ -696,8 +696,10 @@ host QUIC requests without adding new postcard variants:
   `POST /power/sync`, `GET /power/backups`, `POST /power/backups/run`.
 - **Terminal** (`src/phone/terminal.rs`): `POST /power/terminal/open`,
   `GET /power/terminal/poll`, `POST /power/terminal/input`,
-  `POST /power/terminal/resize`, `POST /power/terminal/close` (cross-platform
-  local SSH PTY via `egui_xterm::pty::PtyBackend`).
+  `POST /power/terminal/resize`, `POST /power/terminal/close` (prefers
+  Computer Link's built-in host PTY via `Request::Terminal` / `Request::LanTerminal`,
+  falling back to a local SSH PTY via `egui_xterm::pty::PtyBackend` when the
+  target is not hosting).
 - **Display topology** (`src/phone/displays.rs`): `GET /power/displays` and
   `POST /power/displays` (`Request::Displays`).
 - **Coding agents** (`src/phone/agents.rs`): `GET /power/agents`
@@ -898,34 +900,43 @@ the central area is narrower than 660 points, so a small window keeps the room
 for the screen. The header no longer shows the compact CPU/GPU meters or the
 Ethernet/Wi-Fi Computer Link rate chips.
 
-**Terminal**, beside **File transfers**, opens the shell across the workspace
-and leaves the hardware column in place. The button stays disabled until an
-online Tailscale peer with a tailnet address is selected. **Close** returns to
-the computers. The choice is saved as `terminal_shown` and starts closed; the
-older `terminal_open` sidebar flag is not read. When the terminal is open it
-starts the local OpenSSH client in an `egui_xterm` pseudo-terminal on selection
-of an online peer from the owned Tailscale device list. SSH asks in
-the terminal before it trusts a new host key (`StrictHostKeyChecking=ask`) and
-refuses a changed one. It uses the SSH configuration for the peer's Tailscale
-IP, plus the user name set for that computer in the header, saved as
-`terminal_users`. An
-active SSH session stays on its original device when the workspace selection
-changes and continues to receive output while the terminal is closed.
-Automatic launcher restarts wait for SSH to exit. The terminal keeps the final
-output after the client exits. Its header can clear that output, disconnect an
-active client or reconnect to the same device (Enter in a finished terminal
-does too).
+**Terminal**, beside **Files**, opens an interactive shell across the workspace
+and leaves the hardware column in place. It is available for the local computer,
+manual addresses, and any online, hosting, or LAN-paired peer. **Close**
+returns to the computers. The choice is saved as `terminal_shown` and starts
+closed; the older `terminal_open` sidebar flag is not read. When the terminal
+is open:
 
-The remote shell's size follows the visible grid: `egui_xterm` resizes the
-local PTY (debounced 150 ms), and ssh forwards that as a window-change
-request. While the terminal is closed, `poll_hidden` lays it out in room
-derived from the last visible grid (half a cell of slack per axis), so it
-keeps the same columns and rows and the remote never reflows. In a narrow
-window the open terminal fills the workspace. Ctrl+= / Ctrl+- / Ctrl+0 change
-the terminal font zoom, saved as `terminal_zoom`; they are consumed before the
-terminal sees them and before egui's own window zoom. ssh runs with
-`ServerAliveInterval=15` and `ServerAliveCountMax=3`, and PTY errors are
-logged and shown in the status line while ssh is running.
+- For **this computer**, it spawns the OS's default shell directly in a local
+  `egui_xterm` PTY.
+- For a **remote computer**, it connects over Computer Link's authenticated QUIC
+  connection (`Request::Terminal` over Tailscale or `Request::LanTerminal` with
+  a saved LAN key, answered with `Reply::Terminal` and framed
+  `TerminalClientMsg` / `TerminalHostMsg` messages in `src/remote_terminal.rs`),
+  which runs the host OS's default shell in a cross-platform PTY without
+  requiring an SSH server, password, or host key prompt.
+- If the peer is not hosting Computer Link or runs an older host without
+  `Request::Terminal`, it automatically falls back to the local OpenSSH client
+  (`StrictHostKeyChecking=ask`), using the optional SSH user name saved as
+  `terminal_users`.
+
+An active terminal session stays on its original device when the workspace
+selection changes and continues to receive output while the terminal is closed.
+Automatic launcher restarts wait for active terminal sessions to exit. The
+terminal keeps the final output after the shell exits. Its header can clear that
+output, disconnect an active session or reconnect to the same device (Enter in a
+finished terminal does too).
+
+The shell's size follows the visible grid: `egui_xterm` forwards resizes
+(debounced 150 ms) over `TerminalClientMsg::Resize` (or the local/SSH PTY).
+While the terminal is closed, `poll_hidden` lays it out in room derived from the
+last visible grid (half a cell of slack per axis), so it keeps the same columns
+and rows and the remote never reflows. In a narrow window the open terminal
+fills the workspace. Ctrl+= / Ctrl+- / Ctrl+0 change the terminal font zoom,
+saved as `terminal_zoom`; they are consumed before the terminal sees them and
+before egui's own window zoom. SSH fallback runs with `ServerAliveInterval=15`
+and `ServerAliveCountMax=3`, and PTY/transport errors are logged and shown in
+the status line.
 
 `net` builds every QUIC endpoint on a socket wrapped by `traffic::counted`,
 which adds each datagram's size to process-wide counters per remote address. A

@@ -2,6 +2,7 @@
 
 use std::collections::HashMap;
 use std::net::{IpAddr, Ipv4Addr};
+use std::num::NonZeroU16;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
@@ -10,6 +11,10 @@ use anyhow::{Context, Result, anyhow, ensure};
 use egui_xterm::pty::{PtyBackend, PtyConfig};
 use egui_xterm::{TerminalInput, TerminalIoError, TerminalSize};
 use serde::{Deserialize, Serialize};
+
+use crate::lan::Route;
+use crate::proto::DEFAULT_PORT;
+use crate::remote_terminal::{self, RemoteTerminal};
 
 const MAX_SESSIONS: usize = 4;
 const IDLE_TIMEOUT: Duration = Duration::from_secs(15 * 60);
@@ -20,6 +25,8 @@ static NEXT_ID: AtomicU64 = AtomicU64::new(1);
 #[derive(Debug, Deserialize)]
 pub(crate) struct OpenRequest {
     pub address: Ipv4Addr,
+    #[serde(default)]
+    pub port: Option<NonZeroU16>,
     #[serde(default)]
     pub user: Option<String>,
     #[serde(default)]
@@ -61,8 +68,43 @@ pub(crate) struct PollReply {
     pub error: Option<String>,
 }
 
+enum Backend {
+    Host(RemoteTerminal),
+    Ssh(Box<PtyBackend>),
+}
+
+impl Backend {
+    fn poll_read(&mut self, buf: &mut [u8]) -> Result<usize, TerminalIoError> {
+        match self {
+            Self::Host(remote) => remote.poll_read(buf),
+            Self::Ssh(pty) => pty.poll_read(buf),
+        }
+    }
+
+    fn write_bytes(&mut self, bytes: &[u8]) -> Result<(), TerminalIoError> {
+        match self {
+            Self::Host(remote) => remote.write_bytes(bytes),
+            Self::Ssh(pty) => pty.write_bytes(bytes),
+        }
+    }
+
+    fn resize(&mut self, size: TerminalSize) -> Result<(), TerminalIoError> {
+        match self {
+            Self::Host(remote) => remote.resize(size),
+            Self::Ssh(pty) => pty.resize(size),
+        }
+    }
+
+    fn try_wait(&mut self) -> Result<Option<u32>, TerminalIoError> {
+        match self {
+            Self::Host(remote) => remote.try_wait(),
+            Self::Ssh(pty) => pty.try_wait(),
+        }
+    }
+}
+
 struct TermSession {
-    pty: PtyBackend,
+    backend: Backend,
     last_active: Instant,
     /// Trailing incomplete UTF-8 bytes carried across polls.
     pending_utf8: Vec<u8>,
@@ -74,24 +116,55 @@ pub(crate) struct TerminalManager {
 }
 
 impl TerminalManager {
-    pub(crate) fn open(&self, req: OpenRequest) -> Result<OpenReply> {
+    pub(crate) async fn open(&self, req: OpenRequest) -> Result<OpenReply> {
+        {
+            let mut sessions = self.sessions.lock().unwrap();
+            reap_idle(&mut sessions);
+            ensure!(
+                sessions.len() < MAX_SESSIONS,
+                "Too many terminal sessions are open on this panel."
+            );
+        }
+        let cols = req.cols.unwrap_or(80).clamp(20, 300);
+        let rows = req.rows.unwrap_or(24).clamp(6, 120);
+        let port = req.port.map_or(DEFAULT_PORT, NonZeroU16::get);
+        let addr_str = req.address.to_string();
+        let backend = match remote_terminal::connect_host(&addr_str, port, Route::Auto, cols, rows)
+            .await
+        {
+            Ok(remote) => {
+                log::info!(
+                    "phone panel opened built-in host terminal to {}",
+                    req.address
+                );
+                Backend::Host(remote)
+            }
+            Err(host_err) => {
+                log::info!(
+                    "phone panel host terminal to {} unavailable ({host_err:#}); falling back to SSH",
+                    req.address
+                );
+                let user = req.user.as_deref().map(str::trim).filter(|s| !s.is_empty());
+                let config = ssh_config(IpAddr::V4(req.address), user, cols, rows);
+                let pty = PtyBackend::spawn(config).map_err(|e| {
+                    anyhow!(
+                        "Could not open host terminal ({host_err:#}) or start SSH terminal ({e})"
+                    )
+                })?;
+                Backend::Ssh(Box::new(pty))
+            }
+        };
         let mut sessions = self.sessions.lock().unwrap();
         reap_idle(&mut sessions);
         ensure!(
             sessions.len() < MAX_SESSIONS,
             "Too many terminal sessions are open on this panel."
         );
-        let cols = req.cols.unwrap_or(80).clamp(20, 300);
-        let rows = req.rows.unwrap_or(24).clamp(6, 120);
-        let user = req.user.as_deref().map(str::trim).filter(|s| !s.is_empty());
-        let config = ssh_config(IpAddr::V4(req.address), user, cols, rows);
-        let pty =
-            PtyBackend::spawn(config).map_err(|e| anyhow!("Could not start SSH terminal: {e}"))?;
         let id = format!("t{}", NEXT_ID.fetch_add(1, Ordering::Relaxed));
         sessions.insert(
             id.clone(),
             Arc::new(Mutex::new(TermSession {
-                pty,
+                backend,
                 last_active: Instant::now(),
                 pending_utf8: Vec::new(),
             })),
@@ -115,7 +188,7 @@ impl TerminalManager {
         let mut closed = false;
         let mut error = None;
         while raw.len() < MAX_POLL_BYTES {
-            match guard.pty.poll_read(&mut buf) {
+            match guard.backend.poll_read(&mut buf) {
                 Ok(0) => break,
                 Ok(n) => raw.extend_from_slice(&buf[..n]),
                 Err(TerminalIoError::Closed) => {
@@ -129,7 +202,7 @@ impl TerminalManager {
                 }
             }
         }
-        let exit_code = match guard.pty.try_wait() {
+        let exit_code = match guard.backend.try_wait() {
             Ok(Some(code)) => {
                 closed = true;
                 Some(code)
@@ -170,7 +243,7 @@ impl TerminalManager {
         let mut guard = session.lock().unwrap();
         guard.last_active = Instant::now();
         guard
-            .pty
+            .backend
             .write_bytes(req.data.as_bytes())
             .map_err(|e| anyhow!("Could not write to terminal: {e}"))?;
         Ok(())
@@ -188,7 +261,7 @@ impl TerminalManager {
         guard.last_active = Instant::now();
         let size = TerminalSize::new(req.cols.clamp(20, 300), req.rows.clamp(6, 120));
         guard
-            .pty
+            .backend
             .resize(size)
             .context("Could not resize terminal")?;
         Ok(())

@@ -908,6 +908,21 @@ async fn handle(
             );
             return set_fan(&mut send, id, target).await;
         }
+        (Some(peer), Request::Terminal { cols, rows }) => {
+            log::info!("{} opened a terminal ({cols}×{rows})", peer.device);
+            return crate::remote_terminal::serve(conn, send, recv, cols, rows).await;
+        }
+        (None, Request::LanTerminal { ticket, cols, rows }) => {
+            let Some(device) = shared.redeem(ip, ticket) else {
+                return reply(
+                    &mut send,
+                    Reply::Refused("LAN pairing expired or is invalid".into()),
+                )
+                .await;
+            };
+            log::info!("{device} opened a terminal over the LAN ({cols}×{rows})");
+            return crate::remote_terminal::serve(conn, send, recv, cols, rows).await;
+        }
         (None, Request::LanStopProcess { ticket, pid, name }) => {
             let Some(device) = shared.redeem(ip, ticket) else {
                 return reply(
