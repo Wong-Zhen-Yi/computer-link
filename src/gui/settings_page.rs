@@ -603,6 +603,47 @@ impl Gui {
                         &mut self.speed_limit_input,
                     );
                 });
+
+                ui.add_space(4.0);
+                widgets::rule(ui);
+                ui.add_space(2.0);
+
+                ui.label(
+                    RichText::new("Transfers tab style")
+                        .font(theme::semibold(12.5))
+                        .color(theme::TEXT),
+                );
+                let styles = [
+                    (
+                        super::transfers::TransfersLayout::SelectionFirst,
+                        "Selection-first",
+                        "Stage files, folders, or pasted text first, then confirm Send on the selected device",
+                    ),
+                    (
+                        super::transfers::TransfersLayout::Detailed,
+                        "Detailed",
+                        "Classic drop zone with quick-send toolbar buttons and full cards",
+                    ),
+                ];
+                widgets::segmented(
+                    ui,
+                    &mut self.transfers_layout,
+                    "Transfers tab style",
+                    &styles,
+                );
+                let style_hint = match self.transfers_layout {
+                    super::transfers::TransfersLayout::SelectionFirst => {
+                        "Default. Pick, drop, or paste files to review them first, then confirm \
+                         Send on the selected device."
+                    }
+                    super::transfers::TransfersLayout::Detailed => {
+                        "Classic drop zone with quick-send toolbar buttons and full destination \
+                         and activity cards."
+                    }
+                };
+                ui.add(
+                    egui::Label::new(RichText::new(style_hint).small().color(theme::MUTED)).wrap(),
+                );
             },
         );
     }
@@ -941,6 +982,9 @@ mod tests {
             "Connect over",
             "Received files folder",
             "Transfer speed limit",
+            "Transfers tab style",
+            "Selection-first",
+            "Detailed",
             "Terminal zoom",
             "Debug logs for new sessions",
             "Setup and diagnostics…",

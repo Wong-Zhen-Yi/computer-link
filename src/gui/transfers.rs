@@ -1,6 +1,8 @@
-//! The Transfers tab inside the Screen card: selection-first LocalSend-style
-//! send flow (Selection card, drop-to-select with overlay, single target device
-//! row with inline progress), activity list, and destination/received cards.
+//! The Transfers tab inside the Screen card.
+//!
+//! Defaults to the selection-first LocalSend-style send flow (Selection card,
+//! drop-to-select with overlay, single target device row with inline progress),
+//! while keeping the classic detailed drop-zone view available in Settings.
 
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};
@@ -18,6 +20,34 @@ use super::task::{BgTask, PollState};
 use super::widgets::{self, Button, Icon, Kind};
 use super::{Gui, Pick, open_in_file_manager, theme, view};
 use crate::lan::Route;
+
+/// Which Transfers tab layout the user prefers (configurable in Settings).
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub(super) enum TransfersLayout {
+    /// LocalSend-style: pick, drop, or paste items first, review them, then
+    /// confirm Send on the selected target device row.
+    #[default]
+    SelectionFirst,
+    /// Classic detailed view: quick-send toolbar, full drop-zone card, and
+    /// activity/destination cards.
+    Detailed,
+}
+
+impl TransfersLayout {
+    pub(super) fn as_stored(self) -> &'static str {
+        match self {
+            Self::SelectionFirst => "selection-first",
+            Self::Detailed => "detailed",
+        }
+    }
+
+    pub(super) fn from_stored(value: &str) -> Self {
+        match value.trim() {
+            "detailed" => Self::Detailed,
+            _ => Self::SelectionFirst,
+        }
+    }
+}
 
 /// How often the Transfers tab re-checks the OS clipboard in the background so
 /// the Paste button appears when files or text are copied.
@@ -323,6 +353,7 @@ enum TransferAction {
     ClearSelection,
     ToggleEdit,
     ConfirmSend,
+    WakeTarget,
     OpenReceived(PathBuf),
     PickReceived,
     StartLocalHosting,
@@ -338,24 +369,42 @@ impl Gui {
         host_transfers: &[crate::transfer::ActiveTransfer],
     ) {
         let ctx = ui.ctx().clone();
-        self.transfer_selection
-            .poll_background(self.rt.handle(), &ctx, &mut self.notice);
-
-        // OS file drops on the Transfers tab add paths to the selection and stay
-        // here; they do not start a transfer until the user confirms send.
-        let dropped: Vec<PathBuf> = ctx
-            .input(|i| i.raw.dropped_files.clone())
-            .into_iter()
-            .map(|f| f.path().to_path_buf())
-            .collect();
-        if !dropped.is_empty() {
+        let detailed = self.transfers_layout == TransfersLayout::Detailed;
+        if !detailed {
             self.transfer_selection
-                .add_paths(dropped, self.rt.handle(), &ctx);
+                .poll_background(self.rt.handle(), &ctx, &mut self.notice);
+
+            // OS file drops on the selection-first Transfers tab add paths to the
+            // selection and stay here; they do not start a transfer until confirmed.
+            let dropped: Vec<PathBuf> = ctx
+                .input(|i| i.raw.dropped_files.clone())
+                .into_iter()
+                .map(|f| f.path().to_path_buf())
+                .collect();
+            if !dropped.is_empty() {
+                self.transfer_selection
+                    .add_paths(dropped, self.rt.handle(), &ctx);
+            }
         }
 
         let target = self.selection.device.clone();
         let local = self.is_local_topology_target(&target) && !target.is_empty();
         let reachable = available && !target.is_empty() && !local;
+        let target_device = if target.is_empty() {
+            None
+        } else {
+            self.tailnet
+                .lock()
+                .unwrap()
+                .devices
+                .iter()
+                .find(|d| d.node.host_name.eq_ignore_ascii_case(&target))
+                .cloned()
+        };
+        let wakeable = !reachable
+            && !local
+            && !target.is_empty()
+            && self.can_wake(&target, target_device.as_ref());
         let picking = self.picking.is_some();
         let os_hovering = ctx.input(|i| !i.raw.hovered_files.is_empty());
         let mut action: Option<TransferAction> = None;
@@ -385,7 +434,7 @@ impl Gui {
         };
         let hosting_local = self.host.active();
 
-        // Compact top bar: two-pane browser, speed limit, and active badge.
+        // Compact top bar: two-pane browser, (quick-send in Detailed mode), speed limit, active badge.
         egui::Frame::new()
             .inner_margin(Margin::symmetric(12, 8))
             .show(ui, |ui| {
@@ -400,12 +449,42 @@ impl Gui {
                                 .height(26.0),
                         )
                         .on_hover_text(
-                            "Open the two-pane file browser to send, get, or sync folders",
+                            "Open the two-pane file browser to browse, get, or sync folders",
                         )
                         .on_disabled_hover_text(&disabled_reason)
                         .clicked()
                     {
                         action = Some(TransferAction::OpenTwoPane);
+                    }
+                    if detailed {
+                        if ui
+                            .add_enabled(
+                                reachable && !picking,
+                                Button::new("Send files…")
+                                    .icon(Icon::Upload)
+                                    .kind(Kind::Normal)
+                                    .height(26.0),
+                            )
+                            .on_hover_text(format!("Choose files to send to {target}"))
+                            .on_disabled_hover_text(&disabled_reason)
+                            .clicked()
+                        {
+                            action = Some(TransferAction::PickFiles);
+                        }
+                        if ui
+                            .add_enabled(
+                                reachable && !picking,
+                                Button::new("Send folder…")
+                                    .icon(Icon::Folder)
+                                    .kind(Kind::Normal)
+                                    .height(26.0),
+                            )
+                            .on_hover_text(format!("Choose a folder to send to {target}"))
+                            .on_disabled_hover_text(&disabled_reason)
+                            .clicked()
+                        {
+                            action = Some(TransferAction::PickFolder);
+                        }
                     }
                     super::files::speed_limit_button(
                         ui,
@@ -436,150 +515,245 @@ impl Gui {
             .clone()
             .or_else(|| crate::transfer::downloads().ok());
 
-        // Partition transfer sessions: outgoing sends to the currently selected
-        // target render inline on that target row; other transfers stay in the
-        // activity list below it.
-        let mut target_session_indices = Vec::new();
-        let mut other_session_indices = Vec::new();
-        for (i, session) in self.sessions.iter().enumerate() {
-            if !session.is_transfer() {
-                continue;
+        if detailed {
+            let body_height = ui.available_height();
+            egui::ScrollArea::vertical()
+                .id_salt("file_transfers")
+                .auto_shrink([false, false])
+                .show(ui, |ui| {
+                    if active == 0 {
+                        egui::Frame::new()
+                            .inner_margin(Margin::same(14))
+                            .show(ui, |ui| {
+                                let cards_reserve = if ui.available_width() >= 500.0 {
+                                    134.0
+                                } else {
+                                    256.0
+                                };
+                                let drop_min_h =
+                                    (body_height - cards_reserve - 40.0).clamp(168.0, 280.0);
+
+                                if let Some(a) = detailed_drop_zone_card(
+                                    ui,
+                                    drop_min_h,
+                                    me,
+                                    &target,
+                                    reachable,
+                                    local,
+                                    wakeable,
+                                    picking,
+                                    os_hovering,
+                                ) {
+                                    action = Some(a);
+                                }
+
+                                ui.add_space(12.0);
+
+                                if let Some(a) = destination_cards(
+                                    ui,
+                                    me,
+                                    &target,
+                                    reachable,
+                                    hosting_local,
+                                    picking,
+                                    send_dest.as_deref(),
+                                    route_name,
+                                    &speed_name,
+                                    received_dir.as_ref(),
+                                ) {
+                                    action = Some(a);
+                                }
+                            });
+                    } else {
+                        let mut drawn = 0;
+                        for (i, session) in self.sessions.iter_mut().enumerate() {
+                            if !session.is_transfer() {
+                                continue;
+                            }
+                            if drawn > 0 {
+                                widgets::rule(ui);
+                            }
+                            drawn += 1;
+                            if view::transfer_session_row(ui, session, me) {
+                                dismiss_session = Some(i);
+                            }
+                        }
+                        for transfer in host_transfers {
+                            if drawn > 0 {
+                                widgets::rule(ui);
+                            }
+                            drawn += 1;
+                            view::host_transfer_row(ui, transfer, me);
+                        }
+                        widgets::rule(ui);
+                        egui::Frame::new()
+                            .inner_margin(Margin::same(14))
+                            .show(ui, |ui| {
+                                if let Some(a) = destination_cards(
+                                    ui,
+                                    me,
+                                    &target,
+                                    reachable,
+                                    hosting_local,
+                                    picking,
+                                    send_dest.as_deref(),
+                                    route_name,
+                                    &speed_name,
+                                    received_dir.as_ref(),
+                                ) {
+                                    action = Some(a);
+                                }
+                            });
+                    }
+                });
+        } else {
+            // Partition transfer sessions: outgoing sends to the currently selected
+            // target render inline on that target row; other transfers stay in the
+            // activity list below it.
+            let mut target_session_indices = Vec::new();
+            let mut other_session_indices = Vec::new();
+            for (i, session) in self.sessions.iter().enumerate() {
+                if !session.is_transfer() {
+                    continue;
+                }
+                let status = session.proc.status();
+                let pull = status.transfer.as_ref().is_some_and(|t| t.pull);
+                let remote = status
+                    .transfer
+                    .as_ref()
+                    .map(|t| t.remote.as_str())
+                    .filter(|r| !r.is_empty())
+                    .unwrap_or(session.device.as_str());
+                if !pull && !target.is_empty() && remote.eq_ignore_ascii_case(&target) {
+                    target_session_indices.push(i);
+                } else {
+                    other_session_indices.push(i);
+                }
             }
-            let status = session.proc.status();
-            let pull = status.transfer.as_ref().is_some_and(|t| t.pull);
-            let remote = status
-                .transfer
-                .as_ref()
-                .map(|t| t.remote.as_str())
-                .filter(|r| !r.is_empty())
-                .unwrap_or(session.device.as_str());
-            if !pull && !target.is_empty() && remote.eq_ignore_ascii_case(&target) {
-                target_session_indices.push(i);
-            } else {
-                other_session_indices.push(i);
-            }
-        }
 
-        egui::ScrollArea::vertical()
-            .id_salt("file_transfers")
-            .auto_shrink([false, false])
-            .show(ui, |ui| {
-                egui::Frame::new()
-                    .inner_margin(Margin::same(14))
-                    .show(ui, |ui| {
-                        // 1. Selection card (empty outline buttons or staged summary + strip).
-                        if let Some(a) = selection_card(ui, &self.transfer_selection, picking) {
-                            action = Some(a);
-                        }
+            egui::ScrollArea::vertical()
+                .id_salt("file_transfers")
+                .auto_shrink([false, false])
+                .show(ui, |ui| {
+                    egui::Frame::new()
+                        .inner_margin(Margin::same(14))
+                        .show(ui, |ui| {
+                            // 1. Selection card (empty outline buttons or staged summary + strip).
+                            if let Some(a) = selection_card(ui, &self.transfer_selection, picking) {
+                                action = Some(a);
+                            }
 
-                        ui.add_space(10.0);
+                            ui.add_space(10.0);
 
-                        // 2. Drop zone (adds dropped paths to the selection).
-                        drop_zone_strip(ui, os_hovering, !self.transfer_selection.is_empty());
+                            // 2. Drop zone (adds dropped paths to the selection).
+                            drop_zone_strip(ui, os_hovering, !self.transfer_selection.is_empty());
 
-                        ui.add_space(14.0);
+                            ui.add_space(14.0);
 
-                        // 3. Single target device row (sidebar's selected computer) + inline progress.
-                        ui.label(
-                            RichText::new("Send to")
-                                .font(theme::semibold(12.5))
-                                .color(theme::MUTED),
-                        );
-                        ui.add_space(6.0);
-                        let (target_action, target_dismiss) = target_device_card(
-                            ui,
-                            me,
-                            &target,
-                            reachable,
-                            local,
-                            &disabled_reason,
-                            send_dest.as_deref(),
-                            route_name,
-                            self.transfer_selection.items.len(),
-                            &mut self.sessions,
-                            &target_session_indices,
-                        );
-                        if let Some(a) = target_action {
-                            action = Some(a);
-                        }
-                        if target_dismiss.is_some() {
-                            dismiss_session = target_dismiss;
-                        }
-
-                        // Same-network hint caption under the target row.
-                        ui.add_space(6.0);
-                        ui.add(
-                            egui::Label::new(
-                                RichText::new(
-                                    "Devices on the same LAN or Tailscale network transfer \
-                                     directly over your fastest route.",
-                                )
-                                .font(theme::regular(11.5))
-                                .color(theme::MUTED),
-                            )
-                            .wrap(),
-                        );
-
-                        // 4. Other active transfers (other devices, pulls, incoming host transfers).
-                        if !other_session_indices.is_empty() || !host_transfers.is_empty() {
-                            ui.add_space(12.0);
+                            // 3. Single target device row (sidebar's selected computer) + inline progress.
                             ui.label(
-                                RichText::new("Activity")
+                                RichText::new("Send to")
                                     .font(theme::semibold(12.5))
                                     .color(theme::MUTED),
                             );
                             ui.add_space(6.0);
-                            egui::Frame::new()
-                                .fill(theme::PANEL)
-                                .stroke(Stroke::new(1.0, theme::LINE))
-                                .corner_radius(CornerRadius::same(8))
-                                .show(ui, |ui| {
-                                    let mut drawn = 0;
-                                    for &idx in &other_session_indices {
-                                        if drawn > 0 {
-                                            widgets::rule(ui);
-                                        }
-                                        drawn += 1;
-                                        if view::transfer_session_row(
-                                            ui,
-                                            &mut self.sessions[idx],
-                                            me,
-                                        ) {
-                                            dismiss_session = Some(idx);
-                                        }
-                                    }
-                                    for transfer in host_transfers {
-                                        if drawn > 0 {
-                                            widgets::rule(ui);
-                                        }
-                                        drawn += 1;
-                                        view::host_transfer_row(ui, transfer, me);
-                                    }
-                                });
-                        }
+                            let (target_action, target_dismiss) = target_device_card(
+                                ui,
+                                me,
+                                &target,
+                                reachable,
+                                local,
+                                wakeable,
+                                &disabled_reason,
+                                send_dest.as_deref(),
+                                route_name,
+                                self.transfer_selection.items.len(),
+                                &mut self.sessions,
+                                &target_session_indices,
+                            );
+                            if let Some(a) = target_action {
+                                action = Some(a);
+                            }
+                            if target_dismiss.is_some() {
+                                dismiss_session = target_dismiss;
+                            }
 
-                        ui.add_space(12.0);
+                            // Same-network, no-overwrite, and resume hint under the target row.
+                            ui.add_space(6.0);
+                            ui.add(
+                                egui::Label::new(
+                                    RichText::new(
+                                        "Direct LAN first (Tailscale fallback) · Existing files \
+                                         are never overwritten (numbered copies) · Stop and resume \
+                                         supported.",
+                                    )
+                                    .font(theme::regular(11.5))
+                                    .color(theme::MUTED),
+                                )
+                                .wrap(),
+                            );
 
-                        // 5. Destination card and Received-folder card.
-                        if let Some(a) = destination_cards(
-                            ui,
-                            me,
-                            &target,
-                            reachable,
-                            hosting_local,
-                            picking,
-                            send_dest.as_deref(),
-                            route_name,
-                            &speed_name,
-                            received_dir.as_ref(),
-                        ) {
-                            action = Some(a);
-                        }
-                    });
-            });
+                            // 4. Other active transfers (other devices, pulls, incoming host transfers).
+                            if !other_session_indices.is_empty() || !host_transfers.is_empty() {
+                                ui.add_space(12.0);
+                                ui.label(
+                                    RichText::new("Activity")
+                                        .font(theme::semibold(12.5))
+                                        .color(theme::MUTED),
+                                );
+                                ui.add_space(6.0);
+                                egui::Frame::new()
+                                    .fill(theme::PANEL)
+                                    .stroke(Stroke::new(1.0, theme::LINE))
+                                    .corner_radius(CornerRadius::same(8))
+                                    .show(ui, |ui| {
+                                        let mut drawn = 0;
+                                        for &idx in &other_session_indices {
+                                            if drawn > 0 {
+                                                widgets::rule(ui);
+                                            }
+                                            drawn += 1;
+                                            if view::transfer_session_row(
+                                                ui,
+                                                &mut self.sessions[idx],
+                                                me,
+                                            ) {
+                                                dismiss_session = Some(idx);
+                                            }
+                                        }
+                                        for transfer in host_transfers {
+                                            if drawn > 0 {
+                                                widgets::rule(ui);
+                                            }
+                                            drawn += 1;
+                                            view::host_transfer_row(ui, transfer, me);
+                                        }
+                                    });
+                            }
 
-        if os_hovering {
-            paint_drop_to_select_overlay(&ctx);
+                            ui.add_space(12.0);
+
+                            // 5. Destination card and Received-folder card.
+                            if let Some(a) = destination_cards(
+                                ui,
+                                me,
+                                &target,
+                                reachable,
+                                hosting_local,
+                                picking,
+                                send_dest.as_deref(),
+                                route_name,
+                                &speed_name,
+                                received_dir.as_ref(),
+                            ) {
+                                action = Some(a);
+                            }
+                        });
+                });
+
+            if os_hovering {
+                paint_drop_to_select_overlay(&ctx);
+            }
         }
 
         match action {
@@ -611,6 +785,11 @@ impl Gui {
                     if self.send_paths(&ctx, target.clone(), target, paths, dest) {
                         self.transfer_selection.clear_after_send();
                     }
+                }
+            }
+            Some(TransferAction::WakeTarget) => {
+                if !target.is_empty() {
+                    self.wake_device(target, target_device.as_ref());
                 }
             }
             Some(TransferAction::OpenReceived(path)) => {
@@ -964,6 +1143,7 @@ fn target_device_card(
     target: &str,
     reachable: bool,
     local: bool,
+    wakeable: bool,
     disabled_reason: &str,
     send_dest: Option<&str>,
     route_name: &str,
@@ -1057,11 +1237,11 @@ fn target_device_card(
                                 });
                                 ui.add_space(2.0);
                                 if reachable {
-                                    let dest_label =
-                                        send_dest.unwrap_or("Host's received-files folder");
+                                    let default_dest = format!("{target}'s received-files folder");
+                                    let dest_label = send_dest.unwrap_or(&default_dest);
                                     ui.add(
                                         egui::Label::new(
-                                            RichText::new(format!("To {dest_label}"))
+                                            RichText::new(format!("Saved to {dest_label}"))
                                                 .font(theme::regular(11.5))
                                                 .color(theme::MUTED),
                                         )
@@ -1077,11 +1257,24 @@ fn target_device_card(
                                         )
                                         .wrap(),
                                     );
+                                    if !local && !target.is_empty() && !wakeable {
+                                        ui.add(
+                                            egui::Label::new(
+                                                RichText::new(format!(
+                                                    "If {target} is asleep, wake it from Power."
+                                                ))
+                                                .font(theme::regular(11.0))
+                                                .color(theme::FAINT),
+                                            )
+                                            .wrap(),
+                                        );
+                                    }
                                 }
                             },
                         );
 
                         ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                            ui.spacing_mut().item_spacing.x = 6.0;
                             let disabled_tip = if !reachable {
                                 disabled_reason
                             } else {
@@ -1094,6 +1287,16 @@ fn target_device_card(
                                 .clicked()
                             {
                                 action = Some(TransferAction::ConfirmSend);
+                            }
+                            if wakeable {
+                                let wake_label = format!("Wake {target}");
+                                if ui
+                                    .add(Button::new(&wake_label).kind(Kind::Outline).height(28.0))
+                                    .on_hover_text("Send the Wake-on-LAN packet saved under Power…")
+                                    .clicked()
+                                {
+                                    action = Some(TransferAction::WakeTarget);
+                                }
                             }
                         });
                     });
@@ -1109,6 +1312,200 @@ fn target_device_card(
         });
 
     (action, dismiss)
+}
+
+#[allow(clippy::too_many_arguments)]
+fn detailed_drop_zone_card(
+    ui: &mut Ui,
+    min_height: f32,
+    me: &str,
+    target: &str,
+    reachable: bool,
+    local: bool,
+    wakeable: bool,
+    picking: bool,
+    os_hovering: bool,
+) -> Option<TransferAction> {
+    let mut action = None;
+    let width = ui.available_width();
+    let highlight = os_hovering && reachable;
+    let border_color = if highlight {
+        theme::ACCENT
+    } else if reachable {
+        theme::CONTROL_BORDER
+    } else {
+        theme::LINE_STRONG
+    };
+    let fill = if highlight {
+        theme::ACCENT_SOFT
+    } else {
+        theme::PANEL
+    };
+
+    let response = egui::Frame::new()
+        .fill(fill)
+        .corner_radius(CornerRadius::same(10))
+        .inner_margin(Margin::symmetric(20, 20))
+        .show(ui, |ui| {
+            ui.set_min_width((width - 40.0).max(0.0));
+            ui.set_min_height((min_height - 40.0).max(120.0));
+
+            ui.with_layout(Layout::top_down(Align::Center), |ui| {
+                let content_h = 136.0;
+                let extra = (ui.available_height() - content_h).max(0.0);
+                if extra > 4.0 {
+                    ui.add_space((extra * 0.45).floor());
+                }
+
+                let (badge_rect, _) =
+                    ui.allocate_exact_size(vec2(44.0, 44.0), egui::Sense::hover());
+                let badge_bg = if reachable {
+                    theme::ACCENT_SOFT
+                } else {
+                    theme::RAISED
+                };
+                let badge_fg = if reachable {
+                    theme::ACCENT
+                } else {
+                    theme::MUTED
+                };
+                ui.painter()
+                    .circle_filled(badge_rect.center(), 22.0, badge_bg);
+                let icon_rect = Rect::from_center_size(badge_rect.center(), vec2(20.0, 20.0));
+                widgets::paint_icon(ui.painter(), icon_rect, Icon::Upload, badge_fg);
+
+                ui.add_space(10.0);
+
+                let title = if reachable {
+                    format!("Drop files or folders here to send to {target}")
+                } else if local {
+                    "Select another computer to send files".to_owned()
+                } else if !target.is_empty() {
+                    format!("{target} isn't hosting")
+                } else {
+                    "Select an online hosting device to transfer files".to_owned()
+                };
+                ui.label(
+                    RichText::new(title)
+                        .font(theme::semibold(14.5))
+                        .color(theme::TEXT),
+                );
+
+                ui.add_space(4.0);
+
+                let subtitle = if reachable {
+                    if me.is_empty() {
+                        "Transfers run direct over LAN first (Tailscale fallback), never \
+                         overwrite existing files (numbered copies), and resume if interrupted."
+                            .to_owned()
+                    } else {
+                        format!(
+                            "Transfers run direct over LAN first (Tailscale fallback), never \
+                             overwrite existing files (numbered copies), and resume if \
+                             interrupted. Browse {me} and {target} side by side to get or sync \
+                             folders."
+                        )
+                    }
+                } else if local {
+                    "Other devices can still send files to this computer while hosting is on."
+                        .to_owned()
+                } else if !target.is_empty() {
+                    format!(
+                        "Start hosting on {target} to send or browse files. If {target} is \
+                         asleep, wake it from Power."
+                    )
+                } else {
+                    "Select an online hosting device first, then drop files here or open the \
+                     two-pane file browser."
+                        .to_owned()
+                };
+                let max_text_w = ui.available_width().min(480.0);
+                ui.allocate_ui_with_layout(
+                    vec2(max_text_w, 0.0),
+                    Layout::top_down(Align::Center),
+                    |ui| {
+                        ui.add(
+                            egui::Label::new(
+                                RichText::new(subtitle)
+                                    .font(theme::regular(12.5))
+                                    .color(theme::MUTED),
+                            )
+                            .wrap(),
+                        );
+                    },
+                );
+
+                if reachable {
+                    ui.add_space(14.0);
+
+                    let send_files = Button::new("Send files…")
+                        .icon(Icon::Upload)
+                        .kind(Kind::Primary)
+                        .height(28.0);
+                    let send_folder = Button::new("Send folder…")
+                        .icon(Icon::Folder)
+                        .kind(Kind::Normal)
+                        .height(28.0);
+                    let browse = Button::new("Browse side by side")
+                        .icon(Icon::Folder)
+                        .kind(Kind::Outline)
+                        .height(28.0);
+                    let row_w =
+                        (send_files.width(ui) + send_folder.width(ui) + browse.width(ui) + 16.0)
+                            .min(ui.available_width());
+                    ui.allocate_ui_with_layout(
+                        vec2(row_w, 28.0),
+                        Layout::left_to_right(Align::Center).with_main_wrap(true),
+                        |ui| {
+                            ui.spacing_mut().item_spacing = vec2(8.0, 6.0);
+                            if ui
+                                .add_enabled(!picking, send_files)
+                                .on_hover_text(format!("Choose files to send to {target}"))
+                                .clicked()
+                            {
+                                action = Some(TransferAction::PickFiles);
+                            }
+                            if ui
+                                .add_enabled(!picking, send_folder)
+                                .on_hover_text(format!("Choose a folder to send to {target}"))
+                                .clicked()
+                            {
+                                action = Some(TransferAction::PickFolder);
+                            }
+                            if ui
+                                .add(browse)
+                                .on_hover_text(
+                                    "Open the two-pane file browser to send, get, or sync folders",
+                                )
+                                .clicked()
+                            {
+                                action = Some(TransferAction::OpenTwoPane);
+                            }
+                        },
+                    );
+                } else if wakeable {
+                    ui.add_space(12.0);
+                    let wake_label = format!("Wake {target}");
+                    if ui
+                        .add(Button::new(&wake_label).kind(Kind::Primary).height(28.0))
+                        .on_hover_text("Send the Wake-on-LAN packet saved under Power…")
+                        .clicked()
+                    {
+                        action = Some(TransferAction::WakeTarget);
+                    }
+                }
+            });
+        })
+        .response;
+
+    paint_dashed_rect(
+        ui.painter(),
+        response.rect.shrink(0.5),
+        10.0,
+        Stroke::new(if highlight { 1.8 } else { 1.1 }, border_color),
+    );
+
+    action
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -1177,10 +1574,11 @@ fn send_destination_card(
     } else {
         "Send destination".to_owned()
     };
+    let default_dest = format!("{target}'s received-files folder");
     let path_text = if !reachable {
         "No online hosting device selected"
     } else {
-        send_dest.unwrap_or("Host's received-files folder")
+        send_dest.unwrap_or(&default_dest)
     };
 
     info_card_frame(ui, width, |ui| {
@@ -1312,7 +1710,7 @@ fn received_folder_card(
             if !hosting_local
                 && ui
                     .add(
-                        Button::new("Start hosting")
+                        Button::new("Start hosting on this computer")
                             .kind(Kind::Primary)
                             .height(26.0),
                     )
@@ -1668,7 +2066,7 @@ mod tests {
             "Start hosting on rbn to send or browse files",
             "Send destination",
             "Received on room-pc",
-            "Start hosting",
+            "Start hosting on this computer",
             "Open folder",
         ] {
             assert!(
@@ -1758,6 +2156,46 @@ mod tests {
                 .iter()
                 .any(|t| t == "Select an online hosting device first"),
             "empty target should explain why Send is disabled; got {texts:?}"
+        );
+    }
+
+    #[test]
+    fn detailed_transfers_layout_remains_available_as_settings_option() {
+        let (ctx, mut app) = new_transfers_app("wong2014-ms-7d14");
+        assert_eq!(app.transfers_layout, TransfersLayout::SelectionFirst);
+        app.transfers_layout = TransfersLayout::Detailed;
+
+        let (texts, _) = run_transfers_frame(&ctx, &mut app, true, &[], Default::default());
+        for expected in [
+            "Browse and sync files",
+            "Send files…",
+            "Send folder…",
+            "Drop files or folders here to send to wong2014-ms-7d14",
+            "Browse side by side",
+            "Sending to wong2014-ms-7d14",
+            "Received on room-pc",
+            "Open folder",
+            "Change…",
+        ] {
+            assert!(
+                texts.iter().any(|text| text == expected),
+                "Detailed Transfers layout should show {expected:?}; got {texts:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn offline_target_with_saved_mac_shows_wake_button() {
+        let (ctx, mut app) = new_transfers_app("rbn");
+        let wake: super::super::power::WakeSettings = serde_json::from_value(
+            serde_json::json!({"mac": "AA:BB:CC:DD:EE:FF", "relay": "", "port": 0}),
+        )
+        .unwrap();
+        app.wake_settings.insert("rbn".to_owned(), wake);
+        let (texts, _) = run_transfers_frame(&ctx, &mut app, false, &[], Default::default());
+        assert!(
+            texts.iter().any(|t| t == "Wake rbn"),
+            "offline target with saved MAC should show Wake button; got {texts:?}"
         );
     }
 }

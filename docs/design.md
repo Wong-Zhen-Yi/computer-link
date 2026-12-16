@@ -1497,15 +1497,19 @@ the part that was cut off. `--watch` checks the source every 2 s (local) or
 listing and has stayed the same across two looks, and does a full pass every
 10 minutes, or 1 minute after a pass with failures.
 
-The Screen card's **Transfers** tab (`src/gui/transfers.rs`) provides a
-selection-first send flow for the sidebar's selected device: pick files/folders,
-paste clipboard file paths or plain text (staged as a small `.txt` file), or
-drop OS files onto the window (`"Place items to share."` overlay) to stage items
-in the Selection card without starting a transfer, then confirm **Send** on the
-single target-device row to run `cl send` without `--replace` (never
-overwriting; numbered copies, SHA-256 verified) with inline progress on that
-row. For browsing, downloading, replacing, and 1-to-1 folder sync, **Browse and
-sync files** opens the two-pane split browser (`src/gui/files/`). Each pane
+The Screen card's **Transfers** tab (`src/gui/transfers.rs`) defaults to a
+selection-first send flow for the sidebar's selected device (while keeping the
+classic **Detailed** drop-zone layout available under **Settings → Files &
+transfers → Transfers tab style**): pick files/folders, paste clipboard file
+paths or plain text (staged as a small `.txt` file), or drop OS files onto the
+window (`"Place items to share."` overlay) to stage items in the Selection card
+without starting a transfer, then confirm **Send** on the single target-device
+row to run `cl send` without `--replace` (never overwriting; numbered copies,
+direct LAN first with Tailscale fallback, stop/resume and SHA-256 verification)
+with inline progress on that row and inline disabled/Wake guidance when the
+target is not hosting. For browsing, downloading, replacing, and 1-to-1 folder
+sync, **Browse and sync files** opens the two-pane split browser
+(`src/gui/files/`). Each pane
 lists the current folder independently, renders mounted drives on a dedicated
 wrapped **Drives** row with an active-drive badge in the pane header, silently
 refreshes mounted volumes on focus and periodically while idle, and uses the

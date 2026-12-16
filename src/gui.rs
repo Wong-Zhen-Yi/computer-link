@@ -999,6 +999,8 @@ struct Gui {
     two_pane: Option<files::TwoPaneBrowser>,
     /// Background 1-to-1 folder sync & deep verify state (persists across navigation).
     folder_sync: files::FolderSyncState,
+    /// Which Transfers tab layout to render (`SelectionFirst` default, `Detailed` optional).
+    transfers_layout: transfers::TransfersLayout,
     /// Staged files/folders for the selection-first Transfers tab.
     transfer_selection: transfers::TransferSelection,
     #[cfg(any(target_os = "linux", windows, target_os = "macos"))]
@@ -1155,6 +1157,10 @@ impl Gui {
             speed_limit_input: String::new(),
             two_pane: None,
             folder_sync: files::FolderSyncState::default(),
+            transfers_layout: stored("transfers_layout")
+                .as_deref()
+                .map(transfers::TransfersLayout::from_stored)
+                .unwrap_or_default(),
             transfer_selection: transfers::TransferSelection::default(),
             #[cfg(any(target_os = "linux", windows, target_os = "macos"))]
             registration: String::new(),
@@ -2047,10 +2053,11 @@ impl Gui {
         self.send_paths_with_options(ctx, target, label, paths, dest, false)
     }
 
-    /// Whether the Transfers tab is currently showing in the main workspace.
+    /// Whether the selection-first Transfers tab is currently showing in the main workspace.
     pub(super) fn is_transfers_tab_active(&self) -> bool {
         !self.settings_open
             && self.two_pane.is_none()
+            && self.transfers_layout == transfers::TransfersLayout::SelectionFirst
             && self.screen_mode_for(&self.selection.device) == screen::ScreenMode::Transfers
     }
 
@@ -2466,6 +2473,10 @@ impl eframe::App for Gui {
                 .map(format_speed_limit_arg)
                 .unwrap_or_default(),
         );
+        storage.set_string(
+            "transfers_layout",
+            self.transfers_layout.as_stored().to_owned(),
+        );
     }
 
     fn ui(&mut self, ui: &mut egui::Ui, frame: &mut eframe::Frame) {
@@ -2674,8 +2685,16 @@ impl Gui {
             }
             Pick::SendFiles | Pick::SendFolder => {
                 if !paths.is_empty() {
-                    self.transfer_selection
-                        .add_paths(paths, self.rt.handle(), ctx);
+                    if self.transfers_layout == transfers::TransfersLayout::Detailed
+                        && !self.selection.device.is_empty()
+                    {
+                        let target = self.selection.device.clone();
+                        let dest = self.send_folders.get(&target).cloned();
+                        self.send_paths(ctx, target.clone(), target, paths, dest);
+                    } else {
+                        self.transfer_selection
+                            .add_paths(paths, self.rt.handle(), ctx);
+                    }
                 }
             }
         }
