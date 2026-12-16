@@ -478,7 +478,7 @@ impl Gui {
         if self.folder_sync.popup_open {
             self.show_sync_dialog(&ctx, me);
         }
-        if !self.settings_open && self.two_pane.is_none() {
+        if !self.settings_open && self.two_pane.is_none() && !self.is_transfers_tab_active() {
             self.take_dropped_files(&ctx);
             if self.two_pane.is_none() {
                 self.paint_os_drop_overlay(&ctx);
