@@ -2028,6 +2028,7 @@ struct Desktop {
     pipes: (Pipe, Option<Pipe>),
     cancelled: Arc<AtomicBool>,
     injector: std::thread::JoinHandle<()>,
+    injector_exit: oneshot::Receiver<input::InjectorExit>,
     /// Locks the desktop again when the session ends, if it started locked.
     relock: Option<seat::Relock>,
     /// Set when the viewer draws the pointer from shapes the host sends.
@@ -2184,11 +2185,40 @@ impl Desktop {
         let (input, input_rx) = mpsc::channel::<Input>(128);
         let (rumble_tx, rumble) = mpsc::unbounded_channel();
         let (ready, input_ready) = oneshot::channel();
-        let injector = std::thread::spawn({
-            let cancelled = cancelled.clone();
-            let capture = capture.filter(|area| area.width > 0 && area.height > 0);
-            move || inject(input_rx, rumble_tx, screen, capture, ready, cancelled)
-        });
+        let (injector_exit_tx, injector_exit) = oneshot::channel();
+        let injector = match std::thread::Builder::new()
+            .name("input-injector".into())
+            .spawn({
+                let cancelled = cancelled.clone();
+                let capture = capture.filter(|area| area.width > 0 && area.height > 0);
+                move || {
+                    inject(
+                        input_rx,
+                        rumble_tx,
+                        screen,
+                        capture,
+                        ready,
+                        cancelled,
+                        injector_exit_tx,
+                    )
+                }
+            }) {
+            Ok(handle) => handle,
+            Err(e) => {
+                drop(pointer);
+                let _ = tokio::task::spawn_blocking(move || {
+                    drop(video_pipe);
+                    drop(audio);
+                })
+                .await;
+                if shared.takeover_waiting() {
+                    shared.stash_relock(relock);
+                } else {
+                    drop(relock);
+                }
+                return Startup::Refused(format!("could not start input injector thread: {e}"));
+            }
+        };
         let encoder_control = EncoderControl::start(
             keyframes.clone(),
             Encoder {
@@ -2226,6 +2256,7 @@ impl Desktop {
             pipes: (video_pipe, audio),
             cancelled,
             injector,
+            injector_exit,
             relock,
             pointer,
             gamepad_features,
@@ -2260,7 +2291,7 @@ impl Desktop {
     async fn stop(self, shared: &Shared) {
         let Desktop {
             video,
-            pipes,
+            pipes: (video_pipe, audio_pipe),
             cancelled,
             input,
             injector,
@@ -2281,15 +2312,27 @@ impl Desktop {
             let _ = done_tx.send(());
         });
         let _ = tokio::time::timeout(Duration::from_secs(1), done_rx).await;
-        let _ = tokio::time::timeout(
-            Duration::from_secs(2),
-            tokio::task::spawn_blocking(move || {
-                drop(video);
-                drop(pointer);
-                drop(pipes);
-            }),
-        )
-        .await;
+        let video_stop = tokio::task::spawn_blocking(move || {
+            drop(video);
+            drop(pointer);
+            drop(video_pipe);
+        });
+        let audio_stop = audio_pipe.map(|pipe| tokio::task::spawn_blocking(move || drop(pipe)));
+        let mut teardown = Box::pin(async move {
+            let _ = video_stop.await;
+            if let Some(audio_stop) = audio_stop {
+                let _ = audio_stop.await;
+            }
+        });
+        if tokio::time::timeout(Duration::from_secs(2), &mut teardown)
+            .await
+            .is_err()
+        {
+            log::warn!(
+                "desktop pipeline teardown exceeded 2s; waiting for GStreamer to reach Null"
+            );
+            teardown.await;
+        }
     }
 }
 
@@ -2358,6 +2401,7 @@ async fn session(
             keyframes,
             input,
             failures,
+            injector_exit,
             pointer,
             rumble,
             ..
@@ -2466,6 +2510,14 @@ async fn session(
             r = rumble_out => r.context("sending controller rumble"),
             r = control => r.context("control stream"),
             r = input => r.context("receiving input"),
+            exit = &mut *injector_exit => {
+                let why = match exit {
+                    Ok(reason) => reason.to_string(),
+                    Err(_) => "injector thread terminated unexpectedly".to_string(),
+                };
+                log::warn!("ending desktop session because input injector exited: {why}");
+                Err(anyhow!("input injector exited: {why}"))
+            }
             // Files dropped on the viewer's window. Returns once the connection closes.
             () = transfer::receive_all(conn.clone(), device.to_owned(), None) => Ok(()),
             e = failures.next() => Err(e),
@@ -2506,6 +2558,77 @@ mod tests {
             elapsed >= budget && elapsed < Duration::from_millis(500),
             "drain took {elapsed:?}, budget {budget:?}"
         );
+    }
+
+    #[tokio::test]
+    async fn injector_reports_exit_reason_on_channel_close_and_cancel() {
+        // Case 1: channel dropped without cancellation -> ChannelClosed (or ConnectError headless).
+        let (tx, rx) = mpsc::channel::<Input>(8);
+        let (rumble_tx, _rumble_rx) = mpsc::unbounded_channel();
+        let (ready_tx, ready_rx) = oneshot::channel();
+        let (exit_tx, exit_rx) = oneshot::channel();
+        let cancelled = Arc::new(AtomicBool::new(false));
+        let screen = Arc::new(AtomicU64::new(pack_size(1920, 1080)));
+        let handle = std::thread::Builder::new()
+            .name("input-injector".into())
+            .spawn(move || inject(rx, rumble_tx, screen, None, ready_tx, cancelled, exit_tx))
+            .unwrap();
+        let ready = tokio::time::timeout(Duration::from_secs(2), ready_rx)
+            .await
+            .unwrap()
+            .unwrap();
+        if ready.is_err() {
+            let reason = tokio::time::timeout(Duration::from_secs(2), exit_rx)
+                .await
+                .unwrap()
+                .unwrap();
+            assert!(matches!(reason, InjectorExit::ConnectError(_)));
+            handle.join().unwrap();
+            return;
+        }
+        drop(tx);
+        let reason = tokio::time::timeout(Duration::from_secs(2), exit_rx)
+            .await
+            .unwrap()
+            .unwrap();
+        assert!(matches!(reason, InjectorExit::ChannelClosed));
+        handle.join().unwrap();
+
+        // Case 2: cancelled before drop -> Cancelled.
+        let (tx, rx) = mpsc::channel::<Input>(8);
+        let (rumble_tx, _rumble_rx) = mpsc::unbounded_channel();
+        let (ready_tx, ready_rx) = oneshot::channel();
+        let (exit_tx, exit_rx) = oneshot::channel();
+        let cancelled = Arc::new(AtomicBool::new(false));
+        let cancelled_clone = cancelled.clone();
+        let screen = Arc::new(AtomicU64::new(pack_size(1920, 1080)));
+        let handle = std::thread::Builder::new()
+            .name("input-injector".into())
+            .spawn(move || {
+                inject(
+                    rx,
+                    rumble_tx,
+                    screen,
+                    None,
+                    ready_tx,
+                    cancelled_clone,
+                    exit_tx,
+                )
+            })
+            .unwrap();
+        tokio::time::timeout(Duration::from_secs(2), ready_rx)
+            .await
+            .unwrap()
+            .unwrap()
+            .unwrap();
+        cancelled.store(true, Ordering::Release);
+        drop(tx);
+        let reason = tokio::time::timeout(Duration::from_secs(2), exit_rx)
+            .await
+            .unwrap()
+            .unwrap();
+        assert!(matches!(reason, InjectorExit::Cancelled));
+        handle.join().unwrap();
     }
 
     #[cfg(target_os = "linux")]

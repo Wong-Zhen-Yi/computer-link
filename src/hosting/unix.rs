@@ -16,6 +16,30 @@ use super::control::{
 };
 
 pub(super) const HANDOFF: Duration = Duration::from_secs(3);
+pub(super) const MANAGED_HOST_NOFILE: libc::rlim_t = 65_536;
+
+/// Raises the current process's soft `RLIMIT_NOFILE` up to `target` (clamped
+/// to `rlim_max`), leaving higher limits untouched. Async-signal-safe for use
+/// in `CommandExt::pre_exec`.
+pub(super) fn raise_nofile_limit(target: libc::rlim_t) {
+    let mut limit = libc::rlimit {
+        rlim_cur: 0,
+        rlim_max: 0,
+    };
+    // SAFETY: `limit` is a valid out-pointer; `getrlimit`/`setrlimit` are
+    // async-signal-safe POSIX syscalls.
+    if unsafe { libc::getrlimit(libc::RLIMIT_NOFILE, &mut limit) } != 0 {
+        return;
+    }
+    let desired = target.min(limit.rlim_max);
+    if limit.rlim_cur < desired {
+        limit.rlim_cur = desired;
+        // SAFETY: `limit.rlim_cur <= limit.rlim_max` from `getrlimit`.
+        unsafe {
+            libc::setrlimit(libc::RLIMIT_NOFILE, &limit);
+        }
+    }
+}
 
 pub(super) fn uid() -> u32 {
     // SAFETY: `geteuid` has no preconditions and returns the effective user ID.
@@ -162,4 +186,39 @@ pub(super) async fn status_in(dir: &Path) -> Result<State> {
         return Ok(State::Starting);
     }
     Ok(State::Stopped)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::os::unix::process::CommandExt;
+
+    #[test]
+    fn raise_nofile_limit_applies_in_spawned_child() {
+        let mut current = libc::rlimit {
+            rlim_cur: 0,
+            rlim_max: 0,
+        };
+        assert_eq!(
+            unsafe { libc::getrlimit(libc::RLIMIT_NOFILE, &mut current) },
+            0
+        );
+        let expected_min = MANAGED_HOST_NOFILE.min(current.rlim_max);
+        let mut cmd = std::process::Command::new("/bin/sh");
+        cmd.args(["-c", "ulimit -n"]);
+        unsafe {
+            cmd.pre_exec(|| {
+                raise_nofile_limit(MANAGED_HOST_NOFILE);
+                Ok(())
+            });
+        }
+        let out = cmd.output().unwrap();
+        assert!(out.status.success());
+        let child_limit: libc::rlim_t =
+            String::from_utf8_lossy(&out.stdout).trim().parse().unwrap();
+        assert!(
+            child_limit >= expected_min,
+            "child NOFILE {child_limit} < expected {expected_min}"
+        );
+    }
 }

@@ -1361,10 +1361,23 @@ impl Pipe {
 impl Drop for Pipe {
     fn drop(&mut self) {
         self.stop.store(true, Ordering::Relaxed);
-        let _ = self.pipeline.set_state(gst::State::Null);
         if let Some(bus) = self.pipeline.bus() {
             // Wake `bus.timed_pop` immediately instead of waiting out its poll timeout.
             bus.set_flushing(true);
+        }
+        match self.pipeline.set_state(gst::State::Null) {
+            Ok(gst::StateChangeSuccess::Async) => {
+                let (res, current, pending) = self.pipeline.state(gst::ClockTime::from_seconds(5));
+                if res.is_err() || current != gst::State::Null {
+                    log::warn!(
+                        "pipeline did not reach Null cleanly (res={res:?}, current={current:?}, pending={pending:?})"
+                    );
+                }
+            }
+            Ok(_) => {}
+            Err(e) => {
+                log::warn!("pipeline set_state(Null) failed: {e}");
+            }
         }
         if let Some(w) = self.watcher.take() {
             let _ = w.join();
