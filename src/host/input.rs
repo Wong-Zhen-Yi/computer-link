@@ -187,10 +187,18 @@ impl Injector {
         enigo.text(text).map_err(|_| ())
     }
 
-    pub(super) fn flush(&mut self) -> Result<(), ()> {
+    pub(super) fn flush(&mut self) -> Result<(), String> {
         use x11rb::connection::Connection as _;
-        self.conn.flush().map_err(|_| ())?;
-        while self.conn.poll_for_event().ok().flatten().is_some() {}
+        self.conn
+            .flush()
+            .map_err(|e| format!("X11 flush failed: {e}"))?;
+        loop {
+            match self.conn.poll_for_event() {
+                Ok(Some(_)) => {}
+                Ok(None) => break,
+                Err(e) => return Err(format!("X11 connection error: {e}")),
+            }
+        }
         Ok(())
     }
 }
@@ -356,12 +364,15 @@ impl Injector {
         enigo.text(text).map_err(|_| ())
     }
 
-    pub(super) fn flush(&mut self) -> Result<(), ()> {
+    pub(super) fn flush(&mut self) -> Result<(), String> {
         use windows_sys::Win32::UI::Input::KeyboardAndMouse::{INPUT, SendInput};
         if self.pending.is_empty() {
             return Ok(());
         }
-        let count = u32::try_from(self.pending.len()).map_err(|_| ())?;
+        let Ok(count) = u32::try_from(self.pending.len()) else {
+            self.pending.clear();
+            return Ok(());
+        };
         // SAFETY: `pending` holds `count` valid `INPUT` records for the call.
         let sent = unsafe {
             SendInput(
@@ -371,7 +382,10 @@ impl Injector {
             )
         };
         self.pending.clear();
-        if sent == count { Ok(()) } else { Err(()) }
+        if sent != count {
+            log::debug!("SendInput delivered {sent}/{count} events");
+        }
+        Ok(())
     }
 }
 
@@ -939,7 +953,7 @@ impl Injector {
         Ok(())
     }
 
-    pub(super) fn flush(&mut self) -> Result<(), ()> {
+    pub(super) fn flush(&mut self) -> Result<(), String> {
         Ok(())
     }
 }
@@ -1015,37 +1029,96 @@ impl Injector {
         self.enigo.text(text).map_err(|_| ())
     }
 
-    pub(super) fn flush(&mut self) -> Result<(), ()> {
+    pub(super) fn flush(&mut self) -> Result<(), String> {
         Ok(())
+    }
+}
+
+/// Why the input injector thread exited.
+#[derive(Debug, Clone)]
+pub(super) enum InjectorExit {
+    ConnectError(String),
+    ReadyDropped,
+    ChannelClosed,
+    Cancelled,
+    Panicked(String),
+}
+
+impl std::fmt::Display for InjectorExit {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::ConnectError(e) => write!(f, "input backend connect error: {e}"),
+            Self::ReadyDropped => write!(f, "ready channel dropped before session started"),
+            Self::ChannelClosed => write!(f, "input channel closed"),
+            Self::Cancelled => write!(f, "cancelled"),
+            Self::Panicked(msg) => write!(f, "panic: {msg}"),
+        }
+    }
+}
+
+fn panic_message(payload: Box<dyn std::any::Any + Send>) -> String {
+    if let Some(s) = payload.downcast_ref::<&str>() {
+        (*s).to_string()
+    } else if let Some(s) = payload.downcast_ref::<String>() {
+        s.clone()
+    } else {
+        "unknown panic".to_string()
     }
 }
 
 /// Replays the client's keyboard, mouse and game controllers on this computer.
 pub(super) fn inject(
+    rx: mpsc::Receiver<Input>,
+    rumble: mpsc::UnboundedSender<proto::GamepadRumble>,
+    screen: Arc<AtomicU64>,
+    capture: Option<crate::displays::Area>,
+    ready: oneshot::Sender<Result<(), String>>,
+    cancelled: Arc<AtomicBool>,
+    exited: oneshot::Sender<InjectorExit>,
+) {
+    let cancelled_for_log = cancelled.clone();
+    let outcome = std::panic::catch_unwind(std::panic::AssertUnwindSafe(move || {
+        inject_loop(rx, rumble, screen, capture, ready, cancelled)
+    }));
+    let reason = match outcome {
+        Ok(reason) => reason,
+        Err(payload) => InjectorExit::Panicked(panic_message(payload)),
+    };
+    let expected_stop =
+        matches!(reason, InjectorExit::Cancelled) && cancelled_for_log.load(Ordering::Acquire);
+    if !expected_stop {
+        log::warn!("input injector exited: {reason}");
+    }
+    let _ = exited.send(reason);
+}
+
+fn inject_loop(
     mut rx: mpsc::Receiver<Input>,
     rumble: mpsc::UnboundedSender<proto::GamepadRumble>,
     screen: Arc<AtomicU64>,
     capture: Option<crate::displays::Area>,
     ready: oneshot::Sender<Result<(), String>>,
     cancelled: Arc<AtomicBool>,
-) {
+) -> InjectorExit {
     let mut injector = match Injector::new() {
         Ok(injector) => injector,
         Err(e) => {
-            let _ = ready.send(Err(e));
-            return;
+            let _ = ready.send(Err(e.clone()));
+            return InjectorExit::ConnectError(e);
         }
     };
     if ready.send(Ok(())).is_err() {
-        return;
+        return InjectorExit::ReadyDropped;
     }
     let mut keys: HashSet<u16> = HashSet::new();
     let mut buttons: HashSet<MouseButton> = HashSet::new();
     let mut gamepads = gamepad::HostGamepads::new(rumble);
 
     let mut batch = Vec::with_capacity(16);
+    let mut exit_reason = None;
     while let Some(first) = rx.blocking_recv() {
         if cancelled.load(Ordering::Acquire) {
+            exit_reason = Some(InjectorExit::Cancelled);
             break;
         }
         batch.clear();
@@ -1076,7 +1149,10 @@ pub(super) fn inject(
                             keys.remove(&raw)
                         };
                         let res = injector.key(raw, down);
-                        log::debug!("inject key {code:?} raw={raw} down={down} ok={}", res.is_ok());
+                        log::debug!(
+                            "inject key {code:?} raw={raw} down={down} ok={}",
+                            res.is_ok()
+                        );
                         res
                     }
                     None => {
@@ -1104,7 +1180,11 @@ pub(super) fn inject(
                     Ok(())
                 }
                 Input::ReleaseAll => {
-                    log::debug!("inject release_all (keys={} buttons={})", keys.len(), buttons.len());
+                    log::debug!(
+                        "inject release_all (keys={} buttons={})",
+                        keys.len(),
+                        buttons.len()
+                    );
                     release(&mut injector, &mut keys, &mut buttons);
                     gamepads.release_all();
                     Ok(())
@@ -1114,13 +1194,30 @@ pub(super) fn inject(
                 log::debug!("input injection failed");
             }
         }
-        if injector.flush().is_err() {
-            log::debug!("input flush failed");
+        if let Err(err) = injector.flush() {
+            log::warn!("input injector flush failed ({err}); reconnecting");
+            match Injector::new() {
+                Ok(reconnected) => {
+                    injector = reconnected;
+                    log::info!("input injector reconnected");
+                }
+                Err(connect_err) => {
+                    exit_reason = Some(InjectorExit::ConnectError(connect_err));
+                    break;
+                }
+            }
         }
     }
     release(&mut injector, &mut keys, &mut buttons);
     gamepads.release_all();
     let _ = injector.flush();
+    exit_reason.unwrap_or_else(|| {
+        if cancelled.load(Ordering::Acquire) {
+            InjectorExit::Cancelled
+        } else {
+            InjectorExit::ChannelClosed
+        }
+    })
 }
 
 pub(super) fn release(

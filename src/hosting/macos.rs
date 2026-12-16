@@ -28,7 +28,7 @@ use anyhow::{Context, Result, ensure};
 use tokio::sync::{oneshot, watch};
 
 use super::control::OP_STOP;
-use super::unix::lock;
+use super::unix::{MANAGED_HOST_NOFILE, lock, raise_nofile_limit};
 use super::{State, launch_agent_plist, shutdown_signal};
 use crate::settings::{Settings, atomic_write, data_dir};
 use crate::update::Program;
@@ -608,6 +608,13 @@ async fn supervise_until_replaced(login: bool) -> Result<Option<Program>> {
                 command.stderr(Stdio::from(log));
             }
             Err(e) => log::warn!("could not open the host log: {e:#}"),
+        }
+        // SAFETY: getrlimit and setrlimit are async-signal-safe POSIX syscalls.
+        unsafe {
+            command.pre_exec(|| {
+                raise_nofile_limit(MANAGED_HOST_NOFILE);
+                Ok(())
+            });
         }
         let mut child = command.spawn().context("could not start managed host")?;
         let replaced = tokio::select! {

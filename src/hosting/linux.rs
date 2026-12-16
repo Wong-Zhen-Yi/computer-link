@@ -12,7 +12,7 @@ use anyhow::{Context, Result, ensure};
 use tokio::sync::{oneshot, watch};
 
 use super::control::OP_STOP;
-use super::unix::lock;
+use super::unix::{MANAGED_HOST_NOFILE, lock, raise_nofile_limit};
 use super::{State, shutdown_signal};
 use crate::settings::{Settings, atomic_write, data_dir};
 use crate::update::Program;
@@ -779,11 +779,12 @@ async fn supervise_until_replaced(login: bool) -> Result<Option<Program>> {
             }
             Err(e) => log::warn!("could not open the host log: {e:#}"),
         }
-        // SAFETY: prctl and getppid are async-signal-safe on Linux. The
-        // parent check covers a supervisor exit before prctl took effect.
+        // SAFETY: prctl, getppid, getrlimit, and setrlimit are async-signal-safe
+        // on Linux. The parent check covers a supervisor exit before prctl took effect.
         let parent = std::process::id();
         unsafe {
             command.pre_exec(move || {
+                raise_nofile_limit(MANAGED_HOST_NOFILE);
                 if libc::prctl(libc::PR_SET_PDEATHSIG, libc::SIGTERM) == -1 {
                     return Err(io::Error::last_os_error());
                 }

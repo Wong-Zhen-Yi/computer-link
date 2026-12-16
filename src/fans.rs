@@ -194,8 +194,10 @@ mod nvml {
     }
 
     struct Lib {
-        handle: *mut c_void,
-        shutdown: Option<ShutdownFn>,
+        /// Kept alive for the lifetime of the process so `dlclose`/`FreeLibrary`
+        /// is not called per poll; repeated NVML init/shutdown+unload cycles on
+        /// Linux leak an `eventfd2(0, EFD_CLOEXEC)` descriptor on every call.
+        _handle: *mut c_void,
         device_count: DeviceCountFn,
         device_by_index: DeviceByIndexFn,
         device_name: Option<DeviceNameFn>,
@@ -209,13 +211,27 @@ mod nvml {
         set_default_fan_speed_v2: Option<SetDefaultFanSpeedV2Fn>,
     }
 
+    // SAFETY: `Lib` holds a process-wide NVML library handle and immutable C
+    // function pointers; NVML APIs are documented thread-safe once initialized.
+    unsafe impl Send for Lib {}
+    unsafe impl Sync for Lib {}
+
     impl Lib {
+        fn get() -> Option<&'static Self> {
+            static INSTANCE: std::sync::OnceLock<Option<Lib>> = std::sync::OnceLock::new();
+            INSTANCE.get_or_init(Self::open).as_ref()
+        }
+
         fn open() -> Option<Self> {
             let handle = open_library()?;
             // SAFETY: symbols come from the loaded NVML shared library and match NVIDIA's C ABI.
             unsafe {
-                let init: InitFn =
-                    load_sym(handle, c"nvmlInit_v2").or_else(|| load_sym(handle, c"nvmlInit"))?;
+                let Some(init): Option<InitFn> =
+                    load_sym(handle, c"nvmlInit_v2").or_else(|| load_sym(handle, c"nvmlInit"))
+                else {
+                    close_library(handle);
+                    return None;
+                };
                 if init() != NVML_SUCCESS {
                     close_library(handle);
                     return None;
@@ -240,8 +256,7 @@ mod nvml {
                     return None;
                 };
                 Some(Self {
-                    handle,
-                    shutdown,
+                    _handle: handle,
                     device_count,
                     device_by_index,
                     device_name: load_sym(handle, c"nvmlDeviceGetName"),
@@ -283,18 +298,6 @@ mod nvml {
         }
     }
 
-    impl Drop for Lib {
-        fn drop(&mut self) {
-            // SAFETY: library was initialized by `open` and is shut down once here.
-            unsafe {
-                if let Some(shutdown) = self.shutdown {
-                    shutdown();
-                }
-                close_library(self.handle);
-            }
-        }
-    }
-
     fn short_gpu_name(name: &str) -> String {
         name.strip_prefix("NVIDIA GeForce ")
             .or_else(|| name.strip_prefix("NVIDIA "))
@@ -303,7 +306,7 @@ mod nvml {
     }
 
     pub(super) fn list() -> Vec<HostFanControl> {
-        let Some(lib) = Lib::open() else {
+        let Some(lib) = Lib::get() else {
             return Vec::new();
         };
         let mut count = 0u32;
@@ -399,7 +402,7 @@ mod nvml {
     }
 
     pub(super) fn set(gpu: u32, fan: u32, target: FanTarget) -> std::result::Result<(), SetError> {
-        let Some(lib) = Lib::open() else {
+        let Some(lib) = Lib::get() else {
             return Err(SetError::Other(anyhow::anyhow!(
                 "NVIDIA driver library (NVML) is not available."
             )));
@@ -1554,5 +1557,34 @@ mod tests {
         assert!(fans[1].controllable);
 
         assert_eq!(auto_modes, vec![(0, 4)]);
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn nvml_polling_keeps_eventfd_count_flat() {
+        let count_eventfds = || -> usize {
+            std::fs::read_dir("/proc/self/fd")
+                .unwrap()
+                .flatten()
+                .filter(|entry| {
+                    std::fs::read_link(entry.path())
+                        .ok()
+                        .and_then(|p| p.to_str().map(|s| s.contains("eventfd")))
+                        .unwrap_or(false)
+                })
+                .count()
+        };
+        // Warm up the process-wide NVML handle once before measuring.
+        let _ = nvml::list();
+        let before = count_eventfds();
+        for _ in 0..40 {
+            let _ = nvml::list();
+        }
+        let after = count_eventfds();
+        // Before caching the NVML handle, 40 polls leaked 40 eventfds.
+        assert!(
+            after.saturating_sub(before) < 8,
+            "eventfd count grew during NVML polling: before={before}, after={after}"
+        );
     }
 }

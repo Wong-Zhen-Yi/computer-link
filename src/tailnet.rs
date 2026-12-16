@@ -416,7 +416,15 @@ pub async fn run_cli(args: &[&str], timeout: Duration) -> Result<Vec<u8>> {
 }
 
 async fn run_locked(args: &[&str], timeout: Duration) -> Result<Vec<u8>> {
-    let mut command = tokio::process::Command::new(tailscale_bin());
+    run_command(&tailscale_bin(), args, timeout).await
+}
+
+async fn run_command(
+    program: &std::path::Path,
+    args: &[&str],
+    timeout: Duration,
+) -> Result<Vec<u8>> {
+    let mut command = tokio::process::Command::new(program);
     #[cfg(windows)]
     command.creation_flags(crate::CREATE_NO_WINDOW);
     let child = command.args(args).kill_on_drop(true).output();
@@ -1216,5 +1224,41 @@ mod tests {
         assert_eq!(sanitize_label("room-pc"), "room-pc");
         assert_eq!(sanitize_label("evil\nINFO fake"), "evil?INFO fake");
         assert_eq!(sanitize_label("a\tb\rc"), "a?b?c");
+    }
+
+    #[cfg(target_os = "linux")]
+    #[tokio::test]
+    async fn run_command_loop_keeps_process_fd_count_flat() {
+        let count_fds = || -> (usize, usize) {
+            let mut total = 0usize;
+            let mut eventfds = 0usize;
+            for entry in std::fs::read_dir("/proc/self/fd").unwrap().flatten() {
+                total += 1;
+                if std::fs::read_link(entry.path())
+                    .ok()
+                    .and_then(|p| p.to_str().map(|s| s.contains("eventfd")))
+                    .unwrap_or(false)
+                {
+                    eventfds += 1;
+                }
+            }
+            (total, eventfds)
+        };
+        let bin = std::path::Path::new("/bin/true");
+        // Warm up signal/process driver once before measuring.
+        run_command(bin, &[], Duration::from_secs(3)).await.unwrap();
+        let (before_total, before_eventfds) = count_fds();
+        for _ in 0..50 {
+            run_command(bin, &[], Duration::from_secs(3)).await.unwrap();
+        }
+        let (after_total, after_eventfds) = count_fds();
+        assert!(
+            after_eventfds.saturating_sub(before_eventfds) < 8,
+            "eventfd count grew across 50 command runs: before={before_eventfds}, after={after_eventfds}"
+        );
+        assert!(
+            after_total.saturating_sub(before_total) < 16,
+            "fd count grew across 50 command runs: before={before_total}, after={after_total}"
+        );
     }
 }
