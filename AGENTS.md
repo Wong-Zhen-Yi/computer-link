@@ -17,6 +17,8 @@ Install Rust and the GStreamer development packages listed in the README’s Bui
 - `cargo fmt --check` checks formatting. Run `cargo fmt` to apply fixes.
 - `cargo clippy --release --all-targets` lints the binary and tests.
 
+For a linked T3 Code worktree, run `bash scripts/share-worktree-cargo.sh` as a worktree creation script or before the first Cargo build. It adds a local Cargo config pointing to `target/t3-worktrees` in the main checkout. Use `cargo metadata --format-version 1 --no-deps` to find the configured output directory. Builds in this worktree family share artifacts, so copy a binary out before building another branch if you need to keep it. A clean of the shared target affects every linked worktree that uses it.
+
 ## Coding Conventions
 
 Use rustfmt’s four-space indentation, `snake_case` for Rust modules and functions, and `PascalCase` for Rust types. Match the surrounding JavaScript style in the Chrome extension. Append protocol variants in `src/proto.rs` and preserve existing discriminant positions because postcard encodes variants by index.

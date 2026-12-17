@@ -5,9 +5,8 @@ Windows (Startup apps). Two-device physical acceptance is pending.
 
 ## Goal
 
-Every supported Computer Link installation hosts by default. After the user signs in to
-their desktop, their other authorized Tailscale devices can connect without
-anyone opening Computer Link on the host. The host keeps a lightweight listener running
+Users can enable hosting at sign-in. After they sign in to their desktop, their
+other authorized Tailscale devices can connect without opening the launcher. The host keeps a lightweight listener running
 and starts the desktop capture, encoding, audio and input pipeline only when
 an authorized device requests a remote desktop session. The same listener
 accepts file transfers over the LAN or Tailscale.
@@ -20,10 +19,8 @@ capture are outside this spec.
 
 ## Installation and controls
 
-- A supported install or upgrade enables hosting at sign-in by default for
-  the installing user and starts the host immediately if their supported
-  desktop session is running. Preserve any explicit opt-out on upgrade. For
-  source builds, provide a documented install step that registers startup.
+- Fresh installs default hosting at sign-in to off. Set it up in Settings and
+  enable **Host at sign-in** to register startup. Upgrades preserve that choice.
 - Startup runs the host in the signed-in user's session with no launcher
   window or console. Register a stable executable path and ensure it can find
   Tailscale and its runtime dependencies from the login environment.
@@ -38,8 +35,9 @@ capture are outside this spec.
   Turning off **Host at sign-in** also stops the managed host and persists
   across logins. Respect OS-level startup and permission settings and show
   when they prevent startup. Uninstall removes Computer Link's startup registration.
-  Phone power is served by a separate process and remains available when
-  desktop hosting is stopped.
+  If enabled, the separate phone power service stays available when desktop
+  hosting stops. A managed host restarts onto an installed update after active
+  sessions and transfers finish.
 - Keep `cl host` available for foreground use. Coordinate automatic,
   launcher and CLI starts so only one host owns the configured port per
   machine. If Computer Link already owns it, report the existing host. If another

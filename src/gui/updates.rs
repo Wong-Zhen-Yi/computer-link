@@ -1,7 +1,7 @@
 //! "Check for updates" (the arrow-into-tray icon) in the launcher header: checks GitHub, builds and
 //! installs a newer commit in the background, then restarts the launcher on it.
 //!
-//! The launcher also keeps itself current without a click, because it is
+//! When automatic updates are enabled, the launcher keeps itself current without a click, because it is
 //! usually opened without a terminal (autostart, the tray, the Chrome
 //! extension), where a plain `cl`'s check doesn't run:
 //!
@@ -13,9 +13,8 @@
 //!   for a click.
 //! - Installing runs `cl config` from the new program ([`update::reconfigure`]).
 //! - When its program file is replaced, by this or by `cl update` or
-//!   `cl config`, it restarts onto the new one as soon as the install is in
-//!   place. An open session is closed and the viewer reconnects. The
-//!   background host does the same for itself.
+//!   `cl config`, it restarts onto the new one once its sessions finish.
+//!   The managed host waits for its connections to finish as well.
 
 use std::collections::HashSet;
 use std::net::SocketAddr;
@@ -84,12 +83,20 @@ pub(super) enum Updates {
         automatic: bool,
     },
     Checked(Check, Instant),
+    Failed {
+        title: &'static str,
+        details: String,
+        show_details: bool,
+    },
     Building {
         summary: String,
         job: Receiver<Result<PathBuf>>,
     },
     /// Installed, waiting to restart once no session is open.
-    Installed(PathBuf),
+    Installed {
+        exe: PathBuf,
+        restart_attempted: bool,
+    },
     Restarting,
 }
 
@@ -159,14 +166,17 @@ impl Gui {
     /// Whether the program file was replaced, so new sessions can't start
     /// until the launcher restarts.
     pub(super) fn update_installed(&self) -> bool {
-        matches!(self.updates, Updates::Installed(_) | Updates::Restarting)
+        matches!(
+            self.updates,
+            Updates::Installed { .. } | Updates::Restarting
+        )
     }
 
     /// Whether a plain `cl` may restart this launcher without asking:
     /// nothing it runs would end, meaning no session, backup or update build.
     /// One already restarting for an update agrees too.
     pub(super) fn idle_for_restart(&mut self) -> bool {
-        #[cfg(not(any(target_os = "linux", windows)))]
+        #[cfg(not(any(target_os = "linux", windows, target_os = "macos")))]
         if self.is_hosting() {
             return false;
         }
@@ -195,15 +205,19 @@ impl Gui {
 
         // Something installed a new program over this one: restart onto it.
         let checking = matches!(self.updates, Updates::Idle | Updates::Checked(..));
-        if checking
+        if (checking || matches!(self.updates, Updates::Failed { .. }))
             && let Some(program) = &self.update_watch.program
             && program.replaced()
+            && !update::in_progress()
         {
             push_log(
                 &self.log,
                 "update: a new version of Computer Link was installed".into(),
             );
-            self.updates = Updates::Installed(program.path().to_path_buf());
+            self.updates = Updates::Installed {
+                exe: program.path().to_path_buf(),
+                restart_attempted: false,
+            };
             return;
         }
 
@@ -228,7 +242,7 @@ impl Gui {
                 self.updates,
                 Updates::Checked(Check::Available { .. }, _)
                     | Updates::Building { .. }
-                    | Updates::Installed(_)
+                    | Updates::Installed { .. }
                     | Updates::Restarting
             )
         {
@@ -270,7 +284,7 @@ impl Gui {
                 ),
             );
         }
-        let _first = self.update_watch.checked.replace(Instant::now()).is_none();
+        self.update_watch.checked = Some(Instant::now());
         // A build that can't update itself never will, so log why without
         // flashing a developer-facing error banner on first launch.
         if let Some(why) = update::unavailable() {
@@ -402,10 +416,7 @@ impl Gui {
                         push_log(&self.log, format!("update: {text}"));
                         Updates::Checked(check, Instant::now())
                     }
-                    Err(e) => {
-                        self.notice = Some(format!("Could not check for updates: {e:#}"));
-                        Updates::Idle
-                    }
+                    Err(e) => self.failed_update("Update check failed", format!("{e:#}")),
                 };
             }
             Updates::Checked(Check::Current(_) | Check::Ahead { .. }, at)
@@ -418,19 +429,28 @@ impl Gui {
                 self.updates = match result {
                     Ok(exe) => {
                         push_log(&self.log, format!("update: installed {summary}"));
-                        Updates::Installed(exe)
+                        Updates::Installed {
+                            exe,
+                            restart_attempted: false,
+                        }
                     }
                     Err(e) => {
                         // update.json now names the commit, so it builds by
                         // itself again only once GitHub has a newer one.
-                        self.notice = Some(format!("Could not update: {e:#}"));
-                        Updates::Idle
+                        self.failed_update("Could not install the update", format!("{e:#}"))
                     }
                 };
             }
             _ => {}
         }
-        if matches!(self.updates, Updates::Installed(_)) && self.open_sessions() == 0 {
+        if matches!(
+            self.updates,
+            Updates::Installed {
+                restart_attempted: false,
+                ..
+            }
+        ) && self.idle_for_restart()
+        {
             self.restart_for_update(ctx);
         }
     }
@@ -445,22 +465,90 @@ impl Gui {
     }
 
     fn restart_for_update(&mut self, ctx: &egui::Context) {
-        let Updates::Installed(exe) = &self.updates else {
+        let Updates::Installed {
+            exe,
+            restart_attempted,
+        } = &mut self.updates
+        else {
             return;
         };
+        *restart_attempted = true;
         let minimized = ctx.input(|i| i.viewport().minimized.unwrap_or(false));
-        self.updates = match update::restart_launcher(exe, minimized) {
+        match update::restart_launcher(exe, minimized) {
             Ok(()) => {
                 push_log(&self.log, "update: restarting Computer Link".into());
-                Updates::Restarting
+                self.updates = Updates::Restarting;
             }
             Err(e) => {
-                self.notice = Some(format!(
-                    "Computer Link was updated but could not restart: {e:#}. Close it and reopen Computer Link."
-                ));
-                Updates::Idle
+                self.notice = Some(format!("Could not restart Computer Link: {e:#}"));
             }
+        }
+    }
+
+    fn failed_update(&self, title: &'static str, details: String) -> Updates {
+        push_log(&self.log, format!("update: {title}: {details}"));
+        Updates::Failed {
+            title,
+            details,
+            show_details: false,
+        }
+    }
+
+    fn check_updates(&mut self, ctx: &egui::Context) {
+        if let Some(details) = update::unavailable() {
+            self.updates = self.failed_update("Updates unavailable for this build", details);
+            if let Updates::Failed { show_details, .. } = &mut self.updates {
+                *show_details = true;
+            }
+            return;
+        }
+        push_log(&self.log, "update: checking GitHub".into());
+        self.update_watch.checked = Some(Instant::now());
+        self.updates = Updates::Checking {
+            job: spawn(ctx, update::check),
+            automatic: false,
         };
+    }
+
+    pub(super) fn updates_dialog_open(&self) -> bool {
+        matches!(
+            self.updates,
+            Updates::Failed {
+                show_details: true,
+                ..
+            }
+        )
+    }
+
+    pub(super) fn updates_dialog(&mut self, ctx: &egui::Context) {
+        let Updates::Failed {
+            title,
+            details,
+            show_details: true,
+        } = &self.updates
+        else {
+            return;
+        };
+        let ((close, retry), dismissed) = widgets::dialog(ctx, "update_details", 460.0, |ui| {
+            let close = widgets::dialog_header(ui, title, true);
+            ui.add(egui::Label::new(details.as_str()).wrap().selectable(true));
+            let retry = ui
+                .horizontal(|ui| {
+                    if ui.add(Button::new("Copy details")).clicked() {
+                        ctx.copy_text(details.clone());
+                    }
+                    ui.add(Button::new("Retry").kind(Kind::Primary)).clicked()
+                })
+                .inner;
+            (close, retry)
+        });
+        if retry {
+            self.check_updates(ctx);
+        } else if (close || dismissed)
+            && let Updates::Failed { show_details, .. } = &mut self.updates
+        {
+            *show_details = false;
+        }
     }
 
     /// The header's update button and what it last found.
@@ -476,25 +564,24 @@ impl Gui {
             })
             .inner
         };
-        match &self.updates {
+        match &mut self.updates {
             Updates::Idle => {
                 // Checks run by themselves, so the button stays small.
                 let button = Button::icon_only(Icon::Update, "Check for updates").height(26.0);
                 if ui.add(button).clicked() {
-                    // A new check replaces the last one's error.
-                    if self
-                        .notice
-                        .as_deref()
-                        .is_some_and(|n| n.starts_with("Could not"))
-                    {
-                        self.notice = None;
-                    }
-                    push_log(&self.log, "update: checking GitHub".into());
-                    self.update_watch.checked = Some(Instant::now());
-                    self.updates = Updates::Checking {
-                        job: spawn(&ctx, update::check),
-                        automatic: false,
-                    };
+                    self.check_updates(&ctx);
+                }
+            }
+            Updates::Failed {
+                title,
+                show_details,
+                ..
+            } => {
+                let button = Button::new("Update details")
+                    .kind(Kind::Outline)
+                    .height(26.0);
+                if ui.add(button).on_hover_text(*title).clicked() {
+                    *show_details = true;
                 }
             }
             Updates::Checking { .. } => {
@@ -525,12 +612,11 @@ impl Gui {
                          build it now, which can take several minutes."
                     )
                 } else {
-                    "Computer Link builds this by itself. Click to build it now, which can take \
-                     several minutes. It restarts when the install finishes, and an open session \
-                     reconnects."
-                        .to_owned()
+                    "Click to build this update. This can take several minutes.".to_owned()
                 };
-                let response = ui.add(button).on_hover_text(hover);
+                let response = ui.add(button).on_hover_text(format!(
+                    "{hover} Update both computers together to keep their builds compatible."
+                ));
                 if response.clicked() {
                     let (commit, summary) = (commit.clone(), summary.clone());
                     self.build_update(&ctx, commit, summary);
@@ -538,25 +624,29 @@ impl Gui {
             }
             Updates::Building { summary, .. } => {
                 busy(ui, &format!("Building {summary}…")).on_hover_text(
-                    "Build progress is under Activity. Computer Link restarts when the build is done.",
+                    "Build progress is under Activity. Computer Link restarts once your sessions and transfers finish.",
                 );
             }
-            Updates::Installed(_) => {
-                let open = self.open_sessions();
-                let button = Button::new("Restart to update")
-                    .kind(Kind::Outline)
-                    .height(26.0);
-                let ending = if open == 0 {
-                    "The update is installed. Click to restart onto it now.".to_owned()
-                } else {
-                    format!(
-                        "The update is installed. Restarting ends {open} open session{}, and the viewer reconnects.",
-                        if open == 1 { "" } else { "s" }
+            Updates::Installed {
+                restart_attempted: true,
+                ..
+            } => {
+                if ui
+                    .add(
+                        Button::new("Retry restart")
+                            .kind(Kind::Outline)
+                            .height(26.0),
                     )
-                };
-                if ui.add(button).on_hover_text(ending).clicked() {
+                    .clicked()
+                    && self.idle_for_restart()
+                {
                     self.restart_for_update(&ctx);
                 }
+            }
+            Updates::Installed { .. } => {
+                status(ui, "Update ready").on_hover_text(
+                    "Computer Link restarts after your sessions and transfers finish.",
+                );
             }
             Updates::Restarting => {
                 busy(ui, "Restarting…")

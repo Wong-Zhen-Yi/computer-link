@@ -136,9 +136,13 @@ fn config_installs_a_stable_terminal_command() {
     let phone_startup = startup.join("computer-link-power.desktop");
     let desktop_startup = startup.join("computer-link-host.desktop");
     let launcher_startup = startup.join("computer-link.desktop");
-    // Hosting at sign-in off, so setup doesn't try to start a host.
+    // Opt in to phone power while keeping desktop hosting off.
     fs::create_dir_all(&data).unwrap();
-    fs::write(data.join("host.json"), br#"{"autostart":false}"#).unwrap();
+    fs::write(
+        data.join("host.json"),
+        br#"{"autostart":false,"power_agent":true}"#,
+    )
+    .unwrap();
     fs::create_dir_all(link.parent().unwrap()).unwrap();
     symlink(BIN, &link).unwrap();
 
@@ -267,6 +271,56 @@ fn wait_until(mut done: impl FnMut() -> bool) -> bool {
         std::thread::sleep(Duration::from_millis(50));
     }
     false
+}
+
+#[test]
+fn managed_host_exits_for_a_replacement_when_idle() {
+    let home = tempfile::tempdir().unwrap();
+    let home = home.path();
+    let bin_dir = home.join("bin");
+    fs::create_dir(&bin_dir).unwrap();
+    let exe = bin_dir.join("computer-link");
+    let staged = bin_dir.join("replacement");
+    // Rename affects only the temporary path, never Cargo's running binary.
+    fs::hard_link(BIN, &exe)
+        .or_else(|_| fs::copy(BIN, &exe).map(|_| ()))
+        .unwrap();
+    fs::write(&staged, b"replacement").unwrap();
+    let port = std::net::UdpSocket::bind(("127.0.0.1", 0))
+        .unwrap()
+        .local_addr()
+        .unwrap()
+        .port()
+        .to_string();
+    let log = home.join("host.log");
+    let mut host = Running(
+        cli(home, exe.to_str().unwrap())
+            .args(["host", "--managed", "--port", &port])
+            .env("PATH", home)
+            .stderr(File::create(&log).unwrap())
+            .spawn()
+            .unwrap(),
+    );
+    let read_log = || fs::read_to_string(&log).unwrap_or_default();
+    assert!(
+        wait_until(|| {
+            read_log().contains("hosting with Computer Link")
+                || host.0.try_wait().unwrap().is_some()
+        }) && read_log().contains("hosting with Computer Link"),
+        "host did not start: {}",
+        read_log()
+    );
+    fs::rename(staged, exe).unwrap();
+    let mut exit = None;
+    assert!(
+        wait_until(|| {
+            exit = host.0.try_wait().unwrap();
+            exit.is_some()
+        }),
+        "host did not yield to its supervisor: {}",
+        read_log()
+    );
+    assert_eq!(exit.unwrap().code(), Some(75), "{}", read_log());
 }
 
 fn lock_file(path: &Path) -> File {

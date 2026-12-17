@@ -53,7 +53,7 @@ Opening the launcher GUI on a fresh machine does **not** silently install binari
 | **Tailscale Shields Up** | After prompting, sets `tailscale set --shields-up=false` so your other devices can reach this host. |
 | **CLI & PATH** | `cl config` installs `~/.local/bin/cl` (Unix) or `cl.cmd` + user `PATH` entry (Windows). Opening the GUI never modifies `PATH` or copies binaries. |
 | **Integrations** | If installed, `cl config` registers the Chrome extension native messaging host and the `cl mcp` server for Claude Code / Codex. |
-| **Automatic updates** | Defaults to **off** (`auto_update: false`) on fresh installs. When enabled in **Settings → Diagnostics & app**, builds from a git clone check GitHub `main` and rebuild locally without interrupting active sessions. Manual **Check for updates** (`cl update`) works anytime. |
+| **Automatic updates** | Defaults to **off** (`auto_update: false`) on fresh installs. When enabled in **Settings → Diagnostics & app**, builds from a git clone check GitHub `main`, rebuild locally, and accept update requests from trusted computers. If it is off, check for updates locally in the launcher or run `cl update`. |
 
 ## Sensitive Data & Logs
 

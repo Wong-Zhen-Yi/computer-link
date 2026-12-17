@@ -189,6 +189,20 @@ impl Gui {
         self.follow_watch(ctx, &mut dialog, online);
 
         let busy = dialog.pending.is_running();
+        let can_send_power = !matches!(
+            (online, hosting),
+            (Some(false), _) | (Some(true), Some(false))
+        );
+        let disabled_reason = if busy {
+            "Waiting for the current power request to finish".to_owned()
+        } else if online == Some(false) {
+            format!("{} is offline", dialog.name)
+        } else {
+            format!(
+                "{} isn't hosting right now. Start Computer Link hosting on {} first.",
+                dialog.name, dialog.name
+            )
+        };
         let mut close = false;
         let mut request = None;
         let mut wake = std::mem::take(&mut dialog.wake_now);
@@ -211,10 +225,17 @@ impl Gui {
                     ui,
                     "Desktop sessions and file transfers on it end. Save your work there first.",
                 );
+                if !can_send_power {
+                    help(ui, &disabled_reason);
+                }
                 ui.add_space(4.0);
                 ui.horizontal(|ui| {
                     let go = Button::new(verb(action)).kind(Kind::Danger);
-                    if ui.add(go).clicked() {
+                    if ui
+                        .add_enabled(can_send_power, go)
+                        .on_disabled_hover_text(&disabled_reason)
+                        .clicked()
+                    {
                         request = Some((Some(dialog.target.clone()), dialog.port, action));
                         dialog.confirm = None;
                     }
@@ -226,20 +247,6 @@ impl Gui {
             }
 
             ui.add_space(6.0);
-            let can_send_power = !matches!(
-                (online, hosting),
-                (Some(false), _) | (Some(true), Some(false))
-            );
-            let disabled_reason = if busy {
-                "Waiting for the current power request to finish".to_owned()
-            } else if online == Some(false) {
-                format!("{} is offline", dialog.name)
-            } else {
-                format!(
-                    "{} isn't hosting right now. Start Computer Link hosting on {} first.",
-                    dialog.name, dialog.name
-                )
-            };
             ui.add_enabled_ui(!busy && can_send_power, |ui| {
                 ui.horizontal_wrapped(|ui| {
                     for action in [Power::Sleep, Power::Restart, Power::Shutdown] {
@@ -259,8 +266,7 @@ impl Gui {
             if can_send_power {
                 help(
                     ui,
-                    "Needs Computer Link hosting or its phone power service running there, on \
-                     Linux or Windows.",
+                    "Needs Computer Link hosting or its phone power service running there.",
                 );
             } else if online == Some(false) {
                 help(ui, format!("{} is offline. Wake it below.", dialog.name));
