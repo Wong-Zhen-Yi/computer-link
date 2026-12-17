@@ -55,7 +55,7 @@ Computer Link is built specifically for **personal multi-machine setups** (all d
 ## Before You Start (Requirements)
 
 1. **Tailscale account:** Install and sign in to [Tailscale](https://tailscale.com) with the **same personal account** on every computer you want to connect.
-2. **Rust toolchain:** Install the current stable Rust toolchain from [rustup.rs](https://rustup.rs). The locked GUI dependencies require Rust 1.95 or later.
+2. **Rust toolchain:** Install the current stable Rust toolchain from [rustup.rs](https://rustup.rs). The locked dependencies require Rust 1.96 or later.
 3. **GStreamer runtime & dev packages:**
    - **Linux (Debian/Ubuntu):** `sudo apt-get install libgstreamer1.0-dev libgstreamer-plugins-base1.0-dev gstreamer1.0-plugins-base gstreamer1.0-plugins-good gstreamer1.0-plugins-bad gstreamer1.0-plugins-ugly gstreamer1.0-libav pkg-config` (other distros: install the equivalent GStreamer 1.0 dev + base/good/bad/ugly/libav packages).
    - **macOS:** Homebrew (`brew install gstreamer pkg-config`) — handled automatically by `Setup Computer Link.command`.
