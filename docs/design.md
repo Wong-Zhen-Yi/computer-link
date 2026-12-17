@@ -789,7 +789,8 @@ Tailscale address or identity changes. Probe requests use listener state.
 extension, the host's git commit (`update::commit`). The launcher stores it
 per device and shows it on each sidebar row and on the selected device card
 (`view::build_mark` / `view::build_label`). A commit that `update::differs`
-from its own and that it hasn't compared before starts an update check at once
+from its own and that it hasn't compared before starts an update check at once when
+automatic updates are enabled
 (`updates::Watch::compared`), still only while idle, so whichever computer is
 behind sees **Update to** and builds without waiting for `CHECK_EVERY`.
 Only an authorized desktop request holding the session slot starts capture and
@@ -1073,13 +1074,11 @@ builds if the offer still matches the tracked upstream commit. Automatic schedul
 do not write Activity lines when the build is already current. When a newer
 commit is offered, `update::install_from_launcher` builds it, sends each line
 of cargo's stderr to the Activity log, and installs it without the
-launcher-open check in step 4: the launcher itself is open, and it restarts
-straight away by starting the installed program as `cl restart`
-(`update::restart_launcher`), which closes this window through
-`launcher::Signals` and opens the new one. Session children get `quit` on
-stdin and up to 2 s to send `bye`. **Restart to update** is the button shown
-if that restart could not start. New sessions are refused once the state is
-`Installed` or `Restarting`, because the running program file is gone.
+launcher-open check in step 4: the launcher itself is open. Once its session and transfer work finishes, it
+starts the installed program as `cl restart` (`update::restart_launcher`).
+Errors from a manual check or build are available as copyable details from
+the update control. When an update is installed, new sessions must wait for
+the restart.
 
 Every install, from a terminal or the launcher, then runs `cl config` from
 the installed program (`update::reconfigure`) with stdin closed, so
@@ -1094,11 +1093,12 @@ inheritable handle, so each program first stops its own standard handles
 being inherited (`keep_std_handles` in `lib.rs`), and the job the update
 puts setup in no longer kills what setup started once setup exits.
 
-The launcher also updates by itself (`gui/updates.rs`, `Watch`), because
+The launcher checks and builds updates by itself when automatic updates are
+enabled (`gui/updates.rs`, `Watch`), because
 autostart, the tray and the Chrome extension open it without a terminal, so
 `on_launch` never runs for them. Every 3 s (`LOOK_EVERY`) it looks at its
-program file and the checkout's remote branch. A session, a `State::Busy`
-host, and a full-screen program do not delay the build or the restart.
+program file and, with automatic updates enabled, the checkout's remote
+branch. Builds can run while sessions are active.
 Then it:
 
 1. Restarts onto its program file if something replaced it
@@ -1106,8 +1106,8 @@ Then it:
    start; installs rename a complete file into place, so a changed file is
    ready to run). That covers `cl update` and `cl config` too, so the
    terminal update no longer refuses to install while a launcher is open.
-   It restarts as soon as the state is `Installed`, and refuses new sessions
-   until then. The new launcher opens without taking focus
+   In the `Installed` state it waits for its open sessions and transfers to
+   finish and refuses new ones. The new launcher opens without taking focus
    (`update::QUIET_START_ENV`, through `cl restart`) and minimized if the old one was.
 2. Builds an offered commit as soon as it is known and `failed_before` is
    false. Builds started here run at low
@@ -1125,23 +1125,15 @@ Then it:
    Automatic results other than a newer commit, including fetch errors when
    offline, go to the Activity log only.
 
-An update restart ends a live session cleanly and the viewer connects again.
-The host closes the endpoint with application code 0 and reason `host stopped`,
-drains workers for 3 s (`host::drain_workers`), relocks a desktop a dead host
-left unlocked, and the host process exits even if a GStreamer thread is still
-stuck. A viewer treats that close like a timeout and calls `begin_reconnect`
-(20 s). A user closing the window, `quit` on stdin, and Ctrl+C still end the
-session. The background host supervisor, on Linux, Windows, and macOS, keeps an
-`update::Program` for its own program file and checks it
-every 10 s (`hosting::LOOK_EVERY`). `switch_to_replaced` is
-`Program::replaced && !update::in_progress()`. It does not read `State::Busy`.
-The supervisor stops the managed host (`SIGTERM` on Linux and macOS, control
-`Q` on Windows), leaves `supervise_until_replaced` so its lock, control socket
-or pipe, and tray icon are released, and starts the new program with the same
-arguments: `exec` on Linux (same PID, so whatever started it doesn't notice), a
-new detached process on Windows. A supervisor older than this does not do this,
-so the first move onto it needs **Stop hosting**, then **Start hosting**. Errors are printed and the launcher
-opens anyway. Only a failure to start the new program stops `cl`.
+The managed host checks for an installed update in its accept loop. It counts
+admitted connections before starting their workers and waits for them to
+finish before choosing to restart. Long-lived screen previews and hardware
+graphs reconnect after the restart and do not count as active work. The
+listener stops accepting before it drains, then exits with the update exit
+code. On Linux and macOS the supervisor releases its control socket and
+execs the replacement. On Windows it drops the tray and starts the
+replacement as a detached process. A foreground `cl host` can be restarted
+manually.
 
 ### Updating another computer
 
@@ -1149,7 +1141,8 @@ A Tailscale probe appends the remote update capability after `RouteNote`.
 Older hosts omit the flag, and older clients still read the build and route
 extensions. The device row sends `Request::Update` to a capable host at the
 probed port. The request uses the same Tailscale owner check as desktop
-connections and is refused over LAN.
+connections and is refused over LAN. The receiving host advertises and accepts
+remote updates only when its automatic updates setting is on.
 
 The request carries no update source or commit. The host fetches its own
 configured upstream and holds the existing update lock through fetch, build,
@@ -1163,9 +1156,9 @@ a 30-minute budget, and non-interactive
 `cl config --keep-host` has a one-minute limit. Setup warnings go to the
 host log. The viewer allows up to 32 minutes for the update exchange, and
 the launcher defers its own automatic restart while waiting for the result.
-The background supervisor waits until `update::in_progress()` is false, then
-switches versions even if a desktop session is running. Hosts log the running build and session ends, including
-clean viewer disconnects.
+The managed host waits until setup releases the update lock and its active
+work finishes before switching versions. Hosts log the running build and
+session ends, including clean viewer disconnects.
 
 When a new commit appears on `origin/<branch>`, Computer Link also propagates
 updates automatically across the tailnet. The background host (`host::propagate_updates`)

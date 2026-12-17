@@ -129,16 +129,12 @@ remove the firewall rule.
 
 ## Updates
 
-When you built Computer Link from a git clone, typing `cl` in a terminal checks for a
-newer version and opens the launcher. Setup runs after an update is installed,
-and whenever you run `cl config`. If the launcher is already open,
-`cl` closes it and opens the new version, so plain `cl` covers `cl update`,
-`cl config` and `cl restart` in one command. If the open launcher is already
-building the update, `cl` waits up to 10 minutes for that build instead of
-starting its own, then goes on without updating. When
-the launcher has an outgoing session, a running backup or an update build, `cl`
-asks before closing it, because closing ends that; answer no and it comes
-forward instead.
+When automatic updates are enabled, typing `cl` in a terminal checks for a
+newer version before opening the launcher. Setup runs after an update is
+installed and whenever you run `cl config`. If the open launcher is already
+building an update, `cl` waits up to 10 minutes for it. When the launcher has
+an active session, backup, or update build, `cl` asks before restarting it.
+Declining brings the open window forward.
 
 ```
 Checking for updates. To skip that, run `cl --skip-checks` or set COMPUTER_LINK_SKIP_CHECKS=1.
@@ -176,11 +172,10 @@ When `origin/main` is ahead, the same command builds and installs, then the new 
 
 The launcher and the background host each notice when a new program is
 installed over theirs, by an update or by `cl config`, and restart on it
-as soon as that file is in place. An open viewer reconnects while the host
-process swaps. A build with commits that aren't on `origin/main` is left
-alone.
+after sessions and transfers finish. Builds with commits outside
+`origin/main` are kept.
 
-The launcher keeps itself current without a click, because it's usually
+If automatic updates are enabled, the launcher keeps itself current without a click, because it's usually
 opened without a terminal (sign-in, the tray, the Chrome extension), where
 `cl`'s check doesn't run:
 
@@ -196,21 +191,16 @@ opened without a terminal (sign-in, the tray, the Chrome extension), where
   cores.
 - A commit that failed to build is built again only when you click, or once
   GitHub has a newer one.
-- The restart does not wait for a session to end or for a full-screen
-  program to close. An open viewer reconnects while the host process
-  swaps. No terminal windows open, and the restarted launcher doesn't take
-  focus (it stays minimized if it was).
+- The launcher and the managed host wait for active sessions and transfers
+  before restarting. The launcher preserves its minimized state.
 
 **Check for updates** (the arrow-into-tray icon next to the version) checks
 straight away. When
 `origin/main` has new commits, the button becomes **Update to** the new
-commit. A click builds now. The automatic path builds without a click.
-**Restart to update** shows if that restart could not start on its own.
-Automatic scheduled checks stay out of **Activity** when this build
-is already current. If this build can't update itself, for example because it
-doesn't know which git commit it came from, the launcher says so once at the
-top of the window. `cl --version` and the launcher header show the commit, as
-in `0.1.0 (74addb1)`.
+commit. A click builds now. The automatic path builds without a click when enabled. After an update
+error, use the update control to retry or copy its details. `cl --version`
+and the launcher show the source date and commit for builds from Git. Update
+both computers together if a protocol change prevents them from connecting.
 
 Every host reports its commit when the launcher asks whether it's hosting.
 Each device in the sidebar shows that short commit next to its path, and the
@@ -242,14 +232,15 @@ enable the button. The target builds from its own Git checkout and reports the
 result in **Activity**. The host shares a 30-minute budget between waiting
 for another update, fetching, and building, including any build retry.
 Per-user setup gets one more minute. The launcher stops waiting after 32 minutes.
+Remote update requests require **Automatically check and install updates** on the host.
 Setup runs `cl config --keep-host` without prompts. Run `cl config` locally
 if the host log reports a setup warning or system changes are needed.
-A background host switches to the installed version as soon as the new
-program file is in place. If you started hosting with `cl host`, restart that process to
-use the new version.
+A managed host switches to the installed version after its active sessions
+and transfers finish. If you started hosting with `cl host`, restart that
+process to use the new version.
 
-Computer Link also updates other devices on your tailnet automatically once a
-new commit is pushed to the remote default branch. The background host watches
+With automatic updates enabled, Computer Link can also update other devices
+on your tailnet when a new commit reaches the remote default branch. The background host watches
 the source checkout's remote branch and periodically fetches upstream. It uses
 that same fetch for its own automatic update. When a
 new commit appears (or a device comes online running an older commit), it sends

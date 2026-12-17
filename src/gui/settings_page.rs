@@ -206,6 +206,10 @@ impl Gui {
                             ("Hosting blocked", why.clone(), theme::RED)
                         }
                     };
+                    #[cfg(target_os = "linux")]
+                    let wayland_blocked = !hosting && hosting::is_wayland_session();
+                    #[cfg(not(target_os = "linux"))]
+                    let wayland_blocked = false;
                     let mut toggle_hosting = false;
                     ui.horizontal_wrapped(|ui| {
                         widgets::dot(ui, color);
@@ -218,10 +222,18 @@ impl Gui {
                         } else {
                             "Start hosting"
                         };
-                        if ui.add_enabled(!changing, Button::new(action)).clicked() {
+                        if ui
+                            .add_enabled(!changing && !wayland_blocked, Button::new(action))
+                            .clicked()
+                        {
                             toggle_hosting = true;
                         }
                     });
+                    if wayland_blocked {
+                        ui.label(
+                            "Hosting requires X11. Sign out and choose an X11/Xorg session at login.",
+                        );
+                    }
                     if toggle_hosting {
                         if hosting {
                             self.host_action(ui.ctx(), hosting::stop());
@@ -941,8 +953,8 @@ impl Gui {
                         "Automatically check and install updates",
                     ))
                     .on_hover_text(
-                        "Check GitHub main in the background and rebuild automatically. Off by \
-                         default on fresh installs; you can always click Check for updates.",
+                        "Check GitHub main in the background and allow updates requested by your other \
+                         trusted computers. You can still check for updates locally when this is off.",
                     );
                     if self.settings.auto_update != previous.auto_update {
                         self.save_host_settings(previous);
@@ -1041,6 +1053,9 @@ impl Gui {
     }
 
     fn has_open_modal(&self) -> bool {
+        if self.updates_dialog_open() {
+            return true;
+        }
         #[cfg(any(target_os = "linux", windows))]
         let internet_sharing = self.internet_sharing.is_open();
         #[cfg(not(any(target_os = "linux", windows)))]

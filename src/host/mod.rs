@@ -33,6 +33,14 @@ use crate::{
 pub struct Options {
     pub port: u16,
     pub encoder: Option<String>,
+    pub managed: bool,
+}
+
+pub const EXIT_UPDATED: i32 = 75;
+
+pub enum Exit {
+    Stopped,
+    Updated,
 }
 
 const START_BUDGET: Duration = Duration::from_secs(12);
@@ -46,6 +54,7 @@ const REVOKE_EVERY: Duration = Duration::from_secs(60);
 const TAILNET_HANDSHAKES: usize = 8;
 /// Connections from LAN addresses that may be mid-handshake at once.
 const LAN_HANDSHAKES: usize = 4;
+const MAX_WORKERS: usize = 32;
 /// How long a Tailscale viewer has to finish the handshake and send `Hello`.
 const TAILNET_HELLO_WAIT: Duration = Duration::from_secs(5);
 /// The same for a LAN viewer, which carries no identity until its `Hello`.
@@ -82,7 +91,7 @@ impl Source {
     }
 }
 
-pub async fn run(opts: Options) -> Result<()> {
+pub async fn run(opts: Options) -> Result<Exit> {
     let (state, reader) = watch::channel(hosting::State::Starting);
     let (stop, stopped) = oneshot::channel();
     #[cfg(any(target_os = "linux", windows, target_os = "macos"))]
@@ -93,7 +102,7 @@ pub async fn run(opts: Options) -> Result<()> {
                 "Computer Link is already hosting ({:?})",
                 hosting::status().await?
             );
-            return Ok(());
+            return Ok(Exit::Stopped);
         }
     };
     #[cfg(any(target_os = "linux", windows, target_os = "macos"))]
@@ -158,7 +167,7 @@ async fn listen(
     opts: Options,
     state: watch::Sender<hosting::State>,
     stopped: oneshot::Receiver<()>,
-) -> Result<()> {
+) -> Result<Exit> {
     let shutdown_notify = Arc::new(tokio::sync::Notify::new());
     let shutdown = async {
         tokio::select! {
@@ -176,7 +185,7 @@ async fn listen(
     let lan_keys = Arc::new(lan::saved::HostKeys::load()?);
     let lan_server_config = net::lan_server_config(lan_keys.certificate())?;
     let mut backoff = Duration::from_secs(1);
-    loop {
+    let exit = loop {
         // Listen on every IPv4 address so viewers on the LAN can skip
         // Tailscale, and keep listening there while Tailscale is down.
         let bind = SocketAddr::from((Ipv4Addr::UNSPECIFIED, opts.port));
@@ -184,8 +193,11 @@ async fn listen(
             Ok(endpoint) => endpoint,
             Err(e) => {
                 publish(&state, hosting::State::Blocked(format!("{e:#}")));
+                if managed_update_ready(opts.managed, program.as_deref()) {
+                    break Exit::Updated;
+                }
                 tokio::select! {
-                    _ = &mut shutdown => break,
+                    _ = &mut shutdown => break Exit::Stopped,
                     _ = tokio::time::sleep(backoff) => {},
                 }
                 backoff = (backoff * 2).min(Duration::from_secs(30));
@@ -212,18 +224,27 @@ async fn listen(
         });
         shared.set_identity(identity(opts.port).await);
         let mut workers = JoinSet::new();
+        let active_work = Arc::new(Semaphore::new(MAX_WORKERS));
         // Separate pools, so LAN traffic can't starve Tailscale viewers.
         let tailnet_slots = Arc::new(Semaphore::new(TAILNET_HANDSHAKES));
         let lan_slots = Arc::new(Semaphore::new(LAN_HANDSHAKES));
         let mut monitor = Box::pin(follow_tailscale(shared.clone()));
         let clipboard_task = tokio::spawn(sync_clipboard(shared.clone()));
         let update_peers_task = tokio::spawn(propagate_updates(shared.clone()));
-        let stopping = loop {
+        let mut update_tick = tokio::time::interval(Duration::from_secs(10));
+        let exit = loop {
             tokio::select! {
-                _ = &mut shutdown => break true,
-                _ = &mut monitor => break false,
+                _ = &mut shutdown => break Some(Exit::Stopped),
+                _ = &mut monitor => break None,
+                // This loop alone admits work, so an update chosen while idle
+                // can't race the start of a connection.
+                _ = update_tick.tick(), if opts.managed && active_work.available_permits() == MAX_WORKERS => {
+                    if managed_update_ready(opts.managed, program.as_deref()) {
+                        break Some(Exit::Updated);
+                    }
+                }
                 incoming = endpoint.accept() => {
-                    let Some(incoming) = incoming else { break false; };
+                    let Some(incoming) = incoming else { break None; };
                     let source = Source::of(incoming.remote_address().ip());
                     let slots = match source {
                         Source::Other => {
@@ -250,13 +271,17 @@ async fn listen(
                         incoming.refuse();
                         continue;
                     };
-                    if workers.len() >= 32 {
+                    if workers.len() >= MAX_WORKERS {
                         incoming.refuse();
                         continue;
                     }
+                    let Ok(work) = active_work.clone().try_acquire_owned() else {
+                        incoming.refuse();
+                        continue;
+                    };
                     let shared = shared.clone();
                     workers.spawn(async move {
-                        if let Err(e) = handle(incoming, source, shared, slot).await {
+                        if let Err(e) = handle(incoming, source, shared, slot, work).await {
                             log::debug!("connection ended: {e:#}");
                         }
                     });
@@ -270,24 +295,28 @@ async fn listen(
         };
         clipboard_task.abort();
         update_peers_task.abort();
-        let reason: &[u8] = if stopping {
-            b"host stopped"
-        } else {
-            b"Tailscale user changed"
+        let reason: &[u8] = match exit {
+            Some(Exit::Stopped) => b"host stopped",
+            Some(Exit::Updated) => b"host updating",
+            None => b"Tailscale user changed",
         };
         endpoint.close(0u32.into(), reason);
         drain_workers(&mut workers, STOP_BUDGET).await;
-        if stopping {
+        if let Some(exit) = exit {
             // A worker aborted mid-session may not have dropped `Relock`.
             // The marker covers a host that died while the desktop was unlocked.
             tokio::task::spawn_blocking(crate::seat::relock_left_unlocked)
                 .await
                 .ok();
-            break;
+            break exit;
         }
-    }
+    };
     publish(&state, hosting::State::Stopped);
-    Ok(())
+    Ok(exit)
+}
+
+fn managed_update_ready(managed: bool, program: Option<&update::Program>) -> bool {
+    managed && program.is_some_and(update::Program::replaced) && !update::in_progress()
 }
 
 #[derive(Clone, PartialEq, Eq)]
@@ -718,11 +747,16 @@ impl Drop for BusyGuard<'_> {
     }
 }
 
+fn remote_updates_enabled() -> bool {
+    crate::settings::Settings::read().is_ok_and(|settings| settings.auto_update)
+}
+
 async fn handle(
     incoming: quinn::Incoming,
     source: Source,
     shared: Arc<Shared>,
     slot: tokio::sync::OwnedSemaphorePermit,
+    work: tokio::sync::OwnedSemaphorePermit,
 ) -> Result<()> {
     let ip: IpAddr = incoming.remote_address().ip().to_canonical();
     // LAN viewers carry no identity; they must redeem a ticket or saved key
@@ -772,7 +806,7 @@ async fn handle(
         return reply(
             &mut send,
             Reply::Refused(format!(
-                "version mismatch: host speaks {}, client {}",
+                "Computer Link versions are incompatible. Update both computers together (host protocol {}, client {})",
                 proto::VERSION,
                 hello.version
             )),
@@ -805,6 +839,20 @@ async fn handle(
             }
         }
     }
+    // Previews and hardware graphs reconnect on their own, so a launcher
+    // left open on another device cannot hold up a host restart indefinitely.
+    let _active_work = if matches!(
+        &hello.request,
+        Request::Preview { .. }
+            | Request::LanPreview { .. }
+            | Request::Load
+            | Request::LanLoad { .. }
+    ) {
+        drop(work);
+        None
+    } else {
+        Some(work)
+    };
     let (profile, device) = match (peer, hello.request) {
         (Some(peer), Request::Probe) => {
             let choice = crate::routes::exchange(peer.device, extensions.route_note.choice).await;
@@ -816,10 +864,9 @@ async fn handle(
                     &mut send,
                     shared.info(),
                     note,
-                    // Other computers update this one by themselves, so one
-                    // that wants that to wait says it can't.
                     Some(
-                        shared.program.is_some()
+                        remote_updates_enabled()
+                            && shared.program.is_some()
                             && crate::budget::Machine::here().updates_wait().is_none(),
                     ),
                 )
@@ -975,6 +1022,13 @@ async fn handle(
             return stop_activity(&mut send, pid, &name).await;
         }
         (Some(peer), Request::Update) => {
+            if !remote_updates_enabled() {
+                return reply(
+                    &mut send,
+                    Reply::Refused("Remote updates are off. Check for updates on this computer or enable automatic updates in its Settings.".into()),
+                )
+                .await;
+            }
             let Some(program) = shared.program.clone() else {
                 return reply(
                     &mut send,

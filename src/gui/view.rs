@@ -142,9 +142,8 @@ fn build_mark(device: &Device) -> Option<(String, Color32, String)> {
             update::short(theirs).to_owned(),
             theme::AMBER,
             format!(
-                "This computer runs {ours}. Computer Link checks GitHub when versions differ: \
-                 Update to … appears at the top when this computer is behind, and the other \
-                 computer updates itself the same way when it is."
+                "This computer runs {ours}. If a connection fails, check for updates on both \
+                 computers and update them together."
             ),
         ),
         Some(theirs) => (
@@ -475,6 +474,7 @@ impl Gui {
         #[cfg(any(target_os = "linux", windows))]
         self.internet_sharing.show(&ctx);
         self.power_window(&ctx);
+        self.updates_dialog(&ctx);
         self.phone_window(&ctx, net.me.as_ref());
         if self.folder_sync.popup_open {
             self.show_sync_dialog(&ctx, me);
@@ -2146,6 +2146,20 @@ impl Gui {
                     }
                 });
                 if !local {
+                    if let Some(device) = device
+                        && matches!(state, Some(AppState::Ready | AppState::Busy))
+                        && device.commit.as_deref().is_some_and(|commit| {
+                            crate::update::commit().is_some_and(|ours| ours != commit)
+                        })
+                    {
+                        ui.add(egui::Label::new(
+                            RichText::new(
+                                "Different Computer Link builds. Update both computers together if the connection fails.",
+                            )
+                            .small()
+                            .color(theme::AMBER),
+                        ).wrap());
+                    }
                     let hint = match state {
                         Some(AppState::NotHosting) => Some(format!(
                             "{target} isn't hosting — start hosting on {target} first to connect \

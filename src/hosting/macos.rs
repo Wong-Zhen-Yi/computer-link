@@ -542,8 +542,8 @@ fn host_log() -> Result<File> {
 }
 
 /// `computer-link background-host`: keeps `computer-link host --managed`
-/// running until hosting is stopped. Restarts onto a newer binary as soon
-/// as the new file is in place.
+/// running until hosting is stopped. Restarts onto a newer binary once the
+/// managed host has no active connections.
 pub async fn supervise(login: bool) -> Result<()> {
     let Some(program) = supervise_until_replaced(login).await? else {
         return Ok(());
@@ -553,17 +553,6 @@ pub async fn supervise(login: bool) -> Result<()> {
         .args(std::env::args_os().skip(1))
         .exec();
     Err(e).context("could not restart the background host on the new version")
-}
-
-/// Resolves once `program` was replaced and no install is still writing it.
-/// A live desktop session does not delay the switch.
-async fn replaced_program(program: &Program) {
-    loop {
-        tokio::time::sleep(super::LOOK_EVERY).await;
-        if super::switch_to_replaced(program.replaced(), crate::update::in_progress()) {
-            return;
-        }
-    }
 }
 
 async fn supervise_until_replaced(login: bool) -> Result<Option<Program>> {
@@ -617,14 +606,13 @@ async fn supervise_until_replaced(login: bool) -> Result<Option<Program>> {
             });
         }
         let mut child = command.spawn().context("could not start managed host")?;
-        let replaced = tokio::select! {
-            exit = child.wait() => Err(exit?),
-            _ = &mut shutdown => Ok(false),
-            _ = replaced_program(&program) => Ok(true),
+        let outcome = tokio::select! {
+            exit = child.wait() => Some(exit?),
+            _ = &mut shutdown => None,
         };
-        let exit = match replaced {
-            Err(exit) => exit,
-            Ok(replaced) => {
+        let exit = match outcome {
+            Some(exit) => exit,
+            None => {
                 if let Some(pid) = child.id() {
                     // SAFETY: this PID belongs to the unreaped child.
                     unsafe {
@@ -637,11 +625,14 @@ async fn supervise_until_replaced(login: bool) -> Result<Option<Program>> {
                 {
                     child.kill().await?;
                 }
-                return Ok(replaced.then_some(program));
+                return Ok(None);
             }
         };
         if stopped.exists() || (exit.success() && lock(&dir, "host.lock")?.is_none()) {
             return Ok(None);
+        }
+        if exit.code() == Some(crate::host::EXIT_UPDATED) {
+            return Ok(Some(program));
         }
         if began.elapsed() >= Duration::from_secs(60) {
             delay = Duration::from_secs(1);

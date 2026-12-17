@@ -2,7 +2,11 @@
 
 Fast, private remote desktop, file transfer, and power control between **your own computers** — over Tailscale first, with direct LAN streaming and offline-internet resilience once paired.
 
-One Rust binary (`computer-link`, installed as `cl`) acts as both host and viewer on Linux, Windows, and macOS.
+One Rust binary (`computer-link`, installed as `cl`) acts as both host and viewer on Linux, Windows, and macOS. Computer Link is a personal project with a private repository.
+
+![Computer Link launcher with example devices and file transfers](docs/images/launcher-demo.webp)
+
+*Launcher demo with simulated devices.*
 
 ## Contents
 
@@ -33,14 +37,15 @@ Computer Link is built specifically for **personal multi-machine setups** (all d
 | Feature | Linux (X11) | Linux (Wayland) | Windows | macOS (Apple Silicon & Intel) |
 | --- | :---: | :---: | :---: | :---: |
 | **Viewer (connect to other hosts)** | Yes | Yes | Yes | Yes |
-| **Desktop hosting (60 fps Work / Game)** | Yes | **No** (X11 required) | Yes | Yes (foreground only) |
-| **Background hosting at sign-in** | Yes (XDG Autostart) | **No** (X11 required) | Yes (Startup apps + tray) | **No** (start manually) |
+| **Desktop hosting (60 fps Work / Game)** | Yes | **No** (X11 required) | Yes | Yes (screen recording permission required) |
+| **Background hosting at sign-in** | Yes (XDG Autostart) | **No** (X11 required) | Yes (Startup apps + tray) | Yes (LaunchAgent) |
+| **System tray controls** | No | No | Yes | No |
 | **Desktop audio capture (as host)** | Yes | — | Yes | Not yet |
 | **File transfer & folder sync** | Yes | Yes (as client) | Yes | Yes |
-| **Remote power target (sleep/restart/shutdown)** | Yes (systemd) | Yes (systemd) | Yes | Limited (client/WoL) |
+| **Remote power target (sleep/restart/shutdown)** | Yes (systemd) | Yes (systemd, with phone power enabled) | Yes | Yes (macOS permissions apply) |
 | **Game controllers (as host)** | Yes (`uinput`) | — | Yes (ViGEmBus) | No |
 | **Choose Monitor layout apply** | Yes | — | Yes | Read-only |
-| **Virtual displays** | Yes (CustomEDID) | — | In progress (`#31`) | No |
+| **Virtual displays** | No | No | No | No |
 
 > [!IMPORTANT]
 > **Linux Wayland users:** Hosting requires an **X11 desktop session**. Ubuntu 24.04+, Fedora, and modern GNOME/KDE default to Wayland. You can still use Computer Link on Wayland to **view** other computers; to **host** from Linux, sign out and choose **Ubuntu on Xorg** / **GNOME on Xorg** / **Plasma (X11)** from the gear/session menu on the login screen.
@@ -50,7 +55,7 @@ Computer Link is built specifically for **personal multi-machine setups** (all d
 ## Before You Start (Requirements)
 
 1. **Tailscale account:** Install and sign in to [Tailscale](https://tailscale.com) with the **same personal account** on every computer you want to connect.
-2. **Rust toolchain:** Rust 2024 edition (`rustc` 1.85+ via [rustup.rs](https://rustup.rs)).
+2. **Rust toolchain:** Install the current stable Rust toolchain from [rustup.rs](https://rustup.rs). The locked GUI dependencies require Rust 1.95 or later.
 3. **GStreamer runtime & dev packages:**
    - **Linux (Debian/Ubuntu):** `sudo apt-get install libgstreamer1.0-dev libgstreamer-plugins-base1.0-dev gstreamer1.0-plugins-base gstreamer1.0-plugins-good gstreamer1.0-plugins-bad gstreamer1.0-plugins-ugly gstreamer1.0-libav pkg-config` (other distros: install the equivalent GStreamer 1.0 dev + base/good/bad/ugly/libav packages).
    - **macOS:** Homebrew (`brew install gstreamer pkg-config`) — handled automatically by `Setup Computer Link.command`.
@@ -61,7 +66,7 @@ Computer Link is built specifically for **personal multi-machine setups** (all d
 
 ## Install & Build
 
-Pre-built signed release binaries are not published yet; install by building from this public repository:
+If you have access to the private repository, build Computer Link from source:
 
 ```bash
 git clone https://github.com/Wong-Zhen-Yi/computer-link.git
@@ -102,7 +107,7 @@ Double-click [`Setup Computer Link.command`](Setup%20Computer%20Link.command) (o
 - **Tailscale says "You're not signed in to Tailscale" or "Incoming blocked":**
   Click the **Sign in** button or the Tailscale pill in the top bar to sign in and turn off Shields Up (`tailscale set --shields-up=false`).
 - **One computer updated and the other won't connect:**
-  Source builds track rolling `main`, and protocol changes require both computers to be on compatible builds. Run `cl update` (or `cl update --force` to rebuild cleanly) on both machines. Active sessions are never interrupted automatically — the launcher waits until sessions close or you click **Restart to update**.
+  Source builds track rolling `main`, and protocol changes require both computers to be on compatible builds. Update both machines together using `cl update` (or `cl update --force` to rebuild cleanly). The launcher waits for its active sessions to close before restarting, and the managed host waits for active connections to finish.
 - **Where are the logs, and how do I completely uninstall?**
   See [docs/uninstall-and-support.md](docs/uninstall-and-support.md) for the consolidated log-locations table and per-OS full-removal checklist.
 - **How does security work?**

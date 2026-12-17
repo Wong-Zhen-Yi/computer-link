@@ -71,8 +71,8 @@ pub const PROGRAM: &str = "computer-link";
 pub const COMMAND: &str = "cl";
 
 /// Remote desktop for your own devices over Tailscale or your LAN.
-/// Run without a command to update and set up Computer Link, then open the app
-/// window, restarting it if it is already open.
+/// Run without a command to open Computer Link. When automatic updates are
+/// enabled, launching from a terminal checks for updates first.
 
 #[derive(Parser)]
 #[command(version = env!("COMPUTER_LINK_VERSION"), bin_name = COMMAND)]
@@ -460,11 +460,19 @@ fn run(cli: Cli) -> Result<()> {
                 log::debug!("starting managed host");
             }
             let runtime = host_runtime()?;
-            let result = runtime.block_on(host::run(host::Options { port, encoder }));
-            let code = if result.is_ok() { 0 } else { 1 };
-            if let Err(e) = &result {
-                eprintln!("[cl ERROR] {e:#}");
-            }
+            let result = runtime.block_on(host::run(host::Options {
+                port,
+                encoder,
+                managed,
+            }));
+            let code = match result {
+                Ok(host::Exit::Stopped) => 0,
+                Ok(host::Exit::Updated) => host::EXIT_UPDATED,
+                Err(e) => {
+                    eprintln!("[cl ERROR] {e:#}");
+                    1
+                }
+            };
             std::thread::spawn(move || {
                 std::thread::sleep(std::time::Duration::from_secs(2));
                 std::process::exit(code);

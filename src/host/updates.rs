@@ -23,7 +23,7 @@ enum PeerUpdateResult {
 
 /// Watches for new commits on the configured upstream branch and requests
 /// updates on other online Tailscale hosting devices that run a different
-/// commit. Also updates this host in the background without waiting for a session to end.
+/// commit. Also builds and installs an update for this host. The listener waits for its connections to finish before restarting.
 pub(super) async fn propagate_updates(shared: Arc<Shared>) {
     if let Some(why) = update::unavailable() {
         log::debug!("background update propagation unavailable: {why}");

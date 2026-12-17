@@ -695,8 +695,8 @@ fn log_file(name: &str) -> Result<File> {
 
 /// `computer-link background-host`: keeps `computer-link host --managed`
 /// running until hosting is stopped or the login ends. When an update or
-/// `cl config` replaces the program, it moves onto the new one as soon as
-/// the new file is in place, by running it in place of this process.
+/// `cl config` replaces the program, it moves onto the new one once
+/// the managed host has no active connections.
 pub async fn supervise(login: bool) -> Result<()> {
     let Some(program) = supervise_until_replaced(login).await? else {
         return Ok(());
@@ -706,17 +706,6 @@ pub async fn supervise(login: bool) -> Result<()> {
         .args(std::env::args_os().skip(1))
         .exec();
     Err(e).context("could not restart the background host on the new version")
-}
-
-/// Resolves once `program` was replaced and no install is still writing it.
-/// A live desktop session does not delay the switch.
-async fn replaced_program(program: &Program) {
-    loop {
-        tokio::time::sleep(super::LOOK_EVERY).await;
-        if super::switch_to_replaced(program.replaced(), crate::update::in_progress()) {
-            return;
-        }
-    }
 }
 
 /// Supervises until hosting stops, or returns the replaced program.
@@ -799,18 +788,17 @@ async fn supervise_until_replaced(login: bool) -> Result<Option<Program>> {
             });
         }
         let mut child = command.spawn().context("could not start managed host")?;
-        let replaced = tokio::select! {
-            exit = child.wait() => Err(exit?),
-            _ = &mut shutdown => Ok(false),
-            _ = replaced_program(&program) => Ok(true),
+        let outcome = tokio::select! {
+            exit = child.wait() => Some(exit?),
+            _ = &mut shutdown => None,
         };
         // A host killed mid-session can't lock the desktop it unlocked.
-        let exit = match replaced {
-            Err(exit) => {
+        let exit = match outcome {
+            Some(exit) => {
                 crate::seat::relock_left_unlocked();
                 exit
             }
-            Ok(replaced) => {
+            None => {
                 if let Some(pid) = child.id() {
                     // SAFETY: this PID belongs to the unreaped child.
                     unsafe {
@@ -824,11 +812,14 @@ async fn supervise_until_replaced(login: bool) -> Result<Option<Program>> {
                     child.kill().await?;
                 }
                 crate::seat::relock_left_unlocked();
-                return Ok(replaced.then_some(program));
+                return Ok(None);
             }
         };
         if stopped.exists() || (exit.success() && lock(&dir, "host.lock")?.is_none()) {
             return Ok(None);
+        }
+        if exit.code() == Some(crate::host::EXIT_UPDATED) {
+            return Ok(Some(program));
         }
         if began.elapsed() >= Duration::from_secs(60) {
             delay = Duration::from_secs(1);

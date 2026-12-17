@@ -659,17 +659,6 @@ fn restart_on(exe: &Path, login: bool) -> Result<()> {
     Ok(())
 }
 
-/// Resolves once `program` was replaced and no install is still writing it.
-/// A live desktop session does not delay the switch.
-async fn replaced_program(program: &Program) {
-    loop {
-        tokio::time::sleep(super::LOOK_EVERY).await;
-        if super::switch_to_replaced(program.replaced(), crate::update::in_progress()) {
-            return;
-        }
-    }
-}
-
 /// Supervises until hosting stops, or returns the replaced program.
 async fn supervise_until_replaced(login: bool) -> Result<Option<Program>> {
     if login && startup_status(&Settings::read()?)? != "Enabled" {
@@ -763,16 +752,13 @@ async fn supervise_until_replaced(login: bool) -> Result<Option<Program>> {
                 }
                 break Ok(None);
             }
-            _ = replaced_program(&program) => {
-                let _ = request("host", b'Q').await;
-                if tokio::time::timeout(Duration::from_secs(5), child.wait()).await.is_err() {
-                    let _ = child.kill().await;
-                }
-                break Ok(Some(program));
-            }
+
         };
         if stopped.exists() || (exit.success() && lock(&dir, "host.lock")?.is_none()) {
             break Ok(None);
+        }
+        if exit.code() == Some(crate::host::EXIT_UPDATED) {
+            break Ok(Some(program));
         }
         if began.elapsed() >= Duration::from_secs(60) {
             delay = Duration::from_secs(1);

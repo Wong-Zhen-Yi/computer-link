@@ -125,13 +125,9 @@ pub fn commit() -> Option<&'static str> {
     COMMIT
 }
 
-/// The version and short commit, as the launcher header shows them:
-/// `0.1.0 (d556341)`.
-pub fn version_label() -> String {
-    match COMMIT {
-        Some(commit) => format!("{} ({})", env!("CARGO_PKG_VERSION"), short(commit)),
-        None => format!("{} (local build)", env!("CARGO_PKG_VERSION")),
-    }
+/// The package version and source revision shown in the CLI and launcher.
+pub fn version_label() -> &'static str {
+    env!("COMPUTER_LINK_VERSION")
 }
 
 /// Whether a host reporting `theirs` runs a different build from this one.
@@ -181,6 +177,9 @@ pub fn on_launch() -> Option<PathBuf> {
                 short(COMMIT.unwrap_or("an unknown commit"))
             ),
         ),
+        None if !crate::settings::Settings::read().is_ok_and(|settings| settings.auto_update) => {
+            return None;
+        }
         None => {
             println!(
                 "Checking for updates. To skip that, run `cl --skip-checks` \

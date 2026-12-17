@@ -149,7 +149,7 @@ fn main() {
             // every build until the commit is found.
             println!("cargo:rerun-if-changed=.git/computer-link-commit-not-found");
         }
-        println!("cargo:rustc-env=COMPUTER_LINK_VERSION={version}");
+        println!("cargo:rustc-env=COMPUTER_LINK_VERSION={version} (local build)");
         return;
     };
     if let Some(repo) = repo {
@@ -163,8 +163,8 @@ fn main() {
         println!("cargo:rustc-env=COMPUTER_LINK_REPO={repo}");
     }
     println!("cargo:rustc-env=COMPUTER_LINK_COMMIT={commit}");
-    println!(
-        "cargo:rustc-env=COMPUTER_LINK_VERSION={version} ({})",
-        &commit[..commit.len().min(7)]
-    );
+    let short = &commit[..commit.len().min(7)];
+    let revision = git(&["show", "-s", "--format=%cs", &commit], &root)
+        .map_or_else(|| short.to_owned(), |date| format!("{date}, {short}"));
+    println!("cargo:rustc-env=COMPUTER_LINK_VERSION={version} ({revision})");
 }
