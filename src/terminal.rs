@@ -15,6 +15,7 @@
 use anyhow::Result;
 
 /// Sets up the terminal command in the background and logs what changed.
+#[allow(dead_code)]
 pub fn ensure_in_background() {
     let spawned = std::thread::Builder::new()
         .name("terminal command".into())

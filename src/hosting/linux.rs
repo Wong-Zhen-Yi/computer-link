@@ -438,10 +438,14 @@ pub async fn uninstall() -> Result<()> {
 pub async fn set_autostart(enabled: bool) -> Result<()> {
     if enabled {
         let exe = binary_path()?;
-        ensure!(
-            exe.is_file(),
-            "run `cl config` to register hosting at sign-in"
-        );
+        if !exe.is_file() {
+            let source = std::env::current_exe()?;
+            atomic_write(&exe, |out| {
+                io::copy(&mut File::open(&source)?, out)?;
+                out.set_permissions(fs::Permissions::from_mode(0o755))?;
+                Ok(())
+            })?;
+        }
         if !register_path()?.try_exists()? {
             register(&exe)?;
         }

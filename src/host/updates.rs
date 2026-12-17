@@ -60,6 +60,10 @@ pub(super) async fn propagate_updates(shared: Arc<Shared>) {
             self_update = None;
         }
 
+        if !crate::settings::Settings::read().is_ok_and(|settings| settings.auto_update) {
+            continue;
+        }
+
         let next_stamp = update::remote_stamp();
         let moved = remote_stamp.is_some() && next_stamp != remote_stamp;
         remote_stamp = next_stamp;

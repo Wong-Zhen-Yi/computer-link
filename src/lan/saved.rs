@@ -237,21 +237,30 @@ impl HostKeys {
     }
 
     /// The device a key was issued to.
+    #[cfg(test)]
     pub fn device_for(&self, key: &LanTicket) -> Option<String> {
+        self.device_identity_for(key).map(|(device, _)| device)
+    }
+
+    /// The `(device, node_id)` a key was issued to.
+    pub fn device_identity_for(&self, key: &LanTicket) -> Option<(String, String)> {
         let hash = sha256(key.as_ref());
         let file = self.file.lock().unwrap();
         // Walk every stored hash so a match's position does not change the cost,
         // and compare digests in constant time.
-        let mut device = None;
+        let mut found = None;
         for entry in &file.devices {
             for stored in &entry.hashes {
                 if eq_secret(stored, &hash) {
                     // Sanitize again for keys issued before labels were cleaned.
-                    device = Some(crate::tailnet::sanitize_label(&entry.device));
+                    found = Some((
+                        crate::tailnet::sanitize_label(&entry.device),
+                        crate::tailnet::sanitize_label(&entry.node),
+                    ));
                 }
             }
         }
-        device
+        found
     }
 
     /// Applies `change` and saves when it reports a change. Returns false when
@@ -271,6 +280,36 @@ impl HostKeys {
         *file = next;
         true
     }
+}
+
+/// Removes any saved LAN pairing for `(node_id, device_name)` from the host's
+/// `lan-host.json` file on disk. Used when a trusted device is revoked.
+pub fn revoke_host_device(node_id: &str, device_name: &str) -> Result<bool> {
+    let dir = settings::data_dir()?;
+    revoke_host_device_in(&dir.join(HOST_FILE), node_id, device_name)
+}
+
+fn revoke_host_device_in(path: &Path, node_id: &str, device_name: &str) -> Result<bool> {
+    let bytes = match read_bounded(path) {
+        Ok(bytes) => bytes,
+        Err(e) if is_not_found(&e) => return Ok(false),
+        Err(e) => return Err(e),
+    };
+    let mut file: HostFile = serde_json::from_slice(&bytes)
+        .with_context(|| format!("could not parse saved LAN pairings in {}", path.display()))?;
+    let before = file.devices.len();
+    file.devices.retain(|d| {
+        if !node_id.is_empty() && !d.node.is_empty() {
+            d.node != node_id
+        } else {
+            !d.device.eq_ignore_ascii_case(device_name)
+        }
+    });
+    if file.devices.len() == before {
+        return Ok(false);
+    }
+    save(path, &file)?;
+    Ok(true)
 }
 
 fn default_true() -> bool {

@@ -345,4 +345,84 @@ fn restart_reopens_the_launcher_and_a_second_launch_reuses_it() {
         wait_until(|| !instance_held()),
         "the new launcher ignored the restart request"
     );
+    // Opening the GUI on a fresh HOME must not silently install the `cl`
+    // command, copy the binary, write host.json, or spawn power-agent.
+    assert!(
+        !home.join(".local/bin/cl").exists(),
+        "GUI silently installed ~/.local/bin/cl"
+    );
+    assert!(
+        !data.join("bin/computer-link").exists(),
+        "GUI silently copied binary to data/bin"
+    );
+    assert!(
+        !data.join("host.json").exists(),
+        "GUI silently created host.json"
+    );
+    assert!(
+        !data.join("phone-power-status.json").exists(),
+        "GUI silently spawned power-agent"
+    );
+}
+
+#[test]
+fn trust_cli_toggles_require_approval_and_manages_pending_devices() {
+    let home = tempfile::tempdir().unwrap();
+    let home = home.path();
+    let data = home.join("data/computer-link");
+
+    // Default state: approval off, no files created by reading `cl trust`.
+    let out = cli(home, BIN).args(["trust"]).output().unwrap();
+    assert_success(out.clone());
+    let stdout = String::from_utf8(out.stdout).unwrap();
+    assert!(stdout.contains("Per-device approval: off"), "{stdout}");
+    assert!(
+        !data.join("host.json").exists(),
+        "cl trust list should not create host.json"
+    );
+
+    // Enable per-device approval and verify defaults stay off.
+    assert_success(
+        cli(home, BIN)
+            .args(["trust", "require", "on"])
+            .output()
+            .unwrap(),
+    );
+    let host_json: serde_json::Value =
+        serde_json::from_slice(&fs::read(data.join("host.json")).unwrap()).unwrap();
+    assert_eq!(host_json["require_device_approval"], true);
+    assert_eq!(host_json["autostart"], false);
+    assert_eq!(host_json["clipboard_sync"], false);
+    assert_eq!(host_json["power_agent"], false);
+    assert_eq!(host_json["auto_update"], false);
+
+    // Seed a pending approval entry, approve it, then revoke it via CLI.
+    fs::write(
+        data.join("trusted-devices.json"),
+        r#"{"approved":[],"pending":[{"node_id":"n-test1","device_name":"laptop","login":"alice@example.com","last_seen":1}]}"#,
+    )
+    .unwrap();
+    assert_success(
+        cli(home, BIN)
+            .args(["trust", "approve", "laptop"])
+            .output()
+            .unwrap(),
+    );
+    let list = cli(home, BIN).args(["trust", "list"]).output().unwrap();
+    assert_success(list.clone());
+    let stdout = String::from_utf8(list.stdout).unwrap();
+    assert!(stdout.contains("Per-device approval: required"), "{stdout}");
+    assert!(stdout.contains("Pending approval: none"), "{stdout}");
+    assert!(stdout.contains("laptop  [n-test1]"), "{stdout}");
+
+    assert_success(
+        cli(home, BIN)
+            .args(["trust", "revoke", "n-test1"])
+            .output()
+            .unwrap(),
+    );
+    let list = cli(home, BIN).args(["trust", "list"]).output().unwrap();
+    assert_success(list.clone());
+    let stdout = String::from_utf8(list.stdout).unwrap();
+    assert!(stdout.contains("Approved devices: none"), "{stdout}");
 }

@@ -217,6 +217,7 @@ fn append(path: &Path, record: &Value) -> Result<()> {
         fs::rename(path, path.with_extension("1.jsonl"))?;
     }
     options.open(path)?.write_all(&line)?;
+    let _ = crate::settings::ensure_private_file(path);
     Ok(())
 }
 

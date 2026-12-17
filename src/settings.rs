@@ -25,6 +25,15 @@ pub struct Settings {
     /// Keep plain-text clipboard synced across your online hosting devices in
     /// the background, even when the launcher is closed.
     pub clipboard_sync: bool,
+    /// Run the background phone power service automatically when opening the
+    /// launcher or signing in.
+    pub power_agent: bool,
+    /// Automatically check GitHub `main`, rebuild, and propagate updates in
+    /// the background.
+    pub auto_update: bool,
+    /// Require explicit per-device approval on this host before a Tailscale
+    /// peer (or saved LAN pairing) can connect.
+    pub require_device_approval: bool,
 }
 
 impl Default for Settings {
@@ -37,6 +46,9 @@ impl Default for Settings {
             performance_master: false,
             performance_destination: None,
             clipboard_sync: false,
+            power_agent: false,
+            auto_update: false,
+            require_device_approval: false,
         }
     }
 }
@@ -262,10 +274,13 @@ mod tests {
     use super::*;
 
     #[test]
-    fn fresh_settings_default_autostart_and_clipboard_sync_to_off() {
+    fn fresh_settings_default_background_features_to_off() {
         let parsed: Settings = serde_json::from_str(r#"{"port":9090}"#).unwrap();
         assert!(!parsed.autostart);
         assert!(!parsed.clipboard_sync);
+        assert!(!parsed.power_agent);
+        assert!(!parsed.auto_update);
+        assert!(!parsed.require_device_approval);
     }
 
     #[test]

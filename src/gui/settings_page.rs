@@ -230,14 +230,43 @@ impl Gui {
                         }
                     }
 
-                    let mut enabled = self.settings.autostart && self.registration == "Enabled";
-                    ui.horizontal(|ui| {
+                    let mut enabled = self.settings.autostart;
+                    ui.horizontal_wrapped(|ui| {
                         let toggle = widgets::switch(&mut enabled, "Host at sign-in");
                         if ui.add_enabled(!changing, toggle).changed() {
                             self.host_action(ui.ctx(), hosting::set_autostart(enabled));
                         }
+                        if self.settings.autostart
+                            && super::view::unregistered(&self.registration)
+                            && ui
+                                .add_enabled(
+                                    !changing,
+                                    Button::new("Register now").kind(Kind::Ghost).height(24.0),
+                                )
+                                .clicked()
+                        {
+                            self.host_action(ui.ctx(), hosting::set_autostart(true));
+                        }
                     });
-                    if super::view::unregistered(&self.registration) {
+                    if self.settings.autostart && super::view::unregistered(&self.registration) {
+                        let text = RichText::new(
+                            "Saved as on in settings, but not registered with your OS sign-in \
+                             items yet. Click Register now or turn this off.",
+                        )
+                        .small()
+                        .color(theme::AMBER);
+                        ui.add(egui::Label::new(text).wrap());
+                    } else if self.settings.autostart
+                        && !matches!(self.registration.as_str(), "" | "Enabled")
+                    {
+                        let text = RichText::new(format!(
+                            "Saved as on in settings, but sign-in hosting is inactive: {}",
+                            self.registration
+                        ))
+                        .small()
+                        .color(theme::AMBER);
+                        ui.add(egui::Label::new(text).wrap());
+                    } else if super::view::unregistered(&self.registration) {
                         let text = RichText::new(
                             "Not registered with your OS sign-in items yet. Turn this on to \
                              register.",
@@ -274,13 +303,18 @@ impl Gui {
                             if ui
                                 .add(Button::new("Stop").kind(Kind::Ghost).height(24.0))
                                 .on_hover_text(
-                                    "Stop the background phone power and remote-hosting helper",
+                                    "Stop the background phone power service and keep it off",
                                 )
                                 .clicked()
-                                && let Err(e) = hosting::stop_power_agent_blocking()
                             {
-                                self.notice =
-                                    Some(format!("Could not stop the phone power service: {e:#}"));
+                                let previous = self.settings.clone();
+                                self.settings.power_agent = false;
+                                self.save_host_settings(previous);
+                                if let Err(e) = hosting::stop_power_agent_blocking() {
+                                    self.notice = Some(format!(
+                                        "Could not stop the phone power service: {e:#}"
+                                    ));
+                                }
                             }
                         } else if ui
                             .add(Button::new("Start").kind(Kind::Ghost).height(24.0))
@@ -302,11 +336,19 @@ impl Gui {
                                     std::env::current_exe().ok()
                                 }
                             };
-                            if let Some(exe) = exe
-                                && let Err(e) = crate::phone::start(&exe)
-                            {
-                                self.notice =
-                                    Some(format!("Could not start the phone power service: {e:#}"));
+                            if let Some(exe) = exe {
+                                match crate::phone::start(&exe) {
+                                    Ok(()) => {
+                                        let previous = self.settings.clone();
+                                        self.settings.power_agent = true;
+                                        self.save_host_settings(previous);
+                                    }
+                                    Err(e) => {
+                                        self.notice = Some(format!(
+                                            "Could not start the phone power service: {e:#}"
+                                        ));
+                                    }
+                                }
                             }
                         }
                     });
@@ -354,6 +396,167 @@ impl Gui {
                         self.save_host_settings(previous);
                     }
                 });
+
+                ui.add_space(4.0);
+                widgets::rule(ui);
+                ui.add_space(2.0);
+
+                ui.label(
+                    RichText::new("Device trust & approval")
+                        .font(theme::semibold(12.5))
+                        .color(theme::TEXT),
+                );
+                ui.add(
+                    egui::Label::new(
+                        RichText::new(
+                            "By default, any untagged device signed in to your Tailscale user has \
+                             full control when hosting is on. Turn on per-device approval to \
+                             require explicit approval here (or with `cl trust approve`) before a \
+                             device can connect.",
+                        )
+                        .small()
+                        .color(theme::MUTED),
+                    )
+                    .wrap(),
+                );
+                {
+                    let previous = self.settings.clone();
+                    ui.add(widgets::switch(
+                        &mut self.settings.require_device_approval,
+                        "Require per-device approval",
+                    ))
+                    .on_hover_text(
+                        "Block unapproved Tailscale devices and saved LAN pairings until you \
+                         approve them on this computer",
+                    );
+                    if self.settings.require_device_approval != previous.require_device_approval {
+                        self.save_host_settings(previous);
+                        self.refresh_trust_store();
+                    }
+                }
+
+                let mut trust_changed = false;
+                if !self.trust_store.pending.is_empty() {
+                    ui.add_space(2.0);
+                    ui.label(
+                        RichText::new("Pending approval")
+                            .small()
+                            .font(theme::semibold(12.0))
+                            .color(theme::AMBER),
+                    );
+                    let pending = self.trust_store.pending.clone();
+                    for item in pending {
+                        ui.horizontal_wrapped(|ui| {
+                            widgets::dot(ui, theme::AMBER);
+                            ui.label(RichText::new(&item.device_name).font(theme::semibold(12.5)));
+                            if !item.node_id.is_empty() {
+                                ui.label(
+                                    RichText::new(&item.node_id)
+                                        .font(theme::mono(11.0))
+                                        .color(theme::FAINT),
+                                );
+                            }
+                            if !item.login.is_empty() {
+                                ui.label(RichText::new(&item.login).small().color(theme::MUTED));
+                            }
+                            let key = if item.node_id.is_empty() {
+                                item.device_name.as_str()
+                            } else {
+                                item.node_id.as_str()
+                            };
+                            if ui
+                                .add(Button::new("Approve").kind(Kind::Primary).height(24.0))
+                                .clicked()
+                            {
+                                match crate::trust::approve(key) {
+                                    Ok(_) => trust_changed = true,
+                                    Err(e) => {
+                                        self.notice = Some(format!(
+                                            "Could not approve {}: {e:#}",
+                                            item.device_name
+                                        ));
+                                    }
+                                }
+                            }
+                            if ui
+                                .add(Button::new("Dismiss").kind(Kind::Ghost).height(24.0))
+                                .clicked()
+                            {
+                                match crate::trust::dismiss_pending(key) {
+                                    Ok(_) => trust_changed = true,
+                                    Err(e) => {
+                                        self.notice = Some(format!(
+                                            "Could not dismiss {}: {e:#}",
+                                            item.device_name
+                                        ));
+                                    }
+                                }
+                            }
+                        });
+                    }
+                }
+
+                if !self.trust_store.approved.is_empty() {
+                    ui.add_space(2.0);
+                    ui.label(
+                        RichText::new("Approved devices")
+                            .small()
+                            .font(theme::semibold(12.0))
+                            .color(theme::TEXT),
+                    );
+                    let approved = self.trust_store.approved.clone();
+                    for item in approved {
+                        ui.horizontal_wrapped(|ui| {
+                            widgets::dot(ui, theme::GREEN);
+                            ui.label(RichText::new(&item.device_name).font(theme::semibold(12.5)));
+                            if !item.node_id.is_empty() {
+                                ui.label(
+                                    RichText::new(&item.node_id)
+                                        .font(theme::mono(11.0))
+                                        .color(theme::FAINT),
+                                );
+                            }
+                            let key = if item.node_id.is_empty() {
+                                item.device_name.as_str()
+                            } else {
+                                item.node_id.as_str()
+                            };
+                            if ui
+                                .add(Button::new("Revoke").kind(Kind::Ghost).height(24.0))
+                                .on_hover_text(
+                                    "Revoke this device's approval and forget its saved LAN pairing",
+                                )
+                                .clicked()
+                            {
+                                match crate::trust::revoke(key) {
+                                    Ok(_) => trust_changed = true,
+                                    Err(e) => {
+                                        self.notice = Some(format!(
+                                            "Could not revoke {}: {e:#}",
+                                            item.device_name
+                                        ));
+                                    }
+                                }
+                            }
+                        });
+                    }
+                } else if self.settings.require_device_approval {
+                    ui.add(
+                        egui::Label::new(
+                            RichText::new(
+                                "No devices approved yet. When another device connects, it will \
+                                 appear here for approval (or run `cl trust approve <device>`).",
+                            )
+                            .small()
+                            .color(theme::MUTED),
+                        )
+                        .wrap(),
+                    );
+                }
+
+                if trust_changed {
+                    self.refresh_trust_store();
+                }
             },
         );
     }
@@ -730,6 +933,21 @@ impl Gui {
                         self.update_control(ui);
                     }
                 });
+
+                {
+                    let previous = self.settings.clone();
+                    ui.add(widgets::switch(
+                        &mut self.settings.auto_update,
+                        "Automatically check and install updates",
+                    ))
+                    .on_hover_text(
+                        "Check GitHub main in the background and rebuild automatically. Off by \
+                         default on fresh installs; you can always click Check for updates.",
+                    );
+                    if self.settings.auto_update != previous.auto_update {
+                        self.save_host_settings(previous);
+                    }
+                }
 
                 ui.add_space(2.0);
                 match &self.capabilities {

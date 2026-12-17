@@ -629,9 +629,9 @@ impl Drop for Job {
 /// of its locks, pipes and tray icon, then starts the new program the same
 /// way and exits.
 pub async fn supervise(login: bool) -> Result<()> {
-    if login {
+    if login && Settings::read().is_ok_and(|settings| settings.power_agent) {
         // Phone power shares this startup entry but runs independently of
-        // hosting, so it starts even when Host at sign-in is off.
+        // hosting when opted in, so it can start even when Host at sign-in is off.
         if let Err(e) = binary_path().and_then(|exe| crate::phone::start(&exe)) {
             log::warn!("{e:#}");
         }

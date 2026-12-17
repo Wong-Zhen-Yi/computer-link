@@ -619,12 +619,26 @@ impl Shared {
             ticket.zeroize();
             return None;
         }
+        let saved = |ticket: &proto::LanTicket| {
+            let (device, node) = self.lan.device_identity_for(ticket)?;
+            match crate::trust::is_lan_device_allowed(&node, &device) {
+                Ok(true) => Some(device),
+                Ok(false) => {
+                    log::info!(
+                        "refused saved LAN key for {device}: per-device approval is required"
+                    );
+                    None
+                }
+                Err(e) => {
+                    log::warn!("could not verify device approval for {device}: {e:#}");
+                    None
+                }
+            }
+        };
         let device = if allow_ticket {
-            self.tickets
-                .redeem(ticket)
-                .or_else(|| self.lan.device_for(&ticket))
+            self.tickets.redeem(ticket).or_else(|| saved(&ticket))
         } else {
-            self.lan.device_for(&ticket)
+            saved(&ticket)
         };
         ticket.zeroize();
         match &device {
@@ -764,6 +778,32 @@ async fn handle(
             )),
         )
         .await;
+    }
+    if let Some(peer) = &peer {
+        let is_self = shared.tailnet_owner().is_some_and(|(_, mine)| ip == mine);
+        match crate::trust::check_peer(peer, is_self) {
+            Ok(crate::trust::Decision::Allowed) => {}
+            Ok(crate::trust::Decision::PendingApproval) => {
+                log::info!(
+                    "refused {} ({}): waiting for per-device approval",
+                    peer.device,
+                    peer.node
+                );
+                return reply(
+                    &mut send,
+                    Reply::Refused(crate::trust::refusal_message(&peer.device)),
+                )
+                .await;
+            }
+            Err(e) => {
+                log::warn!("could not check device approval for {}: {e:#}", peer.device);
+                return reply(
+                    &mut send,
+                    Reply::Refused("could not verify device approval on this host".into()),
+                )
+                .await;
+            }
+        }
     }
     let (profile, device) = match (peer, hello.request) {
         (Some(peer), Request::Probe) => {
