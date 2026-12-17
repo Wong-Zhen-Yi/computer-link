@@ -277,8 +277,10 @@ fn wait_until(mut done: impl FnMut() -> bool) -> bool {
 fn managed_host_exits_for_a_replacement_when_idle() {
     let home = tempfile::tempdir().unwrap();
     let home = home.path();
-    let exe = home.join("computer-link");
-    let staged = home.join("replacement");
+    let bin_dir = home.join("bin");
+    fs::create_dir(&bin_dir).unwrap();
+    let exe = bin_dir.join("computer-link");
+    let staged = bin_dir.join("replacement");
     // Rename affects only the temporary path, never Cargo's running binary.
     fs::hard_link(BIN, &exe)
         .or_else(|_| fs::copy(BIN, &exe).map(|_| ()))
@@ -301,7 +303,10 @@ fn managed_host_exits_for_a_replacement_when_idle() {
     );
     let read_log = || fs::read_to_string(&log).unwrap_or_default();
     assert!(
-        wait_until(|| read_log().contains("hosting with Computer Link")),
+        wait_until(|| {
+            read_log().contains("hosting with Computer Link")
+                || host.0.try_wait().unwrap().is_some()
+        }) && read_log().contains("hosting with Computer Link"),
         "host did not start: {}",
         read_log()
     );
