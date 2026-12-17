@@ -646,6 +646,10 @@ fn chrome_steps(setup: &Setup) {
 fn configure_phone_power(setup: &mut Setup, exe: &std::path::Path) -> Result<()> {
     use crate::{hosting, phone};
     if setup.may_change() {
+        let _ = crate::settings::Settings::update(|settings| {
+            settings.power_agent = true;
+            Ok(())
+        });
         hosting::register_power_agent(exe)?;
         #[cfg(target_os = "linux")]
         if crate::gui::display_configured() {

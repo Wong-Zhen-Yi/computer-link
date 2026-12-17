@@ -277,6 +277,7 @@ impl Gui {
         self.poll_activity(&ctx);
         self.poll_fan_control(&ctx);
         self.header(ui, &net);
+        self.top_banners(ui);
         self.terminal.poll_hidden(ui);
         self.activity_bar(ui);
 
@@ -583,6 +584,97 @@ impl Gui {
                     });
                 });
             });
+    }
+
+    fn top_banners(&mut self, ui: &mut Ui) {
+        let show_pending =
+            self.settings.require_device_approval && !self.trust_store.pending.is_empty();
+        let show_welcome = self.show_first_launch_banner && !self.settings_open;
+        if !show_pending && !show_welcome {
+            return;
+        }
+        if show_pending {
+            let count = self.trust_store.pending.len();
+            let names: String = self
+                .trust_store
+                .pending
+                .iter()
+                .take(3)
+                .map(|p| p.device_name.as_str())
+                .collect::<Vec<_>>()
+                .join(", ");
+            let label = if count == 1 {
+                format!("Device waiting for approval: {names}")
+            } else {
+                format!("{count} devices waiting for approval: {names}")
+            };
+            egui::Panel::top("pending_approval_banner")
+                .frame(
+                    egui::Frame::new()
+                        .fill(theme::PANEL)
+                        .stroke(Stroke::new(1.0, theme::AMBER))
+                        .inner_margin(Margin::symmetric(12, 6)),
+                )
+                .show(ui, |ui| {
+                    ui.horizontal_wrapped(|ui| {
+                        widgets::dot(ui, theme::AMBER);
+                        ui.label(RichText::new(label).small().font(theme::semibold(12.5)));
+                        if ui
+                            .add(
+                                Button::new("Review in Settings")
+                                    .kind(Kind::Primary)
+                                    .height(24.0),
+                            )
+                            .clicked()
+                        {
+                            self.settings_open = true;
+                            self.settings_section = super::settings_page::SettingsSection::Hosting;
+                        }
+                    });
+                });
+        }
+        if show_welcome {
+            egui::Panel::top("first_launch_banner")
+                .frame(
+                    egui::Frame::new()
+                        .fill(theme::PANEL)
+                        .stroke(Stroke::new(1.0, theme::LINE))
+                        .inner_margin(Margin::symmetric(12, 6)),
+                )
+                .show(ui, |ui| {
+                    ui.horizontal_wrapped(|ui| {
+                        ui.label(
+                            RichText::new(
+                                "Nothing was installed or started in the background. Hosting, \
+                                 sign-in autostart, clipboard sync, phone power, and automatic \
+                                 updates are off by default.",
+                            )
+                            .small()
+                            .color(theme::MUTED),
+                        );
+                        if ui
+                            .add(Button::new("Run setup…").kind(Kind::Primary).height(24.0))
+                            .clicked()
+                        {
+                            self.open_setup(ui.ctx());
+                        }
+                        if ui
+                            .add(Button::new("Settings").kind(Kind::Normal).height(24.0))
+                            .clicked()
+                        {
+                            self.settings_open = true;
+                            self.settings_section = super::settings_page::SettingsSection::Hosting;
+                        }
+                        if ui
+                            .add(Button::new("Dismiss").kind(Kind::Ghost).height(24.0))
+                            .clicked()
+                        {
+                            self.show_first_launch_banner = false;
+                            self.first_launch_dismissed = true;
+                        }
+                    });
+                });
+        }
     }
 
     fn activity_bar(&mut self, ui: &mut Ui) {
@@ -1465,14 +1557,43 @@ impl Gui {
             }
             #[cfg(any(target_os = "linux", windows, target_os = "macos"))]
             {
-                let mut enabled = self.settings.autostart && self.registration == "Enabled";
-                ui.horizontal(|ui| {
+                let mut enabled = self.settings.autostart;
+                ui.horizontal_wrapped(|ui| {
                     let toggle = widgets::switch(&mut enabled, "Host at sign-in");
                     if ui.add_enabled(!changing, toggle).changed() {
                         self.host_action(ui.ctx(), hosting::set_autostart(enabled));
                     }
+                    if self.settings.autostart
+                        && unregistered(&self.registration)
+                        && ui
+                            .add_enabled(
+                                !changing,
+                                Button::new("Register").kind(Kind::Ghost).height(24.0),
+                            )
+                            .clicked()
+                    {
+                        self.host_action(ui.ctx(), hosting::set_autostart(true));
+                    }
                 });
-                if unregistered(&self.registration) {
+                if self.settings.autostart && unregistered(&self.registration) {
+                    let text = RichText::new(
+                        "Saved as on in settings, but not registered with your OS sign-in items \
+                         yet. Click Register or turn this off.",
+                    )
+                    .small()
+                    .color(theme::AMBER);
+                    ui.add(egui::Label::new(text).wrap());
+                } else if self.settings.autostart
+                    && !matches!(self.registration.as_str(), "" | "Enabled")
+                {
+                    let text = RichText::new(format!(
+                        "Saved as on in settings, but sign-in hosting is inactive: {}",
+                        self.registration
+                    ))
+                    .small()
+                    .color(theme::AMBER);
+                    ui.add(egui::Label::new(text).wrap());
+                } else if unregistered(&self.registration) {
                     // The switch registers it, as `cl config` would.
                     let text = RichText::new(
                         "Not registered with your OS sign-in items yet. Turn this on to register.",

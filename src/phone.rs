@@ -342,7 +342,28 @@ async fn connection(stream: TcpStream, ip: IpAddr, site: Arc<Site>) -> Result<()
         .authorize(ip, site.owner)
         .await
         .inspect_err(|e| log::warn!("refused the phone panel to {ip}: {e:#}"))?;
+    let approval_refusal = match crate::trust::check_peer(&peer, ip == site.address.ip()) {
+        Ok(crate::trust::Decision::Allowed) => None,
+        Ok(crate::trust::Decision::PendingApproval) => {
+            log::info!(
+                "refused phone power connection from {} ({}): waiting for per-device approval",
+                peer.device,
+                peer.node
+            );
+            Some(crate::trust::refusal_message(&peer.device))
+        }
+        Err(e) => {
+            log::warn!(
+                "could not check device approval for phone connection from {}: {e:#}",
+                peer.device
+            );
+            Some("Could not verify device approval on this host.".into())
+        }
+    };
     let service = service_fn(|request| async {
+        if let Some(reason) = &approval_refusal {
+            return Ok::<_, Infallible>(message(StatusCode::FORBIDDEN, reason));
+        }
         Ok::<_, Infallible>(site.respond(request, &peer.device, ip).await)
     });
     timeout(

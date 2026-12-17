@@ -87,12 +87,7 @@ pub fn run(launch: Launch) -> Result<()> {
 pub fn open_launcher(signals: launcher::Signals) -> Result<()> {
     #[cfg(any(target_os = "linux", windows, target_os = "macos"))]
     {
-        let configured = crate::settings::data_dir()
-            .ok()
-            .is_some_and(|d| d.join("host.json").is_file());
-        #[cfg(any(target_os = "linux", target_os = "macos"))]
-        let configured = configured || hosting::binary_path().ok().is_some_and(|p| p.is_file());
-        if configured {
+        if Settings::read().is_ok_and(|settings| settings.power_agent) {
             std::thread::spawn(|| {
                 let exe = {
                     #[cfg(any(target_os = "linux", target_os = "macos"))]
@@ -116,6 +111,22 @@ pub fn open_launcher(signals: launcher::Signals) -> Result<()> {
         }
     }
     open_window(None, Some(signals))
+}
+
+/// Whether this user already has saved host settings or an installed copy of
+/// Computer Link. Used only to decide whether to show the first-launch banner.
+fn is_machine_configured() -> bool {
+    if crate::settings::data_dir()
+        .ok()
+        .is_some_and(|d| d.join("host.json").is_file())
+    {
+        return true;
+    }
+    #[cfg(any(target_os = "linux", target_os = "macos"))]
+    if hosting::binary_path().ok().is_some_and(|p| p.is_file()) {
+        return true;
+    }
+    false
 }
 
 const DEFAULT_WINDOW_SIZE: [f32; 2] = [1380.0, 850.0];
@@ -1013,6 +1024,10 @@ struct Gui {
     last_host_poll: Option<Instant>,
     #[cfg(any(target_os = "linux", windows, target_os = "macos"))]
     last_settings_poll: Option<Instant>,
+    trust_store: crate::trust::Store,
+    /// Shown on a fresh, unconfigured launch until dismissed or configured.
+    show_first_launch_banner: bool,
+    first_launch_dismissed: bool,
     sessions: Vec<Session>,
     next_session_id: u64,
     terminal: terminal::Pane,
@@ -1172,6 +1187,10 @@ impl Gui {
             last_host_poll: None,
             #[cfg(any(target_os = "linux", windows, target_os = "macos"))]
             last_settings_poll: None,
+            trust_store: crate::trust::read().unwrap_or_default(),
+            show_first_launch_banner: stored("first_launch_dismissed").as_deref() != Some("true")
+                && !is_machine_configured(),
+            first_launch_dismissed: stored("first_launch_dismissed").as_deref() == Some("true"),
             sessions: Vec::new(),
             next_session_id: 1,
             terminal: terminal::Pane::new(
@@ -1487,6 +1506,15 @@ impl Gui {
             if edit.clipboard_sync != previous.clipboard_sync {
                 settings.clipboard_sync = edit.clipboard_sync;
             }
+            if edit.power_agent != previous.power_agent {
+                settings.power_agent = edit.power_agent;
+            }
+            if edit.auto_update != previous.auto_update {
+                settings.auto_update = edit.auto_update;
+            }
+            if edit.require_device_approval != previous.require_device_approval {
+                settings.require_device_approval = edit.require_device_approval;
+            }
             Ok(())
         }) {
             Ok(settings) => self.settings = settings,
@@ -1570,12 +1598,25 @@ impl Gui {
                 self.last_settings_poll = Some(Instant::now());
                 if let Ok(settings) = Settings::read() {
                     self.settings.autostart = settings.autostart;
+                    self.settings.power_agent = settings.power_agent;
+                    self.settings.auto_update = settings.auto_update;
+                    self.settings.require_device_approval = settings.require_device_approval;
                 }
                 self.registration = match hosting::startup_status(&self.settings) {
                     Ok(text) => text.into(),
                     Err(e) => e.to_string(),
                 };
+                self.refresh_trust_store();
+                if self.show_first_launch_banner && is_machine_configured() {
+                    self.show_first_launch_banner = false;
+                }
             }
+        }
+    }
+
+    pub(super) fn refresh_trust_store(&mut self) {
+        if let Ok(store) = crate::trust::read() {
+            self.trust_store = store;
         }
     }
 
@@ -2456,6 +2497,10 @@ impl eframe::App for Gui {
         storage.set_string("remote_port", self.remote_port.to_string());
         storage.set_string("decoder", self.decoder.clone());
         storage.set_string("debug_logs", self.debug_logs.to_string());
+        storage.set_string(
+            "first_launch_dismissed",
+            self.first_launch_dismissed.to_string(),
+        );
         storage.set_string("terminal_shown", self.terminal.open.to_string());
         storage.set_string("terminal_zoom", self.terminal.zoom.to_string());
         if let Ok(json) = serde_json::to_string(&self.terminal.users) {

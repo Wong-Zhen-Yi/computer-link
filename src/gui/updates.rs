@@ -207,6 +207,10 @@ impl Gui {
             return;
         }
 
+        if !self.settings.auto_update {
+            return;
+        }
+
         // A newer commit found earlier builds as soon as it is known.
         if let Updates::Checked(Check::Available { commit, summary }, _) = &self.updates
             && !update::failed_before(commit)

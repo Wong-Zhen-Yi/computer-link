@@ -52,6 +52,7 @@ mod traffic;
 mod transfer;
 #[cfg(windows)]
 mod tray;
+mod trust;
 mod update;
 
 use anyhow::Result;
@@ -167,6 +168,11 @@ enum Command {
     Performance {
         #[command(subcommand)]
         command: Option<performance::Command>,
+    },
+    /// Manage per-device approval and trusted devices for this host.
+    Trust {
+        #[command(subcommand)]
+        command: Option<trust::Command>,
     },
     /// Send files or folders to another computer, over Tailscale by default.
     Send {
@@ -608,6 +614,7 @@ fn run(cli: Cli) -> Result<()> {
         }
         Command::Power { action } => host_runtime()?.block_on(action.run()),
         Command::Monitors { command } => host_runtime()?.block_on(command.run()),
+        Command::Trust { command } => host_runtime()?.block_on(trust::run_cli(command)),
         Command::PowerAgent { port, background } => {
             #[cfg(windows)]
             if background {

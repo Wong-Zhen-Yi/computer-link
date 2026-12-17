@@ -156,9 +156,17 @@ impl Gui {
                     {
                         match std::env::current_exe()
                             .map_err(anyhow::Error::from)
-                            .and_then(|exe| phone::start(&exe))
-                        {
-                            Ok(()) => panel.notice = None,
+                            .and_then(|exe| {
+                                let _ = crate::settings::Settings::update(|settings| {
+                                    settings.power_agent = true;
+                                    Ok(())
+                                });
+                                phone::start(&exe)
+                            }) {
+                            Ok(()) => {
+                                self.settings.power_agent = true;
+                                panel.notice = None;
+                            }
                             Err(e) => panel.notice = Some(Err(format!("{e:#}"))),
                         }
                     }
