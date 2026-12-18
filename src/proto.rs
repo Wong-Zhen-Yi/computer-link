@@ -42,7 +42,7 @@
 //! topology capability flag (false when missing). `Reply::Accepted` carries `FileFeatures`, then
 //! `InputFeatures`, then `MediaFeatures`, then `GamepadFeatures`. A desktop session's `Hello` carries
 //! `Viewer`, an empty `RouteNote`, then `MediaFeatures`, then empty `Stages`
-//! and `TelemetryDetails` slots, then `LinkHint`, then `DisplayChoice`. A forwarded
+//! and `TelemetryDetails` slots, then `LinkHint`, then `DisplayChoice`, then microphone support. A forwarded
 //! performance sample's `Hello` carries empty ones of the first three, then the
 //! sample's `Stages` (`HelloExtensions`).
 //!
@@ -1373,6 +1373,7 @@ pub async fn write_session_hello(
     media: MediaFeatures,
     link: LinkHint,
     display: DisplayChoice,
+    microphone: bool,
 ) -> Result<()> {
     write_msg_with(
         send,
@@ -1388,6 +1389,7 @@ pub async fn write_session_hello(
             Option::<crate::performance::TelemetryDetails>::None,
             link,
             display,
+            microphone,
         ),
     )
     .await
@@ -1671,7 +1673,7 @@ pub(crate) async fn write_probe_reply(
 /// Everything a `Hello` can carry after its body, each falling back to its
 /// default when the peer sent none: `Viewer`, `RouteNote`, `MediaFeatures`,
 /// a forwarded performance sample's `Stages`, optional `TelemetryDetails`,
-/// then `LinkHint`, then `DisplayChoice`.
+/// then `LinkHint`, `DisplayChoice` and microphone support.
 #[derive(Debug, Default, Clone)]
 pub struct HelloExtensions {
     pub viewer: Viewer,
@@ -1681,6 +1683,8 @@ pub struct HelloExtensions {
     pub details: Option<crate::performance::TelemetryDetails>,
     pub link: LinkHint,
     pub display: DisplayChoice,
+    /// Can accept the host's microphone control stream. Does not enable capture.
+    pub microphone: bool,
 }
 
 /// Reads a connection's `Hello` and its extensions.
@@ -1699,7 +1703,8 @@ fn split_hello(body: &[u8]) -> Result<(Hello, HelloExtensions)> {
     let (stages, rest) = take_extension(rest);
     let (details, rest) = take_extension(rest);
     let (link, rest) = take_extension(rest);
-    let (display, _) = take_extension(rest);
+    let (display, rest) = take_extension(rest);
+    let (microphone, _) = take_extension(rest);
     Ok((
         hello,
         HelloExtensions {
@@ -1710,6 +1715,7 @@ fn split_hello(body: &[u8]) -> Result<(Hello, HelloExtensions)> {
             details,
             link,
             display,
+            microphone,
         },
     ))
 }
@@ -2571,6 +2577,12 @@ mod tests {
         );
         let (_, ext) = split_hello(&new_hello).unwrap();
         assert_eq!(ext.display.index, Some(1));
+        assert!(!ext.microphone);
+        let mut mic_hello = new_hello.clone();
+        mic_hello.extend(postcard::to_stdvec(&true).unwrap());
+        let (_, supported) = split_hello(&mic_hello).unwrap();
+        assert!(supported.microphone);
+        assert_eq!(supported.display.index, Some(1));
         assert!(ext.link.wireless);
         assert_eq!(ext.viewer.max_fps, 60);
         let (_, ext) = split_hello(&old_hello).unwrap();

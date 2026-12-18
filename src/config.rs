@@ -217,6 +217,8 @@ pub async fn run(options: Options) -> Result<()> {
     #[cfg(target_os = "linux")]
     os::kernel(&mut setup);
     os::controllers(&mut setup);
+    #[cfg(windows)]
+    os::microphone(&mut setup);
     #[cfg(any(target_os = "linux", windows))]
     os::fans(&mut setup);
     tailscale(&mut setup).await;
@@ -390,9 +392,6 @@ fn features() -> Vec<Feature> {
     }
     let mut view = media::elements(&media::client_video(decoder, Profile::Work));
     view.extend(media::elements(&media::client_audio()));
-    let video = ["playbin", "appsrc", "appsink", "matroskademux", decoder]
-        .map(str::to_string)
-        .to_vec();
     vec![
         Feature {
             name: "Desktop hosting",
@@ -403,11 +402,6 @@ fn features() -> Vec<Feature> {
             name: "Viewing",
             elements: view,
             ready: format!("ready, preferred decoder {decoder}"),
-        },
-        Feature {
-            name: "Video playback",
-            elements: video,
-            ready: "ready".into(),
         },
     ]
 }
@@ -696,9 +690,7 @@ mod linux {
     /// The Debian package that provides a GStreamer element.
     fn debian_packages(element: &str) -> &'static [&'static str] {
         match element {
-            "ximagesrc" | "jpegenc" | "matroskademux" | "autoaudiosink" => {
-                &["gstreamer1.0-plugins-good"]
-            }
+            "ximagesrc" | "autoaudiosink" => &["gstreamer1.0-plugins-good"],
             // PulseAudio moved from its own package into plugins-good.
             "pulsesrc" | "pulsesink" => &["gstreamer1.0-plugins-good", "gstreamer1.0-pulseaudio"],
             "glimagesink" => &["gstreamer1.0-gl"],
@@ -906,10 +898,16 @@ mod linux {
                         "{count} fan(s) found, but PWM control needs write access via a udev rule"
                     ),
                 );
-                let fix = Fix::shell(
-                    "Grant non-root write access to motherboard fan PWM controls?",
-                    "sudo sh -c 'printf \"%s\\n\" \"SUBSYSTEM==\\\"hwmon\\\", RUN+=\\\"/bin/sh -c \\x27chmod a+rw /sys%p/pwm* /sys%p/device/pwm* 2>/dev/null || true\\x27\\\"\" > /etc/udev/rules.d/60-computer-link-hwmon.rules' && \
-                     sudo udevadm control --reload-rules && sudo udevadm trigger --subsystem-match=hwmon",
+                let fix = Fix::new(
+                    "Grant this user write access to motherboard fan PWM controls?",
+                    "sudo",
+                    &[
+                        "sh",
+                        "-c",
+                        include_str!("../scripts/setup-hwmon.sh"),
+                        "computer-link-hwmon",
+                        "permissions",
+                    ],
                 );
                 if setup.offer(&fix)
                     && let BoardHwmonStatus::Ready { count } = board_hwmon_status()
@@ -926,26 +924,16 @@ mod linux {
                     NAME,
                     "no motherboard hwmon driver loaded (CPU and case fans not exposed yet)",
                 );
-                let fix = Fix::shell(
+                let fix = Fix::new(
                     "Load the motherboard Super I/O hwmon driver and enable CPU/case fan control?",
-                    "sudo sh -c '\
-                        loaded=\"\"; \
-                        for m in nct6775 it87 asus-ec-sensors gigabyte_wmi msi-ec f71882fg w83627ehf; do \
-                            if modprobe \"$m\" 2>/dev/null; then loaded=\"$m\"; break; fi; \
-                        done; \
-                        if [ -z \"$loaded\" ]; then \
-                            if modprobe nct6683 force=1 2>/dev/null; then \
-                                loaded=\"nct6683\"; \
-                                printf \"options nct6683 force=1\\n\" > /etc/modprobe.d/computer-link-hwmon.conf; \
-                            fi; \
-                        fi; \
-                        if [ -n \"$loaded\" ]; then \
-                            printf \"%s\\n\" \"$loaded\" > /etc/modules-load.d/computer-link-hwmon.conf; \
-                            printf \"%s\\n\" \"SUBSYSTEM==\\\"hwmon\\\", RUN+=\\\"/bin/sh -c \\x27chmod a+rw /sys%p/pwm* /sys%p/device/pwm* 2>/dev/null || true\\x27\\\"\" > /etc/udev/rules.d/60-computer-link-hwmon.rules; \
-                            udevadm control --reload-rules && udevadm trigger --subsystem-match=hwmon; \
-                        else \
-                            echo \"No compatible Super I/O hwmon module loaded on this board.\" >&2; exit 1; \
-                        fi'",
+                    "sudo",
+                    &[
+                        "sh",
+                        "-c",
+                        include_str!("../scripts/setup-hwmon.sh"),
+                        "computer-link-hwmon",
+                        "load",
+                    ],
                 );
                 if setup.offer(&fix) {
                     match board_hwmon_status() {
@@ -978,26 +966,16 @@ mod linux {
                     "{count} fan(s) readable via {chip}, but Linux's in-tree nct6683 driver exposes read-only PWM; install Fred78290/nct6687d for writable CPU/case fan control{sb_note}"
                 ),
             );
-            let fix = Fix::shell(
-                "Build and install the nct6687d DKMS driver for writable CPU/case fan control?",
-                "sudo sh -c '\
-                    set -e; \
-                    if ! command -v dkms >/dev/null 2>&1 || ! command -v make >/dev/null 2>&1; then \
-                        apt-get update && apt-get install -y dkms build-essential linux-headers-$(uname -r) git; \
-                    fi; \
-                    tmp=$(mktemp -d); trap \"rm -rf $tmp\" EXIT; \
-                    git clone --depth=1 https://github.com/Fred78290/nct6687d.git \"$tmp/nct6687d\"; \
-                    cd \"$tmp/nct6687d\" && make dkms/install; \
-                    printf \"blacklist nct6683\\n\" > /etc/modprobe.d/computer-link-hwmon.conf; \
-                    printf \"nct6687\\n\" > /etc/modules-load.d/computer-link-hwmon.conf; \
-                    printf \"%s\\n\" \"SUBSYSTEM==\\\"hwmon\\\", RUN+=\\\"/bin/sh -c \\x27chmod a+rw /sys%p/pwm* /sys%p/device/pwm* 2>/dev/null || true\\x27\\\"\" > /etc/udev/rules.d/60-computer-link-hwmon.rules; \
-                    udevadm control --reload-rules; \
-                    rmmod nct6683 2>/dev/null || true; \
-                    if modprobe nct6687 2>/dev/null; then \
-                        udevadm trigger --subsystem-match=hwmon; \
-                    else \
-                        echo \"nct6687d installed via DKMS. If Secure Boot is enabled, reboot and complete the blue MOK enrollment prompt so nct6687 can load.\" >&2; \
-                    fi'",
+            let fix = Fix::new(
+                "Install the pinned nct6687d DKMS driver, replacing any existing nct6687d/1 build?",
+                "sudo",
+                &[
+                    "sh",
+                    "-c",
+                    include_str!("../scripts/setup-hwmon.sh"),
+                    "computer-link-hwmon",
+                    "install",
+                ],
             );
             if setup.offer(&fix)
                 && let BoardHwmonStatus::Ready { count } = board_hwmon_status()
@@ -2534,24 +2512,26 @@ mod windows {
         }
     }
 
+    pub fn microphone(setup: &mut Setup) {
+        if crate::usbip::client().is_some() {
+            setup.report(Mark::Ready, "Microphone", "usbip-win2 client found");
+        } else {
+            setup.report(
+                Mark::Note,
+                "Microphone",
+                "Optional host input. Install the usbip-win2 client from https://github.com/vadimgrn/usbip-win2/releases/tag/v.0.9.8.1 or use an existing virtual cable.",
+            );
+        }
+    }
+
     pub fn controllers(setup: &mut Setup) {
         const NAME: &str = "Game controllers";
         if crate::gamepad::host_features().supported {
-            setup.report(Mark::Ready, NAME, "ViGEmBus ready");
-            return;
-        }
-        setup.report(
-            Mark::Warning,
-            NAME,
-            "ViGEmBus driver not found. Viewing works; hosting controllers in Game mode needs ViGEmBus",
-        );
-        if let Some(fix) = winget("Install ViGEmBus driver now?", "ViGEm.ViGEmBus") {
-            if setup.offer(&fix) && crate::gamepad::host_features().supported {
-                setup.fixed(NAME, "ViGEmBus ready");
-            }
+            setup.report(Mark::Ready, NAME, "Virtual controller backend available");
         } else {
-            setup.say(
-                "Install ViGEmBus from https://github.com/nefarius/ViGEmBus/releases to host controllers in Game mode.",
+            setup.report(
+                Mark::Warning, NAME,
+                "Install the usbip-win2 client with drivers/microphone/windows/setup.ps1 to host controllers in Game mode.",
             );
         }
     }
@@ -3167,7 +3147,11 @@ mod macos {
     pub fn audio(setup: &mut Setup) {
         const NAME: &str = "Desktop audio";
         if crate::media::host_audio(Profile::Work).is_some() {
-            setup.report(Mark::Ready, NAME, "loopback audio device available");
+            setup.report(
+                Mark::Ready,
+                NAME,
+                "ScreenCaptureKit or loopback capture available",
+            );
         } else {
             setup.report(
                 Mark::Note,

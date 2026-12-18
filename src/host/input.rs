@@ -1,4 +1,4 @@
-//! Platform input injection (Linux X11 XTEST + enigo, macOS CGEvent, Windows
+//! Platform input injection (Linux X11 XTEST, macOS CGEvent, Windows
 //! SendInput) and key/button release tracking.
 
 use std::collections::HashSet;
@@ -7,10 +7,6 @@ use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 #[cfg(target_os = "macos")]
 use std::time::{Duration, Instant};
 
-#[cfg(not(any(target_os = "linux", windows, target_os = "macos")))]
-use enigo::{Axis, Coordinate, Direction, Enigo, Keyboard, Mouse, Settings};
-#[cfg(any(target_os = "linux", windows))]
-use enigo::{Enigo, Keyboard};
 use tokio::sync::{mpsc, oneshot};
 
 use super::unpack_size;
@@ -19,12 +15,11 @@ use crate::proto::{self, Input, MouseButton};
 
 /// Platform input injector. On Linux X11, hot-path mouse/key/button events go
 /// straight over a persistent `x11rb` XTEST connection with batched `flush()`
-/// (avoiding `enigo`'s per-event `list_input_devices()` + `sync()` round trips),
-/// while `Input::Text` still uses `enigo`.
+/// with temporary spare keycodes for Unicode input.
 #[cfg(target_os = "linux")]
 pub(super) struct Injector {
     conn: x11rb::rust_connection::RustConnection,
-    enigo: Option<Enigo>,
+    text_keys: std::collections::VecDeque<(u8, u32)>,
 }
 
 #[cfg(target_os = "linux")]
@@ -38,7 +33,10 @@ impl Injector {
             .map_err(|e| format!("X11 XTEST extension unavailable: {e}"))?
             .reply()
             .map_err(|e| format!("X11 XTEST extension unavailable: {e}"))?;
-        Ok(Self { conn, enigo: None })
+        Ok(Self {
+            conn,
+            text_keys: Default::default(),
+        })
     }
 
     fn move_abs(
@@ -172,19 +170,54 @@ impl Injector {
     }
 
     fn text(&mut self, text: &str) -> Result<(), ()> {
-        let _ = self.flush();
-        let enigo = match &mut self.enigo {
-            Some(enigo) => enigo,
-            None => {
-                let settings = enigo::Settings {
-                    linux_delay: 0,
-                    ..Default::default()
+        use x11rb::{connection::Connection, protocol::xproto::ConnectionExt};
+        if text.is_empty() {
+            return Ok(());
+        }
+        let first = self.conn.setup().min_keycode;
+        let count = self.conn.setup().max_keycode - first + 1;
+        let map = self
+            .conn
+            .get_keyboard_mapping(first, count)
+            .map_err(|_| ())?
+            .reply()
+            .map_err(|_| ())?;
+        let width = map.keysyms_per_keycode as usize;
+        if width == 0 {
+            return Err(());
+        }
+        let mut rows: Vec<_> = map
+            .keysyms
+            .chunks_exact(width)
+            .map(|row| (row[0], row.iter().all(|&k| k == 0)))
+            .collect();
+        self.text_keys
+            .retain(|&(code, sym)| rows[(code - first) as usize].0 == sym);
+        for sym in text.chars().filter_map(x11_symbol) {
+            let code = if let Some(i) = rows.iter().position(|&(key, _)| key == sym) {
+                first + i as u8
+            } else {
+                let code = if let Some(i) = rows.iter().rposition(|&(_, free)| free) {
+                    first + i as u8
+                } else {
+                    // Give applications a chance to process MappingNotify before recycling.
+                    self.conn.flush().map_err(|_| ())?;
+                    std::thread::sleep(std::time::Duration::from_millis(10));
+                    self.text_keys.pop_front().ok_or(())?.0
                 };
-                let created = Enigo::new(&settings).map_err(|_| ())?;
-                self.enigo.insert(created)
-            }
-        };
-        enigo.text(text).map_err(|_| ())
+                self.conn
+                    .change_keyboard_mapping(1, code, 2, &[sym, sym])
+                    .map_err(|_| ())?
+                    .check()
+                    .map_err(|_| ())?;
+                self.text_keys.push_back((code, sym));
+                rows[(code - first) as usize] = (sym, false);
+                code
+            };
+            self.key(code.into(), true)?;
+            self.key(code.into(), false)?;
+        }
+        Ok(())
     }
 
     pub(super) fn flush(&mut self) -> Result<(), String> {
@@ -203,15 +236,42 @@ impl Injector {
     }
 }
 
-/// Windows input injector using batched `SendInput` for hot-path mouse,
-/// scroll, button and scancode key events, keeping `enigo` only for
-/// `Input::Text`. Sending raw `MOUSEEVENTF_MOVE` (without `MOUSEEVENTF_ABSOLUTE`)
-/// delivers true relative deltas to 3D/FPS games; `enigo`'s default converts
-/// relative moves into absolute coordinates, which breaks cursor-locked aiming.
+#[cfg(target_os = "linux")]
+fn x11_symbol(c: char) -> Option<u32> {
+    Some(match c {
+        '\n' | '\r' => 0xff0d,
+        '\t' => 0xff09,
+        '\u{8}' => 0xff08,
+        c if c.is_control() => return None,
+        c if u32::from(c) <= 255 => c as u32,
+        c => 0x01000000 | c as u32,
+    })
+}
+
+#[cfg(target_os = "linux")]
+impl Drop for Injector {
+    fn drop(&mut self) {
+        use x11rb::protocol::xproto::ConnectionExt;
+        for &(code, sym) in &self.text_keys {
+            // A layout switch may have reassigned a previously empty key.
+            if let Ok(cookie) = self.conn.get_keyboard_mapping(code, 1)
+                && let Ok(row) = cookie.reply()
+                && row.keysyms.first() == Some(&sym)
+                && row.keysyms.iter().all(|&k| k == sym || k == 0)
+                && let Ok(request) = self.conn.change_keyboard_mapping(1, code, 1, &[0])
+            {
+                // The X server can discard pending writes when the client
+                // disconnects. Wait for the restore before closing the socket.
+                let _ = request.check();
+            }
+        }
+    }
+}
+
+/// Use batched SendInput for both physical keys and Unicode IME commits.
 #[cfg(windows)]
 pub(super) struct Injector {
     pending: Vec<windows_sys::Win32::UI::Input::KeyboardAndMouse::INPUT>,
-    enigo: Option<Enigo>,
 }
 
 #[cfg(windows)]
@@ -219,7 +279,6 @@ impl Injector {
     pub(super) fn new() -> Result<Self, String> {
         Ok(Self {
             pending: Vec::with_capacity(16),
-            enigo: None,
         })
     }
 
@@ -353,15 +412,29 @@ impl Injector {
     }
 
     fn text(&mut self, text: &str) -> Result<(), ()> {
-        let _ = self.flush();
-        let enigo = match &mut self.enigo {
-            Some(enigo) => enigo,
-            None => {
-                let created = Enigo::new(&enigo::Settings::default()).map_err(|_| ())?;
-                self.enigo.insert(created)
-            }
+        use windows_sys::Win32::UI::Input::KeyboardAndMouse::{
+            INPUT, INPUT_0, INPUT_KEYBOARD, KEYBDINPUT, KEYEVENTF_KEYUP, KEYEVENTF_UNICODE,
         };
-        enigo.text(text).map_err(|_| ())
+        for unit in text.encode_utf16() {
+            for flags in [KEYEVENTF_UNICODE, KEYEVENTF_UNICODE | KEYEVENTF_KEYUP] {
+                self.pending.push(INPUT {
+                    r#type: INPUT_KEYBOARD,
+                    Anonymous: INPUT_0 {
+                        ki: KEYBDINPUT {
+                            wVk: 0,
+                            wScan: unit,
+                            dwFlags: flags,
+                            time: 0,
+                            dwExtraInfo: 0,
+                        },
+                    },
+                });
+            }
+            if self.pending.len() >= 256 && !(0xd800..=0xdbff).contains(&unit) {
+                self.flush().map_err(|_| ())?;
+            }
+        }
+        self.flush().map_err(|_| ())
     }
 
     pub(super) fn flush(&mut self) -> Result<(), String> {
@@ -606,10 +679,6 @@ pub(super) fn macos_text_pieces(text: &str) -> Vec<MacTextPiece> {
 
 /// macOS input injector posting directly through CoreGraphics `CGEvent`.
 ///
-/// Avoiding `enigo` on macOS removes its accumulated `20 ms`/event `Drop` sleep
-/// (which stalled session teardown and takeovers), queries logical Quartz point
-/// bounds instead of Retina video pixel dimensions, and avoids calling AppKit's
-/// `NSEvent` methods from this background thread.
 /// Clamps `(x, y)` to the active macOS display layout. If the target lies
 /// inside any active display rect it is preserved as-is; otherwise it is
 /// clamped to the display containing `(cur_x, cur_y)` (or the first display).
@@ -958,82 +1027,6 @@ impl Injector {
     }
 }
 
-#[cfg(not(any(target_os = "linux", windows, target_os = "macos")))]
-pub(super) struct Injector {
-    enigo: Enigo,
-}
-
-#[cfg(not(any(target_os = "linux", windows, target_os = "macos")))]
-impl Injector {
-    pub(super) fn new() -> Result<Self, String> {
-        let settings = enigo::Settings {
-            linux_delay: 0,
-            ..Default::default()
-        };
-        let enigo = Enigo::new(&settings).map_err(|e| {
-            format!("cannot control the desktop's keyboard and mouse; check input permissions: {e}")
-        })?;
-        Ok(Self { enigo })
-    }
-
-    fn move_abs(
-        &mut self,
-        x: f32,
-        y: f32,
-        screen: (u32, u32),
-        capture: Option<crate::displays::Area>,
-    ) -> Result<(), ()> {
-        let (px, py) = match capture {
-            Some(area) => crate::displays::pointer_pixel(x, y, area),
-            None => {
-                let w = screen.0.max(1) as f32;
-                let h = screen.1.max(1) as f32;
-                (
-                    (x.clamp(0.0, 1.0) * (w - 1.0)).round() as i32,
-                    (y.clamp(0.0, 1.0) * (h - 1.0)).round() as i32,
-                )
-            }
-        };
-        self.enigo
-            .move_mouse(px, py, Coordinate::Abs)
-            .map_err(|_| ())
-    }
-
-    fn move_rel(&mut self, dx: i32, dy: i32) -> Result<(), ()> {
-        self.enigo
-            .move_mouse(dx, dy, Coordinate::Rel)
-            .map_err(|_| ())
-    }
-
-    fn button(&mut self, button: MouseButton, down: bool) -> Result<(), ()> {
-        self.enigo
-            .button(to_enigo_button(button), direction(down))
-            .map_err(|_| ())
-    }
-
-    fn scroll(&mut self, dx: i32, dy: i32) -> Result<(), ()> {
-        if dy != 0 {
-            self.enigo.scroll(dy, Axis::Vertical).map_err(|_| ())?;
-        }
-        if dx != 0 {
-            self.enigo.scroll(dx, Axis::Horizontal).map_err(|_| ())?;
-        }
-        Ok(())
-    }
-
-    fn key(&mut self, raw: u16, down: bool) -> Result<(), ()> {
-        self.enigo.raw(raw, direction(down)).map_err(|_| ())
-    }
-
-    fn text(&mut self, text: &str) -> Result<(), ()> {
-        self.enigo.text(text).map_err(|_| ())
-    }
-
-    pub(super) fn flush(&mut self) -> Result<(), String> {
-        Ok(())
-    }
-}
-
 /// Why the input injector thread exited.
 #[derive(Debug, Clone)]
 pub(super) enum InjectorExit {
@@ -1233,26 +1226,6 @@ pub(super) fn release(
     }
 }
 
-#[cfg(not(any(target_os = "linux", windows, target_os = "macos")))]
-fn direction(down: bool) -> Direction {
-    if down {
-        Direction::Press
-    } else {
-        Direction::Release
-    }
-}
-
-#[cfg(not(any(target_os = "linux", windows, target_os = "macos")))]
-fn to_enigo_button(b: MouseButton) -> enigo::Button {
-    match b {
-        MouseButton::Left => enigo::Button::Left,
-        MouseButton::Right => enigo::Button::Right,
-        MouseButton::Middle => enigo::Button::Middle,
-        MouseButton::Back => enigo::Button::Back,
-        MouseButton::Forward => enigo::Button::Forward,
-    }
-}
-
 /// The key code this OS's input API expects for a physical key.
 pub(super) fn native_key(code: winit::keyboard::KeyCode) -> Option<u16> {
     use winit::platform::scancode::PhysicalKeyExtScancode;
@@ -1264,4 +1237,41 @@ pub(super) fn native_key(code: winit::keyboard::KeyCode) -> Option<u16> {
         scan
     };
     u16::try_from(raw).ok()
+}
+
+#[cfg(target_os = "linux")]
+#[test]
+fn unicode_keysyms_keep_latin_and_special_keys() {
+    assert_eq!(x11_symbol('é'), Some(0xe9));
+    assert_eq!(x11_symbol('🦀'), Some(0x0101f980));
+    assert_eq!(x11_symbol('\n'), Some(0xff0d));
+    assert_eq!(x11_symbol('\0'), None);
+}
+
+#[cfg(all(test, target_os = "linux"))]
+#[test]
+#[ignore = "sends synthetic text to a spare X server"]
+fn spare_x_unicode_mapping_is_released_on_disconnect() {
+    use x11rb::protocol::xproto::ConnectionExt;
+    assert!(std::env::var_os("COMPUTER_LINK_SPARE_X").is_some());
+    let (conn, _) = x11rb::connect(None).unwrap();
+    let mut injector = Injector::new().unwrap();
+    injector.text("字🦀").unwrap();
+    injector.flush().unwrap();
+    let mappings = injector.text_keys.clone();
+    assert_eq!(mappings.len(), 2);
+    let read = |code| {
+        conn.get_keyboard_mapping(code, 1)
+            .unwrap()
+            .reply()
+            .unwrap()
+            .keysyms
+    };
+    for &(code, sym) in &mappings {
+        assert_eq!(read(code)[0], sym);
+    }
+    drop(injector);
+    for (code, _) in mappings {
+        assert!(read(code).iter().all(|k| *k == 0));
+    }
 }

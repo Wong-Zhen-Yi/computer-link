@@ -23,7 +23,7 @@ or `FAIL` (Computer Link needs it).
 | Claude Code, Codex | Registers Computer Link's MCP server (`cl mcp`) with each coding agent that is installed. See [Coding agents](#coding-agents) |
 | cl on Path (Windows) | Writes `cl.cmd` next to `computer-link.exe` and adds that folder to your user Path so `cl` works in a new terminal |
 | GStreamer on Path (Windows) | Adds GStreamer to your Windows Path so Chrome and shortcuts can start Computer Link |
-| Game controllers | Checks `/dev/uinput` access on Linux (offers a udev rule and `modprobe uinput`) and ViGEmBus on Windows (offers `winget install ViGEm.ViGEmBus`) |
+| Game controllers | Checks `/dev/uinput` access on Linux (offers a udev rule and `modprobe uinput`) and usbip-win2 or ViGEmBus on Windows |
 | Desktop session, kernel, encoders, decoders, LAN addresses | Reports what it finds |
 
 Computer Link's own per-user files are set up without asking. Before any system change,
@@ -331,7 +331,7 @@ window acts on it.
   selected computer while it is hosting, including during a desktop session.
   CPU, memory, disks, network, temperatures, and power still update about
   every two seconds. GPU details and the Activity list update about every
-  ten seconds while a session is running, so `nvidia-smi` and a process
+  ten seconds while a session is running, so NVML and a process
   walk do not land on every sample. It shows CPU
   usage, clock, load and temperature; each GPU's usage, temperature, memory
   and power; memory; disk space and, where the drive reports it, temperature;
@@ -392,7 +392,7 @@ window acts on it.
   inline on their rows in the **Hardware** column, and case fans appear in
   **Case Fans** below **Activity**. None of the standard readings need
   administrator rights.
-  NVIDIA GPUs are read through `nvidia-smi` on Linux and Windows.
+  NVIDIA GPUs are read through NVML on Linux and Windows.
 - **Take over and Disconnect.** One computer at a time uses a host's desktop.
   While another computer is in a session there, the primary button becomes
   **Take over**: connecting ends that session, and its window closes saying
@@ -425,7 +425,7 @@ window acts on it.
   another host (`cl monitors status|refresh|identify|keep|revert`).
   On every host, Choose Monitor lists the layout, lets you pick capture, Identify
   highlights in the launcher, and **Open display settings** opens that OS's display
-  panel (Windows, Linux, or macOS). On Windows (CCD) and Linux (xrandr) hosts,
+  panel (Windows, Linux, or macOS). On Windows (CCD) and Linux (RandR) hosts,
   Choose Monitor also applies enable/disable, drag-to-arrange positions, resolution,
   refresh rate, and presets with the same 15s Keep/Undo and 5s preset countdowns as
   Monitor Chooser. Windows adds tray presets, Ctrl+Shift+M, Identify overlays, and
@@ -817,6 +817,7 @@ Tailscale before.
 | Ctrl+Alt+G | Capture or release the mouse |
 | Ctrl+Alt+F | Fullscreen |
 | Ctrl+Alt+M | Mute or unmute the host's sound |
+| Ctrl+Alt+I | Start or stop sharing the viewer's default microphone |
 | Ctrl+Alt+S | Show or hide the stats HUD |
 | Ctrl+Alt+Q | Disconnect |
 
@@ -831,6 +832,14 @@ While you have a desktop session open, the launcher shows **Show** and
 session's row). **Show** brings the session window forward. **Mute** only
 silences this computer; the host keeps playing. The window title shows
 "muted" while mute is on.
+
+To send the viewer's microphone, click **Share mic** on the selected device
+during an interactive desktop session, or start with `cl connect DEVICE --mic`.
+The viewer displays **MIC ON** while sharing, including in fullscreen. Switching
+windows leaves it live. **Stop mic** stops capture. Reconnecting resets sharing
+to off. Hover over **Retry mic** for the last error. See the
+[host input setup](../README.md#share-your-microphone) for the device to
+select in the remote app.
 
 The client prints frame rate, bitrate, round-trip time and frame jitter every
 five seconds, followed by where each frame's time went: `encode` (screen
@@ -892,7 +901,9 @@ Game controller forwarding runs automatically during interactive Game sessions
 (off in `--view-only` and Work mode). Plugged-in controllers are read on Linux,
 Windows, and macOS viewers (using native GameController and CoreHaptics on
 macOS) and exposed on Linux hosts via `/dev/uinput` and on
-Windows hosts via the ViGEmBus driver as virtual Xbox 360 controllers. Unfocusing
+Windows hosts via the signed usbip-win2 client or an existing ViGEmBus
+installation. USB/IP is experimental and takes priority when installed.
+Set `COMPUTER_LINK_GAMEPAD=vigem` to use ViGEmBus explicitly. Unfocusing
 the viewer window centers sticks, releases held buttons, and stops rumble without
 unplugging the virtual controller; closing or disconnecting unplugs it cleanly.
 macOS hosts cannot create virtual controllers because Apple restricts
@@ -1343,8 +1354,15 @@ development packages (1.26 or newer) from gstreamer.freedesktop.org, add
 on your Mac to build for its architecture. Open the launcher with
 `./target/release/computer-link gui`. The viewer has been tested on Apple
 Silicon with VideoToolbox H.264 decoding. Only Macs that share their own desktop
-need Screen Recording and Accessibility permissions. Desktop audio capture
-is not implemented on macOS yet.
+need Screen Recording and Accessibility permissions. Desktop audio uses ScreenCaptureKit on macOS 13 and later. Grant Screen &
+System Audio Recording permission. Older systems can use an installed loopback device.
+
+### Bundle plugins
+
+`cl bundle-plugins <new-directory>` stages the detected GStreamer plugins,
+the current executable and a launcher. Run the staged `cl benchmark` (Windows
+`cl.cmd benchmark`) with a matching runtime installed. See the
+[bundling instructions](../README.md#bundle-gstreamer-plugins).
 
 ## Tests
 

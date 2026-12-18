@@ -21,6 +21,7 @@ use winit::keyboard::{KeyCode, ModifiersState, PhysicalKey};
 use winit::raw_window_handle::{HasWindowHandle, RawWindowHandle};
 use winit::window::{CursorGrabMode, CursorIcon, CustomCursor, Fullscreen, Window, WindowId};
 
+use crate::events::Microphone;
 use crate::lan::saved::{self, SavedHost};
 use crate::lan::{self, Route};
 use crate::media::{self, Pipe};
@@ -49,6 +50,7 @@ pub struct Options {
     pub fps: FpsPreference,
     pub decoder: Option<String>,
     pub view_only: bool,
+    pub mic: bool,
     pub fullscreen: bool,
     pub route: Route,
     /// Contrast and color for this viewer.
@@ -123,11 +125,12 @@ pub fn run(opts: Options) -> Result<()> {
             opts.route,
             opts.monitor,
             false,
+            !opts.view_only,
         ))?;
     announce(&session, via, route);
     log::info!(
         "Ctrl+Alt+G captures or releases the mouse, Ctrl+Alt+F toggles fullscreen, Ctrl+Alt+M mutes, \
-         Ctrl+Alt+S toggles the stats HUD, Ctrl+Alt+Q disconnects. \
+         Ctrl+Alt+I toggles microphone sharing, Ctrl+Alt+S toggles the stats HUD, Ctrl+Alt+Q disconnects. \
          Drop files on the window to send them to the host's received-files folder"
     );
 
@@ -180,6 +183,8 @@ pub fn run(opts: Options) -> Result<()> {
         viewer,
         reconnecting: false,
         muted: false,
+        microphone: Microphone::Off,
+        mic_task: None,
         pointer: RemotePointer::default(),
         error: None,
         pace,
@@ -312,6 +317,7 @@ async fn reconnect(opts: Options, viewer: proto::Viewer) -> Result<Connected> {
                     opts.route,
                     opts.monitor,
                     false,
+                    !opts.view_only,
                 )
                 .await
             };
@@ -459,6 +465,7 @@ pub(crate) async fn connect(
     route: Route,
     monitor: Option<u32>,
     gentle_start: bool,
+    microphone: bool,
 ) -> Result<Connected> {
     let opened = crate::peer::open_target_route(target, route, Traffic::Desktop).await?;
     let request = match opened.ticket {
@@ -479,6 +486,7 @@ pub(crate) async fn connect(
         proto::MediaFeatures { timings: true },
         link,
         proto::DisplayChoice { index: monitor },
+        microphone,
     )
     .await?;
     let reply = tokio::time::timeout(
@@ -1427,6 +1435,8 @@ enum UserEvent {
     FileDone(usize),
     /// Mute (`Some(true)`), unmute or toggle (`None`) the sound.
     Mute(Option<bool>),
+    ShareMic(bool),
+    MicStatus(tokio::task::Id, Microphone),
     /// Contrast and color from the launcher, applied on the video sink.
     Picture(media::Picture),
     /// Bring this session's window forward at the launcher's request.
@@ -1453,6 +1463,8 @@ fn command_event(line: &str) -> Option<UserEvent> {
         "quit" => Some(UserEvent::Ended("closed".into())),
         "mute" => Some(UserEvent::Mute(Some(true))),
         "unmute" => Some(UserEvent::Mute(Some(false))),
+        "mic-on" => Some(UserEvent::ShareMic(true)),
+        "mic-off" => Some(UserEvent::ShareMic(false)),
         "toggle-mute" => Some(UserEvent::Mute(None)),
         "show" => Some(UserEvent::Show(None)),
         other => {
@@ -1808,6 +1820,8 @@ struct App {
     viewer: proto::Viewer,
     reconnecting: bool,
     muted: bool,
+    microphone: Microphone,
+    mic_task: Option<tokio::task::JoinHandle<()>>,
     pointer: RemotePointer,
     error: Option<anyhow::Error>,
     /// Keeps Game-mode scheduling and captured mouse motion on a steady cadence.
@@ -2090,6 +2104,12 @@ impl App {
             #[cfg(target_os = "linux")]
             stats_border_parts,
         });
+        // A command-line opt-in applies only to the first connection.
+        if std::mem::take(&mut self.opts.mic) {
+            self.share_mic(true);
+        } else if !self.opts.view_only {
+            self.mic_status(Microphone::Off);
+        }
         Ok(())
     }
 
@@ -2138,6 +2158,7 @@ impl App {
     }
 
     fn begin_reconnect(&mut self, reason: &str) {
+        self.share_mic(false);
         self.reconnecting = true;
         self.gamepad = None;
         self.input = None;
@@ -2352,6 +2373,55 @@ impl App {
         }
     }
 
+    fn mic_status(&mut self, status: Microphone) {
+        match &status {
+            Microphone::Failed(why) => log::warn!("microphone unavailable: {why}"),
+            Microphone::Live => log::info!("sharing microphone with {}", self.session.host.name),
+            Microphone::Off if self.microphone != Microphone::Off => log::info!("microphone off"),
+            _ => {}
+        }
+        crate::events::emit(&crate::events::ChildEvent::SessionMicrophone(
+            status.clone(),
+        ));
+        self.stats_hud.set_mic_live(status == Microphone::Live);
+        self.microphone = status;
+        if let Some(window) = &self.window {
+            window.set_title(&self.title());
+        }
+    }
+
+    fn share_mic(&mut self, on: bool) {
+        if !on {
+            if let Some(task) = self.mic_task.take() {
+                task.abort();
+                self.mic_status(Microphone::Off);
+            }
+            return;
+        }
+        if self.opts.view_only
+            || self.reconnecting
+            || self.media.is_none()
+            || self.mic_task.is_some()
+        {
+            return;
+        }
+        self.mic_status(Microphone::Starting);
+        let proxy = self.proxy.clone();
+        let conn = self.conn.clone();
+        self.mic_task = Some(self.rt.spawn(async move {
+            let id = tokio::task::id();
+            let live = || {
+                let _ = proxy.send_event(UserEvent::MicStatus(id, Microphone::Live));
+            };
+            if let Err(e) = crate::microphone::share(conn, live).await {
+                let _ = proxy.send_event(UserEvent::MicStatus(
+                    id,
+                    Microphone::Failed(format!("{e:#}")),
+                ));
+            }
+        }));
+    }
+
     fn set_muted(&mut self, on: bool) {
         let Some(volume) = self.media.as_ref().and_then(|m| m.volume.as_ref()) else {
             return;
@@ -2384,7 +2454,13 @@ impl App {
         } else {
             ""
         };
-        let muted = if self.muted { " — muted" } else { "" };
+        let muted = if self.muted { " — sound muted" } else { "" };
+        let mic = match self.microphone {
+            Microphone::Off => "",
+            Microphone::Starting => " — starting mic…",
+            Microphone::Live => " — MIC ON",
+            Microphone::Failed(_) => " — mic unavailable",
+        };
         let files = match self.sending {
             0 => String::new(),
             1 => " — sending 1 file".into(),
@@ -2392,7 +2468,7 @@ impl App {
         };
         let decode = software_playback_note(self.decoder(), self.sink());
         format!(
-            "{} ({}) — {}{view_only}{muted}{hint}{decode}{files}",
+            "{} ({}) — {}{view_only}{mic}{muted}{hint}{decode}{files}",
             s.host.name, s.host.os, s.profile
         )
     }
@@ -2433,6 +2509,10 @@ impl App {
             KeyCode::KeyF => {
                 release_mods(self);
                 self.toggle_fullscreen();
+            }
+            KeyCode::KeyI if !self.opts.view_only => {
+                release_mods(self);
+                self.share_mic(self.mic_task.is_none());
             }
             KeyCode::KeyM => {
                 release_mods(self);
@@ -2637,6 +2717,16 @@ impl ApplicationHandler<UserEvent> for App {
                 Err(e) => self.fail(event_loop, e),
             },
             UserEvent::Mute(on) => self.set_muted(on.unwrap_or(!self.muted)),
+            UserEvent::ShareMic(on) => self.share_mic(on),
+            UserEvent::MicStatus(id, status) => {
+                // Ignore delayed startup/errors after stopping or switching sessions.
+                if self.mic_task.as_ref().is_some_and(|task| task.id() == id) {
+                    if matches!(status, Microphone::Failed(_)) {
+                        self.mic_task = None;
+                    }
+                    self.mic_status(status);
+                }
+            }
             UserEvent::Picture(picture) => self.set_picture(picture),
             UserEvent::Show(source) => {
                 if let Some(window) = &self.window {
@@ -2895,6 +2985,7 @@ impl ApplicationHandler<UserEvent> for App {
     }
 
     fn exiting(&mut self, _event_loop: &ActiveEventLoop) {
+        self.share_mic(false);
         self.set_captured(false);
         self.clipboard_focus.send_replace(false);
         self.gamepad = None;

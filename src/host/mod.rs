@@ -1298,6 +1298,7 @@ async fn handle(
         extensions.viewer,
         extensions.media.timings,
         extensions.display.index,
+        extensions.microphone,
         &shared,
         &device,
     )
@@ -2012,6 +2013,7 @@ impl VideoOut {
         conn: &quinn::Connection,
         timings: bool,
         direct_lan: bool,
+        mic: &mpsc::Sender<bytes::Bytes>,
     ) -> Result<()> {
         let mut pacer = pacer::Pacer::new(self.config);
         let initial_sample = path_sample(conn);
@@ -2057,7 +2059,7 @@ impl VideoOut {
                     pacer.delivered(self.clock.elapsed(), id);
                     continue;
                 }
-                feedback = framelink::read_feedback(conn) => {
+                feedback = framelink::read_feedback(conn, mic) => {
                     let now = self.clock.elapsed();
                     pacer.path_stats(now, path_sample(conn));
                     (pacer.feedback(now, feedback?), None)
@@ -2458,6 +2460,7 @@ async fn session(
     viewer: proto::Viewer,
     timings: bool,
     monitor: Option<u32>,
+    microphone: bool,
     shared: &Shared,
     device: &str,
 ) -> Result<()> {
@@ -2518,6 +2521,7 @@ async fn session(
             injector_exit,
             pointer,
             rumble,
+            pipes,
             ..
         } = &mut desktop;
         let mut shapes_out = match pointer {
@@ -2528,7 +2532,9 @@ async fn session(
             None => None,
         };
         let capture = pointer.as_ref().map(|p| p.capture.clone());
-        let writer = video.stream(conn, timings, direct_lan);
+        let mic_return = pipes.1.as_ref().and_then(|p| p.get("mic_return").ok());
+        let (mic_tx, mic_rx) = mpsc::channel(4);
+        let writer = video.stream(conn, timings, direct_lan, &mic_tx);
 
         let control = async {
             // An older viewer drops the reply half once it has read Accepted.
@@ -2620,6 +2626,8 @@ async fn session(
                 Ok(())
             }
             r = writer => r.context("sending video"),
+            // Microphone errors are local to that input, never fatal to the desktop.
+            () = crate::microphone::serve(conn, mic_rx, mic_return), if microphone => Ok(()),
             r = shapes => r.context("sending pointer shapes"),
             r = rumble_out => r.context("sending controller rumble"),
             r = control => r.context("control stream"),

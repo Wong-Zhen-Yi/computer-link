@@ -1,0 +1,64 @@
+name: Virtual microphone
+
+on:
+  push:
+    branches: [main]
+    paths: ['src/microphone.rs', 'src/gamepad/usb.rs', 'src/gamepad/windows.rs', 'src/usbip.rs', 'src/media/desktop_audio.m', 'src/microphone/**', 'drivers/microphone/**', '.github/workflows/microphone.yml']
+  pull_request:
+    paths: ['src/microphone.rs', 'src/gamepad/usb.rs', 'src/gamepad/windows.rs', 'src/usbip.rs', 'src/media/desktop_audio.m', 'src/microphone/**', 'drivers/microphone/**', '.github/workflows/microphone.yml']
+
+permissions:
+  contents: read
+
+jobs:
+  buffer:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - name: Exercise the Core Audio buffer
+        run: |
+          c++ -std=c++17 -Wall -Wextra -Werror -fsanitize=address,undefined drivers/microphone/test.cpp -o mic-test
+          ./mic-test
+
+  core-audio:
+    runs-on: macos-latest
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - run: bash drivers/microphone/macos/setup.sh build
+      - run: brew install gstreamer pkg-config
+      - name: Compile ScreenCaptureKit integration against the macOS SDK
+        run: xcrun clang -fobjc-arc -fblocks -fsyntax-only $(pkg-config --cflags gstreamer-app-1.0) src/media/desktop_audio.m
+
+  windows-usb:
+    runs-on: windows-2025
+    timeout-minutes: 45
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: Swatinem/rust-cache@v2
+      - name: Install GStreamer development files
+        shell: pwsh
+        run: |
+          winget install --exact --id gstreamerproject.gstreamer --scope user --silent --custom "/TYPE=devel" --accept-package-agreements --accept-source-agreements
+          if ($LASTEXITCODE) { throw 'GStreamer installation failed' }
+          $gst = (Get-ItemProperty 'HKCU:\Software\GStreamer1.0\x86_64').InstallDir
+          "$gst\bin" >> $env:GITHUB_PATH
+          "PKG_CONFIG_PATH=$gst\lib\pkgconfig" >> $env:GITHUB_ENV
+          if (!(Test-Path "$gst\bin\pkg-config.exe")) {
+            winget install --exact --id bloodrock.pkg-config-lite --silent --accept-package-agreements --accept-source-agreements
+            "$env:LOCALAPPDATA\Microsoft\WinGet\Links" >> $env:GITHUB_PATH
+          }
+      - run: cargo test --locked --lib ::usb
+      - name: Install the signed USB client on the disposable runner
+        run: ./drivers/microphone/windows/setup.ps1 -Unattended
+      - name: Send Opus through the virtual microphone and record it with WASAPI
+        run: cargo test --locked --lib virtual_microphone -- --ignored
+      - name: Check the USB controller with XInput
+        if: success() || failure()
+        run: cargo test --locked --lib usb_controller_reaches_xinput -- --ignored

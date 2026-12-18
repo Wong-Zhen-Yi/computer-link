@@ -6,7 +6,7 @@
 //! available on the first. Whatever this computer doesn't expose is left unset.
 //!
 //! CPU usage comes from `/proc/stat` on Linux, `GetSystemTimes` on Windows and
-//! `host_statistics` on macOS. GPU readings come from `nvidia-smi`, and also
+//! `host_statistics` on macOS. GPU readings come from NVML, and also
 //! from `amdgpu` on Linux, the graphics kernel on Windows and the I/O registry
 //! on macOS. `windows_sensors` and `macos_sensors` hold the rest of what those
 //! systems expose without administrator rights. Power prefers battery discharge (near whole-PC while unplugged),
@@ -19,8 +19,8 @@ pub(crate) mod macos_sensors;
 pub(crate) mod windows_sensors;
 
 use std::path::PathBuf;
-use std::process::{Command, Stdio};
 use std::sync::atomic::{AtomicBool, Ordering};
+#[cfg(all(test, target_os = "linux"))]
 use std::thread;
 use std::time::{Duration, Instant};
 
@@ -354,7 +354,7 @@ pub(crate) struct Sampler {
     cpu: Option<CpuTimes>,
     net: Vec<(String, u64, u64)>,
     rapl: Vec<RaplSample>,
-    /// Cleared when `nvidia-smi` can't run, so it isn't tried again.
+    /// Enable NVIDIA telemetry on this sampler.
     nvidia: bool,
     at: Option<Instant>,
     #[cfg(target_os = "linux")]
@@ -364,7 +364,7 @@ pub(crate) struct Sampler {
     #[cfg(target_os = "macos")]
     sensors: Option<macos_sensors::Sensors>,
     activity: crate::activity::Tracker,
-    /// What `nvidia-smi` last reported.
+    /// What NVML last reported.
     gpus_cache: Vec<Gpu>,
     gpus_at: Option<Instant>,
     processes_cache: Vec<HostProcess>,
@@ -525,7 +525,17 @@ impl Sampler {
         {
             return self.gpus_cache.clone();
         }
-        let gpus = nvidia_gpus(&mut self.nvidia);
+        #[cfg(any(target_os = "linux", windows))]
+        let gpus = if self.nvidia {
+            crate::fans::nvml::readings()
+        } else {
+            Vec::new()
+        };
+        #[cfg(not(any(target_os = "linux", windows)))]
+        let gpus = {
+            let _ = self.nvidia;
+            Vec::new()
+        };
         self.gpus_cache.clone_from(&gpus);
         self.gpus_at = Some(Instant::now());
         gpus
@@ -576,7 +586,7 @@ struct Sensors {
     fans: Vec<Fan>,
 }
 
-/// `nvidia-smi` knows more about an NVIDIA GPU than the system does, so its
+/// NVML knows more about an NVIDIA GPU than the system does, so its
 /// rows replace the system's.
 fn merge_gpus(mut system: Vec<Gpu>, nvidia: Vec<Gpu>) -> Vec<Gpu> {
     if !nvidia.is_empty() {
@@ -831,118 +841,6 @@ fn energy_watts(prev: u64, now: u64, range: u64, secs: f64) -> Option<f64> {
     (watts < MAX_WATTS).then_some(watts)
 }
 
-fn nvidia_gpus(enabled: &mut bool) -> Vec<Gpu> {
-    if !*enabled {
-        return Vec::new();
-    }
-    match nvidia_query() {
-        Ok(text) => parse_nvidia(&text),
-        Err(NvidiaFail::Gone) => {
-            *enabled = false;
-            Vec::new()
-        }
-        Err(NvidiaFail::Later) => Vec::new(),
-    }
-}
-
-enum NvidiaFail {
-    /// The tool is missing or has nothing to report.
-    Gone,
-    /// It didn't answer in time; try again next sample.
-    Later,
-}
-
-fn nvidia_query() -> Result<String, NvidiaFail> {
-    let mut command = Command::new("nvidia-smi");
-    command
-        .args([
-            "--query-gpu=name,utilization.gpu,temperature.gpu,memory.used,memory.total,power.draw",
-            "--format=csv,noheader,nounits",
-        ])
-        .stdin(Stdio::null())
-        .stdout(Stdio::piped())
-        .stderr(Stdio::null());
-    #[cfg(windows)]
-    {
-        use std::os::windows::process::CommandExt;
-        command.creation_flags(crate::CREATE_NO_WINDOW);
-    }
-    let mut child = command.spawn().map_err(|_| NvidiaFail::Gone)?;
-    let started = Instant::now();
-    loop {
-        match child.try_wait() {
-            Ok(Some(status)) => {
-                let mut out = String::new();
-                if let Some(mut stdout) = child.stdout.take() {
-                    use std::io::Read;
-                    let _ = stdout.read_to_string(&mut out);
-                }
-                if status.success() {
-                    return Ok(out);
-                }
-                // Driver/tool glitches are often brief; keep trying next sample.
-                return Err(NvidiaFail::Later);
-            }
-            Ok(None) if started.elapsed() > Duration::from_secs(3) => {
-                let _ = child.kill();
-                let _ = child.wait();
-                return Err(NvidiaFail::Later);
-            }
-            Ok(None) => thread::sleep(Duration::from_millis(30)),
-            Err(_) => return Err(NvidiaFail::Gone),
-        }
-    }
-}
-
-fn parse_nvidia(text: &str) -> Vec<Gpu> {
-    text.lines()
-        .filter_map(|line| {
-            let fields = csv_fields(line);
-            if fields.len() < 6 {
-                return None;
-            }
-            let name = fields[0].trim();
-            if name.is_empty() {
-                return None;
-            }
-            Some(Gpu {
-                name: name.to_owned(),
-                percent: metric(&fields[1]).map(percent),
-                celsius: metric(&fields[2]).map(|c| c.round().clamp(0.0, 255.0) as u8),
-                memory_used: mib(metric(&fields[3])),
-                memory_total: mib(metric(&fields[4])),
-                watts: metric(&fields[5]).filter(|w| (0.0..MAX_WATTS).contains(w)),
-            })
-        })
-        .collect()
-}
-
-fn csv_fields(line: &str) -> Vec<String> {
-    let mut fields = Vec::new();
-    let mut cur = String::new();
-    let mut quoted = false;
-    for c in line.chars() {
-        match c {
-            '"' => quoted = !quoted,
-            ',' if !quoted => {
-                fields.push(std::mem::take(&mut cur));
-                cur.clear();
-            }
-            _ => cur.push(c),
-        }
-    }
-    fields.push(cur);
-    fields
-}
-
-fn metric(text: &str) -> Option<f64> {
-    let text = text.trim();
-    if text.is_empty() || text.eq_ignore_ascii_case("N/A") || text.starts_with('[') {
-        return None;
-    }
-    text.parse().ok()
-}
-
 /// A believable temperature. Sensors that aren't wired up read 0 or less.
 #[cfg(any(windows, target_os = "macos", test))]
 fn celsius(degrees: f64) -> Option<u8> {
@@ -1086,13 +984,6 @@ fn residency_ghz(cores: &[CoreStates]) -> Option<f32> {
         }
     }
     (time > 0.0).then_some((sum / time) as f32)
-}
-
-/// `nvidia-smi` reports memory in MiB.
-fn mib(value: Option<f64>) -> Option<u64> {
-    value
-        .filter(|n| n.is_finite() && *n >= 0.0)
-        .map(|n| (n * 1024.0 * 1024.0) as u64)
 }
 
 fn finish_drives(drives: &mut Vec<Drive>) {
@@ -2462,24 +2353,6 @@ tmpfs /run tmpfs rw 0 0
     }
 
     #[test]
-    fn nvidia_csv_keeps_each_gpu_and_ignores_blanks() {
-        let text = "\
-NVIDIA GeForce RTX 3060, 12, 59.50, 888, 12288, 51.19
-\"GPU, spare\", [N/A], N/A, 0, 1024, [N/A]
-";
-        let gpus = parse_nvidia(text);
-        assert_eq!(gpus.len(), 2);
-        assert_eq!(gpus[0].name, "NVIDIA GeForce RTX 3060");
-        assert_eq!(gpus[0].percent, Some(12));
-        assert_eq!(gpus[0].celsius, Some(60));
-        assert_eq!(gpus[0].memory_used, Some(888 * 1024 * 1024));
-        assert!((gpus[0].watts.unwrap() - 51.19).abs() < 0.01);
-        assert_eq!(gpus[1].name, "GPU, spare");
-        assert_eq!(gpus[1].percent, None);
-        assert_eq!(gpus[1].watts, None);
-    }
-
-    #[test]
     fn power_prefers_battery_then_estimates_wall_draw() {
         let battery = combine_power(Some(30.0), Some(40.0), Some(10.0), None, Some(20.0), false);
         assert_eq!(battery.note, "Whole PC");
@@ -2514,7 +2387,7 @@ NVIDIA GeForce RTX 3060, 12, 59.50, 888, 12288, 51.19
     }
 
     #[test]
-    fn system_rows_give_way_to_nvidia_smi() {
+    fn system_rows_give_way_to_nvml() {
         let gpu = |name: &str| Gpu {
             name: name.into(),
             percent: None,
@@ -2694,7 +2567,7 @@ en0        1500  <Link#14>   aa:bb:cc:dd:ee:ff    100     0    5000000      80  
 
     #[cfg(target_os = "linux")]
     #[test]
-    fn nvidia_smi_readings_show_up_when_the_tool_works() {
+    fn nvml_readings_match_the_driver_tool_when_available() {
         let probe = std::process::Command::new("nvidia-smi")
             .arg("--version")
             .output();

@@ -17,7 +17,7 @@ traversal, support sessions for other people, and native phone or tablet apps.
 | 2. Control: keyboard, mouse, device list, tailnet identity check | Done on Linux X11 |
 | 3. Sound and desktop presets | Done on Linux |
 | 4. Windows host and client | Implemented, including background hosting with a tray icon; experimental and untested |
-| 5. macOS host and client | Full macOS hosting support: LaunchAgent background host (`ProcessType=Interactive`), phone power agent, `cl config` / `cl uninstall`, Chrome companion, VideoToolbox encode/decode, CoreGraphics input, Mach CPU load, `pmset`/`osascript` power controls, optional loopback audio (BlackHole). Runtime verification on physical Mac hardware pending |
+| 5. macOS host and client | Full macOS hosting support: LaunchAgent background host (`ProcessType=Interactive`), phone power agent, `cl config` / `cl uninstall`, Chrome companion, VideoToolbox encode/decode, CoreGraphics input, Mach CPU load, `pmset`/`osascript` power controls, ScreenCaptureKit desktop audio on macOS 13+. Runtime verification on physical Mac hardware pending |
 | 6. Clipboard, file transfer, controllers, Wayland | Desktop text clipboard sync, viewer-to-host file transfer, one-way folder sync (push and pull), and Game-mode controller forwarding with rumble implemented (Linux/Windows hosts; Linux/Windows/macOS viewers). Wayland pending |
 | App window (launcher GUI) | Done on Linux X11 |
 | Background hosting | Implemented for Linux X11, with two-device verification pending |
@@ -40,7 +40,7 @@ partly tested. The Windows host and client are experimental and untested.
 | `src/gui/terminal.rs` | The Terminal pane and its interactive OpenSSH process |
 | `src/gui/` | Launcher window: layout, the device list and its keyboard navigation, outgoing sessions in the sidebar gap under that list, the narrow window's filter + Device menu (grouped like the sidebar, closed value shows hosting state, **This computer** hosting controls under an open heading) and the activity bar's error headlines (`view.rs`), the Screen card with **Preview**, **Transfers**, **Choose Monitor** and **Agents** (`screen.rs`, `choose_monitor.rs`, `agents.rs`; Preview is the live JPEG, Choose Monitor shows the host's display layout—click a numbered panel or its row label to set capture, same store as the connection-row Monitor combo—plus on/off, resolution, Hz, presets, Identify, Keep/Undo chrome, and pauses the preview; this machine is listed under **READY** with peers and runs topology commands locally via `displays::report` when selected), the selection-first Transfers tab (`transfers.rs`: combined drop area and pickers, staged file list, destination with inline progress, activity and a local receive folder row), two-pane file browser (`files/`), Host settings modal (`dialogs.rs`), Check for updates (`updates.rs`; **Update to** the new commit, quiet automatic up-to-date checks), colours and fonts (`theme.rs`, which the Chrome extension's `popup.css` copies), painted controls and icons, and the dialog frame and title row every dialog shares (`widgets.rs`); connection-card primary is **Connect** / **Show** / **Take over** |
 | `src/display_topology/` | Choose Monitor topology (Monitor Chooser port): state/commands on Windows, Linux, and macOS; preset store + Monitor Chooser XML import (Windows); countdown helper; `cl monitors status|refresh|identify|keep|revert`; `Request::Displays` / `Reply::DisplayState`; probe `choose_monitor` capability. `engine.rs` holds the Keep/Undo, preset and wake rules once; its `Desktop` trait is the seam, with adapters in `windows/` (CCD), `linux.rs` (RandR), `read_only.rs` (macOS) and an in-memory one in its tests. Windows and Linux apply selection, modes, drag-to-arrange (`DisplayCommand::Arrange`, modes/Hz unchanged), remembered layout (saved on Keep; `order.rs` holds preset places, kept in the preset file and not sent to viewers, and the Linux store, which `background-host --login` puts back at a new sign-in), and 5s/15s Keep/Undo (`mutable=true`; the host's timer thread is parked unless a countdown or wake restore is running, and the launcher counts down on its own clock and polls `Status` every 5 s); Windows also has Identify overlays and wake restore, and turns a display on without its remembered place if Windows refuses the two together. macOS stays read-only (`mutable=false`) with Identify/Open display settings |
-| `src/randr.rs` | Linux: the one reader of the X server's outputs (monitors, modes, EDIDs), used by capture and Choose Monitor, and the one place that runs `xrandr` |
+| `src/randr.rs` | Linux: the one reader of the X server's outputs (monitors, modes, EDIDs), used by capture and Choose Monitor, and the native RandR layout writer in `src/randr/change.rs` |
 | `src/budget.rs` | What a laptop on battery or with a slow screen does less of: automatic updates wait for mains power, background builds use half the cores, and Auto FPS asks for 60 |
 | `src/monitors.rs` | `cl monitors list` / MCP `list_monitors`: local `displays::report` or remote Tailscale probe; clap nests topology (`status`/`refresh`/`identify`/`keep`/`revert`) |
 | `src/hosting/`, `src/settings.rs` | Background host supervision, shared local control codec (`control.rs`), OS backends (`linux.rs`, `macos.rs`, `windows.rs`), startup registration, and shared settings. macOS uses per-user Aqua LaunchAgents (`com.computer-link.host` with `ProcessType=Interactive`, `com.computer-link.power`) and a stable install under Application Support |
@@ -58,7 +58,8 @@ partly tested. The Windows host and client are experimental and untested.
 | `src/proto.rs`, `src/profile.rs` | Wire framing and remote mode policies (`Work`, `Game`, hidden `Video`): encoder tier and bitrate bounds, pacer thresholds, transport send window, viewer reorder grace, and playback policy |
 | `src/routes.rs` | The "Connect over" choice for each other computer (`routes.json`, shared by the launcher and the host process), swapped with that computer on every launcher probe (`RouteNote`) so both keep the newer one |
 | `src/media.rs`, `src/host/`, `src/client.rs` | Desktop capture, audio, input (`host/input.rs`), clipboard (`host/clipboard.rs`), update propagation (`host/updates.rs`), GUI launch (`host/launch.rs`), and playback, including the viewer's contrast and color on an OpenGL sink |
-| `src/gamepad.rs`, `src/gamepad/{linux,windows,macos}.rs` | Game-mode controller capture on the viewer (`GameController.framework` + `CoreHaptics` on macOS, `gilrs` on Linux/Windows; up to 4 slots, loopback filtering, rumble playback) and host virtual Xbox 360 emulation (Linux `/dev/uinput` with `EV_FF` rumble, Windows ViGEmBus via `vigem-rust` with rumble notifications; macOS host reports unsupported) |
+| `src/microphone.rs` | Optional viewer microphone capture, session control, Opus datagrams and virtual input on the host |
+| `src/gamepad.rs`, `src/gamepad/{linux,windows,macos}.rs` | Game-mode controller capture on the viewer (`GameController.framework` + `CoreHaptics` on macOS, `gilrs` on Linux/Windows; up to 4 slots, loopback filtering, rumble playback) and host virtual Xbox 360 emulation (Linux `/dev/uinput` with `EV_FF` rumble, Windows USB/IP with interrupt reports or ViGEmBus with rumble notifications; macOS host reports unsupported) |
 | `src/pacer.rs` | Video latency and bandwidth-utilization policy, with no I/O: the host's `Pacer` (frame sending, stale-frame cancellation, keyframe requests, goodput + BBR-guided adaptive bitrate, app-limited gating) and the viewer's `Receiver` (which frames reach the decoder, queueing delay for `Feedback`). Its tests drive both over a simulated link |
 | `src/framelink.rs` | Desktop video on the wire: a QUIC stream per frame that the host can cancel, the pointer-shape stream, and the viewer's feedback datagrams |
 | `src/performance.rs` | Local viewer performance log |
@@ -69,8 +70,8 @@ partly tested. The Windows host and client are experimental and untested.
 | `src/displays.rs` | The host's monitors (`XRandR` on Linux, `EnumDisplayMonitors` on Windows with active CCD paths when that list is empty, `CGDisplay` on macOS). A probe's `HostDisplays` extension lists them. A session or preview `DisplayChoice` picks one; the pointer is mapped into that screen |
 | `src/seat.rs` | Linux: for a desktop session, brings a desktop that a screen locker switched away from back on screen through logind (`loginctl activate`), only when the seat shows a greeter or lock-screen session, and locks it again when the session ends. An `unlocked-session` marker in the control folder lets the supervisor (when its child exits) or the next host (at startup) lock it after a crash |
 | `src/preview.rs` | The screen preview: the host's one-JPEG-a-second capture (`Request::Preview`, `LanPreview`) and the launcher's viewer, which reconnects, idles while hidden and scales pictures to fit. A capture that fails is refused without another try for 15 s, doubling to a minute (`Rests`), so a launcher left open on a locked computer doesn't keep starting captures there |
-| `src/load.rs` | The selected host's hardware (`Request::Load`, `LanLoad`): `HostLoad` plus a `HostHardware` extension and a `HostActivity` extension every two seconds while the launcher watches a Ready or Busy host. While a desktop session holds the slot, `nvidia-smi` and Activity values repeat for up to ten seconds; the other fields are measured every sample |
-| `src/hardware.rs`, `src/hardware/` | Host-side sampling behind that feed: CPU usage, clock, load and temperature, NVIDIA and AMD GPUs, memory, mounted disks and drive temperature, physical-adapter throughput, and power (battery discharge, or a whole-PC wall estimate from RAPL/GPU sensors). Busy processes are sampled beside it (`src/activity.rs`). `set_session_active` is set for the desktop slot; `Sampler` then reuses the last `nvidia-smi` and process lists for ten seconds. |
+| `src/load.rs` | The selected host's hardware (`Request::Load`, `LanLoad`): `HostLoad` plus a `HostHardware` extension and a `HostActivity` extension every two seconds while the launcher watches a Ready or Busy host. While a desktop session holds the slot, NVML and Activity values repeat for up to ten seconds; the other fields are measured every sample |
+| `src/hardware.rs`, `src/hardware/` | Host-side sampling behind that feed: CPU usage, clock, load and temperature, NVIDIA and AMD GPUs, memory, mounted disks and drive temperature, physical-adapter throughput, and power (battery discharge, or a whole-PC wall estimate from RAPL/GPU sensors). Busy processes are sampled beside it (`src/activity.rs`). `set_session_active` is set for the desktop slot; `Sampler` then reuses the last NVML and process lists for ten seconds. |
 | `src/gui/hardware.rs` | The hardware column on the right of a wide launcher window, showing the selected computer |
 | `src/clipboard.rs` | Plain-text clipboard polling and exchange for native desktop sessions |
 | `src/sync/` | Folder mirroring, 1-to-1 folder sync, and single-item get/send (`cl sync`, `cl get`, MCP `sync_folder`, launcher two-pane browser): `scan.rs` (local scan and diff plan), `server.rs` (host `SyncOp` RPC), `peer.rs` (QUIC `Peer`/`Remote` plus `SyncPeer` seam), `engine.rs` (`pass`, `verify_push`, `once`, `run`), and `audit.rs` (hash cache, baseline, mirror, merge) |
@@ -91,8 +92,34 @@ partly tested. The Windows host and client are experimental and untested.
 | Transport | QUIC (`quinn`) |
 | Client window | `winit`; GStreamer draws into it through `VideoOverlay` |
 | Launcher | `eframe`/`egui` (glow renderer); runs outgoing sessions as child processes |
-| Input injection | Direct OS injection (`x11rb` XTEST, Win32 `SendInput`, CoreGraphics `CGEvent`); `enigo` for `Input::Text` on Linux/Windows; game controllers via `GameController.framework` (macOS viewer) / `gilrs` (Linux/Windows viewers) and `/dev/uinput` / ViGEmBus (host) |
+| Input injection | Direct OS injection (`x11rb` XTEST, Win32 `SendInput`, CoreGraphics `CGEvent`); game controllers via `GameController.framework` (macOS viewer) / `gilrs` (Linux/Windows viewers) and `/dev/uinput` / USB/IP or ViGEmBus (host) |
 | Discovery | `tailscale status`, then a probe of the app's port |
+
+The `bundle-plugins` command resolves the platform's pipeline element
+factories through the GStreamer registry. It stages one copy per plugin,
+records names, versions, licenses and hashes, and limits discovery in the
+generated launcher. The shared runtime and vendor libraries stay external.
+
+On macOS 13+, `src/media/desktop_audio.m` feeds stereo 48 kHz float PCM
+from an audio-only ScreenCaptureKit output into a bounded appsrc. The
+stream excludes the current process. An explicit Core Audio device
+override takes precedence. Older systems auto-select only known loopbacks.
+
+The X11 layout writer validates output modes, rotations, controller
+assignments and framebuffer bounds before changing the display. It keeps
+the original configuration for rollback if any RandR operation fails.
+
+The optional Linux fan setup in `scripts/setup-hwmon.sh` pins nct6687d to
+`834ff3a184ee29c505976fd783ce4cd01ec85a51`. It stages the module source,
+Kbuild, Makefile and DKMS configuration. Installation replaces any
+nct6687d/1 build for all kernels, enables DKMS autoinstall and blacklists
+nct6683. The PWM rule gives the installing UID ownership of the matching
+fan controls. The pinned driver reserves the I/O region before probing,
+enables monitoring and writes voltage configuration registers during
+initialization. It bounds the PWM duty value to 0 through 255 and saves
+the prior fan configuration before manual control. The installer leaves
+the module's force, manual and MSI brute-force options off. Recheck these
+paths and the build instructions before updating the pin.
 
 Per-platform pipelines (`src/media.rs`):
 
@@ -100,7 +127,9 @@ Per-platform pipelines (`src/media.rs`):
 | --- | --- | --- | --- |
 | Screen | `clxshmsrc` (`src/screen.rs`) | `d3d11screencapturesrc` | `avfvideosrc` |
 | Encode | NVENC, VA-API, QSV, x264 | NVENC, AMF, QSV, MF, x264 | VideoToolbox, x264 |
-| Audio | PulseAudio/PipeWire monitor | WASAPI loopback | none yet |
+| Desktop sound | PulseAudio/PipeWire monitor | WASAPI loopback | ScreenCaptureKit on macOS 13+, loopback on older hosts |
+| Viewer microphone | PulseAudio/PipeWire | WASAPI input | CoreAudio input |
+| Host microphone | PipeWire virtual source | Local USB/IP microphone via usbip-win2 | Core Audio HAL plug-in |
 | Decode | NVDEC, VA-API, libav | D3D11, NVDEC, libav | VideoToolbox, libav |
 | Display | `glimagesink` | `d3d11videosink` | `glimagesink` |
 
@@ -394,6 +423,38 @@ to sample capture intervals without recording screen contents.
 - Each Opus packet carries its capture time from GStreamer, mapped onto the
   session clock (`host::AudioStamps`), because packets reach the host's callback
   unevenly. Stamps are whole packets apart, and drift past 50 ms is corrected.
+- Native interactive viewers append a microphone capability flag after
+  `DisplayChoice` in the session `Hello`. Missing means false. A supporting
+  host offers a bidirectional QUIC stream starting with `MIC1`. Only local
+  opt-in makes the viewer accept it and write byte 1. The host replies with
+  a framed `Result<(), String>` for device startup. Capture starts only on
+  success. A later error string or stream closure ends sharing. Each activation
+  gets a fresh stream. Reconnecting resets the viewer to off.
+- Microphone datagrams start with five `0xff` bytes (invalid as a feedback
+  `u32`), followed by the stream index and sequence number as little-endian
+  `u32`s and one 20 ms, 48 kHz mono Opus packet. The feedback reader forwards
+  them through a bounded channel without waiting. Old activations, duplicates
+  and late packets are discarded. The host publishes a temporary PipeWire
+  source on Linux via the dynamically loaded PipeWire 0.3 stream API
+  (0.3.50+). A bounded queue supplies signed mono PCM, with silence on
+  underrun. The source stops with the decoder. On macOS, the [Core Audio plug-in](../drivers/microphone/README.md#macos)
+  pairs playback and capture using a 48 kHz stereo PCM ring, a 2,048-frame
+  delay and silence for missing frames.
+- On Windows, `src/microphone/usb.rs` exposes a temporary, capture-only USB
+  Audio Class 2 device through the [usbip-win2 client](../drivers/microphone/README.md#windows).
+  Computer Link supplies the descriptors and USB class requests.
+  `src/usbip.rs` accepts one import on an ephemeral IPv4 loopback port with a
+  random bus ID, then closes the listener. No USB traffic traverses the LAN.
+  Capture transfers pull mono PCM at 48 kHz. The queue holds at most 60 ms
+  and discards stale speech. The viewer waits for Windows to expose the
+  input before capture starts. Dropping the sink detaches only its USB port.
+- In the absence of usbip-win2, Windows can use Line 1 of Virtual Audio Cable.
+  Windows and macOS accept VB-CABLE last. Both platforms fail closed if no
+  supported device is found. When macOS
+  auto-selects VB-CABLE for both directions, the desktop audio return is muted
+  during sharing to prevent echo. Device errors leave the session running.
+  `cargo test --lib virtual_microphone -- --ignored` checks a generated
+  tone through the platform's virtual device and a recording client.
 - Audio uses QUIC datagrams. `Game` sends 5 ms Opus (`restricted-lowdelay`)
   packets and uses 10 ms capture and playback buffers with a 2.5 ms period.
   `Work` and legacy `Video` send 10 ms packets and use 20 ms buffers with a
@@ -446,21 +507,20 @@ to sample capture intervals without recording screen contents.
   that piles up while the stream or host injector is busy is merged into one
   move (`client::merge_motion`), never across a click, key or text, and queued
   input batches are written in a single stream write. On Linux X11, mouse, button, scroll and key injection goes
-  directly over `x11rb` XTEST with batched `flush()` (using `enigo` only for
-  `Input::Text`), avoiding per-event synchronous X11 round trips. On Windows,
+  directly over `x11rb` XTEST with batched `flush()`. Unicode text uses
+  existing keysyms or spare keycodes released on disconnect. On Windows,
   hot-path mouse, button, scroll and scancode key injection uses batched Win32
   `SendInput` (with raw `MOUSEEVENTF_MOVE` for relative motion so cursor-locked
-  3D games receive true relative deltas), keeping `enigo` only for `Input::Text`.
+  3D games receive true relative deltas), with UTF-16 Unicode events for text.
   On macOS, all mouse, scroll, keyboard and text injection posts directly through
   CoreGraphics `CGEvent` in logical Quartz display points (`CGDisplayBounds`),
-  avoiding Retina coordinate scaling mismatches, background-thread AppKit calls,
-  and `enigo`'s accumulated `Drop` sleep during session teardown and takeover.
+  avoiding Retina scaling mismatches and background-thread AppKit calls.
   The input stream has a higher QUIC priority than anything else the viewer
   sends.
 - Game controllers: in interactive `Game` sessions, `Reply::Accepted` carries a
   fourth extension (`GamepadFeatures { supported, rumble }`) after
   `MediaFeatures`. When the host supports virtual controllers (Linux `/dev/uinput`
-  or Windows ViGEmBus), the viewer polls up to four local controllers through
+  or Windows USB/IP or ViGEmBus), the viewer polls up to four local controllers through
   Apple's `GameController.framework` on macOS (with `CoreHaptics` dual-motor
   rumble) and `gilrs` on Linux/Windows (with default deadzone/jitter filters
   off so remote games receive full stick range, and skipping Computer Link's
@@ -476,6 +536,11 @@ to sample capture intervals without recording screen contents.
   hosts omit `GamepadFeatures`, so new viewers keep controller messages off the
   wire, and macOS hosts report `supported: false` due to Apple's restricted
   `com.apple.developer.hid.virtual.device` entitlement.
+- The experimental Windows controller in `src/gamepad/usb.rs` advertises
+  XUSB10 and sends 20-byte wired state reports on interrupt IN. Rumble
+  commands arrive on interrupt OUT. Each controller owns a separate local
+  import and detaches independently of the microphone. The client path is
+  shared. `COMPUTER_LINK_GAMEPAD=vigem` selects the legacy backend.
 - Pointer: an interactive viewer sets `Viewer::cursor`. An X11 host then
   watches the pointer through XFIXES (`cursor::Watcher`), turns
   `show-pointer` off on `clxshmsrc`, and opens the pointer-shape stream (kind
@@ -588,8 +653,8 @@ While a desktop session is active, previews stop their capture pipeline and
 send length-0 unchanged keepalives every two seconds until the session ends, so
 they do not compete with gameplay for capture, CPU or bandwidth. It
 runs `media::host_preview`: the screen at 1 fps, scaled down with Lanczos to
-`max_width` (the launcher asks for 2560) and encoded as a 4:4:4 JPEG at
-quality 92, so coloured text stays sharp. It waits for the first picture
+`max_width` (the launcher asks for 2560) and delivered as RGB with its row stride.
+The Rust `image` encoder writes a quality-92 JPEG with 4:4:4 sampling from the packed rows. It waits for the first picture
 before answering `Reply::Preview`, so a capture failure arrives as a refusal.
 Then each picture follows on the control stream as a `u32` length and the
 JPEG. An unchanged screen encodes to the same bytes, so the host sends a
@@ -615,7 +680,7 @@ sends each `HostLoad` (CPU and GPU percent and °C, each optional) on the
 control stream. One measuring task (`load::Feed`) serves every watcher: the
 first watcher starts it, it measures half a second later and every two
 seconds after that, and it stops when the last watcher leaves, so
-`nvidia-smi` runs at most once per reading however many launchers watch. A
+NVML is sampled at most once per reading however many launchers watch. A
 watcher that joins a running feed gets the latest reading at once. CPU usage is the busy share of `/proc/stat`
 (idle and I/O wait count as idle) or `GetSystemTimes` between readings. The
 CPU temperature is the Linux `coretemp` package or `k10temp` `Tdie`/`Tctl`
@@ -625,10 +690,9 @@ CPU package's `Energy Meter` and GPU engine use, plus `D3DKMTQueryAdapterInfo`
 for GPU names and temperatures and a storage property query for drives. macOS
 (`hardware/macos_sensors.rs`) uses the HID event system and SMC for temperatures
 and fans, IOReport for the clock, and `ioreg` for the GPU and battery. On Linux, GPU
-readings take the busiest and hottest of `nvidia-smi`'s GPUs and `amdgpu`'s
-`gpu_busy_percent` and hwmon sensor; a host where `nvidia-smi` is missing
-stops trying it until the feed restarts, but a non-zero exit is treated as a
-brief glitch and retried next sample. The feed primes its sampler before the
+readings combine NVML and `amdgpu`'s `gpu_busy_percent` and hwmon sensor.
+Windows and Linux share the fan module's NVML handle. Missing individual
+sensors leave their fields empty. The feed primes its sampler before the
 first published reading so CPU %, network and RAPL power already have a
 baseline after the half-second wait. Transient counter read failures keep the
 previous baseline instead of clearing it. The viewer (`load::Watcher`) reconnects with

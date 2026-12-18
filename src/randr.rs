@@ -1,13 +1,12 @@
 //! The X server's video outputs: one reader for everything that asks which
 //! monitors there are, and one way to change them.
 //!
-//! Reading goes over the X connection, so it starts no process. Changes go
-//! through the `xrandr` program, which works out the CRTCs and the size of the
-//! desktop for itself.
+//! Both operations use the RandR protocol over the X connection.
 
-use std::process::Command;
+mod change;
+pub use change::change;
 
-use anyhow::{Context, Result, bail};
+use anyhow::{Context, Result};
 use x11rb::connection::Connection;
 use x11rb::protocol::randr::{self, ConnectionExt as _, ModeFlag};
 
@@ -122,21 +121,6 @@ pub fn read(probe: bool) -> Result<Vec<Output>> {
         });
     }
     Ok(found)
-}
-
-/// Runs `xrandr` with `args`.
-pub fn change(args: &[String]) -> Result<()> {
-    let output = Command::new("xrandr")
-        .args(args)
-        .output()
-        .context("the xrandr program is not installed")?;
-    if output.status.success() {
-        return Ok(());
-    }
-    let err = String::from_utf8_lossy(&output.stderr);
-    let out = String::from_utf8_lossy(&output.stdout);
-    let detail = if err.trim().is_empty() { out } else { err };
-    bail!("xrandr {} failed: {}", args.join(" "), detail.trim())
 }
 
 /// Pairs each mode with its name, which the server sends as one run of bytes.

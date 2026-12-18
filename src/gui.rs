@@ -310,6 +310,7 @@ struct Status {
     /// Whether the session plays the host's sound, and whether it is muted.
     audio: bool,
     muted: bool,
+    microphone: Option<crate::events::Microphone>,
     /// The latest file transfer line.
     files: String,
     /// Structured transfer progress for `File transfer` and `Sync` sessions.
@@ -625,10 +626,12 @@ fn apply_event(s: &mut Status, event: crate::events::ChildEvent) -> bool {
         ChildEvent::SessionMuted(muted) => {
             s.muted = muted;
         }
+        ChildEvent::SessionMicrophone(state) => s.microphone = Some(state),
         ChildEvent::SessionAudioUnavailable => {
             s.audio = false;
         }
         ChildEvent::SessionReconnecting => {
+            s.microphone = None;
             s.text = "Reconnecting…".into();
             s.stats.clear();
             s.stream_stats = None;
@@ -4078,11 +4081,16 @@ mod tests {
             },
         );
         assert!(status.audio && !status.muted);
+        use crate::events::Microphone;
+        assert_eq!(status.microphone, None);
+        deliver_event(&mut status, ChildEvent::SessionMicrophone(Microphone::Live));
         deliver_event(&mut status, ChildEvent::SessionMuted(true));
         assert!(status.muted);
+        assert_eq!(status.microphone, Some(Microphone::Live));
         deliver_event(&mut status, ChildEvent::SessionMuted(false));
         assert!(!status.muted);
         deliver_event(&mut status, ChildEvent::SessionReconnecting);
+        assert_eq!(status.microphone, None);
         assert!(status.audio, "Mute stays available while reconnecting");
         assert_eq!(status.text, "Reconnecting…");
         deliver_event(&mut status, ChildEvent::SessionAudioUnavailable);

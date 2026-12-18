@@ -1,0 +1,23 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<plist version="1.0">
+<dict>
+    <key>CFBundleExecutable</key><string>ComputerLinkMic</string>
+    <key>CFBundleIdentifier</key><string>com.computer-link.microphone</string>
+    <key>CFBundleName</key><string>Computer Link Microphone</string>
+    <key>CFBundlePackageType</key><string>BNDL</string>
+    <key>CFBundleVersion</key><string>1</string>
+    <key>CFBundleShortVersionString</key><string>1.0</string>
+    <key>CFPlugInFactories</key>
+    <dict>
+        <key>AC0F1CC0-8E91-47BC-8541-48912B4D5938</key><string>ComputerLinkMicFactory</string>
+    </dict>
+    <key>CFPlugInTypes</key>
+    <dict>
+        <key>443ABAB8-E7B3-491A-B985-BEB9187030DB</key>
+        <array><string>AC0F1CC0-8E91-47BC-8541-48912B4D5938</string></array>
+    </dict>
+    <key>sandboxSafe</key><true/>
+    <key>AudioServerPlugIn_MachServices</key><array/>
+</dict>
+</plist>

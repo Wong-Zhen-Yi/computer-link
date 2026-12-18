@@ -226,6 +226,38 @@ pub async fn serve(
     result
 }
 
+/// Video rows can include padding even for packed RGB (e.g. odd widths).
+fn encode_preview(data: &[u8], width: u32, height: u32, stride: usize) -> Result<Bytes> {
+    let row = width as usize * 3;
+    ensure!(
+        width > 0 && height > 0 && width <= MAX_WIDTH && stride >= row,
+        "invalid preview dimensions"
+    );
+    let required = (height as usize - 1)
+        .checked_mul(stride)
+        .and_then(|x| x.checked_add(row))
+        .context("preview dimensions overflow")?;
+    ensure!(data.len() >= required, "short preview frame");
+    let packed;
+    let pixels = if stride == row {
+        &data[..required]
+    } else {
+        packed = data[..required]
+            .chunks(stride)
+            .flat_map(|line| line[..row].iter().copied())
+            .collect::<Vec<_>>();
+        &packed[..]
+    };
+    let mut jpeg = Vec::new();
+    image::codecs::jpeg::JpegEncoder::new_with_quality(&mut jpeg, 92).encode(
+        pixels,
+        width,
+        height,
+        image::ExtendedColorType::Rgb8,
+    )?;
+    Ok(jpeg.into())
+}
+
 /// Starts capturing. Each picture replaces the last one in `frames`, so a
 /// slow network skips pictures instead of queueing them.
 fn capture(
@@ -246,8 +278,20 @@ fn capture(
             .new_sample(move |sink| {
                 let sample = sink.pull_sample().map_err(|_| gst::FlowError::Eos)?;
                 let buffer = sample.buffer().ok_or(gst::FlowError::Error)?;
-                let map = buffer.map_readable().map_err(|_| gst::FlowError::Error)?;
-                frames.send_replace(Bytes::copy_from_slice(map.as_slice()));
+                use gstreamer_video::{VideoFrameRef, VideoInfo, prelude::*};
+                let info =
+                    VideoInfo::from_caps(sample.caps().ok_or(gst::FlowError::NotNegotiated)?)
+                        .map_err(|_| gst::FlowError::NotNegotiated)?;
+                let frame = VideoFrameRef::from_buffer_ref_readable(buffer, &info)
+                    .map_err(|_| gst::FlowError::Error)?;
+                let jpeg = encode_preview(
+                    frame.plane_data(0).map_err(|_| gst::FlowError::Error)?,
+                    info.width(),
+                    info.height(),
+                    frame.plane_stride()[0] as usize,
+                )
+                .map_err(|_| gst::FlowError::Error)?;
+                frames.send_replace(jpeg);
                 Ok(gst::FlowSuccess::Ok)
             })
             .build(),
@@ -773,7 +817,20 @@ mod tests {
     fn preview_pipeline_scales_wide_screens() {
         let desc = media::host_preview(MAX_WIDTH);
         assert!(desc.contains("width=[1,2560]"));
-        assert!(media::elements(&desc).contains(&"jpegenc".to_string()));
+        assert!(desc.contains("format=RGB"));
+    }
+
+    #[test]
+    fn preview_encoder_ignores_rgb_stride_padding() {
+        let mut rows = vec![0; 12 * 16];
+        for row in rows.as_chunks_mut::<12>().0 {
+            row[..9].fill(255);
+        }
+        let jpeg = encode_preview(&rows, 3, 16, 12).unwrap();
+        let decoded = image::load_from_memory(&jpeg).unwrap().to_rgb8();
+        assert_eq!(decoded.dimensions(), (3, 16));
+        assert!(decoded.as_raw().iter().all(|&c| c > 250));
+        assert!(encode_preview(&rows[..180], 3, 16, 12).is_err());
     }
 
     #[tokio::test]

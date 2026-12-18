@@ -1,6 +1,6 @@
 //! Choose Monitor display topology: list displays, presets, Identify, and open
 //! OS settings on every platform. Enable/disable, modes, Arrange, Keep/Undo
-//! countdowns apply on Windows (CCD) and Linux (xrandr); wake restore is
+//! countdowns apply on Windows (CCD) and Linux (RandR); wake restore is
 //! Windows-only. Capture listing stays in [`crate::displays`].
 
 mod engine;
@@ -114,7 +114,7 @@ pub struct PendingChange {
 pub struct DisplayState {
     /// Host answers Choose Monitor state (list / identify / settings / presets).
     pub supported: bool,
-    /// Host can apply topology mutations (Windows CCD / Linux xrandr).
+    /// Host can apply topology mutations (Windows CCD / Linux RandR).
     pub mutable: bool,
     pub monitors: Vec<TopologyMonitor>,
     pub presets: Vec<TopologyPreset>,

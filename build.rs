@@ -118,6 +118,35 @@ fn main() {
     println!("cargo:rerun-if-changed=build.rs");
     let version = env!("CARGO_PKG_VERSION");
     let root = manifest_dir();
+    if std::env::var("CARGO_CFG_TARGET_OS").as_deref() == Ok("macos") {
+        let adapter = root.join("src/media/desktop_audio.m");
+        watch(&adapter);
+        // Rust-only cross-checks on machines without the Apple SDK skip the
+        // adapter. Linking a Mac executable still requires the actual SDK.
+        if cfg!(target_os = "macos") || std::env::var_os("SDKROOT").is_some() {
+            let gst = pkg_config::Config::new()
+                .cargo_metadata(false)
+                .probe("gstreamer-app-1.0")
+                .expect("GStreamer app headers");
+            cc::Build::new()
+                .file(adapter)
+                .includes(gst.include_paths)
+                .flag("-fobjc-arc")
+                .flag("-fblocks")
+                .compile("cl_audio");
+        }
+        for framework in ["Foundation", "CoreMedia", "AudioToolbox", "CoreFoundation"] {
+            println!("cargo:rustc-link-lib=framework={framework}");
+        }
+        println!("cargo:rustc-link-arg=-Wl,-weak_framework,ScreenCaptureKit");
+        let info = root.join("src/Info.plist");
+        watch(&info);
+        // The viewer runs as a standalone executable outside an app bundle.
+        println!(
+            "cargo:rustc-link-arg-bins=-Wl,-sectcreate,__TEXT,__info_plist,{}",
+            info.display()
+        );
+    }
     // The updater writes this after checking out a commit in the private
     // worktree so a shared `CARGO_TARGET_DIR` can't keep a stale commit env.
     watch(&root.join(".computer-link-commit"));

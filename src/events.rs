@@ -18,6 +18,14 @@ pub const ENV: &str = "COMPUTER_LINK_EVENTS";
 
 const PREFIX: &str = "@cl-event ";
 
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub enum Microphone {
+    Off,
+    Starting,
+    Live,
+    Failed(String),
+}
+
 /// Structured event emitted by a `cl` subprocess (`connect`, `send`, `get`,
 /// `sync`, or foreground `host`).
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -38,6 +46,7 @@ pub enum ChildEvent {
         summary: String,
     },
     SessionMuted(bool),
+    SessionMicrophone(Microphone),
     SessionAudioUnavailable,
     SessionReconnecting,
     SessionRelayed,

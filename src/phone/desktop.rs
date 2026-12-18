@@ -428,8 +428,16 @@ async fn join(
         max_fps: prefs.max_fps,
         cursor: true,
     };
-    let (conn, session, control, _, (_, _, media, gamepad)) =
-        client::connect(&located, profile, viewer, Route::Tailscale, monitor, true).await?;
+    let (conn, session, control, _, (_, _, media, gamepad)) = client::connect(
+        &located,
+        profile,
+        viewer,
+        Route::Tailscale,
+        monitor,
+        true,
+        false,
+    )
+    .await?;
     let (frames, shapes, _) =
         framelink::accept(conn.clone(), media.timings, profile.reorder_policy(), None);
     let (shape, pointer) = mpsc::unbounded_channel();

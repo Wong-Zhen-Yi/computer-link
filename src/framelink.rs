@@ -580,10 +580,16 @@ pub fn send_feedback(conn: &quinn::Connection, feedback: Feedback) {
 }
 
 /// The viewer's next report.
-pub async fn read_feedback(conn: &quinn::Connection) -> Result<Feedback> {
+pub async fn read_feedback(
+    conn: &quinn::Connection,
+    mic: &mpsc::Sender<bytes::Bytes>,
+) -> Result<Feedback> {
     loop {
         let datagram = conn.read_datagram().await?;
-        if let Ok(wire) = postcard::from_bytes::<WireFeedback>(&datagram) {
+        // Exactly one reader for viewer datagrams. A blocked mic must never delay video.
+        if datagram.starts_with(crate::microphone::TAG) {
+            let _ = mic.try_send(datagram);
+        } else if let Ok(wire) = postcard::from_bytes::<WireFeedback>(&datagram) {
             return Ok(Feedback {
                 queue_delay: Duration::from_micros(wire.queue_delay_us as u64),
                 need_keyframe: wire.need_keyframe,
@@ -593,7 +599,7 @@ pub async fn read_feedback(conn: &quinn::Connection) -> Result<Feedback> {
 }
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     use super::*;
     use crate::pacer::Feedback;
     use crate::profile::Profile;
@@ -611,7 +617,7 @@ mod tests {
     }
 
     /// A host and viewer connected over loopback QUIC.
-    async fn connected() -> (quinn::Connection, quinn::Connection, quinn::Endpoint) {
+    pub(crate) async fn connected() -> (quinn::Connection, quinn::Connection, quinn::Endpoint) {
         let (server, _) = crate::net::test_server("127.0.0.1:0".parse().unwrap()).unwrap();
         let addr = server.local_addr().unwrap();
         let accept = tokio::spawn(async move {
@@ -756,8 +762,14 @@ mod tests {
             queue_delay: Duration::from_micros(12_345),
             need_keyframe: true,
         };
+        let (mic, _rx) = mpsc::channel(1);
+        // Even a full microphone queue must not block the feedback reader.
+        mic.try_send(bytes::Bytes::new()).unwrap();
+        viewer
+            .send_datagram(bytes::Bytes::from_static(crate::microphone::TAG))
+            .unwrap();
         send_feedback(&viewer, sent);
-        let got = tokio::time::timeout(Duration::from_secs(2), read_feedback(&host))
+        let got = tokio::time::timeout(Duration::from_secs(2), read_feedback(&host, &mic))
             .await
             .unwrap()
             .unwrap();

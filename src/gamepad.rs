@@ -1,6 +1,6 @@
 //! Game controller capture on the viewer (Apple `GameController.framework` on
 //! macOS, `gilrs` on Linux and Windows) and virtual controller injection on the
-//! host (Linux `/dev/uinput`, Windows ViGEmBus).
+//! host (Linux `/dev/uinput`, Windows USB/IP or ViGEmBus).
 //!
 //! Up to four Xbox-layout controllers are forwarded during Game sessions, with
 //! host rumble feedback sent back on the `framelink` gamepad-rumble stream.
@@ -9,6 +9,8 @@
 pub mod linux;
 #[cfg(target_os = "macos")]
 pub mod macos;
+#[cfg(any(windows, test))]
+mod usb;
 #[cfg(windows)]
 pub mod windows;
 

@@ -58,10 +58,11 @@ Computer Link is built specifically for **personal multi-machine setups** (all d
 | **Desktop hosting (60 fps Work / Game)** | Yes | **No** (X11 required) | Yes | Yes (screen recording permission required) |
 | **Background hosting at sign-in** | Yes (XDG Autostart) | **No** (X11 required) | Yes (Startup apps + tray) | Yes (LaunchAgent) |
 | **System tray controls** | No | No | Yes | No |
-| **Desktop audio capture (as host)** | Yes | — | Yes | Not yet |
+| **Desktop audio capture (as host)** | Yes | — | Yes | ScreenCaptureKit on macOS 13+ (experimental) |
+| **[Microphone input on the host](#share-your-microphone)** | PipeWire | Viewer only | USB/IP client | Core Audio plug-in |
 | **File transfer & folder sync** | Yes | Yes (as client) | Yes | Yes |
 | **Remote power target (sleep/restart/shutdown)** | Yes (systemd) | Yes (systemd, with phone power enabled) | Yes | Yes (macOS permissions apply) |
-| **Game controllers (as host)** | Yes (`uinput`) | — | Yes (ViGEmBus) | No |
+| **Game controllers (as host)** | Yes (`uinput`) | — | USB/IP (experimental) or ViGEmBus | No |
 | **Choose Monitor layout apply** | Yes | — | Yes | Read-only |
 | **Virtual displays** | No | No | No | No |
 
@@ -117,6 +118,34 @@ Double-click [`Setup Computer Link.command`](Setup%20Computer%20Link.command) (o
 > Fresh installs default **Host at sign-in** and **Clipboard sync** to **off**, and opening the launcher GUI does not silently install files or start background services until you opt in via setup or Settings.
 
 ---
+
+## Desktop sound and game controllers
+
+On macOS 13 or later, grant **Screen & System Audio Recording** permission to share desktop sound through ScreenCaptureKit. This path excludes Computer Link’s own audio. Older Macs can use a loopback device. To override automatic capture, set `COMPUTER_LINK_MACOS_AUDIO_DEVICE` to a Core Audio device ID or UID.
+
+On Windows, the [signed USB/IP client](drivers/microphone/README.md#windows) also enables experimental controller forwarding in Game mode. Computer Link supplies the wired controller and rumble reports. If you already use ViGEmBus, set `COMPUTER_LINK_GAMEPAD=vigem` before starting the host to prefer it. Without USB/IP, existing ViGEmBus installs are used automatically. To build without the legacy driver library, run `cargo build --release --no-default-features`.
+
+## Bundle GStreamer plugins
+
+Run `cl bundle-plugins <new-directory>` on the target platform after installing GStreamer. The directory contains a copy of this executable, plugins for the detected pipelines, a `plugins.tsv` inventory with licenses and SHA-256 hashes, and a launcher. Use the included `cl` or `cl.cmd` to limit plugin discovery to that set. Run it with `benchmark` to check the video path. Rebuild the bundle after changing GPU families or GStreamer versions.
+
+This stages plugin files only. The matching GStreamer runtime, shared libraries and GPU drivers must still be installed. Review the inventory and the licenses of linked libraries before redistribution.
+
+## Share your microphone
+
+In a desktop session, click **Share mic** on the selected computer in the launcher or press **Ctrl+Alt+I** in the viewer. You can also start with `cl connect <device> --mic`. Grant microphone permission on the viewer if prompted. **MIC ON** means the viewer is sending its default input, even when you switch windows.
+
+In the app on the host, select the input for your platform.
+
+| Host | Setup and input |
+| --- | --- |
+| Linux X11 | Run PipeWire 0.3.50 or newer. Computer Link creates the input directly. Select **Computer Link Microphone** while sharing. |
+| Windows | [Install the signed usbip-win2 client once](drivers/microphone/README.md#windows). Start sharing, then select **Computer Link Microphone**. |
+| macOS | On the host, [install the experimental Core Audio plug-in](drivers/microphone/README.md#macos), restart, then select **Computer Link Microphone**. |
+
+On Windows, Computer Link emulates a USB microphone locally. You don't need to build or sign a driver. Without usbip-win2, an existing **Line 1 (Virtual Audio Cable)** or **CABLE Output** also works. On macOS, **VB-Cable** remains a fallback.
+
+Keep the host's sound output separate from the virtual cable. **Mute** only silences desktop playback. Use **Stop mic** or **Ctrl+Alt+I** to stop sharing. Sharing starts off, resets on disconnect or reconnect, and is unavailable in view-only and phone sessions.
 
 ## Transfers and monitors
 

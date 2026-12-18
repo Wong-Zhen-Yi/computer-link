@@ -29,6 +29,7 @@ mod load;
 mod maintenance;
 mod mcp;
 mod media;
+mod microphone;
 mod monitors;
 mod net;
 mod pacer;
@@ -58,6 +59,8 @@ mod transfer;
 mod tray;
 mod trust;
 mod update;
+#[cfg(any(windows, test))]
+mod usbip;
 
 use anyhow::Result;
 #[cfg(target_os = "linux")]
@@ -167,6 +170,9 @@ enum Command {
         /// Watch without keyboard input, mouse input or clipboard sync.
         #[arg(long)]
         view_only: bool,
+        /// Share this computer's default microphone with the host (Ctrl+Alt+I toggles).
+        #[arg(long, conflicts_with = "view_only")]
+        mic: bool,
         /// Start the session window in borderless fullscreen (default in Game mode).
         #[arg(long, conflicts_with = "windowed")]
         fullscreen: bool,
@@ -361,6 +367,8 @@ enum Command {
         #[arg(required = true, trailing_var_arg = true, allow_hyphen_values = true)]
         command: Vec<String>,
     },
+    /// Stage this executable and the GStreamer plugins used on this machine.
+    BundlePlugins { directory: std::path::PathBuf },
     /// Check everything Computer Link needs on this computer and set up what is missing.
     Config {
         /// Only report. Change nothing.
@@ -480,6 +488,7 @@ fn run(cli: Cli) -> Result<()> {
 
 fn dispatch(command: Command) -> Result<()> {
     match command {
+        Command::BundlePlugins { directory } => media::bundle::stage(&directory),
         Command::StartupCheck => maintenance::startup_check(),
         Command::Health { retry, port } => {
             host_runtime()?.block_on(maintenance::health(retry, port))
@@ -592,6 +601,7 @@ fn dispatch(command: Command) -> Result<()> {
             port,
             decoder,
             view_only,
+            mic,
             fullscreen,
             windowed,
             picture,
@@ -606,6 +616,7 @@ fn dispatch(command: Command) -> Result<()> {
             fps,
             decoder,
             view_only,
+            mic,
             fullscreen: client::default_fullscreen(profile, fullscreen, windowed),
             route: via,
             picture: media::Picture {
@@ -774,6 +785,22 @@ async fn devices(port: u16, json: bool) -> Result<()> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn microphone_requires_opt_in_and_interactive_viewing() {
+        let args = ["cl", "connect", "room-pc"];
+        let parse =
+            |extra: &[&str]| Cli::try_parse_from(args.into_iter().chain(extra.iter().copied()));
+        assert!(matches!(
+            parse(&[]).unwrap().command,
+            Some(Command::Connect { mic: false, .. })
+        ));
+        assert!(matches!(
+            parse(&["--mic"]).unwrap().command,
+            Some(Command::Connect { mic: true, .. })
+        ));
+        assert!(parse(&["--mic", "--view-only"]).is_err());
+    }
 
     #[test]
     fn connect_parses_fullscreen_and_windowed_flags() {

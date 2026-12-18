@@ -5,7 +5,7 @@
 //! extension and a `HostActivity` extension on the control stream. The host
 //! measures only while someone watches, and like previews it doesn't take the
 //! desktop session slot. Every watcher shares one measuring task ([`Feed`]),
-//! so `nvidia-smi` runs at most once per reading however many launchers are watching.
+//! so NVML is queried at most once per reading however many launchers are watching.
 //!
 //! Measurements come from [`crate::hardware`]. Older hosts that only send
 //! `HostLoad` still work: the extensions default to empty.
@@ -192,7 +192,7 @@ impl Meter {
     }
 
     async fn read(&mut self) -> Reading {
-        // File and `nvidia-smi` reads are brief; the feed waits two seconds
+        // File and NVML reads are brief; the feed waits two seconds
         // between samples anyway.
         let (load, hardware, activity, fans, activity_precision) = self.sampler.sample().to_host();
         Reading {

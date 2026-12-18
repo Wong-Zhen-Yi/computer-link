@@ -246,7 +246,9 @@ pub(super) fn render_hud_rgba(rect: Rect, scale_factor: f64, lines: &[String]) -
     let pad_y = (PAD_Y_LOGICAL * scale).round().max(6.0) as usize;
 
     for (row_idx, line) in lines.iter().enumerate() {
-        let fg = if row_idx == 0 {
+        let fg = if line == "MIC ON" {
+            [255, 146, 146, 255]
+        } else if row_idx == 0 {
             [240u8, 248, 255, 255]
         } else if line.starts_with("STALLED")
             || line.starts_with("DROPS")
@@ -437,6 +439,7 @@ fn glyph_5x7(ch: char) -> [u8; 7] {
 /// Manages the cross-platform toggleable stats HUD overlay.
 pub(super) struct StatsHud {
     enabled: bool,
+    mic_live: bool,
     window_size: PhysicalSize<u32>,
     scale_factor: f64,
     sample: Option<Sample>,
@@ -447,6 +450,7 @@ impl StatsHud {
     pub(super) fn new() -> Self {
         Self {
             enabled: false,
+            mic_live: false,
             window_size: PhysicalSize::new(0, 0),
             scale_factor: 1.0,
             sample: None,
@@ -492,8 +496,16 @@ impl StatsHud {
         self.sync();
     }
 
+    /// Keep a live microphone visible in fullscreen even with stats hidden.
+    pub(super) fn set_mic_live(&mut self, live: bool) {
+        if self.mic_live != live {
+            self.mic_live = live;
+            self.sync();
+        }
+    }
+
     pub(super) fn raise(&mut self) {
-        if self.enabled {
+        if self.enabled || self.mic_live {
             self.sync();
         }
     }
@@ -502,16 +514,23 @@ impl StatsHud {
         let Some(surface) = self.surface.as_mut() else {
             return;
         };
-        if !self.enabled {
+        if !self.enabled && !self.mic_live {
             if let Err(e) = surface.hide() {
                 log::debug!("could not hide stats HUD overlay: {e:#}");
             }
             return;
         }
-        let lines = match self.sample.as_ref() {
-            Some(sample) => format_lines(sample),
-            None => vec!["STATS HUD (WAITING FOR SAMPLE)".into()],
+        let mut lines = match (self.enabled, self.sample.as_ref()) {
+            (true, Some(sample)) => format_lines(sample),
+            (true, None) => vec!["STATS HUD (WAITING FOR SAMPLE)".into()],
+            (false, _) => vec![],
         };
+        if self.mic_live {
+            lines.insert(0, "MIC ON".into());
+            if hud_rect(self.window_size, self.scale_factor, &lines).is_none() {
+                lines.truncate(1);
+            }
+        }
         let Some(rect) = hud_rect(self.window_size, self.scale_factor, &lines) else {
             let _ = surface.hide();
             return;

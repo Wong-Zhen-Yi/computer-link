@@ -150,7 +150,7 @@ fn percent_to_pwm(percent: u8) -> u8 {
 
 /// Dynamic NVML loader shared by Linux (`libnvidia-ml.so.1`) and Windows (`nvml.dll`).
 #[cfg(any(target_os = "linux", windows))]
-mod nvml {
+pub(crate) mod nvml {
     use std::ffi::{CStr, c_char, c_int, c_uint, c_void};
     use std::ptr::null_mut;
 
@@ -163,6 +163,24 @@ mod nvml {
     const NVML_FAN_POLICY_MANUAL: c_uint = 1;
 
     type NvmlDevice = *mut c_void;
+
+    #[repr(C)]
+    #[derive(Default)]
+    struct Utilization {
+        gpu: c_uint,
+        memory: c_uint,
+    }
+    #[repr(C)]
+    #[derive(Default)]
+    struct Memory {
+        total: u64,
+        free: u64,
+        used: u64,
+    }
+    type ReadUtil = unsafe extern "C" fn(NvmlDevice, *mut Utilization) -> c_int;
+    type ReadMemory = unsafe extern "C" fn(NvmlDevice, *mut Memory) -> c_int;
+    type ReadTemp = unsafe extern "C" fn(NvmlDevice, c_uint, *mut c_uint) -> c_int;
+    type ReadPower = unsafe extern "C" fn(NvmlDevice, *mut c_uint) -> c_int;
 
     type InitFn = unsafe extern "C" fn() -> c_int;
     type ShutdownFn = unsafe extern "C" fn() -> c_int;
@@ -198,6 +216,10 @@ mod nvml {
         /// is not called per poll; repeated NVML init/shutdown+unload cycles on
         /// Linux leak an `eventfd2(0, EFD_CLOEXEC)` descriptor on every call.
         _handle: *mut c_void,
+        utilization: Option<ReadUtil>,
+        memory: Option<ReadMemory>,
+        temperature: Option<ReadTemp>,
+        power: Option<ReadPower>,
         device_count: DeviceCountFn,
         device_by_index: DeviceByIndexFn,
         device_name: Option<DeviceNameFn>,
@@ -259,6 +281,10 @@ mod nvml {
                     _handle: handle,
                     device_count,
                     device_by_index,
+                    utilization: load_sym(handle, c"nvmlDeviceGetUtilizationRates"),
+                    memory: load_sym(handle, c"nvmlDeviceGetMemoryInfo"),
+                    temperature: load_sym(handle, c"nvmlDeviceGetTemperature"),
+                    power: load_sym(handle, c"nvmlDeviceGetPowerUsage"),
                     device_name: load_sym(handle, c"nvmlDeviceGetName"),
                     num_fans: load_sym(handle, c"nvmlDeviceGetNumFans"),
                     get_fan_speed_v2: load_sym(handle, c"nvmlDeviceGetFanSpeed_v2"),
@@ -280,6 +306,10 @@ mod nvml {
         }
 
         fn name(&self, dev: NvmlDevice, gpu: u32) -> String {
+            short_gpu_name(&self.full_name(dev, gpu))
+        }
+
+        fn full_name(&self, dev: NvmlDevice, gpu: u32) -> String {
             if let Some(func) = self.device_name {
                 let mut buf = [0 as c_char; 96];
                 // SAFETY: `buf` is writable for 96 bytes.
@@ -290,7 +320,7 @@ mod nvml {
                         .trim()
                         .to_owned();
                     if !text.is_empty() {
-                        return short_gpu_name(&text);
+                        return text;
                     }
                 }
             }
@@ -303,6 +333,48 @@ mod nvml {
             .or_else(|| name.strip_prefix("NVIDIA "))
             .unwrap_or(name)
             .to_owned()
+    }
+
+    /// NVML reports memory in bytes and power in milliwatts. A missing
+    /// sensor does not invalidate the other readings on that adapter.
+    pub(crate) fn readings() -> Vec<crate::hardware::Gpu> {
+        let Some(lib) = Lib::get() else { return vec![] };
+        let mut count = 0;
+        // SAFETY: pointers are the matching NVML v1 output layouts, devices
+        // belong to the process-wide library, sensor 0 is the GPU itself.
+        unsafe {
+            if (lib.device_count)(&mut count) != NVML_SUCCESS {
+                return vec![];
+            }
+            (0..count.min(32))
+                .filter_map(|i| {
+                    let dev = lib.device(i)?;
+                    let mut util = Utilization::default();
+                    let mut mem = Memory::default();
+                    let (mut temp, mut mw) = (0, 0);
+                    let memory = lib
+                        .memory
+                        .is_some_and(|get| get(dev, &mut mem) == NVML_SUCCESS);
+                    Some(crate::hardware::Gpu {
+                        name: lib.full_name(dev, i),
+                        percent: lib
+                            .utilization
+                            .filter(|get| get(dev, &mut util) == NVML_SUCCESS)
+                            .map(|_| util.gpu.min(100) as u8),
+                        celsius: lib
+                            .temperature
+                            .filter(|get| get(dev, 0, &mut temp) == NVML_SUCCESS)
+                            .and_then(|_| u8::try_from(temp).ok()),
+                        memory_total: memory.then_some(mem.total),
+                        memory_used: memory.then_some(mem.used),
+                        watts: lib
+                            .power
+                            .filter(|get| get(dev, &mut mw) == NVML_SUCCESS && mw < 2_000_000)
+                            .map(|_| f64::from(mw) / 1000.0),
+                    })
+                })
+                .collect()
+        }
     }
 
     pub(super) fn list() -> Vec<HostFanControl> {

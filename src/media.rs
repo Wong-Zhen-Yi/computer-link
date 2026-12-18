@@ -15,6 +15,10 @@ use gstreamer::prelude::*;
 use crate::profile::PathHint;
 use crate::profile::{EncoderPolicy, EncoderTier, Profile};
 
+pub mod bundle;
+#[cfg(target_os = "macos")]
+mod desktop_audio;
+
 pub fn init() -> Result<()> {
     gst::init().context("could not start GStreamer; is it installed?")?;
     #[cfg(target_os = "linux")]
@@ -531,7 +535,7 @@ fn x11_capture() -> &'static str {
     unreachable!("only Linux captures X11")
 }
 
-/// The screen as one JPEG a second into an appsink named `sink`, scaled down
+/// The screen as one RGB frame a second into an appsink named `sink`, scaled down
 /// to `max_width` when wider. 4:4:4 chroma keeps coloured text sharp.
 pub fn host_preview(max_width: u32) -> String {
     let src = if cfg!(target_os = "windows") {
@@ -550,8 +554,8 @@ pub fn host_preview(max_width: u32) -> String {
     };
     format!(
         "{src} ! videoscale method=lanczos ! videoconvert \
-         ! video/x-raw,format=Y444,width=[1,{max_width}],pixel-aspect-ratio=1/1 \
-         ! jpegenc quality=92 ! appsink name=sink sync=false max-buffers=1 drop=true"
+         ! video/x-raw,format=RGB,width=[1,{max_width}],pixel-aspect-ratio=1/1 \
+         ! appsink name=sink sync=false max-buffers=1 drop=true"
     )
 }
 
@@ -847,9 +851,8 @@ pub fn apply(el: &gst::Element, props: &[(&'static str, String)]) -> Vec<&'stati
 }
 
 /// Captures what the computer is playing (not the microphone) as Opus.
-/// On macOS, uses an installed loopback audio device (such as BlackHole or
-/// Loopback) or `COMPUTER_LINK_MACOS_AUDIO_DEVICE`, returning `None` when none
-/// is available so the microphone is never captured by mistake.
+/// macOS uses ScreenCaptureKit by default, with an explicit device override
+/// and a loopback-only fallback for older systems.
 pub fn host_audio(profile: Profile) -> Option<String> {
     let (buffer_us, period_us) = profile.audio_device_us();
     let src = if cfg!(target_os = "windows") {
@@ -894,6 +897,11 @@ fn is_macos_loopback_device(name: &str) -> bool {
 
 #[cfg(target_os = "macos")]
 fn macos_loopback_audio_source(buffer_us: u64, period_us: u64) -> Option<String> {
+    if std::env::var("COMPUTER_LINK_MACOS_AUDIO_DEVICE").map_or(true, |s| s.trim().is_empty())
+        && desktop_audio::supported()
+    {
+        return Some("appsrc name=desktop_audio is-live=true format=time do-timestamp=true max-buffers=4 leaky-type=downstream caps=audio/x-raw,format=F32LE,rate=48000,channels=2,layout=interleaved".into());
+    }
     if !available("osxaudiosrc") {
         return None;
     }
@@ -919,18 +927,27 @@ fn macos_loopback_audio_source(buffer_us: u64, period_us: u64) -> Option<String>
     let device = monitor
         .devices()
         .into_iter()
-        .find(|d| is_macos_loopback_device(&d.display_name()));
+        .filter(|d| is_macos_loopback_device(&d.display_name()))
+        .min_by_key(|d| d.display_name().eq_ignore_ascii_case("VB-Cable"));
     monitor.stop();
-    let props = device?.properties()?;
+    let device = device?;
+    // Keep existing desktop capture when VB-CABLE is the only loopback.
+    // Silence the return path while that cable carries the viewer's mic.
+    let gate = if device.display_name().eq_ignore_ascii_case("VB-Cable") {
+        " ! volume name=mic_return"
+    } else {
+        ""
+    };
+    let props = device.properties()?;
     if let Ok(uid) = props.get::<String>("unique-id") {
         let escaped = uid.replace('\\', "\\\\").replace('"', "\\\"");
         return Some(format!(
-            "osxaudiosrc unique-id=\"{escaped}\" buffer-time={buffer_us} latency-time={period_us}"
+            "osxaudiosrc unique-id=\"{escaped}\" buffer-time={buffer_us} latency-time={period_us}{gate}"
         ));
     }
     if let Ok(id) = props.get::<i32>("device") {
         return Some(format!(
-            "osxaudiosrc device={id} buffer-time={buffer_us} latency-time={period_us}"
+            "osxaudiosrc device={id} buffer-time={buffer_us} latency-time={period_us}{gate}"
         ));
     }
     None
@@ -1295,6 +1312,8 @@ pub fn set(el: &gst::Element, prop: &str, value: &str) -> bool {
 
 /// A running pipeline. Dropping it stops the pipeline.
 pub struct Pipe {
+    #[cfg(target_os = "macos")]
+    desktop_audio: Option<desktop_audio::Capture>,
     pub pipeline: gst::Pipeline,
     stop: Arc<AtomicBool>,
     watcher: Option<JoinHandle<()>>,
@@ -1311,6 +1330,8 @@ impl Pipe {
             pipeline,
             stop: Arc::new(AtomicBool::new(false)),
             watcher: None,
+            #[cfg(target_os = "macos")]
+            desktop_audio: None,
         })
     }
 
@@ -1354,12 +1375,18 @@ impl Pipe {
         self.pipeline
             .set_state(gst::State::Playing)
             .with_context(|| format!("{label} pipeline would not start"))?;
+        #[cfg(target_os = "macos")]
+        if let Some(src) = self.pipeline.by_name("desktop_audio") {
+            self.desktop_audio = Some(desktop_audio::Capture::start(src)?);
+        }
         Ok(())
     }
 }
 
 impl Drop for Pipe {
     fn drop(&mut self) {
+        #[cfg(target_os = "macos")]
+        drop(self.desktop_audio.take());
         self.stop.store(true, Ordering::Relaxed);
         if let Some(bus) = self.pipeline.bus() {
             // Wake `bus.timed_pop` immediately instead of waiting out its poll timeout.

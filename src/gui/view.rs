@@ -2033,6 +2033,19 @@ impl Gui {
                         // Mute for this launcher's viewer. Show is the primary when live.
                         if let Some(i) = live {
                             let status = self.sessions[i].proc.status();
+                            if let Some(mic) = &status.microphone {
+                                use crate::events::Microphone;
+                                let (label, hint, active) = match mic {
+                                    Microphone::Off => ("Share mic", "Send your default microphone to this computer (Ctrl+Alt+I)", false),
+                                    Microphone::Starting => ("Cancel mic", "Waiting for the microphone", true),
+                                    Microphone::Live => ("Stop mic", "Your microphone is live. Stop sharing (Ctrl+Alt+I)", true),
+                                    Microphone::Failed(why) => ("Retry mic", why.as_str(), false),
+                                };
+                                let kind = if active { Kind::Danger } else { Kind::Normal };
+                                if ui.add(Button::new(label).kind(kind).height(32.0)).on_hover_text(hint).clicked() {
+                                    self.sessions[i].proc.command(if active { "mic-off" } else { "mic-on" });
+                                }
+                            }
                             if status.audio {
                                 let label = if status.muted { "Unmute" } else { "Mute" };
                                 if ui
