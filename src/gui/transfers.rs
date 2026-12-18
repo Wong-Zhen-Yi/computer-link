@@ -1,6 +1,6 @@
 //! The Transfers tab inside the Screen card.
 //!
-//! Defaults to the selection-first LocalSend-style send flow (Selection card,
+//! Defaults to the selection-first LocalSend-style send flow (file list,
 //! drop-to-select with overlay, single target device row with inline progress),
 //! while keeping the classic detailed drop-zone view available in Settings.
 
@@ -83,7 +83,6 @@ enum ClipboardPayload {
 #[derive(Default)]
 pub(super) struct TransferSelection {
     pub(super) items: Vec<SelectedItem>,
-    pub(super) editing: bool,
     pub(super) clipboard: ClipboardKind,
     clipboard_probe: BgTask<ClipboardKind>,
     last_clipboard_probe: Option<Instant>,
@@ -164,9 +163,6 @@ impl TransferSelection {
             if removed.temp_file {
                 let _ = std::fs::remove_file(&removed.path);
             }
-            if self.items.is_empty() {
-                self.editing = false;
-            }
         }
     }
 
@@ -178,7 +174,6 @@ impl TransferSelection {
             }
         }
         self.size_jobs.clear();
-        self.editing = false;
     }
 
     /// Clears the selection after handing paths off to a running `cl send`
@@ -186,7 +181,6 @@ impl TransferSelection {
     pub(super) fn clear_after_send(&mut self) {
         self.items.clear();
         self.size_jobs.clear();
-        self.editing = false;
     }
 
     fn total_size(&self) -> (u64, bool) {
@@ -351,7 +345,6 @@ enum TransferAction {
     PasteClipboard,
     RemoveItem(usize),
     ClearSelection,
-    ToggleEdit,
     ConfirmSend,
     WakeTarget,
     OpenReceived(PathBuf),
@@ -434,29 +427,28 @@ impl Gui {
         };
         let hosting_local = self.host.active();
 
-        // Compact top bar: two-pane browser, (quick-send in Detailed mode), speed limit, active badge.
-        egui::Frame::new()
-            .inner_margin(Margin::symmetric(12, 8))
-            .show(ui, |ui| {
-                ui.horizontal_wrapped(|ui| {
-                    ui.spacing_mut().item_spacing = vec2(8.0, 6.0);
-                    if ui
-                        .add_enabled(
-                            reachable,
-                            Button::new("Browse and sync files")
-                                .icon(Icon::Folder)
-                                .kind(Kind::Outline)
-                                .height(26.0),
-                        )
-                        .on_hover_text(
-                            "Open the two-pane file browser to browse, get, or sync folders",
-                        )
-                        .on_disabled_hover_text(&disabled_reason)
-                        .clicked()
-                    {
-                        action = Some(TransferAction::OpenTwoPane);
-                    }
-                    if detailed {
+        if detailed {
+            egui::Frame::new()
+                .inner_margin(Margin::symmetric(12, 8))
+                .show(ui, |ui| {
+                    ui.horizontal_wrapped(|ui| {
+                        ui.spacing_mut().item_spacing = vec2(8.0, 6.0);
+                        if ui
+                            .add_enabled(
+                                reachable,
+                                Button::new("Browse and sync files")
+                                    .icon(Icon::Folder)
+                                    .kind(Kind::Outline)
+                                    .height(26.0),
+                            )
+                            .on_hover_text(
+                                "Open the two-pane file browser to browse, get, or sync folders",
+                            )
+                            .on_disabled_hover_text(&disabled_reason)
+                            .clicked()
+                        {
+                            action = Some(TransferAction::OpenTwoPane);
+                        }
                         if ui
                             .add_enabled(
                                 reachable && !picking,
@@ -485,26 +477,26 @@ impl Gui {
                         {
                             action = Some(TransferAction::PickFolder);
                         }
-                    }
-                    super::files::speed_limit_button(
-                        ui,
-                        &mut self.transfer_speed_limit_mbps,
-                        &mut self.speed_limit_input,
-                    );
-                    if active > 0 {
-                        ui.horizontal(|ui| {
-                            ui.spacing_mut().item_spacing.x = 4.0;
-                            widgets::icon(ui, Icon::Upload, 14.0, theme::MUTED);
-                            ui.label(
-                                RichText::new(format!("{active} active"))
-                                    .font(theme::mono(11.5))
-                                    .color(theme::MUTED),
-                            );
-                        });
-                    }
+                        super::files::speed_limit_button(
+                            ui,
+                            &mut self.transfer_speed_limit_mbps,
+                            &mut self.speed_limit_input,
+                        );
+                        if active > 0 {
+                            ui.horizontal(|ui| {
+                                ui.spacing_mut().item_spacing.x = 4.0;
+                                widgets::icon(ui, Icon::Upload, 14.0, theme::MUTED);
+                                ui.label(
+                                    RichText::new(format!("{active} active"))
+                                        .font(theme::mono(11.5))
+                                        .color(theme::MUTED),
+                                );
+                            });
+                        }
+                    });
                 });
-            });
-        widgets::rule(ui);
+            widgets::rule(ui);
+        }
 
         let send_dest = self.send_folders.get(&target).cloned();
         let route_name = route_label(self.route_to(&target));
@@ -638,19 +630,11 @@ impl Gui {
                     egui::Frame::new()
                         .inner_margin(Margin::same(14))
                         .show(ui, |ui| {
-                            // 1. Selection card (empty outline buttons or staged summary + strip).
                             if let Some(a) = selection_card(ui, &self.transfer_selection, picking) {
                                 action = Some(a);
                             }
 
                             ui.add_space(10.0);
-
-                            // 2. Drop zone (adds dropped paths to the selection).
-                            drop_zone_strip(ui, os_hovering, !self.transfer_selection.is_empty());
-
-                            ui.add_space(14.0);
-
-                            // 3. Single target device row (sidebar's selected computer) + inline progress.
                             ui.label(
                                 RichText::new("Send to")
                                     .font(theme::semibold(12.5))
@@ -666,7 +650,6 @@ impl Gui {
                                 wakeable,
                                 &disabled_reason,
                                 send_dest.as_deref(),
-                                route_name,
                                 self.transfer_selection.items.len(),
                                 &mut self.sessions,
                                 &target_session_indices,
@@ -678,22 +661,30 @@ impl Gui {
                                 dismiss_session = target_dismiss;
                             }
 
-                            // Same-network, no-overwrite, and resume hint under the target row.
                             ui.add_space(6.0);
-                            ui.add(
-                                egui::Label::new(
-                                    RichText::new(
-                                        "Direct LAN first (Tailscale fallback) · Existing files \
-                                         are never overwritten (numbered copies) · Stop and resume \
-                                         supported.",
-                                    )
-                                    .font(theme::regular(11.5))
-                                    .color(theme::MUTED),
-                                )
-                                .wrap(),
-                            );
+                            ui.horizontal_wrapped(|ui| {
+                                let browse = Button::new("Browse and sync files").icon(Icon::Folder).kind(Kind::Ghost);
+                                let gap = (ui.available_width() - browse.width(ui)
+                                    - widgets::text_width(ui, &format!("Route: {route_name}"), theme::regular(12.5))
+                                    - widgets::text_width(ui, &format!("Speed: {speed_name}"), theme::regular(12.5))
+                                    - 76.0).max(0.0);
+                                if ui.add_enabled(reachable, browse)
+                                    .on_disabled_hover_text(&disabled_reason)
+                                    .on_hover_text("Browse, get, or sync folders side by side")
+                                    .clicked() {
+                                    action = Some(TransferAction::OpenTwoPane);
+                                }
+                                ui.add_space(gap);
+                                let route = ui.add(Button::new(&format!("Route: {route_name}")).kind(Kind::Ghost));
+                                egui::Popup::menu(&route).show(|ui| {
+                                    ui.set_max_width(250.0);
+                                    ui.label("Set the route under Connect over. Auto tries LAN first, then Tailscale.");
+                                    ui.separator();
+                                    ui.label("Send keeps existing files and numbers copies. You can stop and resume transfers.");
+                                });
+                                super::files::speed_limit_button(ui, &mut self.transfer_speed_limit_mbps, &mut self.speed_limit_input);
+                            });
 
-                            // 4. Other active transfers (other devices, pulls, incoming host transfers).
                             if !other_session_indices.is_empty() || !host_transfers.is_empty() {
                                 ui.add_space(12.0);
                                 ui.label(
@@ -733,19 +724,8 @@ impl Gui {
 
                             ui.add_space(12.0);
 
-                            // 5. Destination card and Received-folder card.
-                            if let Some(a) = destination_cards(
-                                ui,
-                                me,
-                                &target,
-                                reachable,
-                                hosting_local,
-                                picking,
-                                send_dest.as_deref(),
-                                route_name,
-                                &speed_name,
-                                received_dir.as_ref(),
-                            ) {
+                            widgets::rule(ui);
+                            if let Some(a) = received_row(ui, hosting_local, picking, received_dir.as_deref()) {
                                 action = Some(a);
                             }
                         });
@@ -769,9 +749,6 @@ impl Gui {
             }
             Some(TransferAction::ClearSelection) => {
                 self.transfer_selection.clear();
-            }
-            Some(TransferAction::ToggleEdit) => {
-                self.transfer_selection.editing = !self.transfer_selection.editing;
             }
             Some(TransferAction::ConfirmSend) => {
                 if reachable && !self.transfer_selection.is_empty() {
@@ -810,297 +787,268 @@ impl Gui {
     }
 }
 
+fn item_count(n: usize) -> String {
+    format!("{n} {}", if n == 1 { "item" } else { "items" })
+}
+
 fn selection_card(
     ui: &mut Ui,
     selection: &TransferSelection,
     picking: bool,
 ) -> Option<TransferAction> {
     let mut action = None;
-    let width = ui.available_width();
-
-    egui::Frame::new()
-        .fill(theme::PANEL)
-        .stroke(Stroke::new(1.0, theme::LINE))
-        .corner_radius(CornerRadius::same(10))
-        .inner_margin(Margin::symmetric(14, 12))
-        .show(ui, |ui| {
-            ui.set_min_width((width - 28.0).max(0.0));
-
-            if selection.is_empty() {
-                ui.label(
-                    RichText::new("Selection")
-                        .font(theme::semibold(13.5))
-                        .color(theme::TEXT),
-                );
-                ui.add_space(10.0);
-                ui.horizontal_wrapped(|ui| {
-                    ui.spacing_mut().item_spacing = vec2(8.0, 8.0);
-                    if ui
-                        .add_enabled(
-                            !picking,
-                            Button::new("Send files…")
-                                .icon(Icon::File)
-                                .kind(Kind::Outline)
-                                .height(30.0),
-                        )
-                        .on_hover_text("Choose one or more files to add to your selection")
-                        .clicked()
-                    {
-                        action = Some(TransferAction::PickFiles);
-                    }
-                    if ui
-                        .add_enabled(
-                            !picking,
-                            Button::new("Send folder…")
-                                .icon(Icon::Folder)
-                                .kind(Kind::Outline)
-                                .height(30.0),
-                        )
-                        .on_hover_text("Choose a folder to add to your selection")
-                        .clicked()
-                    {
-                        action = Some(TransferAction::PickFolder);
-                    }
-                    if selection.clipboard != ClipboardKind::None {
-                        let paste_tip = match selection.clipboard {
-                            ClipboardKind::Files(1) => "Add the copied file from your clipboard",
-                            ClipboardKind::Files(_) => "Add copied files from your clipboard",
-                            ClipboardKind::Text => {
-                                "Add clipboard text as a small text file in your selection"
-                            }
-                            ClipboardKind::None => "",
-                        };
-                        if ui
-                            .add_enabled(
-                                !selection.paste_job.is_running(),
-                                Button::new("Paste")
-                                    .icon(Icon::File)
-                                    .kind(Kind::Outline)
-                                    .height(30.0),
-                            )
-                            .on_hover_text(paste_tip)
-                            .clicked()
-                        {
-                            action = Some(TransferAction::PasteClipboard);
-                        }
-                    }
-                });
-            } else {
-                let count = selection.items.len();
-                let size_text = selection.size_label();
-
-                ui.horizontal(|ui| {
-                    ui.vertical(|ui| {
-                        ui.label(
-                            RichText::new("Selection")
-                                .font(theme::semibold(13.5))
-                                .color(theme::TEXT),
-                        );
-                        ui.add_space(2.0);
-                        ui.horizontal(|ui| {
-                            ui.spacing_mut().item_spacing.x = 12.0;
-                            ui.label(
-                                RichText::new(format!("Files: {count}"))
-                                    .font(theme::mono(11.5))
-                                    .color(theme::MUTED),
-                            );
-                            ui.label(
-                                RichText::new(format!("Size: {size_text}"))
-                                    .font(theme::mono(11.5))
-                                    .color(theme::MUTED),
-                            );
-                        });
-                    });
-
-                    ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                        ui.spacing_mut().item_spacing.x = 6.0;
-                        if ui
-                            .add(
-                                Button::new("")
-                                    .icon(Icon::Close)
-                                    .kind(Kind::Ghost)
-                                    .height(26.0),
-                            )
-                            .on_hover_text("Clear selection")
-                            .clicked()
-                        {
-                            action = Some(TransferAction::ClearSelection);
-                        }
-
-                        let add_btn = ui
-                            .add_enabled(
-                                !picking,
-                                Button::new("Add").kind(Kind::Outline).height(26.0),
-                            )
-                            .on_hover_text("Add more files, a folder, or clipboard contents");
-                        egui::Popup::menu(&add_btn).show(|ui| {
-                            ui.set_min_width(150.0);
-                            if ui.button("Send files…").clicked() {
-                                action = Some(TransferAction::PickFiles);
-                                ui.close();
-                            }
-                            if ui.button("Send folder…").clicked() {
-                                action = Some(TransferAction::PickFolder);
-                                ui.close();
-                            }
-                            if selection.clipboard != ClipboardKind::None
-                                && ui.button("Paste").clicked()
-                            {
-                                action = Some(TransferAction::PasteClipboard);
-                                ui.close();
-                            }
-                        });
-
-                        let edit_label = if selection.editing { "Done" } else { "Edit" };
-                        let edit_kind = if selection.editing {
-                            Kind::Normal
-                        } else {
-                            Kind::Ghost
-                        };
-                        if ui
-                            .add(Button::new(edit_label).kind(edit_kind).height(26.0))
-                            .on_hover_text("Remove individual items from the selection")
-                            .clicked()
-                        {
-                            action = Some(TransferAction::ToggleEdit);
-                        }
-                    });
-                });
-
-                ui.add_space(10.0);
-
-                // Horizontal strip of selected file/folder chips.
-                egui::ScrollArea::horizontal()
-                    .id_salt("transfer_selection_strip")
-                    .auto_shrink([false, true])
-                    .show(ui, |ui| {
-                        ui.horizontal(|ui| {
-                            ui.spacing_mut().item_spacing.x = 8.0;
-                            for (idx, item) in selection.items.iter().enumerate() {
-                                if selection_item_chip(ui, item, selection.editing) {
-                                    action = Some(TransferAction::RemoveItem(idx));
-                                }
-                            }
-                        });
-                    });
+    let empty = selection.is_empty();
+    let paste = selection.clipboard != ClipboardKind::None;
+    let pickers = |ui: &mut Ui, action: &mut Option<TransferAction>| {
+        let mut pick = |label, icon, enabled, choice, hint| {
+            if ui
+                .add_enabled(
+                    enabled,
+                    Button::new(label).icon(icon).height(32.0).kind(if empty {
+                        Kind::Normal
+                    } else {
+                        Kind::Ghost
+                    }),
+                )
+                .on_hover_text(hint)
+                .clicked()
+            {
+                *action = Some(choice);
+                if !empty {
+                    ui.close();
+                }
             }
-        });
+        };
+        pick(
+            "Files",
+            Icon::File,
+            !picking,
+            TransferAction::PickFiles,
+            "Add one or more files",
+        );
+        pick(
+            "Folder",
+            Icon::Folder,
+            !picking,
+            TransferAction::PickFolder,
+            "Add a folder",
+        );
+        if paste {
+            pick(
+                "Paste",
+                Icon::Clipboard,
+                !selection.paste_job.is_running(),
+                TransferAction::PasteClipboard,
+                if selection.clipboard == ClipboardKind::Text {
+                    "Add clipboard text as a text file"
+                } else {
+                    "Add copied files"
+                },
+            );
+        }
+    };
+    let frame = egui::Frame::new()
+        .fill(theme::PANEL)
+        .corner_radius(CornerRadius::same(10));
+    if empty {
+        let response = frame
+            .inner_margin(Margin::symmetric(10, 24))
+            .show(ui, |ui| {
+                ui.vertical_centered(|ui| {
+                    widgets::icon(ui, Icon::File, 28.0, theme::ACCENT);
+                    ui.label(
+                        RichText::new("Drop files or folders here").font(theme::semibold(14.0)),
+                    );
+                    ui.add_space(6.0);
+                    let width = ["Files", "Folder", "Paste"]
+                        .iter()
+                        .take(if paste { 3 } else { 2 })
+                        .map(|name| Button::new(name).icon(Icon::File).width(ui))
+                        .sum::<f32>()
+                        + ui.spacing().item_spacing.x * if paste { 2.0 } else { 1.0 };
+                    if width <= ui.available_width() {
+                        ui.allocate_ui_with_layout(
+                            vec2(width, 32.0),
+                            Layout::left_to_right(Align::Center),
+                            |ui| pickers(ui, &mut action),
+                        );
+                    } else {
+                        pickers(ui, &mut action);
+                    }
+                });
+            })
+            .response;
+        paint_dashed_rect(
+            ui.painter(),
+            response.rect.shrink(0.5),
+            10.0,
+            Stroke::new(1.0, theme::CONTROL_BORDER),
+        );
+        return action;
+    }
 
+    let count = selection.items.len();
+    let summary = item_count(count);
+    let size = selection.size_label();
+    ui.horizontal_wrapped(|ui| {
+        ui.label(RichText::new(&summary).font(theme::semibold(14.0)));
+        ui.label(RichText::new(&size).color(theme::MUTED));
+        let clear = Button::new("Clear").kind(Kind::Ghost);
+        let add = Button::new("Add items").icon(Icon::Plus);
+        let gap = ui.available_size_before_wrap().x
+            - clear.width(ui)
+            - add.width(ui)
+            - ui.spacing().item_spacing.x;
+        if gap > 0.0 {
+            ui.add_space(gap);
+        }
+        if ui.add(clear).on_hover_text("Clear selection").clicked() {
+            action = Some(TransferAction::ClearSelection);
+        }
+        let response = ui
+            .add_enabled(!picking, add)
+            .on_hover_text("Add more items or drop them anywhere in Transfers");
+        egui::Popup::menu(&response).show(|ui| pickers(ui, &mut action));
+    });
+
+    frame
+        .stroke(Stroke::new(1.0, theme::LINE))
+        .inner_margin(Margin::symmetric(12, 2))
+        .show(ui, |ui| {
+            ui.spacing_mut().item_spacing.y = 0.0;
+            egui::ScrollArea::vertical()
+                .id_salt("transfer_selection_list")
+                .max_height(4.0 * 40.0)
+                .auto_shrink([false, true])
+                .show_rows(ui, 40.0, count, |ui, range| {
+                    for idx in range {
+                        let item = &selection.items[idx];
+                        let (row, response) = widgets::row(ui, 40.0, egui::Sense::hover());
+                        if idx > 0 {
+                            ui.painter().hline(
+                                row.x_range(),
+                                row.top(),
+                                Stroke::new(1.0, theme::LINE),
+                            );
+                        }
+                        let (icon, color) = if item.is_dir {
+                            (Icon::Folder, theme::ACCENT)
+                        } else {
+                            (Icon::File, theme::MUTED)
+                        };
+                        widgets::paint_icon(
+                            ui.painter(),
+                            Rect::from_center_size(
+                                row.left_center() + vec2(9.0, 0.0),
+                                Vec2::splat(18.0),
+                            ),
+                            icon,
+                            color,
+                        );
+                        let remove = Rect::from_center_size(
+                            row.right_center() - vec2(14.0, 0.0),
+                            Vec2::splat(28.0),
+                        );
+                        let size = item
+                            .size
+                            .map(crate::transfer::size)
+                            .unwrap_or_else(|| "Calculating…".to_owned());
+                        let size_rect = widgets::text(
+                            ui.painter(),
+                            remove.left_center() - vec2(10.0, 0.0),
+                            Align2::RIGHT_CENTER,
+                            size,
+                            theme::regular(12.0),
+                            theme::MUTED,
+                            row.width() * 0.35,
+                        );
+                        let name = row.left_center() + vec2(28.0, 0.0);
+                        widgets::text(
+                            ui.painter(),
+                            name,
+                            Align2::LEFT_CENTER,
+                            &item.name,
+                            theme::regular(13.0),
+                            theme::TEXT,
+                            size_rect.left() - name.x - 8.0,
+                        );
+                        response.on_hover_text(item.path.display().to_string());
+                        if widgets::place(
+                            ui,
+                            remove,
+                            Button::icon_only(Icon::Close, &format!("Remove {}", item.name)),
+                        )
+                        .clicked()
+                        {
+                            action = Some(TransferAction::RemoveItem(idx));
+                        }
+                    }
+                });
+        });
     action
 }
 
-fn selection_item_chip(ui: &mut Ui, item: &SelectedItem, editing: bool) -> bool {
-    let mut remove = false;
-    let icon = if item.is_dir {
-        Icon::Folder
-    } else {
-        Icon::File
-    };
-    let icon_color = if item.is_dir {
-        theme::ACCENT
-    } else {
-        theme::MUTED
-    };
-    let size_hint = item
-        .size
-        .map(crate::transfer::size)
-        .unwrap_or_else(|| "Calculating…".to_owned());
-    let hover = format!("{}\n{}", item.path.display(), size_hint);
-
-    let frame = egui::Frame::new()
-        .fill(theme::RAISED)
-        .stroke(Stroke::new(1.0, theme::LINE))
-        .corner_radius(CornerRadius::same(8))
-        .inner_margin(Margin::symmetric(10, 6))
-        .show(ui, |ui| {
-            ui.horizontal(|ui| {
-                ui.spacing_mut().item_spacing.x = 6.0;
-                widgets::icon(ui, icon, 14.0, icon_color);
-                ui.add(
-                    egui::Label::new(
-                        RichText::new(&item.name)
-                            .font(theme::regular(12.0))
-                            .color(theme::TEXT),
-                    )
-                    .truncate(),
-                );
-                if editing
-                    && ui
-                        .add(
-                            Button::new("")
-                                .icon(Icon::Close)
-                                .kind(Kind::Ghost)
-                                .height(20.0),
-                        )
-                        .on_hover_text(format!("Remove {}", item.name))
-                        .clicked()
-                {
-                    remove = true;
-                }
-            });
-        });
-    frame.response.on_hover_text(hover);
-    remove
-}
-
-fn drop_zone_strip(ui: &mut Ui, os_hovering: bool, compact: bool) {
-    let width = ui.available_width();
-    let min_h: f32 = if compact { 48.0 } else { 68.0 };
-    let border_color = if os_hovering {
-        theme::ACCENT
-    } else {
-        theme::CONTROL_BORDER
-    };
-    let fill = if os_hovering {
-        theme::ACCENT_SOFT
-    } else {
-        theme::PANEL
-    };
-
-    let response = egui::Frame::new()
-        .fill(fill)
-        .corner_radius(CornerRadius::same(10))
-        .inner_margin(Margin::symmetric(16, 12))
-        .show(ui, |ui| {
-            ui.set_min_width((width - 32.0).max(0.0));
-            ui.set_min_height((min_h - 24.0).max(24.0));
-            ui.horizontal(|ui| {
-                ui.spacing_mut().item_spacing.x = 10.0;
-                widgets::icon(
-                    ui,
-                    Icon::Update,
-                    18.0,
-                    if os_hovering {
-                        theme::ACCENT
-                    } else {
-                        theme::MUTED
-                    },
-                );
-                let text = if os_hovering {
-                    "Place items to share."
-                } else {
-                    "Drop files or folders here to add to your selection"
-                };
-                ui.add(
-                    egui::Label::new(RichText::new(text).font(theme::regular(12.5)).color(
-                        if os_hovering {
-                            theme::TEXT
-                        } else {
-                            theme::MUTED
-                        },
-                    ))
-                    .wrap(),
-                );
-            });
-        })
-        .response;
-
-    paint_dashed_rect(
-        ui.painter(),
-        response.rect.shrink(0.5),
-        10.0,
-        Stroke::new(if os_hovering { 1.8 } else { 1.1 }, border_color),
-    );
+fn received_row(
+    ui: &mut Ui,
+    hosting: bool,
+    picking: bool,
+    dir: Option<&Path>,
+) -> Option<TransferAction> {
+    let mut action = None;
+    ui.horizontal_wrapped(|ui| {
+        widgets::icon(ui, Icon::Update, 15.0, theme::MUTED);
+        ui.label(
+            RichText::new("Received on this computer")
+                .small()
+                .color(theme::MUTED),
+        );
+        let name = dir
+            .and_then(Path::file_name)
+            .and_then(|s| s.to_str())
+            .unwrap_or("Open folder");
+        let open = Button::new(name).icon(Icon::Folder).kind(Kind::Ghost);
+        let open = if open.width(ui) > 180.0 {
+            Button::new("Open folder")
+                .icon(Icon::Folder)
+                .kind(Kind::Ghost)
+        } else {
+            open
+        };
+        let change = Button::new("Change…").kind(Kind::Ghost);
+        let gap = ui.available_size_before_wrap().x
+            - open.width(ui)
+            - change.width(ui)
+            - ui.spacing().item_spacing.x;
+        if gap > 0.0 {
+            ui.add_space(gap);
+        }
+        if gap < 0.0 {
+            ui.end_row();
+        }
+        if let Some(path) = dir
+            && ui
+                .add(open)
+                .on_hover_text(path.display().to_string())
+                .clicked()
+        {
+            action = Some(TransferAction::OpenReceived(path.to_owned()));
+        }
+        if ui
+            .add_enabled(!picking, change)
+            .on_hover_text("Choose where incoming files are saved")
+            .clicked()
+        {
+            action = Some(TransferAction::PickReceived);
+        }
+    });
+    if !hosting
+        && ui
+            .add(Button::new("Start hosting to receive files").kind(Kind::Normal))
+            .clicked()
+    {
+        action = Some(TransferAction::StartLocalHosting);
+    }
+    action
 }
 
 fn paint_drop_to_select_overlay(ctx: &egui::Context) {
@@ -1129,7 +1077,7 @@ fn paint_drop_to_select_overlay(ctx: &egui::Context) {
         &painter,
         pos2(card.center().x, card.top() + 76.0),
         Align2::CENTER_CENTER,
-        "Place items to share.",
+        "Drop to add to selection",
         theme::semibold(14.5),
         theme::TEXT,
         card_w - 28.0,
@@ -1146,7 +1094,6 @@ fn target_device_card(
     wakeable: bool,
     disabled_reason: &str,
     send_dest: Option<&str>,
-    route_name: &str,
     selected_count: usize,
     sessions: &mut [super::Session],
     target_session_indices: &[usize],
@@ -1175,16 +1122,35 @@ fn target_device_card(
         .stroke(Stroke::new(1.0, theme::LINE))
         .corner_radius(CornerRadius::same(10))
         .show(ui, |ui| {
-            ui.set_min_width(width.max(0.0));
-
+            ui.set_width((width - 2.0).max(0.0));
             egui::Frame::new()
                 .inner_margin(Margin::symmetric(14, 12))
                 .show(ui, |ui| {
-                    ui.horizontal(|ui| {
+                    let send_label = if selected_count == 0 {
+                        "Send".to_owned()
+                    } else {
+                        format!("Send {}", item_count(selected_count))
+                    };
+                    let send = Button::new(&send_label)
+                        .icon(Icon::Upload)
+                        .kind(Kind::Primary)
+                        .height(34.0);
+                    let wake_label = format!("Wake {target}");
+                    let wake = Button::new(&wake_label).kind(Kind::Outline);
+                    let wake = if wake.width(ui) > ui.available_width() {
+                        Button::new("Wake").kind(Kind::Outline)
+                    } else {
+                        wake
+                    };
+                    let actions_w =
+                        send.width(ui) + if wakeable { wake.width(ui) + 10.0 } else { 0.0 };
+                    let stacked = ui.available_width() < 244.0 + actions_w;
+                    ui.horizontal_wrapped(|ui| {
+                        ui.spacing_mut().item_spacing.x = 10.0;
                         widgets::tile(
                             ui,
                             Icon::Monitor,
-                            34.0,
+                            40.0,
                             if reachable {
                                 theme::ACCENT_SOFT
                             } else {
@@ -1196,109 +1162,87 @@ fn target_device_card(
                                 theme::MUTED
                             },
                         );
-                        ui.add_space(6.0);
-
-                        let can_send = reachable && selected_count > 0;
-                        let send_label = if selected_count > 1 {
-                            format!("Send ({selected_count})")
-                        } else {
-                            "Send".to_owned()
-                        };
-                        let send_btn = Button::new(&send_label)
-                            .icon(Icon::Upload)
-                            .kind(Kind::Primary)
-                            .height(28.0);
-                        let send_w = send_btn.width(ui) + 12.0;
-                        let info_w = (ui.available_width() - send_w).max(120.0);
-
+                        let info_w = ui.available_size_before_wrap().x
+                            - if stacked { 0.0 } else { actions_w + 10.0 };
                         ui.allocate_ui_with_layout(
-                            vec2(info_w, 0.0),
+                            vec2(info_w, 40.0),
                             Layout::top_down(Align::Min),
                             |ui| {
+                                ui.set_width(info_w);
+                                ui.spacing_mut().item_spacing = vec2(6.0, 3.0);
+                                ui.spacing_mut().interact_size.y = 18.0;
                                 ui.horizontal_wrapped(|ui| {
-                                    ui.spacing_mut().item_spacing = vec2(8.0, 4.0);
-                                    ui.label(
-                                        RichText::new(device_name)
-                                            .font(theme::semibold(13.5))
-                                            .color(theme::TEXT),
-                                    );
-                                    ui.label(
-                                        RichText::new(state_label)
-                                            .font(theme::mono(11.0))
-                                            .color(state_color),
-                                    );
-                                    if reachable {
-                                        ui.label(
-                                            RichText::new(route_name)
-                                                .font(theme::mono(11.0))
-                                                .color(theme::MUTED),
-                                        );
-                                    }
-                                });
-                                ui.add_space(2.0);
-                                if reachable {
-                                    let default_dest = format!("{target}'s received-files folder");
-                                    let dest_label = send_dest.unwrap_or(&default_dest);
                                     ui.add(
                                         egui::Label::new(
-                                            RichText::new(format!("Saved to {dest_label}"))
-                                                .font(theme::regular(11.5))
-                                                .color(theme::MUTED),
+                                            RichText::new(device_name).font(theme::semibold(14.0)),
                                         )
                                         .truncate(),
                                     )
-                                    .on_hover_text(dest_label);
+                                    .on_hover_text(device_name);
+                                    widgets::dot(ui, state_color);
+                                    ui.label(
+                                        RichText::new(state_label).small().color(theme::MUTED),
+                                    );
+                                });
+                                if reachable {
+                                    let dest = send_dest.unwrap_or("Received files");
+                                    ui.horizontal(|ui| {
+                                        widgets::icon(ui, Icon::Folder, 15.0, theme::ACCENT);
+                                        if ui
+                                            .add(
+                                                egui::Label::new(
+                                                    RichText::new(dest)
+                                                        .font(theme::regular(12.5))
+                                                        .color(theme::ACCENT),
+                                                )
+                                                .truncate()
+                                                .sense(egui::Sense::click()),
+                                            )
+                                            .on_hover_cursor(egui::CursorIcon::PointingHand)
+                                            .on_hover_text(format!(
+                                                "Open {dest} on {target} in Files"
+                                            ))
+                                            .clicked()
+                                        {
+                                            action = Some(TransferAction::OpenTwoPane);
+                                        }
+                                    });
                                 } else {
-                                    ui.add(
-                                        egui::Label::new(
-                                            RichText::new(disabled_reason)
-                                                .font(theme::regular(11.5))
-                                                .color(theme::MUTED),
-                                        )
-                                        .wrap(),
+                                    ui.label(
+                                        RichText::new(disabled_reason).small().color(theme::MUTED),
                                     );
                                     if !local && !target.is_empty() && !wakeable {
-                                        ui.add(
-                                            egui::Label::new(
-                                                RichText::new(format!(
-                                                    "If {target} is asleep, wake it from Power."
-                                                ))
-                                                .font(theme::regular(11.0))
+                                        ui.label(
+                                            RichText::new("If asleep, wake it from Power.")
+                                                .small()
                                                 .color(theme::FAINT),
-                                            )
-                                            .wrap(),
                                         );
                                     }
                                 }
                             },
                         );
-
-                        ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                            ui.spacing_mut().item_spacing.x = 6.0;
-                            let disabled_tip = if !reachable {
-                                disabled_reason
-                            } else {
-                                "Select files or a folder first"
-                            };
-                            if ui
-                                .add_enabled(can_send, send_btn)
-                                .on_hover_text(format!("Send selected items to {target}"))
-                                .on_disabled_hover_text(disabled_tip)
+                        if wakeable
+                            && ui
+                                .add(wake)
+                                .on_hover_text("Send a Wake-on-LAN packet")
                                 .clicked()
-                            {
-                                action = Some(TransferAction::ConfirmSend);
-                            }
-                            if wakeable {
-                                let wake_label = format!("Wake {target}");
-                                if ui
-                                    .add(Button::new(&wake_label).kind(Kind::Outline).height(28.0))
-                                    .on_hover_text("Send the Wake-on-LAN packet saved under Power…")
-                                    .clicked()
-                                {
-                                    action = Some(TransferAction::WakeTarget);
-                                }
-                            }
-                        });
+                        {
+                            action = Some(TransferAction::WakeTarget);
+                        }
+                        if ui
+                            .add_enabled(reachable && selected_count > 0, send)
+                            .on_hover_text(format!(
+                                "Send to {target}. Existing files are kept and copies are numbered."
+                            ))
+                            .on_disabled_hover_text(if reachable {
+                                "Add files or a folder first"
+                            } else {
+                                disabled_reason
+                            })
+                            .clicked()
+                        {
+                            action = Some(TransferAction::ConfirmSend);
+                        }
                     });
                 });
 
@@ -1931,21 +1875,20 @@ mod tests {
     }
 
     #[test]
-    fn empty_selection_shows_picker_buttons_target_row_and_cards() {
+    fn empty_selection_combines_pickers_and_drop_zone_with_one_destination() {
         let (ctx, mut app) = new_transfers_app("wong2014-ms-7d14");
         let (texts, _) = run_transfers_frame(&ctx, &mut app, true, &[], Default::default());
         for expected in [
-            "Selection",
+            "Drop files or folders here",
             "Browse and sync files",
-            "Send files…",
-            "Send folder…",
+            "Files",
+            "Folder",
             "Send to",
             "wong2014-ms-7d14",
             "Hosting",
             "Send",
-            "Sending to wong2014-ms-7d14",
-            "Received on room-pc",
-            "Open folder",
+            "Received files",
+            "Received on this computer",
             "Change…",
         ] {
             assert!(
@@ -1953,6 +1896,8 @@ mod tests {
                 "empty Transfers tab should show {expected:?}; got {texts:?}"
             );
         }
+        assert!(!texts.iter().any(|text| text.starts_with("Sending to ")));
+        assert!(!texts.iter().any(|text| text == "Paste"));
         // Paste button appears when clipboard has text or files.
         app.transfer_selection.clipboard = ClipboardKind::Text;
         let (texts, _) = run_transfers_frame(&ctx, &mut app, true, &[], Default::default());
@@ -1993,7 +1938,7 @@ mod tests {
             },
         );
         assert!(
-            hover_texts.iter().any(|t| t == "Place items to share."),
+            hover_texts.iter().any(|t| t == "Drop to add to selection"),
             "hovering OS files should show overlay; got {hover_texts:?}"
         );
 
@@ -2017,18 +1962,79 @@ mod tests {
             "dropping files on Transfers tab must not start a transfer"
         );
         for expected in [
-            "Files: 2",
+            "2 items",
+            "2.0 KB",
+            "11 B",
             "report.pdf",
             "notes.txt",
-            "Add",
-            "Edit",
-            "Send (2)",
+            "Add items",
+            "Clear",
+            "Send 2 items",
         ] {
             assert!(
                 texts.iter().any(|text| text == expected),
                 "non-empty selection should show {expected:?}; got {texts:?}"
             );
         }
+    }
+
+    #[test]
+    fn another_drop_appends_a_folder_and_removing_one_row_keeps_the_rest() {
+        let dir = tempfile::tempdir().unwrap();
+        let file = dir.path().join("note.txt");
+        let folder = dir.path().join("photos");
+        std::fs::create_dir(&folder).unwrap();
+        std::fs::write(&file, b"hello").unwrap();
+        let (ctx, mut app) = new_transfers_app("desktop");
+        app.transfer_selection
+            .add_paths(vec![file.clone()], app.rt.handle(), &ctx);
+        let (texts, _) = run_transfers_frame(
+            &ctx,
+            &mut app,
+            true,
+            &[],
+            egui::RawInput {
+                dropped_files: vec![
+                    std::sync::Arc::new(TestDroppedFile(file.clone())),
+                    std::sync::Arc::new(TestDroppedFile(folder.clone())),
+                ],
+                ..Default::default()
+            },
+        );
+        assert!(texts.iter().any(|t| t == "photos"));
+        assert!(texts.iter().any(|t| t == "Send 2 items"));
+        assert!(
+            !texts
+                .iter()
+                .any(|t| t == "Edit" || t == "Drop files or folders here")
+        );
+        let (_, rects) = run_transfers_frame(&ctx, &mut app, true, &[], Default::default());
+        let size = rects.iter().rfind(|(label, _)| label == "5 B").unwrap().1;
+        let pos = size.right_center() + vec2(24.0, 0.0);
+        for pressed in [true, false] {
+            run_transfers_frame(
+                &ctx,
+                &mut app,
+                true,
+                &[],
+                egui::RawInput {
+                    events: vec![
+                        egui::Event::PointerMoved(pos),
+                        egui::Event::PointerButton {
+                            pos,
+                            button: egui::PointerButton::Primary,
+                            pressed,
+                            modifiers: Default::default(),
+                        },
+                    ],
+                    ..Default::default()
+                },
+            );
+        }
+        assert_eq!(app.transfer_selection.items.len(), 1);
+        assert_eq!(app.transfer_selection.items[0].path, folder);
+        assert!(file.exists());
+        assert!(app.sessions.is_empty());
     }
 
     #[test]
@@ -2064,10 +2070,8 @@ mod tests {
             "rbn",
             "Not hosting",
             "Start hosting on rbn to send or browse files",
-            "Send destination",
-            "Received on room-pc",
-            "Start hosting on this computer",
-            "Open folder",
+            "Received on this computer",
+            "Start hosting to receive files",
         ] {
             assert!(
                 texts.iter().any(|text| text == expected),
@@ -2078,7 +2082,7 @@ mod tests {
         // Attempting to click the disabled Send button must not start a transfer.
         let send_rect = rects
             .iter()
-            .find(|(label, _)| label == "Send")
+            .find(|(label, _)| label == "Send 1 item")
             .map(|(_, r)| *r)
             .expect("Send button should be rendered");
         let click_pos = send_rect.center();

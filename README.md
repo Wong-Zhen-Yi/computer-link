@@ -118,6 +118,11 @@ Double-click [`Setup Computer Link.command`](Setup%20Computer%20Link.command) (o
 
 ---
 
+## Transfers and monitors
+
+- In the default **Transfers** view, drop files or folders anywhere in the launcher, use **Files** or **Folder**, or paste copied items. Review names and sizes, remove individual items, then click **Send** beside the selected computer. **Browse and sync files** opens the two-pane browser. The optional **Detailed** layout keeps its quick-send behavior.
+- In **Choose Monitor**, click a numbered screen or its name to choose what the next connection captures. A checkmark marks the selection. **Primary** identifies the host’s main display. On supported Windows and Linux X11 hosts, drag screens to rearrange them or click a resolution to edit the display mode. Use **Keep changes** or **Undo** before the countdown ends. macOS hosts support capture selection with a read-only layout.
+
 ## FAQ & Troubleshooting
 
 - **Why is "Start hosting" disabled on Linux?**
