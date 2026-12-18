@@ -1,5 +1,7 @@
 //! The computer being controlled.
 
+#[cfg(windows)]
+mod capture_timer;
 mod clipboard;
 mod input;
 mod launch;
@@ -2459,6 +2461,9 @@ async fn session(
     shared: &Shared,
     device: &str,
 ) -> Result<()> {
+    // Hold only for this desktop session, including capture startup and shutdown.
+    #[cfg(windows)]
+    let _capture_timer = capture_timer::CaptureTimer::request();
     let audio_ready = Arc::new(AtomicBool::new(false));
     let audio: AudioOut = {
         let conn = conn.clone();

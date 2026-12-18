@@ -44,7 +44,7 @@ Search completed operations with `cl history [TEXT]`. The latest 1,000 entries s
 Computer Link is built specifically for **personal multi-machine setups** (all devices signed in to the same Tailscale user account) — not third-party IT support or public relay servers:
 
 - **Direct LAN after pairing:** devices authenticate over Tailscale, then stream directly over your local Wi-Fi/Ethernet. Once paired, LAN sessions keep working even if your internet goes down.
-- **Low-latency Work & Game streaming:** GStreamer H.264 + Opus over a single QUIC connection (UDP 47820), preferring NVENC / platform hardware encoders. On Linux X11, shared-memory capture reads the screen without grabbing the X server so games keep their frame rate.
+- **Low-latency Work & Game streaming:** GStreamer H.264 + Opus over a single QUIC connection (UDP 47820), preferring NVENC / platform hardware encoders. On Linux X11, shared-memory capture reads the screen without grabbing the X server so games keep their frame rate. Windows hosts request finer timer resolution during desktop sessions to reduce bursts of closely spaced frames.
 - **Built-in file transfer & 1-to-1 folder sync:** two-pane browser, drag-and-drop, resumable transfers, and scheduled folder backups without opening a desktop session.
 - **No-app phone power panel:** sleep, wake (Wake-on-LAN), restart, or shut down your computers from a phone browser over Tailscale.
 

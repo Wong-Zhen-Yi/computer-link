@@ -113,6 +113,16 @@ conversion of every Retina frame, and reports a pixel aspect ratio that breaks
 scaling. The 1 fps preview asks the source for 1 fps instead of dropping frames
 after capture.
 
+Windows hosts request 1 ms timer resolution while serving a desktop session.
+With coarser wakeups the D3D11 source can miss a 60 fps deadline, then send
+several frames close together. The viewer's one-frame queue can discard
+decoded pictures in those bursts. The timer guard spans media startup and
+teardown and releases the request even on error. A declined request leaves
+capture unchanged. Idle hosting and previews do not request a finer timer.
+This can increase power use during streaming. On an idle Windows desktop,
+run `cargo test sixty_fps_capture_avoids_coarse_timer_bursts -- --ignored --nocapture`
+to sample capture intervals without recording screen contents.
+
 ## Connection
 
 - The host listens on every IPv4 address. It authorizes connections from
