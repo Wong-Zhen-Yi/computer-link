@@ -999,7 +999,8 @@ defers remote updates. A legacy peer may still initiate a build before it
 receives the upgrade.
 
 The local history keeps up to 1,000 completed operations. It is independent of
-the anonymous performance log. Snapshot manifests index relative paths and
+the anonymous performance log. Unit tests and processes launched with
+`COMPUTER_LINK_NO_HISTORY` set skip history writes. Snapshot manifests index relative paths and
 SHA-256 digests. Restoration enumerates the actual tree into a fresh directory
 and compares it with the manifest. A manifest is never a list of write targets.
 
