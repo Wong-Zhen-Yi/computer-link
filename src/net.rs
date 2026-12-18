@@ -114,12 +114,11 @@ fn transport(traffic: Traffic, tailnet: bool) -> Arc<quinn::TransportConfig> {
         t.send_fairness(false)
             .max_concurrent_uni_streams(quinn::VarInt::from_u32(512))
             .ack_frequency_config(Some(ack));
-        if tailnet {
-            // Tailscale's WireGuard tunnel has a 1280-byte MTU (1232-1252 byte
-            // UDP payload). Stay at QUIC's safe 1200-byte payload instead of
-            // sending 1452-byte PMTUD probes that blackhole or fragment.
-            t.mtu_discovery_config(None);
-        }
+    }
+    if tailnet {
+        // Both files and desktop share the 1280-byte tunnel. Larger probes
+        // cause WSAEMSGSIZE on Windows. Leave discovery enabled on the LAN.
+        t.mtu_discovery_config(None);
     }
     Arc::new(t)
 }

@@ -234,8 +234,14 @@ impl Gui {
         let mut waiting = HashMap::new();
         let mut start = None;
         let mut need_refresh = false;
+        let streaming = crate::update::streaming();
         for backup in &self.backups.list {
-            if !(backup.due(now) || self.backups.now.contains(&backup.id)) {
+            let requested = self.backups.now.contains(&backup.id);
+            if !(backup.due(now) || requested) {
+                continue;
+            }
+            if streaming && !requested {
+                waiting.insert(backup.id, "Waiting for desktop streaming to finish".into());
                 continue;
             }
             if !backup.folder.is_dir() {

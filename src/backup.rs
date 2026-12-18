@@ -212,6 +212,21 @@ fn restore(snapshot: &Path, destination: &Path) -> Result<()> {
 mod tests {
     use super::*;
     #[test]
+    fn rejects_an_extra_file_or_a_missing_directory() -> Result<()> {
+        let dir = tempfile::tempdir()?;
+        let src = dir.path().join("source");
+        let snap = dir.path().join("copy");
+        fs::create_dir_all(src.join("folder"))?;
+        create(&src, &snap)?;
+        fs::remove_dir(snap.join("files/folder"))?;
+        assert!(verify(&snap).is_err());
+        fs::create_dir(snap.join("files/folder"))?;
+        fs::write(snap.join("files/unexpected"), "extra")?;
+        assert!(verify(&snap).is_err());
+        Ok(())
+    }
+
+    #[test]
     fn restores_empty_folders_and_detects_same_size_corruption() -> Result<()> {
         let dir = tempfile::tempdir()?;
         let src = dir.path().join("src");

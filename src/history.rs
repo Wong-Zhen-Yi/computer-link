@@ -50,7 +50,16 @@ impl Operation {
             .create(true)
             .truncate(false)
             .open(dir.join("history.lock"))?;
-        lock.try_lock()?;
+        // Concurrent file completions must not silently replace each other's rows.
+        for attempt in 0..=20 {
+            match lock.try_lock() {
+                Ok(()) => break,
+                Err(std::fs::TryLockError::WouldBlock) if attempt < 20 => {
+                    std::thread::sleep(std::time::Duration::from_millis(5))
+                }
+                Err(e) => return Err(e.into()),
+            }
+        }
         let file = dir.join("history.log");
         let past = read(&file)?;
         let now = time::OffsetDateTime::now_utc();

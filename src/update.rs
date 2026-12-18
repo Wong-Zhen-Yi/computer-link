@@ -181,7 +181,9 @@ pub fn on_launch() -> Option<PathBuf> {
                 short(COMMIT.unwrap_or("an unknown commit"))
             ),
         ),
-        None if !crate::settings::Settings::read().is_ok_and(|settings| settings.auto_update) => {
+        None if streaming()
+            || !crate::settings::Settings::read().is_ok_and(|settings| settings.auto_update) =>
+        {
             return None;
         }
         None => {
@@ -336,6 +338,7 @@ impl Source {
         force_rebuild: bool,
     ) -> Result<PathBuf> {
         let mut state = State::read(dir);
+        let operation = crate::history::Operation::new("build", short(commit));
         let built = match build(
             &self.git,
             &self.repo,
@@ -348,10 +351,12 @@ impl Source {
             Err(e) => {
                 state.failed = Some(commit.to_string());
                 state.reason = Some(e.to_string().chars().take(240).collect());
+                operation.finish(false);
                 state.write(dir);
                 return Err(e);
             }
         };
+        operation.finish(true);
         if state.failed.take().is_some() {
             state.reason = None;
             state.write(dir);
@@ -2215,6 +2220,22 @@ mod tests {
             let version = crate::Cli::command().render_version();
             assert!(version_mentions_commit(&version, commit), "{version}");
         }
+    }
+
+    #[test]
+    fn successful_install_retains_previous_executable() -> Result<()> {
+        let dir = tempfile::tempdir()?;
+        let target = dir.path().join("app");
+        let new = dir.path().join("new");
+        fs::write(&target, b"stable")?;
+        fs::write(&new, b"next")?;
+        guarded_install(&new, std::slice::from_ref(&target), |path| {
+            assert_eq!(fs::read(path)?, b"next");
+            Ok(())
+        })?;
+        assert_eq!(fs::read(dir.path().join("app.previous"))?, b"stable");
+        assert_eq!(fs::read(target)?, b"next");
+        Ok(())
     }
 
     #[test]

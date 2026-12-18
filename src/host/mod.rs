@@ -1300,7 +1300,8 @@ async fn handle(
         &device,
     )
     .await;
-    operation.finish(result.is_ok());
+    let ok = result.is_ok();
+    tokio::task::spawn_blocking(move || operation.finish(ok));
     let elapsed = began.elapsed().as_secs_f32();
     match &result {
         Ok(()) => {

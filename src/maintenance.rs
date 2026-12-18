@@ -116,7 +116,7 @@ async fn peer_health(name: String, addr: SocketAddr) -> Result<()> {
             }
         }
     }
-    Ok::<_, anyhow::Error>(())
+    Ok(())
 }
 
 pub async fn diagnose(device: Option<String>, port: u16) -> Result<()> {
