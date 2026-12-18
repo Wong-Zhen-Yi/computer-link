@@ -105,10 +105,13 @@ dialog h3 { margin: .25rem 0 .4rem; font-size: 1rem; color: var(--text); }
 .foot { display: flex; flex-direction: column; gap: .85rem; }
 h1 { font-size: 2rem; line-height: 1.12; font-weight: 700; letter-spacing: -.02em; overflow-wrap: anywhere; }
 .hint { color: var(--muted); font-size: .95rem; }
-.readings { display: grid; grid-template-columns: repeat(4, minmax(0, 1fr)); gap: .75rem; font-variant-numeric: tabular-nums; }
+.readings { container-type: inline-size; display: grid; grid-template-columns: repeat(4, minmax(0, 1fr)); gap: .75rem; font-variant-numeric: tabular-nums; }
+@container (max-width: 16rem) {
+  .readings > div { grid-column: span 2; }
+}
 .readings dt { color: var(--muted); font-size: .8rem; }
-.readings dd { font-weight: 600; white-space: nowrap; }
-.readings small { margin-left: .3rem; font-size: .8rem; font-weight: 400; color: var(--muted); }
+.readings dd { display: flex; flex-wrap: wrap; align-items: baseline; column-gap: .3rem; font-weight: 600; }
+.readings small { font-size: .8rem; font-weight: 400; color: var(--muted); }
 .readings .long { display: none; }
 .readings progress { display: block; appearance: none; width: 100%; height: 4px; margin-top: .4rem; border: 0; border-radius: 2px; overflow: hidden; background: var(--hover); }
 .readings progress::-webkit-progress-bar { background: var(--hover); }
@@ -131,6 +134,13 @@ h1 { font-size: 2rem; line-height: 1.12; font-weight: 700; letter-spacing: -.02e
   .primary-row { grid-column: 2; grid-row: 1; }
   .tools { grid-column: 2; grid-row: 2; }
   .power { grid-column: 2; grid-row: 3; margin: 0; }
+  /* The controls take a fixed 320px and the memory total needs extra space. */
+  @container (max-width: 28rem) {
+    .readings > div { grid-column: span 2; }
+  }
+  @container (max-width: 8rem) {
+    .readings > div { grid-column: 1 / -1; }
+  }
   .readings .long { display: inline; }
 }
 /* A phone on its side. */

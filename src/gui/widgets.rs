@@ -864,11 +864,12 @@ pub fn dialog<R>(
         .frame(dialog_frame())
         .show(ctx, |ui| {
             ui.set_width(max_w);
-            ui.set_max_width(max_w);
+            // A modal remembers its previous size. Give the scroll area room to
+            // grow when a short loading message is replaced by the full dialog.
+            ui.set_max_height(max_h);
             ui.spacing_mut().item_spacing.y = 6.0;
             egui::ScrollArea::vertical()
                 .id_salt((id, "dialog_scroll"))
-                .max_height(max_h)
                 .auto_shrink([false, true])
                 .show(ui, |ui| {
                     ui.set_width(ui.available_width());
@@ -1097,6 +1098,38 @@ mod tests {
         assert!(
             used_rect.height() > 40.0,
             "segmented control should wrap onto multiple rows when narrow: {used_rect:?}"
+        );
+    }
+
+    #[test]
+    fn dialog_grows_when_settings_arrive_after_loading() {
+        let ctx = egui::Context::default();
+        theme::apply(&ctx);
+        let mut last_row_visible = false;
+        for loaded in [false, false, true, true] {
+            let mut output = ctx.run_ui(
+                egui::RawInput {
+                    screen_rect: Some(Rect::from_min_size(pos2(0.0, 0.0), vec2(900.0, 650.0))),
+                    ..Default::default()
+                },
+                |ui| {
+                    dialog(ui.ctx(), "loading_dialog", 460.0, |ui| {
+                        dialog_header(ui, "Settings", true);
+                        if loaded {
+                            for i in 0..10 {
+                                ui.label(format!("Setting {i}"));
+                            }
+                        }
+                        let last = ui.label(if loaded { "Refresh" } else { "Loading…" });
+                        last_row_visible = ui.clip_rect().contains_rect(last.rect);
+                    });
+                },
+            );
+            output.textures_delta.clear();
+        }
+        assert!(
+            last_row_visible,
+            "loaded settings should fit without scrolling"
         );
     }
 
