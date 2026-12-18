@@ -21,6 +21,24 @@ One Rust binary (`computer-link`, installed as `cl`) acts as both host and viewe
 
 ---
 
+## Travel and recovery
+
+Open **Settings → Diagnostics & app → Update health, streaming and recovery**. Run these checks before leaving home.
+
+1. On both computers, run `cl health`. Check the running and installed builds against GitHub. Use `cl update` locally or `cl health --retry DEVICE` on an online peer that allows remote updates. Older peers only report the running build.
+2. Leave the host plugged in, awake, signed in and hosting. On the travel computer, switch to a phone hotspot, sign in to the same Tailscale account and run `cl diagnose DEVICE`. The live probe uses the Tailscale address. The latency and loss summary uses up to 30 saved samples across sessions and routes.
+3. Test `cl connect DEVICE --via tailscale --profile work` from the hotspot. Select Auto or Tailscale instead of LAN-only when travelling. A relay can add latency. A successful probe alone does not test sustained video bandwidth.
+4. Run `cl benchmark` while idle for a three-second 1080p60 synthetic H.264 test. It measures local codec delay without capturing the desktop or testing network speed.
+
+Search completed operations with `cl history [TEXT]`. The latest 1,000 entries stay on this computer. They include UTC completion time, duration, operation, peer or build, and outcome. File names and contents are omitted.
+
+### Verify and restore
+
+- `cl backup compare DEVICE LOCAL REMOTE` checks existing folders by SHA-256 without copying. `cl sync DEVICE LOCAL REMOTE --verify` pushes changes and checks the result.
+- `cl backup snapshot SOURCE SNAPSHOT` creates an independent local copy and a SHA-256 manifest. Choose a **new** folder outside the source, preferably on a separate drive. Use a quiet folder and allow room for a full copy.
+- `cl backup verify SNAPSHOT` detects missing, extra or changed entries. `cl backup restore SNAPSHOT NEW_FOLDER` verifies first and rechecks the new copy. Review it before replacing any originals.
+- Snapshots preserve regular file contents and directories, including empty ones. Links and special files are rejected. Permissions, timestamps and extended metadata are outside the snapshot. A failed operation can leave a partial folder. Scheduled mirrors do not keep earlier versions automatically.
+
 ## Why Computer Link?
 
 Computer Link is built specifically for **personal multi-machine setups** (all devices signed in to the same Tailscale user account) — not third-party IT support or public relay servers:
@@ -108,6 +126,8 @@ Double-click [`Setup Computer Link.command`](Setup%20Computer%20Link.command) (o
   Click the **Sign in** button or the Tailscale pill in the top bar to sign in and turn off Shields Up (`tailscale set --shields-up=false`).
 - **One computer updated and the other won't connect:**
   Source builds track rolling `main`, and protocol changes require both computers to be on compatible builds. Update both machines together using `cl update` (or `cl update --force` to rebuild cleanly). The launcher waits for its active sessions to close before restarting, and the managed host waits for active connections to finish.
+- **How do I compare installed builds?**
+  Run `cl --version` on each computer. Compare the commit in the final parentheses, for example `0.1.0 2026-12-17 (4f5098a)`. The date is optional.
 - **Where are the logs, and how do I completely uninstall?**
   See [docs/uninstall-and-support.md](docs/uninstall-and-support.md) for the consolidated log-locations table and per-OS full-removal checklist.
 - **How does security work?**

@@ -1021,7 +1021,18 @@ async fn handle(
             log::info!("{device} asked to stop process {pid} ({name}) over the LAN");
             return stop_activity(&mut send, pid, &name).await;
         }
+        (Some(_), Request::UpdateHealth) => {
+            let state = update::health(shared.program.as_deref())?;
+            return reply(&mut send, Reply::UpdateHealth(state)).await;
+        }
         (Some(peer), Request::Update) => {
+            if *shared.in_session.borrow() || update::streaming() {
+                return reply(
+                    &mut send,
+                    Reply::Refused("Streaming in progress. Retry after the session ends.".into()),
+                )
+                .await;
+            }
             if !remote_updates_enabled() {
                 return reply(
                     &mut send,
@@ -1273,6 +1284,8 @@ async fn handle(
     );
     conn.set_send_window(profile.transport_policy(path).send_window);
     let encoder_settings = media::EncoderSettings::from_policy(profile.encoder_policy(path));
+    let _stream = update::stream_guard().ok();
+    let operation = crate::history::Operation::new("host desktop", &device);
     let result = session(
         &conn,
         began,
@@ -1287,6 +1300,8 @@ async fn handle(
         &device,
     )
     .await;
+    let ok = result.is_ok();
+    tokio::task::spawn_blocking(move || operation.finish(ok));
     let elapsed = began.elapsed().as_secs_f32();
     match &result {
         Ok(()) => {

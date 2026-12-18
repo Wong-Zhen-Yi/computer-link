@@ -929,6 +929,7 @@ impl Gui {
             "Diagnostics & app",
             "Media hardware support, updates, setup checks, and app lifecycle.",
             |ui| {
+                self.tools.show(ui, self.remote_port);
                 ui.horizontal_wrapped(|ui| {
                     ui.label(
                         RichText::new(format!("Computer Link {}", crate::update::version_label()))

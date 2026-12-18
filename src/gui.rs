@@ -27,6 +27,7 @@ mod tailscale;
 mod task;
 mod terminal;
 mod theme;
+mod tools;
 mod transfers;
 mod updates;
 mod view;
@@ -1095,6 +1096,7 @@ struct Gui {
     save_preferences: bool,
     notice: Option<String>,
     /// "Check for updates" and the update it may be installing.
+    tools: tools::Tools,
     updates: updates::Updates,
     remote_updates: Vec<updates::RemoteUpdate>,
     /// What the launcher watches to update by itself.
@@ -1243,6 +1245,7 @@ impl Gui {
             debug_logs: stored("debug_logs").as_deref() == Some("true"),
             save_preferences: true,
             notice,
+            tools: tools::Tools::default(),
             updates: updates::Updates::default(),
             remote_updates: Vec::new(),
             update_watch: updates::Watch::default(),

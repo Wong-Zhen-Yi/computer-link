@@ -251,7 +251,7 @@ after capture.
   DSCP AF41 (and Linux `SO_PRIORITY` 4, the Wi-Fi video queue) so an access
   point does not queue the picture behind bulk traffic. A viewer's file
   connections stay best-effort. The host listens on one socket, so bytes it
-  sends for a file are marked too. Tailscale desktop connections
+  sends for a file are marked too. Tailscale desktop and file connections
   disable QUIC PMTUD so packets stay at 1200 bytes inside WireGuard's 1280-byte
   MTU without blackholed probes or fragmentation, while direct LAN connections
   accept with a LAN-tuned server config that keeps PMTUD enabled for full
@@ -984,12 +984,43 @@ link after Computer Link moves, and adds `~/.local/bin` to the shell's login pro
 unless the profile already mentions it. The program file is `computer-link`;
 only the command is `cl` (`COMMAND` in `src/lib.rs`, also clap's `bin_name`).
 
+## Maintenance and recovery
+
+The launcher runs maintenance commands as subprocesses off the UI thread. The
+benchmark uses synthetic video, the Work encoder policy and an unsynchronised
+decoder sink. Frame timestamps are measured locally. Diagnostics read the
+existing performance log and optionally time a Tailscale host probe. No
+benchmark or diagnostic changes the stream policy.
+
+Desktop sessions hold a shared file lock while active. Automatic
+builds and scheduled backup starts wait while this lock is held. An already
+running job continues, and manual backup requests still work. A busy host
+defers remote updates. A legacy peer may still initiate a build before it
+receives the upgrade.
+
+The local history keeps up to 1,000 completed operations. It is independent of
+the anonymous performance log. Snapshot manifests index relative paths and
+SHA-256 digests. Restoration enumerates the actual tree into a fresh directory
+and compares it with the manifest. A manifest is never a list of write targets.
+
 ## Updates
+
+The appended `UpdateHealth` request and reply carry running, installed,
+automatic update and last failure information over the authenticated Tailscale
+control path. Older hosts fall back to a regular probe. The updater keeps a
+`.previous` copy next to each executable under the update lock. After replacement
+it runs a bounded startup check for the expected full commit, settings, media
+initialisation and QUIC endpoint creation. A failed check restores every changed
+target before releasing the lock. This check does not cover later crashes or a
+complete desktop login. The installing version must already support rollback.
 
 `build.rs` records the commit (`COMPUTER_LINK_COMMIT`) and the main checkout
 (`COMPUTER_LINK_REPO`, from `git rev-parse --git-common-dir`, so a build in a linked
 worktree still points at the user's clone) and adds the short commit to
-`cl --version`. It reads `CARGO_MANIFEST_DIR` at runtime (not `env!`), so a
+`cl --version`. The commit date, when available, precedes the final
+`(commit)` field. Installed updaters compare that field with the expected
+short or full hash before replacing the executable.
+It reads `CARGO_MANIFEST_DIR` at runtime (not `env!`), so a
 build-script binary cargo reused from another package path still records the
 checkout being built. It reruns when `HEAD`, the branch ref, or the updater's
 `.computer-link-commit` stamp changes, so local edits don't trigger a rebuild.

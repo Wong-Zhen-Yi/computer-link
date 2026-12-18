@@ -120,6 +120,8 @@ pub(super) async fn propagate_updates(shared: Arc<Shared>) {
             }
 
             if self_update.is_none()
+                && !*shared.in_session.borrow()
+                && !update::streaming()
                 && crate::budget::Machine::here().updates_wait().is_none()
                 && update::differs(Some(&upstream))
                 && !update::failed_before(&upstream)
@@ -182,6 +184,10 @@ async fn probe_and_update_peer(
             return PeerUpdateResult::ProbeFailed { peer_id };
         }
     };
+    if probed.info.busy {
+        // Revisit after the normal backoff instead of marking this revision done.
+        return PeerUpdateResult::ProbeFailed { peer_id };
+    }
     if !update::peer_needs_update(&upstream, probed.commit.as_deref(), probed.can_update) {
         return PeerUpdateResult::Done { peer_id, upstream };
     }
