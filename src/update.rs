@@ -2086,6 +2086,16 @@ mod tests {
     }
 
     #[test]
+    fn cli_version_passes_installed_updater_check() {
+        use clap::CommandFactory;
+
+        if let Some(commit) = COMMIT {
+            let version = crate::Cli::command().render_version();
+            assert!(version_mentions_commit(&version, commit), "{version}");
+        }
+    }
+
+    #[test]
     fn version_output_must_name_the_built_commit() {
         assert!(version_mentions_commit(
             "computer-link 0.1.0 (274eecc)",

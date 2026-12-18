@@ -164,7 +164,8 @@ fn main() {
     }
     println!("cargo:rustc-env=COMPUTER_LINK_COMMIT={commit}");
     let short = &commit[..commit.len().min(7)];
-    let revision = git(&["show", "-s", "--format=%cs", &commit], &root)
-        .map_or_else(|| short.to_owned(), |date| format!("{date}, {short}"));
-    println!("cargo:rustc-env=COMPUTER_LINK_VERSION={version} ({revision})");
+    // Installed updaters require the last parenthesized field to be the commit alone.
+    let date = git(&["show", "-s", "--format=%cs", &commit], &root)
+        .map_or_else(String::new, |date| format!(" {date}"));
+    println!("cargo:rustc-env=COMPUTER_LINK_VERSION={version}{date} ({short})");
 }

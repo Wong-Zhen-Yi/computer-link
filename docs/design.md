@@ -989,7 +989,10 @@ only the command is `cl` (`COMMAND` in `src/lib.rs`, also clap's `bin_name`).
 `build.rs` records the commit (`COMPUTER_LINK_COMMIT`) and the main checkout
 (`COMPUTER_LINK_REPO`, from `git rev-parse --git-common-dir`, so a build in a linked
 worktree still points at the user's clone) and adds the short commit to
-`cl --version`. It reads `CARGO_MANIFEST_DIR` at runtime (not `env!`), so a
+`cl --version`. The commit date, when available, precedes the final
+`(commit)` field. Installed updaters compare that field with the expected
+short or full hash before replacing the executable.
+It reads `CARGO_MANIFEST_DIR` at runtime (not `env!`), so a
 build-script binary cargo reused from another package path still records the
 checkout being built. It reruns when `HEAD`, the branch ref, or the updater's
 `.computer-link-commit` stamp changes, so local edits don't trigger a rebuild.

@@ -108,6 +108,8 @@ Double-click [`Setup Computer Link.command`](Setup%20Computer%20Link.command) (o
   Click the **Sign in** button or the Tailscale pill in the top bar to sign in and turn off Shields Up (`tailscale set --shields-up=false`).
 - **One computer updated and the other won't connect:**
   Source builds track rolling `main`, and protocol changes require both computers to be on compatible builds. Update both machines together using `cl update` (or `cl update --force` to rebuild cleanly). The launcher waits for its active sessions to close before restarting, and the managed host waits for active connections to finish.
+- **How do I compare installed builds?**
+  Run `cl --version` on each computer. Compare the commit in the final parentheses, for example `0.1.0 2026-12-17 (4f5098a)`. The date is optional.
 - **Where are the logs, and how do I completely uninstall?**
   See [docs/uninstall-and-support.md](docs/uninstall-and-support.md) for the consolidated log-locations table and per-OS full-removal checklist.
 - **How does security work?**
