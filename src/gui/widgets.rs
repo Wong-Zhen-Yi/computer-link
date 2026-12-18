@@ -18,6 +18,8 @@ pub enum Icon {
     Refresh,
     Arrow,
     File,
+    Clipboard,
+    Plus,
     Folder,
     Upload,
     Close,
@@ -99,6 +101,14 @@ pub fn paint_icon(painter: &Painter, rect: Rect, icon: Icon, color: Color32) {
             (14.0, 8.0),
             (19.0, 8.0),
         ]),
+        Icon::Clipboard => {
+            boxed(5.0, 5.0, 14.0, 16.0);
+            boxed(9.0, 3.0, 6.0, 4.0);
+        }
+        Icon::Plus => {
+            path(&[(5.0, 12.0), (19.0, 12.0)]);
+            path(&[(12.0, 5.0), (12.0, 19.0)]);
+        }
         Icon::Folder => path(&[
             (3.0, 6.0),
             (10.0, 6.0),

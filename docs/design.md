@@ -38,7 +38,7 @@ partly tested. The Windows host and client are experimental and untested.
 | `src/gui.rs` | Launcher state: device probing, host control, outgoing session processes and settings changes |
 | `src/client/stats_border.rs`, `src/client/stats_hud.rs` | Displays live streaming statistics in the Linux viewer's right video border when pillarbox space exists, plus a cross-platform `Ctrl+Alt+S` toggleable input-transparent stats HUD (reusing `fullscreen_bar::OverlaySurface` on Linux X11, Windows Win32, and macOS AppKit) |
 | `src/gui/terminal.rs` | The Terminal pane and its interactive OpenSSH process |
-| `src/gui/` | Launcher window: layout, the device list and its keyboard navigation, outgoing sessions in the sidebar gap under that list, the narrow window's filter + Device menu (grouped like the sidebar, closed value shows hosting state, **This computer** hosting controls under an open heading) and the activity bar's error headlines (`view.rs`), the Screen card with **Preview** | **Choose Monitor** | **Agents** (`screen.rs`, `choose_monitor.rs`, `agents.rs`; Preview is the live JPEG, Choose Monitor shows the host's display layout—click a panel or chip to set capture, same store as the connection-row Monitor combo—plus on/off, resolution, Hz, presets, Identify, Keep/Undo chrome, and pauses the preview; this machine is listed under **READY** with peers and runs topology commands locally via `displays::report` when selected), the selection-first Transfers tab (`transfers.rs`: Selection card with file/folder pickers and clipboard paste, drop-to-select with a `"Place items to share."` overlay, single target-device row with inline progress, activity list, and destination/received cards), two-pane file browser (`files/`), Host settings modal (`dialogs.rs`), Check for updates (`updates.rs`; **Update to** the new commit, quiet automatic up-to-date checks), colours and fonts (`theme.rs`, which the Chrome extension's `popup.css` copies), painted controls and icons, and the dialog frame and title row every dialog shares (`widgets.rs`); connection-card primary is **Connect** / **Show** / **Take over** |
+| `src/gui/` | Launcher window: layout, the device list and its keyboard navigation, outgoing sessions in the sidebar gap under that list, the narrow window's filter + Device menu (grouped like the sidebar, closed value shows hosting state, **This computer** hosting controls under an open heading) and the activity bar's error headlines (`view.rs`), the Screen card with **Preview**, **Transfers**, **Choose Monitor** and **Agents** (`screen.rs`, `choose_monitor.rs`, `agents.rs`; Preview is the live JPEG, Choose Monitor shows the host's display layout—click a numbered panel or its row label to set capture, same store as the connection-row Monitor combo—plus on/off, resolution, Hz, presets, Identify, Keep/Undo chrome, and pauses the preview; this machine is listed under **READY** with peers and runs topology commands locally via `displays::report` when selected), the selection-first Transfers tab (`transfers.rs`: combined drop area and pickers, staged file list, destination with inline progress, activity and a local receive folder row), two-pane file browser (`files/`), Host settings modal (`dialogs.rs`), Check for updates (`updates.rs`; **Update to** the new commit, quiet automatic up-to-date checks), colours and fonts (`theme.rs`, which the Chrome extension's `popup.css` copies), painted controls and icons, and the dialog frame and title row every dialog shares (`widgets.rs`); connection-card primary is **Connect** / **Show** / **Take over** |
 | `src/display_topology/` | Choose Monitor topology (Monitor Chooser port): state/commands on Windows, Linux, and macOS; preset store + Monitor Chooser XML import (Windows); countdown helper; `cl monitors status|refresh|identify|keep|revert`; `Request::Displays` / `Reply::DisplayState`; probe `choose_monitor` capability. `engine.rs` holds the Keep/Undo, preset and wake rules once; its `Desktop` trait is the seam, with adapters in `windows/` (CCD), `linux.rs` (RandR), `read_only.rs` (macOS) and an in-memory one in its tests. Windows and Linux apply selection, modes, drag-to-arrange (`DisplayCommand::Arrange`, modes/Hz unchanged), remembered layout (saved on Keep; `order.rs` holds preset places, kept in the preset file and not sent to viewers, and the Linux store, which `background-host --login` puts back at a new sign-in), and 5s/15s Keep/Undo (`mutable=true`; the host's timer thread is parked unless a countdown or wake restore is running, and the launcher counts down on its own clock and polls `Status` every 5 s); Windows also has Identify overlays and wake restore, and turns a display on without its remembered place if Windows refuses the two together. macOS stays read-only (`mutable=false`) with Identify/Open display settings |
 | `src/randr.rs` | Linux: the one reader of the X server's outputs (monitors, modes, EDIDs), used by capture and Choose Monitor, and the one place that runs `xrandr` |
 | `src/budget.rs` | What a laptop on battery or with a slow screen does less of: automatic updates wait for mains power, background builds use half the cores, and Auto FPS asks for 60 |
@@ -1532,17 +1532,24 @@ the part that was cut off. `--watch` checks the source every 2 s (local) or
 listing and has stayed the same across two looks, and does a full pass every
 10 minutes, or 1 minute after a pass with failures.
 
+In **Choose Monitor**, the numbered map and compact rows share the same
+capture selection. Checkmarks indicate capture independently of the primary
+display. On mutable hosts the user can drag panels to arrange them, expand
+a row’s current mode for resolution and refresh, or open the presets menu.
+The countdown and Keep/Undo controls remain above the scroll area.
+
 The Screen card's **Transfers** tab (`src/gui/transfers.rs`) defaults to a
 selection-first send flow for the sidebar's selected device (while keeping the
 classic **Detailed** drop-zone layout available under **Settings → Files &
 transfers → Transfers tab style**): pick files/folders, paste clipboard file
 paths or plain text (staged as a small `.txt` file), or drop OS files onto the
-window (`"Place items to share."` overlay) to stage items in the Selection card
-without starting a transfer, then confirm **Send** on the single target-device
-row to run `cl send` without `--replace` (never overwriting; numbered copies,
-direct LAN first with Tailscale fallback, stop/resume and SHA-256 verification)
-with inline progress on that row and inline disabled/Wake guidance when the
-target is not hosting. For browsing, downloading, replacing, and 1-to-1 folder
+window to stage items without starting a transfer. The drop area becomes a
+scrollable list with sizes and individual remove buttons. Further drops append
+to the list. **Send** on the selected device row runs `cl send` without
+`--replace` (numbered copies, stop/resume and SHA-256 verification). This row
+shows the remote folder, inline progress and disabled/Wake guidance. Route
+information, speed limits and the local receive folder sit below it.
+For browsing, downloading, replacing, and 1-to-1 folder
 sync, **Browse and sync files** opens the two-pane split browser
 (`src/gui/files/`). Each pane
 lists the current folder independently, renders mounted drives on a dedicated
