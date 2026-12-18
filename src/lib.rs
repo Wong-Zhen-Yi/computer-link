@@ -3,6 +3,8 @@
 
 mod activity;
 mod agents;
+mod backup;
+mod benchmark;
 mod budget;
 #[cfg(any(target_os = "linux", windows, target_os = "macos"))]
 mod chrome;
@@ -18,11 +20,13 @@ mod framelink;
 mod gamepad;
 mod gui;
 mod hardware;
+mod history;
 mod host;
 mod hosting;
 mod lan;
 mod launcher;
 mod load;
+mod maintenance;
 mod mcp;
 mod media;
 mod monitors;
@@ -87,6 +91,31 @@ struct Cli {
 
 #[derive(Subcommand)]
 enum Command {
+    /// Show running and installed revisions, failures and Tailscale reachability.
+    Health {
+        /// Request an update on this named Tailscale host.
+        #[arg(long)]
+        retry: Option<String>,
+        #[arg(long, default_value_t = proto::DEFAULT_PORT)]
+        port: u16,
+    },
+    /// Measure local 1080p60 H.264 encode and decode without screen capture.
+    Benchmark,
+    /// Explain recent streaming samples and optionally check a Tailscale host.
+    Diagnose {
+        device: Option<String>,
+        #[arg(long, default_value_t = proto::DEFAULT_PORT)]
+        port: u16,
+    },
+    /// Search local operation history by device, activity or result.
+    History { query: Option<String> },
+    /// Verify a mirror or snapshot and restore a local folder.
+    Backup {
+        #[command(subcommand)]
+        command: backup::Action,
+    },
+    #[command(hide = true)]
+    StartupCheck,
     /// Open the app window, or bring the open one forward without restarting it.
     Gui {
         /// Created once the launcher is open. Used by `cl restart`.
@@ -255,6 +284,9 @@ enum Command {
         /// Also delete what the source doesn't have from the destination.
         #[arg(long)]
         delete: bool,
+        /// Hash-check a push and resend mismatches. Use backup compare for read-only checks.
+        #[arg(long, conflicts_with_all=["pull","dry_run"])]
+        verify: bool,
         /// Keep running, and sync again whenever the source changes.
         #[arg(long)]
         watch: bool,
@@ -438,7 +470,26 @@ fn run(cli: Cli) -> Result<()> {
     let Some(command) = cli.command else {
         return open_from_terminal(cli.skip_checks);
     };
+    let event = history::Operation::for_command(&command);
+    let result = dispatch(command);
+    if let Some(event) = event {
+        event.finish(result.is_ok());
+    }
+    result
+}
+
+fn dispatch(command: Command) -> Result<()> {
     match command {
+        Command::StartupCheck => maintenance::startup_check(),
+        Command::Health { retry, port } => {
+            host_runtime()?.block_on(maintenance::health(retry, port))
+        }
+        Command::Benchmark => benchmark::run(),
+        Command::Diagnose { device, port } => {
+            host_runtime()?.block_on(maintenance::diagnose(device, port))
+        }
+        Command::History { query } => history::show(query.as_deref()),
+        Command::Backup { command } => command.run(),
         Command::Gui {
             ready_file: None,
             foreground: false,
@@ -604,6 +655,7 @@ fn run(cli: Cli) -> Result<()> {
             remote,
             pull,
             delete,
+            verify,
             watch,
             dry_run,
             exclude,
@@ -612,6 +664,7 @@ fn run(cli: Cli) -> Result<()> {
         } => {
             let job = sync::Job {
                 delete,
+                verify,
                 dry_run,
                 exclude,
                 ..Default::default()

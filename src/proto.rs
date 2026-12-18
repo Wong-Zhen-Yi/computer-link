@@ -239,6 +239,8 @@ pub enum Request {
         cols: u16,
         rows: u16,
     },
+    /// Read-only, authenticated Tailscale update status.
+    UpdateHealth,
 }
 
 #[derive(Debug, Serialize, Deserialize)]
@@ -291,6 +293,7 @@ pub enum Reply {
     /// Accepts a `Terminal` or `LanTerminal` request: framed terminal messages
     /// follow on the same bidirectional control stream.
     Terminal,
+    UpdateHealth(crate::update::Health),
 }
 
 /// Client-to-host messages sent on a `Terminal` / `LanTerminal` stream after

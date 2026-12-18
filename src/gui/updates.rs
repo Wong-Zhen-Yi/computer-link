@@ -221,7 +221,7 @@ impl Gui {
             return;
         }
 
-        if !self.settings.auto_update {
+        if !self.settings.auto_update || update::streaming() {
             return;
         }
 
@@ -320,10 +320,7 @@ impl Gui {
                 .filter_map(|d| {
                     if !d.node.online
                         || d.lan.is_some()
-                        || !matches!(
-                            d.state(self.remote_port, probe_port),
-                            AppState::Ready | AppState::Busy
-                        )
+                        || !matches!(d.state(self.remote_port, probe_port), AppState::Ready)
                         || !update::peer_needs_update(&upstream, d.commit.as_deref(), d.can_update)
                         || self.update_watch.propagated.contains(&d.node.id)
                     {

@@ -1188,10 +1188,13 @@ async fn receive(
     if let Some(UploadMultipath::Lane { transfer_id }) = multipath {
         return serve_multipath_lane(send, recv, from, transfer_id).await;
     }
+    let operation = crate::history::Operation::new("receive", from);
     let result = save(
         &mut send, &mut recv, &upload, resume, compressed, can_skip, multipath, from, folder,
     )
     .await;
+    let ok = result.is_ok();
+    tokio::task::spawn_blocking(move || operation.finish(ok));
     let (reply, digest) = match &result {
         Ok((name, folder, sha256, skipped)) => {
             if *skipped {

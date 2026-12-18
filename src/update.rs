@@ -73,6 +73,10 @@ struct State {
     /// rebuild it on every launch.
     #[serde(default)]
     failed: Option<String>,
+    #[serde(default)]
+    reason: Option<String>,
+    #[serde(default)]
+    installed: Option<String>,
 }
 
 impl State {
@@ -343,11 +347,13 @@ impl Source {
             Ok(built) => built,
             Err(e) => {
                 state.failed = Some(commit.to_string());
+                state.reason = Some(e.to_string().chars().take(240).collect());
                 state.write(dir);
                 return Err(e);
             }
         };
         if state.failed.take().is_some() {
+            state.reason = None;
             state.write(dir);
         }
         Ok(built)
@@ -367,7 +373,7 @@ impl Source {
             remove_old_copies(target);
         }
         let built = self.build(dir, commit, output, deadline, false)?;
-        install_all(&built, &targets)?;
+        install_all(&built, &targets, dir, commit)?;
         targets
             .into_iter()
             .next()
@@ -445,11 +451,127 @@ fn should_install(plan: Plan, force: bool) -> bool {
     }
 }
 
-/// Copies `built` over each of `targets`.
-fn install_all(built: &Path, targets: &[PathBuf]) -> Result<()> {
-    for target in targets {
-        install(built, target)
-            .with_context(|| format!("could not replace {}", target.display()))?;
+/// Read-only status returned to the local dashboard and authorized peers.
+#[derive(Debug, Serialize, Deserialize)]
+pub(crate) struct Health {
+    pub running: Option<String>,
+    pub installed: Option<String>,
+    pub failed: Option<String>,
+    pub reason: Option<String>,
+    pub automatic: bool,
+}
+
+pub(crate) fn health(program: Option<&Program>) -> Result<Health> {
+    let state = State::read(&crate::settings::data_dir()?);
+    let running = commit().map(str::to_owned);
+    let installed = if program.is_some_and(Program::replaced) {
+        state.installed
+    } else {
+        running.clone()
+    };
+    Ok(Health {
+        running,
+        installed,
+        failed: state.failed,
+        reason: state.reason,
+        automatic: crate::settings::Settings::read()?.auto_update,
+    })
+}
+
+// Session processes hold shared locks. A crash releases the lock.
+fn stream_file() -> Result<File> {
+    let dir = crate::settings::data_dir()?;
+    fs::create_dir_all(&dir)?;
+    Ok(OpenOptions::new()
+        .read(true)
+        .write(true)
+        .create(true)
+        .truncate(false)
+        .open(dir.join("stream.lock"))?)
+}
+
+pub(crate) fn stream_guard() -> Result<File> {
+    let file = stream_file()?;
+    file.try_lock_shared()?;
+    Ok(file)
+}
+
+pub(crate) fn streaming() -> bool {
+    stream_file().is_ok_and(|file| matches!(file.try_lock(), Err(TryLockError::WouldBlock)))
+}
+
+fn startup_check(target: &Path, commit: &str) -> Result<()> {
+    let mut child = Command::new(target);
+    child.arg("startup-check").stdin(Stdio::null());
+    hide_console(&mut child);
+    let (status, mut out, _) = capture_timed(&mut child, Duration::from_secs(20))?;
+    let mut reported = String::new();
+    out.read_to_string(&mut reported)?;
+    anyhow::ensure!(
+        status.success() && reported.trim() == commit,
+        "Startup check failed for {}",
+        short(commit)
+    );
+    Ok(())
+}
+
+fn install_all(built: &Path, targets: &[PathBuf], dir: &Path, commit: &str) -> Result<()> {
+    let op = crate::history::Operation::new("install", short(commit));
+    let result = guarded_install(built, targets, |target| startup_check(target, commit));
+    let mut state = State::read(dir);
+    match &result {
+        Ok(()) => state.installed = Some(commit.to_owned()),
+        Err(e) => {
+            state.failed = Some(commit.to_owned());
+            state.reason = Some(e.to_string().chars().take(240).collect());
+        }
+    }
+    state.write(dir);
+    op.finish(result.is_ok());
+    result
+}
+
+// Keep one previous executable per install path. The caller owns update.lock
+// until every path passes startup, or all replaced paths have been restored.
+fn guarded_install(
+    built: &Path,
+    targets: &[PathBuf],
+    check: impl Fn(&Path) -> Result<()>,
+) -> Result<()> {
+    let mut changed = Vec::new();
+    let result = (|| -> Result<()> {
+        for target in targets {
+            let mut name = target.as_os_str().to_owned();
+            name.push(".previous");
+            let previous = PathBuf::from(name);
+            crate::settings::atomic_write(&previous, |file| {
+                io::copy(&mut File::open(target)?, file)?;
+                #[cfg(unix)]
+                {
+                    use std::os::unix::fs::PermissionsExt;
+                    file.set_permissions(fs::Permissions::from_mode(0o700))?;
+                }
+                file.sync_all()?;
+                Ok(())
+            })?;
+            install(built, target)
+                .with_context(|| format!("could not replace {}", target.display()))?;
+            changed.push((target, previous));
+            check(target)?;
+        }
+        Ok(())
+    })();
+    if let Err(e) = result {
+        let mut failures = Vec::new();
+        for (target, previous) in changed.iter().rev() {
+            if let Err(error) = install(previous, target) {
+                failures.push(format!("{}: {error}", target.display()));
+            }
+        }
+        if !failures.is_empty() {
+            anyhow::bail!("{e:#}. Rollback failed for {}", failures.join(", "));
+        }
+        anyhow::bail!("{e:#}. Previous installation retained");
     }
     Ok(())
 }
@@ -572,7 +694,7 @@ fn update(mode: Mode, force: bool) -> Result<Option<PathBuf>> {
 
     // An open launcher (it may have opened during the build) notices its
     // program file change and restarts onto it once no session is open.
-    install_all(&built, &targets)?;
+    install_all(&built, &targets, &dir, &upstream)?;
     let shown: Vec<String> = targets.iter().map(|t| t.display().to_string()).collect();
     line(
         Mark::Ready,
@@ -2093,6 +2215,28 @@ mod tests {
             let version = crate::Cli::command().render_version();
             assert!(version_mentions_commit(&version, commit), "{version}");
         }
+    }
+
+    #[test]
+    fn startup_failure_restores_every_replaced_binary() -> Result<()> {
+        let dir = tempfile::tempdir()?;
+        let files = [dir.path().join("a"), dir.path().join("b")];
+        let new = dir.path().join("new");
+        fs::write(&new, b"bad")?;
+        for path in &files {
+            fs::write(path, b"good")?;
+        }
+        assert!(
+            guarded_install(&new, &files, |path| {
+                anyhow::ensure!(path != files[1], "startup failed");
+                Ok(())
+            })
+            .is_err()
+        );
+        for path in files {
+            assert_eq!(fs::read(path)?, b"good");
+        }
+        Ok(())
     }
 
     #[test]

@@ -66,6 +66,7 @@ pub(crate) fn default_fullscreen(profile: Profile, fullscreen: bool, windowed: b
 }
 
 pub fn run(opts: Options) -> Result<()> {
+    let _stream = crate::update::stream_guard().ok();
     let mut builder = EventLoop::<UserEvent>::with_user_event();
     #[cfg(all(unix, not(target_os = "macos")))]
     {

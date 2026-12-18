@@ -309,11 +309,12 @@ impl Gui {
             &self.log,
             format!("backup: {} to {}", backup.name(), backup.device),
         );
-        let result = BgTask::spawn(
-            self.rt.handle(),
-            ctx,
-            async move { sync::once(&options).await },
-        );
+        let result = BgTask::spawn(self.rt.handle(), ctx, async move {
+            let event = crate::history::Operation::new("backup", &backup.device);
+            let result = sync::once(&options).await;
+            event.finish(result.as_ref().is_ok_and(|r| r.failed.is_empty()));
+            result
+        });
         self.backups.running = Some((backup.id, result));
         self.backups.started = now();
     }
