@@ -30,7 +30,7 @@ Open **Settings → Diagnostics & app → Update health, streaming and recovery*
 3. Test `cl connect DEVICE --via tailscale --profile work` from the hotspot. Select Auto or Tailscale instead of LAN-only when travelling. A relay can add latency. A successful probe alone does not test sustained video bandwidth.
 4. Run `cl benchmark` while idle for a three-second 1080p60 synthetic H.264 test. It measures local codec delay without capturing the desktop or testing network speed.
 
-Search completed operations with `cl history [TEXT]`. The latest 1,000 entries stay on this computer. They include UTC completion time, duration, operation, peer or build, and outcome. File names and contents are omitted.
+Search completed operations with `cl history [TEXT]`. The latest 1,000 entries stay on this computer. They include UTC completion time, duration, operation, peer or build, and outcome. File names and contents are omitted. Set `COMPUTER_LINK_NO_HISTORY=1` before starting a process to skip recording its operations.
 
 ### Verify and restore
 

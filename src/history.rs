@@ -38,6 +38,9 @@ impl Operation {
     }
 
     pub fn finish(self, ok: bool) {
+        if cfg!(test) || std::env::var_os("COMPUTER_LINK_NO_HISTORY").is_some() {
+            return;
+        }
         if let Err(e) = self.record(ok) {
             log::warn!("Could not record operation: {e}");
         }
