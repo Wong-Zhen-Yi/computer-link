@@ -1544,15 +1544,22 @@ mod element_tests {
     #[test]
     fn host_audio_uses_low_delay_opus_and_bounded_appsink() {
         super::init().unwrap();
+        // macOS ScreenCaptureKit audio arrives through an appsrc, which has no
+        // device buffer to size; only device sources take buffer-time.
+        let device_source = |audio: &str| !audio.starts_with("appsrc name=desktop_audio");
         if let Some(audio) = super::host_audio(Profile::Game) {
-            assert!(audio.contains("buffer-time=10000"), "{audio}");
-            assert!(audio.contains("latency-time=2500"), "{audio}");
+            if device_source(&audio) {
+                assert!(audio.contains("buffer-time=10000"), "{audio}");
+                assert!(audio.contains("latency-time=2500"), "{audio}");
+            }
             assert!(audio.contains("frame-size=5"), "{audio}");
             assert!(audio.contains("audio-type=restricted-lowdelay"), "{audio}");
             assert!(audio.contains("max-buffers=2 drop=true"), "{audio}");
         }
         if let Some(audio) = super::host_audio(Profile::Work) {
-            assert!(audio.contains("buffer-time=20000"), "{audio}");
+            if device_source(&audio) {
+                assert!(audio.contains("buffer-time=20000"), "{audio}");
+            }
             assert!(audio.contains("frame-size=10"), "{audio}");
             assert!(audio.contains("max-buffers=4 drop=true"), "{audio}");
         }

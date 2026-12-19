@@ -49,14 +49,21 @@ struct Entry {
 }
 
 impl Entry {
+    /// Whether the server runs Computer Link, named as such or through a link
+    /// to it, such as `~/.local/bin/cl`.
+    fn is_computer_link(&self) -> bool {
+        let command = Path::new(&self.command);
+        is_program(command) || fs::canonicalize(command).is_ok_and(|real| is_program(&real))
+    }
+
     fn status(entry: Option<Self>, exe: &Path) -> Status {
         let Some(entry) = entry else {
             return Status::Unregistered;
         };
-        if !is_program(Path::new(&entry.command)) {
+        if !entry.is_computer_link() {
             return Status::Taken(entry.command);
         }
-        if Path::new(&entry.command) == exe && entry.args == ["mcp"] {
+        if same_file(Path::new(&entry.command), exe) && entry.args == ["mcp"] {
             Status::Registered
         } else {
             Status::Outdated(format!("{} {}", entry.command, entry.args.join(" ")))
@@ -158,7 +165,7 @@ impl Agent {
                     return Ok(false);
                 };
                 match claude_entry(&self.location()?, name)? {
-                    Some(entry) if is_program(Path::new(&entry.command)) => {
+                    Some(entry) if entry.is_computer_link() => {
                         run(&claude, &["mcp", "remove", "--scope", "user", name])?;
                         Ok(true)
                     }
@@ -367,12 +374,21 @@ fn codex_register(text: &str, exe: &Path) -> Result<String> {
     Ok(doc.to_string())
 }
 
+/// Whether `a` and `b` name the same file, following links.
+fn same_file(a: &Path, b: &Path) -> bool {
+    a == b
+        || matches!(
+            (fs::canonicalize(a), fs::canonicalize(b)),
+            (Ok(a), Ok(b)) if a == b
+        )
+}
+
 /// `text` without an `[mcp_servers.<name>]` that runs Computer Link, or `None` when
 /// there is nothing to remove.
 #[cfg_attr(target_os = "macos", allow(dead_code))]
 fn codex_unregister(text: &str, name: &str) -> Result<Option<String>> {
     match codex_entry(text, name)? {
-        Some(entry) if is_program(Path::new(&entry.command)) => {}
+        Some(entry) if entry.is_computer_link() => {}
         _ => return Ok(None),
     }
     let mut doc = parse_toml(text)?;
@@ -451,6 +467,33 @@ mod tests {
     fn codex_registration_starts_an_empty_file() {
         let after = codex_register("", Path::new(EXE)).unwrap();
         assert!(after.starts_with("[mcp_servers.computer-link]"), "{after}");
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_link_to_the_installed_program_counts_as_registered() -> Result<()> {
+        let dir = tempfile::tempdir()?;
+        let exe = dir.path().join("computer-link");
+        fs::write(&exe, "")?;
+        let cl = dir.path().join("cl");
+        std::os::unix::fs::symlink(&exe, &cl)?;
+        let text = format!(
+            "[mcp_servers.computer-link]\ncommand = \"{}\"\nargs = [\"mcp\"]\n",
+            cl.display()
+        );
+        assert_eq!(
+            Entry::status(codex_entry(&text, NAME)?, &exe),
+            Status::Registered
+        );
+        // A link to an older copy is Computer Link that needs updating.
+        let other = dir.path().join("elsewhere");
+        fs::create_dir(&other)?;
+        assert_eq!(
+            Entry::status(codex_entry(&text, NAME)?, &other.join("computer-link")),
+            Status::Outdated(format!("{} mcp", cl.display()))
+        );
+        assert!(codex_unregister(&text, NAME)?.is_some());
+        Ok(())
     }
 
     #[test]
