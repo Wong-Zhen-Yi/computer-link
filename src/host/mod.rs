@@ -2159,6 +2159,8 @@ struct Pointer {
     /// The capture element, which draws the pointer while the viewer asks
     /// (`Input::DrawPointer`).
     capture: gst::Element,
+    /// The capture element's switch for drawing the pointer.
+    draw: &'static str,
     _watcher: cursor::Watcher,
 }
 
@@ -2167,14 +2169,18 @@ struct Pointer {
 /// video and the viewer shows its own.
 fn start_pointer(video: &Video) -> Option<Pointer> {
     let capture = video._pipe.get("cap").ok()?;
-    capture.find_property("show-pointer")?;
+    // X11 sources call it `show-pointer`, `d3d11screencapturesrc` `show-cursor`.
+    let draw = ["show-pointer", "show-cursor"]
+        .into_iter()
+        .find(|name| capture.find_property(name).is_some())?;
     let (tx, shapes) = mpsc::unbounded_channel();
     match cursor::Watcher::start(tx) {
         Ok(watcher) => {
-            capture.set_property("show-pointer", false);
+            capture.set_property(draw, false);
             Some(Pointer {
                 shapes,
                 capture,
+                draw,
                 _watcher: watcher,
             })
         }
@@ -2531,7 +2537,7 @@ async fn session(
             }
             None => None,
         };
-        let capture = pointer.as_ref().map(|p| p.capture.clone());
+        let capture = pointer.as_ref().map(|p| (p.capture.clone(), p.draw));
         let mic_return = pipes.1.as_ref().and_then(|p| p.get("mic_return").ok());
         let (mic_tx, mic_rx) = mpsc::channel(4);
         let writer = video.stream(conn, timings, direct_lan, &mic_tx);
@@ -2594,8 +2600,8 @@ async fn session(
             while let Some(msg) = proto::read_msg::<Input>(&mut recv).await? {
                 if let Input::DrawPointer { on } = msg {
                     log::debug!("the viewer asked for the pointer in the video: {on}");
-                    if let Some(capture) = &capture {
-                        capture.set_property("show-pointer", on);
+                    if let Some((capture, draw)) = &capture {
+                        capture.set_property(draw, on);
                     }
                     continue;
                 }

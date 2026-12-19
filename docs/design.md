@@ -65,7 +65,7 @@ partly tested. The Windows host and client are experimental and untested.
 | `src/performance.rs` | Local viewer performance log |
 | `src/tailscale_log.rs` | Shared `tailscale-cli.jsonl` diagnostic log of every Tailscale CLI call, across processes |
 | `src/telemetry.rs`, `src/telemetry/{host,viewer}.rs` | Shared latency distribution percentiles (`StageDistribution`), sliding-minimum clock tracker (`SlidingMin`), host-side video timing (`HostTiming` plus `Pacer` adaptation diagnostics in 5-second `host timing:` logs), and viewer-side streaming telemetry (`ViewerTelemetry`: per-stage tails, reorder waits, drop/skip counts, audio PLC/trims, and QUIC path deltas) |
-| `src/cursor.rs` | The X11 host's pointer shape (XFIXES), sent to a viewer that draws the pointer itself |
+| `src/cursor.rs` | The host's pointer shape (XFIXES on X11, polled `GetCursorInfo` on Windows), sent to a viewer that draws the pointer itself; a hidden pointer is an all-transparent shape |
 | `src/screen.rs` | Linux: `clxshmsrc`, the GStreamer element that captures the X11 screen for sessions and previews through a zero-copy MIT-SHM buffer ring without grabbing the X server (which held up games on the host). It tracks root resizes via `StructureNotify` and caches cursor images via XFIXES notifications so steady-state capture avoids per-frame geometry and cursor-image round trips. `capture-width` and `capture-height` copy one monitor instead of the whole root window. `media` falls back to `ximagesrc` on displays without MIT-SHM or a 32-bit BGRx screen |
 | `src/displays.rs` | The host's monitors (`XRandR` on Linux, `EnumDisplayMonitors` on Windows with active CCD paths when that list is empty, `CGDisplay` on macOS). A probe's `HostDisplays` extension lists them. A session or preview `DisplayChoice` picks one; the pointer is mapped into that screen |
 | `src/seat.rs` | Linux: for a desktop session, brings a desktop that a screen locker switched away from back on screen through logind (`loginctl activate`), only when the seat shows a greeter or lock-screen session, and locks it again when the session ends. An `unlocked-session` marker in the control folder lets the supervisor (when its child exits) or the next host (at startup) lock it after a crash |
@@ -500,7 +500,7 @@ to sample capture intervals without recording screen contents.
   `Input::MouseAbs` into FPS games while waiting for focus or window mapping,
   release the OS grab cleanly on focus loss and exit, and re-capture
   automatically on refocus unless the user manually released capture with
-  `Ctrl+Alt+G`. When the host forwards pointer shapes (X11 hosts), a Game
+  `Ctrl+Alt+G`. When the host forwards pointer shapes (X11 and Windows hosts), a Game
   session's capture follows the host's pointer: an all-transparent shape
   (a game hiding its pointer to aim) captures the mouse if the local pointer is
   in the window, or once it enters, and a visible shape releases it and puts
@@ -549,8 +549,12 @@ to sample capture intervals without recording screen contents.
   import and detaches independently of the microphone. The client path is
   shared. `COMPUTER_LINK_GAMEPAD=vigem` selects the legacy backend.
 - Pointer: an interactive viewer sets `Viewer::cursor`. An X11 host then
-  watches the pointer through XFIXES (`cursor::Watcher`), turns
-  `show-pointer` off on `clxshmsrc`, and opens the pointer-shape stream (kind
+  watches the pointer through XFIXES (`cursor::Watcher`) and turns
+  `show-pointer` off on `clxshmsrc`; a Windows host polls `GetCursorInfo`
+  every 16 ms, renders a changed pointer with `DrawIconEx` over black and over
+  white to recover its alpha (pixels that invert become black with a white
+  outline), sends a hidden pointer as a 1x1 transparent shape, and turns
+  `show-cursor` off on `d3d11screencapturesrc`. Either host then opens the pointer-shape stream (kind
   byte 1, priority above video). It sends
   `Cursor::Shape` the first time it sees an image (straight RGBA, scaled down
   by halves to fit in one message) and `Cursor::Show { id }` after that. The
@@ -560,9 +564,8 @@ to sample capture intervals without recording screen contents.
   `Input::DrawPointer { on: true }` and the host draws the pointer into the
   video again until the mouse is released. Xorg refuses `GetCursorImage` on a
   connection that was open when a cursor's owner went away (`xsetroot` does
-  that), so the watcher reads such a shape over a new connection. Windows and
-  macOS hosts, view-only viewers and older builds keep the pointer in the
-  video. Programs that move the host's pointer themselves aren't followed:
+  that), so the watcher reads such a shape over a new connection. macOS
+  hosts, view-only viewers and older builds keep the pointer in the video. Programs that move the host's pointer themselves aren't followed:
   the viewer's cursor stays under the viewer's mouse.
 - Timing: every packet carries the host's session clock. The client maps it onto
   its own clock using a 10–20 s sliding-window minimum offset (`telemetry::SlidingMin`,

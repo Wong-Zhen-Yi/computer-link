@@ -823,9 +823,8 @@ Tailscale before.
 
 The pointer is drawn by your computer, so it moves with no delay and takes the
 host's shape (arrow, text cursor, hand, and so on). While the mouse is captured
-(Ctrl+Alt+G) the host draws its pointer into the picture instead. Windows and
-macOS hosts, and `--view-only` sessions, always show the host's pointer in the
-picture.
+(Ctrl+Alt+G) the host draws its pointer into the picture instead. macOS hosts
+and `--view-only` sessions always show the host's pointer in the picture.
 
 While you have a desktop session open, the launcher shows **Show** and
 **Mute** beside **Disconnect** on the selected device (and again on that
@@ -892,8 +891,8 @@ has a hardware decoder. The host still clamps by path and mode.
   starts in borderless fullscreen by default (`--windowed` or the
   launcher's **Fullscreen** switch overrides this), captures the mouse
   automatically so first-person and 3D games receive true relative deltas
-  instead of absolute jumps. On a Linux X11 host the mouse is captured only while the
-  host hides its pointer, as games do while you aim, and is free to leave the
+  instead of absolute jumps. On a Linux X11 or Windows host the mouse is captured only
+  while the host hides its pointer, as games do while you aim, and is free to leave the
   window while the pointer shows (menus, the desktop); capture ends with the
   pointer back where it was. Other hosts don't report their pointer, so the
   mouse stays captured. `Ctrl+Alt+G` releases or re-captures anytime (until the
