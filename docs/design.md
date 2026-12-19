@@ -484,9 +484,8 @@ to sample capture intervals without recording screen contents.
   fractions of the host screen in Work mode (and when capture is released), and
   both host injection and viewer coordinate mapping track live negotiated caps
   across mid-session resolution changes. A captured mouse sends relative motion
-  (`Input::MouseRel`). Every session starts uncaptured so the pointer can leave
-  the window; `Ctrl+Alt+G` turns capture on. Interactive `Game` sessions open
-  in borderless fullscreen by default (with
+  (`Input::MouseRel`). Interactive `Game` sessions enable mouse capture
+  automatically and open in borderless fullscreen by default (with
   `with_borderless_game(true)` on macOS to suppress menu bar and Dock hover
   popups; `--windowed` / `--fullscreen` and the launcher's Game **Fullscreen**
   switch override the initial window state, and `Ctrl+Alt+F` toggles against the
@@ -497,11 +496,11 @@ to sample capture intervals without recording screen contents.
   auto-hides after 2.5 s of pointer inactivity, hides immediately when the
   cursor leaves the window or loses focus, and stays hidden whenever mouse
   capture is active for gaming. Capture intent is tracked separately from the
-  active OS pointer grab (`client::MouseCapture`) so a captured session never
-  leaks `Input::MouseAbs` into FPS games while waiting for focus or window
-  mapping and releases the OS grab cleanly on focus loss and exit. A Game
-  session that turned capture on re-captures automatically on refocus until
-  `Ctrl+Alt+G` releases it; Work sessions drop capture on focus loss. Before grabbing, the viewer centers the pointer inside the
+  active OS pointer grab (`client::MouseCapture`) so Game sessions never leak
+  `Input::MouseAbs` into FPS games while waiting for focus or window mapping,
+  release the OS grab cleanly on focus loss and exit, and re-capture
+  automatically on refocus unless the user manually released capture with
+  `Ctrl+Alt+G`. Before grabbing, the viewer centers the pointer inside the
   window (so Windows `ClipCursor` and macOS mouse disassociation never lock the
   pointer outside the viewer) and hides the cursor before calling
   `set_cursor_grab` (so XWayland activates pointer lock immediately). Motion

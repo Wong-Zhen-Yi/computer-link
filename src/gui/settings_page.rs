@@ -599,7 +599,7 @@ impl Gui {
                             (
                                 Profile::Game,
                                 "Game",
-                                "Lowest input-to-photon latency, borderless fullscreen (Ctrl+Alt+G captures the mouse for 3D games), and game controller forwarding",
+                                "Lowest input-to-photon latency, borderless fullscreen with captured relative mouse for 3D games, and game controller forwarding",
                             ),
                         ],
                     );
