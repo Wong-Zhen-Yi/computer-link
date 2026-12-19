@@ -99,7 +99,9 @@ function drawCards() {
     tab.type = "button";
     tab.role = "tab";
     tab.dataset.address = address;
-    tab.append(document.createElement("i"), name);
+    const label = document.createElement("span");
+    label.textContent = name;
+    tab.append(document.createElement("i"), label);
     tab.addEventListener("click", () => select(address, "smooth"));
     return tab;
   }));

@@ -152,7 +152,7 @@
       <input id="upload-folder" type="text" placeholder="Default received-files folder" autocapitalize="off" spellcheck="false">
       <label for="upload-input">Choose files or photos</label>
       <input id="upload-input" type="file" multiple>
-      <div class="inline-form" style="margin-top:.75rem">
+      <div class="inline-form">
         <button id="upload-go" class="primary" type="button">Send selected</button>
         <button id="upload-cancel" class="danger" type="button" hidden>Cancel</button>
       </div>
@@ -188,10 +188,10 @@
         </div>
         <label class="check-row"><input id="sync-delete" type="checkbox"> Delete extra files at destination</label>
         <label class="check-row"><input id="sync-verify" type="checkbox"> Verify SHA-256 after sync</label>
-        <button id="sync-run" class="primary" type="submit" style="width:100%;margin-top:.65rem">Run sync now</button>
+        <button id="sync-run" class="primary" type="submit">Run sync now</button>
       </form>
       <p id="sync-status"></p>
-      <h3 style="margin-top:1.25rem">Scheduled Backups</h3>
+      <h3>Scheduled Backups</h3>
       <div id="backups-list" class="list"></div>
     </div>
   </dialog>
@@ -206,7 +206,7 @@
       <button id="term-connect" class="primary sm-btn" type="button">Connect</button>
       <button id="term-disconnect" class="danger sm-btn" type="button" hidden>Disconnect</button>
     </div>
-    <p id="term-status" class="muted" style="font-size:.85rem;margin:.35rem 0"></p>
+    <p id="term-status" class="muted"></p>
     <pre id="term-out" class="term-out mono" tabindex="0" aria-live="off"></pre>
     <div class="term-keys" role="toolbar" aria-label="Terminal keys">
       <button type="button" data-tk="\u001b">Esc</button>
@@ -219,7 +219,7 @@
       <button type="button" data-tk="\u001b[C">→</button>
       <button type="button" id="term-clear">Clear</button>
     </div>
-    <form id="term-send-form" class="inline-form" style="margin-top:.5rem">
+    <form id="term-send-form" class="inline-form">
       <input id="term-input" type="text" placeholder="Type command and press Send" autocapitalize="off" autocorrect="off" spellcheck="false">
       <button class="primary" type="submit">Send</button>
     </form>
@@ -242,7 +242,7 @@
       <button id="displays-refresh" class="sm-btn" type="button">Refresh</button>
     </div>
     <div id="displays-presets" class="chips"></div>
-    <div id="displays-canvas" class="screens" style="margin:.75rem auto"></div>
+    <div id="displays-canvas" class="screens"></div>
     <p id="displays-msg" class="muted"></p>
     <div id="displays-list" class="list"></div>
   </dialog>
@@ -252,7 +252,7 @@
       <h2 id="hardware-title">Hardware &amp; Activity</h2>
       <button data-close class="close-btn" type="button">Close</button>
     </div>
-    <p id="hw-uptime" class="muted" style="font-size:.88rem;margin-bottom:.6rem"></p>
+    <p id="hw-uptime" class="muted"></p>
     <div id="hw-sections" class="hw-sections"></div>
   </dialog>
 
@@ -292,7 +292,7 @@
         <button data-close class="close-btn" type="button">Close</button>
       </div>
     </div>
-    <div id="log-list" class="list mono" style="font-size:.82rem"></div>
+    <div id="log-list" class="list mono"></div>
   </dialog>
 </body>
 </html>

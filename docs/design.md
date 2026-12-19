@@ -749,6 +749,14 @@ A page draws the computer's screens to scale (`screens.js`, shared with the
 desktop page), and tapping one opens the desktop on it. Below are the hardware
 readings, tool sheets (`tools.js`), hosting/session controls, and power actions,
 plus a sheet for the MAC address and port.
+
+The panel and desktop use vertically scrolling sheets. Long host names and
+paths wrap, and fan sliders move to their own line when space is tight.
+Keep layout rules in the external stylesheets. The panel's content security
+policy blocks inline style attributes, including those set by `tools.js`.
+The shared styles suppress overscroll and iOS long-press selection on controls.
+Text fields and terminal output still allow selection for copying and editing.
+
 `GET /power/picture?address=&port=&screen=` returns one JPEG of a screen: the
 relay opens a `Preview` of that host, takes the first picture and closes it. The
 page refreshes previews every 2 seconds when live preview is on (20 seconds when

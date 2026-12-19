@@ -273,7 +273,6 @@
               class: "sm-btn primary",
               href: "/power/files/download?" + dlQuery,
               download: f.name,
-              style: "display:inline-flex;align-items:center;text-decoration:none",
             }, "Download")
           )
         ));
@@ -308,7 +307,6 @@
             class: "sm-btn primary",
             href: "/power/files/received/get?" + new URLSearchParams({ name: f.name }),
             download: f.name,
-            style: "display:inline-flex;align-items:center;text-decoration:none",
           }, "Download")
         )
       ));
@@ -591,7 +589,7 @@
       ));
 
       if (st.mutable) {
-        const controls = el("div", { class: "inline-actions", style: "margin-top:.5rem" });
+        const controls = el("div", { class: "inline-actions" });
         const activePaths = st.monitors.filter(x => x.active).map(x => x.path);
         const toggleBtn = el("button", {
           type: "button",
@@ -627,7 +625,7 @@
         card.append(controls);
 
         if (m.active && m.modes && m.modes.length > 1) {
-          const sel = el("select", { class: "box", style: "margin-top:.45rem" });
+          const sel = el("select", { class: "box" });
           for (const mode of m.modes) {
             const label = `${mode.width}×${mode.height} @ ${mode.hz} Hz${mode.interlaced ? "i" : ""}`;
             const opt = el("option", { value: JSON.stringify(mode) }, label);
@@ -770,7 +768,7 @@
       netPower.append(el("div", { class: "row-sub" }, d?.power_detail || h.power_note));
     }
     if (!d?.fan_controls?.length && d?.fans?.length) {
-      netPower.append(el("div", { class: "row-sub", style: "margin-top:.3rem" },
+      netPower.append(el("div", { class: "row-sub" },
         "Fans: " + d.fans.map(f => `${f.label} ${f.rpm} RPM`).join(" · ")
       ));
     }
@@ -844,7 +842,7 @@
           P().say(err.message || "Could not change fan speed.", true);
         }
       };
-      const fanHeader = el("div", { class: "hw-row" }, el("h3", { style: "margin:0" }, "Fans"));
+      const fanHeader = el("div", { class: "fan-header" }, el("h3", {}, "Fans"));
       if (anyCtrl) {
         fanHeader.append(el("div", { class: "row-actions" },
           el("button", { type: "button", class: "sm-btn", on: { click: () => void sendFan(null, "auto", null) } }, "All Auto"),
@@ -859,27 +857,25 @@
         if (fan.percent != null) parts.push(`${fan.percent}%`);
         if (fan.controllable && fan.mode) parts.push(fan.mode === "Full" ? "Max" : fan.mode);
         const sub = parts.length ? parts.join(" · ") : "–";
-        const item = el("div", { class: "row", style: "flex-direction:column;align-items:stretch;gap:.35rem" },
-          el("div", { class: "hw-row" },
-            el("span", { class: "row-title" }, fan.label),
-            el("span", { class: "row-sub mono" }, sub)
-          )
+        const item = el("div", { class: "row fan" },
+          el("div", { class: "row-title" }, fan.label),
+          el("div", { class: "row-sub mono" }, sub)
         );
         if (fan.controllable && hasRpm(fan)) {
           const curPct = fan.target_percent ?? fan.percent ?? (fan.mode === "Full" ? 100 : 50);
-          const pctLabel = el("span", { class: "row-sub mono", style: "min-width:2.6rem;text-align:right" }, `${curPct}%`);
+          const pctLabel = el("span", { class: "row-sub mono" }, `${curPct}%`);
           const slider = el("input", {
             type: "range",
             min: "0",
             max: "100",
             value: String(curPct),
-            style: "flex:1",
+            "aria-label": fan.label + " speed",
             on: {
               input: e => { pctLabel.textContent = `${e.target.value}%`; },
               change: e => { void sendFan(fan.id, "percent", Number(e.target.value)); },
             },
           });
-          item.append(el("div", { style: "display:flex;align-items:center;gap:.45rem" },
+          item.append(el("div", { class: "fan-controls" },
             el("button", {
               type: "button",
               class: fan.mode === "Auto" ? "sm-btn primary" : "sm-btn",
@@ -927,8 +923,8 @@
       const argsEl = el("pre", { class: "call-args mono", hidden: true },
         (c.arguments || "{}") + (c.outcome?.Failed?.error ? `\nError: ${c.outcome.Failed.error}` : "")
       );
-      const row = el("div", { class: "row", style: "flex-direction:column;align-items:stretch;cursor:pointer", on: { click: () => { argsEl.hidden = !argsEl.hidden; } } },
-        el("div", { style: "display:flex;justify-content:space-between;align-items:center;gap:.5rem" },
+      const row = el("div", { class: "row agent-call", on: { click: () => { argsEl.hidden = !argsEl.hidden; } } },
+        el("div", { class: "call-summary" },
           el("div", { class: "row-main" },
             el("div", { class: "row-title mono" }, c.tool + (c.device ? ` → ${c.device}` : "")),
             el("div", { class: "row-sub" }, `${c.client || "agent"} · ${formatAgo(Math.floor(c.at_ms / 1000))}`)
