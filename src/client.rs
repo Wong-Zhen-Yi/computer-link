@@ -1582,16 +1582,19 @@ impl std::fmt::Display for PlaybackStalled {
 
 impl std::error::Error for PlaybackStalled {}
 
-/// Tracks whether this session wants relative mouse capture (automatic in
-/// interactive `Game` mode, toggled with `Ctrl+Alt+G`) separately from whether
-/// the OS cursor grab is currently active.
+/// Tracks whether this session wants relative mouse capture (toggled with
+/// `Ctrl+Alt+G`) separately from whether the OS cursor grab is currently
+/// active. Every session starts uncaptured, so the pointer can leave the
+/// window and the fullscreen exit button stays reachable.
 ///
-/// Separating intent from active grab lets Game sessions release the pointer on
-/// focus loss (such as Alt+Tab or a macOS fullscreen Space transition) and
-/// re-capture automatically on focus regain, while keeping `MouseAbs` off the
-/// wire whenever capture is active or waiting for the window to map.
+/// Separating intent from active grab lets Game sessions that turned capture on
+/// release the pointer on focus loss (such as Alt+Tab or a macOS fullscreen
+/// Space transition) and re-capture automatically on focus regain, while
+/// keeping `MouseAbs` off the wire whenever capture is active or waiting for
+/// the window to map.
 struct MouseCapture {
-    auto_capture: bool,
+    /// Keep capture intent across focus loss (interactive `Game` sessions).
+    sticky: bool,
     view_only: bool,
     want: bool,
     active: bool,
@@ -1600,11 +1603,10 @@ struct MouseCapture {
 
 impl MouseCapture {
     fn new(profile: Profile, view_only: bool) -> Self {
-        let auto_capture = profile == Profile::Game && !view_only;
         Self {
-            auto_capture,
+            sticky: profile == Profile::Game && !view_only,
             view_only,
-            want: auto_capture,
+            want: false,
             active: false,
             focused: false,
         }
@@ -1645,7 +1647,7 @@ impl MouseCapture {
     fn set_focused(&mut self, focused: bool) -> Option<bool> {
         self.focused = focused;
         if !focused {
-            if !self.auto_capture {
+            if !self.sticky {
                 self.want = false;
             }
             return self.active.then_some(false);
@@ -4196,19 +4198,19 @@ mod tests {
     }
 
     #[test]
-    fn game_mode_captures_mouse_automatically_and_recaptures_on_refocus() {
+    fn game_mode_starts_uncaptured_and_recaptures_on_refocus_once_captured() {
         let mut cap = MouseCapture::new(Profile::Game, false);
-        assert!(cap.wants_capture());
-        assert!(!cap.is_active());
-        // Never leak absolute pointer coordinates while Game capture is pending.
-        assert!(!cap.allow_absolute());
+        // The pointer starts free so it can leave the window.
+        assert!(!cap.wants_capture());
+        assert!(cap.allow_absolute());
         assert!(!cap.allow_relative());
+        assert_eq!(cap.set_focused(true), None);
 
-        // Focusing engages capture; if the first grab fails (e.g. X11 not mapped),
-        // retry stays armed while MouseAbs stays suppressed.
-        assert_eq!(cap.set_focused(true), Some(true));
-        assert!(cap.should_retry_grab(false));
+        // Ctrl+Alt+G captures; never leak absolute coordinates while pending.
+        assert_eq!(cap.toggle(), Some(true));
         assert!(!cap.allow_absolute());
+        // If the first grab fails (e.g. X11 not mapped), retry stays armed.
+        assert!(cap.should_retry_grab(false));
 
         cap.set_active(true);
         assert!(!cap.should_retry_grab(false));
@@ -4226,18 +4228,13 @@ mod tests {
         cap.set_active(true);
         assert!(cap.allow_relative());
 
-        // Manual Ctrl+Alt+G releases capture and allows desktop MouseAbs until toggled again.
+        // Ctrl+Alt+G releases capture and allows desktop MouseAbs until toggled again.
         assert_eq!(cap.toggle(), Some(false));
         cap.set_active(false);
         assert!(!cap.wants_capture());
         assert!(cap.allow_absolute());
         assert!(!cap.allow_relative());
         assert_eq!(cap.set_focused(true), None);
-
-        // Toggling back on restores capture.
-        assert_eq!(cap.toggle(), Some(true));
-        cap.set_active(true);
-        assert!(cap.allow_relative());
     }
 
     #[test]

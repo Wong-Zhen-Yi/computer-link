@@ -319,9 +319,10 @@ window acts on it.
   (`Auto`, `60`, or `120`) is saved per device; during a live session the row
   shows the effective fps the host is streaming. **Advanced** holds the remote
   port and decoder, and its heading names either one when it isn't the default.
-  Work sessions open windowed with the mouse uncaptured; Game sessions open in
-  borderless fullscreen (with a **Fullscreen** switch in the launcher) and
-  capture the mouse automatically for relative 3D aiming. When the host reports
+  Work sessions open windowed; Game sessions open in borderless fullscreen
+  (with a **Fullscreen** switch in the launcher). Both start with the mouse
+  free to leave the window; press Ctrl+Alt+G to capture it for relative 3D
+  aiming. When the host reports
   more than one monitor, **Monitor** lists them and is saved per device.
   **All displays** (Linux) captures the whole desktop. Choosing a monitor
   captures only that screen, and the screen preview follows it. Hover
@@ -890,10 +891,11 @@ has a hardware decoder. The host still clamps by path and mode.
   the next late one feel like a hitch, and captured mouse motion is delivered
   as it happens instead of combined into one event per screen refresh. It
   starts in borderless fullscreen by default (`--windowed` or the
-  launcher's **Fullscreen** switch overrides this), captures the mouse
-  automatically so first-person and 3D games receive true relative deltas
-  instead of absolute jumps (`Ctrl+Alt+G` releases or re-captures anytime, and
-  Alt+Tab releases while unfocused and re-captures when returning), and
+  launcher's **Fullscreen** switch overrides this) with the mouse free to leave
+  the window. `Ctrl+Alt+G` captures it so first-person and 3D games receive
+  true relative deltas instead of absolute jumps (press it again to release;
+  while captured, Alt+Tab releases while unfocused and re-captures when
+  returning), and
   forwards up to four game controllers with rumble feedback. Move the pointer
   to the top edge to reveal the **Exit fullscreen** button.
 
