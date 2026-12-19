@@ -169,6 +169,8 @@ pub fn run(opts: Options) -> Result<()> {
         sending: 0,
         capture,
         pointer_on_picture: false,
+        cursor_at: None,
+        return_to: None,
         fullscreen,
         fullscreen_bar: fullscreen_bar::FullscreenBar::new(),
         stats_hud: stats_hud::StatsHud::new(),
@@ -1586,6 +1588,13 @@ impl std::error::Error for PlaybackStalled {}
 /// interactive `Game` mode, toggled with `Ctrl+Alt+G`) separately from whether
 /// the OS cursor grab is currently active.
 ///
+/// When the host forwards its pointer shapes, a Game session follows the
+/// host's pointer: it captures while the host hides its pointer (a game aiming
+/// with the mouse) and releases while it shows (menus, the desktop), so the
+/// pointer can leave the window. `Ctrl+Alt+G` overrides that until the host's
+/// pointer next appears or disappears. Hosts that don't forward shapes keep
+/// Game capture on from the start.
+///
 /// Separating intent from active grab lets Game sessions release the pointer on
 /// focus loss (such as Alt+Tab or a macOS fullscreen Space transition) and
 /// re-capture automatically on focus regain, while keeping `MouseAbs` off the
@@ -1596,6 +1605,8 @@ struct MouseCapture {
     want: bool,
     active: bool,
     focused: bool,
+    /// Whether the host's pointer was last hidden, once a shape has arrived.
+    host_hidden: Option<bool>,
 }
 
 impl MouseCapture {
@@ -1607,6 +1618,7 @@ impl MouseCapture {
             want: auto_capture,
             active: false,
             focused: false,
+            host_hidden: None,
         }
     }
 
@@ -1665,6 +1677,23 @@ impl MouseCapture {
 
     fn set_active(&mut self, active: bool) {
         self.active = active;
+    }
+
+    /// Records whether the host's pointer is hidden. In a Game session a change
+    /// makes capture follow it; returns whether the capture intent changed.
+    fn host_pointer(&mut self, hidden: bool) -> bool {
+        if !self.auto_capture || self.host_hidden == Some(hidden) {
+            return false;
+        }
+        self.host_hidden = Some(hidden);
+        let changed = self.want != hidden;
+        self.want = hidden;
+        changed
+    }
+
+    /// Forgets the host's pointer state, for a new connection.
+    fn forget_host_pointer(&mut self) {
+        self.host_hidden = None;
     }
 }
 
@@ -1804,6 +1833,12 @@ struct App {
     /// Whether the last absolute pointer position was on the picture, not the
     /// black bars. Presses in the bars are ignored.
     pointer_on_picture: bool,
+    /// Where the local pointer last was in the window while uncaptured, or
+    /// `None` once it has left the window.
+    cursor_at: Option<PhysicalPosition<f64>>,
+    /// Where to put the local pointer back when capture that followed the
+    /// host's hidden pointer ends.
+    return_to: Option<PhysicalPosition<f64>>,
     fullscreen: bool,
     fullscreen_bar: fullscreen_bar::FullscreenBar,
     stats_hud: stats_hud::StatsHud,
@@ -2168,6 +2203,8 @@ impl App {
         self.scroll = (0.0, 0.0);
         self.motion = (0.0, 0.0);
         self.pointer = RemotePointer::default();
+        self.capture.forget_host_pointer();
+        self.return_to = None;
         self.set_captured(false);
         self.playback_progress = None;
         self.start_media_teardown();
@@ -2332,7 +2369,33 @@ impl App {
             }
         }
         self.pointer.current = Some(id);
+        let hidden = matches!(self.pointer.shapes.get(&id), Some(None));
+        if self.capture.host_pointer(hidden) {
+            self.follow_host_pointer(hidden);
+        }
         self.show_pointer();
+    }
+
+    /// Captures the mouse when the host hides its pointer and releases it when
+    /// the pointer shows again, putting the local pointer back where it was.
+    /// A pointer outside the window is captured once it comes back in.
+    fn follow_host_pointer(&mut self, hidden: bool) {
+        if hidden {
+            if let Some(at) = self.cursor_at
+                && !self.capture.is_active()
+                && self.set_captured(true)
+            {
+                self.return_to = Some(at);
+            }
+        } else {
+            let was_active = self.capture.is_active();
+            self.set_captured(false);
+            if was_active && let (Some(at), Some(window)) = (self.return_to.take(), &self.window) {
+                let _ = window.set_cursor_position(at);
+                self.cursor_at = Some(at);
+            }
+        }
+        self.fullscreen_bar.set_captured(self.is_mouse_captured());
     }
 
     /// Shows the host's pointer as this window's cursor, or no cursor while
@@ -2503,6 +2566,7 @@ impl App {
             KeyCode::KeyG => {
                 release_mods(self);
                 if let Some(on) = self.capture.toggle() {
+                    self.return_to = None;
                     self.set_captured(on);
                 }
             }
@@ -2887,6 +2951,9 @@ impl ApplicationHandler<UserEvent> for App {
                 self.send(Input::Key { code, down });
             }
             WindowEvent::CursorMoved { position, .. } => {
+                if !self.capture.is_active() {
+                    self.cursor_at = Some(position);
+                }
                 if self.capture.should_retry_grab(self.reconnecting) {
                     self.set_captured(true);
                 }
@@ -2906,6 +2973,9 @@ impl ApplicationHandler<UserEvent> for App {
                 }
             }
             WindowEvent::CursorLeft { .. } => {
+                if !self.capture.is_active() {
+                    self.cursor_at = None;
+                }
                 if self.fullscreen_bar.on_cursor_left() {
                     self.show_pointer();
                 }
@@ -4238,6 +4308,59 @@ mod tests {
         assert_eq!(cap.toggle(), Some(true));
         cap.set_active(true);
         assert!(cap.allow_relative());
+    }
+
+    #[test]
+    fn game_mode_captures_while_the_host_pointer_is_hidden() {
+        let mut cap = MouseCapture::new(Profile::Game, false);
+        assert_eq!(cap.set_focused(true), Some(true));
+        cap.set_active(true);
+
+        // The host's visible desktop pointer frees the mouse.
+        assert!(cap.host_pointer(false));
+        cap.set_active(false);
+        assert!(!cap.wants_capture());
+        assert!(cap.allow_absolute());
+
+        // A game hiding its pointer to aim captures it again.
+        assert!(cap.host_pointer(true));
+        assert!(cap.wants_capture());
+        assert!(!cap.allow_absolute());
+        cap.set_active(true);
+
+        // The same state again changes nothing.
+        assert!(!cap.host_pointer(true));
+
+        // Ctrl+Alt+G overrides until the host's pointer changes.
+        assert_eq!(cap.toggle(), Some(false));
+        cap.set_active(false);
+        assert!(!cap.host_pointer(true));
+        assert!(!cap.wants_capture());
+        assert!(!cap.host_pointer(false));
+        assert!(cap.host_pointer(true));
+        assert!(cap.wants_capture());
+
+        // A new connection's first shape counts as a change.
+        cap.forget_host_pointer();
+        assert!(!cap.host_pointer(true));
+        assert!(cap.host_pointer(false));
+    }
+
+    #[test]
+    fn game_mode_stays_captured_when_the_first_host_pointer_is_hidden() {
+        let mut cap = MouseCapture::new(Profile::Game, false);
+        assert!(!cap.host_pointer(true));
+        assert!(cap.wants_capture());
+    }
+
+    #[test]
+    fn work_mode_ignores_the_host_pointer() {
+        let mut cap = MouseCapture::new(Profile::Work, false);
+        assert!(!cap.host_pointer(true));
+        assert!(!cap.wants_capture());
+        let mut view = MouseCapture::new(Profile::Game, true);
+        assert!(!view.host_pointer(true));
+        assert!(!view.wants_capture());
     }
 
     #[test]

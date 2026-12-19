@@ -500,7 +500,14 @@ to sample capture intervals without recording screen contents.
   `Input::MouseAbs` into FPS games while waiting for focus or window mapping,
   release the OS grab cleanly on focus loss and exit, and re-capture
   automatically on refocus unless the user manually released capture with
-  `Ctrl+Alt+G`. Before grabbing, the viewer centers the pointer inside the
+  `Ctrl+Alt+G`. When the host forwards pointer shapes (X11 hosts), a Game
+  session's capture follows the host's pointer: an all-transparent shape
+  (a game hiding its pointer to aim) captures the mouse if the local pointer is
+  in the window, or once it enters, and a visible shape releases it and puts
+  the local pointer back where it was, so the pointer can leave the window and
+  the **Exit fullscreen** button shows in menus and on the desktop. Only
+  changes in the host's pointer act, so `Ctrl+Alt+G` holds until the next one.
+  Hosts that send no shapes keep Game capture on from the start. Before grabbing, the viewer centers the pointer inside the
   window (so Windows `ClipCursor` and macOS mouse disassociation never lock the
   pointer outside the viewer) and hides the cursor before calling
   `set_cursor_grab` (so XWayland activates pointer lock immediately). Motion

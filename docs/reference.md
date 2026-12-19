@@ -321,7 +321,7 @@ window acts on it.
   port and decoder, and its heading names either one when it isn't the default.
   Work sessions open windowed with the mouse uncaptured; Game sessions open in
   borderless fullscreen (with a **Fullscreen** switch in the launcher) and
-  capture the mouse automatically for relative 3D aiming. When the host reports
+  capture the mouse for relative 3D aiming while the host hides its pointer. When the host reports
   more than one monitor, **Monitor** lists them and is saved per device.
   **All displays** (Linux) captures the whole desktop. Choosing a monitor
   captures only that screen, and the screen preview follows it. Hover
@@ -892,10 +892,15 @@ has a hardware decoder. The host still clamps by path and mode.
   starts in borderless fullscreen by default (`--windowed` or the
   launcher's **Fullscreen** switch overrides this), captures the mouse
   automatically so first-person and 3D games receive true relative deltas
-  instead of absolute jumps (`Ctrl+Alt+G` releases or re-captures anytime, and
-  Alt+Tab releases while unfocused and re-captures when returning), and
-  forwards up to four game controllers with rumble feedback. Move the pointer
-  to the top edge to reveal the **Exit fullscreen** button.
+  instead of absolute jumps. On a Linux X11 host the mouse is captured only while the
+  host hides its pointer, as games do while you aim, and is free to leave the
+  window while the pointer shows (menus, the desktop); capture ends with the
+  pointer back where it was. Other hosts don't report their pointer, so the
+  mouse stays captured. `Ctrl+Alt+G` releases or re-captures anytime (until the
+  host's pointer next appears or disappears), and Alt+Tab releases while
+  unfocused and re-captures when returning. The session also forwards up to
+  four game controllers with rumble feedback. While the mouse is free, move the
+  pointer to the top edge to reveal the **Exit fullscreen** button.
 
 Game controller forwarding runs automatically during interactive Game sessions
 (off in `--view-only` and Work mode). Plugged-in controllers are read on Linux,
