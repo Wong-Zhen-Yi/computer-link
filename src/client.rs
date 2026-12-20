@@ -40,6 +40,9 @@ mod fullscreen_bar;
 #[cfg(target_os = "linux")]
 mod stats_border;
 mod stats_hud;
+mod system_keys;
+
+pub use system_keys::SystemKeys;
 
 #[derive(Clone)]
 pub struct Options {
@@ -58,6 +61,8 @@ pub struct Options {
     /// Capture this monitor. `None` keeps the host's default: the whole X
     /// screen, or the capture element's own monitor.
     pub monitor: Option<u32>,
+    /// When Alt+Tab, the Windows key and similar shortcuts go to the host.
+    pub system_keys: SystemKeys,
 }
 
 /// Whether a desktop session should open in fullscreen. Game sessions start
@@ -130,7 +135,8 @@ pub fn run(opts: Options) -> Result<()> {
     announce(&session, via, route);
     log::info!(
         "Ctrl+Alt+G captures or releases the mouse, Ctrl+Alt+F toggles fullscreen, Ctrl+Alt+M mutes, \
-         Ctrl+Alt+I toggles microphone sharing, Ctrl+Alt+S toggles the stats HUD, Ctrl+Alt+Q disconnects. \
+         Ctrl+Alt+I toggles microphone sharing, Ctrl+Alt+S toggles the stats HUD, \
+         Ctrl+Alt+K switches whether Alt+Tab goes to the host, Ctrl+Alt+Q disconnects. \
          Drop files on the window to send them to the host's received-files folder"
     );
 
@@ -148,6 +154,13 @@ pub fn run(opts: Options) -> Result<()> {
     let capture = MouseCapture::new(session.profile, opts.view_only);
     let pace = GamePace::for_profile(session.profile);
     let fullscreen = opts.fullscreen;
+    let system_keys = system_keys::Policy::new(opts.system_keys, opts.view_only);
+    let key_grab = {
+        let proxy = event_loop.create_proxy();
+        system_keys::Grab::new(Arc::new(move |code, down| {
+            let _ = proxy.send_event(UserEvent::SystemKey { code, down });
+        }))
+    };
     let mut app = App {
         rt,
         conn,
@@ -176,6 +189,9 @@ pub fn run(opts: Options) -> Result<()> {
         stats_hud: stats_hud::StatsHud::new(),
         modifiers: ModifiersState::empty(),
         sent_shortcut_mods: ShortcutModifiers::default(),
+        focused: false,
+        system_keys,
+        key_grab,
         video_size,
         scroll: (0.0, 0.0),
         motion: (0.0, 0.0),
@@ -1447,6 +1463,12 @@ enum UserEvent {
     Pointer(usize, proto::Cursor),
     /// A 5-second streaming stats snapshot (or `None` when video caps changed).
     StatsSample(usize, Option<performance::Sample>),
+    /// A system shortcut key (Alt+Tab's Tab, the Windows key, …) taken from
+    /// the local desktop for the host.
+    SystemKey {
+        code: KeyCode,
+        down: bool,
+    },
 }
 
 /// The host's pointer, drawn as this window's cursor when the host sends its
@@ -1844,6 +1866,11 @@ struct App {
     stats_hud: stats_hud::StatsHud,
     modifiers: ModifiersState,
     sent_shortcut_mods: ShortcutModifiers,
+    /// Whether the session window has keyboard focus.
+    focused: bool,
+    /// When to take Alt+Tab and similar shortcuts from the local desktop.
+    system_keys: system_keys::Policy,
+    key_grab: system_keys::Grab,
     /// Current negotiated video size (`(width << 32) | height`), updated from
     /// sink caps so `to_host` follows mid-session host resolution changes.
     video_size: Arc<AtomicU64>,
@@ -2330,6 +2357,56 @@ impl App {
         self.fullscreen_bar.set_captured(self.is_mouse_captured());
         self.fullscreen_bar.set_fullscreen(on, Instant::now());
         self.show_pointer();
+        self.update_system_keys();
+    }
+
+    /// Takes Alt+Tab and the other system shortcuts from the local desktop,
+    /// or gives them back, to match the focus, fullscreen state and setting.
+    /// A grab that fails is retried on the next focus or resize.
+    fn update_system_keys(&mut self) {
+        if let Some(window) = self.window.clone() {
+            let want = self.system_keys.wants(self.focused, self.fullscreen);
+            if want != self.key_grab.is_active() && self.key_grab.set(&window, want) == want {
+                log::debug!(
+                    "system shortcuts {}",
+                    if want { "go to the host" } else { "stay here" }
+                );
+            }
+        }
+        let shown = (!self.opts.view_only).then(|| self.key_grab.is_active());
+        self.fullscreen_bar.set_system_keys(shown);
+    }
+
+    /// Switches whether Alt+Tab goes to the host, from `Ctrl+Alt+K` or the
+    /// fullscreen bar's "Send Alt+Tab" button.
+    fn toggle_system_keys(&mut self) {
+        let Some(on) = self.system_keys.toggle(self.fullscreen) else {
+            return;
+        };
+        self.update_system_keys();
+        let taken = self.key_grab.is_active();
+        if on && !taken {
+            log::warn!(
+                "Alt+Tab stays on this computer: it could not take the keyboard from the desktop"
+            );
+        } else {
+            log::info!(
+                "Alt+Tab and the Windows key {} (Ctrl+Alt+K switches)",
+                if taken {
+                    "go to the other computer"
+                } else {
+                    "stay on this computer"
+                }
+            );
+        }
+    }
+
+    /// Sends a system shortcut key the local desktop would otherwise act on.
+    fn system_key(&mut self, code: KeyCode, down: bool) {
+        if self.opts.view_only || !self.sent_shortcut_mods.observe(code, down) {
+            return;
+        }
+        self.send(Input::Key { code, down });
     }
 
     /// Takes a pointer shape from the host and shows it.
@@ -2582,6 +2659,10 @@ impl App {
                 release_mods(self);
                 self.set_muted(!self.muted);
             }
+            KeyCode::KeyK if !self.opts.view_only => {
+                release_mods(self);
+                self.toggle_system_keys();
+            }
             KeyCode::KeyS => {
                 release_mods(self);
                 let on = self.stats_hud.toggle();
@@ -2737,6 +2818,8 @@ impl ApplicationHandler<UserEvent> for App {
         self.fullscreen_bar
             .set_fullscreen(self.fullscreen, Instant::now());
         self.stats_hud.attach(&window);
+        self.focused = focused;
+        self.update_system_keys();
     }
 
     fn user_event(&mut self, event_loop: &ActiveEventLoop, event: UserEvent) {
@@ -2792,6 +2875,7 @@ impl ApplicationHandler<UserEvent> for App {
                 }
             }
             UserEvent::Picture(picture) => self.set_picture(picture),
+            UserEvent::SystemKey { code, down } => self.system_key(code, down),
             UserEvent::Show(source) => {
                 if let Some(window) = &self.window {
                     show_window(window, source);
@@ -2858,6 +2942,7 @@ impl ApplicationHandler<UserEvent> for App {
                 if self.capture.should_retry_grab(self.reconnecting) {
                     self.set_captured(true);
                 }
+                self.update_system_keys();
             }
             WindowEvent::ScaleFactorChanged { .. } => {
                 if let Some(m) = &mut self.media {
@@ -2886,6 +2971,8 @@ impl ApplicationHandler<UserEvent> for App {
                     ensure_windows_keyboard_focus(window);
                 }
                 self.clipboard_focus.send_replace(focused);
+                self.focused = focused;
+                self.update_system_keys();
                 let grab_change = self.capture.set_focused(focused);
                 if !focused {
                     self.modifiers = ModifiersState::empty();
@@ -2987,6 +3074,9 @@ impl ApplicationHandler<UserEvent> for App {
                 if bar.exit_fullscreen {
                     self.toggle_fullscreen();
                 }
+                if bar.toggle_system_keys {
+                    self.toggle_system_keys();
+                }
                 if bar.consume {
                     return;
                 }
@@ -3057,6 +3147,8 @@ impl ApplicationHandler<UserEvent> for App {
     fn exiting(&mut self, _event_loop: &ActiveEventLoop) {
         self.share_mic(false);
         self.set_captured(false);
+        // Hand the keyboard back while winit's display is still open.
+        self.key_grab.release();
         self.clipboard_focus.send_replace(false);
         self.gamepad = None;
         self.fullscreen_bar.detach();

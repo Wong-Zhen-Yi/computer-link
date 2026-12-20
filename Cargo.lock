@@ -943,6 +943,7 @@ dependencies = [
  "bytes",
  "cc",
  "clap",
+ "core-foundation 0.10.1",
  "core-graphics 0.25.0",
  "eframe",
  "egui_xterm",
@@ -987,6 +988,7 @@ dependencies = [
  "windows-registry",
  "windows-sys 0.61.2",
  "winit",
+ "x11-dl",
  "x11rb",
  "zeroize",
 ]

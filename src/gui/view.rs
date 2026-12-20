@@ -63,7 +63,8 @@ const KEYS: [(&str, &str); 5] = [
 ];
 const SHORTCUTS: &str = "In the session window: Ctrl+Alt+G captures or releases the mouse, \
                          Ctrl+Alt+F toggles fullscreen, Ctrl+Alt+M mutes, Ctrl+Alt+S toggles \
-                         the stats HUD and Ctrl+Alt+Q disconnects";
+                         the stats HUD, Ctrl+Alt+K switches whether Alt+Tab goes to the other \
+                         computer and Ctrl+Alt+Q disconnects";
 
 /// Primary connection-card action for a selected desktop host.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]

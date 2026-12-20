@@ -36,6 +36,8 @@ partly tested. The Windows host and client are experimental and untested.
 | `src/launcher.rs`, `src/terminal.rs` | Single-instance launcher, `cl restart` and the restart-if-idle of a plain `cl`, and adding the `cl` terminal command when the launcher opens |
 | `src/update.rs`, `build.rs` | Updating from GitHub before a plain `cl` opens the launcher, `cl update`, and the launcher's Check for updates; `cl config` after each install; `Program`, which the launcher and background host watch to restart onto a new install |
 | `src/gui.rs` | Launcher state: device probing, host control, outgoing session processes and settings changes |
+| `src/client/system_keys.rs` | Taking the viewer's own system shortcuts (Alt+Tab, the Windows key, Cmd+Tab) for the host: the `--system-keys` policy and `Ctrl+Alt+K` toggle, plus a `WH_KEYBOARD_LL` hook on Windows, `XGrabKeyboard` on winit's Xlib display on Linux X11, and a session `CGEventTap` on macOS |
+| `src/client/fullscreen_bar.rs` | The floating **Exit fullscreen** / **Send Alt+Tab** bar for uncaptured fullscreen sessions |
 | `src/client/stats_border.rs`, `src/client/stats_hud.rs` | Displays live streaming statistics in the Linux viewer's right video border when pillarbox space exists, plus a cross-platform `Ctrl+Alt+S` toggleable input-transparent stats HUD (reusing `fullscreen_bar::OverlaySurface` on Linux X11, Windows Win32, and macOS AppKit) |
 | `src/gui/terminal.rs` | The Terminal pane and its interactive OpenSSH process |
 | `src/gui/` | Launcher window: layout, the device list and its keyboard navigation, outgoing sessions in the sidebar gap under that list, the narrow window's filter + Device menu (grouped like the sidebar, closed value shows hosting state, **This computer** hosting controls under an open heading) and the activity bar's error headlines (`view.rs`), the Screen card with **Preview**, **Transfers**, **Choose Monitor** and **Agents** (`screen.rs`, `choose_monitor.rs`, `agents.rs`; Preview is the live JPEG, Choose Monitor shows the host's display layout—click a numbered panel or its row label to set capture, same store as the connection-row Monitor combo—plus on/off, resolution, Hz, presets, Identify, Keep/Undo chrome, and pauses the preview; this machine is listed under **READY** with peers and runs topology commands locally via `displays::report` when selected), the selection-first Transfers tab (`transfers.rs`: combined drop area and pickers, staged file list, destination bar with **Choose folder…** remote folder picker modal, **Default** reset, inline progress with Retry on failed sends, activity and a local receive folder row), two-pane file browser (`files/`), Host settings modal (`dialogs.rs`), Check for updates (`updates.rs`; **Update to** the new commit, quiet automatic up-to-date checks), colours and fonts (`theme.rs`, which the Chrome extension's `popup.css` copies), painted controls and icons, and the dialog frame and title row every dialog shares (`widgets.rs`); connection-card primary is **Connect** / **Show** / **Take over** |
@@ -480,7 +482,25 @@ to sample capture intervals without recording screen contents.
 - Input uses a client-to-host stream. Keys travel as physical key codes, so
   games and keyboard layouts behave like a local keyboard. Local `Ctrl+Alt`
   shortcuts release any forwarded `Ctrl`/`Alt` keys on the host when triggered
-  so modifiers do not stay stuck in-game. Absolute mouse positions are sent as
+  so modifiers do not stay stuck in-game.
+- The viewer's own desktop handles Alt+Tab, the Windows key and Cmd+Tab before
+  any window sees them, so `client::system_keys` takes them while the session
+  window is focused and the `--system-keys` policy applies (`fullscreen`, the
+  default, or `always`; `Ctrl+Alt+K` and the bar's **Send Alt+Tab** switch flip
+  it until the window next enters or leaves fullscreen; never in view-only
+  sessions). Windows installs a `WH_KEYBOARD_LL` hook on the event loop
+  thread that swallows only the key completing a system shortcut (the Windows
+  keys, and Tab, Esc, Space and F4 with Alt or Esc with Ctrl) while the session
+  window is in front, passing it to the session as `UserEvent::SystemKey`;
+  modifiers still reach winit, and a key that was down before the hook keeps
+  its key-up local. Linux X11 calls `XGrabKeyboard` with owner events on
+  winit's own Xlib display, so the window manager's passive grabs cannot fire
+  and the keys arrive as ordinary window events; it ungrabs in `exiting`
+  before winit closes the display. macOS adds a session `CGEventTap` to the
+  main run loop that takes Tab, \` and Space while Command is down and the app
+  is active (it needs Accessibility permission, and is re-enabled if macOS
+  disables it for a slow callback). Nothing changes on the wire: the keys are
+  ordinary `Input::Key` events. Absolute mouse positions are sent as
   fractions of the host screen in Work mode (and when capture is released), and
   both host injection and viewer coordinate mapping track live negotiated caps
   across mid-session resolution changes. A captured mouse sends relative motion
@@ -490,7 +510,8 @@ to sample capture intervals without recording screen contents.
   popups; `--windowed` / `--fullscreen` and the launcher's Game **Fullscreen**
   switch override the initial window state, and `Ctrl+Alt+F` toggles against the
   window's live fullscreen state). When fullscreen and uncaptured, moving the
-  mouse reveals a floating top-center **Exit fullscreen** pill button
+  mouse reveals a floating top-center bar with an **Exit fullscreen** pill
+  button and, unless view-only, a **Send Alt+Tab** switch
   (`client::fullscreen_bar`, rendered as an input-transparent native overlay on
   X11, Win32, and AppKit so clicks never leak to the remote host) that
   auto-hides after 2.5 s of pointer inactivity, hides immediately when the

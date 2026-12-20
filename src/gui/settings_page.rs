@@ -9,7 +9,7 @@ use super::view::{Network, codec_setting, port_setting};
 use super::widgets::{self, Button, Icon, Kind};
 use super::{Gui, Route, theme};
 use crate::profile::Profile;
-use crate::{hosting, media};
+use crate::{client, hosting, media};
 
 const NAV_SPLIT_FROM: f32 = 700.0;
 const NAV_WIDTH: f32 = 196.0;
@@ -615,6 +615,37 @@ impl Gui {
                     ))
                     .on_hover_text(
                         "Start Game sessions in borderless fullscreen (Ctrl+Alt+F toggles anytime)",
+                    );
+                });
+
+                ui.horizontal_wrapped(|ui| {
+                    ui.spacing_mut().item_spacing.x = 12.0;
+                    ui.label(RichText::new("Send Alt+Tab").color(theme::MUTED))
+                        .on_hover_text(
+                            "When Alt+Tab, the Windows key and Cmd+Tab go to the other computer \
+                             instead of this one. Ctrl+Alt+K switches it during a session.",
+                        );
+                    widgets::segmented(
+                        ui,
+                        &mut self.system_keys,
+                        "Send Alt+Tab",
+                        &[
+                            (
+                                client::SystemKeys::Fullscreen,
+                                client::SystemKeys::Fullscreen.label(),
+                                "Only while the session is fullscreen. In a window, Alt+Tab switches windows on this computer",
+                            ),
+                            (
+                                client::SystemKeys::Always,
+                                client::SystemKeys::Always.label(),
+                                "Whenever the session window is in front",
+                            ),
+                            (
+                                client::SystemKeys::Never,
+                                client::SystemKeys::Never.label(),
+                                "Alt+Tab and the Windows key always act on this computer",
+                            ),
+                        ],
                     );
                 });
 

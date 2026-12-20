@@ -1,11 +1,13 @@
-//! Auto-hiding floating "Exit fullscreen" button for uncaptured fullscreen sessions.
+//! Auto-hiding floating buttons for uncaptured fullscreen sessions.
 //!
 //! When the session window is fullscreen and the mouse is not captured (e.g.
 //! Work mode fullscreen, or Game mode after releasing capture with Ctrl+Alt+G),
-//! moving the mouse reveals a floating pill button at the top center of the
-//! window. The button stays hidden while mouse capture is active so gaming
-//! input is never interrupted, and auto-hides after a brief period of pointer
-//! inactivity.
+//! moving the mouse reveals a floating bar at the top center of the window:
+//! an "Exit fullscreen" button and, in sessions that send input, a "Send
+//! Alt+Tab" switch that shows and changes whether Alt+Tab and the Windows key
+//! go to the other computer (the same as Ctrl+Alt+K). The bar stays hidden
+//! while mouse capture is active so gaming input is never interrupted, and
+//! auto-hides after a brief period of pointer inactivity.
 
 use std::time::{Duration, Instant};
 
@@ -13,14 +15,17 @@ use winit::dpi::{PhysicalPosition, PhysicalSize};
 use winit::event::{ElementState, MouseButton};
 use winit::window::Window;
 
-/// How long the exit-fullscreen button stays visible after the last mouse move.
+/// How long the bar stays visible after the last mouse move.
 pub(super) const AUTO_HIDE_DELAY: Duration = Duration::from_millis(2500);
 
 const TOP_MARGIN_LOGICAL: f64 = 14.0;
 const BUTTON_WIDTH_LOGICAL: f64 = 152.0;
+const KEYS_BUTTON_WIDTH_LOGICAL: f64 = 140.0;
+const BUTTON_GAP_LOGICAL: f64 = 8.0;
 const BUTTON_HEIGHT_LOGICAL: f64 = 34.0;
 const CORNER_RADIUS_LOGICAL: f64 = 17.0;
 const LABEL: &str = "Exit fullscreen";
+const KEYS_LABEL: &str = "Send Alt+Tab";
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(super) struct Rect {
@@ -40,30 +45,89 @@ impl Rect {
     }
 }
 
-pub(super) fn button_rect(window_size: PhysicalSize<u32>, scale_factor: f64) -> Option<Rect> {
+/// A button on the bar.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) enum BarButton {
+    ExitFullscreen,
+    /// The "Send Alt+Tab" switch.
+    SystemKeys,
+}
+
+/// Where the bar and its buttons sit in the window, in window pixels.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) struct Layout {
+    pub bar: Rect,
+    pub exit: Rect,
+    pub keys: Option<Rect>,
+}
+
+impl Layout {
+    fn button_at(&self, pos: PhysicalPosition<f64>) -> Option<BarButton> {
+        if self.exit.contains(pos) {
+            Some(BarButton::ExitFullscreen)
+        } else if self.keys.is_some_and(|keys| keys.contains(pos)) {
+            Some(BarButton::SystemKeys)
+        } else {
+            None
+        }
+    }
+}
+
+/// Lays the bar out at the top center of the window. The Alt+Tab switch is
+/// left out when asked, or when the window is too narrow for both buttons.
+pub(super) fn layout(
+    window_size: PhysicalSize<u32>,
+    scale_factor: f64,
+    with_keys: bool,
+) -> Option<Layout> {
     let scale = if scale_factor.is_finite() && scale_factor > 0.0 {
         scale_factor
     } else {
         1.0
     };
-    let width = (BUTTON_WIDTH_LOGICAL * scale).round().max(1.0) as u32;
-    let height = (BUTTON_HEIGHT_LOGICAL * scale).round().max(1.0) as u32;
+    let px = |logical: f64| (logical * scale).round().max(1.0) as u32;
+    let exit_width = px(BUTTON_WIDTH_LOGICAL);
+    let (keys_width, gap) = if with_keys {
+        (px(KEYS_BUTTON_WIDTH_LOGICAL), px(BUTTON_GAP_LOGICAL))
+    } else {
+        (0, 0)
+    };
+    let width = exit_width + gap + keys_width;
+    let height = px(BUTTON_HEIGHT_LOGICAL);
     let top_margin = (TOP_MARGIN_LOGICAL * scale).round().max(0.0) as u32;
     let pad = (8.0 * scale).round().max(4.0) as u32;
 
     if window_size.width < width.saturating_add(pad * 2)
         || window_size.height < height.saturating_add(top_margin).saturating_add(pad)
     {
-        return None;
+        return if with_keys {
+            layout(window_size, scale_factor, false)
+        } else {
+            None
+        };
     }
 
     let x = ((window_size.width - width) / 2) as i32;
     let y = top_margin as i32;
-    Some(Rect {
-        x,
-        y,
-        width,
-        height,
+    Some(Layout {
+        bar: Rect {
+            x,
+            y,
+            width,
+            height,
+        },
+        exit: Rect {
+            x,
+            y,
+            width: exit_width,
+            height,
+        },
+        keys: with_keys.then(|| Rect {
+            x: x + (exit_width + gap) as i32,
+            y,
+            width: keys_width,
+            height,
+        }),
     })
 }
 
@@ -71,37 +135,42 @@ pub(super) fn button_rect(window_size: PhysicalSize<u32>, scale_factor: f64) -> 
 pub(super) struct CursorMoveOutcome {
     /// Overlay visibility or hover visual state changed and needs a repaint/sync.
     pub visual_changed: bool,
-    /// Whether the pointer entered or left the button (for cursor icon updates).
+    /// Whether the pointer entered or left a button (for cursor icon updates).
     pub hover_changed: bool,
-    /// True while the pointer is interacting with the button so the remote host
+    /// True while the pointer is interacting with a button so the remote host
     /// does not receive cursor movement behind it.
     pub consume: bool,
 }
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub(super) struct MouseInputOutcome {
-    /// True when the button consumed this click event.
+    /// True when a button consumed this click event.
     pub consume: bool,
-    /// True when a completed click on the button should exit fullscreen.
+    /// True when a completed click on "Exit fullscreen" should exit fullscreen.
     pub exit_fullscreen: bool,
-    /// True when the button visual state changed.
+    /// True when a completed click on "Send Alt+Tab" should switch it.
+    pub toggle_system_keys: bool,
+    /// True when the bar's visual state changed.
     pub visual_changed: bool,
 }
 
 pub(super) use platform::OverlaySurface;
 
-/// Platform-independent state machine for the floating fullscreen exit button.
+/// Platform-independent state machine for the floating fullscreen bar.
 #[derive(Debug)]
 pub(super) struct BarState {
     fullscreen: bool,
     captured: bool,
     focused: bool,
     visible: bool,
-    hovered: bool,
-    pressed: bool,
+    hovered: Option<BarButton>,
+    pressed: Option<BarButton>,
     hide_at: Option<Instant>,
-    rect: Option<Rect>,
+    window_size: PhysicalSize<u32>,
+    layout: Option<Layout>,
     scale_factor: f64,
+    /// Whether the "Send Alt+Tab" switch is on, or `None` to leave it out.
+    system_keys: Option<bool>,
 }
 
 impl BarState {
@@ -111,11 +180,13 @@ impl BarState {
             captured: false,
             focused: false,
             visible: false,
-            hovered: false,
-            pressed: false,
+            hovered: None,
+            pressed: None,
             hide_at: None,
-            rect: None,
+            window_size: PhysicalSize::new(0, 0),
+            layout: None,
             scale_factor: 1.0,
+            system_keys: None,
         }
     }
 
@@ -124,54 +195,102 @@ impl BarState {
     }
 
     pub(super) fn is_hovered(&self) -> bool {
-        self.visible && self.hovered
+        self.hovered_button().is_some()
     }
 
+    pub(super) fn hovered_button(&self) -> Option<BarButton> {
+        self.hovered.filter(|_| self.visible)
+    }
+
+    pub(super) fn pressed_button(&self) -> Option<BarButton> {
+        self.pressed.filter(|_| self.visible)
+    }
+
+    #[cfg(test)]
     pub(super) fn is_pressed(&self) -> bool {
-        self.visible && self.pressed
+        self.pressed_button().is_some()
     }
 
+    pub(super) fn layout(&self) -> Option<Layout> {
+        self.layout
+    }
+
+    #[cfg(test)]
     pub(super) fn rect(&self) -> Option<Rect> {
-        self.rect
+        self.layout.map(|l| l.bar)
     }
 
     pub(super) fn scale_factor(&self) -> f64 {
         self.scale_factor
     }
 
+    pub(super) fn system_keys(&self) -> Option<bool> {
+        self.system_keys
+    }
+
     /// Next auto-hide deadline, if the bar is currently counting down.
     pub(super) fn next_deadline(&self) -> Option<Instant> {
-        (self.visible && !self.hovered && !self.pressed)
+        (self.visible && self.hovered.is_none() && self.pressed.is_none())
             .then_some(self.hide_at)
             .flatten()
     }
 
     fn can_show(&self) -> bool {
-        self.fullscreen && !self.captured && self.focused && self.rect.is_some()
+        self.fullscreen && !self.captured && self.focused && self.layout.is_some()
     }
 
     fn hide_now(&mut self) -> bool {
-        let changed = self.visible || self.hovered || self.pressed;
+        let changed = self.visible || self.hovered.is_some() || self.pressed.is_some();
         self.visible = false;
-        self.hovered = false;
-        self.pressed = false;
+        self.hovered = None;
+        self.pressed = None;
         self.hide_at = None;
         changed
     }
 
+    /// Recomputes the layout. Returns whether a visible bar needs redrawing.
+    fn relayout(&mut self) -> bool {
+        let prev = self.layout;
+        self.layout = layout(
+            self.window_size,
+            self.scale_factor,
+            self.system_keys.is_some(),
+        );
+        if self.layout.is_none() {
+            return self.hide_now();
+        }
+        if self.layout.is_some_and(|l| l.keys.is_none())
+            && self.hovered == Some(BarButton::SystemKeys)
+        {
+            self.hovered = None;
+        }
+        self.visible && prev != self.layout
+    }
+
     pub(super) fn set_layout(&mut self, window_size: PhysicalSize<u32>, scale_factor: f64) -> bool {
-        let prev_rect = self.rect;
         let prev_scale = self.scale_factor;
+        self.window_size = window_size;
         self.scale_factor = if scale_factor.is_finite() && scale_factor > 0.0 {
             scale_factor
         } else {
             1.0
         };
-        self.rect = button_rect(window_size, self.scale_factor);
-        if self.rect.is_none() {
-            return self.hide_now();
+        let moved = self.relayout();
+        moved || (self.visible && (prev_scale - self.scale_factor).abs() > 1e-3)
+    }
+
+    /// Shows the "Send Alt+Tab" switch as on or off, or leaves it out with
+    /// `None`. Returns whether a visible bar needs redrawing.
+    pub(super) fn set_system_keys(&mut self, on: Option<bool>) -> bool {
+        if self.system_keys == on {
+            return false;
         }
-        self.visible && (prev_rect != self.rect || (prev_scale - self.scale_factor).abs() > 1e-3)
+        let reshaped = self.system_keys.is_some() != on.is_some();
+        self.system_keys = on;
+        if reshaped {
+            self.relayout();
+        }
+        self.visible
     }
 
     pub(super) fn set_fullscreen(&mut self, fullscreen: bool, now: Instant) -> bool {
@@ -205,33 +324,33 @@ impl BarState {
         now: Instant,
     ) -> CursorMoveOutcome {
         let prev_visible = self.visible;
-        let prev_hovered = self.is_hovered();
+        let prev_hovered = self.hovered_button();
         if !self.can_show() {
             let changed = self.hide_now();
             return CursorMoveOutcome {
                 visual_changed: changed,
-                hover_changed: prev_hovered,
+                hover_changed: prev_hovered.is_some(),
                 consume: false,
             };
         }
-        let Some(rect) = self.rect else {
+        let Some(layout) = self.layout else {
             return CursorMoveOutcome::default();
         };
 
         self.visible = true;
-        let hit = rect.contains(pos);
+        let hit = layout.button_at(pos);
         self.hovered = hit;
-        if hit || self.pressed {
+        if hit.is_some() || self.pressed.is_some() {
             self.hide_at = None;
         } else {
             self.hide_at = Some(now + AUTO_HIDE_DELAY);
         }
 
-        let now_hovered = self.is_hovered();
+        let now_hovered = self.hovered_button();
         CursorMoveOutcome {
             visual_changed: !prev_visible || prev_hovered != now_hovered,
-            hover_changed: prev_hovered != now_hovered,
-            consume: hit || self.pressed,
+            hover_changed: prev_hovered.is_some() != now_hovered.is_some(),
+            consume: hit.is_some() || self.pressed.is_some(),
         }
     }
 
@@ -251,43 +370,50 @@ impl BarState {
             return MouseInputOutcome::default();
         }
         match state {
-            ElementState::Pressed => {
-                if self.visible && self.hovered {
-                    self.pressed = true;
+            ElementState::Pressed => match self.hovered_button() {
+                Some(target) => {
+                    self.pressed = Some(target);
                     self.hide_at = None;
                     MouseInputOutcome {
                         consume: true,
-                        exit_fullscreen: false,
                         visual_changed: true,
+                        ..MouseInputOutcome::default()
                     }
-                } else {
-                    MouseInputOutcome::default()
                 }
-            }
+                None => MouseInputOutcome::default(),
+            },
             ElementState::Released => {
-                if !self.pressed {
+                let Some(pressed) = self.pressed.take() else {
                     return MouseInputOutcome::default();
-                }
-                self.pressed = false;
-                let trigger = self.visible && self.hovered;
-                if trigger {
-                    self.hide_now();
-                } else if self.visible && !self.hovered {
-                    self.hide_at = Some(now + AUTO_HIDE_DELAY);
-                }
-                MouseInputOutcome {
+                };
+                let trigger = self.visible && self.hovered == Some(pressed);
+                let mut out = MouseInputOutcome {
                     consume: true,
-                    exit_fullscreen: trigger,
                     visual_changed: true,
+                    ..MouseInputOutcome::default()
+                };
+                match (trigger, pressed) {
+                    (true, BarButton::ExitFullscreen) => {
+                        self.hide_now();
+                        out.exit_fullscreen = true;
+                    }
+                    // The bar stays up so the switch's new state shows.
+                    (true, BarButton::SystemKeys) => out.toggle_system_keys = true,
+                    (false, _) => {
+                        if self.visible && self.hovered.is_none() {
+                            self.hide_at = Some(now + AUTO_HIDE_DELAY);
+                        }
+                    }
                 }
+                out
             }
         }
     }
 
     pub(super) fn poll_timeout(&mut self, now: Instant) -> bool {
         if self.visible
-            && !self.hovered
-            && !self.pressed
+            && self.hovered.is_none()
+            && self.pressed.is_none()
             && self.hide_at.is_some_and(|deadline| now >= deadline)
         {
             self.hide_now()
@@ -342,6 +468,13 @@ impl FullscreenBar {
             .state
             .set_layout(window.inner_size(), window.scale_factor())
         {
+            self.sync();
+        }
+    }
+
+    /// Shows the "Send Alt+Tab" switch as on or off, or leaves it out.
+    pub(super) fn set_system_keys(&mut self, on: Option<bool>) {
+        if self.state.set_system_keys(on) {
             self.sync();
         }
     }
@@ -426,24 +559,88 @@ impl FullscreenBar {
             }
             return;
         }
-        let Some(rect) = self.state.rect() else {
+        let Some(layout) = self.state.layout() else {
             return;
         };
-        let rgba = render_button_rgba(
-            rect.width,
-            rect.height,
+        let rgba = render_bar_rgba(
+            &layout,
             self.state.scale_factor(),
-            self.state.is_hovered(),
-            self.state.is_pressed(),
+            self.state.hovered_button(),
+            self.state.pressed_button(),
+            self.state.system_keys().unwrap_or(false),
         );
-        if let Err(e) = surface.show(rect, &rgba, self.state.scale_factor()) {
+        if let Err(e) = surface.show(layout.bar, &rgba, self.state.scale_factor()) {
             log::debug!("could not show fullscreen exit overlay: {e:#}");
         }
     }
 }
 
-/// Renders an anti-aliased straight-RGBA pill button with an exit-fullscreen
-/// icon and `"Exit fullscreen"` label.
+/// Renders the whole bar: each button's pill on a transparent background.
+fn render_bar_rgba(
+    layout: &Layout,
+    scale_factor: f64,
+    hovered: Option<BarButton>,
+    pressed: Option<BarButton>,
+    system_keys: bool,
+) -> Vec<u8> {
+    let w = layout.bar.width as usize;
+    let h = layout.bar.height as usize;
+    let mut buf = vec![0u8; w * h * 4];
+    let mut blit = |rect: Rect, pill: &[u8]| {
+        let x0 = usize::try_from(rect.x - layout.bar.x).unwrap_or(0);
+        let pw = rect.width as usize;
+        if pill.len() != pw * h * 4 || x0 + pw > w {
+            return;
+        }
+        for y in 0..h {
+            let src = &pill[y * pw * 4..(y + 1) * pw * 4];
+            buf[(y * w + x0) * 4..(y * w + x0 + pw) * 4].copy_from_slice(src);
+        }
+    };
+    let state = |button| (hovered == Some(button), pressed == Some(button));
+
+    let (hov, prs) = state(BarButton::ExitFullscreen);
+    blit(
+        layout.exit,
+        &render_pill_rgba(
+            layout.exit.width,
+            layout.exit.height,
+            scale_factor,
+            hov,
+            prs,
+            false,
+            Icon::Exit,
+            LABEL,
+        ),
+    );
+    if let Some(keys) = layout.keys {
+        let (hov, prs) = state(BarButton::SystemKeys);
+        blit(
+            keys,
+            &render_pill_rgba(
+                keys.width,
+                keys.height,
+                scale_factor,
+                hov,
+                prs,
+                system_keys,
+                Icon::Check(system_keys),
+                KEYS_LABEL,
+            ),
+        );
+    }
+    buf
+}
+
+#[derive(Clone, Copy)]
+enum Icon {
+    Exit,
+    /// A checkbox, ticked when on.
+    Check(bool),
+}
+
+/// Renders the "Exit fullscreen" pill on its own.
+#[cfg(test)]
 fn render_button_rgba(
     width: u32,
     height: u32,
@@ -451,18 +648,44 @@ fn render_button_rgba(
     hovered: bool,
     pressed: bool,
 ) -> Vec<u8> {
+    render_pill_rgba(
+        width,
+        height,
+        scale_factor,
+        hovered,
+        pressed,
+        false,
+        Icon::Exit,
+        LABEL,
+    )
+}
+
+/// Renders an anti-aliased straight-RGBA pill button with an icon and label,
+/// tinted blue while `on`.
+#[allow(clippy::too_many_arguments)]
+fn render_pill_rgba(
+    width: u32,
+    height: u32,
+    scale_factor: f64,
+    hovered: bool,
+    pressed: bool,
+    on: bool,
+    icon: Icon,
+    label: &str,
+) -> Vec<u8> {
     let w = width as usize;
     let h = height as usize;
     if w == 0 || h == 0 {
         return Vec::new();
     }
 
-    let bg: [f32; 4] = if pressed {
-        [58.0, 64.0, 78.0, 248.0]
-    } else if hovered {
-        [40.0, 45.0, 56.0, 240.0]
-    } else {
-        [20.0, 22.0, 27.0, 224.0]
+    let bg: [f32; 4] = match (on, pressed, hovered) {
+        (true, true, _) => [48.0, 108.0, 205.0, 248.0],
+        (true, false, true) => [38.0, 94.0, 188.0, 240.0],
+        (true, false, false) => [28.0, 78.0, 160.0, 230.0],
+        (false, true, _) => [58.0, 64.0, 78.0, 248.0],
+        (false, false, true) => [40.0, 45.0, 56.0, 240.0],
+        (false, false, false) => [20.0, 22.0, 27.0, 224.0],
     };
     let border: [f32; 4] = if hovered || pressed {
         [255.0, 255.0, 255.0, 128.0]
@@ -479,7 +702,8 @@ fn render_button_rgba(
     let glyph_w = 5 * glyph_scale;
     let glyph_h = 7 * glyph_scale;
     let glyph_gap = glyph_scale;
-    let text_w = LABEL.len() * glyph_w + LABEL.len().saturating_sub(1) * glyph_gap;
+    let chars = label.chars().count();
+    let text_w = chars * glyph_w + chars.saturating_sub(1) * glyph_gap;
     let icon_size = 9 * glyph_scale;
     let icon_gap = 6 * glyph_scale;
     let total_w = icon_size + icon_gap + text_w;
@@ -493,16 +717,62 @@ fn render_button_rgba(
         w,
         h,
     };
-    canvas.draw_exit_icon(start_x, icon_y, glyph_scale, fg);
+    match icon {
+        Icon::Exit => canvas.draw_icon(&EXIT_ICON, start_x, icon_y, glyph_scale, fg),
+        Icon::Check(true) => canvas.draw_icon(&CHECKED_ICON, start_x, icon_y, glyph_scale, fg),
+        Icon::Check(false) => canvas.draw_icon(&UNCHECKED_ICON, start_x, icon_y, glyph_scale, fg),
+    }
 
     let mut cursor_x = start_x + icon_size + icon_gap;
-    for ch in LABEL.chars() {
+    for ch in label.chars() {
         canvas.draw_glyph(cursor_x, text_y, glyph_scale, ch, fg);
         cursor_x += glyph_w + glyph_gap;
     }
 
     buf
 }
+
+/// A 9x9 inward-corners "exit fullscreen" glyph.
+#[rustfmt::skip]
+const EXIT_ICON: [u16; 9] = [
+    0b001000100,
+    0b001000100,
+    0b111000111,
+    0b000000000,
+    0b000000000,
+    0b000000000,
+    0b111000111,
+    0b001000100,
+    0b001000100,
+];
+
+/// A 9x9 empty checkbox.
+#[rustfmt::skip]
+const UNCHECKED_ICON: [u16; 9] = [
+    0b111111111,
+    0b100000001,
+    0b100000001,
+    0b100000001,
+    0b100000001,
+    0b100000001,
+    0b100000001,
+    0b100000001,
+    0b111111111,
+];
+
+/// A 9x9 ticked checkbox.
+#[rustfmt::skip]
+const CHECKED_ICON: [u16; 9] = [
+    0b111111111,
+    0b100000001,
+    0b100000001,
+    0b100000011,
+    0b101000101,
+    0b100101001,
+    0b100010001,
+    0b100000001,
+    0b111111111,
+];
 
 struct Canvas<'a> {
     buf: &'a mut [u8],
@@ -526,21 +796,9 @@ impl Canvas<'_> {
         self.buf[idx + 3] = self.buf[idx + 3].max(fg[3]);
     }
 
-    /// Draws a 9x9 inward-corners "exit fullscreen" glyph scaled by `scale`.
-    fn draw_exit_icon(&mut self, x0: usize, y0: usize, scale: usize, fg: [u8; 4]) {
-        #[rustfmt::skip]
-        const ICON: [u16; 9] = [
-            0b001000100,
-            0b001000100,
-            0b111000111,
-            0b000000000,
-            0b000000000,
-            0b000000000,
-            0b111000111,
-            0b001000100,
-            0b001000100,
-        ];
-        for (row, &bits) in ICON.iter().enumerate() {
+    /// Draws a 9x9 bitmap icon scaled by `scale`.
+    fn draw_icon(&mut self, icon: &[u16; 9], x0: usize, y0: usize, scale: usize, fg: [u8; 4]) {
+        for (row, &bits) in icon.iter().enumerate() {
             for col in 0..9 {
                 if (bits >> (8 - col)) & 1 != 0 {
                     for sy in 0..scale {
@@ -606,6 +864,27 @@ fn glyph_5x7(ch: char) -> [u8; 7] {
         ],
         'n' => [
             0b00000, 0b00000, 0b10110, 0b11001, 0b10001, 0b10001, 0b10001,
+        ],
+        'S' => [
+            0b01111, 0b10000, 0b10000, 0b01110, 0b00001, 0b00001, 0b11110,
+        ],
+        'A' => [
+            0b01110, 0b10001, 0b10001, 0b11111, 0b10001, 0b10001, 0b10001,
+        ],
+        'T' => [
+            0b11111, 0b00100, 0b00100, 0b00100, 0b00100, 0b00100, 0b00100,
+        ],
+        'a' => [
+            0b00000, 0b00000, 0b01110, 0b00001, 0b01111, 0b10001, 0b01111,
+        ],
+        'b' => [
+            0b10000, 0b10000, 0b10110, 0b11001, 0b10001, 0b10001, 0b11110,
+        ],
+        'd' => [
+            0b00001, 0b00001, 0b01101, 0b10011, 0b10001, 0b10001, 0b01111,
+        ],
+        '+' => [
+            0b00000, 0b00100, 0b00100, 0b11111, 0b00100, 0b00100, 0b00000,
         ],
         _ => [0; 7],
     }
@@ -725,18 +1004,26 @@ mod platform {
                 &bgrx,
             )?;
 
-            // Clip the X11 child window to the pill silhouette for rounded corners.
+            // Clip the X11 child window to the pills' silhouettes for rounded
+            // corners and the gap between buttons.
             let mut rects = Vec::with_capacity(height as usize);
             for y in 0..usize::from(height) {
                 let row = &rgba[y * usize::from(width) * 4..(y + 1) * usize::from(width) * 4];
                 let pixels = row.as_chunks::<4>().0;
-                if let Some(first) = pixels.iter().position(|p| p[3] >= 96)
-                    && let Some(last) = pixels.iter().rposition(|p| p[3] >= 96)
-                {
+                let mut x = 0;
+                while x < pixels.len() {
+                    if pixels[x][3] < 96 {
+                        x += 1;
+                        continue;
+                    }
+                    let start = x;
+                    while x < pixels.len() && pixels[x][3] >= 96 {
+                        x += 1;
+                    }
                     rects.push(Rectangle {
-                        x: first as i16,
+                        x: start as i16,
                         y: y as i16,
-                        width: (last - first + 1) as u16,
+                        width: (x - start) as u16,
                         height: 1,
                     });
                 }
@@ -1357,6 +1644,118 @@ mod tests {
 
         assert!(bar.set_focused(false));
         assert!(!bar.is_visible());
+    }
+
+    fn center(rect: Rect) -> PhysicalPosition<f64> {
+        PhysicalPosition::new(
+            f64::from(rect.x) + f64::from(rect.width) / 2.0,
+            f64::from(rect.y) + f64::from(rect.height) / 2.0,
+        )
+    }
+
+    #[test]
+    fn alt_tab_switch_sits_beside_exit_button_when_shown() {
+        let (mut bar, _) = setup_fullscreen_bar(false);
+        let alone = bar.layout().expect("layout");
+        assert_eq!(alone.keys, None);
+        assert_eq!(alone.bar, alone.exit);
+
+        assert!(bar.set_system_keys(Some(true)));
+        let both = bar.layout().expect("layout");
+        let keys = both.keys.expect("switch rect");
+        assert!(keys.x > both.exit.x + both.exit.width as i32);
+        assert_eq!(
+            keys.x + keys.width as i32,
+            both.bar.x + both.bar.width as i32
+        );
+        // The pair stays centered.
+        assert_eq!(both.bar.x, ((1920 - both.bar.width) / 2) as i32);
+
+        // A switch state change alone redraws but keeps the layout.
+        assert!(bar.set_system_keys(Some(false)));
+        assert_eq!(bar.layout(), Some(both));
+        assert!(!bar.set_system_keys(Some(false)));
+
+        // View-only sessions leave it out again.
+        bar.set_system_keys(None);
+        assert_eq!(bar.layout(), Some(alone));
+    }
+
+    #[test]
+    fn narrow_windows_keep_only_the_exit_button() {
+        let wide = layout(PhysicalSize::new(1920, 1080), 1.0, true).unwrap();
+        assert!(wide.keys.is_some());
+        let narrow = layout(PhysicalSize::new(200, 400), 1.0, true).unwrap();
+        assert_eq!(narrow.keys, None);
+        assert!(layout(PhysicalSize::new(100, 400), 1.0, true).is_none());
+    }
+
+    #[test]
+    fn clicking_alt_tab_switch_toggles_and_keeps_bar_up() {
+        let (mut bar, t0) = setup_fullscreen_bar(false);
+        bar.set_system_keys(Some(true));
+        let keys = bar.layout().unwrap().keys.unwrap();
+
+        let moved = bar.on_cursor_moved(center(keys), t0);
+        assert!(moved.consume);
+        assert_eq!(bar.hovered_button(), Some(BarButton::SystemKeys));
+
+        let down = bar.on_mouse_input(MouseButton::Left, ElementState::Pressed, t0);
+        assert!(down.consume);
+        assert_eq!(bar.pressed_button(), Some(BarButton::SystemKeys));
+        let up = bar.on_mouse_input(MouseButton::Left, ElementState::Released, t0);
+        assert!(up.consume);
+        assert!(up.toggle_system_keys);
+        assert!(!up.exit_fullscreen);
+        assert!(bar.is_visible());
+
+        // The exit button still exits.
+        let exit = bar.layout().unwrap().exit;
+        bar.on_cursor_moved(center(exit), t0);
+        bar.on_mouse_input(MouseButton::Left, ElementState::Pressed, t0);
+        let up = bar.on_mouse_input(MouseButton::Left, ElementState::Released, t0);
+        assert!(up.exit_fullscreen);
+        assert!(!up.toggle_system_keys);
+    }
+
+    #[test]
+    fn press_on_one_button_and_release_on_the_other_does_nothing() {
+        let (mut bar, t0) = setup_fullscreen_bar(false);
+        bar.set_system_keys(Some(false));
+        let l = bar.layout().unwrap();
+        bar.on_cursor_moved(center(l.exit), t0);
+        bar.on_mouse_input(MouseButton::Left, ElementState::Pressed, t0);
+        bar.on_cursor_moved(center(l.keys.unwrap()), t0);
+        let up = bar.on_mouse_input(MouseButton::Left, ElementState::Released, t0);
+        assert!(up.consume);
+        assert!(!up.exit_fullscreen);
+        assert!(!up.toggle_system_keys);
+    }
+
+    #[test]
+    fn bar_with_switch_is_transparent_between_buttons() {
+        let l = layout(PhysicalSize::new(1920, 1080), 1.0, true).unwrap();
+        let keys = l.keys.unwrap();
+        let rgba = render_bar_rgba(&l, 1.0, None, None, true);
+        let w = l.bar.width as usize;
+        assert_eq!(rgba.len(), w * l.bar.height as usize * 4);
+        let mid_y = l.bar.height as usize / 2;
+        let alpha = |x: usize| rgba[(mid_y * w + x) * 4 + 3];
+        let gap_x = (l.exit.width as usize + (keys.x - l.bar.x) as usize) / 2;
+        assert_eq!(alpha(gap_x), 0);
+        assert!(alpha(l.exit.width as usize / 2) > 200);
+        assert!(alpha((keys.x - l.bar.x) as usize + keys.width as usize / 2) > 200);
+    }
+
+    #[test]
+    fn switch_label_glyphs_are_all_drawn() {
+        for ch in KEYS_LABEL
+            .chars()
+            .chain(LABEL.chars())
+            .filter(|c| *c != ' ')
+        {
+            assert_ne!(glyph_5x7(ch), [0; 7], "missing glyph {ch:?}");
+        }
     }
 
     #[test]

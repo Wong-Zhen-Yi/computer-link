@@ -987,6 +987,8 @@ struct Gui {
     view_only: bool,
     /// Whether Game mode sessions start in borderless fullscreen.
     game_fullscreen: bool,
+    /// When sessions send Alt+Tab and the Windows key to the other computer.
+    system_keys: client::SystemKeys,
     /// Contrast and color on this computer's viewer.
     picture: media::Picture,
     /// Per-device remote mode (`Work` or `Game`), keyed by lowercase device name.
@@ -1144,6 +1146,10 @@ impl Gui {
             selection: Selection::default(),
             view_only: stored("view_only").as_deref() == Some("true"),
             game_fullscreen: stored("game_fullscreen").as_deref() != Some("false"),
+            system_keys: stored("system_keys")
+                .as_deref()
+                .and_then(client::SystemKeys::from_arg)
+                .unwrap_or_default(),
             picture: media::Picture {
                 contrast: stored("picture_contrast").as_deref() != Some("false"),
                 color: stored("picture_color").as_deref() != Some("false"),
@@ -2040,6 +2046,7 @@ impl Gui {
             });
         }
         self.picture.append_args(&mut args);
+        args.push(format!("--system-keys={}", self.system_keys.as_arg()));
         args.push(via);
         if let Some(index) = monitor {
             args.push(format!("--monitor={index}"));
@@ -2609,6 +2616,7 @@ impl eframe::App for Gui {
         }
         storage.set_string("view_only", self.view_only.to_string());
         storage.set_string("game_fullscreen", self.game_fullscreen.to_string());
+        storage.set_string("system_keys", self.system_keys.as_arg().into());
         storage.set_string("picture_contrast", self.picture.contrast.to_string());
         storage.set_string("picture_color", self.picture.color.to_string());
         storage.set_string("picture_strength", self.picture.strength.as_arg().into());
@@ -3638,6 +3646,41 @@ mod tests {
         cc.storage = Some(&storage);
         let restored = Gui::new(&cc).unwrap();
         assert!(!restored.game_fullscreen);
+    }
+
+    #[test]
+    fn system_keys_preference_persists_and_shapes_connect_args() {
+        #[derive(Default)]
+        struct Storage(HashMap<String, String>);
+        impl eframe::Storage for Storage {
+            fn get_string(&self, key: &str) -> Option<String> {
+                self.0.get(key).cloned()
+            }
+            fn set_string(&mut self, key: &str, value: String) {
+                self.0.insert(key.into(), value);
+            }
+            fn remove_string(&mut self, key: &str) {
+                self.0.remove(key);
+            }
+            fn flush(&mut self) {}
+        }
+
+        let ctx = egui::Context::default();
+        let mut app = Gui::new(&eframe::CreationContext::_new_kittest(ctx)).unwrap();
+        assert_eq!(app.system_keys, client::SystemKeys::Fullscreen);
+        let (_, args) = app.connect_args("room-pc".into());
+        assert!(args.iter().any(|a| a == "--system-keys=fullscreen"));
+
+        app.system_keys = client::SystemKeys::Always;
+        let (_, args) = app.connect_args("room-pc".into());
+        assert!(args.iter().any(|a| a == "--system-keys=always"));
+
+        let mut storage = Storage::default();
+        eframe::App::save(&mut app, &mut storage);
+        let mut cc = eframe::CreationContext::_new_kittest(egui::Context::default());
+        cc.storage = Some(&storage);
+        let restored = Gui::new(&cc).unwrap();
+        assert_eq!(restored.system_keys, client::SystemKeys::Always);
     }
 
     #[test]

@@ -162,6 +162,8 @@ Keep the host's sound output separate from the virtual cable. **Mute** only sile
   Source builds track rolling `main`, and protocol changes require both computers to be on compatible builds. Update both machines together using `cl update` (or `cl update --force` to rebuild cleanly). The launcher waits for its active sessions to close before restarting, and the managed host waits for active connections to finish.
 - **How do I compare installed builds?**
   Run `cl --version` on each computer. Compare the commit in the final parentheses, for example `0.1.0 2026-12-17 (4f5098a)`. The date is optional.
+- **How do I use Alt+Tab on the other computer?**
+  Make the session fullscreen (**Ctrl+Alt+F**). Alt+Tab, the Windows key and (on a Mac) Cmd+Tab then go to the other computer, and in a window they keep switching your own windows. Press **Ctrl+Alt+K** or click **Send Alt+Tab** next to **Exit fullscreen** to switch for the session, or pick **Window and fullscreen** under Settings → **Send Alt+Tab in**. A Mac viewer needs Accessibility permission for this. See [docs/reference.md](docs/reference.md#alttab-and-system-shortcuts).
 - **Where are the logs, and how do I completely uninstall?**
   See [docs/uninstall-and-support.md](docs/uninstall-and-support.md) for the consolidated log-locations table and per-OS full-removal checklist.
 - **How does security work?**

@@ -819,6 +819,7 @@ Tailscale before.
 | Ctrl+Alt+M | Mute or unmute the host's sound |
 | Ctrl+Alt+I | Start or stop sharing the viewer's default microphone |
 | Ctrl+Alt+S | Show or hide the stats HUD |
+| Ctrl+Alt+K | Switch whether Alt+Tab and the Windows key go to the host |
 | Ctrl+Alt+Q | Disconnect |
 
 The pointer is drawn by your computer, so it moves with no delay and takes the
@@ -899,7 +900,7 @@ has a hardware decoder. The host still clamps by path and mode.
   host's pointer next appears or disappears), and Alt+Tab releases while
   unfocused and re-captures when returning. The session also forwards up to
   four game controllers with rumble feedback. While the mouse is free, move the
-  pointer to the top edge to reveal the **Exit fullscreen** button.
+  mouse to reveal the **Exit fullscreen** and **Send Alt+Tab** buttons.
 
 Game controller forwarding runs automatically during interactive Game sessions
 (off in `--view-only` and Work mode). Plugged-in controllers are read on Linux,
@@ -976,9 +977,34 @@ about 5 ms sending each frame of motion instead of half a millisecond.
 Options: `--port` on every command, `cl host --encoder x264enc` and
 `cl connect --decoder avdec_h264` to force an element, `cl connect --view-only`
 to watch without sending input, `cl connect --fullscreen` / `--windowed`
-to override whether a session starts fullscreen, and `cl connect --no-contrast`,
+to override whether a session starts fullscreen, `cl connect --system-keys always`
+to send Alt+Tab to the host in a window too, and `cl connect --no-contrast`,
 `--no-color` and `--picture strong` for the viewer's picture. `RUST_LOG=computer_link=debug`
 shows more detail. Fatal command errors appear on stderr even with `RUST_LOG=off`.
+
+### Alt+Tab and system shortcuts
+
+In a fullscreen session, Alt+Tab, the
+Windows key (and Win+key shortcuts), Alt+Esc, Ctrl+Esc, Ctrl+Shift+Esc,
+Alt+Space and Alt+F4 go to the host instead of the computer you are sitting
+at. On a Mac viewer, Cmd+Tab, Cmd+\` and Cmd+Space go to the host (Option+Tab
+always reaches the host as Alt+Tab). In a window they stay on your computer, so
+Alt+Tab still switches between your own windows. Change this in Settings →
+**Send Alt+Tab in** (**Fullscreen only** or **Window and fullscreen**), with
+`cl connect --system-keys fullscreen|always`, or for the current session with
+Ctrl+Alt+K or the **Send Alt+Tab** button that appears next to **Exit
+fullscreen** when you move the mouse. Ctrl+Alt+K holds until the window next
+enters or leaves fullscreen. All Ctrl+Alt shortcuts keep working while the
+keys go to the host, and switching away (or leaving fullscreen) gives them
+back.
+
+How each viewer takes the keys: Windows uses a low-level keyboard hook
+(Ctrl+Alt+Del and Win+L still reach Windows); Linux grabs the keyboard on
+X11, which a Wayland desktop may not allow for XWayland windows (GNOME asks
+or refuses), so there Alt+Tab can stay local; macOS uses an event tap and
+needs Computer Link allowed under System Settings → Privacy & Security →
+Accessibility. Without that permission Cmd+Tab stays on the Mac and the
+session log says so.
 
 ### Performance logging
 

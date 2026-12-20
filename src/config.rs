@@ -3130,7 +3130,8 @@ mod macos {
             setup.report(
                 Mark::Warning,
                 "Accessibility",
-                "not granted yet (needed for remote keyboard and mouse control when hosting)",
+                "not granted yet (needed for remote keyboard and mouse control when hosting, \
+                 and to send Cmd+Tab to another computer from a session)",
             );
             setup.say("Grant access in System Settings > Privacy & Security > Accessibility.");
             let fix = Fix::new(

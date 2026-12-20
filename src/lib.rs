@@ -198,6 +198,12 @@ enum Command {
         /// otherwise Tailscale (auto, the default), LAN only, or Tailscale only.
         #[arg(long, value_enum, default_value_t = lan::Route::Auto)]
         via: lan::Route,
+        /// When Alt+Tab, the Windows key and Cmd+Tab go to the other computer
+        /// instead of this one: only in fullscreen (the default), whenever the
+        /// session window is in front, or never. Ctrl+Alt+K switches it during
+        /// a session.
+        #[arg(long, value_enum, default_value_t = client::SystemKeys::Fullscreen)]
+        system_keys: client::SystemKeys,
     },
     /// Find the local performance log or configure central collection.
     Performance {
@@ -609,6 +615,7 @@ fn dispatch(command: Command) -> Result<()> {
             no_color,
             via,
             monitor,
+            system_keys,
         } => client::run(client::Options {
             device,
             port,
@@ -625,6 +632,7 @@ fn dispatch(command: Command) -> Result<()> {
                 strength: picture,
             },
             monitor,
+            system_keys,
         }),
         Command::Performance { command } => performance::configure(command),
         Command::Send {
@@ -900,6 +908,29 @@ mod tests {
         assert_eq!(device, "room-pc");
         assert_eq!(command, ["ls", "-la", "--user", "x"]);
         assert!(Cli::try_parse_from(["cl", "run", "room-pc"]).is_err());
+    }
+
+    #[test]
+    fn connect_sends_system_keys_only_in_fullscreen_by_default() {
+        let system_keys_of = |args: &[&str]| {
+            let mut argv = vec!["cl", "connect", "room-pc"];
+            argv.extend_from_slice(args);
+            match Cli::try_parse_from(argv).map(|cli| cli.command) {
+                Ok(Some(Command::Connect { system_keys, .. })) => Ok(system_keys),
+                Ok(_) => panic!("expected connect command"),
+                Err(e) => Err(e),
+            }
+        };
+        assert_eq!(system_keys_of(&[]).unwrap(), client::SystemKeys::Fullscreen);
+        assert_eq!(
+            system_keys_of(&["--system-keys", "always"]).unwrap(),
+            client::SystemKeys::Always
+        );
+        assert_eq!(
+            system_keys_of(&["--system-keys=never"]).unwrap(),
+            client::SystemKeys::Never
+        );
+        assert!(system_keys_of(&["--system-keys", "sometimes"]).is_err());
     }
 
     #[test]
