@@ -494,7 +494,13 @@ pub async fn start() -> Result<()> {
     if status().await?.active() {
         return Ok(());
     }
-    let mut child = std::process::Command::new(binary_path()?)
+    let exe = binary_path()?;
+    let exe = if exe.is_file() {
+        exe
+    } else {
+        std::env::current_exe()?
+    };
+    let mut child = std::process::Command::new(exe)
         .arg("background-host")
         .creation_flags(DETACHED_PROCESS)
         .stdin(Stdio::null())

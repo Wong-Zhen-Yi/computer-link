@@ -543,21 +543,60 @@ pub async fn start() -> Result<()> {
     launch(&exe, false).await
 }
 
-async fn launch(exe: &Path, automatic: bool) -> Result<()> {
-    ensure!(
-        graphical_session(),
-        "background hosting requires a Linux X11 desktop session"
-    );
-    let dir = runtime_dir()?;
-    if status().await?.active() || (automatic && stopped_this_login(&dir)) {
-        return Ok(());
+/// Whether the current session has a systemd user manager reachable under
+/// `XDG_RUNTIME_DIR`. Isolated test environments override `XDG_RUNTIME_DIR`
+/// to a temp directory without a user bus, so they fall back to direct spawns.
+fn has_systemd_user_bus(runtime_dir: Option<&Path>) -> bool {
+    let Some(dir) = runtime_dir else {
+        return false;
+    };
+    dir.join("systemd").join("private").exists() || dir.join("bus").exists()
+}
+
+/// Spawns a long-lived background Computer Link process detached from the
+/// caller's terminal, session, and (when running under systemd) cgroup scope.
+///
+/// Without a fresh transient scope, `setsid()` leaves the child inside the
+/// caller's cgroup (for example a terminal tab, SSH session, or agent scope),
+/// so stopping that caller scope sends `SIGTERM` to `background-host` and
+/// `power-agent`.
+pub(crate) fn spawn_detached(
+    exe: &Path,
+    args: &[&str],
+    description: &str,
+) -> io::Result<std::process::Child> {
+    let xdg_runtime = std::env::var_os("XDG_RUNTIME_DIR").map(PathBuf::from);
+    if has_systemd_user_bus(xdg_runtime.as_deref()) {
+        let mut scoped = Command::new("systemd-run");
+        scoped
+            .args(["--user", "--scope", "--quiet", "--collect"])
+            .arg(format!("--description={description}"))
+            .arg("--")
+            .arg(exe)
+            .args(args)
+            .stdin(Stdio::null())
+            .stdout(Stdio::null())
+            .stderr(Stdio::null());
+        // SAFETY: setsid in the child is async-signal-safe after fork.
+        unsafe {
+            scoped.pre_exec(|| {
+                if libc::setsid() == -1 {
+                    return Err(io::Error::last_os_error());
+                }
+                Ok(())
+            });
+        }
+        match scoped.spawn() {
+            Ok(child) => return Ok(child),
+            Err(e) if e.kind() == io::ErrorKind::NotFound => {}
+            Err(e) => {
+                log::debug!("systemd-run --user --scope unavailable, falling back: {e}");
+            }
+        }
     }
     let mut command = Command::new(exe);
-    command.arg("background-host");
-    if automatic {
-        command.arg("--login");
-    }
     command
+        .args(args)
         .stdin(Stdio::null())
         .stdout(Stdio::null())
         .stderr(Stdio::null());
@@ -570,8 +609,24 @@ async fn launch(exe: &Path, automatic: bool) -> Result<()> {
             Ok(())
         });
     }
-    let mut child = command
-        .spawn()
+    command.spawn()
+}
+
+async fn launch(exe: &Path, automatic: bool) -> Result<()> {
+    ensure!(
+        graphical_session(),
+        "background hosting requires a Linux X11 desktop session"
+    );
+    let dir = runtime_dir()?;
+    if status().await?.active() || (automatic && stopped_this_login(&dir)) {
+        return Ok(());
+    }
+    let args: &[&str] = if automatic {
+        &["background-host", "--login"]
+    } else {
+        &["background-host"]
+    };
+    let mut child = spawn_detached(exe, args, "Computer Link Background Host")
         .context("could not start the background host")?;
     // Reap if the launcher outlives the supervisor.
     std::thread::spawn(move || {
@@ -850,6 +905,24 @@ mod tests {
         ensure_private_directory(&path)?;
         let mode = fs::symlink_metadata(&path)?.mode() & 0o777;
         assert_eq!(mode, 0o700, "{mode:o}");
+        Ok(())
+    }
+
+    #[test]
+    fn systemd_user_bus_detection_requires_socket_in_runtime_dir() -> Result<()> {
+        let dir = tempfile::tempdir()?;
+        assert!(!has_systemd_user_bus(None));
+        assert!(!has_systemd_user_bus(Some(dir.path())));
+
+        let bus = dir.path().join("bus");
+        fs::write(&bus, b"")?;
+        assert!(has_systemd_user_bus(Some(dir.path())));
+
+        fs::remove_file(&bus)?;
+        let systemd_dir = dir.path().join("systemd");
+        fs::create_dir(&systemd_dir)?;
+        fs::write(systemd_dir.join("private"), b"")?;
+        assert!(has_systemd_user_bus(Some(dir.path())));
         Ok(())
     }
 }

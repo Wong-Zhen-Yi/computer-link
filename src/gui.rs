@@ -48,6 +48,8 @@ const REFRESH_EVERY: Duration = Duration::from_secs(15);
 const HOST_POLL_EVERY: Duration = Duration::from_secs(2);
 /// Settings / startup registration disk reads.
 const SETTINGS_POLL_EVERY: Duration = Duration::from_secs(5);
+#[cfg(any(target_os = "linux", windows, target_os = "macos"))]
+const POWER_AGENT_RETRY_EVERY: Duration = Duration::from_secs(30);
 /// UI floor when no child sessions or short-lived timers need a faster wake.
 const IDLE_REPAINT_EVERY: Duration = Duration::from_secs(5);
 const LOG_LINES: usize = 500;
@@ -84,31 +86,27 @@ pub fn run(launch: Launch) -> Result<()> {
     open_window(Some(launch), None)
 }
 
+#[cfg(any(target_os = "linux", windows, target_os = "macos"))]
+fn ensure_power_agent_running() {
+    std::thread::spawn(|| {
+        let exe = hosting::binary_path()
+            .ok()
+            .filter(|p| p.is_file())
+            .or_else(|| std::env::current_exe().ok());
+        if let Some(exe) = exe
+            && let Err(e) = crate::phone::start(&exe)
+        {
+            log::debug!("could not start background power service: {e:#}");
+        }
+    });
+}
+
 /// Opens the launcher. The caller holds the launcher lock.
 pub fn open_launcher(signals: launcher::Signals) -> Result<()> {
     #[cfg(any(target_os = "linux", windows, target_os = "macos"))]
     {
         if Settings::read().is_ok_and(|settings| settings.power_agent) {
-            std::thread::spawn(|| {
-                let exe = {
-                    #[cfg(any(target_os = "linux", target_os = "macos"))]
-                    {
-                        hosting::binary_path()
-                            .ok()
-                            .filter(|p| p.is_file())
-                            .or_else(|| std::env::current_exe().ok())
-                    }
-                    #[cfg(not(any(target_os = "linux", target_os = "macos")))]
-                    {
-                        std::env::current_exe().ok()
-                    }
-                };
-                if let Some(exe) = exe
-                    && let Err(e) = crate::phone::start(&exe)
-                {
-                    log::debug!("could not start background power service: {e:#}");
-                }
-            });
+            ensure_power_agent_running();
         }
     }
     open_window(None, Some(signals))
@@ -1039,6 +1037,8 @@ struct Gui {
     last_host_poll: Option<Instant>,
     #[cfg(any(target_os = "linux", windows, target_os = "macos"))]
     last_settings_poll: Option<Instant>,
+    #[cfg(any(target_os = "linux", windows, target_os = "macos"))]
+    last_power_agent_retry: Option<Instant>,
     trust_store: crate::trust::Store,
     /// Shown on a fresh, unconfigured launch until dismissed or configured.
     show_first_launch_banner: bool,
@@ -1204,6 +1204,8 @@ impl Gui {
             last_host_poll: None,
             #[cfg(any(target_os = "linux", windows, target_os = "macos"))]
             last_settings_poll: None,
+            #[cfg(any(target_os = "linux", windows, target_os = "macos"))]
+            last_power_agent_retry: None,
             trust_store: crate::trust::read().unwrap_or_default(),
             show_first_launch_banner: stored("first_launch_dismissed").as_deref() != Some("true")
                 && !is_machine_configured(),
@@ -1657,6 +1659,16 @@ impl Gui {
                 self.refresh_trust_store();
                 if self.show_first_launch_banner && is_machine_configured() {
                     self.show_first_launch_banner = false;
+                }
+                if self.settings.power_agent
+                    && !crate::update::in_progress()
+                    && self
+                        .last_power_agent_retry
+                        .is_none_or(|t| t.elapsed() >= POWER_AGENT_RETRY_EVERY)
+                    && !hosting::power_agent_running().unwrap_or(true)
+                {
+                    self.last_power_agent_retry = Some(Instant::now());
+                    ensure_power_agent_running();
                 }
             }
         }

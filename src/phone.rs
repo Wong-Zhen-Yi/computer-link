@@ -251,35 +251,45 @@ pub fn start(exe: &std::path::Path) -> Result<()> {
         log::info!("restarting outdated background power service");
         hosting::stop_power_agent_blocking()?;
     }
-    let mut command = std::process::Command::new(exe);
-    #[cfg(windows)]
-    {
-        use std::os::windows::process::CommandExt;
-        // Detach from this console so `cl config` (and other parents) can exit
-        // even when PowerShell or a pipe is waiting on the process tree.
-        const DETACHED_PROCESS: u32 = 0x0000_0008;
-        command.creation_flags(DETACHED_PROCESS | crate::CREATE_NO_WINDOW);
-    }
-    #[cfg(unix)]
-    {
-        use std::os::unix::process::CommandExt;
-        // SAFETY: setsid in the child is async-signal-safe after fork.
-        unsafe {
-            command.pre_exec(|| {
-                if libc::setsid() == -1 {
-                    return Err(std::io::Error::last_os_error());
-                }
-                Ok(())
-            });
+    #[cfg(target_os = "linux")]
+    let mut child = hosting::spawn_detached(
+        exe,
+        &["power-agent", "--background"],
+        "Computer Link Phone Power",
+    )
+    .context("could not start the phone power service")?;
+    #[cfg(not(target_os = "linux"))]
+    let mut child = {
+        let mut command = std::process::Command::new(exe);
+        #[cfg(windows)]
+        {
+            use std::os::windows::process::CommandExt;
+            // Detach from this console so `cl config` (and other parents) can exit
+            // even when PowerShell or a pipe is waiting on the process tree.
+            const DETACHED_PROCESS: u32 = 0x0000_0008;
+            command.creation_flags(DETACHED_PROCESS | crate::CREATE_NO_WINDOW);
         }
-    }
-    let mut child = command
-        .args(["power-agent", "--background"])
-        .stdin(std::process::Stdio::null())
-        .stdout(std::process::Stdio::null())
-        .stderr(std::process::Stdio::null())
-        .spawn()
-        .context("could not start the phone power service")?;
+        #[cfg(unix)]
+        {
+            use std::os::unix::process::CommandExt;
+            // SAFETY: setsid in the child is async-signal-safe after fork.
+            unsafe {
+                command.pre_exec(|| {
+                    if libc::setsid() == -1 {
+                        return Err(std::io::Error::last_os_error());
+                    }
+                    Ok(())
+                });
+            }
+        }
+        command
+            .args(["power-agent", "--background"])
+            .stdin(std::process::Stdio::null())
+            .stdout(std::process::Stdio::null())
+            .stderr(std::process::Stdio::null())
+            .spawn()
+            .context("could not start the phone power service")?
+    };
     std::thread::spawn(move || {
         let _ = child.wait();
     });
