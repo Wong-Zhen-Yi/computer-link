@@ -505,8 +505,11 @@ impl StatsHud {
     }
 
     pub(super) fn raise(&mut self) {
-        if self.enabled || self.mic_live {
-            self.sync();
+        if (self.enabled || self.mic_live)
+            && let Some(surface) = self.surface.as_mut()
+            && let Err(e) = surface.raise()
+        {
+            log::debug!("could not raise stats HUD overlay: {e:#}");
         }
     }
 

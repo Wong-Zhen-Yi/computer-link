@@ -258,6 +258,35 @@ fn encode_preview(data: &[u8], width: u32, height: u32, stride: usize) -> Result
     Ok(jpeg.into())
 }
 
+/// Hashes the active RGB pixels of a frame (ignoring trailing row padding)
+/// so static screens skip software Q92 JPEG encoding completely.
+fn frame_digest(data: &[u8], width: u32, height: u32, stride: usize) -> Option<[u8; 32]> {
+    let row = width as usize * 3;
+    if width == 0 || height == 0 || width > MAX_WIDTH || stride < row {
+        return None;
+    }
+    let required = (height as usize - 1)
+        .checked_mul(stride)
+        .and_then(|x| x.checked_add(row))?;
+    if data.len() < required {
+        return None;
+    }
+    let mut ctx = ring::digest::Context::new(&ring::digest::SHA256);
+    ctx.update(&width.to_le_bytes());
+    ctx.update(&height.to_le_bytes());
+    if stride == row {
+        ctx.update(&data[..required]);
+    } else {
+        for line in data[..required].chunks(stride) {
+            ctx.update(&line[..row]);
+        }
+    }
+    let digest = ctx.finish();
+    let mut out = [0u8; 32];
+    out.copy_from_slice(digest.as_ref());
+    Some(out)
+}
+
 /// Starts capturing. Each picture replaces the last one in `frames`, so a
 /// slow network skips pictures instead of queueing them.
 fn capture(
@@ -273,6 +302,7 @@ fn capture(
         .get("sink")?
         .downcast::<AppSink>()
         .map_err(|_| anyhow!("sink is not an appsink"))?;
+    let mut last_digest: Option<[u8; 32]> = None;
     sink.set_callbacks(
         AppSinkCallbacks::builder()
             .new_sample(move |sink| {
@@ -284,13 +314,18 @@ fn capture(
                         .map_err(|_| gst::FlowError::NotNegotiated)?;
                 let frame = VideoFrameRef::from_buffer_ref_readable(buffer, &info)
                     .map_err(|_| gst::FlowError::Error)?;
-                let jpeg = encode_preview(
-                    frame.plane_data(0).map_err(|_| gst::FlowError::Error)?,
-                    info.width(),
-                    info.height(),
-                    frame.plane_stride()[0] as usize,
-                )
-                .map_err(|_| gst::FlowError::Error)?;
+                let data = frame.plane_data(0).map_err(|_| gst::FlowError::Error)?;
+                let stride = frame.plane_stride()[0] as usize;
+                let digest = frame_digest(data, info.width(), info.height(), stride);
+                if digest.is_some() && digest == last_digest {
+                    // Identical raw frame: emit empty marker so `serve()` sends
+                    // a 4-byte unchanged keepalive without running JPEG encode.
+                    frames.send_replace(Bytes::new());
+                    return Ok(gst::FlowSuccess::Ok);
+                }
+                let jpeg = encode_preview(data, info.width(), info.height(), stride)
+                    .map_err(|_| gst::FlowError::Error)?;
+                last_digest = digest;
                 frames.send_replace(jpeg);
                 Ok(gst::FlowSuccess::Ok)
             })
@@ -407,6 +442,7 @@ struct Shared {
 /// Dropping it closes the connection.
 pub struct Viewer {
     shared: Arc<Mutex<Shared>>,
+    wake: Arc<tokio::sync::Notify>,
     _stop: oneshot::Sender<()>,
 }
 
@@ -426,6 +462,7 @@ impl Viewer {
             fit: [0, 0],
             wanted: Instant::now(),
         }));
+        let wake = Arc::new(tokio::sync::Notify::new());
         let (stop, stopped) = oneshot::channel();
         rt.spawn(run(
             device,
@@ -433,11 +470,13 @@ impl Viewer {
             route,
             monitor,
             shared.clone(),
+            wake.clone(),
             Box::new(repaint),
             stopped,
         ));
         Self {
             shared,
+            wake,
             _stop: stop,
         }
     }
@@ -446,8 +485,13 @@ impl Viewer {
     /// that isn't shown for a few seconds closes its connection until it is.
     pub fn show_at(&self, size: [u32; 2]) {
         let mut shared = self.shared.lock().unwrap();
+        let was_idle = shared.wanted.elapsed() > IDLE;
         shared.fit = size;
         shared.wanted = Instant::now();
+        drop(shared);
+        if was_idle {
+            self.wake.notify_one();
+        }
     }
 
     /// The picture that arrived since the last call, if any.
@@ -466,20 +510,26 @@ type Repaint = Box<dyn Fn() + Send + Sync>;
 
 /// Keeps a preview connection open, reconnecting after failures, until the
 /// `Viewer` is dropped.
+#[allow(clippy::too_many_arguments)]
 async fn run(
     device: String,
     port: u16,
     route: Route,
     monitor: Option<u32>,
     shared: Arc<Mutex<Shared>>,
+    wake: Arc<tokio::sync::Notify>,
     repaint: Repaint,
     mut stop: oneshot::Receiver<()>,
 ) {
     let mut wait = Duration::from_secs(1);
     loop {
         while shared.lock().unwrap().wanted.elapsed() > IDLE {
+            let notified = wake.notified();
+            if shared.lock().unwrap().wanted.elapsed() <= IDLE {
+                break;
+            }
             tokio::select! {
-                _ = tokio::time::sleep(Duration::from_millis(500)) => {}
+                _ = notified => {}
                 _ = &mut stop => return,
             }
         }
@@ -668,14 +718,25 @@ async fn watch(
             return Ok(());
         }
         // Decode a new picture, or the last one again when it's shown at a
-        // new size.
+        // new size. Avoid repainting the launcher on unchanged keepalives.
+        let mut updated = false;
         if let Some(jpeg) = last.clone().filter(|_| decoded_for != fit) {
             let picture = tokio::task::spawn_blocking(move || decode(&jpeg, fit)).await??;
             decoded_for = fit;
             shared.lock().unwrap().picture = Some(picture);
+            updated = true;
         }
-        shared.lock().unwrap().heard = Some(Instant::now());
-        repaint();
+        let was_stale = {
+            let mut s = shared.lock().unwrap();
+            let stale = s
+                .heard
+                .is_none_or(|h| h.elapsed() >= Duration::from_secs(4));
+            s.heard = Some(Instant::now());
+            stale
+        };
+        if updated || was_stale {
+            repaint();
+        }
     }
 }
 
@@ -690,7 +751,12 @@ fn decode(jpeg: &[u8], area: [u32; 2]) -> Result<Picture> {
     let image = if [width, height] == screen {
         image
     } else {
-        image::imageops::resize(&image, width, height, image::imageops::FilterType::Lanczos3)
+        image::imageops::resize(
+            &image,
+            width,
+            height,
+            image::imageops::FilterType::CatmullRom,
+        )
     };
     Ok(Picture {
         width: width as usize,

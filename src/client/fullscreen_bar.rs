@@ -408,8 +408,11 @@ impl FullscreenBar {
     }
 
     pub(super) fn raise(&mut self) {
-        if self.state.is_visible() {
-            self.sync();
+        if self.state.is_visible()
+            && let Some(surface) = self.surface.as_mut()
+            && let Err(e) = surface.raise()
+        {
+            log::debug!("could not raise fullscreen exit overlay: {e:#}");
         }
     }
 
@@ -767,6 +770,17 @@ mod platform {
             Ok(())
         }
 
+        pub(in crate::client) fn raise(&mut self) -> Result<()> {
+            if self.visible {
+                self.conn.configure_window(
+                    self.window,
+                    &ConfigureWindowAux::new().stack_mode(StackMode::ABOVE),
+                )?;
+                self.conn.flush()?;
+            }
+            Ok(())
+        }
+
         pub(in crate::client) fn hide(&mut self) -> Result<()> {
             if self.visible {
                 self.conn.unmap_window(self.window)?;
@@ -989,6 +1003,24 @@ mod platform {
             Ok(())
         }
 
+        pub(in crate::client) fn raise(&mut self) -> Result<()> {
+            if self.visible {
+                // SAFETY: hwnd is owned by this struct.
+                unsafe {
+                    SetWindowPos(
+                        self.hwnd,
+                        HWND_TOP,
+                        0,
+                        0,
+                        0,
+                        0,
+                        SWP_NOACTIVATE | SWP_NOMOVE | SWP_NOSIZE,
+                    );
+                }
+            }
+            Ok(())
+        }
+
         pub(in crate::client) fn hide(&mut self) -> Result<()> {
             if self.visible {
                 // SAFETY: hwnd is owned by this struct.
@@ -1162,6 +1194,12 @@ mod platform {
             Ok(())
         }
 
+        pub(in crate::client) fn raise(&mut self) -> Result<()> {
+            // Child windows added with NSWindowOrderingMode::Above stay above
+            // the parent automatically without redrawing their bitmap.
+            Ok(())
+        }
+
         pub(in crate::client) fn hide(&mut self) -> Result<()> {
             if self.visible {
                 self.parent.removeChildWindow(&self.child);
@@ -1200,6 +1238,10 @@ mod platform {
             _rgba: &[u8],
             _scale_factor: f64,
         ) -> Result<()> {
+            Ok(())
+        }
+
+        pub(in crate::client) fn raise(&mut self) -> Result<()> {
             Ok(())
         }
 

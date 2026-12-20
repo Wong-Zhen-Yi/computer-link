@@ -700,6 +700,7 @@ impl Bridge {
                         None => std::future::pending().await,
                     }
                 };
+                let has_host = host.is_some();
                 let from_host = async {
                     let Some(host) = host else {
                         return std::future::pending().await;
@@ -727,7 +728,7 @@ impl Bridge {
                     _ = tokio::time::sleep_until(deadline.into()) => Wake::Timeout,
                     result = joined => Wake::Joined(result),
                     wake = from_host => wake,
-                    _ = feedback.tick() => Wake::Feedback,
+                    _ = feedback.tick(), if has_host => Wake::Feedback,
                     _ = stopped => Wake::StopRequested,
                     _ = tokio::time::sleep_until(give_up), if channel.is_none() => {
                         Wake::ConnectExpired
@@ -996,7 +997,7 @@ impl Bridge {
             pt,
             now,
             MediaTime::from_micros(frame.timestamp_us),
-            frame.data,
+            frame.data.to_vec(),
         )?;
         Ok(())
     }

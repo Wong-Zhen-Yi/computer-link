@@ -398,9 +398,21 @@ impl Gui {
         let mut drawn = None;
         if let Some(p) = &self.preview {
             // Ask for a picture that fills the well exactly in physical pixels.
+            // Pause live preview while minimized, or while unfocused behind an
+            // active remote desktop session from this launcher.
             let fit = fit_inside(p.screen, well.size());
             let pixels = [(fit.x * ppp).round() as u32, (fit.y * ppp).round() as u32];
-            if !ui.ctx().input(|i| i.viewport().minimized.unwrap_or(false)) {
+            let (minimized, unfocused) = ui.ctx().input(|i| {
+                (
+                    i.viewport().minimized.unwrap_or(false),
+                    i.viewport().focused == Some(false),
+                )
+            });
+            let streaming_now = self
+                .sessions
+                .iter_mut()
+                .any(|s| s.is_desktop() && s.proc.running());
+            if !minimized && !(unfocused && streaming_now) {
                 p.viewer.show_at(if p.screen == [0, 0] {
                     [(well.width() * ppp) as u32, (well.height() * ppp) as u32]
                 } else {

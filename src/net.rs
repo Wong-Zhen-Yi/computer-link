@@ -41,7 +41,10 @@ const UDP_SOCKET_BUFFER_CANDIDATES: &[usize] = &[
 ];
 
 fn provider() -> Arc<CryptoProvider> {
-    Arc::new(rustls::crypto::ring::default_provider())
+    static PROVIDER: std::sync::OnceLock<Arc<CryptoProvider>> = std::sync::OnceLock::new();
+    PROVIDER
+        .get_or_init(|| Arc::new(rustls::crypto::ring::default_provider()))
+        .clone()
 }
 
 /// What a connection carries, which sets how much it keeps in flight.

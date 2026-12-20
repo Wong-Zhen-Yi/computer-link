@@ -136,7 +136,10 @@ impl Gui {
             self.agents.registrations_job = BgTask::spawn_thread(ctx, registrations);
         }
 
-        if self.agents.job.is_running()
+        let inactive = ctx
+            .input(|i| i.viewport().minimized == Some(true) || i.viewport().focused == Some(false));
+        if inactive
+            || self.agents.job.is_running()
             || self.agents.asked.is_some_and(|at| at.elapsed() < REFRESH)
         {
             return;
@@ -182,8 +185,12 @@ impl Gui {
     pub(super) fn agents_well(&mut self, ui: &mut Ui, rect: Rect, target: &str, local: bool) {
         let ctx = ui.ctx().clone();
         self.refresh_agents(&ctx);
-        // Ages on the rows count up, and the next refresh is due.
-        ctx.request_repaint_after(Duration::from_secs(1));
+        // Only tick age labels at 1 Hz while the window is focused.
+        if ctx
+            .input(|i| i.viewport().minimized != Some(true) && i.viewport().focused != Some(false))
+        {
+            ctx.request_repaint_after(Duration::from_secs(1));
+        }
 
         let key = if local {
             self.local_device_name().to_ascii_lowercase()

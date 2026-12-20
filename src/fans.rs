@@ -1234,8 +1234,10 @@ mod windows {
         if let Ok(guard) = cache.lock()
             && let Some(entry) = guard.as_ref()
         {
+            // Absent ASUS WMI hardware will not appear while the OS runs; cache
+            // negative probes for an hour instead of spawning PowerShell every 60s.
             let ttl = if entry.fans.is_empty() {
-                Duration::from_secs(60)
+                Duration::from_secs(3600)
             } else {
                 Duration::from_secs(4)
             };
@@ -1372,8 +1374,10 @@ for ($i = 0; $i -lt $banks.Length; $i++) {
         if let Ok(guard) = cache.lock()
             && let Some(entry) = guard.as_ref()
         {
+            // Cache empty Win32_Fan results for an hour to avoid spawning
+            // PowerShell every minute on systems without ACPI fan objects.
             let ttl = if entry.fans.is_empty() {
-                Duration::from_secs(60)
+                Duration::from_secs(3600)
             } else {
                 Duration::from_secs(5)
             };

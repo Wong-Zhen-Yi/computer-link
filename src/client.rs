@@ -3367,7 +3367,7 @@ async fn receive_video(
         telemetry.record_video_frame(frame.data.len(), late, frame.host, frame.transfer, backlog);
         telemetry.decoding_started(pts.nseconds(), Instant::now());
 
-        let mut buffer = gst::Buffer::from_mut_slice(frame.data);
+        let mut buffer = gst::Buffer::from_slice(frame.data);
         {
             let b = buffer.get_mut().unwrap();
             b.set_pts(pts);

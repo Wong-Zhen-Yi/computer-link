@@ -19,25 +19,42 @@ pub(super) struct Panel {
 struct Link {
     url: String,
     address: SocketAddr,
-    code: qrcode::QrCode,
+    modules: usize,
+    texture: egui::TextureHandle,
 }
 
 impl Link {
-    fn new(status: &phone::Status) -> anyhow::Result<Self> {
+    fn new(ctx: &egui::Context, status: &phone::Status) -> anyhow::Result<Self> {
+        const QUIET_ZONE: usize = 4;
         let url = phone::panel_url(status.address);
         let code = qrcode::QrCode::new(url.as_bytes())
             .map_err(|e| anyhow::anyhow!("could not generate phone panel QR code: {e}"))?;
+        let width = code.width();
+        let total = width + 2 * QUIET_ZONE;
+        let mut pixels = vec![Color32::WHITE; total * total];
+        for (index, color) in code.to_colors().into_iter().enumerate() {
+            if color == qrcode::Color::Dark {
+                let x = index % width + QUIET_ZONE;
+                let y = index / width + QUIET_ZONE;
+                pixels[y * total + x] = Color32::BLACK;
+            }
+        }
+        let image = egui::ColorImage::new([total, total], pixels);
+        let texture = ctx.load_texture(
+            format!("phone_qr_{}", status.address),
+            image,
+            egui::TextureOptions::NEAREST,
+        );
         Ok(Self {
             url,
             address: status.address,
-            code,
+            modules: total,
+            texture,
         })
     }
 
     fn draw(&self, ui: &mut egui::Ui) {
-        const QUIET_ZONE: usize = 4;
-        let width = self.code.width();
-        let total = width + 2 * QUIET_ZONE;
+        let total = self.modules;
         let max_side = ui.available_width().min(240.0).max(total as f32);
         let module = (max_side / total as f32).floor().max(1.0);
         let (rect, response) =
@@ -51,17 +68,8 @@ impl Link {
         });
         let painter = ui.painter_at(rect);
         painter.rect_filled(rect, CornerRadius::same(8), Color32::WHITE);
-        for (index, color) in self.code.to_colors().into_iter().enumerate() {
-            if color == qrcode::Color::Dark {
-                let x = (index % width + QUIET_ZONE) as f32 * module;
-                let y = (index / width + QUIET_ZONE) as f32 * module;
-                painter.rect_filled(
-                    Rect::from_min_size(rect.min + vec2(x, y), vec2(module, module)),
-                    0.0,
-                    Color32::BLACK,
-                );
-            }
-        }
+        let uv = Rect::from_min_max(egui::pos2(0.0, 0.0), egui::pos2(1.0, 1.0));
+        painter.image(self.texture.id(), rect, uv, Color32::WHITE);
     }
 }
 
@@ -104,7 +112,7 @@ impl Gui {
                         .as_ref()
                         .is_none_or(|link| link.address != status.address)
                     {
-                        match Link::new(status) {
+                        match Link::new(ctx, status) {
                             Ok(link) => panel.link = Some(link),
                             Err(e) => {
                                 panel.link = None;
@@ -188,7 +196,14 @@ impl Gui {
             }
         });
         if !close && !dismissed {
-            ctx.request_repaint_after(Duration::from_secs(1));
+            // Poll at 1 Hz only while waiting for the service/address; once the
+            // static QR is shown, recheck gently so an open dialog stays idle.
+            let wait = if status.as_ref().is_some_and(|s| s.problem.is_none()) {
+                Duration::from_secs(10)
+            } else {
+                Duration::from_secs(1)
+            };
+            ctx.request_repaint_after(wait);
             self.phone_panel = Some(panel);
         }
     }

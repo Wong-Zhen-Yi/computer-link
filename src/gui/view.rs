@@ -342,8 +342,22 @@ impl Gui {
                     let can_share = manual
                         || (net.probe_port == Some(self.remote_port)
                             && matches!(state, Some(AppState::Ready | AppState::Busy)));
-                    let watched = watch_hardware(can_share, &target);
-                    let reading = self.follow_load(ui.ctx(), watched.then_some(target.as_str()));
+                    let show_hardware = wide && width >= DASHBOARD_SPLIT_FROM;
+                    let (minimized, unfocused) = ui.ctx().input(|i| {
+                        (
+                            i.viewport().minimized.unwrap_or(false),
+                            i.viewport().focused == Some(false),
+                        )
+                    });
+                    let streaming_now = self
+                        .sessions
+                        .iter_mut()
+                        .any(|s| s.is_desktop() && s.proc.running());
+                    let watched = show_hardware
+                        && !minimized
+                        && !(unfocused && streaming_now)
+                        && watch_hardware(can_share, &target);
+                    let snapshot = self.follow_load(ui.ctx(), watched.then_some(target.as_str()));
                     // Ready/Busy/Checking should not claim "isn't hosting" while the
                     // first hardware reading is still in flight.
                     let expecting_hardware = !target.is_empty()
@@ -353,7 +367,7 @@ impl Gui {
                         );
                     // Only beside the sidebar: a folded window's full width would
                     // otherwise squeeze the screen between 700 and 820.
-                    if wide && width >= DASHBOARD_SPLIT_FROM {
+                    if show_hardware {
                         let widest = (width - DASHBOARD_MIN_SCREEN - GAP)
                             .min(width * 0.45)
                             .max(DASHBOARD_MIN_WIDTH);
@@ -369,10 +383,10 @@ impl Gui {
                                 ui.set_clip_rect(ui.max_rect().intersect(ui.clip_rect()));
                                 let controls = self.activity_stop.controls(&target);
                                 let mut fan_controls = self.fan_control.controls(&target);
-                                if let Some(event) = hardware::show(
+                                if let Some(event) = hardware::show_snapshot(
                                     ui,
                                     &target,
-                                    reading.as_ref(),
+                                    snapshot.as_deref(),
                                     expecting_hardware,
                                     &controls,
                                     &mut fan_controls,
@@ -1050,6 +1064,28 @@ impl Gui {
     /// is typed into. Enter in the filter selects the first match, or
     /// connects to the selected device once it is selected and ready.
     fn list_keys(&mut self, ui: &mut Ui, net: &Network, filter_enter: bool) {
+        let (down, up) = if filter_enter {
+            (false, false)
+        } else {
+            let focus = ui.memory(|m| m.focused());
+            if focus.is_some() && focus != Some(egui::Id::unique(FILTER)) {
+                return;
+            }
+            // The arrows belong to an open dialog or dropdown, not the list behind it.
+            if ui.memory(|m| m.top_modal_layer().is_some()) || egui::Popup::is_any_open(ui.ctx()) {
+                return;
+            }
+            let keys = ui.input(|i| {
+                (
+                    i.key_pressed(egui::Key::ArrowDown),
+                    i.key_pressed(egui::Key::ArrowUp),
+                )
+            });
+            if !keys.0 && !keys.1 {
+                return;
+            }
+            keys
+        };
         let order: Vec<&Device> = self
             .listed(net, &self.filter)
             .into_iter()
@@ -1077,20 +1113,6 @@ impl Gui {
             }
             return;
         }
-        let focus = ui.memory(|m| m.focused());
-        if focus.is_some() && focus != Some(egui::Id::unique(FILTER)) {
-            return;
-        }
-        // The arrows belong to an open dialog or dropdown, not the list behind it.
-        if ui.memory(|m| m.top_modal_layer().is_some()) || egui::Popup::is_any_open(ui.ctx()) {
-            return;
-        }
-        let (down, up) = ui.input(|i| {
-            (
-                i.key_pressed(egui::Key::ArrowDown),
-                i.key_pressed(egui::Key::ArrowUp),
-            )
-        });
         let next = match (at, down, up) {
             (None, true, _) | (None, _, true) => Some(0),
             (Some(i), true, _) => Some((i + 1).min(order.len() - 1)),
@@ -2710,8 +2732,12 @@ impl Gui {
     }
 
     /// Watches `device`'s load, or stops when `None`, and returns the latest
-    /// reading. A new route or port reconnects.
-    fn follow_load(&mut self, ctx: &egui::Context, device: Option<&str>) -> Option<load::Reading> {
+    /// pre-built snapshot. A new route or port reconnects.
+    fn follow_load(
+        &mut self,
+        ctx: &egui::Context,
+        device: Option<&str>,
+    ) -> Option<std::sync::Arc<crate::hardware::Snapshot>> {
         let Some(device) = device else {
             self.load = None;
             return None;
@@ -2737,7 +2763,7 @@ impl Gui {
                 watcher,
             });
         }
-        self.load.as_ref().and_then(|l| l.watcher.latest())
+        self.load.as_ref().and_then(|l| l.watcher.latest_snapshot())
     }
 }
 

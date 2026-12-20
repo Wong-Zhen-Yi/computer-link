@@ -1020,7 +1020,7 @@ pub struct VideoFrame {
     /// Microseconds on the host's session clock when the frame left the encoder.
     pub timestamp_us: u64,
     pub keyframe: bool,
-    pub data: Vec<u8>,
+    pub data: bytes::Bytes,
     /// How long the frame spent on the host, sent only when both sides
     /// agreed on `MediaFeatures::timings`.
     pub host: Option<HostTimings>,
@@ -1063,19 +1063,20 @@ impl VideoFrame {
     /// Reads the next frame. `timings` says whether the host agreed to append
     /// `HostTimings` to each header.
     pub async fn read(recv: &mut quinn::RecvStream, timings: bool) -> Result<Option<Self>> {
-        let mut header = [0; VideoHeader::SIZE];
-        match recv.read_exact(&mut header).await {
+        use tokio::io::AsyncReadExt as _;
+        let head_len = VideoHeader::SIZE + usize::from(timings) * HostTimings::SIZE;
+        let mut head = [0u8; VideoHeader::SIZE + HostTimings::SIZE];
+        match recv.read_exact(&mut head[..head_len]).await {
             Ok(()) => {}
             Err(quinn::ReadExactError::FinishedEarly(0)) => return Ok(None),
             Err(e) => return Err(e.into()),
         }
-        let header = VideoHeader::decode(&header);
+        let header = VideoHeader::decode(&head[..VideoHeader::SIZE].try_into().unwrap());
         if header.len as usize > MAX_FRAME {
             bail!("video frame too large ({} bytes)", header.len);
         }
         let host = if timings {
-            let mut b = [0; HostTimings::SIZE];
-            recv.read_exact(&mut b).await?;
+            let b = &head[VideoHeader::SIZE..head_len];
             Some(HostTimings {
                 encode_us: u32::from_le_bytes(b[0..4].try_into().unwrap()),
                 queue_us: u32::from_le_bytes(b[4..8].try_into().unwrap()),
@@ -1084,12 +1085,22 @@ impl VideoFrame {
             None
         };
         let started = Instant::now();
-        let mut data = vec![0; header.len as usize];
-        recv.read_exact(&mut data).await?;
+        let target = header.len as usize;
+        // Read directly into uninitialized spare capacity instead of
+        // zero-filling 50-250 KB per frame before overwriting every byte.
+        let mut data = bytes::BytesMut::with_capacity(target);
+        while data.len() < target {
+            let remaining = target - data.len();
+            let mut limited = recv.take(remaining as u64);
+            let n = limited.read_buf(&mut data).await?;
+            if n == 0 {
+                return Err(quinn::ReadExactError::FinishedEarly(data.len()).into());
+            }
+        }
         Ok(Some(Self {
             timestamp_us: header.timestamp_us,
             keyframe: header.keyframe,
-            data,
+            data: data.freeze(),
             host,
             transfer: started.elapsed(),
         }))
@@ -1130,7 +1141,7 @@ impl VideoFrame {
             head.extend_from_slice(&t.encode_us.to_le_bytes());
             head.extend_from_slice(&t.queue_us.to_le_bytes());
         }
-        let mut chunks = [bytes::Bytes::from(head), self.data.into()];
+        let mut chunks = [bytes::Bytes::from(head), self.data];
         send.write_all_chunks(&mut chunks).await?;
         Ok(())
     }
@@ -1298,11 +1309,21 @@ fn split_load(
 
 /// Reads one message. Returns `None` when the peer closed the stream cleanly.
 pub async fn read_msg<T: DeserializeOwned>(recv: &mut quinn::RecvStream) -> Result<Option<T>> {
-    let Some(body) = read_frame(recv).await? else {
+    let mut body = Vec::new();
+    read_msg_into(recv, &mut body).await
+}
+
+/// Reads one message reusing `buf`'s allocation across calls on hot streams
+/// such as high-rate mouse and gamepad input.
+pub async fn read_msg_into<T: DeserializeOwned>(
+    recv: &mut quinn::RecvStream,
+    buf: &mut Vec<u8>,
+) -> Result<Option<T>> {
+    if !read_frame_into(recv, buf).await? {
         return Ok(None);
-    };
+    }
     Ok(Some(
-        postcard::from_bytes(&body).context("malformed message")?,
+        postcard::from_bytes(buf).context("malformed message")?,
     ))
 }
 
@@ -1794,19 +1815,27 @@ fn split_ext<T: DeserializeOwned, E: DeserializeOwned + Default>(body: &[u8]) ->
 }
 
 async fn read_frame(recv: &mut quinn::RecvStream) -> Result<Option<Vec<u8>>> {
+    let mut body = Vec::new();
+    if !read_frame_into(recv, &mut body).await? {
+        return Ok(None);
+    }
+    Ok(Some(body))
+}
+
+async fn read_frame_into(recv: &mut quinn::RecvStream, buf: &mut Vec<u8>) -> Result<bool> {
     let mut len = [0u8; 4];
     match recv.read_exact(&mut len).await {
         Ok(()) => {}
-        Err(quinn::ReadExactError::FinishedEarly(0)) => return Ok(None),
+        Err(quinn::ReadExactError::FinishedEarly(0)) => return Ok(false),
         Err(e) => return Err(e.into()),
     }
     let len = u32::from_le_bytes(len) as usize;
     if len > MAX_MESSAGE {
         bail!("message too large ({len} bytes)");
     }
-    let mut body = vec![0u8; len];
-    recv.read_exact(&mut body).await?;
-    Ok(Some(body))
+    buf.resize(len, 0);
+    recv.read_exact(buf).await?;
+    Ok(true)
 }
 
 #[cfg(test)]
@@ -1865,7 +1894,7 @@ mod tests {
         VideoFrame {
             timestamp_us,
             keyframe: timestamp_us == 0,
-            data: vec![7; 3000],
+            data: bytes::Bytes::from(vec![7; 3000]),
             host,
             transfer: Duration::ZERO,
         }
@@ -2708,7 +2737,7 @@ mod tests {
             VideoFrame {
                 timestamp_us: 42,
                 keyframe: true,
-                data: data.clone(),
+                data: bytes::Bytes::from(data.clone()),
                 host: None,
                 transfer: Duration::ZERO,
             }
@@ -2717,7 +2746,7 @@ mod tests {
             VideoFrame {
                 timestamp_us: 43,
                 keyframe: false,
-                data: vec![7, 8],
+                data: bytes::Bytes::from_static(&[7, 8]),
                 host: None,
                 transfer: Duration::ZERO,
             }
@@ -2742,8 +2771,8 @@ mod tests {
                 .await?
                 .context("missing delta frame")?;
             assert_eq!(
-                (frame.timestamp_us, frame.keyframe, frame.data),
-                (43, false, vec![7, 8])
+                (frame.timestamp_us, frame.keyframe, frame.data.as_ref()),
+                (43, false, [7u8, 8].as_slice())
             );
             assert!(VideoFrame::read(&mut recv, false).await?.is_none());
             Ok(())

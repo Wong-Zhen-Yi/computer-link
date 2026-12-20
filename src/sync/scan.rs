@@ -289,6 +289,21 @@ pub(super) fn same_time(a: i64, b: i64) -> bool {
 /// Lists everything under `root`, leaving out links, unusual files and
 /// names in `exclude`. A missing `root` lists as empty when `missing_ok`.
 pub fn scan(root: &Path, exclude: &[String], missing_ok: bool) -> Result<Scan> {
+    scan_inner(root, exclude, missing_ok, true)
+}
+
+/// Lists entries without computing per-file cryptographic metadata stamps, for
+/// callers (such as `--watch` change polling) that only compare `entries`.
+pub(super) fn scan_entries(root: &Path, exclude: &[String], missing_ok: bool) -> Result<Scan> {
+    scan_inner(root, exclude, missing_ok, false)
+}
+
+fn scan_inner(
+    root: &Path,
+    exclude: &[String],
+    missing_ok: bool,
+    with_stamps: bool,
+) -> Result<Scan> {
     let mut scan = Scan::default();
     if missing_ok && !root.exists() {
         return Ok(scan);
@@ -347,7 +362,9 @@ pub fn scan(root: &Path, exclude: &[String], missing_ok: bool) -> Result<Scan> {
                     continue;
                 };
                 let modified = meta.modified().map(millis).unwrap_or(0);
-                scan.stamps.insert(rel.clone(), file_stamp(&meta));
+                if with_stamps {
+                    scan.stamps.insert(rel.clone(), file_stamp(&meta));
+                }
                 scan.entries.insert(
                     rel,
                     Meta {

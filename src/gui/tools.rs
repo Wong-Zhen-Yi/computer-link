@@ -77,7 +77,7 @@ impl Tools {
             ui.add_enabled_ui(self.pending.is_none(), |ui| self.actions(ui, port));
             if self.pending.is_some() {
                 ui.horizontal(|ui| {
-                    ui.spinner();
+                    ui.add(super::widgets::Spinner::default());
                     ui.label("Working…");
                 });
             }

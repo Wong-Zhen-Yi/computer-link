@@ -176,9 +176,10 @@ impl Reader<Reading> for Meter {
     }
 }
 
-/// What the host measures with, found once per feed.
+/// What the host measures with, found once per feed. Runs on blocking threads
+/// so OS/sensor/process probes never stall Tokio's 2-worker host runtime.
 struct Meter {
-    sampler: hardware::Sampler,
+    sampler: Option<hardware::Sampler>,
 }
 
 impl Meter {
@@ -186,37 +187,74 @@ impl Meter {
         // CPU %, network and RAPL need a prior counter. Take a baseline here so
         // the first published reading (after FIRST_AFTER) already has deltas,
         // including when the feed restarts after the last watcher leaves.
-        let mut sampler = hardware::Sampler::default();
-        let _ = sampler.sample();
-        Self { sampler }
+        let sampler = tokio::task::spawn_blocking(|| {
+            let mut sampler = hardware::Sampler::default();
+            let _ = sampler.sample();
+            sampler
+        })
+        .await
+        .unwrap_or_default();
+        Self {
+            sampler: Some(sampler),
+        }
     }
 
     async fn read(&mut self) -> Reading {
-        // File and NVML reads are brief; the feed waits two seconds
-        // between samples anyway.
-        let (load, hardware, activity, fans, activity_precision) = self.sampler.sample().to_host();
-        Reading {
-            load,
-            hardware,
-            activity,
-            fans,
-            activity_precision,
-        }
+        let mut sampler = self.sampler.take().unwrap_or_default();
+        let (sampler, reading) = tokio::task::spawn_blocking(move || {
+            let (load, hardware, activity, fans, activity_precision) = sampler.sample().to_host();
+            (
+                sampler,
+                Reading {
+                    load,
+                    hardware,
+                    activity,
+                    fans,
+                    activity_precision,
+                },
+            )
+        })
+        .await
+        .unwrap_or_else(|_| {
+            (
+                hardware::Sampler::default(),
+                Reading {
+                    load: HostLoad::default(),
+                    hardware: HostHardware::default(),
+                    activity: HostActivity::default(),
+                    fans: HostFans::default(),
+                    activity_precision: HostActivityPrecision::default(),
+                },
+            )
+        });
+        self.sampler = Some(sampler);
+        reading
     }
 }
 
 // Viewer
 
 struct Shared {
-    load: Option<(Reading, Instant)>,
+    load: Option<(Reading, Arc<hardware::Snapshot>, Instant)>,
     /// When the launcher last showed the reading.
     wanted: Instant,
+}
+
+fn snapshot_from(reading: &Reading) -> Arc<hardware::Snapshot> {
+    Arc::new(hardware::Snapshot::from_host(
+        reading.load,
+        reading.hardware.clone(),
+        reading.activity.clone(),
+        reading.fans.clone(),
+        reading.activity_precision.clone(),
+    ))
 }
 
 /// Keeps a connection open that reads one host's load while the launcher
 /// shows it. Dropping it closes the connection.
 pub struct Watcher {
     shared: Arc<Mutex<Shared>>,
+    wake: Arc<tokio::sync::Notify>,
     _stop: oneshot::Sender<()>,
 }
 
@@ -232,40 +270,50 @@ impl Watcher {
             load: None,
             wanted: Instant::now(),
         }));
+        let wake = Arc::new(tokio::sync::Notify::new());
         let (stop, stopped) = oneshot::channel();
         rt.spawn(run(
             device,
             port,
             route,
             shared.clone(),
+            wake.clone(),
             Box::new(repaint),
             stopped,
         ));
         Self {
             shared,
+            wake,
             _stop: stop,
         }
     }
 
-    /// The latest reading, unless it is old. Calling it says the reading is
-    /// on screen; a watcher that isn't asked for a few seconds disconnects
-    /// until it is.
-    pub fn latest(&self) -> Option<Reading> {
+    /// The latest pre-built snapshot, unless it is old. Calling it says the
+    /// reading is on screen; a watcher that isn't asked for a few seconds
+    /// disconnects until it is.
+    pub fn latest_snapshot(&self) -> Option<Arc<hardware::Snapshot>> {
         let mut shared = self.shared.lock().unwrap();
+        let was_idle = shared.wanted.elapsed() > IDLE;
         shared.wanted = Instant::now();
-        shared
+        let out = shared
             .load
             .as_ref()
-            .filter(|(_, at)| at.elapsed() < STALE)
-            .map(|(load, _)| load.clone())
+            .filter(|(_, _, at)| at.elapsed() < STALE)
+            .map(|(_, snap, _)| Arc::clone(snap));
+        drop(shared);
+        if was_idle {
+            self.wake.notify_one();
+        }
+        out
     }
 
     /// Applies a refreshed fan list from a `SetFan` reply so the UI reflects
     /// the new speed immediately without waiting for the next load sample.
     pub fn update_fans(&self, fans: HostFans) {
         let mut shared = self.shared.lock().unwrap();
-        if let Some((reading, _)) = shared.load.as_mut() {
+        if let Some((reading, snap, _)) = shared.load.as_mut() {
             reading.fans = fans;
+            *snap = snapshot_from(reading);
         }
     }
 }
@@ -279,14 +327,19 @@ async fn run(
     port: u16,
     route: Route,
     shared: Arc<Mutex<Shared>>,
+    wake: Arc<tokio::sync::Notify>,
     repaint: Repaint,
     mut stop: oneshot::Receiver<()>,
 ) {
     let mut wait = Duration::from_secs(1);
     loop {
         while shared.lock().unwrap().wanted.elapsed() > IDLE {
+            let notified = wake.notified();
+            if shared.lock().unwrap().wanted.elapsed() <= IDLE {
+                break;
+            }
             tokio::select! {
-                _ = tokio::time::sleep(Duration::from_millis(500)) => {}
+                _ = notified => {}
                 _ = &mut stop => return,
             }
         }
@@ -343,25 +396,24 @@ async fn watch(
         else {
             bail!("the host stopped sending its load");
         };
+        let reading = Reading {
+            load,
+            hardware,
+            activity,
+            fans,
+            activity_precision,
+        };
+        let snap = snapshot_from(&reading);
         let idle = {
             let mut shared = shared.lock().unwrap();
-            shared.load = Some((
-                Reading {
-                    load,
-                    hardware,
-                    activity,
-                    fans,
-                    activity_precision,
-                },
-                Instant::now(),
-            ));
+            shared.load = Some((reading, snap, Instant::now()));
             shared.wanted.elapsed() > IDLE
         };
-        repaint();
         if idle {
             opened.close_gracefully(b"load hidden").await;
             return Ok(());
         }
+        repaint();
     }
 }
 

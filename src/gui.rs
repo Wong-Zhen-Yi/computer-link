@@ -175,7 +175,8 @@ fn open_window(launch: Option<Launch>, signals: Option<launcher::Signals>) -> Re
                 cc.egui_ctx
                     .send_viewport_cmd(egui::ViewportCommand::Minimized(true));
             }
-            app.launcher = signals;
+            let wake_ctx = cc.egui_ctx.clone();
+            app.launcher = signals.map(|s| s.start_background(move || wake_ctx.request_repaint()));
             if let Some(launch) = launch {
                 app.launch(&cc.egui_ctx, launch);
             }
@@ -976,7 +977,7 @@ struct LoadWatch {
 
 struct Gui {
     /// Restart and focus requests, when this window is the launcher.
-    launcher: Option<launcher::Signals>,
+    launcher: Option<launcher::SignalWatcher>,
     rt: tokio::runtime::Runtime,
     tailnet: Arc<Mutex<Tailnet>>,
     last_refresh: Option<Instant>,
@@ -1298,12 +1299,18 @@ impl Gui {
                         device.app = AppState::Checking;
                     }
                 }
-            } else if !force
-                && self
-                    .last_refresh
-                    .is_some_and(|t| t.elapsed() < REFRESH_EVERY)
-            {
-                return;
+            } else if !force {
+                let inactive = ctx.input(|i| {
+                    i.viewport().minimized == Some(true) || i.viewport().focused == Some(false)
+                });
+                let every = if inactive {
+                    REFRESH_EVERY.saturating_mul(4)
+                } else {
+                    REFRESH_EVERY
+                };
+                if self.last_refresh.is_some_and(|t| t.elapsed() < every) {
+                    return;
+                }
             }
             s.refreshing = true;
             force
@@ -1589,23 +1596,47 @@ impl Gui {
                 }
             }
         }
+        let minimized = ctx.input(|i| i.viewport().minimized == Some(true));
+        if minimized {
+            return;
+        }
+        let focused = ctx.input(|i| i.viewport().focused != Some(false));
+        let poll_every = if focused {
+            HOST_POLL_EVERY
+        } else {
+            IDLE_REPAINT_EVERY
+        };
         if self
             .last_host_poll
-            .is_some_and(|t| t.elapsed() < HOST_POLL_EVERY)
+            .is_some_and(|t| t.elapsed() < poll_every)
         {
             return;
         }
         self.last_host_poll = Some(Instant::now());
-        // The control poll runs outside the UI thread.
-        self.host_poll = task::BgTask::spawn(self.rt.handle(), ctx, async move {
-            let state = hosting::status().await;
-            let transfers = if state.as_ref().is_ok_and(hosting::State::active) {
-                hosting::transfers().await.unwrap_or_default()
-            } else {
-                Vec::new()
-            };
-            (state, transfers)
-        });
+        let prev_host = self.host.clone();
+        let prev_transfers = self.host_transfers.clone();
+        // The control poll runs outside the UI thread and only wakes egui when
+        // host state or active transfers actually changed.
+        self.host_poll = task::BgTask::spawn_if(
+            self.rt.handle(),
+            ctx,
+            async move {
+                let state = hosting::status().await;
+                let transfers = if state.as_ref().is_ok_and(hosting::State::active) {
+                    hosting::transfers().await.unwrap_or_default()
+                } else {
+                    Vec::new()
+                };
+                (state, transfers)
+            },
+            move |(state, transfers)| {
+                let next_host = match state {
+                    Ok(s) => s.clone(),
+                    Err(e) => hosting::State::Blocked(format!("{e:#}")),
+                };
+                next_host != prev_host || *transfers != prev_transfers
+            },
+        );
         #[cfg(any(target_os = "linux", windows, target_os = "macos"))]
         {
             let refresh_settings = self
@@ -2507,7 +2538,7 @@ impl eframe::App for Gui {
                 let agreed = self
                     .launcher
                     .as_mut()
-                    .map(launcher::Signals::agree_to_close);
+                    .map(launcher::SignalWatcher::agree_to_close);
                 match agreed {
                     Some(Ok(())) => {
                         push_log(&self.log, "restarting for `cl`".into());
@@ -2548,7 +2579,12 @@ impl eframe::App for Gui {
         }
         // Here rather than in `ui`, so backups also run while minimized.
         self.run_backups(ctx);
-        ctx.request_repaint_after(launcher::Signals::EVERY);
+        // `SignalWatcher` wakes egui from its background thread only when a
+        // focus/restart request arrives; only keep a periodic backup wake when
+        // scheduled backups actually exist.
+        if !self.backups.list.is_empty() || self.backups.running().is_some() {
+            ctx.request_repaint_after(IDLE_REPAINT_EVERY);
+        }
     }
 
     fn persist_egui_memory(&self) -> bool {

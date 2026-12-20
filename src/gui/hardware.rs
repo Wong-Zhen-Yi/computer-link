@@ -10,6 +10,7 @@ use eframe::egui::{
 use super::theme;
 use super::widgets::{self, Button, Icon, Kind};
 use crate::hardware::{self, Drive, Fan, Gpu, Snapshot};
+#[cfg(test)]
 use crate::load;
 use crate::proto::{FanMode, FanTarget, HostFanControl, HostFans, HostProcess};
 use crate::traffic;
@@ -96,6 +97,7 @@ const CPU_HOT: u8 = 85;
 const GPU_HOT: u8 = 83;
 const DRIVE_HOT: u8 = 70;
 
+#[cfg(test)]
 pub(super) fn show(
     ui: &mut Ui,
     target: &str,
@@ -115,11 +117,22 @@ pub(super) fn show(
             reading.activity_precision.clone(),
         )
     });
+    show_snapshot(ui, target, snap.as_ref(), expecting, activity, fans)
+}
+
+pub(super) fn show_snapshot(
+    ui: &mut Ui,
+    target: &str,
+    snap: Option<&hardware::Snapshot>,
+    // True while Ready, Busy, or Checking: a missing reading means "not here
+    // yet", not "isn't hosting".
+    expecting: bool,
+    activity: &ActivityControls,
+    fans: &mut FanControls<'_>,
+) -> Option<HardwareEvent> {
     let height = ui.available_height();
     widgets::card(ui, Some(height), |ui| {
-        let uptime = snap
-            .as_ref()
-            .and_then(|snap| snap.uptime_secs.map(hardware::format_uptime));
+        let uptime = snap.and_then(|snap| snap.uptime_secs.map(hardware::format_uptime));
         widgets::card_header(
             ui,
             Some(Icon::Monitor),
@@ -127,7 +140,7 @@ pub(super) fn show(
             |ui| {
                 let label = if let Some(uptime) = &uptime {
                     uptime.as_str()
-                } else if expecting || reading.is_some() {
+                } else if expecting || snap.is_some() {
                     "Reading…"
                 } else {
                     ""
@@ -148,7 +161,7 @@ pub(super) fn show(
             .show(ui, |ui| {
                 ui.set_width(ui.available_width());
                 ui.spacing_mut().item_spacing.y = 3.0;
-                match snap.as_ref() {
+                match snap {
                     Some(snap) => body(ui, target, snap, activity, fans),
                     None if target.is_empty() => {
                         note(ui, "Select a computer to see its hardware.");

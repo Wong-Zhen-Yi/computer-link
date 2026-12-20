@@ -48,55 +48,119 @@ pub struct Signals {
     agreed_to_close: bool,
     focus: PathBuf,
     focus_seen: Option<Vec<u8>>,
-    next_poll: Instant,
 }
 
 impl Signals {
-    /// How often the launcher should call [`Signals::poll`].
-    pub const EVERY: Duration = POLL_EVERY;
+    /// Moves periodic lock/focus polling onto a dedicated background thread and
+    /// calls `wake` only when a request actually arrives, avoiding a 1 Hz UI
+    /// repaint loop on an idle or minimized launcher.
+    pub fn start_background(self, wake: impl Fn() + Send + 'static) -> SignalWatcher {
+        use std::sync::{
+            Arc,
+            atomic::{AtomicBool, Ordering},
+            mpsc,
+        };
+        let Self {
+            restart,
+            closing,
+            agreed_to_close,
+            focus,
+            mut focus_seen,
+        } = self;
+        let stop = Arc::new(AtomicBool::new(false));
+        let stop_flag = stop.clone();
+        let (tx, rx) = mpsc::channel();
+        std::thread::Builder::new()
+            .name("launcher-signals".into())
+            .spawn(move || {
+                while !stop_flag.load(Ordering::Acquire) {
+                    match restart.try_lock_shared() {
+                        Ok(()) => {
+                            if let Err(e) = restart.unlock() {
+                                let _ = tx.send(Err(e.into()));
+                                wake();
+                                return;
+                            }
+                        }
+                        Err(TryLockError::WouldBlock) => {
+                            let _ = tx.send(Ok(Request::Close));
+                            wake();
+                            return;
+                        }
+                        Err(TryLockError::Error(e)) => {
+                            let _ = tx.send(Err(e.into()));
+                            wake();
+                            return;
+                        }
+                    }
+                    let current = fs::read(&focus).ok();
+                    if current.is_some() && current != focus_seen {
+                        let restart_if_idle = current
+                            .as_deref()
+                            .is_some_and(|f| f.starts_with(RESTART_MARK.as_bytes()));
+                        focus_seen = current;
+                        let req = if restart_if_idle {
+                            Request::RestartIfIdle
+                        } else {
+                            Request::Focus
+                        };
+                        if tx.send(Ok(req)).is_err() {
+                            return;
+                        }
+                        wake();
+                    }
+                    std::thread::sleep(POLL_EVERY);
+                }
+            })
+            .ok();
+        SignalWatcher {
+            rx,
+            closing,
+            agreed_to_close,
+            stop,
+        }
+    }
+}
 
-    /// Checks for a request, at most once per [`Signals::EVERY`].
+/// Non-blocking receiver for [`Signals::start_background`].
+pub struct SignalWatcher {
+    rx: std::sync::mpsc::Receiver<Result<Request>>,
+    closing: File,
+    agreed_to_close: bool,
+    stop: std::sync::Arc<std::sync::atomic::AtomicBool>,
+}
+
+impl SignalWatcher {
+    /// Returns the next pending request without blocking or touching disk.
     pub fn poll(&mut self) -> Result<Option<Request>> {
         if self.agreed_to_close {
             return Ok(Some(Request::Close));
         }
-        if Instant::now() < self.next_poll {
-            return Ok(None);
-        }
-        self.next_poll = Instant::now() + POLL_EVERY;
-        match self.restart.try_lock_shared() {
-            Ok(()) => self.restart.unlock()?,
-            Err(TryLockError::WouldBlock) => {
-                // Held until this process exits, which tells `cl restart`
-                // that the window is closing.
+        match self.rx.try_recv() {
+            Ok(Ok(Request::Close)) => {
                 self.closing.lock()?;
                 self.agreed_to_close = true;
-                return Ok(Some(Request::Close));
+                Ok(Some(Request::Close))
             }
-            Err(TryLockError::Error(e)) => return Err(e.into()),
+            Ok(Ok(req)) => Ok(Some(req)),
+            Ok(Err(e)) => Err(e),
+            Err(std::sync::mpsc::TryRecvError::Empty) => Ok(None),
+            Err(std::sync::mpsc::TryRecvError::Disconnected) => Ok(None),
         }
-        let focus = fs::read(&self.focus).ok();
-        if focus.is_some() && focus != self.focus_seen {
-            let restart = focus
-                .as_deref()
-                .is_some_and(|f| f.starts_with(RESTART_MARK.as_bytes()));
-            self.focus_seen = focus;
-            return Ok(Some(if restart {
-                Request::RestartIfIdle
-            } else {
-                Request::Focus
-            }));
-        }
-        Ok(None)
     }
 
     /// Answers [`Request::RestartIfIdle`]: the window closes, and the
     /// waiting `cl` opens a new one once this process exits.
     pub fn agree_to_close(&mut self) -> Result<()> {
-        // Held until this process exits, like for `cl restart`.
         self.closing.lock()?;
         self.agreed_to_close = true;
         Ok(())
+    }
+}
+
+impl Drop for SignalWatcher {
+    fn drop(&mut self) {
+        self.stop.store(true, std::sync::atomic::Ordering::Release);
     }
 }
 
@@ -117,7 +181,6 @@ pub fn open(ready: Option<PathBuf>) -> Result<()> {
             agreed_to_close: false,
             focus: dir.join(FOCUS),
             focus_seen: fs::read(dir.join(FOCUS)).ok(),
-            next_poll: Instant::now(),
         })
     } else {
         request_focus(&dir)?;

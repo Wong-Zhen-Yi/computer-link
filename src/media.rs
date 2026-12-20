@@ -480,8 +480,19 @@ pub fn host_video(encoder: &str, fps: u32) -> String {
         );
         let convert = if gpu {
             "d3d11convert ! video/x-raw(memory:D3D11Memory),format=NV12".to_string()
+        } else if raw_format == "NV12" {
+            // Convert BGRA to NV12 on the GPU before downloading so readback
+            // transfers 1.5 Bpp instead of 4 Bpp and skips CPU videoconvert.
+            "d3d11convert ! video/x-raw(memory:D3D11Memory),format=NV12 ! d3d11download \
+             ! video/x-raw,format=NV12"
+                .to_string()
         } else {
-            format!("d3d11download ! videoconvert ! video/x-raw,format={raw_format}")
+            // Convert to NV12 on the GPU first so the CPU only deinterleaves
+            // chroma planes to I420 instead of color-converting full BGRA.
+            format!(
+                "d3d11convert ! video/x-raw(memory:D3D11Memory),format=NV12 ! d3d11download ! {}",
+                threaded_convert(&format!("video/x-raw,format={raw_format}"))
+            )
         };
         format!(
             "d3d11screencapturesrc name=cap show-cursor=true ! video/x-raw(memory:D3D11Memory),framerate={fps}/1 \
@@ -501,10 +512,15 @@ pub fn host_video(encoder: &str, fps: u32) -> String {
         )
     } else {
         // NVENC takes the X server's BGRx directly and converts on the GPU.
+        // VA-API encoders offload BGRx -> NV12 to `vapostproc` in VAMemory
+        // when available, avoiding 4-thread CPU conversion every frame.
         // `n-threads` is a no-op in passthrough and speeds up any driver that
         // negotiates NV12 instead. The count stays within `software_threads`.
         let convert = match encoder {
             "nvh264enc" | "nvautogpuh264enc" => threaded_convert(""),
+            "vah264lpenc" | "vah264enc" if available("vapostproc") => {
+                "vapostproc ! video/x-raw(memory:VAMemory),format=NV12".to_string()
+            }
             "vulkanh264enc" => threaded_convert("video/x-raw,format=NV12 ! vulkanupload"),
             _ => threaded_convert(&format!("video/x-raw,format={raw_format}")),
         };
@@ -900,7 +916,7 @@ fn macos_loopback_audio_source(buffer_us: u64, period_us: u64) -> Option<String>
     if std::env::var("COMPUTER_LINK_MACOS_AUDIO_DEVICE").map_or(true, |s| s.trim().is_empty())
         && desktop_audio::supported()
     {
-        return Some("appsrc name=desktop_audio is-live=true format=time do-timestamp=true max-buffers=4 leaky-type=downstream caps=audio/x-raw,format=F32LE,rate=48000,channels=2,layout=interleaved".into());
+        return Some("appsrc name=desktop_audio is-live=true format=time do-timestamp=true max-buffers=4 leaky-type=downstream caps=audio/x-raw,format=S16LE,rate=48000,channels=2,layout=interleaved".into());
     }
     if !available("osxaudiosrc") {
         return None;
@@ -1350,8 +1366,18 @@ impl Pipe {
         let bus = self.pipeline.bus().context("pipeline has no bus")?;
         let stop = self.stop.clone();
         self.watcher = Some(std::thread::spawn(move || {
-            while !stop.load(Ordering::Relaxed) {
-                let Some(msg) = bus.timed_pop(gst::ClockTime::from_mseconds(200)) else {
+            let types = [
+                gst::MessageType::Error,
+                gst::MessageType::Warning,
+                gst::MessageType::Eos,
+                gst::MessageType::Application,
+            ];
+            while !stop.load(Ordering::Acquire) {
+                // `Drop` posts an `Application` message to wake this thread
+                // immediately; the 2s timeout is only a safety net in case the
+                // bus was already marked flushing before `Drop` posted.
+                let Some(msg) = bus.timed_pop_filtered(gst::ClockTime::from_seconds(2), &types)
+                else {
                     continue;
                 };
                 match msg.view() {
@@ -1368,6 +1394,7 @@ impl Pipe {
                         on_error("pipeline ended".into());
                         break;
                     }
+                    gst::MessageView::Application(_) if stop.load(Ordering::Acquire) => break,
                     _ => {}
                 }
             }
@@ -1387,9 +1414,13 @@ impl Drop for Pipe {
     fn drop(&mut self) {
         #[cfg(target_os = "macos")]
         drop(self.desktop_audio.take());
-        self.stop.store(true, Ordering::Relaxed);
+        self.stop.store(true, Ordering::Release);
         if let Some(bus) = self.pipeline.bus() {
-            // Wake `bus.timed_pop` immediately instead of waiting out its poll timeout.
+            // Post a wake message before flushing so `timed_pop_filtered`
+            // unblocks immediately instead of waiting out its timeout.
+            let _ = bus.post(gst::message::Application::new(gst::Structure::new_empty(
+                "stop",
+            )));
             bus.set_flushing(true);
         }
         match self.pipeline.set_state(gst::State::Null) {

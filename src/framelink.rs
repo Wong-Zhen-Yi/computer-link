@@ -276,24 +276,33 @@ impl ReorderBuffer {
         now: tokio::time::Instant,
         rtt: Duration,
     ) -> Option<(u64, VideoFrame, ReorderOutcome)> {
-        self.take_ready_for_path(now, rtt, rtt)
+        self.take_ready_lazy(now, || (rtt, rtt))
     }
 
-    /// Returns the next frame ready to hand to the viewer without blocking, or
-    /// `None` if we should wait for more stream events (optionally until
-    /// `self.reorder_deadline`).
+    #[cfg(test)]
     fn take_ready_for_path(
         &mut self,
         now: tokio::time::Instant,
         rtt: Duration,
         min_rtt: Duration,
     ) -> Option<(u64, VideoFrame, ReorderOutcome)> {
+        self.take_ready_lazy(now, || (rtt, min_rtt))
+    }
+
+    /// Returns the next frame ready to hand to the viewer without blocking, or
+    /// `None` if we should wait for more stream events (optionally until
+    /// `self.reorder_deadline`). `path` is queried lazily only when a reorder
+    /// gap needs RTT-based limits, avoiding a Quinn stats lock on in-order frames.
+    fn take_ready_lazy(
+        &mut self,
+        now: tokio::time::Instant,
+        path: impl FnOnce() -> (Duration, Duration),
+    ) -> Option<(u64, VideoFrame, ReorderOutcome)> {
         self.prune_stale();
         if self.ready.is_empty() {
             self.reorder_deadline = None;
             return None;
         }
-        let (grace, max_ahead) = self.reorder.limits_for_path(rtt, min_rtt);
         let Some(last) = self.last_yielded else {
             // At session start, a smaller delta frame can finish reading before
             // the initial keyframe. Prefer a keyframe immediately, and otherwise
@@ -316,6 +325,8 @@ impl ReorderBuffer {
                     },
                 ));
             }
+            let (rtt, min_rtt) = path();
+            let (grace, max_ahead) = self.reorder.limits_for_path(rtt, min_rtt);
             let give_up = self.ready.len() > max_ahead
                 || self
                     .reorder_deadline
@@ -376,6 +387,8 @@ impl ReorderBuffer {
             ));
         }
         let cancelled = self.cancelled.contains(&expected);
+        let (rtt, min_rtt) = path();
+        let (grace, max_ahead) = self.reorder.limits_for_path(rtt, min_rtt);
         let timed_out = self.ready.len() > max_ahead
             || self
                 .reorder_deadline
@@ -440,10 +453,10 @@ impl Frames {
             while let Ok(event) = self.events.try_recv() {
                 self.buffer.apply(event, now);
             }
-            let path = self.conn.stats().path;
-            if let Some((id, frame, outcome)) =
-                self.buffer.take_ready_for_path(now, path.rtt, path.min_rtt)
-            {
+            if let Some((id, frame, outcome)) = self.buffer.take_ready_lazy(now, || {
+                let path = self.conn.stats().path;
+                (path.rtt, path.min_rtt)
+            }) {
                 if let Some(telemetry) = &self.telemetry {
                     telemetry.record_reorder(outcome);
                 }
@@ -610,7 +623,7 @@ pub(crate) mod tests {
         VideoFrame {
             timestamp_us,
             keyframe,
-            data: vec![timestamp_us as u8; len],
+            data: bytes::Bytes::from(vec![timestamp_us as u8; len]),
             host: None,
             transfer: Duration::ZERO,
         }

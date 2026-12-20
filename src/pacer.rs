@@ -562,7 +562,28 @@ impl Pacer {
         actions
     }
 
-    /// Called regularly (every few milliseconds) and before every event.
+    /// Returns the earliest session-clock time at which `tick` could perform
+    /// work (cancelling the oldest in-flight frame or retrying a keyframe
+    /// request), or `None` when nothing is pending. Callers can sleep until
+    /// this deadline instead of polling `tick` at a fixed high frequency.
+    pub fn next_deadline(&self) -> Option<Duration> {
+        let stale_at = self
+            .in_flight
+            .front()
+            .map(|f| f.sent + self.config.policy.max_age + self.rtt + self.retransmit_allowance());
+        let keyframe_at = self.waiting_keyframe.then(|| {
+            self.last_request
+                .map_or(Duration::ZERO, |at| at + self.config.policy.keyframe_retry)
+        });
+        match (stale_at, keyframe_at) {
+            (Some(a), Some(b)) => Some(a.min(b)),
+            (Some(a), None) => Some(a),
+            (None, Some(b)) => Some(b),
+            (None, None) => None,
+        }
+    }
+
+    /// Called when `next_deadline` expires and before every event.
     pub fn tick(&mut self, now: Duration) -> Vec<Action> {
         let mut actions = Vec::new();
         let deadline = self.config.policy.max_age + self.rtt + self.retransmit_allowance();

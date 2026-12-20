@@ -371,7 +371,10 @@ mod linux {
         if stat.flags & PF_KTHREAD != 0 {
             return None;
         }
-        let name = process_name(pid)?;
+        let name = clip(stat.comm);
+        if name.is_empty() {
+            return None;
+        }
         Some(super::Abs {
             pid,
             name,
@@ -408,22 +411,31 @@ mod linux {
         })
     }
 
-    struct PidStat {
+    struct PidStat<'a> {
+        comm: &'a str,
         flags: u64,
         ticks: u64,
         rss_pages: u64,
     }
 
-    /// `comm` may contain spaces and parentheses, so the fields after the last
-    /// `)` are what the counters are read from.
-    fn parse_pid_stat(text: &str) -> Option<PidStat> {
+    /// `comm` sits between the first `(` and last `)` and may contain spaces
+    /// and parentheses, so the fields after the last `)` are what the counters
+    /// are read from. Reading `comm` here avoids opening `/proc/{pid}/comm`
+    /// for every process on the system.
+    fn parse_pid_stat(text: &str) -> Option<PidStat<'_>> {
+        let open = text.find('(')?;
         let close = text.rfind(')')?;
-        let rest: Vec<&str> = text[close + 1..].split_whitespace().collect();
-        let flags = rest.get(6)?.parse().ok()?;
-        let utime: u64 = rest.get(11)?.parse().ok()?;
-        let stime: u64 = rest.get(12)?.parse().ok()?;
-        let rss_pages = rest.get(21)?.parse().ok()?;
+        if close <= open {
+            return None;
+        }
+        let comm = &text[open + 1..close];
+        let mut fields = text[close + 1..].split_whitespace();
+        let flags = fields.nth(6)?.parse().ok()?;
+        let utime: u64 = fields.nth(4)?.parse().ok()?;
+        let stime: u64 = fields.next()?.parse().ok()?;
+        let rss_pages = fields.nth(8)?.parse().ok()?;
         Some(PidStat {
+            comm,
             flags,
             ticks: utime.saturating_add(stime),
             rss_pages,

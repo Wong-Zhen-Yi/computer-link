@@ -219,7 +219,8 @@ impl Gui {
     pub(super) fn run_backups(&mut self, ctx: &egui::Context) {
         self.load_backups();
         self.finish_backup();
-        if self.backups.running.is_some()
+        if self.backups.list.is_empty()
+            || self.backups.running.is_some()
             || self
                 .backups
                 .last_look

@@ -248,15 +248,32 @@ fn run_client_loop(
         connect_slot(&mut slots, gilrs, gid, &name, focused, &input);
     }
 
-    const POLL_TIMEOUT: Duration = Duration::from_millis(4);
+    const ACTIVE_POLL_TIMEOUT: Duration = if cfg!(target_os = "linux") {
+        // Linux gilrs uses epoll_wait and wakes immediately on evdev input or
+        // udev hotplug; this timeout only bounds focus/rumble/stop checks.
+        Duration::from_millis(16)
+    } else {
+        Duration::from_millis(4)
+    };
+    const IDLE_POLL_TIMEOUT: Duration = Duration::from_millis(250);
+    const UNFOCUSED_POLL_TIMEOUT: Duration = Duration::from_millis(100);
     while !stop.load(Ordering::Acquire) {
         if input.is_closed() {
             break;
         }
 
-        // Wait briefly for the next controller event, then drain any queued burst.
+        let has_connected = slots.iter().any(Option::is_some);
+        let timeout = if !has_connected {
+            IDLE_POLL_TIMEOUT
+        } else if !focused {
+            UNFOCUSED_POLL_TIMEOUT
+        } else {
+            ACTIVE_POLL_TIMEOUT
+        };
+
+        // Wait for the next controller event, then drain any queued burst.
         let mut dirty = [false; MAX_CONTROLLERS];
-        if let Some(first) = gilrs.next_event_blocking(Some(POLL_TIMEOUT)) {
+        if let Some(first) = gilrs.next_event_blocking(Some(timeout)) {
             process_gilrs_event(
                 gilrs,
                 first,

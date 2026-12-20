@@ -724,6 +724,11 @@ impl Authorized {
         None
     }
 
+    /// Whether the whois authorization cache holds no remembered answers.
+    pub fn is_empty(&self) -> bool {
+        self.state.lock().unwrap().entries.is_empty()
+    }
+
     /// Forgets every answer and detaches lookups still running.
     pub fn clear(&self) {
         let mut state = self.state.lock().unwrap();

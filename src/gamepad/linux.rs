@@ -344,6 +344,7 @@ struct UinputPad {
     fd: OwnedFd,
     state: GamepadState,
     stop: Arc<AtomicBool>,
+    wake_fd: Option<OwnedFd>,
     ff_thread: Option<JoinHandle<()>>,
 }
 
@@ -424,17 +425,24 @@ impl UinputPad {
         ioctl_ptr(raw_fd, UI_DEV_SETUP, &setup).context("UI_DEV_SETUP")?;
         ioctl_none(raw_fd, UI_DEV_CREATE).context("UI_DEV_CREATE")?;
 
+        // SAFETY: creating a non-blocking close-on-exec eventfd so the FF
+        // thread blocks in poll(-1) with zero idle wakeups until drop.
+        let wake_raw = unsafe { libc::eventfd(0, libc::EFD_NONBLOCK | libc::EFD_CLOEXEC) };
+        let wake_fd = (wake_raw >= 0).then(|| unsafe { OwnedFd::from_raw_fd(wake_raw) });
+        let wake_raw_fd = wake_fd.as_ref().map(AsRawFd::as_raw_fd);
+
         let stop = Arc::new(AtomicBool::new(false));
         let stop_flag = stop.clone();
         let ff_thread = std::thread::Builder::new()
             .name(format!("uinput-ff-{}", usize::from(id) + 1))
-            .spawn(move || run_ff_loop(raw_fd, id, rumble, &stop_flag))
+            .spawn(move || run_ff_loop(raw_fd, wake_raw_fd, id, rumble, &stop_flag))
             .ok();
 
         Ok(Self {
             fd,
             state: GamepadState::default(),
             stop,
+            wake_fd,
             ff_thread,
         })
     }
@@ -521,6 +529,17 @@ impl UinputPad {
 impl Drop for UinputPad {
     fn drop(&mut self) {
         self.stop.store(true, Ordering::Release);
+        if let Some(wake) = self.wake_fd.as_ref() {
+            let one = 1u64;
+            // SAFETY: writing an 8-byte u64 counter increment to a valid eventfd.
+            let _ = unsafe {
+                libc::write(
+                    wake.as_raw_fd(),
+                    (&raw const one).cast::<libc::c_void>(),
+                    size_of::<u64>(),
+                )
+            };
+        }
         if let Some(thread) = self.ff_thread.take() {
             let _ = thread.join();
         }
@@ -546,6 +565,7 @@ pub(crate) fn invert_axis(v: i16) -> i32 {
 
 fn run_ff_loop(
     fd: RawFd,
+    wake_fd: Option<RawFd>,
     slot_id: u8,
     rumble_tx: mpsc::UnboundedSender<GamepadRumble>,
     stop: &AtomicBool,
@@ -580,18 +600,43 @@ fn run_ff_loop(
     };
 
     while !stop.load(Ordering::Acquire) {
-        let mut pfd = libc::pollfd {
-            fd,
-            events: libc::POLLIN,
-            revents: 0,
+        let revents = if let Some(wake) = wake_fd {
+            let mut pfds = [
+                libc::pollfd {
+                    fd,
+                    events: libc::POLLIN,
+                    revents: 0,
+                },
+                libc::pollfd {
+                    fd: wake,
+                    events: libc::POLLIN,
+                    revents: 0,
+                },
+            ];
+            // SAFETY: `pfds` points to two valid `pollfd` entries.
+            let ready = unsafe { libc::poll(pfds.as_mut_ptr(), 2, -1) };
+            if ready <= 0 || stop.load(Ordering::Acquire) {
+                continue;
+            }
+            pfds[0].revents
+        } else {
+            let mut pfd = libc::pollfd {
+                fd,
+                events: libc::POLLIN,
+                revents: 0,
+            };
+            // SAFETY: `pfd` points to a single valid `pollfd`.
+            let ready = unsafe { libc::poll(&mut pfd, 1, 25) };
+            if ready <= 0 {
+                continue;
+            }
+            pfd.revents
         };
-        // SAFETY: `pfd` points to a single valid `pollfd`.
-        let ready = unsafe { libc::poll(&mut pfd, 1, 25) };
-        if ready <= 0 {
-            continue;
-        }
-        if pfd.revents & (libc::POLLERR | libc::POLLHUP | libc::POLLNVAL) != 0 {
+        if revents & (libc::POLLERR | libc::POLLHUP | libc::POLLNVAL) != 0 {
             break;
+        }
+        if revents & libc::POLLIN == 0 {
+            continue;
         }
         loop {
             let mut ev = MaybeUninit::<InputEvent>::uninit();

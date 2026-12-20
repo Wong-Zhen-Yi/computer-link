@@ -5,6 +5,7 @@ use std::fs::{self, File, OpenOptions, TryLockError};
 use std::io::{self, Write};
 use std::path::{Path, PathBuf};
 use std::sync::Mutex;
+use std::sync::atomic::{AtomicUsize, Ordering};
 use std::thread;
 use std::time::Duration;
 
@@ -25,6 +26,201 @@ pub const MAX_TEXT: usize = 63 * 1024;
 
 // Keep ownership of text received by the host after the session ends on X11.
 static CLIPBOARD: Mutex<Option<Clipboard>> = Mutex::new(None);
+// Number of active interactive host clipboard sync sessions. While non-zero,
+// the background host watcher stays quiet to avoid contending on the clipboard.
+static ACTIVE_HOST_SESSIONS: AtomicUsize = AtomicUsize::new(0);
+
+struct HostSessionGuard;
+
+impl HostSessionGuard {
+    fn enter() -> Self {
+        ACTIVE_HOST_SESSIONS.fetch_add(1, Ordering::AcqRel);
+        Self
+    }
+}
+
+impl Drop for HostSessionGuard {
+    fn drop(&mut self) {
+        ACTIVE_HOST_SESSIONS.fetch_sub(1, Ordering::AcqRel);
+    }
+}
+
+/// Lightweight OS-level clipboard change detector so idle poll loops skip
+/// `flock`, `.origin` disk reads, `arboard::Clipboard::get_text()` (which
+/// triggers cross-process X11 `ConvertSelection` round-trips), and SHA-256
+/// hashing whenever the system clipboard has not changed.
+struct ChangeDetector {
+    #[cfg(target_os = "linux")]
+    x11: Option<x11rb::rust_connection::RustConnection>,
+    #[cfg(windows)]
+    last_seq: Option<u32>,
+    #[cfg(target_os = "macos")]
+    last_count: Option<isize>,
+    need_initial: bool,
+}
+
+impl ChangeDetector {
+    fn new() -> Self {
+        #[cfg(target_os = "linux")]
+        let x11 = Self::open_x11();
+        Self {
+            #[cfg(target_os = "linux")]
+            x11,
+            #[cfg(windows)]
+            last_seq: None,
+            #[cfg(target_os = "macos")]
+            last_count: None,
+            need_initial: true,
+        }
+    }
+
+    #[cfg(target_os = "linux")]
+    fn open_x11() -> Option<x11rb::rust_connection::RustConnection> {
+        use x11rb::connection::Connection;
+        use x11rb::protocol::xfixes::{self, ConnectionExt as _};
+        use x11rb::protocol::xproto::ConnectionExt as _;
+
+        let (conn, screen) = x11rb::connect(None).ok()?;
+        conn.xfixes_query_version(4, 0).ok()?.reply().ok()?;
+        let atom = conn
+            .intern_atom(false, b"CLIPBOARD")
+            .ok()?
+            .reply()
+            .ok()?
+            .atom;
+        let root = conn.setup().roots[screen].root;
+        let mask = xfixes::SelectionEventMask::SET_SELECTION_OWNER
+            | xfixes::SelectionEventMask::SELECTION_WINDOW_DESTROY
+            | xfixes::SelectionEventMask::SELECTION_CLIENT_CLOSE;
+        conn.xfixes_select_selection_input(root, atom, mask)
+            .ok()?
+            .check()
+            .ok()?;
+        Some(conn)
+    }
+
+    #[cfg(windows)]
+    fn current_seq() -> u32 {
+        #[link(name = "user32")]
+        unsafe extern "system" {
+            fn GetClipboardSequenceNumber() -> u32;
+        }
+        // SAFETY: zero-argument read of the kernel clipboard sequence counter.
+        unsafe { GetClipboardSequenceNumber() }
+    }
+
+    #[cfg(target_os = "macos")]
+    fn current_count() -> Option<isize> {
+        use objc2::msg_send;
+        use objc2::rc::autoreleasepool;
+        use objc2::runtime::{AnyClass, AnyObject};
+        autoreleasepool(|_| {
+            let cls = AnyClass::get(c"NSPasteboard")?;
+            // SAFETY: `[NSPasteboard generalPasteboard].changeCount` is a thread-safe read.
+            unsafe {
+                let pb: *mut AnyObject = msg_send![cls, generalPasteboard];
+                if pb.is_null() {
+                    return None;
+                }
+                let count: isize = msg_send![pb, changeCount];
+                Some(count)
+            }
+        })
+    }
+
+    /// Returns `true` if the clipboard may have changed since the last check
+    /// (or if OS-level change detection is unavailable).
+    fn check_changed(&mut self) -> bool {
+        if self.need_initial {
+            self.need_initial = false;
+            self.refresh();
+            return true;
+        }
+        #[cfg(target_os = "linux")]
+        {
+            use x11rb::connection::Connection;
+            let Some(conn) = self.x11.as_mut() else {
+                return true;
+            };
+            let mut changed = false;
+            loop {
+                match conn.poll_for_event() {
+                    Ok(Some(x11rb::protocol::Event::XfixesSelectionNotify(_))) => {
+                        changed = true;
+                    }
+                    Ok(Some(_)) => {}
+                    Ok(None) => break,
+                    Err(_) => {
+                        self.x11 = None;
+                        return true;
+                    }
+                }
+            }
+            changed
+        }
+        #[cfg(windows)]
+        {
+            let seq = Self::current_seq();
+            if self.last_seq == Some(seq) {
+                return false;
+            }
+            self.last_seq = Some(seq);
+            true
+        }
+        #[cfg(target_os = "macos")]
+        {
+            let Some(count) = Self::current_count() else {
+                return true;
+            };
+            if self.last_count == Some(count) {
+                return false;
+            }
+            self.last_count = Some(count);
+            true
+        }
+        #[cfg(not(any(target_os = "linux", windows, target_os = "macos")))]
+        {
+            true
+        }
+    }
+
+    /// Snapshots the current OS change token (e.g. right after applying a
+    /// remote clipboard write so we don't immediately re-read our own write).
+    fn refresh(&mut self) {
+        #[cfg(target_os = "linux")]
+        if let Some(conn) = self.x11.as_mut() {
+            use x11rb::connection::Connection;
+            while let Ok(Some(_)) = conn.poll_for_event() {}
+        }
+        #[cfg(windows)]
+        {
+            self.last_seq = Some(Self::current_seq());
+        }
+        #[cfg(target_os = "macos")]
+        {
+            self.last_count = Self::current_count();
+        }
+    }
+
+    /// Waits up to `timeout`, waking early on Linux when an XFixes selection
+    /// notification arrives on the X11 socket.
+    fn wait(&mut self, timeout: Duration) {
+        #[cfg(target_os = "linux")]
+        if let Some(conn) = self.x11.as_ref() {
+            use std::os::fd::AsRawFd;
+            let mut fd = libc::pollfd {
+                fd: conn.stream().as_raw_fd(),
+                events: libc::POLLIN,
+                revents: 0,
+            };
+            let ms = timeout.as_millis().min(i32::MAX as u128) as i32;
+            // SAFETY: one valid pollfd for the duration of the call.
+            unsafe { libc::poll(&mut fd, 1, ms) };
+            return;
+        }
+        thread::sleep(timeout);
+    }
+}
 
 pub enum Side {
     Host,
@@ -174,45 +370,52 @@ fn open_origin_lock() -> Result<(PathBuf, File)> {
 fn watch_local(outgoing: watch::Sender<Update>) -> Result<()> {
     let (origin, lock) = open_origin_lock()?;
     let mut copies = LocalCopies::default();
+    let mut detector = ChangeDetector::new();
     while !outgoing.is_closed() {
         let mut sleep = BACKGROUND_POLL_INTERVAL;
-        match lock.try_lock() {
-            Ok(()) => {
-                let mut guard = CLIPBOARD.lock().unwrap();
-                if guard.is_none() {
-                    match Clipboard::new() {
-                        Ok(clipboard) => *guard = Some(clipboard),
-                        Err(e) => {
-                            log::debug!("clipboard unavailable, will retry: {e}");
-                            sleep = RETRY_INTERVAL;
+        if ACTIVE_HOST_SESSIONS.load(Ordering::Acquire) == 0 && detector.check_changed() {
+            match lock.try_lock() {
+                Ok(()) => {
+                    let mut guard = CLIPBOARD.lock().unwrap();
+                    if guard.is_none() {
+                        match Clipboard::new() {
+                            Ok(clipboard) => *guard = Some(clipboard),
+                            Err(e) => {
+                                log::debug!("clipboard unavailable, will retry: {e}");
+                                sleep = RETRY_INTERVAL;
+                            }
                         }
                     }
-                }
-                if let Some(clipboard) = guard.as_mut() {
-                    let mut remote = read_origin(&origin)?;
-                    let current = match clipboard.get_text() {
-                        Ok(text) => Some(Some(text)),
-                        Err(Error::ContentNotAvailable) => Some(None),
-                        Err(_) => None,
-                    };
-                    if let Some(current) = current {
-                        let from_remote = is_from_remote(&remote, current.as_deref());
-                        if !remote.is_empty() && current.is_some() && !from_remote {
-                            remote.clear();
-                            write_origin(&origin, &remote)?;
-                        }
-                        copies.observe(current, from_remote);
-                        if let Some(text) = copies.unsent.take() {
-                            outgoing.send_replace(Some(text));
+                    if let Some(clipboard) = guard.as_mut() {
+                        let mut remote = read_origin(&origin)?;
+                        let current = match clipboard.get_text() {
+                            Ok(text) => Some(Some(text)),
+                            Err(Error::ContentNotAvailable) => Some(None),
+                            Err(_) => None,
+                        };
+                        if let Some(current) = current {
+                            let from_remote = is_from_remote(&remote, current.as_deref());
+                            if !remote.is_empty() && current.is_some() && !from_remote {
+                                remote.clear();
+                                write_origin(&origin, &remote)?;
+                            }
+                            copies.observe(current, from_remote);
+                            if let Some(text) = copies.unsent.take() {
+                                outgoing.send_replace(Some(text));
+                            }
                         }
                     }
+                    lock.unlock()?;
                 }
-                lock.unlock()?;
+                Err(TryLockError::WouldBlock) => {
+                    // Retry on next tick so we don't drop a change that happened
+                    // while another process held the clipboard lock.
+                    detector.need_initial = true;
+                }
+                Err(TryLockError::Error(e)) => return Err(e.into()),
             }
-            Err(TryLockError::WouldBlock) => {}
-            Err(TryLockError::Error(e)) => return Err(e.into()),
         }
-        thread::sleep(sleep);
+        detector.wait(sleep);
     }
     Ok(())
 }
@@ -232,14 +435,27 @@ fn poll(
     mut incoming: watch::Receiver<Update>,
     outgoing: watch::Sender<Update>,
 ) -> Result<()> {
+    let _host_guard = matches!(side, Side::Host).then(HostSessionGuard::enter);
     let (origin, lock) = open_origin_lock()?;
     let mut copies = LocalCopies::default();
+    let mut detector = ChangeDetector::new();
     let mut pending = None;
     loop {
         match incoming.has_changed() {
             Err(_) => return Ok(()),
             Ok(true) => pending = incoming.borrow_and_update().clone(),
             Ok(false) => {}
+        }
+
+        let local_changed = detector.check_changed();
+        if !local_changed && pending.is_none() {
+            if side.can_send()
+                && let Some(text) = copies.unsent.take()
+            {
+                outgoing.send_replace(Some(text));
+            }
+            detector.wait(POLL_INTERVAL);
+            continue;
         }
 
         // Serialize the clipboard read or write and its origin check across
@@ -281,6 +497,7 @@ fn poll(
                     let text = pending.take().unwrap();
                     if !already_local {
                         copies.observe(Some(text.clone()), true);
+                        detector.refresh();
                     }
                     // The host acknowledges the clipboard value it applied.
                     if matches!(side, Side::Host) {
@@ -289,10 +506,14 @@ fn poll(
                 }
                 lock.unlock()?;
             }
-            Err(TryLockError::WouldBlock) => {}
+            Err(TryLockError::WouldBlock) => {
+                if local_changed {
+                    detector.need_initial = true;
+                }
+            }
             Err(TryLockError::Error(e)) => return Err(e.into()),
         }
-        thread::sleep(POLL_INTERVAL);
+        detector.wait(POLL_INTERVAL);
     }
 }
 

@@ -370,6 +370,13 @@ pub(crate) struct Sampler {
     processes_cache: Vec<HostProcess>,
     process_cpu_tenths_cache: Vec<Option<u16>>,
     processes_at: Option<Instant>,
+    /// Cached mounted drive list so `df` / `/proc/mounts` + `statvfs` runs at
+    /// most every 10 s instead of every 2 s.
+    drives_cache: Vec<Drive>,
+    drives_at: Option<Instant>,
+    /// Cached fan controls stretched to `EXPENSIVE_EVERY` during streaming.
+    fan_controls_cache: Vec<HostFanControl>,
+    fan_controls_at: Option<Instant>,
 }
 
 impl Default for Sampler {
@@ -399,6 +406,10 @@ impl Sampler {
             processes_cache: Vec::new(),
             process_cpu_tenths_cache: Vec::new(),
             processes_at: None,
+            drives_cache: Vec::new(),
+            drives_at: None,
+            fan_controls_cache: Vec::new(),
+            fan_controls_at: None,
         }
     }
 
@@ -461,6 +472,8 @@ impl Sampler {
         let (memory_total, memory_used, swap_total, swap_used) = memory();
 
         let (processes, process_cpu_tenths) = self.process_rows(stretch, memory_total);
+        let drives_list = self.drive_rows();
+        let fan_controls = self.fan_control_rows(stretch);
         Snapshot {
             cpu_percent,
             cpu_celsius: sensors.cpu_celsius,
@@ -471,18 +484,43 @@ impl Sampler {
             swap_used,
             swap_total,
             gpus,
-            drives: with_internal_celsius(drives(), sensors.internal_disk_celsius),
+            drives: with_internal_celsius(drives_list, sensors.internal_disk_celsius),
             net_down,
             net_up,
             power_watts: power.watts,
             power_note: power.note,
             power_detail: power.detail,
             fans: sensors.fans,
-            fan_controls: crate::fans::list(),
+            fan_controls,
             uptime_secs: uptime(),
             processes,
             process_cpu_tenths,
         }
+    }
+
+    fn drive_rows(&mut self) -> Vec<Drive> {
+        if self
+            .drives_at
+            .is_some_and(|then| then.elapsed() < EXPENSIVE_EVERY)
+        {
+            return self.drives_cache.clone();
+        }
+        self.drives_cache = drives();
+        self.drives_at = Some(Instant::now());
+        self.drives_cache.clone()
+    }
+
+    fn fan_control_rows(&mut self, stretch: bool) -> Vec<HostFanControl> {
+        if stretch
+            && self
+                .fan_controls_at
+                .is_some_and(|then| then.elapsed() < EXPENSIVE_EVERY)
+        {
+            return self.fan_controls_cache.clone();
+        }
+        self.fan_controls_cache = crate::fans::list();
+        self.fan_controls_at = Some(Instant::now());
+        self.fan_controls_cache.clone()
     }
 
     fn read_sensors(&mut self) -> Sensors {

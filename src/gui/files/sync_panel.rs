@@ -406,6 +406,9 @@ impl FolderSyncState {
             .spawn(async move {
                 let tx_progress = tx.clone();
                 let ctx_progress = ctx.clone();
+                let last_paint = std::sync::Mutex::new(
+                    std::time::Instant::now() - std::time::Duration::from_secs(1),
+                );
                 let result = crate::sync::audit_folders(
                     &device_task,
                     port,
@@ -417,7 +420,11 @@ impl FolderSyncState {
                     cancel_task,
                     move |progress| {
                         let _ = tx_progress.send(FolderAuditEvent::Progress(progress));
-                        ctx_progress.request_repaint();
+                        let mut last = last_paint.lock().unwrap();
+                        if last.elapsed() >= std::time::Duration::from_millis(100) {
+                            *last = std::time::Instant::now();
+                            ctx_progress.request_repaint();
+                        }
                     },
                 )
                 .await;
@@ -481,6 +488,9 @@ impl FolderSyncState {
             .spawn(async move {
                 let tx_progress = tx.clone();
                 let ctx_progress = ctx.clone();
+                let last_paint = std::sync::Mutex::new(
+                    std::time::Instant::now() - std::time::Duration::from_secs(1),
+                );
                 let result = crate::sync::sync_folders_1to1(
                     &device_task,
                     port,
@@ -494,7 +504,11 @@ impl FolderSyncState {
                     cancel_task,
                     move |progress| {
                         let _ = tx_progress.send(FolderSyncApplyEvent::Progress(progress));
-                        ctx_progress.request_repaint();
+                        let mut last = last_paint.lock().unwrap();
+                        if last.elapsed() >= std::time::Duration::from_millis(100) {
+                            *last = std::time::Instant::now();
+                            ctx_progress.request_repaint();
+                        }
                     },
                 )
                 .await;

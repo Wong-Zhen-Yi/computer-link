@@ -1,10 +1,19 @@
-// ScreenCaptureKit delivers native float PCM. This adapter owns its appsrc
-// reference until the last queued audio callback has finished.
+// ScreenCaptureKit delivers native float PCM; we convert directly to clamped
+// S16LE so GStreamer's audioconvert and audioresample stay in passthrough.
+// This adapter owns its appsrc reference until the last queued audio callback
+// has finished.
 #import <Foundation/Foundation.h>
 #import <ScreenCaptureKit/ScreenCaptureKit.h>
 #import <CoreMedia/CoreMedia.h>
 #import <AudioToolbox/AudioToolbox.h>
 #include <gst/app/gstappsrc.h>
+#include <stdint.h>
+
+static inline int16_t cl_float_to_s16(float sample) {
+    if (sample >= 1.0f) return 32767;
+    if (sample <= -1.0f) return -32768;
+    return (int16_t)(sample * 32767.0f);
+}
 
 API_AVAILABLE(macos(13.0))
 @interface CLAudioOutput : NSObject <SCStreamOutput, SCStreamDelegate>
@@ -33,19 +42,26 @@ API_AVAILABLE(macos(13.0))
     if (CMSampleBufferGetAudioBufferListWithRetainedBlockBuffer(sample, NULL, &audio.list,
         sizeof(audio), NULL, NULL, kCMSampleBufferFlag_AudioBufferList_Assure16ByteAlignment, &block)) return;
     const AudioBuffer *planes = audio.list.mBuffers;
-    size_t size = frames * sizeof(float);
+    size_t plane_bytes = frames * sizeof(float);
+    size_t out_bytes = frames * 2 * sizeof(int16_t);
     GstBuffer *buffer = NULL;
-    if (audio.list.mNumberBuffers == 2 && planes[0].mDataByteSize >= size &&
-        planes[1].mDataByteSize >= size && planes[0].mData && planes[1].mData) {
+    if (audio.list.mNumberBuffers == 2 && planes[0].mDataByteSize >= plane_bytes &&
+        planes[1].mDataByteSize >= plane_bytes && planes[0].mData && planes[1].mData) {
         const float *left = planes[0].mData, *right = planes[1].mData;
-        float *stereo = g_malloc(2 * size);
+        int16_t *stereo = g_malloc(out_bytes);
         for (CMItemCount i = 0; i < frames; i++) {
-            stereo[2*i] = left[i];
-            stereo[2*i+1] = right[i];
+            stereo[2 * i] = cl_float_to_s16(left[i]);
+            stereo[2 * i + 1] = cl_float_to_s16(right[i]);
         }
-        buffer = gst_buffer_new_wrapped(stereo, 2 * size);
-    } else if (audio.list.mNumberBuffers == 1 && planes[0].mDataByteSize >= 2 * size && planes[0].mData) {
-        buffer = gst_buffer_new_memdup(planes[0].mData, 2 * size);
+        buffer = gst_buffer_new_wrapped(stereo, out_bytes);
+    } else if (audio.list.mNumberBuffers == 1 && planes[0].mDataByteSize >= 2 * plane_bytes && planes[0].mData) {
+        const float *src = planes[0].mData;
+        int16_t *stereo = g_malloc(out_bytes);
+        CMItemCount samples = frames * 2;
+        for (CMItemCount i = 0; i < samples; i++) {
+            stereo[i] = cl_float_to_s16(src[i]);
+        }
+        buffer = gst_buffer_new_wrapped(stereo, out_bytes);
     }
     if (block) CFRelease(block);
     if (buffer) {
@@ -84,6 +100,12 @@ void *cl_audio_start(GstAppSrc *source) {
             SCStreamConfiguration *config = [SCStreamConfiguration new];
             config.width = 16;
             config.height = 16;
+            // Minimize background video cadence: we only attach an audio output,
+            // and leaving minimumFrameInterval unset makes WindowServer capture
+            // and downscale the display at 60 fps alongside avfvideosrc.
+            config.minimumFrameInterval = CMTimeMake(1, 1);
+            config.showsCursor = NO;
+            config.queueDepth = 1;
             config.capturesAudio = YES;
             config.excludesCurrentProcessAudio = YES;
             config.sampleRate = 48000;

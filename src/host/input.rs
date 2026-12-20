@@ -721,6 +721,9 @@ pub(super) struct Injector {
     pressed: u8,
     cursor: Option<(core_graphics::display::CGPoint, Instant)>,
     clicks: [MacClickState; 5],
+    /// Cached active display bounds and main display bounds so 500-1000 Hz
+    /// mouse movement does not query CoreGraphics WindowServer on every event.
+    display_cache: Option<(Instant, (f64, f64, f64, f64), Vec<(f64, f64, f64, f64)>)>,
 }
 
 #[cfg(target_os = "macos")]
@@ -728,6 +731,7 @@ impl Injector {
     const DOUBLE_CLICK_WINDOW: Duration = Duration::from_millis(500);
     const DOUBLE_CLICK_SLOP_PT: f64 = 4.0;
     const CURSOR_CACHE_WINDOW: Duration = Duration::from_millis(50);
+    const DISPLAY_CACHE_WINDOW: Duration = Duration::from_secs(1);
 
     pub(super) fn new() -> Result<Self, String> {
         #[link(name = "ApplicationServices", kind = "framework")]
@@ -763,7 +767,34 @@ impl Injector {
             pressed: 0,
             cursor: None,
             clicks: [(0, None); 5],
+            display_cache: None,
         })
+    }
+
+    fn cached_displays(&mut self) -> ((f64, f64, f64, f64), &[(f64, f64, f64, f64)]) {
+        use core_graphics::display::CGDisplay;
+        let stale = self
+            .display_cache
+            .as_ref()
+            .is_none_or(|(at, _, _)| at.elapsed() >= Self::DISPLAY_CACHE_WINDOW);
+        if stale {
+            let main = CGDisplay::main();
+            let mb = main.bounds();
+            let main_rect = (mb.origin.x, mb.origin.y, mb.size.width, mb.size.height);
+            let rects: Vec<(f64, f64, f64, f64)> = CGDisplay::active_displays()
+                .ok()
+                .filter(|ids| !ids.is_empty())
+                .unwrap_or_else(|| vec![main.id])
+                .into_iter()
+                .map(|id| {
+                    let b = CGDisplay::new(id).bounds();
+                    (b.origin.x, b.origin.y, b.size.width, b.size.height)
+                })
+                .collect();
+            self.display_cache = Some((Instant::now(), main_rect, rects));
+        }
+        let (_, main_rect, rects) = self.display_cache.as_ref().unwrap();
+        (*main_rect, rects.as_slice())
     }
 
     fn button_index(button: MouseButton) -> usize {
@@ -854,7 +885,7 @@ impl Injector {
         _screen: (u32, u32),
         capture: Option<crate::displays::Area>,
     ) -> Result<(), ()> {
-        use core_graphics::display::{CGDisplay, CGPoint};
+        use core_graphics::display::CGPoint;
         let (origin_x, origin_y, width, height) = match capture {
             Some(area) => (
                 f64::from(area.x),
@@ -862,15 +893,7 @@ impl Injector {
                 f64::from(area.width),
                 f64::from(area.height),
             ),
-            None => {
-                let bounds = CGDisplay::main().bounds();
-                (
-                    bounds.origin.x,
-                    bounds.origin.y,
-                    bounds.size.width,
-                    bounds.size.height,
-                )
-            }
+            None => self.cached_displays().0,
         };
         let (px, py) = macos_abs_point(x, y, origin_x, origin_y, width, height);
         let cur = self.current_cursor();
@@ -881,25 +904,18 @@ impl Injector {
     }
 
     fn move_rel(&mut self, dx: i32, dy: i32) -> Result<(), ()> {
-        use core_graphics::display::{CGDisplay, CGPoint};
+        use core_graphics::display::CGPoint;
         let cur = self.current_cursor();
-        let rects: Vec<(f64, f64, f64, f64)> = CGDisplay::active_displays()
-            .ok()
-            .filter(|ids| !ids.is_empty())
-            .unwrap_or_else(|| vec![CGDisplay::main().id])
-            .into_iter()
-            .map(|id| {
-                let b = CGDisplay::new(id).bounds();
-                (b.origin.x, b.origin.y, b.size.width, b.size.height)
-            })
-            .collect();
-        let (px, py) = macos_clamp_point(
-            cur.x + f64::from(dx),
-            cur.y + f64::from(dy),
-            cur.x,
-            cur.y,
-            &rects,
-        );
+        let (px, py) = {
+            let (_, rects) = self.cached_displays();
+            macos_clamp_point(
+                cur.x + f64::from(dx),
+                cur.y + f64::from(dy),
+                cur.x,
+                cur.y,
+                rects,
+            )
+        };
         let dest = CGPoint::new(px, py);
         self.post_motion(dest, i64::from(dx), i64::from(dy))
     }

@@ -324,7 +324,11 @@ impl Peer {
         if self.pull {
             self.list_remote(exclude).await
         } else {
-            self.list_local(exclude).await
+            #[cfg(test)]
+            self.local_lists.fetch_add(1, Ordering::Relaxed);
+            let (root, exclude) = (self.local.clone(), exclude.to_vec());
+            tokio::task::spawn_blocking(move || super::scan::scan_entries(&root, &exclude, false))
+                .await?
         }
     }
 

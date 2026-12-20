@@ -92,6 +92,8 @@ fn unpremultiply(argb: u32) -> [u8; 4] {
 pub struct Watcher {
     #[cfg(any(target_os = "linux", windows))]
     stop: std::sync::Arc<std::sync::atomic::AtomicBool>,
+    #[cfg(target_os = "linux")]
+    wake_fd: Option<std::os::fd::OwnedFd>,
     #[cfg(any(target_os = "linux", windows))]
     thread: Option<std::thread::JoinHandle<()>>,
 }
@@ -99,6 +101,8 @@ pub struct Watcher {
 #[cfg(target_os = "linux")]
 impl Watcher {
     pub fn start(shapes: mpsc::UnboundedSender<Shape>) -> Result<Self> {
+        use std::collections::HashMap;
+        use std::os::fd::{AsRawFd, FromRawFd, OwnedFd};
         use std::sync::Arc;
         use std::sync::atomic::{AtomicBool, Ordering};
 
@@ -113,13 +117,20 @@ impl Watcher {
         let root = x11.setup().roots[screen].root;
         x11.xfixes_select_cursor_input(root, xfixes::CursorNotifyMask::DISPLAY_CURSOR)?
             .check()?;
-        let first = shape(&x11)?;
+        let (first_serial, first) = shape_with_serial(&x11)?;
+
+        // SAFETY: creating a non-blocking close-on-exec eventfd for immediate
+        // shutdown wakeup without polling.
+        let wake_raw = unsafe { libc::eventfd(0, libc::EFD_NONBLOCK | libc::EFD_CLOEXEC) };
+        let wake_fd = (wake_raw >= 0).then(|| unsafe { OwnedFd::from_raw_fd(wake_raw) });
+        let wake_raw_fd = wake_fd.as_ref().map(AsRawFd::as_raw_fd);
 
         let stop = Arc::new(AtomicBool::new(false));
         let thread = std::thread::spawn({
             let stop = stop.clone();
             move || {
                 let mut last = None;
+                let mut serial_ids: HashMap<u32, u64> = HashMap::new();
                 let mut send = |shape: Option<Shape>| {
                     if let Some(shape) = shape
                         && last != Some(shape.id)
@@ -130,6 +141,9 @@ impl Watcher {
                         true
                     }
                 };
+                if let Some(ref s) = first {
+                    serial_ids.insert(first_serial, s.id);
+                }
                 if !send(first) {
                     return;
                 }
@@ -137,11 +151,11 @@ impl Watcher {
                     // x11rb reads events off the socket while it waits for a
                     // reply, so one can already be queued with nothing left
                     // to read. Only wait on the socket once the queue is empty.
-                    let mut changed = false;
+                    let mut latest_serial: Option<u32> = None;
                     loop {
                         match x11.poll_for_event() {
-                            Ok(Some(x11rb::protocol::Event::XfixesCursorNotify(_))) => {
-                                changed = true
+                            Ok(Some(x11rb::protocol::Event::XfixesCursorNotify(ev))) => {
+                                latest_serial = Some(ev.cursor_serial);
                             }
                             Ok(Some(_)) => {}
                             Ok(None) => break,
@@ -151,61 +165,116 @@ impl Watcher {
                             }
                         }
                     }
-                    if !changed {
-                        readable(&x11, 100);
+                    let Some(serial) = latest_serial else {
+                        wait_readable(&x11, wake_raw_fd);
+                        continue;
+                    };
+                    // Reuse cached shape id for known cursor serials so rapid
+                    // arrow <-> I-beam <-> hand switches avoid X11 bitmap
+                    // round-trips, unpremultiply loops, and hashing.
+                    if let Some(&id) = serial_ids.get(&serial) {
+                        if !send(Some(Shape {
+                            id,
+                            width: 0,
+                            height: 0,
+                            hot_x: 0,
+                            hot_y: 0,
+                            rgba: Vec::new(),
+                        })) {
+                            return;
+                        }
                         continue;
                     }
                     // Xorg refuses this connection the image of a cursor whose
                     // owner has gone (`xsetroot` does that), but serves a new one.
-                    let shape = shape(&x11).or_else(|e| {
+                    let fetched = shape_with_serial(&x11).or_else(|e| {
                         log::trace!("reading the pointer again on a new connection: {e:#}");
                         let (fresh, _) = x11rb::connect(None)?;
                         fresh.xfixes_query_version(4, 0)?.reply()?;
-                        shape(&fresh)
+                        shape_with_serial(&fresh)
                     });
-                    if !send(shape.ok().flatten()) {
-                        return;
+                    if let Ok((img_serial, Some(s))) = fetched {
+                        if serial_ids.len() >= 64 {
+                            serial_ids.clear();
+                        }
+                        serial_ids.insert(img_serial, s.id);
+                        serial_ids.insert(serial, s.id);
+                        if !send(Some(s)) {
+                            return;
+                        }
                     }
                 }
             }
         });
         Ok(Self {
             stop,
+            wake_fd,
             thread: Some(thread),
         })
     }
 }
 
-/// The pointer's current image.
+/// The pointer's current image and XFIXES cursor serial.
 #[cfg(target_os = "linux")]
-fn shape(x11: &impl x11rb::connection::Connection) -> Result<Option<Shape>> {
+fn shape_with_serial(x11: &impl x11rb::connection::Connection) -> Result<(u32, Option<Shape>)> {
     use x11rb::protocol::xfixes::ConnectionExt as _;
     let image = x11.xfixes_get_cursor_image()?.reply()?;
-    Ok(Shape::from_argb(
+    let shape = Shape::from_argb(
         image.width.into(),
         image.height.into(),
         (image.xhot.into(), image.yhot.into()),
         &image.cursor_image,
-    ))
+    );
+    Ok((image.cursor_serial, shape))
 }
 
-/// Waits up to `ms` for the X connection to have something to read.
+/// Waits for the X connection to have something to read, or for `wake_fd` on drop.
 #[cfg(target_os = "linux")]
-fn readable(x11: &x11rb::rust_connection::RustConnection, ms: i32) {
+fn wait_readable(x11: &x11rb::rust_connection::RustConnection, wake_fd: Option<libc::c_int>) {
     use std::os::fd::AsRawFd;
-    let mut fd = libc::pollfd {
-        fd: x11.stream().as_raw_fd(),
-        events: libc::POLLIN,
-        revents: 0,
-    };
-    // SAFETY: one valid pollfd for the duration of the call.
-    unsafe { libc::poll(&mut fd, 1, ms) };
+    if let Some(wake) = wake_fd {
+        let mut fds = [
+            libc::pollfd {
+                fd: x11.stream().as_raw_fd(),
+                events: libc::POLLIN,
+                revents: 0,
+            },
+            libc::pollfd {
+                fd: wake,
+                events: libc::POLLIN,
+                revents: 0,
+            },
+        ];
+        // SAFETY: two valid pollfds for the duration of the call.
+        unsafe { libc::poll(fds.as_mut_ptr(), 2, -1) };
+    } else {
+        let mut fd = libc::pollfd {
+            fd: x11.stream().as_raw_fd(),
+            events: libc::POLLIN,
+            revents: 0,
+        };
+        // SAFETY: one valid pollfd for the duration of the call.
+        unsafe { libc::poll(&mut fd, 1, 100) };
+    }
 }
 
 #[cfg(any(target_os = "linux", windows))]
 impl Drop for Watcher {
     fn drop(&mut self) {
         self.stop.store(true, std::sync::atomic::Ordering::Release);
+        #[cfg(target_os = "linux")]
+        if let Some(wake) = self.wake_fd.as_ref() {
+            use std::os::fd::AsRawFd;
+            let one = 1u64;
+            // SAFETY: writing an 8-byte u64 counter increment to a valid eventfd.
+            let _ = unsafe {
+                libc::write(
+                    wake.as_raw_fd(),
+                    (&raw const one).cast::<libc::c_void>(),
+                    std::mem::size_of::<u64>(),
+                )
+            };
+        }
         if let Some(thread) = self.thread.take() {
             let _ = thread.join();
         }
@@ -215,6 +284,7 @@ impl Drop for Watcher {
 #[cfg(windows)]
 impl Watcher {
     pub fn start(shapes: mpsc::UnboundedSender<Shape>) -> Result<Self> {
+        use std::collections::{HashMap, HashSet};
         use std::sync::Arc;
         use std::sync::atomic::{AtomicBool, Ordering};
 
@@ -227,6 +297,8 @@ impl Watcher {
         let thread = std::thread::spawn({
             let stop = stop.clone();
             move || {
+                let standard_handles: HashSet<usize> = win::standard_handles();
+                let mut cached_ids: HashMap<Option<usize>, u64> = HashMap::new();
                 let mut last_id = None;
                 let mut send = |shape: Option<Shape>| {
                     if let Some(shape) = shape
@@ -238,8 +310,26 @@ impl Watcher {
                         true
                     }
                 };
+                let mut emit_pointer = |ptr: win::Pointer| -> bool {
+                    let cacheable = ptr.0.is_none_or(|h| standard_handles.contains(&h));
+                    if cacheable && let Some(&id) = cached_ids.get(&ptr.0) {
+                        return send(Some(Shape {
+                            id,
+                            width: 0,
+                            height: 0,
+                            hot_x: 0,
+                            hot_y: 0,
+                            rgba: Vec::new(),
+                        }));
+                    }
+                    let rendered = win::shape(ptr);
+                    if cacheable && let Some(ref s) = rendered {
+                        cached_ids.insert(ptr.0, s.id);
+                    }
+                    send(rendered)
+                };
                 let mut last = first;
-                if !send(win::shape(first)) {
+                if !emit_pointer(first) {
                     return;
                 }
                 while !stop.load(Ordering::Acquire) {
@@ -248,7 +338,7 @@ impl Watcher {
                     let Some(now) = win::pointer() else { continue };
                     if now != last {
                         last = now;
-                        if !send(win::shape(now)) {
+                        if !emit_pointer(now) {
                             return;
                         }
                     }
@@ -368,6 +458,42 @@ mod win {
             // system cursor stays valid; a stale one makes the calls fail.
             Some(handle) => unsafe { render(handle as HCURSOR) },
         }
+    }
+
+    /// Shared handles for Windows' built-in system cursors. These handles stay
+    /// valid and immutable for the lifetime of the session, so their rendered
+    /// shapes can be safely cached by handle without re-drawing via GDI.
+    pub(super) fn standard_handles() -> std::collections::HashSet<usize> {
+        use windows_sys::Win32::UI::WindowsAndMessaging::{
+            IDC_APPSTARTING, IDC_ARROW, IDC_CROSS, IDC_HAND, IDC_HELP, IDC_IBEAM, IDC_NO,
+            IDC_SIZEALL, IDC_SIZENESW, IDC_SIZENS, IDC_SIZENWSE, IDC_SIZEWE, IDC_UPARROW, IDC_WAIT,
+            LoadCursorW,
+        };
+        let ids = [
+            IDC_ARROW,
+            IDC_IBEAM,
+            IDC_WAIT,
+            IDC_CROSS,
+            IDC_UPARROW,
+            IDC_SIZENWSE,
+            IDC_SIZENESW,
+            IDC_SIZEWE,
+            IDC_SIZENS,
+            IDC_SIZEALL,
+            IDC_NO,
+            IDC_HAND,
+            IDC_APPSTARTING,
+            IDC_HELP,
+        ];
+        let mut set = std::collections::HashSet::with_capacity(ids.len());
+        for id in ids {
+            // SAFETY: shared system cursors are never freed.
+            let h = unsafe { LoadCursorW(std::ptr::null_mut(), id) };
+            if !h.is_null() {
+                set.insert(h as usize);
+            }
+        }
+        set
     }
 
     /// Renders one of Windows' standard pointers, such as `IDC_ARROW`.

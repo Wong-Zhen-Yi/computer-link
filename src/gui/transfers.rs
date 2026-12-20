@@ -260,16 +260,24 @@ impl TransferSelection {
         }
         #[cfg(not(test))]
         {
-            let due = self
-                .last_clipboard_probe
-                .is_none_or(|t| t.elapsed() >= CLIPBOARD_POLL_INTERVAL);
+            let focused = ctx.input(|i| i.viewport().focused != Some(false));
+            let due = focused
+                && self
+                    .last_clipboard_probe
+                    .is_none_or(|t| t.elapsed() >= CLIPBOARD_POLL_INTERVAL);
             if due && !self.clipboard_probe.is_running() {
                 self.last_clipboard_probe = Some(Instant::now());
-                self.clipboard_probe = BgTask::spawn(rt, ctx, async move {
-                    tokio::task::spawn_blocking(probe_clipboard_sync)
-                        .await
-                        .unwrap_or(ClipboardKind::None)
-                });
+                let prev = self.clipboard.clone();
+                self.clipboard_probe = BgTask::spawn_if(
+                    rt,
+                    ctx,
+                    async move {
+                        tokio::task::spawn_blocking(probe_clipboard_sync)
+                            .await
+                            .unwrap_or(ClipboardKind::None)
+                    },
+                    move |next| *next != prev,
+                );
             }
         }
     }
@@ -812,7 +820,7 @@ impl Gui {
                         ui.add_space(12.0);
                         ui.horizontal(|ui| {
                             ui.add_space(12.0);
-                            ui.spinner();
+                            ui.add(widgets::Spinner::default());
                             ui.label(
                                 RichText::new(format!("Reading folders on {}…", picker.device))
                                     .color(theme::MUTED),

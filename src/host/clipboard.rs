@@ -14,6 +14,7 @@ use crate::{clipboard, lan, net, tailnet};
 use super::{Shared, reply};
 
 const CLIPBOARD_PUSH_TIMEOUT: Duration = Duration::from_secs(3);
+const SETTINGS_CHECK_EVERY: Duration = Duration::from_secs(5);
 
 fn clipboard_sync_enabled() -> bool {
     crate::settings::Settings::read()
@@ -50,19 +51,50 @@ pub(super) async fn accept_clipboard(
 
 /// Watches local clipboard copies and pushes each one to this user's other
 /// online hosting devices in the background, even when the launcher is closed.
+/// Only keeps the OS clipboard watcher running while `clipboard_sync` is on.
 pub(super) async fn sync_clipboard(shared: Arc<Shared>) {
-    let mut watcher = match clipboard::Watcher::start() {
-        Ok(watcher) => watcher,
-        Err(e) => {
-            log::debug!("could not start background clipboard watcher: {e}");
-            return;
-        }
-    };
-    while let Some(text) = watcher.next().await {
+    let mut check = tokio::time::interval(SETTINGS_CHECK_EVERY);
+    check.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
+    let mut watcher: Option<clipboard::Watcher> = None;
+
+    loop {
         if !clipboard_sync_enabled() {
+            watcher = None;
+            check.tick().await;
             continue;
         }
-        broadcast_clipboard(shared.port, text).await;
+        if watcher.is_none() {
+            match clipboard::Watcher::start() {
+                Ok(started) => watcher = Some(started),
+                Err(e) => {
+                    log::debug!("could not start background clipboard watcher: {e}");
+                    check.tick().await;
+                    continue;
+                }
+            }
+        }
+        let Some(active) = watcher.as_mut() else {
+            continue;
+        };
+        tokio::select! {
+            next = active.next() => {
+                let Some(text) = next else {
+                    watcher = None;
+                    check.tick().await;
+                    continue;
+                };
+                if clipboard_sync_enabled() {
+                    broadcast_clipboard(shared.port, text).await;
+                } else {
+                    watcher = None;
+                }
+            }
+            _ = check.tick() => {
+                if !clipboard_sync_enabled() {
+                    watcher = None;
+                }
+            }
+        }
     }
 }
 

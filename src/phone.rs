@@ -155,14 +155,21 @@ async fn run_listener(port: Option<u16>) {
     clear_status();
     let shutdown = hosting::shutdown_signal();
     tokio::pin!(shutdown);
+    let mut retry_delay = Duration::from_secs(3);
     loop {
-        tokio::select! {
+        let started = std::time::Instant::now();
+        let served = tokio::select! {
             _ = &mut shutdown => return,
-            _ = serve_identity(port) => {}
+            served = serve_identity(port) => served,
+        };
+        if served && started.elapsed() >= Duration::from_secs(30) {
+            retry_delay = Duration::from_secs(3);
+        } else {
+            retry_delay = (retry_delay * 2).min(Duration::from_secs(60));
         }
         tokio::select! {
             _ = &mut shutdown => return,
-            _ = tokio::time::sleep(Duration::from_secs(3)) => {}
+            _ = tokio::time::sleep(retry_delay) => {}
         }
     }
 }
@@ -184,25 +191,39 @@ async fn identity(port: Option<u16>) -> Result<(String, SocketAddr, u64)> {
     Ok((node.id, SocketAddr::new(ip, port), node.user_id))
 }
 
-async fn serve_identity(port: Option<u16>) {
+async fn serve_identity(port: Option<u16>) -> bool {
     let current = match identity(port).await {
         Ok(current) => current,
         Err(e) => {
             log::debug!("phone power waiting for Tailscale: {e:#}");
-            return;
+            return false;
         }
     };
     tokio::select! {
         _ = serve(current.1, current.2) => {}
         _ = async {
+            #[cfg(target_os = "linux")]
+            let mut addresses = tailnet::AddressChanges::subscribe().ok();
             loop {
-                tokio::time::sleep(Duration::from_secs(10)).await;
+                #[cfg(target_os = "linux")]
+                if let Some(watcher) = &addresses {
+                    if let Ok(Err(_)) =
+                        tokio::time::timeout(Duration::from_secs(60), watcher.changed()).await
+                    {
+                        addresses = None;
+                    }
+                } else {
+                    tokio::time::sleep(Duration::from_secs(30)).await;
+                }
+                #[cfg(not(target_os = "linux"))]
+                tokio::time::sleep(Duration::from_secs(30)).await;
                 if !identity(port).await.is_ok_and(|next| next == current) {
                     break;
                 }
             }
         } => {}
     }
+    true
 }
 
 /// Whether the currently running background power service is from a different

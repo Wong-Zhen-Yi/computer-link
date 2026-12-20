@@ -111,6 +111,10 @@ pub(super) struct PaneState {
     history_position: usize,
     sort: Column,
     descending: bool,
+    /// Monotonic revision bumped whenever listing or sort order changes.
+    rev: u64,
+    cached_sorted: Option<(u64, std::sync::Arc<Vec<PaneEntry>>)>,
+    cached_filtered: Option<(u64, String, std::sync::Arc<Vec<PaneEntry>>)>,
 }
 
 fn cmp_ignore_case(a: &str, b: &str) -> std::cmp::Ordering {
@@ -201,6 +205,7 @@ impl PaneState {
         self.list.as_ref().map_or(0, |l| l.folders.len()) + self.files.len()
     }
 
+    #[cfg(test)]
     fn filtered_entries(&self) -> Vec<PaneEntry> {
         let query = self.filter.trim();
         let mut out = self.entries();
@@ -210,10 +215,45 @@ impl PaneState {
         out
     }
 
+    /// Returns cached sorted & filtered entries, rebuilding only when the
+    /// directory listing, sort order, or filter text changes.
+    fn filtered_entries_cached(&mut self) -> std::sync::Arc<Vec<PaneEntry>> {
+        let rev = self.rev;
+        let query = self.filter.trim();
+        if let Some((cached_rev, cached_query, entries)) = &self.cached_filtered
+            && *cached_rev == rev
+            && cached_query == query
+        {
+            return std::sync::Arc::clone(entries);
+        }
+        let sorted = if let Some((cached_rev, entries)) = &self.cached_sorted
+            && *cached_rev == rev
+        {
+            std::sync::Arc::clone(entries)
+        } else {
+            let built = std::sync::Arc::new(self.entries());
+            self.cached_sorted = Some((rev, std::sync::Arc::clone(&built)));
+            built
+        };
+        let filtered = if query.is_empty() {
+            sorted
+        } else {
+            let out: Vec<PaneEntry> = sorted
+                .iter()
+                .filter(|entry| contains_ignore_case(&entry.name, query))
+                .cloned()
+                .collect();
+            std::sync::Arc::new(out)
+        };
+        self.cached_filtered = Some((rev, query.to_owned(), std::sync::Arc::clone(&filtered)));
+        filtered
+    }
+
     fn sort_by(&mut self, column: Column) {
         self.descending = self.sort == column && !self.descending;
         self.sort = column;
         self.last_clicked = None;
+        self.rev = self.rev.wrapping_add(1);
     }
 
     fn record_location(&mut self, path: &str, position: Option<usize>) {
@@ -260,6 +300,7 @@ impl PaneState {
                 self.files = files.files;
                 self.dates = dates;
                 self.error = None;
+                self.rev = self.rev.wrapping_add(1);
             }
             Err(error) => self.error = Some(format!("{error:#}")),
         }
@@ -359,6 +400,16 @@ pub(super) struct PaneAction {
     pub(super) drop_subfolder: Option<String>,
 }
 
+type MatchMap = std::sync::Arc<std::collections::HashMap<String, CrossPaneMatch>>;
+
+struct ComparisonCache {
+    local_rev: u64,
+    remote_rev: u64,
+    comparison: FolderComparison,
+    local_matches: MatchMap,
+    remote_matches: MatchMap,
+}
+
 /// State for the split two-pane file browser.
 pub(in crate::gui) struct TwoPaneBrowser {
     pub(in crate::gui) device: String,
@@ -387,6 +438,10 @@ pub(in crate::gui) struct TwoPaneBrowser {
     /// IDs of finished transfer sessions already observed, so dismissing
     /// completed rows never breaks auto-refresh for later transfers.
     seen_finished_transfers: BTreeSet<u64>,
+    /// Cached cross-pane comparison maps, keyed by `(local.rev, remote.rev)`.
+    comparison_cache: Option<ComparisonCache>,
+    /// Cached free space for the local folder, refreshed on navigation/polls.
+    local_free_cache: Option<(String, Option<u64>, Instant)>,
 }
 
 impl TwoPaneBrowser {
@@ -412,12 +467,55 @@ impl TwoPaneBrowser {
             known_local_drives,
             was_focused: true,
             seen_finished_transfers: BTreeSet::new(),
+            comparison_cache: None,
+            local_free_cache: None,
         }
+    }
+
+    fn cached_comparison(&mut self) -> (Option<FolderComparison>, MatchMap, MatchMap) {
+        if self.local.list.is_none() || self.remote.list.is_none() {
+            return (None, std::sync::Arc::default(), std::sync::Arc::default());
+        }
+        let key = (self.local.rev, self.remote.rev);
+        if let Some(cached) = &self.comparison_cache
+            && (cached.local_rev, cached.remote_rev) == key
+        {
+            return (
+                Some(cached.comparison),
+                std::sync::Arc::clone(&cached.local_matches),
+                std::sync::Arc::clone(&cached.remote_matches),
+            );
+        }
+        let (comparison, lm, rm) = compare_panes_with_maps(&self.local, &self.remote);
+        let local_matches = std::sync::Arc::new(lm);
+        let remote_matches = std::sync::Arc::new(rm);
+        self.comparison_cache = Some(ComparisonCache {
+            local_rev: key.0,
+            remote_rev: key.1,
+            comparison,
+            local_matches: std::sync::Arc::clone(&local_matches),
+            remote_matches: std::sync::Arc::clone(&remote_matches),
+        });
+        (Some(comparison), local_matches, remote_matches)
+    }
+
+    fn cached_local_free(&mut self) -> Option<u64> {
+        let path = self.local.current_path()?;
+        if let Some((cached_path, free, at)) = &self.local_free_cache
+            && cached_path == path
+            && at.elapsed() < std::time::Duration::from_secs(5)
+        {
+            return *free;
+        }
+        let free = crate::transfer::available_space(std::path::Path::new(path));
+        self.local_free_cache = Some((path.to_owned(), free, Instant::now()));
+        free
     }
 
     fn load_local(&mut self, nav: Navigation) {
         self.local
             .apply_listing(crate::transfer::list_dir(nav.path.as_deref()), nav);
+        self.local_free_cache = None;
     }
 
     fn load_remote(

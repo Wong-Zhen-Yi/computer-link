@@ -354,21 +354,32 @@ async fn follow_tailscale(shared: Arc<Shared>) {
     #[cfg(target_os = "linux")]
     let mut addresses = tailnet::AddressChanges::subscribe().ok();
     let mut revoked: Option<Instant> = None;
-    #[cfg(target_os = "macos")]
+    #[cfg(not(target_os = "linux"))]
     let mut poll_delay = REFRESH;
     loop {
+        let in_session = *shared.in_session.borrow();
         #[cfg(target_os = "linux")]
         if let Some(watcher) = &addresses {
-            if let Ok(Err(_)) = tokio::time::timeout(REFRESH, watcher.changed()).await {
+            // Netlink wakes immediately on interface/Tailscale IP changes; use
+            // a 60s fallback instead of spawning `tailscale` every 10s at idle.
+            if let Ok(Err(_)) = tokio::time::timeout(REVOKE_EVERY, watcher.changed()).await {
                 addresses = None;
             }
         } else {
-            tokio::time::sleep(REFRESH).await;
+            let wait = if in_session { REVOKE_EVERY } else { REFRESH };
+            tokio::time::sleep(wait).await;
         }
-        #[cfg(target_os = "macos")]
-        tokio::time::sleep(poll_delay).await;
-        #[cfg(not(any(target_os = "linux", target_os = "macos")))]
-        tokio::time::sleep(REFRESH).await;
+        #[cfg(not(target_os = "linux"))]
+        {
+            // During an active session, avoid periodic 10s Go CLI process spawns;
+            // active sessions are unaffected by Tailscale identity refreshes.
+            let wait = if in_session {
+                poll_delay.max(REVOKE_EVERY)
+            } else {
+                poll_delay
+            };
+            tokio::time::sleep(wait).await;
+        }
         let next = identity(shared.port).await;
         let previous = shared.owner();
         if let (Some(before), Ok(now)) = (previous, &next)
@@ -377,20 +388,24 @@ async fn follow_tailscale(shared: Arc<Shared>) {
             return;
         }
         let online = next.is_ok();
-        #[cfg(target_os = "macos")]
+        #[cfg(not(target_os = "linux"))]
         {
-            // Every `tailscale` CLI call on macOS asks macOS to wake the VPN
-            // extension, so back off when Tailscale is stopped.
+            // Back off when Tailscale is stopped to avoid repeated CLI/VPN
+            // extension wakeups on macOS and process spawns on Windows.
             poll_delay = if online {
                 REFRESH
             } else {
-                (poll_delay * 2).min(Duration::from_secs(60))
+                (poll_delay * 2).min(REVOKE_EVERY)
             };
         }
         shared.set_identity(next);
         // Removing a device from the tailnet also takes away its saved LAN
-        // key, once the host can see Tailscale again.
-        if online && revoked.is_none_or(|at| at.elapsed() >= REVOKE_EVERY) {
+        // key, once the host can see Tailscale again. Skip the full peer-list
+        // CLI call when there are no saved keys and no cached whois answers.
+        if online
+            && (shared.lan.has_keys() || !shared.authorized.is_empty())
+            && revoked.is_none_or(|at| at.elapsed() >= REVOKE_EVERY)
+        {
             revoked = Some(Instant::now());
             match tailnet::status().await {
                 Ok(status) => {
@@ -1721,13 +1736,16 @@ fn try_video(
                     timing_cb.record_queue_drop();
                     return Ok(gst::FlowSuccess::Ok);
                 };
-                let map = buffer.map_readable().map_err(|_| gst::FlowError::Error)?;
+                let owned = sample.buffer_owned().ok_or(gst::FlowError::Error)?;
+                let mapped = owned
+                    .into_mapped_buffer_readable()
+                    .map_err(|_| gst::FlowError::Error)?;
                 slot.send(EncodedFrame {
                     seq,
                     frame: VideoFrame {
                         timestamp_us: clock.elapsed().as_micros() as u64,
                         keyframe,
-                        data: map.as_slice().to_vec(),
+                        data: bytes::Bytes::from_owner(mapped),
                         host: Some(host_timings),
                         transfer: Duration::ZERO,
                     },
@@ -2023,8 +2041,6 @@ impl VideoOut {
                 .send_window_for(direct_lan, pacer.target_kbps(), initial_sample.rtt);
         conn.set_send_window(send_window);
         let mut link = framelink::Sender::new(conn.clone(), timings, Some(self.timing.clone()));
-        let mut tick = tokio::time::interval(Duration::from_millis(5));
-        tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
         let mut report_tick = tokio::time::interval(Duration::from_secs(5));
         report_tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
         report_tick.tick().await;
@@ -2039,6 +2055,9 @@ impl VideoOut {
             }
         }
         loop {
+            let next_tick = pacer
+                .next_deadline()
+                .map(|d| tokio::time::Instant::from_std(self.clock + d + Duration::from_millis(1)));
             let (actions, mut frame) = tokio::select! {
                 encoded = self.frames.recv() => {
                     let Some(EncodedFrame { seq, mut frame }) = encoded else {
@@ -2061,7 +2080,17 @@ impl VideoOut {
                 }
                 feedback = framelink::read_feedback(conn, mic) => {
                     let now = self.clock.elapsed();
-                    pacer.path_stats(now, path_sample(conn));
+                    let sample = path_sample(conn);
+                    pacer.path_stats(now, sample);
+                    let desired = self.profile.send_window_for(
+                        direct_lan,
+                        pacer.target_kbps(),
+                        sample.rtt,
+                    );
+                    if desired.abs_diff(send_window) >= send_window / 7 {
+                        send_window = desired;
+                        conn.set_send_window(send_window);
+                    }
                     (pacer.feedback(now, feedback?), None)
                 }
                 _ = report_tick.tick() => {
@@ -2073,7 +2102,12 @@ impl VideoOut {
                     }
                     continue;
                 }
-                _ = tick.tick() => {
+                _ = async {
+                    match next_tick {
+                        Some(deadline) => tokio::time::sleep_until(deadline).await,
+                        None => std::future::pending().await,
+                    }
+                } => {
                     let now = self.clock.elapsed();
                     let sample = path_sample(conn);
                     pacer.path_stats(now, sample);
@@ -2597,7 +2631,8 @@ async fn session(
 
         let input = async {
             let mut recv = conn.accept_uni().await?;
-            while let Some(msg) = proto::read_msg::<Input>(&mut recv).await? {
+            let mut input_buf = Vec::with_capacity(256);
+            while let Some(msg) = proto::read_msg_into::<Input>(&mut recv, &mut input_buf).await? {
                 if let Input::DrawPointer { on } = msg {
                     log::debug!("the viewer asked for the pointer in the video: {on}");
                     if let Some((capture, draw)) = &capture {

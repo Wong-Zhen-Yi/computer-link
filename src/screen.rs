@@ -478,17 +478,21 @@ mod imp {
         }
 
         /// Draws the cached pointer into `frame` when visible, skipping all X11
-        /// pointer round trips when a game has hidden the cursor.
-        fn maybe_draw_pointer(&mut self, frame: &mut [u8]) {
+        /// pointer round trips when a game has hidden the cursor. Uses a
+        /// pipelined `query_pointer` position when one was issued alongside
+        /// `shm_get_image` and the cursor shape did not change mid-frame.
+        fn maybe_draw_pointer(&mut self, frame: &mut [u8], pipelined_pos: Option<(i32, i32)>) {
             self.drain_events();
             let pos = if !self.cursor_notify || self.cursor_dirty || self.cursor.is_none() {
                 self.refresh_cursor()
             } else if self.cursor.as_ref().is_some_and(|c| !c.transparent) {
-                self.conn
-                    .query_pointer(self.root)
-                    .ok()
-                    .and_then(|c| c.reply().ok())
-                    .map(|p| (i32::from(p.root_x), i32::from(p.root_y)))
+                pipelined_pos.or_else(|| {
+                    self.conn
+                        .query_pointer(self.root)
+                        .ok()
+                        .and_then(|c| c.reply().ok())
+                        .map(|p| (i32::from(p.root_x), i32::from(p.root_y)))
+                })
             } else {
                 None
             };
@@ -515,10 +519,14 @@ mod imp {
         /// Returns `CaptureOutcome::Resized` if a mid-frame display resize
         /// invalidated the current geometry and the caller should renegotiate.
         fn capture_buffer(&mut self, pointer: bool) -> anyhow::Result<CaptureOutcome> {
+            let need_pointer_query = pointer
+                && self.pointer
+                && self.cursor_notify
+                && !self.cursor_dirty
+                && self.cursor.as_ref().is_some_and(|c| !c.transparent);
             if let Some(mut lease) = self.acquire_lease()? {
-                let got = self
-                    .conn
-                    .shm_get_image(
+                let (got, ptr_pos) = {
+                    let img_cookie = self.conn.shm_get_image(
                         self.root,
                         self.origin_x,
                         self.origin_y,
@@ -528,8 +536,21 @@ mod imp {
                         ImageFormat::Z_PIXMAP.into(),
                         lease.seg(),
                         0,
-                    )?
-                    .reply();
+                    )?;
+                    let ptr_cookie = need_pointer_query
+                        .then(|| self.conn.query_pointer(self.root).ok())
+                        .flatten();
+                    let got = img_cookie.reply();
+                    let ptr_pos = if got.is_ok() {
+                        ptr_cookie
+                            .and_then(|c| c.reply().ok())
+                            .map(|p| (i32::from(p.root_x), i32::from(p.root_y)))
+                    } else {
+                        drop(ptr_cookie);
+                        None
+                    };
+                    (got, ptr_pos)
+                };
                 if let Err(e) = got {
                     drop(lease);
                     if self.resize()? {
@@ -538,7 +559,7 @@ mod imp {
                     return Err(e.into());
                 }
                 if pointer && self.pointer {
-                    self.maybe_draw_pointer(lease.as_mut());
+                    self.maybe_draw_pointer(lease.as_mut(), ptr_pos);
                 }
                 return Ok(CaptureOutcome::Buffer(gst::Buffer::from_mut_slice(lease)));
             }
@@ -552,9 +573,8 @@ mod imp {
                 slot: Some(slot),
                 pool: self.shm_pool.clone(),
             };
-            let got = self
-                .conn
-                .shm_get_image(
+            let (got, ptr_pos) = {
+                let img_cookie = self.conn.shm_get_image(
                     self.root,
                     self.origin_x,
                     self.origin_y,
@@ -564,8 +584,21 @@ mod imp {
                     ImageFormat::Z_PIXMAP.into(),
                     seg,
                     0,
-                )?
-                .reply();
+                )?;
+                let ptr_cookie = need_pointer_query
+                    .then(|| self.conn.query_pointer(self.root).ok())
+                    .flatten();
+                let got = img_cookie.reply();
+                let ptr_pos = if got.is_ok() {
+                    ptr_cookie
+                        .and_then(|c| c.reply().ok())
+                        .map(|p| (i32::from(p.root_x), i32::from(p.root_y)))
+                } else {
+                    drop(ptr_cookie);
+                    None
+                };
+                (got, ptr_pos)
+            };
             if let Err(e) = got {
                 let _ = self.conn.shm_detach(seg).map(|c| c.ignore_error());
                 drop(lease);
@@ -575,7 +608,7 @@ mod imp {
                 return Err(e.into());
             }
             if pointer && self.pointer {
-                self.maybe_draw_pointer(lease.as_mut());
+                self.maybe_draw_pointer(lease.as_mut(), ptr_pos);
             }
             let copy = lease.as_ref().to_vec();
             let _ = self.conn.shm_detach(seg).map(|c| c.ignore_error());
@@ -881,20 +914,31 @@ mod imp {
             let (pts, duration) = self.next_frame(fps)?;
             let show_pointer = self.show_pointer.load(Ordering::Relaxed);
             for attempt in 0..2 {
-                let resized = {
-                    let mut x11 = self.x11.lock().unwrap();
-                    let x11 = x11.as_mut().ok_or(gst::FlowError::Flushing)?;
-                    x11.resize_if_needed()
-                        .map_err(|e| self.fail("following the screen size", e))?
-                };
-                if resized && !self.obj().negotiate() {
-                    return Err(gst::FlowError::NotNegotiated);
-                }
                 let outcome = {
-                    let mut x11 = self.x11.lock().unwrap();
-                    let x11 = x11.as_mut().ok_or(gst::FlowError::Flushing)?;
-                    x11.capture_buffer(show_pointer)
-                        .map_err(|e| self.fail("copying the screen", e))?
+                    let mut guard = self.x11.lock().unwrap();
+                    let resized = guard
+                        .as_mut()
+                        .ok_or(gst::FlowError::Flushing)?
+                        .resize_if_needed()
+                        .map_err(|e| self.fail("following the screen size", e))?;
+                    if resized {
+                        drop(guard);
+                        if !self.obj().negotiate() {
+                            return Err(gst::FlowError::NotNegotiated);
+                        }
+                        let mut guard = self.x11.lock().unwrap();
+                        guard
+                            .as_mut()
+                            .ok_or(gst::FlowError::Flushing)?
+                            .capture_buffer(show_pointer)
+                            .map_err(|e| self.fail("copying the screen", e))?
+                    } else {
+                        guard
+                            .as_mut()
+                            .ok_or(gst::FlowError::Flushing)?
+                            .capture_buffer(show_pointer)
+                            .map_err(|e| self.fail("copying the screen", e))?
+                    }
                 };
                 match outcome {
                     CaptureOutcome::Buffer(mut buffer) => {

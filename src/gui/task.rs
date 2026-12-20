@@ -33,11 +33,30 @@ impl<T: Send + 'static> BgTask<T> {
     where
         F: Future<Output = T> + Send + 'static,
     {
+        Self::spawn_if(rt, ctx, fut, |_| true)
+    }
+
+    /// Spawns an async task on `rt` and requests a repaint only when `changed`
+    /// returns `true`, preventing idle background polls from repainting static UI.
+    pub(super) fn spawn_if<F, P>(
+        rt: &tokio::runtime::Handle,
+        ctx: &egui::Context,
+        fut: F,
+        changed: P,
+    ) -> Self
+    where
+        F: Future<Output = T> + Send + 'static,
+        P: FnOnce(&T) -> bool + Send + 'static,
+    {
         let (tx, rx) = oneshot::channel();
         let ctx = ctx.clone();
         rt.spawn(async move {
-            let _ = tx.send(fut.await);
-            ctx.request_repaint();
+            let value = fut.await;
+            let wake = changed(&value);
+            let _ = tx.send(value);
+            if wake {
+                ctx.request_repaint();
+            }
         });
         Self { rx: Some(rx) }
     }

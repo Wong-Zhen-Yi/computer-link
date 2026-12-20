@@ -136,6 +136,8 @@ fn interface_links() -> Vec<Link> {
     let Ok(interfaces) = if_addrs::get_if_addrs() else {
         return Vec::new();
     };
+    #[cfg(target_os = "macos")]
+    let media = macos_media_map();
     interfaces
         .into_iter()
         .filter_map(|i| {
@@ -145,8 +147,12 @@ fn interface_links() -> Vec<Link> {
             if v4.ip.is_loopback() || v4.ip.is_link_local() || is_tailnet_ip(v4.ip.into()) {
                 return None;
             }
+            #[cfg(target_os = "macos")]
+            let link_medium = media.get(&i.name).copied()?;
+            #[cfg(not(target_os = "macos"))]
+            let link_medium = medium(&i.name)?;
             Some(Link {
-                medium: medium(&i.name)?,
+                medium: link_medium,
                 name: i.name,
                 ip: v4.ip,
             })
@@ -178,7 +184,8 @@ fn medium(name: &str) -> Option<Medium> {
 }
 
 #[cfg(target_os = "macos")]
-fn medium(name: &str) -> Option<Medium> {
+fn macos_media_map() -> std::collections::HashMap<String, Medium> {
+    use std::collections::HashMap;
     use std::ffi::{CStr, c_char, c_void};
 
     #[link(name = "CoreFoundation", kind = "framework")]
@@ -226,32 +233,33 @@ fn medium(name: &str) -> Option<Medium> {
             .map(str::to_owned)
     };
 
+    let mut map = HashMap::new();
     // SAFETY: `SCNetworkInterfaceCopyAll` returns an owned CFArray (released below).
     let list = unsafe { SCNetworkInterfaceCopyAll() };
     if list.is_null() {
-        return None;
+        return map;
     }
     let count = unsafe { CFArrayGetCount(list) };
-    let mut found = None;
     for idx in 0..count {
         let iface = unsafe { CFArrayGetValueAtIndex(list, idx) };
         if iface.is_null() {
             continue;
         }
-        let bsd = unsafe { SCNetworkInterfaceGetBSDName(iface) };
-        if cf_to_string(bsd).as_deref() != Some(name) {
+        let Some(bsd) = cf_to_string(unsafe { SCNetworkInterfaceGetBSDName(iface) }) else {
             continue;
-        }
+        };
         let ty = cf_to_string(unsafe { SCNetworkInterfaceGetInterfaceType(iface) });
-        found = match ty.as_deref() {
+        let medium = match ty.as_deref() {
             Some("IEEE80211") => Some(Medium::WiFi),
             Some("Ethernet") => Some(Medium::Ethernet),
             _ => None,
         };
-        break;
+        if let Some(m) = medium {
+            map.insert(bsd, m);
+        }
     }
     unsafe { CFRelease(list) };
-    found
+    map
 }
 
 #[cfg(not(any(target_os = "linux", windows, target_os = "macos")))]

@@ -794,7 +794,7 @@ impl Gui {
     /// Keep the Keep/Undo countdown label live while the host timer runs.
     fn poll_pending_countdown(&mut self, ctx: &egui::Context, target: &str) {
         if self.display_topology_job.is_running() {
-            ctx.request_repaint_after(COUNTDOWN_REPAINT);
+            // `BgTask` wakes egui on completion; no 4 Hz polling needed.
             return;
         }
         if self.display_topology_for != target {
@@ -815,6 +815,7 @@ impl Gui {
             self.display_topology_command(ctx, target.to_owned(), DisplayCommand::Status);
             self.display_topology_polling = true;
         }
+        // Only integer seconds are displayed; wake once per second instead of 4 Hz.
         ctx.request_repaint_after(COUNTDOWN_REPAINT);
     }
 
@@ -906,7 +907,7 @@ impl Gui {
 }
 
 /// How often the countdown label is redrawn.
-const COUNTDOWN_REPAINT: std::time::Duration = std::time::Duration::from_millis(250);
+const COUNTDOWN_REPAINT: std::time::Duration = std::time::Duration::from_secs(1);
 
 /// Seconds left on a countdown the host reported `age` ago.
 fn seconds_left(reported: u32, age: std::time::Duration) -> u32 {

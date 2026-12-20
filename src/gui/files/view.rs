@@ -13,8 +13,8 @@ use super::{
     ACTIVITY_ROW_HEIGHT, ActivePane, Column, CrossPaneMatch, DRAG_THRESHOLD_PX, DropTargetState,
     FILE_ROW_HEIGHT, Navigation, PANE_GAP, PaneAction, PaneDrag, PaneEntry, PaneState,
     RemoteOverlay, SPEED_PRESETS_MBPS, STACK_BELOW, active_drive_path, collect_remote_overlays,
-    compare_panes_with_maps, contains_ignore_case, drive_chip, drive_label, find_overlay,
-    is_drive_place, join_remote, looks_like_path, place_name, split_breadcrumbs,
+    contains_ignore_case, drive_chip, drive_label, find_overlay, is_drive_place, join_remote,
+    looks_like_path, place_name, split_breadcrumbs,
 };
 use crate::gui::widgets::{self, Button, Icon, Kind};
 use crate::gui::{Gui, TransferStatus, format_speed_limit_arg, open_in_file_manager, theme};
@@ -111,48 +111,53 @@ impl Gui {
 
         // Auto-detect newly mounted or removed volumes on both computers
         // (e.g., unlocking a BitLocker drive or plugging in external storage).
-        let focused = ui.input(|i| i.viewport().focused).unwrap_or(true);
+        // Skip periodic drive/remote polling while unfocused or minimized;
+        // `regained_focus` refreshes immediately when the user returns.
+        let focused = ui
+            .input(|i| i.viewport().minimized != Some(true) && i.viewport().focused != Some(false));
         let mut bg_remote_path = None;
         if let Some(browser) = &mut self.two_pane {
             let regained_focus = focused && !browser.was_focused;
             browser.was_focused = focused;
-            let now = Instant::now();
+            if focused {
+                let now = Instant::now();
 
-            let poll_local = regained_focus
-                || browser
-                    .last_local_drive_poll
-                    .is_none_or(|t| now.duration_since(t) >= Duration::from_secs(2));
-            if poll_local && !browser.local.editing_path {
-                browser.last_local_drive_poll = Some(now);
-                let current_drives: Vec<String> = crate::transfer::mounted_drives()
-                    .into_iter()
-                    .map(|p| p.display().to_string())
-                    .collect();
-                if current_drives != browser.known_local_drives {
-                    browser.known_local_drives = current_drives;
-                    if let Some(cur) = browser.local.current_path().map(str::to_owned) {
-                        let nav = Navigation::to(Some(cur));
-                        browser
-                            .local
-                            .apply_listing(crate::transfer::list_dir(nav.path.as_deref()), nav);
+                let poll_local = regained_focus
+                    || browser
+                        .last_local_drive_poll
+                        .is_none_or(|t| now.duration_since(t) >= Duration::from_secs(2));
+                if poll_local && !browser.local.editing_path {
+                    browser.last_local_drive_poll = Some(now);
+                    let current_drives: Vec<String> = crate::transfer::mounted_drives()
+                        .into_iter()
+                        .map(|p| p.display().to_string())
+                        .collect();
+                    if current_drives != browser.known_local_drives {
+                        browser.known_local_drives = current_drives;
+                        if let Some(cur) = browser.local.current_path().map(str::to_owned) {
+                            let nav = Navigation::to(Some(cur));
+                            browser
+                                .local
+                                .apply_listing(crate::transfer::list_dir(nav.path.as_deref()), nav);
+                        }
                     }
                 }
-            }
 
-            let poll_remote = regained_focus
-                || browser
-                    .last_remote_drive_poll
-                    .is_none_or(|t| now.duration_since(t) >= Duration::from_secs(5));
-            if poll_remote
-                && browser.remote_pending.is_none()
-                && browser.remote_bg_refresh.is_none()
-                && !browser.remote.editing_path
-                && !self.folder_sync.popup_open
-                && !self.folder_sync.is_running()
-                && let Some(cur) = browser.remote.current_path().map(str::to_owned)
-            {
-                browser.last_remote_drive_poll = Some(now);
-                bg_remote_path = Some(cur);
+                let poll_remote = regained_focus
+                    || browser
+                        .last_remote_drive_poll
+                        .is_none_or(|t| now.duration_since(t) >= Duration::from_secs(5));
+                if poll_remote
+                    && browser.remote_pending.is_none()
+                    && browser.remote_bg_refresh.is_none()
+                    && !browser.remote.editing_path
+                    && !self.folder_sync.popup_open
+                    && !self.folder_sync.is_running()
+                    && let Some(cur) = browser.remote.current_path().map(str::to_owned)
+                {
+                    browser.last_remote_drive_poll = Some(now);
+                    bg_remote_path = Some(cur);
+                }
             }
         }
         if let Some(path) = bg_remote_path
@@ -160,7 +165,9 @@ impl Gui {
         {
             browser.start_remote_bg_refresh(self.rt.handle(), ui.ctx(), self.remote_port, path);
         }
-        ui.ctx().request_repaint_after(Duration::from_secs(2));
+        if focused {
+            ui.ctx().request_repaint_after(Duration::from_secs(2));
+        }
 
         // Auto-refresh both panes whenever any transfer session finishes.
         let finished_ids = self.finished_transfer_ids();
@@ -245,15 +252,11 @@ impl Gui {
             drag.active = true;
         }
 
-        // Compute cross-pane presence & folder match % in one pass when both folders are loaded.
+        // Compute cross-pane presence & folder match % from cached revision maps.
         let (comparison, local_matches, remote_matches) = self
             .two_pane
-            .as_ref()
-            .filter(|b| b.local.list.is_some() && b.remote.list.is_some())
-            .map(|b| {
-                let (cmp, lm, rm) = compare_panes_with_maps(&b.local, &b.remote);
-                (Some(cmp), lm, rm)
-            })
+            .as_mut()
+            .map(|b| b.cached_comparison())
             .unwrap_or_default();
 
         // Top bar: Back + title + status pill + one-click Sync + More… on the left, connection summary on the right.
@@ -362,11 +365,11 @@ impl Gui {
                 let local_empty = self
                     .two_pane
                     .as_ref()
-                    .is_some_and(|b| b.local.entries().is_empty());
+                    .is_some_and(|b| b.local.entry_count() == 0);
                 let remote_empty = self
                     .two_pane
                     .as_ref()
-                    .is_some_and(|b| b.remote.entries().is_empty());
+                    .is_some_and(|b| b.remote.entry_count() == 0);
                 let more_btn = ui
                     .add_enabled(
                         can_start,
@@ -518,9 +521,7 @@ impl Gui {
             let remote_loading = browser.remote_pending.is_some();
             let local_dest = browser.local.current_path().map(str::to_owned);
             let remote_dest = browser.remote.current_path().map(str::to_owned);
-            let local_free = local_dest
-                .as_deref()
-                .and_then(|p| crate::transfer::available_space(std::path::Path::new(p)));
+            let local_free = browser.cached_local_free();
             let stacked = total_width < STACK_BELOW;
             let pane_height = if stacked { 300.0 } else { panes_height };
             let active_drag_source = browser.drag.as_ref().filter(|d| d.active).map(|d| d.source);
@@ -1455,8 +1456,7 @@ pub(super) fn show_pane(
         let list_height = (ui.available_height() - 61.0).max(66.0);
         let filter_query = pane.filter.trim().to_owned();
         let total_entries = pane.entry_count();
-        let entries = pane.filtered_entries();
-        let entry_names: Vec<String> = entries.iter().map(|e| e.name.clone()).collect();
+        let entries = pane.filtered_entries_cached();
         let mut clicked_row: Option<(usize, bool, bool)> = None;
         let mut open_dir: Option<String> = None;
 
@@ -1628,15 +1628,15 @@ pub(super) fn show_pane(
         };
 
         if let Some((idx, toggle, range)) = clicked_row {
-            let name = &entry_names[idx];
+            let name = &entries[idx].name;
             if range && let Some(anchor) = pane.last_clicked {
                 let (lo, hi) = if anchor <= idx {
                     (anchor, idx)
                 } else {
                     (idx, anchor)
                 };
-                for item in &entry_names[lo..=hi] {
-                    pane.selected.insert(item.clone());
+                for item in &entries[lo..=hi] {
+                    pane.selected.insert(item.name.clone());
                 }
             } else if toggle {
                 if !pane.selected.remove(name) {
@@ -1757,7 +1757,7 @@ pub(super) fn show_pane(
                                 ))
                                 .clicked()
                         {
-                            for e in &entries {
+                            for e in entries.iter() {
                                 if !matches!(
                                     matches.get(&e.name),
                                     Some(CrossPaneMatch::SameSize | CrossPaneMatch::BothDirs)

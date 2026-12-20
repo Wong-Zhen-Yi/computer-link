@@ -385,9 +385,12 @@ fn run_client_loop(
 ) {
     let mut slots: [Option<ClientSlot>; MAX_CONTROLLERS] = std::array::from_fn(|_| None);
     let mut warned_full: HashSet<usize> = HashSet::new();
+    let mut live_ptrs: HashSet<usize> = HashSet::new();
     let mut focused = *focus.borrow_and_update();
 
-    const POLL_INTERVAL: Duration = Duration::from_millis(4);
+    const ACTIVE_POLL_INTERVAL: Duration = Duration::from_millis(4);
+    const IDLE_POLL_INTERVAL: Duration = Duration::from_millis(250);
+    const UNFOCUSED_POLL_INTERVAL: Duration = Duration::from_millis(100);
     while !stop.load(Ordering::Acquire) {
         if input.is_closed() {
             break;
@@ -417,8 +420,8 @@ fn run_client_loop(
             }
 
             let live = current_controllers(gc_class);
-            let live_ptrs: HashSet<usize> =
-                live.iter().map(|c| Retained::as_ptr(c) as usize).collect();
+            live_ptrs.clear();
+            live_ptrs.extend(live.iter().map(|c| Retained::as_ptr(c) as usize));
             warned_full.retain(|p| live_ptrs.contains(p));
 
             // Disconnect slots whose GCController is no longer attached.
@@ -507,7 +510,15 @@ fn run_client_loop(
             }
         });
 
-        std::thread::sleep(POLL_INTERVAL);
+        let has_connected = slots.iter().any(Option::is_some);
+        let interval = if !has_connected {
+            IDLE_POLL_INTERVAL
+        } else if !focused {
+            UNFOCUSED_POLL_INTERVAL
+        } else {
+            ACTIVE_POLL_INTERVAL
+        };
+        std::thread::sleep(interval);
     }
 
     autoreleasepool(|_| {

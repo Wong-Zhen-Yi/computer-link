@@ -93,7 +93,9 @@ pub(super) async fn propagate_updates(shared: Arc<Shared>) {
         }
 
         if let Some(upstream) = tracker.upstream().map(str::to_owned) {
-            if last_peer_scan.is_none_or(|at| at.elapsed() >= PEER_SCAN_EVERY) {
+            if !*shared.in_session.borrow()
+                && last_peer_scan.is_none_or(|at| at.elapsed() >= PEER_SCAN_EVERY)
+            {
                 last_peer_scan = Some(Instant::now());
                 if let Ok(status) = tailnet::status().await {
                     let now = Instant::now();
