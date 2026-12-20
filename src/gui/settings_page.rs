@@ -1068,6 +1068,7 @@ impl Gui {
             || self.power_dialog.is_some()
             || self.phone_panel.is_some()
             || self.folder_sync.popup_open
+            || self.remote_folder_picker.is_some()
     }
 }
 

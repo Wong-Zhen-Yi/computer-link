@@ -924,11 +924,19 @@ fn format_transfer_progress(done_bytes: u64, total_bytes: u64, speed_bytes_per_s
     }
 }
 
+struct RetrySend {
+    target: String,
+    label: String,
+    paths: Vec<PathBuf>,
+    replace: bool,
+}
+
 struct Session {
     id: u64,
     device: String,
     mode: &'static str,
     proc: Proc,
+    retry_send: Option<RetrySend>,
 }
 
 impl Session {
@@ -1018,6 +1026,8 @@ struct Gui {
     transfers_layout: transfers::TransfersLayout,
     /// Staged files/folders for the selection-first Transfers tab.
     transfer_selection: transfers::TransferSelection,
+    /// Open remote destination folder picker dialog, when active.
+    remote_folder_picker: Option<transfers::RemoteFolderPicker>,
     #[cfg(any(target_os = "linux", windows, target_os = "macos"))]
     registration: String,
     #[cfg(any(target_os = "linux", windows, target_os = "macos"))]
@@ -1182,6 +1192,7 @@ impl Gui {
                 .map(transfers::TransfersLayout::from_stored)
                 .unwrap_or_default(),
             transfer_selection: transfers::TransferSelection::default(),
+            remote_folder_picker: None,
             #[cfg(any(target_os = "linux", windows, target_os = "macos"))]
             registration: String::new(),
             #[cfg(any(target_os = "linux", windows, target_os = "macos"))]
@@ -2121,6 +2132,63 @@ impl Gui {
         self.send_paths_with_options(ctx, target, label, paths, dest, true)
     }
 
+    /// Returns the custom remote send destination folder saved for `device`, if any.
+    pub(super) fn send_folder_for(&self, device: &str) -> Option<&str> {
+        if device.is_empty() {
+            return None;
+        }
+        self.send_folders
+            .get(device)
+            .or_else(|| {
+                self.send_folders
+                    .iter()
+                    .find(|(k, _)| k.eq_ignore_ascii_case(device))
+                    .map(|(_, v)| v)
+            })
+            .map(|s| s.trim())
+            .filter(|s| !s.is_empty())
+    }
+
+    /// Sets or clears the custom remote send destination folder for `device`.
+    pub(super) fn set_send_folder_for(&mut self, device: &str, folder: Option<String>) {
+        if device.is_empty() {
+            return;
+        }
+        self.send_folders
+            .retain(|k, _| !k.eq_ignore_ascii_case(device));
+        if let Some(folder) = folder
+            .map(|f| f.trim().to_owned())
+            .filter(|f| !f.is_empty())
+        {
+            self.send_folders.insert(device.to_owned(), folder);
+        }
+    }
+
+    /// Re-sends a failed or stopped outgoing file transfer using the device's
+    /// current send destination folder and removes the old row on success.
+    pub(super) fn retry_transfer_session(&mut self, ctx: &egui::Context, index: usize) {
+        let Some(retry) = self
+            .sessions
+            .get_mut(index)
+            .and_then(|s| s.retry_send.take())
+        else {
+            return;
+        };
+        let dest = self.send_folder_for(&retry.target).map(str::to_owned);
+        if self.send_paths_with_options(
+            ctx,
+            retry.target.clone(),
+            retry.label.clone(),
+            retry.paths.clone(),
+            dest,
+            retry.replace,
+        ) {
+            self.sessions.remove(index);
+        } else if let Some(session) = self.sessions.get_mut(index) {
+            session.retry_send = Some(retry);
+        }
+    }
+
     fn send_paths_with_options(
         &mut self,
         ctx: &egui::Context,
@@ -2152,12 +2220,12 @@ impl Gui {
             self.transfer_speed_limit_mbps,
             replace,
         );
-        self.open_process(
+        let started = self.open_process(
             &args,
-            label,
+            label.clone(),
             "File transfer",
             Some(TransferStatus {
-                remote: target,
+                remote: target.clone(),
                 destination: dest.unwrap_or_else(|| "received-files folder".into()),
                 file: first_file,
                 items,
@@ -2165,7 +2233,16 @@ impl Gui {
                 ..TransferStatus::default()
             }),
             ctx,
-        )
+        );
+        if started && let Some(session) = self.sessions.last_mut() {
+            session.retry_send = Some(RetrySend {
+                target,
+                label,
+                paths,
+                replace,
+            });
+        }
+        started
     }
 
     /// Downloads remote files or folders with `cl get --replace`, atomically
@@ -2256,6 +2333,7 @@ impl Gui {
                     device: label,
                     mode,
                     proc: p,
+                    retry_send: None,
                 });
                 true
             }
@@ -2740,7 +2818,7 @@ impl Gui {
                         && !self.selection.device.is_empty()
                     {
                         let target = self.selection.device.clone();
-                        let dest = self.send_folders.get(&target).cloned();
+                        let dest = self.send_folder_for(&target).map(str::to_owned);
                         self.send_paths(ctx, target.clone(), target, paths, dest);
                     } else {
                         self.transfer_selection
@@ -3249,6 +3327,7 @@ mod tests {
                     exited: Some("Ended".into()),
                     stopped: false,
                 },
+                retry_send: None,
             });
         }
         let mut frame = eframe::Frame::_new_kittest();

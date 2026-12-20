@@ -149,7 +149,7 @@ Keep the host's sound output separate from the virtual cable. **Mute** only sile
 
 ## Transfers and monitors
 
-- In the default **Transfers** view, drop files or folders anywhere in the launcher, use **Files** or **Folder**, or paste copied items. Review names and sizes, remove individual items, then click **Send** beside the selected computer. **Browse and sync files** opens the two-pane browser. The optional **Detailed** layout keeps its quick-send behavior.
+- In the default **Transfers** view, drop files or folders anywhere in the launcher, use **Files** or **Folder**, or paste copied items. Review names and sizes, remove individual items, pick a destination folder on the host with **Choose folder…** (or reset with **Default**), then click **Send** beside the selected computer. Failed sends can be retried after fixing the destination, and **Browse and sync files** opens the two-pane browser. The optional **Detailed** layout keeps its quick-send behavior.
 - In **Choose Monitor**, click a numbered screen or its name to choose what the next connection captures. A checkmark marks the selection. **Primary** identifies the host’s main display. On supported Windows and Linux X11 hosts, drag screens to rearrange them or click a resolution to edit the display mode. Use **Keep changes** or **Undo** before the countdown ends. macOS hosts support capture selection with a read-only layout.
 
 ## FAQ & Troubleshooting

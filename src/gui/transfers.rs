@@ -12,14 +12,16 @@ use std::time::Instant;
 
 use anyhow::{Context, Result};
 use eframe::egui::{
-    self, Align, Align2, CornerRadius, Layout, Margin, Rect, RichText, Shape, Stroke, StrokeKind,
-    Ui, Vec2, pos2, vec2,
+    self, Align, Align2, CornerRadius, CursorIcon, Layout, Margin, Rect, RichText, Sense, Shape,
+    Stroke, StrokeKind, Ui, Vec2, pos2, vec2,
 };
 
 use super::task::{BgTask, PollState};
+use super::view::TransferRowAction;
 use super::widgets::{self, Button, Icon, Kind};
 use super::{Gui, Pick, open_in_file_manager, theme, view};
 use crate::lan::Route;
+use crate::proto::FolderList;
 
 /// Which Transfers tab layout the user prefers (configurable in Settings).
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
@@ -340,6 +342,8 @@ fn read_clipboard_sync() -> Result<ClipboardPayload> {
 
 enum TransferAction {
     OpenTwoPane,
+    ChooseSendFolder,
+    ResetSendFolder,
     PickFiles,
     PickFolder,
     PasteClipboard,
@@ -350,6 +354,673 @@ enum TransferAction {
     OpenReceived(PathBuf),
     PickReceived,
     StartLocalHosting,
+}
+
+/// Modal dialog for browsing and selecting a remote destination folder on a host PC.
+pub(super) struct RemoteFolderPicker {
+    pub(super) device: String,
+    list: Option<FolderList>,
+    /// Currently highlighted subfolder inside `list.path`.
+    selected_subfolder: Option<String>,
+    /// Initial custom path requested when opening; if it fails to load, we
+    /// automatically fall back to the host's home folder with a notice.
+    initial_custom_path: Option<String>,
+    /// Non-fatal banner shown after recovering from a missing saved folder.
+    fallback_notice: Option<String>,
+    /// Error from the most recent browse attempt.
+    error: Option<String>,
+    /// In-flight remote folder listing.
+    pending: Option<BgTask<Result<crate::transfer::DirectoryListing>>>,
+    /// Inline path text-edit state.
+    editing_path: bool,
+    focus_path_edit: bool,
+    typed: String,
+    /// Subfolder name filter.
+    filter: String,
+}
+
+impl RemoteFolderPicker {
+    fn new(device: String, initial_custom_path: Option<String>) -> Self {
+        let typed = initial_custom_path.clone().unwrap_or_default();
+        Self {
+            device,
+            list: None,
+            selected_subfolder: None,
+            initial_custom_path,
+            fallback_notice: None,
+            error: None,
+            pending: None,
+            editing_path: false,
+            focus_path_edit: false,
+            typed,
+            filter: String::new(),
+        }
+    }
+
+    fn load(
+        &mut self,
+        rt: &tokio::runtime::Handle,
+        ctx: &egui::Context,
+        port: u16,
+        path: Option<String>,
+    ) {
+        self.editing_path = false;
+        self.focus_path_edit = false;
+        self.selected_subfolder = None;
+        self.error = None;
+        let device = self.device.clone();
+        self.pending = Some(BgTask::spawn(rt, ctx, async move {
+            crate::transfer::remote_dir_with_dates(&device, port, path).await
+        }));
+    }
+
+    fn poll(&mut self, rt: &tokio::runtime::Handle, ctx: &egui::Context, port: u16) {
+        let Some(pending) = &mut self.pending else {
+            return;
+        };
+        let result = match pending.poll_state() {
+            PollState::Pending => return,
+            PollState::Ready(result) => result,
+            PollState::Closed => Err(anyhow::anyhow!("Could not read the remote folder")),
+        };
+        self.pending = None;
+        self.apply_result(result, rt, ctx, port);
+    }
+
+    fn apply_result(
+        &mut self,
+        result: Result<crate::transfer::DirectoryListing>,
+        rt: &tokio::runtime::Handle,
+        ctx: &egui::Context,
+        port: u16,
+    ) {
+        match result {
+            Ok((list, _, _)) => {
+                self.typed.clone_from(&list.path);
+                self.list = Some(list);
+                self.selected_subfolder = None;
+                self.filter.clear();
+                self.editing_path = false;
+                self.focus_path_edit = false;
+                self.error = None;
+                self.initial_custom_path = None;
+            }
+            Err(err) => {
+                if let Some(stale) = self.initial_custom_path.take()
+                    && self.list.is_none()
+                {
+                    self.fallback_notice = Some(format!(
+                        "Saved folder {stale} wasn't found on {} — showing its home folder instead.",
+                        self.device
+                    ));
+                    self.load(rt, ctx, port, None);
+                } else {
+                    self.error = Some(format!("{err:#}"));
+                }
+            }
+        }
+    }
+
+    fn effective_destination(&self) -> Option<String> {
+        let list = self.list.as_ref()?;
+        if let Some(sub) = &self.selected_subfolder {
+            Some(super::files::join_remote(&list.path, sub))
+        } else {
+            Some(list.path.clone())
+        }
+    }
+}
+
+impl Gui {
+    /// Opens the remote destination folder picker modal for `device`.
+    pub(super) fn open_remote_folder_picker(&mut self, ctx: &egui::Context, device: String) {
+        if device.is_empty() {
+            return;
+        }
+        let start = self.send_folder_for(&device).map(str::to_owned);
+        let mut picker = RemoteFolderPicker::new(device, start.clone());
+        picker.load(self.rt.handle(), ctx, self.remote_port, start);
+        self.remote_folder_picker = Some(picker);
+    }
+
+    #[cfg(test)]
+    pub(super) fn open_remote_folder_picker_for_test(&mut self, device: String, list: FolderList) {
+        let mut picker = RemoteFolderPicker::new(device, None);
+        picker.typed = list.path.clone();
+        picker.list = Some(list);
+        self.remote_folder_picker = Some(picker);
+    }
+
+    /// Renders the remote destination folder picker dialog when open.
+    pub(super) fn remote_folder_picker_window(&mut self, ctx: &egui::Context) {
+        let Some(mut picker) = self.remote_folder_picker.take() else {
+            return;
+        };
+        picker.poll(self.rt.handle(), ctx, self.remote_port);
+
+        let loading = picker.pending.is_some();
+        let has_custom_saved = self.send_folder_for(&picker.device).is_some();
+        let title = format!("Choose folder on {}", picker.device);
+
+        let mut close = false;
+        let mut navigate: Option<Option<String>> = None;
+        let mut chosen: Option<Option<String>> = None;
+
+        let (_, dismissed) = widgets::dialog(ctx, "remote_folder_picker", 520.0, |ui| {
+            // Let Escape cancel path edit or clear filter before dismissing the dialog.
+            if picker.editing_path
+                && ui.input_mut(|i| i.consume_key(egui::Modifiers::NONE, egui::Key::Escape))
+            {
+                picker.editing_path = false;
+                picker.focus_path_edit = false;
+            } else if !picker.filter.is_empty()
+                && ui.input_mut(|i| i.consume_key(egui::Modifiers::NONE, egui::Key::Escape))
+            {
+                picker.filter.clear();
+            }
+
+            close = widgets::dialog_header(ui, &title, true);
+
+            if let Some(notice) = &picker.fallback_notice {
+                egui::Frame::new()
+                    .fill(theme::AMBER_SOFT)
+                    .stroke(Stroke::new(1.0, theme::AMBER))
+                    .corner_radius(CornerRadius::same(6))
+                    .inner_margin(Margin::symmetric(10, 7))
+                    .show(ui, |ui| {
+                        ui.set_width(ui.available_width());
+                        ui.add(
+                            egui::Label::new(RichText::new(notice).small().color(theme::AMBER))
+                                .wrap(),
+                        );
+                    });
+            }
+
+            // Places & Drives shortcuts (Home, Downloads, Received, C:, D:, /Volumes/..., etc.).
+            if let Some(list) = &picker.list {
+                let home = list.places.first().map(String::as_str);
+                let mut shortcuts: Vec<(usize, &str)> = Vec::new();
+                let mut drives: Vec<&str> = Vec::new();
+                for (index, path) in list.places.iter().enumerate() {
+                    if index > 0 && super::files::is_drive_place(path, home) {
+                        drives.push(path.as_str());
+                    } else {
+                        shortcuts.push((index, path.as_str()));
+                    }
+                }
+                let active_drive = super::files::active_drive_path(&list.path, &drives);
+
+                if !shortcuts.is_empty() {
+                    ui.horizontal_wrapped(|ui| {
+                        ui.spacing_mut().item_spacing = vec2(5.0, 4.0);
+                        for &(index, path) in &shortcuts {
+                            let label = if index == 0 {
+                                "Home"
+                            } else {
+                                super::files::place_name(path)
+                            };
+                            let kind = if path == list.path {
+                                Kind::Outline
+                            } else {
+                                Kind::Ghost
+                            };
+                            let mut button = Button::new(label).kind(kind).height(24.0);
+                            if index == 0 {
+                                button = button.icon(Icon::Home);
+                            }
+                            if ui
+                                .add_enabled(!loading, button)
+                                .on_hover_text(path)
+                                .clicked()
+                            {
+                                navigate = Some(Some(path.to_owned()));
+                            }
+                        }
+                    });
+                }
+                if !drives.is_empty() {
+                    ui.horizontal_wrapped(|ui| {
+                        ui.spacing_mut().item_spacing = vec2(6.0, 4.0);
+                        ui.label(
+                            RichText::new("Drives")
+                                .font(theme::semibold(11.5))
+                                .color(theme::MUTED),
+                        );
+                        for &path in &drives {
+                            let active = active_drive == Some(path);
+                            let label = super::files::drive_label(path);
+                            if super::files::drive_chip(ui, &label, path, active, !loading) {
+                                navigate = Some(Some(path.to_owned()));
+                            }
+                        }
+                    });
+                }
+            }
+
+            // Navigation controls + breadcrumb / editable path bar.
+            egui::Frame::new()
+                .fill(theme::BG)
+                .stroke(Stroke::new(1.0, theme::LINE_STRONG))
+                .corner_radius(CornerRadius::same(6))
+                .inner_margin(Margin::symmetric(8, 5))
+                .show(ui, |ui| {
+                    ui.set_width(ui.available_width());
+                    if picker.editing_path || picker.list.is_none() {
+                        ui.horizontal(|ui| {
+                            ui.set_width(ui.available_width());
+                            if picker.list.is_none()
+                                && ui
+                                    .add_enabled(
+                                        !loading,
+                                        Button::new("Home")
+                                            .icon(Icon::Home)
+                                            .kind(Kind::Ghost)
+                                            .height(24.0),
+                                    )
+                                    .clicked()
+                            {
+                                navigate = Some(None);
+                            }
+                            let go_btn = Button::new("Go").height(24.0);
+                            let cancel_btn = picker
+                                .list
+                                .is_some()
+                                .then(|| Button::icon_only(Icon::Close, "Cancel").height(24.0));
+                            let cancel_w = cancel_btn
+                                .as_ref()
+                                .map_or(0.0, |b| b.width(ui) + ui.spacing().item_spacing.x);
+                            let w = ui.available_width() - go_btn.width(ui) - cancel_w - 6.0;
+                            let path_id = egui::Id::unique("remote_folder_picker_path_edit");
+                            let edit = ui
+                                .add(
+                                    egui::TextEdit::singleline(&mut picker.typed)
+                                        .id(path_id)
+                                        .hint_text("Type a folder path on the host")
+                                        .font(theme::mono(12.0))
+                                        .desired_width(w.max(60.0))
+                                        .margin(Margin::symmetric(6, 3)),
+                                )
+                                .accessible_name("Remote folder path");
+                            if picker.focus_path_edit {
+                                edit.request_focus();
+                                super::files::set_text_cursor_end(ui.ctx(), path_id, &picker.typed);
+                                picker.focus_path_edit = false;
+                            }
+                            let enter =
+                                edit.lost_focus() && ui.input(|i| i.key_pressed(egui::Key::Enter));
+                            if ui.add_enabled(!loading, go_btn).clicked() || (!loading && enter) {
+                                picker.editing_path = false;
+                                let trimmed = picker.typed.trim().to_owned();
+                                navigate = Some((!trimmed.is_empty()).then_some(trimmed));
+                            }
+                            if let Some(cancel) = cancel_btn
+                                && ui.add(cancel).clicked()
+                            {
+                                picker.editing_path = false;
+                            }
+                        });
+                    } else if let Some(list) = picker.list.clone() {
+                        ui.horizontal(|ui| {
+                            ui.set_width(ui.available_width());
+                            ui.spacing_mut().item_spacing.x = 4.0;
+                            if ui
+                                .add_enabled(
+                                    !loading && list.parent.is_some(),
+                                    Button::icon_only(Icon::Up, "Parent folder").height(24.0),
+                                )
+                                .on_disabled_hover_text("Already at top level")
+                                .clicked()
+                            {
+                                navigate = Some(list.parent.clone());
+                            }
+                            if ui
+                                .add_enabled(
+                                    !loading,
+                                    Button::icon_only(Icon::Refresh, "Refresh folder").height(24.0),
+                                )
+                                .clicked()
+                            {
+                                navigate = Some(Some(list.path.clone()));
+                            }
+                            ui.add_space(2.0);
+                            let crumbs = super::files::split_breadcrumbs(&list.path);
+                            let total = crumbs.len();
+                            let start = total.saturating_sub(4);
+                            if start > 0 {
+                                ui.label(
+                                    RichText::new("… /")
+                                        .font(theme::mono(12.0))
+                                        .color(theme::FAINT),
+                                );
+                            }
+                            for (idx, (label, target_path)) in
+                                crumbs.into_iter().enumerate().skip(start)
+                            {
+                                if idx > start {
+                                    ui.label(
+                                        RichText::new("/")
+                                            .font(theme::mono(12.0))
+                                            .color(theme::FAINT),
+                                    );
+                                }
+                                let is_last = idx + 1 == total;
+                                let color = if is_last { theme::TEXT } else { theme::MUTED };
+                                let tip = if is_last {
+                                    format!("{target_path}\nClick to type a path directly")
+                                } else {
+                                    target_path.clone()
+                                };
+                                let resp = ui
+                                    .add(
+                                        egui::Label::new(
+                                            RichText::new(label)
+                                                .font(theme::mono(12.0))
+                                                .color(color),
+                                        )
+                                        .truncate()
+                                        .sense(Sense::click()),
+                                    )
+                                    .on_hover_cursor(if is_last {
+                                        CursorIcon::Text
+                                    } else {
+                                        CursorIcon::PointingHand
+                                    })
+                                    .on_hover_text(tip);
+                                if resp.clicked() {
+                                    if is_last {
+                                        picker.typed.clone_from(&list.path);
+                                        picker.editing_path = true;
+                                        picker.focus_path_edit = true;
+                                    } else {
+                                        navigate = Some(Some(target_path));
+                                    }
+                                }
+                            }
+                            let rest_w = ui.available_width();
+                            if rest_w > 6.0 {
+                                let (_, rest) =
+                                    ui.allocate_exact_size(vec2(rest_w, 22.0), Sense::click());
+                                if rest
+                                    .on_hover_cursor(CursorIcon::Text)
+                                    .on_hover_text("Click to type a folder path")
+                                    .clicked()
+                                {
+                                    picker.typed.clone_from(&list.path);
+                                    picker.editing_path = true;
+                                    picker.focus_path_edit = true;
+                                }
+                            }
+                        });
+                    }
+                });
+
+            if let Some(error) = &picker.error {
+                ui.add(egui::Label::new(RichText::new(error).small().color(theme::RED)).wrap());
+            }
+
+            // Subfolder filter input when a folder is loaded.
+            if picker.list.is_some() {
+                egui::Frame::new()
+                    .fill(theme::BG)
+                    .stroke(Stroke::new(1.0, theme::LINE))
+                    .corner_radius(CornerRadius::same(6))
+                    .inner_margin(Margin::symmetric(8, 3))
+                    .show(ui, |ui| {
+                        ui.horizontal(|ui| {
+                            widgets::icon(ui, Icon::Search, 14.0, theme::MUTED);
+                            let clear_w = if picker.filter.is_empty() { 0.0 } else { 24.0 };
+                            let w = (ui.available_width() - clear_w - 4.0).max(60.0);
+                            ui.add(
+                                egui::TextEdit::singleline(&mut picker.filter)
+                                    .hint_text("Filter folders…")
+                                    .frame(egui::Frame::NONE)
+                                    .desired_width(w),
+                            );
+                            if !picker.filter.is_empty()
+                                && ui
+                                    .add(
+                                        Button::icon_only(Icon::Close, "Clear filter").height(20.0),
+                                    )
+                                    .clicked()
+                            {
+                                picker.filter.clear();
+                            }
+                        });
+                    });
+            }
+
+            // Pressing Enter while a subfolder is highlighted opens that subfolder.
+            if !loading
+                && !ui.ctx().egui_wants_keyboard_input()
+                && let (Some(list), Some(sub)) = (&picker.list, &picker.selected_subfolder)
+                && ui.input(|i| i.key_pressed(egui::Key::Enter))
+            {
+                navigate = Some(Some(super::files::join_remote(&list.path, sub)));
+            }
+
+            // Fixed-height folder list so the dialog never jumps while navigating.
+            let list_height = (ctx.content_rect().height() - 370.0).clamp(150.0, 270.0);
+            widgets::surface().show(ui, |ui| {
+                ui.set_width(ui.available_width());
+                let scroll = egui::ScrollArea::vertical()
+                    .id_salt("remote_folder_picker_list")
+                    .min_scrolled_height(list_height)
+                    .max_height(list_height)
+                    .auto_shrink([false, false]);
+                if loading {
+                    scroll.show(ui, |ui| {
+                        ui.add_space(12.0);
+                        ui.horizontal(|ui| {
+                            ui.add_space(12.0);
+                            ui.spinner();
+                            ui.label(
+                                RichText::new(format!("Reading folders on {}…", picker.device))
+                                    .color(theme::MUTED),
+                            );
+                        });
+                    });
+                    return;
+                }
+                let Some(list) = picker.list.as_ref() else {
+                    scroll.show(ui, |ui| {
+                        ui.add_space(12.0);
+                        ui.horizontal(|ui| {
+                            ui.add_space(12.0);
+                            ui.label(
+                                RichText::new("Enter a folder path above or click Home.")
+                                    .color(theme::MUTED),
+                            );
+                        });
+                    });
+                    return;
+                };
+                let query = picker.filter.trim();
+                let folders: Vec<&str> = list
+                    .folders
+                    .iter()
+                    .map(String::as_str)
+                    .filter(|name| super::files::contains_ignore_case(name, query))
+                    .collect();
+                if folders.is_empty() {
+                    scroll.show(ui, |ui| {
+                        ui.add_space(12.0);
+                        ui.horizontal(|ui| {
+                            ui.add_space(12.0);
+                            let msg = if query.is_empty() {
+                                "No subfolders here — you can save directly to this folder."
+                                    .to_owned()
+                            } else {
+                                format!("No folders matching \"{query}\".")
+                            };
+                            ui.label(RichText::new(msg).color(theme::MUTED));
+                        });
+                    });
+                    return;
+                }
+                let row_h = 32.0;
+                let current_path = list.path.clone();
+                let count = folders.len();
+                scroll.show_rows(ui, row_h, count, |ui, range| {
+                    ui.spacing_mut().item_spacing.y = 0.0;
+                    for idx in range {
+                        let name = folders[idx];
+                        let selected = picker.selected_subfolder.as_deref() == Some(name);
+                        let (row, response) = widgets::row(ui, row_h, Sense::click());
+                        if idx > 0 {
+                            ui.painter().hline(
+                                row.x_range(),
+                                row.top(),
+                                Stroke::new(1.0, theme::LINE),
+                            );
+                        }
+                        if selected {
+                            ui.painter()
+                                .rect_filled(row, CornerRadius::ZERO, theme::ACCENT_SOFT);
+                            ui.painter().vline(
+                                row.left() + 1.5,
+                                row.y_range(),
+                                Stroke::new(3.0, theme::ACCENT),
+                            );
+                        } else if response.hovered() {
+                            ui.painter()
+                                .rect_filled(row, CornerRadius::ZERO, theme::HOVER);
+                        }
+                        let open_w = 54.0;
+                        let show_open = selected || response.hovered();
+                        let open_rect = Rect::from_center_size(
+                            row.right_center() - vec2(open_w * 0.5 + 8.0, 0.0),
+                            vec2(open_w, 22.0),
+                        );
+                        let icon_rect = Rect::from_center_size(
+                            row.left_center() + vec2(18.0, 0.0),
+                            Vec2::splat(16.0),
+                        );
+                        widgets::paint_icon(ui.painter(), icon_rect, Icon::Folder, theme::ACCENT);
+                        let text_left = row.left() + 34.0;
+                        let text_right = if show_open {
+                            open_rect.left() - 8.0
+                        } else {
+                            row.right() - 12.0
+                        };
+                        widgets::text(
+                            ui.painter(),
+                            pos2(text_left, row.center().y),
+                            Align2::LEFT_CENTER,
+                            name,
+                            if selected {
+                                theme::semibold(13.0)
+                            } else {
+                                theme::regular(13.0)
+                            },
+                            theme::TEXT,
+                            (text_right - text_left).max(40.0),
+                        );
+                        let open_clicked = show_open
+                            && widgets::place(
+                                ui,
+                                open_rect,
+                                Button::new("Open").kind(Kind::Ghost).height(22.0),
+                            )
+                            .on_hover_text(format!("Browse inside {name}"))
+                            .clicked();
+                        let resp = response
+                            .on_hover_cursor(CursorIcon::PointingHand)
+                            .on_hover_text(format!(
+                                "{}\nClick to select · Double-click to open",
+                                super::files::join_remote(&current_path, name)
+                            ));
+                        if open_clicked || resp.double_clicked() {
+                            navigate = Some(Some(super::files::join_remote(&current_path, name)));
+                        } else if resp.clicked() {
+                            if selected {
+                                picker.selected_subfolder = None;
+                            } else {
+                                picker.selected_subfolder = Some(name.to_owned());
+                            }
+                        }
+                    }
+                });
+            });
+
+            // Effective destination preview bar.
+            let effective = picker.effective_destination();
+            ui.horizontal(|ui| {
+                ui.set_width(ui.available_width());
+                ui.spacing_mut().item_spacing.x = 6.0;
+                ui.label(RichText::new("Destination:").small().color(theme::MUTED));
+                let preview = effective.as_deref().unwrap_or("—");
+                ui.add(
+                    egui::Label::new(RichText::new(preview).font(theme::mono(12.0)).color(
+                        if effective.is_some() {
+                            theme::TEXT
+                        } else {
+                            theme::MUTED
+                        },
+                    ))
+                    .truncate(),
+                )
+                .on_hover_text(preview);
+            });
+
+            ui.add_space(2.0);
+            // Footer actions: Use host default on the left, Cancel + Save/Choose on the right.
+            let primary_label = match &picker.selected_subfolder {
+                Some(sub) => {
+                    if sub.chars().count() > 22 {
+                        let head: String = sub.chars().take(21).collect();
+                        format!("Choose \"{head}…\"")
+                    } else {
+                        format!("Choose \"{sub}\"")
+                    }
+                }
+                None => "Save here".to_owned(),
+            };
+            ui.horizontal(|ui| {
+                ui.set_width(ui.available_width());
+                let default_btn = Button::new("Use host default").kind(Kind::Ghost);
+                if ui
+                    .add(default_btn)
+                    .on_hover_text(format!(
+                        "Save to {}'s default received-files folder (Downloads unless changed on the host){}",
+                        picker.device,
+                        if has_custom_saved { "" } else { " (already active)" }
+                    ))
+                    .clicked()
+                {
+                    chosen = Some(None);
+                }
+                ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                    ui.spacing_mut().item_spacing.x = 8.0;
+                    if ui
+                        .add_enabled(
+                            !loading && effective.is_some(),
+                            Button::new(&primary_label).kind(Kind::Primary),
+                        )
+                        .on_hover_text(effective.clone().unwrap_or_default())
+                        .clicked()
+                    {
+                        chosen = Some(effective);
+                    }
+                    if ui.add(Button::new("Cancel").kind(Kind::Ghost)).clicked() {
+                        close = true;
+                    }
+                });
+            });
+        });
+
+        if let Some(folder) = chosen {
+            self.set_send_folder_for(&picker.device, folder);
+            return;
+        }
+        if close || dismissed {
+            return;
+        }
+        if let Some(path) = navigate {
+            picker.fallback_notice = None;
+            picker.load(self.rt.handle(), ctx, self.remote_port, path);
+        }
+        self.remote_folder_picker = Some(picker);
+    }
 }
 
 impl Gui {
@@ -402,6 +1073,7 @@ impl Gui {
         let os_hovering = ctx.input(|i| !i.raw.hovered_files.is_empty());
         let mut action: Option<TransferAction> = None;
         let mut dismiss_session: Option<usize> = None;
+        let mut retry_session: Option<usize> = None;
 
         let painter = ui.painter_at(rect);
         let well = rect.shrink(12.0);
@@ -498,7 +1170,7 @@ impl Gui {
             widgets::rule(ui);
         }
 
-        let send_dest = self.send_folders.get(&target).cloned();
+        let send_dest = self.send_folder_for(&target).map(str::to_owned);
         let route_name = route_label(self.route_to(&target));
         let speed_name = speed_label(self.transfer_speed_limit_mbps);
         let received_dir = self
@@ -566,8 +1238,10 @@ impl Gui {
                                 widgets::rule(ui);
                             }
                             drawn += 1;
-                            if view::transfer_session_row(ui, session, me) {
-                                dismiss_session = Some(i);
+                            match view::transfer_session_row(ui, session, me) {
+                                TransferRowAction::Dismiss => dismiss_session = Some(i),
+                                TransferRowAction::Retry => retry_session = Some(i),
+                                TransferRowAction::None => {}
                             }
                         }
                         for transfer in host_transfers {
@@ -641,7 +1315,7 @@ impl Gui {
                                     .color(theme::MUTED),
                             );
                             ui.add_space(6.0);
-                            let (target_action, target_dismiss) = target_device_card(
+                            let (target_action, target_dismiss, target_retry) = target_device_card(
                                 ui,
                                 me,
                                 &target,
@@ -659,6 +1333,9 @@ impl Gui {
                             }
                             if target_dismiss.is_some() {
                                 dismiss_session = target_dismiss;
+                            }
+                            if target_retry.is_some() {
+                                retry_session = target_retry;
                             }
 
                             ui.add_space(6.0);
@@ -704,12 +1381,18 @@ impl Gui {
                                                 widgets::rule(ui);
                                             }
                                             drawn += 1;
-                                            if view::transfer_session_row(
+                                            match view::transfer_session_row(
                                                 ui,
                                                 &mut self.sessions[idx],
                                                 me,
                                             ) {
-                                                dismiss_session = Some(idx);
+                                                TransferRowAction::Dismiss => {
+                                                    dismiss_session = Some(idx);
+                                                }
+                                                TransferRowAction::Retry => {
+                                                    retry_session = Some(idx);
+                                                }
+                                                TransferRowAction::None => {}
                                             }
                                         }
                                         for transfer in host_transfers {
@@ -738,6 +1421,14 @@ impl Gui {
 
         match action {
             Some(TransferAction::OpenTwoPane) => self.open_two_pane(&ctx, target),
+            Some(TransferAction::ChooseSendFolder) => {
+                if reachable {
+                    self.open_remote_folder_picker(&ctx, target);
+                }
+            }
+            Some(TransferAction::ResetSendFolder) => {
+                self.set_send_folder_for(&target, None);
+            }
             Some(TransferAction::PickFiles) => self.pick(&ctx, Pick::SendFiles),
             Some(TransferAction::PickFolder) => self.pick(&ctx, Pick::SendFolder),
             Some(TransferAction::PasteClipboard) => {
@@ -758,7 +1449,7 @@ impl Gui {
                         .iter()
                         .map(|item| item.path.clone())
                         .collect();
-                    let dest = self.send_folders.get(&target).cloned();
+                    let dest = self.send_folder_for(&target).map(str::to_owned);
                     if self.send_paths(&ctx, target.clone(), target, paths, dest) {
                         self.transfer_selection.clear_after_send();
                     }
@@ -781,7 +1472,9 @@ impl Gui {
             }
             None => {}
         }
-        if let Some(i) = dismiss_session {
+        if let Some(i) = retry_session {
+            self.retry_transfer_session(&ctx, i);
+        } else if let Some(i) = dismiss_session {
             self.sessions.remove(i);
         }
     }
@@ -1097,9 +1790,10 @@ fn target_device_card(
     selected_count: usize,
     sessions: &mut [super::Session],
     target_session_indices: &[usize],
-) -> (Option<TransferAction>, Option<usize>) {
+) -> (Option<TransferAction>, Option<usize>, Option<usize>) {
     let mut action = None;
     let mut dismiss = None;
+    let mut retry = None;
     let width = ui.available_width();
 
     let device_name = if target.is_empty() {
@@ -1185,28 +1879,12 @@ fn target_device_card(
                                     );
                                 });
                                 if reachable {
-                                    let dest = send_dest.unwrap_or("Received files");
-                                    ui.horizontal(|ui| {
-                                        widgets::icon(ui, Icon::Folder, 15.0, theme::ACCENT);
-                                        if ui
-                                            .add(
-                                                egui::Label::new(
-                                                    RichText::new(dest)
-                                                        .font(theme::regular(12.5))
-                                                        .color(theme::ACCENT),
-                                                )
-                                                .truncate()
-                                                .sense(egui::Sense::click()),
-                                            )
-                                            .on_hover_cursor(egui::CursorIcon::PointingHand)
-                                            .on_hover_text(format!(
-                                                "Open {dest} on {target} in Files"
-                                            ))
-                                            .clicked()
-                                        {
-                                            action = Some(TransferAction::OpenTwoPane);
-                                        }
-                                    });
+                                    let hint = if send_dest.is_some() {
+                                        "Saving to custom folder below"
+                                    } else {
+                                        "Saving to host's default folder"
+                                    };
+                                    ui.label(RichText::new(hint).small().color(theme::MUTED));
                                 } else {
                                     ui.label(
                                         RichText::new(disabled_reason).small().color(theme::MUTED),
@@ -1246,16 +1924,99 @@ fn target_device_card(
                     });
                 });
 
+            // Destination folder bar: shows exact destination on the host PC and lets the
+            // user browse/choose a folder or reset to the host's default received-files folder.
+            if reachable {
+                widgets::rule(ui);
+                egui::Frame::new()
+                    .inner_margin(Margin::symmetric(14, 9))
+                    .show(ui, |ui| {
+                        ui.set_width(ui.available_width());
+                        let dest_label = send_dest.unwrap_or("Received files");
+                        let dest_tip = match send_dest {
+                            Some(path) => format!(
+                                "Files sent to {target} will be saved in:\n{path}\n\nClick to choose another folder on {target}"
+                            ),
+                            None => format!(
+                                "Files sent to {target} will be saved in {target}'s default received-files folder.\n\nClick to choose a specific folder on {target}"
+                            ),
+                        };
+                        ui.horizontal(|ui| {
+                            ui.set_width(ui.available_width());
+                            ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                                ui.spacing_mut().item_spacing.x = 6.0;
+                                if ui
+                                    .add(
+                                        Button::new("Choose folder…")
+                                            .icon(Icon::Folder)
+                                            .kind(Kind::Normal)
+                                            .height(26.0),
+                                    )
+                                    .on_hover_text(format!(
+                                        "Browse and choose a destination folder on {target}"
+                                    ))
+                                    .clicked()
+                                {
+                                    action = Some(TransferAction::ChooseSendFolder);
+                                }
+                                if send_dest.is_some()
+                                    && ui
+                                        .add(Button::new("Default").kind(Kind::Ghost).height(26.0))
+                                        .on_hover_text(format!(
+                                            "Reset to {target}'s default received-files folder"
+                                        ))
+                                        .clicked()
+                                {
+                                    action = Some(TransferAction::ResetSendFolder);
+                                }
+                                ui.with_layout(Layout::left_to_right(Align::Center), |ui| {
+                                    ui.set_clip_rect(ui.max_rect().intersect(ui.clip_rect()));
+                                    ui.spacing_mut().item_spacing.x = 6.0;
+                                    ui.label(
+                                        RichText::new("Save to")
+                                            .small()
+                                            .color(theme::MUTED),
+                                    );
+                                    widgets::icon(ui, Icon::Folder, 14.0, theme::ACCENT);
+                                    let path_font = if send_dest.is_some() {
+                                        theme::mono(12.0)
+                                    } else {
+                                        theme::regular(12.5)
+                                    };
+                                    if ui
+                                        .add(
+                                            egui::Label::new(
+                                                RichText::new(dest_label)
+                                                    .font(path_font)
+                                                    .color(theme::ACCENT),
+                                            )
+                                            .truncate()
+                                            .sense(Sense::click()),
+                                        )
+                                        .on_hover_cursor(CursorIcon::PointingHand)
+                                        .on_hover_text(&dest_tip)
+                                        .clicked()
+                                    {
+                                        action = Some(TransferAction::ChooseSendFolder);
+                                    }
+                                });
+                            });
+                        });
+                    });
+            }
+
             // Inline progress for any outgoing transfer to this selected device.
             for &idx in target_session_indices {
                 widgets::rule(ui);
-                if view::transfer_session_row(ui, &mut sessions[idx], me) {
-                    dismiss = Some(idx);
+                match view::transfer_session_row(ui, &mut sessions[idx], me) {
+                    TransferRowAction::Dismiss => dismiss = Some(idx),
+                    TransferRowAction::Retry => retry = Some(idx),
+                    TransferRowAction::None => {}
                 }
             }
         });
 
-    (action, dismiss)
+    (action, dismiss, retry)
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -1548,15 +2309,34 @@ fn send_destination_card(
             .on_hover_text(&title);
         });
         ui.add_space(4.0);
-        ui.add(
-            egui::Label::new(
-                RichText::new(path_text)
-                    .font(theme::mono(11.5))
-                    .color(if reachable { theme::TEXT } else { theme::MUTED }),
+        let path_resp = ui
+            .add(
+                egui::Label::new(RichText::new(path_text).font(theme::mono(11.5)).color(
+                    if reachable {
+                        theme::ACCENT
+                    } else {
+                        theme::MUTED
+                    },
+                ))
+                .truncate()
+                .sense(if reachable {
+                    Sense::click()
+                } else {
+                    Sense::hover()
+                }),
             )
-            .truncate(),
-        )
-        .on_hover_text(path_text);
+            .on_hover_text(if reachable {
+                format!("{path_text}\nClick to choose a folder on {target}")
+            } else {
+                path_text.to_owned()
+            });
+        if reachable
+            && path_resp
+                .on_hover_cursor(CursorIcon::PointingHand)
+                .clicked()
+        {
+            action = Some(TransferAction::ChooseSendFolder);
+        }
         ui.add_space(2.0);
         ui.add(
             egui::Label::new(
@@ -1567,7 +2347,33 @@ fn send_destination_card(
             .truncate(),
         );
         ui.add_space(8.0);
-        ui.horizontal(|ui| {
+        ui.horizontal_wrapped(|ui| {
+            ui.spacing_mut().item_spacing = vec2(6.0, 6.0);
+            if ui
+                .add_enabled(
+                    reachable,
+                    Button::new("Choose folder…")
+                        .icon(Icon::Folder)
+                        .kind(Kind::Normal)
+                        .height(26.0),
+                )
+                .on_hover_text(format!(
+                    "Browse and choose a destination folder on {target}"
+                ))
+                .on_disabled_hover_text("Select an online hosting device first")
+                .clicked()
+            {
+                action = Some(TransferAction::ChooseSendFolder);
+            }
+            if reachable
+                && send_dest.is_some()
+                && ui
+                    .add(Button::new("Default").kind(Kind::Ghost).height(26.0))
+                    .on_hover_text(format!("Reset to {target}'s default received-files folder"))
+                    .clicked()
+            {
+                action = Some(TransferAction::ResetSendFolder);
+            }
             if ui
                 .add_enabled(
                     reachable,
@@ -2201,5 +3007,329 @@ mod tests {
             texts.iter().any(|t| t == "Wake rbn"),
             "offline target with saved MAC should show Wake button; got {texts:?}"
         );
+    }
+
+    fn click_text(
+        ctx: &egui::Context,
+        app: &mut Gui,
+        available: bool,
+        rects: &[(String, Rect)],
+        label: &str,
+    ) {
+        let pos = rects
+            .iter()
+            .find(|(text, _)| text == label)
+            .map(|(_, rect)| rect.center())
+            .unwrap_or_else(|| panic!("missing clickable text {label:?}"));
+        for pressed in [true, false] {
+            let _ = run_transfers_frame(
+                ctx,
+                app,
+                available,
+                &[],
+                egui::RawInput {
+                    events: vec![
+                        egui::Event::PointerMoved(pos),
+                        egui::Event::PointerButton {
+                            pos,
+                            button: egui::PointerButton::Primary,
+                            pressed,
+                            modifiers: Default::default(),
+                        },
+                    ],
+                    ..Default::default()
+                },
+            );
+        }
+    }
+
+    fn run_picker_frame(
+        ctx: &egui::Context,
+        app: &mut Gui,
+        raw_input: egui::RawInput,
+    ) -> (Vec<String>, Vec<(String, Rect)>) {
+        let mut input = raw_input;
+        if input.screen_rect.is_none() {
+            input.screen_rect = Some(Rect::from_min_size(egui::Pos2::ZERO, vec2(980.0, 680.0)));
+        }
+        let mut output = ctx.run_ui(input, |ui| {
+            let _ = ui;
+            app.remote_folder_picker_window(ctx);
+        });
+        output.textures_delta.clear();
+        let mut texts = Vec::new();
+        let mut rects = Vec::new();
+        for shape in &output.shapes {
+            if let egui::Shape::Text(text) = &shape.shape {
+                let s = text.galley.job.text.clone();
+                let r = Rect::from_min_size(text.pos, text.galley.size());
+                texts.push(s.clone());
+                rects.push((s, r));
+            }
+        }
+        (texts, rects)
+    }
+
+    fn click_picker_text(
+        ctx: &egui::Context,
+        app: &mut Gui,
+        rects: &[(String, Rect)],
+        label: &str,
+    ) {
+        let pos = rects
+            .iter()
+            .find(|(text, _)| text == label)
+            .map(|(_, rect)| rect.center())
+            .unwrap_or_else(|| panic!("missing picker text {label:?}"));
+        for pressed in [true, false] {
+            let _ = run_picker_frame(
+                ctx,
+                app,
+                egui::RawInput {
+                    events: vec![
+                        egui::Event::PointerMoved(pos),
+                        egui::Event::PointerButton {
+                            pos,
+                            button: egui::PointerButton::Primary,
+                            pressed,
+                            modifiers: Default::default(),
+                        },
+                    ],
+                    ..Default::default()
+                },
+            );
+        }
+    }
+
+    #[test]
+    fn choose_folder_and_default_buttons_manage_remote_send_destination() {
+        let (ctx, mut app) = new_transfers_app("room-pc");
+        let (texts, rects) = run_transfers_frame(&ctx, &mut app, true, &[], Default::default());
+        assert!(texts.iter().any(|t| t == "Save to"));
+        assert!(texts.iter().any(|t| t == "Choose folder…"));
+        assert!(
+            !texts.iter().any(|t| t == "Default"),
+            "Default reset button should stay hidden when already on host default"
+        );
+
+        // Clicking Choose folder… opens the remote destination picker modal.
+        click_text(&ctx, &mut app, true, &rects, "Choose folder…");
+        assert!(
+            app.remote_folder_picker
+                .as_ref()
+                .is_some_and(|p| p.device == "room-pc"),
+            "clicking Choose folder… should open the remote folder picker for room-pc"
+        );
+        app.remote_folder_picker = None;
+
+        // Setting a custom destination displays it alongside the Default reset button.
+        app.set_send_folder_for("room-pc", Some(r"D:\Backups".into()));
+        let (texts, rects) = run_transfers_frame(&ctx, &mut app, true, &[], Default::default());
+        assert!(texts.iter().any(|t| t == r"D:\Backups"));
+        assert!(texts.iter().any(|t| t == "Default"));
+
+        // Clicking Default clears the saved custom folder back to the host default.
+        click_text(&ctx, &mut app, true, &rects, "Default");
+        assert_eq!(app.send_folder_for("room-pc"), None);
+    }
+
+    #[test]
+    fn remote_folder_picker_renders_drives_selects_subfolder_and_saves_destination() {
+        let (ctx, mut app) = new_transfers_app("room-pc");
+        let mut picker = RemoteFolderPicker::new("room-pc".into(), None);
+        picker.list = Some(FolderList {
+            path: r"D:\".into(),
+            parent: None,
+            folders: vec!["Backups".into(), "Games".into(), "Videos".into()],
+            places: vec![
+                r"C:\Users\wong".into(),
+                r"C:\Users\wong\Downloads".into(),
+                r"C:\".into(),
+                r"D:\".into(),
+                r"F:\".into(),
+            ],
+        });
+        picker.typed = r"D:\".into();
+        app.remote_folder_picker = Some(picker);
+
+        let _ = run_picker_frame(&ctx, &mut app, Default::default());
+        let (texts, rects) = run_picker_frame(&ctx, &mut app, Default::default());
+        for expected in [
+            "Choose folder on room-pc",
+            "Home",
+            "Downloads",
+            "Drives",
+            "C:",
+            "D:",
+            "F:",
+            "Backups",
+            "Games",
+            "Save here",
+            "Use host default",
+        ] {
+            assert!(
+                texts.iter().any(|t| t == expected),
+                "picker should show {expected:?}; got {texts:?}"
+            );
+        }
+
+        // Single-clicking a subfolder highlights it and updates the primary confirm button.
+        click_picker_text(&ctx, &mut app, &rects, "Backups");
+        assert_eq!(
+            app.remote_folder_picker
+                .as_ref()
+                .and_then(|p| p.selected_subfolder.as_deref()),
+            Some("Backups")
+        );
+        let (texts, rects) = run_picker_frame(&ctx, &mut app, Default::default());
+        assert!(
+            texts.iter().any(|t| t == r"D:\Backups"),
+            "destination preview should show highlighted subfolder; got {texts:?}"
+        );
+        assert!(
+            texts.iter().any(|t| t == "Choose \"Backups\""),
+            "primary button should name the selected subfolder; got {texts:?}"
+        );
+
+        // Clicking Choose "Backups" saves D:\Backups for room-pc and closes the dialog.
+        click_picker_text(&ctx, &mut app, &rects, "Choose \"Backups\"");
+        assert_eq!(app.send_folder_for("room-pc"), Some(r"D:\Backups"));
+        assert!(app.remote_folder_picker.is_none());
+    }
+
+    #[test]
+    fn remote_folder_picker_use_host_default_clears_saved_folder() {
+        let (ctx, mut app) = new_transfers_app("room-pc");
+        app.set_send_folder_for("room-pc", Some(r"D:\backup\garena games".into()));
+        let mut picker = RemoteFolderPicker::new("room-pc".into(), None);
+        picker.list = Some(FolderList {
+            path: r"C:\Users\wong".into(),
+            parent: Some(r"C:\Users".into()),
+            folders: vec!["Desktop".into()],
+            places: vec![r"C:\Users\wong".into()],
+        });
+        app.remote_folder_picker = Some(picker);
+
+        let _ = run_picker_frame(&ctx, &mut app, Default::default());
+        let (_, rects) = run_picker_frame(&ctx, &mut app, Default::default());
+        click_picker_text(&ctx, &mut app, &rects, "Use host default");
+        assert_eq!(app.send_folder_for("room-pc"), None);
+        assert!(app.remote_folder_picker.is_none());
+    }
+
+    #[test]
+    fn remote_folder_picker_falls_back_to_home_when_saved_folder_is_missing() {
+        let (ctx, app) = new_transfers_app("room-pc");
+        let mut picker =
+            RemoteFolderPicker::new("room-pc".into(), Some(r"D:\backup\garena games".into()));
+        picker.apply_result(
+            Err(anyhow::anyhow!(
+                r"cannot list D:\backup\garena games: The system cannot find the path specified."
+            )),
+            app.rt.handle(),
+            &ctx,
+            app.remote_port,
+        );
+        assert!(
+            picker
+                .fallback_notice
+                .as_deref()
+                .is_some_and(|n| n.contains(r"D:\backup\garena games")),
+            "missing saved folder should set a fallback notice; got {:?}",
+            picker.fallback_notice
+        );
+        assert!(
+            picker.pending.is_some(),
+            "missing saved folder should automatically kick off loading the host's home folder"
+        );
+        assert!(
+            picker.error.is_none(),
+            "fallback load should clear fatal error state"
+        );
+    }
+
+    #[test]
+    fn failed_transfer_row_shows_failed_once_and_offers_retry() {
+        let (ctx, mut app) = new_transfers_app("room-pc");
+        let err_msg = r"the host refused: there is no folder D:\backup\garena games";
+        let status = super::super::Status {
+            text: err_msg.into(),
+            error: Some(err_msg.into()),
+            transfer: Some(super::super::TransferStatus {
+                remote: "room-pc".into(),
+                destination: r"D:\backup\garena games".into(),
+                file: "backup.zip".into(),
+                ..Default::default()
+            }),
+            ..Default::default()
+        };
+        app.sessions.push(super::super::Session {
+            id: 1,
+            device: "room-pc".into(),
+            mode: "File transfer",
+            proc: super::super::Proc {
+                child: None,
+                stdin: None,
+                status: std::sync::Arc::new(std::sync::Mutex::new(status)),
+                exited: Some(err_msg.into()),
+                stopped: false,
+            },
+            retry_send: Some(super::super::RetrySend {
+                target: "room-pc".into(),
+                label: "room-pc".into(),
+                paths: vec![PathBuf::from("/tmp/backup.zip")],
+                replace: false,
+            }),
+        });
+
+        let (texts, _) = run_transfers_frame(&ctx, &mut app, true, &[], Default::default());
+        assert!(
+            texts.iter().any(|t| t == "Failed"),
+            "failed row should show concise Failed status; got {texts:?}"
+        );
+        let error_occurrences = texts
+            .iter()
+            .filter(|t| t.contains("there is no folder"))
+            .count();
+        assert_eq!(
+            error_occurrences, 1,
+            "error message should appear once instead of duplicated; got {texts:?}"
+        );
+        assert!(
+            texts.iter().any(|t| t == "Retry"),
+            "failed outgoing transfer should offer Retry; got {texts:?}"
+        );
+        assert!(texts.iter().any(|t| t == "Dismiss"));
+    }
+
+    #[test]
+    fn detailed_layout_shows_choose_folder_and_default_buttons() {
+        let (ctx, mut app) = new_transfers_app("room-pc");
+        app.transfers_layout = TransfersLayout::Detailed;
+        app.set_send_folder_for("room-pc", Some(r"D:\Backups".into()));
+
+        let (texts, rects) = run_transfers_frame(&ctx, &mut app, true, &[], Default::default());
+        assert!(texts.iter().any(|t| t == r"D:\Backups"));
+        assert!(texts.iter().any(|t| t == "Choose folder…"));
+        assert!(texts.iter().any(|t| t == "Default"));
+
+        click_text(&ctx, &mut app, true, &rects, "Default");
+        assert_eq!(app.send_folder_for("room-pc"), None);
+    }
+
+    #[test]
+    fn send_folder_lookup_is_case_insensitive_and_deduplicates_keys() {
+        let (_, mut app) = new_transfers_app("room-pc");
+        app.set_send_folder_for("Room-PC", Some("/srv/uploads".into()));
+        assert_eq!(app.send_folder_for("room-pc"), Some("/srv/uploads"));
+        assert_eq!(app.send_folder_for("ROOM-PC"), Some("/srv/uploads"));
+
+        app.set_send_folder_for("room-pc", Some("/srv/other".into()));
+        assert_eq!(app.send_folders.len(), 1);
+        assert_eq!(app.send_folder_for("Room-PC"), Some("/srv/other"));
+
+        app.set_send_folder_for("ROOM-PC", None);
+        assert!(app.send_folders.is_empty());
+        assert_eq!(app.send_folder_for("room-pc"), None);
     }
 }

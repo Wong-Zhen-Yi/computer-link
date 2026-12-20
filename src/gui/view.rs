@@ -479,6 +479,7 @@ impl Gui {
         if self.folder_sync.popup_open {
             self.show_sync_dialog(&ctx, me);
         }
+        self.remote_folder_picker_window(&ctx);
         if !self.settings_open && self.two_pane.is_none() && !self.is_transfers_tab_active() {
             self.take_dropped_files(&ctx);
             if self.two_pane.is_none() {
@@ -773,7 +774,7 @@ impl Gui {
             return;
         }
         let target = self.selection.device.clone();
-        let dest = self.send_folders.get(&target).cloned();
+        let dest = self.send_folder_for(&target).map(str::to_owned);
         self.open_two_pane(ctx, target.clone());
         self.send_paths_to_replace(ctx, target.clone(), target, paths, dest);
     }
@@ -785,9 +786,7 @@ impl Gui {
         }
         let target = &self.selection.device;
         let dest = self
-            .send_folders
-            .get(target)
-            .map(String::as_str)
+            .send_folder_for(target)
             .unwrap_or("received-files folder");
         let title = if hovered_count == 1 {
             format!("Drop file to send to {target}")
@@ -3236,6 +3235,7 @@ struct TransferRowView<'a> {
     top_right_bold: bool,
     destination: String,
     progress_text: String,
+    progress_color: Color32,
     percent: Option<u8>,
     bar_color: Color32,
     hover: String,
@@ -3326,7 +3326,7 @@ fn paint_transfer_row(
         widgets::paint_badge(painter, pos2(cursor, top_y), label, color, fill);
     }
 
-    // Middle right: percentage, bytes, speed.
+    // Middle right: percentage, bytes, speed, or error message.
     let mid_right_rect = if !view.progress_text.is_empty() {
         widgets::text(
             painter,
@@ -3334,8 +3334,8 @@ fn paint_transfer_row(
             Align2::RIGHT_CENTER,
             view.progress_text.clone(),
             theme::mono(11.5),
-            theme::MUTED,
-            ((right - left) * 0.55).max(80.0),
+            view.progress_color,
+            ((right - left) * 0.62).max(80.0),
         )
     } else {
         Rect::from_min_size(pos2(right, mid_y), Vec2::ZERO)
@@ -3372,15 +3372,28 @@ fn paint_transfer_row(
     }
 }
 
+/// Action clicked on a transfer session row.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) enum TransferRowAction {
+    None,
+    Dismiss,
+    Retry,
+}
+
 /// An outgoing `File transfer` or `Folder sync` session row with `A → B`
-/// direction, destination, progress bar and ETA. Returns whether dismissed.
-pub(super) fn transfer_session_row(ui: &mut Ui, session: &mut Session, me: &str) -> bool {
+/// direction, destination, progress bar and ETA.
+pub(super) fn transfer_session_row(
+    ui: &mut Ui,
+    session: &mut Session,
+    me: &str,
+) -> TransferRowAction {
     let running = session.proc.running();
     let status = session.proc.status();
     let state = session.proc.display_state(running, &status);
     let waiting = state.starts_with("Connecting") || state.starts_with("No shared");
     let failed = status.error.is_some()
         || (!running && !session.proc.stopped && state.starts_with("Stopped ("));
+    let can_retry = !running && (failed || session.proc.stopped) && session.retry_send.is_some();
 
     let (rect, response) = widgets::row(ui, TRANSFER_ROW, Sense::hover());
 
@@ -3395,6 +3408,17 @@ pub(super) fn transfer_session_row(ui: &mut Ui, session: &mut Session, me: &str)
         pos2(rect.right() - 14.0 - button_size.x, rect.center().y - 14.0),
         button_size,
     );
+    let retry_btn = can_retry.then(|| Button::new("Retry").icon(Icon::Refresh).kind(Kind::Outline));
+    let retry_rect = retry_btn.as_ref().map(|b| {
+        let size = vec2(b.width(ui), 28.0);
+        Rect::from_min_size(
+            pos2(button_rect.left() - 6.0 - size.x, rect.center().y - 14.0),
+            size,
+        )
+    });
+    let content_right = retry_rect
+        .map(|r| r.left() - 14.0)
+        .unwrap_or(button_rect.left() - 14.0);
 
     let transfer = status.transfer.as_ref();
     let pull = transfer.is_some_and(|t| t.pull);
@@ -3445,7 +3469,7 @@ pub(super) fn transfer_session_row(ui: &mut Ui, session: &mut Session, me: &str)
             (state.clone(), theme::MUTED, false)
         }
     } else if failed {
-        (state.clone(), theme::RED, false)
+        ("Failed".to_owned(), theme::RED, true)
     } else if session.proc.stopped {
         ("Stopped".to_owned(), theme::MUTED, false)
     } else {
@@ -3459,11 +3483,19 @@ pub(super) fn transfer_session_row(ui: &mut Ui, session: &mut Session, me: &str)
             (None, Some(p)) if !p.is_empty() => p.to_owned(),
             _ => status.files.clone(),
         }
+    } else if failed {
+        status
+            .error
+            .as_deref()
+            .filter(|e| !e.is_empty())
+            .map(str::to_owned)
+            .unwrap_or_else(|| state.clone())
     } else if !status.files.is_empty() {
         status.files.clone()
     } else {
         state.clone()
     };
+    let progress_color = if failed { theme::RED } else { theme::MUTED };
 
     let dot = if failed {
         theme::RED
@@ -3514,21 +3546,30 @@ pub(super) fn transfer_session_row(ui: &mut Ui, session: &mut Session, me: &str)
         top_right_bold,
         destination,
         progress_text,
+        progress_color,
         percent,
         bar_color,
         hover: hover_lines.join("\n"),
     };
-    paint_transfer_row(ui.painter(), rect, button_rect.left() - 14.0, &view);
+    paint_transfer_row(ui.painter(), rect, content_right, &view);
     response.on_hover_text(view.hover);
+
+    if let (Some(retry_rect), Some(retry_btn)) = (retry_rect, retry_btn)
+        && widgets::place(ui, retry_rect, retry_btn)
+            .on_hover_text("Send these files again using the current destination folder")
+            .clicked()
+    {
+        return TransferRowAction::Retry;
+    }
 
     if widgets::place(ui, button_rect, button).clicked() {
         if running {
             session.proc.stop();
         } else {
-            return true;
+            return TransferRowAction::Dismiss;
         }
     }
-    false
+    TransferRowAction::None
 }
 
 /// A live file transfer running on this computer's host (initiated by another
@@ -3616,6 +3657,7 @@ pub(super) fn host_transfer_row(ui: &mut Ui, transfer: &crate::transfer::ActiveT
         top_right_bold,
         destination,
         progress_text,
+        progress_color: theme::MUTED,
         percent: Some(pct),
         bar_color,
         hover,
@@ -4618,6 +4660,23 @@ mod tests {
             app.phone_panel = Some(Default::default());
             run_screen(&mut app, "phone_modal", 3);
             app.phone_panel = None;
+
+            app.open_remote_folder_picker_for_test(
+                "wong2014-ms-7d14".into(),
+                crate::proto::FolderList {
+                    path: r"D:\".into(),
+                    parent: None,
+                    folders: vec!["Backups".into(), "Games".into()],
+                    places: vec![
+                        r"C:\Users\wong".into(),
+                        r"C:\Users\wong\Downloads".into(),
+                        r"C:\".into(),
+                        r"D:\".into(),
+                    ],
+                },
+            );
+            run_screen(&mut app, "remote_folder_picker", 3);
+            app.remote_folder_picker = None;
         }
     }
 }

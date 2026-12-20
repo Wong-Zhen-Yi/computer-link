@@ -18,7 +18,7 @@ use crate::gui::{Gui, push_log, theme};
 use crate::proto::{FolderDates, FolderList, RemoteFile};
 
 pub(in crate::gui) use sync_panel::FolderSyncState;
-pub(in crate::gui) use view::{paint_progress_bar, speed_limit_button};
+pub(in crate::gui) use view::{paint_progress_bar, set_text_cursor_end, speed_limit_button};
 
 type DirResult = Result<crate::transfer::DirectoryListing>;
 
@@ -127,7 +127,7 @@ fn cmp_ignore_case(a: &str, b: &str) -> std::cmp::Ordering {
     }
 }
 
-pub(super) fn contains_ignore_case(haystack: &str, needle: &str) -> bool {
+pub(in crate::gui) fn contains_ignore_case(haystack: &str, needle: &str) -> bool {
     if needle.is_empty() {
         return true;
     }
@@ -371,6 +371,8 @@ pub(in crate::gui) struct TwoPaneBrowser {
     /// the window, preserved in case the final drop event has no pointer pos.
     last_os_drop_subfolder: Option<String>,
     remote_pending: Option<(Navigation, BgTask<DirResult>)>,
+    /// Saved custom send folder we tried to open initially; if it fails, fall back to home.
+    initial_remote_fallback: Option<String>,
     /// Silent background refresh of the remote folder (updates newly mounted
     /// drives and files without showing the loading spinner).
     remote_bg_refresh: Option<(String, BgTask<DirResult>)>,
@@ -403,6 +405,7 @@ impl TwoPaneBrowser {
             drag: None,
             last_os_drop_subfolder: None,
             remote_pending: None,
+            initial_remote_fallback: None,
             remote_bg_refresh: None,
             last_local_drive_poll: Some(now),
             last_remote_drive_poll: Some(now),
@@ -451,7 +454,13 @@ impl TwoPaneBrowser {
         self.remote_bg_refresh = Some((path, pending));
     }
 
-    fn poll_remote(&mut self) {
+    fn poll_remote(
+        &mut self,
+        rt: &tokio::runtime::Handle,
+        ctx: &egui::Context,
+        port: u16,
+    ) -> Option<String> {
+        let mut fallback_notice = None;
         if let Some((_, pending)) = &mut self.remote_pending {
             let result = match pending.poll_state() {
                 PollState::Ready(result) => Some(result),
@@ -461,7 +470,21 @@ impl TwoPaneBrowser {
             if let Some(result) = result
                 && let Some((nav, _)) = self.remote_pending.take()
             {
-                self.remote.apply_listing(result, nav);
+                if result.is_err()
+                    && self.remote.list.is_none()
+                    && let Some(stale) = self.initial_remote_fallback.take()
+                {
+                    fallback_notice = Some(format!(
+                        "Saved folder {stale} wasn't found on {} — opened its home folder instead.",
+                        self.device
+                    ));
+                    self.load_remote(rt, ctx, port, Navigation::default());
+                } else {
+                    if result.is_ok() {
+                        self.initial_remote_fallback = None;
+                    }
+                    self.remote.apply_listing(result, nav);
+                }
             }
         }
 
@@ -483,6 +506,7 @@ impl TwoPaneBrowser {
                 PollState::Pending => {}
             }
         }
+        fallback_notice
     }
 
     fn refresh_after_sync(&mut self, rt: &tokio::runtime::Handle, ctx: &egui::Context, port: u16) {
@@ -525,7 +549,8 @@ impl Gui {
         let mut browser = TwoPaneBrowser::new(device.clone());
         browser.load_local(Navigation::default());
         browser.seen_finished_transfers = self.finished_transfer_ids();
-        let remote_start = self.send_folders.get(&device).cloned();
+        let remote_start = self.send_folder_for(&device).map(str::to_owned);
+        browser.initial_remote_fallback = remote_start.clone();
         browser.load_remote(
             self.rt.handle(),
             ctx,
@@ -653,7 +678,7 @@ pub(in crate::gui) fn join_remote(dir: &str, name: &str) -> String {
     }
 }
 
-fn is_drive_place(path: &str, home: Option<&str>) -> bool {
+pub(in crate::gui) fn is_drive_place(path: &str, home: Option<&str>) -> bool {
     let trimmed = path.trim();
     if trimmed == "/" {
         return true;
@@ -688,7 +713,7 @@ fn is_drive_place(path: &str, home: Option<&str>) -> bool {
     false
 }
 
-fn place_name(path: &str) -> &str {
+pub(in crate::gui) fn place_name(path: &str) -> &str {
     path.trim_end_matches(['/', '\\'])
         .rsplit(['/', '\\'])
         .next()
@@ -696,7 +721,7 @@ fn place_name(path: &str) -> &str {
         .unwrap_or(path)
 }
 
-fn drive_label(path: &str) -> String {
+pub(in crate::gui) fn drive_label(path: &str) -> String {
     let trimmed = path.trim();
     if trimmed == "/" {
         return "Root /".to_owned();
@@ -724,7 +749,7 @@ fn normalize_drive_cmp(path: &str) -> String {
     norm
 }
 
-fn active_drive_path<'a>(current: &str, drives: &[&'a str]) -> Option<&'a str> {
+pub(in crate::gui) fn active_drive_path<'a>(current: &str, drives: &[&'a str]) -> Option<&'a str> {
     let cur = normalize_drive_cmp(current);
     let mut best: Option<(usize, &'a str)> = None;
     for &drive in drives {
@@ -744,7 +769,13 @@ fn active_drive_path<'a>(current: &str, drives: &[&'a str]) -> Option<&'a str> {
     best.map(|(_, d)| d)
 }
 
-fn drive_chip(ui: &mut Ui, label: &str, full_path: &str, active: bool, enabled: bool) -> bool {
+pub(in crate::gui) fn drive_chip(
+    ui: &mut Ui,
+    label: &str,
+    full_path: &str,
+    active: bool,
+    enabled: bool,
+) -> bool {
     let font = if active {
         theme::semibold(12.0)
     } else {

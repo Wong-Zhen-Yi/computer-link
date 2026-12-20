@@ -103,8 +103,10 @@ impl Gui {
             }
         }
 
-        if let Some(browser) = &mut self.two_pane {
-            browser.poll_remote();
+        if let Some(browser) = &mut self.two_pane
+            && let Some(notice) = browser.poll_remote(self.rt.handle(), ui.ctx(), self.remote_port)
+        {
+            self.notice = Some(notice);
         }
 
         // Auto-detect newly mounted or removed volumes on both computers
@@ -220,6 +222,7 @@ impl Gui {
         let mut start_sync_mode: Option<crate::sync::FolderSyncMode> = None;
         let mut start_deep_verify = false;
         let mut open_sync_popup = false;
+        let mut set_send_folder: Option<Option<String>> = None;
         let mut dismiss_session: Option<usize> = None;
         let mut open_local_folder: Option<PathBuf> = None;
 
@@ -430,6 +433,30 @@ impl Gui {
                         .clicked()
                     {
                         start_deep_verify = true;
+                    }
+                    if let Some(remote_dir) = remote_path_now.as_deref() {
+                        ui.separator();
+                        let saved_send = self.send_folder_for(&device);
+                        let is_current_send = saved_send.is_some_and(|s| s == remote_dir);
+                        if is_current_send {
+                            if ui
+                                .button("Reset Send destination to host default")
+                                .on_hover_text(format!(
+                                    "Send files to {device}'s default received-files folder instead of {remote_dir}"
+                                ))
+                                .clicked()
+                            {
+                                set_send_folder = Some(None);
+                            }
+                        } else if ui
+                            .button("Use remote folder as Send destination")
+                            .on_hover_text(format!(
+                                "Save files sent to {device} from Transfers into {remote_dir}"
+                            ))
+                            .clicked()
+                        {
+                            set_send_folder = Some(Some(remote_dir.to_owned()));
+                        }
                     }
                 });
             }
@@ -761,7 +788,7 @@ impl Gui {
                 let dest = match (remote_dest, sub) {
                     (Some(dir), Some(sub)) => Some(join_remote(&dir, &sub)),
                     (Some(dir), None) => Some(dir),
-                    (None, _) => self.send_folders.get(&device).cloned(),
+                    (None, _) => self.send_folder_for(&device).map(str::to_owned),
                 };
                 os_drop_send = Some((dropped_os_paths, dest));
             }
@@ -849,6 +876,13 @@ impl Gui {
         }
         if open_sync_popup {
             self.folder_sync.popup_open = true;
+        }
+        if let Some(folder) = set_send_folder {
+            self.set_send_folder_for(&device, folder.clone());
+            self.notice = Some(match folder {
+                Some(path) => format!("Files sent to {device} will now save to {path}."),
+                None => format!("Files sent to {device} will now save to its default folder."),
+            });
         }
         if let Some(mode) = start_sync_mode
             && let (Some(local_dir), Some(remote_dir)) =
@@ -1952,7 +1986,7 @@ fn paint_drag_badge(
     }
 }
 
-fn set_text_cursor_end(ctx: &egui::Context, id: egui::Id, text: &str) {
+pub(in crate::gui) fn set_text_cursor_end(ctx: &egui::Context, id: egui::Id, text: &str) {
     let mut state = egui::text_edit::TextEditState::load(ctx, id).unwrap_or_default();
     let end = egui::text::CCursor::new(text.chars().count());
     state
