@@ -1135,12 +1135,17 @@ still refuses builds that are ahead of upstream. The plain `cl` steps:
 1. Skip everything without a terminal on stdin and stdout, or with
    `--skip-checks` or `COMPUTER_LINK_SKIP_CHECKS`. An open launcher doesn't skip
    the steps, since `cl` restarts it afterwards.
-   Take `update.lock` in the data directory so two runs don't build at once.
-   When the open launcher holds it, usually because it is building the same
-   commit, wait for it (progress notes about every 30 s). The build below then
-   finds that commit fresh and installs it, so `cl` still ends up on the new
-   version. After ten minutes, a plain `cl` opens the installed version; `cl
-   update` errors so scripts don't treat a stuck lock as success.
+   Take `update.lock` in the data directory so two runs don't build at once,
+   and record the holder (source, PID, stage, start time) in `update-lock.json`
+   (a separate file so Windows byte-range locks don't block readers).
+   When another process (such as the background host, a remote update, or the
+   open launcher) already holds `update.lock`, a plain `cl` reports who holds
+   it and opens the launcher right away instead of blocking the terminal; the
+   launcher restarts onto the new version once that update finishes. `cl update`
+   waits up to ten minutes (printing holder and stage updates about every 30 s)
+   and skips rebuilding if the other update already installed the upstream
+   commit, or errors after ten minutes so scripts don't treat a stuck lock as
+   success.
 2. Fetch the configured upstream branch into its remote-tracking ref in
    `COMPUTER_LINK_REPO`. An explicit refspec also works for a clone that only
    tracks `master` when it migrates to `main`. It preserves the user's

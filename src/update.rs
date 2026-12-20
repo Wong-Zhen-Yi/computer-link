@@ -53,6 +53,7 @@ const UPDATED_ENV: &str = "COMPUTER_LINK_UPDATED_FROM";
 pub const QUIET_START_ENV: &str = "COMPUTER_LINK_QUIET_START";
 const STATE: &str = "update.json";
 const LOCK: &str = "update.lock";
+const LOCK_INFO: &str = "update-lock.json";
 
 const COMMIT: Option<&str> = option_env!("COMPUTER_LINK_COMMIT");
 const REPO: Option<&str> = option_env!("COMPUTER_LINK_REPO");
@@ -371,13 +372,16 @@ impl Source {
         commit: &str,
         output: &Output,
         deadline: Option<Instant>,
+        lock: &mut UpdateLock,
     ) -> Result<PathBuf> {
         let targets = targets()?;
         #[cfg(windows)]
         for target in &targets {
             remove_old_copies(target);
         }
+        lock.set_stage(format!("building {}", short(commit)));
         let built = self.build(dir, commit, output, deadline, false)?;
+        lock.set_stage(format!("installing {}", short(commit)));
         install_all(&built, &targets, dir, commit)?;
         targets
             .into_iter()
@@ -386,9 +390,105 @@ impl Source {
     }
 }
 
+/// Metadata written alongside `update.lock` so a waiting process can report
+/// who holds the lock and what stage it is in. Stored in a separate file
+/// because Windows byte-range locks prevent other processes from reading the
+/// locked file itself.
+#[derive(Debug, Serialize, Deserialize)]
+struct LockInfo {
+    pid: u32,
+    source: String,
+    stage: String,
+    started_at: u64,
+}
+
+/// Exclusive update lock backed by `update.lock`, with best-effort holder
+/// metadata in `update-lock.json`.
+struct UpdateLock {
+    info_path: PathBuf,
+    info: LockInfo,
+    // Dropped after `Drop::drop` removes `info_path`, so the next acquirer
+    // never races with cleanup.
+    _file: File,
+}
+
+impl UpdateLock {
+    fn acquire(dir: &Path, source: &str, stage: &str) -> Result<Option<Self>> {
+        let Some(file) = try_lock_file(dir)? else {
+            return Ok(None);
+        };
+        let info = LockInfo {
+            pid: std::process::id(),
+            source: source.to_owned(),
+            stage: stage.to_owned(),
+            started_at: unix_now(),
+        };
+        let lock = Self {
+            info_path: dir.join(LOCK_INFO),
+            info,
+            _file: file,
+        };
+        lock.write_info();
+        Ok(Some(lock))
+    }
+
+    fn set_stage(&mut self, stage: impl Into<String>) {
+        self.info.stage = stage.into();
+        self.write_info();
+    }
+
+    fn write_info(&self) {
+        let _ = crate::settings::atomic_write(&self.info_path, |file| {
+            serde_json::to_writer(file, &self.info)?;
+            Ok(())
+        });
+    }
+}
+
+impl Drop for UpdateLock {
+    fn drop(&mut self) {
+        let _ = fs::remove_file(&self.info_path);
+    }
+}
+
+fn unix_now() -> u64 {
+    SystemTime::now()
+        .duration_since(SystemTime::UNIX_EPOCH)
+        .map_or(0, |d| d.as_secs())
+}
+
+fn format_elapsed(started_at: u64, now: u64) -> String {
+    let secs = now.saturating_sub(started_at);
+    if secs < 5 {
+        "just now".to_owned()
+    } else if secs < 60 {
+        format!("{secs}s ago")
+    } else if secs < 3600 {
+        format!("{}m ago", secs / 60)
+    } else {
+        format!("{}h {}m ago", secs / 3600, (secs % 3600) / 60)
+    }
+}
+
+fn describe_lock_holder(dir: &Path) -> String {
+    let Some(info) = fs::read(dir.join(LOCK_INFO))
+        .ok()
+        .and_then(|bytes| serde_json::from_slice::<LockInfo>(&bytes).ok())
+    else {
+        return "another copy of Computer Link is already updating".to_owned();
+    };
+    format!(
+        "{} (pid {}) is {} (started {})",
+        info.source,
+        info.pid,
+        info.stage,
+        format_elapsed(info.started_at, unix_now())
+    )
+}
+
 /// Takes `update.lock`, so two programs don't update at once. `None` when
 /// another one holds it. The lock lasts until the file is dropped.
-fn lock(dir: &Path) -> Result<Option<File>> {
+fn try_lock_file(dir: &Path) -> Result<Option<File>> {
     fs::create_dir_all(dir)?;
     let lock = OpenOptions::new()
         .read(true)
@@ -404,8 +504,13 @@ fn lock(dir: &Path) -> Result<Option<File>> {
     }
 }
 
-fn require_lock(dir: &Path) -> Result<File> {
-    lock(dir)?.context("another copy of Computer Link is updating. Try again once it has finished")
+fn require_lock(dir: &Path, source: &str, stage: &str) -> Result<UpdateLock> {
+    UpdateLock::acquire(dir, source, stage)?.with_context(|| {
+        format!(
+            "{}. Try again once it has finished",
+            describe_lock_holder(dir)
+        )
+    })
 }
 
 /// Defers a background host or power service restart until the updater has
@@ -413,21 +518,26 @@ fn require_lock(dir: &Path) -> Result<File> {
 #[cfg(any(target_os = "linux", windows, target_os = "macos"))]
 pub(crate) fn in_progress() -> bool {
     crate::settings::data_dir()
-        .and_then(|dir| lock(&dir))
+        .and_then(|dir| try_lock_file(&dir))
         .is_ok_and(|lock| lock.is_none())
 }
 
-/// How long a plain `cl` waits for another update to finish before going
-/// on without updating. A build from scratch takes a few minutes.
+/// How long `cl update` or a remote update waits for another update to finish.
+/// A build from scratch takes a few minutes.
 const LOCK_WAIT: Duration = Duration::from_secs(10 * 60);
 
 /// Waits for whoever holds the update lock, then holds it. `None` when it is
 /// still held after `LOCK_WAIT`, by a stuck or suspended update.
-fn wait_for_lock(dir: &Path) -> Result<Option<File>> {
+fn wait_for_lock(
+    dir: &Path,
+    source: &str,
+    stage: &str,
+    print_progress: bool,
+) -> Result<Option<UpdateLock>> {
     let deadline = Instant::now() + LOCK_WAIT;
     let mut next_note = Instant::now() + Duration::from_secs(30);
     loop {
-        if let Some(lock) = lock(dir)? {
+        if let Some(lock) = UpdateLock::acquire(dir, source, stage)? {
             return Ok(Some(lock));
         }
         if Instant::now() >= deadline {
@@ -435,11 +545,16 @@ fn wait_for_lock(dir: &Path) -> Result<Option<File>> {
         }
         if Instant::now() >= next_note {
             let left = deadline.saturating_duration_since(Instant::now()).as_secs();
-            line(
-                Mark::Note,
-                NAME,
-                format!("still waiting for the other update ({left}s left)"),
-            );
+            let holder = describe_lock_holder(dir);
+            if print_progress {
+                line(
+                    Mark::Note,
+                    NAME,
+                    format!("still waiting: {holder} ({left}s left)"),
+                );
+            } else {
+                log::debug!("still waiting for update lock: {holder} ({left}s left)");
+            }
             next_note = Instant::now() + Duration::from_secs(30);
         }
         std::thread::sleep(Duration::from_millis(500));
@@ -590,29 +705,41 @@ fn update(mode: Mode, force: bool) -> Result<Option<PathBuf>> {
     };
     let ours = source.ours;
     let dir = crate::settings::data_dir()?;
-    let _lock = match lock(&dir)? {
+    let program = Program::running().ok();
+    let lock_source = match mode {
+        Mode::Launch => "cl",
+        Mode::Now => "cl update",
+        Mode::Launcher => "the launcher",
+    };
+    let mut waited = false;
+    let mut lock = match UpdateLock::acquire(&dir, lock_source, "checking GitHub")? {
         Some(lock) => lock,
         None => {
-            // Usually the open launcher building the same update. Once it
-            // has, the build below only finds it fresh and installs it here.
+            let holder = describe_lock_holder(&dir);
+            if mode == Mode::Launch {
+                // Another copy (such as the background host or open launcher)
+                // is already updating. Open right away instead of blocking the
+                // terminal; the launcher restarts onto the new version once
+                // that update finishes.
+                line(
+                    Mark::Note,
+                    NAME,
+                    format!(
+                        "{holder}. Opening the version you have; it will restart once the update finishes"
+                    ),
+                );
+                return Ok(None);
+            }
             line(
                 Mark::Note,
                 NAME,
-                "Computer Link is already updating, probably in the open window. \
-                 Waiting for it to finish",
+                format!("{holder}. Waiting for it to finish"),
             );
-            let Some(lock) = wait_for_lock(&dir)? else {
-                if mode == Mode::Launch {
-                    line(
-                        Mark::Note,
-                        NAME,
-                        "the other update is still running. Skipped",
-                    );
-                    return Ok(None);
-                }
+            waited = true;
+            let Some(lock) = wait_for_lock(&dir, lock_source, "checking GitHub", true)? else {
                 bail!(
-                    "another copy of Computer Link is still updating after {} minutes. \
-                     Stop that update (or wait for it), then run `cl update` again",
+                    "{} after {} minutes. Stop that update (or wait for it), then run `cl update` again",
+                    describe_lock_holder(&dir),
                     LOCK_WAIT.as_secs() / 60
                 );
             };
@@ -626,8 +753,23 @@ fn update(mode: Mode, force: bool) -> Result<Option<PathBuf>> {
     }
 
     let (tracking, upstream) = source.fetch()?;
-    let failed = State::read(&dir).failed;
-    let planned = source.plan(&upstream, failed.as_deref(), mode);
+    let state = State::read(&dir);
+    if waited
+        && !force
+        && program.as_ref().is_some_and(Program::replaced)
+        && state.installed.as_deref() == Some(upstream.as_str())
+    {
+        line(
+            Mark::Ready,
+            NAME,
+            format!(
+                "{} was already installed by the other update",
+                short(&upstream)
+            ),
+        );
+        return Ok(targets.into_iter().next());
+    }
+    let planned = source.plan(&upstream, state.failed.as_deref(), mode);
     if !should_install(planned, force) {
         match planned {
             Plan::Current => {
@@ -695,10 +837,12 @@ fn update(mode: Mode, force: bool) -> Result<Option<PathBuf>> {
             root.display()
         );
     }
+    lock.set_stage(format!("building {}", short(&upstream)));
     let built = source.build(&dir, &upstream, &Output::Terminal, None, rebuilding)?;
 
     // An open launcher (it may have opened during the build) notices its
     // program file change and restarts onto it once no session is open.
+    lock.set_stage(format!("installing {}", short(&upstream)));
     install_all(&built, &targets, &dir, &upstream)?;
     let shown: Vec<String> = targets.iter().map(|t| t.display().to_string()).collect();
     line(
@@ -708,6 +852,7 @@ fn update(mode: Mode, force: bool) -> Result<Option<PathBuf>> {
     );
     let exe = targets.into_iter().next();
     if let Some(exe) = &exe {
+        lock.set_stage("updating setup");
         reconfigure(exe, &Output::Terminal);
     }
     host_note();
@@ -762,7 +907,7 @@ pub fn unavailable() -> Option<String> {
 pub(crate) fn fetch_upstream_commit() -> Result<String> {
     let source = Source::locate()?;
     let dir = crate::settings::data_dir()?;
-    match lock(&dir)? {
+    match UpdateLock::acquire(&dir, "the background host", "checking GitHub")? {
         Some(_lock) => {
             let (_, upstream) = source.fetch()?;
             Ok(upstream)
@@ -845,7 +990,7 @@ impl PeerUpdateTracker {
 pub fn check() -> Result<Check> {
     let source = Source::locate()?;
     let dir = crate::settings::data_dir()?;
-    let _lock = require_lock(&dir)?;
+    let _lock = require_lock(&dir, "the launcher", "checking GitHub")?;
     let (tracking, upstream) = source.fetch()?;
     Ok(match source.plan(&upstream, None, Mode::Launcher) {
         Plan::Current => Check::Current(upstream),
@@ -879,14 +1024,15 @@ pub fn install_from_launcher(
 ) -> Result<PathBuf> {
     let source = Source::locate()?;
     let dir = crate::settings::data_dir()?;
-    let _lock = require_lock(&dir)?;
+    let mut lock = require_lock(&dir, "the launcher", &format!("building {}", short(commit)))?;
     ensure!(
         source.local_upstream()? == commit,
         "upstream changed since the last check. Check for updates again"
     );
     let output = Output::Lines(Arc::new(progress));
-    let exe = source.build_and_install(&dir, commit, &output, None)?;
+    let exe = source.build_and_install(&dir, commit, &output, None, &mut lock)?;
     log::info!("installed {} from the launcher", short(commit));
+    lock.set_stage("updating setup");
     reconfigure(&exe, &output);
     Ok(exe)
 }
@@ -895,7 +1041,7 @@ pub(crate) struct HostUpdate {
     pub(crate) commit: Option<String>,
     pub(crate) restart_pending: bool,
     // Held by the worker until it replies so the supervisor can't restart it first.
-    _lock: File,
+    _lock: UpdateLock,
 }
 
 /// Checks and installs from the host's configured upstream under one lock.
@@ -904,9 +1050,13 @@ pub(crate) fn install_for_host(program: &Program) -> Result<HostUpdate> {
     let dir = crate::settings::data_dir()?;
     // Wait out a concurrent local update (launcher or background auto-install)
     // so peer Request::Update does not immediately refuse and get abandoned.
-    let lock = wait_for_lock(&dir)?.context(
-        "another copy of Computer Link is still updating after waiting. Try again once it has finished",
-    )?;
+    let lock =
+        wait_for_lock(&dir, "a remote update", "checking GitHub", false)?.with_context(|| {
+            format!(
+                "{} after waiting. Try again once it has finished",
+                describe_lock_holder(&dir)
+            )
+        })?;
     let mut result = HostUpdate {
         commit: None,
         restart_pending: program.replaced(),
@@ -929,8 +1079,10 @@ pub(crate) fn install_for_host(program: &Program) -> Result<HostUpdate> {
             log::debug!("remote update: {line}");
         }
     }));
-    let exe = source.build_and_install(&dir, &upstream, &output, Some(deadline))?;
+    let exe =
+        source.build_and_install(&dir, &upstream, &output, Some(deadline), &mut result._lock)?;
     log::info!("installed {} by remote request", short(&upstream));
+    result._lock.set_stage("updating setup");
     reconfigure(&exe, &output);
     result.commit = Some(upstream);
     Ok(result)
@@ -941,7 +1093,8 @@ pub(crate) fn install_for_host(program: &Program) -> Result<HostUpdate> {
 /// already failed to build.
 pub(crate) fn install_for_host_auto(program: &Program) -> Result<Option<String>> {
     let dir = crate::settings::data_dir()?;
-    let Some(_lock) = lock(&dir)? else {
+    let Some(mut lock) = UpdateLock::acquire(&dir, "the background host", "checking GitHub")?
+    else {
         return Ok(None);
     };
     if program.replaced() {
@@ -963,11 +1116,12 @@ pub(crate) fn install_for_host_auto(program: &Program) -> Result<Option<String>>
         }
     }));
     let deadline = Instant::now() + REMOTE_BUILD_TIMEOUT;
-    let exe = source.build_and_install(&dir, &upstream, &output, Some(deadline))?;
+    let exe = source.build_and_install(&dir, &upstream, &output, Some(deadline), &mut lock)?;
     log::info!(
         "installed {} automatically in the background",
         short(&upstream)
     );
+    lock.set_stage("updating setup");
     reconfigure(&exe, &output);
     Ok(Some(upstream))
 }
@@ -2367,6 +2521,54 @@ mod tests {
         run(&["-C", "remote", "branch", "-D", "master"])?;
         assert_eq!(git.fetch_default()?, "main");
         Ok(())
+    }
+
+    #[test]
+    fn update_lock_records_holder_stage_and_cleans_up_on_drop() -> Result<()> {
+        let dir = tempfile::tempdir()?;
+        assert_eq!(
+            describe_lock_holder(dir.path()),
+            "another copy of Computer Link is already updating"
+        );
+
+        let mut lock = UpdateLock::acquire(dir.path(), "the background host", "checking GitHub")?
+            .expect("initial lock succeeds");
+        assert!(
+            UpdateLock::acquire(dir.path(), "cl", "checking GitHub")?.is_none(),
+            "concurrent lock must not succeed"
+        );
+        let first = describe_lock_holder(dir.path());
+        assert!(first.contains("the background host"), "{first}");
+        assert!(first.contains("checking GitHub"), "{first}");
+        assert!(
+            first.contains(&format!("pid {}", std::process::id())),
+            "{first}"
+        );
+
+        lock.set_stage("building 5ae36a2");
+        let second = describe_lock_holder(dir.path());
+        assert!(second.contains("building 5ae36a2"), "{second}");
+
+        drop(lock);
+        assert!(!dir.path().join(LOCK_INFO).exists());
+        assert!(
+            UpdateLock::acquire(dir.path(), "cl", "checking GitHub")?.is_some(),
+            "lock must be acquirable again after drop"
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn elapsed_formatting_handles_seconds_minutes_hours_and_skew() {
+        assert_eq!(format_elapsed(100, 100), "just now");
+        assert_eq!(format_elapsed(120, 100), "just now");
+        assert_eq!(format_elapsed(100, 104), "just now");
+        assert_eq!(format_elapsed(100, 105), "5s ago");
+        assert_eq!(format_elapsed(100, 159), "59s ago");
+        assert_eq!(format_elapsed(100, 160), "1m ago");
+        assert_eq!(format_elapsed(100, 3699), "59m ago");
+        assert_eq!(format_elapsed(100, 3700), "1h 0m ago");
+        assert_eq!(format_elapsed(100, 7420), "2h 2m ago");
     }
 
     #[test]
