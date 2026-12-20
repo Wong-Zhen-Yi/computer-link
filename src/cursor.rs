@@ -436,7 +436,7 @@ mod win {
     /// The pointer that is showing, `Some(None)` when it is hidden, or `None`
     /// when it can't be read.
     #[derive(Clone, Copy, PartialEq, Eq)]
-    pub(super) struct Pointer(Option<usize>);
+    pub(super) struct Pointer(pub(super) Option<usize>);
 
     pub(super) fn pointer() -> Option<Pointer> {
         let mut info = CURSORINFO {
