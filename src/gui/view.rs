@@ -10,6 +10,10 @@ use eframe::egui::{
 };
 
 use super::syncing::SyncDialog;
+
+// PROTOTYPE, throwaway: File transfers card variants.
+#[path = "transfers_prototype.rs"]
+mod transfers_prototype;
 use super::widgets::{self, Button, Icon, Kind};
 use super::{
     AppState, Device, Gui, LOCAL_NETWORK_LABEL, LoadWatch, Pick, SendItemPreview, Session, backups,
@@ -1428,6 +1432,9 @@ impl Gui {
         host_transfers: &[crate::transfer::ActiveTransfer],
         height: Option<f32>,
     ) {
+        if transfers_prototype::active() {
+            return self.transfers_prototype(ui, me, available, host_transfers, height);
+        }
         let target = self.selection.device.clone();
         let chosen = self.send_folders.get(&target).cloned();
         let dest_label = chosen
