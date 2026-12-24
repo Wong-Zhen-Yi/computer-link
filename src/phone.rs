@@ -1073,7 +1073,7 @@ impl Site {
                     return Ok(status::status_unreachable(true, StatusReason::Timeout));
                 }
             };
-        let (load, hardware, activity, fans, activity_precision) =
+        let (load, hardware, activity, fans, activity_precision, host_jobs) =
             match timeout(Duration::from_secs(5), one_load(&endpoint, addr)).await {
                 Ok(Ok(reading)) => (
                     Some(reading.0),
@@ -1081,16 +1081,23 @@ impl Site {
                     Some(reading.2),
                     Some(reading.3),
                     Some(reading.4),
+                    Some(reading.5),
                 ),
                 Ok(Err(e)) => {
                     log::debug!("phone status load for {}: {e:#}", device.name);
-                    (None, None, None, None, None)
+                    (None, None, None, None, None, None)
                 }
                 Err(_) => {
                     log::debug!("phone status load for {} timed out", device.name);
-                    (None, None, None, None, None)
+                    (None, None, None, None, None, None)
                 }
             };
+        let jobs = status::detect_running_jobs(
+            activity.as_ref(),
+            activity_precision.as_ref(),
+            load.as_ref(),
+            host_jobs.as_ref(),
+        );
         let detail = if want_detail {
             match (load, hardware.as_ref(), activity, fans, activity_precision) {
                 (Some(l), Some(h), Some(a), Some(f), Some(p)) => {
@@ -1110,6 +1117,7 @@ impl Site {
             hardware.as_ref(),
             detail,
             probed.displays,
+            jobs,
         ))
     }
 
@@ -1357,6 +1365,7 @@ async fn one_load(
     proto::HostActivity,
     proto::HostFans,
     proto::HostActivityPrecision,
+    proto::HostJobs,
 )> {
     let conn = client::open(endpoint, addr).await?;
     let (_send, mut recv) = peer::open_control_stream(&conn, proto::Request::Load).await?;
@@ -1369,7 +1378,7 @@ async fn one_load(
         Some(Reply::Refused(why)) => anyhow::bail!("{why}"),
         _ => anyhow::bail!("unexpected load reply"),
     }
-    let Some((load, hardware, activity, fans, activity_precision)) =
+    let Some((load, hardware, activity, fans, activity_precision, host_jobs)) =
         timeout(Duration::from_secs(5), proto::read_load(&mut recv))
             .await
             .context("the host stopped sending load")??
@@ -1377,7 +1386,14 @@ async fn one_load(
         anyhow::bail!("the host stopped sending load");
     };
     conn.close(0u32.into(), b"phone status load done");
-    Ok((load, hardware, activity, fans, activity_precision))
+    Ok((
+        load,
+        hardware,
+        activity,
+        fans,
+        activity_precision,
+        host_jobs,
+    ))
 }
 
 #[derive(Deserialize)]

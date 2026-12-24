@@ -101,7 +101,10 @@ function drawCards() {
     tab.dataset.address = address;
     const label = document.createElement("span");
     label.textContent = name;
-    tab.append(document.createElement("i"), label);
+    const count = document.createElement("span");
+    count.className = "tab-jobs";
+    count.hidden = true;
+    tab.append(document.createElement("i"), label, count);
     tab.addEventListener("click", () => select(address, "smooth"));
     return tab;
   }));
@@ -157,6 +160,9 @@ function drawCards() {
     card.querySelector(".sessions-btn").addEventListener("click", () => {
       window.PanelTools?.open("sessions");
     });
+    card.querySelector(".jobs-banner").addEventListener("click", () => {
+      window.PanelTools?.open("hardware", find(address));
+    });
     for (const btn of card.querySelectorAll("[data-tool]")) {
       btn.addEventListener("click", () => {
         window.PanelTools?.open(btn.dataset.tool, find(address));
@@ -181,6 +187,15 @@ function formatBytes(bytes) {
     unit++;
   }
   return bytes.toFixed(bytes >= 10 || unit === 0 ? 0 : 1) + " " + units[unit];
+}
+
+function formatDuration(secs) {
+  const s = Math.max(0, Math.floor(secs || 0));
+  if (s < 60) return `${s}s`;
+  const m = Math.floor(s / 60);
+  if (m < 60) return `${m}m ${s % 60}s`;
+  const h = Math.floor(m / 60);
+  return `${h}h ${m % 60}m`;
 }
 
 function hardwareOf({ load, hardware } = {}) {
@@ -272,6 +287,62 @@ function showCard(card) {
     commitBadge.hidden = true;
   }
 
+  // Running jobs badge & summary banner
+  const jobs = reading?.reachable ? (reading.jobs ?? []) : [];
+  const jobsBadge = part(".jobs-badge");
+  if (jobs.length) {
+    jobsBadge.hidden = false;
+    setText(
+      jobsBadge.querySelector("span"),
+      jobs.length === 1 ? "1 job running" : `${jobs.length} jobs running`
+    );
+  } else {
+    jobsBadge.hidden = true;
+  }
+  const jobsBanner = part(".jobs-banner");
+  if (jobs.length) {
+    jobsBanner.hidden = false;
+    const head = document.createElement("div");
+    head.className = "jobs-banner-head";
+    const headTitle = document.createElement("span");
+    headTitle.textContent = jobs.length === 1 ? "Running job" : `Running jobs (${jobs.length})`;
+    const headHint = document.createElement("small");
+    headHint.textContent = "Tap for Activity";
+    head.append(headTitle, headHint);
+    const lines = jobs.slice(0, 3).map(job => {
+      const row = document.createElement("div");
+      row.className = "job-line";
+      const main = document.createElement("span");
+      main.className = "job-main";
+      const nameEl = document.createElement("span");
+      nameEl.className = "job-name";
+      nameEl.textContent = job.name;
+      const kindEl = document.createElement("span");
+      kindEl.className = "job-kind";
+      kindEl.textContent = job.kind;
+      main.append(nameEl, kindEl);
+      const stats = document.createElement("span");
+      stats.className = "job-stats mono";
+      const parts = [];
+      if (job.elapsed_secs != null) parts.push(formatDuration(job.elapsed_secs));
+      if (job.cpu_tenths != null) parts.push(`${(job.cpu_tenths / 10).toFixed(1)}%`);
+      if (job.memory) parts.push(formatBytes(job.memory));
+      stats.textContent = parts.join(" · ");
+      row.append(main, stats);
+      return row;
+    });
+    if (jobs.length > 3) {
+      const more = document.createElement("div");
+      more.className = "job-stats";
+      more.textContent = `+${jobs.length - 3} more in Activity`;
+      lines.push(more);
+    }
+    jobsBanner.replaceChildren(head, ...lines);
+  } else {
+    jobsBanner.hidden = true;
+    jobsBanner.replaceChildren();
+  }
+
   const screens = reading?.reachable ? reading.displays?.screens ?? [] : [];
   const key = JSON.stringify(screens);
   if (key !== screensDrawn.get(card)) {
@@ -343,6 +414,13 @@ function show() {
     tab.setAttribute("aria-selected", tab.dataset.address === selected);
     const comp = find(tab.dataset.address);
     if (comp) tab.dataset.state = stateOf(comp)[0];
+    const countEl = tab.querySelector(".tab-jobs");
+    const r = readings.get(tab.dataset.address);
+    const jobCount = r?.reachable ? (r.jobs?.length ?? 0) : 0;
+    if (countEl) {
+      countEl.hidden = !jobCount;
+      if (jobCount) setText(countEl, String(jobCount));
+    }
   }
   for (const card of deck.children) showCard(card);
 }
@@ -483,6 +561,7 @@ function read(computer, signal) {
         const last = readings.get(address);
         result.load = last?.load;
         result.hardware ??= last?.hardware;
+        result.jobs ??= last?.jobs;
       }
       const last = readings.get(address);
       const ready = result.reachable && !result.busy && (!last?.reachable || last.busy);

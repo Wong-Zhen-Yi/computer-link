@@ -9,14 +9,16 @@
 //! noticeable amount of memory. Stop checks the name again, so a pid that has
 //! already been reused is left alone.
 
-use std::collections::HashMap;
-use std::time::{Duration, Instant};
+use std::collections::{HashMap, HashSet};
+use std::path::{Path, PathBuf};
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use anyhow::{Context, Result, bail};
+use serde::Deserialize;
 
 use crate::lan::Route;
 use crate::net::Traffic;
-use crate::proto::{self, HostProcess, Reply, Request};
+use crate::proto::{self, HostJob, HostProcess, Reply, Request};
 
 const LIMIT: usize = 8;
 /// Below this CPU share (in tenths of a percent, so `1` = `0.1%`), a process
@@ -217,13 +219,21 @@ pub(crate) async fn request(
     }
 }
 
-/// Stops `pid` when it is still named `name`.
+/// Stops `pid` when it is still named `name` (either its OS process name or its
+/// registered job name from `active-jobs`). For registered jobs with a valid
+/// cancel file inside the active-jobs directory, triggers cooperative tree
+/// cancellation first so workers (including elevated Windows Session 0 jobs)
+/// cleanly terminate their entire process tree.
 pub(crate) fn stop(pid: u32, name: &str) -> Result<()> {
     if pid <= 1 {
         bail!("That process can't be stopped.");
     }
     if pid == std::process::id() {
         bail!("Computer Link can't stop itself from here.");
+    }
+    if let Some(cancel_path) = matching_registered_cancel_file(pid, name) {
+        std::fs::write(&cancel_path, b"cancel\n").context("Couldn't signal the job to stop.")?;
+        return Ok(());
     }
     let Some(current) = process_name(pid) else {
         bail!("That process has already exited.");
@@ -232,6 +242,144 @@ pub(crate) fn stop(pid: u32, name: &str) -> Result<()> {
         bail!("That process has already exited.");
     }
     signal(pid)
+}
+
+#[derive(Deserialize)]
+struct ActiveJobFile {
+    job: String,
+    #[serde(default)]
+    kind: String,
+    #[serde(default)]
+    lane: String,
+    pid: u32,
+    #[serde(default)]
+    worker_pid: Option<u32>,
+    #[serde(default)]
+    started_ms: Option<u64>,
+    #[serde(default)]
+    cancel_file: Option<String>,
+}
+
+fn active_jobs_dir() -> Option<PathBuf> {
+    let home = std::env::var_os("HOME")
+        .or_else(|| std::env::var_os("USERPROFILE"))
+        .map(PathBuf::from)?;
+    Some(
+        home.join(".local")
+            .join("share")
+            .join("Alterra")
+            .join("active-jobs"),
+    )
+}
+
+/// Reads live registered jobs from `~/.local/share/Alterra/active-jobs/*.json`.
+/// Verifies each job's PID is currently alive so stale files from crashed runs
+/// are never reported.
+pub(crate) fn registered_jobs() -> Vec<HostJob> {
+    let Some(dir) = active_jobs_dir() else {
+        return Vec::new();
+    };
+    registered_jobs_in(&dir, &live_pids())
+}
+
+fn registered_jobs_in(dir: &Path, live: &HashSet<u32>) -> Vec<HostJob> {
+    let Ok(entries) = std::fs::read_dir(dir) else {
+        return Vec::new();
+    };
+    let now_ms = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map(|d| d.as_millis() as u64)
+        .unwrap_or(0);
+    let mut out = Vec::new();
+    for entry in entries.flatten() {
+        let path = entry.path();
+        if path.extension().and_then(|e| e.to_str()) != Some("json") {
+            continue;
+        }
+        let Ok(bytes) = std::fs::read(&path) else {
+            continue;
+        };
+        let Ok(record) = serde_json::from_slice::<ActiveJobFile>(&bytes) else {
+            continue;
+        };
+        if record.pid <= 1 {
+            continue;
+        }
+        let alive =
+            live.contains(&record.pid) || record.worker_pid.is_some_and(|wp| live.contains(&wp));
+        if !alive {
+            continue;
+        }
+        let name = clip(&record.job);
+        if name.is_empty() {
+            continue;
+        }
+        let kind = match record.kind.trim().to_ascii_lowercase().as_str() {
+            "render" => "render",
+            "encode" => "encode",
+            "build" => "build",
+            _ => "compute",
+        };
+        let elapsed_secs = record
+            .started_ms
+            .map(|started| now_ms.saturating_sub(started) / 1000)
+            .unwrap_or(0);
+        out.push(HostJob {
+            pid: record.pid,
+            name,
+            kind: kind.to_owned(),
+            lane: clip(&record.lane),
+            elapsed_secs,
+        });
+    }
+    out.sort_by(|a, b| a.pid.cmp(&b.pid).then_with(|| a.name.cmp(&b.name)));
+    out
+}
+
+fn matching_registered_cancel_file(pid: u32, name: &str) -> Option<PathBuf> {
+    let dir = active_jobs_dir()?;
+    matching_registered_cancel_file_in(&dir, pid, name)
+}
+
+fn matching_registered_cancel_file_in(dir: &Path, pid: u32, name: &str) -> Option<PathBuf> {
+    let canon_dir = std::fs::canonicalize(dir).ok()?;
+    let entries = std::fs::read_dir(&canon_dir).ok()?;
+    let os_name = process_name(pid);
+    for entry in entries.flatten() {
+        let path = entry.path();
+        if path.extension().and_then(|e| e.to_str()) != Some("json") {
+            continue;
+        }
+        let Ok(bytes) = std::fs::read(&path) else {
+            continue;
+        };
+        let Ok(record) = serde_json::from_slice::<ActiveJobFile>(&bytes) else {
+            continue;
+        };
+        if record.pid != pid {
+            continue;
+        }
+        let job_name = clip(&record.job);
+        let name_matches = job_name == name || os_name.as_deref() == Some(name);
+        if !name_matches {
+            continue;
+        }
+        let cancel_str = record.cancel_file?;
+        let cancel_path = PathBuf::from(cancel_str);
+        // Safety: only write a cancel file directly inside `active-jobs/`.
+        let file_name = cancel_path.file_name()?;
+        let parent = cancel_path.parent()?;
+        let canon_parent = std::fs::canonicalize(parent).ok()?;
+        if canon_parent != canon_dir {
+            continue;
+        }
+        return Some(canon_dir.join(file_name));
+    }
+    None
+}
+
+fn live_pids() -> HashSet<u32> {
+    processes().into_iter().map(|row| row.pid).collect()
 }
 
 struct Abs {
@@ -479,7 +627,142 @@ mod windows {
     }
 
     pub(super) fn processes() -> Vec<super::Abs> {
-        pids().into_iter().filter_map(one).collect()
+        nt_processes().unwrap_or_else(|| pids().into_iter().filter_map(one).collect())
+    }
+
+    const SYSTEM_PROCESS_INFORMATION_CLASS: u32 = 5;
+    const STATUS_INFO_LENGTH_MISMATCH: i32 = 0xC000_0004_u32 as i32;
+
+    #[repr(C)]
+    #[derive(Clone, Copy)]
+    struct UnicodeString {
+        length: u16,
+        maximum_length: u16,
+        buffer: *mut u16,
+    }
+
+    #[repr(C)]
+    #[derive(Clone, Copy)]
+    struct SystemProcessInformation {
+        next_entry_offset: u32,
+        number_of_threads: u32,
+        working_set_private_size: i64,
+        hard_fault_count: u32,
+        number_of_threads_high_watermark: u32,
+        cycle_time: u64,
+        create_time: i64,
+        user_time: i64,
+        kernel_time: i64,
+        image_name: UnicodeString,
+        base_priority: i32,
+        unique_process_id: *mut core::ffi::c_void,
+        inherited_from_unique_process_id: *mut core::ffi::c_void,
+        handle_count: u32,
+        session_id: u32,
+        unique_process_key: *mut core::ffi::c_void,
+        peak_virtual_size: usize,
+        virtual_size: usize,
+        page_fault_count: u32,
+        peak_working_set_size: usize,
+        working_set_size: usize,
+    }
+
+    #[link(name = "ntdll")]
+    unsafe extern "system" {
+        fn NtQuerySystemInformation(
+            system_information_class: u32,
+            system_information: *mut core::ffi::c_void,
+            system_information_length: u32,
+            return_length: *mut u32,
+        ) -> i32;
+    }
+
+    /// Queries all processes via `NtQuerySystemInformation(SystemProcessInformation)`.
+    /// Unlike `OpenProcess`, this works from a standard medium-integrity desktop host
+    /// even for elevated or Session 0 jobs (such as SSH-offloaded renders and builds).
+    pub(super) fn nt_processes() -> Option<Vec<super::Abs>> {
+        let mut buf = vec![0u64; 32 * 1024]; // 256 KiB, 8-byte aligned.
+        let mut filled = 0usize;
+        for _ in 0..8 {
+            let byte_len = u32::try_from(buf.len() * size_of::<u64>()).ok()?;
+            let mut needed = 0u32;
+            // SAFETY: `buf` is writable for `byte_len` bytes and `needed` lives through the call.
+            let status = unsafe {
+                NtQuerySystemInformation(
+                    SYSTEM_PROCESS_INFORMATION_CLASS,
+                    buf.as_mut_ptr().cast(),
+                    byte_len,
+                    &mut needed,
+                )
+            };
+            if status == STATUS_INFO_LENGTH_MISMATCH {
+                let target = (needed as usize).max(byte_len as usize * 2) + 64 * 1024;
+                buf.resize(target.div_ceil(size_of::<u64>()), 0);
+                continue;
+            }
+            if status < 0 {
+                return None;
+            }
+            filled = (needed as usize).min(buf.len() * size_of::<u64>());
+            if filled == 0 {
+                filled = buf.len() * size_of::<u64>();
+            }
+            break;
+        }
+        if filled < size_of::<SystemProcessInformation>() {
+            return None;
+        }
+
+        let base = buf.as_ptr().cast::<u8>();
+        let base_addr = base as usize;
+        let end_addr = base_addr.checked_add(buf.len() * size_of::<u64>())?;
+        let mut out = Vec::new();
+        let mut offset = 0usize;
+        while offset + size_of::<SystemProcessInformation>() <= filled {
+            // SAFETY: `offset` is bounded by `filled` and `read_unaligned` handles any alignment.
+            let entry = unsafe {
+                base.add(offset)
+                    .cast::<SystemProcessInformation>()
+                    .read_unaligned()
+            };
+            let pid = u32::try_from(entry.unique_process_id as usize).unwrap_or(0);
+            if pid > 4 && !entry.image_name.buffer.is_null() && entry.image_name.length >= 2 {
+                let ptr = entry.image_name.buffer as usize;
+                let str_bytes = (entry.image_name.length as usize) & !1;
+                if ptr >= base_addr
+                    && ptr.checked_add(str_bytes).is_some_and(|e| e <= end_addr)
+                    && (ptr & 1) == 0
+                {
+                    // SAFETY: `ptr..ptr+str_bytes` lies inside `buf` and is 2-byte aligned.
+                    let slice = unsafe {
+                        core::slice::from_raw_parts(entry.image_name.buffer, str_bytes / 2)
+                    };
+                    let raw = String::from_utf16_lossy(slice);
+                    if let Some(name) = format_image_name(&raw) {
+                        let cpu = u64::try_from(entry.kernel_time)
+                            .unwrap_or(0)
+                            .saturating_add(u64::try_from(entry.user_time).unwrap_or(0));
+                        out.push(super::Abs {
+                            pid,
+                            name,
+                            cpu,
+                            memory: entry.working_set_size as u64,
+                        });
+                    }
+                }
+            }
+            if entry.next_entry_offset == 0 {
+                break;
+            }
+            let Some(next) = offset.checked_add(entry.next_entry_offset as usize) else {
+                break;
+            };
+            if next <= offset {
+                break;
+            }
+            offset = next;
+        }
+        Some(out)
     }
 
     fn one(pid: u32) -> Option<super::Abs> {
@@ -502,8 +785,15 @@ mod windows {
     }
 
     pub(super) fn process_name(pid: u32) -> Option<String> {
-        let handle = open(pid, PROCESS_QUERY_LIMITED_INFORMATION)?;
-        image_name(handle.0)
+        if let Some(handle) = open(pid, PROCESS_QUERY_LIMITED_INFORMATION)
+            && let Some(name) = image_name(handle.0)
+        {
+            return Some(name);
+        }
+        nt_processes()?
+            .into_iter()
+            .find(|row| row.pid == pid)
+            .map(|row| row.name)
     }
 
     pub(super) fn machine_cpu() -> Option<u64> {
@@ -605,7 +895,11 @@ mod windows {
             return None;
         }
         let path = String::from_utf16_lossy(&buf[..len as usize]);
-        let base = path.rsplit(['\\', '/']).next().unwrap_or(&path);
+        format_image_name(&path)
+    }
+
+    fn format_image_name(path: &str) -> Option<String> {
+        let base = path.rsplit(['\\', '/']).next().unwrap_or(path);
         let (stem, ext) = base.rsplit_once('.').unwrap_or((base, ""));
         let stem = if ext.eq_ignore_ascii_case("exe") {
             stem
@@ -911,6 +1205,24 @@ mod tests {
         }
     }
 
+    #[cfg(windows)]
+    #[test]
+    fn nt_processes_sees_this_process_with_memory_and_name() {
+        let rows = windows::nt_processes().expect("NtQuerySystemInformation succeeded");
+        let me = rows
+            .iter()
+            .find(|row| row.pid == std::process::id())
+            .expect("current process listed");
+        assert!(!me.name.is_empty());
+        assert!(me.memory > 0);
+        if let Some(expected_name) = process_name(std::process::id()) {
+            assert_eq!(
+                me.name.to_ascii_lowercase(),
+                expected_name.to_ascii_lowercase()
+            );
+        }
+    }
+
     #[cfg(any(target_os = "linux", target_os = "macos", windows))]
     #[test]
     fn a_second_sample_lists_only_named_processes() {
@@ -921,6 +1233,75 @@ mod tests {
         assert!(listed.len() <= LIMIT);
         assert_eq!(listed.len(), tenths.len());
         assert!(listed.iter().all(|row| !row.name.is_empty() && row.pid > 1));
+    }
+
+    #[test]
+    fn registered_jobs_filters_dead_pids_and_validates_cancel_file() {
+        let dir = std::env::temp_dir().join(format!("cl-active-jobs-test-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let cancel_inside = dir.join("run1.cancel");
+        let cancel_outside = std::env::temp_dir().join("outside.cancel");
+        let now_ms = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .unwrap()
+            .as_millis() as u64;
+
+        std::fs::write(
+            dir.join("run1.json"),
+            serde_json::json!({
+                "job": "shrike-packshots",
+                "kind": "render",
+                "lane": "heavy",
+                "pid": 4242,
+                "worker_pid": 4241,
+                "started_ms": now_ms.saturating_sub(45_000),
+                "cancel_file": cancel_inside.to_string_lossy(),
+            })
+            .to_string(),
+        )
+        .unwrap();
+        std::fs::write(
+            dir.join("dead.json"),
+            serde_json::json!({
+                "job": "stale-job",
+                "kind": "compute",
+                "lane": "cpu-light",
+                "pid": 99999,
+                "started_ms": now_ms,
+                "cancel_file": cancel_outside.to_string_lossy(),
+            })
+            .to_string(),
+        )
+        .unwrap();
+        std::fs::write(
+            dir.join("escape.json"),
+            serde_json::json!({
+                "job": "escape-job",
+                "kind": "build",
+                "lane": "cpu-light",
+                "pid": 4343,
+                "started_ms": now_ms,
+                "cancel_file": cancel_outside.to_string_lossy(),
+            })
+            .to_string(),
+        )
+        .unwrap();
+
+        let live: HashSet<u32> = [4242, 4343].into_iter().collect();
+        let jobs = registered_jobs_in(&dir, &live);
+        assert_eq!(jobs.len(), 2);
+        assert_eq!(jobs[0].name, "shrike-packshots");
+        assert_eq!(jobs[0].kind, "render");
+        assert!(jobs[0].elapsed_secs >= 44);
+        assert!(jobs.iter().all(|j| j.name != "stale-job"));
+
+        let cf = matching_registered_cancel_file_in(&dir, 4242, "shrike-packshots").unwrap();
+        assert_eq!(cf.file_name().unwrap(), "run1.cancel");
+        // Reject cancel_file pointing outside active-jobs/
+        assert!(matching_registered_cancel_file_in(&dir, 4343, "escape-job").is_none());
+
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     fn candidate(pid: u32, name: &str, cpu_tenths: Option<u16>, memory: u64) -> Candidate {

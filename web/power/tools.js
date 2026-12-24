@@ -42,6 +42,15 @@
     return Math.floor(diff / 86400) + "d ago";
   }
 
+  function formatElapsed(secs) {
+    const s = Math.max(0, Math.floor(secs || 0));
+    if (s < 60) return `${s}s`;
+    const m = Math.floor(s / 60);
+    if (m < 60) return `${m}m ${s % 60}s`;
+    const h = Math.floor(m / 60);
+    return `${h}h ${m % 60}m`;
+  }
+
   function formatRate(bps) {
     if (bps == null || !isFinite(bps)) return "–";
     return P().formatBytes(Math.max(0, bps)) + "/s";
@@ -693,6 +702,64 @@
     const h = st.hardware || {};
     byId("hw-uptime").textContent = d?.uptime_label ? `Uptime: ${d.uptime_label}` : "";
     const sections = [];
+
+    // Active render / encode / build / compute jobs
+    const activeJobs = st.jobs || [];
+    if (activeJobs.length) {
+      const jobsCard = el("div", { class: "hw-card" },
+        el("h3", {},
+          el("span", {}, "Running Jobs"),
+          el("span", { class: "badge accent" }, `${activeJobs.length} active`)
+        )
+      );
+      const jobList = el("div", { class: "list" });
+      for (const job of activeJobs) {
+        const cpuStr = job.cpu_tenths != null ? `${(job.cpu_tenths / 10).toFixed(1)}% CPU` : "– CPU";
+        const subParts = [];
+        if (job.elapsed_secs != null) subParts.push(formatElapsed(job.elapsed_secs));
+        subParts.push(cpuStr);
+        if (job.memory) subParts.push(P().formatBytes(job.memory));
+        subParts.push(`pid ${job.pid}`);
+        jobList.append(el("div", { class: "row" },
+          el("div", { class: "row-main" },
+            el("div", { class: "row-title" },
+              el("span", {}, job.name + " "),
+              el("span", { class: "job-kind" }, job.kind)
+            ),
+            el("div", { class: "row-sub mono" }, subParts.join(" · "))
+          ),
+          el("div", { class: "row-actions" },
+            el("button", {
+              type: "button",
+              class: "sm-btn danger",
+              on: {
+                click: () => {
+                  P().askConfirm(
+                    `Stop ${job.name}?`,
+                    `Asks ${job.name} (pid ${job.pid}) to exit on ${hwComp.name}. Unsaved work in it is lost.`,
+                    "Stop",
+                    true,
+                    async () => {
+                      try {
+                        const msg = await panelRequest("process/stop", r => r.text(), {
+                          body: { address: hwComp.address, port: P().portOf(hwComp), pid: job.pid, name: job.name },
+                        });
+                        P().say(msg);
+                        void pollHardware();
+                      } catch (err) {
+                        P().say(err.message || "Could not stop process.", true);
+                      }
+                    }
+                  );
+                },
+              },
+            }, "Stop")
+          )
+        ));
+      }
+      jobsCard.append(jobList);
+      sections.push(jobsCard);
+    }
 
     // CPU
     const cpuCard = el("div", { class: "hw-card" },

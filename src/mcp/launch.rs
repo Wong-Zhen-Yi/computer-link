@@ -155,27 +155,106 @@ pub(super) fn ssh_launch_command(os: &str, program: &str, args: &[String]) -> Re
 }
 
 /// True when a Windows remote command is trying to start a GUI app rather than
-/// run a short shell pipeline.
+/// run a short shell pipeline or headless CLI tool.
 pub(super) fn windows_command_looks_like_gui(command: &str) -> bool {
     let trimmed = command.trim();
     if trimmed.is_empty() {
         return false;
     }
     let lower = trimmed.to_ascii_lowercase();
+    let waits = lower.contains(" /wait")
+        || lower.contains("-wait")
+        || lower.contains("&&")
+        || lower.contains('|');
     if lower.contains("start-process")
         || lower.contains("cmd /c start")
         || lower.contains("cmd.exe /c start")
         || lower.starts_with("start ")
         || lower.starts_with("start\"")
     {
-        return true;
+        return !waits;
     }
-    let looks_exe = lower.contains(".exe") || lower.contains(".msc") || lower.contains(".lnk");
-    let waits = lower.contains(" /wait")
-        || lower.contains("-wait")
-        || lower.contains("&&")
-        || lower.contains('|');
-    looks_exe && !waits
+    if waits || has_headless_cli_flag(&lower) {
+        return false;
+    }
+    let head = first_command_token(&lower);
+    let stem = command_stem(head);
+    if is_cli_tool_stem(stem) {
+        return false;
+    }
+    head.ends_with(".exe") || head.ends_with(".msc") || head.ends_with(".lnk")
+}
+
+/// Extracts the first whitespace- or quote-delimited token of a Windows command.
+fn first_command_token(command: &str) -> &str {
+    let trimmed = command.trim_start();
+    if let Some(rest) = trimmed.strip_prefix('"') {
+        rest.split('"').next().unwrap_or("")
+    } else if let Some(rest) = trimmed.strip_prefix('\'') {
+        rest.split('\'').next().unwrap_or("")
+    } else {
+        trimmed.split_whitespace().next().unwrap_or("")
+    }
+}
+
+/// Basename without path prefixes or `.exe`/`.cmd`/`.bat` extension.
+fn command_stem(token: &str) -> &str {
+    let base = token.rsplit(['\\', '/']).next().unwrap_or(token);
+    base.strip_suffix(".exe")
+        .or_else(|| base.strip_suffix(".cmd"))
+        .or_else(|| base.strip_suffix(".bat"))
+        .unwrap_or(base)
+}
+
+fn has_headless_cli_flag(lower: &str) -> bool {
+    lower.split_whitespace().any(|tok| {
+        matches!(
+            tok.trim_matches(['"', '\'']),
+            "-b" | "--background" | "--headless" | "--version" | "--help" | "-h"
+        )
+    })
+}
+
+fn is_cli_tool_stem(stem: &str) -> bool {
+    matches!(
+        stem,
+        "powershell"
+            | "pwsh"
+            | "cmd"
+            | "python"
+            | "python3"
+            | "py"
+            | "uv"
+            | "node"
+            | "npm"
+            | "npx"
+            | "bob"
+            | "ffmpeg"
+            | "ffprobe"
+            | "magick"
+            | "gltfpack"
+            | "gltf-transform"
+            | "git"
+            | "cargo"
+            | "rustc"
+            | "g++"
+            | "gcc"
+            | "clang"
+            | "clang++"
+            | "cl"
+            | "winget"
+            | "nvidia-smi"
+            | "schtasks"
+            | "robocopy"
+            | "tar"
+            | "curl"
+            | "ssh"
+            | "where"
+            | "whoami"
+            | "hostname"
+            | "tasklist"
+            | "taskkill"
+    ) || stem.starts_with("python3.")
 }
 
 /// Runs `powershell -NoProfile -Command …` in the interactive Windows desktop.
@@ -246,6 +325,25 @@ mod tests {
         assert!(!windows_command_looks_like_gui(
             "powershell -NoProfile -Command Get-Process"
         ));
+        assert!(!windows_command_looks_like_gui(
+            r#"powershell -NoProfile -Command "& 'C:\Apps\blender.exe' --version""#
+        ));
+        assert!(!windows_command_looks_like_gui(
+            r#""C:\Apps\blender.exe" -b scene.blend -f 1"#
+        ));
+        assert!(!windows_command_looks_like_gui(
+            r#"blender.exe --background --python render.py"#
+        ));
+        assert!(!windows_command_looks_like_gui(
+            r#"python3.exe worker.py --render"#
+        ));
+        assert!(!windows_command_looks_like_gui(
+            r#"ffmpeg.exe -i in.mp4 out.mp4"#
+        ));
+        assert!(!windows_command_looks_like_gui(
+            r#"bob.exe --render out.png part.pipe"#
+        ));
+        assert!(windows_command_looks_like_gui(r#"notepad.exe"#));
     }
 
     #[test]
