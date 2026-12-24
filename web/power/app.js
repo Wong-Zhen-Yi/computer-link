@@ -195,7 +195,7 @@ function hardwareOf({ load, hardware } = {}) {
   const { memory_used: used, memory_total: total, power_watts: watts, power_note: note } = hardware ?? {};
   if (total) {
     rows.push(used == null ? ["Memory", formatBytes(total), "", null]
-      : ["Memory", Math.round(used / total * 100) + "%", "of " + formatBytes(total), used / total * 100]);
+      : ["Memory", formatBytes(used), "/ " + formatBytes(total), used / total * 100]);
   }
   if (watts != null) rows.push(["Power", Math.round(watts) + " W", "", null, note]);
   return rows;
@@ -214,7 +214,7 @@ function showHardware(list, reading) {
     if (note) {
       const small = document.createElement("small");
       small.textContent = note;
-      small.classList.toggle("long", !note.endsWith("°C"));
+      small.classList.toggle("long", !note.endsWith("°C") && !note.startsWith("/ "));
       amount.append(small);
     }
     if (percent != null) {
