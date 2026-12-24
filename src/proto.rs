@@ -602,6 +602,24 @@ pub struct HostActivityPrecision {
     pub cpu_tenths: Vec<Option<u16>>,
 }
 
+/// The fifth extension after each `HostLoad`, following `HostActivityPrecision`:
+/// named active jobs registered on the host (e.g. offloaded renders, sweeps,
+/// encodes, or builds). Older viewers ignore it. Older hosts omit it.
+#[derive(Debug, Default, Clone, PartialEq, Serialize, Deserialize)]
+pub struct HostJobs {
+    pub jobs: Vec<HostJob>,
+}
+
+/// One registered job in [`HostJobs`].
+#[derive(Debug, Default, Clone, PartialEq, Serialize, Deserialize)]
+pub struct HostJob {
+    pub pid: u32,
+    pub name: String,
+    pub kind: String,
+    pub lane: String,
+    pub elapsed_secs: u64,
+}
+
 /// The third extension after each `HostLoad`, following `HostActivity`:
 /// detailed fan telemetry and control state. Older viewers ignore it. Older
 /// hosts omit it.
@@ -1244,7 +1262,7 @@ pub async fn write_msg_with<T: Serialize, E: Serialize>(
 }
 
 /// Writes one load reading: `HostLoad`, then `HostHardware`, then `HostActivity`,
-/// then `HostFans`, then `HostActivityPrecision`.
+/// then `HostFans`, then `HostActivityPrecision`, then `HostJobs`.
 pub async fn write_load(
     send: &mut quinn::SendStream,
     load: &HostLoad,
@@ -1252,6 +1270,7 @@ pub async fn write_load(
     activity: &HostActivity,
     fans: &HostFans,
     activity_precision: &HostActivityPrecision,
+    jobs: &HostJobs,
 ) -> Result<()> {
     let mut buf = vec![0u8; 4];
     buf = postcard::to_extend(load, buf)?;
@@ -1259,6 +1278,7 @@ pub async fn write_load(
     buf = postcard::to_extend(activity, buf)?;
     buf = postcard::to_extend(fans, buf)?;
     buf = postcard::to_extend(activity_precision, buf)?;
+    buf = postcard::to_extend(jobs, buf)?;
     finish_and_write_frame(send, &mut buf).await
 }
 
@@ -1282,6 +1302,7 @@ pub async fn read_load(
         HostActivity,
         HostFans,
         HostActivityPrecision,
+        HostJobs,
     )>,
 > {
     let Some(body) = read_frame(recv).await? else {
@@ -1298,13 +1319,15 @@ fn split_load(
     HostActivity,
     HostFans,
     HostActivityPrecision,
+    HostJobs,
 )> {
     let (load, rest) = postcard::take_from_bytes(body).context("malformed message")?;
     let (hardware, rest) = take_extension(rest);
     let (activity, rest) = take_extension(rest);
     let (fans, rest) = take_extension(rest);
-    let (activity_precision, _) = take_extension(rest);
-    Ok((load, hardware, activity, fans, activity_precision))
+    let (activity_precision, rest) = take_extension(rest);
+    let (jobs, _) = take_extension(rest);
+    Ok((load, hardware, activity, fans, activity_precision, jobs))
 }
 
 /// Reads one message. Returns `None` when the peer closed the stream cleanly.
@@ -2284,12 +2307,13 @@ mod tests {
         body.extend(postcard::to_stdvec(&hardware).unwrap());
         body.extend(postcard::to_stdvec(&activity).unwrap());
 
-        let (decoded, hw, got, fans, precision) = split_load(&body).unwrap();
+        let (decoded, hw, got, fans, precision, jobs) = split_load(&body).unwrap();
         assert_eq!(decoded, load);
         assert_eq!(hw.memory_total, Some(8 << 30));
         assert_eq!(got, activity);
         assert!(fans.fans.is_empty());
         assert!(precision.cpu_tenths.is_empty());
+        assert!(jobs.jobs.is_empty());
 
         let fan_ext = HostFans {
             fans: vec![HostFanControl {
@@ -2306,20 +2330,37 @@ mod tests {
         };
         let mut with_fans = body.clone();
         with_fans.extend(postcard::to_stdvec(&fan_ext).unwrap());
-        let (decoded2, hw2, got2, got_fans, got_precision) = split_load(&with_fans).unwrap();
+        let (decoded2, hw2, got2, got_fans, got_precision, got_jobs) =
+            split_load(&with_fans).unwrap();
         assert_eq!(decoded2, load);
         assert_eq!(hw2.memory_total, Some(8 << 30));
         assert_eq!(got2, activity);
         assert_eq!(got_fans, fan_ext);
         assert!(got_precision.cpu_tenths.is_empty());
+        assert!(got_jobs.jobs.is_empty());
 
         let precision_ext = HostActivityPrecision {
             cpu_tenths: vec![Some(804)],
         };
         let mut with_precision = with_fans.clone();
         with_precision.extend(postcard::to_stdvec(&precision_ext).unwrap());
-        let (_, _, _, _, decoded_precision) = split_load(&with_precision).unwrap();
+        let (_, _, _, _, decoded_precision, missing_jobs) = split_load(&with_precision).unwrap();
         assert_eq!(decoded_precision, precision_ext);
+        assert!(missing_jobs.jobs.is_empty());
+
+        let jobs_ext = HostJobs {
+            jobs: vec![HostJob {
+                pid: 42,
+                name: "shrike-packshots".into(),
+                kind: "render".into(),
+                lane: "heavy".into(),
+                elapsed_secs: 95,
+            }],
+        };
+        let mut with_jobs = with_precision.clone();
+        with_jobs.extend(postcard::to_stdvec(&jobs_ext).unwrap());
+        let (_, _, _, _, _, decoded_jobs) = split_load(&with_jobs).unwrap();
+        assert_eq!(decoded_jobs, jobs_ext);
 
         let (decoded, hw): (HostLoad, HostHardware) = split_ext(&body).unwrap();
         assert_eq!(decoded.cpu_percent, Some(40));
@@ -2327,10 +2368,12 @@ mod tests {
 
         let mut plain = postcard::to_stdvec(&load).unwrap();
         plain.extend(postcard::to_stdvec(&hardware).unwrap());
-        let (_, _, missing, missing_fans, missing_precision) = split_load(&plain).unwrap();
+        let (_, _, missing, missing_fans, missing_precision, missing_jobs2) =
+            split_load(&plain).unwrap();
         assert!(missing.processes.is_empty());
         assert!(missing_fans.fans.is_empty());
         assert!(missing_precision.cpu_tenths.is_empty());
+        assert!(missing_jobs2.jobs.is_empty());
 
         assert_eq!(
             postcard::to_stdvec(&Request::StopHosting).unwrap(),

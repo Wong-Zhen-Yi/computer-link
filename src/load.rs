@@ -22,7 +22,8 @@ use crate::lan::Route;
 use crate::net::Traffic;
 use crate::peer;
 use crate::proto::{
-    self, HostActivity, HostActivityPrecision, HostFans, HostHardware, HostLoad, Reply, Request,
+    self, HostActivity, HostActivityPrecision, HostFans, HostHardware, HostJobs, HostLoad, Reply,
+    Request,
 };
 
 /// How often the host measures.
@@ -46,6 +47,7 @@ pub struct Reading {
     pub activity: HostActivity,
     pub fans: HostFans,
     pub activity_precision: HostActivityPrecision,
+    pub jobs: HostJobs,
 }
 
 // Host
@@ -76,6 +78,7 @@ pub async fn serve(conn: quinn::Connection, mut send: quinn::SendStream) -> Resu
                 activity,
                 fans,
                 activity_precision,
+                jobs,
             }) = latest
             {
                 tokio::time::timeout(
@@ -87,6 +90,7 @@ pub async fn serve(conn: quinn::Connection, mut send: quinn::SendStream) -> Resu
                         &activity,
                         &fans,
                         &activity_precision,
+                        &jobs,
                     ),
                 )
                 .await
@@ -203,6 +207,9 @@ impl Meter {
         let mut sampler = self.sampler.take().unwrap_or_default();
         let (sampler, reading) = tokio::task::spawn_blocking(move || {
             let (load, hardware, activity, fans, activity_precision) = sampler.sample().to_host();
+            let jobs = HostJobs {
+                jobs: crate::activity::registered_jobs(),
+            };
             (
                 sampler,
                 Reading {
@@ -211,6 +218,7 @@ impl Meter {
                     activity,
                     fans,
                     activity_precision,
+                    jobs,
                 },
             )
         })
@@ -224,6 +232,7 @@ impl Meter {
                     activity: HostActivity::default(),
                     fans: HostFans::default(),
                     activity_precision: HostActivityPrecision::default(),
+                    jobs: HostJobs::default(),
                 },
             )
         });
@@ -389,7 +398,7 @@ async fn watch(
         _ => bail!(OLD_HOST),
     }
     loop {
-        let Some((load, hardware, activity, fans, activity_precision)) =
+        let Some((load, hardware, activity, fans, activity_precision, jobs)) =
             tokio::time::timeout(STALL, proto::read_load(&mut recv))
                 .await
                 .context("the host stopped sending its load")??
@@ -402,6 +411,7 @@ async fn watch(
             activity,
             fans,
             activity_precision,
+            jobs,
         };
         let snap = snapshot_from(&reading);
         let idle = {

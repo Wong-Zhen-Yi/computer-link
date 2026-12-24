@@ -1509,6 +1509,7 @@ mod tests {
             activity,
             fans,
             activity_precision,
+            jobs: crate::proto::HostJobs::default(),
         };
         let controls = ActivityControls {
             confirm: None,
@@ -1692,6 +1693,7 @@ mod tests {
             activity,
             fans,
             activity_precision,
+            jobs: crate::proto::HostJobs::default(),
         };
         let controls = ActivityControls {
             confirm: None,
@@ -1774,6 +1776,7 @@ mod tests {
             activity,
             fans,
             activity_precision,
+            jobs: crate::proto::HostJobs::default(),
         };
         let controls = ActivityControls {
             confirm: None,
@@ -1857,6 +1860,7 @@ mod tests {
             activity,
             fans,
             activity_precision,
+            jobs: crate::proto::HostJobs::default(),
         };
         let controls = ActivityControls {
             confirm: None,
@@ -1937,6 +1941,7 @@ mod tests {
             activity,
             fans,
             activity_precision,
+            jobs: crate::proto::HostJobs::default(),
         };
         let controls = ActivityControls {
             confirm: Some((42, long.into())),
@@ -2060,6 +2065,7 @@ mod tests {
             activity,
             fans,
             activity_precision,
+            jobs: crate::proto::HostJobs::default(),
         };
         let controls = ActivityControls {
             confirm: None,
@@ -2219,6 +2225,7 @@ mod tests {
             activity,
             fans,
             activity_precision,
+            jobs: crate::proto::HostJobs::default(),
         };
         let controls = ActivityControls {
             confirm: None,
@@ -2360,6 +2367,7 @@ mod tests {
             activity,
             fans,
             activity_precision,
+            jobs: crate::proto::HostJobs::default(),
         };
         let controls = ActivityControls {
             confirm: None,
@@ -2486,6 +2494,7 @@ mod tests {
             activity,
             fans,
             activity_precision,
+            jobs: crate::proto::HostJobs::default(),
         };
         let controls = ActivityControls {
             confirm: None,
