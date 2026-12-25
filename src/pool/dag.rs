@@ -129,21 +129,28 @@ pub fn validate_dag(spec: &PipelineSpec) -> Result<Vec<String>> {
 
     let mut seen = HashSet::new();
     for task in &spec.tasks {
-        let id = task.id.trim();
+        let id = task.id.as_str();
         ensure!(
-            !id.is_empty(),
-            "every pipeline task must have a non-empty id"
+            !id.is_empty() && id == id.trim(),
+            "every pipeline task id must be non-empty without surrounding whitespace"
         );
         ensure!(
-            id.chars()
-                .all(|c| c.is_ascii_alphanumeric() || matches!(c, '.' | '_' | '-')),
-            "invalid task id `{id}`: use [A-Za-z0-9._-]"
+            id.len() <= 64
+                && !id.contains("..")
+                && id
+                    .chars()
+                    .all(|c| c.is_ascii_alphanumeric() || matches!(c, '.' | '_' | '-'))
+                && id.chars().next().is_some_and(|c| c.is_ascii_alphanumeric()),
+            "invalid task id `{id}`: use 1-64 characters from [A-Za-z0-9._-] starting with a letter or digit"
         );
         ensure!(
             seen.insert(id.to_owned()),
             "duplicate pipeline task id `{id}`"
         );
         ensure!(!task.cmd.is_empty(), "task `{id}` has an empty `cmd`");
+        if let Some(lock) = task.lock.as_deref() {
+            LockMode::parse(lock).with_context(|| format!("invalid lock mode on task `{id}`"))?;
+        }
     }
 
     let mut indegree: HashMap<&str, usize> = HashMap::new();
@@ -280,31 +287,37 @@ pub async fn run_pipeline(
     );
 
     loop {
-        // First mark any pending task whose upstream failed as skipped.
-        let to_skip: Vec<String> = pending
-            .iter()
-            .filter(|id| {
-                let t = &task_map[*id];
-                t.after.iter().any(|dep| failed_or_skipped.contains(dep))
-                    || (spec.fail_fast && !failed_or_skipped.is_empty())
-            })
-            .cloned()
-            .collect();
-        for id in to_skip {
-            pending.remove(&id);
-            failed_or_skipped.insert(id.clone());
-            eprintln!("[cl pipeline] Skipped `{id}` (upstream dependency failed)");
-            outcomes.insert(
-                id.clone(),
-                TaskOutcome {
-                    id,
-                    status: "skipped".to_owned(),
-                    exit_code: None,
-                    elapsed_s: 0.0,
-                    target: None,
-                    error: Some("upstream dependency failed".to_owned()),
-                },
-            );
+        // Propagate skips to a fixed point so multi-hop chains (A -> B -> C)
+        // never stall when an upstream task fails.
+        loop {
+            let to_skip: Vec<String> = pending
+                .iter()
+                .filter(|id| {
+                    let t = &task_map[*id];
+                    t.after.iter().any(|dep| failed_or_skipped.contains(dep))
+                        || (spec.fail_fast && !failed_or_skipped.is_empty())
+                })
+                .cloned()
+                .collect();
+            if to_skip.is_empty() {
+                break;
+            }
+            for id in to_skip {
+                pending.remove(&id);
+                failed_or_skipped.insert(id.clone());
+                eprintln!("[cl pipeline] Skipped `{id}` (upstream dependency failed)");
+                outcomes.insert(
+                    id.clone(),
+                    TaskOutcome {
+                        id,
+                        status: "skipped".to_owned(),
+                        exit_code: None,
+                        elapsed_s: 0.0,
+                        target: None,
+                        error: Some("upstream dependency failed".to_owned()),
+                    },
+                );
+            }
         }
 
         // Launch every pending task whose dependencies have all succeeded.
@@ -384,6 +397,51 @@ pub async fn run_pipeline(
     })
 }
 
+fn pipeline_job_name(pipeline_name: &str, task_id: &str) -> String {
+    let sanitize = |raw: &str| -> String {
+        let mut out = String::with_capacity(raw.len());
+        let mut prev_dot = false;
+        for ch in raw.chars() {
+            let mapped = if ch.is_ascii_alphanumeric() || matches!(ch, '.' | '_' | '-') {
+                ch
+            } else {
+                '-'
+            };
+            if mapped == '.' && prev_dot {
+                continue;
+            }
+            prev_dot = mapped == '.';
+            out.push(mapped);
+        }
+        out.trim_matches(|c: char| !c.is_ascii_alphanumeric())
+            .to_owned()
+    };
+
+    let p = sanitize(pipeline_name);
+    let t = sanitize(task_id);
+    let mut combined = match (p.is_empty(), t.is_empty()) {
+        (false, false) => format!("{p}-{t}"),
+        (true, false) => t,
+        (false, true) => p,
+        (true, true) => "pipeline".to_owned(),
+    };
+    if combined.len() > 64 {
+        combined.truncate(64);
+        combined = combined
+            .trim_end_matches(|c: char| !c.is_ascii_alphanumeric())
+            .to_owned();
+    }
+    if combined
+        .chars()
+        .next()
+        .is_none_or(|c| !c.is_ascii_alphanumeric())
+    {
+        combined.insert(0, 'p');
+        combined.truncate(64);
+    }
+    combined
+}
+
 #[allow(clippy::too_many_arguments)]
 async fn execute_pipeline_task(
     cfg: &PoolConfig,
@@ -396,7 +454,7 @@ async fn execute_pipeline_task(
     default_shared: Option<String>,
 ) -> TaskOutcome {
     let t0 = Instant::now();
-    let job_name = format!("{pipeline_name}-{}", task.id);
+    let job_name = pipeline_job_name(pipeline_name, &task.id);
     let lock = match task.lock.as_deref() {
         Some(v) => LockMode::parse(v).unwrap_or(LockMode::Auto),
         None => LockMode::Auto,
@@ -619,5 +677,55 @@ mod tests {
         let spec = mk_spec(vec![mk_task("a", &["ghost"])]);
         let err = validate_dag(&spec).unwrap_err().to_string();
         assert!(err.contains("unknown task"), "{err}");
+    }
+
+    #[test]
+    fn rejects_invalid_task_id_and_lock_mode() {
+        let mut bad_lock = mk_task("a", &[]);
+        bad_lock.lock = Some("bogus".into());
+        assert!(validate_dag(&mk_spec(vec![bad_lock])).is_err());
+
+        assert!(validate_dag(&mk_spec(vec![mk_task("..bad", &[])])).is_err());
+        assert!(validate_dag(&mk_spec(vec![mk_task(" spaced ", &[])])).is_err());
+    }
+
+    #[test]
+    fn sanitizes_pipeline_job_names_within_64_chars() {
+        let name = pipeline_job_name("My Asset Pipeline / v2..3", "step_1");
+        assert_eq!(name, "My-Asset-Pipeline---v2.3-step_1");
+        assert!(name.len() <= 64);
+
+        let long = pipeline_job_name(&"a".repeat(50), &"b".repeat(30));
+        assert!(long.len() <= 64);
+        assert!(long.chars().next().unwrap().is_ascii_alphanumeric());
+    }
+
+    #[tokio::test]
+    async fn skips_multi_hop_downstream_tasks_without_stalling() {
+        let mut a = mk_task("a", &[]);
+        a.target = Some("local".into());
+        a.cmd = vec!["definitely-nonexistent-binary-cl-test".into()];
+        let mut b = mk_task("b", &["a"]);
+        b.target = Some("local".into());
+        let mut c = mk_task("c", &["b"]);
+        c.target = Some("local".into());
+
+        let cfg = PoolConfig {
+            version: 1,
+            default_via: "auto".into(),
+            remote_staging_root: "cl-renders".into(),
+            local_min_free_mib: 0,
+            mount_local: None,
+            excluded: Vec::new(),
+            workers: Vec::new(),
+        };
+        let rep = run_pipeline(&cfg, mk_spec(vec![a, b, c]), false, None)
+            .await
+            .expect("pipeline must return a report instead of stalling");
+        assert!(!rep.ok);
+        assert_eq!(rep.tasks.len(), 3);
+        assert_eq!(rep.tasks[0].status, "failed");
+        assert_eq!(rep.tasks[1].status, "skipped");
+        assert_eq!(rep.tasks[2].status, "skipped");
     }
 }

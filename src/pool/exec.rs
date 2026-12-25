@@ -650,13 +650,27 @@ async fn stage_remote_inputs(
     let via = opts.via.as_arg();
     let remote_job_rel = format!("{root}/{job_id}");
 
-    // Ensure remote in/out directories exist.
+    // Ensure remote in/out (and _shared when needed) directories exist.
     let mkdir_cmd = if worker.os.eq_ignore_ascii_case("windows") {
+        let shared_part = if opts.shared_dir.is_some() {
+            format!(
+                r#" & (if not exist "%USERPROFILE%\{root}\_shared" mkdir "%USERPROFILE%\{root}\_shared")"#
+            )
+        } else {
+            String::new()
+        };
         format!(
-            r#"(if not exist "%USERPROFILE%\{root}\{job_id}\in" mkdir "%USERPROFILE%\{root}\{job_id}\in") & (if not exist "%USERPROFILE%\{root}\{job_id}\out" mkdir "%USERPROFILE%\{root}\{job_id}\out") && echo __MKDIR_OK__"#
+            r#"(if not exist "%USERPROFILE%\{root}\{job_id}\in" mkdir "%USERPROFILE%\{root}\{job_id}\in") & (if not exist "%USERPROFILE%\{root}\{job_id}\out" mkdir "%USERPROFILE%\{root}\{job_id}\out"){shared_part} && echo __MKDIR_OK__"#
         )
     } else {
-        format!("mkdir -p ~/{remote_job_rel}/in ~/{remote_job_rel}/out && echo __MKDIR_OK__")
+        let shared_part = if opts.shared_dir.is_some() {
+            format!(" ~/{root}/_shared")
+        } else {
+            String::new()
+        };
+        format!(
+            "mkdir -p ~/{remote_job_rel}/in ~/{remote_job_rel}/out{shared_part} && echo __MKDIR_OK__"
+        )
     };
     let status = Command::new(&cl)
         .args(["run", "--via", via, &worker.device, &mkdir_cmd])
@@ -853,25 +867,17 @@ async fn run_remote_task(
             .await?;
         status.code().unwrap_or(1)
     } else {
-        // Pure cross-platform fallback for any Linux/macOS/Windows Computer Link peer
+        // Pure cross-platform fallback for any Linux/macOS Computer Link peer
         // without render-worker.py installed.
         let out_rel = out_subdir
             .map(|s| format!("{remote_job_rel}/{s}"))
             .unwrap_or_else(|| format!("{remote_job_rel}/out"));
-        let joined = opts
-            .command
-            .iter()
-            .map(|a| {
-                a.replace("{in}", &format!("$HOME/{remote_job_rel}/in"))
-                    .replace("{out}", &format!("$HOME/{out_rel}"))
-                    .replace("{work}", &format!("$HOME/{remote_job_rel}"))
-                    .replace("{mount}", &format!("$HOME/{root}/_shared"))
-                    .replace("{shared}", &format!("$HOME/{root}/_shared"))
-            })
-            .collect::<Vec<_>>()
-            .join(" ");
-        let remote_cmd = format!(
-            "mkdir -p \"$HOME/{out_rel}\" && cd \"$HOME/{remote_job_rel}\" && RENDER_IN=\"$HOME/{remote_job_rel}/in\" RENDER_OUT=\"$HOME/{out_rel}\" RENDER_WORK=\"$HOME/{remote_job_rel}\" RENDER_MOUNT=\"$HOME/{root}/_shared\" {joined}"
+        let remote_cmd = build_fallback_unix_command(
+            &opts.command,
+            root,
+            &remote_job_rel,
+            &out_rel,
+            shared_name.as_deref(),
         );
         let status = Command::new(&cl)
             .args(["run", "--via", via, &worker.device, &remote_cmd])
@@ -989,6 +995,12 @@ pub async fn run_map(cfg: &PoolConfig, opts: MapOptions) -> Result<MapReport> {
 
     let local_node = probe_local_node(cfg);
     let mut use_local = opts.split && (total_chunks > 1 || remote_workers.is_empty());
+    if use_local && !remote_workers.is_empty() && opts.lock != LockMode::None && local_node.busy {
+        eprintln!(
+            "[cl map] Skipping local worker (busy / heavy.lock held); remote peers will handle all chunks."
+        );
+        use_local = false;
+    }
     if use_local
         && let Some(free_mib) = local_node.ram_free_mib
         && free_mib < opts.local_min_free_mib
@@ -1263,6 +1275,46 @@ pub async fn run_map(cfg: &PoolConfig, opts: MapOptions) -> Result<MapReport> {
     })
 }
 
+fn unix_shell_quote(value: &str) -> String {
+    if value.is_empty() {
+        return "''".to_owned();
+    }
+    format!("'{}'", value.replace('\'', "'\\''"))
+}
+
+fn build_fallback_unix_command(
+    command: &[String],
+    root: &str,
+    remote_job_rel: &str,
+    out_rel: &str,
+    shared_name: Option<&str>,
+) -> String {
+    let shared_rel = match shared_name {
+        Some(name) => format!("{root}/_shared/{name}"),
+        None => format!("{root}/_shared"),
+    };
+    let joined = command
+        .iter()
+        .map(|arg| {
+            unix_shell_quote(arg)
+                .replace("{in}", "'\"$RENDER_IN\"'")
+                .replace("{out}", "'\"$RENDER_OUT\"'")
+                .replace("{work}", "'\"$RENDER_WORK\"'")
+                .replace("{shared}", "'\"$RENDER_SHARED\"'")
+                .replace("{mount}", "'\"$RENDER_MOUNT\"'")
+                .replace("{python}", "'python3'")
+        })
+        .collect::<Vec<_>>()
+        .join(" ");
+    format!(
+        "RENDER_IN=\"$HOME/{remote_job_rel}/in\" RENDER_OUT=\"$HOME/{out_rel}\" \
+         RENDER_WORK=\"$HOME/{remote_job_rel}\" RENDER_SHARED=\"$HOME/{shared_rel}\" \
+         RENDER_MOUNT=\"$HOME/{root}/_shared\" && \
+         export RENDER_IN RENDER_OUT RENDER_WORK RENDER_SHARED RENDER_MOUNT && \
+         mkdir -p \"$RENDER_OUT\" && cd \"$RENDER_WORK\" && {joined}"
+    )
+}
+
 fn round2(v: f64) -> f64 {
     (v * 100.0).round() / 100.0
 }
@@ -1270,6 +1322,28 @@ fn round2(v: f64) -> f64 {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn fallback_unix_command_quotes_arguments_and_expands_placeholders() {
+        let cmd = build_fallback_unix_command(
+            &[
+                "{python}".into(),
+                "-c".into(),
+                "print('hi world')".into(),
+                "{in}/my file.txt".into(),
+                "{shared}/kit".into(),
+            ],
+            "cl-renders",
+            "cl-renders/job1",
+            "cl-renders/job1/out",
+            Some("assets"),
+        );
+        assert!(cmd.contains("RENDER_SHARED=\"$HOME/cl-renders/_shared/assets\""));
+        assert!(cmd.contains("'print('\\''hi world'\\'')'"));
+        assert!(cmd.contains("'\"$RENDER_IN\"'/my file.txt'"));
+        assert!(cmd.contains("'\"$RENDER_SHARED\"'/kit'"));
+        assert!(cmd.contains("'python3'"));
+    }
 
     #[test]
     fn expands_numeric_ranges_with_optional_step() {
