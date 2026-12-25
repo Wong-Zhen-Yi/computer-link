@@ -978,7 +978,7 @@ pub async fn run_map(cfg: &PoolConfig, opts: MapOptions) -> Result<MapReport> {
             continue;
         }
         if let Some(w) = cfg.find_worker(&node.name) {
-            let slots = if opts.lock == LockMode::Cpu {
+            let slots = if matches!(opts.lock, LockMode::Cpu | LockMode::None) {
                 opts.room_workers.max(1).min(total_chunks)
             } else {
                 (opts.gpu_slots.clamp(1, 2) as usize).min(total_chunks)
