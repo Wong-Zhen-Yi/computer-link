@@ -18,6 +18,7 @@ const PEER_SCAN_EVERY: Duration = Duration::from_secs(60);
 const PEER_RESCAN_DONE_EVERY: Duration = Duration::from_secs(5 * 60);
 const PEER_PROBE_TIMEOUT: Duration = Duration::from_secs(4);
 const PEER_PROBE_RETRY_AFTER: Duration = Duration::from_secs(5 * 60);
+const POSTPONE_RETRY_AFTER: Duration = Duration::from_secs(2 * 60);
 
 enum PeerUpdateResult {
     ProbeFailed { peer_id: String },
@@ -39,7 +40,9 @@ pub(super) async fn propagate_updates(shared: Arc<Shared>) {
     let mut last_peer_scan: Option<Instant> = None;
     let mut all_peers_done = false;
     let mut peer_tasks: JoinSet<PeerUpdateResult> = JoinSet::new();
-    let mut self_update: Option<tokio::task::JoinHandle<()>> = None;
+    let mut self_update: Option<tokio::task::JoinHandle<Option<String>>> = None;
+    let mut postponed_until: Option<Instant> = None;
+    let mut last_postponed_reason: Option<String> = None;
 
     loop {
         tokio::select! {
@@ -62,8 +65,22 @@ pub(super) async fn propagate_updates(shared: Arc<Shared>) {
             _ = tokio::time::sleep(UPDATE_LOOK_EVERY) => {}
         }
 
-        if self_update.as_ref().is_some_and(|job| job.is_finished()) {
-            self_update = None;
+        if self_update.as_ref().is_some_and(|job| job.is_finished())
+            && let Some(job) = self_update.take()
+        {
+            match job.await {
+                Ok(Some(reason)) => {
+                    postponed_until = Some(Instant::now() + POSTPONE_RETRY_AFTER);
+                    if last_postponed_reason.as_deref() != Some(reason.as_str()) {
+                        log::info!("postponing automatic host update: {reason}");
+                        last_postponed_reason = Some(reason);
+                    }
+                }
+                Ok(None) | Err(_) => {
+                    postponed_until = None;
+                    last_postponed_reason = None;
+                }
+            }
         }
 
         if !crate::settings::Settings::read_cached().is_ok_and(|settings| settings.auto_update) {
@@ -137,6 +154,7 @@ pub(super) async fn propagate_updates(shared: Arc<Shared>) {
             }
 
             if self_update.is_none()
+                && postponed_until.is_none_or(|until| Instant::now() >= until)
                 && !*shared.in_session.borrow()
                 && !update::streaming()
                 && crate::budget::Machine::here().updates_wait().is_none()
@@ -152,18 +170,22 @@ pub(super) async fn propagate_updates(shared: Arc<Shared>) {
                     })
                     .await
                     {
-                        Ok(Ok(Some(commit))) => {
+                        Ok(Ok(update::AutoUpdateOutcome::Installed(commit))) => {
                             log::info!(
                                 "installed {} in the background; the host will restart",
                                 update::short(&commit)
                             );
+                            None
                         }
-                        Ok(Ok(None)) => {}
+                        Ok(Ok(update::AutoUpdateOutcome::Postponed(reason))) => Some(reason),
+                        Ok(Ok(update::AutoUpdateOutcome::UpToDate)) => None,
                         Ok(Err(e)) => {
                             log::warn!("automatic host update failed: {e:#}");
+                            None
                         }
                         Err(e) => {
                             log::debug!("automatic host update task failed: {e}");
+                            None
                         }
                     }
                 }));

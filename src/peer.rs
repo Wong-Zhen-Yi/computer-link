@@ -249,6 +249,25 @@ pub(crate) async fn call_tailscale(
     }
 }
 
+/// Like [`call_tailscale`], also decoding one optional trailing extension.
+/// Older hosts omit the extension, which decodes as `E::default()`.
+pub(crate) async fn call_tailscale_with<E: serde::de::DeserializeOwned + Default>(
+    addr: SocketAddr,
+    request: Request,
+    timeout: Duration,
+    close_reason: &[u8],
+) -> Result<Option<(Reply, E)>> {
+    let endpoint = net::client()?;
+    let conn = client::open(&endpoint, addr).await?;
+    let (_send, mut recv) = open_control_stream(&conn, request).await?;
+    let reply = tokio::time::timeout(timeout, proto::read_msg_with::<Reply, E>(&mut recv)).await;
+    conn.close(0u32.into(), close_reason);
+    match reply {
+        Ok(result) => result,
+        Err(_) => Ok(None),
+    }
+}
+
 /// Internal seam for route selection and fallback policy, testable in-process
 /// without live Tailscale discovery, local NIC enumeration, or QUIC sockets.
 async fn select_route_with<T, LanFn, LanFut, TailFn, TailFut>(
