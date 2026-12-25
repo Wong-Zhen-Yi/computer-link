@@ -36,6 +36,7 @@ mod pacer;
 mod peer;
 mod performance;
 mod phone;
+mod pool;
 mod power;
 mod preview;
 mod profile;
@@ -376,6 +377,15 @@ enum Command {
         #[arg(required = true, trailing_var_arg = true, allow_hyphen_values = true)]
         command: Vec<String>,
     },
+    /// Parallelize commands, item fan-outs, and DAG pipelines across your computers.
+    Pool {
+        #[command(subcommand)]
+        command: pool::PoolCommand,
+    },
+    /// Fan out a command over items, files, globs, or numeric ranges across your computers.
+    Map(pool::PoolMapArgs),
+    /// Execute a multi-stage parallel DAG pipeline JSON across your computers.
+    Pipeline(pool::PoolPipelineArgs),
     /// Stage this executable and the GStreamer plugins used on this machine.
     BundlePlugins { directory: std::path::PathBuf },
     /// Check everything Computer Link needs on this computer and set up what is missing.
@@ -731,6 +741,18 @@ fn dispatch(command: Command) -> Result<()> {
                 port,
                 via,
             ))?;
+            std::process::exit(code)
+        }
+        Command::Pool { command } => {
+            let code = tokio::runtime::Runtime::new()?.block_on(pool::main(command))?;
+            std::process::exit(code)
+        }
+        Command::Map(args) => {
+            let code = tokio::runtime::Runtime::new()?.block_on(pool::cmd_map(args))?;
+            std::process::exit(code)
+        }
+        Command::Pipeline(args) => {
+            let code = tokio::runtime::Runtime::new()?.block_on(pool::cmd_pipeline(args))?;
             std::process::exit(code)
         }
     }

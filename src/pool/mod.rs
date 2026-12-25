@@ -1,0 +1,1011 @@
+//! Multi-machine parallel compute pool (`cl pool`, `cl map`, `cl pipeline`).
+//!
+//! Parallelizes arbitrary commands, item fan-outs, and multi-stage DAG pipelines
+//! across this computer and trusted Computer Link peers (e.g. Ubuntu + Room-PC)
+//! over LAN/Tailscale. Works on Linux, Windows, and macOS.
+
+pub mod dag;
+pub mod exec;
+
+use std::collections::HashMap;
+use std::path::{Path, PathBuf};
+use std::process::Stdio;
+
+use anyhow::{Context, Result, ensure};
+use clap::{Args as ClapArgs, Subcommand, ValueEnum};
+use serde::{Deserialize, Serialize};
+use tokio::process::Command;
+
+use crate::activity;
+use crate::lan::Route;
+use crate::tailnet;
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, ValueEnum, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum LockMode {
+    Auto,
+    Cpu,
+    Gpu,
+    None,
+}
+
+impl LockMode {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            LockMode::Auto => "auto",
+            LockMode::Cpu => "cpu",
+            LockMode::Gpu => "gpu",
+            LockMode::None => "none",
+        }
+    }
+
+    pub fn parse(raw: &str) -> Result<Self> {
+        match raw.trim().to_ascii_lowercase().as_str() {
+            "auto" => Ok(LockMode::Auto),
+            "cpu" | "light" => Ok(LockMode::Cpu),
+            "gpu" | "heavy" => Ok(LockMode::Gpu),
+            "none" => Ok(LockMode::None),
+            other => anyhow::bail!("invalid lock mode `{other}`: use auto, cpu, gpu, or none"),
+        }
+    }
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct WorkerConfig {
+    pub name: String,
+    pub device: String,
+    #[serde(default = "default_os")]
+    pub os: String,
+    #[serde(default = "default_cpu_slots")]
+    pub cpu_slots: usize,
+    #[serde(default = "default_gpu_slots")]
+    pub gpu_slots: u8,
+    #[serde(default = "default_true")]
+    pub uses_worker_script: bool,
+    #[serde(default = "default_true")]
+    pub enabled: bool,
+}
+
+fn default_os() -> String {
+    "windows".to_owned()
+}
+fn default_cpu_slots() -> usize {
+    2
+}
+fn default_gpu_slots() -> u8 {
+    1
+}
+fn default_true() -> bool {
+    true
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct PoolConfig {
+    #[serde(default = "default_version")]
+    pub version: u32,
+    #[serde(default = "default_via")]
+    pub default_via: String,
+    #[serde(default = "default_staging_root")]
+    pub remote_staging_root: String,
+    #[serde(default = "default_local_min_ram")]
+    pub local_min_free_mib: u64,
+    #[serde(default)]
+    pub mount_local: Option<String>,
+    #[serde(default)]
+    pub excluded: Vec<String>,
+    #[serde(default)]
+    pub workers: Vec<WorkerConfig>,
+}
+
+fn default_version() -> u32 {
+    1
+}
+fn default_via() -> String {
+    "auto".to_owned()
+}
+fn default_staging_root() -> String {
+    "cl-renders".to_owned()
+}
+fn default_local_min_ram() -> u64 {
+    5120
+}
+
+impl PoolConfig {
+    pub fn config_path() -> Result<PathBuf> {
+        let home = home_dir().context("could not locate user home directory")?;
+        Ok(home.join(".config").join("computer-link").join("pool.json"))
+    }
+
+    pub fn load() -> Result<Self> {
+        let path = Self::config_path()?;
+        if path.is_file() {
+            let text = std::fs::read_to_string(&path)
+                .with_context(|| format!("could not read {}", path.display()))?;
+            let mut cfg: Self = serde_json::from_str(&text)
+                .with_context(|| format!("could not parse {}", path.display()))?;
+            if cfg.mount_local.is_none() {
+                cfg.mount_local = detect_local_mount();
+            }
+            return Ok(cfg);
+        }
+
+        // Seamless migration from ~/.config/render-offload/workers.json when present.
+        if let Some(imported) = Self::import_render_offload_config() {
+            return Ok(imported);
+        }
+
+        Ok(Self {
+            version: 1,
+            default_via: "auto".to_owned(),
+            remote_staging_root: "cl-renders".to_owned(),
+            local_min_free_mib: 5120,
+            mount_local: detect_local_mount(),
+            excluded: Vec::new(),
+            workers: Vec::new(),
+        })
+    }
+
+    pub fn save(&self) -> Result<()> {
+        let path = Self::config_path()?;
+        if let Some(parent) = path.parent() {
+            std::fs::create_dir_all(parent)?;
+        }
+        std::fs::write(&path, serde_json::to_vec_pretty(self)?)?;
+        Ok(())
+    }
+
+    fn import_render_offload_config() -> Option<Self> {
+        let legacy = home_dir()?
+            .join(".config")
+            .join("render-offload")
+            .join("workers.json");
+        let text = std::fs::read_to_string(legacy).ok()?;
+        let raw: serde_json::Value = serde_json::from_str(&text).ok()?;
+        let excluded: Vec<String> = raw
+            .get("excluded")
+            .and_then(|v| v.as_array())
+            .map(|arr| {
+                arr.iter()
+                    .filter_map(|v| v.as_str().map(str::to_owned))
+                    .collect()
+            })
+            .unwrap_or_default();
+        let mut workers = Vec::new();
+        let mut staging_root = "cl-renders".to_owned();
+        if let Some(map) = raw.get("workers").and_then(|v| v.as_object()) {
+            for (name, val) in map {
+                if val.get("kind").and_then(|v| v.as_str()) == Some("local") {
+                    continue;
+                }
+                let device = val
+                    .get("device")
+                    .and_then(|v| v.as_str())
+                    .unwrap_or(name)
+                    .to_owned();
+                let os = val
+                    .get("os")
+                    .and_then(|v| v.as_str())
+                    .unwrap_or("windows")
+                    .to_owned();
+                if let Some(sr) = val.get("staging_root").and_then(|v| v.as_str()) {
+                    staging_root = sr.to_owned();
+                }
+                workers.push(WorkerConfig {
+                    name: name.clone(),
+                    device,
+                    os,
+                    cpu_slots: 2,
+                    gpu_slots: 1,
+                    uses_worker_script: val.get("worker_script").is_some(),
+                    enabled: true,
+                });
+            }
+        }
+        Some(Self {
+            version: 1,
+            default_via: raw
+                .get("default_via")
+                .and_then(|v| v.as_str())
+                .unwrap_or("auto")
+                .to_owned(),
+            remote_staging_root: staging_root,
+            local_min_free_mib: 5120,
+            mount_local: detect_local_mount(),
+            excluded,
+            workers,
+        })
+    }
+
+    pub fn is_excluded(&self, name: &str) -> bool {
+        self.excluded
+            .iter()
+            .any(|e| e.eq_ignore_ascii_case(name.trim()))
+    }
+
+    pub fn find_worker(&self, query: &str) -> Option<WorkerConfig> {
+        let q = query.trim();
+        if self.is_excluded(q) {
+            return None;
+        }
+        self.workers
+            .iter()
+            .find(|w| {
+                w.enabled && (w.name.eq_ignore_ascii_case(q) || w.device.eq_ignore_ascii_case(q))
+            })
+            .cloned()
+    }
+}
+
+fn detect_local_mount() -> Option<String> {
+    let p = Path::new("/mnt/room-pc");
+    if p.is_dir() && std::fs::read_dir(p).is_ok() {
+        Some(p.to_string_lossy().into_owned())
+    } else {
+        None
+    }
+}
+
+pub fn home_dir() -> Option<PathBuf> {
+    std::env::var_os("HOME")
+        .or_else(|| std::env::var_os("USERPROFILE"))
+        .map(PathBuf::from)
+}
+
+pub fn current_exe_or_cl() -> PathBuf {
+    std::env::current_exe().unwrap_or_else(|_| PathBuf::from(crate::COMMAND))
+}
+
+#[derive(Debug, Clone, Serialize)]
+pub struct NodeStatus {
+    pub name: String,
+    pub device: String,
+    pub os: String,
+    pub online: bool,
+    pub cpu_count: usize,
+    pub ram_total_mib: Option<u64>,
+    pub ram_free_mib: Option<u64>,
+    pub busy: bool,
+    pub cpu_busy: bool,
+    pub cpu_slots_used: usize,
+    pub cpu_slots_total: usize,
+    pub queued_jobs: usize,
+    pub active_jobs: Vec<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub gpu_name: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub vram_free_mib: Option<u64>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub vram_total_mib: Option<u64>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub error: Option<String>,
+}
+
+#[derive(Debug, Clone, Serialize)]
+pub struct PoolStatus {
+    pub local: NodeStatus,
+    pub remotes: Vec<NodeStatus>,
+    pub excluded: Vec<String>,
+    pub mount_local: Option<String>,
+}
+
+/// Cross-platform `(total_mib, available_mib)` RAM reading.
+pub fn local_memory_mib() -> (Option<u64>, Option<u64>) {
+    #[cfg(target_os = "linux")]
+    {
+        let Ok(text) = std::fs::read_to_string("/proc/meminfo") else {
+            return (None, None);
+        };
+        let mut total = None;
+        let mut avail = None;
+        for line in text.lines() {
+            if let Some(rest) = line.strip_prefix("MemTotal:") {
+                total = rest
+                    .split_whitespace()
+                    .next()
+                    .and_then(|v| v.parse::<u64>().ok())
+                    .map(|kib| kib / 1024);
+            } else if let Some(rest) = line.strip_prefix("MemAvailable:") {
+                avail = rest
+                    .split_whitespace()
+                    .next()
+                    .and_then(|v| v.parse::<u64>().ok())
+                    .map(|kib| kib / 1024);
+            }
+        }
+        (total, avail)
+    }
+    #[cfg(windows)]
+    {
+        use windows_sys::Win32::System::SystemInformation::{GlobalMemoryStatusEx, MEMORYSTATUSEX};
+        let mut stat: MEMORYSTATUSEX = unsafe { std::mem::zeroed() };
+        stat.dwLength = std::mem::size_of::<MEMORYSTATUSEX>() as u32;
+        if unsafe { GlobalMemoryStatusEx(&mut stat) } != 0 {
+            (
+                Some(stat.ullTotalPhys / (1024 * 1024)),
+                Some(stat.ullAvailPhys / (1024 * 1024)),
+            )
+        } else {
+            (None, None)
+        }
+    }
+    #[cfg(target_os = "macos")]
+    {
+        let total = std::process::Command::new("sysctl")
+            .args(["-n", "hw.memsize"])
+            .output()
+            .ok()
+            .and_then(|o| {
+                String::from_utf8_lossy(&o.stdout)
+                    .trim()
+                    .parse::<u64>()
+                    .ok()
+            })
+            .map(|b| b / (1024 * 1024));
+        (total, total.map(|t| t / 2))
+    }
+    #[cfg(not(any(target_os = "linux", windows, target_os = "macos")))]
+    {
+        (None, None)
+    }
+}
+
+pub fn probe_local_node(_cfg: &PoolConfig) -> NodeStatus {
+    let (ram_total_mib, ram_free_mib) = local_memory_mib();
+    let jobs = activity::registered_jobs();
+    let active_names: Vec<String> = jobs
+        .iter()
+        .map(|j| format!("{}({}/{})", j.name, j.kind, j.lane))
+        .collect();
+    let busy = !jobs.is_empty();
+    let cpu_count = std::thread::available_parallelism()
+        .map(|n| n.get())
+        .unwrap_or(1);
+    let host = std::env::var("HOSTNAME")
+        .or_else(|_| std::env::var("COMPUTERNAME"))
+        .unwrap_or_else(|_| "local".to_owned());
+
+    NodeStatus {
+        name: "local".to_owned(),
+        device: host,
+        os: std::env::consts::OS.to_owned(),
+        online: true,
+        cpu_count,
+        ram_total_mib,
+        ram_free_mib,
+        busy,
+        cpu_busy: busy,
+        cpu_slots_used: usize::from(busy),
+        cpu_slots_total: 1,
+        queued_jobs: 0,
+        active_jobs: active_names,
+        gpu_name: None,
+        vram_free_mib: None,
+        vram_total_mib: None,
+        error: None,
+    }
+}
+
+async fn probe_remote_node(worker: &WorkerConfig, online_hint: bool) -> NodeStatus {
+    if !online_hint {
+        return NodeStatus {
+            name: worker.name.clone(),
+            device: worker.device.clone(),
+            os: worker.os.clone(),
+            online: false,
+            cpu_count: 0,
+            ram_total_mib: None,
+            ram_free_mib: None,
+            busy: false,
+            cpu_busy: false,
+            cpu_slots_used: 0,
+            cpu_slots_total: worker.cpu_slots,
+            queued_jobs: 0,
+            active_jobs: Vec::new(),
+            gpu_name: None,
+            vram_free_mib: None,
+            vram_total_mib: None,
+            error: Some("offline".to_owned()),
+        };
+    }
+
+    let cl = current_exe_or_cl();
+    let probe_cmd = if worker.uses_worker_script && worker.os.eq_ignore_ascii_case("windows") {
+        r#"py -3 "%USERPROFILE%\.local\bin\render-worker.py" status"#.to_owned()
+    } else if worker.uses_worker_script {
+        "python3 ~/.local/bin/render-worker.py status".to_owned()
+    } else {
+        "echo __ONLINE__".to_owned()
+    };
+
+    let res = tokio::time::timeout(
+        std::time::Duration::from_secs(12),
+        Command::new(&cl)
+            .args(["run", "--via", "auto", &worker.device, &probe_cmd])
+            .stdin(Stdio::null())
+            .output(),
+    )
+    .await;
+
+    let Ok(Ok(output)) = res else {
+        return NodeStatus {
+            name: worker.name.clone(),
+            device: worker.device.clone(),
+            os: worker.os.clone(),
+            online: false,
+            cpu_count: 0,
+            ram_total_mib: None,
+            ram_free_mib: None,
+            busy: false,
+            cpu_busy: false,
+            cpu_slots_used: 0,
+            cpu_slots_total: worker.cpu_slots,
+            queued_jobs: 0,
+            active_jobs: Vec::new(),
+            gpu_name: None,
+            vram_free_mib: None,
+            vram_total_mib: None,
+            error: Some("probe timed out or failed".to_owned()),
+        };
+    };
+
+    if !output.status.success() {
+        return NodeStatus {
+            name: worker.name.clone(),
+            device: worker.device.clone(),
+            os: worker.os.clone(),
+            online: true,
+            cpu_count: 0,
+            ram_total_mib: None,
+            ram_free_mib: None,
+            busy: false,
+            cpu_busy: false,
+            cpu_slots_used: 0,
+            cpu_slots_total: worker.cpu_slots,
+            queued_jobs: 0,
+            active_jobs: Vec::new(),
+            gpu_name: None,
+            vram_free_mib: None,
+            vram_total_mib: None,
+            error: Some(String::from_utf8_lossy(&output.stderr).trim().to_owned()),
+        };
+    }
+
+    if let Ok(doc) = serde_json::from_slice::<serde_json::Value>(&output.stdout) {
+        let gpu = doc.get("gpu");
+        let active_jobs = doc
+            .get("active_jobs")
+            .and_then(|v| v.as_array())
+            .map(|arr| {
+                arr.iter()
+                    .map(|j| {
+                        format!(
+                            "{}({}/{})",
+                            j.get("job").and_then(|x| x.as_str()).unwrap_or("?"),
+                            j.get("kind").and_then(|x| x.as_str()).unwrap_or("?"),
+                            j.get("lane").and_then(|x| x.as_str()).unwrap_or("?")
+                        )
+                    })
+                    .collect()
+            })
+            .unwrap_or_default();
+        return NodeStatus {
+            name: worker.name.clone(),
+            device: worker.device.clone(),
+            os: doc
+                .get("os")
+                .and_then(|v| v.as_str())
+                .unwrap_or(&worker.os)
+                .to_owned(),
+            online: true,
+            cpu_count: doc.get("cpu_count").and_then(|v| v.as_u64()).unwrap_or(0) as usize,
+            ram_total_mib: doc.get("ram_total_mib").and_then(|v| v.as_u64()),
+            ram_free_mib: doc.get("ram_free_mib").and_then(|v| v.as_u64()),
+            busy: doc.get("busy").and_then(|v| v.as_bool()).unwrap_or(false),
+            cpu_busy: doc
+                .get("cpu_busy")
+                .and_then(|v| v.as_bool())
+                .unwrap_or(false),
+            cpu_slots_used: doc
+                .get("cpu_slots_used")
+                .and_then(|v| v.as_u64())
+                .unwrap_or(0) as usize,
+            cpu_slots_total: doc
+                .get("cpu_slots_total")
+                .and_then(|v| v.as_u64())
+                .unwrap_or(worker.cpu_slots as u64) as usize,
+            queued_jobs: doc.get("queued_jobs").and_then(|v| v.as_u64()).unwrap_or(0) as usize,
+            active_jobs,
+            gpu_name: gpu
+                .and_then(|g| g.get("name"))
+                .and_then(|v| v.as_str())
+                .map(str::to_owned),
+            vram_free_mib: gpu
+                .and_then(|g| g.get("vram_free_mib"))
+                .and_then(|v| v.as_u64()),
+            vram_total_mib: gpu
+                .and_then(|g| g.get("vram_total_mib"))
+                .and_then(|v| v.as_u64()),
+            error: None,
+        };
+    }
+
+    NodeStatus {
+        name: worker.name.clone(),
+        device: worker.device.clone(),
+        os: worker.os.clone(),
+        online: true,
+        cpu_count: 0,
+        ram_total_mib: None,
+        ram_free_mib: None,
+        busy: false,
+        cpu_busy: false,
+        cpu_slots_used: 0,
+        cpu_slots_total: worker.cpu_slots,
+        queued_jobs: 0,
+        active_jobs: Vec::new(),
+        gpu_name: None,
+        vram_free_mib: None,
+        vram_total_mib: None,
+        error: None,
+    }
+}
+
+pub async fn gather_status(cfg: &PoolConfig) -> PoolStatus {
+    let local = probe_local_node(cfg);
+    let ts_online: HashMap<String, bool> = match tailnet::status().await {
+        Ok(st) => st
+            .hosts()
+            .map(|n| (n.short_name().to_ascii_lowercase(), n.online))
+            .collect(),
+        Err(_) => HashMap::new(),
+    };
+
+    let mut set = tokio::task::JoinSet::new();
+    for worker in cfg
+        .workers
+        .iter()
+        .filter(|w| w.enabled && !cfg.is_excluded(&w.name))
+    {
+        let w = worker.clone();
+        let online = ts_online
+            .get(&w.device.to_ascii_lowercase())
+            .copied()
+            .unwrap_or(true);
+        set.spawn(async move { probe_remote_node(&w, online).await });
+    }
+    let mut remotes = Vec::new();
+    while let Some(Ok(node)) = set.join_next().await {
+        remotes.push(node);
+    }
+    remotes.sort_by(|a, b| a.name.cmp(&b.name));
+
+    PoolStatus {
+        local,
+        remotes,
+        excluded: cfg.excluded.clone(),
+        mount_local: cfg.mount_local.clone(),
+    }
+}
+
+// ---------------------------------------------------------------------------
+// CLI definitions
+// ---------------------------------------------------------------------------
+
+#[derive(Subcommand)]
+pub enum PoolCommand {
+    /// Show all machines in the compute pool (CPU, RAM, GPU/VRAM, slots, mount, active jobs).
+    Status {
+        /// Output machine-readable JSON.
+        #[arg(long)]
+        json: bool,
+    },
+    /// Run any command on the best machine (`auto`, `local`, or a peer name).
+    Run(PoolRunArgs),
+    /// Dynamic work-stealing fan-out over items, files, globs, or numeric ranges across all pool machines.
+    Map(PoolMapArgs),
+    /// Execute a multi-stage parallel DAG pipeline JSON across all pool machines.
+    Pipeline(PoolPipelineArgs),
+    /// Inspect or update pool configuration (`~/.config/computer-link/pool.json`).
+    Config {
+        /// Exclude a device name from pool scheduling.
+        #[arg(long)]
+        exclude: Option<String>,
+        /// Remove a device name from the exclusion list.
+        #[arg(long)]
+        include: Option<String>,
+        /// Output JSON.
+        #[arg(long)]
+        json: bool,
+    },
+}
+
+#[derive(ClapArgs, Clone)]
+pub struct PoolRunArgs {
+    /// Target machine: auto (default), local, or a peer name (e.g. room-pc).
+    #[arg(long, default_value = "auto")]
+    pub target: String,
+    /// Network route for remote execution and sync: auto, lan, or tailscale.
+    #[arg(long, value_enum, default_value_t = Route::Auto)]
+    pub via: Route,
+    /// Stable job name [A-Za-z0-9._-] for fast incremental remote syncs.
+    #[arg(long)]
+    pub job: Option<String>,
+    /// Local directory to sync into `{in}` (repeatable).
+    #[arg(long = "sync-in")]
+    pub sync_in: Vec<PathBuf>,
+    /// Local file to send into `{in}` (repeatable).
+    #[arg(long = "file")]
+    pub files: Vec<PathBuf>,
+    /// Local directory to pull `{out}` back into.
+    #[arg(long)]
+    pub out: Option<PathBuf>,
+    /// Shared read-only asset dir synced once to `{shared}` (PATH or PATH:NAME).
+    #[arg(long = "shared-dir")]
+    pub shared_dir: Option<String>,
+    /// Working directory on the runner (supports `{in}`, `{out}`, `{work}`, `{shared}`, `{mount}`).
+    #[arg(long)]
+    pub cwd: Option<String>,
+    /// Extra KEY=VALUE environment variable (repeatable).
+    #[arg(long = "env")]
+    pub env: Vec<String>,
+    /// Concurrency lock lane on remote workers.
+    #[arg(long, value_enum, default_value_t = LockMode::Auto)]
+    pub lock: LockMode,
+    /// Allow 2 concurrent low-VRAM GPU jobs on room-pc when >=4.2 GiB VRAM is free.
+    #[arg(long = "gpu-slots", default_value_t = 1, value_parser = clap::value_parser!(u8).range(1..=2))]
+    pub gpu_slots: u8,
+    /// Workload kind tag (compute, build, test, media, render, encode).
+    #[arg(long)]
+    pub kind: Option<String>,
+    /// Pre-warmed remote Python environment (e.g. sci).
+    #[arg(long = "py-env")]
+    pub py_env: Option<String>,
+    /// Ad-hoc Python packages via `uv run --with` (repeatable).
+    #[arg(long = "py-deps")]
+    pub py_deps: Vec<String>,
+    /// Seconds to wait for a busy remote lock.
+    #[arg(long, default_value_t = 300)]
+    pub wait: u64,
+    /// Minimum local free RAM (MiB) required to run locally (protects 0-swap machines).
+    #[arg(long = "local-min-free-mib")]
+    pub local_min_free_mib: Option<u64>,
+    /// Keep ephemeral remote folder after finishing.
+    #[arg(long = "keep-remote")]
+    pub keep_remote: bool,
+    /// Print the chosen target without executing.
+    #[arg(long = "dry-run")]
+    pub dry_run: bool,
+    /// Output machine-readable JSON report.
+    #[arg(long)]
+    pub json: bool,
+    /// Command and arguments (put after `--`).
+    #[arg(required = true, last = true)]
+    pub command: Vec<String>,
+}
+
+#[derive(ClapArgs, Clone)]
+pub struct PoolMapArgs {
+    /// Comma-separated items (repeatable).
+    #[arg(long = "items")]
+    pub items: Vec<String>,
+    /// File with one item per line, or `-` for stdin.
+    #[arg(long = "items-file")]
+    pub items_file: Option<String>,
+    /// Local glob pattern to expand into items (e.g. `./frames/*.png`).
+    #[arg(long = "glob")]
+    pub glob: Option<String>,
+    /// Inclusive numeric range `START..END` or `START..END:STEP` (e.g. `1..32`).
+    #[arg(long = "range")]
+    pub range: Option<String>,
+    /// Number of items grouped per worker invocation.
+    #[arg(long = "chunk-size", default_value_t = 1)]
+    pub chunk_size: usize,
+    /// Also steal chunks on the local machine alongside remote peers (RAM-guarded).
+    #[arg(long)]
+    pub split: bool,
+    /// Max concurrent CPU workers per remote peer.
+    #[arg(long = "room-workers", default_value_t = 2)]
+    pub room_workers: usize,
+    /// Allow 2 concurrent low-VRAM GPU jobs on room-pc when >=4.2 GiB VRAM is free.
+    #[arg(long = "gpu-slots", default_value_t = 1, value_parser = clap::value_parser!(u8).range(1..=2))]
+    pub gpu_slots: u8,
+    /// Concurrency lock lane on remote workers.
+    #[arg(long, value_enum, default_value_t = LockMode::Cpu)]
+    pub lock: LockMode,
+    /// Network route: auto, lan, or tailscale.
+    #[arg(long, value_enum, default_value_t = Route::Auto)]
+    pub via: Route,
+    /// Stable job name [A-Za-z0-9._-] on remote peers.
+    #[arg(long)]
+    pub job: Option<String>,
+    /// Local directory to stage once into `{in}` (repeatable).
+    #[arg(long = "sync-in")]
+    pub sync_in: Vec<PathBuf>,
+    /// Local file to stage once into `{in}` (repeatable).
+    #[arg(long = "file")]
+    pub files: Vec<PathBuf>,
+    /// Local directory to merge per-chunk outputs into.
+    #[arg(long)]
+    pub out: Option<PathBuf>,
+    /// Shared read-only asset dir synced once to `{shared}` (PATH or PATH:NAME).
+    #[arg(long = "shared-dir")]
+    pub shared_dir: Option<String>,
+    /// Working directory on runners.
+    #[arg(long)]
+    pub cwd: Option<String>,
+    /// Extra KEY=VALUE environment variable (repeatable).
+    #[arg(long = "env")]
+    pub env: Vec<String>,
+    /// Workload kind tag.
+    #[arg(long)]
+    pub kind: Option<String>,
+    /// Pre-warmed remote Python environment (e.g. sci).
+    #[arg(long = "py-env")]
+    pub py_env: Option<String>,
+    /// Ad-hoc Python packages via `uv run --with`.
+    #[arg(long = "py-deps")]
+    pub py_deps: Vec<String>,
+    /// Automatic retries per failed chunk.
+    #[arg(long, default_value_t = 0)]
+    pub retries: u32,
+    /// Stop dispatching new chunks after the first chunk failure.
+    #[arg(long = "fail-fast")]
+    pub fail_fast: bool,
+    /// Seconds to wait on remote locks.
+    #[arg(long, default_value_t = 300)]
+    pub wait: u64,
+    /// Pause local worker if free RAM drops below this (MiB).
+    #[arg(long = "local-min-free-mib")]
+    pub local_min_free_mib: Option<u64>,
+    /// Keep ephemeral remote folder after finishing.
+    #[arg(long = "keep-remote")]
+    pub keep_remote: bool,
+    /// Print plan without executing.
+    #[arg(long = "dry-run")]
+    pub dry_run: bool,
+    /// Output machine-readable JSON report.
+    #[arg(long)]
+    pub json: bool,
+    /// Command template (put after `--`; supports `{item}`, `{item_stem}`, `{items_csv}`, `{chunk}`, `{in}`, `{out}`, `{mount}`).
+    #[arg(required = true, last = true)]
+    pub command: Vec<String>,
+}
+
+#[derive(ClapArgs, Clone)]
+pub struct PoolPipelineArgs {
+    /// Path to pipeline JSON file, or `-` to read JSON from stdin.
+    pub file: String,
+    /// Override network route for all tasks.
+    #[arg(long, value_enum)]
+    pub via: Option<Route>,
+    /// Validate DAG and print topological execution plan without running.
+    #[arg(long = "dry-run")]
+    pub dry_run: bool,
+    /// Output machine-readable JSON report.
+    #[arg(long)]
+    pub json: bool,
+}
+
+fn parse_env_pairs(pairs: &[String]) -> Result<HashMap<String, String>> {
+    let mut out = HashMap::new();
+    for pair in pairs {
+        let (k, v) = pair
+            .split_once('=')
+            .with_context(|| format!("invalid --env `{pair}`: expected KEY=VALUE"))?;
+        ensure!(
+            !k.trim().is_empty(),
+            "empty environment variable name in `{pair}`"
+        );
+        out.insert(k.to_owned(), v.to_owned());
+    }
+    Ok(out)
+}
+
+pub async fn main(command: PoolCommand) -> Result<i32> {
+    match command {
+        PoolCommand::Status { json } => cmd_status(json).await,
+        PoolCommand::Run(args) => cmd_run(args).await,
+        PoolCommand::Map(args) => cmd_map(args).await,
+        PoolCommand::Pipeline(args) => cmd_pipeline(args).await,
+        PoolCommand::Config {
+            exclude,
+            include,
+            json,
+        } => cmd_config(exclude, include, json),
+    }
+}
+
+pub async fn cmd_status(as_json: bool) -> Result<i32> {
+    let cfg = PoolConfig::load()?;
+    let st = gather_status(&cfg).await;
+    if as_json {
+        println!("{}", serde_json::to_string_pretty(&st)?);
+        return Ok(0);
+    }
+    println!(
+        "Computer Link Compute Pool (excluded: {})",
+        if st.excluded.is_empty() {
+            "none".to_owned()
+        } else {
+            st.excluded.join(", ")
+        }
+    );
+    if let Some(m) = &st.mount_local {
+        println!("Shared mount: {m} ({{mount}} / $RENDER_MOUNT)");
+    }
+    println!();
+    for node in std::iter::once(&st.local).chain(st.remotes.iter()) {
+        let state = if !node.online {
+            "OFFLINE".to_owned()
+        } else if node.busy {
+            format!(
+                "BUSY (cpu {}/{})",
+                node.cpu_slots_used, node.cpu_slots_total
+            )
+        } else if node.cpu_slots_used > 0 {
+            format!(
+                "READY (cpu {}/{})",
+                node.cpu_slots_used, node.cpu_slots_total
+            )
+        } else {
+            "READY".to_owned()
+        };
+        let ram = match (node.ram_free_mib, node.ram_total_mib) {
+            (Some(f), Some(t)) => format!("{f}/{t} MiB RAM free"),
+            _ => "RAM unknown".to_owned(),
+        };
+        println!(
+            "  {:<10} [{}]  device={} ({}, {}T, {})",
+            node.name, state, node.device, node.os, node.cpu_count, ram
+        );
+        if let Some(gpu) = &node.gpu_name {
+            let vram = match (node.vram_free_mib, node.vram_total_mib) {
+                (Some(f), Some(t)) => format!(" ({f}/{t} MiB VRAM free)"),
+                _ => String::new(),
+            };
+            println!("             GPU: {gpu}{vram}");
+        }
+        if !node.active_jobs.is_empty() || node.queued_jobs > 0 {
+            let q = if node.queued_jobs > 0 {
+                format!(" (+{} queued)", node.queued_jobs)
+            } else {
+                String::new()
+            };
+            println!(
+                "             Jobs: {}{q}",
+                if node.active_jobs.is_empty() {
+                    "none".to_owned()
+                } else {
+                    node.active_jobs.join(", ")
+                }
+            );
+        }
+        if let Some(err) = &node.error {
+            println!("             Error: {err}");
+        }
+    }
+    Ok(0)
+}
+
+pub async fn cmd_run(args: PoolRunArgs) -> Result<i32> {
+    let cfg = PoolConfig::load()?;
+    let env = parse_env_pairs(&args.env)?;
+    let opts = exec::RunOptions {
+        target: args.target,
+        via: args.via,
+        job: args.job,
+        sync_in: args.sync_in,
+        files: args.files,
+        out: args.out,
+        shared_dir: args.shared_dir,
+        cwd: args.cwd,
+        env,
+        lock: args.lock,
+        gpu_slots: args.gpu_slots,
+        kind: args.kind,
+        py_env: args.py_env,
+        py_deps: args.py_deps,
+        wait_secs: args.wait,
+        local_min_free_mib: args.local_min_free_mib.unwrap_or(cfg.local_min_free_mib),
+        keep_remote: args.keep_remote,
+        dry_run: args.dry_run,
+        command: args.command,
+    };
+    let rep = exec::run_single(&cfg, opts).await?;
+    if args.json || args.dry_run {
+        println!("{}", serde_json::to_string_pretty(&rep)?);
+    }
+    Ok(rep.exit_code)
+}
+
+pub async fn cmd_map(args: PoolMapArgs) -> Result<i32> {
+    let cfg = PoolConfig::load()?;
+    let items = exec::expand_item_list(
+        &args.items,
+        args.items_file.as_deref(),
+        args.glob.as_deref(),
+        args.range.as_deref(),
+    )?;
+    let env = parse_env_pairs(&args.env)?;
+    let opts = exec::MapOptions {
+        items,
+        chunk_size: args.chunk_size,
+        split: args.split,
+        room_workers: args.room_workers,
+        gpu_slots: args.gpu_slots,
+        lock: args.lock,
+        via: args.via,
+        job: args.job,
+        sync_in: args.sync_in,
+        files: args.files,
+        out: args.out,
+        shared_dir: args.shared_dir,
+        cwd: args.cwd,
+        env,
+        kind: args.kind,
+        py_env: args.py_env,
+        py_deps: args.py_deps,
+        retries: args.retries,
+        fail_fast: args.fail_fast,
+        wait_secs: args.wait,
+        local_min_free_mib: args.local_min_free_mib.unwrap_or(cfg.local_min_free_mib),
+        keep_remote: args.keep_remote,
+        dry_run: args.dry_run,
+        command: args.command,
+    };
+    let rep = exec::run_map(&cfg, opts).await?;
+    if args.json || args.dry_run {
+        println!("{}", serde_json::to_string_pretty(&rep)?);
+    }
+    Ok(if rep.ok { 0 } else { 1 })
+}
+
+pub async fn cmd_pipeline(args: PoolPipelineArgs) -> Result<i32> {
+    let cfg = PoolConfig::load()?;
+    let raw = if args.file == "-" {
+        use std::io::Read;
+        let mut buf = String::new();
+        std::io::stdin()
+            .read_to_string(&mut buf)
+            .context("could not read pipeline JSON from stdin")?;
+        buf
+    } else {
+        std::fs::read_to_string(&args.file)
+            .with_context(|| format!("could not read pipeline file `{}`", args.file))?
+    };
+    let spec: dag::PipelineSpec =
+        serde_json::from_str(&raw).context("could not parse pipeline JSON")?;
+    let rep = dag::run_pipeline(&cfg, spec, args.dry_run, args.via).await?;
+    if args.json || args.dry_run {
+        println!("{}", serde_json::to_string_pretty(&rep)?);
+    }
+    Ok(if rep.ok { 0 } else { 1 })
+}
+
+fn cmd_config(exclude: Option<String>, include: Option<String>, as_json: bool) -> Result<i32> {
+    let mut cfg = PoolConfig::load()?;
+    let mut changed = false;
+    if let Some(dev) = exclude {
+        let dev = dev.trim().to_owned();
+        if !dev.is_empty() && !cfg.is_excluded(&dev) {
+            cfg.excluded.push(dev);
+            changed = true;
+        }
+    }
+    if let Some(dev) = include {
+        let before = cfg.excluded.len();
+        cfg.excluded.retain(|e| !e.eq_ignore_ascii_case(dev.trim()));
+        if cfg.excluded.len() != before {
+            changed = true;
+        }
+    }
+    if changed {
+        cfg.save()?;
+    }
+    if as_json || !changed {
+        println!("{}", serde_json::to_string_pretty(&cfg)?);
+    } else {
+        println!("Saved {}", PoolConfig::config_path()?.display());
+    }
+    Ok(0)
+}

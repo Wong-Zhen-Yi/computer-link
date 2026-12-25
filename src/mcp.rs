@@ -25,7 +25,7 @@ use serde_json::{Value, json};
 use tokio::sync::oneshot;
 
 use crate::lan::Route;
-use crate::{client, launcher, monitors, proto, sync, transfer};
+use crate::{client, launcher, monitors, pool, proto, sync, transfer};
 
 /// The name agents list the server under.
 pub const NAME: &str = "computer-link";
@@ -58,7 +58,11 @@ SSH on one of the user's devices and returns its exit status and output. On Wind
 GUI launches so they appear on the interactive desktop. launch_app starts a GUI program on a \
 device, preferring Computer Link hosting and falling back to SSH. start_session opens a \
 remote desktop window on this computer that the user watches and controls; the agent cannot see \
-or control the remote screen itself. open_launcher opens the Computer Link app window.";
+or control the remote screen itself. open_launcher opens the Computer Link app window. \
+pool_status inspects the multi-machine compute pool (CPU, RAM, GPU/VRAM, shared mount, active jobs). \
+pool_run runs any command on the best machine (auto, local, or a peer) with optional workspace sync. \
+pool_map fans out any script, test, sweep, media, or render command across both machines in parallel \
+with dynamic work-stealing. pool_pipeline runs a multi-stage parallel DAG pipeline across both machines.";
 
 type Out = Arc<Mutex<std::io::Stdout>>;
 /// How to cancel each tool call still running, by its request ID as JSON.
@@ -617,10 +621,113 @@ fn tools() -> Value {
             "annotations": { "readOnlyHint": true, "openWorldHint": false },
         },
     ]);
+    tools.as_array_mut().unwrap().extend(pool_tools());
     for tool in tools.as_array_mut().into_iter().flatten() {
         tool["inputSchema"]["additionalProperties"] = false.into();
     }
     tools
+}
+
+fn pool_tools() -> Vec<Value> {
+    vec![
+        json!({
+            "name": "pool_status",
+            "title": "Inspect compute pool",
+            "description": "Inspect this computer and all enabled Computer Link compute peers: \
+                CPU threads, free/total RAM, GPU/VRAM, active/queued jobs, shared mount path, \
+                and excluded devices.",
+            "inputSchema": {
+                "type": "object",
+                "properties": {},
+            },
+            "annotations": { "readOnlyHint": true, "openWorldHint": false },
+        }),
+        json!({
+            "name": "pool_run",
+            "title": "Run command on compute pool",
+            "description": "Run any command (script, test suite, build, media job, browser check, \
+                or render) on the best available machine (`auto`, `local`, or a peer name) with \
+                optional workspace sync (`sync_in`, `out`, `shared_dir`) and lock-lane routing.",
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "command": { "type": "array", "items": { "type": "string" }, "minItems": 1 },
+                    "target": { "type": "string", "default": "auto" },
+                    "via": via_schema(),
+                    "job": { "type": "string" },
+                    "sync_in": { "type": "array", "items": { "type": "string" } },
+                    "files": { "type": "array", "items": { "type": "string" } },
+                    "out": { "type": "string" },
+                    "shared_dir": { "type": "string" },
+                    "cwd": { "type": "string" },
+                    "env": { "type": "object", "additionalProperties": { "type": "string" } },
+                    "lock": { "type": "string", "enum": ["auto", "cpu", "gpu", "none"], "default": "auto" },
+                    "gpu_slots": { "type": "integer", "minimum": 1, "maximum": 2, "default": 1 },
+                    "kind": { "type": "string" },
+                    "py_env": { "type": "string" },
+                    "py_deps": { "type": "array", "items": { "type": "string" } },
+                    "dry_run": { "type": "boolean", "default": false },
+                },
+                "required": ["command"],
+            },
+            "annotations": { "readOnlyHint": false, "destructiveHint": false, "idempotentHint": false, "openWorldHint": true },
+        }),
+        json!({
+            "name": "pool_map",
+            "title": "Parallel work-stealing map across machines",
+            "description": "Fan out any command template over items, a file, a glob, or a numeric \
+                range across enabled pool machines using dynamic work-stealing. Supports `{item}`, \
+                `{item_stem}`, `{items_csv}`, `{chunk}`, `{in}`, `{out}`, `{shared}`, `{mount}`.",
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "command": { "type": "array", "items": { "type": "string" }, "minItems": 1 },
+                    "items": { "type": "array", "items": { "type": "string" } },
+                    "items_file": { "type": "string" },
+                    "glob": { "type": "string" },
+                    "range": { "type": "string" },
+                    "chunk_size": { "type": "integer", "minimum": 1, "default": 1 },
+                    "split": { "type": "boolean", "default": true },
+                    "room_workers": { "type": "integer", "minimum": 1, "maximum": 4, "default": 2 },
+                    "gpu_slots": { "type": "integer", "minimum": 1, "maximum": 2, "default": 1 },
+                    "lock": { "type": "string", "enum": ["auto", "cpu", "gpu", "none"], "default": "cpu" },
+                    "via": via_schema(),
+                    "job": { "type": "string" },
+                    "sync_in": { "type": "array", "items": { "type": "string" } },
+                    "files": { "type": "array", "items": { "type": "string" } },
+                    "out": { "type": "string" },
+                    "shared_dir": { "type": "string" },
+                    "cwd": { "type": "string" },
+                    "env": { "type": "object", "additionalProperties": { "type": "string" } },
+                    "kind": { "type": "string" },
+                    "py_env": { "type": "string" },
+                    "py_deps": { "type": "array", "items": { "type": "string" } },
+                    "retries": { "type": "integer", "minimum": 0, "maximum": 5, "default": 0 },
+                    "fail_fast": { "type": "boolean", "default": false },
+                    "dry_run": { "type": "boolean", "default": false },
+                },
+                "required": ["command"],
+            },
+            "annotations": { "readOnlyHint": false, "destructiveHint": false, "idempotentHint": false, "openWorldHint": true },
+        }),
+        json!({
+            "name": "pool_pipeline",
+            "title": "Run parallel DAG pipeline across machines",
+            "description": "Execute a multi-stage parallel DAG pipeline across enabled pool \
+                machines. Each task declares `id`, `cmd`, optional `after` dependencies, and \
+                optional `map`/`map_range`/`map_glob` fan-out.",
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "pipeline": { "type": "object" },
+                    "via": via_schema(),
+                    "dry_run": { "type": "boolean", "default": false },
+                },
+                "required": ["pipeline"],
+            },
+            "annotations": { "readOnlyHint": false, "destructiveHint": false, "idempotentHint": false, "openWorldHint": true },
+        }),
+    ]
 }
 
 async fn call(params: &Value) -> Result<Value, (i64, String)> {
@@ -642,6 +749,10 @@ async fn call(params: &Value) -> Result<Value, (i64, String)> {
         "start_session" => with(args, start_session).await,
         "open_launcher" => parse(args).and_then(|NoArgs {}| open_launcher()),
         "list_monitors" => with(args, list_monitors).await,
+        "pool_status" => with(args, pool_status_tool).await,
+        "pool_run" => with(args, pool_run_tool).await,
+        "pool_map" => with(args, pool_map_tool).await,
+        "pool_pipeline" => with(args, pool_pipeline_tool).await,
         _ => return Err((INVALID_PARAMS, format!("unknown tool `{name}`"))),
     };
     let (text, failed) = match outcome {
@@ -1110,6 +1221,186 @@ fn open_launcher() -> Result<Reply> {
     }
 }
 
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct PoolRunToolArgs {
+    command: Vec<String>,
+    target: Option<String>,
+    via: Option<String>,
+    job: Option<String>,
+    #[serde(default)]
+    sync_in: Vec<PathBuf>,
+    #[serde(default)]
+    files: Vec<PathBuf>,
+    out: Option<PathBuf>,
+    shared_dir: Option<String>,
+    cwd: Option<String>,
+    #[serde(default)]
+    env: HashMap<String, String>,
+    lock: Option<String>,
+    gpu_slots: Option<u8>,
+    kind: Option<String>,
+    py_env: Option<String>,
+    #[serde(default)]
+    py_deps: Vec<String>,
+    #[serde(default)]
+    dry_run: bool,
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct PoolMapToolArgs {
+    command: Vec<String>,
+    #[serde(default)]
+    items: Vec<String>,
+    items_file: Option<String>,
+    glob: Option<String>,
+    range: Option<String>,
+    chunk_size: Option<usize>,
+    split: Option<bool>,
+    room_workers: Option<usize>,
+    gpu_slots: Option<u8>,
+    lock: Option<String>,
+    via: Option<String>,
+    job: Option<String>,
+    #[serde(default)]
+    sync_in: Vec<PathBuf>,
+    #[serde(default)]
+    files: Vec<PathBuf>,
+    out: Option<PathBuf>,
+    shared_dir: Option<String>,
+    cwd: Option<String>,
+    #[serde(default)]
+    env: HashMap<String, String>,
+    kind: Option<String>,
+    py_env: Option<String>,
+    #[serde(default)]
+    py_deps: Vec<String>,
+    #[serde(default)]
+    retries: u32,
+    #[serde(default)]
+    fail_fast: bool,
+    #[serde(default)]
+    dry_run: bool,
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct PoolPipelineToolArgs {
+    pipeline: Value,
+    via: Option<String>,
+    #[serde(default)]
+    dry_run: bool,
+}
+
+async fn pool_status_tool(_args: NoArgs) -> Result<Reply> {
+    let cfg = pool::PoolConfig::load()?;
+    let status = pool::gather_status(&cfg).await;
+    Reply::ok(serde_json::to_string_pretty(&status)?)
+}
+
+async fn pool_run_tool(args: PoolRunToolArgs) -> Result<Reply> {
+    let cfg = pool::PoolConfig::load()?;
+    let via = match args.via.as_deref() {
+        Some(v) => Route::from_arg(v).with_context(|| format!("invalid via `{v}`"))?,
+        None => Route::Auto,
+    };
+    let lock = match args.lock.as_deref() {
+        Some(v) => pool::LockMode::parse(v)?,
+        None => pool::LockMode::Auto,
+    };
+    let opts = pool::exec::RunOptions {
+        target: args.target.unwrap_or_else(|| "auto".to_owned()),
+        via,
+        job: args.job,
+        sync_in: args.sync_in,
+        files: args.files,
+        out: args.out,
+        shared_dir: args.shared_dir,
+        cwd: args.cwd,
+        env: args.env,
+        lock,
+        gpu_slots: args.gpu_slots.unwrap_or(1),
+        kind: args.kind,
+        py_env: args.py_env,
+        py_deps: args.py_deps,
+        wait_secs: 300,
+        local_min_free_mib: cfg.local_min_free_mib,
+        keep_remote: false,
+        dry_run: args.dry_run,
+        command: args.command,
+    };
+    let rep = pool::exec::run_single(&cfg, opts).await?;
+    Ok(Reply {
+        text: serde_json::to_string_pretty(&rep)?,
+        failed: rep.exit_code != 0,
+    })
+}
+
+async fn pool_map_tool(args: PoolMapToolArgs) -> Result<Reply> {
+    let cfg = pool::PoolConfig::load()?;
+    let via = match args.via.as_deref() {
+        Some(v) => Route::from_arg(v).with_context(|| format!("invalid via `{v}`"))?,
+        None => Route::Auto,
+    };
+    let lock = match args.lock.as_deref() {
+        Some(v) => pool::LockMode::parse(v)?,
+        None => pool::LockMode::Cpu,
+    };
+    let items = pool::exec::expand_item_list(
+        &args.items,
+        args.items_file.as_deref(),
+        args.glob.as_deref(),
+        args.range.as_deref(),
+    )?;
+    let opts = pool::exec::MapOptions {
+        items,
+        chunk_size: args.chunk_size.unwrap_or(1),
+        split: args.split.unwrap_or(true),
+        room_workers: args.room_workers.unwrap_or(2),
+        gpu_slots: args.gpu_slots.unwrap_or(1),
+        lock,
+        via,
+        job: args.job,
+        sync_in: args.sync_in,
+        files: args.files,
+        out: args.out,
+        shared_dir: args.shared_dir,
+        cwd: args.cwd,
+        env: args.env,
+        kind: args.kind,
+        py_env: args.py_env,
+        py_deps: args.py_deps,
+        retries: args.retries,
+        fail_fast: args.fail_fast,
+        wait_secs: 300,
+        local_min_free_mib: cfg.local_min_free_mib,
+        keep_remote: false,
+        dry_run: args.dry_run,
+        command: args.command,
+    };
+    let rep = pool::exec::run_map(&cfg, opts).await?;
+    Ok(Reply {
+        text: serde_json::to_string_pretty(&rep)?,
+        failed: !rep.ok,
+    })
+}
+
+async fn pool_pipeline_tool(args: PoolPipelineToolArgs) -> Result<Reply> {
+    let cfg = pool::PoolConfig::load()?;
+    let via = match args.via.as_deref() {
+        Some(v) => Some(Route::from_arg(v).with_context(|| format!("invalid via `{v}`"))?),
+        None => None,
+    };
+    let spec: pool::dag::PipelineSpec =
+        serde_json::from_value(args.pipeline).context("invalid pipeline specification")?;
+    let rep = pool::dag::run_pipeline(&cfg, spec, args.dry_run, via).await?;
+    Ok(Reply {
+        text: serde_json::to_string_pretty(&rep)?,
+        failed: !rep.ok,
+    })
+}
+
 /// Whether `path` is Computer Link, for telling its agent registration
 /// apart from another server with the same name.
 /// Cargo's builds of the library and its tests (`computer_link`, or
@@ -1289,6 +1580,10 @@ mod tests {
                 "start_session",
                 "open_launcher",
                 "list_monitors",
+                "pool_status",
+                "pool_run",
+                "pool_map",
+                "pool_pipeline",
             ]
         );
         for tool in tools.as_array().unwrap() {
