@@ -6,6 +6,7 @@
 
 pub mod dag;
 pub mod exec;
+pub mod jobs;
 
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};
@@ -261,6 +262,14 @@ pub struct NodeStatus {
     pub device: String,
     pub os: String,
     pub online: bool,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub hosting: Option<bool>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub commit: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub route_path: Option<String>,
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub can_wake: bool,
     pub cpu_count: usize,
     pub ram_total_mib: Option<u64>,
     pub ram_free_mib: Option<u64>,
@@ -399,6 +408,10 @@ pub fn probe_local_node(_cfg: &PoolConfig) -> NodeStatus {
         device: host,
         os: std::env::consts::OS.to_owned(),
         online: true,
+        hosting: None,
+        commit: crate::update::commit().map(|c| crate::update::short(c).to_owned()),
+        route_path: Some("local".to_owned()),
+        can_wake: false,
         cpu_count,
         ram_total_mib,
         ram_free_mib,
@@ -415,13 +428,26 @@ pub fn probe_local_node(_cfg: &PoolConfig) -> NodeStatus {
     }
 }
 
-async fn probe_remote_node(worker: &WorkerConfig, online_hint: bool) -> NodeStatus {
-    if !online_hint {
+#[derive(Default, Clone)]
+struct DeviceSurveyHint {
+    online: bool,
+    hosting: Option<bool>,
+    commit: Option<String>,
+    route_path: Option<String>,
+    can_wake: bool,
+}
+
+async fn probe_remote_node(worker: &WorkerConfig, hint: DeviceSurveyHint) -> NodeStatus {
+    if !hint.online {
         return NodeStatus {
             name: worker.name.clone(),
             device: worker.device.clone(),
             os: worker.os.clone(),
             online: false,
+            hosting: hint.hosting,
+            commit: hint.commit,
+            route_path: hint.route_path,
+            can_wake: hint.can_wake,
             cpu_count: 0,
             ram_total_mib: None,
             ram_free_mib: None,
@@ -462,6 +488,10 @@ async fn probe_remote_node(worker: &WorkerConfig, online_hint: bool) -> NodeStat
             device: worker.device.clone(),
             os: worker.os.clone(),
             online: false,
+            hosting: hint.hosting,
+            commit: hint.commit,
+            route_path: hint.route_path,
+            can_wake: hint.can_wake,
             cpu_count: 0,
             ram_total_mib: None,
             ram_free_mib: None,
@@ -484,6 +514,10 @@ async fn probe_remote_node(worker: &WorkerConfig, online_hint: bool) -> NodeStat
             device: worker.device.clone(),
             os: worker.os.clone(),
             online: true,
+            hosting: hint.hosting,
+            commit: hint.commit,
+            route_path: hint.route_path,
+            can_wake: hint.can_wake,
             cpu_count: 0,
             ram_total_mib: None,
             ram_free_mib: None,
@@ -527,6 +561,10 @@ async fn probe_remote_node(worker: &WorkerConfig, online_hint: bool) -> NodeStat
                 .unwrap_or(&worker.os)
                 .to_owned(),
             online: true,
+            hosting: hint.hosting,
+            commit: hint.commit,
+            route_path: hint.route_path,
+            can_wake: hint.can_wake,
             cpu_count: doc.get("cpu_count").and_then(|v| v.as_u64()).unwrap_or(0) as usize,
             ram_total_mib: doc.get("ram_total_mib").and_then(|v| v.as_u64()),
             ram_free_mib: doc.get("ram_free_mib").and_then(|v| v.as_u64()),
@@ -564,6 +602,10 @@ async fn probe_remote_node(worker: &WorkerConfig, online_hint: bool) -> NodeStat
         device: worker.device.clone(),
         os: worker.os.clone(),
         online: true,
+        hosting: hint.hosting,
+        commit: hint.commit,
+        route_path: hint.route_path,
+        can_wake: hint.can_wake,
         cpu_count: 0,
         ram_total_mib: None,
         ram_free_mib: None,
@@ -582,13 +624,58 @@ async fn probe_remote_node(worker: &WorkerConfig, online_hint: bool) -> NodeStat
 
 pub async fn gather_status(cfg: &PoolConfig) -> PoolStatus {
     let local = probe_local_node(cfg);
-    let ts_online: HashMap<String, bool> = match tailnet::status().await {
-        Ok(st) => st
-            .hosts()
-            .map(|n| (n.short_name().to_ascii_lowercase(), n.online))
-            .collect(),
+    let mut hints: HashMap<String, DeviceSurveyHint> = HashMap::new();
+    let ts_ids: HashMap<String, (String, String)> = match tailnet::status().await {
+        Ok(st) => {
+            let mut ids = HashMap::new();
+            for n in st.hosts() {
+                let short = n.short_name().to_ascii_lowercase();
+                let can_wake =
+                    crate::settings::find_saved_wake(&[&n.id, n.dns(), n.short_name()]).is_some();
+                hints.insert(
+                    short.clone(),
+                    DeviceSurveyHint {
+                        online: n.online,
+                        hosting: None,
+                        commit: None,
+                        route_path: None,
+                        can_wake,
+                    },
+                );
+                ids.insert(short, (n.id.clone(), n.dns().to_owned()));
+            }
+            ids
+        }
         Err(_) => HashMap::new(),
     };
+    if let Ok(devices) = crate::client::survey(crate::proto::DEFAULT_PORT).await {
+        for d in devices {
+            let short = d
+                .name
+                .split('.')
+                .next()
+                .unwrap_or(&d.name)
+                .to_ascii_lowercase();
+            let entry = hints
+                .entry(short.clone())
+                .or_insert_with(|| DeviceSurveyHint {
+                    online: d.path != "offline",
+                    ..Default::default()
+                });
+            entry.online = d.path != "offline";
+            entry.hosting = d.app.as_deref().map(|a| a.starts_with("hosting"));
+            entry.commit = d
+                .commit
+                .as_deref()
+                .map(|c| crate::update::short(c).to_owned());
+            entry.route_path = Some(d.path);
+            if !entry.can_wake {
+                let extra_id = ts_ids.get(&short).map(|(id, _)| id.as_str()).unwrap_or("");
+                entry.can_wake =
+                    crate::settings::find_saved_wake(&[extra_id, &d.name, &short]).is_some();
+            }
+        }
+    }
 
     let mut set = tokio::task::JoinSet::new();
     for worker in cfg
@@ -597,11 +684,15 @@ pub async fn gather_status(cfg: &PoolConfig) -> PoolStatus {
         .filter(|w| w.enabled && !cfg.is_excluded(&w.name))
     {
         let w = worker.clone();
-        let online = ts_online
+        let hint = hints
             .get(&w.device.to_ascii_lowercase())
-            .copied()
-            .unwrap_or(true);
-        set.spawn(async move { probe_remote_node(&w, online).await });
+            .cloned()
+            .unwrap_or_else(|| DeviceSurveyHint {
+                online: true,
+                can_wake: crate::settings::find_saved_wake(&[&w.device, &w.name]).is_some(),
+                ..Default::default()
+            });
+        set.spawn(async move { probe_remote_node(&w, hint).await });
     }
     let mut remotes = Vec::new();
     while let Some(Ok(node)) = set.join_next().await {
@@ -631,6 +722,50 @@ pub enum PoolCommand {
     },
     /// Run any command on the best machine (`auto`, `local`, or a peer name).
     Run(PoolRunArgs),
+    /// Submit a detached async command to `auto`, `local`, or a peer (returns immediately with a `run_id`).
+    Submit(PoolRunArgs),
+    /// List active and recent detached pool jobs across local and remote workers.
+    Jobs {
+        #[arg(long, default_value_t = 20)]
+        limit: usize,
+        #[arg(long)]
+        json: bool,
+    },
+    /// Show recent log output for a detached pool `run_id`.
+    Logs {
+        run_id: String,
+        #[arg(long)]
+        target: Option<String>,
+        #[arg(long, default_value_t = 80)]
+        tail: usize,
+        #[arg(long)]
+        json: bool,
+    },
+    /// Wait for a detached pool `run_id` to finish and optionally pull `{out}`.
+    Wait {
+        run_id: String,
+        #[arg(long)]
+        target: Option<String>,
+        #[arg(long)]
+        out: Option<PathBuf>,
+        #[arg(long, value_enum, default_value_t = Route::Auto)]
+        via: Route,
+        #[arg(long, default_value_t = 3600)]
+        timeout: u64,
+        #[arg(long, default_value_t = 2000)]
+        poll_ms: u64,
+        #[arg(long)]
+        json: bool,
+    },
+    /// Cancel a running or queued detached job by `run_id` or `--job` name.
+    Cancel {
+        target: String,
+        #[arg(long)]
+        json: bool,
+    },
+    /// Internal entrypoint used to supervise a detached local job.
+    #[command(hide = true)]
+    RunDetached { spec: PathBuf },
     /// Dynamic work-stealing fan-out over items, files, globs, or numeric ranges across all pool machines.
     Map(PoolMapArgs),
     /// Execute a multi-stage parallel DAG pipeline JSON across all pool machines.
@@ -666,6 +801,12 @@ pub struct PoolRunArgs {
     /// Local file to send into `{in}` (repeatable).
     #[arg(long = "file")]
     pub files: Vec<PathBuf>,
+    /// Extra pattern to exclude when syncing `--sync-in` (repeatable).
+    #[arg(long = "exclude")]
+    pub excludes: Vec<String>,
+    /// Delete remote files missing locally when syncing `--sync-in`.
+    #[arg(long = "sync-delete")]
+    pub sync_delete: bool,
     /// Local directory to pull `{out}` back into.
     #[arg(long)]
     pub out: Option<PathBuf>,
@@ -754,6 +895,12 @@ pub struct PoolMapArgs {
     /// Local file to stage once into `{in}` (repeatable).
     #[arg(long = "file")]
     pub files: Vec<PathBuf>,
+    /// Extra pattern to exclude when syncing `--sync-in` (repeatable).
+    #[arg(long = "exclude")]
+    pub excludes: Vec<String>,
+    /// Delete remote files missing locally when syncing `--sync-in`.
+    #[arg(long = "sync-delete")]
+    pub sync_delete: bool,
     /// Local directory to merge per-chunk outputs into.
     #[arg(long)]
     pub out: Option<PathBuf>,
@@ -835,6 +982,36 @@ pub async fn main(command: PoolCommand) -> Result<i32> {
     match command {
         PoolCommand::Status { json } => cmd_status(json).await,
         PoolCommand::Run(args) => cmd_run(args).await,
+        PoolCommand::Submit(args) => cmd_submit(args).await,
+        PoolCommand::Jobs { limit, json } => cmd_jobs(limit, json).await,
+        PoolCommand::Logs {
+            run_id,
+            target,
+            tail,
+            json,
+        } => cmd_logs(&run_id, target.as_deref(), tail, json).await,
+        PoolCommand::Wait {
+            run_id,
+            target,
+            out,
+            via,
+            timeout,
+            poll_ms,
+            json,
+        } => {
+            cmd_wait(
+                &run_id,
+                target.as_deref(),
+                out.as_deref(),
+                via,
+                timeout,
+                poll_ms,
+                json,
+            )
+            .await
+        }
+        PoolCommand::Cancel { target, json } => cmd_cancel(&target, json).await,
+        PoolCommand::RunDetached { spec } => jobs::run_detached_spec(&spec).await,
         PoolCommand::Map(args) => cmd_map(args).await,
         PoolCommand::Pipeline(args) => cmd_pipeline(args).await,
         PoolCommand::Config {
@@ -926,6 +1103,8 @@ pub async fn cmd_run(args: PoolRunArgs) -> Result<i32> {
         job: args.job,
         sync_in: args.sync_in,
         files: args.files,
+        excludes: args.excludes,
+        sync_delete: args.sync_delete,
         out: args.out,
         shared_dir: args.shared_dir,
         cwd: args.cwd,
@@ -939,6 +1118,7 @@ pub async fn cmd_run(args: PoolRunArgs) -> Result<i32> {
         local_min_free_mib: args.local_min_free_mib.unwrap_or(cfg.local_min_free_mib),
         keep_remote: args.keep_remote,
         dry_run: args.dry_run,
+        capture_output: false,
         command: args.command,
     };
     let rep = exec::run_single(&cfg, opts).await?;
@@ -946,6 +1126,139 @@ pub async fn cmd_run(args: PoolRunArgs) -> Result<i32> {
         println!("{}", serde_json::to_string_pretty(&rep)?);
     }
     Ok(rep.exit_code)
+}
+
+async fn cmd_submit(args: PoolRunArgs) -> Result<i32> {
+    let cfg = PoolConfig::load()?;
+    let env = parse_env_pairs(&args.env)?;
+    let opts = exec::RunOptions {
+        target: args.target,
+        via: args.via,
+        job: args.job,
+        sync_in: args.sync_in,
+        files: args.files,
+        excludes: args.excludes,
+        sync_delete: args.sync_delete,
+        out: args.out,
+        shared_dir: args.shared_dir,
+        cwd: args.cwd,
+        env,
+        lock: args.lock,
+        gpu_slots: args.gpu_slots,
+        kind: args.kind,
+        py_env: args.py_env,
+        py_deps: args.py_deps,
+        wait_secs: args.wait,
+        local_min_free_mib: args.local_min_free_mib.unwrap_or(cfg.local_min_free_mib),
+        keep_remote: true,
+        dry_run: args.dry_run,
+        capture_output: true,
+        command: args.command,
+    };
+    let rep = jobs::submit(&cfg, opts).await?;
+    if args.json {
+        println!("{}", serde_json::to_string_pretty(&rep)?);
+    } else {
+        println!(
+            "Submitted `{}` on {} (run_id={}, upload {:.1}s)\n  Logs:   cl pool logs {}\n  Wait:   cl pool wait {} --out <dir>\n  Cancel: cl pool cancel {}",
+            rep.job, rep.target, rep.run_id, rep.upload_s, rep.run_id, rep.run_id, rep.run_id
+        );
+    }
+    Ok(0)
+}
+
+async fn cmd_jobs(limit: usize, as_json: bool) -> Result<i32> {
+    let cfg = PoolConfig::load()?;
+    let rep = jobs::list_jobs(&cfg, limit).await?;
+    if as_json {
+        println!("{}", serde_json::to_string_pretty(&rep)?);
+        return Ok(0);
+    }
+    println!("=== Active pool jobs ===");
+    if rep.active.is_empty() {
+        println!("  (none)");
+    } else {
+        for j in &rep.active {
+            println!(
+                "  [{}] {}  job={}  status={}  pid={}",
+                j.target,
+                j.run_id,
+                j.job,
+                j.status,
+                j.pid.map_or_else(|| "-".to_owned(), |p| p.to_string())
+            );
+        }
+    }
+    if !rep.recent.is_empty() {
+        println!("\n=== Recent pool jobs ===");
+        for j in &rep.recent {
+            println!(
+                "  {:<30} {:<8} {:<9} exit={}",
+                j.run_id,
+                j.target,
+                j.status,
+                j.exit_code
+                    .map_or_else(|| "-".to_owned(), |c| c.to_string())
+            );
+        }
+    }
+    Ok(0)
+}
+
+async fn cmd_logs(run_id: &str, target: Option<&str>, tail: usize, as_json: bool) -> Result<i32> {
+    let cfg = PoolConfig::load()?;
+    let rep = jobs::job_logs(&cfg, run_id, target, tail).await?;
+    if as_json {
+        println!("{}", serde_json::to_string_pretty(&rep)?);
+    } else {
+        println!("{}", rep.text);
+    }
+    Ok(0)
+}
+
+async fn cmd_wait(
+    run_id: &str,
+    target: Option<&str>,
+    out: Option<&Path>,
+    via: Route,
+    timeout: u64,
+    poll_ms: u64,
+    as_json: bool,
+) -> Result<i32> {
+    let cfg = PoolConfig::load()?;
+    let rep = jobs::wait_job(&cfg, run_id, target, out, via, timeout, poll_ms).await?;
+    if as_json {
+        println!("{}", serde_json::to_string_pretty(&rep)?);
+    } else {
+        println!(
+            "{} on {}: {} (exit={})",
+            rep.run_id,
+            rep.target,
+            rep.status,
+            rep.exit_code
+                .map_or_else(|| "-".to_owned(), |c| c.to_string())
+        );
+    }
+    Ok(if rep.timed_out {
+        124
+    } else {
+        rep.exit_code.unwrap_or(1)
+    })
+}
+
+async fn cmd_cancel(target: &str, as_json: bool) -> Result<i32> {
+    let cfg = PoolConfig::load()?;
+    let rep = jobs::cancel_job(&cfg, target).await?;
+    if as_json {
+        println!("{}", serde_json::to_string_pretty(&rep)?);
+    } else if rep.canceled.is_empty() {
+        println!("No matching active or queued job for `{}`.", rep.target);
+    } else {
+        for (node, ids) in &rep.canceled {
+            println!("Canceled on {node}: {}", ids.join(", "));
+        }
+    }
+    Ok(if rep.canceled.is_empty() { 1 } else { 0 })
 }
 
 pub async fn cmd_map(args: PoolMapArgs) -> Result<i32> {
@@ -968,6 +1281,8 @@ pub async fn cmd_map(args: PoolMapArgs) -> Result<i32> {
         job: args.job,
         sync_in: args.sync_in,
         files: args.files,
+        excludes: args.excludes,
+        sync_delete: args.sync_delete,
         out: args.out,
         shared_dir: args.shared_dir,
         cwd: args.cwd,
@@ -981,6 +1296,7 @@ pub async fn cmd_map(args: PoolMapArgs) -> Result<i32> {
         local_min_free_mib: args.local_min_free_mib.unwrap_or(cfg.local_min_free_mib),
         keep_remote: args.keep_remote,
         dry_run: args.dry_run,
+        capture_output: false,
         command: args.command,
     };
     let rep = exec::run_map(&cfg, opts).await?;
@@ -1005,7 +1321,7 @@ pub async fn cmd_pipeline(args: PoolPipelineArgs) -> Result<i32> {
     };
     let spec: dag::PipelineSpec =
         serde_json::from_str(&raw).context("could not parse pipeline JSON")?;
-    let rep = dag::run_pipeline(&cfg, spec, args.dry_run, args.via).await?;
+    let rep = dag::run_pipeline(&cfg, spec, args.dry_run, args.via, false).await?;
     if args.json || args.dry_run {
         println!("{}", serde_json::to_string_pretty(&rep)?);
     }

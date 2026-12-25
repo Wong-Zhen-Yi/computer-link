@@ -48,21 +48,20 @@ const UNSUPPORTED_PROTOCOL_VERSION: i64 = -32022;
 const SESSION_WAIT: Duration = Duration::from_secs(25);
 
 const INSTRUCTIONS: &str = "Computer Link connects this computer to the user's own \
-devices on their Tailscale tailnet. Call list_devices first to find device names and which ones \
-are hosting. list_monitors lists a device's connected monitors; use screen indexes with \
-start_session's monitor argument. \
-send_files copies local files or folders to a device. get_files downloads files or \
-folders from a device to this computer. sync_folder mirrors a folder to or from \
-a device, copying only what changed. run_command runs a shell command over \
-SSH on one of the user's devices and returns its exit status and output. On Windows it wraps \
-GUI launches so they appear on the interactive desktop. launch_app starts a GUI program on a \
-device, preferring Computer Link hosting and falling back to SSH. start_session opens a \
-remote desktop window on this computer that the user watches and controls; the agent cannot see \
-or control the remote screen itself. open_launcher opens the Computer Link app window. \
-pool_status inspects the multi-machine compute pool (CPU, RAM, GPU/VRAM, shared mount, active jobs). \
-pool_run runs any command on the best machine (auto, local, or a peer) with optional workspace sync. \
-pool_map fans out any script, test, sweep, media, or render command across both machines in parallel \
-with dynamic work-stealing. pool_pipeline runs a multi-stage parallel DAG pipeline across both machines.";
+devices on their Tailscale tailnet (fast direct LAN + Tailscale fallback). \
+In T3 Code, use T3 `delegate_task(environmentId)` / `t3_thread_handoff` for multi-step coding \
+on a linked machine; use Computer Link for what T3 does not do: fast LAN bulk sync \
+(`sync_folder`, `send_files`, `get_files`), lock- and RAM-guarded compute/render offload \
+(`pool_*`), Wake-on-LAN (`wake_device`) when a linked machine is asleep, and interactive GUI \
+launch/desktop (`launch_app`, `start_session`, `list_monitors`). \
+Call `pool_status` first for a one-shot overview of devices, hosting, commit, RAM, GPU/VRAM, \
+locks, shared mount, WoL availability, and active jobs (or `list_devices` for tailnet only). \
+For Windows shell commands with pipes, `$variables`, or quotes, pass `shell: \"powershell\"` \
+(and optional `cwd`) to `run_command` so it uses UTF-16LE `-EncodedCommand`. \
+For jobs longer than ~20 s, prefer `pool_submit` + `pool_logs` / `pool_wait` / `pool_cancel` \
+over blocking loops in `run_command`. `send_files` supports `create_dirs: true`. \
+`start_session` opens a desktop window the user watches and controls; the agent cannot see or \
+control the remote screen itself.";
 
 type Out = Arc<Mutex<std::io::Stdout>>;
 /// How to cancel each tool call still running, by its request ID as JSON.
@@ -242,6 +241,8 @@ async fn handle(message: Value) -> Option<Value> {
         "ping" => Ok(json!({})),
         "tools/list" => Ok(json!({ "tools": tools() })),
         "tools/call" => call(params).await,
+        "resources/list" => Ok(json!({ "resources": [] })),
+        "resources/templates/list" => Ok(json!({ "resourceTemplates": [] })),
         _ => Err((METHOD_NOT_FOUND, format!("unknown method `{method}`"))),
     };
     Some(match result {
@@ -370,9 +371,13 @@ fn tools() -> Value {
                     },
                     "to": {
                         "type": "string",
-                        "description": "Folder on the device to save into, which must exist. \
-                            `~` and relative paths start at its home folder. Defaults to its \
-                            received-files folder.",
+                        "description": "Folder on the device to save into. `~` and relative paths \
+                            start at its home folder. Defaults to its received-files folder. \
+                            Set `create_dirs: true` to create missing folders automatically.",
+                    },
+                    "create_dirs": {
+                        "type": "boolean",
+                        "description": "Create the remote `to` folder over SSH if it does not exist yet.",
                     },
                     "verify": {
                         "type": "boolean",
@@ -497,6 +502,16 @@ fn tools() -> Value {
                 "properties": {
                     "device": device_schema(),
                     "command": { "type": "string", "minLength": 1 },
+                    "cwd": {
+                        "type": "string",
+                        "description": "Optional working directory on the remote device.",
+                    },
+                    "shell": {
+                        "type": "string",
+                        "enum": ["default", "powershell", "cmd", "bash", "sh"],
+                        "description": "Optional remote shell. Use `powershell` on Windows to send \
+                            UTF-16LE `-EncodedCommand` so quotes, pipes, and `$variables` never break.",
+                    },
                     "user": { "type": "string", "description": "Optional SSH login: the account's name on that device. Defaults to the one saved for it in Computer Link's Terminal, or else the SSH client's configured user." },
                     "port": { "type": "integer", "minimum": 1, "maximum": 65535,
                               "description": "Optional SSH port. Defaults to the SSH client's configured port (normally 22)." },
@@ -620,6 +635,47 @@ fn tools() -> Value {
             },
             "annotations": { "readOnlyHint": true, "openWorldHint": false },
         },
+        {
+            "name": "wake_device",
+            "title": "Wake a sleeping computer",
+            "description": "Send a non-destructive Wake-on-LAN magic packet to wake a sleeping \
+                computer (for example, an unreachable T3 Code linked environment). Uses the MAC \
+                address and relay saved in Computer Link's Power dialog when `mac` is omitted, \
+                and can optionally wait until Tailscale reports the device online.",
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "device": {
+                        "type": "string",
+                        "description": "Device name from list_devices / pool_status. Required when \
+                            `mac` is omitted or `wait_online_seconds` is set.",
+                    },
+                    "mac": {
+                        "type": "string",
+                        "description": "Optional MAC address (e.g. 00:11:22:33:44:55). Overrides \
+                            any MAC saved in Computer Link.",
+                    },
+                    "via": {
+                        "type": "string",
+                        "description": "Optional online relay host on the target's LAN. Omit to \
+                            broadcast from this computer (or use the saved relay).",
+                    },
+                    "port": port_schema(),
+                    "wait_online_seconds": {
+                        "type": "integer",
+                        "minimum": 0,
+                        "maximum": 180,
+                        "description": "Optional seconds to wait until Tailscale reports `device` online.",
+                    },
+                },
+            },
+            "annotations": {
+                "readOnlyHint": false,
+                "destructiveHint": false,
+                "idempotentHint": true,
+                "openWorldHint": true,
+            },
+        },
     ]);
     tools.as_array_mut().unwrap().extend(pool_tools());
     for tool in tools.as_array_mut().into_iter().flatten() {
@@ -633,9 +689,9 @@ fn pool_tools() -> Vec<Value> {
         json!({
             "name": "pool_status",
             "title": "Inspect compute pool",
-            "description": "Inspect this computer and all enabled Computer Link compute peers: \
-                CPU threads, free/total RAM, GPU/VRAM, active/queued jobs, shared mount path, \
-                and excluded devices.",
+            "description": "One-shot overview of this computer and all enabled Computer Link compute \
+                peers: hosting state, commit, direct/relay path, Wake-on-LAN availability, CPU threads, \
+                free/total RAM, GPU/VRAM, locks, active/queued jobs, shared mount path, and excluded devices.",
             "inputSchema": {
                 "type": "object",
                 "properties": {},
@@ -645,9 +701,10 @@ fn pool_tools() -> Vec<Value> {
         json!({
             "name": "pool_run",
             "title": "Run command on compute pool",
-            "description": "Run any command (script, test suite, build, media job, browser check, \
-                or render) on the best available machine (`auto`, `local`, or a peer name) with \
-                optional workspace sync (`sync_in`, `out`, `shared_dir`) and lock-lane routing.",
+            "description": "Run a command synchronously on the best available machine (`auto`, `local`, \
+                or a peer name) with optional workspace sync (`sync_in`, `exclude`, `sync_delete`, `out`, \
+                `shared_dir`) and lock-lane routing. Returns exit code, bounded stdout/stderr, and output files. \
+                For jobs longer than ~20 s, prefer `pool_submit` + `pool_wait`.",
             "inputSchema": {
                 "type": "object",
                 "properties": {
@@ -657,6 +714,8 @@ fn pool_tools() -> Vec<Value> {
                     "job": { "type": "string" },
                     "sync_in": { "type": "array", "items": { "type": "string" } },
                     "files": { "type": "array", "items": { "type": "string" } },
+                    "exclude": { "type": "array", "items": { "type": "string" } },
+                    "sync_delete": { "type": "boolean", "default": false },
                     "out": { "type": "string" },
                     "shared_dir": { "type": "string" },
                     "cwd": { "type": "string" },
@@ -671,6 +730,96 @@ fn pool_tools() -> Vec<Value> {
                 "required": ["command"],
             },
             "annotations": { "readOnlyHint": false, "destructiveHint": false, "idempotentHint": false, "openWorldHint": true },
+        }),
+        json!({
+            "name": "pool_submit",
+            "title": "Submit detached async compute job",
+            "description": "Stage inputs and launch a detached background job on `auto`, `local`, or a \
+                pool peer (returns immediately with a `run_id`). Survives SSH drops and tool timeouts; \
+                check progress with `pool_jobs` / `pool_logs`, collect outputs with `pool_wait`, or stop with `pool_cancel`.",
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "command": { "type": "array", "items": { "type": "string" }, "minItems": 1 },
+                    "target": { "type": "string", "default": "auto" },
+                    "via": via_schema(),
+                    "job": { "type": "string" },
+                    "sync_in": { "type": "array", "items": { "type": "string" } },
+                    "files": { "type": "array", "items": { "type": "string" } },
+                    "exclude": { "type": "array", "items": { "type": "string" } },
+                    "sync_delete": { "type": "boolean", "default": false },
+                    "out": { "type": "string" },
+                    "shared_dir": { "type": "string" },
+                    "cwd": { "type": "string" },
+                    "env": { "type": "object", "additionalProperties": { "type": "string" } },
+                    "lock": { "type": "string", "enum": ["auto", "cpu", "gpu", "none"], "default": "auto" },
+                    "gpu_slots": { "type": "integer", "minimum": 1, "maximum": 2, "default": 1 },
+                    "kind": { "type": "string" },
+                    "py_env": { "type": "string" },
+                    "py_deps": { "type": "array", "items": { "type": "string" } },
+                },
+                "required": ["command"],
+            },
+            "annotations": { "readOnlyHint": false, "destructiveHint": false, "idempotentHint": false, "openWorldHint": true },
+        }),
+        json!({
+            "name": "pool_jobs",
+            "title": "List detached pool jobs",
+            "description": "List active and recent detached pool jobs across this computer and online pool peers.",
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "limit": { "type": "integer", "minimum": 1, "maximum": 100, "default": 20 },
+                },
+            },
+            "annotations": { "readOnlyHint": true, "openWorldHint": false },
+        }),
+        json!({
+            "name": "pool_logs",
+            "title": "Read detached pool job logs",
+            "description": "Read the latest bounded log lines for a detached pool job by `run_id`.",
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "run_id": { "type": "string", "minLength": 1 },
+                    "target": { "type": "string", "description": "Optional machine hint (`local` or peer name)." },
+                    "tail": { "type": "integer", "minimum": 1, "maximum": 1000, "default": 80 },
+                },
+                "required": ["run_id"],
+            },
+            "annotations": { "readOnlyHint": true, "openWorldHint": false },
+        }),
+        json!({
+            "name": "pool_wait",
+            "title": "Wait for detached pool job",
+            "description": "Wait up to `timeout_seconds` for a detached `run_id` to finish, optionally \
+                pulling `{out}` into a local folder, and return status, exit code, output files, and log tail.",
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "run_id": { "type": "string", "minLength": 1 },
+                    "target": { "type": "string", "description": "Optional machine hint (`local` or peer name)." },
+                    "out": { "type": "string", "description": "Optional local folder to pull `{out}` into on success." },
+                    "via": via_schema(),
+                    "timeout_seconds": { "type": "integer", "minimum": 1, "maximum": 540, "default": 120 },
+                    "poll_ms": { "type": "integer", "minimum": 200, "maximum": 10000, "default": 2000 },
+                },
+                "required": ["run_id"],
+            },
+            "annotations": { "readOnlyHint": false, "destructiveHint": false, "idempotentHint": true, "openWorldHint": false },
+        }),
+        json!({
+            "name": "pool_cancel",
+            "title": "Cancel detached pool job",
+            "description": "Cancel a running or queued detached pool job by `run_id` or `job` name.",
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "target": { "type": "string", "minLength": 1, "description": "`run_id` or `job` name to cancel." },
+                },
+                "required": ["target"],
+            },
+            "annotations": { "readOnlyHint": false, "destructiveHint": true, "idempotentHint": true, "openWorldHint": false },
         }),
         json!({
             "name": "pool_map",
@@ -695,6 +844,8 @@ fn pool_tools() -> Vec<Value> {
                     "job": { "type": "string" },
                     "sync_in": { "type": "array", "items": { "type": "string" } },
                     "files": { "type": "array", "items": { "type": "string" } },
+                    "exclude": { "type": "array", "items": { "type": "string" } },
+                    "sync_delete": { "type": "boolean", "default": false },
                     "out": { "type": "string" },
                     "shared_dir": { "type": "string" },
                     "cwd": { "type": "string" },
@@ -749,8 +900,14 @@ async fn call(params: &Value) -> Result<Value, (i64, String)> {
         "start_session" => with(args, start_session).await,
         "open_launcher" => parse(args).and_then(|NoArgs {}| open_launcher()),
         "list_monitors" => with(args, list_monitors).await,
+        "wake_device" => with(args, wake_device).await,
         "pool_status" => with(args, pool_status_tool).await,
         "pool_run" => with(args, pool_run_tool).await,
+        "pool_submit" => with(args, pool_submit_tool).await,
+        "pool_jobs" => with(args, pool_jobs_tool).await,
+        "pool_logs" => with(args, pool_logs_tool).await,
+        "pool_wait" => with(args, pool_wait_tool).await,
+        "pool_cancel" => with(args, pool_cancel_tool).await,
         "pool_map" => with(args, pool_map_tool).await,
         "pool_pipeline" => with(args, pool_pipeline_tool).await,
         _ => return Err((INVALID_PARAMS, format!("unknown tool `{name}`"))),
@@ -845,10 +1002,47 @@ struct SendArgs {
     paths: Vec<PathBuf>,
     to: Option<String>,
     #[serde(default)]
+    create_dirs: bool,
+    #[serde(default)]
     verify: bool,
     via: Option<String>,
     #[serde(default = "default_port")]
     port: u16,
+}
+
+async fn ensure_remote_dir_over_ssh(
+    device: &str,
+    remote_dir: &str,
+    via: Option<&str>,
+) -> Result<()> {
+    let os = crate::tailnet::status()
+        .await
+        .ok()
+        .and_then(|st| {
+            st.hosts()
+                .find(|n| n.matches_name(device))
+                .map(|n| n.os.clone())
+        })
+        .or_else(|| crate::lan::saved::find_host(device).map(|h| h.os.clone()))
+        .unwrap_or_else(|| "linux".to_owned());
+    let command = ssh::mkdir_command(&os, remote_dir)?;
+    let reply = ssh::run(ssh::Args {
+        device: device.to_owned(),
+        command,
+        user: None,
+        port: None,
+        via: via.map(str::to_owned),
+        cwd: None,
+        shell: None,
+        timeout_seconds: Some(20),
+    })
+    .await?;
+    ensure!(
+        !reply.failed,
+        "could not create remote folder `{remote_dir}` on {device}: {}",
+        reply.text
+    );
+    Ok(())
 }
 
 async fn send_files(args: SendArgs) -> Result<Reply> {
@@ -880,7 +1074,23 @@ async fn send_files(args: SendArgs) -> Result<Reply> {
     let mut failed = 0;
     if !files.is_empty() {
         let mut target =
-            transfer::Target::connect(&args.device, port, args.to.clone(), route).await?;
+            match transfer::Target::connect(&args.device, port, args.to.clone(), route).await {
+                Ok(target) => target,
+                Err(err)
+                    if args.create_dirs
+                        && args.to.as_deref().is_some_and(|s| !s.trim().is_empty())
+                        && format!("{err:#}").contains("there is no folder") =>
+                {
+                    ensure_remote_dir_over_ssh(
+                        &args.device,
+                        args.to.as_deref().unwrap(),
+                        args.via.as_deref(),
+                    )
+                    .await?;
+                    transfer::Target::connect(&args.device, port, args.to.clone(), route).await?
+                }
+                Err(err) => return Err(err),
+            };
         lines.push(format!(
             "Sending to {} over {}, into {}.",
             target.host, target.via, target.folder
@@ -909,6 +1119,12 @@ async fn send_files(args: SendArgs) -> Result<Reply> {
             }
         }
         target.close().await;
+    }
+    if args.create_dirs
+        && !dirs.is_empty()
+        && let Some(to) = args.to.as_deref().filter(|s| !s.trim().is_empty())
+    {
+        ensure_remote_dir_over_ssh(&args.device, to, args.via.as_deref()).await?;
     }
     for dir in &dirs {
         let remote = sync::remote_subfolder(dir, args.to.as_deref());
@@ -1223,6 +1439,118 @@ fn open_launcher() -> Result<Reply> {
 
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
+struct WakeArgs {
+    device: Option<String>,
+    mac: Option<String>,
+    via: Option<String>,
+    #[serde(default = "default_port")]
+    port: u16,
+    #[serde(default)]
+    wait_online_seconds: u64,
+}
+
+async fn wake_device(args: WakeArgs) -> Result<Reply> {
+    let port = check_port(args.port)?;
+    ensure!(
+        args.wait_online_seconds <= 180,
+        "wait_online_seconds must be between 0 and 180"
+    );
+    let device_name = args
+        .device
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty());
+    ensure!(
+        device_name.is_some() || args.mac.as_deref().is_some_and(|s| !s.trim().is_empty()),
+        "supply either `device` (with a saved MAC in Computer Link) or `mac`"
+    );
+
+    let mut keys: Vec<String> = Vec::new();
+    let mut already_online = false;
+    if let Some(name) = device_name {
+        keys.push(name.to_owned());
+        if let Ok(st) = crate::tailnet::status().await
+            && let Some(node) = st.hosts().find(|n| n.matches_name(name))
+        {
+            already_online = node.online;
+            if !node.id.is_empty() {
+                keys.push(node.id.clone());
+            }
+            if !node.dns().is_empty() {
+                keys.push(node.dns().to_owned());
+            }
+            keys.push(node.short_name().to_owned());
+        }
+    }
+    let key_refs: Vec<&str> = keys.iter().map(String::as_str).collect();
+    let saved = crate::settings::find_saved_wake(&key_refs);
+
+    let mac_str = args
+        .mac
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(str::to_owned)
+        .or_else(|| saved.as_ref().map(|s| s.mac.clone()))
+        .with_context(|| {
+            let label = device_name.unwrap_or("that computer");
+            format!(
+                "Wake-on-LAN isn't set up for {label}. Pass `mac` or save its MAC address \
+                 in Computer Link's Power dialog first."
+            )
+        })?;
+    let mac = crate::power::parse_mac(&mac_str)?;
+    let relay = args
+        .via
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(str::to_owned)
+        .or_else(|| {
+            saved
+                .as_ref()
+                .map(|s| s.relay.trim().to_owned())
+                .filter(|s| !s.is_empty())
+        });
+    let relay_port = saved
+        .as_ref()
+        .map(|s| s.port)
+        .filter(|&p| p != 0)
+        .unwrap_or(port);
+    let message =
+        crate::power::request(relay.as_deref(), relay_port, proto::Power::Wake { mac }).await?;
+
+    let mut online = already_online;
+    if args.wait_online_seconds > 0
+        && let Some(name) = device_name
+        && !online
+    {
+        let deadline = Instant::now() + Duration::from_secs(args.wait_online_seconds);
+        while Instant::now() < deadline {
+            if let Ok(st) = crate::tailnet::status().await
+                && st
+                    .hosts()
+                    .find(|n| n.matches_name(name))
+                    .is_some_and(|n| n.online)
+            {
+                online = true;
+                break;
+            }
+            tokio::time::sleep(Duration::from_secs(2)).await;
+        }
+    }
+
+    Reply::ok(serde_json::to_string_pretty(&json!({
+        "device": device_name,
+        "mac": mac_str,
+        "via": relay,
+        "message": message,
+        "online": online,
+    }))?)
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
 struct PoolRunToolArgs {
     command: Vec<String>,
     target: Option<String>,
@@ -1232,6 +1560,10 @@ struct PoolRunToolArgs {
     sync_in: Vec<PathBuf>,
     #[serde(default)]
     files: Vec<PathBuf>,
+    #[serde(default)]
+    exclude: Vec<String>,
+    #[serde(default)]
+    sync_delete: bool,
     out: Option<PathBuf>,
     shared_dir: Option<String>,
     cwd: Option<String>,
@@ -1245,6 +1577,65 @@ struct PoolRunToolArgs {
     py_deps: Vec<String>,
     #[serde(default)]
     dry_run: bool,
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct PoolSubmitToolArgs {
+    command: Vec<String>,
+    target: Option<String>,
+    via: Option<String>,
+    job: Option<String>,
+    #[serde(default)]
+    sync_in: Vec<PathBuf>,
+    #[serde(default)]
+    files: Vec<PathBuf>,
+    #[serde(default)]
+    exclude: Vec<String>,
+    #[serde(default)]
+    sync_delete: bool,
+    out: Option<PathBuf>,
+    shared_dir: Option<String>,
+    cwd: Option<String>,
+    #[serde(default)]
+    env: HashMap<String, String>,
+    lock: Option<String>,
+    gpu_slots: Option<u8>,
+    kind: Option<String>,
+    py_env: Option<String>,
+    #[serde(default)]
+    py_deps: Vec<String>,
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct PoolJobsToolArgs {
+    limit: Option<usize>,
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct PoolLogsToolArgs {
+    run_id: String,
+    target: Option<String>,
+    tail: Option<usize>,
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct PoolWaitToolArgs {
+    run_id: String,
+    target: Option<String>,
+    out: Option<PathBuf>,
+    via: Option<String>,
+    timeout_seconds: Option<u64>,
+    poll_ms: Option<u64>,
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct PoolCancelToolArgs {
+    target: String,
 }
 
 #[derive(Deserialize)]
@@ -1267,6 +1658,10 @@ struct PoolMapToolArgs {
     sync_in: Vec<PathBuf>,
     #[serde(default)]
     files: Vec<PathBuf>,
+    #[serde(default)]
+    exclude: Vec<String>,
+    #[serde(default)]
+    sync_delete: bool,
     out: Option<PathBuf>,
     shared_dir: Option<String>,
     cwd: Option<String>,
@@ -1315,6 +1710,8 @@ async fn pool_run_tool(args: PoolRunToolArgs) -> Result<Reply> {
         job: args.job,
         sync_in: args.sync_in,
         files: args.files,
+        excludes: args.exclude,
+        sync_delete: args.sync_delete,
         out: args.out,
         shared_dir: args.shared_dir,
         cwd: args.cwd,
@@ -1328,12 +1725,103 @@ async fn pool_run_tool(args: PoolRunToolArgs) -> Result<Reply> {
         local_min_free_mib: cfg.local_min_free_mib,
         keep_remote: false,
         dry_run: args.dry_run,
+        capture_output: true,
         command: args.command,
     };
     let rep = pool::exec::run_single(&cfg, opts).await?;
     Ok(Reply {
         text: serde_json::to_string_pretty(&rep)?,
         failed: rep.exit_code != 0,
+    })
+}
+
+async fn pool_submit_tool(args: PoolSubmitToolArgs) -> Result<Reply> {
+    let cfg = pool::PoolConfig::load()?;
+    let via = match args.via.as_deref() {
+        Some(v) => Route::from_arg(v).with_context(|| format!("invalid via `{v}`"))?,
+        None => Route::Auto,
+    };
+    let lock = match args.lock.as_deref() {
+        Some(v) => pool::LockMode::parse(v)?,
+        None => pool::LockMode::Auto,
+    };
+    let opts = pool::exec::RunOptions {
+        target: args.target.unwrap_or_else(|| "auto".to_owned()),
+        via,
+        job: args.job,
+        sync_in: args.sync_in,
+        files: args.files,
+        excludes: args.exclude,
+        sync_delete: args.sync_delete,
+        out: args.out,
+        shared_dir: args.shared_dir,
+        cwd: args.cwd,
+        env: args.env,
+        lock,
+        gpu_slots: args.gpu_slots.unwrap_or(1),
+        kind: args.kind,
+        py_env: args.py_env,
+        py_deps: args.py_deps,
+        wait_secs: 300,
+        local_min_free_mib: cfg.local_min_free_mib,
+        keep_remote: true,
+        dry_run: false,
+        capture_output: true,
+        command: args.command,
+    };
+    let rep = pool::jobs::submit(&cfg, opts).await?;
+    Reply::ok(serde_json::to_string_pretty(&rep)?)
+}
+
+async fn pool_jobs_tool(args: PoolJobsToolArgs) -> Result<Reply> {
+    let cfg = pool::PoolConfig::load()?;
+    let rep = pool::jobs::list_jobs(&cfg, args.limit.unwrap_or(20)).await?;
+    Reply::ok(serde_json::to_string_pretty(&rep)?)
+}
+
+async fn pool_logs_tool(args: PoolLogsToolArgs) -> Result<Reply> {
+    let cfg = pool::PoolConfig::load()?;
+    let rep = pool::jobs::job_logs(
+        &cfg,
+        &args.run_id,
+        args.target.as_deref(),
+        args.tail.unwrap_or(80).clamp(1, 1000),
+    )
+    .await?;
+    Reply::ok(serde_json::to_string_pretty(&rep)?)
+}
+
+async fn pool_wait_tool(args: PoolWaitToolArgs) -> Result<Reply> {
+    let cfg = pool::PoolConfig::load()?;
+    let via = match args.via.as_deref() {
+        Some(v) => Route::from_arg(v).with_context(|| format!("invalid via `{v}`"))?,
+        None => Route::Auto,
+    };
+    let timeout = args.timeout_seconds.unwrap_or(120).clamp(1, 540);
+    let poll_ms = args.poll_ms.unwrap_or(2000).clamp(200, 10_000);
+    let rep = pool::jobs::wait_job(
+        &cfg,
+        &args.run_id,
+        args.target.as_deref(),
+        args.out.as_deref(),
+        via,
+        timeout,
+        poll_ms,
+    )
+    .await?;
+    let failed = !rep.timed_out && rep.exit_code != Some(0);
+    Ok(Reply {
+        text: serde_json::to_string_pretty(&rep)?,
+        failed,
+    })
+}
+
+async fn pool_cancel_tool(args: PoolCancelToolArgs) -> Result<Reply> {
+    let cfg = pool::PoolConfig::load()?;
+    let rep = pool::jobs::cancel_job(&cfg, &args.target).await?;
+    Ok(Reply {
+        text: serde_json::to_string_pretty(&rep)?,
+        failed: rep.canceled.is_empty(),
     })
 }
 
@@ -1364,6 +1852,8 @@ async fn pool_map_tool(args: PoolMapToolArgs) -> Result<Reply> {
         job: args.job,
         sync_in: args.sync_in,
         files: args.files,
+        excludes: args.exclude,
+        sync_delete: args.sync_delete,
         out: args.out,
         shared_dir: args.shared_dir,
         cwd: args.cwd,
@@ -1377,6 +1867,7 @@ async fn pool_map_tool(args: PoolMapToolArgs) -> Result<Reply> {
         local_min_free_mib: cfg.local_min_free_mib,
         keep_remote: false,
         dry_run: args.dry_run,
+        capture_output: true,
         command: args.command,
     };
     let rep = pool::exec::run_map(&cfg, opts).await?;
@@ -1394,7 +1885,7 @@ async fn pool_pipeline_tool(args: PoolPipelineToolArgs) -> Result<Reply> {
     };
     let spec: pool::dag::PipelineSpec =
         serde_json::from_value(args.pipeline).context("invalid pipeline specification")?;
-    let rep = pool::dag::run_pipeline(&cfg, spec, args.dry_run, via).await?;
+    let rep = pool::dag::run_pipeline(&cfg, spec, args.dry_run, via, true).await?;
     Ok(Reply {
         text: serde_json::to_string_pretty(&rep)?,
         failed: !rep.ok,
@@ -1544,7 +2035,16 @@ mod tests {
     #[test]
     fn unknown_methods_and_tools_are_protocol_errors() {
         let rt = rt();
-        let reply = handle(request(json!("a"), "resources/list", json!({})), &rt).unwrap();
+        let resources = handle(request(json!("r1"), "resources/list", json!({})), &rt).unwrap();
+        assert_eq!(resources["result"]["resources"], json!([]));
+        let templates = handle(
+            request(json!("r2"), "resources/templates/list", json!({})),
+            &rt,
+        )
+        .unwrap();
+        assert_eq!(templates["result"]["resourceTemplates"], json!([]));
+
+        let reply = handle(request(json!("a"), "prompts/list", json!({})), &rt).unwrap();
         assert_eq!(reply["id"], "a");
         assert_eq!(reply["error"]["code"], METHOD_NOT_FOUND);
         let reply = handle(
@@ -1580,8 +2080,14 @@ mod tests {
                 "start_session",
                 "open_launcher",
                 "list_monitors",
+                "wake_device",
                 "pool_status",
                 "pool_run",
+                "pool_submit",
+                "pool_jobs",
+                "pool_logs",
+                "pool_wait",
+                "pool_cancel",
                 "pool_map",
                 "pool_pipeline",
             ]
@@ -1689,6 +2195,22 @@ mod tests {
             reply["result"]["content"][0]["text"],
             "supply a command to run"
         );
+    }
+
+    #[test]
+    fn wake_device_requires_device_or_mac() {
+        let reply = handle(
+            request(
+                json!(8),
+                "tools/call",
+                json!({ "name": "wake_device", "arguments": {} }),
+            ),
+            &rt(),
+        )
+        .unwrap();
+        assert_eq!(reply["result"]["isError"], true);
+        let text = reply["result"]["content"][0]["text"].as_str().unwrap();
+        assert!(text.contains("supply either `device`"), "{text}");
     }
 
     #[test]

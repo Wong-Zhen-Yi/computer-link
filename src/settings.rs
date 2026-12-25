@@ -74,6 +74,57 @@ fn ssh_user_in(saved: &str, device: &str) -> Option<String> {
         .filter(|user| !user.is_empty())
 }
 
+/// Wake-on-LAN settings saved by the launcher's Power dialog (`app.ron`).
+#[derive(Clone, Debug, Deserialize, Serialize, PartialEq, Eq)]
+pub struct SavedWake {
+    pub mac: String,
+    #[serde(default)]
+    pub relay: String,
+    #[serde(default = "default_wake_port")]
+    pub port: u16,
+}
+
+fn default_wake_port() -> u16 {
+    DEFAULT_PORT
+}
+
+/// Reads all saved Wake-on-LAN entries keyed by Tailscale node ID or hostname.
+pub fn saved_wake_map() -> HashMap<String, SavedWake> {
+    let Ok(dir) = data_dir() else {
+        return HashMap::new();
+    };
+    let Ok(bytes) = fs::read(dir.join("app.ron")) else {
+        return HashMap::new();
+    };
+    let Ok(stored) = ron::de::from_bytes::<HashMap<String, String>>(&bytes) else {
+        return HashMap::new();
+    };
+    stored
+        .get("wake_settings")
+        .and_then(|raw| serde_json::from_str(raw).ok())
+        .unwrap_or_default()
+}
+
+/// Finds a saved Wake-on-LAN entry matching any candidate key (node ID, DNS,
+/// short hostname, or requested device name), case-insensitively.
+pub fn find_saved_wake(keys: &[&str]) -> Option<SavedWake> {
+    let map = saved_wake_map();
+    for key in keys {
+        let trimmed = key.trim().trim_end_matches('.');
+        if trimmed.is_empty() {
+            continue;
+        }
+        if let Some((_, entry)) = map
+            .iter()
+            .find(|(k, _)| k.trim_end_matches('.').eq_ignore_ascii_case(trimmed))
+            && crate::power::parse_mac(&entry.mac).is_ok()
+        {
+            return Some(entry.clone());
+        }
+    }
+    None
+}
+
 impl Settings {
     pub fn read() -> Result<Self> {
         let dir = data_dir()?;

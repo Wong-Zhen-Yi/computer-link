@@ -33,6 +33,10 @@ const DEFAULT_EXCLUDES: &[&str] = &[
     ".DS_Store",
 ];
 
+const OUTPUT_HEAD_BYTES: usize = 4 * 1024;
+const OUTPUT_TAIL_BYTES: usize = 12 * 1024;
+const MAX_OUT_FILES: usize = 50;
+
 #[derive(Debug, Clone)]
 pub struct RunOptions {
     pub target: String,
@@ -40,6 +44,8 @@ pub struct RunOptions {
     pub job: Option<String>,
     pub sync_in: Vec<PathBuf>,
     pub files: Vec<PathBuf>,
+    pub excludes: Vec<String>,
+    pub sync_delete: bool,
     pub out: Option<PathBuf>,
     pub shared_dir: Option<String>,
     pub cwd: Option<String>,
@@ -53,6 +59,9 @@ pub struct RunOptions {
     pub local_min_free_mib: u64,
     pub keep_remote: bool,
     pub dry_run: bool,
+    /// When true (MCP mode), capture child stdout/stderr instead of writing to
+    /// this process's stdio stream (which carries JSON-RPC frames).
+    pub capture_output: bool,
     pub command: Vec<String>,
 }
 
@@ -63,6 +72,16 @@ pub struct RunReport {
     pub run_id: String,
     pub exit_code: i32,
     pub elapsed_s: f64,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub stdout: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub stderr: Option<String>,
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub stdout_truncated: bool,
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub stderr_truncated: bool,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub out_files: Vec<String>,
 }
 
 #[derive(Debug, Clone)]
@@ -77,6 +96,8 @@ pub struct MapOptions {
     pub job: Option<String>,
     pub sync_in: Vec<PathBuf>,
     pub files: Vec<PathBuf>,
+    pub excludes: Vec<String>,
+    pub sync_delete: bool,
     pub out: Option<PathBuf>,
     pub shared_dir: Option<String>,
     pub cwd: Option<String>,
@@ -90,6 +111,7 @@ pub struct MapOptions {
     pub local_min_free_mib: u64,
     pub keep_remote: bool,
     pub dry_run: bool,
+    pub capture_output: bool,
     pub command: Vec<String>,
 }
 
@@ -286,7 +308,7 @@ pub fn expand_chunk_tokens(tmpl: &[String], chunk_idx: usize, chunk: &[String]) 
         .collect()
 }
 
-fn validate_job_name(name: &str) -> Result<()> {
+pub(super) fn validate_job_name(name: &str) -> Result<()> {
     ensure!(
         !name.is_empty()
             && name.len() <= 64
@@ -303,7 +325,7 @@ fn validate_job_name(name: &str) -> Result<()> {
     Ok(())
 }
 
-fn short_id() -> String {
+pub(super) fn short_id() -> String {
     let nanos = SystemTime::now()
         .duration_since(UNIX_EPOCH)
         .map(|d| d.as_nanos())
@@ -322,12 +344,24 @@ fn active_jobs_dir() -> Option<PathBuf> {
     )
 }
 
-struct ActiveJobGuard {
+pub(super) struct ActiveJobGuard {
     path: Option<PathBuf>,
 }
 
 impl ActiveJobGuard {
     fn register(run_id: &str, job: &str, kind: &str, lane: &str, pid: u32, cmd: &str) -> Self {
+        Self::register_with_cancel(run_id, job, kind, lane, pid, cmd, None)
+    }
+
+    pub(super) fn register_with_cancel(
+        run_id: &str,
+        job: &str,
+        kind: &str,
+        lane: &str,
+        pid: u32,
+        cmd: &str,
+        cancel_file: Option<&Path>,
+    ) -> Self {
         let Some(dir) = active_jobs_dir() else {
             return Self { path: None };
         };
@@ -339,7 +373,7 @@ impl ActiveJobGuard {
             .duration_since(UNIX_EPOCH)
             .map(|d| d.as_millis() as u64)
             .unwrap_or(0);
-        let payload = json!({
+        let mut payload = json!({
             "run_id": run_id,
             "job": job,
             "kind": kind,
@@ -349,6 +383,9 @@ impl ActiveJobGuard {
             "started_ms": started_ms,
             "cmd": cmd.chars().take(200).collect::<String>(),
         });
+        if let Some(cf) = cancel_file {
+            payload["cancel_file"] = json!(cf.to_string_lossy());
+        }
         if std::fs::write(
             &path,
             serde_json::to_vec_pretty(&payload).unwrap_or_default(),
@@ -370,7 +407,7 @@ impl Drop for ActiveJobGuard {
     }
 }
 
-fn infer_kind(argv: &[String], explicit: Option<&str>) -> String {
+pub(super) fn infer_kind(argv: &[String], explicit: Option<&str>) -> String {
     if let Some(k) = explicit {
         return k.to_owned();
     }
@@ -387,6 +424,68 @@ fn infer_kind(argv: &[String], explicit: Option<&str>) -> String {
         _ => "compute",
     }
     .to_owned()
+}
+
+pub(super) fn bound_output(text: &str) -> (String, bool) {
+    let bytes = text.as_bytes();
+    if bytes.len() <= OUTPUT_HEAD_BYTES + OUTPUT_TAIL_BYTES {
+        return (text.to_owned(), false);
+    }
+    let mut head_end = OUTPUT_HEAD_BYTES.min(bytes.len());
+    while head_end > 0 && !text.is_char_boundary(head_end) {
+        head_end -= 1;
+    }
+    let mut tail_start = bytes.len().saturating_sub(OUTPUT_TAIL_BYTES);
+    while tail_start < bytes.len() && !text.is_char_boundary(tail_start) {
+        tail_start += 1;
+    }
+    let omitted = tail_start.saturating_sub(head_end);
+    (
+        format!(
+            "{}\n[… {omitted} bytes omitted …]\n{}",
+            &text[..head_end],
+            &text[tail_start..]
+        ),
+        true,
+    )
+}
+
+pub(super) fn collect_out_files(dir: &Path) -> Vec<String> {
+    fn walk(base: &Path, cur: &Path, out: &mut Vec<String>) {
+        if out.len() >= MAX_OUT_FILES {
+            return;
+        }
+        let Ok(entries) = std::fs::read_dir(cur) else {
+            return;
+        };
+        let mut paths: Vec<PathBuf> = entries.flatten().map(|e| e.path()).collect();
+        paths.sort();
+        for p in paths {
+            if out.len() >= MAX_OUT_FILES {
+                return;
+            }
+            if p.is_dir() {
+                walk(base, &p, out);
+            } else if let Ok(rel) = p.strip_prefix(base) {
+                out.push(rel.to_string_lossy().replace('\\', "/"));
+            }
+        }
+    }
+    let mut out = Vec::new();
+    if dir.is_dir() {
+        walk(dir, dir, &mut out);
+    }
+    out
+}
+
+pub(super) fn shared_name_from_arg(shared_dir: Option<&str>) -> Option<String> {
+    shared_dir.map(|s| match s.rsplit_once(':') {
+        Some((_, n)) if !Path::new(s).exists() => n.to_owned(),
+        _ => Path::new(s)
+            .file_name()
+            .map(|x| x.to_string_lossy().into_owned())
+            .unwrap_or_else(|| "shared".to_owned()),
+    })
 }
 
 /// Runs a single command on `local`, a specific remote peer, or `auto`.
@@ -413,6 +512,11 @@ pub async fn run_single(cfg: &PoolConfig, opts: RunOptions) -> Result<RunReport>
             run_id,
             exit_code: 0,
             elapsed_s: 0.0,
+            stdout: None,
+            stderr: None,
+            stdout_truncated: false,
+            stderr_truncated: false,
+            out_files: Vec::new(),
         });
     }
 
@@ -427,7 +531,10 @@ pub async fn run_single(cfg: &PoolConfig, opts: RunOptions) -> Result<RunReport>
     }
 }
 
-async fn pick_target_worker(cfg: &PoolConfig, opts: &RunOptions) -> Result<Option<WorkerConfig>> {
+pub(super) async fn pick_target_worker(
+    cfg: &PoolConfig,
+    opts: &RunOptions,
+) -> Result<Option<WorkerConfig>> {
     let req = opts.target.trim();
     if req.eq_ignore_ascii_case("local")
         || req.eq_ignore_ascii_case("ubuntu") && cfg!(target_os = "linux")
@@ -564,18 +671,33 @@ async fn run_local_task(
     }
 
     let kind = infer_kind(&argv, opts.kind.as_deref());
+    cmd.stdout(Stdio::piped()).stderr(Stdio::piped());
     let child = cmd
         .spawn()
         .with_context(|| format!("could not start local command `{}`", argv[0]))?;
     let pid = child.id().unwrap_or(0);
     let _guard = ActiveJobGuard::register(run_id, job_id, &kind, "local", pid, &argv.join(" "));
     let status = child.wait_with_output().await?;
-    if !status.stdout.is_empty() {
-        let _ = std::io::Write::write_all(&mut std::io::stdout(), &status.stdout);
-    }
-    if !status.stderr.is_empty() {
-        let _ = std::io::Write::write_all(&mut std::io::stderr(), &status.stderr);
-    }
+    let (stdout, stdout_truncated, stderr, stderr_truncated) = if opts.capture_output {
+        let out_raw = String::from_utf8_lossy(&status.stdout);
+        let err_raw = String::from_utf8_lossy(&status.stderr);
+        let (out_b, out_t) = bound_output(&out_raw);
+        let (err_b, err_t) = bound_output(&err_raw);
+        (Some(out_b), out_t, Some(err_b), err_t)
+    } else {
+        if !status.stdout.is_empty() {
+            let _ = std::io::Write::write_all(&mut std::io::stdout(), &status.stdout);
+        }
+        if !status.stderr.is_empty() {
+            let _ = std::io::Write::write_all(&mut std::io::stderr(), &status.stderr);
+        }
+        (None, false, None, false)
+    };
+    let out_files = if opts.out.is_some() {
+        collect_out_files(&out_dir)
+    } else {
+        Vec::new()
+    };
 
     Ok(RunReport {
         target: "local".to_owned(),
@@ -583,10 +705,15 @@ async fn run_local_task(
         run_id: run_id.to_owned(),
         exit_code: status.status.code().unwrap_or(1),
         elapsed_s: round2(started.elapsed().as_secs_f64()),
+        stdout,
+        stderr,
+        stdout_truncated,
+        stderr_truncated,
+        out_files,
     })
 }
 
-fn default_local_python() -> String {
+pub(super) fn default_local_python() -> String {
     if cfg!(windows) {
         "python".to_owned()
     } else {
@@ -594,7 +721,11 @@ fn default_local_python() -> String {
     }
 }
 
-fn stage_local_inputs(sync_in: &[PathBuf], files: &[PathBuf], in_dir: &Path) -> Result<()> {
+pub(super) fn stage_local_inputs(
+    sync_in: &[PathBuf],
+    files: &[PathBuf],
+    in_dir: &Path,
+) -> Result<()> {
     for dir in sync_in {
         let abs = dir
             .canonicalize()
@@ -639,7 +770,7 @@ fn link_or_copy(src: &Path, dst: &Path) -> Result<()> {
 }
 
 #[allow(clippy::too_many_arguments)]
-async fn stage_remote_inputs(
+pub(super) async fn stage_remote_inputs(
     cfg: &PoolConfig,
     worker: &WorkerConfig,
     opts: &RunOptions,
@@ -697,7 +828,17 @@ async fn stage_remote_inputs(
             }
         };
         let target_rel = format!("{root}/_shared/{name_s}");
-        run_cl_sync(&cl, &worker.device, &local_s, &target_rel, via, false).await?;
+        run_cl_sync_with_options(
+            &cl,
+            &worker.device,
+            &local_s,
+            &target_rel,
+            via,
+            false,
+            &opts.excludes,
+            false,
+        )
+        .await?;
     }
 
     for dir in &opts.sync_in {
@@ -713,7 +854,17 @@ async fn stage_remote_inputs(
                 .unwrap_or_else(|| "dir".to_owned());
             format!("{remote_job_rel}/in/{name}")
         };
-        run_cl_sync(&cl, &worker.device, &abs, &target_rel, via, false).await?;
+        run_cl_sync_with_options(
+            &cl,
+            &worker.device,
+            &abs,
+            &target_rel,
+            via,
+            false,
+            &opts.excludes,
+            opts.sync_delete,
+        )
+        .await?;
     }
 
     if !opts.files.is_empty() {
@@ -732,19 +883,38 @@ async fn stage_remote_inputs(
             "--via",
             via,
         ]);
-        let st = cmd.status().await?;
-        ensure!(st.success(), "cl send failed for {}", worker.name);
+        let st = cmd.output().await?;
+        ensure!(
+            st.status.success(),
+            "cl send failed for {}: {}",
+            worker.name,
+            String::from_utf8_lossy(&st.stderr).trim()
+        );
     }
     Ok(())
 }
 
-async fn run_cl_sync(
+pub(super) async fn run_cl_sync(
     cl: &Path,
     device: &str,
     local: &Path,
     remote_rel: &str,
     via: &str,
     pull: bool,
+) -> Result<()> {
+    run_cl_sync_with_options(cl, device, local, remote_rel, via, pull, &[], false).await
+}
+
+#[allow(clippy::too_many_arguments)]
+async fn run_cl_sync_with_options(
+    cl: &Path,
+    device: &str,
+    local: &Path,
+    remote_rel: &str,
+    via: &str,
+    pull: bool,
+    extra_excludes: &[String],
+    delete: bool,
 ) -> Result<()> {
     let mut cmd = Command::new(cl);
     cmd.args([
@@ -758,8 +928,16 @@ async fn run_cl_sync(
     if pull {
         cmd.arg("--pull");
     } else {
+        if delete {
+            cmd.arg("--delete");
+        }
         for pat in DEFAULT_EXCLUDES {
             cmd.args(["--exclude", pat]);
+        }
+        for pat in extra_excludes {
+            if !pat.trim().is_empty() {
+                cmd.args(["--exclude", pat.trim()]);
+            }
         }
     }
     let out = cmd.output().await.context("could not start `cl sync`")?;
@@ -807,7 +985,9 @@ async fn run_remote_task(
                 .unwrap_or_else(|| "shared".to_owned()),
         });
 
-    let exit_code = if worker.uses_worker_script {
+    let (exit_code, stdout, stdout_truncated, stderr, stderr_truncated) = if worker
+        .uses_worker_script
+    {
         let spec_name = format!("job.{run_id}.json");
         let spec = json!({
             "job_name": job_id,
@@ -861,11 +1041,7 @@ async fn run_remote_task(
                 r#"python3 ~/.local/bin/render-worker.py exec ~/{remote_job_rel}/{spec_name} --run-id "{run_id}""#
             )
         };
-        let status = Command::new(&cl)
-            .args(["run", "--via", via, &worker.device, &exec_cmd])
-            .status()
-            .await?;
-        status.code().unwrap_or(1)
+        run_cl_remote_command(&cl, via, &worker.device, &exec_cmd, opts.capture_output).await?
     } else {
         // Pure cross-platform fallback for any Linux/macOS Computer Link peer
         // without render-worker.py installed.
@@ -879,13 +1055,10 @@ async fn run_remote_task(
             &out_rel,
             shared_name.as_deref(),
         );
-        let status = Command::new(&cl)
-            .args(["run", "--via", via, &worker.device, &remote_cmd])
-            .status()
-            .await?;
-        status.code().unwrap_or(1)
+        run_cl_remote_command(&cl, via, &worker.device, &remote_cmd, opts.capture_output).await?
     };
 
+    let mut out_files = Vec::new();
     if exit_code == 0
         && let Some(out_dir) = &opts.out
     {
@@ -899,6 +1072,7 @@ async fn run_remote_task(
         } else {
             run_cl_sync(&cl, &worker.device, out_dir, &remote_out_rel, via, true).await?;
         }
+        out_files = collect_out_files(out_dir);
         if let Some(sub) = out_subdir {
             let cleanup = if worker.os.eq_ignore_ascii_case("windows") {
                 let win_sub = sub.replace('/', "\\");
@@ -935,7 +1109,45 @@ async fn run_remote_task(
         run_id: run_id.to_owned(),
         exit_code,
         elapsed_s: round2(started.elapsed().as_secs_f64()),
+        stdout,
+        stderr,
+        stdout_truncated,
+        stderr_truncated,
+        out_files,
     })
+}
+
+async fn run_cl_remote_command(
+    cl: &Path,
+    via: &str,
+    device: &str,
+    remote_cmd: &str,
+    capture_output: bool,
+) -> Result<(i32, Option<String>, bool, Option<String>, bool)> {
+    if capture_output {
+        let out = Command::new(cl)
+            .args(["run", "--via", via, device, remote_cmd])
+            .stdin(Stdio::null())
+            .output()
+            .await?;
+        let out_raw = String::from_utf8_lossy(&out.stdout);
+        let err_raw = String::from_utf8_lossy(&out.stderr);
+        let (out_b, out_t) = bound_output(&out_raw);
+        let (err_b, err_t) = bound_output(&err_raw);
+        Ok((
+            out.status.code().unwrap_or(1),
+            Some(out_b),
+            out_t,
+            Some(err_b),
+            err_t,
+        ))
+    } else {
+        let status = Command::new(cl)
+            .args(["run", "--via", via, device, remote_cmd])
+            .status()
+            .await?;
+        Ok((status.code().unwrap_or(1), None, false, None, false))
+    }
 }
 
 /// Dynamic work-stealing parallel fan-out across remote pool peer(s) and local machine.
@@ -1023,6 +1235,8 @@ pub async fn run_map(cfg: &PoolConfig, opts: MapOptions) -> Result<MapReport> {
         job: Some(job_id.clone()),
         sync_in: opts.sync_in.clone(),
         files: opts.files.clone(),
+        excludes: opts.excludes.clone(),
+        sync_delete: opts.sync_delete,
         out: opts.out.clone(),
         shared_dir: opts.shared_dir.clone(),
         cwd: opts.cwd.clone(),
@@ -1036,6 +1250,7 @@ pub async fn run_map(cfg: &PoolConfig, opts: MapOptions) -> Result<MapReport> {
         local_min_free_mib: opts.local_min_free_mib,
         keep_remote: true,
         dry_run: false,
+        capture_output: opts.capture_output,
         command: opts.command.clone(),
     };
     for (worker, _) in &remote_workers {

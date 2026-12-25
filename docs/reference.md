@@ -1064,20 +1064,30 @@ start the Tailscale VPN, even after you turned it off.
 
 `cl mcp` is a [Model Context Protocol](https://modelcontextprotocol.io) server
 on stdin and stdout. It supports the `2026-07-28` discovery protocol and
-the `initialize` handshake used by older clients. Claude Code and Codex can
-use it to work with your devices.
+the `initialize` handshake used by older clients. Claude Code, Codex, and
+T3 Code can use it to work with your devices.
 
 | Tool | What it does |
 | --- | --- |
 | `list_devices` | Lists your devices, as `cl devices` does |
 | `list_monitors` | Lists connected monitors on this computer or a hosting device, as `cl monitors list` does (optional `device`, `port`) |
-| `send_files` | Sends files or folders to a device, as `cl send` does, with optional `to`, `verify` and `via` |
+| `send_files` | Sends files or folders to a device, as `cl send` does, with optional `to`, `create_dirs`, `verify` and `via` |
 | `get_files` | Downloads files or folders from a device, as `cl get` does, with optional `to` and `via` |
 | `sync_folder` | Syncs a folder to or from a device once, as `cl sync` does, with `direction` (`push` or `pull`), `delete`, `dry_run`, `exclude` and `via` |
-| `run_command` | Runs a non-interactive shell command over SSH on one of your Tailscale computers and returns the exit code, stdout, and stderr. On Windows, GUI-looking launches are started on the interactive desktop |
+| `run_command` | Runs a non-interactive shell command over SSH on one of your Tailscale computers and returns the exit code, stdout, and stderr. Accepts optional `cwd` and `shell` (`default`, `powershell`, `cmd`, `bash`, `sh`; `powershell` uses UTF-16LE `-EncodedCommand` on Windows). On Windows without an explicit `shell`, GUI-looking launches are started on the interactive desktop |
 | `launch_app` | Starts a GUI program on a device (prefers Computer Link hosting; SSH fallback). Prefer this over `run_command` for apps with windows |
 | `start_session` | Opens a desktop session window on this computer, as `cl connect` does, and waits until it connects. You control the session. The agent can't see the remote screen |
 | `open_launcher` | Opens the Computer Link window, or brings it to the front |
+| `wake_device` | Sends a Wake-on-LAN magic packet using saved Power dialog MAC/relay settings (or explicit `mac`/`via`), with optional `wait_online_seconds` — useful for waking sleeping T3 Code linked environments |
+| `pool_status` | One-shot overview of local and remote compute peers: hosting state, commit, direct/relay route, Wake-on-LAN availability, CPU/RAM, GPU/VRAM, locks, shared mount, and active jobs |
+| `pool_run` | Runs a command on the best machine (`auto`, `local`, or peer) with workspace sync (`sync_in`, `exclude`, `sync_delete`, `out`, `shared_dir`), returning exit code, bounded stdout/stderr, and output files |
+| `pool_submit` | Submits a detached async job (`run_id`) to `auto`, `local`, or a peer that survives SSH drops and tool timeouts |
+| `pool_jobs` | Lists active and recent detached pool jobs across local and online remote workers |
+| `pool_logs` | Reads bounded tail log output for a detached `run_id` |
+| `pool_wait` | Waits for a detached `run_id` to finish (up to `timeout_seconds`), optionally pulling `{out}` and returning output files and log tail |
+| `pool_cancel` | Cancels a running or queued detached job by `run_id` or `job` name |
+| `pool_map` | Fans out a command template across pool machines with dynamic work-stealing (`items`, `items_file`, `glob`, `range`, `exclude`, `sync_delete`) |
+| `pool_pipeline` | Executes a multi-stage parallel DAG pipeline across pool machines |
 
 `cl config` registers the server under the name `computer-link` for each agent it finds,
 pointing at the installed program (Linux) or `computer-link.exe` (Windows):
@@ -1087,6 +1097,13 @@ pointing at the installed program (Linux) or `computer-link.exe` (Windows):
 - Codex: an `[mcp_servers.computer-link]` table in `~/.codex/config.toml` (or
   `$CODEX_HOME/config.toml`), with `tool_timeout_sec = 600` so that large
   files have time to send. The rest of the file is kept.
+- T3 Code: read-only status check of `~/.t3/userdata/settings.json` (or
+  `$T3_HOME/userdata/settings.json`). Computer Link never edits T3 Code's live
+  settings file directly; configure or update `computer-link` inside T3 Code
+  (Settings → MCP Servers or `t3_mcp_server_update`). In T3 Code, use T3
+  `delegate_task(environmentId)` for multi-step coding on a linked machine and
+  Computer Link for fast LAN sync, GPU/RAM-guarded `pool_*` offload,
+  `wake_device`, and GUI `launch_app` / `start_session`.
 
 An existing server named `computer-link` that doesn't run Computer Link is left
 alone. To register

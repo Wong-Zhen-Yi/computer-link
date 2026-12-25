@@ -24,10 +24,11 @@ use crate::mcp::{NAME, is_program};
 /// can take to send.
 const CODEX_TOOL_TIMEOUT_SECS: i64 = 600;
 
-#[derive(Clone, Copy)]
+#[derive(Clone, Copy, PartialEq, Eq)]
 pub enum Agent {
     Claude,
     Codex,
+    T3Code,
 }
 
 /// How an agent stands with Computer Link's server.
@@ -72,13 +73,20 @@ impl Entry {
 }
 
 impl Agent {
-    pub const ALL: [Agent; 2] = [Agent::Claude, Agent::Codex];
+    pub const ALL: [Agent; 3] = [Agent::Claude, Agent::Codex, Agent::T3Code];
 
     pub fn name(self) -> &'static str {
         match self {
             Agent::Claude => "Claude Code",
             Agent::Codex => "Codex",
+            Agent::T3Code => "T3 Code",
         }
+    }
+
+    /// True when the host manages its own MCP config file and `cl config`
+    /// should report status without editing that file directly.
+    pub fn is_externally_managed(self) -> bool {
+        matches!(self, Agent::T3Code)
     }
 
     /// The file that holds the registration.
@@ -86,6 +94,7 @@ impl Agent {
         match self {
             Agent::Claude => claude_config(),
             Agent::Codex => Ok(codex_home()?.join("config.toml")),
+            Agent::T3Code => t3_settings_path(),
         }
     }
 
@@ -94,6 +103,7 @@ impl Agent {
         match self {
             Agent::Claude => claude_entry(&self.location()?, name),
             Agent::Codex => codex_entry(&read_optional(&self.location()?)?, name),
+            Agent::T3Code => t3_entry(&self.location()?, name),
         }
     }
 
@@ -101,6 +111,7 @@ impl Agent {
         Ok(match self {
             Agent::Claude => claude_program().is_some(),
             Agent::Codex => codex_program().is_some() || codex_home()?.is_dir(),
+            Agent::T3Code => t3_settings_path()?.is_file() || t3_home()?.is_dir(),
         })
     }
 
@@ -143,6 +154,13 @@ impl Agent {
                     let text = codex_register(&read_optional(&path)?, exe)?;
                     write_atomic(&path, &text)?;
                 }
+                Agent::T3Code => {
+                    bail!(
+                        "T3 Code manages its own MCP config; update `{NAME}` in T3 Code \
+                         (Settings → MCP Servers or `t3_mcp_server_update`) to run `{} mcp`",
+                        exe.display()
+                    );
+                }
             }
         }
         Ok(())
@@ -180,6 +198,7 @@ impl Agent {
                     None => Ok(false),
                 }
             }
+            Agent::T3Code => Ok(false),
         }
     }
 }
@@ -214,6 +233,17 @@ fn codex_home() -> Result<PathBuf> {
         Some(dir) => Ok(dir),
         None => Ok(home()?.join(".codex")),
     }
+}
+
+fn t3_home() -> Result<PathBuf> {
+    match non_empty_env("T3_HOME") {
+        Some(dir) => Ok(dir),
+        None => Ok(home()?.join(".t3")),
+    }
+}
+
+fn t3_settings_path() -> Result<PathBuf> {
+    Ok(t3_home()?.join("userdata").join("settings.json"))
 }
 
 /// The agent's command. npm installs a `.cmd` on Windows, which Rust runs
@@ -301,6 +331,36 @@ fn claude_entry_in(json: &serde_json::Value, name: &str) -> Option<Entry> {
     Some(Entry {
         command: server.get("command")?.as_str()?.to_string(),
         args: server
+            .get("args")
+            .and_then(|a| a.as_array())
+            .map(|a| {
+                a.iter()
+                    .filter_map(|v| v.as_str().map(str::to_string))
+                    .collect()
+            })
+            .unwrap_or_default(),
+    })
+}
+
+fn t3_entry(config: &Path, name: &str) -> Result<Option<Entry>> {
+    let text = read_optional(config)?;
+    if text.trim().is_empty() {
+        return Ok(None);
+    }
+    let json: serde_json::Value = serde_json::from_str(&text)
+        .with_context(|| format!("could not read {}", config.display()))?;
+    Ok(t3_entry_in(&json, name))
+}
+
+fn t3_entry_in(json: &serde_json::Value, name: &str) -> Option<Entry> {
+    let server = json.get("mcpServers")?.get(name)?;
+    if server.get("enabled").and_then(|v| v.as_bool()) == Some(false) {
+        return None;
+    }
+    let source = server.get("transport").unwrap_or(server);
+    Some(Entry {
+        command: source.get("command")?.as_str()?.to_string(),
+        args: source
             .get("args")
             .and_then(|a| a.as_array())
             .map(|a| {
@@ -447,6 +507,40 @@ mod tests {
         );
         // Registering again changes nothing.
         assert_eq!(codex_register(&after, Path::new(EXE)).unwrap(), after);
+    }
+
+    #[test]
+    fn t3_code_entries_are_read_from_userdata_settings() {
+        let enabled: serde_json::Value = serde_json::json!({
+            "mcpServers": {
+                "computer-link": {
+                    "enabled": true,
+                    "transport": {
+                        "type": "stdio",
+                        "command": EXE,
+                        "args": ["mcp"],
+                        "env": []
+                    }
+                }
+            }
+        });
+        let entry = t3_entry_in(&enabled, NAME).unwrap();
+        assert_eq!(entry.command, EXE);
+        assert_eq!(entry.args, ["mcp"]);
+        assert_eq!(
+            Entry::status(Some(entry), Path::new(EXE)),
+            Status::Registered
+        );
+
+        let disabled: serde_json::Value = serde_json::json!({
+            "mcpServers": {
+                "computer-link": {
+                    "enabled": false,
+                    "transport": { "type": "stdio", "command": EXE, "args": ["mcp"] }
+                }
+            }
+        });
+        assert!(t3_entry_in(&disabled, NAME).is_none());
     }
 
     #[test]

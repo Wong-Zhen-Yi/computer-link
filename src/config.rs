@@ -302,8 +302,13 @@ fn agents(setup: &mut Setup, exe: &Path) {
                 continue;
             }
         };
-        if !setup.may_change() {
-            setup.report(Mark::Warning, name, problem);
+        if !setup.may_change() || agent.is_externally_managed() {
+            let note = if agent.is_externally_managed() {
+                format!("{problem}. Update `{}` in {}", crate::mcp::NAME, name)
+            } else {
+                problem
+            };
+            setup.report(Mark::Warning, name, note);
             continue;
         }
         match agent.register(exe) {

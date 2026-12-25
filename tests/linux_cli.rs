@@ -17,10 +17,11 @@ fn cli(home: &Path, program: &str) -> Command {
         .env("XDG_DATA_HOME", home.join("data"))
         .env("XDG_RUNTIME_DIR", home)
         .env("RUST_LOG", "computer_link=info")
-        // `cl config` registers Computer Link with Claude Code and Codex. Keep both
-        // in the temporary home.
+        // `cl config` checks/registers Computer Link with Claude Code, Codex, and T3 Code.
+        // Keep all of them in the temporary home.
         .env_remove("CLAUDE_CONFIG_DIR")
         .env_remove("CODEX_HOME")
+        .env_remove("T3_HOME")
         .env_remove("DISPLAY")
         .env_remove("WAYLAND_DISPLAY")
         .env_remove("WAYLAND_SOCKET");

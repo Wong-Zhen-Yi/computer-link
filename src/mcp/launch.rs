@@ -66,6 +66,8 @@ pub(super) async fn run(args: Args) -> Result<Reply> {
         user: args.user,
         port: None,
         via: None,
+        cwd: None,
+        shell: None,
         timeout_seconds: args.timeout_seconds.or(Some(60)),
     })
     .await?;

@@ -45,6 +45,8 @@ pub(super) struct Args {
     pub(super) user: Option<String>,
     pub(super) port: Option<u16>,
     pub(super) via: Option<String>,
+    pub(super) cwd: Option<String>,
+    pub(super) shell: Option<String>,
     pub(super) timeout_seconds: Option<u64>,
 }
 
@@ -55,7 +57,16 @@ pub(super) async fn run(args: Args) -> Result<Reply> {
         "timeout_seconds must be between 1 and {MAX_TIMEOUT}"
     );
     let via = parse_via(args.via.as_deref())?;
-    let mut remote = Remote::prepare(&args.device, args.command, args.user, args.port, via).await?;
+    let mut remote = Remote::prepare_with_options(
+        &args.device,
+        args.command,
+        args.user,
+        args.port,
+        via,
+        args.cwd.as_deref(),
+        args.shell.as_deref(),
+    )
+    .await?;
     remote.maybe_enable_mux().await;
     let mut ssh = remote.ssh(BATCH);
     #[cfg(windows)]
@@ -189,6 +200,18 @@ impl Remote {
         port: Option<u16>,
         via: Route,
     ) -> Result<Self> {
+        Self::prepare_with_options(device, command, user, port, via, None, None).await
+    }
+
+    async fn prepare_with_options(
+        device: &str,
+        command: String,
+        user: Option<String>,
+        port: Option<u16>,
+        via: Route,
+        cwd: Option<&str>,
+        shell: Option<&str>,
+    ) -> Result<Self> {
         ensure!(!command.trim().is_empty(), "supply a command to run");
         let port = port.map(super::check_port).transpose()?;
         if let Some(user) = &user {
@@ -227,7 +250,9 @@ impl Remote {
         if let Some(user) = &user {
             check_user(user)?;
         }
-        let command = if os.eq_ignore_ascii_case("windows")
+        let command = wrap_remote_command(&os, &command, cwd, shell)?;
+        let command = if shell.is_none()
+            && os.eq_ignore_ascii_case("windows")
             && super::launch::windows_command_looks_like_gui(&command)
         {
             super::launch::windows_interactive_command(&command)
@@ -416,6 +441,169 @@ impl Remote {
             ));
         }
         None
+    }
+}
+
+/// Wraps a remote command with optional `cwd` and explicit `shell`.
+/// On Windows, `shell = "powershell"` uses `-EncodedCommand` (UTF-16LE Base64)
+/// so quotes, pipes, and `$variables` never break under `cmd.exe`.
+pub(super) fn wrap_remote_command(
+    os: &str,
+    command: &str,
+    cwd: Option<&str>,
+    shell: Option<&str>,
+) -> Result<String> {
+    let cwd = cwd.map(str::trim).filter(|s| !s.is_empty());
+    if let Some(dir) = cwd {
+        ensure!(
+            !dir.contains(['\0', '\r', '\n']),
+            "cwd must not contain NUL or newline characters"
+        );
+    }
+    let is_windows = os.eq_ignore_ascii_case("windows");
+    let shell_kind = shell.map(|s| s.trim().to_ascii_lowercase());
+
+    match shell_kind.as_deref() {
+        None | Some("default") => {
+            if let Some(dir) = cwd {
+                if is_windows {
+                    Ok(format!(
+                        "cd /d \"{}\" && {command}",
+                        dir.replace('"', "\"\"")
+                    ))
+                } else {
+                    Ok(format!("cd {} && {command}", posix_quote(dir)))
+                }
+            } else {
+                Ok(command.to_owned())
+            }
+        }
+        Some("powershell") => {
+            let mut script = String::new();
+            if let Some(dir) = cwd {
+                let ps_dir = format!("'{}'", dir.replace('\'', "''"));
+                script.push_str(&format!("Set-Location -LiteralPath {ps_dir}; "));
+            }
+            script.push_str(command);
+            let encoded = encode_powershell_utf16le_base64(&script);
+            let exe = if is_windows { "powershell.exe" } else { "pwsh" };
+            Ok(format!(
+                "{exe} -NoProfile -NonInteractive -EncodedCommand {encoded}"
+            ))
+        }
+        Some("cmd") => {
+            ensure!(
+                is_windows,
+                "shell `cmd` is only supported on Windows targets"
+            );
+            if let Some(dir) = cwd {
+                Ok(format!(
+                    "cd /d \"{}\" && {command}",
+                    dir.replace('"', "\"\"")
+                ))
+            } else {
+                Ok(command.to_owned())
+            }
+        }
+        Some("bash") | Some("sh") => {
+            let bin = shell_kind.as_deref().unwrap();
+            let inner = if let Some(dir) = cwd {
+                format!("cd {} && {command}", posix_quote(dir))
+            } else {
+                command.to_owned()
+            };
+            let flag = if bin == "bash" { "-lc" } else { "-c" };
+            Ok(format!("{bin} {flag} {}", posix_quote(&inner)))
+        }
+        Some(other) => bail!("invalid shell `{other}`: use default, powershell, cmd, bash, or sh"),
+    }
+}
+
+fn posix_quote(value: &str) -> String {
+    if value.is_empty() {
+        return "''".to_owned();
+    }
+    format!("'{}'", value.replace('\'', "'\\''"))
+}
+
+fn encode_powershell_utf16le_base64(script: &str) -> String {
+    let mut bytes = Vec::with_capacity(script.len() * 2);
+    for unit in script.encode_utf16() {
+        bytes.extend_from_slice(&unit.to_le_bytes());
+    }
+    base64_encode(&bytes)
+}
+
+fn base64_encode(input: &[u8]) -> String {
+    const TABLE: &[u8; 64] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
+    let mut out = String::with_capacity(input.len().div_ceil(3) * 4);
+    for chunk in input.chunks(3) {
+        let b0 = u32::from(chunk[0]);
+        let b1 = if chunk.len() > 1 {
+            u32::from(chunk[1])
+        } else {
+            0
+        };
+        let b2 = if chunk.len() > 2 {
+            u32::from(chunk[2])
+        } else {
+            0
+        };
+        let n = (b0 << 16) | (b1 << 8) | b2;
+        out.push(TABLE[((n >> 18) & 0x3f) as usize] as char);
+        out.push(TABLE[((n >> 12) & 0x3f) as usize] as char);
+        out.push(if chunk.len() > 1 {
+            TABLE[((n >> 6) & 0x3f) as usize] as char
+        } else {
+            '='
+        });
+        out.push(if chunk.len() > 2 {
+            TABLE[(n & 0x3f) as usize] as char
+        } else {
+            '='
+        });
+    }
+    out
+}
+
+/// Builds a remote `mkdir` command for `send_files` when `create_dirs` is true.
+pub(super) fn mkdir_command(os: &str, remote_dir: &str) -> Result<String> {
+    let dir = remote_dir.trim();
+    ensure!(!dir.is_empty(), "empty remote destination folder");
+    ensure!(
+        !dir.contains(['\0', '\r', '\n']),
+        "remote destination folder must not contain NUL or newline characters"
+    );
+    if os.eq_ignore_ascii_case("windows") {
+        let normalized =
+            if let Some(rest) = dir.strip_prefix("~/").or_else(|| dir.strip_prefix("~\\")) {
+                format!(r#"%USERPROFILE%\{}"#, rest.replace('/', "\\"))
+            } else if dir == "~" {
+                "%USERPROFILE%".to_owned()
+            } else if dir.contains(':') || dir.starts_with("\\\\") {
+                dir.replace('/', "\\")
+            } else {
+                format!(r#"%USERPROFILE%\{}"#, dir.replace('/', "\\"))
+            };
+        let ps_path = format!("'{}'", normalized.replace('\'', "''"));
+        let script = format!(
+            "$p = [Environment]::ExpandEnvironmentVariables({ps_path}); New-Item -ItemType Directory -Force -Path $p | Out-Null"
+        );
+        Ok(format!(
+            "powershell.exe -NoProfile -NonInteractive -EncodedCommand {}",
+            encode_powershell_utf16le_base64(&script)
+        ))
+    } else {
+        let target = if let Some(rest) = dir.strip_prefix("~/") {
+            format!("\"$HOME\"/{}", posix_quote(rest))
+        } else if dir == "~" {
+            "\"$HOME\"".to_owned()
+        } else if dir.starts_with('/') {
+            posix_quote(dir)
+        } else {
+            format!("\"$HOME\"/{}", posix_quote(dir))
+        };
+        Ok(format!("mkdir -p {target}"))
     }
 }
 
@@ -747,5 +935,40 @@ mod tests {
             .map(|a| a.to_string_lossy().into_owned())
             .collect();
         assert!(direct_args.contains(&"-oControlPath=none".to_owned()));
+    }
+
+    #[test]
+    fn wrap_remote_command_supports_powershell_encoded_and_cwd() {
+        let ps = wrap_remote_command(
+            "windows",
+            r#"Get-ChildItem | Select-Object -First 2"#,
+            Some(r"C:\My Projects\App"),
+            Some("powershell"),
+        )
+        .unwrap();
+        assert!(ps.starts_with("powershell.exe -NoProfile -NonInteractive -EncodedCommand "));
+        let b64 = ps.rsplit_once(' ').unwrap().1;
+        let expected_script = "Set-Location -LiteralPath 'C:\\My Projects\\App'; Get-ChildItem | Select-Object -First 2";
+        assert_eq!(b64, encode_powershell_utf16le_base64(expected_script));
+        // Spot-check standard RFC 4648 base64 vectors.
+        assert_eq!(base64_encode(b""), "");
+        assert_eq!(base64_encode(b"f"), "Zg==");
+        assert_eq!(base64_encode(b"fo"), "Zm8=");
+        assert_eq!(base64_encode(b"foo"), "Zm9v");
+        assert_eq!(base64_encode(b"foobar"), "Zm9vYmFy");
+
+        let unix = wrap_remote_command("linux", "ls -la", Some("/tmp/a b"), Some("bash")).unwrap();
+        assert_eq!(unix, r#"bash -lc 'cd '\''/tmp/a b'\'' && ls -la'"#);
+
+        assert!(wrap_remote_command("linux", "dir", None, Some("cmd")).is_err());
+        assert!(wrap_remote_command("linux", "echo hi", None, Some("fish")).is_err());
+    }
+
+    #[test]
+    fn mkdir_command_handles_windows_and_unix_paths() {
+        let win = mkdir_command("windows", "cl-bench/e2e").unwrap();
+        assert!(win.starts_with("powershell.exe -NoProfile -NonInteractive -EncodedCommand "));
+        let lin = mkdir_command("linux", "~/work/out dir").unwrap();
+        assert_eq!(lin, "mkdir -p \"$HOME\"/'work/out dir'");
     }
 }

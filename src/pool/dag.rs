@@ -23,6 +23,10 @@ pub struct PipelineSpec {
     #[serde(default)]
     pub files: Vec<PathBuf>,
     #[serde(default)]
+    pub excludes: Vec<String>,
+    #[serde(default)]
+    pub sync_delete: bool,
+    #[serde(default)]
     pub out: Option<PathBuf>,
     #[serde(default)]
     pub shared_dir: Option<String>,
@@ -60,6 +64,10 @@ pub struct PipelineTask {
     pub sync_in: Option<Vec<PathBuf>>,
     #[serde(default)]
     pub files: Option<Vec<PathBuf>>,
+    #[serde(default)]
+    pub excludes: Option<Vec<String>>,
+    #[serde(default)]
+    pub sync_delete: Option<bool>,
     #[serde(default)]
     pub out: Option<PathBuf>,
     #[serde(default)]
@@ -220,6 +228,7 @@ pub async fn run_pipeline(
     spec: PipelineSpec,
     dry_run: bool,
     override_via: Option<Route>,
+    capture_output: bool,
 ) -> Result<PipelineReport> {
     let order = validate_dag(&spec)?;
     let started = Instant::now();
@@ -276,6 +285,8 @@ pub async fn run_pipeline(
     let pipeline_name = spec.name.clone();
     let shared_sync_in = spec.sync_in.clone();
     let shared_files = spec.files.clone();
+    let shared_excludes = spec.excludes.clone();
+    let shared_sync_delete = spec.sync_delete;
     let shared_out = spec.out.clone();
     let shared_dir_default = spec.shared_dir.clone();
 
@@ -336,6 +347,8 @@ pub async fn run_pipeline(
             let p_name = pipeline_name.clone();
             let def_sync = shared_sync_in.clone();
             let def_files = shared_files.clone();
+            let def_excludes = shared_excludes.clone();
+            let def_sync_delete = shared_sync_delete;
             let def_out = shared_out.clone();
             let def_shared = shared_dir_default.clone();
             eprintln!("[cl pipeline] Launching `{id}`...");
@@ -347,8 +360,11 @@ pub async fn run_pipeline(
                     default_via,
                     def_sync,
                     def_files,
+                    def_excludes,
+                    def_sync_delete,
                     def_out,
                     def_shared,
+                    capture_output,
                 )
                 .await
             });
@@ -450,8 +466,11 @@ async fn execute_pipeline_task(
     via: Route,
     default_sync_in: Vec<PathBuf>,
     default_files: Vec<PathBuf>,
+    default_excludes: Vec<String>,
+    default_sync_delete: bool,
     default_out: Option<PathBuf>,
     default_shared: Option<String>,
+    capture_output: bool,
 ) -> TaskOutcome {
     let t0 = Instant::now();
     let job_name = pipeline_job_name(pipeline_name, &task.id);
@@ -461,6 +480,8 @@ async fn execute_pipeline_task(
     };
     let sync_in = task.sync_in.clone().unwrap_or(default_sync_in);
     let files = task.files.clone().unwrap_or(default_files);
+    let excludes = task.excludes.clone().unwrap_or(default_excludes);
+    let sync_delete = task.sync_delete.unwrap_or(default_sync_delete);
     let out = task.out.clone().or(default_out);
     let shared_dir = task.shared_dir.clone().or(default_shared);
 
@@ -494,6 +515,8 @@ async fn execute_pipeline_task(
             job: Some(job_name),
             sync_in,
             files,
+            excludes,
+            sync_delete,
             out,
             shared_dir,
             cwd: task.cwd,
@@ -507,6 +530,7 @@ async fn execute_pipeline_task(
             local_min_free_mib: task.local_min_free_mib.unwrap_or(cfg.local_min_free_mib),
             keep_remote: true,
             dry_run: false,
+            capture_output,
             command: task.cmd,
         };
         return match run_map(cfg, opts).await {
@@ -539,6 +563,8 @@ async fn execute_pipeline_task(
         job: Some(job_name),
         sync_in,
         files,
+        excludes,
+        sync_delete,
         out,
         shared_dir,
         cwd: task.cwd,
@@ -552,6 +578,7 @@ async fn execute_pipeline_task(
         local_min_free_mib: task.local_min_free_mib.unwrap_or(cfg.local_min_free_mib),
         keep_remote: true,
         dry_run: false,
+        capture_output,
         command: task.cmd,
     };
     let mut attempts = 0;
@@ -621,6 +648,8 @@ mod tests {
             env: HashMap::new(),
             sync_in: None,
             files: None,
+            excludes: None,
+            sync_delete: None,
             out: None,
             shared_dir: None,
             py_env: None,
@@ -643,6 +672,8 @@ mod tests {
             name: "test".into(),
             sync_in: Vec::new(),
             files: Vec::new(),
+            excludes: Vec::new(),
+            sync_delete: false,
             out: None,
             shared_dir: None,
             via: None,
@@ -719,7 +750,7 @@ mod tests {
             excluded: Vec::new(),
             workers: Vec::new(),
         };
-        let rep = run_pipeline(&cfg, mk_spec(vec![a, b, c]), false, None)
+        let rep = run_pipeline(&cfg, mk_spec(vec![a, b, c]), false, None, true)
             .await
             .expect("pipeline must return a report instead of stalling");
         assert!(!rep.ok);
