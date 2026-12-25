@@ -937,9 +937,11 @@ fn read_waiting_jobs(live_pids: &HashSet<u32>) -> (Vec<WaitingJobInfo>, HashSet<
 /// Computes `(reserved_ram_mib, unmaterialized_ram_mib, reserved_vram_mib, gpu_exclusive_busy)`.
 ///
 /// Unmaterialized RAM = `sum(max(0, reserved - current_rss))` for running jobs
-/// plus full `reserved_ram_mib` for waiting/starting jobs. Subtracting this
-/// from `ram_free_mib` prevents admitting a burst of jobs before earlier ones
-/// finish allocating memory.
+/// plus full `reserved_ram_mib` for starting/admission-waiting jobs. Jobs that
+/// are strictly blocked behind a worker lane lock (`reason == "queued for worker lane"`)
+/// cannot allocate RAM/VRAM until a running job exits and releases the lock, so
+/// they are excluded from active reservations to prevent phantom OOM holds when
+/// a queue builds up.
 pub fn compute_reservations(
     running: &[ManagedJobInfo],
     waiting: &[WaitingJobInfo],
@@ -958,6 +960,9 @@ pub fn compute_reservations(
         }
     }
     for job in waiting {
+        if job.reason == "queued for worker lane" {
+            continue;
+        }
         reserved_ram = reserved_ram.saturating_add(job.reserved_ram_mib);
         unmaterialized_ram = unmaterialized_ram.saturating_add(job.reserved_ram_mib);
         reserved_vram = reserved_vram.saturating_add(job.reserved_vram_mib);
@@ -2026,6 +2031,44 @@ mod tests {
             false,
         );
         assert!(can_admit(&snap, &req, false).is_err());
+    }
+
+    #[test]
+    fn lane_queued_waiting_jobs_do_not_inflate_active_reservations() {
+        let mut r1 = sample_job("r1", "bake-a", "render-offload", 50, 1800, 2560, true);
+        r1.reserved_vram_mib = 3500;
+        let running = vec![r1];
+        let waiting = vec![
+            WaitingJobInfo {
+                run_id: "q1".into(),
+                job: "rebels-game-C".into(),
+                owner: "render-offload".into(),
+                priority: 50,
+                kind: "render".into(),
+                reserved_ram_mib: 2560,
+                reserved_vram_mib: 3500,
+                whole_gpu: false,
+                reason: "queued for worker lane".into(),
+                queued_ms: 1,
+            },
+            WaitingJobInfo {
+                run_id: "q2".into(),
+                job: "unreal".into(),
+                owner: "render-offload".into(),
+                priority: 50,
+                kind: "unreal".into(),
+                reserved_ram_mib: 6144,
+                reserved_vram_mib: 7500,
+                whole_gpu: true,
+                reason: "queued for worker lane".into(),
+                queued_ms: 2,
+            },
+        ];
+        let (reserved, unmat, vram, excl) = compute_reservations(&running, &waiting);
+        assert_eq!(reserved, 2560);
+        assert_eq!(unmat, 2560 - 1800);
+        assert_eq!(vram, 3500);
+        assert!(!excl);
     }
 
     #[test]
