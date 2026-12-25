@@ -46,7 +46,6 @@ const RUN_VALUE: &str = "Computer Link";
 const PIPE_PREFIX: &str = "computer-link";
 const DISABLED: &str = "Turned off in Task Manager's Startup apps";
 /// The process starts without a console window.
-const DETACHED_PROCESS: u32 = 0x0000_0008;
 const ERROR_PIPE_BUSY: i32 = 231;
 
 /// Lock files, the stop marker and the login it applies to.
@@ -502,7 +501,7 @@ pub async fn start() -> Result<()> {
     };
     let mut child = std::process::Command::new(exe)
         .arg("background-host")
-        .creation_flags(DETACHED_PROCESS)
+        .creation_flags(crate::CREATE_NO_WINDOW)
         .stdin(Stdio::null())
         .stdout(Stdio::null())
         .stderr(Stdio::null())
@@ -656,7 +655,7 @@ fn restart_on(exe: &Path, login: bool) -> Result<()> {
         command.arg("--login");
     }
     command
-        .creation_flags(DETACHED_PROCESS)
+        .creation_flags(crate::CREATE_NO_WINDOW)
         .stdin(Stdio::null())
         .stdout(Stdio::null())
         .stderr(Stdio::null())

@@ -24,7 +24,9 @@ use super::exec::{
     shared_name_from_arg, short_id, stage_local_inputs, stage_remote_inputs, validate_job_name,
 };
 use super::guard::{self, JobResources};
-use super::{LockMode, PoolConfig, WorkerConfig, current_exe_or_cl, home_dir, local_memory_mib};
+use super::{
+    LockMode, PoolConfig, WorkerConfig, current_exe_or_cl, hide_window, home_dir, local_memory_mib,
+};
 use crate::lan::Route;
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -230,16 +232,15 @@ fn worker_script_cmd(worker: &WorkerConfig, args: &str) -> String {
 async fn worker_json_call(worker: &WorkerConfig, via: Route, args: &str) -> Result<Value> {
     let cl = current_exe_or_cl();
     let cmd = worker_script_cmd(worker, args);
-    let output = tokio::time::timeout(
-        Duration::from_secs(30),
-        Command::new(&cl)
-            .args(["run", "--via", via.as_arg(), &worker.device, &cmd])
-            .stdin(Stdio::null())
-            .output(),
-    )
-    .await
-    .with_context(|| format!("timed out talking to worker {}", worker.name))?
-    .with_context(|| format!("could not run `cl run` for {}", worker.name))?;
+    let mut call_cmd = Command::new(&cl);
+    hide_window(&mut call_cmd);
+    call_cmd
+        .args(["run", "--via", via.as_arg(), &worker.device, &cmd])
+        .stdin(Stdio::null());
+    let output = tokio::time::timeout(Duration::from_secs(30), call_cmd.output())
+        .await
+        .with_context(|| format!("timed out talking to worker {}", worker.name))?
+        .with_context(|| format!("could not run `cl run` for {}", worker.name))?;
 
     if !output.status.success() {
         let err = String::from_utf8_lossy(&output.stderr);
@@ -344,7 +345,9 @@ async fn submit_remote_worker(
     let spec_path = tmp.path().join(&spec_name);
     fs::write(&spec_path, serde_json::to_vec_pretty(&spec)?)?;
 
-    let send_out = Command::new(&cl)
+    let mut send_cmd = Command::new(&cl);
+    hide_window(&mut send_cmd);
+    let send_out = send_cmd
         .args([
             "send",
             &worker.device,
@@ -474,7 +477,7 @@ fn submit_local(
         .stdin(Stdio::null())
         .stdout(Stdio::null())
         .stderr(Stdio::null());
-    crate::launcher::detach(&mut cmd);
+    crate::launcher::detach_hidden(&mut cmd);
     let child = cmd.spawn().with_context(|| {
         format!(
             "could not launch detached pool worker via {}",
@@ -622,6 +625,7 @@ pub async fn run_detached_spec(spec_path: &Path) -> Result<i32> {
     let (prog, prog_args) =
         guard::wrap_memory_limited_command(&argv, res.memory_limit_mib, &spec.run_id);
     let mut cmd = Command::new(&prog);
+    hide_window(&mut cmd);
     cmd.args(&prog_args)
         .current_dir(&cwd)
         .env("RENDER_IN", &spec.in_dir)
@@ -631,6 +635,9 @@ pub async fn run_detached_spec(spec_path: &Path) -> Result<i32> {
         .env("RENDER_MOUNT", &spec.mount_str)
         .env("CL_POOL_NODE", "local")
         .env("CL_JOB_OWNER", &res.owner)
+        .env("MPLBACKEND", "Agg")
+        .env("QT_QPA_PLATFORM", "offscreen")
+        .env("NO_AT_BRIDGE", "1")
         .stdin(Stdio::null())
         .stdout(Stdio::from(stdout_fh))
         .stderr(Stdio::from(stderr_fh));
@@ -864,14 +871,12 @@ pub async fn job_logs(
     let cl = current_exe_or_cl();
     for worker in matching_workers(cfg, target_hint) {
         let cmd = worker_script_cmd(&worker, &format!(r#"logs "{run_id}" --tail {tail}"#));
-        let out = tokio::time::timeout(
-            Duration::from_secs(20),
-            Command::new(&cl)
-                .args(["run", "--via", "auto", &worker.device, &cmd])
-                .stdin(Stdio::null())
-                .output(),
-        )
-        .await;
+        let mut log_cmd = Command::new(&cl);
+        hide_window(&mut log_cmd);
+        log_cmd
+            .args(["run", "--via", "auto", &worker.device, &cmd])
+            .stdin(Stdio::null());
+        let out = tokio::time::timeout(Duration::from_secs(20), log_cmd.output()).await;
         if let Ok(Ok(res)) = out
             && res.status.success()
         {

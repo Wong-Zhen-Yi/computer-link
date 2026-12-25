@@ -566,8 +566,9 @@ fn tools() -> Value {
                 over SSH. Requires a trusted SSH host key and working non-interactive SSH login. \
                 Returns the exit code, stdout, stderr, and output truncation flags. Use the \
                 remote account's shell syntax. Long output keeps its start and end, and a command \
-                that times out returns what it printed so far. On Windows, commands that look like GUI app \
-                launches are started on the interactive desktop.",
+                that times out returns what it printed so far. Always runs headlessly without \
+                opening windows on the remote desktop; use `launch_app` when you explicitly want \
+                to open a GUI app on the desktop.",
             "inputSchema": {
                 "type": "object",
                 "properties": {

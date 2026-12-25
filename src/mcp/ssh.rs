@@ -144,17 +144,25 @@ pub async fn run_in_terminal(
         BATCH
     };
     remote.maybe_enable_mux().await;
-    let mut status = remote
-        .ssh(options)
-        .env("SSH_ASKPASS_REQUIRE", "never")
+    let mut ssh_cmd = remote.ssh(options);
+    ssh_cmd.env("SSH_ASKPASS_REQUIRE", "never");
+    #[cfg(windows)]
+    if !interactive {
+        ssh_cmd.creation_flags(crate::CREATE_NO_WINDOW);
+    }
+    let mut status = ssh_cmd
         .status()
         .await
         .context("could not start the OpenSSH client (ssh)")?;
     if remote.using_mux() && status.code() == Some(255) {
         remote.disable_mux();
-        status = remote
-            .ssh(options)
-            .env("SSH_ASKPASS_REQUIRE", "never")
+        let mut direct_cmd = remote.ssh(options);
+        direct_cmd.env("SSH_ASKPASS_REQUIRE", "never");
+        #[cfg(windows)]
+        if !interactive {
+            direct_cmd.creation_flags(crate::CREATE_NO_WINDOW);
+        }
+        status = direct_cmd
             .status()
             .await
             .context("could not start the OpenSSH client (ssh)")?;
@@ -250,15 +258,11 @@ impl Remote {
         if let Some(user) = &user {
             check_user(user)?;
         }
+        // Delegated SSH commands (`cl run` and MCP `run_command`) always run
+        // headlessly inside the SSH session and never escalate into a visible
+        // interactive desktop window. Callers that explicitly want a GUI app
+        // on the remote desktop use `launch_app`.
         let command = wrap_remote_command(&os, &command, cwd, shell)?;
-        let command = if shell.is_none()
-            && os.eq_ignore_ascii_case("windows")
-            && super::launch::windows_command_looks_like_gui(&command)
-        {
-            super::launch::windows_interactive_command(&command)
-        } else {
-            command
-        };
         Ok(Self {
             name,
             ip,
@@ -970,5 +974,18 @@ mod tests {
         assert!(win.starts_with("powershell.exe -NoProfile -NonInteractive -EncodedCommand "));
         let lin = mkdir_command("linux", "~/work/out dir").unwrap();
         assert_eq!(lin, "mkdir -p \"$HOME\"/'work/out dir'");
+    }
+
+    #[test]
+    fn delegated_windows_commands_stay_headless_without_schtasks() {
+        for raw in [
+            r#""C:\Program Files\Epic Games\UE_5.9\Engine\Binaries\Win64\UnrealEditor-Cmd.exe" Game.uproject -unattended"#,
+            r#""C:\Apps\blender.exe" -b scene.blend -f 1"#,
+            r#"C:\Tools\worker.exe --run"#,
+        ] {
+            let wrapped = wrap_remote_command("windows", raw, None, None).unwrap();
+            assert_eq!(wrapped, raw);
+            assert!(!wrapped.to_ascii_lowercase().contains("schtasks"));
+        }
     }
 }

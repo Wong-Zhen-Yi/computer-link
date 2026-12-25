@@ -257,6 +257,15 @@ pub fn current_exe_or_cl() -> PathBuf {
     std::env::current_exe().unwrap_or_else(|_| PathBuf::from(crate::COMMAND))
 }
 
+/// Ensures delegated pool helper commands and worker jobs never flash or open
+/// a console window on Windows.
+pub(super) fn hide_window(cmd: &mut Command) {
+    #[cfg(windows)]
+    cmd.creation_flags(crate::CREATE_NO_WINDOW);
+    #[cfg(not(windows))]
+    let _ = cmd;
+}
+
 #[derive(Debug, Clone, Serialize)]
 pub struct NodeStatus {
     pub name: String,
@@ -493,13 +502,12 @@ async fn probe_remote_node(worker: &WorkerConfig, hint: DeviceSurveyHint) -> Nod
         "echo __ONLINE__".to_owned()
     };
 
-    let worker_fut = tokio::time::timeout(
-        std::time::Duration::from_secs(12),
-        Command::new(&cl)
-            .args(["run", "--via", "auto", &worker.device, &probe_cmd])
-            .stdin(Stdio::null())
-            .output(),
-    );
+    let mut probe = Command::new(&cl);
+    hide_window(&mut probe);
+    probe
+        .args(["run", "--via", "auto", &worker.device, &probe_cmd])
+        .stdin(Stdio::null());
+    let worker_fut = tokio::time::timeout(std::time::Duration::from_secs(12), probe.output());
     let (guard_res, res) = tokio::join!(guard_fut, worker_fut);
     let remote_guard = guard_res.ok();
 

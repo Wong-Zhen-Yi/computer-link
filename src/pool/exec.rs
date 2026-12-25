@@ -15,7 +15,7 @@ use tokio::task::JoinSet;
 
 use super::guard::{self, HeavyLockGuard, JobResources, WaitingGuard, WaitingReservation};
 use super::{
-    LockMode, PoolConfig, WorkerConfig, current_exe_or_cl, gather_status, home_dir,
+    LockMode, PoolConfig, WorkerConfig, current_exe_or_cl, gather_status, hide_window, home_dir,
     local_memory_mib, probe_local_node,
 };
 use crate::lan::Route;
@@ -828,6 +828,7 @@ async fn run_local_task(
 
     let (prog, prog_args) = guard::wrap_memory_limited_command(&argv, res.memory_limit_mib, run_id);
     let mut cmd = Command::new(&prog);
+    hide_window(&mut cmd);
     cmd.args(&prog_args)
         .current_dir(&cwd)
         .env("RENDER_IN", &in_dir)
@@ -837,6 +838,9 @@ async fn run_local_task(
         .env("RENDER_MOUNT", &mount_str)
         .env("CL_POOL_NODE", "local")
         .env("CL_JOB_OWNER", &res.owner)
+        .env("MPLBACKEND", "Agg")
+        .env("QT_QPA_PLATFORM", "offscreen")
+        .env("NO_AT_BRIDGE", "1")
         .stdin(Stdio::null());
     for (k, v) in &opts.env {
         cmd.env(k, expand(v));
@@ -997,7 +1001,9 @@ pub(super) async fn stage_remote_inputs(
             "mkdir -p ~/{remote_job_rel}/in ~/{remote_job_rel}/out{shared_part} && echo __MKDIR_OK__"
         )
     };
-    let status = Command::new(&cl)
+    let mut mkdir = Command::new(&cl);
+    hide_window(&mut mkdir);
+    let status = mkdir
         .args(["run", "--via", via, &worker.device, &mkdir_cmd])
         .stdout(Stdio::null())
         .status()
@@ -1063,6 +1069,7 @@ pub(super) async fn stage_remote_inputs(
 
     if !opts.files.is_empty() {
         let mut cmd = Command::new(&cl);
+        hide_window(&mut cmd);
         cmd.args(["send", &worker.device]);
         for f in &opts.files {
             cmd.arg(
@@ -1111,6 +1118,7 @@ async fn run_cl_sync_with_options(
     delete: bool,
 ) -> Result<()> {
     let mut cmd = Command::new(cl);
+    hide_window(&mut cmd);
     cmd.args([
         "sync",
         device,
@@ -1218,7 +1226,9 @@ async fn run_remote_task(
         let tmp = tempfile::Builder::new().prefix("cl-pool-spec-").tempdir()?;
         let spec_path = tmp.path().join(&spec_name);
         std::fs::write(&spec_path, serde_json::to_vec_pretty(&spec)?)?;
-        let send_st = Command::new(&cl)
+        let mut send_cmd = Command::new(&cl);
+        hide_window(&mut send_cmd);
+        let send_st = send_cmd
             .args([
                 "send",
                 &worker.device,
@@ -1287,7 +1297,9 @@ async fn run_remote_task(
             } else {
                 format!("rm -rf ~/{remote_job_rel}/{sub}")
             };
-            let _ = Command::new(&cl)
+            let mut clean_cmd = Command::new(&cl);
+            hide_window(&mut clean_cmd);
+            let _ = clean_cmd
                 .args(["run", "--via", via, &worker.device, &cleanup])
                 .stdout(Stdio::null())
                 .stderr(Stdio::null())
@@ -1302,7 +1314,9 @@ async fn run_remote_task(
         } else {
             format!("rm -rf ~/{remote_job_rel}")
         };
-        let _ = Command::new(&cl)
+        let mut clean_cmd = Command::new(&cl);
+        hide_window(&mut clean_cmd);
+        let _ = clean_cmd
             .args(["run", "--via", via, &worker.device, &cleanup])
             .stdout(Stdio::null())
             .stderr(Stdio::null())
@@ -1331,12 +1345,11 @@ async fn run_cl_remote_command(
     remote_cmd: &str,
     capture_output: bool,
 ) -> Result<(i32, Option<String>, bool, Option<String>, bool)> {
+    let mut cmd = Command::new(cl);
+    hide_window(&mut cmd);
+    cmd.args(["run", "--via", via, device, remote_cmd]);
     if capture_output {
-        let out = Command::new(cl)
-            .args(["run", "--via", via, device, remote_cmd])
-            .stdin(Stdio::null())
-            .output()
-            .await?;
+        let out = cmd.stdin(Stdio::null()).output().await?;
         let out_raw = String::from_utf8_lossy(&out.stdout);
         let err_raw = String::from_utf8_lossy(&out.stderr);
         let (out_b, out_t) = bound_output(&out_raw);
@@ -1349,10 +1362,7 @@ async fn run_cl_remote_command(
             err_t,
         ))
     } else {
-        let status = Command::new(cl)
-            .args(["run", "--via", via, device, remote_cmd])
-            .status()
-            .await?;
+        let status = cmd.status().await?;
         Ok((status.code().unwrap_or(1), None, false, None, false))
     }
 }
@@ -1672,7 +1682,9 @@ pub async fn run_map(cfg: &PoolConfig, opts: MapOptions) -> Result<MapReport> {
             } else {
                 format!("rm -rf ~/{root}/{job_id}")
             };
-            let _ = Command::new(&cl)
+            let mut clean_cmd = Command::new(&cl);
+            hide_window(&mut clean_cmd);
+            let _ = clean_cmd
                 .args(["run", "--via", via, &worker.device, &cleanup])
                 .stdout(Stdio::null())
                 .stderr(Stdio::null())
