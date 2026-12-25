@@ -626,18 +626,61 @@ fn heavy_lock_held_at(path: &Path, explicit_env: bool) -> Option<String> {
     try_acquire_heavy_lock_at(path, explicit_env).err()
 }
 
-/// Lists candidate Cargo target-directory lock files belonging to `repo`
-/// (main checkout, shared T3 worktree target dir, and any linked worktree).
+/// Lock files Cargo holds while it builds into a profile directory. Cargo
+/// keeps them in `<target>/<profile>/`, and in `<target>/<triple>/<profile>/`
+/// for a cross build, never in the target directory itself.
+const CARGO_LOCK_NAMES: [&str; 3] = [".cargo-lock", ".cargo-build-lock", ".cargo-artifact-lock"];
+
+/// Existing Cargo lock files under one target directory. `skip` names a
+/// first-level directory to leave out (the updater's own `update` tree).
+fn cargo_locks_in(target: &Path, skip: Option<&str>, paths: &mut Vec<PathBuf>) {
+    fn locks_of(dir: &Path, paths: &mut Vec<PathBuf>) -> bool {
+        let mut found = false;
+        for name in CARGO_LOCK_NAMES {
+            let lock = dir.join(name);
+            if lock.is_file() {
+                found = true;
+                if !paths.contains(&lock) {
+                    paths.push(lock);
+                }
+            }
+        }
+        found
+    }
+    let Ok(entries) = fs::read_dir(target) else {
+        return;
+    };
+    for entry in entries.flatten() {
+        let dir = entry.path();
+        if !dir.is_dir() || skip.is_some_and(|skip| entry.file_name() == skip) {
+            continue;
+        }
+        // A directory without lock files may be a target triple.
+        if !locks_of(&dir, paths)
+            && let Ok(nested) = fs::read_dir(&dir)
+        {
+            for nested in nested.flatten() {
+                if nested.path().is_dir() {
+                    locks_of(&nested.path(), paths);
+                }
+            }
+        }
+    }
+}
+
+/// Lists the Cargo lock files of every target directory belonging to `repo`:
+/// the main checkout, the shared T3 worktree target directory, and each linked
+/// worktree. The updater's own tree (`target/update`) is left out, since the
+/// update lock already serializes those builds.
 fn repo_cargo_lock_paths(repo: &Path) -> Vec<PathBuf> {
-    let mut paths = vec![
-        repo.join("target").join(".cargo-lock"),
-        repo.join("target").join("t3-worktrees").join(".cargo-lock"),
-    ];
+    let mut paths = Vec::new();
+    let target = repo.join("target");
+    cargo_locks_in(&target, Some("update"), &mut paths);
+    cargo_locks_in(&target.join("t3-worktrees"), None, &mut paths);
     let worktrees_dir = repo.join(".git").join("worktrees");
     if let Ok(entries) = fs::read_dir(worktrees_dir) {
         for entry in entries.flatten() {
-            let gitdir_file = entry.path().join("gitdir");
-            let Ok(raw) = fs::read_to_string(gitdir_file) else {
+            let Ok(raw) = fs::read_to_string(entry.path().join("gitdir")) else {
                 continue;
             };
             let trimmed = raw.trim();
@@ -646,10 +689,7 @@ fn repo_cargo_lock_paths(repo: &Path) -> Vec<PathBuf> {
             }
             let git_file = PathBuf::from(trimmed);
             let worktree_root = git_file.parent().unwrap_or(git_file.as_path());
-            let lock = worktree_root.join("target").join(".cargo-lock");
-            if !paths.contains(&lock) {
-                paths.push(lock);
-            }
+            cargo_locks_in(&worktree_root.join("target"), None, &mut paths);
         }
     }
     paths
@@ -3200,8 +3240,9 @@ mod tests {
         fs::create_dir_all(&target)?;
         assert_eq!(competing_cargo_build(&repo), None);
 
-        // Locked main target/.cargo-lock triggers postponement.
-        let lock_path = target.join(".cargo-lock");
+        // Cargo locks the profile directory, not the target directory.
+        fs::create_dir_all(target.join("debug"))?;
+        let lock_path = target.join("debug").join(".cargo-lock");
         let held = OpenOptions::new()
             .read(true)
             .write(true)
@@ -3209,14 +3250,19 @@ mod tests {
             .truncate(false)
             .open(&lock_path)?;
         held.try_lock()?;
-        let why = competing_cargo_build(&repo).expect("locked target/.cargo-lock must be detected");
+        let why =
+            competing_cargo_build(&repo).expect("locked target/debug/.cargo-lock must be detected");
         assert!(why.contains("cargo build"), "{why}");
         drop(held);
         assert_eq!(competing_cargo_build(&repo), None);
 
         // Linked worktree target/.cargo-lock is also detected.
         let wt = dir.path().join("wt1");
-        fs::create_dir_all(wt.join("target"))?;
+        fs::create_dir_all(
+            wt.join("target")
+                .join("x86_64-pc-windows-msvc")
+                .join("release"),
+        )?;
         let git_wt_meta = repo.join(".git").join("worktrees").join("wt1");
         fs::create_dir_all(&git_wt_meta)?;
         fs::write(
@@ -3228,11 +3274,29 @@ mod tests {
             .write(true)
             .create(true)
             .truncate(false)
-            .open(wt.join("target").join(".cargo-lock"))?;
+            .open(
+                wt.join("target")
+                    .join("x86_64-pc-windows-msvc")
+                    .join("release")
+                    .join(".cargo-build-lock"),
+            )?;
         wt_lock.try_lock()?;
         assert!(competing_cargo_build(&repo).is_some());
         drop(wt_lock);
         assert_eq!(competing_cargo_build(&repo), None);
+
+        // The updater's own build tree never counts as a competing build.
+        let own = target.join("update").join("build").join("release-update");
+        fs::create_dir_all(&own)?;
+        let own_lock = OpenOptions::new()
+            .read(true)
+            .write(true)
+            .create(true)
+            .truncate(false)
+            .open(own.join(".cargo-lock"))?;
+        own_lock.try_lock()?;
+        assert_eq!(competing_cargo_build(&repo), None);
+        drop(own_lock);
 
         assert!(is_rustc_compiling_this_crate(&[
             "rustc",
@@ -3247,6 +3311,23 @@ mod tests {
             "src/lib.rs"
         ]));
         Ok(())
+    }
+
+    /// Asks this computer and changes nothing. Run the test program directly
+    /// while `cargo build` runs in the checkout named by
+    /// `COMPUTER_LINK_TEST_REPO`, to see that a real build is noticed.
+    #[test]
+    #[ignore]
+    fn reports_a_cargo_build_running_in_a_real_checkout() {
+        let repo = std::env::var_os("COMPUTER_LINK_TEST_REPO")
+            .map(PathBuf::from)
+            .expect("set COMPUTER_LINK_TEST_REPO to a Computer Link checkout");
+        let locks = repo_cargo_lock_paths(&repo);
+        println!("{} lock files", locks.len());
+        for lock in &locks {
+            println!("  {} busy={}", lock.display(), cargo_lock_busy(lock));
+        }
+        println!("competing build: {:?}", competing_cargo_build(&repo));
     }
 
     #[test]
