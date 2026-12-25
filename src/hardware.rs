@@ -1459,6 +1459,12 @@ fn memory() -> (Option<u64>, Option<u64>, Option<u64>, Option<u64>) {
     }
 }
 
+/// Available physical RAM on this computer in MiB, when readable.
+pub(crate) fn available_memory_mib() -> Option<u64> {
+    let (total, used, _, _) = memory();
+    Some(total?.saturating_sub(used?) / (1024 * 1024))
+}
+
 fn drives() -> Vec<Drive> {
     #[cfg(target_os = "linux")]
     {

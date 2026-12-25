@@ -1039,8 +1039,8 @@ async fn handle(
             return stop_activity(&mut send, pid, &name).await;
         }
         (Some(_), Request::UpdateHealth) => {
-            let state = update::health(shared.program.as_deref())?;
-            return reply(&mut send, Reply::UpdateHealth(state)).await;
+            let (state, postponed) = update::health_with_postponed(shared.program.as_deref())?;
+            return reply_with(&mut send, Reply::UpdateHealth(state), postponed).await;
         }
         (Some(peer), Request::Update) => {
             if *shared.in_session.borrow() || update::streaming() {
