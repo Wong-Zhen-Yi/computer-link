@@ -44,12 +44,15 @@ enum Filter {
 
 /// What one computer's log said, or why it couldn't be read.
 type Answer = Result<AgentActivity, String>;
+type GuardAnswer = Option<crate::pool::guard::GuardSnapshot>;
 
 #[derive(Default)]
 pub(super) struct AgentsView {
     /// The latest answer from each computer, by lowercase name.
     computers: HashMap<String, Answer>,
-    job: BgTask<Vec<(String, Answer)>>,
+    /// The latest load-guard snapshot from each computer, by lowercase name.
+    guards: HashMap<String, crate::pool::guard::GuardSnapshot>,
+    job: BgTask<Vec<(String, Answer, GuardAnswer)>>,
     asked: Option<Instant>,
     /// When the last answers arrived.
     heard: Option<Instant>,
@@ -119,7 +122,14 @@ impl Gui {
     fn refresh_agents(&mut self, ctx: &egui::Context) {
         match self.agents.job.poll_state() {
             PollState::Ready(answers) => {
-                self.agents.computers = answers.into_iter().collect();
+                self.agents.computers.clear();
+                self.agents.guards.clear();
+                for (name, answer, guard_snap) in answers {
+                    self.agents.computers.insert(name.clone(), answer);
+                    if let Some(snap) = guard_snap {
+                        self.agents.guards.insert(name, snap);
+                    }
+                }
                 self.agents.heard = Some(Instant::now());
             }
             PollState::Closed | PollState::Pending => {}
@@ -164,17 +174,35 @@ impl Gui {
         self.agents.job = BgTask::spawn(self.rt.handle(), ctx, async move {
             let mut asks = tokio::task::JoinSet::new();
             asks.spawn(async move {
-                let answer = tokio::task::spawn_blocking(crate::mcp::activity)
-                    .await
-                    .map_err(|e| e.to_string());
-                (me, answer)
+                let (answer, guard_snap) = tokio::task::spawn_blocking(|| {
+                    (
+                        Ok(crate::mcp::activity()),
+                        Some(crate::pool::guard::local_snapshot()),
+                    )
+                })
+                .await
+                .unwrap_or_else(|e| (Err(e.to_string()), None));
+                (me, answer, guard_snap)
             });
             for name in peers {
                 asks.spawn(async move {
-                    let answer = tokio::time::timeout(ASK_TIMEOUT, ask(&name, port))
-                        .await
-                        .unwrap_or_else(|_| Err("did not answer".into()));
-                    (name, answer)
+                    let (answer, guard_snap) = tokio::join!(
+                        async {
+                            tokio::time::timeout(ASK_TIMEOUT, ask(&name, port))
+                                .await
+                                .unwrap_or_else(|_| Err("did not answer".into()))
+                        },
+                        async {
+                            tokio::time::timeout(
+                                ASK_TIMEOUT,
+                                crate::pool::guard::fetch_remote_snapshot(&name, port),
+                            )
+                            .await
+                            .ok()
+                            .and_then(Result::ok)
+                        }
+                    );
+                    (name, answer, guard_snap)
                 });
             }
             asks.join_all().await
@@ -208,6 +236,7 @@ impl Gui {
         let ui = &mut ui;
 
         self.agent_sessions(ui, &key, target, local);
+        self.pool_guard_strip(ui);
         ui.add_space(6.0);
 
         let view = &mut self.agents;
@@ -340,6 +369,122 @@ impl Gui {
             ui.add(egui::Label::new(RichText::new(text).small().color(theme::AMBER)).truncate())
                 .on_hover_text(hover.join("\n"));
         }
+    }
+
+    /// Compact two-PC compute pool & load-guard overview inside the Agents view.
+    fn pool_guard_strip(&self, ui: &mut Ui) {
+        if self.agents.guards.is_empty() {
+            return;
+        }
+        let mut nodes: Vec<(&String, &crate::pool::guard::GuardSnapshot)> =
+            self.agents.guards.iter().collect();
+        nodes.sort_by(|a, b| a.0.cmp(b.0));
+
+        ui.add_space(4.0);
+        egui::Frame::NONE
+            .fill(theme::RAISED)
+            .stroke(Stroke::new(1.0, theme::LINE))
+            .corner_radius(CornerRadius::same(6))
+            .inner_margin(egui::Margin::symmetric(8, 6))
+            .show(ui, |ui| {
+                ui.horizontal_wrapped(|ui| {
+                    ui.spacing_mut().item_spacing = vec2(8.0, 4.0);
+                    ui.label(RichText::new("Load guard").small().color(theme::FAINT));
+                    for (name, snap) in &nodes {
+                        let (fg, bg) = match snap.state {
+                            crate::pool::guard::GuardState::Ok => (theme::GREEN, theme::GREEN_SOFT),
+                            crate::pool::guard::GuardState::Warning => {
+                                (theme::AMBER, theme::AMBER_SOFT)
+                            }
+                            crate::pool::guard::GuardState::Holding
+                            | crate::pool::guard::GuardState::Acting => {
+                                (theme::RED, theme::RED_SOFT)
+                            }
+                        };
+                        let ram = match (snap.effective_ram_free_mib, snap.ram_free_mib) {
+                            (Some(eff), Some(raw)) if eff != raw => {
+                                format!(
+                                    "{:.1}G eff ({:.1}G free)",
+                                    eff as f64 / 1024.0,
+                                    raw as f64 / 1024.0
+                                )
+                            }
+                            (_, Some(raw)) => format!("{:.1}G free", raw as f64 / 1024.0),
+                            _ => "RAM ?".to_owned(),
+                        };
+                        let mut label =
+                            format!("{name}: {} · {ram}", snap.state.as_str().to_uppercase());
+                        if !snap.running.is_empty() || !snap.waiting.is_empty() {
+                            label.push_str(&format!(
+                                " · {} run / {} wait",
+                                snap.running.len(),
+                                snap.waiting.len()
+                            ));
+                        }
+                        let mut hover = format!(
+                            "{name} ({}) — warn < {} MiB, act < {} MiB\nReserved RAM: {} MiB",
+                            snap.os,
+                            snap.policy.warn_mib,
+                            snap.policy.act_mib,
+                            snap.reserved_ram_mib
+                        );
+                        if !snap.running.is_empty() {
+                            hover.push_str("\nRunning:");
+                            for j in &snap.running {
+                                hover.push_str(&format!(
+                                    "\n  {} (owner={}, prio={}, {}, {} MiB)",
+                                    j.job, j.owner, j.priority, j.status, j.rss_mib
+                                ));
+                            }
+                        }
+                        if !snap.waiting.is_empty() {
+                            hover.push_str("\nWaiting:");
+                            for w in &snap.waiting {
+                                hover.push_str(&format!(
+                                    "\n  {} (owner={}, {} MiB — {})",
+                                    w.job, w.owner, w.reserved_ram_mib, w.reason
+                                ));
+                            }
+                        }
+                        if !snap.external_heavy.is_empty() {
+                            hover.push_str("\nExternal heavy (report-only):");
+                            for e in &snap.external_heavy {
+                                hover.push_str(&format!(
+                                    "\n  {}×{} {} MiB{}",
+                                    e.process_count,
+                                    e.group,
+                                    e.rss_mib,
+                                    if e.outside_lock {
+                                        " [outside lock]"
+                                    } else {
+                                        ""
+                                    }
+                                ));
+                            }
+                        }
+                        if let Some(last) = &snap.last_action {
+                            hover.push_str(&format!("\nLast action: {last}"));
+                        }
+                        widgets::pill(ui, &label, fg, bg).on_hover_text(hover);
+                    }
+                });
+                if let Some((_, snap)) = nodes
+                    .iter()
+                    .filter(|(_, s)| s.last_action.is_some())
+                    .max_by_key(|(_, s)| s.last_action_ms.unwrap_or(0))
+                    && let Some(action) = &snap.last_action
+                {
+                    ui.add_space(2.0);
+                    ui.add(
+                        egui::Label::new(
+                            RichText::new(format!("Last guard action: {action}"))
+                                .small()
+                                .color(theme::MUTED),
+                        )
+                        .truncate(),
+                    );
+                }
+            });
     }
 
     /// The agents running on the selected computer and, on this computer,

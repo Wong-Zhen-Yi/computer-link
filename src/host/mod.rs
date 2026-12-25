@@ -233,6 +233,7 @@ async fn listen(
         let mut monitor = Box::pin(follow_tailscale(shared.clone()));
         let clipboard_task = tokio::spawn(sync_clipboard(shared.clone()));
         let update_peers_task = tokio::spawn(propagate_updates(shared.clone()));
+        let guard_task = tokio::spawn(crate::pool::guard::run_guard_loop(shared.shutdown.clone()));
         let mut update_tick = tokio::time::interval(Duration::from_secs(30));
         update_tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
         let exit = loop {
@@ -298,6 +299,7 @@ async fn listen(
         };
         clipboard_task.abort();
         update_peers_task.abort();
+        guard_task.abort();
         let reason: &[u8] = match exit {
             Some(Exit::Stopped) => b"host stopped",
             Some(Exit::Updated) => b"host updating",
@@ -1071,6 +1073,14 @@ async fn handle(
         (Some(_), Request::UpdateHealth) => {
             let state = update::health(shared.program.as_deref())?;
             return reply(&mut send, Reply::UpdateHealth(state)).await;
+        }
+        (Some(_), Request::PoolGuard) => {
+            let json = tokio::task::spawn_blocking(|| {
+                let snap = crate::pool::guard::local_snapshot();
+                serde_json::to_string(&snap)
+            })
+            .await??;
+            return reply(&mut send, Reply::PoolGuard(json)).await;
         }
         (Some(peer), Request::Update) => {
             if *shared.in_session.borrow() || update::streaming() {

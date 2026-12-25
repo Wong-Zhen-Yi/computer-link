@@ -6,6 +6,7 @@
 
 pub mod dag;
 pub mod exec;
+pub mod guard;
 pub mod jobs;
 
 use std::collections::HashMap;
@@ -286,6 +287,8 @@ pub struct NodeStatus {
     #[serde(skip_serializing_if = "Option::is_none")]
     pub vram_total_mib: Option<u64>,
     #[serde(skip_serializing_if = "Option::is_none")]
+    pub guard: Option<guard::GuardSnapshot>,
+    #[serde(skip_serializing_if = "Option::is_none")]
     pub error: Option<String>,
 }
 
@@ -388,20 +391,30 @@ fn is_lock_file_busy(path: &Path) -> bool {
 }
 
 pub fn probe_local_node(_cfg: &PoolConfig) -> NodeStatus {
-    let (ram_total_mib, ram_free_mib) = local_memory_mib();
+    let snap = guard::local_snapshot();
     let jobs = activity::registered_jobs();
-    let active_names: Vec<String> = jobs
-        .iter()
-        .map(|j| format!("{}({}/{})", j.name, j.kind, j.lane))
-        .collect();
-    let lock_busy = local_heavy_lock_path().is_some_and(|p| is_lock_file_busy(&p));
-    let busy = !jobs.is_empty() || lock_busy;
+    let active_names: Vec<String> = if !snap.running.is_empty() {
+        snap.running
+            .iter()
+            .map(|j| {
+                format!(
+                    "{}({}/{}, owner={}, prio={}, {})",
+                    j.job, j.kind, j.lane, j.owner, j.priority, j.status
+                )
+            })
+            .collect()
+    } else {
+        jobs.iter()
+            .map(|j| format!("{}({}/{})", j.name, j.kind, j.lane))
+            .collect()
+    };
+    let lock_busy =
+        snap.heavy_lock_held || local_heavy_lock_path().is_some_and(|p| is_lock_file_busy(&p));
+    let busy = !jobs.is_empty() || !snap.running.is_empty() || lock_busy;
     let cpu_count = std::thread::available_parallelism()
         .map(|n| n.get())
         .unwrap_or(1);
-    let host = std::env::var("HOSTNAME")
-        .or_else(|_| std::env::var("COMPUTERNAME"))
-        .unwrap_or_else(|_| "local".to_owned());
+    let host = snap.node.clone();
 
     NodeStatus {
         name: "local".to_owned(),
@@ -413,17 +426,18 @@ pub fn probe_local_node(_cfg: &PoolConfig) -> NodeStatus {
         route_path: Some("local".to_owned()),
         can_wake: false,
         cpu_count,
-        ram_total_mib,
-        ram_free_mib,
+        ram_total_mib: snap.ram_total_mib,
+        ram_free_mib: snap.ram_free_mib,
         busy,
         cpu_busy: busy,
         cpu_slots_used: usize::from(busy),
         cpu_slots_total: 1,
-        queued_jobs: 0,
+        queued_jobs: snap.waiting.len(),
         active_jobs: active_names,
-        gpu_name: None,
-        vram_free_mib: None,
-        vram_total_mib: None,
+        gpu_name: snap.gpu_name.clone(),
+        vram_free_mib: snap.vram_free_mib,
+        vram_total_mib: snap.vram_total_mib,
+        guard: Some(snap),
         error: None,
     }
 }
@@ -460,9 +474,15 @@ async fn probe_remote_node(worker: &WorkerConfig, hint: DeviceSurveyHint) -> Nod
             gpu_name: None,
             vram_free_mib: None,
             vram_total_mib: None,
+            guard: None,
             error: Some("offline".to_owned()),
         };
     }
+
+    let port = crate::settings::Settings::read_cached()
+        .map(|s| s.port)
+        .unwrap_or(crate::proto::DEFAULT_PORT);
+    let guard_fut = guard::fetch_remote_snapshot(&worker.device, port);
 
     let cl = current_exe_or_cl();
     let probe_cmd = if worker.uses_worker_script && worker.os.eq_ignore_ascii_case("windows") {
@@ -473,16 +493,20 @@ async fn probe_remote_node(worker: &WorkerConfig, hint: DeviceSurveyHint) -> Nod
         "echo __ONLINE__".to_owned()
     };
 
-    let res = tokio::time::timeout(
+    let worker_fut = tokio::time::timeout(
         std::time::Duration::from_secs(12),
         Command::new(&cl)
             .args(["run", "--via", "auto", &worker.device, &probe_cmd])
             .stdin(Stdio::null())
             .output(),
-    )
-    .await;
+    );
+    let (guard_res, res) = tokio::join!(guard_fut, worker_fut);
+    let remote_guard = guard_res.ok();
 
     let Ok(Ok(output)) = res else {
+        if let Some(gs) = remote_guard {
+            return node_from_guard(worker, hint, gs);
+        }
         return NodeStatus {
             name: worker.name.clone(),
             device: worker.device.clone(),
@@ -504,11 +528,15 @@ async fn probe_remote_node(worker: &WorkerConfig, hint: DeviceSurveyHint) -> Nod
             gpu_name: None,
             vram_free_mib: None,
             vram_total_mib: None,
+            guard: None,
             error: Some("probe timed out or failed".to_owned()),
         };
     };
 
     if !output.status.success() {
+        if let Some(gs) = remote_guard {
+            return node_from_guard(worker, hint, gs);
+        }
         return NodeStatus {
             name: worker.name.clone(),
             device: worker.device.clone(),
@@ -530,6 +558,7 @@ async fn probe_remote_node(worker: &WorkerConfig, hint: DeviceSurveyHint) -> Nod
             gpu_name: None,
             vram_free_mib: None,
             vram_total_mib: None,
+            guard: None,
             error: Some(String::from_utf8_lossy(&output.stderr).trim().to_owned()),
         };
     }
@@ -552,6 +581,11 @@ async fn probe_remote_node(worker: &WorkerConfig, hint: DeviceSurveyHint) -> Nod
                     .collect()
             })
             .unwrap_or_default();
+        let queued = doc.get("queued_jobs").and_then(|v| v.as_u64()).unwrap_or(0) as usize;
+        let queued_jobs = remote_guard
+            .as_ref()
+            .map(|g| queued.max(g.waiting.len()))
+            .unwrap_or(queued);
         return NodeStatus {
             name: worker.name.clone(),
             device: worker.device.clone(),
@@ -566,8 +600,14 @@ async fn probe_remote_node(worker: &WorkerConfig, hint: DeviceSurveyHint) -> Nod
             route_path: hint.route_path,
             can_wake: hint.can_wake,
             cpu_count: doc.get("cpu_count").and_then(|v| v.as_u64()).unwrap_or(0) as usize,
-            ram_total_mib: doc.get("ram_total_mib").and_then(|v| v.as_u64()),
-            ram_free_mib: doc.get("ram_free_mib").and_then(|v| v.as_u64()),
+            ram_total_mib: doc
+                .get("ram_total_mib")
+                .and_then(|v| v.as_u64())
+                .or_else(|| remote_guard.as_ref().and_then(|g| g.ram_total_mib)),
+            ram_free_mib: doc
+                .get("ram_free_mib")
+                .and_then(|v| v.as_u64())
+                .or_else(|| remote_guard.as_ref().and_then(|g| g.ram_free_mib)),
             busy: doc.get("busy").and_then(|v| v.as_bool()).unwrap_or(false),
             cpu_busy: doc
                 .get("cpu_busy")
@@ -581,20 +621,28 @@ async fn probe_remote_node(worker: &WorkerConfig, hint: DeviceSurveyHint) -> Nod
                 .get("cpu_slots_total")
                 .and_then(|v| v.as_u64())
                 .unwrap_or(worker.cpu_slots as u64) as usize,
-            queued_jobs: doc.get("queued_jobs").and_then(|v| v.as_u64()).unwrap_or(0) as usize,
+            queued_jobs,
             active_jobs,
             gpu_name: gpu
                 .and_then(|g| g.get("name"))
                 .and_then(|v| v.as_str())
-                .map(str::to_owned),
+                .map(str::to_owned)
+                .or_else(|| remote_guard.as_ref().and_then(|g| g.gpu_name.clone())),
             vram_free_mib: gpu
                 .and_then(|g| g.get("vram_free_mib"))
-                .and_then(|v| v.as_u64()),
+                .and_then(|v| v.as_u64())
+                .or_else(|| remote_guard.as_ref().and_then(|g| g.vram_free_mib)),
             vram_total_mib: gpu
                 .and_then(|g| g.get("vram_total_mib"))
-                .and_then(|v| v.as_u64()),
+                .and_then(|v| v.as_u64())
+                .or_else(|| remote_guard.as_ref().and_then(|g| g.vram_total_mib)),
+            guard: remote_guard,
             error: None,
         };
+    }
+
+    if let Some(gs) = remote_guard {
+        return node_from_guard(worker, hint, gs);
     }
 
     NodeStatus {
@@ -618,6 +666,44 @@ async fn probe_remote_node(worker: &WorkerConfig, hint: DeviceSurveyHint) -> Nod
         gpu_name: None,
         vram_free_mib: None,
         vram_total_mib: None,
+        guard: None,
+        error: None,
+    }
+}
+
+fn node_from_guard(
+    worker: &WorkerConfig,
+    hint: DeviceSurveyHint,
+    gs: guard::GuardSnapshot,
+) -> NodeStatus {
+    let active_jobs: Vec<String> = gs
+        .running
+        .iter()
+        .map(|j| format!("{}({}/{}, owner={})", j.job, j.kind, j.lane, j.owner))
+        .collect();
+    let busy = gs.heavy_lock_held || !gs.running.is_empty();
+    NodeStatus {
+        name: worker.name.clone(),
+        device: worker.device.clone(),
+        os: gs.os.clone(),
+        online: true,
+        hosting: hint.hosting,
+        commit: hint.commit,
+        route_path: hint.route_path,
+        can_wake: hint.can_wake,
+        cpu_count: 0,
+        ram_total_mib: gs.ram_total_mib,
+        ram_free_mib: gs.ram_free_mib,
+        busy,
+        cpu_busy: busy,
+        cpu_slots_used: gs.running.len(),
+        cpu_slots_total: worker.cpu_slots,
+        queued_jobs: gs.waiting.len(),
+        active_jobs,
+        gpu_name: gs.gpu_name.clone(),
+        vram_free_mib: gs.vram_free_mib,
+        vram_total_mib: gs.vram_total_mib,
+        guard: Some(gs),
         error: None,
     }
 }
@@ -763,6 +849,16 @@ pub enum PoolCommand {
         #[arg(long)]
         json: bool,
     },
+    /// Wait quietly for a load-guard alert on either PC (low RAM, paused job,
+    /// unlocked external heavy processes, or queue backlog) without polling.
+    Watch {
+        /// Maximum seconds to wait before returning.
+        #[arg(long, default_value_t = 600)]
+        timeout: u64,
+        /// Output machine-readable JSON.
+        #[arg(long)]
+        json: bool,
+    },
     /// Internal entrypoint used to supervise a detached local job.
     #[command(hide = true)]
     RunDetached { spec: PathBuf },
@@ -840,6 +936,24 @@ pub struct PoolRunArgs {
     /// Minimum local free RAM (MiB) required to run locally (protects 0-swap machines).
     #[arg(long = "local-min-free-mib")]
     pub local_min_free_mib: Option<u64>,
+    /// Expected peak RAM (MiB) to reserve before starting (prevents concurrent bursts from OOMing).
+    #[arg(long = "reserve-ram-mib")]
+    pub reserve_ram_mib: Option<u64>,
+    /// Expected VRAM (MiB) to reserve on GPU nodes.
+    #[arg(long = "reserve-vram-mib")]
+    pub reserve_vram_mib: Option<u64>,
+    /// Hard per-job memory cap in MiB (`systemd-run MemoryMax` on Linux, Job Object limit on Windows; 0 = unlimited).
+    #[arg(long = "memory-limit-mib")]
+    pub memory_limit_mib: Option<u64>,
+    /// Job priority (0-100, default 50; lowest priority pool jobs pause first under RAM pressure).
+    #[arg(long, value_parser = clap::value_parser!(u8).range(0..=100))]
+    pub priority: Option<u8>,
+    /// Owner label (e.g. thread name or agent ID) shown in `pool status` and guard alerts.
+    #[arg(long)]
+    pub owner: Option<String>,
+    /// Reserve the entire GPU exclusively (e.g. Unreal on Room-PC, never next to a Blender render).
+    #[arg(long = "whole-gpu")]
+    pub whole_gpu: bool,
     /// Keep ephemeral remote folder after finishing.
     #[arg(long = "keep-remote")]
     pub keep_remote: bool,
@@ -1011,6 +1125,7 @@ pub async fn main(command: PoolCommand) -> Result<i32> {
             .await
         }
         PoolCommand::Cancel { target, json } => cmd_cancel(&target, json).await,
+        PoolCommand::Watch { timeout, json } => cmd_watch(timeout, json).await,
         PoolCommand::RunDetached { spec } => jobs::run_detached_spec(&spec).await,
         PoolCommand::Map(args) => cmd_map(args).await,
         PoolCommand::Pipeline(args) => cmd_pipeline(args).await,
@@ -1087,9 +1202,74 @@ pub async fn cmd_status(as_json: bool) -> Result<i32> {
                 }
             );
         }
+        if let Some(gs) = &node.guard {
+            let eff = gs
+                .effective_ram_free_mib
+                .map(|v| format!("{v} MiB eff"))
+                .unwrap_or_else(|| "-".to_owned());
+            let psi = gs
+                .memory_pressure_full_avg10
+                .map(|p| format!(", PSI {p:.1}%"))
+                .unwrap_or_default();
+            println!(
+                "             Guard: [{}] {} (reserved {} MiB, warn <{} / act <{} MiB{psi})",
+                gs.state.as_str().to_uppercase(),
+                eff,
+                gs.reserved_ram_mib,
+                gs.policy.warn_mib,
+                gs.policy.act_mib
+            );
+            if !gs.waiting.is_empty() {
+                let waits: Vec<String> = gs
+                    .waiting
+                    .iter()
+                    .map(|w| format!("{} (owner={}, {} MiB)", w.job, w.owner, w.reserved_ram_mib))
+                    .collect();
+                println!("             Waiting: {}", waits.join(", "));
+            }
+            if !gs.external_heavy.is_empty() {
+                let exts: Vec<String> = gs
+                    .external_heavy
+                    .iter()
+                    .map(|e| {
+                        let tag = if e.outside_lock {
+                            " [outside lock]"
+                        } else {
+                            ""
+                        };
+                        format!("{}×{} {} MiB{tag}", e.process_count, e.group, e.rss_mib)
+                    })
+                    .collect();
+                println!(
+                    "             External heavy (report-only): {}",
+                    exts.join(", ")
+                );
+            }
+            if let Some(last) = &gs.last_action {
+                println!("             Last guard action: {last}");
+            }
+        }
         if let Some(err) = &node.error {
             println!("             Error: {err}");
         }
+    }
+    Ok(0)
+}
+
+async fn cmd_watch(timeout_secs: u64, as_json: bool) -> Result<i32> {
+    let cfg = PoolConfig::load()?;
+    let alert =
+        guard::watch_alerts(&cfg, std::time::Duration::from_secs(timeout_secs.max(1))).await;
+    if as_json {
+        println!("{}", serde_json::to_string_pretty(&alert)?);
+    } else if alert.triggered {
+        println!(
+            "ALERT [{}]: {}",
+            alert.node.as_deref().unwrap_or("pool"),
+            alert.reason
+        );
+    } else {
+        println!("No load-guard alerts during {timeout_secs}s.");
     }
     Ok(0)
 }
@@ -1116,6 +1296,12 @@ pub async fn cmd_run(args: PoolRunArgs) -> Result<i32> {
         py_deps: args.py_deps,
         wait_secs: args.wait,
         local_min_free_mib: args.local_min_free_mib.unwrap_or(cfg.local_min_free_mib),
+        reserve_ram_mib: args.reserve_ram_mib,
+        reserve_vram_mib: args.reserve_vram_mib,
+        memory_limit_mib: args.memory_limit_mib,
+        priority: args.priority,
+        owner: args.owner,
+        whole_gpu: args.whole_gpu,
         keep_remote: args.keep_remote,
         dry_run: args.dry_run,
         capture_output: false,
@@ -1150,6 +1336,12 @@ async fn cmd_submit(args: PoolRunArgs) -> Result<i32> {
         py_deps: args.py_deps,
         wait_secs: args.wait,
         local_min_free_mib: args.local_min_free_mib.unwrap_or(cfg.local_min_free_mib),
+        reserve_ram_mib: args.reserve_ram_mib,
+        reserve_vram_mib: args.reserve_vram_mib,
+        memory_limit_mib: args.memory_limit_mib,
+        priority: args.priority,
+        owner: args.owner,
+        whole_gpu: args.whole_gpu,
         keep_remote: true,
         dry_run: args.dry_run,
         capture_output: true,

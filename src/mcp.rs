@@ -762,10 +762,26 @@ fn pool_tools() -> Vec<Value> {
             "title": "Inspect compute pool",
             "description": "One-shot overview of this computer and all enabled Computer Link compute \
                 peers: hosting state, commit, direct/relay path, Wake-on-LAN availability, CPU threads, \
-                free/total RAM, GPU/VRAM, locks, active/queued jobs, shared mount path, and excluded devices.",
+                free/effective/reserved RAM, GPU/VRAM, load-guard state (warning/holding/acting + last action), \
+                running/waiting jobs with owner & priority, grouped non-pool heavy processes (report-only), \
+                shared mount path, and excluded devices.",
             "inputSchema": {
                 "type": "object",
                 "properties": {},
+            },
+            "annotations": { "readOnlyHint": true, "openWorldHint": false },
+        }),
+        json!({
+            "name": "pool_watch",
+            "title": "Wait for load-guard alert",
+            "description": "Block quietly until a memory/load-guard alert occurs on either PC \
+                (low RAM warning/action, pool job paused, unlocked heavy non-pool processes, or \
+                queue backlog), or until `timeout_seconds` elapses. Avoids manual polling loops.",
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "timeout_seconds": { "type": "integer", "minimum": 1, "maximum": 540, "default": 120 },
+                },
             },
             "annotations": { "readOnlyHint": true, "openWorldHint": false },
         }),
@@ -796,6 +812,12 @@ fn pool_tools() -> Vec<Value> {
                     "kind": { "type": "string" },
                     "py_env": { "type": "string" },
                     "py_deps": { "type": "array", "items": { "type": "string" } },
+                    "reserve_ram_mib": { "type": "integer", "minimum": 0 },
+                    "reserve_vram_mib": { "type": "integer", "minimum": 0 },
+                    "memory_limit_mib": { "type": "integer", "minimum": 0 },
+                    "priority": { "type": "integer", "minimum": 0, "maximum": 100 },
+                    "owner": { "type": "string" },
+                    "whole_gpu": { "type": "boolean", "default": false },
                     "dry_run": { "type": "boolean", "default": false },
                 },
                 "required": ["command"],
@@ -828,6 +850,12 @@ fn pool_tools() -> Vec<Value> {
                     "kind": { "type": "string" },
                     "py_env": { "type": "string" },
                     "py_deps": { "type": "array", "items": { "type": "string" } },
+                    "reserve_ram_mib": { "type": "integer", "minimum": 0 },
+                    "reserve_vram_mib": { "type": "integer", "minimum": 0 },
+                    "memory_limit_mib": { "type": "integer", "minimum": 0 },
+                    "priority": { "type": "integer", "minimum": 0, "maximum": 100 },
+                    "owner": { "type": "string" },
+                    "whole_gpu": { "type": "boolean", "default": false },
                 },
                 "required": ["command"],
             },
@@ -973,6 +1001,7 @@ async fn call(params: &Value) -> Result<Value, (i64, String)> {
         "list_monitors" => with(args, list_monitors).await,
         "wake_device" => with(args, wake_device).await,
         "pool_status" => with(args, pool_status_tool).await,
+        "pool_watch" => with(args, pool_watch_tool).await,
         "pool_run" => with(args, pool_run_tool).await,
         "pool_submit" => with(args, pool_submit_tool).await,
         "pool_jobs" => with(args, pool_jobs_tool).await,
@@ -1646,6 +1675,13 @@ struct PoolRunToolArgs {
     py_env: Option<String>,
     #[serde(default)]
     py_deps: Vec<String>,
+    reserve_ram_mib: Option<u64>,
+    reserve_vram_mib: Option<u64>,
+    memory_limit_mib: Option<u64>,
+    priority: Option<u8>,
+    owner: Option<String>,
+    #[serde(default)]
+    whole_gpu: bool,
     #[serde(default)]
     dry_run: bool,
 }
@@ -1676,6 +1712,19 @@ struct PoolSubmitToolArgs {
     py_env: Option<String>,
     #[serde(default)]
     py_deps: Vec<String>,
+    reserve_ram_mib: Option<u64>,
+    reserve_vram_mib: Option<u64>,
+    memory_limit_mib: Option<u64>,
+    priority: Option<u8>,
+    owner: Option<String>,
+    #[serde(default)]
+    whole_gpu: bool,
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct PoolWatchToolArgs {
+    timeout_seconds: Option<u64>,
 }
 
 #[derive(Deserialize)]
@@ -1765,6 +1814,13 @@ async fn pool_status_tool(_args: NoArgs) -> Result<Reply> {
     Reply::ok(serde_json::to_string_pretty(&status)?)
 }
 
+async fn pool_watch_tool(args: PoolWatchToolArgs) -> Result<Reply> {
+    let cfg = pool::PoolConfig::load()?;
+    let timeout = Duration::from_secs(args.timeout_seconds.unwrap_or(120).clamp(1, 540));
+    let alert = pool::guard::watch_alerts(&cfg, timeout).await;
+    Reply::ok(serde_json::to_string_pretty(&alert)?)
+}
+
 async fn pool_run_tool(args: PoolRunToolArgs) -> Result<Reply> {
     let cfg = pool::PoolConfig::load()?;
     let via = match args.via.as_deref() {
@@ -1794,6 +1850,12 @@ async fn pool_run_tool(args: PoolRunToolArgs) -> Result<Reply> {
         py_deps: args.py_deps,
         wait_secs: 300,
         local_min_free_mib: cfg.local_min_free_mib,
+        reserve_ram_mib: args.reserve_ram_mib,
+        reserve_vram_mib: args.reserve_vram_mib,
+        memory_limit_mib: args.memory_limit_mib,
+        priority: args.priority,
+        owner: args.owner,
+        whole_gpu: args.whole_gpu,
         keep_remote: false,
         dry_run: args.dry_run,
         capture_output: true,
@@ -1835,6 +1897,12 @@ async fn pool_submit_tool(args: PoolSubmitToolArgs) -> Result<Reply> {
         py_deps: args.py_deps,
         wait_secs: 300,
         local_min_free_mib: cfg.local_min_free_mib,
+        reserve_ram_mib: args.reserve_ram_mib,
+        reserve_vram_mib: args.reserve_vram_mib,
+        memory_limit_mib: args.memory_limit_mib,
+        priority: args.priority,
+        owner: args.owner,
+        whole_gpu: args.whole_gpu,
         keep_remote: true,
         dry_run: false,
         capture_output: true,
@@ -2153,6 +2221,7 @@ mod tests {
                 "list_monitors",
                 "wake_device",
                 "pool_status",
+                "pool_watch",
                 "pool_run",
                 "pool_submit",
                 "pool_jobs",

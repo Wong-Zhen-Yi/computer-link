@@ -13,6 +13,7 @@ use tokio::process::Command;
 use tokio::sync::Mutex;
 use tokio::task::JoinSet;
 
+use super::guard::{self, HeavyLockGuard, JobResources, WaitingGuard, WaitingReservation};
 use super::{
     LockMode, PoolConfig, WorkerConfig, current_exe_or_cl, gather_status, home_dir,
     local_memory_mib, probe_local_node,
@@ -57,6 +58,12 @@ pub struct RunOptions {
     pub py_deps: Vec<String>,
     pub wait_secs: u64,
     pub local_min_free_mib: u64,
+    pub reserve_ram_mib: Option<u64>,
+    pub reserve_vram_mib: Option<u64>,
+    pub memory_limit_mib: Option<u64>,
+    pub priority: Option<u8>,
+    pub owner: Option<String>,
+    pub whole_gpu: bool,
     pub keep_remote: bool,
     pub dry_run: bool,
     /// When true (MCP mode), capture child stdout/stderr instead of writing to
@@ -349,17 +356,16 @@ pub(super) struct ActiveJobGuard {
 }
 
 impl ActiveJobGuard {
-    fn register(run_id: &str, job: &str, kind: &str, lane: &str, pid: u32, cmd: &str) -> Self {
-        Self::register_with_cancel(run_id, job, kind, lane, pid, cmd, None)
-    }
-
-    pub(super) fn register_with_cancel(
+    #[allow(clippy::too_many_arguments)]
+    pub(super) fn register_managed(
         run_id: &str,
         job: &str,
         kind: &str,
         lane: &str,
         pid: u32,
+        pgid: u32,
         cmd: &str,
+        res: &JobResources,
         cancel_file: Option<&Path>,
     ) -> Self {
         let Some(dir) = active_jobs_dir() else {
@@ -376,10 +382,18 @@ impl ActiveJobGuard {
         let mut payload = json!({
             "run_id": run_id,
             "job": job,
+            "owner": res.owner,
+            "priority": res.priority,
             "kind": kind,
             "lane": lane,
             "pid": pid,
+            "pgid": pgid,
             "worker_pid": std::process::id(),
+            "reserved_ram_mib": res.reserve_ram_mib,
+            "reserved_vram_mib": res.reserve_vram_mib,
+            "memory_limit_mib": res.memory_limit_mib,
+            "managed_by_pool": true,
+            "whole_gpu": res.whole_gpu,
             "started_ms": started_ms,
             "cmd": cmd.chars().take(200).collect::<String>(),
         });
@@ -531,6 +545,113 @@ pub async fn run_single(cfg: &PoolConfig, opts: RunOptions) -> Result<RunReport>
     }
 }
 
+pub(super) fn is_unreal_job(kind: &str, argv: &[String]) -> bool {
+    kind.eq_ignore_ascii_case("unreal")
+        || argv.iter().any(|arg| {
+            let lower = arg.to_ascii_lowercase();
+            lower.contains("unrealeditor")
+                || lower.contains("runuat")
+                || lower.ends_with(".uproject")
+                || lower.ends_with("/ue.sh")
+                || lower == "ue.sh"
+        })
+}
+
+pub(super) fn job_resources_for(
+    opts: &RunOptions,
+    target_ram_total_mib: Option<u64>,
+) -> JobResources {
+    let kind = infer_kind(&opts.command, opts.kind.as_deref());
+    JobResources::defaults_for(
+        &kind,
+        &opts.command,
+        target_ram_total_mib,
+        opts.reserve_ram_mib,
+        opts.reserve_vram_mib,
+        opts.memory_limit_mib,
+        opts.priority,
+        opts.owner.as_deref(),
+        opts.whole_gpu,
+    )
+}
+
+/// Evaluates local admission (excluding this job's own waiting reservation),
+/// waiting cleanly up to `wait_secs` if the load guard is holding or effective
+/// free RAM is insufficient, then acquires `~/.local/share/Alterra/heavy.lock`
+/// when `lock != LockMode::None`.
+#[allow(clippy::too_many_arguments)]
+pub(super) async fn admit_local_job(
+    run_id: &str,
+    job_id: &str,
+    kind: &str,
+    argv: &[String],
+    lock: LockMode,
+    wait_secs: u64,
+    local_min_free_mib: u64,
+    res: &JobResources,
+) -> Result<Option<HeavyLockGuard>> {
+    let is_unreal = is_unreal_job(kind, argv);
+    let deadline = Instant::now() + Duration::from_secs(wait_secs);
+    let _waiting = WaitingGuard::register(&WaitingReservation {
+        run_id: run_id.to_owned(),
+        job: job_id.to_owned(),
+        owner: res.owner.clone(),
+        priority: res.priority,
+        kind: kind.to_owned(),
+        pid: std::process::id(),
+        reserved_ram_mib: res.reserve_ram_mib,
+        reserved_vram_mib: res.reserve_vram_mib,
+        whole_gpu: res.whole_gpu,
+        reason: "waiting for local load guard admission".to_owned(),
+        queued_ms: SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .map(|d| d.as_millis() as u64)
+            .unwrap_or(0),
+    });
+
+    let heavy_guard = if lock != LockMode::None {
+        let remaining = deadline.saturating_duration_since(Instant::now());
+        Some(HeavyLockGuard::acquire(remaining).await?)
+    } else {
+        None
+    };
+
+    loop {
+        let mut snap = tokio::task::spawn_blocking(guard::local_snapshot).await?;
+        snap.waiting.retain(|w| w.run_id != run_id);
+        let (reserved_ram, unmat_ram, reserved_vram, gpu_excl) =
+            guard::compute_reservations(&snap.running, &snap.waiting);
+        snap.reserved_ram_mib = reserved_ram;
+        snap.reserved_vram_mib = reserved_vram;
+        snap.gpu_exclusive_busy = gpu_excl;
+        snap.effective_ram_free_mib = snap.ram_free_mib.map(|f| f.saturating_sub(unmat_ram));
+        snap.effective_vram_free_mib = snap.vram_free_mib.map(|f| f.saturating_sub(reserved_vram));
+
+        let eff = snap
+            .effective_ram_free_mib
+            .or(snap.ram_free_mib)
+            .unwrap_or(u64::MAX);
+        let admission = guard::can_admit(&snap, res, is_unreal).and_then(|()| {
+            if eff < local_min_free_mib {
+                Err(format!(
+                    "local effective free RAM ({eff} MiB) is below --local-min-free-mib ({local_min_free_mib} MiB)"
+                ))
+            } else {
+                Ok(())
+            }
+        });
+        match admission {
+            Ok(()) => return Ok(heavy_guard),
+            Err(why) => {
+                if Instant::now() >= deadline {
+                    bail!("local load guard refused `{job_id}`: {why}");
+                }
+                tokio::time::sleep(Duration::from_secs(2)).await;
+            }
+        }
+    }
+}
+
 pub(super) async fn pick_target_worker(
     cfg: &PoolConfig,
     opts: &RunOptions,
@@ -551,13 +672,16 @@ pub(super) async fn pick_target_worker(
         return Ok(Some(w));
     }
 
-    // Auto selection: prefer an online remote worker unless it is saturated AND
-    // local has generous free RAM.
+    // Auto selection: evaluate free RAM, reserved RAM/VRAM, whole-GPU
+    // exclusivity, and guard hold state across both PCs. Prefer an online
+    // remote peer with headroom; spill to local only when local has headroom
+    // and is not busy or holding.
     let status = gather_status(cfg).await;
-    let local_free = status.local.ram_free_mib.unwrap_or(0);
-    let local_busy = status.local.busy;
+    let kind = infer_kind(&opts.command, opts.kind.as_deref());
+    let is_unreal = is_unreal_job(&kind, &opts.command);
 
-    let mut best_remote: Option<(&super::NodeStatus, WorkerConfig)> = None;
+    let mut fallback_remote: Option<WorkerConfig> = None;
+    let mut best_admitted: Option<(u64, WorkerConfig)> = None;
     for node in &status.remotes {
         if !node.online || node.error.is_some() {
             continue;
@@ -565,23 +689,58 @@ pub(super) async fn pick_target_worker(
         let Some(w) = cfg.find_worker(&node.name) else {
             continue;
         };
-        let remote_busy = if opts.lock == LockMode::Cpu {
+        if fallback_remote.is_none() {
+            fallback_remote = Some(w.clone());
+        }
+        let res = job_resources_for(opts, node.ram_total_mib);
+        if let Some(gs) = &node.guard
+            && guard::can_admit(gs, &res, is_unreal).is_err()
+        {
+            continue;
+        }
+        let remote_busy = if res.whole_gpu {
+            node.busy || node.queued_jobs > 0
+        } else if opts.lock == LockMode::Cpu {
             node.cpu_busy
         } else {
             node.busy || node.queued_jobs > 0
         };
         if !remote_busy {
-            return Ok(Some(w));
+            let eff_ram = node
+                .guard
+                .as_ref()
+                .and_then(|g| g.effective_ram_free_mib)
+                .or(node.ram_free_mib)
+                .unwrap_or(0);
+            if best_admitted
+                .as_ref()
+                .is_none_or(|(best_ram, _)| eff_ram > *best_ram)
+            {
+                best_admitted = Some((eff_ram, w));
+            }
         }
-        if best_remote.is_none() {
-            best_remote = Some((node, w));
-        }
+    }
+    if let Some((_, w)) = best_admitted {
+        return Ok(Some(w));
     }
 
-    if !local_busy && local_free >= opts.local_min_free_mib {
+    let local_res = job_resources_for(opts, status.local.ram_total_mib);
+    let local_eff_free = status
+        .local
+        .guard
+        .as_ref()
+        .and_then(|g| g.effective_ram_free_mib)
+        .or(status.local.ram_free_mib)
+        .unwrap_or(0);
+    let local_admitted = status
+        .local
+        .guard
+        .as_ref()
+        .is_none_or(|g| guard::can_admit(g, &local_res, is_unreal).is_ok());
+    if !status.local.busy && local_admitted && local_eff_free >= opts.local_min_free_mib {
         return Ok(None);
     }
-    if let Some((_, w)) = best_remote {
+    if let Some(w) = fallback_remote {
         return Ok(Some(w));
     }
     Ok(None)
@@ -594,14 +753,20 @@ async fn run_local_task(
     run_id: &str,
 ) -> Result<RunReport> {
     let started = Instant::now();
-    let (_, avail_mib) = local_memory_mib();
-    if let Some(avail) = avail_mib {
-        ensure!(
-            avail >= opts.local_min_free_mib,
-            "local available RAM ({avail} MiB) is below --local-min-free-mib ({} MiB)",
-            opts.local_min_free_mib
-        );
-    }
+    let (ram_total_mib, _) = local_memory_mib();
+    let kind = infer_kind(&opts.command, opts.kind.as_deref());
+    let res = job_resources_for(opts, ram_total_mib);
+    let _heavy_lock = admit_local_job(
+        run_id,
+        job_id,
+        &kind,
+        &opts.command,
+        opts.lock,
+        opts.wait_secs,
+        opts.local_min_free_mib,
+        &res,
+    )
+    .await?;
 
     let work_tmp = tempfile::Builder::new()
         .prefix("cl-pool-local-")
@@ -656,8 +821,9 @@ async fn run_local_task(
         .map(expand)
         .unwrap_or_else(|| work_dir.to_string_lossy().into_owned());
 
-    let mut cmd = Command::new(&argv[0]);
-    cmd.args(&argv[1..])
+    let (prog, prog_args) = guard::wrap_memory_limited_command(&argv, res.memory_limit_mib, run_id);
+    let mut cmd = Command::new(&prog);
+    cmd.args(&prog_args)
         .current_dir(&cwd)
         .env("RENDER_IN", &in_dir)
         .env("RENDER_OUT", &out_dir)
@@ -665,18 +831,41 @@ async fn run_local_task(
         .env("RENDER_SHARED", &shared_str)
         .env("RENDER_MOUNT", &mount_str)
         .env("CL_POOL_NODE", "local")
+        .env("CL_JOB_OWNER", &res.owner)
         .stdin(Stdio::null());
     for (k, v) in &opts.env {
         cmd.env(k, expand(v));
     }
+    #[cfg(unix)]
+    unsafe {
+        cmd.pre_exec(|| {
+            libc::setpgid(0, 0);
+            Ok(())
+        });
+    }
 
-    let kind = infer_kind(&argv, opts.kind.as_deref());
     cmd.stdout(Stdio::piped()).stderr(Stdio::piped());
     let child = cmd
         .spawn()
-        .with_context(|| format!("could not start local command `{}`", argv[0]))?;
+        .with_context(|| format!("could not start local command `{prog}`"))?;
+    #[cfg(windows)]
+    let _win_job = guard::WindowsMemoryJob::new(res.memory_limit_mib)
+        .ok()
+        .inspect(|job| {
+            let _ = job.assign_child(&child);
+        });
     let pid = child.id().unwrap_or(0);
-    let _guard = ActiveJobGuard::register(run_id, job_id, &kind, "local", pid, &argv.join(" "));
+    let _guard = ActiveJobGuard::register_managed(
+        run_id,
+        job_id,
+        &kind,
+        "local",
+        pid,
+        pid,
+        &argv.join(" "),
+        &res,
+        None,
+    );
     let status = child.wait_with_output().await?;
     let (stdout, stdout_truncated, stderr, stderr_truncated) = if opts.capture_output {
         let out_raw = String::from_utf8_lossy(&status.stdout);
@@ -989,18 +1178,31 @@ async fn run_remote_task(
         .uses_worker_script
     {
         let spec_name = format!("job.{run_id}.json");
+        let res = job_resources_for(opts, Some(32_768));
+        let effective_gpu_slots = if res.whole_gpu {
+            1
+        } else {
+            opts.gpu_slots.clamp(1, 2)
+        };
         let spec = json!({
             "job_name": job_id,
             "run_id": run_id,
+            "owner": res.owner,
+            "priority": res.priority,
             "kind": infer_kind(&opts.command, opts.kind.as_deref()),
             "argv": opts.command,
             "cwd": opts.cwd.as_deref().unwrap_or("{work}"),
             "env": opts.env,
             "wait_lock": opts.wait_secs,
-            "min_free_mib": 1024,
+            "min_free_mib": 4096,
             "min_disk_mib": 1024,
+            "reserved_ram_mib": res.reserve_ram_mib,
+            "reserved_vram_mib": res.reserve_vram_mib,
+            "memory_limit_mib": res.memory_limit_mib,
+            "managed_by_pool": true,
+            "whole_gpu": res.whole_gpu,
             "lock_mode": opts.lock.as_str(),
-            "gpu_slots": opts.gpu_slots.clamp(1, 2),
+            "gpu_slots": effective_gpu_slots,
             "py_env": opts.py_env,
             "py_deps": opts.py_deps,
             "clear_out": true,
@@ -1248,6 +1450,12 @@ pub async fn run_map(cfg: &PoolConfig, opts: MapOptions) -> Result<MapReport> {
         py_deps: opts.py_deps.clone(),
         wait_secs: opts.wait_secs,
         local_min_free_mib: opts.local_min_free_mib,
+        reserve_ram_mib: None,
+        reserve_vram_mib: None,
+        memory_limit_mib: None,
+        priority: None,
+        owner: None,
+        whole_gpu: false,
         keep_remote: true,
         dry_run: false,
         capture_output: opts.capture_output,

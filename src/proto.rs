@@ -241,6 +241,8 @@ pub enum Request {
     },
     /// Read-only, authenticated Tailscale update status.
     UpdateHealth,
+    /// Read-only, authenticated pool load-guard snapshot JSON for this host.
+    PoolGuard,
 }
 
 #[derive(Debug, Serialize, Deserialize)]
@@ -294,6 +296,8 @@ pub enum Reply {
     /// follow on the same bidirectional control stream.
     Terminal,
     UpdateHealth(crate::update::Health),
+    /// Answers `Request::PoolGuard` with a JSON-encoded `pool::guard::GuardSnapshot`.
+    PoolGuard(String),
 }
 
 /// Client-to-host messages sent on a `Terminal` / `LanTerminal` stream after

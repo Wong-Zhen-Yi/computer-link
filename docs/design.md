@@ -1826,6 +1826,41 @@ name is left alone, both when registering and on `cl uninstall`.
   `--delete`, remove them, so it trusts the other device as much as `cl send`
   does, plus read access to that folder.
 
+## Compute pool load guard and resource efficiency
+
+- **Bounded runtimes and lazy MCP:** `background-host`, `power-agent`, and
+  short-lived CLI commands use a single-threaded Tokio runtime instead of
+  spawning one worker per CPU core. The launcher GUI, desktop client, file
+  transfers, and pool commands cap Tokio to 2 workers with a 10 s blocking-thread
+  keep-alive. `cl mcp` answers synchronous methods (`initialize`, `tools/list`,
+  `ping`, `resources/list`) on the stdin thread with zero Tokio workers and
+  lazily starts a 1-worker runtime only when `tools/call` arrives.
+- **Isolated launcher codec probe:** the launcher reads cached codec metadata
+  and invokes a hidden one-shot `computer-link probe-codecs` child process on
+  demand when Settings or Advanced codec menus are opened, keeping GStreamer
+  plugin registries out of the launcher's long-lived address space.
+- **Cross-process Tailscale and settings caches:** `tailnet::status_cached`,
+  `tailnet::local_status_cached`, and `tailnet::prefs_cached` share atomic
+  on-disk caches across `host`, `power-agent`, and `gui`, while
+  `Settings::read_cached()` skips re-parsing `host.json` when its mtime and size
+  are unchanged.
+- **Built-in two-PC load guard (`src/pool/guard.rs`):** runs inside `host --managed`
+  (5 s idle / 2 s active ticks) with no extra daemon. Tracks raw free RAM/VRAM,
+  unmaterialized running and waiting job reservations (`effective_ram_free_mib`),
+  and grouped non-pool heavy processes (`blender`, `python`, `unreal`, `cargo`,
+  `bob` — report-only, never killed or paused). Under sustained low RAM
+  (Ubuntu 16 GB: warn < 3 GiB, act < 1.5 GiB; Room-PC 32 GB: warn < 4 GiB,
+  act < 2.5 GiB), the guard holds new pool jobs and pauses the lowest-priority
+  pool-started job (`SIGSTOP` to `-pgid` on Unix, `NtSuspendProcess` on Windows),
+  resuming one at a time with hysteresis once RAM recovers. Pool jobs apply hard
+  per-job memory caps (`systemd-run --user --scope -p MemoryMax=... -p MemorySwapMax=0`
+  on Linux; `JOB_OBJECT_LIMIT_JOB_MEMORY` Job Objects on Windows) and coordinate
+  through `~/.local/share/Alterra/heavy.lock` and `active-jobs/*.json`.
+  `Request::PoolGuard` / `Reply::PoolGuard` (appended at the end of `src/proto.rs`)
+  exposes live guard snapshots to `cl pool status`, `cl pool watch`, MCP
+  `pool_status`/`pool_watch`, and the launcher's Agents view over authenticated
+  Tailscale QUIC.
+
 ## Next steps
 
 See the [automatic background hosting spec and acceptance checks](always-on-hosting.md).

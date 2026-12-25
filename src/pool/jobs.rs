@@ -19,11 +19,12 @@ use serde_json::{Value, json};
 use tokio::process::Command;
 
 use super::exec::{
-    ActiveJobGuard, RunOptions, bound_output, collect_out_files, default_local_python, infer_kind,
-    pick_target_worker, run_cl_sync, shared_name_from_arg, short_id, stage_local_inputs,
-    stage_remote_inputs, validate_job_name,
+    ActiveJobGuard, RunOptions, admit_local_job, bound_output, collect_out_files,
+    default_local_python, infer_kind, job_resources_for, pick_target_worker, run_cl_sync,
+    shared_name_from_arg, short_id, stage_local_inputs, stage_remote_inputs, validate_job_name,
 };
-use super::{PoolConfig, WorkerConfig, current_exe_or_cl, home_dir, local_memory_mib};
+use super::guard::{self, JobResources};
+use super::{LockMode, PoolConfig, WorkerConfig, current_exe_or_cl, home_dir, local_memory_mib};
 use crate::lan::Route;
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -112,9 +113,22 @@ struct LocalDetachedSpec {
     env: HashMap<String, String>,
     command: Vec<String>,
     min_free_mib: u64,
+    #[serde(default = "default_lock_auto")]
+    lock: LockMode,
+    #[serde(default = "default_wait_secs")]
+    wait_secs: u64,
+    #[serde(default)]
+    resources: Option<JobResources>,
     log_file: PathBuf,
     state_file: PathBuf,
     cancel_file: PathBuf,
+}
+
+fn default_lock_auto() -> LockMode {
+    LockMode::Auto
+}
+fn default_wait_secs() -> u64 {
+    300
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -294,18 +308,31 @@ async fn submit_remote_worker(
 
     let shared_name = shared_name_from_arg(opts.shared_dir.as_deref());
     let spec_name = format!("job.{run_id}.json");
+    let res = job_resources_for(opts, Some(32_768));
+    let effective_gpu_slots = if res.whole_gpu {
+        1
+    } else {
+        opts.gpu_slots.clamp(1, 2)
+    };
     let spec = json!({
         "job_name": job_id,
         "run_id": run_id,
+        "owner": res.owner,
+        "priority": res.priority,
         "kind": infer_kind(&opts.command, opts.kind.as_deref()),
         "argv": opts.command,
         "cwd": opts.cwd.as_deref().unwrap_or("{work}"),
         "env": opts.env,
         "wait_lock": opts.wait_secs,
-        "min_free_mib": 1024,
+        "min_free_mib": 4096,
         "min_disk_mib": 1024,
+        "reserved_ram_mib": res.reserve_ram_mib,
+        "reserved_vram_mib": res.reserve_vram_mib,
+        "memory_limit_mib": res.memory_limit_mib,
+        "managed_by_pool": true,
+        "whole_gpu": res.whole_gpu,
         "lock_mode": opts.lock.as_str(),
-        "gpu_slots": opts.gpu_slots.clamp(1, 2),
+        "gpu_slots": effective_gpu_slots,
         "py_env": opts.py_env,
         "py_deps": opts.py_deps,
         "clear_out": true,
@@ -415,6 +442,8 @@ fn submit_local(
     let cancel_file = active_jobs_dir()?.join(format!("{run_id}.cancel"));
     let kind = infer_kind(&opts.command, opts.kind.as_deref());
 
+    let (ram_total_mib, _) = local_memory_mib();
+    let resources = job_resources_for(opts, ram_total_mib);
     let spec = LocalDetachedSpec {
         run_id: run_id.to_owned(),
         job: job_id.to_owned(),
@@ -428,6 +457,9 @@ fn submit_local(
         env: opts.env.clone(),
         command: opts.command.clone(),
         min_free_mib: opts.local_min_free_mib,
+        lock: opts.lock,
+        wait_secs: opts.wait_secs,
+        resources: Some(resources),
         log_file: log_file.clone(),
         state_file: state_file.clone(),
         cancel_file: cancel_file.clone(),
@@ -507,15 +539,30 @@ pub async fn run_detached_spec(spec_path: &Path) -> Result<i32> {
         .map(expand)
         .unwrap_or_else(|| spec.work_dir.to_string_lossy().into_owned());
 
+    let (ram_total_mib, _) = local_memory_mib();
+    let res = spec.resources.clone().unwrap_or_else(|| {
+        JobResources::defaults_for(
+            &spec.kind,
+            &argv,
+            ram_total_mib,
+            None,
+            None,
+            None,
+            None,
+            None,
+            false,
+        )
+    });
+
     let mut state = LocalRunState {
         run_id: spec.run_id.clone(),
         job: spec.job.clone(),
         kind: spec.kind.clone(),
-        status: "running".to_owned(),
+        status: "waiting".to_owned(),
         worker_pid: std::process::id(),
         pid: None,
         queued_ms: now_ms(),
-        started_ms: Some(now_ms()),
+        started_ms: None,
         finished_ms: None,
         exit_code: None,
         work_dir: spec.work_dir.to_string_lossy().into_owned(),
@@ -524,6 +571,33 @@ pub async fn run_detached_spec(spec_path: &Path) -> Result<i32> {
         cancel_file: spec.cancel_file.to_string_lossy().into_owned(),
         error: None,
     };
+    let _ = write_json_atomic(&spec.state_file, &state);
+
+    let _heavy_lock = match admit_local_job(
+        &spec.run_id,
+        &spec.job,
+        &spec.kind,
+        &argv,
+        spec.lock,
+        spec.wait_secs,
+        spec.min_free_mib,
+        &res,
+    )
+    .await
+    {
+        Ok(lock) => lock,
+        Err(e) => {
+            state.status = "failed".to_owned();
+            state.exit_code = Some(1);
+            state.finished_ms = Some(now_ms());
+            state.error = Some(format!("{e:#}"));
+            let _ = write_json_atomic(&spec.state_file, &state);
+            return Ok(1);
+        }
+    };
+
+    state.status = "running".to_owned();
+    state.started_ms = Some(now_ms());
 
     if let Some(parent) = spec.log_file.parent() {
         let _ = fs::create_dir_all(parent);
@@ -531,16 +605,21 @@ pub async fn run_detached_spec(spec_path: &Path) -> Result<i32> {
     let mut log_fh = File::create(&spec.log_file)?;
     let _ = writeln!(
         log_fh,
-        "[cl-pool:local:{}] cwd={} cmd={}",
+        "[cl-pool:local:{}] owner={} priority={} limit={:?}MiB cwd={} cmd={}",
         spec.job,
+        res.owner,
+        res.priority,
+        res.memory_limit_mib,
         cwd,
         argv.join(" ")
     );
     let stdout_fh = log_fh.try_clone()?;
     let stderr_fh = log_fh.try_clone()?;
 
-    let mut cmd = Command::new(&argv[0]);
-    cmd.args(&argv[1..])
+    let (prog, prog_args) =
+        guard::wrap_memory_limited_command(&argv, res.memory_limit_mib, &spec.run_id);
+    let mut cmd = Command::new(&prog);
+    cmd.args(&prog_args)
         .current_dir(&cwd)
         .env("RENDER_IN", &spec.in_dir)
         .env("RENDER_OUT", &spec.out_dir)
@@ -548,11 +627,19 @@ pub async fn run_detached_spec(spec_path: &Path) -> Result<i32> {
         .env("RENDER_SHARED", &spec.shared_str)
         .env("RENDER_MOUNT", &spec.mount_str)
         .env("CL_POOL_NODE", "local")
+        .env("CL_JOB_OWNER", &res.owner)
         .stdin(Stdio::null())
         .stdout(Stdio::from(stdout_fh))
         .stderr(Stdio::from(stderr_fh));
     for (k, v) in &spec.env {
         cmd.env(k, expand(v));
+    }
+    #[cfg(unix)]
+    unsafe {
+        cmd.pre_exec(|| {
+            libc::setpgid(0, 0);
+            Ok(())
+        });
     }
 
     let mut child = match cmd.spawn() {
@@ -561,21 +648,29 @@ pub async fn run_detached_spec(spec_path: &Path) -> Result<i32> {
             state.status = "failed".to_owned();
             state.exit_code = Some(1);
             state.finished_ms = Some(now_ms());
-            state.error = Some(format!("could not start `{}`: {e}", argv[0]));
+            state.error = Some(format!("could not start `{prog}`: {e}"));
             let _ = write_json_atomic(&spec.state_file, &state);
             return Ok(1);
         }
     };
+    #[cfg(windows)]
+    let _win_job = guard::WindowsMemoryJob::new(res.memory_limit_mib)
+        .ok()
+        .inspect(|job| {
+            let _ = job.assign_child(&child);
+        });
     let pid = child.id().unwrap_or(0);
     state.pid = Some(pid);
     let _ = write_json_atomic(&spec.state_file, &state);
-    let _guard = ActiveJobGuard::register_with_cancel(
+    let _guard = ActiveJobGuard::register_managed(
         &spec.run_id,
         &spec.job,
         &spec.kind,
         "local",
         pid,
+        pid,
         &argv.join(" "),
+        &res,
         Some(&spec.cancel_file),
     );
 
@@ -586,6 +681,12 @@ pub async fn run_detached_spec(spec_path: &Path) -> Result<i32> {
         }
         if spec.cancel_file.exists() {
             canceled = true;
+            #[cfg(unix)]
+            if pid > 1 {
+                unsafe {
+                    libc::kill(-(pid as libc::pid_t), libc::SIGTERM);
+                }
+            }
             let _ = child.kill().await;
             let _ = child.wait().await;
             break 130;
