@@ -367,6 +367,9 @@ enum Command {
         /// SSH port. Defaults to your SSH configuration (normally 22).
         #[arg(long, value_parser = clap::value_parser!(u16).range(1..))]
         port: Option<u16>,
+        /// Which network to use: auto (direct LAN when reachable, else Tailscale), lan, or tailscale.
+        #[arg(long, value_enum, default_value_t = lan::Route::Auto)]
+        via: lan::Route,
         /// Tailscale device name or IP.
         device: String,
         /// The command, in the other computer's shell syntax.
@@ -717,6 +720,7 @@ fn dispatch(command: Command) -> Result<()> {
         Command::Run {
             user,
             port,
+            via,
             device,
             command,
         } => {
@@ -725,6 +729,7 @@ fn dispatch(command: Command) -> Result<()> {
                 command.join(" "),
                 user,
                 port,
+                via,
             ))?;
             std::process::exit(code)
         }

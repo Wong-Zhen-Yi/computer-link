@@ -2,18 +2,28 @@
 
 use std::collections::VecDeque;
 use std::io::IsTerminal;
-use std::net::IpAddr;
+use std::net::{IpAddr, Ipv4Addr, SocketAddr};
+#[cfg(unix)]
+use std::path::PathBuf;
 use std::process::{ExitStatus, Stdio};
 use std::time::Duration;
 
-use anyhow::{Context, Result, ensure};
+use anyhow::{Context, Result, bail, ensure};
 use serde::Deserialize;
 use serde_json::json;
 use tokio::io::{AsyncRead, AsyncReadExt};
+use tokio::net::TcpStream;
 use tokio::process::Command;
 
 use super::Reply;
+use crate::lan::{self, Route};
 use crate::{settings, tailnet};
+
+const LAN_SSH_PROBE_TIMEOUT: Duration = Duration::from_millis(250);
+#[cfg(unix)]
+const SSH_MUX_PERSIST_SECS: u64 = 60;
+#[cfg(unix)]
+const SSH_MUX_START_TIMEOUT: Duration = Duration::from_secs(3);
 
 pub(super) const DEFAULT_TIMEOUT: u64 = 20;
 /// Just under the 600 s that Codex waits for a tool (`agents.rs`), so a
@@ -34,6 +44,7 @@ pub(super) struct Args {
     pub(super) command: String,
     pub(super) user: Option<String>,
     pub(super) port: Option<u16>,
+    pub(super) via: Option<String>,
     pub(super) timeout_seconds: Option<u64>,
 }
 
@@ -43,7 +54,9 @@ pub(super) async fn run(args: Args) -> Result<Reply> {
         (1..=MAX_TIMEOUT).contains(&timeout),
         "timeout_seconds must be between 1 and {MAX_TIMEOUT}"
     );
-    let remote = Remote::prepare(&args.device, args.command, args.user, args.port).await?;
+    let via = parse_via(args.via.as_deref())?;
+    let mut remote = Remote::prepare(&args.device, args.command, args.user, args.port, via).await?;
+    remote.maybe_enable_mux().await;
     let mut ssh = remote.ssh(BATCH);
     #[cfg(windows)]
     ssh.creation_flags(crate::CREATE_NO_WINDOW);
@@ -89,15 +102,18 @@ pub async fn run_in_terminal(
     command: String,
     user: Option<String>,
     port: Option<u16>,
+    via: Route,
 ) -> Result<i32> {
-    let remote = Remote::prepare(device, command, user, port).await?;
+    let mut remote = Remote::prepare(device, command, user, port, via).await?;
     // Someone at a terminal can answer a password or host key prompt. An agent
     // or a script can't.
-    let options: &[&str] = if std::io::stderr().is_terminal() {
+    let interactive = std::io::stderr().is_terminal();
+    let options: &[&str] = if interactive {
         &["-oStrictHostKeyChecking=ask"]
     } else {
         BATCH
     };
+    remote.maybe_enable_mux().await;
     let status = remote
         .ssh(options)
         .env("SSH_ASKPASS_REQUIRE", "never")
@@ -115,13 +131,26 @@ pub async fn run_in_terminal(
     Ok(status.code().unwrap_or(255))
 }
 
+fn parse_via(raw: Option<&str>) -> Result<Route> {
+    match raw {
+        None => Ok(Route::Auto),
+        Some(v) => Route::from_arg(v)
+            .with_context(|| format!("invalid via `{v}`: use auto, lan or tailscale")),
+    }
+}
+
 /// A command ready to run on one of the user's computers.
 struct Remote {
     name: String,
     ip: IpAddr,
+    /// When connecting over a LAN address, pin the device's Tailscale IP as
+    /// `HostKeyAlias` so OpenSSH verifies the same trusted `known_hosts` key.
+    host_key_alias: Option<IpAddr>,
     user: Option<String>,
     port: Option<u16>,
     command: String,
+    #[cfg(unix)]
+    mux_socket: Option<PathBuf>,
 }
 
 impl Remote {
@@ -130,15 +159,39 @@ impl Remote {
         command: String,
         user: Option<String>,
         port: Option<u16>,
+        via: Route,
     ) -> Result<Self> {
         ensure!(!command.trim().is_empty(), "supply a command to run");
         let port = port.map(super::check_port).transpose()?;
         if let Some(user) = &user {
             check_user(user)?;
         }
-        let status = tailnet::status().await?;
-        let (ip, node) = find(&status, device)?;
-        let name = node.short_name().to_owned();
+
+        let (name, os, tailscale_ip) = match tailnet::status().await {
+            Ok(status) => match find(&status, device) {
+                Ok((ip, node)) => (node.short_name().to_owned(), node.os.clone(), Some(ip)),
+                Err(err) if via == Route::Tailscale => return Err(err),
+                Err(err) => {
+                    if let Some(saved) = lan::saved::find_host(device) {
+                        (saved.name.clone(), saved.os.clone(), saved.tailscale)
+                    } else {
+                        return Err(err);
+                    }
+                }
+            },
+            Err(err) if via == Route::Tailscale => return Err(err),
+            Err(err) => {
+                if let Some(saved) = lan::saved::find_host(device) {
+                    (saved.name.clone(), saved.os.clone(), saved.tailscale)
+                } else {
+                    return Err(err);
+                }
+            }
+        };
+
+        let (ip, host_key_alias) =
+            resolve_ssh_address(&name, device, tailscale_ip, port.unwrap_or(22), via).await?;
+
         let user = match user {
             Some(user) => Some(user),
             None => settings::ssh_user(&name),
@@ -146,7 +199,7 @@ impl Remote {
         if let Some(user) = &user {
             check_user(user)?;
         }
-        let command = if node.os.eq_ignore_ascii_case("windows")
+        let command = if os.eq_ignore_ascii_case("windows")
             && super::launch::windows_command_looks_like_gui(&command)
         {
             super::launch::windows_interactive_command(&command)
@@ -156,10 +209,98 @@ impl Remote {
         Ok(Self {
             name,
             ip,
+            host_key_alias,
             user,
             port,
             command,
+            #[cfg(unix)]
+            mux_socket: None,
         })
+    }
+
+    #[cfg(not(unix))]
+    async fn maybe_enable_mux(&mut self) {}
+
+    /// Reuses a short-lived background OpenSSH ControlMaster socket on Unix so
+    /// bursts of `cl run` calls avoid repeating full TCP+SSH handshakes.
+    /// Spawns the master with null stdio so piped `capture()` calls never hang.
+    #[cfg(unix)]
+    async fn maybe_enable_mux(&mut self) {
+        if std::env::var_os("CL_NO_SSH_MUX").is_some() {
+            return;
+        }
+        let Some(sock) = mux_socket_path(self.user.as_deref(), self.ip, self.port) else {
+            return;
+        };
+        if sock.exists() && self.check_mux(&sock).await {
+            self.mux_socket = Some(sock);
+            return;
+        }
+        if sock.exists() {
+            let _ = std::fs::remove_file(&sock);
+        }
+        let mut master = Command::new("ssh");
+        master
+            .args([
+                "-MNf",
+                "-T",
+                "-a",
+                "-x",
+                "-oConnectTimeout=3",
+                "-oClearAllForwardings=yes",
+                "-oBatchMode=yes",
+                "-oStrictHostKeyChecking=yes",
+                "-oControlMaster=yes",
+                &format!("-oControlPersist={SSH_MUX_PERSIST_SECS}"),
+                "-oPermitLocalCommand=no",
+                "-oTunnel=no",
+                "-oProxyCommand=none",
+                "-oProxyJump=none",
+                "-oRemoteCommand=none",
+                "-oIgnoreUnknown=WarnWeakCrypto",
+                "-oWarnWeakCrypto=no",
+            ])
+            .arg(format!("-oControlPath={}", sock.display()))
+            .arg(format!("-oHostName={}", self.ip));
+        if let Some(alias) = self.host_key_alias {
+            master.arg(format!("-oHostKeyAlias={alias}"));
+        }
+        if let Some(user) = &self.user {
+            master.arg("-l").arg(user);
+        }
+        if let Some(port) = self.port {
+            master.arg("-p").arg(port.to_string());
+        }
+        master
+            .arg("--")
+            .arg(self.ip.to_string())
+            .env("SSH_ASKPASS_REQUIRE", "never")
+            .stdin(Stdio::null())
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .kill_on_drop(true);
+        let started = tokio::time::timeout(SSH_MUX_START_TIMEOUT, master.status()).await;
+        if matches!(started, Ok(Ok(s)) if s.success()) && sock.exists() {
+            self.mux_socket = Some(sock);
+        }
+    }
+
+    #[cfg(unix)]
+    async fn check_mux(&self, sock: &std::path::Path) -> bool {
+        let mut check = Command::new("ssh");
+        check
+            .args(["-O", "check"])
+            .arg(format!("-oControlPath={}", sock.display()))
+            .arg("--")
+            .arg(self.ip.to_string())
+            .stdin(Stdio::null())
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .kill_on_drop(true);
+        matches!(
+            tokio::time::timeout(Duration::from_secs(1), check.status()).await,
+            Ok(Ok(s)) if s.success()
+        )
     }
 
     fn ssh(&self, options: &[&str]) -> Command {
@@ -170,7 +311,6 @@ impl Remote {
             "-x",
             "-oConnectTimeout=5",
             "-oClearAllForwardings=yes",
-            "-oControlPath=none",
             "-oForkAfterAuthentication=no",
             "-oPermitLocalCommand=no",
             "-oTunnel=no",
@@ -181,9 +321,20 @@ impl Remote {
             // would bury the real error. Older clients lack the option.
             "-oIgnoreUnknown=WarnWeakCrypto",
             "-oWarnWeakCrypto=no",
-        ])
-        .args(options)
-        .arg(format!("-oHostName={}", self.ip));
+        ]);
+        #[cfg(unix)]
+        if let Some(sock) = &self.mux_socket {
+            ssh.arg("-oControlMaster=no")
+                .arg(format!("-oControlPath={}", sock.display()));
+        } else {
+            ssh.arg("-oControlPath=none");
+        }
+        #[cfg(not(unix))]
+        ssh.arg("-oControlPath=none");
+        ssh.args(options).arg(format!("-oHostName={}", self.ip));
+        if let Some(alias) = self.host_key_alias {
+            ssh.arg(format!("-oHostKeyAlias={alias}"));
+        }
         if let Some(user) = &self.user {
             ssh.arg("-l").arg(user);
         }
@@ -332,6 +483,71 @@ async fn read_output(mut pipe: impl AsyncRead + Unpin, kept: &mut Captured) -> s
     }
 }
 
+/// Picks the SSH address for `name`: prefers a reachable saved LAN IP when
+/// `via` allows it, pinning `tailscale_ip` as `HostKeyAlias` so OpenSSH checks
+/// the same trusted host key.
+async fn resolve_ssh_address(
+    name: &str,
+    device: &str,
+    tailscale_ip: Option<IpAddr>,
+    port: u16,
+    via: Route,
+) -> Result<(IpAddr, Option<IpAddr>)> {
+    if via != Route::Tailscale {
+        let saved = lan::saved::find_host(name).or_else(|| lan::saved::find_host(device));
+        if let Some(saved) = saved {
+            let local: Vec<(Ipv4Addr, u8)> = lan::addresses()
+                .into_iter()
+                .map(|(_, ip, prefix)| (ip, prefix))
+                .collect();
+            let candidates: Vec<Ipv4Addr> = lan::routes(&local, &saved.addresses)
+                .into_iter()
+                .map(|(_, host_ip)| host_ip)
+                .collect();
+            if let Some(lan_ip) = probe_first_reachable(&candidates, port).await {
+                let alias = tailscale_ip.or(saved.tailscale);
+                return Ok((IpAddr::V4(lan_ip), alias));
+            }
+        }
+        if via == Route::Lan {
+            bail!("no reachable LAN SSH address for `{name}` on port {port}");
+        }
+    }
+    let ip =
+        tailscale_ip.with_context(|| format!("{name} has no usable Tailscale address for SSH"))?;
+    Ok((ip, None))
+}
+
+async fn probe_first_reachable(ips: &[Ipv4Addr], port: u16) -> Option<Ipv4Addr> {
+    for &ip in ips {
+        let addr = SocketAddr::new(IpAddr::V4(ip), port);
+        if matches!(
+            tokio::time::timeout(LAN_SSH_PROBE_TIMEOUT, TcpStream::connect(addr)).await,
+            Ok(Ok(_))
+        ) {
+            return Some(ip);
+        }
+    }
+    None
+}
+
+#[cfg(unix)]
+fn mux_socket_path(user: Option<&str>, ip: IpAddr, port: Option<u16>) -> Option<PathBuf> {
+    use std::os::unix::fs::PermissionsExt;
+    let dir = settings::data_dir().ok()?.join("ssh-mux");
+    if std::fs::create_dir_all(&dir).is_err() {
+        return None;
+    }
+    let _ = std::fs::set_permissions(&dir, std::fs::Permissions::from_mode(0o700));
+    let key = format!("{}@{}:{}", user.unwrap_or(""), ip, port.unwrap_or(22));
+    let mut hash: u64 = 0xcbf29ce484222325;
+    for b in key.as_bytes() {
+        hash ^= u64::from(*b);
+        hash = hash.wrapping_mul(0x100000001b3);
+    }
+    Some(dir.join(format!("cl-{hash:016x}")))
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -413,9 +629,11 @@ mod tests {
         let remote = Remote {
             name: "pc".into(),
             ip: "100.64.0.2".parse().unwrap(),
+            host_key_alias: None,
             user: Some("sam".into()),
             port: None,
             command: "ls".into(),
+            mux_socket: None,
         };
         let ended = |code: i32| ExitStatus::from_raw(code << 8);
         let denied = "sam@100.64.0.2: Permission denied (publickey).";
@@ -429,5 +647,27 @@ mod tests {
         );
         // The remote command's own error.
         assert_eq!(remote.hint(ended(1), denied), None);
+    }
+
+    #[test]
+    fn lan_ssh_pins_tailscale_host_key_alias() {
+        let remote = Remote {
+            name: "room-pc".into(),
+            ip: "10.77.0.2".parse().unwrap(),
+            host_key_alias: Some("100.84.147.92".parse().unwrap()),
+            user: Some("sam".into()),
+            port: None,
+            command: "echo hi".into(),
+            #[cfg(unix)]
+            mux_socket: None,
+        };
+        let cmd = remote.ssh(BATCH);
+        let args: Vec<String> = cmd
+            .as_std()
+            .get_args()
+            .map(|a| a.to_string_lossy().into_owned())
+            .collect();
+        assert!(args.contains(&"-oHostName=10.77.0.2".to_owned()));
+        assert!(args.contains(&"-oHostKeyAlias=100.84.147.92".to_owned()));
     }
 }

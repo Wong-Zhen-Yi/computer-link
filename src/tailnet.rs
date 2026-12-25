@@ -128,7 +128,7 @@ impl std::fmt::Display for Path {
     }
 }
 
-#[derive(Debug, Deserialize)]
+#[derive(Debug, Clone, Deserialize)]
 #[serde(rename_all = "PascalCase")]
 pub struct Status {
     #[serde(default)]
@@ -518,11 +518,94 @@ pub fn extract_url(text: &str) -> Option<String> {
     })
 }
 
+const STATUS_CACHE_TTL: Duration = Duration::from_secs(5);
+const STATUS_CACHE_FILE: &str = "tailscale-status-cache.json";
+static STATUS_CACHE: std::sync::OnceLock<Mutex<Option<(Instant, Status)>>> =
+    std::sync::OnceLock::new();
+
+fn tailnet_cache_disabled() -> bool {
+    std::env::var_os("CL_NO_TAILNET_CACHE").is_some()
+}
+
+fn read_cached_status_memory() -> Option<Status> {
+    if tailnet_cache_disabled() {
+        return None;
+    }
+    let cache = STATUS_CACHE.get_or_init(|| Mutex::new(None));
+    let guard = cache.lock().ok()?;
+    let (at, status) = guard.as_ref()?;
+    (at.elapsed() < STATUS_CACHE_TTL).then(|| status.clone())
+}
+
+fn write_cached_status_memory(status: &Status) {
+    if tailnet_cache_disabled() {
+        return;
+    }
+    let cache = STATUS_CACHE.get_or_init(|| Mutex::new(None));
+    if let Ok(mut guard) = cache.lock() {
+        *guard = Some((Instant::now(), status.clone()));
+    }
+}
+
+fn status_cache_path() -> Option<PathBuf> {
+    crate::settings::data_dir()
+        .ok()
+        .map(|d| d.join(STATUS_CACHE_FILE))
+}
+
+fn read_cached_status_disk() -> Option<Status> {
+    if tailnet_cache_disabled() {
+        return None;
+    }
+    let path = status_cache_path()?;
+    let meta = std::fs::metadata(&path).ok()?;
+    let age = meta.modified().ok()?.elapsed().ok()?;
+    if age >= STATUS_CACHE_TTL {
+        return None;
+    }
+    let raw = std::fs::read(&path).ok()?;
+    parse_status(&raw).ok()
+}
+
+fn write_cached_status_disk(raw: &[u8]) {
+    if tailnet_cache_disabled() {
+        return;
+    }
+    let Some(path) = status_cache_path() else {
+        return;
+    };
+    let tmp = path.with_extension(format!("json.tmp.{}", std::process::id()));
+    if std::fs::write(&tmp, raw).is_ok() {
+        let _ = crate::settings::ensure_private_file(&tmp);
+        if std::fs::rename(&tmp, &path).is_err() {
+            let _ = std::fs::remove_file(&tmp);
+        }
+    }
+}
+
 pub async fn status() -> Result<Status> {
-    parse_status(&run_bounded(&["status", "--json"]).await?)
+    if let Some(cached) = read_cached_status_memory() {
+        return Ok(cached);
+    }
+    if let Some(cached) = read_cached_status_disk() {
+        write_cached_status_memory(&cached);
+        return Ok(cached);
+    }
+    let raw = run_bounded(&["status", "--json"]).await?;
+    let parsed = parse_status(&raw)?;
+    write_cached_status_memory(&parsed);
+    write_cached_status_disk(&raw);
+    Ok(parsed)
 }
 
 pub async fn local_status() -> Result<Node> {
+    if let Some(cached) = read_cached_status_memory() {
+        return Ok(cached.self_node);
+    }
+    if let Some(cached) = read_cached_status_disk() {
+        write_cached_status_memory(&cached);
+        return Ok(cached.self_node);
+    }
     let status = parse_status(&run_bounded(&["status", "--json", "--peers=false"]).await?)?;
     Ok(status.self_node)
 }

@@ -496,6 +496,7 @@ fn tools() -> Value {
                     "user": { "type": "string", "description": "Optional SSH login: the account's name on that device. Defaults to the one saved for it in Computer Link's Terminal, or else the SSH client's configured user." },
                     "port": { "type": "integer", "minimum": 1, "maximum": 65535,
                               "description": "Optional SSH port. Defaults to the SSH client's configured port (normally 22)." },
+                    "via": via_schema(),
                     "timeout_seconds": { "type": "integer", "minimum": 1, "maximum": ssh::MAX_TIMEOUT,
                                          "default": ssh::DEFAULT_TIMEOUT },
                 },
