@@ -589,6 +589,7 @@ pub(super) async fn admit_local_job(
     wait_secs: u64,
     local_min_free_mib: u64,
     res: &JobResources,
+    cancel_file: Option<&Path>,
 ) -> Result<Option<HeavyLockGuard>> {
     let is_unreal = is_unreal_job(kind, argv);
     let deadline = Instant::now() + Duration::from_secs(wait_secs);
@@ -611,12 +612,15 @@ pub(super) async fn admit_local_job(
 
     let heavy_guard = if lock != LockMode::None {
         let remaining = deadline.saturating_duration_since(Instant::now());
-        Some(HeavyLockGuard::acquire(remaining).await?)
+        Some(HeavyLockGuard::acquire(remaining, cancel_file).await?)
     } else {
         None
     };
 
     loop {
+        if cancel_file.is_some_and(Path::exists) {
+            bail!("canceled while waiting for local load guard admission");
+        }
         let mut snap = tokio::task::spawn_blocking(guard::local_snapshot).await?;
         snap.waiting.retain(|w| w.run_id != run_id);
         let (reserved_ram, unmat_ram, reserved_vram, gpu_excl) =
@@ -646,7 +650,7 @@ pub(super) async fn admit_local_job(
                 if Instant::now() >= deadline {
                     bail!("local load guard refused `{job_id}`: {why}");
                 }
-                tokio::time::sleep(Duration::from_secs(2)).await;
+                tokio::time::sleep(Duration::from_millis(500)).await;
             }
         }
     }
@@ -765,6 +769,7 @@ async fn run_local_task(
         opts.wait_secs,
         opts.local_min_free_mib,
         &res,
+        None,
     )
     .await?;
 

@@ -454,13 +454,16 @@ pub struct HeavyLockGuard {
 }
 
 impl HeavyLockGuard {
-    pub async fn acquire(wait: Duration) -> Result<Self> {
+    pub async fn acquire(wait: Duration, cancel_file: Option<&Path>) -> Result<Self> {
         let path = heavy_lock_path().context("could not locate heavy.lock path")?;
         if let Some(parent) = path.parent() {
             fs::create_dir_all(parent)?;
         }
         let deadline = Instant::now() + wait;
         loop {
+            if cancel_file.is_some_and(Path::exists) {
+                anyhow::bail!("canceled while waiting for {}", path.display());
+            }
             let file = OpenOptions::new()
                 .create(true)
                 .truncate(false)
@@ -800,44 +803,135 @@ fn read_active_jobs(
     (jobs, pool_pids)
 }
 
-fn read_waiting_jobs(live_pids: &HashSet<u32>) -> Vec<WaitingJobInfo> {
-    let Some(dir) = waiting_jobs_dir() else {
-        return Vec::new();
-    };
-    let Ok(entries) = fs::read_dir(&dir) else {
-        return Vec::new();
-    };
+#[derive(Debug, Clone, Deserialize)]
+struct WorkerRunState {
+    run_id: String,
+    job: String,
+    #[serde(default)]
+    owner: Option<String>,
+    #[serde(default)]
+    priority: Option<u8>,
+    #[serde(default)]
+    kind: String,
+    #[serde(default)]
+    status: String,
+    #[serde(default)]
+    worker_pid: Option<u32>,
+    #[serde(default)]
+    reserved_ram_mib: Option<u64>,
+    #[serde(default)]
+    reserved_vram_mib: Option<u64>,
+    #[serde(default)]
+    whole_gpu: bool,
+    #[serde(default)]
+    queued_ms: u64,
+}
+
+fn read_waiting_jobs(live_pids: &HashSet<u32>) -> (Vec<WaitingJobInfo>, HashSet<u32>) {
     let mut out = Vec::new();
-    for entry in entries.flatten() {
-        let path = entry.path();
-        if path.extension().and_then(|s| s.to_str()) != Some("json") {
-            continue;
+    let mut seen_ids = HashSet::new();
+    let mut waiting_pids = HashSet::new();
+
+    if let Some(dir) = waiting_jobs_dir()
+        && let Ok(entries) = fs::read_dir(&dir)
+    {
+        for entry in entries.flatten() {
+            let path = entry.path();
+            if path.extension().and_then(|s| s.to_str()) != Some("json") {
+                continue;
+            }
+            let Ok(bytes) = fs::read(&path) else {
+                continue;
+            };
+            let Ok(res) = serde_json::from_slice::<WaitingReservation>(&bytes) else {
+                continue;
+            };
+            if res.pid > 1 && !live_pids.contains(&res.pid) {
+                let _ = fs::remove_file(&path);
+                continue;
+            }
+            if res.pid > 1 {
+                waiting_pids.insert(res.pid);
+            }
+            seen_ids.insert(res.run_id.clone());
+            out.push(WaitingJobInfo {
+                run_id: res.run_id,
+                job: res.job,
+                owner: res.owner,
+                priority: res.priority,
+                kind: res.kind,
+                reserved_ram_mib: res.reserved_ram_mib,
+                reserved_vram_mib: res.reserved_vram_mib,
+                whole_gpu: res.whole_gpu,
+                reason: res.reason,
+                queued_ms: res.queued_ms,
+            });
         }
-        let Ok(bytes) = fs::read(&path) else {
-            continue;
-        };
-        let Ok(res) = serde_json::from_slice::<WaitingReservation>(&bytes) else {
-            continue;
-        };
-        if res.pid > 1 && !live_pids.contains(&res.pid) {
-            let _ = fs::remove_file(&path);
-            continue;
-        }
-        out.push(WaitingJobInfo {
-            run_id: res.run_id,
-            job: res.job,
-            owner: res.owner,
-            priority: res.priority,
-            kind: res.kind,
-            reserved_ram_mib: res.reserved_ram_mib,
-            reserved_vram_mib: res.reserved_vram_mib,
-            whole_gpu: res.whole_gpu,
-            reason: res.reason,
-            queued_ms: res.queued_ms,
-        });
     }
+
+    // Also inspect render-worker.py's queued runs in ~/cl-renders/_runs/*.json
+    // so remote Windows/Linux workers report render-offload queued jobs in the
+    // same unified waiting list and never miscount queued render-worker.py
+    // processes as unlocked external Python.
+    if std::env::var_os("CL_GUARD_STATE_DIR").is_none()
+        && let Some(home) = home_dir()
+    {
+        let runs_dir = home.join("cl-renders").join("_runs");
+        if let Ok(entries) = fs::read_dir(&runs_dir) {
+            for entry in entries.flatten() {
+                let path = entry.path();
+                if path.extension().and_then(|s| s.to_str()) != Some("json") {
+                    continue;
+                }
+                let Ok(bytes) = fs::read(&path) else {
+                    continue;
+                };
+                let Ok(st) = serde_json::from_slice::<WorkerRunState>(&bytes) else {
+                    continue;
+                };
+                if st.status != "queued" || seen_ids.contains(&st.run_id) {
+                    continue;
+                }
+                let Some(wp) = st.worker_pid.filter(|&p| p > 1 && live_pids.contains(&p)) else {
+                    continue;
+                };
+                waiting_pids.insert(wp);
+                seen_ids.insert(st.run_id.clone());
+                let whole_gpu = st.whole_gpu || st.kind.eq_ignore_ascii_case("unreal");
+                let reserved_ram_mib = st.reserved_ram_mib.unwrap_or_else(|| {
+                    match st.kind.to_ascii_lowercase().as_str() {
+                        "unreal" => 6144,
+                        "render" | "blender" | "build" => 2560,
+                        _ => 1024,
+                    }
+                });
+                let reserved_vram_mib = st.reserved_vram_mib.unwrap_or_else(|| {
+                    if whole_gpu {
+                        7500
+                    } else if st.kind.eq_ignore_ascii_case("render") {
+                        3500
+                    } else {
+                        0
+                    }
+                });
+                out.push(WaitingJobInfo {
+                    run_id: st.run_id,
+                    job: st.job,
+                    owner: st.owner.unwrap_or_else(|| "render-offload".to_owned()),
+                    priority: st.priority.unwrap_or(50),
+                    kind: st.kind,
+                    reserved_ram_mib,
+                    reserved_vram_mib,
+                    whole_gpu,
+                    reason: "queued for worker lane".to_owned(),
+                    queued_ms: st.queued_ms,
+                });
+            }
+        }
+    }
+
     out.sort_by_key(|w| w.queued_ms);
-    out
+    (out, waiting_pids)
 }
 
 /// Computes `(reserved_ram_mib, unmaterialized_ram_mib, reserved_vram_mib, gpu_exclusive_busy)`.
@@ -905,6 +999,7 @@ pub fn pause_pool_job(pid: u32, pgid: u32) -> Result<()> {
     }
     #[cfg(windows)]
     {
+        let _ = pgid;
         windows_suspend_or_resume_tree(pid, true)
     }
     #[cfg(not(any(unix, windows)))]
@@ -939,6 +1034,7 @@ pub fn resume_pool_job(pid: u32, pgid: u32) -> Result<()> {
     }
     #[cfg(windows)]
     {
+        let _ = pgid;
         windows_suspend_or_resume_tree(pid, false)
     }
     #[cfg(not(any(unix, windows)))]
@@ -1047,6 +1143,9 @@ pub fn wrap_memory_limited_command(
 
 #[cfg(target_os = "linux")]
 fn linux_systemd_scope_available() -> bool {
+    if std::env::var_os("CL_NO_SYSTEMD_SCOPE").is_some() {
+        return false;
+    }
     let has_bus = std::env::var_os("DBUS_SESSION_BUS_ADDRESS").is_some()
         || std::env::var_os("XDG_RUNTIME_DIR")
             .map(|d| PathBuf::from(d).join("bus").exists())
@@ -1069,6 +1168,13 @@ fn linux_systemd_scope_available() -> bool {
 pub struct WindowsMemoryJob {
     handle: windows_sys::Win32::Foundation::HANDLE,
 }
+
+#[cfg(windows)]
+// SAFETY: Win32 job object handles are kernel handles safe to send/share across threads.
+unsafe impl Send for WindowsMemoryJob {}
+#[cfg(windows)]
+// SAFETY: Win32 job object handles are kernel handles safe to send/share across threads.
+unsafe impl Sync for WindowsMemoryJob {}
 
 #[cfg(windows)]
 impl WindowsMemoryJob {
@@ -1452,8 +1558,9 @@ impl GuardMonitor {
         let heavy_lock_held = is_heavy_lock_busy();
         let procs = activity::process_snapshot();
         let live_pids: HashSet<u32> = procs.iter().map(|p| p.pid).collect();
-        let (running, pool_pids) = read_active_jobs(&procs, &self.paused_runs);
-        let waiting = read_waiting_jobs(&live_pids);
+        let (running, mut pool_pids) = read_active_jobs(&procs, &self.paused_runs);
+        let (waiting, waiting_pids) = read_waiting_jobs(&live_pids);
+        pool_pids.extend(waiting_pids);
         let (external_heavy, _) = detect_external_heavy(&procs, &pool_pids, heavy_lock_held);
 
         let needs_gpu = running
@@ -1513,6 +1620,22 @@ impl GuardMonitor {
         }
         snapshot
     }
+
+    /// Resumes any pool jobs currently paused by this guard monitor (called on
+    /// host shutdown/restart so a host upgrade never leaves a pool job frozen).
+    pub fn resume_all_paused(&mut self) {
+        if self.paused_runs.is_empty() {
+            return;
+        }
+        let procs = activity::process_snapshot();
+        let (running, _) = read_active_jobs(&procs, &self.paused_runs);
+        for job in running {
+            if job.managed_by_pool && self.paused_runs.contains(&job.run_id) {
+                let _ = resume_pool_job(job.pid, job.pgid);
+            }
+        }
+        self.paused_runs.clear();
+    }
 }
 
 fn write_guard_state(snapshot: &GuardSnapshot) {
@@ -1565,7 +1688,11 @@ pub async fn run_guard_loop(shutdown: Arc<Notify>) {
             _ => IDLE_TICK,
         };
         tokio::select! {
-            _ = shutdown.notified() => return,
+            _ = shutdown.notified() => {
+                let m = monitor.clone();
+                let _ = tokio::task::spawn_blocking(move || m.lock().unwrap().resume_all_paused()).await;
+                return;
+            }
             _ = tokio::time::sleep(wait) => {}
         }
     }
@@ -1590,8 +1717,9 @@ pub fn local_snapshot() -> GuardSnapshot {
     let heavy_lock_held = is_heavy_lock_busy();
     let procs = activity::process_snapshot();
     let live_pids: HashSet<u32> = procs.iter().map(|p| p.pid).collect();
-    let (running, pool_pids) = read_active_jobs(&procs, &HashSet::new());
-    let waiting = read_waiting_jobs(&live_pids);
+    let (running, mut pool_pids) = read_active_jobs(&procs, &HashSet::new());
+    let (waiting, waiting_pids) = read_waiting_jobs(&live_pids);
+    pool_pids.extend(waiting_pids);
     let (external_heavy, _) = detect_external_heavy(&procs, &pool_pids, heavy_lock_held);
     let gpu = sample_nvidia_gpu();
     monitor.evaluate_tick(

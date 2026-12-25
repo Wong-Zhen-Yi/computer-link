@@ -582,17 +582,20 @@ pub async fn run_detached_spec(spec_path: &Path) -> Result<i32> {
         spec.wait_secs,
         spec.min_free_mib,
         &res,
+        Some(&spec.cancel_file),
     )
     .await
     {
         Ok(lock) => lock,
         Err(e) => {
-            state.status = "failed".to_owned();
-            state.exit_code = Some(1);
+            let was_canceled = spec.cancel_file.exists();
+            let _ = fs::remove_file(&spec.cancel_file);
+            state.status = if was_canceled { "canceled" } else { "failed" }.to_owned();
+            state.exit_code = Some(if was_canceled { 130 } else { 1 });
             state.finished_ms = Some(now_ms());
             state.error = Some(format!("{e:#}"));
             let _ = write_json_atomic(&spec.state_file, &state);
-            return Ok(1);
+            return Ok(if was_canceled { 130 } else { 1 });
         }
     };
 

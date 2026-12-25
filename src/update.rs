@@ -1600,6 +1600,14 @@ fn run_cargo_build(
             command.env("CARGO_BUILD_JOBS", jobs.to_string());
         }
     }
+    // Protect memory-constrained machines (e.g. 16 GiB RAM with no swap) from
+    // spawning parallel rustc jobs during `cl update`.
+    if std::env::var_os("CARGO_BUILD_JOBS").is_none() {
+        let (total_mib, free_mib) = crate::pool::local_memory_mib();
+        if total_mib.is_some_and(|t| t <= 18_432) || free_mib.is_some_and(|f| f < 6144) {
+            command.env("CARGO_BUILD_JOBS", "1");
+        }
+    }
     command
         .args(cargo_build_args())
         // Stderr is captured for recovery even when the caller has a terminal.

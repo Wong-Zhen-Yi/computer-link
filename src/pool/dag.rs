@@ -741,11 +741,15 @@ mod tests {
     async fn skips_multi_hop_downstream_tasks_without_stalling() {
         let mut a = mk_task("a", &[]);
         a.target = Some("local".into());
+        a.lock = Some("none".into());
+        a.wait_secs = Some(2);
         a.cmd = vec!["definitely-nonexistent-binary-cl-test".into()];
         let mut b = mk_task("b", &["a"]);
         b.target = Some("local".into());
+        b.lock = Some("none".into());
         let mut c = mk_task("c", &["b"]);
         c.target = Some("local".into());
+        c.lock = Some("none".into());
 
         let cfg = PoolConfig {
             version: 1,

@@ -140,6 +140,7 @@ pub(super) async fn propagate_updates(shared: Arc<Shared>) {
                 && !*shared.in_session.borrow()
                 && !update::streaming()
                 && crate::budget::Machine::here().updates_wait().is_none()
+                && !crate::pool::guard::local_snapshot().holding_new_jobs
                 && update::differs(Some(&upstream))
                 && !update::failed_before(&upstream)
                 && let Some(program) = shared.program.clone()
