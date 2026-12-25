@@ -233,7 +233,8 @@ async fn listen(
         let mut monitor = Box::pin(follow_tailscale(shared.clone()));
         let clipboard_task = tokio::spawn(sync_clipboard(shared.clone()));
         let update_peers_task = tokio::spawn(propagate_updates(shared.clone()));
-        let mut update_tick = tokio::time::interval(Duration::from_secs(10));
+        let mut update_tick = tokio::time::interval(Duration::from_secs(30));
+        update_tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
         let exit = loop {
             tokio::select! {
                 _ = &mut shutdown => break Some(Exit::Stopped),
@@ -330,7 +331,15 @@ struct Identity {
 }
 
 async fn identity(port: u16) -> Result<Identity> {
-    let me = tailnet::local_status().await?;
+    identity_with(port, tailnet::local_status().await)
+}
+
+async fn identity_cached(port: u16, max_age: Duration) -> Result<Identity> {
+    identity_with(port, tailnet::local_status_cached(max_age).await)
+}
+
+fn identity_with(port: u16, me: Result<tailnet::Node>) -> Result<Identity> {
+    let me = me?;
     let ip = me
         .ipv4()
         .filter(|ip| tailnet::is_tailnet_ip(*ip))
@@ -356,14 +365,26 @@ async fn follow_tailscale(shared: Arc<Shared>) {
     let mut revoked: Option<Instant> = None;
     #[cfg(not(target_os = "linux"))]
     let mut poll_delay = REFRESH;
+    #[cfg(not(target_os = "linux"))]
+    let mut last_listen: Option<SocketAddr> = shared
+        .tailnet
+        .lock()
+        .unwrap()
+        .as_ref()
+        .ok()
+        .map(|id| id.listen);
     loop {
         let in_session = *shared.in_session.borrow();
+        #[cfg(target_os = "linux")]
+        let mut netlink_woke = false;
         #[cfg(target_os = "linux")]
         if let Some(watcher) = &addresses {
             // Netlink wakes immediately on interface/Tailscale IP changes; use
             // a 60s fallback instead of spawning `tailscale` every 10s at idle.
-            if let Ok(Err(_)) = tokio::time::timeout(REVOKE_EVERY, watcher.changed()).await {
-                addresses = None;
+            match tokio::time::timeout(REVOKE_EVERY, watcher.changed()).await {
+                Ok(Ok(())) => netlink_woke = true,
+                Ok(Err(_)) => addresses = None,
+                Err(_) => {}
             }
         } else {
             let wait = if in_session { REVOKE_EVERY } else { REFRESH };
@@ -371,7 +392,7 @@ async fn follow_tailscale(shared: Arc<Shared>) {
         }
         #[cfg(not(target_os = "linux"))]
         {
-            // During an active session, avoid periodic 10s Go CLI process spawns;
+            // During an active session, avoid periodic Go CLI process spawns;
             // active sessions are unaffected by Tailscale identity refreshes.
             let wait = if in_session {
                 poll_delay.max(REVOKE_EVERY)
@@ -380,7 +401,14 @@ async fn follow_tailscale(shared: Arc<Shared>) {
             };
             tokio::time::sleep(wait).await;
         }
-        let next = identity(shared.port).await;
+        #[cfg(target_os = "linux")]
+        let next = if netlink_woke {
+            identity(shared.port).await
+        } else {
+            identity_cached(shared.port, Duration::from_secs(45)).await
+        };
+        #[cfg(not(target_os = "linux"))]
+        let next = identity_cached(shared.port, Duration::from_secs(45)).await;
         let previous = shared.owner();
         if let (Some(before), Ok(now)) = (previous, &next)
             && before != now.owner
@@ -390,9 +418,11 @@ async fn follow_tailscale(shared: Arc<Shared>) {
         let online = next.is_ok();
         #[cfg(not(target_os = "linux"))]
         {
-            // Back off when Tailscale is stopped to avoid repeated CLI/VPN
-            // extension wakeups on macOS and process spawns on Windows.
-            poll_delay = if online {
+            let next_listen = next.as_ref().ok().map(|id| id.listen);
+            // Back off to 60s in steady state (online and unchanged, or offline)
+            // so Windows/macOS don't spawn `tailscale` every 10s while idle.
+            poll_delay = if next_listen != last_listen {
+                last_listen = next_listen;
                 REFRESH
             } else {
                 (poll_delay * 2).min(REVOKE_EVERY)
@@ -407,7 +437,7 @@ async fn follow_tailscale(shared: Arc<Shared>) {
             && revoked.is_none_or(|at| at.elapsed() >= REVOKE_EVERY)
         {
             revoked = Some(Instant::now());
-            match tailnet::status().await {
+            match tailnet::status_cached(Duration::from_secs(45)).await {
                 Ok(status) => {
                     shared.lan.revoke_departed(&status);
                     // A device removed, tagged or moved to another user in

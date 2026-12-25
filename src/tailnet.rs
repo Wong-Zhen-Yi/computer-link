@@ -452,7 +452,23 @@ async fn run_bounded(args: &[&str]) -> Result<Vec<u8>> {
 /// Reads local Tailscale preferences (`tailscale debug prefs`).
 pub async fn prefs() -> Result<Prefs> {
     let raw = run_bounded(&["debug", "prefs"]).await?;
-    parse_prefs(&raw)
+    let parsed = parse_prefs(&raw)?;
+    write_cached_prefs(&parsed, &raw);
+    Ok(parsed)
+}
+
+/// Like [`prefs`], but reuses a recent in-memory or on-disk answer up to
+/// `max_age` old so periodic refreshes don't spawn `tailscale debug prefs`
+/// every few seconds.
+pub async fn prefs_cached(max_age: Duration) -> Result<Prefs> {
+    if let Some(cached) = read_cached_prefs_memory(max_age) {
+        return Ok(cached);
+    }
+    if let Some((cached, age)) = read_cached_prefs_disk(max_age) {
+        write_cached_prefs_memory_at(&cached, age);
+        return Ok(cached);
+    }
+    prefs().await
 }
 
 fn parse_prefs(raw: &[u8]) -> Result<Prefs> {
@@ -520,58 +536,105 @@ pub fn extract_url(text: &str) -> Option<String> {
 
 const STATUS_CACHE_TTL: Duration = Duration::from_secs(5);
 const STATUS_CACHE_FILE: &str = "tailscale-status-cache.json";
+const LOCAL_CACHE_FILE: &str = "tailscale-local-cache.json";
+const PREFS_CACHE_FILE: &str = "tailscale-prefs-cache.json";
 static STATUS_CACHE: std::sync::OnceLock<Mutex<Option<(Instant, Status)>>> =
+    std::sync::OnceLock::new();
+static LOCAL_CACHE: std::sync::OnceLock<Mutex<Option<(Instant, Node)>>> =
+    std::sync::OnceLock::new();
+static PREFS_CACHE: std::sync::OnceLock<Mutex<Option<(Instant, Prefs)>>> =
     std::sync::OnceLock::new();
 
 fn tailnet_cache_disabled() -> bool {
     std::env::var_os("CL_NO_TAILNET_CACHE").is_some()
 }
 
-fn read_cached_status_memory() -> Option<Status> {
+fn read_cached_status_memory(max_age: Duration) -> Option<Status> {
     if tailnet_cache_disabled() {
         return None;
     }
     let cache = STATUS_CACHE.get_or_init(|| Mutex::new(None));
     let guard = cache.lock().ok()?;
     let (at, status) = guard.as_ref()?;
-    (at.elapsed() < STATUS_CACHE_TTL).then(|| status.clone())
+    (at.elapsed() < max_age).then(|| status.clone())
 }
 
-fn write_cached_status_memory(status: &Status) {
+fn write_cached_status_memory_at(status: &Status, age: Duration) {
     if tailnet_cache_disabled() {
         return;
     }
     let cache = STATUS_CACHE.get_or_init(|| Mutex::new(None));
+    let at = Instant::now().checked_sub(age).unwrap_or_else(Instant::now);
     if let Ok(mut guard) = cache.lock() {
-        *guard = Some((Instant::now(), status.clone()));
+        *guard = Some((at, status.clone()));
     }
 }
 
-fn status_cache_path() -> Option<PathBuf> {
-    crate::settings::data_dir()
-        .ok()
-        .map(|d| d.join(STATUS_CACHE_FILE))
-}
-
-fn read_cached_status_disk() -> Option<Status> {
+fn read_cached_local_memory(max_age: Duration) -> Option<Node> {
     if tailnet_cache_disabled() {
         return None;
     }
-    let path = status_cache_path()?;
-    let meta = std::fs::metadata(&path).ok()?;
-    let age = meta.modified().ok()?.elapsed().ok()?;
-    if age >= STATUS_CACHE_TTL {
-        return None;
-    }
-    let raw = std::fs::read(&path).ok()?;
-    parse_status(&raw).ok()
+    let cache = LOCAL_CACHE.get_or_init(|| Mutex::new(None));
+    let guard = cache.lock().ok()?;
+    let (at, node) = guard.as_ref()?;
+    (at.elapsed() < max_age).then(|| node.clone())
 }
 
-fn write_cached_status_disk(raw: &[u8]) {
+fn write_cached_local_memory_at(node: &Node, age: Duration) {
     if tailnet_cache_disabled() {
         return;
     }
-    let Some(path) = status_cache_path() else {
+    let cache = LOCAL_CACHE.get_or_init(|| Mutex::new(None));
+    let at = Instant::now().checked_sub(age).unwrap_or_else(Instant::now);
+    if let Ok(mut guard) = cache.lock() {
+        *guard = Some((at, node.clone()));
+    }
+}
+
+fn read_cached_prefs_memory(max_age: Duration) -> Option<Prefs> {
+    if tailnet_cache_disabled() {
+        return None;
+    }
+    let cache = PREFS_CACHE.get_or_init(|| Mutex::new(None));
+    let guard = cache.lock().ok()?;
+    let (at, prefs) = guard.as_ref()?;
+    (at.elapsed() < max_age).then(|| prefs.clone())
+}
+
+fn write_cached_prefs_memory_at(prefs: &Prefs, age: Duration) {
+    if tailnet_cache_disabled() {
+        return;
+    }
+    let cache = PREFS_CACHE.get_or_init(|| Mutex::new(None));
+    let at = Instant::now().checked_sub(age).unwrap_or_else(Instant::now);
+    if let Ok(mut guard) = cache.lock() {
+        *guard = Some((at, prefs.clone()));
+    }
+}
+
+fn cache_file_path(file: &str) -> Option<PathBuf> {
+    crate::settings::data_dir().ok().map(|d| d.join(file))
+}
+
+fn read_cache_file(file: &str, max_age: Duration) -> Option<(Vec<u8>, Duration)> {
+    if tailnet_cache_disabled() {
+        return None;
+    }
+    let path = cache_file_path(file)?;
+    let meta = std::fs::metadata(&path).ok()?;
+    let age = meta.modified().ok()?.elapsed().ok()?;
+    if age >= max_age {
+        return None;
+    }
+    let raw = std::fs::read(&path).ok()?;
+    Some((raw, age))
+}
+
+fn write_cache_file(file: &str, raw: &[u8]) {
+    if tailnet_cache_disabled() {
+        return;
+    }
+    let Some(path) = cache_file_path(file) else {
         return;
     };
     let tmp = path.with_extension(format!("json.tmp.{}", std::process::id()));
@@ -583,30 +646,73 @@ fn write_cached_status_disk(raw: &[u8]) {
     }
 }
 
+fn read_cached_status_disk(max_age: Duration) -> Option<(Status, Duration)> {
+    let (raw, age) = read_cache_file(STATUS_CACHE_FILE, max_age)?;
+    Some((parse_status(&raw).ok()?, age))
+}
+
+fn read_cached_local_disk(max_age: Duration) -> Option<(Node, Duration)> {
+    let (raw, age) = read_cache_file(LOCAL_CACHE_FILE, max_age)?;
+    Some((parse_status(&raw).ok()?.self_node, age))
+}
+
+fn read_cached_prefs_disk(max_age: Duration) -> Option<(Prefs, Duration)> {
+    let (raw, age) = read_cache_file(PREFS_CACHE_FILE, max_age)?;
+    Some((parse_prefs(&raw).ok()?, age))
+}
+
+fn write_cached_prefs(prefs: &Prefs, raw: &[u8]) {
+    write_cached_prefs_memory_at(prefs, Duration::ZERO);
+    write_cache_file(PREFS_CACHE_FILE, raw);
+}
+
 pub async fn status() -> Result<Status> {
-    if let Some(cached) = read_cached_status_memory() {
+    status_cached(STATUS_CACHE_TTL).await
+}
+
+/// Like [`status`], accepting a cached in-memory or cross-process on-disk
+/// answer up to `max_age` old so background daemons share one CLI call.
+pub async fn status_cached(max_age: Duration) -> Result<Status> {
+    if let Some(cached) = read_cached_status_memory(max_age) {
         return Ok(cached);
     }
-    if let Some(cached) = read_cached_status_disk() {
-        write_cached_status_memory(&cached);
+    if let Some((cached, age)) = read_cached_status_disk(max_age) {
+        write_cached_status_memory_at(&cached, age);
         return Ok(cached);
     }
     let raw = run_bounded(&["status", "--json"]).await?;
     let parsed = parse_status(&raw)?;
-    write_cached_status_memory(&parsed);
-    write_cached_status_disk(&raw);
+    write_cached_status_memory_at(&parsed, Duration::ZERO);
+    write_cached_local_memory_at(&parsed.self_node, Duration::ZERO);
+    write_cache_file(STATUS_CACHE_FILE, &raw);
     Ok(parsed)
 }
 
 pub async fn local_status() -> Result<Node> {
-    if let Some(cached) = read_cached_status_memory() {
+    local_status_cached(STATUS_CACHE_TTL).await
+}
+
+/// Like [`local_status`], reusing a cached full status or local-only status
+/// from memory or disk up to `max_age` old across Computer Link processes.
+pub async fn local_status_cached(max_age: Duration) -> Result<Node> {
+    if let Some(cached) = read_cached_status_memory(max_age) {
         return Ok(cached.self_node);
     }
-    if let Some(cached) = read_cached_status_disk() {
-        write_cached_status_memory(&cached);
+    if let Some((cached, age)) = read_cached_status_disk(max_age) {
+        write_cached_status_memory_at(&cached, age);
         return Ok(cached.self_node);
     }
-    let status = parse_status(&run_bounded(&["status", "--json", "--peers=false"]).await?)?;
+    if let Some(cached) = read_cached_local_memory(max_age) {
+        return Ok(cached);
+    }
+    if let Some((cached, age)) = read_cached_local_disk(max_age) {
+        write_cached_local_memory_at(&cached, age);
+        return Ok(cached);
+    }
+    let raw = run_bounded(&["status", "--json", "--peers=false"]).await?;
+    let status = parse_status(&raw)?;
+    write_cached_local_memory_at(&status.self_node, Duration::ZERO);
+    write_cache_file(LOCAL_CACHE_FILE, &raw);
     Ok(status.self_node)
 }
 

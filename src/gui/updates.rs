@@ -43,7 +43,7 @@ const SHOW_RESULT: Duration = Duration::from_secs(10);
 const CHECK_EVERY: Duration = Duration::from_secs(10 * 60);
 /// How often it looks at its program file and the checkout's remote branch,
 /// which costs only a few file reads.
-const LOOK_EVERY: Duration = Duration::from_secs(3);
+const LOOK_EVERY: Duration = Duration::from_secs(15);
 
 pub(super) struct RemoteUpdate {
     pub addr: SocketAddr,

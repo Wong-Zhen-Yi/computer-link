@@ -174,12 +174,18 @@ async fn run_listener(port: Option<u16>) {
     }
 }
 
-async fn identity(port: Option<u16>) -> Result<(String, SocketAddr, u64)> {
+async fn identity(
+    port: Option<u16>,
+    cache_max_age: Option<Duration>,
+) -> Result<(String, SocketAddr, u64)> {
     let port = match port {
         Some(port) => port,
-        None => settings::Settings::read()?.port,
+        None => settings::Settings::read_cached()?.port,
     };
-    let node = tailnet::local_status().await?;
+    let node = match cache_max_age {
+        Some(max_age) => tailnet::local_status_cached(max_age).await?,
+        None => tailnet::local_status().await?,
+    };
     let ip = node
         .ipv4()
         .filter(|ip| tailnet::is_tailnet_ip(*ip))
@@ -192,7 +198,7 @@ async fn identity(port: Option<u16>) -> Result<(String, SocketAddr, u64)> {
 }
 
 async fn serve_identity(port: Option<u16>) -> bool {
-    let current = match identity(port).await {
+    let current = match identity(port, Some(Duration::from_secs(30))).await {
         Ok(current) => current,
         Err(e) => {
             log::debug!("phone power waiting for Tailscale: {e:#}");
@@ -206,18 +212,28 @@ async fn serve_identity(port: Option<u16>) -> bool {
             let mut addresses = tailnet::AddressChanges::subscribe().ok();
             loop {
                 #[cfg(target_os = "linux")]
+                let mut netlink_woke = false;
+                #[cfg(target_os = "linux")]
                 if let Some(watcher) = &addresses {
-                    if let Ok(Err(_)) =
-                        tokio::time::timeout(Duration::from_secs(60), watcher.changed()).await
-                    {
-                        addresses = None;
+                    match tokio::time::timeout(Duration::from_secs(60), watcher.changed()).await {
+                        Ok(Ok(())) => netlink_woke = true,
+                        Ok(Err(_)) => addresses = None,
+                        Err(_) => {}
                     }
                 } else {
-                    tokio::time::sleep(Duration::from_secs(30)).await;
+                    tokio::time::sleep(Duration::from_secs(60)).await;
                 }
                 #[cfg(not(target_os = "linux"))]
-                tokio::time::sleep(Duration::from_secs(30)).await;
-                if !identity(port).await.is_ok_and(|next| next == current) {
+                tokio::time::sleep(Duration::from_secs(60)).await;
+                #[cfg(target_os = "linux")]
+                let cache_age = if netlink_woke {
+                    None
+                } else {
+                    Some(Duration::from_secs(50))
+                };
+                #[cfg(not(target_os = "linux"))]
+                let cache_age = Some(Duration::from_secs(50));
+                if !identity(port, cache_age).await.is_ok_and(|next| next == current) {
                     break;
                 }
             }

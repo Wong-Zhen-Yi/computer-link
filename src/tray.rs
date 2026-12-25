@@ -21,7 +21,7 @@ use windows_sys::Win32::UI::Input::KeyboardAndMouse::{
 };
 use windows_sys::Win32::UI::WindowsAndMessaging::{
     CW_USEDEFAULT, CreateWindowExW, DefWindowProcW, DestroyWindow, DispatchMessageW, GetMessageW,
-    HWND_MESSAGE, MSG, PostThreadMessageW, RegisterClassW, SetTimer, TranslateMessage, WM_HOTKEY,
+    HWND_MESSAGE, MSG, PostThreadMessageW, RegisterClassW, TranslateMessage, WM_APP, WM_HOTKEY,
     WM_POWERBROADCAST, WM_QUIT, WNDCLASSW, WS_OVERLAPPED,
 };
 
@@ -40,6 +40,15 @@ const PBT_APMRESUMESUSPEND: usize = 0x07;
 pub struct Tray {
     thread: u32,
     join: Option<JoinHandle<()>>,
+}
+
+impl Tray {
+    /// Wakes the tray's Win32 message loop immediately when host state changes,
+    /// avoiding a periodic polling timer.
+    pub fn wake(&self) {
+        // SAFETY: posting WM_APP to a thread ID is harmless if the thread exited.
+        unsafe { PostThreadMessageW(self.thread, WM_APP, 0, 0) };
+    }
 }
 
 impl Drop for Tray {
@@ -165,10 +174,15 @@ impl Icons {
 fn run(mut icons: Icons, mut state: watch::Receiver<State>, stop: oneshot::Sender<()>) {
     let mut stop = Some(stop);
     let notify_hwnd = register_hotkey_and_notify_window();
-    // SAFETY: a thread timer with no window posts WM_TIMER to this thread's
-    // queue, which the loop below reads.
-    unsafe { SetTimer(std::ptr::null_mut(), 0, 1000, None) };
+    // Apply any state change that arrived before the message loop began.
+    if state.has_changed().unwrap_or(false) {
+        let current = state.borrow_and_update().clone();
+        icons.status.set_text(describe(&current));
+        let _ = icons.tray.set_tooltip(Some(tooltip(&current)));
+    }
     // SAFETY: MSG is plain data, and the loop follows the usual Win32 pattern.
+    // Tray clicks, menu selections, hotkeys, and power broadcasts wake
+    // GetMessageW directly, and `Tray::wake()` posts WM_APP on state changes.
     let mut msg: MSG = unsafe { std::mem::zeroed() };
     while unsafe { GetMessageW(&mut msg, std::ptr::null_mut(), 0, 0) } > 0 {
         if msg.message == WM_HOTKEY && msg.wParam as i32 == NEXT_PRESET_HOTKEY_ID {

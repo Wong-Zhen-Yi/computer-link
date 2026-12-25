@@ -26,36 +26,152 @@ pub fn init() -> Result<()> {
     Ok(())
 }
 
+#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 pub struct Capabilities {
-    pub encoders: Vec<&'static str>,
-    pub decoders: Vec<&'static str>,
+    pub encoders: Vec<String>,
+    pub decoders: Vec<String>,
     pub desktop_audio: bool,
+}
+
+#[derive(serde::Serialize, serde::Deserialize)]
+struct CachedCapabilities {
+    stamp: String,
+    capabilities: Capabilities,
+}
+
+const CAPABILITIES_CACHE_FILE: &str = "codec-capabilities.json";
+
+fn capabilities_stamp() -> String {
+    if let Some(commit) = crate::update::commit() {
+        return format!(
+            "commit:{commit}:{}:{}",
+            std::env::consts::OS,
+            std::env::consts::ARCH
+        );
+    }
+    let exe_meta = std::env::current_exe().ok().and_then(|p| {
+        let meta = std::fs::metadata(&p).ok()?;
+        let modified = meta
+            .modified()
+            .ok()?
+            .duration_since(std::time::UNIX_EPOCH)
+            .ok()?
+            .as_secs();
+        Some(format!("{}:{}:{}", p.display(), meta.len(), modified))
+    });
+    format!(
+        "exe:{}:{}:{}",
+        exe_meta.unwrap_or_default(),
+        std::env::consts::OS,
+        std::env::consts::ARCH
+    )
+}
+
+fn capabilities_cache_path() -> Option<std::path::PathBuf> {
+    crate::settings::data_dir()
+        .ok()
+        .map(|dir| dir.join(CAPABILITIES_CACHE_FILE))
 }
 
 impl Capabilities {
     pub fn detect() -> Result<Self> {
         init()?;
         Ok(Self {
-            encoders: encoder_candidates(),
-            decoders: decoder_candidates(),
+            encoders: encoder_candidates()
+                .into_iter()
+                .map(str::to_owned)
+                .collect(),
+            decoders: decoder_candidates()
+                .into_iter()
+                .map(str::to_owned)
+                .collect(),
             desktop_audio: host_audio(Profile::Work).is_some(),
         })
     }
+
+    /// Reads previously probed codec capabilities if they were recorded by the
+    /// same build on this OS/architecture, without loading GStreamer.
+    pub fn read_cached() -> Option<Self> {
+        let path = capabilities_cache_path()?;
+        let raw = std::fs::read(path).ok()?;
+        let cached: CachedCapabilities = serde_json::from_slice(&raw).ok()?;
+        (cached.stamp == capabilities_stamp()).then_some(cached.capabilities)
+    }
+
+    fn write_cache(&self) {
+        let Some(path) = capabilities_cache_path() else {
+            return;
+        };
+        let payload = CachedCapabilities {
+            stamp: capabilities_stamp(),
+            capabilities: self.clone(),
+        };
+        let _ = crate::settings::atomic_write(&path, |file| {
+            serde_json::to_writer(file, &payload)?;
+            Ok(())
+        });
+    }
+
+    /// Detects local GStreamer codecs in a short-lived `probe-codecs` child
+    /// process so the long-lived launcher never loads GStreamer plugins, GPU
+    /// driver probes, or GLib registries into its own address space.
+    pub fn detect_isolated() -> Result<Self> {
+        let exe = match std::env::current_exe() {
+            Ok(exe) if exe.is_file() => exe,
+            _ => {
+                let caps = Self::detect()?;
+                caps.write_cache();
+                return Ok(caps);
+            }
+        };
+        let mut command = std::process::Command::new(exe);
+        #[cfg(windows)]
+        {
+            use std::os::windows::process::CommandExt;
+            command.creation_flags(crate::CREATE_NO_WINDOW);
+        }
+        let output = match command
+            .arg("probe-codecs")
+            .stdin(std::process::Stdio::null())
+            .output()
+        {
+            Ok(output) => output,
+            Err(_) => {
+                let caps = Self::detect()?;
+                caps.write_cache();
+                return Ok(caps);
+            }
+        };
+        if !output.status.success() {
+            let detail = String::from_utf8_lossy(&output.stderr).trim().to_owned();
+            if detail.is_empty() {
+                return Err(anyhow!("could not detect local GStreamer codecs"));
+            }
+            return Err(anyhow!("{detail}"));
+        }
+        let caps: Self =
+            serde_json::from_slice(&output.stdout).context("unexpected `probe-codecs` output")?;
+        caps.write_cache();
+        Ok(caps)
+    }
 }
 
-pub fn format_candidates(candidates: &[&str]) -> String {
+pub fn format_candidates<S: AsRef<str>>(candidates: &[S]) -> String {
     if candidates.is_empty() {
         "none found".to_string()
     } else {
         candidates
             .iter()
-            .map(|c| match codec_name(c) {
-                // "x264 (software)" becomes "x264 (software, x264enc)", not "(software) (x264enc)".
-                Some(name) => match name.strip_suffix(')') {
-                    Some(open) => format!("{open}, {c})"),
-                    None => format!("{name} ({c})"),
-                },
-                None => c.to_string(),
+            .map(|c| {
+                let c = c.as_ref();
+                match codec_name(c) {
+                    // "x264 (software)" becomes "x264 (software, x264enc)", not "(software) (x264enc)".
+                    Some(name) => match name.strip_suffix(')') {
+                        Some(open) => format!("{open}, {c})"),
+                        None => format!("{name} ({c})"),
+                    },
+                    None => c.to_string(),
+                }
             })
             .collect::<Vec<_>>()
             .join(", ")
@@ -1933,7 +2049,7 @@ mod tests {
             format_candidates(&["nvh264enc", "x264enc", "customenc"]),
             "NVIDIA NVENC (nvh264enc), x264 (software, x264enc), customenc"
         );
-        assert_eq!(format_candidates(&[]), "none found");
+        assert_eq!(format_candidates::<&str>(&[]), "none found");
     }
 
     #[test]
@@ -2025,5 +2141,21 @@ mod tests {
             configure_client_video(&pipe, Profile::Work, 60, Picture::default())
                 .expect("software ximagesink pipeline should configure");
         }
+    }
+
+    #[test]
+    fn capabilities_round_trip_json_and_format_owned_strings() {
+        let caps = Capabilities {
+            encoders: vec!["nvh264enc".into(), "x264enc".into()],
+            decoders: vec!["nvh264dec".into(), "avdec_h264".into()],
+            desktop_audio: true,
+        };
+        let encoded = serde_json::to_string(&caps).unwrap();
+        let decoded: Capabilities = serde_json::from_str(&encoded).unwrap();
+        assert_eq!(decoded, caps);
+        assert_eq!(
+            format_candidates(&decoded.encoders),
+            "NVIDIA NVENC (nvh264enc), x264 (software, x264enc)"
+        );
     }
 }

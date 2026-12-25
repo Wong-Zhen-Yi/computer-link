@@ -13,6 +13,9 @@ use super::Shared;
 const UPDATE_LOOK_EVERY: Duration = Duration::from_secs(30);
 const UPDATE_FETCH_EVERY: Duration = Duration::from_secs(10 * 60);
 const PEER_SCAN_EVERY: Duration = Duration::from_secs(60);
+/// Once every online host is already accounted for on the current upstream
+/// commit, re-check less often just to catch machines that boot later.
+const PEER_RESCAN_DONE_EVERY: Duration = Duration::from_secs(5 * 60);
 const PEER_PROBE_TIMEOUT: Duration = Duration::from_secs(4);
 const PEER_PROBE_RETRY_AFTER: Duration = Duration::from_secs(5 * 60);
 
@@ -34,6 +37,7 @@ pub(super) async fn propagate_updates(shared: Arc<Shared>) {
     let mut remote_stamp = update::remote_stamp();
     let mut last_fetch: Option<Instant> = None;
     let mut last_peer_scan: Option<Instant> = None;
+    let mut all_peers_done = false;
     let mut peer_tasks: JoinSet<PeerUpdateResult> = JoinSet::new();
     let mut self_update: Option<tokio::task::JoinHandle<()>> = None;
 
@@ -43,12 +47,14 @@ pub(super) async fn propagate_updates(shared: Arc<Shared>) {
                 match result {
                     Ok(PeerUpdateResult::ProbeFailed { peer_id }) => {
                         tracker.finish_probe_failed(&peer_id, Instant::now());
+                        all_peers_done = false;
                     }
                     Ok(PeerUpdateResult::Done { peer_id, upstream }) => {
                         tracker.finish_done(&peer_id, &upstream);
                     }
                     Err(e) => {
                         log::debug!("peer update task ended unexpectedly: {e}");
+                        all_peers_done = false;
                     }
                 }
                 continue;
@@ -60,7 +66,7 @@ pub(super) async fn propagate_updates(shared: Arc<Shared>) {
             self_update = None;
         }
 
-        if !crate::settings::Settings::read().is_ok_and(|settings| settings.auto_update) {
+        if !crate::settings::Settings::read_cached().is_ok_and(|settings| settings.auto_update) {
             continue;
         }
 
@@ -81,6 +87,7 @@ pub(super) async fn propagate_updates(shared: Arc<Shared>) {
                             update::short(&upstream)
                         );
                         last_peer_scan = None;
+                        all_peers_done = false;
                     }
                 }
                 Ok(Err(e)) => {
@@ -93,12 +100,18 @@ pub(super) async fn propagate_updates(shared: Arc<Shared>) {
         }
 
         if let Some(upstream) = tracker.upstream().map(str::to_owned) {
+            let scan_every = if all_peers_done && peer_tasks.is_empty() {
+                PEER_RESCAN_DONE_EVERY
+            } else {
+                PEER_SCAN_EVERY
+            };
             if !*shared.in_session.borrow()
-                && last_peer_scan.is_none_or(|at| at.elapsed() >= PEER_SCAN_EVERY)
+                && last_peer_scan.is_none_or(|at| at.elapsed() >= scan_every)
             {
                 last_peer_scan = Some(Instant::now());
-                if let Ok(status) = tailnet::status().await {
+                if let Ok(status) = tailnet::status_cached(Duration::from_secs(45)).await {
                     let now = Instant::now();
+                    let mut spawned_any = false;
                     for node in status.hosts() {
                         if !node.online {
                             continue;
@@ -110,6 +123,7 @@ pub(super) async fn propagate_updates(shared: Arc<Shared>) {
                         if !tracker.should_probe(&peer_id, now, PEER_PROBE_RETRY_AFTER) {
                             continue;
                         }
+                        spawned_any = true;
                         tracker.mark_in_flight(peer_id.clone());
                         let name = node.short_name().to_string();
                         let addr = SocketAddr::new(ip, shared.port);
@@ -118,6 +132,7 @@ pub(super) async fn propagate_updates(shared: Arc<Shared>) {
                             probe_and_update_peer(peer_id, name, addr, upstream).await
                         });
                     }
+                    all_peers_done = !spawned_any && peer_tasks.is_empty();
                 }
             }
 

@@ -654,7 +654,7 @@ async fn login_ended() {
         let session_file = Path::new("/run/systemd/sessions").join(&id);
         let mut use_file = session_file.is_file();
         loop {
-            tokio::time::sleep(Duration::from_secs(10)).await;
+            tokio::time::sleep(Duration::from_secs(30)).await;
             if use_file {
                 match fs::read_to_string(&session_file) {
                     Ok(text) => {

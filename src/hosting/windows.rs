@@ -712,6 +712,9 @@ async fn supervise_until_replaced(login: bool) -> Result<Option<Program>> {
             break Ok(None);
         }
         state.send_replace(State::Starting);
+        if let Some(tray) = &tray {
+            tray.wake();
+        }
         let began = tokio::time::Instant::now();
         let mut command = tokio::process::Command::new(&exe);
         command
@@ -734,16 +737,28 @@ async fn supervise_until_replaced(login: bool) -> Result<Option<Program>> {
         if let Some(job) = &job {
             job.assign(&child);
         }
-        // Report the managed host's state, which the tray shows.
+        // Report the managed host's state, which the tray shows. Poll quickly
+        // while starting so the tray updates immediately, then slow to 5 s once
+        // the host is in a steady state instead of opening a named pipe twice a
+        // second forever.
+        let tray_ref = tray.as_ref();
         let relay = async {
             loop {
-                tokio::time::sleep(Duration::from_millis(500)).await;
+                let wait = if matches!(*state.borrow(), State::Starting) {
+                    Duration::from_millis(500)
+                } else {
+                    Duration::from_secs(5)
+                };
+                tokio::time::sleep(wait).await;
                 if let Ok(Some(current)) = request("host", b'S').await {
-                    state.send_if_modified(|s| {
+                    let changed = state.send_if_modified(|s| {
                         let changed = *s != current;
                         *s = current;
                         changed
                     });
+                    if changed && let Some(tray) = tray_ref {
+                        tray.wake();
+                    }
                 }
             }
         };
@@ -773,6 +788,9 @@ async fn supervise_until_replaced(login: bool) -> Result<Option<Program>> {
             "Host exited ({exit}). Retrying in {} s. See host.log for details.",
             delay.as_secs()
         )));
+        if let Some(tray) = &tray {
+            tray.wake();
+        }
         tokio::select! {
             _ = tokio::time::sleep(delay) => {},
             _ = &mut shutdown => break Ok(None),

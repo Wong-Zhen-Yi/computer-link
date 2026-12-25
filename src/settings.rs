@@ -5,6 +5,8 @@ use std::fs::{self, OpenOptions};
 use std::io::Write;
 use std::net::SocketAddr;
 use std::path::{Path, PathBuf};
+use std::sync::{Mutex, OnceLock};
+use std::time::SystemTime;
 
 use anyhow::{Context, Result, ensure};
 use serde::{Deserialize, Serialize};
@@ -125,7 +127,41 @@ pub fn find_saved_wake(keys: &[&str]) -> Option<SavedWake> {
     None
 }
 
+type CachedSettings = (PathBuf, Option<(SystemTime, u64)>, Settings);
+static SETTINGS_CACHE: OnceLock<Mutex<Option<CachedSettings>>> = OnceLock::new();
+
+fn file_stamp(path: &Path) -> Option<(SystemTime, u64)> {
+    let meta = fs::metadata(path).ok()?;
+    Some((meta.modified().ok()?, meta.len()))
+}
+
 impl Settings {
+    /// Like [`Settings::read`], but reuses an in-process copy when `host.json`'s
+    /// path, modification time, and size have not changed. Intended for
+    /// background poll loops so they don't re-read and parse JSON every few seconds.
+    pub fn read_cached() -> Result<Self> {
+        let dir = data_dir()?;
+        let path = dir.join("host.json");
+        let stamp = file_stamp(&path);
+        let cache = SETTINGS_CACHE.get_or_init(|| Mutex::new(None));
+        if let Ok(guard) = cache.lock()
+            && let Some((cached_path, cached_stamp, settings)) = guard.as_ref()
+            && *cached_path == path
+            && *cached_stamp == stamp
+            && stamp.is_some()
+        {
+            return Ok(settings.clone());
+        }
+        let settings = Self::read()?;
+        let stamp_after = file_stamp(&path);
+        if stamp_after.is_some()
+            && let Ok(mut guard) = cache.lock()
+        {
+            *guard = Some((path, stamp_after, settings.clone()));
+        }
+        Ok(settings)
+    }
+
     pub fn read() -> Result<Self> {
         let dir = data_dir()?;
         match fs::read(dir.join("host.json")) {
@@ -176,6 +212,13 @@ impl Settings {
             serde_json::to_writer_pretty(file, &settings)?;
             Ok(())
         })?;
+        let path = dir.join("host.json");
+        let stamp = file_stamp(&path);
+        if let Some(cache) = SETTINGS_CACHE.get()
+            && let Ok(mut guard) = cache.lock()
+        {
+            *guard = stamp.map(|s| (path, Some(s), settings.clone()));
+        }
         Ok(settings)
     }
 }

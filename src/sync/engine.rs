@@ -1117,7 +1117,7 @@ pub async fn send_files_replace(
 /// `cl sync`: syncs once, or with `watch` keeps syncing whenever the source
 /// changes until stopped.
 pub fn run(opts: Options, watch: bool) -> Result<()> {
-    tokio::runtime::Runtime::new()?.block_on(async {
+    crate::compact_runtime(2)?.block_on(async {
         let mut remote = Remote::connect(&opts).await?;
         let (source, destination) = remote.direction();
         log::info!("syncing {source} to {destination} over {}", remote.via);

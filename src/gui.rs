@@ -1011,7 +1011,11 @@ struct Gui {
     settings: Settings,
     received_folder: String,
     remote_port: u16,
-    capabilities: Result<media::Capabilities>,
+    /// Lazily populated via an isolated `probe-codecs` child process so the
+    /// long-lived launcher never loads GStreamer into its own address space.
+    capabilities: Option<Result<media::Capabilities>>,
+    capabilities_job: task::BgTask<Result<media::Capabilities>>,
+    capabilities_probed: bool,
     decoder: String,
     host: hosting::State,
     host_transfers: Vec<crate::transfer::ActiveTransfer>,
@@ -1136,7 +1140,7 @@ impl Gui {
         };
         Ok(Self {
             launcher: None,
-            rt: tokio::runtime::Runtime::new()?,
+            rt: crate::compact_runtime(2)?,
             tailnet: Arc::default(),
             last_refresh: None,
             manual_target: false,
@@ -1184,7 +1188,9 @@ impl Gui {
             settings,
             received_folder: String::new(),
             remote_port: stored_port("remote_port"),
-            capabilities: media::Capabilities::detect(),
+            capabilities: media::Capabilities::read_cached().map(Ok),
+            capabilities_job: task::BgTask::default(),
+            capabilities_probed: false,
             decoder: stored("decoder").unwrap_or_default(),
             host: hosting::State::Stopped,
             host_transfers: Vec::new(),
@@ -1350,7 +1356,13 @@ impl Gui {
                 }
                 Err(e) => (None, Vec::new(), Some(format!("{e:#}"))),
             };
-            let shields_up = tailnet::prefs().await.ok().is_some_and(|p| p.shields_up);
+            let shields_up = if force {
+                tailnet::prefs().await
+            } else {
+                tailnet::prefs_cached(Duration::from_secs(60)).await
+            }
+            .ok()
+            .is_some_and(|p| p.shields_up);
             let all_saved = tokio::task::spawn_blocking(saved::all_saved_hosts)
                 .await
                 .unwrap_or_default();
@@ -1647,12 +1659,17 @@ impl Gui {
         );
         #[cfg(any(target_os = "linux", windows, target_os = "macos"))]
         {
+            let settings_every = if focused {
+                SETTINGS_POLL_EVERY
+            } else {
+                SETTINGS_POLL_EVERY.saturating_mul(4)
+            };
             let refresh_settings = self
                 .last_settings_poll
-                .is_none_or(|t| t.elapsed() >= SETTINGS_POLL_EVERY);
+                .is_none_or(|t| t.elapsed() >= settings_every);
             if refresh_settings {
                 self.last_settings_poll = Some(Instant::now());
-                if let Ok(settings) = Settings::read() {
+                if let Ok(settings) = Settings::read_cached() {
                     self.settings.autostart = settings.autostart;
                     self.settings.power_agent = settings.power_agent;
                     self.settings.auto_update = settings.auto_update;
@@ -2671,11 +2688,12 @@ impl eframe::App for Gui {
         self.poll_host(&ctx);
         self.poll_updates(&ctx);
         self.poll_remote_updates();
+        self.poll_capabilities();
         self.follow_route();
         self.take_picked(&ctx);
         // Child sessions and short-lived dialogs request faster wakes themselves;
         // keep a slower floor so an idle launcher does not paint at 1 Hz forever.
-        ctx.request_repaint_after(self.idle_repaint_after());
+        ctx.request_repaint_after(self.idle_repaint_after(&ctx));
         self.show(ui, frame);
     }
 
@@ -2691,15 +2709,61 @@ impl eframe::App for Gui {
 }
 
 impl Gui {
+    /// Polls any in-flight `probe-codecs` child process without starting one.
+    pub(super) fn poll_capabilities(&mut self) {
+        if !self.capabilities_job.is_running() {
+            return;
+        }
+        match self.capabilities_job.poll_state() {
+            task::PollState::Pending => {}
+            task::PollState::Ready(result) => {
+                self.capabilities = Some(result);
+            }
+            task::PollState::Closed => {
+                if self.capabilities.is_none() {
+                    self.capabilities =
+                        Some(Err(anyhow::anyhow!("codec probe ended unexpectedly")));
+                }
+            }
+        }
+    }
+
+    /// Triggers a one-shot background `probe-codecs` run once per launcher
+    /// session when codec UI (Settings or Advanced) is actually opened.
+    pub(super) fn ensure_capabilities(&mut self, ctx: &egui::Context) {
+        self.poll_capabilities();
+        if self.capabilities_probed || self.capabilities_job.is_running() {
+            return;
+        }
+        self.capabilities_probed = true;
+        self.capabilities_job = task::BgTask::spawn(self.rt.handle(), ctx, async {
+            tokio::task::spawn_blocking(media::Capabilities::detect_isolated)
+                .await
+                .unwrap_or_else(|e| Err(anyhow::anyhow!("codec probe failed: {e}")))
+        });
+    }
+
     /// Baseline UI wake cadence. Dialogs and jobs that need a faster tick call
     /// `request_repaint_after` themselves; this only raises the idle floor.
-    fn idle_repaint_after(&mut self) -> Duration {
+    fn idle_repaint_after(&mut self, ctx: &egui::Context) -> Duration {
         for session in &mut self.sessions {
             if session.proc.running() {
                 return Duration::from_secs(1);
             }
         }
-        IDLE_REPAINT_EVERY
+        let (minimized, focused) = ctx.input(|i| {
+            (
+                i.viewport().minimized == Some(true),
+                i.viewport().focused != Some(false),
+            )
+        });
+        if minimized {
+            Duration::from_secs(60)
+        } else if !focused {
+            IDLE_REPAINT_EVERY.saturating_mul(3)
+        } else {
+            IDLE_REPAINT_EVERY
+        }
     }
 
     /// The saved remote mode (`Work` or `Game`) for `device`, falling back to

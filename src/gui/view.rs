@@ -2407,11 +2407,15 @@ impl Gui {
                 egui::CollapsingHeader::new(heading)
                     .id_salt("connection_advanced")
                     .show(ui, |ui| {
+                        self.ensure_capabilities(ui.ctx());
                         ui.horizontal_wrapped(|ui| {
                             ui.spacing_mut().item_spacing.x = 10.0;
                             port_setting(ui, "Remote port", &mut self.remote_port);
-                            let decoders =
-                                self.capabilities.as_ref().map_or(&[][..], |c| &c.decoders);
+                            let decoders = self
+                                .capabilities
+                                .as_ref()
+                                .and_then(|r| r.as_ref().ok())
+                                .map_or(&[][..], |c| &c.decoders);
                             keep_together(ui, 260.0);
                             codec_setting(ui, "Decoder", &mut self.decoder, decoders);
                         });
@@ -3703,7 +3707,7 @@ pub(super) fn port_setting(ui: &mut Ui, label: &str, port: &mut u16) {
     .labelled_by(label.id);
 }
 
-pub(super) fn codec_setting(ui: &mut Ui, label: &str, value: &mut String, candidates: &[&str]) {
+pub(super) fn codec_setting(ui: &mut Ui, label: &str, value: &mut String, candidates: &[String]) {
     let kind = if label.eq_ignore_ascii_case("decoder") {
         "decoder"
     } else {
@@ -3738,7 +3742,8 @@ pub(super) fn codec_setting(ui: &mut Ui, label: &str, value: &mut String, candid
                 value.clear();
                 ui.close();
             }
-            for &candidate in candidates {
+            for candidate in candidates {
+                let candidate = candidate.as_str();
                 let name = media::codec_name(candidate).unwrap_or(candidate);
                 let tip = match media::codec_description(candidate) {
                     Some(desc) => format!("{desc}\n({candidate})"),

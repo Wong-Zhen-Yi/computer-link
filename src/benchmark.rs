@@ -12,7 +12,7 @@ const FRAMES: usize = 180;
 pub fn run() -> Result<()> {
     let caps = media::Capabilities::detect()?;
     let mut tried = 0;
-    for encoder in caps.encoders {
+    for encoder in &caps.encoders {
         for decoder in &caps.decoders {
             match measure(encoder, decoder) {
                 Ok(()) => return Ok(()),

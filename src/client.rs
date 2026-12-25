@@ -92,7 +92,7 @@ pub fn run(opts: Options) -> Result<()> {
         .context("no H.264 playback route found; install GStreamer's plugins (see README)")?;
     let decoder = route.decoder.as_str();
 
-    let rt = tokio::runtime::Runtime::new()?;
+    let rt = crate::compact_runtime(2)?;
     let target = rt.block_on(locate(&opts.device, opts.port))?;
     if let Some(node) = target.node.as_ref().filter(|n| !n.is_self && n.online) {
         match node.path() {

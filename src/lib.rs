@@ -388,6 +388,10 @@ enum Command {
     Pipeline(pool::PoolPipelineArgs),
     /// Stage this executable and the GStreamer plugins used on this machine.
     BundlePlugins { directory: std::path::PathBuf },
+    /// Print available local GStreamer codecs as JSON for the launcher GUI, so
+    /// the launcher does not keep GStreamer loaded in memory.
+    #[command(hide = true)]
+    ProbeCodecs,
     /// Check everything Computer Link needs on this computer and set up what is missing.
     Config {
         /// Only report. Change nothing.
@@ -508,13 +512,18 @@ fn run(cli: Cli) -> Result<()> {
 fn dispatch(command: Command) -> Result<()> {
     match command {
         Command::BundlePlugins { directory } => media::bundle::stage(&directory),
+        Command::ProbeCodecs => {
+            let caps = media::Capabilities::detect()?;
+            println!("{}", serde_json::to_string(&caps)?);
+            Ok(())
+        }
         Command::StartupCheck => maintenance::startup_check(),
         Command::Health { retry, port } => {
-            host_runtime()?.block_on(maintenance::health(retry, port))
+            single_thread_runtime()?.block_on(maintenance::health(retry, port))
         }
         Command::Benchmark => benchmark::run(),
         Command::Diagnose { device, port } => {
-            host_runtime()?.block_on(maintenance::diagnose(device, port))
+            single_thread_runtime()?.block_on(maintenance::diagnose(device, port))
         }
         Command::History { query } => history::show(query.as_deref()),
         Command::Backup { command } => command.run(),
@@ -565,7 +574,7 @@ fn dispatch(command: Command) -> Result<()> {
             yes,
             keep_host,
             chrome_user_data_dir,
-        } => host_runtime()?.block_on(config::run(config::Options {
+        } => single_thread_runtime()?.block_on(config::run(config::Options {
             check_only: check,
             yes,
             keep_host,
@@ -576,7 +585,7 @@ fn dispatch(command: Command) -> Result<()> {
             check,
             yes,
             keep_host,
-        } => host_runtime()?.block_on(config::run(config::Options {
+        } => single_thread_runtime()?.block_on(config::run(config::Options {
             check_only: check,
             yes,
             keep_host,
@@ -586,7 +595,7 @@ fn dispatch(command: Command) -> Result<()> {
             // Nothing it removes on Linux or macOS needs asking.
             yes: _,
             chrome_user_data_dir,
-        } => host_runtime()?.block_on(config::uninstall(chrome_user_data_dir)),
+        } => single_thread_runtime()?.block_on(config::uninstall(chrome_user_data_dir)),
         #[cfg(windows)]
         Command::Uninstall { yes } => config::uninstall(yes),
         #[cfg(target_os = "linux")]
@@ -604,14 +613,16 @@ fn dispatch(command: Command) -> Result<()> {
             view_only,
         }),
         #[cfg(any(target_os = "linux", target_os = "macos"))]
-        Command::BackgroundHost { login } => host_runtime()?.block_on(hosting::supervise(login)),
+        Command::BackgroundHost { login } => {
+            single_thread_runtime()?.block_on(hosting::supervise(login))
+        }
         #[cfg(windows)]
         Command::BackgroundHost { login } => {
             // Startup runs Computer Link with a console window. The tray icon replaces
             // it, and the log goes to host.log.
             hosting::detach_console();
             log::info!("background host starting");
-            host_runtime()?.block_on(hosting::supervise(login))
+            single_thread_runtime()?.block_on(hosting::supervise(login))
         }
         Command::Connect {
             device,
@@ -705,9 +716,9 @@ fn dispatch(command: Command) -> Result<()> {
                 sync::Options::new(device, port, via, &local, remote.as_deref(), pull, job)?;
             sync::run(options, watch)
         }
-        Command::Power { action } => host_runtime()?.block_on(action.run()),
-        Command::Monitors { command } => host_runtime()?.block_on(command.run()),
-        Command::Trust { command } => host_runtime()?.block_on(trust::run_cli(command)),
+        Command::Power { action } => single_thread_runtime()?.block_on(action.run()),
+        Command::Monitors { command } => single_thread_runtime()?.block_on(command.run()),
+        Command::Trust { command } => single_thread_runtime()?.block_on(trust::run_cli(command)),
         Command::PowerAgent { port, background } => {
             #[cfg(windows)]
             if background {
@@ -719,14 +730,12 @@ fn dispatch(command: Command) -> Result<()> {
             }
             #[cfg(not(any(windows, target_os = "linux")))]
             let _ = background;
-            host_runtime()?.block_on(phone::run(port))
+            single_thread_runtime()?.block_on(phone::run(port))
         }
         #[cfg(windows)]
         Command::WindowsSuspend => power::suspend_windows(),
         Command::Mcp { command } => mcp::main(command),
-        Command::Devices { port, json } => {
-            tokio::runtime::Runtime::new()?.block_on(devices(port, json))
-        }
+        Command::Devices { port, json } => single_thread_runtime()?.block_on(devices(port, json)),
         Command::Run {
             user,
             port,
@@ -734,7 +743,7 @@ fn dispatch(command: Command) -> Result<()> {
             device,
             command,
         } => {
-            let code = tokio::runtime::Runtime::new()?.block_on(mcp::ssh::run_in_terminal(
+            let code = single_thread_runtime()?.block_on(mcp::ssh::run_in_terminal(
                 &device,
                 command.join(" "),
                 user,
@@ -744,15 +753,15 @@ fn dispatch(command: Command) -> Result<()> {
             std::process::exit(code)
         }
         Command::Pool { command } => {
-            let code = tokio::runtime::Runtime::new()?.block_on(pool::main(command))?;
+            let code = compact_runtime(2)?.block_on(pool::main(command))?;
             std::process::exit(code)
         }
         Command::Map(args) => {
-            let code = tokio::runtime::Runtime::new()?.block_on(pool::cmd_map(args))?;
+            let code = compact_runtime(2)?.block_on(pool::cmd_map(args))?;
             std::process::exit(code)
         }
         Command::Pipeline(args) => {
-            let code = tokio::runtime::Runtime::new()?.block_on(pool::cmd_pipeline(args))?;
+            let code = compact_runtime(2)?.block_on(pool::cmd_pipeline(args))?;
             std::process::exit(code)
         }
     }
@@ -776,8 +785,27 @@ fn open_from_terminal(skip_checks: bool) -> Result<()> {
 }
 
 fn host_runtime() -> std::io::Result<tokio::runtime::Runtime> {
+    compact_runtime(2)
+}
+
+/// Single-threaded Tokio runtime for lightweight daemons (`background-host`,
+/// `power-agent`) and short-lived CLI commands that do not need a worker pool.
+pub(crate) fn single_thread_runtime() -> std::io::Result<tokio::runtime::Runtime> {
+    tokio::runtime::Builder::new_current_thread()
+        .max_blocking_threads(8)
+        .thread_keep_alive(std::time::Duration::from_secs(10))
+        .enable_all()
+        .build()
+}
+
+/// Bounded multi-threaded Tokio runtime instead of `Runtime::new()`, which
+/// spawns one worker thread per CPU core (12-16+ threads) even for I/O-bound
+/// processes like the launcher GUI, file transfers, and sessions.
+pub(crate) fn compact_runtime(workers: usize) -> std::io::Result<tokio::runtime::Runtime> {
     tokio::runtime::Builder::new_multi_thread()
-        .worker_threads(2)
+        .worker_threads(workers.max(1))
+        .max_blocking_threads(16)
+        .thread_keep_alive(std::time::Duration::from_secs(10))
         .enable_all()
         .build()
 }

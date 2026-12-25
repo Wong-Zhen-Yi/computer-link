@@ -90,14 +90,21 @@ pub fn main(command: Option<Subcommand>) -> Result<()> {
     }
 }
 
+fn mcp_runtime() -> std::io::Result<tokio::runtime::Runtime> {
+    tokio::runtime::Builder::new_multi_thread()
+        .worker_threads(1)
+        .max_blocking_threads(8)
+        .thread_keep_alive(Duration::from_secs(10))
+        .enable_all()
+        .build()
+}
+
 fn run() -> Result<()> {
     let out: Out = Arc::new(Mutex::new(std::io::stdout()));
-    let runtime = Arc::new(
-        tokio::runtime::Builder::new_multi_thread()
-            .worker_threads(2)
-            .enable_all()
-            .build()?,
-    );
+    // Lazily created on the first `tools/call` so idle MCP server processes
+    // (after `initialize` and `tools/list`) keep only the main stdin thread
+    // with zero Tokio worker threads or reactor allocations.
+    let mut runtime: Option<tokio::runtime::Runtime> = None;
     let running = Running::default();
     let mut legacy_client = None;
     ::log::debug!("MCP server ready on stdin and stdout");
@@ -125,21 +132,30 @@ fn run() -> Result<()> {
                 let _ = cancel.send(());
             }
         } else if method == Some("tools/call") {
-            // A call can take minutes (sending a large file), so it runs on
-            // its own thread and other requests are answered meanwhile.
-            let (out, runtime, running) = (out.clone(), runtime.clone(), running.clone());
+            // A call can take minutes (sending a large file), so spawn it on
+            // the lazy runtime while other requests keep being answered.
+            let rt = match runtime.as_ref() {
+                Some(rt) => rt,
+                None => runtime.insert(mcp_runtime()?),
+            };
+            let (out, running) = (out.clone(), running.clone());
             // Registered here, so a cancellation on the next line finds it.
             let id = message["id"].to_string();
             let (cancel, cancelled) = oneshot::channel();
             lock(&running).insert(id.clone(), cancel);
-            std::thread::spawn(move || {
-                runtime.block_on(answer(message, pending, cancelled, &out));
+            rt.spawn(async move {
+                answer(message, pending, cancelled, &out).await;
                 lock(&running).remove(&id);
             });
-        } else {
-            let (_cancel, cancelled) = oneshot::channel();
-            runtime.block_on(answer(message, pending, cancelled, &out));
+        } else if let Some(reply) = handle_sync(&message) {
+            if let Some(pending) = pending {
+                pending.answered(&reply);
+            }
+            send(&out, &reply);
         }
+    }
+    if let Some(rt) = runtime {
+        rt.shutdown_timeout(Duration::from_millis(200));
     }
     // The client closed stdin, which is how MCP clients shut a server down.
     ::log::debug!("MCP client disconnected");
@@ -188,29 +204,41 @@ fn send(out: &Out, message: &Value) {
     }
 }
 
-/// Answers one message, or returns `None` for notifications and responses.
-async fn handle(message: Value) -> Option<Value> {
+enum ParsedMessage<'a> {
+    Reply(Option<Value>),
+    Call {
+        id: Value,
+        params: &'a Value,
+        stateless: bool,
+    },
+}
+
+fn parse_message(message: &Value) -> ParsedMessage<'_> {
     let Some(method) = message.get("method").and_then(Value::as_str) else {
         // A response or a batch. This server sends no requests, and MCP
         // dropped batches in 2025-06-18.
-        return message
-            .get("id")
-            .is_none()
-            .then(|| failure(Value::Null, INVALID_REQUEST, "expected a JSON-RPC request"));
+        return ParsedMessage::Reply(
+            message
+                .get("id")
+                .is_none()
+                .then(|| failure(Value::Null, INVALID_REQUEST, "expected a JSON-RPC request")),
+        );
     };
     // Notifications (`notifications/initialized`, `notifications/cancelled`)
     // need no answer.
-    let id = message.get("id")?.clone();
+    let Some(id) = message.get("id").cloned() else {
+        return ParsedMessage::Reply(None);
+    };
     let params = &message["params"];
     let meta = &params["_meta"];
     let stateless = match meta.get(PROTOCOL_VERSION_META).map(Value::as_str) {
         Some(Some(STATELESS_VERSION)) if meta[CLIENT_CAPABILITIES_META].is_object() => true,
         Some(Some(STATELESS_VERSION)) => {
-            return Some(failure(
+            return ParsedMessage::Reply(Some(failure(
                 id,
                 INVALID_PARAMS,
                 "clientCapabilities must be an object",
-            ));
+            )));
         }
         Some(Some(version)) if !LEGACY_VERSIONS.contains(&version) => {
             let mut reply = failure(
@@ -220,17 +248,24 @@ async fn handle(message: Value) -> Option<Value> {
             );
             reply["error"]["data"] =
                 json!({ "supported": supported_versions(), "requested": version });
-            return Some(reply);
+            return ParsedMessage::Reply(Some(reply));
         }
         Some(None) => {
-            return Some(failure(
+            return ParsedMessage::Reply(Some(failure(
                 id,
                 INVALID_PARAMS,
                 "protocolVersion must be a string",
-            ));
+            )));
         }
         _ => method == "server/discover",
     };
+    if method == "tools/call" {
+        return ParsedMessage::Call {
+            id,
+            params,
+            stateless,
+        };
+    }
     let result = match method {
         "server/discover" => Ok(json!({
             "supportedVersions": supported_versions(),
@@ -240,12 +275,20 @@ async fn handle(message: Value) -> Option<Value> {
         "initialize" if !stateless => Ok(initialize(params)),
         "ping" => Ok(json!({})),
         "tools/list" => Ok(json!({ "tools": tools() })),
-        "tools/call" => call(params).await,
         "resources/list" => Ok(json!({ "resources": [] })),
         "resources/templates/list" => Ok(json!({ "resourceTemplates": [] })),
         _ => Err((METHOD_NOT_FOUND, format!("unknown method `{method}`"))),
     };
-    Some(match result {
+    ParsedMessage::Reply(Some(format_reply(id, method, stateless, result)))
+}
+
+fn format_reply(
+    id: Value,
+    method: &str,
+    stateless: bool,
+    result: std::result::Result<Value, (i64, String)>,
+) -> Value {
+    match result {
         Ok(mut result) => {
             if stateless {
                 result["resultType"] = "complete".into();
@@ -259,7 +302,35 @@ async fn handle(message: Value) -> Option<Value> {
             json!({ "jsonrpc": "2.0", "id": id, "result": result })
         }
         Err((code, why)) => failure(id, code, why),
-    })
+    }
+}
+
+/// Synchronously answers any non-`tools/call` MCP message without requiring a
+/// Tokio runtime.
+fn handle_sync(message: &Value) -> Option<Value> {
+    match parse_message(message) {
+        ParsedMessage::Reply(reply) => reply,
+        ParsedMessage::Call { id, .. } => Some(failure(
+            id,
+            INVALID_REQUEST,
+            "tools/call must be dispatched asynchronously",
+        )),
+    }
+}
+
+/// Answers one message, or returns `None` for notifications and responses.
+async fn handle(message: Value) -> Option<Value> {
+    match parse_message(&message) {
+        ParsedMessage::Reply(reply) => reply,
+        ParsedMessage::Call {
+            id,
+            params,
+            stateless,
+        } => {
+            let result = call(params).await;
+            Some(format_reply(id, "tools/call", stateless, result))
+        }
+    }
 }
 
 fn failure(id: Value, code: i64, message: impl Into<String>) -> Value {
@@ -2241,5 +2312,25 @@ mod tests {
         assert!(!is_program(Path::new("computer_linker.exe")));
         assert!(!is_program(Path::new("ord.exe")));
         assert!(!is_program(Path::new("/usr/bin/node")));
+    }
+
+    #[test]
+    fn non_tool_methods_run_synchronously_without_a_tokio_runtime() {
+        let init = handle_sync(&request(
+            json!(1),
+            "initialize",
+            json!({ "protocolVersion": LEGACY_VERSIONS[0] }),
+        ))
+        .expect("initialize replies");
+        assert_eq!(init["result"]["protocolVersion"], LEGACY_VERSIONS[0]);
+
+        let listed = handle_sync(&request(json!(2), "tools/list", json!({}))).expect("list");
+        assert!(!listed["result"]["tools"].as_array().unwrap().is_empty());
+
+        let ping = handle_sync(&request(json!(3), "ping", json!({}))).expect("ping");
+        assert_eq!(ping["result"], json!({}));
+
+        let note = json!({ "jsonrpc": "2.0", "method": "notifications/initialized" });
+        assert!(handle_sync(&note).is_none());
     }
 }

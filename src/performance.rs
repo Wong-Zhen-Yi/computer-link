@@ -44,7 +44,7 @@ pub fn configure(command: Option<Command>) -> Result<()> {
         }
         Some(Command::Forward { device, port }) => {
             let (destination, node) =
-                tokio::runtime::Runtime::new()?.block_on(client::resolve(&device, port))?;
+                crate::single_thread_runtime()?.block_on(client::resolve(&device, port))?;
             ensure!(
                 !node.is_some_and(|node| node.is_self),
                 "use `cl performance master` on the master itself"

@@ -3254,7 +3254,7 @@ pub fn run(
         }
     }
     let total = regular.len() + dirs.len();
-    tokio::runtime::Runtime::new()?.block_on(async {
+    crate::compact_runtime(2)?.block_on(async {
         let mut failed = 0;
         if !regular.is_empty() {
             if replace {
@@ -3356,7 +3356,7 @@ pub fn run_get(
         Some(dir) => dir,
         None => folder()?,
     };
-    tokio::runtime::Runtime::new()?.block_on(async {
+    crate::compact_runtime(2)?.block_on(async {
         let report =
             crate::sync::get_items_with_options(&device, port, route, &paths, &dest, replace)
                 .await?;

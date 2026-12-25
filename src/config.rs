@@ -2952,7 +2952,7 @@ mod windows {
     }
 
     pub fn uninstall(yes: bool) -> Result<()> {
-        tokio::runtime::Runtime::new()?.block_on(crate::hosting::uninstall())?;
+        crate::single_thread_runtime()?.block_on(crate::hosting::uninstall())?;
         println!("Stopped hosting and removed Computer Link from Task Manager's Startup apps.");
         Registration::new()?.uninstall()?;
         println!("Removed the Chrome companion. Remove the extension in chrome://extensions.");

@@ -57,6 +57,7 @@ impl SettingsSection {
 
 impl Gui {
     pub(super) fn show_settings_page(&mut self, ui: &mut Ui, net: &Network) {
+        self.ensure_capabilities(ui.ctx());
         if !self.has_open_modal()
             && !ui.ctx().egui_wants_keyboard_input()
             && ui.input(|i| i.key_pressed(egui::Key::Escape))
@@ -384,7 +385,11 @@ impl Gui {
                     ui.horizontal_wrapped(|ui| {
                         ui.spacing_mut().item_spacing.x = 12.0;
                         port_setting(ui, "Host port", &mut self.settings.port);
-                        let encoders = self.capabilities.as_ref().map_or(&[][..], |c| &c.encoders);
+                        let encoders = self
+                            .capabilities
+                            .as_ref()
+                            .and_then(|r| r.as_ref().ok())
+                            .map_or(&[][..], |c| &c.encoders);
                         codec_setting(ui, "Encoder", &mut self.settings.encoder, encoders);
                     });
                     if self.settings.port != previous.port
@@ -655,7 +660,11 @@ impl Gui {
                 });
 
                 ui.horizontal_wrapped(|ui| {
-                    let decoders = self.capabilities.as_ref().map_or(&[][..], |c| &c.decoders);
+                    let decoders = self
+                        .capabilities
+                        .as_ref()
+                        .and_then(|r| r.as_ref().ok())
+                        .map_or(&[][..], |c| &c.decoders);
                     codec_setting(ui, "Decoder", &mut self.decoder, decoders);
                 });
             },
@@ -995,7 +1004,7 @@ impl Gui {
 
                 ui.add_space(2.0);
                 match &self.capabilities {
-                    Ok(c) => {
+                    Some(Ok(c)) => {
                         ui.label(
                             RichText::new(format!(
                                 "H.264 encoders: {}",
@@ -1022,8 +1031,15 @@ impl Gui {
                             .color(theme::MUTED),
                         );
                     }
-                    Err(e) => {
+                    Some(Err(e)) => {
                         ui.colored_label(ui.visuals().error_fg_color, format!("{e:#}"));
+                    }
+                    None => {
+                        ui.label(
+                            RichText::new("Detecting local H.264 codecs…")
+                                .small()
+                                .color(theme::MUTED),
+                        );
                     }
                 }
 

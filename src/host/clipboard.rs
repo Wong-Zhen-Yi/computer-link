@@ -14,10 +14,10 @@ use crate::{clipboard, lan, net, tailnet};
 use super::{Shared, reply};
 
 const CLIPBOARD_PUSH_TIMEOUT: Duration = Duration::from_secs(3);
-const SETTINGS_CHECK_EVERY: Duration = Duration::from_secs(5);
+const SETTINGS_CHECK_EVERY: Duration = Duration::from_secs(15);
 
 fn clipboard_sync_enabled() -> bool {
-    crate::settings::Settings::read()
+    crate::settings::Settings::read_cached()
         .map(|s| s.clipboard_sync)
         .unwrap_or(true)
 }

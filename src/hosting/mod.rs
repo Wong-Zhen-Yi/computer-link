@@ -21,7 +21,7 @@ impl State {
 
 /// How often the background power service looks at its program file for an update.
 #[cfg(any(target_os = "linux", windows, target_os = "macos"))]
-pub(crate) const LOOK_EVERY: std::time::Duration = std::time::Duration::from_secs(10);
+pub(crate) const LOOK_EVERY: std::time::Duration = std::time::Duration::from_secs(30);
 
 pub async fn shutdown_signal() {
     #[cfg(unix)]
