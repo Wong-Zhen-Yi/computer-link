@@ -64,11 +64,30 @@ pub(super) async fn run(args: Args) -> Result<Reply> {
     let mut stdout = Captured::default();
     let mut stderr = Captured::default();
     let limit = Duration::from_secs(timeout);
-    let status =
+    let mut status =
         match tokio::time::timeout(limit, capture(&mut ssh, &mut stdout, &mut stderr)).await {
             Ok(status) => Some(status?),
             Err(_) => None,
         };
+    // If a multiplexed SSH channel failed to open (e.g. MaxSessions reached or
+    // the master exited), fall back once to a direct non-muxed SSH connection.
+    if remote.using_mux()
+        && status.is_some_and(|s| s.code() == Some(255))
+        && stdout.text().is_empty()
+    {
+        remote.disable_mux();
+        let mut direct = remote.ssh(BATCH);
+        #[cfg(windows)]
+        direct.creation_flags(crate::CREATE_NO_WINDOW);
+        stdout = Captured::default();
+        stderr = Captured::default();
+        status = match tokio::time::timeout(limit, capture(&mut direct, &mut stdout, &mut stderr))
+            .await
+        {
+            Ok(status) => Some(status?),
+            Err(_) => None,
+        };
+    }
     let stderr_text = stderr.text();
     let mut answer = json!({
         "exit_code": status.and_then(|s| s.code()),
@@ -114,12 +133,21 @@ pub async fn run_in_terminal(
         BATCH
     };
     remote.maybe_enable_mux().await;
-    let status = remote
+    let mut status = remote
         .ssh(options)
         .env("SSH_ASKPASS_REQUIRE", "never")
         .status()
         .await
         .context("could not start the OpenSSH client (ssh)")?;
+    if remote.using_mux() && status.code() == Some(255) {
+        remote.disable_mux();
+        status = remote
+            .ssh(options)
+            .env("SSH_ASKPASS_REQUIRE", "never")
+            .status()
+            .await
+            .context("could not start the OpenSSH client (ssh)")?;
+    }
     if status.code() == Some(255) {
         // Usually ssh's own failure, which it has already explained.
         eprintln!(
@@ -216,6 +244,24 @@ impl Remote {
             #[cfg(unix)]
             mux_socket: None,
         })
+    }
+
+    #[cfg(not(unix))]
+    fn using_mux(&self) -> bool {
+        false
+    }
+
+    #[cfg(unix)]
+    fn using_mux(&self) -> bool {
+        self.mux_socket.is_some()
+    }
+
+    #[cfg(not(unix))]
+    fn disable_mux(&mut self) {}
+
+    #[cfg(unix)]
+    fn disable_mux(&mut self) {
+        self.mux_socket = None;
     }
 
     #[cfg(not(unix))]
@@ -669,5 +715,37 @@ mod tests {
             .collect();
         assert!(args.contains(&"-oHostName=10.77.0.2".to_owned()));
         assert!(args.contains(&"-oHostKeyAlias=100.84.147.92".to_owned()));
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn disable_mux_falls_back_to_control_path_none() {
+        let mut remote = Remote {
+            name: "room-pc".into(),
+            ip: "10.77.0.2".parse().unwrap(),
+            host_key_alias: Some("100.84.147.92".parse().unwrap()),
+            user: Some("sam".into()),
+            port: None,
+            command: "echo hi".into(),
+            mux_socket: Some(PathBuf::from("/tmp/cl-test-mux")),
+        };
+        assert!(remote.using_mux());
+        let mux_args: Vec<String> = remote
+            .ssh(BATCH)
+            .as_std()
+            .get_args()
+            .map(|a| a.to_string_lossy().into_owned())
+            .collect();
+        assert!(mux_args.contains(&"-oControlPath=/tmp/cl-test-mux".to_owned()));
+
+        remote.disable_mux();
+        assert!(!remote.using_mux());
+        let direct_args: Vec<String> = remote
+            .ssh(BATCH)
+            .as_std()
+            .get_args()
+            .map(|a| a.to_string_lossy().into_owned())
+            .collect();
+        assert!(direct_args.contains(&"-oControlPath=none".to_owned()));
     }
 }
