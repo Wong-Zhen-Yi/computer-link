@@ -295,6 +295,7 @@ pub(crate) async fn run_folder_sync(req: SyncRequest) -> Result<SyncResultView> 
             exclude: Vec::new(),
             verify: req.verify,
             strict_verify: false,
+            ..Default::default()
         },
     )?;
     let report = sync::once(&opts).await?;
@@ -380,6 +381,7 @@ pub(crate) async fn run_backup(req: BackupRunRequest) -> Result<SyncResultView> 
             exclude: Vec::new(),
             verify: false,
             strict_verify: false,
+            ..Default::default()
         },
     )?;
     let report = sync::once(&opts).await?;

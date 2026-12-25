@@ -69,6 +69,8 @@ pub struct PipelineTask {
     #[serde(default)]
     pub sync_delete: Option<bool>,
     #[serde(default)]
+    pub checksum: Option<bool>,
+    #[serde(default)]
     pub out: Option<PathBuf>,
     #[serde(default)]
     pub shared_dir: Option<String>,
@@ -80,6 +82,8 @@ pub struct PipelineTask {
     pub retries: u32,
     #[serde(default)]
     pub wait_secs: Option<u64>,
+    #[serde(default)]
+    pub timeout_secs: Option<u64>,
     #[serde(default)]
     pub local_min_free_mib: Option<u64>,
     #[serde(default)]
@@ -517,6 +521,7 @@ async fn execute_pipeline_task(
             files,
             excludes,
             sync_delete,
+            checksum: task.checksum.unwrap_or(false),
             out,
             shared_dir,
             cwd: task.cwd,
@@ -526,7 +531,8 @@ async fn execute_pipeline_task(
             py_deps: task.py_deps,
             retries: task.retries,
             fail_fast: false,
-            wait_secs: task.wait_secs.unwrap_or(300),
+            wait_secs: task.wait_secs.unwrap_or(3600),
+            timeout_secs: task.timeout_secs,
             local_min_free_mib: task.local_min_free_mib.unwrap_or(cfg.local_min_free_mib),
             keep_remote: true,
             dry_run: false,
@@ -565,6 +571,7 @@ async fn execute_pipeline_task(
         files,
         excludes,
         sync_delete,
+        checksum: task.checksum.unwrap_or(false),
         out,
         shared_dir,
         cwd: task.cwd,
@@ -575,6 +582,7 @@ async fn execute_pipeline_task(
         py_env: task.py_env,
         py_deps: task.py_deps,
         wait_secs: task.wait_secs.unwrap_or(300),
+        timeout_secs: task.timeout_secs,
         local_min_free_mib: task.local_min_free_mib.unwrap_or(cfg.local_min_free_mib),
         reserve_ram_mib: None,
         reserve_vram_mib: None,
@@ -656,12 +664,14 @@ mod tests {
             files: None,
             excludes: None,
             sync_delete: None,
+            checksum: None,
             out: None,
             shared_dir: None,
             py_env: None,
             py_deps: Vec::new(),
             retries: 0,
             wait_secs: None,
+            timeout_secs: None,
             local_min_free_mib: None,
             map: Vec::new(),
             map_file: None,

@@ -297,9 +297,15 @@ enum Command {
         /// Also delete what the source doesn't have from the destination.
         #[arg(long)]
         delete: bool,
-        /// Hash-check a push and resend mismatches. Use backup compare for read-only checks.
-        #[arg(long, conflicts_with_all=["pull","dry_run"])]
+        /// Hash-check a push and resend mismatches (alias: --checksum). Use backup compare for read-only checks.
+        #[arg(long, alias = "checksum", conflicts_with_all = ["pull", "dry_run"])]
         verify: bool,
+        /// Stamp copied files on the destination with current time so incremental remote builds always rebuild changed sources.
+        #[arg(long, conflicts_with_all = ["pull", "dry_run"])]
+        fresh_mtime: bool,
+        /// Optional remote wall-clock timestamp (ms since epoch) used as a floor with --fresh-mtime.
+        #[arg(long, hide = true, conflicts_with_all = ["pull", "dry_run"])]
+        remote_now_ms: Option<i64>,
         /// Keep running, and sync again whenever the source changes.
         #[arg(long)]
         watch: bool,
@@ -699,6 +705,8 @@ fn dispatch(command: Command) -> Result<()> {
             pull,
             delete,
             verify,
+            fresh_mtime,
+            remote_now_ms,
             watch,
             dry_run,
             exclude,
@@ -708,6 +716,8 @@ fn dispatch(command: Command) -> Result<()> {
             let job = sync::Job {
                 delete,
                 verify,
+                fresh_mtime,
+                remote_now_ms,
                 dry_run,
                 exclude,
                 ..Default::default()

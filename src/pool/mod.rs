@@ -835,7 +835,9 @@ pub enum PoolCommand {
         #[arg(long)]
         json: bool,
     },
-    /// Wait for a detached pool `run_id` to finish and optionally pull `{out}`.
+    /// Wait for a detached pool `run_id` to finish and pull `{out}` into `--out`
+    /// (or the folder given to `submit`). Results of a failed job are pulled too.
+    /// Run it as a background command to be told when the job ends.
     Wait {
         run_id: String,
         #[arg(long)]
@@ -844,14 +846,16 @@ pub enum PoolCommand {
         out: Option<PathBuf>,
         #[arg(long, value_enum, default_value_t = Route::Auto)]
         via: Route,
-        #[arg(long, default_value_t = 3600)]
+        /// Seconds to wait before giving up (exit code 124; the job keeps running).
+        #[arg(long, default_value_t = 86_400)]
         timeout: u64,
         #[arg(long, default_value_t = 2000)]
         poll_ms: u64,
         #[arg(long)]
         json: bool,
     },
-    /// Cancel a running or queued detached job by `run_id` or `--job` name.
+    /// Cancel a running, waiting or queued job by `run_id`, or by `--job` name when
+    /// only one live run has that name (exit code 2 lists them otherwise).
     Cancel {
         target: String,
         #[arg(long)]
@@ -911,7 +915,10 @@ pub struct PoolRunArgs {
     /// Delete remote files missing locally when syncing `--sync-in`.
     #[arg(long = "sync-delete")]
     pub sync_delete: bool,
-    /// Local directory to pull `{out}` back into.
+    /// Compare inputs by SHA-256 as well, so an edit that keeps a file's size and time is still sent.
+    #[arg(long)]
+    pub checksum: bool,
+    /// Local directory to pull `{out}` back into (`submit` remembers it for `pool wait`).
     #[arg(long)]
     pub out: Option<PathBuf>,
     /// Shared read-only asset dir synced once to `{shared}` (PATH or PATH:NAME).
@@ -929,7 +936,9 @@ pub struct PoolRunArgs {
     /// Allow 2 concurrent low-VRAM GPU jobs on room-pc when >=4.2 GiB VRAM is free.
     #[arg(long = "gpu-slots", default_value_t = 1, value_parser = clap::value_parser!(u8).range(1..=2))]
     pub gpu_slots: u8,
-    /// Workload kind tag (compute, build, test, media, render, encode).
+    /// Workload kind tag (compute, build, test, media, render, encode, bake, unreal).
+    /// With `--target auto`, render, bake and unreal jobs wait for a remote worker
+    /// and never fall back to a low-memory local machine.
     #[arg(long)]
     pub kind: Option<String>,
     /// Pre-warmed remote Python environment (e.g. sci).
@@ -938,9 +947,13 @@ pub struct PoolRunArgs {
     /// Ad-hoc Python packages via `uv run --with` (repeatable).
     #[arg(long = "py-deps")]
     pub py_deps: Vec<String>,
-    /// Seconds to wait for a busy remote lock.
-    #[arg(long, default_value_t = 300)]
-    pub wait: u64,
+    /// Seconds a job may wait in the queue for a busy lock or for memory
+    /// (default: 300 for `run`, 86400 for `submit`).
+    #[arg(long)]
+    pub wait: Option<u64>,
+    /// Seconds the command may run before its whole process tree is ended (exit code 124).
+    #[arg(long)]
+    pub timeout: Option<u64>,
     /// Minimum local free RAM (MiB) required to run locally (protects 0-swap machines).
     #[arg(long = "local-min-free-mib")]
     pub local_min_free_mib: Option<u64>,
@@ -959,7 +972,8 @@ pub struct PoolRunArgs {
     /// Owner label (e.g. thread name or agent ID) shown in `pool status` and guard alerts.
     #[arg(long)]
     pub owner: Option<String>,
-    /// Reserve the entire GPU exclusively (e.g. Unreal on Room-PC, never next to a Blender render).
+    /// Reserve the entire GPU exclusively, so no other GPU job runs next to this one
+    /// (off by default, also for Unreal).
     #[arg(long = "whole-gpu")]
     pub whole_gpu: bool,
     /// Keep ephemeral remote folder after finishing.
@@ -1023,6 +1037,9 @@ pub struct PoolMapArgs {
     /// Delete remote files missing locally when syncing `--sync-in`.
     #[arg(long = "sync-delete")]
     pub sync_delete: bool,
+    /// Compare inputs by SHA-256 as well, so an edit that keeps a file's size and time is still sent.
+    #[arg(long)]
+    pub checksum: bool,
     /// Local directory to merge per-chunk outputs into.
     #[arg(long)]
     pub out: Option<PathBuf>,
@@ -1053,6 +1070,9 @@ pub struct PoolMapArgs {
     /// Seconds to wait on remote locks.
     #[arg(long, default_value_t = 300)]
     pub wait: u64,
+    /// Seconds each chunk may run before its whole process tree is ended.
+    #[arg(long)]
+    pub timeout: Option<u64>,
     /// Pause local worker if free RAM drops below this (MiB).
     #[arg(long = "local-min-free-mib")]
     pub local_min_free_mib: Option<u64>,
@@ -1293,6 +1313,7 @@ pub async fn cmd_run(args: PoolRunArgs) -> Result<i32> {
         files: args.files,
         excludes: args.excludes,
         sync_delete: args.sync_delete,
+        checksum: args.checksum,
         out: args.out,
         shared_dir: args.shared_dir,
         cwd: args.cwd,
@@ -1302,7 +1323,8 @@ pub async fn cmd_run(args: PoolRunArgs) -> Result<i32> {
         kind: args.kind,
         py_env: args.py_env,
         py_deps: args.py_deps,
-        wait_secs: args.wait,
+        wait_secs: args.wait.unwrap_or(exec::RUN_WAIT_SECS),
+        timeout_secs: args.timeout,
         local_min_free_mib: args.local_min_free_mib.unwrap_or(cfg.local_min_free_mib),
         reserve_ram_mib: args.reserve_ram_mib,
         reserve_vram_mib: args.reserve_vram_mib,
@@ -1318,6 +1340,8 @@ pub async fn cmd_run(args: PoolRunArgs) -> Result<i32> {
     let rep = exec::run_single(&cfg, opts).await?;
     if args.json || args.dry_run {
         println!("{}", serde_json::to_string_pretty(&rep)?);
+    } else if let Some(err) = &rep.error {
+        eprintln!("cl pool: `{}` on {}: {err}", rep.job, rep.target);
     }
     Ok(rep.exit_code)
 }
@@ -1333,6 +1357,7 @@ async fn cmd_submit(args: PoolRunArgs) -> Result<i32> {
         files: args.files,
         excludes: args.excludes,
         sync_delete: args.sync_delete,
+        checksum: args.checksum,
         out: args.out,
         shared_dir: args.shared_dir,
         cwd: args.cwd,
@@ -1342,7 +1367,8 @@ async fn cmd_submit(args: PoolRunArgs) -> Result<i32> {
         kind: args.kind,
         py_env: args.py_env,
         py_deps: args.py_deps,
-        wait_secs: args.wait,
+        wait_secs: args.wait.unwrap_or(exec::SUBMIT_WAIT_SECS),
+        timeout_secs: args.timeout,
         local_min_free_mib: args.local_min_free_mib.unwrap_or(cfg.local_min_free_mib),
         reserve_ram_mib: args.reserve_ram_mib,
         reserve_vram_mib: args.reserve_vram_mib,
@@ -1360,9 +1386,12 @@ async fn cmd_submit(args: PoolRunArgs) -> Result<i32> {
         println!("{}", serde_json::to_string_pretty(&rep)?);
     } else {
         println!(
-            "Submitted `{}` on {} (run_id={}, upload {:.1}s)\n  Logs:   cl pool logs {}\n  Wait:   cl pool wait {} --out <dir>\n  Cancel: cl pool cancel {}",
-            rep.job, rep.target, rep.run_id, rep.upload_s, rep.run_id, rep.run_id, rep.run_id
+            "Submitted `{}` on {} (run_id={}, upload {:.1}s)\n  Logs:   cl pool logs {}\n  Wait:   {}\n  Cancel: cl pool cancel {}",
+            rep.job, rep.target, rep.run_id, rep.upload_s, rep.run_id, rep.wait_command, rep.run_id
         );
+        if let Some(out) = &rep.out_dir {
+            println!("  Results will be collected into {out}");
+        }
     }
     Ok(0)
 }
@@ -1380,11 +1409,12 @@ async fn cmd_jobs(limit: usize, as_json: bool) -> Result<i32> {
     } else {
         for j in &rep.active {
             println!(
-                "  [{}] {}  job={}  status={}  pid={}",
+                "  [{}] {}  {}  status={}  owner={}  pid={}",
                 j.target,
                 j.run_id,
-                j.job,
+                j.label.as_deref().unwrap_or(&j.job),
                 j.status,
+                j.owner.as_deref().unwrap_or("-"),
                 j.pid.map_or_else(|| "-".to_owned(), |p| p.to_string())
             );
         }
@@ -1393,12 +1423,17 @@ async fn cmd_jobs(limit: usize, as_json: bool) -> Result<i32> {
         println!("\n=== Recent pool jobs ===");
         for j in &rep.recent {
             println!(
-                "  {:<30} {:<8} {:<9} exit={}",
+                "  {:<30} {:<8} {:<9} exit={:<4} owner={}{}",
                 j.run_id,
                 j.target,
                 j.status,
                 j.exit_code
-                    .map_or_else(|| "-".to_owned(), |c| c.to_string())
+                    .map_or_else(|| "-".to_owned(), |c| c.to_string()),
+                j.owner.as_deref().unwrap_or("-"),
+                j.error
+                    .as_deref()
+                    .map(|e| format!("  ({e})"))
+                    .unwrap_or_default()
             );
         }
     }
@@ -1438,6 +1473,15 @@ async fn cmd_wait(
             rep.exit_code
                 .map_or_else(|| "-".to_owned(), |c| c.to_string())
         );
+        if let Some(err) = &rep.error {
+            println!("Reason: {err}");
+        }
+        if let Some(out) = &rep.out_dir {
+            println!("Results: {out} ({} file(s))", rep.out_files.len());
+        }
+        for img in &rep.markdown_images {
+            println!("{img}");
+        }
     }
     Ok(if rep.timed_out {
         124
@@ -1451,6 +1495,8 @@ async fn cmd_cancel(target: &str, as_json: bool) -> Result<i32> {
     let rep = jobs::cancel_job(&cfg, target).await?;
     if as_json {
         println!("{}", serde_json::to_string_pretty(&rep)?);
+    } else if rep.ambiguous {
+        println!("{}", rep.error.as_deref().unwrap_or("several jobs match"));
     } else if rep.canceled.is_empty() {
         println!("No matching active or queued job for `{}`.", rep.target);
     } else {
@@ -1458,7 +1504,13 @@ async fn cmd_cancel(target: &str, as_json: bool) -> Result<i32> {
             println!("Canceled on {node}: {}", ids.join(", "));
         }
     }
-    Ok(if rep.canceled.is_empty() { 1 } else { 0 })
+    Ok(if rep.ambiguous {
+        2
+    } else if rep.canceled.is_empty() {
+        1
+    } else {
+        0
+    })
 }
 
 pub async fn cmd_map(args: PoolMapArgs) -> Result<i32> {
@@ -1483,6 +1535,7 @@ pub async fn cmd_map(args: PoolMapArgs) -> Result<i32> {
         files: args.files,
         excludes: args.excludes,
         sync_delete: args.sync_delete,
+        checksum: args.checksum,
         out: args.out,
         shared_dir: args.shared_dir,
         cwd: args.cwd,
@@ -1493,6 +1546,7 @@ pub async fn cmd_map(args: PoolMapArgs) -> Result<i32> {
         retries: args.retries,
         fail_fast: args.fail_fast,
         wait_secs: args.wait,
+        timeout_secs: args.timeout,
         local_min_free_mib: args.local_min_free_mib.unwrap_or(cfg.local_min_free_mib),
         keep_remote: args.keep_remote,
         dry_run: args.dry_run,

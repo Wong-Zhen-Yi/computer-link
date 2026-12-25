@@ -30,6 +30,9 @@ use super::server::{make_dir, remove};
 pub(super) trait SyncPeer: Clone + Send + Sync + 'static {
     fn is_pull(&self) -> bool;
     fn local_root(&self) -> &Path;
+    fn cache_id(&self) -> Option<&str> {
+        None
+    }
     fn is_connection_lost(&self) -> bool;
     fn list_local(
         &self,
@@ -50,6 +53,7 @@ pub(super) trait SyncPeer: Clone + Send + Sync + 'static {
         meta: Meta,
         require_verify: bool,
         folder: Option<&transfer::FolderProgress>,
+        modified_override: Option<i64>,
     ) -> impl std::future::Future<Output = Result<u64>> + Send;
     fn put(
         &self,
@@ -57,6 +61,7 @@ pub(super) trait SyncPeer: Clone + Send + Sync + 'static {
         planned_bytes: u64,
         require_verify: bool,
         folder: Option<&transfer::FolderProgress>,
+        modified_override: Option<i64>,
     ) -> impl std::future::Future<Output = Result<u64>> + Send;
     fn delete(&self, rel: &str, dir: bool) -> impl std::future::Future<Output = Result<()>> + Send;
     fn make_dir(&self, rel: &str) -> impl std::future::Future<Output = Result<()>> + Send;
@@ -69,6 +74,10 @@ impl SyncPeer for Peer {
 
     fn local_root(&self) -> &Path {
         &self.local
+    }
+
+    fn cache_id(&self) -> Option<&str> {
+        self.cache_id.as_deref()
     }
 
     fn is_connection_lost(&self) -> bool {
@@ -106,8 +115,9 @@ impl SyncPeer for Peer {
         meta: Meta,
         require_verify: bool,
         folder: Option<&transfer::FolderProgress>,
+        modified_override: Option<i64>,
     ) -> impl std::future::Future<Output = Result<u64>> + Send {
-        Peer::copy(self, rel, meta, require_verify, folder)
+        Peer::copy(self, rel, meta, require_verify, folder, modified_override)
     }
 
     fn put(
@@ -116,8 +126,16 @@ impl SyncPeer for Peer {
         planned_bytes: u64,
         require_verify: bool,
         folder: Option<&transfer::FolderProgress>,
+        modified_override: Option<i64>,
     ) -> impl std::future::Future<Output = Result<u64>> + Send {
-        Peer::put(self, rel, planned_bytes, require_verify, folder)
+        Peer::put(
+            self,
+            rel,
+            planned_bytes,
+            require_verify,
+            folder,
+            modified_override,
+        )
     }
 
     fn delete(&self, rel: &str, dir: bool) -> impl std::future::Future<Output = Result<()>> + Send {
@@ -141,6 +159,8 @@ pub(super) struct Peer {
     pub(super) local: Arc<PathBuf>,
     /// The host's name, to keep interrupted pulls from different hosts apart.
     pub(super) host: Arc<str>,
+    /// Stable `(host, remote_folder, local_folder)` key for `--fresh-mtime` sync cache.
+    pub(super) cache_id: Option<Arc<str>>,
     pub(super) pull: bool,
     #[cfg(test)]
     pub(super) local_hashes: Arc<AtomicUsize>,
@@ -167,6 +187,7 @@ impl Peer {
             next_conn: Arc::new(AtomicUsize::new(0)),
             local,
             host,
+            cache_id: None,
             pull,
             #[cfg(test)]
             local_hashes: Arc::new(AtomicUsize::new(0)),
@@ -357,11 +378,13 @@ impl Peer {
         meta: Meta,
         require_verify: bool,
         folder: Option<&transfer::FolderProgress>,
+        modified_override: Option<i64>,
     ) -> Result<u64> {
         if self.pull {
             self.get(rel, meta, folder).await.map(|()| meta.bytes)
         } else {
-            self.put(rel, meta.bytes, require_verify, folder).await
+            self.put(rel, meta.bytes, require_verify, folder, modified_override)
+                .await
         }
     }
 
@@ -371,6 +394,7 @@ impl Peer {
         planned_bytes: u64,
         require_verify: bool,
         folder: Option<&transfer::FolderProgress>,
+        modified_override: Option<i64>,
     ) -> Result<u64> {
         let path = rel_path(&self.local, rel)?;
         check_no_links(&self.local, &path)?;
@@ -385,10 +409,12 @@ impl Peer {
             folder.adjust_total(planned_bytes, bytes);
         }
         let key = transfer::file_key(&path, &meta).unwrap_or_else(random_key);
+        let modified =
+            modified_override.unwrap_or_else(|| meta.modified().map(millis).unwrap_or(0));
         let put = SyncPut {
             path: rel.to_string(),
             bytes,
-            modified: meta.modified().map(millis).unwrap_or(0),
+            modified,
             key,
         };
         let mut live = Vec::with_capacity(1 + self.extra.len());
@@ -954,6 +980,8 @@ impl Remote {
         } else {
             first.via
         };
+        let cache_id: Arc<str> =
+            format!("{host}:{resolved_folder}:{}", opts.local.display()).into();
         let peer = Peer {
             conn: first.conn,
             extra: extra_conns,
@@ -961,6 +989,7 @@ impl Remote {
             next_conn: Arc::new(AtomicUsize::new(0)),
             local: Arc::new(opts.local.clone()),
             host: host.as_str().into(),
+            cache_id: Some(cache_id),
             pull: opts.pull,
             #[cfg(test)]
             local_hashes: Arc::new(AtomicUsize::new(0)),

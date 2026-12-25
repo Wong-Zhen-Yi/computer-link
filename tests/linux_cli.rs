@@ -263,8 +263,12 @@ impl Drop for Running {
     }
 }
 
-fn wait_until(mut done: impl FnMut() -> bool) -> bool {
-    let deadline = Instant::now() + Duration::from_secs(20);
+fn wait_until(done: impl FnMut() -> bool) -> bool {
+    wait_within(Duration::from_secs(20), done)
+}
+
+fn wait_within(limit: Duration, mut done: impl FnMut() -> bool) -> bool {
+    let deadline = Instant::now() + limit;
     while Instant::now() < deadline {
         if done() {
             return true;
@@ -313,8 +317,9 @@ fn managed_host_exits_for_a_replacement_when_idle() {
     );
     fs::rename(staged, exe).unwrap();
     let mut exit = None;
+    // An idle host looks for a replacement every 30 seconds.
     assert!(
-        wait_until(|| {
+        wait_within(Duration::from_secs(45), || {
             exit = host.0.try_wait().unwrap();
             exit.is_some()
         }),

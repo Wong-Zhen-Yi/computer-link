@@ -754,6 +754,7 @@ mod tests {
             next_conn: Arc::new(AtomicUsize::new(0)),
             local: Arc::new(src.path().to_path_buf()),
             host: "desk".into(),
+            cache_id: None,
             pull: false,
             local_hashes: Arc::new(AtomicUsize::new(0)),
             remote_hashes: Arc::new(AtomicUsize::new(0)),

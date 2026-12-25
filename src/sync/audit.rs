@@ -1579,7 +1579,7 @@ async fn mirror_one_way(
                     let res = if pull {
                         peer.get(&path, meta, None).await.map(|()| meta.bytes)
                     } else {
-                        peer.put(&path, meta.bytes, false, None).await
+                        peer.put(&path, meta.bytes, false, None, None).await
                     };
                     (path, meta, res)
                 });
@@ -2117,7 +2117,7 @@ async fn merge_both_ways(
                 };
                 let peer = peer.clone();
                 running.spawn(async move {
-                    let res = peer.put(&path, meta.bytes, false, None).await;
+                    let res = peer.put(&path, meta.bytes, false, None, None).await;
                     (path, meta, res)
                 });
             }

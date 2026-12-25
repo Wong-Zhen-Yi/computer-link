@@ -49,17 +49,28 @@ const SESSION_WAIT: Duration = Duration::from_secs(25);
 
 const INSTRUCTIONS: &str = "Computer Link connects this computer to the user's own \
 devices on their Tailscale tailnet (fast direct LAN + Tailscale fallback). \
-In T3 Code, use T3 `delegate_task(environmentId)` / `t3_thread_handoff` for multi-step coding \
-on a linked machine; use Computer Link for what T3 does not do: fast LAN bulk sync \
-(`sync_folder`, `send_files`, `get_files`), lock- and RAM-guarded compute/render offload \
-(`pool_*`), Wake-on-LAN (`wake_device`) when a linked machine is asleep, and interactive GUI \
-launch/desktop (`launch_app`, `start_session`, `list_monitors`). \
+Which tool for which job: for multi-step coding or investigation on a linked machine, use T3 Code's \
+own `delegate_task(environmentId)` / `t3_thread_handoff`, which gives that machine a full agent. Use \
+Computer Link for what T3 does not do: one heavy command that needs a GPU or a lot of memory \
+(renders, bakes, Unreal, encodes, builds, test runs, sweeps) through `pool_*`, which queues it behind \
+the shared locks and memory guard of both PCs; fast LAN bulk sync (`sync_folder`, `send_files`, \
+`get_files`); Wake-on-LAN (`wake_device`); and GUI launch/desktop (`launch_app`, `start_session`, \
+`list_monitors`). Use Rubicon's own tools for Rubicon 3D scenes and photos; they send heavy work \
+through this same pool. \
 Call `pool_status` first for a one-shot overview of devices, hosting, commit, RAM, GPU/VRAM, \
 locks, shared mount, WoL availability, and active jobs (or `list_devices` for tailnet only). \
+For anything longer than ~20 s: `pool_submit` with `out` set to a local folder, then run the \
+returned `wait_command` (`cl pool wait <run_id> --json`) as a background shell command. It ends \
+when the job does, which notifies the agent, and prints absolute result paths plus ready Markdown \
+image tags. `pool_wait` does the same in calls of at most 540 s; `pool_jobs` shows every job with \
+its owner; `pool_logs` and `pool_cancel` take the `run_id`. Give jobs a `timeout_seconds`, and \
+pass `owner` (your thread's title) so other agents can tell whose job it is; never cancel a job \
+that is not yours. \
+Rendering, baking and Unreal jobs sent to `auto` wait for a remote worker and never run on a \
+low-memory local machine; pick `local` explicitly to override. \
 For Windows shell commands with pipes, `$variables`, or quotes, pass `shell: \"powershell\"` \
 (and optional `cwd`) to `run_command` so it uses UTF-16LE `-EncodedCommand`. \
-For jobs longer than ~20 s, prefer `pool_submit` + `pool_logs` / `pool_wait` / `pool_cancel` \
-over blocking loops in `run_command`. `send_files` supports `create_dirs: true`. \
+`send_files` supports `create_dirs: true`. \
 `start_session` opens a desktop window the user watches and controls; the agent cannot see or \
 control the remote screen itself.";
 
@@ -791,7 +802,9 @@ fn pool_tools() -> Vec<Value> {
             "title": "Run command on compute pool",
             "description": "Run a command synchronously on the best available machine (`auto`, `local`, \
                 or a peer name) with optional workspace sync (`sync_in`, `exclude`, `sync_delete`, `out`, \
-                `shared_dir`) and lock-lane routing. Returns exit code, bounded stdout/stderr, and output files. \
+                `shared_dir`) and lock-lane routing. Returns exit code, bounded stdout/stderr, the failure reason \
+                (`error`), absolute `out_files` and `markdown_images`. Output is kept per run, so two jobs with \
+                the same `job` name never mix results; `{in}` stays between runs for incremental syncs. \
                 For jobs longer than ~20 s, prefer `pool_submit` + `pool_wait`.",
             "inputSchema": {
                 "type": "object",
@@ -804,21 +817,27 @@ fn pool_tools() -> Vec<Value> {
                     "files": { "type": "array", "items": { "type": "string" } },
                     "exclude": { "type": "array", "items": { "type": "string" } },
                     "sync_delete": { "type": "boolean", "default": false },
-                    "out": { "type": "string" },
+                    "checksum": { "type": "boolean", "default": false,
+                        "description": "Also compare inputs by SHA-256, so an edit that keeps a file's size and time is still sent." },
+                    "out": { "type": "string", "description": "Local folder for the results. `pool_submit` remembers it, so `pool_wait` collects into it without being told again." },
+                    "wait_seconds": { "type": "integer", "minimum": 1, "maximum": 604800,
+                        "description": "How long the job may wait in the queue for a busy lock or for memory. Default 300 for pool_run, 86400 for pool_submit." },
+                    "timeout_seconds": { "type": "integer", "minimum": 1, "maximum": 604800,
+                        "description": "Time limit for the command itself. When it passes, the whole process tree is ended and the job reports `timed_out` (exit 124)." },
                     "shared_dir": { "type": "string" },
                     "cwd": { "type": "string" },
                     "env": { "type": "object", "additionalProperties": { "type": "string" } },
                     "lock": { "type": "string", "enum": ["auto", "cpu", "gpu", "none"], "default": "auto" },
                     "gpu_slots": { "type": "integer", "minimum": 1, "maximum": 2, "default": 1 },
-                    "kind": { "type": "string" },
+                    "kind": { "type": "string", "description": "compute, build, test, media, render, encode, bake or unreal. With target `auto`, render, bake and unreal jobs wait for a remote worker and never fall back to a low-memory local machine." },
                     "py_env": { "type": "string" },
                     "py_deps": { "type": "array", "items": { "type": "string" } },
                     "reserve_ram_mib": { "type": "integer", "minimum": 0 },
                     "reserve_vram_mib": { "type": "integer", "minimum": 0 },
                     "memory_limit_mib": { "type": "integer", "minimum": 0 },
                     "priority": { "type": "integer", "minimum": 0, "maximum": 100 },
-                    "owner": { "type": "string" },
-                    "whole_gpu": { "type": "boolean", "default": false },
+                    "owner": { "type": "string", "description": "Who is starting the job, shown in pool_jobs and pool_status. Pass your thread's title; defaults to $CL_JOB_OWNER or the user name." },
+                    "whole_gpu": { "type": "boolean", "default": false, "description": "Keep every other GPU job off the card while this one runs. Off by default, also for Unreal." },
                     "dry_run": { "type": "boolean", "default": false },
                 },
                 "required": ["command"],
@@ -830,7 +849,9 @@ fn pool_tools() -> Vec<Value> {
             "title": "Submit detached async compute job",
             "description": "Stage inputs and launch a detached background job on `auto`, `local`, or a \
                 pool peer (returns immediately with a `run_id`). Survives SSH drops and tool timeouts; \
-                check progress with `pool_jobs` / `pool_logs`, collect outputs with `pool_wait`, or stop with `pool_cancel`.",
+                check progress with `pool_jobs` / `pool_logs`, collect outputs with `pool_wait`, or stop with `pool_cancel`. \
+                The reply's `wait_command` is the shell command that waits for the job and collects its results; \
+                run it in the background to be told when the job ends.",
             "inputSchema": {
                 "type": "object",
                 "properties": {
@@ -842,21 +863,27 @@ fn pool_tools() -> Vec<Value> {
                     "files": { "type": "array", "items": { "type": "string" } },
                     "exclude": { "type": "array", "items": { "type": "string" } },
                     "sync_delete": { "type": "boolean", "default": false },
-                    "out": { "type": "string" },
+                    "checksum": { "type": "boolean", "default": false,
+                        "description": "Also compare inputs by SHA-256, so an edit that keeps a file's size and time is still sent." },
+                    "out": { "type": "string", "description": "Local folder for the results. `pool_submit` remembers it, so `pool_wait` collects into it without being told again." },
+                    "wait_seconds": { "type": "integer", "minimum": 1, "maximum": 604800,
+                        "description": "How long the job may wait in the queue for a busy lock or for memory. Default 300 for pool_run, 86400 for pool_submit." },
+                    "timeout_seconds": { "type": "integer", "minimum": 1, "maximum": 604800,
+                        "description": "Time limit for the command itself. When it passes, the whole process tree is ended and the job reports `timed_out` (exit 124)." },
                     "shared_dir": { "type": "string" },
                     "cwd": { "type": "string" },
                     "env": { "type": "object", "additionalProperties": { "type": "string" } },
                     "lock": { "type": "string", "enum": ["auto", "cpu", "gpu", "none"], "default": "auto" },
                     "gpu_slots": { "type": "integer", "minimum": 1, "maximum": 2, "default": 1 },
-                    "kind": { "type": "string" },
+                    "kind": { "type": "string", "description": "compute, build, test, media, render, encode, bake or unreal. With target `auto`, render, bake and unreal jobs wait for a remote worker and never fall back to a low-memory local machine." },
                     "py_env": { "type": "string" },
                     "py_deps": { "type": "array", "items": { "type": "string" } },
                     "reserve_ram_mib": { "type": "integer", "minimum": 0 },
                     "reserve_vram_mib": { "type": "integer", "minimum": 0 },
                     "memory_limit_mib": { "type": "integer", "minimum": 0 },
                     "priority": { "type": "integer", "minimum": 0, "maximum": 100 },
-                    "owner": { "type": "string" },
-                    "whole_gpu": { "type": "boolean", "default": false },
+                    "owner": { "type": "string", "description": "Who is starting the job, shown in pool_jobs and pool_status. Pass your thread's title; defaults to $CL_JOB_OWNER or the user name." },
+                    "whole_gpu": { "type": "boolean", "default": false, "description": "Keep every other GPU job off the card while this one runs. Off by default, also for Unreal." },
                 },
                 "required": ["command"],
             },
@@ -865,7 +892,10 @@ fn pool_tools() -> Vec<Value> {
         json!({
             "name": "pool_jobs",
             "title": "List detached pool jobs",
-            "description": "List active and recent detached pool jobs across this computer and online pool peers.",
+            "description": "List active (running, waiting, queued) and recent detached pool jobs across this computer \
+                and online pool peers. Each job shows who started it (`owner`), a readable `label`, its command, \
+                the reason it failed (`error`), and, once its results are on this computer, the absolute `out_dir`, \
+                `out_files` and ready-to-paste `markdown_images`.",
             "inputSchema": {
                 "type": "object",
                 "properties": {
@@ -892,14 +922,18 @@ fn pool_tools() -> Vec<Value> {
         json!({
             "name": "pool_wait",
             "title": "Wait for detached pool job",
-            "description": "Wait up to `timeout_seconds` for a detached `run_id` to finish, optionally \
-                pulling `{out}` into a local folder, and return status, exit code, output files, and log tail.",
+            "description": "Wait up to `timeout_seconds` (at most 540) for a detached `run_id` to finish, \
+                pull `{out}` into `out` (or the folder given to `pool_submit`), and return status, exit code, the \
+                failure reason (`error`), absolute `out_files`, ready-to-paste `markdown_images`, and the log tail. \
+                Results of a failed job are collected too. `timed_out: true` means the job is still going: call \
+                again. For a long job, prefer running `cl pool wait <run_id> --json` as a background shell \
+                command, which ends, and so notifies the agent, when the job does.",
             "inputSchema": {
                 "type": "object",
                 "properties": {
                     "run_id": { "type": "string", "minLength": 1 },
                     "target": { "type": "string", "description": "Optional machine hint (`local` or peer name)." },
-                    "out": { "type": "string", "description": "Optional local folder to pull `{out}` into on success." },
+                    "out": { "type": "string", "description": "Local folder to pull `{out}` into. Defaults to the `out` given to `pool_submit`." },
                     "via": via_schema(),
                     "timeout_seconds": { "type": "integer", "minimum": 1, "maximum": 540, "default": 120 },
                     "poll_ms": { "type": "integer", "minimum": 200, "maximum": 10000, "default": 2000 },
@@ -911,7 +945,9 @@ fn pool_tools() -> Vec<Value> {
         json!({
             "name": "pool_cancel",
             "title": "Cancel detached pool job",
-            "description": "Cancel a running or queued detached pool job by `run_id` or `job` name.",
+            "description": "Cancel a running, waiting or queued pool job by `run_id`. A `job` name works only when \
+                exactly one live run has it; otherwise nothing is cancelled and the matching runs are returned with \
+                their owners, so another agent's job is never stopped by accident.",
             "inputSchema": {
                 "type": "object",
                 "properties": {
@@ -946,6 +982,9 @@ fn pool_tools() -> Vec<Value> {
                     "files": { "type": "array", "items": { "type": "string" } },
                     "exclude": { "type": "array", "items": { "type": "string" } },
                     "sync_delete": { "type": "boolean", "default": false },
+                    "checksum": { "type": "boolean", "default": false },
+                    "wait_seconds": { "type": "integer", "minimum": 1, "maximum": 604800, "default": 300 },
+                    "timeout_seconds": { "type": "integer", "minimum": 1, "maximum": 604800, "description": "Time limit per chunk." },
                     "out": { "type": "string" },
                     "shared_dir": { "type": "string" },
                     "cwd": { "type": "string" },
@@ -1665,6 +1704,10 @@ struct PoolRunToolArgs {
     exclude: Vec<String>,
     #[serde(default)]
     sync_delete: bool,
+    #[serde(default)]
+    checksum: bool,
+    wait_seconds: Option<u64>,
+    timeout_seconds: Option<u64>,
     out: Option<PathBuf>,
     shared_dir: Option<String>,
     cwd: Option<String>,
@@ -1702,6 +1745,10 @@ struct PoolSubmitToolArgs {
     exclude: Vec<String>,
     #[serde(default)]
     sync_delete: bool,
+    #[serde(default)]
+    checksum: bool,
+    wait_seconds: Option<u64>,
+    timeout_seconds: Option<u64>,
     out: Option<PathBuf>,
     shared_dir: Option<String>,
     cwd: Option<String>,
@@ -1783,6 +1830,10 @@ struct PoolMapToolArgs {
     exclude: Vec<String>,
     #[serde(default)]
     sync_delete: bool,
+    #[serde(default)]
+    checksum: bool,
+    wait_seconds: Option<u64>,
+    timeout_seconds: Option<u64>,
     out: Option<PathBuf>,
     shared_dir: Option<String>,
     cwd: Option<String>,
@@ -1840,6 +1891,7 @@ async fn pool_run_tool(args: PoolRunToolArgs) -> Result<Reply> {
         files: args.files,
         excludes: args.exclude,
         sync_delete: args.sync_delete,
+        checksum: args.checksum,
         out: args.out,
         shared_dir: args.shared_dir,
         cwd: args.cwd,
@@ -1849,7 +1901,11 @@ async fn pool_run_tool(args: PoolRunToolArgs) -> Result<Reply> {
         kind: args.kind,
         py_env: args.py_env,
         py_deps: args.py_deps,
-        wait_secs: 300,
+        wait_secs: args
+            .wait_seconds
+            .unwrap_or(pool::exec::RUN_WAIT_SECS)
+            .clamp(1, 604_800),
+        timeout_secs: args.timeout_seconds,
         local_min_free_mib: cfg.local_min_free_mib,
         reserve_ram_mib: args.reserve_ram_mib,
         reserve_vram_mib: args.reserve_vram_mib,
@@ -1887,6 +1943,7 @@ async fn pool_submit_tool(args: PoolSubmitToolArgs) -> Result<Reply> {
         files: args.files,
         excludes: args.exclude,
         sync_delete: args.sync_delete,
+        checksum: args.checksum,
         out: args.out,
         shared_dir: args.shared_dir,
         cwd: args.cwd,
@@ -1896,7 +1953,11 @@ async fn pool_submit_tool(args: PoolSubmitToolArgs) -> Result<Reply> {
         kind: args.kind,
         py_env: args.py_env,
         py_deps: args.py_deps,
-        wait_secs: 300,
+        wait_secs: args
+            .wait_seconds
+            .unwrap_or(pool::exec::SUBMIT_WAIT_SECS)
+            .clamp(1, 604_800),
+        timeout_secs: args.timeout_seconds,
         local_min_free_mib: cfg.local_min_free_mib,
         reserve_ram_mib: args.reserve_ram_mib,
         reserve_vram_mib: args.reserve_vram_mib,
@@ -1961,7 +2022,7 @@ async fn pool_cancel_tool(args: PoolCancelToolArgs) -> Result<Reply> {
     let rep = pool::jobs::cancel_job(&cfg, &args.target).await?;
     Ok(Reply {
         text: serde_json::to_string_pretty(&rep)?,
-        failed: rep.canceled.is_empty(),
+        failed: rep.canceled.is_empty() || rep.ambiguous,
     })
 }
 
@@ -1994,6 +2055,7 @@ async fn pool_map_tool(args: PoolMapToolArgs) -> Result<Reply> {
         files: args.files,
         excludes: args.exclude,
         sync_delete: args.sync_delete,
+        checksum: args.checksum,
         out: args.out,
         shared_dir: args.shared_dir,
         cwd: args.cwd,
@@ -2003,7 +2065,8 @@ async fn pool_map_tool(args: PoolMapToolArgs) -> Result<Reply> {
         py_deps: args.py_deps,
         retries: args.retries,
         fail_fast: args.fail_fast,
-        wait_secs: 300,
+        wait_secs: args.wait_seconds.unwrap_or(300).clamp(1, 604_800),
+        timeout_secs: args.timeout_seconds,
         local_min_free_mib: cfg.local_min_free_mib,
         keep_remote: false,
         dry_run: args.dry_run,

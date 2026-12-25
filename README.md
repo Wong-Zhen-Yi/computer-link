@@ -153,6 +153,32 @@ Keep the host's sound output separate from the virtual cable. **Mute** only sile
 - In the default **Transfers** view, drop files or folders anywhere in the launcher, use **Files** or **Folder**, or paste copied items. Review names and sizes, remove individual items, pick a destination folder on the host with **Choose folder…** (or reset with **Default**), then click **Send** beside the selected computer. Failed sends can be retried after fixing the destination, and **Browse and sync files** opens the two-pane browser. The optional **Detailed** layout keeps its quick-send behavior.
 - In **Choose Monitor**, click a numbered screen or its name to choose what the next connection captures. A checkmark marks the selection. **Primary** identifies the host’s main display. On supported Windows and Linux X11 hosts, drag screens to rearrange them or click a resolution to edit the display mode. Use **Keep changes** or **Undo** before the countdown ends. macOS hosts support capture selection with a read-only layout.
 
+## Compute pool jobs
+
+`cl pool` runs one heavy command (a render, bake, Unreal build, encode, test run or sweep) on the best of your computers, behind the shared locks and memory guard, and brings the results back. Coding agents use the same thing through the `pool_*` MCP tools.
+
+```sh
+cl pool status                                   # machines, memory, GPU, running and waiting jobs
+cl pool submit --target room-pc --job my-scene --owner "my thread" \
+  --sync-in ./scene --out ./renders --timeout 3600 -- \
+  blender -b {in}/scene.blend -o {out}/f_#### -f 1
+cl pool wait <run_id> --json                     # ends when the job does; prints result paths
+cl pool jobs                                     # every job, with its owner and failure reason
+cl pool cancel <run_id>
+```
+
+- **Results belong to one run.** Each run writes to its own output folder, so two jobs with the same `--job` name never mix files. The job's `{in}` folder stays between runs, which keeps syncs and builds incremental. A second run that arrives while the first is still uploading, queued or running sends its inputs to a private folder; the worker moves them into `{in}` when its turn comes.
+- **`submit` remembers `--out`.** `cl pool wait <run_id>` collects into that folder, also when the job failed, and prints absolute paths plus a Markdown image tag for each picture.
+- **To be told when a job ends,** run `cl pool wait <run_id> --json` as a background command. It exits with the job's exit code. In T3 Code and Claude Code the end of a background command wakes the agent.
+- **Time limits.** `--timeout SECONDS` ends the command's whole process tree (exit code 124, status `timed_out`). `--wait SECONDS` is how long a job may queue for a busy lock or for memory: 300 for `run`, 86400 for `submit`.
+- **Changed inputs.** `--sync-in` compares size and modified time; add `--checksum` to compare SHA-256 as well. A file that is sent gets the current time on the worker, so a build there (Unreal, Cargo, Make) sees it as newer than its last output even when you edited it long ago or in another checkout.
+- **Heavy work never lands on a small PC by accident.** With `--target auto`, render, bake and Unreal jobs (`--kind render|bake|unreal`, Blender commands, `.blend` and `.uproject` arguments) wait for a remote worker or fail with a clear message when the local computer has 18 GB of memory or less. `--target local` still runs them here.
+- **Unreal and the GPU.** `--kind unreal` no longer keeps every other GPU job off the card. Pass `--whole-gpu` when a job needs the card to itself.
+- **Failures say why.** `wait`, `jobs` and `pool_run` return the worker's reason (`error`): a missing program, a timeout, not enough memory. "unknown run_id" means the run really doesn't exist; an unreachable worker is reported as such.
+- **Cancel by run id.** A job name works only when one live run has it. With several, nothing is cancelled and they are listed with their owners (exit code 2).
+
+The worker that runs jobs on Windows, `render-worker.py`, and the `render-offload` command live in [`scripts/render-offload/`](scripts/render-offload/README.md).
+
 ## FAQ & Troubleshooting
 
 - **Why is "Start hosting" disabled on Linux?**

@@ -1,15 +1,17 @@
 //! Core folder sync pass, push verification, watch loop, and single-item get/send.
 
+use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
-use std::time::Instant;
+use std::time::{Instant, SystemTime};
 
 use anyhow::{Context, Result, bail, ensure};
+use serde::{Deserialize, Serialize};
 
 use crate::lan::Route;
 use crate::transfer::{self, size};
 
 use super::peer::{Options, Remote, SyncPeer, split_remote};
-use super::scan::{Listing, Meta, plan, same_time};
+use super::scan::{Listing, Meta, millis, plan, same_time};
 use super::{PARALLEL, RESYNC, RETRIES, RETRY_FAILED, WATCH_LOCAL, WATCH_REMOTE};
 
 /// What passes have changed so far.
@@ -56,6 +58,64 @@ pub struct Job {
     /// support hashing or if the destination contains extra items not in the
     /// original folder.
     pub strict_verify: bool,
+    /// Stamp pushed/repaired files with a fresh timestamp (>= current wall clock)
+    /// so incremental remote builds (UnrealBuildTool, Cargo, Make, Ninja) always
+    /// rebuild updated sources even when source mtimes are older than prior outputs.
+    pub fresh_mtime: bool,
+    /// Optional remote wall-clock timestamp (ms since Unix epoch) used as a lower
+    /// bound when `fresh_mtime` is enabled, guarding against clock skew.
+    pub remote_now_ms: Option<i64>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+struct FreshMtimeEntry {
+    src_bytes: u64,
+    src_modified: i64,
+    dst_modified: i64,
+}
+
+fn fresh_mtime_cache_path(cache_id: &str) -> Option<PathBuf> {
+    let home = std::env::var_os("HOME")
+        .or_else(|| std::env::var_os("USERPROFILE"))
+        .map(PathBuf::from)?;
+    let digest = ring::digest::digest(&ring::digest::SHA256, cache_id.as_bytes());
+    let mut hex = String::with_capacity(32);
+    for b in &digest.as_ref()[..16] {
+        use std::fmt::Write;
+        let _ = write!(&mut hex, "{b:02x}");
+    }
+    Some(
+        home.join(".cache")
+            .join("computer-link")
+            .join("sync-times")
+            .join(format!("{hex}.json")),
+    )
+}
+
+fn load_fresh_mtime_cache(cache_id: Option<&str>) -> BTreeMap<String, FreshMtimeEntry> {
+    let Some(path) = cache_id.and_then(fresh_mtime_cache_path) else {
+        return BTreeMap::new();
+    };
+    std::fs::read_to_string(path)
+        .ok()
+        .and_then(|s| serde_json::from_str(&s).ok())
+        .unwrap_or_default()
+}
+
+fn save_fresh_mtime_cache(cache_id: Option<&str>, cache: &BTreeMap<String, FreshMtimeEntry>) {
+    let Some(path) = cache_id.and_then(fresh_mtime_cache_path) else {
+        return;
+    };
+    let _ = crate::settings::atomic_write(&path, |file| {
+        serde_json::to_writer(file, cache)?;
+        Ok(())
+    });
+}
+
+fn compute_fresh_ms(job: &Job) -> i64 {
+    let local_now = millis(SystemTime::now());
+    job.remote_now_ms
+        .map_or(local_now, |remote| remote.max(local_now))
 }
 
 fn folder_label(path: &Path) -> String {
@@ -198,6 +258,40 @@ pub(super) async fn pass<P: SyncPeer>(peer: &P, job: &Job, done: &mut Done) -> R
     }
 
     let mut to_copy = plan.copy;
+    let use_fresh_mtime = !peer.is_pull() && job.fresh_mtime;
+    let fresh_ms = if use_fresh_mtime {
+        compute_fresh_ms(job)
+    } else {
+        0
+    };
+    let mut mtime_cache = if use_fresh_mtime {
+        load_fresh_mtime_cache(peer.cache_id())
+    } else {
+        BTreeMap::new()
+    };
+    let mut cache_dirty = false;
+    if use_fresh_mtime && !mtime_cache.is_empty() {
+        let mut remaining = Vec::with_capacity(to_copy.len());
+        let mut cache_skipped = 0usize;
+        for (path, meta) in to_copy {
+            let matched = mtime_cache.get(&path).is_some_and(|entry| {
+                entry.src_bytes == meta.bytes
+                    && same_time(entry.src_modified, meta.modified)
+                    && dst.entries.get(&path).is_some_and(|d| {
+                        !d.dir && d.bytes == meta.bytes && same_time(d.modified, entry.dst_modified)
+                    })
+            });
+            if matched {
+                cache_skipped += 1;
+            } else {
+                remaining.push((path, meta));
+            }
+        }
+        to_copy = remaining;
+        if cache_skipped > 0 {
+            done.skipped += cache_skipped;
+        }
+    }
     if !peer.is_pull() && job.verify {
         let mut skipped = src
             .entries
@@ -307,22 +401,40 @@ pub(super) async fn pass<P: SyncPeer>(peer: &P, job: &Job, done: &mut Done) -> R
             let peer = peer.clone();
             let require_verify = job.strict_verify;
             let folder_progress = folder_progress.clone();
+            let modified_override = use_fresh_mtime.then(|| fresh_ms.max(meta.modified));
             running.spawn(async move {
                 let result = peer
-                    .copy(&path, meta, require_verify, folder_progress.as_ref())
+                    .copy(
+                        &path,
+                        meta,
+                        require_verify,
+                        folder_progress.as_ref(),
+                        modified_override,
+                    )
                     .await;
-                (path, result)
+                (path, meta, modified_override, result)
             });
         }
         let Some(joined) = running.join_next().await else {
             break;
         };
-        let (path, result) = joined?;
+        let (path, meta, modified_override, result) = joined?;
         if let Some(fp) = &folder_progress {
             fp.finish_file(&path, result.is_ok());
         }
         match result {
             Ok(bytes) => {
+                if let Some(dst_modified) = modified_override {
+                    mtime_cache.insert(
+                        path.clone(),
+                        FreshMtimeEntry {
+                            src_bytes: bytes,
+                            src_modified: meta.modified,
+                            dst_modified,
+                        },
+                    );
+                    cache_dirty = true;
+                }
                 done.copied += 1;
                 done.bytes += bytes;
                 done.event(format!("synced {path} ({})", size(bytes)));
@@ -339,6 +451,10 @@ pub(super) async fn pass<P: SyncPeer>(peer: &P, job: &Job, done: &mut Done) -> R
                 failed.push(line);
             }
         }
+    }
+    if cache_dirty {
+        mtime_cache.retain(|k, _| src.entries.contains_key(k));
+        save_fresh_mtime_cache(peer.cache_id(), &mtime_cache);
     }
     match dropped {
         Some(e) => Err(e),
@@ -488,6 +604,18 @@ pub(super) async fn verify_push<P: SyncPeer>(
     } else {
         None
     };
+    let use_fresh_mtime = job.fresh_mtime;
+    let fresh_ms = if use_fresh_mtime {
+        compute_fresh_ms(job)
+    } else {
+        0
+    };
+    let mut mtime_cache = if use_fresh_mtime {
+        load_fresh_mtime_cache(peer.cache_id())
+    } else {
+        BTreeMap::new()
+    };
+    let mut cache_dirty = false;
     let mut repair_queue = to_repair.into_iter();
     let mut repair_running = tokio::task::JoinSet::new();
     let mut repair_dropped = None;
@@ -499,12 +627,21 @@ pub(super) async fn verify_push<P: SyncPeer>(
             let peer = peer.clone();
             let strict = job.strict_verify;
             let check_hash = !unsupported;
-            let planned = local.entries.get(&path).map_or(0, |m| m.bytes);
+            let src_meta = local.entries.get(&path).copied();
+            let planned = src_meta.map_or(0, |m| m.bytes);
+            let modified_override =
+                use_fresh_mtime.then(|| fresh_ms.max(src_meta.map_or(0, |m| m.modified)));
             let repair_progress = repair_progress.clone();
             repair_running.spawn(async move {
                 let res = async {
                     let bytes = peer
-                        .put(&path, planned, strict, repair_progress.as_ref())
+                        .put(
+                            &path,
+                            planned,
+                            strict,
+                            repair_progress.as_ref(),
+                            modified_override,
+                        )
                         .await?;
                     if check_hash {
                         let (local_hash, remote_hash) =
@@ -520,18 +657,29 @@ pub(super) async fn verify_push<P: SyncPeer>(
                     anyhow::Ok(bytes)
                 }
                 .await;
-                (path, res)
+                (path, src_meta, modified_override, res)
             });
         }
         let Some(joined) = repair_running.join_next().await else {
             break;
         };
-        let (path, res) = joined?;
+        let (path, src_meta, modified_override, res) = joined?;
         if let Some(fp) = &repair_progress {
             fp.finish_file(&path, res.is_ok());
         }
         match res {
             Ok(bytes) => {
+                if let (Some(dst_modified), Some(meta)) = (modified_override, src_meta) {
+                    mtime_cache.insert(
+                        path.clone(),
+                        FreshMtimeEntry {
+                            src_bytes: bytes,
+                            src_modified: meta.modified,
+                            dst_modified,
+                        },
+                    );
+                    cache_dirty = true;
+                }
                 done.copied += 1;
                 done.bytes += bytes;
                 done.repaired += 1;
@@ -549,6 +697,9 @@ pub(super) async fn verify_push<P: SyncPeer>(
                 failed.push(line);
             }
         }
+    }
+    if cache_dirty {
+        save_fresh_mtime_cache(peer.cache_id(), &mtime_cache);
     }
     if let Some(e) = repair_dropped {
         return Err(e);
@@ -1064,7 +1215,11 @@ pub async fn send_files_replace(
         });
         let mut failures = 0u32;
         let result = loop {
-            match conn.peer.put(&name, bytes, require_verify, None).await {
+            match conn
+                .peer
+                .put(&name, bytes, require_verify, None, None)
+                .await
+            {
                 Ok(sent) => break Ok(sent),
                 Err(e) if conn.lost() => {
                     failures += 1;
@@ -1314,8 +1469,10 @@ mod tests {
             meta: Meta,
             require_verify: bool,
             folder: Option<&transfer::FolderProgress>,
+            modified_override: Option<i64>,
         ) -> Result<u64> {
-            self.put(rel, meta.bytes, require_verify, folder).await
+            self.put(rel, meta.bytes, require_verify, folder, modified_override)
+                .await
         }
 
         async fn put(
@@ -1324,9 +1481,13 @@ mod tests {
             _planned_bytes: u64,
             _require_verify: bool,
             _folder: Option<&transfer::FolderProgress>,
+            modified_override: Option<i64>,
         ) -> Result<u64> {
             let mut state = self.state.lock().unwrap();
-            let entry = state.local.get(rel).context("missing local file")?.clone();
+            let mut entry = state.local.get(rel).context("missing local file")?.clone();
+            if let Some(m) = modified_override {
+                entry.meta.modified = m;
+            }
             let bytes = entry.meta.bytes;
             state.remote.insert(rel.to_string(), entry);
             state.copied.push(rel.to_string());
@@ -1400,6 +1561,55 @@ mod tests {
         );
         assert_eq!(failed.len(), 1);
         assert!(failed[0].contains("extra.txt"));
+        Ok(())
+    }
+
+    /// A build on the destination compares a source's time with its own older
+    /// output. A source edited long ago in another checkout must still look newer.
+    #[tokio::test]
+    async fn fresh_mtime_stamps_a_changed_file_with_the_current_time() -> Result<()> {
+        let peer = MockSyncPeer::push();
+        // Edited last year here; the destination holds another checkout's newer copy.
+        peer.set_local("Source/Game.cpp", b"fixed code!", 1_000);
+        peer.set_remote("Source/Game.cpp", b"old code", 5_000);
+        peer.set_local("Source/Same.h", b"same", 2_000);
+        peer.set_remote("Source/Same.h", b"same", 2_000);
+
+        let before = millis(SystemTime::now());
+        let job = Job {
+            fresh_mtime: true,
+            ..Default::default()
+        };
+        let mut done = Done::default();
+        let failed = pass(&peer, &job, &mut done).await?;
+        assert!(failed.is_empty());
+
+        let state = peer.state.lock().unwrap();
+        assert_eq!(state.copied, vec!["Source/Game.cpp"]);
+        assert_eq!(state.remote["Source/Game.cpp"].data, b"fixed code!");
+        assert!(state.remote["Source/Game.cpp"].meta.modified >= before);
+        // An unchanged file keeps its time, so nothing is rebuilt for it.
+        assert_eq!(state.remote["Source/Same.h"].meta.modified, 2_000);
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn fresh_mtime_never_moves_a_file_time_backwards_or_behind_the_remote_clock() -> Result<()>
+    {
+        let peer = MockSyncPeer::push();
+        peer.set_local("a.txt", b"new", 1_000);
+        let ahead = millis(SystemTime::now()) + 3_600_000;
+        let job = Job {
+            fresh_mtime: true,
+            remote_now_ms: Some(ahead),
+            ..Default::default()
+        };
+        let mut done = Done::default();
+        pass(&peer, &job, &mut done).await?;
+        assert_eq!(
+            peer.state.lock().unwrap().remote["a.txt"].meta.modified,
+            ahead
+        );
         Ok(())
     }
 }

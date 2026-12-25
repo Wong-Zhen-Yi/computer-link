@@ -20,7 +20,13 @@ use super::{
 };
 use crate::lan::Route;
 
-const DEFAULT_EXCLUDES: &[&str] = &[
+/// How long `pool run` waits in the queue by default.
+pub const RUN_WAIT_SECS: u64 = 300;
+/// How long a submitted job may wait in the queue by default. Detached jobs
+/// queue behind long renders, so giving up after minutes loses work.
+pub const SUBMIT_WAIT_SECS: u64 = 86_400;
+
+pub(super) const DEFAULT_EXCLUDES: &[&str] = &[
     ".git",
     "__pycache__",
     "*.pyc",
@@ -47,6 +53,7 @@ pub struct RunOptions {
     pub files: Vec<PathBuf>,
     pub excludes: Vec<String>,
     pub sync_delete: bool,
+    pub checksum: bool,
     pub out: Option<PathBuf>,
     pub shared_dir: Option<String>,
     pub cwd: Option<String>,
@@ -57,6 +64,7 @@ pub struct RunOptions {
     pub py_env: Option<String>,
     pub py_deps: Vec<String>,
     pub wait_secs: u64,
+    pub timeout_secs: Option<u64>,
     pub local_min_free_mib: u64,
     pub reserve_ram_mib: Option<u64>,
     pub reserve_vram_mib: Option<u64>,
@@ -87,8 +95,14 @@ pub struct RunReport {
     pub stdout_truncated: bool,
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub stderr_truncated: bool,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub error: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub out_dir: Option<String>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub out_files: Vec<String>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub markdown_images: Vec<String>,
 }
 
 #[derive(Debug, Clone)]
@@ -105,6 +119,7 @@ pub struct MapOptions {
     pub files: Vec<PathBuf>,
     pub excludes: Vec<String>,
     pub sync_delete: bool,
+    pub checksum: bool,
     pub out: Option<PathBuf>,
     pub shared_dir: Option<String>,
     pub cwd: Option<String>,
@@ -115,6 +130,7 @@ pub struct MapOptions {
     pub retries: u32,
     pub fail_fast: bool,
     pub wait_secs: u64,
+    pub timeout_secs: Option<u64>,
     pub local_min_free_mib: u64,
     pub keep_remote: bool,
     pub dry_run: bool,
@@ -465,7 +481,7 @@ pub(super) fn bound_output(text: &str) -> (String, bool) {
 }
 
 pub(super) fn collect_out_files(dir: &Path) -> Vec<String> {
-    fn walk(base: &Path, cur: &Path, out: &mut Vec<String>) {
+    fn walk(cur: &Path, out: &mut Vec<String>) {
         if out.len() >= MAX_OUT_FILES {
             return;
         }
@@ -479,17 +495,114 @@ pub(super) fn collect_out_files(dir: &Path) -> Vec<String> {
                 return;
             }
             if p.is_dir() {
-                walk(base, &p, out);
-            } else if let Ok(rel) = p.strip_prefix(base) {
-                out.push(rel.to_string_lossy().replace('\\', "/"));
+                walk(&p, out);
+            } else {
+                let abs = p.canonicalize().unwrap_or(p);
+                out.push(abs.to_string_lossy().into_owned());
             }
         }
     }
     let mut out = Vec::new();
-    if dir.is_dir() {
-        walk(dir, dir, &mut out);
+    let base = dir.canonicalize().unwrap_or_else(|_| dir.to_path_buf());
+    if base.is_dir() {
+        walk(&base, &mut out);
     }
     out
+}
+
+/// Markdown image tags for the pictures among `paths`, ready to paste into a reply.
+pub(super) fn markdown_images_for(paths: &[String]) -> Vec<String> {
+    paths
+        .iter()
+        .filter_map(|p| {
+            // Forward slashes work in Markdown on every platform, and the name is
+            // taken from the text so a Windows path reads the same on Linux.
+            let md_path = p.replace('\\', "/");
+            let name = md_path.rsplit('/').next().unwrap_or(&md_path);
+            let (stem, ext) = name.rsplit_once('.')?;
+            if !matches!(
+                ext.to_ascii_lowercase().as_str(),
+                "png" | "jpg" | "jpeg" | "webp" | "gif"
+            ) {
+                return None;
+            }
+            let alt = if stem.is_empty() { "image" } else { stem };
+            // A destination with spaces or brackets needs angle brackets.
+            if md_path.contains([' ', '(', ')']) {
+                Some(format!("![{alt}](<{md_path}>)"))
+            } else {
+                Some(format!("![{alt}]({md_path})"))
+            }
+        })
+        .collect()
+}
+
+pub(super) fn readable_job_label(job: &str, cmd: Option<&str>) -> String {
+    let looks_auto = job
+        .strip_prefix("job-")
+        .is_some_and(|rest| rest.len() == 6 && rest.chars().all(|c| c.is_ascii_hexdigit()));
+    if !looks_auto {
+        return job.to_owned();
+    }
+    if let Some(c) = cmd {
+        let trimmed = c.trim();
+        if !trimmed.is_empty() {
+            let mut parts = trimmed.split_whitespace();
+            if let Some(first) = parts.next() {
+                let prog = Path::new(first)
+                    .file_name()
+                    .map(|s| s.to_string_lossy().into_owned())
+                    .unwrap_or_else(|| first.to_owned());
+                let rest: Vec<&str> = parts.take(3).collect();
+                let joined = if rest.is_empty() {
+                    prog
+                } else {
+                    format!("{prog} {}", rest.join(" "))
+                };
+                return joined.chars().take(64).collect();
+            }
+        }
+    }
+    job.to_owned()
+}
+
+/// Why `prog` cannot be started from `cwd`, when it is plainly missing.
+/// Checked before the command is wrapped in a memory limit, because the
+/// wrapper would start fine and bury the real reason in the log.
+pub(super) fn missing_program_error(prog: &str, cwd: &Path) -> Option<String> {
+    let has_dir = prog.contains('/') || (cfg!(windows) && prog.contains('\\'));
+    let found = if has_dir {
+        let p = Path::new(prog);
+        if p.is_absolute() {
+            p.is_file()
+        } else {
+            cwd.join(p).is_file()
+        }
+    } else {
+        let exts: Vec<String> = if cfg!(windows) {
+            std::env::var("PATHEXT")
+                .unwrap_or_else(|_| ".EXE;.CMD;.BAT;.COM".to_owned())
+                .split(';')
+                .map(str::to_owned)
+                .chain(std::iter::once(String::new()))
+                .collect()
+        } else {
+            vec![String::new()]
+        };
+        // Windows also looks next to the running program before it tries `PATH`.
+        let beside_exe = std::env::current_exe()
+            .ok()
+            .filter(|_| cfg!(windows))
+            .and_then(|exe| exe.parent().map(Path::to_path_buf));
+        let path_dirs: Vec<PathBuf> = std::env::var_os("PATH")
+            .map(|paths| std::env::split_paths(&paths).collect())
+            .unwrap_or_default();
+        beside_exe.iter().chain(path_dirs.iter()).any(|dir| {
+            exts.iter()
+                .any(|ext| dir.join(format!("{prog}{ext}")).is_file())
+        })
+    };
+    (!found).then(|| format!("could not start `{prog}`: program not found"))
 }
 
 pub(super) fn shared_name_from_arg(shared_dir: Option<&str>) -> Option<String> {
@@ -530,7 +643,10 @@ pub async fn run_single(cfg: &PoolConfig, opts: RunOptions) -> Result<RunReport>
             stderr: None,
             stdout_truncated: false,
             stderr_truncated: false,
+            error: None,
+            out_dir: None,
             out_files: Vec::new(),
+            markdown_images: Vec::new(),
         });
     }
 
@@ -550,11 +666,45 @@ pub(super) fn is_unreal_job(kind: &str, argv: &[String]) -> bool {
         || argv.iter().any(|arg| {
             let lower = arg.to_ascii_lowercase();
             lower.contains("unrealeditor")
+                || lower.contains("unrealbuildtool")
                 || lower.contains("runuat")
                 || lower.ends_with(".uproject")
                 || lower.ends_with("/ue.sh")
                 || lower == "ue.sh"
         })
+}
+
+/// Returns true for rendering, baking, and Unreal workloads that must never
+/// silently fall back to a low-RAM local machine (e.g. 16 GB swapless Ubuntu)
+/// when `target == "auto"`. Explicit `--target local` still overrides this.
+pub(crate) fn is_remote_only_in_auto(
+    explicit_kind: Option<&str>,
+    inferred_kind: &str,
+    argv: &[String],
+) -> bool {
+    if is_unreal_job(inferred_kind, argv) {
+        return true;
+    }
+    if let Some(k) = explicit_kind {
+        let lower = k.trim().to_ascii_lowercase();
+        if matches!(lower.as_str(), "render" | "blender" | "bake" | "unreal") {
+            return true;
+        }
+    }
+    if matches!(
+        inferred_kind.to_ascii_lowercase().as_str(),
+        "blender" | "bake" | "unreal"
+    ) {
+        return true;
+    }
+    argv.iter().any(|arg| {
+        let lower = arg.to_ascii_lowercase();
+        let stem = Path::new(arg)
+            .file_stem()
+            .map(|s| s.to_string_lossy().to_ascii_lowercase())
+            .unwrap_or_default();
+        stem == "blender" || lower.ends_with(".blend") || lower.contains("bpy.ops.object.bake")
+    })
 }
 
 pub(super) fn job_resources_for(
@@ -650,10 +800,66 @@ pub(super) async fn admit_local_job(
                 if Instant::now() >= deadline {
                     bail!("local load guard refused `{job_id}`: {why}");
                 }
-                tokio::time::sleep(Duration::from_millis(500)).await;
+                tokio::time::sleep(Duration::from_millis(200)).await;
             }
         }
     }
+}
+
+/// Client-side per-job staging lock so concurrent runs/submits with the same
+/// `--job` never race while checking busy state and staging inputs.
+pub(super) struct LocalJobStageLock {
+    _file: std::fs::File,
+}
+
+impl LocalJobStageLock {
+    pub(super) async fn acquire(worker_name: &str, job_id: &str, wait_secs: u64) -> Result<Self> {
+        let dir = home_dir()
+            .context("could not locate user home directory")?
+            .join(".cache")
+            .join("computer-link")
+            .join("job-locks");
+        std::fs::create_dir_all(&dir)?;
+        let safe_worker: String = worker_name
+            .chars()
+            .map(|c| {
+                if c.is_ascii_alphanumeric() || matches!(c, '-' | '_') {
+                    c
+                } else {
+                    '_'
+                }
+            })
+            .collect();
+        let path = dir.join(format!("{safe_worker}-{job_id}.lock"));
+        let deadline = Instant::now() + Duration::from_secs(wait_secs.max(30));
+        loop {
+            let file = std::fs::OpenOptions::new()
+                .create(true)
+                .truncate(false)
+                .read(true)
+                .write(true)
+                .open(&path)
+                .with_context(|| format!("could not open staging lock {}", path.display()))?;
+            match file.try_lock() {
+                Ok(()) => return Ok(Self { _file: file }),
+                Err(std::fs::TryLockError::WouldBlock) => {
+                    if Instant::now() >= deadline {
+                        bail!("timed out waiting for local staging lock on job `{job_id}`");
+                    }
+                    tokio::time::sleep(Duration::from_millis(150)).await;
+                }
+                Err(std::fs::TryLockError::Error(e)) => {
+                    return Err(e).with_context(|| format!("could not lock {}", path.display()));
+                }
+            }
+        }
+    }
+}
+
+#[derive(Debug, Clone)]
+pub(super) struct StagePlan {
+    pub(super) out_subdir: String,
+    pub(super) staged_in_rel: Option<String>,
 }
 
 pub(super) async fn pick_target_worker(
@@ -683,6 +889,8 @@ pub(super) async fn pick_target_worker(
     let status = gather_status(cfg).await;
     let kind = infer_kind(&opts.command, opts.kind.as_deref());
     let is_unreal = is_unreal_job(&kind, &opts.command);
+    let remote_only_auto = is_remote_only_in_auto(opts.kind.as_deref(), &kind, &opts.command)
+        && status.local.ram_total_mib.unwrap_or(16_384) <= 18_432;
 
     let mut fallback_remote: Option<WorkerConfig> = None;
     let mut best_admitted: Option<(u64, WorkerConfig)> = None;
@@ -726,6 +934,17 @@ pub(super) async fn pick_target_worker(
     }
     if let Some((_, w)) = best_admitted {
         return Ok(Some(w));
+    }
+
+    if remote_only_auto {
+        if let Some(w) = fallback_remote {
+            return Ok(Some(w));
+        }
+        bail!(
+            "no online remote pool worker is available for this {kind} job (auto-routing refuses \
+             to fall back to this low-memory machine; wait for a remote worker or pass \
+             `--target local` explicitly)"
+        );
     }
 
     let local_res = job_resources_for(opts, status.local.ram_total_mib);
@@ -826,6 +1045,27 @@ async fn run_local_task(
         .map(expand)
         .unwrap_or_else(|| work_dir.to_string_lossy().into_owned());
 
+    if let Some(msg) = argv
+        .first()
+        .and_then(|p| missing_program_error(p, Path::new(&cwd)))
+    {
+        return Ok(RunReport {
+            target: "local".to_owned(),
+            job: job_id.to_owned(),
+            run_id: run_id.to_owned(),
+            exit_code: 127,
+            elapsed_s: 0.0,
+            stdout: None,
+            stderr: None,
+            stdout_truncated: false,
+            stderr_truncated: false,
+            error: Some(msg),
+            out_dir: None,
+            out_files: Vec::new(),
+            markdown_images: Vec::new(),
+        });
+    }
+
     let (prog, prog_args) = guard::wrap_memory_limited_command(&argv, res.memory_limit_mib, run_id);
     let mut cmd = Command::new(&prog);
     hide_window(&mut cmd);
@@ -854,11 +1094,11 @@ async fn run_local_task(
     }
 
     cmd.stdout(Stdio::piped()).stderr(Stdio::piped());
-    let child = cmd
+    let mut child = cmd
         .spawn()
         .with_context(|| format!("could not start local command `{prog}`"))?;
     #[cfg(windows)]
-    let _win_job = guard::WindowsMemoryJob::new(res.memory_limit_mib)
+    let win_job = guard::WindowsMemoryJob::new(res.memory_limit_mib)
         .ok()
         .inspect(|job| {
             let _ = job.assign_child(&child);
@@ -875,19 +1115,69 @@ async fn run_local_task(
         &res,
         None,
     );
-    let status = child.wait_with_output().await?;
+
+    let mut out_pipe = child.stdout.take();
+    let mut err_pipe = child.stderr.take();
+    let out_reader = tokio::spawn(async move {
+        let mut buf = Vec::new();
+        if let Some(ref mut r) = out_pipe {
+            let _ = tokio::io::AsyncReadExt::read_to_end(r, &mut buf).await;
+        }
+        buf
+    });
+    let err_reader = tokio::spawn(async move {
+        let mut buf = Vec::new();
+        if let Some(ref mut r) = err_pipe {
+            let _ = tokio::io::AsyncReadExt::read_to_end(r, &mut buf).await;
+        }
+        buf
+    });
+
+    let timeout_limit = opts.timeout_secs.filter(|&s| s > 0);
+    let mut timed_out = false;
+    let exit_code = if let Some(secs) = timeout_limit {
+        match tokio::time::timeout(Duration::from_secs(secs), child.wait()).await {
+            Ok(Ok(st)) => st.code().unwrap_or(1),
+            Ok(Err(e)) => return Err(e.into()),
+            Err(_) => {
+                timed_out = true;
+                #[cfg(windows)]
+                if let Some(ref j) = win_job {
+                    j.terminate();
+                }
+                #[cfg(unix)]
+                if pid > 1 {
+                    unsafe {
+                        libc::kill(-(pid as libc::pid_t), libc::SIGTERM);
+                    }
+                    let _ = tokio::time::timeout(Duration::from_millis(1200), child.wait()).await;
+                    unsafe {
+                        libc::kill(-(pid as libc::pid_t), libc::SIGKILL);
+                    }
+                }
+                let _ = child.kill().await;
+                let _ = child.wait().await;
+                124
+            }
+        }
+    } else {
+        child.wait().await?.code().unwrap_or(1)
+    };
+    let stdout_bytes = out_reader.await.unwrap_or_default();
+    let stderr_bytes = err_reader.await.unwrap_or_default();
+
     let (stdout, stdout_truncated, stderr, stderr_truncated) = if opts.capture_output {
-        let out_raw = String::from_utf8_lossy(&status.stdout);
-        let err_raw = String::from_utf8_lossy(&status.stderr);
+        let out_raw = String::from_utf8_lossy(&stdout_bytes);
+        let err_raw = String::from_utf8_lossy(&stderr_bytes);
         let (out_b, out_t) = bound_output(&out_raw);
         let (err_b, err_t) = bound_output(&err_raw);
         (Some(out_b), out_t, Some(err_b), err_t)
     } else {
-        if !status.stdout.is_empty() {
-            let _ = std::io::Write::write_all(&mut std::io::stdout(), &status.stdout);
+        if !stdout_bytes.is_empty() {
+            let _ = std::io::Write::write_all(&mut std::io::stdout(), &stdout_bytes);
         }
-        if !status.stderr.is_empty() {
-            let _ = std::io::Write::write_all(&mut std::io::stderr(), &status.stderr);
+        if !stderr_bytes.is_empty() {
+            let _ = std::io::Write::write_all(&mut std::io::stderr(), &stderr_bytes);
         }
         (None, false, None, false)
     };
@@ -896,18 +1186,26 @@ async fn run_local_task(
     } else {
         Vec::new()
     };
+    let markdown_images = markdown_images_for(&out_files);
+    let abs_out_dir = opts
+        .out
+        .as_ref()
+        .map(|_| out_dir.to_string_lossy().into_owned());
 
     Ok(RunReport {
         target: "local".to_owned(),
         job: job_id.to_owned(),
         run_id: run_id.to_owned(),
-        exit_code: status.status.code().unwrap_or(1),
+        exit_code,
         elapsed_s: round2(started.elapsed().as_secs_f64()),
         stdout,
         stderr,
         stdout_truncated,
         stderr_truncated,
+        error: timed_out.then(|| format!("job timed out after {}s", timeout_limit.unwrap_or(0))),
+        out_dir: abs_out_dir,
         out_files,
+        markdown_images,
     })
 }
 
@@ -973,47 +1271,101 @@ pub(super) async fn stage_remote_inputs(
     worker: &WorkerConfig,
     opts: &RunOptions,
     job_id: &str,
-) -> Result<()> {
+    run_id: &str,
+    direct: bool,
+) -> Result<StagePlan> {
     let cl = current_exe_or_cl();
     let root = &cfg.remote_staging_root;
     let via = opts.via.as_arg();
     let remote_job_rel = format!("{root}/{job_id}");
+    let shared_name = shared_name_from_arg(opts.shared_dir.as_deref());
 
-    // Ensure remote in/out (and _shared when needed) directories exist.
-    let mkdir_cmd = if worker.os.eq_ignore_ascii_case("windows") {
-        let shared_part = if opts.shared_dir.is_some() {
+    let mut remote_in_rel = format!("{remote_job_rel}/in");
+    let mut out_subdir = format!("runs/{run_id}/out");
+    let mut staged_in_rel: Option<String> = None;
+    let mut remote_now_ms: Option<i64> = None;
+    let mut prepared = false;
+
+    if worker.uses_worker_script {
+        let shared_arg = shared_name
+            .as_deref()
+            .map(|n| format!(r#" --shared "{n}""#))
+            .unwrap_or_default();
+        let direct_arg = if direct { " --direct" } else { "" };
+        let prep_args = format!(r#"prepare-stage "{job_id}" "{run_id}"{shared_arg}{direct_arg}"#);
+        let prep_cmd = if worker.os.eq_ignore_ascii_case("windows") {
+            format!(r#"py -3 -X utf8 "%USERPROFILE%\.local\bin\render-worker.py" {prep_args}"#)
+        } else {
+            format!("python3 ~/.local/bin/render-worker.py {prep_args}")
+        };
+        let mut cmd = Command::new(&cl);
+        hide_window(&mut cmd);
+        if let Ok(Ok(out)) = tokio::time::timeout(
+            Duration::from_secs(25),
+            cmd.args(["run", "--via", via, &worker.device, &prep_cmd])
+                .stdin(Stdio::null())
+                .output(),
+        )
+        .await
+            && out.status.success()
+        {
+            let raw = String::from_utf8_lossy(&out.stdout);
+            if let Some(start) = raw.find('{')
+                && let Ok(doc) = serde_json::from_str::<serde_json::Value>(&raw[start..])
+            {
+                if let Some(v) = doc.get("in_rel").and_then(serde_json::Value::as_str) {
+                    remote_in_rel = v.to_owned();
+                }
+                if let Some(v) = doc.get("out_subdir").and_then(serde_json::Value::as_str) {
+                    out_subdir = v.to_owned();
+                }
+                staged_in_rel = doc
+                    .get("staged_in_rel")
+                    .and_then(serde_json::Value::as_str)
+                    .map(str::to_owned);
+                remote_now_ms = doc.get("now_ms").and_then(serde_json::Value::as_i64);
+                prepared = true;
+            }
+        }
+    }
+
+    if !prepared {
+        // Fallback for older workers or peers without render-worker.py.
+        let mkdir_cmd = if worker.os.eq_ignore_ascii_case("windows") {
+            let shared_part = if opts.shared_dir.is_some() {
+                format!(
+                    r#" & (if not exist "%USERPROFILE%\{root}\_shared" mkdir "%USERPROFILE%\{root}\_shared")"#
+                )
+            } else {
+                String::new()
+            };
             format!(
-                r#" & (if not exist "%USERPROFILE%\{root}\_shared" mkdir "%USERPROFILE%\{root}\_shared")"#
+                r#"(if not exist "%USERPROFILE%\{root}\{job_id}\in" mkdir "%USERPROFILE%\{root}\{job_id}\in") & (if not exist "%USERPROFILE%\{root}\{job_id}\runs\{run_id}\out" mkdir "%USERPROFILE%\{root}\{job_id}\runs\{run_id}\out"){shared_part} && echo __MKDIR_OK__"#
             )
         } else {
-            String::new()
+            let shared_part = if opts.shared_dir.is_some() {
+                format!(" ~/{root}/_shared")
+            } else {
+                String::new()
+            };
+            format!(
+                "mkdir -p ~/{remote_job_rel}/in ~/{remote_job_rel}/runs/{run_id}/out{shared_part} && echo __MKDIR_OK__"
+            )
         };
-        format!(
-            r#"(if not exist "%USERPROFILE%\{root}\{job_id}\in" mkdir "%USERPROFILE%\{root}\{job_id}\in") & (if not exist "%USERPROFILE%\{root}\{job_id}\out" mkdir "%USERPROFILE%\{root}\{job_id}\out"){shared_part} && echo __MKDIR_OK__"#
-        )
-    } else {
-        let shared_part = if opts.shared_dir.is_some() {
-            format!(" ~/{root}/_shared")
-        } else {
-            String::new()
-        };
-        format!(
-            "mkdir -p ~/{remote_job_rel}/in ~/{remote_job_rel}/out{shared_part} && echo __MKDIR_OK__"
-        )
-    };
-    let mut mkdir = Command::new(&cl);
-    hide_window(&mut mkdir);
-    let status = mkdir
-        .args(["run", "--via", via, &worker.device, &mkdir_cmd])
-        .stdout(Stdio::null())
-        .status()
-        .await
-        .context("failed to create remote job directories")?;
-    ensure!(
-        status.success(),
-        "failed to prepare remote dirs on {}",
-        worker.name
-    );
+        let mut mkdir = Command::new(&cl);
+        hide_window(&mut mkdir);
+        let status = mkdir
+            .args(["run", "--via", via, &worker.device, &mkdir_cmd])
+            .stdout(Stdio::null())
+            .status()
+            .await
+            .context("failed to create remote job directories")?;
+        ensure!(
+            status.success(),
+            "failed to prepare remote dirs on {}",
+            worker.name
+        );
+    }
 
     if let Some(shared) = &opts.shared_dir {
         let (local_s, name_s) = match shared.rsplit_once(':') {
@@ -1037,6 +1389,9 @@ pub(super) async fn stage_remote_inputs(
             false,
             &opts.excludes,
             false,
+            opts.checksum,
+            false,
+            None,
         )
         .await?;
     }
@@ -1046,13 +1401,13 @@ pub(super) async fn stage_remote_inputs(
             .canonicalize()
             .with_context(|| format!("--sync-in directory not found: {}", dir.display()))?;
         let target_rel = if opts.sync_in.len() == 1 && opts.files.is_empty() {
-            format!("{remote_job_rel}/in")
+            remote_in_rel.clone()
         } else {
             let name = abs
                 .file_name()
                 .map(|x| x.to_string_lossy().into_owned())
                 .unwrap_or_else(|| "dir".to_owned());
-            format!("{remote_job_rel}/in/{name}")
+            format!("{remote_in_rel}/{name}")
         };
         run_cl_sync_with_options(
             &cl,
@@ -1062,7 +1417,10 @@ pub(super) async fn stage_remote_inputs(
             via,
             false,
             &opts.excludes,
-            opts.sync_delete,
+            opts.sync_delete && staged_in_rel.is_none(),
+            opts.checksum,
+            true,
+            remote_now_ms,
         )
         .await?;
     }
@@ -1077,13 +1435,7 @@ pub(super) async fn stage_remote_inputs(
                     .with_context(|| format!("--file not found: {}", f.display()))?,
             );
         }
-        cmd.args([
-            "--to",
-            &format!("{remote_job_rel}/in"),
-            "--replace",
-            "--via",
-            via,
-        ]);
+        cmd.args(["--to", &remote_in_rel, "--replace", "--via", via]);
         let st = cmd.output().await?;
         ensure!(
             st.status.success(),
@@ -1092,7 +1444,10 @@ pub(super) async fn stage_remote_inputs(
             String::from_utf8_lossy(&st.stderr).trim()
         );
     }
-    Ok(())
+    Ok(StagePlan {
+        out_subdir,
+        staged_in_rel,
+    })
 }
 
 pub(super) async fn run_cl_sync(
@@ -1103,7 +1458,20 @@ pub(super) async fn run_cl_sync(
     via: &str,
     pull: bool,
 ) -> Result<()> {
-    run_cl_sync_with_options(cl, device, local, remote_rel, via, pull, &[], false).await
+    run_cl_sync_with_options(
+        cl,
+        device,
+        local,
+        remote_rel,
+        via,
+        pull,
+        &[],
+        false,
+        false,
+        false,
+        None,
+    )
+    .await
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -1116,6 +1484,9 @@ async fn run_cl_sync_with_options(
     pull: bool,
     extra_excludes: &[String],
     delete: bool,
+    checksum: bool,
+    fresh_mtime: bool,
+    remote_now_ms: Option<i64>,
 ) -> Result<()> {
     let mut cmd = Command::new(cl);
     hide_window(&mut cmd);
@@ -1132,6 +1503,15 @@ async fn run_cl_sync_with_options(
     } else {
         if delete {
             cmd.arg("--delete");
+        }
+        if checksum {
+            cmd.arg("--verify");
+        }
+        if fresh_mtime {
+            cmd.arg("--fresh-mtime");
+            if let Some(ms) = remote_now_ms {
+                cmd.args(["--remote-now-ms", &ms.to_string()]);
+            }
         }
         for pat in DEFAULT_EXCLUDES {
             cmd.args(["--exclude", pat]);
@@ -1172,9 +1552,22 @@ async fn run_remote_task(
     let root = &cfg.remote_staging_root;
     let remote_job_rel = format!("{root}/{job_id}");
 
-    if !skip_inputs {
-        stage_remote_inputs(cfg, worker, opts, job_id).await?;
-    }
+    let _stage_lock = if !skip_inputs && !skip_job_lock {
+        Some(LocalJobStageLock::acquire(&worker.name, job_id, opts.wait_secs).await?)
+    } else {
+        None
+    };
+
+    let stage_plan = if !skip_inputs {
+        Some(stage_remote_inputs(cfg, worker, opts, job_id, run_id, false).await?)
+    } else {
+        None
+    };
+    let effective_out_subdir = out_subdir
+        .map(str::to_owned)
+        .or_else(|| stage_plan.as_ref().map(|p| p.out_subdir.clone()))
+        .unwrap_or_else(|| format!("runs/{run_id}/out"));
+    let staged_in_rel = stage_plan.as_ref().and_then(|p| p.staged_in_rel.clone());
 
     let shared_name = opts
         .shared_dir
@@ -1197,6 +1590,9 @@ async fn run_remote_task(
         } else {
             opts.gpu_slots.clamp(1, 2)
         };
+        let mut staged_excludes: Vec<String> =
+            DEFAULT_EXCLUDES.iter().map(|s| (*s).to_owned()).collect();
+        staged_excludes.extend(opts.excludes.iter().cloned());
         let spec = json!({
             "job_name": job_id,
             "run_id": run_id,
@@ -1207,6 +1603,7 @@ async fn run_remote_task(
             "cwd": opts.cwd.as_deref().unwrap_or("{work}"),
             "env": opts.env,
             "wait_lock": opts.wait_secs,
+            "timeout_secs": opts.timeout_secs.filter(|&s| s > 0),
             "min_free_mib": 4096,
             "min_disk_mib": 1024,
             "reserved_ram_mib": res.reserve_ram_mib,
@@ -1220,7 +1617,10 @@ async fn run_remote_task(
             "py_deps": opts.py_deps,
             "clear_out": true,
             "shared_name": shared_name,
-            "out_subdir": out_subdir,
+            "out_subdir": effective_out_subdir,
+            "staged_in_rel": staged_in_rel,
+            "staged_in_delete": opts.sync_delete && staged_in_rel.is_some(),
+            "staged_in_excludes": if staged_in_rel.is_some() { staged_excludes } else { Vec::new() },
             "skip_job_lock": skip_job_lock,
         });
         let tmp = tempfile::Builder::new().prefix("cl-pool-spec-").tempdir()?;
@@ -1248,10 +1648,13 @@ async fn run_remote_task(
             "could not send job spec to {}",
             worker.name
         );
+        // Release local staging lock once the spec is uploaded; worker's own
+        // `.job.lock` + per-run `runs/<run_id>/out` handles execution serialization.
+        drop(_stage_lock);
 
         let exec_cmd = if worker.os.eq_ignore_ascii_case("windows") {
             format!(
-                r#"py -3 "%USERPROFILE%\.local\bin\render-worker.py" exec "%USERPROFILE%\{root}\{job_id}\{spec_name}" --run-id "{run_id}""#
+                r#"py -3 -X utf8 "%USERPROFILE%\.local\bin\render-worker.py" exec "%USERPROFILE%\{root}\{job_id}\{spec_name}" --run-id "{run_id}""#
             )
         } else {
             format!(
@@ -1260,11 +1663,10 @@ async fn run_remote_task(
         };
         run_cl_remote_command(&cl, via, &worker.device, &exec_cmd, opts.capture_output).await?
     } else {
+        drop(_stage_lock);
         // Pure cross-platform fallback for any Linux/macOS Computer Link peer
         // without render-worker.py installed.
-        let out_rel = out_subdir
-            .map(|s| format!("{remote_job_rel}/{s}"))
-            .unwrap_or_else(|| format!("{remote_job_rel}/out"));
+        let out_rel = format!("{remote_job_rel}/{effective_out_subdir}");
         let remote_cmd = build_fallback_unix_command(
             &opts.command,
             root,
@@ -1276,20 +1678,27 @@ async fn run_remote_task(
     };
 
     let mut out_files = Vec::new();
-    if exit_code == 0
-        && let Some(out_dir) = &opts.out
-    {
+    let mut abs_out_dir = None;
+    if let Some(out_dir) = &opts.out {
         std::fs::create_dir_all(out_dir)?;
-        let remote_out_rel = out_subdir
-            .map(|s| format!("{remote_job_rel}/{s}"))
-            .unwrap_or_else(|| format!("{remote_job_rel}/out"));
-        if let Some(lock) = pull_lock {
+        let remote_out_rel = format!("{remote_job_rel}/{effective_out_subdir}");
+        let sync_res = if let Some(lock) = pull_lock {
             let _g = lock.lock().await;
-            run_cl_sync(&cl, &worker.device, out_dir, &remote_out_rel, via, true).await?;
+            run_cl_sync(&cl, &worker.device, out_dir, &remote_out_rel, via, true).await
         } else {
-            run_cl_sync(&cl, &worker.device, out_dir, &remote_out_rel, via, true).await?;
+            run_cl_sync(&cl, &worker.device, out_dir, &remote_out_rel, via, true).await
+        };
+        if exit_code == 0 {
+            sync_res?;
         }
         out_files = collect_out_files(out_dir);
+        abs_out_dir = Some(
+            out_dir
+                .canonicalize()
+                .unwrap_or_else(|_| out_dir.clone())
+                .to_string_lossy()
+                .into_owned(),
+        );
         if let Some(sub) = out_subdir {
             let cleanup = if worker.os.eq_ignore_ascii_case("windows") {
                 let win_sub = sub.replace('/', "\\");
@@ -1307,6 +1716,12 @@ async fn run_remote_task(
                 .await;
         }
     }
+    let markdown_images = markdown_images_for(&out_files);
+    let error = if exit_code != 0 && worker.uses_worker_script {
+        super::jobs::remote_run_error(worker, opts.via, run_id).await
+    } else {
+        None
+    };
 
     if !skip_inputs && opts.job.is_none() && !opts.keep_remote {
         let cleanup = if worker.os.eq_ignore_ascii_case("windows") {
@@ -1334,7 +1749,10 @@ async fn run_remote_task(
         stderr,
         stdout_truncated,
         stderr_truncated,
+        error,
+        out_dir: abs_out_dir,
         out_files,
+        markdown_images,
     })
 }
 
@@ -1454,6 +1872,7 @@ pub async fn run_map(cfg: &PoolConfig, opts: MapOptions) -> Result<MapReport> {
         files: opts.files.clone(),
         excludes: opts.excludes.clone(),
         sync_delete: opts.sync_delete,
+        checksum: opts.checksum,
         out: opts.out.clone(),
         shared_dir: opts.shared_dir.clone(),
         cwd: opts.cwd.clone(),
@@ -1464,6 +1883,7 @@ pub async fn run_map(cfg: &PoolConfig, opts: MapOptions) -> Result<MapReport> {
         py_env: opts.py_env.clone(),
         py_deps: opts.py_deps.clone(),
         wait_secs: opts.wait_secs,
+        timeout_secs: opts.timeout_secs,
         local_min_free_mib: opts.local_min_free_mib,
         reserve_ram_mib: None,
         reserve_vram_mib: None,
@@ -1476,8 +1896,9 @@ pub async fn run_map(cfg: &PoolConfig, opts: MapOptions) -> Result<MapReport> {
         capture_output: opts.capture_output,
         command: opts.command.clone(),
     };
+    let map_stage_id = format!("{job_id}-stage-{}", short_id());
     for (worker, _) in &remote_workers {
-        stage_remote_inputs(cfg, worker, &base_run_opts, &job_id).await?;
+        stage_remote_inputs(cfg, worker, &base_run_opts, &job_id, &map_stage_id, true).await?;
     }
 
     let worker_desc: Vec<String> = remote_workers
@@ -1783,6 +2204,85 @@ mod tests {
         assert!(cmd.contains("'\"$RENDER_IN\"'/my file.txt'"));
         assert!(cmd.contains("'\"$RENDER_SHARED\"'/kit'"));
         assert!(cmd.contains("'python3'"));
+    }
+
+    #[test]
+    fn render_bake_and_unreal_jobs_never_fall_back_to_local_in_auto() {
+        let argv = |items: &[&str]| items.iter().map(|s| (*s).to_owned()).collect::<Vec<_>>();
+        let blender = argv(&["blender", "-b", "scene.blend", "-f", "1"]);
+        assert!(is_remote_only_in_auto(
+            None,
+            &infer_kind(&blender, None),
+            &blender
+        ));
+        let wrapped = argv(&["python", "run.py", "/opt/blender/blender", "scene.blend"]);
+        assert!(is_remote_only_in_auto(None, "compute", &wrapped));
+        let unreal = argv(&["bash", "Tools/ue.sh", "build"]);
+        assert!(is_remote_only_in_auto(None, "compute", &unreal));
+        let script = argv(&["python", "sweep.py"]);
+        assert!(is_remote_only_in_auto(Some("bake"), "bake", &script));
+        assert!(is_remote_only_in_auto(Some("Unreal"), "Unreal", &script));
+        assert!(is_remote_only_in_auto(Some("render"), "render", &script));
+
+        // Light work may still run here: plain scripts, builds, and image tools
+        // whose kind was only inferred.
+        assert!(!is_remote_only_in_auto(None, "compute", &script));
+        let magick = argv(&["magick", "a.png", "b.jpg"]);
+        assert!(!is_remote_only_in_auto(
+            None,
+            &infer_kind(&magick, None),
+            &magick
+        ));
+        let cargo = argv(&["cargo", "test"]);
+        assert!(!is_remote_only_in_auto(
+            None,
+            &infer_kind(&cargo, None),
+            &cargo
+        ));
+    }
+
+    #[test]
+    fn result_pictures_get_markdown_tags_with_absolute_paths() {
+        let files = vec![
+            "/tmp/out/frame 0001.png".to_owned(),
+            "/tmp/out/log.txt".to_owned(),
+            r"C:\out\shot.JPG".to_owned(),
+        ];
+        assert_eq!(
+            markdown_images_for(&files),
+            vec![
+                "![frame 0001](</tmp/out/frame 0001.png>)".to_owned(),
+                "![shot](C:/out/shot.JPG)".to_owned(),
+            ]
+        );
+    }
+
+    #[test]
+    fn a_missing_program_is_named_before_the_job_starts() {
+        let dir = tempfile::tempdir().unwrap();
+        let err = missing_program_error("no-such-program-xyz-123", dir.path()).unwrap();
+        assert!(err.contains("no-such-program-xyz-123") && err.contains("not found"));
+        assert!(missing_program_error("./tool.sh", dir.path()).is_some());
+        std::fs::write(dir.path().join("tool.sh"), "#!/bin/sh\n").unwrap();
+        assert!(missing_program_error("./tool.sh", dir.path()).is_none());
+        let on_path = if cfg!(windows) { "cmd" } else { "sh" };
+        assert!(missing_program_error(on_path, dir.path()).is_none());
+    }
+
+    #[test]
+    fn generated_job_names_are_replaced_by_the_command() {
+        assert_eq!(
+            readable_job_label("nightly-bake", Some("blender -b x")),
+            "nightly-bake"
+        );
+        assert_eq!(
+            readable_job_label(
+                "job-a1b2c3",
+                Some("/usr/bin/python3 sweep.py --n 4 --seed 1 --x")
+            ),
+            "python3 sweep.py --n 4"
+        );
+        assert_eq!(readable_job_label("job-a1b2c3", None), "job-a1b2c3");
     }
 
     #[test]

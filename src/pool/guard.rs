@@ -136,10 +136,14 @@ impl JobResources {
             });
         let big_box = target_ram_total_mib.unwrap_or(16_384) > 18_432;
         let (def_ram, def_vram, def_limit, def_whole_gpu) = if is_unreal {
-            (6144, 7500, if big_box { 12_288 } else { 8192 }, true)
+            // Unreal does not block other GPU jobs by default; opt in with --whole-gpu.
+            let vram = if whole_gpu_override { 7500 } else { 4000 };
+            (6144, vram, if big_box { 12_288 } else { 8192 }, false)
         } else {
             match kind.to_ascii_lowercase().as_str() {
-                "render" | "blender" => (2560, 3500, if big_box { 12_288 } else { 6144 }, false),
+                "render" | "blender" | "bake" => {
+                    (2560, 3500, if big_box { 12_288 } else { 6144 }, false)
+                }
                 "build" | "cargo" => (2560, 0, if big_box { 12_288 } else { 6144 }, false),
                 "encode" | "media" => (1024, 1500, 4096, false),
                 "test" => (1024, 0, if big_box { 8192 } else { 4096 }, false),
@@ -169,6 +173,7 @@ impl JobResources {
 pub fn default_owner() -> String {
     for key in [
         "CL_JOB_OWNER",
+        "T3_THREAD_TITLE",
         "T3_THREAD_NAME",
         "T3_THREAD_ID",
         "USER",
@@ -759,18 +764,23 @@ fn read_active_jobs(
         } else {
             "running".to_owned()
         };
-        let whole_gpu = meta.whole_gpu || meta.kind.eq_ignore_ascii_case("unreal");
+        let whole_gpu = meta.whole_gpu;
         let reserved_ram_mib = meta.reserved_ram_mib.unwrap_or_else(|| {
             match meta.kind.to_ascii_lowercase().as_str() {
                 "unreal" => 6144,
-                "render" | "blender" | "build" => 2560,
+                "render" | "blender" | "bake" | "build" => 2560,
                 _ => 1024,
             }
         });
         let reserved_vram_mib = meta.reserved_vram_mib.unwrap_or_else(|| {
             if whole_gpu {
                 7500
-            } else if meta.kind.eq_ignore_ascii_case("render") {
+            } else if meta.kind.eq_ignore_ascii_case("unreal") {
+                4000
+            } else if matches!(
+                meta.kind.to_ascii_lowercase().as_str(),
+                "render" | "blender" | "bake"
+            ) {
                 3500
             } else {
                 0
@@ -897,18 +907,23 @@ fn read_waiting_jobs(live_pids: &HashSet<u32>) -> (Vec<WaitingJobInfo>, HashSet<
                 };
                 waiting_pids.insert(wp);
                 seen_ids.insert(st.run_id.clone());
-                let whole_gpu = st.whole_gpu || st.kind.eq_ignore_ascii_case("unreal");
+                let whole_gpu = st.whole_gpu;
                 let reserved_ram_mib = st.reserved_ram_mib.unwrap_or_else(|| {
                     match st.kind.to_ascii_lowercase().as_str() {
                         "unreal" => 6144,
-                        "render" | "blender" | "build" => 2560,
+                        "render" | "blender" | "bake" | "build" => 2560,
                         _ => 1024,
                     }
                 });
                 let reserved_vram_mib = st.reserved_vram_mib.unwrap_or_else(|| {
                     if whole_gpu {
                         7500
-                    } else if st.kind.eq_ignore_ascii_case("render") {
+                    } else if st.kind.eq_ignore_ascii_case("unreal") {
+                        4000
+                    } else if matches!(
+                        st.kind.to_ascii_lowercase().as_str(),
+                        "render" | "blender" | "bake"
+                    ) {
                         3500
                     } else {
                         0
@@ -1231,6 +1246,16 @@ impl WindowsMemoryJob {
             return Err(std::io::Error::last_os_error()).context("AssignProcessToJobObject failed");
         }
         Ok(())
+    }
+
+    pub fn terminate(&self) {
+        use windows_sys::Win32::System::JobObjects::TerminateJobObject;
+        if !self.handle.is_null() {
+            // SAFETY: `self.handle` is a live job object handle owned by `self`.
+            unsafe {
+                TerminateJobObject(self.handle, 124);
+            }
+        }
     }
 }
 
@@ -2237,6 +2262,32 @@ mod tests {
         );
         let err = can_admit(&snap, &blender_req, false).unwrap_err();
         assert!(err.contains("exclusively"), "{err}");
+
+        // Without whole_gpu, Unreal does not block another GPU job when VRAM allows.
+        let ue_default = JobResources::defaults_for(
+            "unreal",
+            &["ue.sh".into()],
+            Some(32_768),
+            None,
+            None,
+            None,
+            None,
+            Some("gameplay"),
+            false,
+        );
+        assert!(!ue_default.whole_gpu);
+        let ue_excl = JobResources::defaults_for(
+            "unreal",
+            &["ue.sh".into()],
+            Some(32_768),
+            None,
+            None,
+            None,
+            None,
+            Some("gameplay"),
+            true,
+        );
+        assert!(ue_excl.whole_gpu);
     }
 
     #[test]

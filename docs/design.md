@@ -84,6 +84,7 @@ partly tested. The Windows host and client are experimental and untested.
 | `src/gui/backups.rs` | Scheduled backups in the launcher: the saved list (`backups.json`), when each is due, running them with `sync::once`, and the Backups card |
 | `src/transfer.rs` | Sending files to a host's received-files folder or a folder the sender picks, over the LAN or Tailscale (`cl send`, drops on the session window or launcher), resuming interrupted large files, and listing a host's folders |
 | `src/mcp/log.rs` | `mcp-commands.jsonl`, the log of everything agents send to `cl mcp`, `cl mcp log`, which prints it, and `activity`, which turns its tail into `proto::AgentActivity` for the launcher's Agents view |
+| `src/pool/`, `scripts/render-offload/` | `cl pool`: one command on the best computer, behind shared locks and the load guard (`exec.rs`, `jobs.rs`, `guard.rs`, `dag.rs`), and the Python worker and `render-offload` command that run jobs on a Windows worker. See "Compute pool jobs" |
 | `src/mcp.rs`, `src/mcp/launch.rs`, `src/agents.rs` | `cl mcp`, the MCP server for coding agents (JSON-RPC over stdio: devices, file sending, `launch_app`, sessions, launcher), and registering it with Claude Code and Codex from `cl config` |
 
 ## Stack
@@ -1860,6 +1861,67 @@ name is left alone, both when registering and on `cl uninstall`.
   exposes live guard snapshots to `cl pool status`, `cl pool watch`, MCP
   `pool_status`/`pool_watch`, and the launcher's Agents view over authenticated
   Tailscale QUIC.
+
+## Compute pool jobs
+
+`src/pool/` runs single commands on this computer or a pool worker. `exec.rs`
+holds target choice, input staging and `pool run`/`map`; `jobs.rs` holds
+detached jobs (`submit`, `jobs`, `logs`, `wait`, `cancel`); `guard.rs` the load
+guard; `dag.rs` pipelines. A worker with `uses_worker_script` runs jobs through
+`scripts/render-offload/render-worker.py`, which `render-offload deploy-worker`
+installs as `~/.local/bin/render-worker.py` there.
+
+- **Folders of a job on the worker** (`~/cl-renders/<job>/`):
+  `in/` is kept between runs, so syncs and builds stay incremental;
+  `runs/<run_id>/out` is that run's `{out}`, and nothing else writes to it;
+  `runs/<run_id>/in_stage` exists only when the run arrived while another run
+  with the same job name was live. A spec without `out_subdir` comes from a
+  client that predates this layout and still gets `<job>/out`.
+- **Staging order.** `prepare-stage <job> <run_id>` answers in one round trip
+  with the folders to use. Under a short `.stage.lock` it checks whether the
+  job is busy (a running or queued run, a held `.job.lock`, or another run's
+  reservation in `.staging/` younger than 15 minutes) and leaves its own
+  reservation. A busy job gets `mode: staged`: the client syncs into
+  `in_stage`, and the worker moves those files into `in/` only after it has
+  taken `.job.lock`, so a waiting run never changes the inputs of the running
+  one. `pool map` passes `--direct`, because its chunks share one upload.
+  Staged mode uploads every input again; scripts that must avoid that keep
+  serialising their own runs (the Unreal helper already does, with `flock`).
+- **Changed inputs.** `cl sync --fresh-mtime` (always used for `--sync-in`)
+  stamps each file it sends with the newer of this computer's and the worker's
+  clock instead of the source's modified time. Build tools on the worker
+  compare a source's time with their last output; a source edited before that
+  output was made, for example in another checkout, would otherwise look
+  unchanged. Because the times then differ on purpose, the client remembers
+  what it sent in `~/.cache/computer-link/sync-times/<id>.json` (size and time
+  on both sides) and skips files that still match. `--checksum` adds the
+  SHA-256 pass of `cl sync --verify`.
+- **Run records.** The worker writes `_runs/<run_id>.json` (status, owner,
+  command, `out_rel`, `error`) and `active-jobs/<run_id>.json` while the
+  command runs. Statuses: `queued`, `running`, then `done`, `failed`,
+  `canceled`, `timed_out` or `lost`. `job-status` for an id it does not have
+  answers `not_found`; `wait` treats only that as an unknown run. This
+  computer keeps `~/.cache/computer-link/pool-submits/<run_id>.json` (worker,
+  owner, `--out`, `out_rel`), which lets `pool wait` collect without `--out`
+  and `pool jobs` list result files with absolute paths. Local detached runs
+  keep their state in `~/.cache/computer-link/pool-runs/`; a `queued` or
+  `waiting` run whose supervisor process is gone is reported `lost`.
+- **Time limits.** `timeout_secs` in the spec is enforced by the worker itself
+  (Job Object on Windows, process group on Unix), so the job ends even when
+  the client is gone. `wait_lock` is the queue wait: 300 s for `run`, 86400 s
+  for `submit`.
+- **Output reading.** The worker reads the command's output as UTF-8 with
+  replacement, reconfigures its own stdio to UTF-8, is started with
+  `py -3 -X utf8`, and keeps draining the pipe if writing to its own stdout
+  fails. A job can therefore not block on a full pipe because of the console
+  code page.
+- **Target `auto`.** `is_remote_only_in_auto` keeps render, bake and Unreal
+  jobs off a local computer with 18 GB of memory or less: they go to an online
+  remote worker and queue there, or the call fails. Other kinds still fall
+  back to the local computer when the load guard admits them.
+- **Cancel.** `cancel_job` first lists live runs on every machine. A run id
+  cancels that run. A job name cancels only when one live run has it;
+  otherwise the report is `ambiguous` with the matching runs and their owners.
 
 ## Next steps
 
