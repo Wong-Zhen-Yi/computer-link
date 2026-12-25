@@ -85,6 +85,7 @@ partly tested. The Windows host and client are experimental and untested.
 | `src/transfer.rs` | Sending files to a host's received-files folder or a folder the sender picks, over the LAN or Tailscale (`cl send`, drops on the session window or launcher), resuming interrupted large files, and listing a host's folders |
 | `src/mcp/log.rs` | `mcp-commands.jsonl`, the log of everything agents send to `cl mcp`, `cl mcp log`, which prints it, and `activity`, which turns its tail into `proto::AgentActivity` for the launcher's Agents view |
 | `src/mcp.rs`, `src/mcp/launch.rs`, `src/agents.rs` | `cl mcp`, the MCP server for coding agents (JSON-RPC over stdio: devices, file sending, `launch_app`, sessions, launcher), and registering it with Claude Code and Codex from `cl config` |
+| `src/mcp/recover.rs` | `cl recover` and the `recover_device` tool: patient, one-at-a-time SSH attempts over the direct cable, LAN and Tailscale to a computer that stopped answering, one-session load and memory diagnostics for Linux, macOS and Windows, background jobs, and pausing and resuming the updater's own build |
 
 ## Stack
 
@@ -1210,11 +1211,16 @@ still refuses builds that are ahead of upstream. The plain `cl` steps:
      when available RAM is below 8 GiB.
    - On Linux, `/proc/pressure/memory` must stay below `full avg10 >= 10%` and
      `some avg10 >= 25%`.
-   - No competing Cargo build of this repository may be active (checked via
-     non-blocking shared locks on existing `.cargo-lock` files in the main
-     checkout, `target/t3-worktrees`, and linked worktrees, plus `/proc`
-     inspection for `rustc --crate-name computer_link` or `cargo` in the repo
-     on Linux).
+   - No competing Cargo build of this repository may be active. Cargo holds
+     its lock files (`.cargo-lock`, `.cargo-build-lock`,
+     `.cargo-artifact-lock`) in each profile directory, such as
+     `target/release/` or `target/<triple>/release/`, so the updater tries a
+     non-blocking shared lock on every one that exists under the main
+     checkout's `target`, under `target/t3-worktrees`, and under each linked
+     worktree's `target`. It never creates one. Its own tree, `target/update`,
+     is left out because the update lock already serializes those builds. On
+     Linux it also looks through `/proc` for `rustc --crate-name
+     computer_link` and for `cargo` running in the repository.
    - The shared heavy-job lock (`ASSET_GALLERY_LOCK`, or
      `~/.local/share/Alterra/heavy.lock` when present) must not be held; when
      present, background builds hold that same lock for the build duration

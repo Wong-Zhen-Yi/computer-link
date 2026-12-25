@@ -377,6 +377,27 @@ enum Command {
         #[arg(required = true, trailing_var_arg = true, allow_hyphen_values = true)]
         command: Vec<String>,
     },
+    /// Patiently diagnose an overloaded device over direct cable, LAN, or Tailscale,
+    /// and optionally pause/resume only Computer Link's own update builds.
+    Recover {
+        #[command(subcommand)]
+        command: mcp::recover::RecoverCommand,
+    },
+    /// Internal worker for `cl recover diagnose --background`.
+    #[command(hide = true)]
+    RecoverJob {
+        #[arg(long)]
+        job_id: String,
+        #[arg(long)]
+        user: Option<String>,
+        #[arg(long)]
+        port: Option<u16>,
+        #[arg(long)]
+        banner_timeout: u64,
+        #[arg(long)]
+        total_timeout: u64,
+        device: String,
+    },
     /// Parallelize commands, item fan-outs, and DAG pipelines across your computers.
     Pool {
         #[command(subcommand)]
@@ -743,6 +764,24 @@ fn dispatch(command: Command) -> Result<()> {
             ))?;
             std::process::exit(code)
         }
+        Command::Recover { command } => {
+            tokio::runtime::Runtime::new()?.block_on(mcp::recover::run_cli(command))
+        }
+        Command::RecoverJob {
+            job_id,
+            user,
+            port,
+            banner_timeout,
+            total_timeout,
+            device,
+        } => tokio::runtime::Runtime::new()?.block_on(mcp::recover::run_background_job_file(
+            &job_id,
+            &device,
+            user,
+            port,
+            banner_timeout,
+            total_timeout,
+        )),
         Command::Pool { command } => {
             let code = tokio::runtime::Runtime::new()?.block_on(pool::main(command))?;
             std::process::exit(code)

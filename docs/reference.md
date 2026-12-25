@@ -510,8 +510,58 @@ cl run --user sam room-pc "dir /b"
 Options go before the computer's name; everything after it is the command, in
 that computer's shell syntax. `cl run` ends with the command's exit code.
 Without `--user` it signs in with the user name saved in the launcher's
-Terminal, or else your SSH configuration. It needs the same SSH setup as the
-Terminal.
+Terminal, or else your SSH configuration for that device (whichever LAN or
+Tailscale address is dialled, keeping strict host key checking). It needs the
+same SSH setup as the Terminal.
+
+### Reach a computer that stopped answering
+
+A computer that has run out of memory often still accepts connections but
+takes minutes to answer them. `cl recover` waits for it, tells you what is
+using it up, and can pause Computer Link's own update build to free memory.
+
+```sh
+cl recover diagnose box
+cl recover diagnose --banner-timeout 60 --total-timeout 600 --background box
+cl recover status <job-id>
+cl recover relieve --resume-after 180 box
+cl recover resume box
+```
+
+- `cl recover diagnose` changes nothing on the other computer. It tries the
+  direct cable, then other LAN addresses, then Tailscale. It makes one
+  connection at a time, because several at once add load to a computer that is
+  already short of memory. Each route waits up to `--banner-timeout` (15 s, at
+  most 120) for the SSH server to answer. While some route accepts the
+  connection without answering, it pauses 5 s and goes round again, until
+  `--total-timeout` (60 s, at most 900). Each route is reported as:
+
+  | State | Meaning |
+  | --- | --- |
+  | `working` | Signed in and ran the checks |
+  | `accepting_tcp_no_answer` | The computer is on and probably overloaded. It is not offline |
+  | `login_refused` | SSH answered but refused the login or the host key |
+  | `unreachable` | Nothing accepted the connection |
+  | `not_tried` | An earlier route already worked |
+
+  Once in, a single SSH session reports load (CPU use on Windows), available
+  memory, swap, memory pressure, the largest processes, the builds running
+  and recent out-of-memory kills. It works for Linux, macOS and Windows
+  computers. `--background` starts the wait as a job and prints its ID at
+  once; `cl recover status <job-id>` shows the result. A job whose process
+  ended without a result shows as `abandoned`. Job records are kept for a day.
+- `cl recover relieve` pauses the update build that Computer Link itself
+  started on that computer, and nothing else. A process counts only if it is a
+  build tool working in the updater's own build folder (`target/update` in the
+  Computer Link checkout). A build of the same code that you or an agent
+  started is left running and listed. The paused build resumes by itself after
+  `--resume-after` seconds (180, from 10 to 900): the waiter runs on the other
+  computer, so the resume happens even if this computer disconnects. Nothing
+  is ever ended, you can't name a process to pause, and no swap or system
+  setting changes. Linux and macOS computers only.
+- `cl recover resume` resumes that paused build early.
+
+It uses the same SSH setup and strict host key checking as `cl run`.
 
 `cl config --check` shows the encoders and decoders found on this computer.
 
@@ -1078,6 +1128,7 @@ use it to work with your devices.
 | `launch_app` | Starts a GUI program on a device (prefers Computer Link hosting; SSH fallback). Prefer this over `run_command` for apps with windows |
 | `start_session` | Opens a desktop session window on this computer, as `cl connect` does, and waits until it connects. You control the session. The agent can't see the remote screen |
 | `open_launcher` | Opens the Computer Link window, or brings it to the front |
+| `recover_device` | Reaches a device that stopped answering, over the direct cable, LAN or Tailscale, and reports what is overloading it. It can pause Computer Link's own update build there. Same as `cl recover` |
 
 `cl config` registers the server under the name `computer-link` for each agent it finds,
 pointing at the installed program (Linux) or `computer-link.exe` (Windows):
@@ -1125,6 +1176,17 @@ each hosting computer for its log every few seconds while the view is open.
 A computer that is offline, not hosting, or running an older Computer Link
 can't be asked, and its agents' calls are missing until it can.
 
+`recover_device` does what `cl recover` does.
+`{"action":"diagnose","device":"box"}` changes nothing on the device and
+returns each route's state with the device's load, memory and largest
+processes. A `total_timeout_seconds` above 60, or `"background":true`, returns
+a `job_id` at once, and `{"action":"status","job_id":"..."}` returns the
+result when it is ready, so a long wait never blocks a tool call.
+`{"action":"relieve","device":"box","resume_after_seconds":180}` pauses only
+the update build Computer Link started there and reports each process it
+paused and each build it left running. `{"action":"resume","device":"box"}`
+resumes it early. Call `relieve` only when the user asks for it.
+
 `run_command` requires OpenSSH on the agent's computer and a working SSH
 login on the destination. Set up and verify that login using the destination's
 Tailscale IP before using the tool. The SSH host key must already be trusted,
@@ -1138,7 +1200,9 @@ starts Notepad on room-pc.
 For example, `{"device":"room-pc","command":"hostname","user":"sam"}` runs
 `hostname` as `sam`. Without `user`, the tool uses the user name saved
 for that computer in the launcher's Terminal, or else your SSH configuration for
-the Tailscale IP. `timeout_seconds` defaults to 20 and accepts 1–570. The tool
+that device (preserving `User`, `IdentityFile`, and `HostKeyAlias` even when
+dialling a LAN address, with strict host key checking). `timeout_seconds`
+defaults to 20 and accepts 1–570. The tool
 returns up to 32 KiB each of stdout and stderr: the first 8 KiB and the last
 24 KiB, with flags indicating when anything between was left out. On timeout
 the tool returns the output so far and closes its SSH connection. The remote

@@ -9,6 +9,7 @@
 
 mod launch;
 mod log;
+pub mod recover;
 pub mod ssh;
 
 use std::collections::HashMap;
@@ -62,7 +63,10 @@ or control the remote screen itself. open_launcher opens the Computer Link app w
 pool_status inspects the multi-machine compute pool (CPU, RAM, GPU/VRAM, shared mount, active jobs). \
 pool_run runs any command on the best machine (auto, local, or a peer) with optional workspace sync. \
 pool_map fans out any script, test, sweep, media, or render command across both machines in parallel \
-with dynamic work-stealing. pool_pipeline runs a multi-stage parallel DAG pipeline across both machines.";
+with dynamic work-stealing. pool_pipeline runs a multi-stage parallel DAG pipeline across both machines. \
+recover_device patiently probes a device over direct cable, LAN, and Tailscale one connection at a time \
+to diagnose overload (or check a long-running background diagnose job), and can explicitly pause/resume \
+only Computer Link's own update builds with mandatory automatic resume.";
 
 type Out = Arc<Mutex<std::io::Stdout>>;
 /// How to cancel each tool call still running, by its request ID as JSON.
@@ -727,6 +731,62 @@ fn pool_tools() -> Vec<Value> {
             },
             "annotations": { "readOnlyHint": false, "destructiveHint": false, "idempotentHint": false, "openWorldHint": true },
         }),
+        json!({
+            "name": "recover_device",
+            "title": "Reach and recover a device over LAN or Tailscale",
+            "description": "Patiently probe and diagnose an overloaded device over direct cable, \
+                other LAN addresses, and Tailscale, one connection at a time. `diagnose` (default, \
+                read-only) classifies each route as unreachable, accepting_tcp_no_answer (probably \
+                overloaded, not offline), login_refused, or working, and collects load, available \
+                memory, swap, memory pressure, largest processes, competing builds, and recent OOM \
+                kills in one SSH session. Longer waits (`background: true` or `total_timeout_seconds > 60`) \
+                run as a background job checked with `action: \"status\"` and `job_id`. `relieve` \
+                (explicit only) pauses (`SIGSTOP`) only Computer Link's own update builds after \
+                verifying process identity and always schedules an automatic `SIGCONT` resume; \
+                `resume` resumes them early.",
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "action": {
+                        "type": "string",
+                        "enum": ["diagnose", "status", "relieve", "resume"],
+                        "default": "diagnose",
+                    },
+                    "device": device_schema(),
+                    "job_id": {
+                        "type": "string",
+                        "description": "Job ID returned by a background diagnose call (for action `status`).",
+                    },
+                    "user": { "type": "string", "description": "Optional SSH login override." },
+                    "port": { "type": "integer", "minimum": 1, "maximum": 65535 },
+                    "banner_timeout_seconds": {
+                        "type": "integer",
+                        "minimum": 1,
+                        "maximum": recover::MAX_BANNER_TIMEOUT_SECS,
+                        "default": recover::DEFAULT_BANNER_TIMEOUT_SECS,
+                    },
+                    "total_timeout_seconds": {
+                        "type": "integer",
+                        "minimum": 1,
+                        "maximum": recover::MAX_TOTAL_TIMEOUT_SECS,
+                        "default": recover::DEFAULT_TOTAL_TIMEOUT_SECS,
+                    },
+                    "background": {
+                        "type": "boolean",
+                        "default": false,
+                        "description": "Start a background diagnose job and return its job_id immediately.",
+                    },
+                    "resume_after_seconds": {
+                        "type": "integer",
+                        "minimum": recover::MIN_RESUME_AFTER_SECS,
+                        "maximum": recover::MAX_RESUME_AFTER_SECS,
+                        "default": recover::DEFAULT_RESUME_AFTER_SECS,
+                        "description": "Mandatory automatic SIGCONT delay for `relieve`.",
+                    },
+                },
+            },
+            "annotations": { "readOnlyHint": false, "destructiveHint": false, "idempotentHint": false, "openWorldHint": true },
+        }),
     ]
 }
 
@@ -753,6 +813,7 @@ async fn call(params: &Value) -> Result<Value, (i64, String)> {
         "pool_run" => with(args, pool_run_tool).await,
         "pool_map" => with(args, pool_map_tool).await,
         "pool_pipeline" => with(args, pool_pipeline_tool).await,
+        "recover_device" => with(args, recover::run_mcp).await,
         _ => return Err((INVALID_PARAMS, format!("unknown tool `{name}`"))),
     };
     let (text, failed) = match outcome {
@@ -1584,6 +1645,7 @@ mod tests {
                 "pool_run",
                 "pool_map",
                 "pool_pipeline",
+                "recover_device",
             ]
         );
         for tool in tools.as_array().unwrap() {
