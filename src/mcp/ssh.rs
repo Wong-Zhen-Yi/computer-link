@@ -171,14 +171,140 @@ fn parse_via(raw: Option<&str>) -> Result<Route> {
 struct Remote {
     name: String,
     ip: IpAddr,
-    /// When connecting over a LAN address, pin the device's Tailscale IP as
-    /// `HostKeyAlias` so OpenSSH verifies the same trusted `known_hosts` key.
-    host_key_alias: Option<IpAddr>,
+    /// Destination host passed after `--` so OpenSSH matches the device's
+    /// `~/.ssh/config` block (`User`, `IdentityFile`, `HostKeyAlias`, `Port`)
+    /// regardless of whether a LAN or Tailscale IP is dialled via `-oHostName`.
+    ssh_host: String,
+    /// Pinned `HostKeyAlias` so OpenSSH verifies the trusted `known_hosts` key
+    /// even when dialling a LAN address.
+    host_key_alias: Option<String>,
     user: Option<String>,
     port: Option<u16>,
     command: String,
     #[cfg(unix)]
     mux_socket: Option<PathBuf>,
+}
+
+/// Effective per-host fields extracted from `ssh -G <host>`.
+#[derive(Debug, Default, Clone, PartialEq, Eq)]
+pub(crate) struct ResolvedSshConfig {
+    pub(crate) user: Option<String>,
+    pub(crate) port: Option<u16>,
+    pub(crate) host_key_alias: Option<String>,
+    pub(crate) identity_files: Vec<String>,
+}
+
+/// Chosen OpenSSH config destination and host-key identity for a device.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct SshIdentity {
+    pub(crate) ssh_host: String,
+    pub(crate) host_key_alias: Option<String>,
+    pub(crate) configured_port: Option<u16>,
+}
+
+pub(crate) fn parse_ssh_config(output: &str) -> ResolvedSshConfig {
+    let mut cfg = ResolvedSshConfig::default();
+    for line in output.lines() {
+        let trimmed = line.trim();
+        let Some((key, value)) = trimmed.split_once(' ') else {
+            continue;
+        };
+        let value = value.trim();
+        if value.is_empty() {
+            continue;
+        }
+        match key {
+            "user" => cfg.user = Some(value.to_owned()),
+            "port" => cfg.port = value.parse().ok(),
+            "hostkeyalias" if !value.eq_ignore_ascii_case("none") => {
+                cfg.host_key_alias = Some(value.to_owned());
+            }
+            "identityfile" => cfg.identity_files.push(value.to_owned()),
+            _ => {}
+        }
+    }
+    cfg
+}
+
+fn has_custom_ssh_config(cfg: &ResolvedSshConfig, baseline: &ResolvedSshConfig) -> bool {
+    cfg.host_key_alias.is_some()
+        || (cfg.user.is_some() && cfg.user != baseline.user)
+        || (!cfg.identity_files.is_empty() && cfg.identity_files != baseline.identity_files)
+        || (cfg.port.is_some() && cfg.port != baseline.port)
+}
+
+/// Picks which hostname (`name` or `tailscale_ip`) OpenSSH should match
+/// against `~/.ssh/config` so `User`, `IdentityFile`, `Port`, and
+/// `HostKeyAlias` are preserved whichever address (`dial_ip`) is dialled.
+pub(crate) fn select_ssh_identity(
+    name: &str,
+    tailscale_ip: Option<IpAddr>,
+    candidates: &[(&str, ResolvedSshConfig)],
+    baseline: &ResolvedSshConfig,
+) -> SshIdentity {
+    if let Some((host, cfg)) = candidates
+        .iter()
+        .find(|(_, cfg)| has_custom_ssh_config(cfg, baseline))
+    {
+        return SshIdentity {
+            ssh_host: (*host).to_owned(),
+            host_key_alias: cfg
+                .host_key_alias
+                .clone()
+                .or_else(|| tailscale_ip.map(|ip| ip.to_string())),
+            configured_port: cfg.port,
+        };
+    }
+    SshIdentity {
+        ssh_host: tailscale_ip
+            .map(|ip| ip.to_string())
+            .unwrap_or_else(|| name.to_owned()),
+        host_key_alias: tailscale_ip.map(|ip| ip.to_string()),
+        configured_port: baseline.port,
+    }
+}
+
+async fn query_ssh_config(host: &str) -> Option<ResolvedSshConfig> {
+    let mut cmd = Command::new("ssh");
+    cmd.arg("-G")
+        .arg("--")
+        .arg(host)
+        .stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::null())
+        .kill_on_drop(true);
+    #[cfg(windows)]
+    cmd.creation_flags(crate::CREATE_NO_WINDOW);
+    let out = tokio::time::timeout(Duration::from_secs(2), cmd.output())
+        .await
+        .ok()?
+        .ok()?;
+    if !out.status.success() {
+        return None;
+    }
+    Some(parse_ssh_config(&String::from_utf8_lossy(&out.stdout)))
+}
+
+pub(crate) async fn resolve_ssh_identity(name: &str, tailscale_ip: Option<IpAddr>) -> SshIdentity {
+    let baseline = query_ssh_config("computer-link-default.invalid")
+        .await
+        .unwrap_or_default();
+    let mut candidates = Vec::new();
+    if let Some(cfg) = query_ssh_config(name).await {
+        candidates.push((name.to_owned(), cfg));
+    }
+    let ts_str = tailscale_ip.map(|ip| ip.to_string());
+    if let Some(ts) = ts_str.as_deref()
+        && ts != name
+        && let Some(cfg) = query_ssh_config(ts).await
+    {
+        candidates.push((ts.to_owned(), cfg));
+    }
+    let refs: Vec<(&str, ResolvedSshConfig)> = candidates
+        .iter()
+        .map(|(h, c)| (h.as_str(), c.clone()))
+        .collect();
+    select_ssh_identity(name, tailscale_ip, &refs, &baseline)
 }
 
 impl Remote {
@@ -195,30 +321,15 @@ impl Remote {
             check_user(user)?;
         }
 
-        let (name, os, tailscale_ip) = match tailnet::status().await {
-            Ok(status) => match find(&status, device) {
-                Ok((ip, node)) => (node.short_name().to_owned(), node.os.clone(), Some(ip)),
-                Err(err) if via == Route::Tailscale => return Err(err),
-                Err(err) => {
-                    if let Some(saved) = lan::saved::find_host(device) {
-                        (saved.name.clone(), saved.os.clone(), saved.tailscale)
-                    } else {
-                        return Err(err);
-                    }
-                }
-            },
-            Err(err) if via == Route::Tailscale => return Err(err),
-            Err(err) => {
-                if let Some(saved) = lan::saved::find_host(device) {
-                    (saved.name.clone(), saved.os.clone(), saved.tailscale)
-                } else {
-                    return Err(err);
-                }
-            }
-        };
+        let (name, os, tailscale_ip) = resolve_device_meta(device, via).await?;
+        let identity = resolve_ssh_identity(&name, tailscale_ip).await;
+        let probe_port = port.or(identity.configured_port).unwrap_or(22);
 
-        let (ip, host_key_alias) =
-            resolve_ssh_address(&name, device, tailscale_ip, port.unwrap_or(22), via).await?;
+        let (ip, lan_alias) =
+            resolve_ssh_address(&name, device, tailscale_ip, probe_port, via).await?;
+        let host_key_alias = identity
+            .host_key_alias
+            .or_else(|| lan_alias.map(|alias| alias.to_string()));
 
         let user = match user {
             Some(user) => Some(user),
@@ -237,6 +348,7 @@ impl Remote {
         Ok(Self {
             name,
             ip,
+            ssh_host: identity.ssh_host,
             host_key_alias,
             user,
             port,
@@ -308,7 +420,7 @@ impl Remote {
             ])
             .arg(format!("-oControlPath={}", sock.display()))
             .arg(format!("-oHostName={}", self.ip));
-        if let Some(alias) = self.host_key_alias {
+        if let Some(alias) = &self.host_key_alias {
             master.arg(format!("-oHostKeyAlias={alias}"));
         }
         if let Some(user) = &self.user {
@@ -319,7 +431,7 @@ impl Remote {
         }
         master
             .arg("--")
-            .arg(self.ip.to_string())
+            .arg(&self.ssh_host)
             .env("SSH_ASKPASS_REQUIRE", "never")
             .stdin(Stdio::null())
             .stdout(Stdio::null())
@@ -338,7 +450,7 @@ impl Remote {
             .args(["-O", "check"])
             .arg(format!("-oControlPath={}", sock.display()))
             .arg("--")
-            .arg(self.ip.to_string())
+            .arg(&self.ssh_host)
             .stdin(Stdio::null())
             .stdout(Stdio::null())
             .stderr(Stdio::null())
@@ -378,7 +490,7 @@ impl Remote {
         #[cfg(not(unix))]
         ssh.arg("-oControlPath=none");
         ssh.args(options).arg(format!("-oHostName={}", self.ip));
-        if let Some(alias) = self.host_key_alias {
+        if let Some(alias) = &self.host_key_alias {
             ssh.arg(format!("-oHostKeyAlias={alias}"));
         }
         if let Some(user) = &self.user {
@@ -387,8 +499,10 @@ impl Remote {
         if let Some(port) = self.port {
             ssh.arg("-p").arg(port.to_string());
         }
-        // Pass the command as a single argument. SSH hands it to the remote shell.
-        ssh.arg("--").arg(self.ip.to_string()).arg(&self.command);
+        // Pass the device's SSH config host after `--` so OpenSSH resolves
+        // User, IdentityFile, and HostKeyAlias from `~/.ssh/config`, while
+        // `-oHostName` dials the selected IP.
+        ssh.arg("--").arg(&self.ssh_host).arg(&self.command);
         ssh
     }
 
@@ -419,8 +533,37 @@ impl Remote {
     }
 }
 
+/// Resolves a device's canonical short name, OS, and optional Tailscale IP
+/// from `tailscale status` or saved LAN pairings.
+pub(crate) async fn resolve_device_meta(
+    device: &str,
+    via: Route,
+) -> Result<(String, String, Option<IpAddr>)> {
+    match tailnet::status().await {
+        Ok(status) => match find(&status, device) {
+            Ok((ip, node)) => Ok((node.short_name().to_owned(), node.os.clone(), Some(ip))),
+            Err(err) if via == Route::Tailscale => Err(err),
+            Err(err) => {
+                if let Some(saved) = lan::saved::find_host(device) {
+                    Ok((saved.name.clone(), saved.os.clone(), saved.tailscale))
+                } else {
+                    Err(err)
+                }
+            }
+        },
+        Err(err) if via == Route::Tailscale => Err(err),
+        Err(err) => {
+            if let Some(saved) = lan::saved::find_host(device) {
+                Ok((saved.name.clone(), saved.os.clone(), saved.tailscale))
+            } else {
+                Err(err)
+            }
+        }
+    }
+}
+
 /// Windows account names can hold spaces, and domain ones a backslash.
-fn check_user(user: &str) -> Result<()> {
+pub(crate) fn check_user(user: &str) -> Result<()> {
     ensure!(
         !user.trim().is_empty()
             && !user.starts_with('-')
@@ -675,6 +818,7 @@ mod tests {
         let remote = Remote {
             name: "pc".into(),
             ip: "100.64.0.2".parse().unwrap(),
+            ssh_host: "pc".into(),
             host_key_alias: None,
             user: Some("sam".into()),
             port: None,
@@ -696,11 +840,12 @@ mod tests {
     }
 
     #[test]
-    fn lan_ssh_pins_tailscale_host_key_alias() {
+    fn lan_ssh_pins_tailscale_host_key_alias_and_uses_device_ssh_host() {
         let remote = Remote {
             name: "room-pc".into(),
             ip: "10.77.0.2".parse().unwrap(),
-            host_key_alias: Some("100.84.147.92".parse().unwrap()),
+            ssh_host: "room-pc".into(),
+            host_key_alias: Some("100.84.147.92".into()),
             user: Some("sam".into()),
             port: None,
             command: "echo hi".into(),
@@ -715,6 +860,58 @@ mod tests {
             .collect();
         assert!(args.contains(&"-oHostName=10.77.0.2".to_owned()));
         assert!(args.contains(&"-oHostKeyAlias=100.84.147.92".to_owned()));
+        assert!(args.contains(&"-oStrictHostKeyChecking=yes".to_owned()));
+        let sep = args.iter().position(|a| a == "--").unwrap();
+        assert_eq!(args[sep + 1], "room-pc");
+        assert_eq!(args[sep + 2], "echo hi");
+    }
+
+    #[test]
+    fn ssh_config_resolution_preserves_device_user_key_and_host_key_alias_over_lan() {
+        let baseline = parse_ssh_config(
+            "user wong remote box\nport 22\nidentityfile ~/.ssh/id_rsa\nidentityfile ~/.ssh/id_ed25519\n",
+        );
+        assert_eq!(baseline.user.as_deref(), Some("wong remote box"));
+        assert_eq!(baseline.port, Some(22));
+        assert_eq!(baseline.host_key_alias, None);
+
+        let device_cfg = parse_ssh_config(
+            "user wong2014\nport 22\nhostkeyalias 100.86.235.83\nidentityfile ~/.ssh/id_ed25519\n",
+        );
+        let ts: IpAddr = "100.86.235.83".parse().unwrap();
+
+        // Configured under device name -> ssh_host is device name, alias preserved.
+        let id = select_ssh_identity(
+            "wong2014-ms-7d14",
+            Some(ts),
+            &[("wong2014-ms-7d14", device_cfg.clone())],
+            &baseline,
+        );
+        assert_eq!(id.ssh_host, "wong2014-ms-7d14");
+        assert_eq!(id.host_key_alias.as_deref(), Some("100.86.235.83"));
+
+        // Configured only under Tailscale IP -> ssh_host is Tailscale IP.
+        let id_ts = select_ssh_identity(
+            "wong2014-ms-7d14",
+            Some(ts),
+            &[
+                ("wong2014-ms-7d14", baseline.clone()),
+                ("100.86.235.83", device_cfg),
+            ],
+            &baseline,
+        );
+        assert_eq!(id_ts.ssh_host, "100.86.235.83");
+        assert_eq!(id_ts.host_key_alias.as_deref(), Some("100.86.235.83"));
+
+        // Neither configured -> falls back to Tailscale IP as ssh_host and alias.
+        let id_none = select_ssh_identity(
+            "wong2014-ms-7d14",
+            Some(ts),
+            &[("wong2014-ms-7d14", baseline.clone())],
+            &baseline,
+        );
+        assert_eq!(id_none.ssh_host, "100.86.235.83");
+        assert_eq!(id_none.host_key_alias.as_deref(), Some("100.86.235.83"));
     }
 
     #[cfg(unix)]
@@ -723,7 +920,8 @@ mod tests {
         let mut remote = Remote {
             name: "room-pc".into(),
             ip: "10.77.0.2".parse().unwrap(),
-            host_key_alias: Some("100.84.147.92".parse().unwrap()),
+            ssh_host: "room-pc".into(),
+            host_key_alias: Some("100.84.147.92".into()),
             user: Some("sam".into()),
             port: None,
             command: "echo hi".into(),
