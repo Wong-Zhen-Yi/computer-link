@@ -206,7 +206,9 @@ impl LayoutStore {
         let identities: HashMap<_, _> = connected.iter().map(|m| (m.id, m)).collect();
         let mut paths = plan.paths.clone();
         let mut modes = plan.modes.clone();
-        let mut preferred: HashMap<(i32, i32, u32), (i32, i32, i32, i32)> = HashMap::new();
+        type SourceKey = (i32, i32, u32);
+        type RectBounds = (i32, i32, i32, i32);
+        let mut preferred: HashMap<SourceKey, RectBounds> = HashMap::new();
         let mut primary_sources = Vec::new();
 
         for path in paths.iter_mut() {
@@ -223,10 +225,12 @@ impl LayoutStore {
             let mut index = source_mode_index(path);
             if index as usize >= modes.len() {
                 index = modes.len() as u32;
-                let mut mode = DISPLAYCONFIG_MODE_INFO::default();
-                mode.infoType = DISPLAYCONFIG_MODE_INFO_TYPE_SOURCE;
-                mode.adapterId = path.sourceInfo.adapterId;
-                mode.id = path.sourceInfo.id;
+                let mut mode = DISPLAYCONFIG_MODE_INFO {
+                    infoType: DISPLAYCONFIG_MODE_INFO_TYPE_SOURCE,
+                    adapterId: path.sourceInfo.adapterId,
+                    id: path.sourceInfo.id,
+                    ..Default::default()
+                };
                 mode.Anonymous.sourceMode.width = remembered.width as u32;
                 mode.Anonymous.sourceMode.height = remembered.height as u32;
                 mode.Anonymous.sourceMode.position.x = remembered.x;

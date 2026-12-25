@@ -290,15 +290,13 @@ pub fn list(configuration: &Configuration, include_details: bool) -> Vec<Monitor
             (0, 0, 0, 0, false)
         };
         let (mut native_w, mut native_h) = (0u32, 0u32);
-        if include_details {
-            if let Some((w, h)) = preferred_size(&path) {
-                if path.targetInfo.rotation == 2 || path.targetInfo.rotation == 4 {
-                    native_w = h;
-                    native_h = w;
-                } else {
-                    native_w = w;
-                    native_h = h;
-                }
+        if include_details && let Some((w, h)) = preferred_size(&path) {
+            if path.targetInfo.rotation == 2 || path.targetInfo.rotation == 4 {
+                native_w = h;
+                native_h = w;
+            } else {
+                native_w = w;
+                native_h = h;
             }
         }
         let mut width = width;
@@ -470,19 +468,17 @@ pub fn build(current: &Configuration, selected: &HashSet<DisplayId>) -> Result<C
             && unsafe {
                 m.Anonymous.sourceMode.position.x == 0 && m.Anonymous.sourceMode.position.y == 0
             }
-    }) {
-        if let Some(primary) = modes
-            .iter()
-            .find(|m| m.infoType == DISPLAYCONFIG_MODE_INFO_TYPE_SOURCE)
-        {
-            let ox = unsafe { primary.Anonymous.sourceMode.position.x };
-            let oy = unsafe { primary.Anonymous.sourceMode.position.y };
-            for mode in &mut modes {
-                if mode.infoType == DISPLAYCONFIG_MODE_INFO_TYPE_SOURCE {
-                    unsafe {
-                        mode.Anonymous.sourceMode.position.x -= ox;
-                        mode.Anonymous.sourceMode.position.y -= oy;
-                    }
+    }) && let Some(primary) = modes
+        .iter()
+        .find(|m| m.infoType == DISPLAYCONFIG_MODE_INFO_TYPE_SOURCE)
+    {
+        let ox = unsafe { primary.Anonymous.sourceMode.position.x };
+        let oy = unsafe { primary.Anonymous.sourceMode.position.y };
+        for mode in &mut modes {
+            if mode.infoType == DISPLAYCONFIG_MODE_INFO_TYPE_SOURCE {
+                unsafe {
+                    mode.Anonymous.sourceMode.position.x -= ox;
+                    mode.Anonymous.sourceMode.position.y -= oy;
                 }
             }
         }

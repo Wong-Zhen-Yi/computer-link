@@ -1,7 +1,6 @@
 //! On-screen Identify markers matching Monitor Chooser's IdentificationWindow.
 
 use std::collections::HashMap;
-use std::ffi::c_void;
 use std::sync::Once;
 
 use windows_sys::Win32::Foundation::{COLORREF, HWND, LPARAM, LRESULT, RECT, WPARAM};
@@ -171,7 +170,7 @@ unsafe extern "system" fn wnd_proc(
             GetClientRect(hwnd, &mut client);
             let brush = CreateSolidBrush(BG);
             FillRect(hdc, &client, brush);
-            DeleteObject(brush as *mut c_void);
+            DeleteObject(brush);
             let mut title = [0u16; 64];
             let len = GetWindowTextW(hwnd, title.as_mut_ptr(), title.len() as i32);
             if len > 0 {
@@ -191,7 +190,7 @@ unsafe extern "system" fn wnd_proc(
                     0,
                     windows_sys::core::w!("Segoe UI"),
                 );
-                let old = SelectObject(hdc, font as *mut c_void);
+                let old = SelectObject(hdc, font);
                 SetBkMode(hdc, TRANSPARENT as i32);
                 SetTextColor(hdc, FG);
                 DrawTextW(
@@ -202,7 +201,7 @@ unsafe extern "system" fn wnd_proc(
                     DT_CENTER | DT_VCENTER | DT_SINGLELINE,
                 );
                 SelectObject(hdc, old);
-                DeleteObject(font as *mut c_void);
+                DeleteObject(font);
             }
             EndPaint(hwnd, &ps);
             0
