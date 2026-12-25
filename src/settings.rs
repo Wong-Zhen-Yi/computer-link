@@ -135,6 +135,21 @@ pub fn atomic_write(path: &Path, write: impl FnOnce(&mut fs::File) -> Result<()>
     let mut file = tempfile::NamedTempFile::new_in(dir)?;
     write(file.as_file_mut())?;
     file.flush()?;
+    #[cfg(windows)]
+    {
+        for delay_ms in [50u64, 100, 200, 400, 800] {
+            match file.persist(path) {
+                Ok(_) => return Ok(()),
+                Err(err) if err.error.kind() == std::io::ErrorKind::PermissionDenied => {
+                    file = err.file;
+                    std::thread::sleep(std::time::Duration::from_millis(delay_ms));
+                }
+                Err(err) => {
+                    return Err(err).with_context(|| format!("could not write {}", path.display()));
+                }
+            }
+        }
+    }
     file.persist(path)
         .with_context(|| format!("could not write {}", path.display()))?;
     Ok(())

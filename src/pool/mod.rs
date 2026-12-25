@@ -349,6 +349,35 @@ pub fn local_memory_mib() -> (Option<u64>, Option<u64>) {
     }
 }
 
+fn local_heavy_lock_path() -> Option<PathBuf> {
+    if let Ok(raw) = std::env::var("ASSET_GALLERY_LOCK") {
+        let trimmed = raw.trim();
+        if !trimmed.is_empty() {
+            return Some(PathBuf::from(trimmed));
+        }
+    }
+    Some(
+        home_dir()?
+            .join(".local")
+            .join("share")
+            .join("Alterra")
+            .join("heavy.lock"),
+    )
+}
+
+fn is_lock_file_busy(path: &Path) -> bool {
+    if !path.is_file() {
+        return false;
+    }
+    let Ok(file) = std::fs::File::open(path) else {
+        return false;
+    };
+    matches!(
+        file.try_lock_shared(),
+        Err(std::fs::TryLockError::WouldBlock)
+    )
+}
+
 pub fn probe_local_node(_cfg: &PoolConfig) -> NodeStatus {
     let (ram_total_mib, ram_free_mib) = local_memory_mib();
     let jobs = activity::registered_jobs();
@@ -356,7 +385,8 @@ pub fn probe_local_node(_cfg: &PoolConfig) -> NodeStatus {
         .iter()
         .map(|j| format!("{}({}/{})", j.name, j.kind, j.lane))
         .collect();
-    let busy = !jobs.is_empty();
+    let lock_busy = local_heavy_lock_path().is_some_and(|p| is_lock_file_busy(&p));
+    let busy = !jobs.is_empty() || lock_busy;
     let cpu_count = std::thread::available_parallelism()
         .map(|n| n.get())
         .unwrap_or(1);
@@ -1008,4 +1038,31 @@ fn cmd_config(exclude: Option<String>, include: Option<String>, as_json: bool) -
         println!("Saved {}", PoolConfig::config_path()?.display());
     }
     Ok(0)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn detects_held_heavy_lock_file() -> Result<()> {
+        let dir = tempfile::tempdir()?;
+        let lock_path = dir.path().join("heavy.lock");
+        assert!(!is_lock_file_busy(&lock_path));
+
+        let holder = std::fs::OpenOptions::new()
+            .read(true)
+            .write(true)
+            .create(true)
+            .truncate(false)
+            .open(&lock_path)?;
+        assert!(!is_lock_file_busy(&lock_path));
+
+        holder.try_lock()?;
+        assert!(is_lock_file_busy(&lock_path));
+
+        drop(holder);
+        assert!(!is_lock_file_busy(&lock_path));
+        Ok(())
+    }
 }

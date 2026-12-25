@@ -584,18 +584,35 @@ pub(crate) struct Health {
 pub(crate) fn health(program: Option<&Program>) -> Result<Health> {
     let state = State::read(&crate::settings::data_dir()?);
     let running = commit().map(str::to_owned);
-    let installed = if program.is_some_and(Program::replaced) {
+    let replaced = program.is_some_and(Program::replaced);
+    Ok(build_health(
+        state,
+        running,
+        replaced,
+        crate::settings::Settings::read()?.auto_update,
+    ))
+}
+
+fn build_health(state: State, running: Option<String>, replaced: bool, automatic: bool) -> Health {
+    let installed = if replaced {
         state.installed
     } else {
         running.clone()
     };
-    Ok(Health {
+    let stale_failure =
+        state.failed.is_some() && (state.failed == running || state.failed == installed);
+    let (failed, reason) = if stale_failure {
+        (None, None)
+    } else {
+        (state.failed, state.reason)
+    };
+    Health {
         running,
         installed,
-        failed: state.failed,
-        reason: state.reason,
-        automatic: crate::settings::Settings::read()?.auto_update,
-    })
+        failed,
+        reason,
+        automatic,
+    }
 }
 
 // Session processes hold shared locks. A crash releases the lock.
@@ -638,17 +655,25 @@ fn startup_check(target: &Path, commit: &str) -> Result<()> {
 fn install_all(built: &Path, targets: &[PathBuf], dir: &Path, commit: &str) -> Result<()> {
     let op = crate::history::Operation::new("install", short(commit));
     let result = guarded_install(built, targets, |target| startup_check(target, commit));
+    record_install_outcome(dir, commit, &result);
+    op.finish(result.is_ok());
+    result
+}
+
+fn record_install_outcome(dir: &Path, commit: &str, result: &Result<()>) {
     let mut state = State::read(dir);
-    match &result {
-        Ok(()) => state.installed = Some(commit.to_owned()),
+    match result {
+        Ok(()) => {
+            state.installed = Some(commit.to_owned());
+            state.failed = None;
+            state.reason = None;
+        }
         Err(e) => {
             state.failed = Some(commit.to_owned());
             state.reason = Some(e.to_string().chars().take(240).collect());
         }
     }
     state.write(dir);
-    op.finish(result.is_ok());
-    result
 }
 
 // Keep one previous executable per install path. The caller owns update.lock
@@ -664,16 +689,7 @@ fn guarded_install(
             let mut name = target.as_os_str().to_owned();
             name.push(".previous");
             let previous = PathBuf::from(name);
-            crate::settings::atomic_write(&previous, |file| {
-                io::copy(&mut File::open(target)?, file)?;
-                #[cfg(unix)]
-                {
-                    use std::os::unix::fs::PermissionsExt;
-                    file.set_permissions(fs::Permissions::from_mode(0o700))?;
-                }
-                file.sync_all()?;
-                Ok(())
-            })?;
+            write_previous_backup(target, &previous)?;
             install(built, target)
                 .with_context(|| format!("could not replace {}", target.display()))?;
             changed.push((target, previous));
@@ -1937,13 +1953,82 @@ pub(crate) fn install(new: &Path, target: &Path) -> Result<()> {
     })
 }
 
-/// Windows can't overwrite a running program, but it can rename one. The
-/// old copy moves aside to `computer-link.exe.old` and a later update deletes it.
+#[cfg(not(windows))]
+fn write_previous_backup(target: &Path, previous: &Path) -> Result<()> {
+    crate::settings::atomic_write(previous, |file| {
+        io::copy(&mut File::open(target)?, file)?;
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            file.set_permissions(fs::Permissions::from_mode(0o700))?;
+        }
+        file.sync_all()?;
+        Ok(())
+    })
+}
+
+/// Windows refuses `MoveFileExW(REPLACE_EXISTING)` with `Access is denied`
+/// (os error 5) when antivirus, an indexer, or a still-open handle holds the
+/// destination `.previous` copy. Retry briefly, clear read-only, and if the
+/// old backup is still locked move it aside to `.previous.old*` (cleaned up on
+/// the next update) before persisting the new backup.
 #[cfg(windows)]
-pub(crate) fn install(new: &Path, target: &Path) -> Result<()> {
-    let staged = with_suffix(target, ".new");
-    fs::copy(new, &staged)?;
-    let aside = (0..10)
+fn write_previous_backup(target: &Path, previous: &Path) -> Result<()> {
+    let dir = previous.parent().context("missing parent directory")?;
+    fs::create_dir_all(dir)?;
+    let mut temp = tempfile::NamedTempFile::new_in(dir)?;
+    io::copy(&mut File::open(target)?, temp.as_file_mut())?;
+    temp.as_file().sync_all()?;
+    let mut temp = temp.into_temp_path();
+
+    for delay_ms in [50u64, 150, 300] {
+        match temp.persist(previous) {
+            Ok(()) => return Ok(()),
+            Err(err) if err.error.kind() == io::ErrorKind::PermissionDenied => {
+                temp = err.path;
+                clear_readonly(previous);
+                std::thread::sleep(Duration::from_millis(delay_ms));
+            }
+            Err(err) => {
+                return Err(err).with_context(|| format!("could not write {}", previous.display()));
+            }
+        }
+    }
+
+    match temp.persist(previous) {
+        Ok(()) => Ok(()),
+        Err(err) if err.error.kind() == io::ErrorKind::PermissionDenied && previous.exists() => {
+            temp = err.path;
+            let aside = move_aside_slot(previous)?;
+            fs::rename(previous, &aside)
+                .with_context(|| format!("could not move aside {}", previous.display()))?;
+            if let Err(persist_err) = temp.persist(previous) {
+                let _ = fs::rename(&aside, previous);
+                return Err(persist_err)
+                    .with_context(|| format!("could not write {}", previous.display()));
+            }
+            Ok(())
+        }
+        Err(err) => Err(err).with_context(|| format!("could not write {}", previous.display())),
+    }
+}
+
+#[cfg(windows)]
+#[allow(clippy::permissions_set_readonly_false)]
+fn clear_readonly(path: &Path) {
+    // Windows-only: clears FILE_ATTRIBUTE_READONLY (does not change Unix mode bits).
+    if let Ok(meta) = fs::metadata(path) {
+        let mut perms = meta.permissions();
+        if perms.readonly() {
+            perms.set_readonly(false);
+            let _ = fs::set_permissions(path, perms);
+        }
+    }
+}
+
+#[cfg(windows)]
+fn move_aside_slot(target: &Path) -> Result<PathBuf> {
+    (0..10)
         .map(|n| {
             with_suffix(
                 target,
@@ -1955,7 +2040,16 @@ pub(crate) fn install(new: &Path, target: &Path) -> Result<()> {
             )
         })
         .find(|path| !path.exists() || fs::remove_file(path).is_ok())
-        .context("too many old copies are still running")?;
+        .context("too many old copies are still running")
+}
+
+/// Windows can't overwrite a running program, but it can rename one. The
+/// old copy moves aside to `computer-link.exe.old` and a later update deletes it.
+#[cfg(windows)]
+pub(crate) fn install(new: &Path, target: &Path) -> Result<()> {
+    let staged = with_suffix(target, ".new");
+    fs::copy(new, &staged)?;
+    let aside = move_aside_slot(target)?;
     if let Err(e) = fs::rename(target, &aside) {
         let _ = fs::remove_file(&staged);
         return Err(e.into());
@@ -1988,7 +2082,7 @@ fn remove_old_copies(target: &Path) {
         let file = entry.file_name();
         let file = file.to_string_lossy();
         if let Some(rest) = file.strip_prefix(name.as_ref())
-            && (rest.starts_with(".old") || rest == ".new")
+            && (rest.starts_with(".old") || rest == ".new" || rest.starts_with(".previous.old"))
         {
             let _ = fs::remove_file(entry.path());
         }
@@ -2389,6 +2483,72 @@ mod tests {
         })?;
         assert_eq!(fs::read(dir.path().join("app.previous"))?, b"stable");
         assert_eq!(fs::read(target)?, b"next");
+        Ok(())
+    }
+
+    #[test]
+    fn install_outcome_clears_previous_failure_and_health_hides_stale_failure() -> Result<()> {
+        let dir = tempfile::tempdir()?;
+        record_install_outcome(dir.path(), "commit-a", &Err(anyhow::anyhow!("boom")));
+        let failed = State::read(dir.path());
+        assert_eq!(failed.failed.as_deref(), Some("commit-a"));
+        assert!(failed.reason.as_deref().is_some_and(|r| r.contains("boom")));
+
+        // Health still reports a failure for a commit that isn't running or installed.
+        let reported = build_health(failed, Some("commit-old".into()), false, true);
+        assert_eq!(reported.failed.as_deref(), Some("commit-a"));
+        assert!(reported.reason.is_some());
+
+        // Health suppresses a stale failure when that commit is already running.
+        let suppressed = build_health(
+            State::read(dir.path()),
+            Some("commit-a".into()),
+            false,
+            true,
+        );
+        assert_eq!(suppressed.failed, None);
+        assert_eq!(suppressed.reason, None);
+
+        // Recording a successful install clears failed and reason on disk.
+        record_install_outcome(dir.path(), "commit-a", &Ok(()));
+        let cleared = State::read(dir.path());
+        assert_eq!(cleared.installed.as_deref(), Some("commit-a"));
+        assert_eq!(cleared.failed, None);
+        assert_eq!(cleared.reason, None);
+        Ok(())
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn guarded_install_moves_locked_previous_aside_and_cleans_it_up() -> Result<()> {
+        use std::os::windows::fs::OpenOptionsExt;
+
+        let dir = tempfile::tempdir()?;
+        let target = dir.path().join("computer-link.exe");
+        let previous = dir.path().join("computer-link.exe.previous");
+        let new = dir.path().join("built.exe");
+        fs::write(&target, b"v2")?;
+        fs::write(&previous, b"v1")?;
+        fs::write(&new, b"v3")?;
+
+        // Simulate a process or scanner holding .previous open with delete/rename sharing.
+        const FILE_SHARE_READ: u32 = 1;
+        const FILE_SHARE_DELETE: u32 = 4;
+        let busy = fs::OpenOptions::new()
+            .read(true)
+            .share_mode(FILE_SHARE_READ | FILE_SHARE_DELETE)
+            .open(&previous)?;
+
+        guarded_install(&new, std::slice::from_ref(&target), |path| {
+            assert_eq!(fs::read(path)?, b"v3");
+            Ok(())
+        })?;
+        assert_eq!(fs::read(&target)?, b"v3");
+        assert_eq!(fs::read(&previous)?, b"v2");
+
+        drop(busy);
+        remove_old_copies(&target);
+        assert!(!dir.path().join("computer-link.exe.previous.old").exists());
         Ok(())
     }
 
