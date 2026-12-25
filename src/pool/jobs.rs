@@ -222,8 +222,10 @@ fn prune_submit_records(dir: Option<&Path>) {
 
 fn absolute_out(out: &Path) -> String {
     let _ = fs::create_dir_all(out);
-    out.canonicalize()
-        .unwrap_or_else(|_| std::path::absolute(out).unwrap_or_else(|_| out.to_path_buf()))
+    let absolute = out
+        .canonicalize()
+        .unwrap_or_else(|_| std::path::absolute(out).unwrap_or_else(|_| out.to_path_buf()));
+    crate::transfer::simplify(absolute)
         .to_string_lossy()
         .into_owned()
 }
@@ -383,6 +385,16 @@ fn worker_script_cmd(worker: &WorkerConfig, args: &str) -> String {
         format!(r#"py -3 -X utf8 "%USERPROFILE%\.local\bin\render-worker.py" {args}"#)
     } else {
         format!("python3 ~/.local/bin/render-worker.py {args}")
+    }
+}
+
+/// The job file on the worker, to go inside double quotes. A shell expands
+/// `$HOME` there, but not `~`.
+fn remote_spec_path(os: &str, root: &str, job_id: &str, spec_name: &str) -> String {
+    if os.eq_ignore_ascii_case("windows") {
+        format!(r#"%USERPROFILE%\{root}\{job_id}\{spec_name}"#)
+    } else {
+        format!("$HOME/{root}/{job_id}/{spec_name}")
     }
 }
 
@@ -552,11 +564,7 @@ async fn submit_remote_worker(
         String::from_utf8_lossy(&send_out.stderr).trim()
     );
 
-    let spec_remote = if worker.os.eq_ignore_ascii_case("windows") {
-        format!(r#"%USERPROFILE%\{root}\{job_id}\{spec_name}"#)
-    } else {
-        format!("~/{remote_job_rel}/{spec_name}")
-    };
+    let spec_remote = remote_spec_path(&worker.os, root, job_id, &spec_name);
     let info = worker_json_call(
         worker,
         via,
@@ -652,7 +660,7 @@ fn submit_local(
     let out_dir = match &opts.out {
         Some(p) => {
             fs::create_dir_all(p)?;
-            p.canonicalize().unwrap_or_else(|_| p.clone())
+            crate::transfer::simplify(p.canonicalize().unwrap_or_else(|_| p.clone()))
         }
         None => {
             let p = work_dir.join("out");
@@ -1763,6 +1771,32 @@ fn round2(v: f64) -> f64 {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn result_paths_have_no_windows_prefix() {
+        let dir = tempfile::tempdir().unwrap();
+        fs::write(dir.path().join("a.png"), b"x").unwrap();
+        let out = absolute_out(dir.path());
+        assert!(
+            Path::new(&out).is_absolute() && !out.starts_with(r"\\?\"),
+            "{out}"
+        );
+        let files = collect_out_files(dir.path());
+        assert_eq!(files.len(), 1);
+        assert!(files[0].starts_with(&out), "{files:?}");
+    }
+
+    #[test]
+    fn job_file_path_expands_inside_quotes_on_every_worker() {
+        assert_eq!(
+            remote_spec_path("linux", "cl-renders", "job", "job.1.json"),
+            "$HOME/cl-renders/job/job.1.json"
+        );
+        assert_eq!(
+            remote_spec_path("windows", "cl-renders", "job", "job.1.json"),
+            r"%USERPROFILE%\cl-renders\job\job.1.json"
+        );
+    }
 
     #[test]
     fn worker_script_cmd_uses_platform_python_launcher() {

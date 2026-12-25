@@ -497,7 +497,7 @@ pub(super) fn collect_out_files(dir: &Path) -> Vec<String> {
             if p.is_dir() {
                 walk(&p, out);
             } else {
-                let abs = p.canonicalize().unwrap_or(p);
+                let abs = crate::transfer::simplify(p.canonicalize().unwrap_or(p));
                 out.push(abs.to_string_lossy().into_owned());
             }
         }
@@ -1002,7 +1002,7 @@ async fn run_local_task(
     let out_dir = match &opts.out {
         Some(p) => {
             std::fs::create_dir_all(p)?;
-            p.canonicalize().unwrap_or_else(|_| p.clone())
+            crate::transfer::simplify(p.canonicalize().unwrap_or_else(|_| p.clone()))
         }
         None => {
             let p = work_dir.join("out");
@@ -1693,9 +1693,7 @@ async fn run_remote_task(
         }
         out_files = collect_out_files(out_dir);
         abs_out_dir = Some(
-            out_dir
-                .canonicalize()
-                .unwrap_or_else(|_| out_dir.clone())
+            crate::transfer::simplify(out_dir.canonicalize().unwrap_or_else(|_| out_dir.clone()))
                 .to_string_lossy()
                 .into_owned(),
         );
