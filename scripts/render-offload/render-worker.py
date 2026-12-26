@@ -82,6 +82,8 @@ ACTIVE_JOBS_DIR = ALTERRA_DIR / "active-jobs"
 STAGING_ROOT = HOME / "cl-renders"
 SHARED_ROOT = STAGING_ROOT / "_shared"
 STATE_ROOT = STAGING_ROOT / "_runs"
+# Not named *.json, because every reader of STATE_ROOT treats those as run records.
+SETTLED_INDEX = STATE_ROOT / "settled-runs.index"
 RUBICON_RUNTIME = STAGING_ROOT / "rubicon-runtime"
 PY_SCI_DIR = HOME / ".local" / "share" / "render-offload" / "py-sci"
 DEFAULT_SCI_PACKAGES = [
@@ -592,20 +594,73 @@ def detect_renderers(env: dict[str, str]) -> dict[str, str | None]:
     return tools
 
 
-def read_queued_jobs() -> list[dict]:
-    if not STATE_ROOT.is_dir():
-        return []
-    queued: list[dict] = []
-    for f in STATE_ROOT.glob("*.json"):
+# Records known not to be queued: file name -> [mtime_ns, size]. Loaded from
+# SETTLED_INDEX once per process. A record is skipped only while both still match,
+# so a run that is queued again under the same id is always read. The index is only
+# a cache: if it is missing, damaged or out of date, the records are read instead.
+_settled: dict[str, list[int]] | None = None
+_settled_unsaved = 0
+SETTLED_SAVE_EVERY = 16
+# Two writes this close together could share an mtime on a coarse file system.
+SETTLED_MIN_AGE_NS = 3_000_000_000
+
+
+def load_settled_index() -> dict[str, list[int]]:
+    try:
+        data = json.loads(SETTLED_INDEX.read_text(encoding="utf-8"))
+    except (OSError, ValueError, RecursionError):
+        return {}
+    return data if isinstance(data, dict) else {}
+
+
+def save_settled_index(settled: dict[str, list[int]]) -> None:
+    """Replace the index in one step. Failure is harmless: a later run saves it."""
+    tmp = SETTLED_INDEX.with_name(f"{SETTLED_INDEX.name}.{os.getpid()}.tmp")
+    try:
+        tmp.write_text(json.dumps(settled, separators=(",", ":")), encoding="utf-8")
+        tmp.replace(SETTLED_INDEX)
+    except OSError:
         try:
-            data = json.loads(f.read_text(encoding="utf-8"))
+            tmp.unlink(missing_ok=True)
+        except OSError:
+            pass
+
+
+def read_queued_jobs() -> list[dict]:
+    global _settled, _settled_unsaved
+    try:
+        with os.scandir(STATE_ROOT) as it:
+            entries = [e for e in it if e.name.endswith(".json")]
+    except OSError:
+        return []
+    if _settled is None:
+        _settled = load_settled_index()
+    settled: dict[str, list[int]] = {}
+    newest_settled_ns = time.time_ns() - SETTLED_MIN_AGE_NS
+    queued: list[dict] = []
+    for entry in entries:
+        try:
+            # Taken before the read, so a record replaced in between is read again next time.
+            st = entry.stat()
+            key = [st.st_mtime_ns, st.st_size]
+            if _settled.get(entry.name) == key:
+                settled[entry.name] = key
+                continue
+            data = json.loads(Path(entry.path).read_text(encoding="utf-8"))
         except Exception:
             continue
         if data.get("status") != "queued":
+            if st.st_mtime_ns <= newest_settled_ns:
+                settled[entry.name] = key
+                _settled_unsaved += 1
             continue
         wpid = data.get("worker_pid")
         if isinstance(wpid, int) and is_pid_alive(wpid):
             queued.append(data)
+    _settled = settled
+    if _settled_unsaved >= SETTLED_SAVE_EVERY:
+        _settled_unsaved = 0
+        save_settled_index(settled)
     queued.sort(key=lambda r: r.get("queued_ms") or 0)
     return queued
 

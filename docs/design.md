@@ -1914,6 +1914,13 @@ installs as `~/.local/bin/render-worker.py` there.
   and `pool jobs` list result files with absolute paths. Local detached runs
   keep their state in `~/.cache/computer-link/pool-runs/`; a `queued` or
   `waiting` run whose supervisor process is gone is reported `lost`.
+- **Finding queued runs.** The worker looks for queued runs several times per
+  job and every 250 ms while it waits for a lane, and finished records stay in
+  `_runs/` until `prune` removes them. `_runs/settled-runs.index` remembers the
+  name, modified time and size of records that were read and are not queued, so
+  only new or changed records are opened. The records decide: one that changes,
+  such as a run queued again under the same id, is read again. The index can be
+  deleted at any time, and older worker scripts ignore it.
 - **Time limits.** `timeout_secs` in the spec is enforced by the worker itself
   (Job Object on Windows, process group on Unix), so the job ends even when
   the client is gone. `wait_lock` is the queue wait: 300 s for `run`, 86400 s
