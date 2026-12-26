@@ -1857,6 +1857,8 @@ name is left alone, both when registering and on `cl uninstall`.
   per-job memory caps (`systemd-run --user --scope -p MemoryMax=... -p MemorySwapMax=0`
   on Linux; `JOB_OBJECT_LIMIT_JOB_MEMORY` Job Objects on Windows) and coordinate
   through `~/.local/share/Alterra/heavy.lock` and `active-jobs/*.json`.
+  Between ticks it remembers which `_runs/*.json` files are finished (by name,
+  mtime and size), so it reads only new, changed and unfinished ones.
   `Request::PoolGuard` / `Reply::PoolGuard` (appended at the end of `src/proto.rs`)
   exposes live guard snapshots to `cl pool status`, `cl pool watch`, MCP
   `pool_status`/`pool_watch`, and the launcher's Agents view over authenticated
