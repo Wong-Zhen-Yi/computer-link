@@ -706,6 +706,19 @@ fn cargo_lock_busy(lock_path: &Path) -> bool {
 
 /// Detects whether another Cargo build of this repository is currently active.
 fn competing_cargo_build(repo: &Path) -> Option<String> {
+    if let Some(reason) = held_cargo_lock(repo) {
+        return Some(reason);
+    }
+    #[cfg(target_os = "linux")]
+    if let Some(reason) = linux_competing_build_in_proc(repo) {
+        return Some(reason);
+    }
+    None
+}
+
+/// The part of [`competing_cargo_build`] that depends only on `repo`, not on
+/// what else this computer is running.
+fn held_cargo_lock(repo: &Path) -> Option<String> {
     for lock_path in repo_cargo_lock_paths(repo) {
         if cargo_lock_busy(&lock_path) {
             return Some(format!(
@@ -713,10 +726,6 @@ fn competing_cargo_build(repo: &Path) -> Option<String> {
                 lock_path.display()
             ));
         }
-    }
-    #[cfg(target_os = "linux")]
-    if let Some(reason) = linux_competing_build_in_proc(repo) {
-        return Some(reason);
     }
     None
 }
@@ -3399,7 +3408,7 @@ mod tests {
         let repo = dir.path().join("repo");
         let target = repo.join("target");
         fs::create_dir_all(&target)?;
-        assert_eq!(competing_cargo_build(&repo), None);
+        assert_eq!(held_cargo_lock(&repo), None);
 
         // Cargo locks the profile directory, not the target directory.
         fs::create_dir_all(target.join("debug"))?;
@@ -3411,11 +3420,10 @@ mod tests {
             .truncate(false)
             .open(&lock_path)?;
         held.try_lock()?;
-        let why =
-            competing_cargo_build(&repo).expect("locked target/debug/.cargo-lock must be detected");
+        let why = held_cargo_lock(&repo).expect("locked target/debug/.cargo-lock must be detected");
         assert!(why.contains("cargo build"), "{why}");
         drop(held);
-        assert_eq!(competing_cargo_build(&repo), None);
+        assert_eq!(held_cargo_lock(&repo), None);
 
         // Linked worktree target/.cargo-lock is also detected.
         let wt = dir.path().join("wt1");
@@ -3442,9 +3450,9 @@ mod tests {
                     .join(".cargo-build-lock"),
             )?;
         wt_lock.try_lock()?;
-        assert!(competing_cargo_build(&repo).is_some());
+        assert!(held_cargo_lock(&repo).is_some());
         drop(wt_lock);
-        assert_eq!(competing_cargo_build(&repo), None);
+        assert_eq!(held_cargo_lock(&repo), None);
 
         // The updater's own build tree never counts as a competing build.
         let own = target.join("update").join("build").join("release-update");
@@ -3456,7 +3464,7 @@ mod tests {
             .truncate(false)
             .open(own.join(".cargo-lock"))?;
         own_lock.try_lock()?;
-        assert_eq!(competing_cargo_build(&repo), None);
+        assert_eq!(held_cargo_lock(&repo), None);
         drop(own_lock);
 
         assert!(is_rustc_compiling_this_crate(&[
