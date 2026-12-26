@@ -1746,7 +1746,9 @@ version in `_meta` receive `-32022` and the supported versions. Clients using
 requested version when supported and `2025-11-25` otherwise. Each `tools/call`
 runs on its own thread, so a long transfer doesn't hold up `ping` or `tools/list`.
 `notifications/cancelled` drops that call's future and sends no reply. Tool
-execution failures come back as `isError` results for the agent to read.
+execution failures come back as `isError` results for the agent to read. Tools that
+return JSON write it compactly (`Reply::json`), because agents pay for
+indentation in tokens. The CLI's `--json` output stays indented.
 
 `mcp/log.rs` appends every request and notification to `mcp-commands.jsonl`
 before acting on it, and its outcome before answering, so a call that hangs or
@@ -1861,10 +1863,16 @@ name is left alone, both when registering and on `cl uninstall`.
   per-job memory caps (`systemd-run --user --scope -p MemoryMax=... -p MemorySwapMax=0`
   on Linux; `JOB_OBJECT_LIMIT_JOB_MEMORY` Job Objects on Windows) and coordinate
   through `~/.local/share/Alterra/heavy.lock` and `active-jobs/*.json`.
+  Between ticks it remembers which `_runs/*.json` files are finished (by name,
+  mtime and size), so it reads only new, changed and unfinished ones.
   `Request::PoolGuard` / `Reply::PoolGuard` (appended at the end of `src/proto.rs`)
   exposes live guard snapshots to `cl pool status`, `cl pool watch`, MCP
   `pool_status`/`pool_watch`, and the launcher's Agents view over authenticated
   Tailscale QUIC.
+- `pool::gather_status` surveys only the devices of enabled, non-excluded workers,
+  at the same time as it asks those workers for their readings. The survey still
+  decides: a device it finds offline has its readings dropped, and one that only
+  it finds online is asked afterwards.
 
 ## Compute pool jobs
 

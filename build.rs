@@ -152,6 +152,17 @@ fn main() {
             info.display()
         );
     }
+    if std::env::var("CARGO_CFG_TARGET_OS").as_deref() == Ok("windows")
+        && std::env::var("CARGO_CFG_TARGET_ENV").as_deref() == Ok("msvc")
+    {
+        // Loading gio starts a GLib thread that scans the registry for app
+        // associations, which costs 1 to 2 s of CPU in every process. Only
+        // media code calls gio, so load it on the first call instead.
+        println!("cargo:rustc-link-arg=/DELAYLOAD:gio-2.0-0.dll");
+        println!("cargo:rustc-link-arg=delayimp.lib");
+        // Targets that don't import gio would warn that the flag is unused.
+        println!("cargo:rustc-link-arg=/IGNORE:4199");
+    }
     // Cargo sets PROFILE to `debug` for the dev and test profiles, and to
     // `release` for release and release-update.
     if std::env::var("PROFILE").as_deref() == Ok("debug") {

@@ -38,12 +38,15 @@ pub(super) async fn run(args: Args) -> Result<Reply> {
     if let Some(addr) = hosting_addr(device, port) {
         match client::request_launch(addr, args.program.clone(), args.args.clone()).await {
             Ok(()) => {
-                return Reply::ok(serde_json::to_string_pretty(&json!({
-                    "via": "computer_link",
-                    "device": device.name,
-                    "program": args.program,
-                    "args": args.args,
-                }))?);
+                return Reply::json(
+                    &json!({
+                        "via": "computer_link",
+                        "device": device.name,
+                        "program": args.program,
+                        "args": args.args,
+                    }),
+                    false,
+                );
             }
             Err(client::LaunchError::Unknown(e)) => bail!(
                 "{} may or may not have started {}: {e:#}. Check there before trying again.",
@@ -74,13 +77,16 @@ pub(super) async fn run(args: Args) -> Result<Reply> {
     if ssh_reply.failed {
         return Ok(ssh_reply);
     }
-    Reply::ok(serde_json::to_string_pretty(&json!({
-        "via": "ssh",
-        "device": device.name,
-        "program": args.program,
-        "args": args.args,
-        "ssh": serde_json::from_str::<serde_json::Value>(&ssh_reply.text).unwrap_or(json!(null)),
-    }))?)
+    Reply::json(
+        &json!({
+            "via": "ssh",
+            "device": device.name,
+            "program": args.program,
+            "args": args.args,
+            "ssh": serde_json::from_str::<serde_json::Value>(&ssh_reply.text).unwrap_or(json!(null)),
+        }),
+        false,
+    )
 }
 
 fn find_device<'a>(devices: &'a [client::Device], name: &str) -> Result<&'a client::Device> {

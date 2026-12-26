@@ -119,10 +119,7 @@ pub(super) async fn run(args: Args) -> Result<Reply> {
     if let Some(hint) = hint {
         answer["hint"] = hint.into();
     }
-    Ok(Reply {
-        text: serde_json::to_string_pretty(&answer)?,
-        failed: !status.is_some_and(|s| s.success()),
-    })
+    Reply::json(&answer, !status.is_some_and(|s| s.success()))
 }
 
 /// `cl run`: runs the command with this terminal's input and output, and

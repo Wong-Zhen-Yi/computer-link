@@ -1178,6 +1178,15 @@ pub fn devices_json(devices: Vec<Device>) -> serde_json::Value {
 /// one whether it is hosting. A device with a saved LAN pairing is also asked
 /// over the LAN when Tailscale can't reach it.
 pub async fn survey(port: u16) -> Result<Vec<Device>> {
+    survey_matching(port, |_| true).await
+}
+
+/// `survey`, but listing and asking only the devices whose short name
+/// `wanted` accepts.
+pub(crate) async fn survey_matching(
+    port: u16,
+    wanted: impl Fn(&str) -> bool,
+) -> Result<Vec<Device>> {
     let saved = tokio::task::spawn_blocking(saved::saved_hosts)
         .await
         .unwrap_or_default();
@@ -1195,6 +1204,7 @@ pub async fn survey(port: u16) -> Result<Vec<Device>> {
             peers.push(host.node());
         }
     }
+    peers.retain(|p| wanted(p.short_name()));
     peers.sort_by(|a, b| {
         b.online
             .cmp(&a.online)
