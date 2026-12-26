@@ -25,7 +25,7 @@ Use rustfmt’s four-space indentation, `snake_case` for Rust modules and functi
 
 ## Testing
 
-Use Rust’s built-in test harness. Give test functions descriptive `snake_case` names that state the expected behavior. Run `cargo test` for unit tests and Linux CLI integration tests in `tests/linux_cli.rs`. The CLI tests isolate home and XDG paths in temporary directories. See the README’s Tests section for the ignored desktop smoke tests that require a second host.
+Use Rust’s built-in test harness. Give test functions descriptive `snake_case` names that state the expected behavior. Don’t add tests that restate a constant or label, repeat what the compiler or a derive already guarantees, or check that something removed is still gone. Run `cargo test` for unit tests and Linux CLI integration tests in `tests/linux_cli.rs`. The CLI tests isolate home and XDG paths in temporary directories. See the README’s Tests section for the ignored desktop smoke tests that require a second host.
 
 ## Commits and Pull Requests
 

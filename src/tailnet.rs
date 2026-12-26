@@ -1441,18 +1441,24 @@ mod tests {
         let bin = std::path::Path::new("/bin/true");
         // Warm up signal/process driver once before measuring.
         run_command(bin, &[], Duration::from_secs(3)).await.unwrap();
-        let (before_total, before_eventfds) = count_fds();
-        for _ in 0..50 {
-            run_command(bin, &[], Duration::from_secs(3)).await.unwrap();
+        // Tests running beside this one open files too, so one noisy round
+        // proves nothing. A leak grows by 50 or more in every round.
+        let mut rounds = Vec::new();
+        for _ in 0..5 {
+            let (before_total, before_eventfds) = count_fds();
+            for _ in 0..50 {
+                run_command(bin, &[], Duration::from_secs(3)).await.unwrap();
+            }
+            let (after_total, after_eventfds) = count_fds();
+            let grown = (
+                after_total.saturating_sub(before_total),
+                after_eventfds.saturating_sub(before_eventfds),
+            );
+            if grown.0 < 16 && grown.1 < 8 {
+                return;
+            }
+            rounds.push(grown);
         }
-        let (after_total, after_eventfds) = count_fds();
-        assert!(
-            after_eventfds.saturating_sub(before_eventfds) < 8,
-            "eventfd count grew across 50 command runs: before={before_eventfds}, after={after_eventfds}"
-        );
-        assert!(
-            after_total.saturating_sub(before_total) < 16,
-            "fd count grew across 50 command runs: before={before_total}, after={after_total}"
-        );
+        panic!("(fds, eventfds) grew in every round of 50 commands: {rounds:?}");
     }
 }

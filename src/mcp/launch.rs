@@ -207,6 +207,7 @@ mod tests {
     fn ssh_launch_command_uses_interactive_task_only_for_explicit_launch_app() {
         let win = ssh_launch_command("windows", r"C:\Apps\demo.exe", &["--flag".into()]).unwrap();
         assert!(win.contains("schtasks /Create"), "{win}");
+        assert!(win.contains("/IT"), "{win}");
         assert!(win.contains("-WindowStyle Hidden"), "{win}");
         assert!(
             win.contains("Start-Process -FilePath 'C:\\Apps\\demo.exe'"),
@@ -219,13 +220,5 @@ mod tests {
         let cmd = ssh_launch_command("linux", "/usr/bin/xcalc", &[]).unwrap();
         assert!(cmd.contains("nohup"));
         assert!(cmd.contains("/usr/bin/xcalc"));
-    }
-
-    #[test]
-    fn windows_launch_uses_interactive_task() {
-        let cmd = ssh_launch_command("windows", r"C:\Windows\System32\notepad.exe", &[]).unwrap();
-        assert!(cmd.contains("schtasks"));
-        assert!(cmd.contains("/IT"));
-        assert!(cmd.contains("notepad.exe"));
     }
 }

@@ -652,13 +652,3 @@ impl Gui {
         }
     }
 }
-
-#[cfg(test)]
-mod tests {
-    use super::update_available_label;
-
-    #[test]
-    fn update_available_label_names_the_commit() {
-        assert_eq!(update_available_label("abc1234"), "Update to abc1234");
-    }
-}

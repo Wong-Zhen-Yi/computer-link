@@ -1574,7 +1574,6 @@ mod element_tests {
         )));
         let preview = super::host_preview(1280);
         assert!(preview.contains("framerate=1/1,pixel-aspect-ratio=1/1"));
-        assert!(!preview.contains("videorate"));
     }
 
     #[test]
@@ -1590,24 +1589,6 @@ mod element_tests {
         assert!(host.contains("! vulkanupload ! vulkanh264enc name=enc !"));
         let viewer = super::client_video("vulkanh264dec", Profile::Game);
         assert!(viewer.contains("! vulkanh264dec name=dec ! vulkandownload !"));
-    }
-
-    #[test]
-    fn work_and_game_encoder_settings_reflect_mode_and_path_headroom() {
-        let game_lan = super::EncoderSettings::new(Profile::Game, true);
-        let game_wan = super::EncoderSettings::new(Profile::Game, false);
-        let work_lan = super::EncoderSettings::new(Profile::Work, true);
-        let work_wan = super::EncoderSettings::new(Profile::Work, false);
-
-        assert_eq!(game_lan.initial_bitrate_kbps(), 45_000);
-        assert_eq!(game_lan.bitrate_kbps(), 120_000);
-        assert_eq!(game_wan.initial_bitrate_kbps(), 30_000);
-        assert_eq!(game_wan.bitrate_kbps(), 60_000);
-
-        assert_eq!(work_lan.initial_bitrate_kbps(), 50_000);
-        assert_eq!(work_lan.bitrate_kbps(), 100_000);
-        assert_eq!(work_wan.initial_bitrate_kbps(), 35_000);
-        assert_eq!(work_wan.bitrate_kbps(), 80_000);
     }
 
     fn prop<'a>(tuning: &'a super::EncoderTuning, name: &str) -> Option<&'a str> {
@@ -1817,8 +1798,6 @@ mod element_tests {
             super::Picture::default(),
         )?;
         let sink = pipe.get("sink")?;
-        assert_eq!(sink.property::<f64>("contrast"), 1.025);
-        assert_eq!(sink.property::<f64>("saturation"), 1.04);
 
         let strong = super::Picture {
             contrast: true,
@@ -2144,17 +2123,14 @@ mod tests {
     }
 
     #[test]
-    fn capabilities_round_trip_json_and_format_owned_strings() {
+    fn candidates_are_listed_by_friendly_name() {
         let caps = Capabilities {
             encoders: vec!["nvh264enc".into(), "x264enc".into()],
             decoders: vec!["nvh264dec".into(), "avdec_h264".into()],
             desktop_audio: true,
         };
-        let encoded = serde_json::to_string(&caps).unwrap();
-        let decoded: Capabilities = serde_json::from_str(&encoded).unwrap();
-        assert_eq!(decoded, caps);
         assert_eq!(
-            format_candidates(&decoded.encoders),
+            format_candidates(&caps.encoders),
             "NVIDIA NVENC (nvh264enc), x264 (software, x264enc)"
         );
     }

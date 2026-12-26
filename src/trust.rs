@@ -522,13 +522,37 @@ mod tests {
     #[test]
     fn pending_queue_deduplicates_and_caps_size() -> Result<()> {
         let dir = tempfile::tempdir()?;
-        for i in 0..(MAX_PENDING + 10) {
+        // Every request saves the file, so start with a full list.
+        update_in(dir.path(), |store| {
+            store.pending = (0..MAX_PENDING)
+                .map(|i| PendingDevice {
+                    node_id: format!("n-{i}"),
+                    device_name: format!("dev-{i}"),
+                    login: String::new(),
+                    last_seen: 0,
+                })
+                .rev()
+                .collect();
+            Ok(())
+        })?;
+        for i in MAX_PENDING..(MAX_PENDING + 3) {
             let p = peer(&format!("n-{i}"), &format!("dev-{i}"));
             assert_eq!(check_peer_in(dir.path(), &p)?, Decision::PendingApproval);
         }
         let store = read_from(dir.path())?;
         assert_eq!(store.pending.len(), MAX_PENDING);
-        assert_eq!(store.pending[0].node_id, format!("n-{}", MAX_PENDING + 9));
+        assert_eq!(store.pending[0].node_id, format!("n-{}", MAX_PENDING + 2));
+
+        // Asking again moves a device to the front instead of listing it twice.
+        let again = format!("n-{}", MAX_PENDING);
+        check_peer_in(dir.path(), &peer(&again, "renamed"))?;
+        let store = read_from(dir.path())?;
+        assert_eq!(store.pending.len(), MAX_PENDING);
+        assert_eq!(store.pending[0].node_id, again);
+        assert_eq!(
+            store.pending.iter().filter(|p| p.node_id == again).count(),
+            1
+        );
         Ok(())
     }
 
