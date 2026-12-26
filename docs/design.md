@@ -1207,7 +1207,9 @@ still refuses builds that are ahead of upstream. The plain `cl` steps:
      `cargo build --profile release-update --locked --bin computer-link` peak
      of 2,355 MiB single-process `rustc` working set (4,954 MiB working set /
      5,747 MiB private across the full dependency tree) so a no-swap host keeps
-     ~1.7 GiB of OS/SSH headroom. Background builds also cap `CARGO_BUILD_JOBS`
+     ~1.7 GiB of OS/SSH headroom. On Windows this is the smaller of free RAM
+     and free commit, since allocations fail there once commit runs out even
+     with RAM to spare. Background builds also cap `CARGO_BUILD_JOBS`
      when available RAM is below 8 GiB.
    - On Linux, `/proc/pressure/memory` must stay below `full avg10 >= 10%` and
      `some avg10 >= 25%`.
