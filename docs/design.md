@@ -1863,6 +1863,10 @@ name is left alone, both when registering and on `cl uninstall`.
   exposes live guard snapshots to `cl pool status`, `cl pool watch`, MCP
   `pool_status`/`pool_watch`, and the launcher's Agents view over authenticated
   Tailscale QUIC.
+- `pool::gather_status` surveys only the devices of enabled, non-excluded workers,
+  at the same time as it asks those workers for their readings. The survey still
+  decides: a device it finds offline has its readings dropped, and one that only
+  it finds online is asked afterwards.
 
 ## Compute pool jobs
 

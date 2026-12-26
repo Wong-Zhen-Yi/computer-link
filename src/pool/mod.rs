@@ -460,34 +460,9 @@ struct DeviceSurveyHint {
     can_wake: bool,
 }
 
-async fn probe_remote_node(worker: &WorkerConfig, hint: DeviceSurveyHint) -> NodeStatus {
-    if !hint.online {
-        return NodeStatus {
-            name: worker.name.clone(),
-            device: worker.device.clone(),
-            os: worker.os.clone(),
-            online: false,
-            hosting: hint.hosting,
-            commit: hint.commit,
-            route_path: hint.route_path,
-            can_wake: hint.can_wake,
-            cpu_count: 0,
-            ram_total_mib: None,
-            ram_free_mib: None,
-            busy: false,
-            cpu_busy: false,
-            cpu_slots_used: 0,
-            cpu_slots_total: worker.cpu_slots,
-            queued_jobs: 0,
-            active_jobs: Vec::new(),
-            gpu_name: None,
-            vram_free_mib: None,
-            vram_total_mib: None,
-            guard: None,
-            error: Some("offline".to_owned()),
-        };
-    }
-
+/// Asks `worker` for its readings. The survey fields (`hosting`, `commit`,
+/// `route_path`, `can_wake`) are left for `node_with_final_hint` to fill in.
+async fn probe_remote_node(worker: &WorkerConfig) -> NodeStatus {
     let port = crate::settings::Settings::read_cached()
         .map(|s| s.port)
         .unwrap_or(crate::proto::DEFAULT_PORT);
@@ -506,69 +481,29 @@ async fn probe_remote_node(worker: &WorkerConfig, hint: DeviceSurveyHint) -> Nod
     hide_window(&mut probe);
     probe
         .args(["run", "--via", "auto", &worker.device, &probe_cmd])
-        .stdin(Stdio::null());
+        .stdin(Stdio::null())
+        // A probe is dropped when the survey says the device is offline.
+        .kill_on_drop(true);
     let worker_fut = tokio::time::timeout(std::time::Duration::from_secs(12), probe.output());
     let (guard_res, res) = tokio::join!(guard_fut, worker_fut);
     let remote_guard = guard_res.ok();
 
     let Ok(Ok(output)) = res else {
         if let Some(gs) = remote_guard {
-            return node_from_guard(worker, hint, gs);
+            return node_from_guard(worker, gs);
         }
-        return NodeStatus {
-            name: worker.name.clone(),
-            device: worker.device.clone(),
-            os: worker.os.clone(),
-            online: false,
-            hosting: hint.hosting,
-            commit: hint.commit,
-            route_path: hint.route_path,
-            can_wake: hint.can_wake,
-            cpu_count: 0,
-            ram_total_mib: None,
-            ram_free_mib: None,
-            busy: false,
-            cpu_busy: false,
-            cpu_slots_used: 0,
-            cpu_slots_total: worker.cpu_slots,
-            queued_jobs: 0,
-            active_jobs: Vec::new(),
-            gpu_name: None,
-            vram_free_mib: None,
-            vram_total_mib: None,
-            guard: None,
-            error: Some("probe timed out or failed".to_owned()),
-        };
+        return node_without_readings(worker, false, Some("probe timed out or failed".to_owned()));
     };
 
     if !output.status.success() {
         if let Some(gs) = remote_guard {
-            return node_from_guard(worker, hint, gs);
+            return node_from_guard(worker, gs);
         }
-        return NodeStatus {
-            name: worker.name.clone(),
-            device: worker.device.clone(),
-            os: worker.os.clone(),
-            online: true,
-            hosting: hint.hosting,
-            commit: hint.commit,
-            route_path: hint.route_path,
-            can_wake: hint.can_wake,
-            cpu_count: 0,
-            ram_total_mib: None,
-            ram_free_mib: None,
-            busy: false,
-            cpu_busy: false,
-            cpu_slots_used: 0,
-            cpu_slots_total: worker.cpu_slots,
-            queued_jobs: 0,
-            active_jobs: Vec::new(),
-            gpu_name: None,
-            vram_free_mib: None,
-            vram_total_mib: None,
-            guard: None,
-            error: Some(String::from_utf8_lossy(&output.stderr).trim().to_owned()),
-        };
+        return node_without_readings(
+            worker,
+            true,
+            Some(String::from_utf8_lossy(&output.stderr).trim().to_owned()),
+        );
     }
 
     if let Ok(doc) = serde_json::from_slice::<serde_json::Value>(&output.stdout) {
@@ -603,10 +538,10 @@ async fn probe_remote_node(worker: &WorkerConfig, hint: DeviceSurveyHint) -> Nod
                 .unwrap_or(&worker.os)
                 .to_owned(),
             online: true,
-            hosting: hint.hosting,
-            commit: hint.commit,
-            route_path: hint.route_path,
-            can_wake: hint.can_wake,
+            hosting: None,
+            commit: None,
+            route_path: None,
+            can_wake: false,
             cpu_count: doc.get("cpu_count").and_then(|v| v.as_u64()).unwrap_or(0) as usize,
             ram_total_mib: doc
                 .get("ram_total_mib")
@@ -650,18 +585,22 @@ async fn probe_remote_node(worker: &WorkerConfig, hint: DeviceSurveyHint) -> Nod
     }
 
     if let Some(gs) = remote_guard {
-        return node_from_guard(worker, hint, gs);
+        return node_from_guard(worker, gs);
     }
 
+    node_without_readings(worker, true, None)
+}
+
+fn node_without_readings(worker: &WorkerConfig, online: bool, error: Option<String>) -> NodeStatus {
     NodeStatus {
         name: worker.name.clone(),
         device: worker.device.clone(),
         os: worker.os.clone(),
-        online: true,
-        hosting: hint.hosting,
-        commit: hint.commit,
-        route_path: hint.route_path,
-        can_wake: hint.can_wake,
+        online,
+        hosting: None,
+        commit: None,
+        route_path: None,
+        can_wake: false,
         cpu_count: 0,
         ram_total_mib: None,
         ram_free_mib: None,
@@ -675,15 +614,11 @@ async fn probe_remote_node(worker: &WorkerConfig, hint: DeviceSurveyHint) -> Nod
         vram_free_mib: None,
         vram_total_mib: None,
         guard: None,
-        error: None,
+        error,
     }
 }
 
-fn node_from_guard(
-    worker: &WorkerConfig,
-    hint: DeviceSurveyHint,
-    gs: guard::GuardSnapshot,
-) -> NodeStatus {
+fn node_from_guard(worker: &WorkerConfig, gs: guard::GuardSnapshot) -> NodeStatus {
     let active_jobs: Vec<String> = gs
         .running
         .iter()
@@ -695,10 +630,10 @@ fn node_from_guard(
         device: worker.device.clone(),
         os: gs.os.clone(),
         online: true,
-        hosting: hint.hosting,
-        commit: hint.commit,
-        route_path: hint.route_path,
-        can_wake: hint.can_wake,
+        hosting: None,
+        commit: None,
+        route_path: None,
+        can_wake: false,
         cpu_count: 0,
         ram_total_mib: gs.ram_total_mib,
         ram_free_mib: gs.ram_free_mib,
@@ -716,10 +651,101 @@ fn node_from_guard(
     }
 }
 
+/// Runs `probe` while the survey is still working out the final hint.
+///
+/// `start_early` is what the device looked like before the survey. The final
+/// hint decides: an offline device drops the probe or its result, and a
+/// device that only the survey found online is probed then.
+async fn node_with_final_hint(
+    worker: &WorkerConfig,
+    start_early: bool,
+    final_hint: impl Future<Output = DeviceSurveyHint>,
+    probe: impl Future<Output = NodeStatus>,
+) -> NodeStatus {
+    tokio::pin!(final_hint, probe);
+    let mut early = None;
+    let hint = tokio::select! {
+        hint = &mut final_hint => hint,
+        node = &mut probe, if start_early => {
+            early = Some(node);
+            final_hint.await
+        }
+    };
+    let node = if !hint.online {
+        node_without_readings(worker, false, Some("offline".to_owned()))
+    } else if let Some(node) = early {
+        node
+    } else {
+        probe.await
+    };
+    NodeStatus {
+        hosting: hint.hosting,
+        commit: hint.commit,
+        route_path: hint.route_path,
+        can_wake: hint.can_wake,
+        ..node
+    }
+}
+
+/// The key hints are stored under: the device's short name in lower case.
+fn hint_key(name: &str) -> String {
+    name.split('.').next().unwrap_or(name).to_ascii_lowercase()
+}
+
+/// Workers that `pool status` reports on.
+fn status_workers(cfg: &PoolConfig) -> Vec<WorkerConfig> {
+    cfg.workers
+        .iter()
+        .filter(|w| w.enabled && !cfg.is_excluded(&w.name))
+        .cloned()
+        .collect()
+}
+
+/// Whether the survey entry `name` is the device of one of `workers`.
+fn is_worker_device(workers: &[WorkerConfig], name: &str) -> bool {
+    let key = hint_key(name);
+    workers.iter().any(|w| w.device.to_ascii_lowercase() == key)
+}
+
+/// Puts the survey's answers over the hints from `tailscale status`. When two
+/// devices share a short name, the later one wins. `can_wake` gets the hint
+/// key and the device name.
+fn merge_survey(
+    hints: &mut HashMap<String, DeviceSurveyHint>,
+    devices: Vec<crate::client::Device>,
+    can_wake: impl Fn(&str, &str) -> bool,
+) {
+    for d in devices {
+        let key = hint_key(&d.name);
+        let hint = hints.entry(key.clone()).or_default();
+        hint.online = d.path != "offline";
+        hint.hosting = d.app.as_deref().map(|a| a.starts_with("hosting"));
+        hint.commit = d
+            .commit
+            .as_deref()
+            .map(|c| crate::update::short(c).to_owned());
+        hint.route_path = Some(d.path);
+        if !hint.can_wake {
+            hint.can_wake = can_wake(&key, &d.name);
+        }
+    }
+}
+
+fn hint_for(hints: &HashMap<String, DeviceSurveyHint>, worker: &WorkerConfig) -> DeviceSurveyHint {
+    hints
+        .get(&worker.device.to_ascii_lowercase())
+        .cloned()
+        .unwrap_or_else(|| DeviceSurveyHint {
+            online: true,
+            can_wake: crate::settings::find_saved_wake(&[&worker.device, &worker.name]).is_some(),
+            ..Default::default()
+        })
+}
+
 pub async fn gather_status(cfg: &PoolConfig) -> PoolStatus {
     let local = probe_local_node(cfg);
     let mut hints: HashMap<String, DeviceSurveyHint> = HashMap::new();
-    let ts_ids: HashMap<String, (String, String)> = match tailnet::status().await {
+    let ts_ids: HashMap<String, String> = match tailnet::status().await {
         Ok(st) => {
             let mut ids = HashMap::new();
             for n in st.hosts() {
@@ -736,58 +762,45 @@ pub async fn gather_status(cfg: &PoolConfig) -> PoolStatus {
                         can_wake,
                     },
                 );
-                ids.insert(short, (n.id.clone(), n.dns().to_owned()));
+                ids.insert(short, n.id.clone());
             }
             ids
         }
         Err(_) => HashMap::new(),
     };
-    if let Ok(devices) = crate::client::survey(crate::proto::DEFAULT_PORT).await {
-        for d in devices {
-            let short = d
-                .name
-                .split('.')
-                .next()
-                .unwrap_or(&d.name)
-                .to_ascii_lowercase();
-            let entry = hints
-                .entry(short.clone())
-                .or_insert_with(|| DeviceSurveyHint {
-                    online: d.path != "offline",
-                    ..Default::default()
-                });
-            entry.online = d.path != "offline";
-            entry.hosting = d.app.as_deref().map(|a| a.starts_with("hosting"));
-            entry.commit = d
-                .commit
-                .as_deref()
-                .map(|c| crate::update::short(c).to_owned());
-            entry.route_path = Some(d.path);
-            if !entry.can_wake {
-                let extra_id = ts_ids.get(&short).map(|(id, _)| id.as_str()).unwrap_or("");
-                entry.can_wake =
-                    crate::settings::find_saved_wake(&[extra_id, &d.name, &short]).is_some();
-            }
-        }
+
+    let workers = status_workers(cfg);
+    let mut set = tokio::task::JoinSet::new();
+    let mut waiting = Vec::new();
+    for worker in &workers {
+        let w = worker.clone();
+        let start_early = hint_for(&hints, worker).online;
+        let (tx, rx) = tokio::sync::oneshot::channel();
+        waiting.push((worker, tx));
+        set.spawn(async move {
+            // The sender is dropped only when the whole call is.
+            let final_hint = async { rx.await.unwrap_or_default() };
+            node_with_final_hint(&w, start_early, final_hint, probe_remote_node(&w)).await
+        });
     }
 
-    let mut set = tokio::task::JoinSet::new();
-    for worker in cfg
-        .workers
-        .iter()
-        .filter(|w| w.enabled && !cfg.is_excluded(&w.name))
+    // Only the workers' devices: one that is online but not hosting takes the
+    // survey's full timeout to answer.
+    if !workers.is_empty()
+        && let Ok(devices) = crate::client::survey_matching(crate::proto::DEFAULT_PORT, |name| {
+            is_worker_device(&workers, name)
+        })
+        .await
     {
-        let w = worker.clone();
-        let hint = hints
-            .get(&w.device.to_ascii_lowercase())
-            .cloned()
-            .unwrap_or_else(|| DeviceSurveyHint {
-                online: true,
-                can_wake: crate::settings::find_saved_wake(&[&w.device, &w.name]).is_some(),
-                ..Default::default()
-            });
-        set.spawn(async move { probe_remote_node(&w, hint).await });
+        merge_survey(&mut hints, devices, |key, name| {
+            let id = ts_ids.get(key).map(String::as_str).unwrap_or("");
+            crate::settings::find_saved_wake(&[id, name, key]).is_some()
+        });
     }
+    for (worker, tx) in waiting {
+        let _ = tx.send(hint_for(&hints, worker));
+    }
+
     let mut remotes = Vec::new();
     while let Some(Ok(node)) = set.join_next().await {
         remotes.push(node);
@@ -1613,6 +1626,7 @@ fn cmd_config(exclude: Option<String>, include: Option<String>, as_json: bool) -
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::client::Device;
 
     #[test]
     fn detects_held_heavy_lock_file() -> Result<()> {
@@ -1634,5 +1648,153 @@ mod tests {
         drop(holder);
         assert!(!is_lock_file_busy(&lock_path));
         Ok(())
+    }
+
+    fn worker(name: &str, device: &str) -> WorkerConfig {
+        serde_json::from_value(serde_json::json!({ "name": name, "device": device })).unwrap()
+    }
+
+    fn device(name: &str, path: &str, app: Option<&str>, commit: Option<&str>) -> Device {
+        Device {
+            name: name.into(),
+            os: "linux".into(),
+            address: None,
+            online: path != "offline",
+            path: path.into(),
+            app: app.map(str::to_owned),
+            commit: commit.map(str::to_owned),
+        }
+    }
+
+    fn hint(online: bool) -> DeviceSurveyHint {
+        DeviceSurveyHint {
+            online,
+            hosting: Some(true),
+            commit: Some("abc".into()),
+            route_path: Some("direct".into()),
+            can_wake: true,
+        }
+    }
+
+    fn assert_has_hint(node: &NodeStatus) {
+        assert_eq!(node.hosting, Some(true));
+        assert_eq!(node.commit.as_deref(), Some("abc"));
+        assert_eq!(node.route_path.as_deref(), Some("direct"));
+        assert!(node.can_wake);
+    }
+
+    #[test]
+    fn only_enabled_and_included_workers_are_surveyed() {
+        let mut off = worker("off", "off-pc");
+        off.enabled = false;
+        let cfg = PoolConfig {
+            excluded: vec!["Skipped".into()],
+            workers: vec![worker("main", "Work-PC"), off, worker("skipped", "skip-pc")],
+            ..serde_json::from_str("{}").unwrap()
+        };
+        let workers = status_workers(&cfg);
+        assert!(is_worker_device(&workers, "work-pc"));
+        assert!(is_worker_device(&workers, "WORK-PC.local"));
+        for name in ["off-pc", "skip-pc", "main", "work-pc-2", "laptop"] {
+            assert!(!is_worker_device(&workers, name), "{name}");
+        }
+    }
+
+    #[test]
+    fn survey_answers_replace_the_status_hints() {
+        let mut hints = HashMap::from([
+            ("a".to_owned(), hint(true)),
+            ("untouched".to_owned(), hint(true)),
+        ]);
+        merge_survey(
+            &mut hints,
+            vec![
+                device("A", "offline", None, None),
+                device(
+                    "lan-only",
+                    "offline",
+                    Some("hosting, ready (LAN only)"),
+                    None,
+                ),
+                device("idle", "direct", Some("not hosting"), None),
+            ],
+            |key, _| key == "idle",
+        );
+        let a = &hints["a"];
+        assert!(!a.online && a.can_wake);
+        assert_eq!((a.hosting, a.commit.as_deref()), (None, None));
+        assert_eq!(a.route_path.as_deref(), Some("offline"));
+        assert!(!hints["lan-only"].online);
+        assert_eq!(hints["lan-only"].hosting, Some(true));
+        assert!(hints["idle"].online && hints["idle"].can_wake);
+        assert_eq!(hints["idle"].hosting, Some(false));
+        assert_eq!(hints["untouched"].commit.as_deref(), Some("abc"));
+    }
+
+    #[test]
+    fn the_last_survey_entry_wins_for_a_shared_short_name() {
+        let mut hints = HashMap::new();
+        merge_survey(
+            &mut hints,
+            vec![
+                device("pc", "direct", Some("hosting, ready"), Some("1111111")),
+                device("pc", "offline", None, None),
+            ],
+            |_, _| false,
+        );
+        assert!(!hints["pc"].online);
+        assert_eq!(hints["pc"].hosting, None);
+        assert_eq!(hints["pc"].commit, None);
+    }
+
+    #[tokio::test]
+    async fn an_early_probe_result_gets_the_final_hint() {
+        let w = worker("a", "a");
+        let (tx, rx) = tokio::sync::oneshot::channel();
+        // The survey only answers after the probe has finished.
+        let probe = async {
+            tx.send(hint(true)).ok().unwrap();
+            node_from_guard(&w, guard::local_snapshot())
+        };
+        let node = node_with_final_hint(&w, true, async { rx.await.unwrap() }, probe).await;
+        assert!(node.online && node.guard.is_some());
+        assert_has_hint(&node);
+    }
+
+    #[tokio::test]
+    async fn a_device_the_survey_finds_offline_drops_its_probe() {
+        let w = worker("a", "a");
+        // Finished before the survey.
+        let (tx, rx) = tokio::sync::oneshot::channel();
+        let probe = async {
+            tx.send(hint(false)).ok().unwrap();
+            node_without_readings(&w, true, None)
+        };
+        let node = node_with_final_hint(&w, true, async { rx.await.unwrap() }, probe).await;
+        assert!(!node.online);
+        assert_eq!(node.error.as_deref(), Some("offline"));
+        assert_has_hint(&node);
+        // Still running when the survey ends.
+        let node =
+            node_with_final_hint(&w, true, async { hint(false) }, std::future::pending()).await;
+        assert_eq!(node.error.as_deref(), Some("offline"));
+    }
+
+    #[tokio::test]
+    async fn a_device_only_the_survey_finds_online_is_probed_after_it() {
+        let w = worker("a", "a");
+        let surveyed = std::cell::Cell::new(false);
+        let final_hint = async {
+            tokio::task::yield_now().await;
+            surveyed.set(true);
+            hint(true)
+        };
+        let probe = async {
+            assert!(surveyed.get(), "probed before the survey");
+            node_without_readings(&w, true, None)
+        };
+        let node = node_with_final_hint(&w, false, final_hint, probe).await;
+        assert!(node.online);
+        assert_has_hint(&node);
     }
 }
