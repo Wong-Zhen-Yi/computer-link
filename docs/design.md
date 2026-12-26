@@ -1139,6 +1139,10 @@ It reads `CARGO_MANIFEST_DIR` at runtime (not `env!`), so a
 build-script binary cargo reused from another package path still records the
 checkout being built. It reruns when `HEAD`, the branch ref, or the updater's
 `.computer-link-commit` stamp changes, so local edits don't trigger a rebuild.
+Debug builds (`cargo test`, `cargo clippy`, `cargo build` without `--release`)
+skip all of this and call themselves `(debug build)`: rerunning the script
+recompiles the whole crate, which would make every commit cost a full rebuild.
+They can't update themselves, and other computers show no commit for them.
 A build without `COMPUTER_LINK_COMMIT` can never update itself, so when `git`
 can't run it reads `HEAD`, the loose ref or `packed-refs` from `.git` itself
 (following a worktree's `gitdir:` and `commondir`). If that fails too it prints
