@@ -1075,6 +1075,14 @@ impl Reply {
             failed: false,
         })
     }
+
+    /// Answers with compact JSON: agents pay for indentation in tokens.
+    fn json(value: &impl serde::Serialize, failed: bool) -> Result<Self> {
+        Ok(Self {
+            text: serde_json::to_string(value)?,
+            failed,
+        })
+    }
 }
 
 /// Parses a tool's arguments and runs it.
@@ -1117,8 +1125,7 @@ async fn list_devices(args: PortArgs) -> Result<Reply> {
     if devices.is_empty() {
         return Reply::ok("No other devices of yours are on the tailnet.");
     }
-    let text = serde_json::to_string_pretty(&client::devices_json(devices))?;
-    Reply::ok(text)
+    Reply::json(&client::devices_json(devices), false)
 }
 
 #[derive(Deserialize)]
@@ -1132,7 +1139,7 @@ struct ListMonitorsArgs {
 async fn list_monitors(args: ListMonitorsArgs) -> Result<Reply> {
     let port = check_port(args.port)?;
     let snap = monitors::snapshot(args.device.as_deref(), port).await?;
-    Reply::ok(serde_json::to_string_pretty(&snap.to_json())?)
+    Reply::json(&snap.to_json(), false)
 }
 
 #[derive(Deserialize)]
@@ -1680,13 +1687,16 @@ async fn wake_device(args: WakeArgs) -> Result<Reply> {
         }
     }
 
-    Reply::ok(serde_json::to_string_pretty(&json!({
-        "device": device_name,
-        "mac": mac_str,
-        "via": relay,
-        "message": message,
-        "online": online,
-    }))?)
+    Reply::json(
+        &json!({
+            "device": device_name,
+            "mac": mac_str,
+            "via": relay,
+            "message": message,
+            "online": online,
+        }),
+        false,
+    )
 }
 
 #[derive(Deserialize)]
@@ -1863,14 +1873,14 @@ struct PoolPipelineToolArgs {
 async fn pool_status_tool(_args: NoArgs) -> Result<Reply> {
     let cfg = pool::PoolConfig::load()?;
     let status = pool::gather_status(&cfg).await;
-    Reply::ok(serde_json::to_string_pretty(&status)?)
+    Reply::json(&status, false)
 }
 
 async fn pool_watch_tool(args: PoolWatchToolArgs) -> Result<Reply> {
     let cfg = pool::PoolConfig::load()?;
     let timeout = Duration::from_secs(args.timeout_seconds.unwrap_or(120).clamp(1, 540));
     let alert = pool::guard::watch_alerts(&cfg, timeout).await;
-    Reply::ok(serde_json::to_string_pretty(&alert)?)
+    Reply::json(&alert, false)
 }
 
 async fn pool_run_tool(args: PoolRunToolArgs) -> Result<Reply> {
@@ -1919,10 +1929,7 @@ async fn pool_run_tool(args: PoolRunToolArgs) -> Result<Reply> {
         command: args.command,
     };
     let rep = pool::exec::run_single(&cfg, opts).await?;
-    Ok(Reply {
-        text: serde_json::to_string_pretty(&rep)?,
-        failed: rep.exit_code != 0,
-    })
+    Reply::json(&rep, rep.exit_code != 0)
 }
 
 async fn pool_submit_tool(args: PoolSubmitToolArgs) -> Result<Reply> {
@@ -1971,13 +1978,13 @@ async fn pool_submit_tool(args: PoolSubmitToolArgs) -> Result<Reply> {
         command: args.command,
     };
     let rep = pool::jobs::submit(&cfg, opts).await?;
-    Reply::ok(serde_json::to_string_pretty(&rep)?)
+    Reply::json(&rep, false)
 }
 
 async fn pool_jobs_tool(args: PoolJobsToolArgs) -> Result<Reply> {
     let cfg = pool::PoolConfig::load()?;
     let rep = pool::jobs::list_jobs(&cfg, args.limit.unwrap_or(20)).await?;
-    Reply::ok(serde_json::to_string_pretty(&rep)?)
+    Reply::json(&rep, false)
 }
 
 async fn pool_logs_tool(args: PoolLogsToolArgs) -> Result<Reply> {
@@ -1989,7 +1996,7 @@ async fn pool_logs_tool(args: PoolLogsToolArgs) -> Result<Reply> {
         args.tail.unwrap_or(80).clamp(1, 1000),
     )
     .await?;
-    Reply::ok(serde_json::to_string_pretty(&rep)?)
+    Reply::json(&rep, false)
 }
 
 async fn pool_wait_tool(args: PoolWaitToolArgs) -> Result<Reply> {
@@ -2011,19 +2018,13 @@ async fn pool_wait_tool(args: PoolWaitToolArgs) -> Result<Reply> {
     )
     .await?;
     let failed = !rep.timed_out && rep.exit_code != Some(0);
-    Ok(Reply {
-        text: serde_json::to_string_pretty(&rep)?,
-        failed,
-    })
+    Reply::json(&rep, failed)
 }
 
 async fn pool_cancel_tool(args: PoolCancelToolArgs) -> Result<Reply> {
     let cfg = pool::PoolConfig::load()?;
     let rep = pool::jobs::cancel_job(&cfg, &args.target).await?;
-    Ok(Reply {
-        text: serde_json::to_string_pretty(&rep)?,
-        failed: rep.canceled.is_empty() || rep.ambiguous,
-    })
+    Reply::json(&rep, rep.canceled.is_empty() || rep.ambiguous)
 }
 
 async fn pool_map_tool(args: PoolMapToolArgs) -> Result<Reply> {
@@ -2074,10 +2075,7 @@ async fn pool_map_tool(args: PoolMapToolArgs) -> Result<Reply> {
         command: args.command,
     };
     let rep = pool::exec::run_map(&cfg, opts).await?;
-    Ok(Reply {
-        text: serde_json::to_string_pretty(&rep)?,
-        failed: !rep.ok,
-    })
+    Reply::json(&rep, !rep.ok)
 }
 
 async fn pool_pipeline_tool(args: PoolPipelineToolArgs) -> Result<Reply> {
@@ -2089,10 +2087,7 @@ async fn pool_pipeline_tool(args: PoolPipelineToolArgs) -> Result<Reply> {
     let spec: pool::dag::PipelineSpec =
         serde_json::from_value(args.pipeline).context("invalid pipeline specification")?;
     let rep = pool::dag::run_pipeline(&cfg, spec, args.dry_run, via, true).await?;
-    Ok(Reply {
-        text: serde_json::to_string_pretty(&rep)?,
-        failed: !rep.ok,
-    })
+    Reply::json(&rep, !rep.ok)
 }
 
 /// Whether `path` is Computer Link, for telling its agent registration
@@ -2133,6 +2128,22 @@ mod tests {
 
     fn request(id: Value, method: &str, params: Value) -> Value {
         json!({ "jsonrpc": "2.0", "id": id, "method": method, "params": params })
+    }
+
+    #[test]
+    fn json_replies_are_compact_and_keep_every_field() {
+        let value = json!({
+            "name": "two\nlines",
+            "missing": null,
+            "empty": [],
+            "nested": { "list": [1, { "a": true }] },
+        });
+        for failed in [false, true] {
+            let reply = Reply::json(&value, failed).unwrap();
+            assert_eq!(serde_json::from_str::<Value>(&reply.text).unwrap(), value);
+            assert!(!reply.text.contains('\n'), "{}", reply.text);
+            assert_eq!(reply.failed, failed);
+        }
     }
 
     #[test]

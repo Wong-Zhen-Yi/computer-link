@@ -1742,7 +1742,9 @@ version in `_meta` receive `-32022` and the supported versions. Clients using
 requested version when supported and `2025-11-25` otherwise. Each `tools/call`
 runs on its own thread, so a long transfer doesn't hold up `ping` or `tools/list`.
 `notifications/cancelled` drops that call's future and sends no reply. Tool
-execution failures come back as `isError` results for the agent to read.
+execution failures come back as `isError` results for the agent to read. Tools that
+return JSON write it compactly (`Reply::json`), because agents pay for
+indentation in tokens. The CLI's `--json` output stays indented.
 
 `mcp/log.rs` appends every request and notification to `mcp-commands.jsonl`
 before acting on it, and its outcome before answering, so a call that hangs or
