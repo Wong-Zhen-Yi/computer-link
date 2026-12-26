@@ -297,7 +297,10 @@ to sample capture intervals without recording screen contents.
   disable QUIC PMTUD so packets stay at 1200 bytes inside WireGuard's 1280-byte
   MTU without blackholed probes or fragmentation, while direct LAN connections
   accept with a LAN-tuned server config that keeps PMTUD enabled for full
-  Ethernet/Wi-Fi frames. Each video frame's 9-byte stream prefix, frame header,
+  Ethernet/Wi-Fi frames. LAN connections also assume a 30 ms round trip until they
+  measure one (`net::LAN_INITIAL_RTT`; Quinn's default is 333 ms, which
+  Tailscale keeps), so a lost handshake packet is sent again after about 0.1 s
+  instead of 1 s. Each video frame's 9-byte stream prefix, frame header,
   and payload are handed to Quinn in a single chunked write. A stream
   per frame lets the host cancel a frame that is no longer worth sending:
   `reset` drops whatever of it is still queued in Quinn and stops
