@@ -14,6 +14,7 @@
 //! - Never modifies OS swap or system settings.
 
 use std::collections::{HashMap, HashSet, VecDeque};
+use std::ffi::OsString;
 use std::fs::{self, File, OpenOptions};
 use std::io::Write;
 use std::path::{Path, PathBuf};
@@ -837,7 +838,66 @@ struct WorkerRunState {
     queued_ms: u64,
 }
 
-fn read_waiting_jobs(live_pids: &HashSet<u32>) -> (Vec<WaitingJobInfo>, HashSet<u32>) {
+/// Finished run files by name, with the mtime and size they had when read.
+type FinishedRuns = HashMap<OsString, (SystemTime, u64)>;
+
+/// Reads the queued runs in render-worker.py's state folder, skipping files in
+/// `finished` that have not changed since they were read.
+///
+/// The folder keeps every past run, so nearly all of its files are finished.
+/// The same run ID can be queued again, so a name alone never proves that a
+/// run is still finished.
+fn read_queued_runs(runs_dir: &Path, finished: &mut FinishedRuns) -> Vec<WorkerRunState> {
+    let mut queued = Vec::new();
+    let Ok(entries) = fs::read_dir(runs_dir) else {
+        return queued;
+    };
+    // Holds only names still in the folder, so deleted runs drop out.
+    let mut still_finished = FinishedRuns::with_capacity(finished.len());
+    for entry in entries.flatten() {
+        let path = entry.path();
+        if path.extension().and_then(|s| s.to_str()) != Some("json") {
+            continue;
+        }
+        let name = entry.file_name();
+        // Taken before the read: if the file is replaced in between, the next
+        // tick sees a different stamp and reads it again. A link's own stamp
+        // says nothing about its target, so only regular files count.
+        let stamp = entry
+            .metadata()
+            .ok()
+            .filter(|meta| meta.is_file())
+            .and_then(|meta| Some((meta.modified().ok()?, meta.len())));
+        if let Some(stamp) = stamp
+            && finished.get(&name) == Some(&stamp)
+        {
+            still_finished.insert(name, stamp);
+            continue;
+        }
+        let Ok(bytes) = fs::read(&path) else {
+            continue;
+        };
+        let Ok(run) = serde_json::from_slice::<WorkerRunState>(&bytes) else {
+            continue;
+        };
+        match run.status.as_str() {
+            "queued" => queued.push(run),
+            "done" | "failed" | "canceled" | "timed_out" => {
+                if let Some(stamp) = stamp {
+                    still_finished.insert(name, stamp);
+                }
+            }
+            _ => {}
+        }
+    }
+    *finished = still_finished;
+    queued
+}
+
+fn read_waiting_jobs(
+    live_pids: &HashSet<u32>,
+    finished_runs: &mut FinishedRuns,
+) -> (Vec<WaitingJobInfo>, HashSet<u32>) {
     let mut out = Vec::new();
     let mut seen_ids = HashSet::new();
     let mut waiting_pids = HashSet::new();
@@ -887,61 +947,49 @@ fn read_waiting_jobs(live_pids: &HashSet<u32>) -> (Vec<WaitingJobInfo>, HashSet<
         && let Some(home) = home_dir()
     {
         let runs_dir = home.join("cl-renders").join("_runs");
-        if let Ok(entries) = fs::read_dir(&runs_dir) {
-            for entry in entries.flatten() {
-                let path = entry.path();
-                if path.extension().and_then(|s| s.to_str()) != Some("json") {
-                    continue;
-                }
-                let Ok(bytes) = fs::read(&path) else {
-                    continue;
-                };
-                let Ok(st) = serde_json::from_slice::<WorkerRunState>(&bytes) else {
-                    continue;
-                };
-                if st.status != "queued" || seen_ids.contains(&st.run_id) {
-                    continue;
-                }
-                let Some(wp) = st.worker_pid.filter(|&p| p > 1 && live_pids.contains(&p)) else {
-                    continue;
-                };
-                waiting_pids.insert(wp);
-                seen_ids.insert(st.run_id.clone());
-                let whole_gpu = st.whole_gpu;
-                let reserved_ram_mib = st.reserved_ram_mib.unwrap_or_else(|| {
-                    match st.kind.to_ascii_lowercase().as_str() {
-                        "unreal" => 6144,
-                        "render" | "blender" | "bake" | "build" => 2560,
-                        _ => 1024,
-                    }
-                });
-                let reserved_vram_mib = st.reserved_vram_mib.unwrap_or_else(|| {
-                    if whole_gpu {
-                        7500
-                    } else if st.kind.eq_ignore_ascii_case("unreal") {
-                        4000
-                    } else if matches!(
-                        st.kind.to_ascii_lowercase().as_str(),
-                        "render" | "blender" | "bake"
-                    ) {
-                        3500
-                    } else {
-                        0
-                    }
-                });
-                out.push(WaitingJobInfo {
-                    run_id: st.run_id,
-                    job: st.job,
-                    owner: st.owner.unwrap_or_else(|| "render-offload".to_owned()),
-                    priority: st.priority.unwrap_or(50),
-                    kind: st.kind,
-                    reserved_ram_mib,
-                    reserved_vram_mib,
-                    whole_gpu,
-                    reason: "queued for worker lane".to_owned(),
-                    queued_ms: st.queued_ms,
-                });
+        for st in read_queued_runs(&runs_dir, finished_runs) {
+            if seen_ids.contains(&st.run_id) {
+                continue;
             }
+            let Some(wp) = st.worker_pid.filter(|&p| p > 1 && live_pids.contains(&p)) else {
+                continue;
+            };
+            waiting_pids.insert(wp);
+            seen_ids.insert(st.run_id.clone());
+            let whole_gpu = st.whole_gpu;
+            let reserved_ram_mib = st.reserved_ram_mib.unwrap_or_else(|| {
+                match st.kind.to_ascii_lowercase().as_str() {
+                    "unreal" => 6144,
+                    "render" | "blender" | "bake" | "build" => 2560,
+                    _ => 1024,
+                }
+            });
+            let reserved_vram_mib = st.reserved_vram_mib.unwrap_or_else(|| {
+                if whole_gpu {
+                    7500
+                } else if st.kind.eq_ignore_ascii_case("unreal") {
+                    4000
+                } else if matches!(
+                    st.kind.to_ascii_lowercase().as_str(),
+                    "render" | "blender" | "bake"
+                ) {
+                    3500
+                } else {
+                    0
+                }
+            });
+            out.push(WaitingJobInfo {
+                run_id: st.run_id,
+                job: st.job,
+                owner: st.owner.unwrap_or_else(|| "render-offload".to_owned()),
+                priority: st.priority.unwrap_or(50),
+                kind: st.kind,
+                reserved_ram_mib,
+                reserved_vram_mib,
+                whole_gpu,
+                reason: "queued for worker lane".to_owned(),
+                queued_ms: st.queued_ms,
+            });
         }
     }
 
@@ -1286,6 +1334,7 @@ pub struct GuardMonitor {
     gpu_cache: Option<(Instant, GpuSample)>,
     last_written_summary: Option<(GuardState, bool, usize, usize, u64, Option<u64>)>,
     last_write_at: Option<Instant>,
+    finished_runs: FinishedRuns,
 }
 
 impl GuardMonitor {
@@ -1305,6 +1354,7 @@ impl GuardMonitor {
             gpu_cache: None,
             last_written_summary: None,
             last_write_at: None,
+            finished_runs: FinishedRuns::new(),
         }
     }
 
@@ -1589,7 +1639,7 @@ impl GuardMonitor {
         let procs = activity::process_snapshot();
         let live_pids: HashSet<u32> = procs.iter().map(|p| p.pid).collect();
         let (running, mut pool_pids) = read_active_jobs(&procs, &self.paused_runs);
-        let (waiting, waiting_pids) = read_waiting_jobs(&live_pids);
+        let (waiting, waiting_pids) = read_waiting_jobs(&live_pids, &mut self.finished_runs);
         pool_pids.extend(waiting_pids);
         let (external_heavy, _) = detect_external_heavy(&procs, &pool_pids, heavy_lock_held);
 
@@ -1748,7 +1798,7 @@ pub fn local_snapshot() -> GuardSnapshot {
     let procs = activity::process_snapshot();
     let live_pids: HashSet<u32> = procs.iter().map(|p| p.pid).collect();
     let (running, mut pool_pids) = read_active_jobs(&procs, &HashSet::new());
-    let (waiting, waiting_pids) = read_waiting_jobs(&live_pids);
+    let (waiting, waiting_pids) = read_waiting_jobs(&live_pids, &mut FinishedRuns::new());
     pool_pids.extend(waiting_pids);
     let (external_heavy, _) = detect_external_heavy(&procs, &pool_pids, heavy_lock_held);
     let gpu = sample_nvidia_gpu();
@@ -2326,6 +2376,128 @@ mod tests {
         assert_eq!(groups[0].rss_mib, 1600);
         assert!(groups[0].outside_lock);
         assert_eq!(total, 1600);
+    }
+
+    fn write_run(dir: &Path, name: &str, status: &str) -> PathBuf {
+        let path = dir.join(name);
+        fs::write(
+            &path,
+            format!(r#"{{"run_id":"{name}","job":"j","status":"{status}"}}"#),
+        )
+        .unwrap();
+        path
+    }
+
+    fn queued_ids(dir: &Path, finished: &mut FinishedRuns) -> Vec<String> {
+        read_queued_runs(dir, finished)
+            .into_iter()
+            .map(|run| run.run_id)
+            .collect()
+    }
+
+    #[test]
+    fn unchanged_finished_run_is_not_read_again() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut finished = FinishedRuns::new();
+        let path = write_run(dir.path(), "a.json", "failed");
+        assert!(queued_ids(dir.path(), &mut finished).is_empty());
+
+        // Same size and mtime but now queued: only a read could tell.
+        let mtime = fs::metadata(&path).unwrap().modified().unwrap();
+        write_run(dir.path(), "a.json", "queued");
+        File::options()
+            .write(true)
+            .open(&path)
+            .unwrap()
+            .set_modified(mtime)
+            .unwrap();
+        assert!(queued_ids(dir.path(), &mut finished).is_empty());
+        assert_eq!(
+            queued_ids(dir.path(), &mut FinishedRuns::new()),
+            ["a.json"],
+            "an empty cache reads every file"
+        );
+    }
+
+    #[test]
+    fn finished_run_queued_again_is_seen() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut finished = FinishedRuns::new();
+        let path = write_run(dir.path(), "a.json", "failed");
+        assert!(queued_ids(dir.path(), &mut finished).is_empty());
+
+        // Same size, so only the mtime differs. Set it, as a coarse file
+        // system clock could give both writes the same one.
+        let mtime = fs::metadata(&path).unwrap().modified().unwrap();
+        write_run(dir.path(), "a.json", "queued");
+        File::options()
+            .write(true)
+            .open(&path)
+            .unwrap()
+            .set_modified(mtime + Duration::from_secs(2))
+            .unwrap();
+        assert_eq!(queued_ids(dir.path(), &mut finished), ["a.json"]);
+        assert!(finished.is_empty());
+    }
+
+    #[test]
+    fn only_finished_statuses_are_remembered() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut finished = FinishedRuns::new();
+        for status in [
+            "done",
+            "failed",
+            "canceled",
+            "timed_out",
+            "queued",
+            "running",
+            "",
+            "unknown",
+        ] {
+            write_run(dir.path(), &format!("s-{status}.json"), status);
+        }
+        assert_eq!(queued_ids(dir.path(), &mut finished), ["s-queued.json"]);
+        let mut names: Vec<_> = finished.keys().filter_map(|name| name.to_str()).collect();
+        names.sort_unstable();
+        assert_eq!(
+            names,
+            [
+                "s-canceled.json",
+                "s-done.json",
+                "s-failed.json",
+                "s-timed_out.json"
+            ]
+        );
+    }
+
+    #[test]
+    fn half_written_run_is_retried() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut finished = FinishedRuns::new();
+        fs::write(
+            dir.path().join("a.json"),
+            r#"{"run_id":"a","status":"done""#,
+        )
+        .unwrap();
+        assert!(queued_ids(dir.path(), &mut finished).is_empty());
+        assert!(finished.is_empty());
+
+        write_run(dir.path(), "a.json", "queued");
+        assert_eq!(queued_ids(dir.path(), &mut finished), ["a.json"]);
+    }
+
+    #[test]
+    fn deleted_run_leaves_the_cache() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut finished = FinishedRuns::new();
+        let path = write_run(dir.path(), "a.json", "done");
+        write_run(dir.path(), "b.json", "done");
+        queued_ids(dir.path(), &mut finished);
+        assert_eq!(finished.len(), 2);
+
+        fs::remove_file(path).unwrap();
+        queued_ids(dir.path(), &mut finished);
+        assert_eq!(finished.keys().collect::<Vec<_>>(), ["b.json"]);
     }
 
     #[cfg(unix)]
