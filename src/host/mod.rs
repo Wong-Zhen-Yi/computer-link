@@ -1490,13 +1490,17 @@ async fn accept_sync(
     Ok(())
 }
 
-/// The one log line for an accepted sync connection.
+/// The one log line for an accepted sync connection. The other computer picks
+/// the folder name, so it must not be able to start a new line in the log.
 fn sync_line(device: &str, lan: Option<IpAddr>, root: &Path) -> String {
-    format!("{device} is syncing {}{}", root.display(), over_lan(lan))
+    let root = tailnet::sanitize_label(&root.display().to_string());
+    format!("{device} is syncing {root}{}", over_lan(lan))
 }
 
-/// The log line for a sync connection whose folder can't be used.
+/// The log line for a sync connection whose folder can't be used. The reason
+/// can quote the name the other computer sent.
 fn sync_refused_line(device: &str, lan: Option<IpAddr>, reason: &str) -> String {
+    let reason = tailnet::sanitize_label(reason);
     format!(
         "refused a folder sync for {device}{}: {reason}",
         over_lan(lan)
@@ -2789,6 +2793,14 @@ mod tests {
         assert_eq!(
             sync_refused_line("laptop", None, "no such folder"),
             "refused a folder sync for laptop: no such folder"
+        );
+        assert_eq!(
+            sync_line("laptop", None, Path::new("a\nb")),
+            "laptop is syncing a?b"
+        );
+        assert_eq!(
+            sync_refused_line("laptop", None, "`a\nb` is not usable"),
+            "refused a folder sync for laptop: `a?b` is not usable"
         );
     }
 
